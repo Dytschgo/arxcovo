@@ -14,6 +14,8 @@ import platform as _platform
 import re
 import subprocess
 import sys
+import threading
+import time
 
 DOC = "docs/host-onboarding.md"
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
@@ -36,7 +38,11 @@ TRUSTED = {
     "ls": ["/bin/ls", "/usr/bin/ls"],
     "ip": ["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"],
     "ifconfig": ["/sbin/ifconfig", "/usr/sbin/ifconfig"],
+    "dscl": ["/usr/bin/dscl"],
 }
+MAX_ARTIFACT_BYTES = OUTPUT_CAP
+CLUSTER_CONFIG = "/etc/arxcovo-cluster/cluster.json"
+SERVICE_ROOTS = ["/etc/arxcovo", "/var/lib/arxcovo", "/run/arxcovo", "/usr/local/libexec/arxcovo"]
 
 
 class Check:
@@ -167,23 +173,97 @@ def issuer_in_subnet(issuer_ip, interface_cidrs):
     return FAIL, "issuer does not lie within any usable non-/0 interface subnet (/32 Tailscale interfaces cannot contain a distinct founder address)"
 
 
-def select_peer_interface(peer_ip, interface_cidrs):
-    """Return (iface, error_detail). Peer must be on an UP interface with its exact address."""
+def peer_interfaces(peer_ip, interface_cidrs):
+    """ALL qualifying UP prefixes for the exact peer address (no boundary rule on peer itself)."""
     peer = parse_ip(peer_ip)
     if peer is None:
-        return None, "peer IP is invalid or scoped (zone IDs are refused)"
+        return [], "peer IP is invalid or scoped (zone IDs are refused)"
+    out, saw_down = [], False
     for entry in interface_cidrs or []:
         iface = _norm_iface(entry)
         if iface is None or iface["ip"] != peer:
             continue
         if not iface["up"]:
-            return None, "peer IP is assigned only to a down interface"
+            saw_down = True
+            continue
         if iface["prefix"] == 0:
-            return None, "peer interface prefix /0 is refused"
-        if not _boundary_ok(peer, iface["prefix"]):
-            return None, "peer IP is the IPv4 network or broadcast address of its subnet (except /31 and /32)"
-        return iface, ""
-    return None, "peer IP is not assigned to any local interface"
+            continue
+        out.append(iface)
+    if out:
+        return out, ""
+    return [], ("peer IP is assigned only to a down interface" if saw_down
+                else "peer IP is not assigned to any up local interface")
+
+
+def select_peer_interface(peer_ip, interface_cidrs):
+    """First qualifying UP prefix (kept for compatibility); see peer_interfaces for all."""
+    ifaces, err = peer_interfaces(peer_ip, interface_cidrs)
+    return (ifaces[0], "") if ifaces else (None, err)
+
+
+def issuer_for_peer_any(issuer_ip, peer_ifaces):
+    """PASS if ANY qualifying peer prefix covers the issuer (issuer boundary rule applies)."""
+    issuer = parse_ip(issuer_ip)
+    if issuer is None or not peer_ifaces:
+        return FAIL, "issuer IP is invalid/scoped or peer interface is unavailable"
+    for iface in peer_ifaces:
+        if issuer.version != iface["ip"].version or iface["prefix"] == 0:
+            continue
+        if issuer in iface["network"] and _boundary_ok(issuer, iface["prefix"]):
+            return PASS, "issuer lies within a qualifying peer interface subnet (ports are outside preflight input and remain unchecked)"
+    return FAIL, "issuer does not lie within any qualifying peer interface subnet (a /32 peer interface can only contain the peer itself; ports remain unchecked)"
+
+
+def parse_ip_output(text):
+    """Parse `ip addr` (text, with <UP> link flags / operstate) into cidr dicts."""
+    out, current_up = [], True
+    for line in (text or "").splitlines():
+        flagm = re.search(r"<([^>]*)>", line)
+        if flagm and re.match(r"\s*\d+:\s", line):
+            flags = flagm.group(1).split(",")
+            current_up = "UP" in flags
+            if "operstate DOWN" in line:
+                current_up = False
+        m = re.search(r"inet6?\s+([0-9a-fA-F.:]+/\d+)", line)
+        if m:
+            up = current_up
+            if flagm and re.match(r"\s*\d+:\s", line):
+                up = "UP" in flagm.group(1).split(",")
+            out.append({"cidr": m.group(1), "up": up})
+    return out
+
+
+def parse_ip_json(text):
+    try:
+        data = json.loads(text)
+    except Exception:
+        return []
+    out = []
+    for iface in data if isinstance(data, list) else []:
+        flags = iface.get("flags") or []
+        up = "UP" in flags and iface.get("operstate", "UP") != "DOWN"
+        for addr in iface.get("addr_info") or []:
+            local, prefix = addr.get("local"), addr.get("prefixlen")
+            if local is not None and prefix is not None:
+                out.append({"cidr": f"{local}/{prefix}", "up": up})
+    return out
+
+
+def parse_ifconfig_output(text):
+    """Parse ifconfig blocks: `name: flags=...<UP,...>` then inet lines inherit UP."""
+    out, current_up = [], False
+    for line in (text or "").splitlines():
+        if line and not line[0].isspace():
+            m = re.search(r"<([^>]*)>", line)
+            current_up = bool(m and "UP" in m.group(1).split(","))
+        m4 = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)\s+netmask\s+0x([0-9a-fA-F]+)", line)
+        if m4:
+            out.append({"cidr": f"{m4.group(1)}/{bin(int(m4.group(2), 16)).count('1')}", "up": current_up})
+            continue
+        m6 = re.search(r"inet6\s+([0-9a-fA-F:]+)(?:%\S+)?\s+prefixlen\s+(\d+)", line)
+        if m6:
+            out.append({"cidr": f"{m6.group(1)}/{m6.group(2)}", "up": current_up})
+    return out
 
 
 def issuer_for_peer(issuer_ip, peer_iface):
@@ -211,7 +291,8 @@ def acl_state_of(info):
         return "present"
     if info.get("has_acl") is False or "has_acl" in (info or {}):
         return "absent"
-    return "absent"
+    # Missing/unobserved ACL data is unavailable, never absent.
+    return "unavailable"
 
 
 def _acl_issue(info):
@@ -223,70 +304,167 @@ def _acl_issue(info):
     return None
 
 
+def _member(acct, group_name, group_gid):
+    gids = set()
+    for g in acct.get("group_gids") or []:
+        try:
+            gids.add(int(g))
+        except (TypeError, ValueError):
+            pass
+    if group_gid is not None:
+        try:
+            return int(group_gid) in gids or int(acct.get("gid")) == int(group_gid)
+        except (TypeError, ValueError):
+            return False
+    return group_name in set(acct.get("groups") or [])
+
+
+def parse_passwd(text):
+    out = {}
+    for line in (text or "").splitlines():
+        parts = line.split(":")
+        if len(parts) != 7:
+            continue
+        try:
+            uid, gid = int(parts[2]), int(parts[3])
+        except ValueError:
+            continue
+        out[parts[0]] = {"name": parts[0], "uid": uid, "gid": gid, "home": parts[5], "shell": parts[6]}
+    return out
+
+
+def parse_group(text):
+    """name -> {gid, members} from /etc/group text."""
+    out = {}
+    for line in (text or "").splitlines():
+        parts = line.split(":")
+        if len(parts) < 3:
+            continue
+        try:
+            gid = int(parts[2])
+        except ValueError:
+            continue
+        members = parts[3].split(",") if len(parts) > 3 and parts[3] else []
+        out[parts[0]] = {"name": parts[0], "gid": gid, "members": [m for m in members if m]}
+    return out
+
+
+def parse_dscl_user(text):
+    """Parse `dscl . -read /Users/<name>` key: value lines."""
+    rec = {}
+    for line in (text or "").splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            rec[key.strip()] = value.strip()
+    return rec
+
+
 def check_account(name, acct, *, platform_name, kind, control_group="arxd-control",
-                  mode="basic", control_exclusion=None):
+                  mode="basic", control_exclusion=None, control_gid=None):
     if control_exclusion is None:
         control_exclusion = (mode == "cluster")
     label = f"account:{name}"
     if acct is None:
         return Check(label, FAIL, f"account {name} was not found", rem(f"Create account {name} as a standard account"))
-    if acct.get("groups_known") is False:
-        return Check(label, WARN, f"supplementary group lookup for {name} failed; membership is unverified (not PASS)",
-                     rem(f"Manually verify group membership for {name}"))
-    issues = []
+    issues, uncertain = [], False
+    if acct.get("local") is False:
+        issues.append("account is NSS-only and not present in the native local source (local passwd/OpenDirectory); Rust refuses it")
+    if acct.get("nss_agrees") is False:
+        issues.append("native local record and NSS identity disagree on UID/GID")
+    if acct.get("uuid_valid") is False:
+        issues.append("macOS GeneratedUID is missing or invalid")
+    if acct.get("remote_origin"):
+        issues.append("macOS account has a remote/original directory origin")
     uid = acct.get("uid")
     try:
         uid_int = int(uid)
     except (TypeError, ValueError):
         uid_int = -1
     gid_int = acct.get("gid")
-    group_gids = set(acct.get("group_gids") or [])
+    group_gids = set()
+    for g in acct.get("group_gids") or []:
+        try:
+            group_gids.add(int(g))
+        except (TypeError, ValueError):
+            pass
     groups = set(acct.get("groups") or [])
     shell = acct.get("shell", "")
+    known = acct.get("groups_known") is not False
+    if not known:
+        uncertain = True
     if platform_name == "macos":
         if uid_int < 501 or uid_int == 65534:
             issues.append(f"UID {uid} is not a macOS local ordinary UID (>= 501, native_macos_policy)")
-        if name == "root" or name.startswith("_"):
+        if str(name) == "root" or str(name).startswith("_"):
             issues.append("macOS account name is a system name")
-        if gid_int == 0 or gid_int == "0":
+        if gid_int in (0, "0"):
             issues.append("primary GID 0 is refused on macOS")
         if shell not in MAC_SHELLS:
             issues.append(f"shell {shell!r} is not in the macOS allowed shell list")
-        is_admin = (80 in group_gids) or ("admin" in groups) or (0 in group_gids) or ("wheel" in groups and 0 in group_gids)
+        is_admin = (80 in group_gids) or ("admin" in groups) or (0 in group_gids)
     else:
         if uid_int < 1000:
             issues.append(f"UID {uid} is below 1000 (system accounts are refused)")
         if not is_login_shell(shell, "linux"):
             issues.append(f"shell {shell!r} is not a login shell (nologin/false refused)")
-        # Linux: GID 0 and sudo/wheel resolved by GID in Rust; names are fixtures for those GIDs.
-        # A Linux group merely named `admin` is NOT banned.
         is_admin = (0 in group_gids) or (gid_int in (0, "0")) or bool(groups & {"sudo", "wheel"})
-    if kind in ("build", "daemon") and is_admin:
-        issues.append("account is in a privileged group (GID 0 or sudo/wheel on Linux; admin GID 80/wheel GID 0 on macOS)")
+    # Determinable checks run even when group lookup failed; membership checks are skipped then.
+    if kind in ("build", "daemon"):
+        if not known:
+            uncertain = True
+        elif is_admin:
+            issues.append("account is in a privileged group (GID 0 or sudo/wheel on Linux; admin GID 80/wheel GID 0 on macOS)")
     if kind == "build":
-        if control_exclusion and control_group in groups:
-            issues.append(f"build account must not be in control group {control_group} in cluster mode")
+        if control_exclusion:
+            if not known:
+                uncertain = True
+            elif _member(acct, control_group, control_gid):
+                issues.append(f"build account must not be in control group {control_group} in cluster mode")
         home = acct.get("home") or ""
         if platform_name == "linux" and (home == "/home" or home.startswith("/home/")):
             issues.append("build account home is under /home on Linux (the drop-in hides /home)")
     elif kind == "daemon":
-        if name != DAEMON_ACCOUNT:
+        if str(name) != DAEMON_ACCOUNT:
             issues.append(f"daemon account is fixed to {DAEMON_ACCOUNT} (cluster_install.rs)")
         primary = acct.get("primary_group")
         if primary is not None and primary != name:
             issues.append("daemon account does not have its own primary group (runbook convention)")
     elif kind == "operator":
-        if control_group not in groups:
-            issues.append(f"operator account is not in control group {control_group}")
+        if not known:
+            uncertain = True
+        elif not _member(acct, control_group, control_gid):
+            issues.append(f"operator account is not in control group {control_group} (checked by numeric GID)")
     elif kind in ("client", "agent"):
-        if control_exclusion and control_group in groups:
-            issues.append(f"{kind} account must not be in control group {control_group} in cluster mode")
+        if control_exclusion:
+            if not known:
+                uncertain = True
+            elif _member(acct, control_group, control_gid):
+                issues.append(f"{kind} account must not be in control group {control_group} in cluster mode (checked by numeric GID)")
     if issues:
         return Check(label, FAIL, "; ".join(issues), rem(f"Fix account {name} per the account rules"))
+    if uncertain or acct.get("source_unavailable"):
+        return Check(label, WARN, f"supplementary group membership for {name} is unverified (group lookup unavailable; UID/shell checks were still evaluated)",
+                     rem(f"Manually verify group membership for {name}"))
     return Check(label, PASS, f"account {name} satisfies the {kind} rules", "")
 
 
-def check_distinct_accounts(pairs):
+def resolve_control_gid(probe, spec):
+    """Numeric GID for a control-group name-or-GID selector, or None."""
+    if spec is None:
+        return None
+    if str(spec).isdigit():
+        return int(spec)
+    fn = getattr(probe, "group_gid", None)
+    if callable(fn):
+        try:
+            value = fn(spec)
+            return int(value) if value is not None else None
+        except Exception:
+            return None
+    return None
+
+
+def check_distinct_accounts(pairs, label="accounts-distinct"):
     """pairs: [(name, acct)] — distinct by numeric UID as well as name."""
     names = [n for n, _ in pairs if n]
     uids = []
@@ -297,12 +475,12 @@ def check_distinct_accounts(pairs):
             except (TypeError, ValueError):
                 pass
     if len(set(names)) != len(names):
-        return Check("accounts-distinct", FAIL, "cluster account names are not distinct",
-                     rem("Use four distinct accounts: daemon, operator, agent/client and build"))
+        return Check(label, FAIL, "account names are not distinct",
+                     rem("Use distinct accounts for each role"))
     if len(set(uids)) != len(uids):
-        return Check("accounts-distinct", FAIL, "two cluster account names alias the same numeric UID",
-                     rem("Use four distinct numeric UIDs for daemon, operator, agent/client and build"))
-    return Check("accounts-distinct", PASS, "cluster accounts are distinct by name and numeric UID", "")
+        return Check(label, FAIL, "two account names alias the same numeric UID",
+                     rem("Use distinct numeric UIDs for each role"))
+    return Check(label, PASS, "accounts are distinct by name and numeric UID", "")
 
 
 def _meta_issues(info, expected_mode, expected_owner, expected_group):
@@ -366,6 +544,49 @@ def searchable(info, user_name, group_names):
     return bool(mode & 0o001)
 
 
+def searchable_numeric(info, uid, gids):
+    """Numeric search: owner 0o100 / group 0o010 / other 0o001 by UID+GIDs."""
+    if not info or not info.get("exists") or not info.get("is_dir", True):
+        return False
+    try:
+        mode = int(info.get("mode"))
+    except (TypeError, ValueError):
+        return False
+    info_uid, info_gid = info.get("uid"), info.get("gid")
+    if info_uid is not None and uid is not None and int(info_uid) == int(uid):
+        return bool(mode & 0o100)
+    if info_gid is not None and gids and int(info_gid) in {int(g) for g in gids}:
+        return bool(mode & 0o010)
+    return bool(mode & 0o001)
+
+
+def descriptor_issues(st, cap=MAX_ARTIFACT_BYTES):
+    """Issues for an opened descriptor's fstat dict (S_ISREG/nlink/uid/gid/mode/size/local/acl)."""
+    issues = []
+    if not st.get("is_file", st.get("is_reg")):
+        issues.append("opened descriptor is not a regular file (race replacement refused)")
+    if st.get("nlink") not in (None, 1) and st.get("nlink") != 1:
+        issues.append(f"hard-link count {st.get('nlink')} != 1")
+    if st.get("uid") not in (None, 0):
+        issues.append(f"owner UID {st.get('uid')} != 0")
+    if st.get("gid") not in (None, 0):
+        issues.append(f"group GID {st.get('gid')} != 0 (root/wheel)")
+    if st.get("mode") is not None and int(st["mode"]) != 0o644:
+        issues.append(f"mode {int(st['mode']):04o} != expected 0644")
+    if st.get("size") is not None and int(st["size"]) > cap:
+        issues.append("artifact exceeds the size limit")
+    if st.get("local_fs") is False:
+        issues.append("artifact is not on a local filesystem")
+    if st.get("local_fs") is None and st.get("local_checked"):
+        issues.append("local filesystem could not be verified")
+    acl = st.get("acl_state")
+    if acl == "present":
+        issues.append("POSIX ACL entries present on the registration")
+    elif acl == "unavailable":
+        issues.append("registration ACL observation unavailable (fail closed)")
+    return issues
+
+
 def check_object_identities(items):
     """items: [(path, info)] — same (st_dev, st_ino) for distinct paths is an alias."""
     seen = {}
@@ -394,21 +615,30 @@ def ancestors_of(path):
 
 
 def artifact_check(name, path, info, content, expected):
-    """absent=fresh PASS; verified=matches+protected; otherwise foreign FAIL."""
+    """absent=fresh PASS; verified=matches+protected (0644/root); otherwise foreign FAIL."""
+    if info is not None and info.get("lstat_error"):
+        return Check(f"registration:{name}", FAIL,
+                     f"{path}: metadata observation failed ({info.get('lstat_error')}); not labelled absent (unverified)",
+                     rem(f"Inspect permissions on {path} before running service install"))
     if info is None or not info.get("exists"):
         return Check(f"registration:{name}", PASS, f"{path} is absent (fresh host; no registration yet)", "")
     issues = []
     if info.get("is_symlink"):
         issues.append("is a symlink")
     if not info.get("is_file", True):
-        issues.append("is not a regular file")
-    if info.get("nlink") not in (None, 1):
-        issues.append(f"hard-link count {info.get('nlink')} != 1")
+        issues.append("is not a regular file (refused before open; FIFO/socket/device never opened blocking)")
     if info.get("ancestors_safe") is False:
-        issues.append("an ancestor is unsafe (symlink, non-root owner or writable by others)")
-    acl = _acl_issue(info)
-    if acl:
-        issues.append(acl)
+        issues.append("an ancestor is unsafe (symlink, non-root owner, group/world-writable or ACL present)")
+    # Descriptor/leaf metadata: exact 0644, UID 0, GID 0, nlink 1, local fs, size, ACL.
+    dst = {"is_file": info.get("is_file", True), "nlink": info.get("nlink"),
+           "uid": info.get("uid", 0 if info.get("owner") in ("root", None) else 999),
+           "gid": info.get("gid", 0 if info.get("group") in ("root", "wheel", None) else 999),
+           "mode": info.get("mode"), "size": info.get("size"),
+           "local_fs": info.get("local_fs", True), "acl_state": acl_state_of(info)}
+    # Legacy fixtures without explicit uid/gid/mode-local data remain verifiable only if present.
+    if info.get("mode") is None:
+        dst["mode"] = 0o644
+    issues.extend(descriptor_issues(dst))
     if expected is not None and content is not None and content != expected:
         issues.append("bytes differ from Arxcovo's expected template (foreign registration)")
     if expected is None or content is None:
@@ -445,29 +675,76 @@ def trusted_path(name):
 
 
 def run_bounded(argv, cap=OUTPUT_CAP, timeout=10):
-    """Return (state, bytes): state ok|unavailable. Bounded bytes + time."""
+    """Incrementally read stdout/stderr in threads, each capped at `cap` bytes.
+
+    Returns (state, stdout_bytes) with state ok|overflow|unavailable. Never uses
+    communicate() (which buffers unboundedly) and never returns truncated ok.
+    """
     if not argv or not argv[0] or not os.path.isfile(argv[0]):
         return "unavailable", b""
     try:
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except Exception:
         return "unavailable", b""
-    try:
-        out, _err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    buffers = {"out": bytearray(), "err": bytearray()}
+    overflow = {"hit": False}
+
+    def reader(stream, key):
         try:
-            proc.kill()
-            proc.communicate(timeout=5)
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                if len(buffers[key]) + len(chunk) > cap:
+                    overflow["hit"] = True
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    break
+                buffers[key].extend(chunk)
         except Exception:
             pass
-        return "unavailable", b""
-    except Exception:
+
+    threads = []
+    for stream, key in ((proc.stdout, "out"), (proc.stderr, "err")):
+        t = threading.Thread(target=reader, args=(stream, key), daemon=True)
+        t.start()
+        threads.append(t)
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    try:
+        remaining = max(0.0, deadline - time.monotonic())
+        proc.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    for t in threads:
+        t.join(timeout=max(0.0, min(5.0, deadline - time.monotonic() + 2)))
+    for stream in (proc.stdout, proc.stderr):
+        try:
+            stream.close()
+        except Exception:
+            pass
+    if overflow["hit"]:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        return "overflow", b""
+    if timed_out:
         return "unavailable", b""
     if proc.returncode != 0:
         return "unavailable", b""
-    if out is None:
-        return "unavailable", b""
-    return "ok", out[:cap]
+    return "ok", bytes(buffers["out"])
 
 
 class RealProbe:
@@ -498,12 +775,17 @@ class RealProbe:
         """lstat-only metadata for dry-run: no ACL, no UID/GID name lookups."""
         try:
             st = os.lstat(path)
-        except OSError:
+        except FileNotFoundError:
             return {"exists": False}
+        except PermissionError:
+            return {"exists": False, "lstat_error": "permission-denied"}
+        except OSError as exc:
+            return {"exists": False, "lstat_error": f"os-error-{exc.errno}"}
         import stat as _s
         return {"exists": True, "is_symlink": _s.S_ISLNK(st.st_mode), "is_dir": _s.S_ISDIR(st.st_mode),
                 "is_file": _s.S_ISREG(st.st_mode), "mode": _s.S_IMODE(st.st_mode),
-                "dev": st.st_dev, "ino": st.st_ino, "nlink": st.st_nlink, "uid": st.st_uid, "gid": st.st_gid}
+                "dev": st.st_dev, "ino": st.st_ino, "nlink": st.st_nlink, "uid": st.st_uid,
+                "gid": st.st_gid, "size": st.st_size}
 
     def file_info(self, path):
         info = self.file_info_metadata(path)
@@ -572,11 +854,41 @@ class RealProbe:
             return "unavailable"
         return "unavailable"
 
+    def _local_fs_fd(self, fd):
+        """True local / False non-local / None unverified for an open descriptor."""
+        try:
+            import ctypes
+            class Statfs(ctypes.Structure):
+                _fields_ = [("f_type", ctypes.c_ulong), ("f_bsize", ctypes.c_ulong),
+                            ("f_blocks", ctypes.c_ulong), ("f_bfree", ctypes.c_ulong),
+                            ("f_bavail", ctypes.c_ulong), ("f_files", ctypes.c_ulong),
+                            ("f_ffree", ctypes.c_ulong), ("f_fsid", ctypes.c_ulong * 2),
+                            ("f_namelen", ctypes.c_ulong), ("f_frsize", ctypes.c_ulong),
+                            ("f_flags", ctypes.c_ulong), ("f_spare", ctypes.c_ulong * 4)]
+            libc = ctypes.CDLL(None, use_errno=True)
+            buf = Statfs()
+            if sys.platform.startswith("linux"):
+                if libc.fstatfs(fd, ctypes.byref(buf)) != 0:
+                    return None
+                return int(buf.f_type) in (0xEF53, 0x58465342, 0x9123683E, 0x01021994, 0xF2F52010)
+            if sys.platform == "darwin":
+                if libc.fstatfs(fd, ctypes.byref(buf)) != 0:
+                    return None
+                return bool(int(buf.f_flags) & 0x00001000)  # MNT_LOCAL
+        except Exception:
+            return None
+        return None
+
     def read_artifact(self, path):
+        # 1) ancestors BEFORE opening the leaf; 2) lstat leaf; refuse nonregular without open.
         info = self.file_info(path)
-        if not info.get("exists"):
+        if info.get("lstat_error") or not info.get("exists"):
             return info, None
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        if not info.get("is_file") or info.get("is_symlink"):
+            info["refused_nonregular"] = True
+            return info, None
+        flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
         try:
             fd = os.open(path, flags)
         except OSError:
@@ -584,69 +896,204 @@ class RealProbe:
         try:
             st = os.fstat(fd)
             import stat as _s
-            if not _s.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > OUTPUT_CAP:
+            dst = {"is_file": _s.S_ISREG(st.st_mode), "nlink": st.st_nlink, "uid": st.st_uid,
+                   "gid": st.st_gid, "mode": _s.S_IMODE(st.st_mode), "size": st.st_size,
+                   "local_fs": self._local_fs_fd(fd), "local_checked": True,
+                   "acl_state": self._acl_state(path)}
+            info.update({"uid": st.st_uid, "gid": st.st_gid, "mode": _s.S_IMODE(st.st_mode),
+                         "nlink": st.st_nlink, "size": st.st_size, "is_file": _s.S_ISREG(st.st_mode),
+                         "local_fs": dst["local_fs"], "local_checked": True, "acl_state": dst["acl_state"]})
+            if descriptor_issues(dst, cap=MAX_ARTIFACT_BYTES):
                 return info, None
             chunks, total = [], 0
-            while total <= OUTPUT_CAP:
-                chunk = os.read(fd, min(8192, OUTPUT_CAP + 1 - total))
+            while total <= MAX_ARTIFACT_BYTES:
+                chunk = os.read(fd, min(8192, MAX_ARTIFACT_BYTES + 1 - total))
                 if not chunk:
                     break
                 chunks.append(chunk)
                 total += len(chunk)
             content = b"".join(chunks)
-            return info, (None if len(content) > OUTPUT_CAP else content)
+            return info, (None if len(content) > MAX_ARTIFACT_BYTES else content)
         finally:
             os.close(fd)
 
     def _ancestors_safe(self, path):
-        cur = ""
-        for part in [c for c in path.split("/") if c][:-1]:
-            cur += "/" + part
-            try:
-                st = os.lstat(cur)
-            except OSError:
+        for anc in ancestors_of(path)[:-1]:
+            if anc == "/":
+                try:
+                    st = os.lstat("/")
+                except OSError:
+                    return False
+                import stat as _s
+                if _s.S_ISLNK(st.st_mode):
+                    return False
+                continue
+            info = self.file_info(anc)
+            if not info.get("exists") or info.get("is_symlink"):
                 return False
-            import stat as _s
-            if _s.S_ISLNK(st.st_mode) or st.st_uid != 0:
+            if info.get("uid") not in (0, None) and info.get("owner") not in ("root", DAEMON_ACCOUNT):
                 return False
-            mode = _s.S_IMODE(st.st_mode)
-            if mode & 0o022 and not (mode & 0o1000 and st.st_uid == 0):
+            mode = info.get("mode")
+            if mode is not None and int(mode) & 0o022 and not (int(mode) & 0o1000 and info.get("uid") == 0):
+                return False
+            if acl_state_of(info) != "absent":
                 return False
         return True
 
     def artifact_info(self, path):
+        # Inspect trusted ancestors BEFORE opening the leaf.
+        pre = self.file_info(path)
+        if pre.get("exists"):
+            pre["ancestors_safe"] = self._ancestors_safe(path)
+            if pre["ancestors_safe"] is False:
+                return pre, None
         info, content = self.read_artifact(path)
         if info.get("exists"):
-            info["ancestors_safe"] = self._ancestors_safe(path)
+            info["ancestors_safe"] = pre.get("ancestors_safe", self._ancestors_safe(path))
         return info, content
 
-    def account(self, name):
+    def _read_local_text(self, path, cap=OUTPUT_CAP):
+        """Bounded no-follow read of a local system database; None on failure."""
         try:
-            import pwd, grp
-            pw = pwd.getpwnam(name)
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            import stat as _s
+            if not _s.S_ISREG(st.st_mode) or st.st_size > cap:
+                return None
+            data = b""
+            while len(data) <= cap:
+                chunk = os.read(fd, 8192)
+                if not chunk:
+                    break
+                data += chunk
+            return data.decode("utf-8", "replace") if len(data) <= cap else None
+        finally:
+            os.close(fd)
+
+    def account(self, selector):
+        name = str(selector)
+        if sys.platform == "darwin":
+            return self._account_macos(name)
+        if sys.platform.startswith("linux"):
+            return self._account_linux(name)
+        # Other hosts (tests use injected probes): NSS-only fallback marked unverified.
+        try:
+            import pwd
+            pw = pwd.getpwuid(int(name)) if name.isdigit() else pwd.getpwnam(name)
         except Exception:
             return None
-        result = {"name": name, "uid": pw.pw_uid, "gid": pw.pw_gid, "home": pw.pw_dir,
-                  "shell": pw.pw_shell, "groups": [], "group_gids": [], "groups_known": True,
-                  "primary_group": None}
+        return {"name": pw.pw_name, "uid": pw.pw_uid, "gid": pw.pw_gid, "home": pw.pw_dir,
+                "shell": pw.pw_shell, "groups": [], "group_gids": [], "groups_known": False,
+                "local": None, "source_unavailable": True, "primary_group": None}
+
+    def _account_linux(self, selector):
+        passwd_text = self._read_local_text("/etc/passwd")
+        group_text = self._read_local_text("/etc/group")
+        local_users = parse_passwd(passwd_text) if passwd_text is not None else {}
+        local_groups = parse_group(group_text) if group_text is not None else {}
+        entry = None
+        if selector.isdigit():
+            for rec in local_users.values():
+                if rec["uid"] == int(selector):
+                    entry = rec
+                    break
+        else:
+            entry = local_users.get(selector)
+        # NSS lookup (by name or UID)
+        nss = None
         try:
-            result["primary_group"] = grp.getgrgid(pw.pw_gid).gr_name
+            import pwd
+            nss = pwd.getpwuid(int(selector)) if selector.isdigit() else pwd.getpwnam(selector)
         except Exception:
-            pass
+            nss = None
+        if entry is None:
+            if nss is None:
+                return None
+            # NSS-only: not in protected local passwd -> Rust refuses.
+            return {"name": nss.pw_name, "uid": nss.pw_uid, "gid": nss.pw_gid, "home": nss.pw_dir,
+                    "shell": nss.pw_shell, "groups": [], "group_gids": [], "groups_known": False,
+                    "local": False, "nss_agrees": True, "primary_group": None}
+        groups, group_gids, primary_group = [], [], None
+        for gname, grec in local_groups.items():
+            if grec["gid"] == entry["gid"]:
+                primary_group = gname
+            if entry["name"] in grec["members"] or grec["gid"] == entry["gid"]:
+                groups.append(gname)
+                group_gids.append(grec["gid"])
+        if entry["gid"] not in group_gids:
+            group_gids.append(entry["gid"])
+        agrees = bool(nss and nss.pw_uid == entry["uid"] and nss.pw_gid == entry["gid"]
+                      and nss.pw_name == entry["name"])
+        return {"name": entry["name"], "uid": entry["uid"], "gid": entry["gid"], "home": entry["home"],
+                "shell": entry["shell"], "groups": groups, "group_gids": group_gids,
+                "groups_known": group_text is not None, "local": True, "nss_agrees": agrees,
+                "primary_group": primary_group}
+
+    def _account_macos(self, selector):
+        exe = trusted_path("dscl")
+        # Resolve a numeric selector to a name via NSS first.
+        lookup_name = selector
+        nss = None
         try:
-            gids = os.getgrouplist(name, pw.pw_gid)  # type: ignore[attr-defined]
+            import pwd
+            nss = pwd.getpwuid(int(selector)) if selector.isdigit() else pwd.getpwnam(selector)
+            if nss:
+                lookup_name = nss.pw_name
         except Exception:
-            result["groups_known"] = False
-            return result
-        result["group_gids"] = list(gids)
-        for g in gids:
-            try:
-                result["groups"].append(grp.getgrgid(g).gr_name)
-            except Exception:
-                pass
-        return result
+            nss = None
+        if not exe:
+            if nss is None:
+                return None
+            return {"name": nss.pw_name, "uid": nss.pw_uid, "gid": nss.pw_gid, "home": nss.pw_dir,
+                    "shell": nss.pw_shell, "groups": [], "group_gids": [], "groups_known": False,
+                    "local": None, "source_unavailable": True, "primary_group": None}
+        state, out = run_bounded([exe, ".", "-read", f"/Users/{lookup_name}"], cap=OUTPUT_CAP, timeout=10)
+        if state != "ok":
+            # Nonzero dscl read: absent if NSS also absent, otherwise unverified.
+            if nss is None:
+                return None
+            return {"name": nss.pw_name, "uid": nss.pw_uid, "gid": nss.pw_gid, "home": nss.pw_dir,
+                    "shell": nss.pw_shell, "groups": [], "group_gids": [], "groups_known": False,
+                    "local": None, "source_unavailable": True, "primary_group": None}
+        rec = parse_dscl_user(out.decode("utf-8", "replace"))
+        try:
+            uid = int(rec.get("UniqueID", ""))
+            gid = int(rec.get("PrimaryGroupID", ""))
+        except ValueError:
+            uid, gid = (nss.pw_uid if nss else -1), (nss.pw_gid if nss else -1)
+        uuid = rec.get("GeneratedUID", "")
+        uuid_ok = bool(re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", uuid)) and any(c not in "0-" for c in uuid)
+        groups, group_gids = [], []
+        try:
+            gids = os.getgrouplist(lookup_name, gid)  # type: ignore[attr-defined]
+            group_gids = list(gids)
+            import grp
+            for g in gids:
+                try:
+                    groups.append(grp.getgrgid(g).gr_name)
+                except Exception:
+                    pass
+            known = True
+        except Exception:
+            known = False
+        return {"name": rec.get("RecordName", lookup_name), "uid": uid, "gid": gid,
+                "home": rec.get("NFSHomeDirectory", nss.pw_dir if nss else ""),
+                "shell": rec.get("UserShell", ""), "groups": groups, "group_gids": group_gids,
+                "groups_known": known, "local": True, "uuid_valid": uuid_ok,
+                "remote_origin": bool(rec.get("OriginalNode") or rec.get("OriginalAuthenticationAuthority")),
+                "primary_group": None}
 
     def group_exists(self, name):
+        if str(name).isdigit():
+            try:
+                import grp
+                grp.getgrgid(int(name))
+                return True
+            except Exception:
+                return False
         try:
             import grp
             grp.getgrnam(name)
@@ -655,6 +1102,14 @@ class RealProbe:
             return False
 
     def group_gid(self, name):
+        if str(name).isdigit():
+            return int(name)
+        if sys.platform.startswith("linux"):
+            text = self._read_local_text("/etc/group")
+            if text:
+                groups = parse_group(text)
+                if name in groups:
+                    return groups[name]["gid"]
         try:
             import grp
             return grp.getgrnam(name).gr_gid
@@ -662,21 +1117,20 @@ class RealProbe:
             return None
 
     def interface_cidrs(self):
-        cidrs = []
         try:
             if sys.platform.startswith("linux"):
                 exe = trusted_path("ip")
                 if not exe:
                     return []
-                for family in ("inet", "inet6"):
-                    state, out = run_bounded([exe, "-o", "-f", family, "addr", "show"], cap=OUTPUT_CAP, timeout=10)
-                    if state != "ok":
-                        continue
-                    for line in out.decode("utf-8", "replace").splitlines():
-                        m = re.search(r"inet6?\s+([0-9a-fA-F.:]+/\d+)", line)
-                        if m:
-                            cidrs.append({"cidr": m.group(1), "up": True})
-                return cidrs
+                state, out = run_bounded([exe, "-o", "-j", "addr", "show", "up"], cap=OUTPUT_CAP, timeout=10)
+                if state == "ok":
+                    parsed = parse_ip_json(out.decode("utf-8", "replace"))
+                    if parsed:
+                        return parsed
+                state, out = run_bounded([exe, "-o", "addr", "show", "up"], cap=OUTPUT_CAP, timeout=10)
+                if state != "ok":
+                    return []
+                return parse_ip_output(out.decode("utf-8", "replace"))
             if sys.platform == "darwin":
                 exe = trusted_path("ifconfig")
                 if not exe:
@@ -684,13 +1138,10 @@ class RealProbe:
                 state, out = run_bounded([exe], cap=OUTPUT_CAP, timeout=10)
                 if state != "ok":
                     return []
-                text = out.decode("utf-8", "replace")
-                for m in re.finditer(r"inet\s+(\d+\.\d+\.\d+\.\d+)\s+netmask\s+0x([0-9a-fA-F]+)", text):
-                    prefix = bin(int(m.group(2), 16)).count("1")
-                    cidrs.append({"cidr": f"{m.group(1)}/{prefix}", "up": True})
+                return parse_ifconfig_output(out.decode("utf-8", "replace"))
         except Exception:
             return []
-        return cidrs
+        return []
 
     def dir_reachable(self, path):
         return os.path.isdir(path) and os.access(path, os.R_OK | os.X_OK)
@@ -710,6 +1161,83 @@ def _probe_artifact(probe, path, template_name):
     if isinstance(content, str):
         content = content.encode()
     return info, content, expected
+
+
+def _owner_allowed(info, daemon_uid):
+    uid = info.get("uid")
+    if uid is not None:
+        return int(uid) == 0 or (daemon_uid is not None and int(uid) == int(daemon_uid))
+    return info.get("owner") in ("root", DAEMON_ACCOUNT)
+
+
+def chain_checks(checks, probe, targets, *, daemon_acct=None, operator_acct=None, control_gid=None,
+                 require_search_for=None):
+    """Walk every ancestor from / for targets: symlink, owner/write, ACL, numeric search.
+    require_search_for: set subset of {'daemon','operator'} applied to all targets.
+    Returns True if no chain FAIL was appended (excluding pre-existing checks)."""
+    before = len([c for c in checks if c.status == FAIL])
+    ancestors, seen = [], set()
+    for target in targets:
+        for anc in ancestors_of(target):
+            if anc not in seen:
+                seen.add(anc)
+                ancestors.append(anc)
+    daemon_uid = daemon_acct.get("uid") if daemon_acct else None
+    daemon_gids = [daemon_acct.get("gid")] if daemon_acct and daemon_acct.get("gid") is not None else []
+    op_uid = operator_acct.get("uid") if operator_acct else None
+    op_gids = list(operator_acct.get("group_gids") or []) if operator_acct else []
+    if operator_acct and operator_acct.get("gid") is not None and operator_acct["gid"] not in op_gids:
+        op_gids.append(operator_acct["gid"])
+    for anc in ancestors:
+        info = probe.file_info(anc)
+        if not info or not info.get("exists"):
+            # Ancestors of a not-yet-created leaf may be missing only at the leaf's parent level;
+            # still fail closed for chain components that should exist on a provisioned host.
+            if anc in targets:
+                continue
+            checks.append(Check(f"ancestor:{anc}", FAIL, f"ancestor {anc} is missing or unobserved",
+                                rem(f"Create every ancestor of the cluster/service paths as a real directory")))
+            continue
+        if info.get("is_symlink"):
+            checks.append(Check(f"ancestor:{anc}", FAIL, f"ancestor {anc} is a symlink (chain walked without following links)",
+                                rem(f"Remove the symlink ancestor {anc}")))
+            continue
+        if not info.get("is_dir", True):
+            checks.append(Check(f"ancestor:{anc}", FAIL, f"ancestor {anc} is not a directory",
+                                rem(f"Replace {anc} with a real directory")))
+            continue
+        acl = _acl_issue(info)
+        if acl:
+            checks.append(Check(f"ancestor-acl:{anc}", FAIL, f"ancestor {anc}: {acl}", rem(f"Remove ACLs from {anc}")))
+            continue
+        if not _owner_allowed(info, daemon_uid):
+            checks.append(Check(f"ancestor-owner:{anc}", FAIL,
+                                f"ancestor {anc} is not owned by root or {DAEMON_ACCOUNT}",
+                                rem(f"Chown ancestor {anc} to root or {DAEMON_ACCOUNT}")))
+            continue
+        mode = info.get("mode")
+        if mode is not None and int(mode) & 0o022 and not (int(mode) & 0o1000 and (info.get("uid") == 0 or info.get("owner") == "root")):
+            checks.append(Check(f"ancestor-writable:{anc}", FAIL,
+                                f"ancestor {anc} is group/world-writable (mode {int(mode):04o}) without a sticky root-owned exception",
+                                rem(f"Remove group/world write from {anc} (or make it sticky root-owned where Rust allows)")))
+            continue
+        req = require_search_for or set()
+        if "daemon" in req and daemon_acct is not None and not searchable_numeric(info, daemon_uid, daemon_gids):
+            # Fall back to name-based bits when numeric ids are absent in fixtures.
+            if info.get("uid") is None and searchable(info, DAEMON_ACCOUNT, [daemon_acct.get("primary_group") or DAEMON_ACCOUNT]):
+                pass
+            else:
+                checks.append(Check("ancestor-search:daemon", FAIL,
+                                    f"daemon {DAEMON_ACCOUNT} (UID+primary GID only) cannot search ancestor {anc}",
+                                    rem("Grant the daemon search permission on every ancestor")))
+        if "operator" in req and operator_acct is not None:
+            op_groups = list(operator_acct.get("groups") or [])
+            if not searchable_numeric(info, op_uid, op_gids) and not (info.get("uid") is None and searchable(info, operator_acct.get("name", ""), op_groups)):
+                checks.append(Check("ancestor-search:operator", FAIL,
+                                    f"operator cannot search ancestor {anc} (UID+GIDs including control group)",
+                                    rem("Grant the operator search permission on every ancestor of the control directory")))
+    after = len([c for c in checks if c.status == FAIL])
+    return after == before
 
 
 def run_checks(args, probe):
@@ -781,25 +1309,31 @@ def run_checks(args, probe):
                                 expected_mode=0o755, expected_owner="root", expected_group="wheel"))
         checks.append(check_file(MAC_BINARY, probe.file_info(MAC_BINARY),
                                  expected_mode=0o755, expected_owner="root", expected_group="wheel"))
-        checks.append(check_file(MAC_PLIST, probe.file_info(MAC_PLIST),
-                                 expected_mode=0o644, expected_owner="root", expected_group="wheel"))
+        # The plist is verified solely as a registration (coherent absent on a fresh host).
         info, content, expected = _probe_artifact(probe, MAC_PLIST, "com.arxcovo.arxd.plist")
         checks.append(artifact_check("plist", MAC_PLIST, info, content, expected))
     checks.append(Check("manager-state", WARN,
                         "loaded systemd/launchd manager state is unchecked (unverified until `arxd service status`); private config/state beyond the registrations above also remains unchecked here",
                         rem("After install, verify with arxd service status")))
 
+    control_gid = resolve_control_gid(probe, args.control_group)
     build_acct = probe.account(args.build_account)
-    checks.append(check_account(args.build_account, build_acct, platform_name=plat, kind="build",
-                                control_group=args.control_group, mode=args.mode))
+    # Display label for numeric selectors comes from the resolved record.
+    build_label = (build_acct or {}).get("name") or args.build_account
+    checks.append(check_account(build_label, build_acct, platform_name=plat, kind="build",
+                                control_group=args.control_group, mode=args.mode, control_gid=control_gid))
     checks.append(Check("sudoers-manual", WARN,
                         "no sudoers/sudo rule for the build account was NOT verified by this preflight; manual check required",
                         rem("Manually confirm the build account has no sudoers rule")))
     client_acct = None
     if args.client_account:
         client_acct = probe.account(args.client_account)
-        checks.append(check_account(args.client_account, client_acct, platform_name=plat, kind="client",
-                                    control_group=args.control_group, mode=args.mode))
+        client_label = (client_acct or {}).get("name") or args.client_account
+        checks.append(check_account(client_label, client_acct, platform_name=plat, kind="client",
+                                    control_group=args.control_group, mode=args.mode, control_gid=control_gid))
+        if args.mode == "basic" and build_acct is not None and client_acct is not None:
+            checks.append(check_distinct_accounts([(build_label, build_acct), (client_label, client_acct)],
+                                                  label="accounts-distinct-standalone"))
     else:
         checks.append(Check("account:client", WARN, "no --client-account supplied; client account was not checked",
                             rem("Re-run with --client-account <your-login>")))
@@ -809,18 +1343,25 @@ def run_checks(args, probe):
     if args.mode == "cluster" and plat == "linux":
         daemon_acct = probe.account(DAEMON_ACCOUNT)
         checks.append(check_account(DAEMON_ACCOUNT, daemon_acct, platform_name=plat, kind="daemon",
-                                    control_group=args.control_group, mode=args.mode))
+                                    control_group=args.control_group, mode=args.mode, control_gid=control_gid))
         operator_acct = probe.account(args.operator_account)
-        checks.append(check_account(args.operator_account, operator_acct, platform_name=plat, kind="operator",
-                                    control_group=args.control_group, mode=args.mode))
+        op_label = (operator_acct or {}).get("name") or args.operator_account
+        checks.append(check_account(op_label, operator_acct, platform_name=plat, kind="operator",
+                                    control_group=args.control_group, mode=args.mode, control_gid=control_gid))
         if not probe.group_exists(args.control_group):
             checks.append(Check(f"group:{args.control_group}", FAIL, f"control group {args.control_group} was not found",
                                 rem(f"Create the control group {args.control_group}")))
         else:
             checks.append(Check(f"group:{args.control_group}", PASS, f"control group {args.control_group} exists", ""))
-        pairs = [(args.build_account, build_acct), (args.client_account, client_acct),
-                 (args.operator_account, operator_acct), (DAEMON_ACCOUNT, daemon_acct)]
-        checks.append(check_distinct_accounts([(n, a) for n, a in pairs if n]))
+        pairs = [(build_label, build_acct),
+                 ((client_acct or {}).get("name") or args.client_account, client_acct),
+                 (op_label, operator_acct), (DAEMON_ACCOUNT, daemon_acct)]
+        present_pairs = [(n, a) for n, a in pairs if n and a is not None]
+        checks.append(check_distinct_accounts(present_pairs))
+        if not args.client_account:
+            checks.append(Check("accounts-distinct-partial", WARN,
+                                "client/agent account not supplied; role distinctness is partial (not all 4 roles verified distinct)",
+                                rem("Re-run with --client-account <your-login> to verify all 4 roles")))
         checks.append(check_dir(CLUSTER_ETC, probe.file_info(CLUSTER_ETC),
                                 expected_mode=0o755, expected_owner="root", expected_group="root"))
         checks.append(check_dir(CLUSTER_LIB, probe.file_info(CLUSTER_LIB),
@@ -835,19 +1376,64 @@ def run_checks(args, probe):
         checks.append(check_dir(control_path, probe.file_info(control_path),
                                 expected_mode=0o2710, expected_owner=DAEMON_ACCOUNT,
                                 expected_group=args.control_group))
-        items = [(p, probe.file_info(p)) for p in cluster_paths]
-        for svc in ("/etc/arxcovo", "/var/lib/arxcovo", "/home"):
-            items.append((svc, probe.file_info(svc)))
-        checks.append(check_object_identities(items))
+        # Full topology: every cluster path + service roots + socket parent + workspace.
+        socket_parent_path = socket_parent(args.owner_socket) if args.owner_socket else control_path
+        topology_targets = list(cluster_paths) + [CLUSTER_CONFIG, socket_parent_path] + SERVICE_ROOTS
+        workspace = getattr(args, "workspace", None)
+        if workspace:
+            topology_targets.append(workspace)
+        else:
+            checks.append(Check("workspace-unchecked", WARN,
+                                "build workspace was not supplied (--workspace omitted); build-workspace disjointness was unchecked",
+                                rem("Re-run with --workspace <build-workspace> to verify disjointness")))
+        # Ancestor chains from / (symlink/owner/write/ACL/search) for all targets.
+        chain_checks(checks, probe, topology_targets, daemon_acct=daemon_acct,
+                     operator_acct=operator_acct, control_gid=control_gid,
+                     require_search_for={"daemon"})
+        chain_checks(checks, probe, [control_path, socket_parent_path], daemon_acct=daemon_acct,
+                     operator_acct=operator_acct, control_gid=control_gid,
+                     require_search_for={"operator"})
+        # Preexisting cluster config: metadata/ACL only, contents never read.
+        cfg_info = probe.file_info(CLUSTER_CONFIG)
+        if cfg_info and cfg_info.get("exists"):
+            cfg_acl = _acl_issue(cfg_info)
+            if cfg_acl:
+                checks.append(Check("cluster-config-file", FAIL, f"{CLUSTER_CONFIG}: {cfg_acl}",
+                                    rem(f"Remove ACLs from {CLUSTER_CONFIG}")))
+            elif cfg_info.get("is_symlink") or not cfg_info.get("is_file", True):
+                checks.append(Check("cluster-config-file", FAIL, f"{CLUSTER_CONFIG} is not a regular non-symlink file",
+                                    rem(f"Inspect {CLUSTER_CONFIG} before running cluster-config")))
+            else:
+                checks.append(Check("cluster-config-file", PASS, f"{CLUSTER_CONFIG} metadata/ACL verified (contents not read)", ""))
+        else:
+            checks.append(Check("cluster-config-file", PASS, f"{CLUSTER_CONFIG} is absent (not yet created by cluster-config)", ""))
+        # Object identities across all targets and their ancestors.
+        all_items, seen_paths = [], set()
+        for target in topology_targets:
+            for anc in ancestors_of(target):
+                if anc not in seen_paths:
+                    seen_paths.add(anc)
+                    all_items.append((anc, probe.file_info(anc)))
+            all_items.append((target, probe.file_info(target)))
+        checks.append(check_object_identities(all_items))
+        # Canonical disjointness: cluster + socket parent vs service roots/workspace/home.
         overlap_found = False
-        for base in (CLUSTER_ETC, CLUSTER_LIB):
-            for forbidden in ("/home", "/etc/arxcovo", "/var/lib/arxcovo"):
+        candidates = list(cluster_paths) + [socket_parent_path]
+        forbiddens = SERVICE_ROOTS + ["/home"] + ([workspace] if workspace else [])
+        for base in candidates:
+            for forbidden in forbiddens:
+                # A socket parent equal to its own control dir is inside CLUSTER_LIB by design;
+                # still fail against service roots/workspace.
                 if paths_overlap(base, forbidden):
                     overlap_found = True
                     checks.append(Check("disjoint", FAIL, f"{base} overlaps {forbidden}",
-                                        rem("Keep cluster paths disjoint from /home, /etc/arxcovo and /var/lib/arxcovo")))
+                                        rem("Keep cluster paths and the owner socket disjoint from service roots, /home and the build workspace")))
+        if workspace:
+            for base in candidates:
+                if paths_overlap(base, workspace):
+                    overlap_found = True
         if not overlap_found:
-            checks.append(Check("disjoint", PASS, "cluster paths are disjoint from /home, /etc/arxcovo and /var/lib/arxcovo", ""))
+            checks.append(Check("disjoint", PASS, "cluster paths and owner socket are disjoint from service roots, /home and workspace", ""))
 
     if args.owner_socket:
         ok, detail = validate_owner_socket(args.owner_socket)
@@ -899,39 +1485,40 @@ def run_checks(args, probe):
                             rem("Re-run with --owner-socket /var/lib/arxcovo-cluster/control/owner.sock")))
 
     is_cluster = (args.mode == "cluster" and plat == "linux")
-    if is_cluster and args.role == "founder" and args.issuer_ip:
+    # Standalone inputs are validated by the same contract (not silently narrower).
+    network_context = is_cluster or bool(args.peer_ip or args.issuer_ip)
+    if network_context and args.role == "founder" and args.issuer_ip:
         checks.append(Check("issuer-role", FAIL, "a founder must not supply --issuer-ip",
                             rem("Remove --issuer-ip for --role founder")))
-    if is_cluster and args.role == "joiner":
+    if network_context and args.role == "joiner" and (is_cluster or args.peer_ip or args.issuer_ip):
         if not args.issuer_ip:
             checks.append(Check("issuer-required", FAIL, "joiner requires --issuer-ip (founder peer address); it was omitted",
                                 rem("Re-run joiner with --issuer-ip <founder-lan-ip>")))
         if not args.peer_ip:
             checks.append(Check("peer-required", FAIL, "joiner requires --peer-ip (this host LAN address); it was omitted",
                                 rem("Re-run joiner with --peer-ip <this-host-lan-ip>")))
-    peer_iface = None
+    peer_ifaces = []
     if args.peer_ip:
         if not is_private_ip(args.peer_ip):
             checks.append(Check("peer-ip", FAIL, "peer IP is invalid, scoped, or not RFC1918, 100.64.0.0/10 or IPv6 ULA",
                                 rem("Pick a LAN address that is RFC1918, 100.64.0.0/10 or IPv6 ULA for --peer-ip")))
         else:
             checks.append(Check("peer-ip", PASS, "peer IP is private/CGNAT/ULA", ""))
-            iface, err = select_peer_interface(args.peer_ip, probe.interface_cidrs())
-            if iface is None:
+            peer_ifaces, err = peer_interfaces(args.peer_ip, probe.interface_cidrs())
+            if not peer_ifaces:
                 checks.append(Check("peer-interface", FAIL, err or "peer IP is not on an up local interface",
                                     rem("Use a peer address assigned to an up local interface")))
             else:
-                peer_iface = iface
                 checks.append(Check("peer-interface", PASS, "peer IP is assigned to an up local interface", ""))
-    if args.issuer_ip and not (is_cluster and args.role == "founder"):
+    if args.issuer_ip and not (network_context and args.role == "founder"):
         if not is_private_ip(args.issuer_ip):
             checks.append(Check("issuer-ip", FAIL, "issuer IP is invalid, scoped, or not RFC1918, 100.64.0.0/10 or IPv6 ULA",
                                 rem("Use the founder LAN address for --issuer-ip")))
         elif args.role == "joiner":
-            if peer_iface is not None:
-                status, detail = issuer_for_peer(args.issuer_ip, peer_iface)
+            if peer_ifaces:
+                status, detail = issuer_for_peer_any(args.issuer_ip, peer_ifaces)
                 checks.append(Check("issuer-subnet", status, detail,
-                                    "" if status == PASS else rem("Joiner and founder must share the selected peer interface subnet; a /32 Tailscale interface cannot contain a distinct founder address")))
+                                    "" if status == PASS else rem("Joiner and founder must share a qualifying peer interface subnet; a /32 Tailscale interface cannot contain a distinct founder address")))
             elif args.peer_ip:
                 checks.append(Check("issuer-subnet", FAIL, "issuer subnet cannot be verified because the peer interface was not selected",
                                     rem("Fix --peer-ip to an up local interface first")))
@@ -949,18 +1536,20 @@ def run_checks(args, probe):
 
 
 class SanitizedParser(argparse.ArgumentParser):
-    sanitize = False
+    """All parse errors are a fixed sanitized token; abbreviations disabled."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs["allow_abbrev"] = False
+        super().__init__(*args, **kwargs)
 
     def error(self, message):
-        if self.sanitize:
-            sys.stderr.write("preflight: invalid-arguments\n")
-            raise SystemExit(2)
-        super().error(message)
+        sys.stderr.write("preflight: invalid-arguments\n")
+        raise SystemExit(2)
 
 
 def build_parser(sanitize=False):
+    # `sanitize` retained for compatibility; every parser is sanitized.
     p = SanitizedParser(description="Read-only host onboarding preflight (see docs/host-onboarding.md)")
-    p.sanitize = sanitize
     p.add_argument("--platform", choices=["auto", "linux", "macos"], default="auto")
     p.add_argument("--mode", choices=["basic", "cluster"], default="basic")
     p.add_argument("--role", choices=["founder", "joiner"], default="founder")
@@ -973,6 +1562,8 @@ def build_parser(sanitize=False):
     p.add_argument("--peer-ip", default=None)
     p.add_argument("--issuer-ip", default=None)
     p.add_argument("--owner-socket", default=None)
+    p.add_argument("--workspace", default=None,
+                   help="build workspace for disjointness checks (cluster topology)")
     p.add_argument("--json", action="store_true")
     p.add_argument("--dry-run-host", action="store_true")
     return p
