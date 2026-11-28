@@ -12,7 +12,7 @@ Milestones 1–6 remain the v1 scope in KICKOFF.md. Owner amendment 2026-11-23 (
 8. Cloudflare exposure beyond the v1 tunnel publishing of ADR 0058.
 9. Signing and public release.
 
-Native read-only `arxd service preflight` is post-v1. It reuses `arxd`'s native `layout`, `native_unix`, `native_macos`, `owner_unix`, and `cluster_install` checks, with zero reimplementation drift. Closed PR #414 exhausted its builder budget at `3/3`. The independent diagnosis `D:/Temp/arx-pr414-diag/diagnosis.md` (SHA-256 `756619ab…`) showed that an external Python reimplementation does not converge. Delegated oversight did not approve an advisory Python preflight. The manual read-only pre-onboarding steps stay the existing runbook in [docs/host-onboarding.md](host-onboarding.md).
+Native read-only `arxd service preflight` is post-v1. It reuses `arxd`'s native `layout`, `native_unix`, `native_macos`, `owner_unix`, and `cluster_install` checks, with zero reimplementation drift. Closed PR #414 exhausted its builder budget at `3/3`. The independent diagnosis `D:/Temp/arx-pr414-diag/diagnosis.md` (SHA-256 `756619ab…`) showed that an external Python reimplementation does not converge. Delegated oversight did not approve an advisory Python preflight. After that decline, the manual read-only pre-onboarding checklist for [docs/host-onboarding.md](host-onboarding.md) was assigned as a separate docs-only task and remains pending in open PR #419. The runbook on main has no dedicated checklist section yet.
 
 ## Known issues / later release
 
