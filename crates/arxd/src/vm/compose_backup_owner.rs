@@ -77,7 +77,9 @@ fn require_authority(elevated: bool, check_owner: impl FnOnce() -> Result<()>) -
 
 fn run(state: &Path, action: Action) -> Result<()> {
     let owner = crate::local::vm_supervisor_identity().context("cannot identify local account")?;
-    require_authority(elevated(&owner).context("cannot verify elevation")?, || {
+    let elevated =
+        crate::client_config::elevated().map_err(|_| anyhow::anyhow!("cannot verify elevation"))?;
+    require_authority(elevated, || {
         crate::config::checked_path(state)?;
         crate::local::require_owner(state)
     })?;
@@ -122,46 +124,6 @@ fn run(state: &Path, action: Action) -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn elevated(_owner: &str) -> Result<bool> {
-    Ok(unsafe {
-        libc::getuid() == 0
-            || libc::getuid() != libc::geteuid()
-            || libc::getgid() != libc::getegid()
-    })
-}
-
-#[cfg(windows)]
-fn elevated(owner: &str) -> Result<bool> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::{Security::*, System::Threading::*};
-    if ["S-1-5-18", "S-1-5-19", "S-1-5-20"].contains(&owner) {
-        return Ok(true);
-    }
-    let mut raw = std::ptr::null_mut();
-    ensure!(
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } != 0,
-        "cannot open current token"
-    );
-    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-    let mut size = 0;
-    ensure!(
-        unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenElevation,
-                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-                size_of::<TOKEN_ELEVATION>() as u32,
-                &mut size,
-            )
-        } != 0
-            && size as usize == size_of::<TOKEN_ELEVATION>(),
-        "cannot read token elevation"
-    );
-    Ok(elevation.TokenIsElevated != 0)
 }
 
 fn confirm(terminal: bool, input: impl BufRead, id: Id) -> Result<()> {
@@ -241,9 +203,20 @@ fn retire(
     }
     confirmation()?;
 
-    // Commit the attribution before touching the filesystem. A retry can
-    // confirm absence after a process crash without releasing charge early.
+    let require_absence = || -> Result<()> {
+        ensure!(
+            absent(stage_dir, &staging)? && absent(settled_dir, &settled)?,
+            "backup custody still contains a leaf; charge retained"
+        );
+        Ok(())
+    };
+
+    // Commit attribution before removing a settled backup. A partial has no
+    // attributable leaf to remove, so prove absence before preparing it.
     if row.started_ms.is_none() {
+        if !settled_backup {
+            require_absence()?;
+        }
         let now = now_ms()?;
         db.transact(|tx| store::prepare_owner_retirement(tx, id, owner, now))
             .context("cannot prepare retirement in VM ledger")?;
@@ -256,10 +229,7 @@ fn retire(
             "backup custody removal could not be confirmed"
         );
     }
-    ensure!(
-        absent(stage_dir, &staging)? && absent(settled_dir, &settled)?,
-        "backup custody still contains a leaf; charge retained"
-    );
+    require_absence()?;
     custody
         .pin
         .verify(&custody.root)
@@ -690,6 +660,12 @@ mod tests {
         assert!(retire(&f.db, &f.custody, id, "owner", || typed(id), || {}).is_err());
         assert_eq!(fs::read(&leftover)?, b"unattributed");
         assert_eq!(f.charge()?, charge);
+        f.db.read_backup_owner(|db| {
+            let row = store::owner_backups(db, Some(id))?.pop().unwrap();
+            assert_eq!(row.started_ms, None);
+            assert_eq!(row.owner, None);
+            Ok(())
+        })?;
         fs::remove_file(leftover)?;
         retire(&f.db, &f.custody, id, "owner", || typed(id), || {})?;
         assert_eq!(f.charge()?, charge - 65_536);

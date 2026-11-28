@@ -129,10 +129,12 @@ impl Supervisor {
             .sweep_vault_test(vm, &self.candidate(), turn, &self.fenced)
     }
 
+    /// Returns whether every joined job succeeded. An error means the
+    /// drain could not confirm that all jobs joined.
     pub(super) async fn drain_vault_jobs(
         &self,
         deadline: tokio::time::Instant,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let mut jobs = std::mem::take(
             &mut *self
                 .vault_jobs
@@ -148,8 +150,7 @@ impl Supervisor {
         while let Some(result) = tokio::time::timeout_at(deadline, jobs.tasks.join_next()).await? {
             jobs.failed |= !matches!(result, Ok(Ok(())));
         }
-        anyhow::ensure!(!jobs.failed, "vault drain unconfirmed");
-        Ok(())
+        Ok(!jobs.failed)
     }
 }
 

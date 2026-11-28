@@ -1299,7 +1299,7 @@ mod vm {
             assert_secured("fixture root", root);
             let (binary, binary_receipt) = fixture_binary(root);
             use std::sync::atomic::{AtomicU16, Ordering::SeqCst};
-            let app_status = Arc::new(AtomicU16::new(401));
+            let app_status = Arc::new(AtomicU16::new(503));
             let (origin_port, ca_path, ca_receipt, origin_task) =
                 origin(root, app_status.clone()).await;
             let route = route();
@@ -1386,10 +1386,10 @@ mod vm {
             ));
             let probe = [(hostnames[0].clone(), "/.arxcovo/route/fixture".into())];
             plan.probes = &probe;
-            let publish_started = std::time::Instant::now();
-            let (mut connector, id) = timeout(LEG, async {
+
+            let publish = || async {
                 fake.client.preflight(&route).await.unwrap();
-                let connector = Connector::start(&plan).await.unwrap();
+                let connector = Connector::start(&plan).await?;
                 assert!(connector.ready().await);
                 let id = fake
                     .client
@@ -1401,10 +1401,23 @@ mod vm {
                 assert_eq!(record["comment"], format!("arxcovo:{NONCE}"));
                 assert_eq!(record["content"], format!("{TUNNEL}.cfargotunnel.com"));
                 assert_eq!(record["proxied"], true);
-                (connector, id)
-            })
-            .await
-            .expect("publish exceeded its deadline");
+                Ok((connector, id))
+            };
+            // Both routing probes pass. A 503 from the app root must refuse
+            // the same publish attempt before spawning or creating DNS.
+            let refused = timeout(LEG, publish())
+                .await
+                .expect("app-root refusal exceeded its deadline");
+            assert!(matches!(refused, Err(ConnectorError::Origin)));
+            assert!(!witness_path.exists());
+            assert_eq!(fake.state.lock().unwrap().post_count, 0);
+
+            app_status.store(401, SeqCst);
+            let publish_started = std::time::Instant::now();
+            let (mut connector, id) = timeout(LEG, publish())
+                .await
+                .expect("publish exceeded its deadline")
+                .unwrap();
             let publish_elapsed = publish_started.elapsed();
             app_status.store(503, SeqCst);
             assert_eq!(

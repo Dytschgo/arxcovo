@@ -28,10 +28,29 @@ impl ProductionWorkspace {
         slot: ArtifactSlot,
         ledger: &dyn CustodyCheckpoints,
     ) -> Result<SlotWriter<'_>, Q> {
+        self.create_slot_with_sharing(slot, ledger, true)
+    }
+
+    /// Staging writes hold out competing writers until the read-only bridge
+    /// pins the file. The bridge itself shares write with the current writer.
+    pub(in crate::vm::windows::qualification) fn create_staged_slot(
+        &self,
+        slot: ArtifactSlot,
+        ledger: &dyn CustodyCheckpoints,
+    ) -> Result<SlotWriter<'_>, Q> {
+        self.create_slot_with_sharing(slot, ledger, false)
+    }
+
+    fn create_slot_with_sharing(
+        &self,
+        slot: ArtifactSlot,
+        ledger: &dyn CustodyCheckpoints,
+        share_write: bool,
+    ) -> Result<SlotWriter<'_>, Q> {
         let leaf = self.valid_slot(slot)?;
         let custody = WorkspaceCustody::production(&self.root, &self.lease)?;
         ledger.intend_slot(self.binding, slot)?;
-        let identified = open_relative(&self.root.leaf, &leaf, Node::File, true, true)
+        let identified = open_relative(&self.root.leaf, &leaf, Node::File, share_write, true)
             .ok()
             .and_then(|file| {
                 let (identity, _) = file_identity(&file, false).ok()?;

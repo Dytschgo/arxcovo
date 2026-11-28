@@ -389,6 +389,76 @@ async fn vault_tester_drain_joins_pending_guest_and_vault_settlement() {
 }
 
 #[tokio::test]
+async fn failed_vault_job_drain_finishes_publication_cleanup() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let mut h = Harness::start_with_web(false, false, true).await;
+    h.supervisor().open_vault(h.temp.path()).unwrap();
+    let client = h.client(0).await;
+    let (vm, fake) = enrolled(&h, &client, 624).await;
+    let published = call(
+        &client,
+        "publish_site",
+        json!({"vm_id":vm,"request_id":key(628)}),
+    )
+    .await;
+    assert_eq!(terminal(&client, &published).await["state"], "succeeded");
+    assert!(fake.record.load(SeqCst));
+
+    let supervisor = h.supervisor().clone();
+    // The static VM occupies the only boot slot. Leave the TEST template
+    // absent so the vault job goes directly to inconclusive settlement.
+    assert_eq!(
+        supervisor
+            .controller
+            .vault_test_template(RECIPE.0, RECIPE.1, Guest::UbuntuX86_64)
+            .unwrap(),
+        None
+    );
+    let version = add_vault_version(&client, 1, VAULT_EXIT_0).await;
+    let vault_db = rusqlite::Connection::open(h.temp.path().join("vault.sqlite3")).unwrap();
+    vault_db
+        .execute_batch(
+            "CREATE TRIGGER refuse_test_settlement BEFORE UPDATE OF test_status ON versions
+             WHEN NEW.test_status = 'interrupted'
+             BEGIN SELECT RAISE(ABORT, 'synthetic vault settlement failure'); END;",
+        )
+        .unwrap();
+    let requested = call(&client, "vault_test_version", vault_write_args(&version, 2)).await;
+    assert_eq!(requested["ok"], true, "{requested}");
+    // Shutdown must enter DNS cleanup despite the vault error and cannot
+    // return while the deletion is held at the fake transport.
+    let (remove, in_remove, release_remove) = gate();
+    *fake.remove_gate.lock().unwrap() = Some(remove);
+    drop(client);
+    let mut server = h.server.take().unwrap();
+    h.interrupt.take().unwrap().send(()).unwrap();
+    tokio::select! {
+        result = &mut server => panic!("shutdown returned before DNS cleanup: {result:?}"),
+        () = entered(in_remove) => {}
+    }
+    assert!(!server.is_finished());
+    assert!(fake.record.load(SeqCst));
+    release_remove.send(()).unwrap();
+    assert_eq!(
+        server.await.unwrap().unwrap_err().to_string(),
+        "server-drain-unconfirmed"
+    );
+    let pending = vault_db
+        .query_row(
+            "SELECT count(*) FROM versions WHERE state='testing' AND test_status IS NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 1, "vault settlement must have failed");
+    assert_eq!(fake.deletes.load(SeqCst), 1);
+    assert!(!fake.record.load(SeqCst));
+    assert!(!fake.local.load(SeqCst));
+    assert!(supervisor.controller.publication_intent().unwrap().is_none());
+}
+
+#[tokio::test]
 async fn vault_fence_cancels_pre_custody_wait_while_guest_is_pending() {
     let mut h = Harness::start(false, false).await;
     let supervisor = h.supervisor().clone();
@@ -409,10 +479,12 @@ async fn vault_fence_cancels_pre_custody_wait_while_guest_is_pending() {
     supervisor.fenced.store(true, Ordering::SeqCst);
     teardown.entered().await;
     teardown.release_and_join().await;
-    supervisor
-        .drain_vault_jobs(tokio::time::Instant::now() + Duration::from_secs(5))
-        .await
-        .unwrap();
+    assert!(
+        supervisor
+            .drain_vault_jobs(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap()
+    );
     assert!(acquisition.not_entered());
     let row = crate::vault::mcp::invoke(
         supervisor.vault.get().unwrap(),

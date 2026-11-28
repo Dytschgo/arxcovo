@@ -1410,6 +1410,9 @@ pub(crate) mod publication {
         /// over every other reason in the phase, release, audit and receipt
         /// writes of that intent, and is kept until the intent is gone.
         cancelled: Vec<String>,
+        /// The worker's failure for the one durable intent. Kept until
+        /// release so a failed checkpoint can be retried with the same cause.
+        worker_failure: Option<(String, Failure)>,
         /// Local stop obligations, at most one per activation generation.
         stops: std::collections::BTreeMap<u64, Stop>,
         /// Shutdown containment has begun. No activation registers and no
@@ -1857,6 +1860,7 @@ pub(crate) mod publication {
             {
                 activations.current = Some(pending);
                 activations.prune_causes(None);
+                activations.worker_failure = None;
             }
         }
 
@@ -1891,6 +1895,7 @@ pub(crate) mod publication {
             activations.stops.clear();
             if settled {
                 activations.cancelled.clear();
+                activations.worker_failure = None;
                 activations.unsubmitted.clear();
             }
         }
@@ -1951,12 +1956,26 @@ pub(crate) mod publication {
                 .any(|cancelled| cancelled == nonce)
         }
 
-        /// `reason` after owner-cause precedence for this intent.
+        fn record_worker_failure(&self, nonce: &str, failure: Failure) {
+            self.activations().worker_failure = Some((nonce.to_owned(), failure));
+        }
+
+        /// Owner revocation takes precedence over a worker or cleanup failure.
         fn cause(&self, nonce: &str, reason: Option<Failure>) -> Option<Failure> {
-            if self.owner_cancelled(nonce) {
+            let activations = self.activations();
+            if activations
+                .cancelled
+                .iter()
+                .any(|cancelled| cancelled == nonce)
+            {
                 Some(Failure::Cancelled)
             } else {
-                reason
+                activations
+                    .worker_failure
+                    .as_ref()
+                    .filter(|(failed_nonce, _)| failed_nonce == nonce)
+                    .map(|(_, failure)| *failure)
+                    .or(reason)
             }
         }
 
@@ -2214,6 +2233,7 @@ pub(crate) mod publication {
                         } else {
                             Failure::OriginUnavailable
                         };
+                        self.record_worker_failure(&intent.nonce, reason);
                         let bound = shutdown.is_cancelled().then_some(shutdown);
                         self.cleanup(
                             controller,
@@ -2239,6 +2259,7 @@ pub(crate) mod publication {
                 Ok(()) if !origin.current() => (Failure::OriginUnavailable, Evidence::Unknown),
                 Ok(()) => (Failure::Cancelled, Evidence::Unknown),
             };
+            self.record_worker_failure(&intent.nonce, failure);
             let cleanup = self
                 .cleanup(
                     controller,
@@ -2612,10 +2633,7 @@ pub(crate) mod publication {
                     let stale = if intent.phase == Phase::Published {
                         self.ready(&intent, shutdown).await.err().map(Some)
                     } else {
-                        // A latched owner cause wins over a durable generic
-                        // reason, including when its own checkpoint never
-                        // became durable.
-                        Some(self.cause(&intent.nonce, intent.reason))
+                        Some(intent.reason)
                     };
                     match stale {
                         None => Turn::Healthy,
@@ -2685,7 +2703,7 @@ pub(crate) mod publication {
                     None => std::future::pending().await,
                 }
             };
-            // A latched owner cause wins over the reason this cleanup supplies.
+            // Retry with the latched cause even if its checkpoint failed.
             let reason = self.cause(&intent.nonce, reason);
             controller.update_publication(&intent.nonce, Update::Phase(Phase::Revoking, reason))?;
             // Clean EVERY child row independently without short-circuiting:
@@ -2773,6 +2791,9 @@ pub(crate) mod publication {
             }
             if released {
                 self.clear_unsubmitted(&intent.nonce);
+                self.activations()
+                    .worker_failure
+                    .take_if(|(nonce, _)| nonce == &intent.nonce);
             }
             Ok(outcome)
         }
