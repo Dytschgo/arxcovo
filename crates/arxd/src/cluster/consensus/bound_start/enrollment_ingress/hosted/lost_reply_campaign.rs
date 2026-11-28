@@ -390,7 +390,7 @@ async fn retained_issuer_lost_reply_leaves_original_destination_spent() {
         let (_join, result) = durable_join::start_retained(
             Destination { plan, wrap, staging },
             paste.expose_for_owner_transfer(),
-            &[LocalRoute { network: ip, prefix: 32 }],
+            &[LocalRoute { network: endpoint.ip(), prefix: 32 }],
             time.clone(),
         ).map_err(|status| format!("J4 destination dispatch: {status:?}"))?;
         let result = evidence.destination.insert(result);
