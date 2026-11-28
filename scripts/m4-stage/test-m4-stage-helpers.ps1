@@ -58,6 +58,8 @@ $ScratchRoot = [IO.Path]::GetFullPath('D:\Temp\arx-m4-stage-fix-test')
 $RunRoot = Join-Path $ScratchRoot ('run-' + [Guid]::NewGuid().ToString('N'))
 $savedTmp = $env:TMP
 $savedTemp = $env:TEMP
+$savedPyNoBytecode = $env:PYTHONDONTWRITEBYTECODE
+$runRootCreated = $false
 
 $script:Passed = 0
 $script:Failed = 0
@@ -158,6 +160,8 @@ try {
         throw 'Scratch root must not be a reparse point.'
     }
     New-Item -ItemType Directory -Path $RunRoot | Out-Null
+    $runRootCreated = $true
+    $env:PYTHONDONTWRITEBYTECODE = '1'
     $env:TMP = Join-Path $RunRoot 'tmp'
     $env:TEMP = $env:TMP
     New-Item -ItemType Directory -Path $env:TMP | Out-Null
@@ -313,7 +317,8 @@ try {
     Invoke-TestCase 'init: real helper functions are present and load into the test (L1270/L1352 code under test)' {
         foreach ($fnName in @('Get-OrdinaryItem', 'Assert-OwnerPrivateAcl', 'New-OwnerPrivateFileAcl',
                               'New-EnrollmentOnlyFileAcl', 'New-OwnerPrivateFileDacl',
-                              'New-EnrollmentOnlyFileDacl', 'Set-ProtectedFileDacl')) {
+                              'New-EnrollmentOnlyFileDacl', 'Set-ProtectedFileDacl',
+                              'Repair-InheritedOwnerPrivateDacl')) {
             . ([scriptblock]::Create((Get-FunctionAst $initAst $fnName).Extent.Text))
             Set-Item -LiteralPath "function:script:$fnName" -Value (Get-Item -LiteralPath "function:$fnName").ScriptBlock
         }
@@ -338,18 +343,28 @@ try {
     }
 
     # Mirror of P:\arx-prod: owner-private protected directory with inheritable 3-ACE DACL.
-    $prodDir = Assert-OrdinaryRunPath (Join-Path $RunRoot 'arx-prod')
-    New-Item -ItemType Directory -Path $prodDir | Out-Null
-    $dirDacl = [Security.AccessControl.DirectorySecurity]::new()
-    $dirDacl.SetAccessRuleProtection($true, $false)
-    foreach ($sid in @($ownerSid, $adminsSid, $systemSid)) {
-        $dirDacl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            $sid, [Security.AccessControl.FileSystemRights]::FullControl,
-            [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
-            [Security.AccessControl.PropagationFlags]::None,
-            [Security.AccessControl.AccessControlType]::Allow))
+    # A fresh DirectorySecurity per directory: .NET clears the "modified" flags after a persist,
+    # so re-applying the same object would silently write nothing.
+    function New-OwnerPrivateTestDir([string]$Name) {
+        $dir = Assert-OrdinaryRunPath (Join-Path $RunRoot $Name)
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $dirDacl = [Security.AccessControl.DirectorySecurity]::new()
+        $dirDacl.SetAccessRuleProtection($true, $false)
+        foreach ($sid in @($ownerSid, $adminsSid, $systemSid)) {
+            $dirDacl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                $sid, [Security.AccessControl.FileSystemRights]::FullControl,
+                [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
+                [Security.AccessControl.PropagationFlags]::None,
+                [Security.AccessControl.AccessControlType]::Allow))
+        }
+        [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($dir), $dirDacl)
+        $check = Get-Acl -LiteralPath $dir
+        Assert-True ($check.AreAccessRulesProtected -and
+            @($check.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])).Count -eq 3) "Test directory DACL not applied: $Name"
+        return $dir
     }
-    [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($prodDir), $dirDacl)
+
+    $prodDir = New-OwnerPrivateTestDir 'arx-prod'
 
     Invoke-TestCase 'DACL helpers: post-create helpers build protected DACL-only objects without an owner' {
         $a = New-OwnerPrivateFileDacl
@@ -385,9 +400,7 @@ try {
         Assert-OwnerPrivateAcl -Path $lock
     }
 
-    $qualifyDir = Assert-OrdinaryRunPath (Join-Path $RunRoot 'qualify')
-    New-Item -ItemType Directory -Path $qualifyDir | Out-Null
-    [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($qualifyDir), $dirDacl)
+    $qualifyDir = New-OwnerPrivateTestDir 'qualify'
     $enrollPath = Assert-OrdinaryRunPath (Join-Path $qualifyDir 'm4-full-enrollment.json')
 
     Invoke-TestCase 'L1361: create-time enrollment via FileSystemAclExtensions.Create -> protected 1-ACE owner-only DACL' {
@@ -423,6 +436,148 @@ try {
         Assert-True ([Convert]::ToBase64String($readBack) -ceq [Convert]::ToBase64String($bytes)) 'Enrollment bytes differ after re-ACL.'
     }
 
+    # --- 4b. Step-2 database section, run verbatim from init-non-elevated-prereqs.ps1 ------
+    # Extracted by AST: from the python resolution through the sidecar check (create branch,
+    # existing-database retry branch, size check and Assert-OwnerPrivateAcl).
+    $script:dbSectionText = $null
+    $script:schemaSql = $null
+    $script:pyVerifySource = $null
+    $script:pythonExe = $null
+
+    Invoke-TestCase 'init: Step-2 database section and its SQL/verifier sources extract from the real script' {
+        $statements = $initAst.EndBlock.Statements
+        $start = -1
+        $end = -1
+        for ($i = 0; $i -lt $statements.Count; $i++) {
+            $s = $statements[$i]
+            if ($start -lt 0 -and $s -is [Management.Automation.Language.AssignmentStatementAst] -and $s.Left.Extent.Text -ceq '$pythonCmd') { $start = $i }
+            if ($start -ge 0 -and $s -is [Management.Automation.Language.ForEachStatementAst] -and $s.Variable.VariablePath.UserPath -eq 'sidecar') { $end = $i; break }
+        }
+        Assert-True ($start -ge 0 -and $end -gt $start) 'Could not locate the Step-2 database section.'
+        $section = @($statements[$start..$end])
+        $script:dbSectionText = ($section | ForEach-Object { $_.Extent.Text }) -join "`n"
+        foreach ($pair in @(@('schemaSql', '$vmStoreSchemaSql'), @('pyVerifySource', '$pyVerifyScript'))) {
+            $assign = @($statements | Where-Object {
+                $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -ceq $pair[1]
+            })
+            Assert-True ($assign.Count -eq 1) "Expected one top-level $($pair[1]) assignment."
+            $literals = @($assign[0].Right.FindAll({ param($n) $n -is [Management.Automation.Language.StringConstantExpressionAst] }, $true))
+            Assert-True ($literals.Count -eq 1 -and $literals[0].StringConstantType -eq 'SingleQuotedHereString') "$($pair[1]) is not a literal here-string."
+            Set-Variable -Scope Script -Name $pair[0] -Value $literals[0].Value
+        }
+        $py = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $py) { $py = Get-Command python3 -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }
+        Assert-True ($null -ne $py) 'Python 3 is required (the Step-2 section needs it too).'
+        $script:pythonExe = $py.Source
+        Assert-True (@($section | Where-Object { $_.Extent.Text -match '^Assert-OwnerPrivateAcl -Path \$dbPath$' }).Count -eq 1) 'Section lacks the ACL assertion.'
+        Assert-True (@($section | Where-Object { $_.Extent.Text -match 'Repair-InheritedOwnerPrivateDacl -Path \$dbPath' }).Count -eq 1) 'Section lacks the retry repair.'
+    }
+
+    function Invoke-DbSection([string]$Dir) {
+        $tmpDir = Join-Path $RunRoot 'tmp'
+        $prodRoot = $Dir
+        $dbPath = Join-Path $Dir 'activity.sqlite3'
+        $MiB = [int64]1024 * 1024
+        $vmStoreSchemaSql = $script:schemaSql
+        . ([scriptblock]::Create($script:dbSectionText)) 6>$null
+    }
+
+    # State left by an earlier run whose SQLite init committed but whose ACL write failed:
+    # a valid schema-v17 store carrying only the DACL inherited from its parent.
+    function New-CommittedDbWithoutAcl([string]$Dir) {
+        $db = Join-Path $Dir 'activity.sqlite3'
+        $tmp = Join-Path $RunRoot 'tmp'
+        $py = Join-Path $tmp ('seed-{0}.py' -f [Guid]::NewGuid().ToString('N'))
+        $sql = Join-Path $tmp ('seed-{0}.sql' -f [Guid]::NewGuid().ToString('N'))
+        [IO.File]::WriteAllText($py, $script:pyVerifySource, [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($sql, $script:schemaSql, [Text.UTF8Encoding]::new($false))
+        try {
+            $out = & $script:pythonExe -I -B $py $db 'init' $sql 2>&1
+            if ($LASTEXITCODE -ne 0 -or ($out -join "`n") -notmatch 'SQLITE_OK') { throw "Seed init failed: $($out -join ' | ')" }
+        } finally {
+            Remove-Item -LiteralPath $py, $sql -Force -ErrorAction SilentlyContinue
+        }
+        $acl = Get-Acl -LiteralPath $db
+        Assert-True (-not $acl.AreAccessRulesProtected) 'Seed DB unexpectedly has a protected DACL.'
+        Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -eq $ownerSid) 'Seed DB is not owned by the current user.'
+        # Only the expected inherited trustees, so refusal tests fail for the injected ACE alone.
+        $seedRules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        $seedTrustees = @($seedRules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object) -join '|'
+        Assert-True ($seedRules.Count -eq 3 -and $seedTrustees -ceq (@($ownerSid, $adminsSid, $systemSid | ForEach-Object { $_.Value } | Sort-Object) -join '|')) 'Seed DB DACL is not exactly the inherited owner/Administrators/SYSTEM ACEs.'
+        return $db
+    }
+
+    function Add-FileAce([string]$Path, [Security.AccessControl.FileSystemAccessRule]$Rule) {
+        $acl = [IO.FileSystemAclExtensions]::GetAccessControl([IO.FileInfo]::new($Path))
+        $acl.AddAccessRule($Rule)
+        [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($Path), $acl)
+    }
+
+    Invoke-TestCase 'Step-2 DB section (actual code): fresh store -> create branch -> exact protected 3-ACE DACL; rerun leaves bytes unchanged' {
+        $dir = New-OwnerPrivateTestDir 'arx-prod-fresh'
+        Invoke-DbSection $dir
+        $db = Join-Path $dir 'activity.sqlite3'
+        Assert-ExactProtectedDacl -Path $db -ExpectedSids @($ownerSid, $adminsSid, $systemSid) -ExpectedOwner $ownerSid
+        $hash = (Get-FileHash -LiteralPath $db -Algorithm SHA256).Hash
+        Invoke-DbSection $dir
+        Assert-ExactProtectedDacl -Path $db -ExpectedSids @($ownerSid, $adminsSid, $systemSid) -ExpectedOwner $ownerSid
+        Assert-True ((Get-FileHash -LiteralPath $db -Algorithm SHA256).Hash -ceq $hash) 'Rerun changed database bytes.'
+    }
+
+    Invoke-TestCase 'Step-2 DB retry (actual code): committed DB with inherited DACL -> repaired to exact protected 3-ACE DACL, SHA-256 unchanged' {
+        $dir = New-OwnerPrivateTestDir 'arx-prod-retry'
+        $db = New-CommittedDbWithoutAcl $dir
+        $pre = @((Get-Acl -LiteralPath $db).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        Assert-True ($pre.Count -eq 3 -and @($pre | Where-Object { -not $_.IsInherited }).Count -eq 0) 'Seed DACL is not purely inherited (3 ACEs).'
+        $preTrustees = @($pre | ForEach-Object { $_.IdentityReference.Value } | Sort-Object) -join '|'
+        Assert-True ($preTrustees -ceq (@($ownerSid, $adminsSid, $systemSid | ForEach-Object { $_.Value } | Sort-Object) -join '|')) 'Seed DACL trustees are not exactly owner/Administrators/SYSTEM.'
+        $oldBranchRejects = $false
+        try { Assert-OwnerPrivateAcl -Path $db } catch { $oldBranchRejects = $true }
+        Assert-True $oldBranchRejects 'Precondition: the unrepaired retry state should fail Assert-OwnerPrivateAcl.'
+        $hash = (Get-FileHash -LiteralPath $db -Algorithm SHA256).Hash
+        Invoke-DbSection $dir
+        Assert-ExactProtectedDacl -Path $db -ExpectedSids @($ownerSid, $adminsSid, $systemSid) -ExpectedOwner $ownerSid
+        Assert-True ((Get-FileHash -LiteralPath $db -Algorithm SHA256).Hash -ceq $hash) 'Retry repair changed database bytes.'
+    }
+
+    Invoke-TestCase 'Step-2 DB retry (actual code): unexpected trustee on an unprotected DACL is refused, not repaired' {
+        $dir = New-OwnerPrivateTestDir 'arx-prod-foreign'
+        $db = New-CommittedDbWithoutAcl $dir
+        $usersSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+        Add-FileAce $db ([Security.AccessControl.FileSystemAccessRule]::new($usersSid, [Security.AccessControl.FileSystemRights]::Read, 'Allow'))
+        $hash = (Get-FileHash -LiteralPath $db -Algorithm SHA256).Hash
+        $refused = $false
+        try { Invoke-DbSection $dir } catch { $refused = $_.Exception.Message -match 'Refusing DACL repair: unexpected trustee' }
+        Assert-True $refused 'Unexpected trustee was not refused by the retry branch.'
+        $after = Get-Acl -LiteralPath $db
+        Assert-True (-not $after.AreAccessRulesProtected) 'Refused DACL was modified (protected).'
+        Assert-True (@($after.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference -eq $usersSid }).Count -ge 1) 'Foreign ACE was silently removed.'
+        Assert-True ((Get-FileHash -LiteralPath $db -Algorithm SHA256).Hash -ceq $hash) 'Refused retry changed database bytes.'
+    }
+
+    Invoke-TestCase 'Step-2 DB retry (actual code): deny ACE on an unprotected DACL is refused, not repaired' {
+        $dir = New-OwnerPrivateTestDir 'arx-prod-deny'
+        $db = New-CommittedDbWithoutAcl $dir
+        Add-FileAce $db ([Security.AccessControl.FileSystemAccessRule]::new($systemSid, [Security.AccessControl.FileSystemRights]::WriteData, 'Deny'))
+        $refused = $false
+        try { Invoke-DbSection $dir } catch { $refused = $_.Exception.Message -match 'Refusing DACL repair: unexpected deny ACE' }
+        Assert-True $refused 'Deny ACE was not refused by the retry branch.'
+        Assert-True (-not (Get-Acl -LiteralPath $db).AreAccessRulesProtected) 'Refused DACL was modified (protected).'
+    }
+
+    Invoke-TestCase 'Step-2 DB retry (actual code): protected DACL with a foreign trustee is left alone and rejected' {
+        $dir = New-OwnerPrivateTestDir 'arx-prod-protected-foreign'
+        $db = New-CommittedDbWithoutAcl $dir
+        $usersSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+        $dacl = New-OwnerPrivateFileDacl
+        $dacl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($usersSid, [Security.AccessControl.FileSystemRights]::Read, 'Allow'))
+        Set-ProtectedFileDacl -Path $db -Dacl $dacl
+        $rejected = $false
+        try { Invoke-DbSection $dir } catch { $rejected = $_.Exception.Message -match 'unexpected trustee' }
+        Assert-True $rejected 'Protected DACL with foreign trustee was not rejected.'
+        Assert-True (@((Get-Acl -LiteralPath $db).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference -eq $usersSid }).Count -eq 1) 'Protected foreign ACE was silently removed.'
+    }
+
     Invoke-TestCase 'Set-ProtectedFileDacl refuses a directory target' {
         $refused = $false
         try { Set-ProtectedFileDacl -Path $prodDir -Dacl (New-OwnerPrivateFileDacl) } catch { $refused = $_.Exception.Message -match 'ordinary file' }
@@ -452,12 +607,18 @@ try {
             }
         }
         $applies = Get-CommandCalls $initAst 'Set-ProtectedFileDacl'
-        Assert-True ($applies.Count -eq 2) "Expected 2 Set-ProtectedFileDacl calls, found $($applies.Count)."
+        Assert-True ($applies.Count -eq 3) "Expected 3 Set-ProtectedFileDacl calls, found $($applies.Count)."
         $pairs = @($applies | ForEach-Object {
             $named = Get-NamedArguments $_
             '{0}<-{1}' -f $named['Path'].Extent.Text, $named['Dacl'].Extent.Text
         } | Sort-Object)
-        Assert-True (($pairs -join ';') -ceq '$dbPath<-(New-OwnerPrivateFileDacl);$outFull<-(New-EnrollmentOnlyFileDacl)') "Unexpected Set-ProtectedFileDacl targets: $($pairs -join ';')"
+        Assert-True (($pairs -join ';') -ceq '$dbPath<-(New-OwnerPrivateFileDacl);$outFull<-(New-EnrollmentOnlyFileDacl);$Path<-(New-OwnerPrivateFileDacl)') "Unexpected Set-ProtectedFileDacl targets: $($pairs -join ';')"
+        $repairs = Get-CommandCalls $initAst 'Repair-InheritedOwnerPrivateDacl'
+        Assert-True ($repairs.Count -eq 1) "Expected 1 Repair-InheritedOwnerPrivateDacl call, found $($repairs.Count)."
+        Assert-True ((Get-NamedArguments $repairs[0])['Path'].Extent.Text -ceq '$dbPath') 'Retry repair does not target $dbPath.'
+        $inner = @((Get-FunctionAst $initAst 'Set-ProtectedFileDacl'), (Get-FunctionAst $initAst 'Repair-InheritedOwnerPrivateDacl'))
+        $innerApplies = @($applies | Where-Object { $a = $_; @($inner | Where-Object { $a.Extent.StartOffset -ge $_.Extent.StartOffset -and $a.Extent.EndOffset -le $_.Extent.EndOffset }).Count -gt 0 })
+        Assert-True ($innerApplies.Count -eq 1) 'Exactly one Set-ProtectedFileDacl call must sit inside the retry repair helper.'
     }
 
     # --- 5. Custody / safety -------------------------------------------------------
@@ -504,15 +665,15 @@ try {
 } finally {
     $env:TMP = $savedTmp
     $env:TEMP = $savedTemp
-    if (Test-Path -LiteralPath $RunRoot) {
+    $env:PYTHONDONTWRITEBYTECODE = $savedPyNoBytecode
+    # Remove only the run-owned directory, and only if this run created it. The shared scratch
+    # parent is never inspected or removed (concurrent runs, pre-existing directory).
+    if ($runRootCreated -and (Test-Path -LiteralPath $RunRoot)) {
         $runItem = Get-Item -LiteralPath $RunRoot -Force
         if ($runItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw 'Run root became a reparse point; refusing cleanup.'
         }
         Remove-Item -LiteralPath $RunRoot -Recurse -Force
-    }
-    if ((Test-Path -LiteralPath $ScratchRoot) -and -not (Get-ChildItem -LiteralPath $ScratchRoot -Force | Select-Object -First 1)) {
-        Remove-Item -LiteralPath $ScratchRoot -Force
     }
 }
 

@@ -157,6 +157,36 @@ function Set-ProtectedFileDacl([string]$Path, [Security.AccessControl.FileSecuri
     [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($Path), $Dacl)
 }
 
+# Retry repair for activity.sqlite3: a previous run may have committed the database and then
+# failed its ACL write, leaving an unprotected (inherited) DACL. Repair only that exact state:
+# an ordinary file owned by the current user whose DACL is unprotected and holds nothing but
+# Allow ACEs for the owner, Administrators and SYSTEM. Anything else is refused. A protected
+# DACL is left for Assert-OwnerPrivateAcl to judge. Returns $true when it repaired.
+function Repair-InheritedOwnerPrivateDacl([string]$Path) {
+    $item = Get-OrdinaryItem $Path
+    if ($item -isnot [IO.FileInfo]) {
+        throw "DACL repair target must be an ordinary file: $Path"
+    }
+    $acl = Get-Acl -LiteralPath $Path
+    if ($acl.AreAccessRulesProtected) {
+        return $false
+    }
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $ownerSid) {
+        throw "Refusing DACL repair: object is not owned by the current enrolled owner: $Path"
+    }
+    $allowedSids = @($ownerSid, $adminsSid, $systemSid)
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) {
+            throw "Refusing DACL repair: unexpected deny ACE on $Path"
+        }
+        if ($rule.IdentityReference -notin $allowedSids) {
+            throw "Refusing DACL repair: unexpected trustee on $Path"
+        }
+    }
+    Set-ProtectedFileDacl -Path $Path -Dacl (New-OwnerPrivateFileDacl)
+    return $true
+}
+
 
 # --- 2. Launch custody BEFORE any write or Add-Type ---------------------------
 $ScriptPinnedPath = 'D:\ArxcovoData\qualify\stage\init-non-elevated-prereqs.ps1'
@@ -1308,7 +1338,10 @@ try {
         if ($LASTEXITCODE -ne 0 -or ($res -join "`n") -notmatch 'SQLITE_OK') {
             throw "Existing activity.sqlite3 failed verification: $($res -join ' | ')"
         }
-        Write-Host "[PASS] Verified existing P:\arx-prod\activity.sqlite3 (left untouched)."
+        if (Repair-InheritedOwnerPrivateDacl -Path $dbPath) {
+            Write-Host '[PASS] Repaired inherited DACL on existing P:\arx-prod\activity.sqlite3 to owner-private protected (retry after earlier ACL failure).'
+        }
+        Write-Host "[PASS] Verified existing P:\arx-prod\activity.sqlite3 (contents left untouched)."
     }
 } finally {
     Remove-Item -LiteralPath $pyPath -Force -ErrorAction SilentlyContinue
