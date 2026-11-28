@@ -247,6 +247,14 @@ jobs:
         run: python3 -I -B tools/ci/m3-containers/run.py --mode live
       - name: Read-only service artifact checks
         run: python -I scripts/test-service-artifacts.py
+      - name: Host onboarding preflight unit tests
+        run: python -I -B -m unittest discover -s scripts -p 'test_preflight_host_onboarding.py'
+      - name: Host onboarding preflight dry-run (Linux)
+        if: runner.os == 'Linux'
+        run: python3 -I -B scripts/preflight-host-onboarding.py --dry-run-host
+      - name: Host onboarding preflight dry-run (macOS)
+        if: runner.os == 'macOS'
+        run: python3 -I -B scripts/preflight-host-onboarding.py --dry-run-host
       - name: Pure Windows probe guards (no provisioning)
         if: runner.os == 'Windows'
         shell: pwsh

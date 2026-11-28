@@ -38,6 +38,13 @@ reports `running`, and Claude Code reaches it through `mcp-stdio` with
 2. Decide the build account name. This guide uses `arxcovo`, matching
    [service-install.md](service-install.md). It must be a standard account,
    never an administrator, and it must have no sudo rule.
+   - Read-only preflight (no `sudo`, changes nothing): run
+     `python3 -I -B scripts/preflight-host-onboarding.py --dry-run-host` on a
+     fresh machine, or the full check, for example
+     `python3 -I -B scripts/preflight-host-onboarding.py --platform linux --mode cluster --role founder --client-account <your-login> --owner-socket /var/lib/arxcovo-cluster/control/owner.sock --peer-ip <this-host-lan-ip>`
+     (on macOS use `--platform macos --mode basic`; cluster mode is Linux-only).
+     Add `--json` for a structured report. Real Mac mini and Linux host
+     onboarding remains **unverified on real hardware**.
 3. Check reachability between the new host and an existing host. Over Tailscale
    (if both machines are in your tailnet):
 
