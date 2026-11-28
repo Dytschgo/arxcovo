@@ -859,18 +859,13 @@ class B2SnapshotBarrierCoverageTests(unittest.TestCase):
                     assert_b2_runs_on_all_platforms(mutant)
 
 
-# The C11 case is compiled only inside hosted, which is Linux-only. The
-# ignore still names target_os = "linux" so the gate cannot widen later.
+# The C11 case must run wherever the Linux-only hosted module is compiled.
 C11_TEST = "retained_joiners_promote_and_reconcile"
-C11_REASON = (
-    "intermittent Linux C11 retained-joiners refusal: docs/ROADMAP.md Known issues"
-)
-C11_PREDICATE = 'target_os = "linux"'
-C11_GATE = (
+C11_OLD_GATE = (
     "#[cfg_attr(\n"
-    "    " + C11_PREDICATE + ",\n"
-    '    ignore = "' + C11_REASON + '"\n'
-    ")]"
+    '    target_os = "linux",\n'
+    '    ignore = "intermittent Linux C11 retained-joiners refusal: docs/ROADMAP.md Known issues"\n'
+    ")]\n"
 )
 C11_MODULE = (
     "crates/arxd/src/cluster/consensus/bound_start/enrollment_ingress/hosted/"
@@ -879,21 +874,13 @@ C11_MODULE = (
 C11_PARENT = "crates/arxd/src/cluster/consensus/bound_start/enrollment_ingress.rs"
 C11_HOSTED_DECL = '#[cfg(all(test, target_os = "linux"))]\nmod hosted {'
 C11_PROMO_DECL = "    mod promotion_campaign;"
-# promotion_campaign.rs on main had no `cfg` or `ignore` substring. The gate
-# adds one of each (`cfg_attr` contributes the `cfg`).
-C11_CFG = 1
-C11_IGNORE = 1
 C11_LIB = "crates/arxd/src/lib.rs"
 C11_CLUSTER = "crates/arxd/src/cluster.rs"
 C11_CONSENSUS = "crates/arxd/src/cluster/consensus.rs"
 C11_BOUND = "crates/arxd/src/cluster/consensus/bound_start.rs"
 C11_ENROLL_DECL = '#[cfg(target_os = "linux")]\nmod enrollment_ingress;'
-# Whole-file raw cfg/ignore counts from main, also required after block-comment
-# removal. The target file is main's 0,0 plus the one gate. See docs/ROADMAP.md
-# Known issues, "Quarantined intermittent Linux
-# `retained_joiners_promote_and_reconcile`". Re-pin a count, attribute block,
-# or inner attribute only after confirming the test still compiles on Linux.
-# A pin edit that hides the module is not a quarantine update.
+# Whole-file cfg/ignore counts, also required after block-comment removal.
+# The declaration and attribute pins keep the Linux test discoverable.
 C11_INNER_NONE = ()
 C11_INNER_ALLOW = ("#![allow(dead_code)]",)
 C11_FILES = (
@@ -903,7 +890,7 @@ C11_FILES = (
     (C11_CONSENSUS, 63, 0, C11_INNER_ALLOW),
     (C11_BOUND, 106, 0, C11_INNER_ALLOW),
     (C11_PARENT, 14, 0, C11_INNER_NONE),
-    (C11_MODULE, C11_CFG, C11_IGNORE, C11_INNER_NONE),
+    (C11_MODULE, 0, 0, C11_INNER_NONE),
 )
 # Attribute block directly above the active `mod` line, whitespace-normalized,
 # comments included. The hosted gate is this pin, not a separate substring.
@@ -913,7 +900,8 @@ C11_BLOCK_BOUND = ""
 C11_BLOCK_ENROLL = '#[cfg(target_os="linux")]'
 C11_BLOCK_HOSTED = '#[cfg(all(test,target_os="linux"))]'
 C11_BLOCK_PROMOTION = ""
-C11_BLOCK_TEST = _norm('#[tokio::test(flavor = "current_thread")]' + C11_GATE)
+C11_TEST_ATTR = '#[tokio::test(flavor = "current_thread")]'
+C11_BLOCK_TEST = _norm(C11_TEST_ATTR)
 # Normalized active declaration. Promotion must stay `;` so an inline `{`
 # module cannot replace the file. A same-line attribute fails the line match.
 C11_LINE_CLUSTER = "pubmodcluster;"
@@ -1109,7 +1097,7 @@ def _reject_c11_decl(path, source, masked, name, block, line):
         )
 
 
-def assert_c11_linux_quarantine(files):
+def assert_c11_runs_on_linux(files):
     expected = {path for path, *_rest in C11_FILES}
     if set(files) != expected:
         raise AssertionError(
@@ -1128,14 +1116,7 @@ def assert_c11_linux_quarantine(files):
     for path, name, block, line in C11_DECLS:
         _reject_c11_decl(path, files[path], masked[path], name, block, line)
     module = files[C11_MODULE]
-    gate = _norm('#[cfg_attr(' + C11_PREDICATE + ', ignore = "' + C11_REASON + '")]')
-    found = _norm(module).count(gate + "asyncfn" + C11_TEST + "(")
-    if found != 1:
-        raise AssertionError(
-            f"{C11_MODULE}: expected 1 C11 linux ignore gate, found {found}"
-        )
-    # The test's own attribute block must stay exactly main's test attribute
-    # plus the gate, so commenting out or replacing `#[tokio::test]` fails.
+    # Keep the runtime and active test attribute that make the handoff safe.
     fn_line = re.compile(r"^[ \t]*async fn " + C11_TEST + r"\(", re.M)
     starts = [m.start() for m in fn_line.finditer(masked[C11_MODULE])]
     if len(starts) != 1:
@@ -1152,10 +1133,6 @@ def assert_c11_linux_quarantine(files):
         )
 
 
-def _c11_gate(predicate):
-    return C11_GATE.replace(C11_PREDICATE, predicate, 1)
-
-
 def _c11_sources():
     return {path: (ROOT / path).read_text(encoding="utf-8") for path, *_rest in C11_FILES}
 
@@ -1166,28 +1143,23 @@ def _c11_with(files, path, text):
     return changed
 
 
-class C11LinuxQuarantineTests(unittest.TestCase):
-    def test_exact_linux_only_c11_retained_joiners_quarantine(self):
+class C11LinuxCoverageTests(unittest.TestCase):
+    def test_c11_retained_joiners_runs_on_linux(self):
         files = _c11_sources()
-        assert_c11_linux_quarantine(files)
+        assert_c11_runs_on_linux(files)
         module = files[C11_MODULE]
         parent = files[C11_PARENT]
         bound = files[C11_BOUND]
         other = "async fn close_learner("
-        target = "#[tokio::test(flavor = \"current_thread\")]\n" + C11_GATE
+        target = C11_TEST_ATTR + "\n"
         mutants = {
-            "gate removed": (C11_MODULE, module.replace(C11_GATE + "\n", "", 1)),
-            "predicate unix": (C11_MODULE, module.replace(C11_GATE, _c11_gate("unix"), 1)),
-            "predicate all()": (C11_MODULE, module.replace(C11_GATE, _c11_gate("all()"), 1)),
-            "predicate not(windows)": (
-                C11_MODULE, module.replace(C11_GATE, _c11_gate("not(windows)"), 1)
-            ),
-            "wrong reason": (C11_MODULE, module.replace(C11_REASON, "unapproved reason", 1)),
+            "former gate restored": (C11_MODULE, module.replace(target, target + C11_OLD_GATE, 1)),
+            "unconditional ignore": (C11_MODULE, module.replace(target, target + "#[ignore]\n", 1)),
             "renamed function": (
                 C11_MODULE,
                 module.replace("async fn " + C11_TEST + "(", "async fn renamed(", 1),
             ),
-            "second ignore": (C11_MODULE, module.replace(other, "#[ignore]\n" + other, 1)),
+            "ignore on neighbor": (C11_MODULE, module.replace(other, "#[ignore]\n" + other, 1)),
             "cfg on target function": (
                 C11_MODULE, module.replace(target, '#[cfg(not(target_os="linux"))]\n' + target, 1)
             ),
@@ -1304,20 +1276,20 @@ class C11LinuxQuarantineTests(unittest.TestCase):
             ),
             "removed test attribute": (
                 C11_MODULE,
-                module.replace(target, C11_GATE, 1),
+                module.replace(target, "", 1),
             ),
             "block-commented test attribute": (
                 C11_MODULE,
                 module.replace(
                     target,
-                    "/* #[tokio::test(flavor = \"current_thread\")] */\n" + C11_GATE,
+                    "/* " + C11_TEST_ATTR + " */\n",
                     1,
                 ),
             ),
             "different test attribute": (
                 C11_MODULE,
                 module.replace(
-                    target, "#[tokio::test(flavor = \"multi_thread\")]\n" + C11_GATE, 1
+                    target, '#[tokio::test(flavor = "multi_thread")]\n', 1
                 ),
             ),
             "same-line cfg on promotion module": (
@@ -1356,7 +1328,7 @@ class C11LinuxQuarantineTests(unittest.TestCase):
             with self.subTest(mutant=label):
                 self.assertNotEqual(text, files[path])
                 with self.assertRaises(AssertionError):
-                    assert_c11_linux_quarantine(_c11_with(files, path, text))
+                    assert_c11_runs_on_linux(_c11_with(files, path, text))
 
 
 if __name__ == "__main__":

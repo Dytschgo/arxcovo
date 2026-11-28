@@ -653,9 +653,9 @@ mod hosted {
     };
     use founder::linux::{HostedFixture, dispatch_founder};
     use futures_util::FutureExt;
+    use listeners::{hand_off_listeners, plan_with_listeners, private_ip};
     use std::{
         fs,
-        net::{TcpListener as StdListener, UdpSocket},
         os::unix::fs::PermissionsExt,
         panic::AssertUnwindSafe,
         sync::atomic::{AtomicUsize, Ordering::Relaxed},
@@ -669,6 +669,7 @@ mod hosted {
     #[cfg(test)]
     mod durable_join_campaign;
     mod issuer_transfer_campaign;
+    mod listeners;
     mod lost_reply_campaign;
     mod promotion_campaign;
 
@@ -1039,16 +1040,8 @@ mod hosted {
     #[tokio::test(flavor = "current_thread")]
     async fn retained_issuer_serves_actual_enrollment_and_joins_before_shutdown() {
         let layout = Layout::new();
-        let mut plan = layout.plan("create-founder");
-        let route = UdpSocket::bind("0.0.0.0:0").unwrap();
-        route.connect("192.0.2.1:9").unwrap(); // No datagram is sent.
-        let ip = route.local_addr().unwrap().ip();
-        let peer = StdListener::bind(SocketAddr::new(ip, 0)).unwrap();
-        let enrollment = StdListener::bind(SocketAddr::new(ip, 0)).unwrap();
-        let peer_addr = peer.local_addr().unwrap();
-        let enrollment_addr = enrollment.local_addr().unwrap();
-        plan.peer = peer_addr.to_string();
-        plan.enrollment = enrollment_addr.to_string();
+        let (plan, [peer_addr, enrollment_addr], listeners) =
+            plan_with_listeners(&layout, "create-founder", private_ip().unwrap()).unwrap();
         let cluster = [1; 16];
         let intent = StartIntent {
             mode: plan.mode,
@@ -1063,8 +1056,6 @@ mod hosted {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             path
         });
-        drop(peer);
-        drop(enrollment);
         let (job, mut observer, supervisor) = dispatch_founder(
             plan,
             intent,
@@ -1074,6 +1065,7 @@ mod hosted {
             HostedFixture(()),
         )
         .expect("retained founder dispatch");
+        hand_off_listeners(job, listeners);
         let observation = Arc::new(Observation::default());
         let mut close = None;
         let first = AssertUnwindSafe(drive_p1(

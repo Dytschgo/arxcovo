@@ -492,16 +492,9 @@ fn io_failure(what: &str, error: &std::io::Error) -> String {
 #[tokio::test(flavor = "current_thread")]
 async fn retained_issuer_replays_exact_request_and_refuses_controlled_expiry() {
     let layout = Layout::new();
-    let mut plan = layout.plan("create-founder");
-    let route = UdpSocket::bind("0.0.0.0:0").unwrap();
-    route.connect("192.0.2.1:9").unwrap(); // No datagram is sent.
-    let ip = route.local_addr().unwrap().ip();
-    let peer = StdListener::bind(SocketAddr::new(ip, 0)).unwrap();
-    let enrollment = StdListener::bind(SocketAddr::new(ip, 0)).unwrap();
-    let peer_addr = peer.local_addr().unwrap();
-    let endpoint = enrollment.local_addr().unwrap();
-    plan.peer = peer_addr.to_string();
-    plan.enrollment = endpoint.to_string();
+    let ip = private_ip().unwrap();
+    let (plan, [peer_addr, endpoint], listeners) =
+        plan_with_listeners(&layout, "create-founder", ip).unwrap();
     let cluster = [1; 16];
     let intent = StartIntent {
         mode: plan.mode,
@@ -511,7 +504,6 @@ async fn retained_issuer_replays_exact_request_and_refuses_controlled_expiry() {
         enrollment: endpoint,
     };
     let [wrap, staging] = private_dirs(&layout, ["wrap", "custody"]);
-    drop((peer, enrollment));
 
     let (job, mut observer, supervisor) = dispatch_founder(
         plan,
@@ -522,6 +514,7 @@ async fn retained_issuer_replays_exact_request_and_refuses_controlled_expiry() {
         HostedFixture(()),
     )
     .expect("C15 retained founder dispatch");
+    hand_off_listeners(job, listeners);
     let observed = Arc::new(Observation::recording_intents());
     let mut evidence = Evidence {
         cluster,
