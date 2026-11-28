@@ -612,8 +612,9 @@ impl VmStore {
                 mode | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
             // A dashboard catalog read may hold a shared lock while the owner
-            // commits a retirement (and vice versa). Wait briefly, as every
-            // other VM store connection does, instead of failing at once.
+            // commits a retirement (and vice versa). rusqlite 0.37 already
+            // waits up to its 5 s default; set the 250 ms every other VM store
+            // connection uses, so this wait is bounded the same way.
             db.busy_timeout(Duration::from_millis(250))?;
             Ok(db)
         })?;
