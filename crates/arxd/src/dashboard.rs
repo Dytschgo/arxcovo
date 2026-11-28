@@ -137,6 +137,7 @@ impl Listener {
             .as_deref()
             .map(crate::vm::DashboardCatalog::open)
             .transpose()?;
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         Ok(Dashboard {
             boundary: self.boundary.clone(),
             assets: Arc::new(Assets::load(&config.dist)?),
@@ -144,10 +145,10 @@ impl Listener {
             vm_catalog: vm_catalog.map(Arc::new),
             verifier: Arc::new(verifier),
             sessions: self.sessions.clone(),
-            clock: Arc::new(SystemClock),
+            clock: clock.clone(),
             capacity: Arc::new(tokio::sync::Semaphore::new(8)),
             streams: streams::Backends::new(owner_executor),
-            host: read::HostSampler::native(),
+            host: read::HostSampler::native(clock),
             _password_lock: Some(Arc::new(lock)),
         }
         .router())
@@ -361,13 +362,12 @@ async fn route(state: Dashboard, request: Request) -> Result<Response, ApiError>
             Some(one(request.headers(), "x-arx-csrf")),
             true,
         )?;
+        // Clear the browser cookie with the same name and attributes that
+        // login set, so the browser replaces rather than shadows it.
+        let clear = HeaderValue::from_str(&format!("{COOKIE}=; {COOKIE_FLAGS}; Max-Age=0"))
+            .map_err(|_| ApiError::UNAVAILABLE)?;
         let mut response = StatusCode::NO_CONTENT.into_response();
-        response.headers_mut().insert(
-            header::SET_COOKIE,
-            HeaderValue::from_static(
-                "__Host-arx_session=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0",
-            ),
-        );
+        response.headers_mut().insert(header::SET_COOKIE, clear);
         return Ok(response);
     }
     if path == "/api" || path.starts_with("/api/") {

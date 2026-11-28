@@ -118,7 +118,8 @@ must still check `Origin`.
 
 ### `DELETE /api/v1/session`
 
-Requires `X-Arx-CSRF`. Revokes the session server-side, clears the cookie,
+Requires `X-Arx-CSRF`. Revokes the session server-side, clears the cookie
+(`Set-Cookie` with the login cookie's name and attributes and `Max-Age=0`),
 and closes every open stream of that session (see "Stream lifetime"). `204`
 only after the revocation is durable; `401` if the session was already gone.
 
@@ -173,7 +174,10 @@ token.
 Both reads use the host endpoints' owner session and origin checks. The
 `range` parameter is required. An unknown range, extra or repeated parameter,
 or non-24h batch range returns `400 invalid_request`. A well-formed unknown
-host id returns `404 not_found`.
+host id returns `404 not_found`. On a platform where the host record is
+unavailable, a known host or the batch returns `503 unavailable`, as
+`GET /api/v1/hosts` does. The `cpu-history` segment is reserved for the
+batch; host ids are 64 lowercase hex digits and never equal it.
 
 | Range | `bucketSeconds` | Sample count |
 |---|---:|---:|

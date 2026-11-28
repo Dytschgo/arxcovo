@@ -607,10 +607,15 @@ impl VmStore {
             } else {
                 OpenFlags::SQLITE_OPEN_READ_ONLY
             };
-            Ok(Connection::open_with_flags(
+            let db = Connection::open_with_flags(
                 path,
                 mode | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )?)
+            )?;
+            // A dashboard catalog read may hold a shared lock while the owner
+            // commits a retirement (and vice versa). Wait briefly, as every
+            // other VM store connection does, instead of failing at once.
+            db.busy_timeout(Duration::from_millis(250))?;
+            Ok(db)
         })?;
         check_size(&db)?;
         ensure!(
@@ -3302,6 +3307,63 @@ mod tests {
             crate::dashboard::tests::set_owner_private(file);
         }
         Ok((dir, store, target, generation))
+    }
+
+    /// Holds `lock` on a second connection to the VM store, then releases it
+    /// after a short delay on another thread.
+    fn hold_then_release(dir: &Path, lock: &str) -> Result<std::thread::JoinHandle<Result<()>>> {
+        let other = Connection::open(dir.join("activity.sqlite3"))?;
+        other.busy_timeout(Duration::ZERO)?;
+        other.execute_batch(lock)?;
+        // A deferred transaction holds its shared lock only after a read.
+        other.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        Ok(std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            other.execute_batch("COMMIT")?;
+            Ok(())
+        }))
+    }
+
+    #[test]
+    fn owner_store_sets_the_shared_busy_timeout() -> Result<()> {
+        let (dir, controller, _, _) = backup_owner_fixture()?;
+        drop(controller);
+        for write in [false, true] {
+            let owner = VmStore::open_for_backup_owner(dir.path(), write)?;
+            let timeout: i64 = owner.read_backup_owner(|db| {
+                Ok(db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?)
+            })?;
+            assert_eq!(timeout, 250);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn owner_store_read_waits_for_a_brief_write_lock() -> Result<()> {
+        let (dir, controller, _, _) = backup_owner_fixture()?;
+        drop(controller);
+        let release = hold_then_release(dir.path(), "BEGIN EXCLUSIVE")?;
+        // Opening reads the schema version, so it must wait for the writer.
+        let owner = VmStore::open_for_backup_owner(dir.path(), false)?;
+        let rows = owner.read_backup_owner(|db| compose::owner_backups(db, None))?;
+        assert!(rows.is_empty());
+        release.join().unwrap()
+    }
+
+    #[test]
+    fn owner_store_write_waits_for_a_brief_dashboard_read() -> Result<()> {
+        let (dir, controller, _, _) = backup_owner_fixture()?;
+        drop(controller);
+        let owner = VmStore::open_for_backup_owner(dir.path(), true)?;
+        let release = hold_then_release(dir.path(), "BEGIN")?;
+        // Committing a change needs the exclusive lock the reader blocks.
+        owner.transact(|tx| {
+            tx.execute_batch("CREATE TABLE contention_probe(x); DROP TABLE contention_probe;")?;
+            Ok(())
+        })?;
+        release.join().unwrap()
     }
 
     #[test]

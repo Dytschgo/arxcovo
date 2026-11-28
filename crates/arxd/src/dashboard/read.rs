@@ -1,5 +1,5 @@
 use super::{
-    ApiError, Clock, Dashboard, SystemClock,
+    ApiError, Clock, Dashboard,
     cpu_history::{self, CpuHistory, MinuteHistory, Range},
     instant_string, json_response,
 };
@@ -36,7 +36,9 @@ pub(super) async fn route(state: &Dashboard, uri: &Uri) -> Result<Response, ApiE
         .strip_prefix("/api/v1/")
         .ok_or(ApiError::NOT_FOUND)?;
     if let Some(target) = path.strip_prefix("hosts/") {
-        if target == "cpu-history" {
+        // `cpu-history` is reserved for the batch. It never names a host:
+        // host ids are 64 lowercase hex digits (see `Activity::host_id`).
+        if target == cpu_history::BATCH {
             return cpu_history::route(state, uri, None).await;
         }
         if let Some(id) = target.strip_suffix("/cpu-history") {
@@ -365,13 +367,15 @@ impl Drop for SamplerTask {
 }
 
 impl HostSampler {
-    pub(super) fn native() -> Self {
-        Self::start(SysinfoSource(None), SAMPLE_PERIOD)
+    pub(super) fn native(clock: Arc<dyn Clock>) -> Self {
+        Self::start(SysinfoSource(None), SAMPLE_PERIOD, clock)
     }
 
     /// Spawns the sampler: the first refresh starts at once, later ones every
-    /// `period` (see [`sample_period`]). Must be called inside a Tokio runtime.
-    pub(super) fn start(source: impl HostSource, period: Duration) -> Self {
+    /// `period` (see [`sample_period`]). History minutes come from `clock`,
+    /// the same clock that history reads use. Must be called inside a Tokio
+    /// runtime.
+    pub(super) fn start(source: impl HostSource, period: Duration, clock: Arc<dyn Clock>) -> Self {
         let period = sample_period(period);
         let (slot, latest) = tokio::sync::watch::channel(HostState::Pending);
         let history = Arc::new(Mutex::new(MinuteHistory::default()));
@@ -386,12 +390,13 @@ impl HostSampler {
                 ticks.tick().await;
                 let target = Arc::clone(&slot);
                 let history = Arc::clone(&task_history);
+                let clock = Arc::clone(&clock);
                 match tokio::task::spawn_blocking(move || {
                     publish(
                         &mut probe,
                         &target,
                         &history,
-                        SystemClock.now().utc_ms,
+                        clock.now().utc_ms,
                         Instant::now,
                     );
                     probe
@@ -431,6 +436,12 @@ impl HostSampler {
     #[cfg(test)]
     pub(super) fn record_cpu_sample(&self, now: i64, percent: f32) {
         self.history.lock().unwrap().record(now, percent);
+    }
+
+    /// The UTC minute that recorded samples currently accumulate in.
+    #[cfg(test)]
+    pub(super) fn pending_minute(&self) -> Option<i64> {
+        self.history.lock().unwrap().pending_minute()
     }
 
     /// Copies the last published figures. The channel lock is only ever held
@@ -513,13 +524,22 @@ fn fallback_inventory() -> HostInventory {
     }
 }
 
-fn host(activity: &Activity, id: &str, now: i64, sampler: &HostSampler) -> Result<Value, ApiError> {
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
-    if !matches!(os, "windows" | "linux") || !matches!(arch, "x86_64" | "aarch64") {
+/// The API architecture name of a supported host platform; host routes
+/// answer 503 elsewhere.
+pub(super) fn platform(os: &str, arch: &str) -> Result<&'static str, ApiError> {
+    if !matches!(os, "windows" | "linux") {
         return Err(ApiError::UNAVAILABLE);
     }
-    let arch = if arch == "aarch64" { "arm64" } else { arch };
+    match arch {
+        "x86_64" => Ok("x86_64"),
+        "aarch64" => Ok("arm64"),
+        _ => Err(ApiError::UNAVAILABLE),
+    }
+}
+
+fn host(activity: &Activity, id: &str, now: i64, sampler: &HostSampler) -> Result<Value, ApiError> {
+    let os = std::env::consts::OS;
+    let arch = platform(os, std::env::consts::ARCH)?;
     let view = sampler.latest();
     let inventory = view.inventory.unwrap_or_else(fallback_inventory);
     let disks = sysinfo::Disks::new_with_refreshed_list();

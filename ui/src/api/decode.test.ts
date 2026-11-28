@@ -113,6 +113,8 @@ describe('CPU history', () => {
     expect(summarizeCpuHistory([null, 32, 0, null, 64])).toEqual({ avg: 32, peak: 64, missing: 2 });
     expect(summarizeCpuHistory([25, 75])).toEqual({ avg: 50, peak: 75, missing: 0 });
     expect(summarizeCpuHistory([0, null])).toEqual({ avg: 0, peak: 0, missing: 1 });
+    // The peak comes from the present samples, never from a seed value.
+    expect(summarizeCpuHistory([null, -2, -5])).toEqual({ avg: -3.5, peak: -2, missing: 1 });
     expect(summarizeCpuHistory([null, null])).toEqual({ avg: null, peak: null, missing: 2 });
     expect(summarizeCpuHistory([])).toEqual({ avg: null, peak: null, missing: 0 });
   });

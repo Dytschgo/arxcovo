@@ -189,15 +189,24 @@ pub fn set_password(dir: &Path) -> Result<()> {
     let mut input = stdin.lock();
     let password = if terminal {
         let mut guard = no_echo().context("Could not hide input on the console.")?;
-        let mode = if cfg!(windows) {
-            InputMode::WindowsConsole { skip_lf: false }
-        } else {
-            InputMode::Terminal
-        };
-        let password = confirm_password(&mut input, &mut io::stderr().lock(), mode);
+        #[cfg(windows)]
+        let password = confirm_password(
+            &mut windows_console::Input::new(),
+            &mut io::stderr().lock(),
+            InputMode::WindowsConsole { skip_lf: false },
+        );
+        #[cfg(unix)]
+        let password = confirm_password(&mut input, &mut io::stderr().lock(), InputMode::Terminal);
         guard
             .restore()
             .context("Could not restore the console input mode.")?;
+        #[cfg(windows)]
+        if password.as_ref().is_err_and(windows_console::cancelled) {
+            // Some console hosts abort the pending read on Ctrl+C but never
+            // deliver CTRL_C_EVENT. Exit as the default handler would, after
+            // the input mode is restored and before any password is saved.
+            std::process::exit(windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT);
+        }
         password?
     } else {
         read_password(&mut input, &mut InputMode::Piped)?
@@ -385,11 +394,163 @@ use windows_console::{Echo, no_echo};
 
 #[cfg(windows)]
 mod windows_console {
-    use std::{io, sync::Mutex};
-    use windows_sys::Win32::{Foundation::HANDLE, System::Console::*};
+    use std::{
+        io::{self, BufRead, Read},
+        sync::Mutex,
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_OPERATION_ABORTED, GetLastError, HANDLE, SetLastError},
+        System::Console::*,
+    };
+    use zeroize::{Zeroize, Zeroizing};
 
     pub(super) struct Echo(Option<HANDLE>);
     static SAVED_MODE: Mutex<Option<u32>> = Mutex::new(None);
+
+    const CTRL_Z: u16 = 0x1A;
+    const READ_UNITS: usize = 512;
+
+    /// Marks a console read that Ctrl+C or Ctrl+Break aborted.
+    #[derive(Debug)]
+    struct Cancelled;
+
+    impl std::fmt::Display for Cancelled {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("console input cancelled")
+        }
+    }
+
+    impl std::error::Error for Cancelled {}
+
+    pub(super) fn cancelled(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+                .is_some_and(|inner| inner.is::<Cancelled>())
+        })
+    }
+
+    /// Reads hidden console input with `ReadConsoleW` and yields UTF-8.
+    ///
+    /// Rust's stdin silently repeats a `ReadConsoleW` that Ctrl+C aborted
+    /// and relies on the Ctrl handler to end the process. Some console hosts
+    /// (Windows build 26300 pseudoconsoles) abort the read but never deliver
+    /// `CTRL_C_EVENT`, so that loop blocks forever. This reader reports the
+    /// abort as cancellation instead. Decoded bytes are zeroized on drop.
+    pub(super) struct Input {
+        handle: HANDLE,
+        units: Zeroizing<Vec<u16>>,
+        bytes: Zeroizing<Vec<u8>>,
+        start: usize,
+        surrogate: Option<u16>,
+        ended: bool,
+    }
+
+    impl Input {
+        pub(super) fn new() -> Self {
+            Self {
+                // SAFETY: stdin is borrowed from the process; the caller has
+                // checked that it is a console.
+                handle: unsafe { GetStdHandle(STD_INPUT_HANDLE) },
+                units: Zeroizing::new(vec![0; READ_UNITS]),
+                bytes: Zeroizing::new(Vec::with_capacity(4 * READ_UNITS)),
+                start: 0,
+                surrogate: None,
+                ended: false,
+            }
+        }
+
+        fn refill(&mut self) -> io::Result<()> {
+            self.bytes.clear();
+            self.start = 0;
+            let carried = usize::from(self.surrogate.is_some());
+            if let Some(high) = self.surrogate.take() {
+                self.units[0] = high;
+            }
+            // Wake on Ctrl+Z as well as Enter, like Rust's stdin.
+            let control = CONSOLE_READCONSOLE_CONTROL {
+                nLength: size_of::<CONSOLE_READCONSOLE_CONTROL>() as u32,
+                nInitialChars: 0,
+                dwCtrlWakeupMask: 1 << CTRL_Z,
+                dwControlKeyState: 0,
+            };
+            let mut read = 0;
+            // SAFETY: the buffer has READ_UNITS - carried writable units after
+            // any carried surrogate, and read and control outlive the call.
+            let ok = unsafe {
+                SetLastError(0);
+                ReadConsoleW(
+                    self.handle,
+                    self.units[carried..].as_mut_ptr().cast(),
+                    (READ_UNITS - carried) as u32,
+                    &mut read,
+                    &control,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: reads the calling thread's last error only.
+            if read == 0 && unsafe { GetLastError() } == ERROR_OPERATION_ABORTED {
+                return Err(io::Error::other(Cancelled));
+            }
+            let (end, ended) = input_end(&self.units[..carried + read as usize], read == 0);
+            self.ended = ended;
+            self.surrogate = decode(&self.units[..end], ended, &mut self.bytes)?;
+            Ok(())
+        }
+    }
+
+    /// Returns how many of the units read are input, and whether input ended:
+    /// on an empty read, or on Ctrl+Z, as it does for Rust's stdin.
+    fn input_end(units: &[u16], empty: bool) -> (usize, bool) {
+        match units.last() {
+            Some(&CTRL_Z) => (units.len() - 1, true),
+            _ => (units.len(), empty),
+        }
+    }
+
+    /// Appends the UTF-8 encoding of `units` to `bytes`. Unless the input
+    /// `ended`, a trailing high surrogate is returned instead, to be paired
+    /// with the next read. Unpaired surrogates are invalid input.
+    fn decode(units: &[u16], ended: bool, bytes: &mut Vec<u8>) -> io::Result<Option<u16>> {
+        let (units, carry) = match units.split_last() {
+            Some((&last, rest)) if !ended && (0xD800..0xDC00).contains(&last) => (rest, Some(last)),
+            _ => (units, None),
+        };
+        for decoded in char::decode_utf16(units.iter().copied()) {
+            let character = decoded
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid console input"))?;
+            let mut encoded = [0; 4];
+            bytes.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+            encoded.zeroize();
+        }
+        Ok(carry)
+    }
+
+    impl Read for Input {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let available = self.fill_buf()?;
+            let count = available.len().min(out.len());
+            out[..count].copy_from_slice(&available[..count]);
+            self.consume(count);
+            Ok(count)
+        }
+    }
+
+    impl BufRead for Input {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            while self.start == self.bytes.len() && !self.ended {
+                self.refill()?;
+            }
+            Ok(&self.bytes[self.start..])
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.start = (self.start + amount).min(self.bytes.len());
+        }
+    }
 
     fn prompt_modes(original: u32) -> (u32, u32) {
         // Keep processed input for Ctrl+C and keep the console's line editing.
@@ -457,6 +618,39 @@ mod windows_console {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn console_input_pairs_split_surrogates_and_ends_on_ctrl_z() {
+        let units: Vec<u16> = "a\u{1F600}b\r\n".encode_utf16().collect();
+        let mut bytes = Vec::new();
+        // A read that ends between the surrogates carries the high one.
+        let carry = decode(&units[..2], false, &mut bytes).unwrap();
+        assert_eq!((bytes.as_slice(), carry), (b"a".as_slice(), Some(units[1])));
+        let next = [&[units[1]], &units[2..]].concat();
+        assert_eq!(decode(&next, false, &mut bytes).unwrap(), None);
+        assert_eq!(bytes, "a\u{1F600}b\r\n".as_bytes());
+        // Unpaired surrogates are refused, including a trailing one at the end.
+        for (units, ended) in [
+            (&[0xDC00][..], false),
+            (&[0xD800][..], true),
+            (&[0xD800, 0x61][..], false),
+        ] {
+            let error = decode(units, ended, &mut Vec::new()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+        assert_eq!(input_end(&[0x61, CTRL_Z], false), (1, true));
+        assert_eq!(input_end(&[CTRL_Z], false), (0, true));
+        assert_eq!(input_end(&[0x61, 0x0D, 0x0A], false), (3, false));
+        assert_eq!(input_end(&[], true), (0, true));
+    }
+
+    #[test]
+    fn console_cancellation_is_found_through_error_context() {
+        let error = anyhow::Error::new(io::Error::other(Cancelled)).context("outer");
+        assert!(cancelled(&error));
+        let other = anyhow::Error::new(io::Error::other("closed")).context("outer");
+        assert!(!cancelled(&other));
     }
 
     #[test]
