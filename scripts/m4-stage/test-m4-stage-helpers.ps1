@@ -318,7 +318,7 @@ try {
         foreach ($fnName in @('Get-OrdinaryItem', 'Assert-OwnerPrivateAcl', 'New-OwnerPrivateFileAcl',
                               'New-EnrollmentOnlyFileAcl', 'New-OwnerPrivateFileDacl',
                               'New-EnrollmentOnlyFileDacl', 'Set-ProtectedFileDacl',
-                              'Repair-InheritedOwnerPrivateDacl')) {
+                              'Assert-RepairableInheritedDacl', 'Repair-InheritedOwnerPrivateDacl')) {
             . ([scriptblock]::Create((Get-FunctionAst $initAst $fnName).Extent.Text))
             Set-Item -LiteralPath "function:script:$fnName" -Value (Get-Item -LiteralPath "function:$fnName").ScriptBlock
         }
@@ -560,9 +560,102 @@ try {
         $db = New-CommittedDbWithoutAcl $dir
         Add-FileAce $db ([Security.AccessControl.FileSystemAccessRule]::new($systemSid, [Security.AccessControl.FileSystemRights]::WriteData, 'Deny'))
         $refused = $false
-        try { Invoke-DbSection $dir } catch { $refused = $_.Exception.Message -match 'Refusing DACL repair: unexpected deny ACE' }
+        try { Invoke-DbSection $dir } catch { $refused = $_.Exception.Message -match 'Refusing DACL repair: unexpected deny or unsupported ACE \(AccessDenied\)' }
         Assert-True $refused 'Deny ACE was not refused by the retry branch.'
         Assert-True (-not (Get-Acl -LiteralPath $db).AreAccessRulesProtected) 'Refused DACL was modified (protected).'
+    }
+
+    function Get-RawDaclSddl([string]$Path) {
+        return (Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+    }
+
+    Invoke-TestCase 'Step-2 DB retry (actual code): object-specific deny ACE (invisible to GetAccessRules) is refused; raw DACL and bytes unchanged' {
+        $dir = New-OwnerPrivateTestDir 'arx-prod-object-deny'
+        $db = New-CommittedDbWithoutAcl $dir
+        # Persist an explicit AccessDeniedObject ACE (DS-revision ACL; DACL left unprotected so
+        # the inherited allow ACEs stay).
+        $objectAce = [Security.AccessControl.ObjectAce]::new([Security.AccessControl.AceFlags]::None,
+            [Security.AccessControl.AceQualifier]::AccessDenied, 2, $systemSid,
+            [Security.AccessControl.ObjectAceFlags]::ObjectAceTypePresent,
+            [Guid]::new('6f2c7a3e-1d4b-4c8e-9a51-0b7d2e4f8a13'), [Guid]::Empty, $false, $null)
+        $rawAcl = [Security.AccessControl.RawAcl]::new([Security.AccessControl.GenericAcl]::AclRevisionDS, 1)
+        $rawAcl.InsertAce(0, $objectAce)
+        $rawSd = [Security.AccessControl.RawSecurityDescriptor]::new(
+            [Security.AccessControl.ControlFlags]'DiscretionaryAclPresent, SelfRelative', $null, $null, $null, $rawAcl)
+        $sdBytes = [byte[]]::new($rawSd.BinaryLength)
+        $rawSd.GetBinaryForm($sdBytes, 0)
+        $fs = [Security.AccessControl.FileSecurity]::new()
+        $fs.SetSecurityDescriptorBinaryForm($sdBytes, [Security.AccessControl.AccessControlSections]::Access)
+        [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($db), $fs)
+
+        $before = Get-Acl -LiteralPath $db
+        Assert-True (-not $before.AreAccessRulesProtected) 'Fixture DACL became protected.'
+        $beforeRaw = @([Security.AccessControl.RawSecurityDescriptor]::new($before.GetSecurityDescriptorBinaryForm(), 0).DiscretionaryAcl)
+        Assert-True (@($beforeRaw | Where-Object { $_.AceType -eq [Security.AccessControl.AceType]::AccessDeniedObject }).Count -eq 1) 'Fixture lacks the AccessDeniedObject ACE.'
+        Assert-True (@($before.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Deny' }).Count -eq 0) 'Precondition: GetAccessRules should not see the object deny.'
+        $sddlBefore = Get-RawDaclSddl $db
+        $hash = (Get-FileHash -LiteralPath $db -Algorithm SHA256).Hash
+
+        $refused = $false
+        try { Invoke-DbSection $dir } catch { $refused = $_.Exception.Message -match 'Refusing DACL repair: unexpected deny or unsupported ACE \(AccessDeniedObject\)' }
+        Assert-True $refused 'Object-specific deny ACE was not refused by the retry branch.'
+
+        $afterRaw = @([Security.AccessControl.RawSecurityDescriptor]::new((Get-Acl -LiteralPath $db).GetSecurityDescriptorBinaryForm(), 0).DiscretionaryAcl)
+        $kept = @($afterRaw | Where-Object { $_.AceType -eq [Security.AccessControl.AceType]::AccessDeniedObject })
+        Assert-True ($kept.Count -eq 1 -and $kept[0].SecurityIdentifier -eq $systemSid -and $kept[0].AccessMask -eq 2 -and
+                     $kept[0].ObjectAceType -eq [Guid]::new('6f2c7a3e-1d4b-4c8e-9a51-0b7d2e4f8a13')) 'AccessDeniedObject ACE was removed or changed.'
+        Assert-True ((Get-RawDaclSddl $db) -ceq $sddlBefore) 'Raw DACL changed after refusal.'
+        Assert-True ((Get-FileHash -LiteralPath $db -Algorithm SHA256).Hash -ceq $hash) 'Refused retry changed database bytes.'
+    }
+
+    Invoke-TestCase 'Repair-InheritedOwnerPrivateDacl refuses a real directory on D:' {
+        $dir = New-OwnerPrivateTestDir 'repair-dir-target'
+        $refused = $false
+        try { $null = Repair-InheritedOwnerPrivateDacl -Path $dir } catch { $refused = $_.Exception.Message -match 'DACL repair target must be an ordinary file' }
+        Assert-True $refused 'Directory target was not refused.'
+    }
+
+    Invoke-TestCase 'Repair-InheritedOwnerPrivateDacl refuses a real NTFS junction (reparse point) on D:' {
+        $target = New-OwnerPrivateTestDir 'repair-junction-target'
+        $link = Assert-OrdinaryRunPath (Join-Path $RunRoot 'repair-junction')
+        New-Item -ItemType Junction -Path $link -Target $target | Out-Null
+        try {
+            Assert-True ([bool]((Get-Item -LiteralPath $link -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Fixture is not a reparse point.'
+            $refused = $false
+            try { $null = Repair-InheritedOwnerPrivateDacl -Path $link } catch { $refused = $_.Exception.Message -match 'Refusing reparse point' }
+            Assert-True $refused 'Junction target was not refused.'
+        } finally {
+            # Delete the link itself only (non-recursive), never its target's contents.
+            [IO.Directory]::Delete($link, $false)
+        }
+    }
+
+    function New-InMemoryDescriptor([Security.Principal.SecurityIdentifier]$Owner, [Security.Principal.SecurityIdentifier[]]$AllowSids) {
+        $fs = [Security.AccessControl.FileSecurity]::new()
+        $fs.SetOwner($Owner)
+        foreach ($sid in $AllowSids) {
+            $fs.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                $sid, [Security.AccessControl.FileSystemRights]::FullControl, 'Allow'))
+        }
+        return $fs
+    }
+
+    Invoke-TestCase 'Assert-RepairableInheritedDacl: in-memory descriptor owned by a different SID is refused (owner-matched control passes)' {
+        $allowed = @($ownerSid, $adminsSid, $systemSid)
+        Assert-RepairableInheritedDacl -Acl (New-InMemoryDescriptor -Owner $ownerSid -AllowSids $allowed) -Path 'in-memory'
+        $refused = $false
+        try {
+            Assert-RepairableInheritedDacl -Acl (New-InMemoryDescriptor -Owner $systemSid -AllowSids $allowed) -Path 'in-memory'
+        } catch { $refused = $_.Exception.Message -match 'not owned by the current enrolled owner' }
+        Assert-True $refused 'Wrong-owner descriptor was not refused.'
+    }
+
+    Invoke-TestCase 'Assert-RepairableInheritedDacl: in-memory empty DACL is refused' {
+        $refused = $false
+        try {
+            Assert-RepairableInheritedDacl -Acl (New-InMemoryDescriptor -Owner $ownerSid -AllowSids @()) -Path 'in-memory'
+        } catch { $refused = $_.Exception.Message -match 'null or empty DACL' }
+        Assert-True $refused 'Empty DACL was not refused.'
     }
 
     Invoke-TestCase 'Step-2 DB retry (actual code): protected DACL with a foreign trustee is left alone and rejected' {

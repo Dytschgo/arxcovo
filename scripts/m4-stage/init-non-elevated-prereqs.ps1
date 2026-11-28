@@ -162,6 +162,31 @@ function Set-ProtectedFileDacl([string]$Path, [Security.AccessControl.FileSecuri
 # an ordinary file owned by the current user whose DACL is unprotected and holds nothing but
 # Allow ACEs for the owner, Administrators and SYSTEM. Anything else is refused. A protected
 # DACL is left for Assert-OwnerPrivateAcl to judge. Returns $true when it repaired.
+#
+# The DACL is inspected raw: FileSecurity.GetAccessRules projects only CommonAce entries and
+# silently omits object, callback and compound ACEs (for example AccessDeniedObject).
+function Assert-RepairableInheritedDacl([Security.AccessControl.FileSystemSecurity]$Acl, [string]$Path) {
+    if ($Acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $ownerSid) {
+        throw "Refusing DACL repair: object is not owned by the current enrolled owner: $Path"
+    }
+    $rawDacl = [Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(), 0).DiscretionaryAcl
+    if ($null -eq $rawDacl -or $rawDacl.Count -lt 1) {
+        throw "Refusing DACL repair: null or empty DACL on $Path"
+    }
+    $allowedSidValues = @($ownerSid.Value, $adminsSid.Value, $systemSid.Value)
+    foreach ($ace in $rawDacl) {
+        if ($ace -isnot [Security.AccessControl.CommonAce] -or
+            $ace.AceType -ne [Security.AccessControl.AceType]::AccessAllowed -or
+            $ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed -or
+            $ace.IsCallback) {
+            throw "Refusing DACL repair: unexpected deny or unsupported ACE ($($ace.AceType)) on $Path"
+        }
+        if ($ace.SecurityIdentifier.Value -cnotin $allowedSidValues) {
+            throw "Refusing DACL repair: unexpected trustee on $Path"
+        }
+    }
+}
+
 function Repair-InheritedOwnerPrivateDacl([string]$Path) {
     $item = Get-OrdinaryItem $Path
     if ($item -isnot [IO.FileInfo]) {
@@ -171,18 +196,7 @@ function Repair-InheritedOwnerPrivateDacl([string]$Path) {
     if ($acl.AreAccessRulesProtected) {
         return $false
     }
-    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $ownerSid) {
-        throw "Refusing DACL repair: object is not owned by the current enrolled owner: $Path"
-    }
-    $allowedSids = @($ownerSid, $adminsSid, $systemSid)
-    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
-        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) {
-            throw "Refusing DACL repair: unexpected deny ACE on $Path"
-        }
-        if ($rule.IdentityReference -notin $allowedSids) {
-            throw "Refusing DACL repair: unexpected trustee on $Path"
-        }
-    }
+    Assert-RepairableInheritedDacl -Acl $acl -Path $Path
     Set-ProtectedFileDacl -Path $Path -Dacl (New-OwnerPrivateFileDacl)
     return $true
 }
