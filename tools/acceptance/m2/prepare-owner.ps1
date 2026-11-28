@@ -220,6 +220,31 @@ function Write-JsonFile([string] $Path, $Value) {
     $pins.WriteNew($Path, $text)
 }
 
+function Set-OwnerSessionDacl([string] $Path, [System.Security.Principal.SecurityIdentifier] $Owner) {
+    $directory = [IO.DirectoryInfo]::new($Path)
+    $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+        $Owner, 'FullControl', $inherit, 'None', 'Allow')
+    $acl.AddAccessRule($rule)
+    # The new directory already has an owner. Persist only the modified DACL
+    # so a medium-integrity token does not need to write the owner or SACL.
+    [IO.FileSystemAclExtensions]::SetAccessControl($directory, $acl)
+    $sections = [System.Security.AccessControl.AccessControlSections]'Owner, Access'
+    $applied = [IO.FileSystemAclExtensions]::GetAccessControl($directory, $sections)
+    $rules = @($applied.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+    if (!$applied.AreAccessRulesProtected -or
+        $applied.GetOwner([System.Security.Principal.SecurityIdentifier]) -ne $Owner -or
+        $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $Owner -or
+        $rules[0].FileSystemRights -ne $rule.FileSystemRights -or
+        $rules[0].InheritanceFlags -ne $inherit -or $rules[0].IsInherited -or
+        $rules[0].PropagationFlags -ne $rule.PropagationFlags -or
+        $rules[0].AccessControlType -ne $rule.AccessControlType) {
+        throw 'Owner-only session ACL could not be verified.'
+    }
+}
+
 $pins = [AcceptancePaths]::new()
 try {
     if ($ConfigOnly) {
@@ -255,20 +280,7 @@ try {
 
     $pins.HoldFile($pythonExe)
     $pins.NewDirectory($ArxSession)
-    $acl = [System.Security.AccessControl.DirectorySecurity]::new()
-    $acl.SetOwner($identity.User)
-    $acl.SetAccessRuleProtection($true, $false)
-    $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-    $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
-        $identity.User, 'FullControl', $inherit, 'None', 'Allow')
-    $acl.AddAccessRule($rule)
-    Set-Acl -LiteralPath $ArxSession -AclObject $acl
-    $applied = Get-Acl -LiteralPath $ArxSession
-    $rules = @($applied.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
-    if (!$applied.AreAccessRulesProtected -or $applied.GetOwner([System.Security.Principal.SecurityIdentifier]) -ne $identity.User -or
-        $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $identity.User) {
-        throw 'Owner-only session ACL could not be verified.'
-    }
+    Set-OwnerSessionDacl $ArxSession $identity.User
     $private = Join-OwnerPath $ArxSession 'private'
     $state = Join-OwnerPath $ArxSession 'state'
     $workspace = Join-OwnerPath $ArxSession 'work'

@@ -279,10 +279,11 @@ fn stock_inventory_refuses_a_different_verified_receipt() {
 }
 
 struct MeasureEnv {
-    dir: tempfile::TempDir,
     stock_fixture: inventory::tests::Fixture,
     patched_fixture: inventory::tests::Fixture,
     scope: test::Scope,
+    // Rust drops fields in declaration order. Close scope's holds before cleanup.
+    dir: tempfile::TempDir,
     token: VmToken,
     route: RouteObservation,
     policy_bytes: Vec<u8>,
@@ -323,10 +324,10 @@ impl MeasureEnv {
         let topology_bytes = b"reviewed-topology".to_vec();
         let manifest_bytes = super::super::docker_trial::witness::fixture_manifest();
         Self {
-            dir,
             stock_fixture,
             patched_fixture,
             scope,
+            dir,
             token,
             route,
             policy_bytes,
@@ -408,6 +409,14 @@ impl Drop for MeasureEnv {
             }
         }
     }
+}
+
+#[test]
+fn measure_env_removes_its_directory_after_closing_scope_holds() {
+    let env = MeasureEnv::new();
+    let path = env.dir.path().to_owned();
+    drop(env);
+    assert!(!path.try_exists().unwrap());
 }
 
 #[test]

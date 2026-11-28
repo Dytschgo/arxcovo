@@ -245,8 +245,9 @@ After identity verification, the bridge sends a fixed 70-byte `ARX1 <token>\n`
 preamble and waits for `OK\n`, each within five seconds. Only then does it pump
 newline-delimited MCP stdio frames unchanged. Official rmcp 3.9.0
 AsyncRwTransport::new_server owns MCP initialize/list/tool dispatch on the daemon,
-with an 8192-byte request line cap. The bridge forwards complete request frames up to 8192 bytes and response frames up to 65536 bytes
-and rejects oversized or incomplete frames without forwarding their partial data.
+with a 32 KiB request line cap. The bridge forwards complete request frames up to
+32 KiB and response frames up to 64 KiB and rejects oversized or incomplete
+frames without forwarding their partial data.
 The API and feature names were verified against the exact downloaded crate's
 `transport/async_rw.rs` and Cargo.toml, not inferred from another SDK version.
 There are at most eight admitted connections, a five-second authentication limit,
@@ -256,7 +257,8 @@ may retain one of the eight slots while idle; this deliberately accepts same-use
 slot exhaustion to preserve long-lived Claude Code sessions. New excess clients
 are closed; busy/rejected accepts are paced at 25 ms (at most 40/s per listener).
 Once the first byte arrives, a frame must complete within five minutes. Both
-server and bridge enforce 8192-byte requests and 65536-byte responses, including newline:
+server and bridge enforce 32 KiB requests and 64 KiB responses, including newline.
+The request cap leaves room for a fully JSON-escaped 4 KiB vault script.
 an oversized inventory response closes that connection without forwarding the
 partial frame. Activity pages contain at most 50 validated rows.
 Buffers are capped; no frame accumulation across idle periods is permitted.

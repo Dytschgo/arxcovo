@@ -249,6 +249,10 @@ test('Rust retains every native, Python and package validation with exact comman
     `name: Test the M2 acceptance relay with synthetic clients
         if: runner.os == 'Windows'
         run: python -I -B -m unittest discover -s tools/acceptance/m2 -v`,
+    `name: Test paused-trial ACL rollback on a scratch bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/acceptance/test-paused-trial-acl.ps1`,
     `name: Pin Windows cluster quarantine scope
         run: python -I -m unittest discover -s tools/ci -p 'test_windows_cluster_quarantine.py'`,
     `name: Pin hosted guest PowerShell quarantine scope
