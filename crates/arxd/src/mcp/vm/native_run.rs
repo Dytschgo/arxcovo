@@ -696,10 +696,12 @@ impl<'a> LiveLaunch for NativeLaunch<'a> {
 // The selected source runs on the tracked worker.
 #[allow(dead_code, reason = "TEST installation is closed until 7c 16")]
 impl Gate {
-    /// The caller holds the foreground gate. A fresh start commits its pending
-    /// operation and writer epoch only after its run slot is reserved and the
-    /// worker queue is open, so no refusal can follow the durable write. A
-    /// held slot still replays the exact request without a new write.
+    /// The caller holds the foreground gate. A fresh start reserves its run
+    /// slot and checks the worker queue before committing the pending operation
+    /// and writer epoch. If enqueue is refused after admission, withdraw the run
+    /// owner and fence the committed epoch for recovery, with a bounded retry if
+    /// immediate fencing fails. A held slot replays the exact request without a
+    /// new write.
     pub(super) fn start_native_run(
         &mut self,
         supervisor: &Arc<Supervisor>,

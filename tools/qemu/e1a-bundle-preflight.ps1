@@ -1,15 +1,11 @@
-# Read-only owner check. The qualifier's held inventory remains authoritative.
+# Advisory read-only owner check. Keep the candidate tree quiescent throughout
+# the scan. arxd's held inventory check remains authoritative.
 [CmdletBinding()]
 param([string]$Bundle)
 
-function Get-E1aTree([string]$Root) {
-    if ($Root -notmatch '^D:\\[A-Za-z0-9 _.-]+(?:\\[A-Za-z0-9 _.-]+)*$' -or
-        $Root -cne [IO.Path]::GetFullPath($Root) -or
-        ($Root.Substring(3).Split('\') | Where-Object { $_.EndsWith('.') -or $_.EndsWith(' ') })) {
-        throw 'Expected an exact directory path on D:'
-    }
+function Get-E1aOrdinaryDirectoryChain([string]$Directory) {
     $cursor = 'D:\'
-    foreach ($part in @('') + $Root.Substring(3).Split('\')) {
+    foreach ($part in @('') + $Directory.Substring(3).Split('\', [StringSplitOptions]::RemoveEmptyEntries)) {
         if ($part) { $cursor = Join-Path $cursor $part }
         $item = Get-Item -LiteralPath $cursor -Force -ErrorAction Stop
         if ($item -isnot [IO.DirectoryInfo] -or
@@ -17,9 +13,17 @@ function Get-E1aTree([string]$Root) {
             throw 'Expected ordinary bundle ancestors'
         }
     }
+    $item
+}
 
+function Get-E1aTree([string]$Root) {
+    if ($Root -notmatch '^D:\\[A-Za-z0-9 _.-]+(?:\\[A-Za-z0-9 _.-]+)*$' -or
+        $Root -cne [IO.Path]::GetFullPath($Root) -or
+        ($Root.Substring(3).Split('\') | Where-Object { $_.EndsWith('.') -or $_.EndsWith(' ') })) {
+        throw 'Expected an exact directory path on D:'
+    }
     $nodes = [Collections.Generic.List[IO.FileSystemInfo]]::new()
-    $nodes.Add($item)
+    $nodes.Add((Get-E1aOrdinaryDirectoryChain $Root))
     for ($i = 0; $i -lt $nodes.Count; $i++) {
         $node = $nodes[$i]
         if ($node.Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -33,6 +37,15 @@ function Get-E1aTree([string]$Root) {
         }
     }
     $nodes.ToArray() | Sort-Object FullName
+}
+
+function Get-E1aNodeAcl([IO.FileSystemInfo]$Node) {
+    $null = Get-E1aOrdinaryDirectoryChain ([IO.Path]::GetDirectoryName($Node.FullName))
+    $Node.Refresh()
+    if (-not $Node.Exists -or ($Node.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Bundle changed'
+    }
+    Get-Acl -LiteralPath $Node.FullName
 }
 
 function Get-E1aAclViolation(
@@ -95,15 +108,10 @@ try {
     $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $failed = $false
     foreach ($node in $nodes) {
-        # Recheck the selected leaf before requesting its security descriptor.
-        $node.Refresh()
-        if (-not $node.Exists -or ($node.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw 'Bundle changed'
-        }
         $role = if ($node.FullName -ceq $Bundle) { 'root' }
             elseif ($node.FullName -ceq (Join-Path $Bundle 'share')) { 'data' }
             else { 'payload' }
-        $acl = Get-Acl -LiteralPath $node.FullName
+        $acl = Get-E1aNodeAcl $node
         $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
         foreach ($problem in (Get-E1aAclViolation $raw $owner)) {
             Write-Output "Node[$index] $role $problem"
