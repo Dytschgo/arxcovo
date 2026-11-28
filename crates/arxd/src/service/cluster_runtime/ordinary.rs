@@ -228,7 +228,7 @@ mod tests {
     fn workspace_refuses_unassumable_identity_and_preserves_caller_ids() {
         let parent = tempfile::tempdir().unwrap();
         let workspace = parent.path().join("workspace");
-        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o000)).unwrap();
 
         without_capabilities(DAC_BYPASS | SETUID, || {
             assert_workspace_search_denied(&workspace);
@@ -252,6 +252,7 @@ mod tests {
             assert!(roots.0.is_empty());
             assert_eq!(filesystem_ids(), before);
         });
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
