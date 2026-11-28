@@ -1,9 +1,9 @@
-use super::super::{Child, launch_matches};
+use super::super::Child;
 use super::*;
 use crate::cluster::consensus::activation::Intent;
 use crate::service::{
     cluster_install::{INTENTS, tests::IDS, tests::request},
-    config::{Account, ServiceLaunch},
+    config::Account,
     layout::{Error, Platform},
 };
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -840,30 +840,11 @@ fn role_and_intent_pairs_match_the_worker_rule() {
         let parsed = Intent::parse(intent).unwrap();
         assert_eq!(founder.compatible(parsed), founder_ok, "{intent}");
         assert_eq!(joiner.compatible(parsed), joiner_ok, "{intent}");
-        // `service configure` uses the same rule through `Child::qualify`.
-        let launch = |gid| ServiceLaunch {
-            config: "/etc/arxcovo-cluster/cluster.json".into(),
-            intent: intent.into(),
-            daemon_uid: IDS.daemon_uid,
-            daemon_gid: gid,
-        };
-        assert_eq!(
-            launch_matches(&founder, &launch(IDS.daemon_gid)),
-            founder_ok
-        );
-        assert_eq!(launch_matches(&joiner, &launch(IDS.daemon_gid)), joiner_ok);
-        assert!(!launch_matches(&founder, &launch(IDS.daemon_gid + 1)));
-        assert!(!launch_matches(&joiner, &launch(IDS.daemon_gid + 1)));
+        assert_eq!(founder.launch_matches(IDS.daemon_gid, parsed), founder_ok);
+        assert_eq!(joiner.launch_matches(IDS.daemon_gid, parsed), joiner_ok);
+        assert!(!founder.launch_matches(IDS.daemon_gid + 1, parsed));
+        assert!(!joiner.launch_matches(IDS.daemon_gid + 1, parsed));
     }
-    let mut unknown = ServiceLaunch {
-        config: "/etc/arxcovo-cluster/cluster.json".into(),
-        intent: "founder".into(),
-        daemon_uid: IDS.daemon_uid,
-        daemon_gid: IDS.daemon_gid,
-    };
-    assert!(!launch_matches(&founder, &unknown));
-    unknown.intent = "create-founder".into();
-    assert!(launch_matches(&founder, &unknown));
     // A zero founder cluster ID never fits any intent.
     let mut zero = founder;
     zero.founder_cluster = Some([0; 16]);

@@ -299,7 +299,7 @@ pub(super) struct Access {
 }
 
 impl Access {
-    /// The native worker's view, used by `Child::qualify`: the daemon with its
+    /// The native worker's view, used by `Settings::installed`: the daemon with its
     /// primary GID only. The operator is checked at publication.
     pub(super) fn worker(uid: u32, gid: u32) -> Self {
         Self {
@@ -333,7 +333,9 @@ impl Access {
                 &settings.custody,
                 &settings.history,
             ]
-            .iter()
+            .into_iter()
+            .map(PathBuf::as_path)
+            .chain(settings.build_activity())
             .all(|dir| chain_reachable(pass, dir, true, &self.daemon))
             && chain_reachable(pass, control, true, &self.daemon)
             && self

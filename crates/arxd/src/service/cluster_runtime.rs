@@ -32,6 +32,8 @@ const CLOSE: Duration = Duration::from_secs(10);
 use super::config::ServiceLaunch;
 
 pub(super) mod install;
+mod ordinary;
+use ordinary::OrdinaryRoots;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,10 +137,11 @@ impl LayoutPass {
                 )
             };
             if fd == -1 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::NotFound {
                     return Ok(false);
                 }
-                return Err(refusal());
+                return Err(anyhow::Error::new(error).context("cluster-configuration"));
             }
             // SAFETY: openat succeeded and returned a new descriptor.
             let file = unsafe { File::from_raw_fd(fd) };
@@ -173,23 +176,13 @@ impl LayoutPass {
         ConfigStamp(digest.finalize().into())
     }
 
-    fn ordinary_disjoint(&mut self, root: &Path, paths: &[&Path]) -> anyhow::Result<()> {
-        if paths.iter().any(|path| overlaps(path, root)) {
-            return Err(refusal());
-        }
-        let exists = self.open(root, false)?;
-        for &path in paths {
-            let entry = object(&self.0[path].1);
-            // A differently named ordinary ancestor can still be the same
-            // object as a protected root (for example through a bind mount).
-            if root
-                .ancestors()
-                .filter_map(|ancestor| self.0.get(ancestor))
-                .any(|(_, metadata)| object(metadata) == entry)
-                || (exists
-                    && path
-                        .ancestors()
-                        .any(|ancestor| object(&self.0[ancestor].1) == object(&self.0[root].1)))
+    fn stable_ancestors(&self, uid: u32) -> anyhow::Result<()> {
+        // Native activation reopens these paths. Only root or the dedicated
+        // daemon may move any component of the protected layout.
+        for (_, metadata) in self.0.values().filter(|(_, metadata)| metadata.is_dir()) {
+            let mode = metadata.mode();
+            if ![0, uid].contains(&metadata.uid())
+                || (mode & 0o022 != 0 && !(metadata.uid() == 0 && mode & 0o1000 != 0))
             {
                 return Err(refusal());
             }
@@ -303,18 +296,6 @@ impl Settings {
         {
             return Err(refusal());
         }
-        if expected.is_some() || !ordinary.is_empty() {
-            // Native activation uses these paths after handoff. Forbid a
-            // third-party writer from moving any component in that layout.
-            for (_, metadata) in pass.0.values().filter(|(_, metadata)| metadata.is_dir()) {
-                let mode = metadata.mode();
-                if ![0, uid].contains(&metadata.uid())
-                    || (mode & 0o022 != 0 && !(metadata.uid() == 0 && mode & 0o1000 != 0))
-                {
-                    return Err(refusal());
-                }
-            }
-        }
         if let Some(build) = &settings.delegated_build {
             if !pass.open(&build.activity, false)?
                 || paths.iter().any(|other| {
@@ -334,16 +315,17 @@ impl Settings {
                     return Err(refusal());
                 }
             }
-            for root in ordinary {
-                pass.ordinary_disjoint(root, &[&build.activity])?;
-            }
+        }
+        if expected.is_some() || !ordinary.is_empty() {
+            pass.stable_ancestors(uid)?;
         }
         let stamp = pass.stamp(&data);
         if expected.is_some_and(|expected| expected != stamp) {
             return Err(refusal());
         }
-        for root in ordinary {
-            pass.ordinary_disjoint(root, &paths)?;
+        if !ordinary.is_empty() {
+            OrdinaryRoots::observe(ordinary.iter().copied())?
+                .disjoint(&pass, paths.into_iter().chain(settings.build_activity()))?;
         }
         Ok((settings, stamp, pass))
     }
@@ -362,14 +344,61 @@ impl Settings {
             }
     }
 
+    fn launch_matches(&self, gid: u32, intent: Intent) -> bool {
+        self.daemon_gid == gid && self.compatible(intent)
+    }
+
+    fn build_activity(&self) -> Option<&Path> {
+        self.delegated_build
+            .as_ref()
+            .map(|build| build.activity.as_path())
+    }
+
+    fn installed(
+        path: &Path,
+        intent: Intent,
+        uid: u32,
+        gid: u32,
+        ordinary: &OrdinaryRoots,
+    ) -> anyhow::Result<(Self, ConfigStamp)> {
+        let (settings, stamp, pass) = Self::vetted_layout(path, None, uid, &[], None)?;
+        if !settings.launch_matches(gid, intent)
+            || pass.0[path].1.mode() & 0o7777 != 0o600
+            || !install::Access::worker(uid, gid).permits(&pass, &settings, path)
+        {
+            return Err(refusal());
+        }
+        pass.stable_ancestors(uid)?;
+        ordinary.disjoint(
+            &pass,
+            [
+                path,
+                &settings.workspace,
+                &settings.state,
+                &settings.credentials,
+                &settings.wrap,
+                &settings.custody,
+                &settings.history,
+                settings.owner_socket.parent().ok_or_else(refusal)?,
+            ]
+            .into_iter()
+            .chain(settings.build_activity()),
+        )?;
+        Ok((settings, stamp))
+    }
+
     fn checked(
         path: &Path,
         intent: Intent,
-        expected: Option<ConfigStamp>,
+        ordinary: Option<&OrdinaryRoots>,
     ) -> anyhow::Result<Checked> {
         // SAFETY: these identity getters take no pointers.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-        let (settings, stamp) = Self::vetted(path, uid, &[], expected)?;
+        let (settings, stamp) = if let Some(ordinary) = ordinary {
+            Self::installed(path, intent, uid, gid, ordinary)?
+        } else {
+            Self::vetted(path, uid, &[], None)?
+        };
         if settings.daemon_gid != gid {
             return Err(refusal());
         }
@@ -1268,6 +1297,7 @@ fn inherited_listeners(intent: Intent) -> Result<InheritedListeners, ()> {
     })
 }
 const READY: u8 = b'R';
+const CONFIG_REFUSED: u8 = b'B';
 const FAILED: u8 = b'F';
 const UNJOINED: u8 = b'U';
 const STOP: u8 = b'S';
@@ -1299,30 +1329,38 @@ fn worker_control() -> Result<tokio::net::UnixStream, ()> {
     Ok(stream)
 }
 
+async fn startup_settings(
+    path: &Path,
+    intent: Intent,
+    parent: Option<&mut tokio::net::UnixStream>,
+) -> Result<Checked, ()> {
+    use tokio::io::AsyncWriteExt;
+    let Some(parent) = parent else {
+        return Settings::checked(path, intent, None).map_err(|_| ());
+    };
+    let ordinary = OrdinaryRoots::receive(parent).await?;
+    match Settings::checked(path, intent, Some(&ordinary)) {
+        Ok(checked) => Ok(checked),
+        Err(_) => {
+            let _ = parent.write_u8(CONFIG_REFUSED).await;
+            Err(())
+        }
+    }
+}
+
 async fn process(
     path: &Path,
     intent: Intent,
     worker: bool,
     inherited: Option<InheritedListeners>,
 ) -> Result<(), LifecycleFailure> {
-    use tokio::io::AsyncReadExt;
-
     let fence = Arc::new(Admission::with_listeners(inherited));
     let stop = fence.signal();
     let signals = super::unix::Signals::install().map_err(|_| ())?;
     let saw_signal = Shutdown::default();
     let forwarding = tokio::spawn(signals.forward(saw_signal.clone()));
     let mut parent = worker.then(worker_control).transpose()?;
-    let mut expected = None;
-    if let Some(stream) = &mut parent {
-        let mut stamp = ConfigStamp([0; 32]);
-        tokio::time::timeout(CLOSE, stream.read_exact(&mut stamp.0))
-            .await
-            .map_err(|_| ())?
-            .map_err(|_| ())?;
-        expected = Some(stamp);
-    }
-    let mut checked = Settings::checked(path, intent, expected).map_err(|_| ())?;
+    let mut checked = startup_settings(path, intent, parent.as_mut()).await?;
     let build_uid = checked.roles.build;
     let (executor, broker) = match checked.executor_socket.take() {
         Some(socket) if checked.delegated_build.is_some() => {
@@ -1591,13 +1629,6 @@ pub(super) async fn broker_refusal_close_control(
     .unwrap();
 }
 
-/// A vetted installation fits a launch only with the same daemon group and a
-/// compatible role and intent; `Settings::checked` repeats both in the worker.
-fn launch_matches(settings: &Settings, launch: &ServiceLaunch) -> bool {
-    settings.daemon_gid == launch.daemon_gid
-        && Intent::parse(&launch.intent).is_some_and(|intent| settings.compatible(intent))
-}
-
 #[derive(Clone, Copy)]
 enum WorkerIdentity {
     Dedicated(u32, u32),
@@ -1635,6 +1666,7 @@ impl WorkerIdentity {
 pub(super) struct Child {
     process: std::process::Child,
     control: tokio::net::UnixStream,
+    startup: Option<Vec<u8>>,
     stopping: bool,
     joined: bool,
     reaped: Option<std::process::ExitStatus>,
@@ -1647,7 +1679,8 @@ impl Child {
         service: &super::config::ServiceConfig,
     ) -> Result<Self, super::ExitCode> {
         use super::ExitCode;
-        let stamp = Self::qualify(launch, layout, service)?;
+        let ordinary = Self::qualify_parent(launch, layout, service)?;
+        let startup = ordinary.encode().map_err(|_| ExitCode::Config)?;
         let mut command =
             std::process::Command::new(std::env::current_exe().map_err(|_| ExitCode::Layout)?);
         command
@@ -1658,25 +1691,36 @@ impl Child {
         Self::spawn_worker(
             command,
             WorkerIdentity::Dedicated(launch.daemon_uid, launch.daemon_gid),
-            Some(stamp),
+            Some(startup),
         )
     }
 
-    /// Owner `service configure` runs the exact start-time checks before it
-    /// writes a `cluster` launch setting.
+    /// Owner configure can still read the private layout under the owner's
+    /// credentials. Use the worker's checks before writing the launch setting.
     pub(super) fn preflight(
         launch: &ServiceLaunch,
         layout: &super::layout::Layout,
         service: &super::config::ServiceConfig,
     ) -> Result<(), super::ExitCode> {
-        Self::qualify(launch, layout, service).map(|_| ())
+        use super::ExitCode;
+        let ordinary = Self::qualify_parent(launch, layout, service)?;
+        let intent = Intent::parse(&launch.intent).ok_or(ExitCode::Config)?;
+        Settings::installed(
+            &launch.config,
+            intent,
+            launch.daemon_uid,
+            launch.daemon_gid,
+            &ordinary,
+        )
+        .map_err(|_| ExitCode::Config)?;
+        Ok(())
     }
 
-    fn qualify(
+    fn qualify_parent(
         launch: &ServiceLaunch,
         layout: &super::layout::Layout,
         service: &super::config::ServiceConfig,
-    ) -> Result<ConfigStamp, super::ExitCode> {
+    ) -> Result<OrdinaryRoots, super::ExitCode> {
         use super::ExitCode;
         use super::config::{AccountKind, Resolver};
         if !launch.config.is_absolute()
@@ -1711,43 +1755,34 @@ impl Child {
             .collect::<Vec<_>>();
         ordinary.push(layout.binary().parent().ok_or(ExitCode::Layout)?);
         ordinary.push(layout.endpoint().parent().ok_or(ExitCode::Layout)?);
-        ordinary.push(Path::new(service.workspace()));
-        let (settings, stamp, pass) =
-            Settings::vetted_layout(&launch.config, None, launch.daemon_uid, &ordinary, None)
-                .map_err(|_| ExitCode::Config)?;
-        // The root parent opens what the worker may not: require the worker's
-        // own search access (primary GID only, no extended ACLs).
-        if !launch_matches(&settings, launch)
-            || !install::Access::worker(launch.daemon_uid, launch.daemon_gid).permits(
-                &pass,
-                &settings,
-                &launch.config,
-            )
-        {
+        let mut ordinary = OrdinaryRoots::observe(ordinary).map_err(|_| ExitCode::Config)?;
+        let uid = service
+            .build_identity()
+            .parse()
+            .map_err(|_| ExitCode::Config)?;
+        let gid = service.build_gid().ok_or(ExitCode::Config)?;
+        if [uid, gid].iter().any(|id| *id == 0 || *id == u32::MAX) {
             return Err(ExitCode::Config);
         }
-        Ok(stamp)
+        ordinary
+            .add_workspace(Path::new(service.workspace()), uid, gid)
+            .map_err(|_| ExitCode::Config)?;
+        Ok(ordinary)
     }
 
     fn spawn_worker(
         mut command: std::process::Command,
         identity: WorkerIdentity,
-        stamp: Option<ConfigStamp>,
+        startup: Option<Vec<u8>>,
     ) -> Result<Self, super::ExitCode> {
         use super::ExitCode;
         use std::os::fd::AsRawFd;
         use std::{os::unix::process::CommandExt, process::Stdio};
-        let (mut parent, child) =
+        let (parent, child) =
             std::os::unix::net::UnixStream::pair().map_err(|_| ExitCode::Permissions)?;
         parent
             .set_nonblocking(true)
             .map_err(|_| ExitCode::Permissions)?;
-        if let Some(stamp) = stamp {
-            use std::io::Write;
-            parent
-                .write_all(&stamp.0)
-                .map_err(|_| ExitCode::Permissions)?;
-        }
         let control =
             tokio::net::UnixStream::from_std(parent).map_err(|_| ExitCode::Permissions)?;
         command
@@ -1780,6 +1815,7 @@ impl Child {
         Ok(Self {
             process,
             control,
+            startup,
             stopping: false,
             joined: false,
             reaped: None,
@@ -1787,10 +1823,19 @@ impl Child {
     }
 
     pub(super) async fn wait_ready(&mut self) -> Result<(), super::ExitCode> {
-        use tokio::io::AsyncReadExt;
-        matches!(self.control.read_u8().await, Ok(READY))
-            .then_some(())
-            .ok_or(super::ExitCode::Endpoint)
+        use super::ExitCode;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Some(startup) = self.startup.take() {
+            self.control
+                .write_all(&startup)
+                .await
+                .map_err(|_| ExitCode::Endpoint)?;
+        }
+        match self.control.read_u8().await {
+            Ok(READY) => Ok(()),
+            Ok(CONFIG_REFUSED) => Err(ExitCode::Config),
+            _ => Err(ExitCode::Endpoint),
+        }
     }
 
     pub(super) async fn failed_or_exited(&mut self) -> Result<(), super::ExitCode> {

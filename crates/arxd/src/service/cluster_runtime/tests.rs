@@ -339,7 +339,7 @@ impl crate::service::Reporter for Silent {
     }
 }
 
-fn fixture_worker(selector: &str, cwd: &Path, stamp: Option<ConfigStamp>) -> Child {
+fn fixture_worker(selector: &str, cwd: &Path, startup: Option<Vec<u8>>) -> Child {
     // SAFETY: scalar identity getters take no pointers.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let identity = if uid == 0 {
@@ -351,7 +351,7 @@ fn fixture_worker(selector: &str, cwd: &Path, stamp: Option<ConfigStamp>) -> Chi
     command
         .current_dir(cwd)
         .args([selector, "--exact", "--ignored", "--nocapture"]);
-    Child::spawn_worker(command, identity, stamp).unwrap()
+    Child::spawn_worker(command, identity, startup).unwrap()
 }
 
 const REFUSAL_FIXTURE: &str = "service::cluster_runtime::tests::refused_worker_fixture";
@@ -441,8 +441,9 @@ fn private_fixture() -> (tempfile::TempDir, u32, PathBuf) {
             "workspace": path("workspace"), "state": path("state"),
             "credentials": path("credentials"), "wrap": path("wrap"),
             "custody": path("pki/custody"), "history": path("history"),
-            "owner_socket": path("control/owner"), "peer": "192.168.1.9:2000",
-            "enrollment": "192.168.1.9:2001", "owner_uid": 1, "daemon_uid": uid,
+            "owner_socket": path("control/owner"), "peer": "[fd00::9]:2000",
+            "enrollment": "[fd00::9]:2001", "issuer_peer": "[fd00::10]:2000",
+            "owner_uid": 1, "daemon_uid": uid,
             "daemon_gid": gid, "agent_uid": 3, "build_uid": 4, "owner_gid": gid,
         }))
         .unwrap(),
@@ -511,7 +512,8 @@ async fn worker_config_stamp_rejects_replaced_layout_ancestor() {
     let (root, uid, config) = private_fixture();
     let ordinary = root.path().join("absent-ordinary");
     let (_, stamp) = Settings::vetted(&config, uid, &[&ordinary], None).unwrap();
-    let check = |stamp| fixture_worker(CONFIG_FIXTURE, root.path(), Some(stamp));
+    let check =
+        |stamp: ConfigStamp| fixture_worker(CONFIG_FIXTURE, root.path(), Some(stamp.0.to_vec()));
     let mut original = check(stamp);
     assert!(original.wait_ready().await.is_ok());
     assert!(original.observe_reap().await);
@@ -531,4 +533,100 @@ async fn worker_config_stamp_rejects_replaced_layout_ancestor() {
     assert!(!replaced.observe_reap().await);
     assert_eq!(replaced.reaped.unwrap().code(), Some(42));
     assert!(!root.path().join("control/owner").exists());
+}
+
+const INSTALLED_FIXTURE: &str = "service::cluster_runtime::tests::installed_layout_worker_fixture";
+
+#[tokio::test]
+#[ignore = "spawned by the installed cluster startup test"]
+async fn installed_layout_worker_fixture() {
+    use tokio::io::AsyncWriteExt;
+
+    // SAFETY: spawn_worker transferred ownership of the fixed control FD.
+    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(CONTROL_FD) };
+    stream.set_nonblocking(true).unwrap();
+    let mut stream = tokio::net::UnixStream::from_std(stream).unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    let path = cwd.join("cluster.json");
+    if cwd.join("refuse-role").exists() {
+        // The production startup path sends the refusal before network or
+        // lifecycle work when handed a joiner config and founder intent.
+        assert!(
+            startup_settings(&path, Intent::CreateFounder, Some(&mut stream))
+                .await
+                .is_err()
+        );
+        std::process::exit(42);
+    }
+
+    let ordinary = OrdinaryRoots::receive(&mut stream).await.unwrap();
+    // SAFETY: scalar identity getters take no pointers.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    assert_ne!(uid, 0);
+    assert_eq!(
+        File::open(cwd.join("ordinary/state")).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let (settings, stamp) = Settings::installed(&path, Intent::Join, uid, gid, &ordinary).unwrap();
+    assert_eq!(settings.state, cwd.join("state"));
+    assert!(Settings::vetted(&path, uid, &[], Some(stamp)).is_ok());
+    stream.write_u8(READY).await.unwrap();
+}
+
+#[tokio::test]
+async fn installed_worker_checks_private_layout_with_only_ordinary_root_observations() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (cluster, _, config) = private_fixture();
+    let ordinary = cluster.path().join("ordinary");
+    let ordinary_root = ordinary.join("state");
+    std::fs::create_dir_all(&ordinary_root).unwrap();
+
+    // The parent observation remains possible even when it cannot read the
+    // cluster config. The separate worker phase uses the real 0600 layout.
+    let chmod =
+        |path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    chmod(&config, 0);
+    // SAFETY: the scalar identity getter takes no pointers.
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(
+            File::open(&config).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    let startup = OrdinaryRoots::observe([ordinary_root.as_path()])
+        .unwrap()
+        .encode()
+        .unwrap();
+    chmod(&config, 0o600);
+    // The worker cannot traverse this ordinary-service parent. It must use
+    // the observations on FD 3. When launched from root it also changes UID.
+    chmod(&ordinary, 0);
+    let mut worker = fixture_worker(INSTALLED_FIXTURE, cluster.path(), Some(startup.clone()));
+    let ready = worker.wait_ready().await;
+    chmod(&ordinary, 0o700);
+    assert_eq!(ready, Ok(()));
+    assert!(worker.observe_reap().await);
+
+    std::fs::write(cluster.path().join("refuse-role"), []).unwrap();
+    let mut worker = fixture_worker(INSTALLED_FIXTURE, cluster.path(), Some(startup));
+    assert_eq!(
+        worker.wait_ready().await,
+        Err(super::super::ExitCode::Config)
+    );
+    assert!(!worker.observe_reap().await);
+    assert_eq!(worker.reaped.unwrap().code(), Some(42));
+    assert!(!cluster.path().join("control/owner").exists());
+}
+
+#[tokio::test]
+async fn installed_startup_refuses_an_oversized_or_truncated_ordinary_frame() {
+    use tokio::io::AsyncWriteExt;
+
+    for bytes in [&u32::MAX.to_be_bytes()[..], &[0, 0, 0, 4, b'['][..]] {
+        let (mut parent, mut worker) = tokio::net::UnixStream::pair().unwrap();
+        parent.write_all(bytes).await.unwrap();
+        parent.shutdown().await.unwrap();
+        assert!(OrdinaryRoots::receive(&mut worker).await.is_err());
+    }
 }
