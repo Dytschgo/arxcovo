@@ -87,17 +87,20 @@ two machines is **unverified on real hardware**.
 
 Linux lookup is `service/native_unix.rs` `account`. It reads the protected
 local `/etc/passwd`, then requires NSS `getpwnam_r` to return the same UID
-and GID. UID below 1000, an empty shell, or a shell ending in `nologin` or
-`false` returns `Error::Identity`. UID 65534 is already below 1000, and this
-file has no separate 65534 test. Membership of GID 0, or of the numeric GID
-of the group `sudo` or `wheel`, sets `administrative` (`getgrouplist`, which
-includes the primary GID). A missing `wheel` group is not administrative.
-The complete command in Linux host step 6c maps that resolver error, and an
+and GID. The UID must be at least 1000. This function has no special
+exclusion for 65534. An empty shell, or a shell ending in `nologin` or
+`false`, is a separate `Error::Identity`. Membership of GID 0, or of the
+numeric GID of the group `sudo` or `wheel`, sets `administrative`
+(`getgrouplist`, which includes the primary GID) and is also separate from
+the UID floor. A missing `wheel` group is not administrative. The complete
+command in Linux host step 6c maps that resolver error, and an
 administrative `arxd-cluster` or build account, to `cluster-config-account`
-(`service/cluster_runtime/install.rs` `resolve`). `Roles::qualify` in
-`service/cluster_owner.rs` requires four distinct UIDs, none of them `0` or
-`4294967295`, the operator in the control group, and the agent and build
-accounts outside it. The control GID itself must not be `0` or `4294967295`.
+(`service/cluster_runtime/install.rs` `resolve`). `cluster_install.rs`
+`ids_valid` rejects a cluster UID or GID of `0` or `4294967295`
+(`u32::MAX`). `Roles::qualify` in `service/cluster_owner.rs` requires four
+distinct UIDs under that same rule, the operator in the control group, and
+the agent and build accounts outside it. The control GID itself must not be
+`0` or `4294967295`.
 
 `config.rs` `from_request` resolves the build account, the client account,
 and, only when the cluster options are present, `arxd-cluster`. It does not
@@ -109,9 +112,11 @@ macOS lookup is `service/native_macos.rs` `observe` and
 `service/native_macos_policy.rs` `classify`. The record must be a local
 OpenDirectory user (`AppleMetaNodeLocation` `/Local/Default`, no
 `OriginalNodeName`), with a 36-character `GeneratedUID` that is not all
-zeros, UID in the range 501 up to but not including 2147483647 except UID
-65534, primary GID other than 0, and shell exactly `/bin/zsh`, `/bin/bash`,
-`/bin/sh`, `/bin/ksh`, `/bin/csh`, or `/bin/tcsh`. `administrative` is
+zeros, UID in the range 501 up to but not including 2147483647, and an
+explicit rejection of UID 65534 (`classify`). That 65534 rejection is
+macOS-only. The primary GID is other than 0, and the shell is exactly
+`/bin/zsh`, `/bin/bash`, `/bin/sh`, `/bin/ksh`, `/bin/csh`, or `/bin/tcsh`.
+`administrative` is
 membership of the group at GID 80, which must be named `admin`.
 
 #### Linux
@@ -154,25 +159,38 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
 
 **`arxd-cluster` primary GID matches the installation file.**
 
-- Command: `id -g arxd-cluster`, `id -gn arxd-cluster`, and
-  `getent group arxd-cluster`
+- Command, before the installation file exists: `id -g arxd-cluster`,
+  `id -gn arxd-cluster`, and `getent group arxd-cluster`. After
+  `/etc/arxcovo-cluster/cluster.json` exists, also read only the stored
+  number:
+
+  ```sh
+  id -g arxd-cluster
+  sudo python3 -I -B -c "import json; print(json.load(open('/etc/arxcovo-cluster/cluster.json'))['daemon_gid'])"
+  ```
+
+  When `jq` is installed, the same stored field is
+  `sudo jq -r '.daemon_gid' /etc/arxcovo-cluster/cluster.json`. Either
+  command prints that one number. Do not print or paste the rest of the
+  file.
 - Expected: step 6a uses `useradd --user-group`, so `id -gn` prints
   `arxd-cluster` and `id -g` equals field 3 of `getent group arxd-cluster`
   and field 4 of the files passwd line. That name is the runbook convention.
+  Once the file exists, `id -g arxd-cluster` equals the stored `daemon_gid`.
   The service worker keeps this primary GID and clears supplementary groups
   (`cluster_runtime.rs` `Child::spawn`, ADR 0047).
 - If wrong: primary GID 0 is administrative, so the complete step 6c command
-  prints `arxd: cluster-config-account` (exit 3). After the installation
-  file exists, a changed primary GID fails `Settings::installed`
+  prints `arxd: cluster-config-account` (exit 3). A live primary GID that
+  differs from the stored `daemon_gid` fails `Settings::installed`
   `launch_matches` (`self.daemon_gid == gid`). `Child::preflight` maps that
   refusal to exit code `Config`, and the complete step 6d configure command
   prints `arxd: service-config` (exit 3). `qualify_parent` compares the live
   account GID with the GID being written; those two match at that moment.
-  The file comparison is what rejects the later change. A non-admin primary
-  group whose numeric GID still matches the GID recorded in the installation
-  file is not rejected by group name. Private-directory GID is not required
-  to equal the daemon primary GID (`vetted_layout` checks the daemon UID and
-  mode `0700` only).
+  The stored field is what rejects the later change. A non-admin primary
+  group whose numeric GID still equals the stored `daemon_gid` is not
+  rejected by group name. Private-directory GID is not required to equal
+  the daemon primary GID (`vetted_layout` checks the daemon UID and mode
+  `0700` only).
 
 **`arxd-operator` holds the `arxd-control` GID; the build account and the agent do not.**
 
@@ -209,10 +227,15 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
   (`packaging/linux/50-arxcovo-standard-rights.conf`, ADR 0009), which hides
   `/home` from the service and from build children.
 - If wrong: home placement under `/home` has no owner-CLI token. A build
-  workspace that overlaps a service root makes the complete step 5 command
-  print `arxd: service-workspace` (exit 3). `config.rs` `validate_inventory`
+  workspace that overlaps a Linux layout path, including the endpoint
+  socket `/run/arxcovo/arxd.sock`, makes the complete step 5 command print
+  `arxd: service-workspace` (exit 3). `config.rs` `validate_inventory`
   returns `Error::Workspace` when `layout.workspace_disjoint` fails, and
-  that return happens before `execution_preflight`.
+  that return happens before `execution_preflight`. The endpoint-parent
+  check inside `workspace_disjoint` is macOS-only, so a workspace elsewhere
+  under `/run/arxcovo` does not fail this rule only for using that
+  directory. Item 2 states the separate installed-cluster check of
+  `/run/arxcovo` itself.
 
 **Effective sudo policy for the build account and `arxd-cluster`.**
 
@@ -397,63 +420,121 @@ complete step 6c command. Step 6d repeats the daemon search through
 - If wrong: `arxd: cluster-config-layout` (exit 3) from the complete step
   6c command.
 
-**Disjoint canonical paths and device/inode identity.**
+**Disjoint paths and device/inode identity.**
 
-Compare every selected cluster leaf, the control directory, and the config
-parent with the ordinary service roots and the build workspace. Stat the
-cluster paths in one command so a missing ordinary root cannot hide them.
-Before `service install`, a missing ordinary root (`No such file or
-directory` for `/etc/arxcovo`, `/var/lib/arxcovo`, `/run/arxcovo`, or
-`/usr/local/libexec/arxcovo`) is acceptable.
+`pki/custody` is nested under `pki` on purpose. `pki` is the custody parent.
+`vetted_layout` checks that parent's UID and mode `0700` on its own. It is
+not a peer of the custody directory in the no-overlap set.
+
+The peer set is the installation file
+`/etc/arxcovo-cluster/cluster.json`, the six private leaves `workspace`,
+`state`, `credentials`, `wrap`, `pki/custody`, and `history`, and the
+owner-socket parent `control`. `cluster_install::check` compares those
+spellings, and nothing else, before it looks at the filesystem.
+`Settings::vetted_layout` then requires the installation file to be a
+file, the six leaves and `control` to be directories, and every one of
+those objects to have its own device/inode. `OrdinaryRoots::disjoint`
+compares that protected set with the ordinary service roots
+`/etc/arxcovo`, `/var/lib/arxcovo`,
+`/run/arxcovo`, and `/usr/local/libexec/arxcovo`, including each root's
+ancestors. The same device/inode on a genuine shared ancestor (`/`,
+`/etc`, `/var`, `/var/lib`) is allowed when both walks saw that same
+object. A cluster leaf whose object is in an ordinary prefix is refused.
+An ordinary root that exists is refused when its own object equals a
+protected path or one of that path's ancestors: that is an ordinary
+endpoint aliasing a protected cluster component. Step 6c does
+not observe `/var/lib/arxcovo-build/work`. `publish` leaves that workspace
+for step 6d.
+
+Stat the leaves, the installation file, the custody parent, and the
+ordinary prefixes separately, so one missing path cannot hide the others.
+Before `service install`, `No such file or directory` for an ordinary root
+is acceptable. Before step 6c, the same message for `cluster.json` is
+acceptable.
 
 - Command (admin):
 
   ```sh
   sudo readlink -f \
-    /var/lib/arxcovo-cluster/workspace /var/lib/arxcovo-cluster/state \
-    /var/lib/arxcovo-cluster/credentials /var/lib/arxcovo-cluster/wrap \
-    /var/lib/arxcovo-cluster/history /var/lib/arxcovo-cluster/pki \
-    /var/lib/arxcovo-cluster/pki/custody /var/lib/arxcovo-cluster/control \
-    /etc/arxcovo-cluster
+    /var/lib/arxcovo-cluster/workspace \
+    /var/lib/arxcovo-cluster/state \
+    /var/lib/arxcovo-cluster/credentials \
+    /var/lib/arxcovo-cluster/wrap \
+    /var/lib/arxcovo-cluster/pki/custody \
+    /var/lib/arxcovo-cluster/history \
+    /var/lib/arxcovo-cluster/control
   sudo stat -c '%d:%i %n' \
-    /var/lib/arxcovo-cluster/workspace /var/lib/arxcovo-cluster/state \
-    /var/lib/arxcovo-cluster/credentials /var/lib/arxcovo-cluster/wrap \
-    /var/lib/arxcovo-cluster/history /var/lib/arxcovo-cluster/pki \
-    /var/lib/arxcovo-cluster/pki/custody /var/lib/arxcovo-cluster/control \
-    /etc/arxcovo-cluster
+    /var/lib/arxcovo-cluster/workspace \
+    /var/lib/arxcovo-cluster/state \
+    /var/lib/arxcovo-cluster/credentials \
+    /var/lib/arxcovo-cluster/wrap \
+    /var/lib/arxcovo-cluster/pki/custody \
+    /var/lib/arxcovo-cluster/history \
+    /var/lib/arxcovo-cluster/control
+  sudo readlink -f /etc/arxcovo-cluster/cluster.json
+  sudo stat -c '%d:%i %n' /etc/arxcovo-cluster/cluster.json
+  sudo stat -c '%a %u %d:%i %n' /var/lib/arxcovo-cluster/pki
   sudo stat -c '%d:%i %n' \
-    /etc/arxcovo /var/lib/arxcovo /run/arxcovo /usr/local/libexec/arxcovo \
-    /var/lib/arxcovo-build/work
+    / /etc /etc/arxcovo-cluster \
+    /var /var/lib /var/lib/arxcovo-cluster /var/lib/arxcovo-cluster/pki \
+    /etc/arxcovo /var/lib/arxcovo \
+    /run /run/arxcovo \
+    /usr /usr/local /usr/local/libexec /usr/local/libexec/arxcovo
   ```
 
-- Expected: each `readlink -f` line is the same path that was passed. A
-  different line means a symlink is in the chain; the loader opens with
-  `O_NOFOLLOW` and refuses it. Every cluster `device:inode` is unique. None
-  of those pairs equals an ordinary root that exists, or
-  `/var/lib/arxcovo-build/work`. No path is the same as another or a
-  directory under another (`cluster_install::overlaps` and
-  `cluster_runtime.rs` `overlaps` are component-wise, so
-  `/var/lib/arxcovo-cluster` does not overlap `/var/lib/arxcovo`). `/home`
-  is not one of these paths.
-- If wrong: overlap or a shared device/inode among the cluster paths, or
-  with an ordinary service root, prints `arxd: cluster-config-layout`
-  (exit 3) from the complete step 6c command. The same overlap inside
-  `Settings::installed` prints `arxd: service-config` (exit 3) from the
-  complete step 6d command. A build workspace that overlaps
-  `/etc/arxcovo`, `/var/lib/arxcovo`, `/usr/local/libexec/arxcovo`, or
-  `/run/arxcovo` prints `arxd: service-workspace` (exit 3) from
-  `validate_inventory`, as in item 1.
+- Expected: each `readlink -f` line for a path that exists is that same
+  path. A different line means a symlink is in the chain; the loader opens
+  with `O_NOFOLLOW` and refuses it. The seven leaf `device:inode` values
+  are unique, and none of those paths is the same as another or a directory
+  under another. `pki/custody` staying under `pki` is the prepared layout,
+  not an overlap. After `cluster.json` exists, its `device:inode` differs
+  from every leaf and from `control`. `pki` prints mode `700` and the
+  daemon UID. `/`, `/etc`, `/var`, and `/var/lib` may show the same
+  `device:inode` on the cluster prefix and on an ordinary prefix. No leaf
+  `device:inode` equals a component of `/etc/arxcovo`, `/var/lib/arxcovo`,
+  `/run/arxcovo`, `/usr/local/libexec/arxcovo`, or the ancestors of those
+  roots. No existing ordinary root's own `device:inode` equals a protected
+  path or one of that path's ancestors, including `pki` and the
+  installation file. `/var/lib/arxcovo-cluster` does not overlap
+  `/var/lib/arxcovo`: both
+  `cluster_install::overlaps` and `cluster_runtime.rs` `overlaps` are
+  component-wise. `/home` is not one of these paths.
+- If wrong: a lexical overlap among the installation file, the six private
+  leaves, and `control`, as those paths are spelled in the step 6c command,
+  prints `arxd: cluster-config-argument` (exit 3) from `cluster_install::check`,
+  before any filesystem check. A symlink, two leaves with one device/inode,
+  a cluster leaf that aliases an ordinary prefix component, an existing
+  ordinary root whose object equals a protected path or ancestor, or a
+  shared ancestor whose device/inode differs between the cluster walk and
+  the ordinary walk, prints `arxd: cluster-config-layout` (exit 3) from `vetted_layout`
+  and `OrdinaryRoots::disjoint`. Step 6c does not observe the build workspace.
+  Step 6d adds `/var/lib/arxcovo-build/work` in `Child::qualify_parent` and
+  compares it in `Settings::installed`; that failure prints
+  `arxd: service-config` (exit 3). A build workspace that overlaps
+  `/etc/arxcovo`, `/var/lib/arxcovo`, `/usr/local/libexec/arxcovo`, or the
+  endpoint socket `/run/arxcovo/arxd.sock` prints `arxd: service-workspace`
+  (exit 3) from `validate_inventory`. `workspace_disjoint` checks that
+  socket path on Linux. Its endpoint-parent check is macOS-only, so a
+  workspace elsewhere under `/run/arxcovo` does not fail the lexical rule
+  only for sitting in that directory. The installed-cluster comparison
+  observes the endpoint parent `/run/arxcovo` as an ordinary root, which is
+  the `cluster-config-layout` / `service-config` check above.
 
 #### Mac mini service directories
 
 `layout.rs` private directories, checked as `Policy::PrivateDirectory`, are
 `/Library/Application Support/Arxcovo/config`,
 `/Library/Application Support/Arxcovo/state`, and `/Library/Logs/Arxcovo`.
-`owner_plan.rs` `guards` verifies them with `required: false`, and verifies
-an existing `/Library/Application Support/Arxcovo/run` as
-`Policy::EndpointDirectory` (`0755`, also `required: false`). Absence of
-those four directories before the service creates them is acceptable. The
-`Application Support/Arxcovo` directory and `libexec` are ancestors.
+`owner_plan.rs` `guards` verifies them with `required: false` before
+`service install` creates them, and verifies an existing
+`/Library/Application Support/Arxcovo/run` as `Policy::EndpointDirectory`
+(`0755`, also `required: false`). A missing config, state, log, or `run`
+directory is acceptable at that install guard. `service start` then runs
+`owner_unix.rs` `Fs::preflight` before `Expect::Installed`. Preflight
+verifies config, state, and `/Library/Logs/Arxcovo` with `required: true`.
+A missing one of those three prints `arxd: service-layout` (exit 7). `run`
+stays optional. The `Application Support/Arxcovo` directory and `libexec`
+are ancestors.
 
 `check_unix_ancestor` accepts a macOS ancestor with UID 0, a mode whose
 `mode & 07022` is 0, and any GID, including a nonzero GID. `0755 root:wheel`
@@ -465,26 +546,48 @@ directory that exists must be mode exactly `0700`, UID 0, and GID 0
 `0755` with the same owner. `Fs::ancestor` and `check` also reject an ACL on
 the opened directory.
 
-- Command: `stat -f '%Lp %u:%g %HT'` and `ls -lde` for
-  `"/Library/Application Support/Arxcovo"`,
-  `"/Library/Application Support/Arxcovo/libexec"`,
-  `"/Library/Application Support/Arxcovo/config"`,
-  `"/Library/Application Support/Arxcovo/state"`,
-  `"/Library/Logs/Arxcovo"`, and
-  `"/Library/Application Support/Arxcovo/run"`
+- Command:
+
+  ```sh
+  stat -f '%Lp %u:%g %HT' \
+    "/Library/Application Support/Arxcovo" \
+    "/Library/Application Support/Arxcovo/libexec"
+  ls -lde \
+    "/Library/Application Support/Arxcovo" \
+    "/Library/Application Support/Arxcovo/libexec"
+  stat -f '%Lp %u:%g %HT' \
+    "/Library/Application Support/Arxcovo/config"
+  stat -f '%Lp %u:%g %HT' \
+    "/Library/Application Support/Arxcovo/state"
+  stat -f '%Lp %u:%g %HT' \
+    "/Library/Logs/Arxcovo"
+  stat -f '%Lp %u:%g %HT' \
+    "/Library/Application Support/Arxcovo/run"
+  ls -lde \
+    "/Library/Application Support/Arxcovo/config" \
+    "/Library/Application Support/Arxcovo/state" \
+    "/Library/Logs/Arxcovo" \
+    "/Library/Application Support/Arxcovo/run"
+  ```
+
 - Expected: each ancestor `stat` line is `755 0:<gid> Directory`. Mac mini
   step 2 installs `755 0:0 Directory` (`wheel` is GID 0). A nonzero `<gid>`
   still passes `check_unix_ancestor` when the UID is 0 and `mode & 07022` is
   0. Each ancestor `ls -lde` line is one directory, with no extra ACL line.
-  `config`, `state`, and `/Library/Logs/Arxcovo`, when present, print
-  `700 0:0 Directory`. `run`, when present, prints `755 0:0 Directory`. A
-  missing `config`, `state`, log, or `run` directory before it is created is
-  the prepared early state.
-- If wrong: a missing required ancestor of the binary prints
-  `arxd: service-layout` (exit 7) from `Fs::verify` (`required: true` on the
-  binary). An ancestor or a present directory that fails the mode, owner, or
-  ACL check prints `arxd: service-permissions` (exit 4). The fixed binary
-  path in item 4 is what runs those checks.
+  Before `service install` provisions them, `config`, `state`,
+  `/Library/Logs/Arxcovo`, and `run` may be absent (`No such file or
+  directory` from that path's own `stat`). The install guard allows that.
+  When `config`, `state`, and the log directory exist, each prints
+  `700 0:0 Directory`. When `run` exists, it prints `755 0:0 Directory`.
+  Each present `ls -lde` line is one directory, with no extra ACL line.
+- If wrong: at `service install`, a missing private directory is not the
+  failure. At `service start`, a missing `config`, `state`, or
+  `/Library/Logs/Arxcovo` prints `arxd: service-layout` (exit 7) from
+  `Fs::preflight`, and that return happens before `Expect::Installed`. An
+  ancestor or a present directory that fails the mode, owner, or ACL check
+  prints `arxd: service-permissions` (exit 4). A symlink open
+  (`O_NOFOLLOW`) is the same permissions token. The fixed binary path in
+  item 4 is what runs those checks.
 
 ### 3. systemd version and unit or drop-in presence (Linux)
 
@@ -498,19 +601,20 @@ keeps that capability set for the installed cluster worker:
 
 `arxd` does not parse `systemctl --version`. Its manager query is
 `systemctl show --property=LoadState,ActiveState,FragmentPath,DropInPaths arxd.service`
-(`owner_query.rs` `SYSTEMD_QUERY`). `owner_query::systemd` requires all four
-fields. `LoadState` must be `loaded` or `not-found`; any other load state,
-including an unrecognized value, is `Query::Unknown`. `ActiveState`
-`active` and `reloading` are `running`, `activating` is `starting`,
-`deactivating` is `stopping`, `inactive` is `stopped`, and `failed` is
-`failed`. Any other active state is `Unknown`. An empty `DropInPaths` is
-accepted. A non-empty fragment must be `/etc/systemd/system/arxd.service`,
-and a non-empty drop-in must be
-`/etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf`.
-`masked`, or any other non-empty fragment or drop-in path, is
-`Query::Foreign`. `not-found` with both paths empty and `inactive` is
-`Query::Absent`. `loaded` with the exact fragment is `Query::Ours` for that
-active state, even when `DropInPaths` is empty.
+(`owner_query.rs` `SYSTEMD_QUERY`). `owner_query::systemd` evaluates in this
+order. All four fields must be present; a missing field is `Query::Unknown`.
+`ActiveState` is next: `active` and `reloading` are `running`, `activating`
+is `starting`, `deactivating` is `stopping`, `inactive` is `stopped`, and
+`failed` is `failed`. Any other active state is `Unknown` and stops there,
+including when `LoadState` is `masked`. Only after a recognized active state
+does `LoadState=masked` become `Query::Foreign`. A load state other than
+`loaded`, `not-found`, or `masked` is then `Unknown`. An empty `DropInPaths`
+is accepted. A non-empty fragment must be
+`/etc/systemd/system/arxd.service`, and a non-empty drop-in must be
+`/etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf`. Any
+other non-empty path is `Query::Foreign`. `not-found` with both paths empty
+and `inactive` is `Query::Absent`. `loaded` with the exact fragment is
+`Query::Ours` for that active state, even when `DropInPaths` is empty.
 
 Unix `service status` runs only from the fixed installed executable, including
 before the unit exists. `owner_unix.rs` `Manager::new` requires
@@ -524,13 +628,16 @@ path prints `arxd: service-layout` (exit 7) before the manager query.
 
 - Command: `systemctl --version`
 - Expected: the first line reports systemd 254 or a newer release.
-- If wrong: there is no token from the version command itself. Unrecognized
-  manager output, a `LoadState` other than `loaded` or `not-found`, or an
-  `ActiveState` outside the six values above makes
-  `sudo /usr/local/libexec/arxcovo/arxd service status` print
-  `arxd: service-manager` (exit 1). `masked`, or a non-empty fragment or
-  drop-in path other than the two paths above, prints
-  `arxd: service-foreign-registration` (exit 1).
+- If wrong: there is no token from the version command itself. Missing
+  fields, unrecognized manager output, or an `ActiveState` outside the six
+  values above makes `sudo /usr/local/libexec/arxcovo/arxd service status`
+  print `arxd: service-manager` (exit 1). That active-state result wins
+  even when `LoadState` is `masked`. With the four fields present and a
+  recognized active state, `LoadState=masked` prints
+  `arxd: service-foreign-registration` (exit 1), and so does a non-empty
+  fragment or drop-in path other than the two paths above. A load state
+  other than `loaded`, `not-found`, or `masked` prints
+  `arxd: service-manager` (exit 1).
 
 **Unit and drop-in files.**
 
@@ -579,10 +686,14 @@ path prints `arxd: service-layout` (exit 7) before the manager query.
   `stopping`, `stopped`, or `failed`. Unrecognized manager output prints
   `arxd: service-manager` (exit 1). An opened unit or drop-in that is
   different or unsafe prints `arxd: service-foreign-registration` (exit 1).
-  The complete `service start` command in Linux host step 5 requires the
-  primary registration (`owner_plan.rs` `Expect::Installed`). A missing unit,
-  or a Linux query that is still `Absent`, prints
-  `arxd: service-not-installed` (exit 1).
+  The complete `service start` command in Linux host step 5 runs
+  `Fs::preflight` before `Expect::Installed`. Preflight verifies the binary,
+  the private directories, the config file, and the state directory. A
+  missing config or state directory at that stage prints
+  `arxd: service-layout` (exit 7), and `service-not-installed` is not
+  reached. After preflight succeeds, `Expect::Installed` requires the
+  primary registration. A missing unit, or a Linux query that is still
+  `Absent`, then prints `arxd: service-not-installed` (exit 1).
 
 ### 4. launchd plist and binary layout (Mac mini)
 
@@ -616,14 +727,18 @@ machine.
   ACL line under it. `xattr -l` has no `arxd` token. A
   `com.apple.quarantine` line is not read by `arxd`; `native_macos.rs`
   `empty_acl` is the ACL check, which is what `ls -le` shows.
-- If wrong: `Policy::BinaryIntegrity` requires a regular file, link count 1,
-  UID 0, GID 0, mode with `mode & 07022 == 0`, and no ACL (`layout.rs`
-  `check_protection`, `owner_unix.rs` `check`). A missing binary or a missing
-  required ancestor prints `arxd: service-layout` (exit 7) from `Fs::verify`.
-  An opened binary that fails the protection check prints
-  `arxd: service-permissions` (exit 4). Ancestor modes and groups that still
-  pass `check_unix_ancestor` can differ from the `0755 root:wheel` example
-  in item 2. Clear a quarantine attribute only after you have inspected the
+- If wrong: a path that is not there cannot be launched. The shell reports
+  that absence, and that report has no `arxd` token. Once a process is
+  running, `Fs::verify` distinguishes the in-process cases. A required
+  object that is missing (`ENOENT`, including a missing required ancestor)
+  prints `arxd: service-layout` (exit 7). An open or symlink failure
+  (`O_NOFOLLOW`) prints `arxd: service-permissions` (exit 4). An opened
+  file that is not a regular file, has a link count other than 1, is not
+  UID 0 and GID 0, fails `mode & 07022 == 0`, or has an ACL prints
+  `arxd: service-permissions` (exit 4) (`layout.rs` `check_protection`,
+  `owner_unix.rs` `check`). Ancestor modes and groups that still pass
+  `check_unix_ancestor` can differ from the `0755 root:wheel` example in
+  item 2. Clear a quarantine attribute only after you have inspected the
   file, as the install step describes. Only this fixed path can run Unix
   `service status`: `Manager::new` requires `current_exe` to equal
   `layout.binary()` before it queries launchd. A copy elsewhere prints
@@ -647,7 +762,9 @@ machine.
 `cluster_install::endpoint` accepts a private IPv4 address, `100.64.0.0/10`,
 or an IPv6 unique-local address, so a Tailscale address can pass the shape
 check. An arbitrary `/32` is not evidence that the address is Tailscale.
-Identify the overlay address first, and do not record it.
+When Tailscale is installed on this host, identify the overlay address
+before comparing prefixes, and do not record it. A LAN-only joiner skips
+that lookup.
 
 `cluster_runtime.rs` `interfaces` keeps addresses on interfaces with `IFF_UP`
 and derives a prefix from the netmask. `install.rs` `reachable` requires
@@ -664,21 +781,34 @@ the kernel routing table and it does not dial the founder.
 Run this on the joiner. Keep the LAN address you will pass as `--peer`, and
 the founder's LAN address, on the machine.
 
-**Overlay address, then up-interface prefixes.**
+**Up-interface prefixes.**
 
-- Command: `tailscale ip -4`, then `ip -o addr show up`
-- Expected: `tailscale ip -4` prints the overlay address. In the `ip` list,
-  that same address is on an `UP` interface. When its prefix is `/32`, it
-  cannot contain a different founder address, so it is not the joiner
-  `--peer`. `--peer` is a different `UP` address whose prefix, such as
-  `/24`, contains the founder address. Do not write either address down in
-  chat, an issue, or a log.
+- Command: `ip -o addr show up`
+- Expected: the address you will pass as `--peer` is on an `UP` interface
+  whose prefix, such as `/24`, contains the founder address. Do not write
+  the address down in chat, an issue, or a log.
 - If wrong: the complete command in Linux host step 6c prints
   `arxd: cluster-config-address` (exit 3) from `reachable` when `--peer` is
   not an up-interface address, or when the founder address is outside that
   interface's prefix. An issuer equal to this host's `--peer` or
   `--enrollment` fails earlier, in `cluster_install::check`, and prints
   `arxd: cluster-config-argument` (exit 3).
+
+**Overlay address, only if Tailscale is installed.**
+
+- Command: `tailscale ip -4`, and only when the `tailscale` command is
+  installed on this host. Then compare that address with the `ip -o addr
+  show up` list above.
+- Expected on a prepared LAN-only host: the `tailscale` command is absent,
+  the daemon is stopped, or the command prints no overlay address. Skip the
+  overlay comparison. That result has no `arxd` token. When the command
+  does print an address, that address is on an `UP` interface in the `ip`
+  list. A `/32` prefix contains only its own address, so it is not the
+  joiner `--peer` for a founder that uses a different address. Do not
+  record the overlay address.
+- If wrong: choosing that `/32` as the joiner `--peer` is the
+  `cluster-config-address` failure in the previous row. An absent CLI, a
+  stopped daemon, or a missing overlay address is not that token.
 
 **Kernel route, operational only.**
 
