@@ -25,6 +25,31 @@ impl Drop for Pseudoconsole {
     }
 }
 
+/// The fixture child. Dropping it terminates the child if it still runs. It
+/// is declared after the pseudoconsole, so on every path, including a failed
+/// prompt wait, the child ends before `ClosePseudoConsole`.
+struct Child(OwnedHandle);
+
+impl Child {
+    fn terminate_if_running(&self) {
+        let handle = self.0.as_raw_handle();
+        // SAFETY: this fixture owns the live handle; only the isolated
+        // fixture child can be terminated here.
+        unsafe {
+            if WaitForSingleObject(handle, 0) == WAIT_TIMEOUT {
+                TerminateProcess(handle, 1);
+                WaitForSingleObject(handle, 10_000);
+            }
+        }
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.terminate_if_running();
+    }
+}
+
 struct ProcessAttributes {
     pointer: LPPROC_THREAD_ATTRIBUTE_LIST,
     _storage: Vec<usize>,
@@ -131,17 +156,16 @@ fn provision_with_console_input(state: &Path, input_bytes: &[u8]) -> (u32, Strin
         "\"{binary}\" dashboard-password --state-dir \"{}\"",
         state.display()
     );
-    let child = console.spawn(&wide(OsStr::new(binary)), &mut wide(OsStr::new(&command)));
+    let child = Child(console.spawn(&wide(OsStr::new(binary)), &mut wide(OsStr::new(&command))));
     prompt
         .recv_timeout(Duration::from_secs(10))
         .expect("arxd did not show the console password prompt");
     keys.write_all(input_bytes).unwrap();
     // Keep input open. EOF would unblock an implementation still waiting for LF.
     // SAFETY: the child handle is owned by this test and stays live through the wait.
-    let result = unsafe { WaitForSingleObject(child.as_raw_handle(), 10_000) };
+    let result = unsafe { WaitForSingleObject(child.0.as_raw_handle(), 10_000) };
     if result == WAIT_TIMEOUT {
-        // SAFETY: only the isolated fixture child can be terminated here.
-        unsafe { TerminateProcess(child.as_raw_handle(), 1) };
+        child.terminate_if_running();
     }
     drop(console);
     let captured = capture.join().unwrap();
@@ -151,7 +175,7 @@ fn provision_with_console_input(state: &Path, input_bytes: &[u8]) -> (u32, Strin
     );
     let mut status = 0;
     // SAFETY: the child handle is live and status has writable storage.
-    ok(unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut status) });
+    ok(unsafe { GetExitCodeProcess(child.0.as_raw_handle(), &mut status) });
     (status, String::from_utf8(captured).unwrap())
 }
 

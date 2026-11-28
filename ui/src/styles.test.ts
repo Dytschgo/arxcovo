@@ -51,8 +51,11 @@ function rules(): { selector: string; decls: Map<string, string> }[] {
   }));
 }
 const tokenOf = (value: string | undefined) => value?.match(/^var\(--([\w-]+)\)$/)?.[1];
+/** The rule whose selector is exactly `selector`, else the first grouped rule that lists it. */
 const rule = (selector: string) => {
-  const found = rules().find(r => r.selector.split(',').map(x => x.trim()).includes(selector));
+  const all = rules();
+  const found = all.find(r => r.selector === selector)
+    ?? all.find(r => r.selector.split(',').map(x => x.trim()).includes(selector));
   if (!found) throw new Error(`no rule for ${selector}`);
   return found.decls;
 };
@@ -161,6 +164,8 @@ describe('non-text contrast (3:1)', () => {
   });
 
   test('link underlines keep 3:1: they take the link ink, and any underline colour is an ink token', () => {
+    // The standalone `a` rule, not the earlier grouped `button, a` one.
+    expect(rule('a').get('color')).toBe('var(--ink)');
     expect(rule('a').has('text-decoration-color')).toBe(false);
     const inks = ['ink', 'ink2', 'ink3', 'ink4'];
     for (const r of rules()) {
