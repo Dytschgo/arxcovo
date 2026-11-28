@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import subprocess
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -461,7 +462,7 @@ class Review2Tests(unittest.TestCase):
         state, _ = P.run_bounded([exe, "-c", "import sys; sys.stderr.write('x'*5000)"], cap=1024, timeout=10)
         self.assertIn(state, ("overflow", "unavailable"))
         state, _ = P.run_bounded([exe, "-c", "import time; time.sleep(5)"], cap=1024, timeout=1)
-        self.assertEqual(state, "unavailable")
+        self.assertEqual(state, "timeout")
         state, _ = P.run_bounded([exe, "-c", "raise SystemExit(3)"], cap=1024, timeout=10)
         self.assertEqual(state, "unavailable")
         self.assertNotIn(".communicate(", (ROOT / "preflight-host-onboarding.py").read_text(encoding="utf-8").split("def run_bounded")[1].split("class RealProbe")[0].replace("Never uses\n    communicate()", "").replace("communicate() (which", ""))
@@ -537,7 +538,7 @@ class Review2Tests(unittest.TestCase):
     def test_real_reader_refuses_fifo_without_open(self):
         import tempfile
         probe = P.RealProbe()
-        with tempfile.TemporaryDirectory(dir="D:/Temp/arx-onboarding-preflight") as td:
+        with tempfile.TemporaryDirectory() as td:
             path = pathlib.Path(td) / "fifo"
             __import__("os").mkfifo(path)
             called = []
@@ -646,6 +647,307 @@ class JsonAndDryRunTests(unittest.TestCase):
         text = (ROOT / "preflight-host-onboarding.py").read_text(encoding="utf-8")
         self.assertNotIn('["sudo"', text)
         self.assertNotIn("launchctl print system", text)
+
+
+class Review3Tests(unittest.TestCase):
+    def test_no_ctypes_fstatfs_and_real_locality_adapter(self):
+        import os
+        import tempfile
+        source = (ROOT / "preflight-host-onboarding.py").read_text(encoding="utf-8")
+        self.assertNotIn("ctypes", source)
+        self.assertNotIn("fstatfs", source)
+        self.assertNotIn("D:/Temp", source)
+        self.assertNotIn("TemporaryDirectory(dir=", source)
+        probe = P.RealProbe()
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "regular"
+            path.write_bytes(b"locality")
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                live = probe.locality_for_fd(fd)
+                mounted = "36 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+                self.assertEqual(P.locality_from_mountinfo(8, 1, mounted), "local")
+                self.assertEqual(P.locality_from_mountinfo(8, 1, "36 1 8:1 / / rw - nfs server:/export rw\n"), "remote")
+                self.assertEqual(P.locality_from_mountinfo(8, 1, "36 1 8:1 / / rw - mystery /dev/x rw\n"), "unavailable")
+                self.assertEqual(P.fs_locality(fd, platform_name="darwin", mountinfo_text=mounted), "unavailable")
+                if hasattr(os, "major"):
+                    st = os.fstat(fd)
+                    major, minor = os.major(st.st_dev), os.minor(st.st_dev)
+                    matched = f"36 1 {major}:{minor} / / rw - ext4 /dev/sda1 rw\n"
+                    self.assertEqual(P.fs_locality(fd, platform_name="linux", mountinfo_text=matched), "local")
+            finally:
+                os.close(fd)
+        if sys.platform == "darwin":
+            self.assertEqual(live, "unavailable")
+        elif sys.platform.startswith("linux"):
+            self.assertEqual(live, "local")
+        else:
+            self.assertEqual(live, "unavailable")
+
+    def test_partial_read_error_is_not_ok(self):
+        class Stream:
+            def __init__(self, fd):
+                self.fd = fd
+                self.closed = False
+
+            def fileno(self):
+                return self.fd
+
+            def close(self):
+                self.closed = True
+
+        class Proc:
+            def __init__(self):
+                self.stdout = Stream(31)
+                self.stderr = Stream(32)
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self.returncode = -9
+
+        calls = {}
+
+        def fake_read(fd, _n):
+            calls[fd] = calls.get(fd, 0) + 1
+            if fd == 32:
+                return b""
+            if calls[fd] == 1:
+                return b"partial-secret"
+            raise OSError(5, "read failed")
+
+        orig = P.os.read
+        P.os.read = fake_read
+        try:
+            state, out = P._run_bounded_proc(Proc(), cap=1024, timeout=2)
+        finally:
+            P.os.read = orig
+        self.assertNotEqual(state, "ok")
+        self.assertEqual(out, b"")
+
+    def test_eof_after_deadline_returns_timeout_without_close(self):
+        import threading
+        import time
+        release = threading.Event()
+
+        class Stream:
+            def __init__(self, fd):
+                self.fd = fd
+                self.closed = False
+
+            def fileno(self):
+                return self.fd
+
+            def close(self):
+                self.closed = True
+
+        class Proc:
+            def __init__(self):
+                self.stdout = Stream(41)
+                self.stderr = Stream(42)
+                self.returncode = None
+                self.waits = 0
+
+            def wait(self, timeout=None):
+                self.waits += 1
+                if self.waits == 1:
+                    time.sleep(0.05)
+                    raise subprocess.TimeoutExpired("cmd", timeout or 0)
+                self.returncode = -9
+                return -9
+
+            def kill(self):
+                self.returncode = -9
+
+        def fake_read(_fd, _n):
+            release.wait(timeout=3)
+            return b""
+
+        orig = P.os.read
+        P.os.read = fake_read
+        proc = Proc()
+        started = time.monotonic()
+        try:
+            state, _out = P._run_bounded_proc(proc, cap=1024, timeout=0.2)
+        finally:
+            release.set()
+            P.os.read = orig
+        self.assertEqual(state, "timeout")
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertFalse(proc.stdout.closed)
+        self.assertFalse(proc.stderr.closed)
+
+    def test_linux_nss_sudo_gid_absent_from_group_file_fails(self):
+        class Nss:
+            pw_name, pw_uid, pw_gid = "arxcovo", 1001, 1001
+            pw_dir, pw_shell = "/var/lib/arxcovo-build", "/bin/sh"
+
+        passwd = "arxcovo:x:1001:1001::/var/lib/arxcovo-build:/bin/sh\n"
+        group = "arxcovo:x:1001:\n"  # sudo is not a member here
+        called = {}
+
+        def groups_of(name, gid):
+            called["getgrouplist"] = (name, gid)
+            return [1001, 27]
+
+        acct = P.linux_account_from_sources(
+            "arxcovo", passwd, group, nss=Nss(), getgrouplist_fn=groups_of,
+            resolve_gid=lambda name: 27 if name == "sudo" else None, protection="ok")
+        self.assertEqual(called["getgrouplist"][0], "arxcovo")
+        self.assertIn(27, acct["group_gids"])
+        self.assertNotIn("sudo", acct["groups"])
+        checked = P.check_account("arxcovo", acct, platform_name="linux", kind="build")
+        self.assertEqual(checked.status, P.FAIL, checked.detail)
+
+    def test_malformed_and_duplicate_passwd_rejected(self):
+        class Nss:
+            pw_name, pw_uid, pw_gid = "arxcovo", 1001, 1001
+            pw_dir, pw_shell = "/var/lib/arxcovo-build", "/bin/sh"
+
+        malformed = "arxcovo:x:1001:1001::/var/lib/arxcovo-build:/bin/sh\nnot-a-valid-line\n"
+        acct = P.linux_account_from_sources("arxcovo", malformed, "arxcovo:x:1001:\n", nss=Nss(),
+                                            getgrouplist_fn=lambda _n, _g: [1001], protection="ok")
+        checked = P.check_account("arxcovo", acct, platform_name="linux", kind="build")
+        self.assertEqual(checked.status, P.FAIL)
+        self.assertIn("malformed", checked.detail)
+        duplicate = ("arxcovo:x:1001:1001::/var/lib/arxcovo-build:/bin/sh\n"
+                     "other:x:1001:1002::/var/lib/other:/bin/sh\n")
+        acct2 = P.linux_account_from_sources("arxcovo", duplicate, "arxcovo:x:1001:\n", nss=Nss(),
+                                             getgrouplist_fn=lambda _n, _g: [1001], protection="ok")
+        checked2 = P.check_account("arxcovo", acct2, platform_name="linux", kind="build")
+        self.assertEqual(checked2.status, P.FAIL)
+        self.assertIn("duplicate", checked2.detail)
+
+    def test_macos_remote_original_node_name_rejected(self):
+        rec = {"RecordName": "arxcovo", "UniqueID": "502", "PrimaryGroupID": "20",
+               "UserShell": "/bin/zsh", "NFSHomeDirectory": "/Users/arxcovo",
+               "GeneratedUID": "12345678-1234-1234-1234-123456789abc",
+               "OriginalNode": "/LDAPv3/ignored-wrong-attribute",
+               "OriginalNodeName": "/LDAPv3/directory.example"}
+        acct = P.macos_account_from_record(rec, group_gids=[20], groups=["staff"], groups_known=True)
+        self.assertTrue(acct["remote_origin"])
+        checked = P.check_account("arxcovo", acct, platform_name="macos", kind="build")
+        self.assertEqual(checked.status, P.FAIL, checked.detail)
+        self.assertIn("remote", checked.detail)
+        local = dict(rec)
+        del local["OriginalNodeName"]
+        acct2 = P.macos_account_from_record(local, group_gids=[20], groups=["staff"], groups_known=True)
+        self.assertFalse(acct2["remote_origin"])
+        self.assertTrue(acct2["uuid_valid"])
+        self.assertEqual(P.check_account("arxcovo", acct2, platform_name="macos", kind="build").status, P.PASS)
+
+    def test_up_flag_ignores_operstate_down(self):
+        payload = json.dumps([
+            {"ifname": "eth0", "flags": ["BROADCAST", "MULTICAST", "UP"], "operstate": "DOWN",
+             "addr_info": [{"local": "10.200.0.10", "prefixlen": 24}]},
+            {"ifname": "eth1", "flags": ["BROADCAST", "MULTICAST"], "operstate": "UP",
+             "addr_info": [{"local": "10.200.0.99", "prefixlen": 24}]},
+        ])
+        parsed = P.parse_ip_json(payload)
+        self.assertEqual(P.peer_interfaces("10.200.0.10", parsed)[0][0]["up"], True)
+        self.assertEqual(P.peer_interfaces("10.200.0.99", parsed)[0], [])
+        text = ("2: eth0: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc state DOWN\n"
+                "    inet 10.200.0.10/24 scope global eth0\n"
+                "3: eth1: <BROADCAST,MULTICAST> mtu 1500 qdisc state UP\n"
+                "    inet 10.200.0.99/24 scope global eth1\n")
+        parsed_text = P.parse_ip_output(text)
+        self.assertTrue(P.peer_interfaces("10.200.0.10", parsed_text)[0])
+        self.assertEqual(P.peer_interfaces("10.200.0.99", parsed_text)[0], [])
+
+    def test_provisioned_cluster_layout_passes(self):
+        daemon_search, operator_search = P.cluster_search_targets("/var/lib/arxcovo-cluster/control")
+        self.assertNotIn(P.CLUSTER_CONFIG, daemon_search + operator_search)
+        self.assertEqual(P.config_parent_chain(), ["/", "/etc", "/etc/arxcovo-cluster"])
+        for root in P.SERVICE_ROOTS + ["/var/lib/arxcovo-build/work"]:
+            self.assertNotIn(root, daemon_search)
+            self.assertNotIn(root, operator_search)
+        workspace = "/var/lib/arxcovo-build/work"
+        extra = {
+            P.CLUSTER_CONFIG: finfo(mode=0o600, owner="arxd-cluster", group="arxd-cluster"),
+            "/etc/arxcovo": dinfo(0o700, "root", "root", dev=3, ino=30),
+            "/var/lib/arxcovo-build": dinfo(0o755, "root", "root", dev=3, ino=31),
+            workspace: dinfo(0o755, "arxcovo", "arxcovo", dev=3, ino=32),
+        }
+        probe, sock = self._review2_cluster(extra)
+        code, out = run(["--platform", "linux", "--mode", "cluster", "--client-account", "client1",
+                         "--owner-socket", sock, "--workspace", workspace], probe)
+        self.assertEqual(code, 0, out)
+        self.assertIn("cluster-config-file", out)
+        self.assertNotIn("is not a directory", out)
+
+    def _review2_cluster(self, files_extra):
+        files = {P.LINUX_BINARY: finfo(),
+                 P.CLUSTER_ETC: dinfo(0o755, "root", "root", dev=1, ino=1),
+                 P.CLUSTER_LIB: dinfo(0o755, "root", "root", dev=1, ino=2),
+                 f"{P.CLUSTER_LIB}/control": dinfo(0o2710, "arxd-cluster", "arxd-control", dev=1, ino=3)}
+        n = 10
+        for s in P.CLUSTER_PRIVATE:
+            files[f"{P.CLUSTER_LIB}/{s}"] = dinfo(0o700, "arxd-cluster", "arxd-cluster", dev=1, ino=n)
+            n += 1
+        files.update(files_extra)
+        accounts = {"arxcovo": acct(uid=1001), "client1": acct(uid=1002, primary="client1"),
+                    "arxd-cluster": acct(uid=1003, primary="arxd-cluster"),
+                    "arxd-operator": acct(uid=1004, groups=["arxd-control"], group_gids=[1005], primary="arxd-operator")}
+        return FakeProbe(files=files, accounts=accounts, groups=["arxd-control"]), "/var/lib/arxcovo-cluster/control/owner.sock"
+
+    def test_root_acl_unknown_acl_and_config_permission(self):
+        self.assertEqual(P.acl_state_of({"acl_state": "mystery"}), "unavailable")
+        self.assertEqual(P.acl_state_of({"acl_state": "unknown"}), "unavailable")
+        unknown = P.check_dir("/x", dinfo(acl_state="mystery"), expected_mode=0o755,
+                              expected_owner="root", expected_group="root")
+        self.assertEqual(unknown.status, P.FAIL)
+        root = dinfo(0o755, "root", "root", acl_state="present")
+        self.assertTrue(P.owner_ancestor_issues(root, "linux"))
+        self.assertEqual(P.classify_leaf_error(FileNotFoundError(2, "missing")), "absent")
+        self.assertEqual(P.classify_leaf_error(PermissionError(13, "denied")), "error")
+        probe, sock = self._review2_cluster({
+            "/": dinfo(0o755, "root", "root", acl_state="present"),
+        })
+        code, out = run(["--platform", "linux", "--mode", "cluster", "--client-account", "client1",
+                         "--owner-socket", sock], probe)
+        self.assertEqual(code, 1)
+        self.assertIn("ancestor-acl:/", out)
+        probe2, sock2 = self._review2_cluster({
+            P.CLUSTER_CONFIG: {"exists": False, "lstat_error": "PermissionError"},
+        })
+        code2, out2 = run(["--platform", "linux", "--mode", "cluster", "--client-account", "client1",
+                           "--owner-socket", sock2], probe2)
+        self.assertEqual(code2, 1)
+        self.assertIn("cluster-config-file", out2)
+        self.assertIn("PermissionError", out2)
+        self.assertNotIn("not yet created", out2)
+
+    def test_registration_ancestor_policy_and_absent_leaf(self):
+        daemon = dinfo(0o755, "arxd-cluster", "arxd-cluster")
+        sticky = dinfo(0o1777, "root", "root")
+        wrong_gid = dinfo(0o755, "root", "staff")
+        root = dinfo(0o755, "root", "root", acl_state="absent")
+        self.assertTrue(P.evaluate_owner_ancestors([root, daemon], "linux"))
+        self.assertTrue(P.evaluate_owner_ancestors([root, sticky], "linux"))
+        self.assertTrue(P.evaluate_owner_ancestors([root, wrong_gid], "linux"))
+        self.assertFalse(P.evaluate_owner_ancestors([wrong_gid], "macos"))
+        absent = {"exists": False, "ancestors_safe": False}
+        checked = P.artifact_check("unit", P.LINUX_UNIT, absent, None, b"template")
+        self.assertEqual(checked.status, P.FAIL)
+        self.assertIn("ancestor", checked.detail)
+        calls = []
+
+        def fake_listxattr(target, *args, **kwargs):
+            calls.append(target)
+            return ["system.posix_acl_access"]
+
+        orig = getattr(P.os, "listxattr", None)
+        P.os.listxattr = fake_listxattr
+        try:
+            self.assertEqual(P.RealProbe()._acl_state_fd(7), "present")
+        finally:
+            if orig is None:
+                del P.os.listxattr
+            else:
+                P.os.listxattr = orig
+        self.assertEqual(calls, [7])
 
 
 if __name__ == "__main__":

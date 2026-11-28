@@ -7,6 +7,7 @@ cluster_runtime/install.rs, cluster_owner.rs, owner_query.rs).
 Safe with ``python3 -I -B``. Real hardware onboarding is unverified.
 """
 import argparse
+import errno
 import ipaddress
 import json
 import os
@@ -39,6 +40,7 @@ TRUSTED = {
     "ip": ["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"],
     "ifconfig": ["/sbin/ifconfig", "/usr/sbin/ifconfig"],
     "dscl": ["/usr/bin/dscl"],
+    "id": ["/usr/bin/id", "/bin/id"],
 }
 MAX_ARTIFACT_BYTES = OUTPUT_CAP
 CLUSTER_CONFIG = "/etc/arxcovo-cluster/cluster.json"
@@ -215,15 +217,13 @@ def issuer_for_peer_any(issuer_ip, peer_ifaces):
 
 
 def parse_ip_output(text):
-    """Parse `ip addr` (text, with <UP> link flags / operstate) into cidr dicts."""
+    """Parse `ip addr` text. Administrative <UP> only (IFF_UP); operstate is ignored."""
     out, current_up = [], True
     for line in (text or "").splitlines():
         flagm = re.search(r"<([^>]*)>", line)
         if flagm and re.match(r"\s*\d+:\s", line):
             flags = flagm.group(1).split(",")
             current_up = "UP" in flags
-            if "operstate DOWN" in line:
-                current_up = False
         m = re.search(r"inet6?\s+([0-9a-fA-F.:]+/\d+)", line)
         if m:
             up = current_up
@@ -241,7 +241,7 @@ def parse_ip_json(text):
     out = []
     for iface in data if isinstance(data, list) else []:
         flags = iface.get("flags") or []
-        up = "UP" in flags and iface.get("operstate", "UP") != "DOWN"
+        up = "UP" in flags  # IFF_UP only; operstate is not a gate (cluster_runtime.rs)
         for addr in iface.get("addr_info") or []:
             local, prefix = addr.get("local"), addr.get("prefixlen")
             if local is not None and prefix is not None:
@@ -284,9 +284,9 @@ def acl_state_of(info):
     """Normalize acl_state/has_acl to absent|present|unavailable."""
     if info is None:
         return "unavailable"
-    state = info.get("acl_state")
-    if state in ("absent", "present", "unavailable"):
-        return state
+    if "acl_state" in info:
+        state = info.get("acl_state")
+        return state if state in ("absent", "present", "unavailable") else "unavailable"
     if info.get("has_acl") is True:
         return "present"
     if info.get("has_acl") is False or "has_acl" in (info or {}):
@@ -320,17 +320,37 @@ def _member(acct, group_name, group_gid):
 
 
 def parse_passwd(text):
-    out = {}
+    out, _ok = parse_passwd_strict(text)
+    return out
+
+
+def parse_passwd_strict(text):
+    """(users, ok): malformed lines or duplicate names/UIDs make ok=False."""
+    out, uids, ok = {}, set(), True
     for line in (text or "").splitlines():
+        if not line.strip():
+            continue
         parts = line.split(":")
         if len(parts) != 7:
+            ok = False
             continue
         try:
             uid, gid = int(parts[2]), int(parts[3])
         except ValueError:
+            ok = False
             continue
+        if parts[0] in out or uid in uids:
+            ok = False
+            continue
+        uids.add(uid)
         out[parts[0]] = {"name": parts[0], "uid": uid, "gid": gid, "home": parts[5], "shell": parts[6]}
-    return out
+    return out, ok
+
+
+def dscl_remote_origin(rec):
+    """Remote iff OriginalNodeName is present and not /Local/Default."""
+    origin = (rec or {}).get("OriginalNodeName")
+    return bool(origin) and origin != "/Local/Default"
 
 
 def parse_group(text):
@@ -359,6 +379,145 @@ def parse_dscl_user(text):
     return rec
 
 
+def effective_group_ids(username, primary_gid, getgrouplist_fn=None):
+    """Effective GIDs from getgrouplist. None means the lookup is unverified."""
+    fn = getgrouplist_fn if getgrouplist_fn is not None else getattr(os, "getgrouplist", None)
+    if fn is None:
+        return None
+    try:
+        return [int(g) for g in fn(username, int(primary_gid))]
+    except Exception:
+        return None
+
+
+def _resolve_privileged_gids(resolve_gid):
+    privileged = []
+    if resolve_gid is None:
+        try:
+            import grp
+            resolve_gid = lambda name: grp.getgrnam(name).gr_gid
+        except Exception:
+            return privileged
+    for name in ("sudo", "wheel"):
+        try:
+            gid = resolve_gid(name)
+        except Exception:
+            gid = None
+        if gid is not None:
+            try:
+                privileged.append(int(gid))
+            except (TypeError, ValueError):
+                pass
+    return privileged
+
+
+def linux_account_from_sources(selector, passwd_text, group_text, *, nss=None,
+                               getgrouplist_fn=None, resolve_gid=None, protection="ok"):
+    """Local Linux account from a protected passwd text plus effective GIDs.
+
+    Supplementary sudo/wheel membership comes from getgrouplist and NSS GIDs,
+    not from the literal /etc/group member column. protection is ok, rejected,
+    or unverified.
+    """
+    selector = str(selector)
+    if passwd_text is None:
+        if protection == "unverified":
+            if nss is None:
+                return {"name": selector, "uid": None, "gid": None, "home": "", "shell": "",
+                        "groups": [], "group_gids": [], "groups_known": False, "local": None,
+                        "local_unverified": True, "source_unavailable": True, "primary_group": None}
+            return {"name": nss.pw_name, "uid": nss.pw_uid, "gid": nss.pw_gid, "home": nss.pw_dir,
+                    "shell": nss.pw_shell, "groups": [], "group_gids": [], "groups_known": False,
+                    "local": None, "local_unverified": True, "source_unavailable": True,
+                    "primary_group": None}
+        if nss is None:
+            return None
+        return {"name": nss.pw_name, "uid": nss.pw_uid, "gid": nss.pw_gid, "home": nss.pw_dir,
+                "shell": nss.pw_shell, "groups": [], "group_gids": [], "groups_known": False,
+                "local": False, "nss_agrees": True, "primary_group": None}
+    users, db_ok = parse_passwd_strict(passwd_text)
+    if not db_ok:
+        return {"name": getattr(nss, "pw_name", selector), "uid": getattr(nss, "pw_uid", 1001),
+                "gid": getattr(nss, "pw_gid", 1001), "home": getattr(nss, "pw_dir", "/"),
+                "shell": getattr(nss, "pw_shell", "/bin/sh"), "groups": [], "group_gids": [],
+                "groups_known": True, "local": True, "local_db_valid": False, "nss_agrees": True,
+                "primary_group": None, "local_protected": protection != "rejected",
+                "local_unverified": protection == "unverified"}
+    if selector.isdigit():
+        entry = next((rec for rec in users.values() if rec["uid"] == int(selector)), None)
+    else:
+        entry = users.get(selector)
+    if entry is None:
+        if nss is None:
+            return None
+        return {"name": nss.pw_name, "uid": nss.pw_uid, "gid": nss.pw_gid, "home": nss.pw_dir,
+                "shell": nss.pw_shell, "groups": [], "group_gids": [], "groups_known": False,
+                "local": False, "nss_agrees": True, "primary_group": None}
+    local_groups = parse_group(group_text) if group_text is not None else {}
+    primary_group = None
+    named = []
+    for gname, grec in local_groups.items():
+        if grec["gid"] == entry["gid"] and primary_group is None:
+            primary_group = gname
+        if entry["name"] in grec["members"] or grec["gid"] == entry["gid"]:
+            named.append(gname)
+    gids = effective_group_ids(entry["name"], entry["gid"], getgrouplist_fn)
+    known = gids is not None
+    if gids is None:
+        gids = []
+        for grec in local_groups.values():
+            if entry["name"] in grec["members"] or grec["gid"] == entry["gid"]:
+                gids.append(grec["gid"])
+    if entry["gid"] not in gids:
+        gids.append(entry["gid"])
+    privileged = _resolve_privileged_gids(resolve_gid)
+    if primary_group is None and resolve_gid is not None:
+        pass
+    if not named and known:
+        try:
+            import grp
+            for gid in gids:
+                try:
+                    named.append(grp.getgrgid(int(gid)).gr_name)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    agrees = bool(nss and nss.pw_uid == entry["uid"] and nss.pw_gid == entry["gid"] and nss.pw_name == entry["name"])
+    return {"name": entry["name"], "uid": entry["uid"], "gid": entry["gid"], "home": entry["home"],
+            "shell": entry["shell"], "groups": named, "group_gids": [int(g) for g in gids],
+            "groups_known": known, "local": True,
+            "nss_agrees": agrees if nss is not None else None,
+            "local_db_valid": True, "local_protected": protection != "rejected",
+            "local_unverified": protection == "unverified" or nss is None,
+            "privileged_gids": privileged, "primary_group": primary_group}
+
+
+def macos_account_from_record(rec, *, group_gids=None, groups=None, groups_known=True, nss=None):
+    """Map one OpenDirectory record. Origin is OriginalNodeName, never OriginalNode."""
+    rec = rec or {}
+    name = rec.get("RecordName") or (nss.pw_name if nss else "")
+    try:
+        uid = int(rec.get("UniqueID", ""))
+    except (TypeError, ValueError):
+        uid = nss.pw_uid if nss else -1
+    try:
+        gid = int(rec.get("PrimaryGroupID", ""))
+    except (TypeError, ValueError):
+        gid = nss.pw_gid if nss else -1
+    uuid = rec.get("GeneratedUID", "")
+    uuid_ok = bool(re.fullmatch(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", uuid)) and any(
+            c not in "0-" for c in uuid)
+    gids = [] if group_gids is None else [int(g) for g in group_gids]
+    return {"name": name, "uid": uid, "gid": gid,
+            "home": rec.get("NFSHomeDirectory", nss.pw_dir if nss else ""),
+            "shell": rec.get("UserShell", ""), "groups": list(groups or []),
+            "group_gids": gids, "groups_known": groups_known, "local": True,
+            "uuid_valid": uuid_ok, "remote_origin": dscl_remote_origin(rec),
+            "primary_group": None}
+
+
 def check_account(name, acct, *, platform_name, kind, control_group="arxd-control",
                   mode="basic", control_exclusion=None, control_gid=None):
     if control_exclusion is None:
@@ -375,6 +534,12 @@ def check_account(name, acct, *, platform_name, kind, control_group="arxd-contro
         issues.append("macOS GeneratedUID is missing or invalid")
     if acct.get("remote_origin"):
         issues.append("macOS account has a remote/original directory origin")
+    if acct.get("local_db_valid") is False:
+        issues.append("native local passwd database is malformed or has duplicate names/UIDs")
+    if acct.get("local_protected") is False:
+        issues.append("native local passwd database failed protected-file checks (root-owned 0644, nlink 1, ACL-free ancestors)")
+    if acct.get("local_unverified"):
+        uncertain = True
     uid = acct.get("uid")
     try:
         uid_int = int(uid)
@@ -407,7 +572,13 @@ def check_account(name, acct, *, platform_name, kind, control_group="arxd-contro
             issues.append(f"UID {uid} is below 1000 (system accounts are refused)")
         if not is_login_shell(shell, "linux"):
             issues.append(f"shell {shell!r} is not a login shell (nologin/false refused)")
-        is_admin = (0 in group_gids) or (gid_int in (0, "0")) or bool(groups & {"sudo", "wheel"})
+        priv = set()
+        for g in acct.get("privileged_gids") or []:
+            try:
+                priv.add(int(g))
+            except (TypeError, ValueError):
+                pass
+        is_admin = (0 in group_gids) or (gid_int in (0, "0")) or bool(groups & {"sudo", "wheel"}) or bool(group_gids & priv)
     # Determinable checks run even when group lookup failed; membership checks are skipped then.
     if kind in ("build", "daemon"):
         if not known:
@@ -560,6 +731,44 @@ def searchable_numeric(info, uid, gids):
     return bool(mode & 0o001)
 
 
+def owner_ancestor_issues(info, platform_name="linux"):
+    """Owner-registration ancestor policy (owner_unix/layout): UID 0, Linux GID 0,
+    no symlink, no group/world write, no SUID/SGID/sticky, ACL absent."""
+    if not info or not info.get("exists"):
+        return ["ancestor is missing or unobserved"]
+    issues = []
+    if info.get("is_symlink"):
+        issues.append("ancestor is a symlink")
+    if not info.get("is_dir", True):
+        issues.append("ancestor is not a directory")
+    uid = info.get("uid")
+    if uid is not None:
+        if int(uid) != 0:
+            issues.append(f"ancestor UID {uid} != 0 (daemon-owned ancestors are refused)")
+    elif info.get("owner") not in ("root", None):
+        issues.append("ancestor is not root-owned")
+    if platform_name == "linux":
+        gid = info.get("gid")
+        if gid is not None:
+            if int(gid) != 0:
+                issues.append(f"ancestor GID {gid} != 0 on Linux")
+        elif info.get("group") not in ("root", None):
+            issues.append("ancestor group is not root on Linux")
+    mode = info.get("mode")
+    if mode is not None:
+        m = int(mode)
+        if m & 0o022:
+            issues.append(f"ancestor is group/world-writable (mode {m:04o})")
+        if m & 0o7000:
+            issues.append(f"ancestor has prohibited special bits SUID/SGID/sticky (mode {m:04o})")
+    acl = acl_state_of(info)
+    if acl == "present":
+        issues.append("ancestor has POSIX ACL entries")
+    elif acl == "unavailable":
+        issues.append("ancestor ACL observation unavailable (fail closed)")
+    return issues
+
+
 def descriptor_issues(st, cap=MAX_ARTIFACT_BYTES):
     """Issues for an opened descriptor's fstat dict (S_ISREG/nlink/uid/gid/mode/size/local/acl)."""
     issues = []
@@ -614,12 +823,76 @@ def ancestors_of(path):
     return out
 
 
+def canonical_abs_path(path):
+    """Absolute POSIX path with no empty, `.`, or `..` components."""
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        return None
+    if path != "/" and path.endswith("/"):
+        return None
+    if not path.isascii():
+        return None
+    if any(part in ("", ".", "..") for part in path.split("/")[1:]):
+        return None
+    return path
+
+
+def classify_leaf_error(exc):
+    """ENOENT/FileNotFoundError is absence. Every other OSError is an observation failure."""
+    if isinstance(exc, FileNotFoundError):
+        return "absent"
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.ENOENT:
+        return "absent"
+    return "error"
+
+
+def evaluate_owner_ancestors(infos, platform_name="linux"):
+    """Owner-registration chain from `/` downward, excluding the leaf.
+
+    Leaf absence does not skip this. An empty observation fails closed.
+    """
+    issues = []
+    if not infos:
+        return ["ancestor chain was not observed"]
+    for info in infos:
+        issues.extend(owner_ancestor_issues(info, platform_name))
+    return issues
+
+
+def cluster_directory_targets():
+    """Cluster directories only. The config file is not a directory target."""
+    dirs = [CLUSTER_ETC, CLUSTER_LIB]
+    dirs.extend(f"{CLUSTER_LIB}/{sub}" for sub in CLUSTER_PRIVATE)
+    dirs.append(f"{CLUSTER_LIB}/control")
+    return dirs
+
+
+def cluster_search_targets(socket_parent_path):
+    """Daemon searches cluster dirs and the config parent chain. Operator searches control.
+
+    Ordinary service roots and the build workspace are disjointness checks only.
+    """
+    dirs = cluster_directory_targets()
+    daemon = list(dict.fromkeys(dirs + [socket_parent_path, CLUSTER_ETC]))
+    operator = list(dict.fromkeys([f"{CLUSTER_LIB}/control", socket_parent_path]))
+    return daemon, operator
+
+
+def config_parent_chain():
+    """`/` -> `/etc` -> `/etc/arxcovo-cluster`. The cluster.json leaf is excluded."""
+    return ancestors_of(CLUSTER_CONFIG)[:-1]
+
+
 def artifact_check(name, path, info, content, expected):
     """absent=fresh PASS; verified=matches+protected (0644/root); otherwise foreign FAIL."""
     if info is not None and info.get("lstat_error"):
         return Check(f"registration:{name}", FAIL,
                      f"{path}: metadata observation failed ({info.get('lstat_error')}); not labelled absent (unverified)",
                      rem(f"Inspect permissions on {path} before running service install"))
+    if info is not None and info.get("ancestors_safe") is False:
+        # Unsafe ancestors fail even when the leaf itself is absent.
+        return Check(f"registration:{name}", FAIL,
+                     f"{path}: an ancestor is unsafe under the owner-registration policy (root-owned, no special/writable bits, ACL-free) even though the leaf may be absent",
+                     rem(f"Fix the ancestors of {path} before running service install"))
     if info is None or not info.get("exists"):
         return Check(f"registration:{name}", PASS, f"{path} is absent (fresh host; no registration yet)", "")
     issues = []
@@ -663,6 +936,67 @@ def expected_template(filename):
     return None
 
 
+LOCAL_FS_TYPES = {"ext2", "ext3", "ext4", "xfs", "btrfs", "tmpfs", "overlay", "zfs"}
+REMOTE_FS_TYPES = {"nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "9p"}
+
+
+def parse_mountinfo(text):
+    """Parse /proc/self/mountinfo lines into dicts (major_minor, mountpoint, fstype)."""
+    out = []
+    for line in (text or "").splitlines():
+        # id parent major:minor root mountpoint options - fstype source superopts
+        parts = line.split(" - ")
+        if len(parts) != 2:
+            continue
+        left, right = parts[0].split(), parts[1].split()
+        if len(left) < 5 or len(right) < 1:
+            continue
+        out.append({"major_minor": left[2], "root": left[3], "mountpoint": left[4], "fstype": right[0]})
+    return out
+
+
+def classify_fs_type(fstype):
+    """Map a mount fstype. Anything outside the known sets is unverified."""
+    kind = (fstype or "").lower()
+    if kind in LOCAL_FS_TYPES:
+        return "local"
+    if kind in REMOTE_FS_TYPES:
+        return "remote"
+    return "unavailable"
+
+
+def locality_from_mountinfo(major, minor, mountinfo_text):
+    """Match a device id in a bounded mountinfo snapshot."""
+    key = f"{int(major)}:{int(minor)}"
+    for entry in parse_mountinfo(mountinfo_text):
+        if entry["major_minor"] == key:
+            return classify_fs_type(entry["fstype"])
+    return "unavailable"
+
+
+def fs_locality(fd, platform_name=None, mountinfo_text=None):
+    """Return 'local'|'remote'|'unavailable' without a native ABI call.
+
+    Linux: match the descriptor's st_dev major:minor in /proc/self/mountinfo.
+    macOS and all other platforms: 'unavailable' (locality unverified safely).
+    """
+    plat = platform_name or sys.platform
+    if not plat.startswith("linux"):
+        return "unavailable"
+    try:
+        st = os.fstat(fd)
+        major, minor = os.major(st.st_dev), os.minor(st.st_dev)
+    except Exception:
+        return "unavailable"
+    if mountinfo_text is None:
+        try:
+            with open("/proc/self/mountinfo", "rb") as fh:
+                mountinfo_text = fh.read(OUTPUT_CAP + 1)[:OUTPUT_CAP].decode("utf-8", "replace")
+        except Exception:
+            return "unavailable"
+    return locality_from_mountinfo(major, minor, mountinfo_text)
+
+
 # ---------- bounded trusted subprocess ----------
 def trusted_path(name):
     for candidate in TRUSTED.get(name, []):
@@ -674,11 +1008,111 @@ def trusted_path(name):
     return None
 
 
-def run_bounded(argv, cap=OUTPUT_CAP, timeout=10):
-    """Incrementally read stdout/stderr in threads, each capped at `cap` bytes.
+def _stream_flags():
+    return {"eof": False, "overflow": False, "read_error": False}
 
-    Returns (state, stdout_bytes) with state ok|overflow|unavailable. Never uses
-    communicate() (which buffers unboundedly) and never returns truncated ok.
+
+def _read_fd_stream(fd, buffers, flags, cap, kill):
+    """Daemon-thread reader over a raw fd via os.read; never swallows OSError."""
+    try:
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                flags["read_error"] = True
+                return
+            except Exception:
+                flags["read_error"] = True
+                return
+            if not chunk:
+                flags["eof"] = True
+                return
+            if len(buffers) + len(chunk) > cap:
+                flags["overflow"] = True
+                try:
+                    kill()
+                except Exception:
+                    pass
+                return
+            buffers.extend(chunk)
+    except Exception:
+        flags["read_error"] = True
+
+
+def _bounded_state(flags_out, flags_err, timed_out, returncode):
+    """ok only after a zero exit and clean EOF on both streams."""
+    if timed_out:
+        return "timeout"
+    if flags_out["overflow"] or flags_err["overflow"]:
+        return "overflow"
+    if (flags_out["read_error"] or flags_err["read_error"]
+            or not flags_out["eof"] or not flags_err["eof"]
+            or returncode != 0):
+        return "unavailable"
+    return "ok"
+
+
+def _run_bounded_proc(proc, cap=OUTPUT_CAP, timeout=10):
+    buffers = {"out": bytearray(), "err": bytearray()}
+    flags = {"out": _stream_flags(), "err": _stream_flags()}
+
+    def kill():
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    threads = []
+    for key, stream in (("out", proc.stdout), ("err", proc.stderr)):
+        try:
+            fd = stream.fileno()
+        except Exception:
+            flags[key]["read_error"] = True
+            continue
+        t = threading.Thread(target=_read_fd_stream, args=(fd, buffers[key], flags[key], cap, kill), daemon=True)
+        t.start()
+        threads.append(t)
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    try:
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        kill()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+    except Exception:
+        timed_out = True
+    if flags["out"]["overflow"] or flags["err"]["overflow"]:
+        kill()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+    # Bounded join. A grandchild can hold the pipe open past the deadline;
+    # never close a stream a reader may still be blocked on.
+    for t in threads:
+        t.join(timeout=0.4)
+    state = _bounded_state(flags["out"], flags["err"], timed_out, proc.returncode)
+    # Close only after every reader has left os.read. A live reader may be
+    # blocked on a pipe a grandchild still holds; closing it can hang.
+    if threads and not any(t.is_alive() for t in threads):
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
+    return state, (bytes(buffers["out"]) if state == "ok" else b"")
+
+
+def run_bounded(argv, cap=OUTPUT_CAP, timeout=10):
+    """Incrementally read stdout/stderr over raw fds, each capped at `cap` bytes.
+
+    Returns (state, stdout_bytes): ok, overflow, timeout, or unavailable.
+    ok requires exit 0 and clean EOF on BOTH streams with no overflow and
+    no read_error. Never buffers unboundedly and never returns truncated ok.
     """
     if not argv or not argv[0] or not os.path.isfile(argv[0]):
         return "unavailable", b""
@@ -686,65 +1120,7 @@ def run_bounded(argv, cap=OUTPUT_CAP, timeout=10):
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except Exception:
         return "unavailable", b""
-    buffers = {"out": bytearray(), "err": bytearray()}
-    overflow = {"hit": False}
-
-    def reader(stream, key):
-        try:
-            while True:
-                chunk = stream.read(4096)
-                if not chunk:
-                    break
-                if len(buffers[key]) + len(chunk) > cap:
-                    overflow["hit"] = True
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                    break
-                buffers[key].extend(chunk)
-        except Exception:
-            pass
-
-    threads = []
-    for stream, key in ((proc.stdout, "out"), (proc.stderr, "err")):
-        t = threading.Thread(target=reader, args=(stream, key), daemon=True)
-        t.start()
-        threads.append(t)
-    deadline = time.monotonic() + timeout
-    timed_out = False
-    try:
-        remaining = max(0.0, deadline - time.monotonic())
-        proc.wait(timeout=remaining)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            pass
-    for t in threads:
-        t.join(timeout=max(0.0, min(5.0, deadline - time.monotonic() + 2)))
-    for stream in (proc.stdout, proc.stderr):
-        try:
-            stream.close()
-        except Exception:
-            pass
-    if overflow["hit"]:
-        try:
-            proc.kill()
-            proc.wait(timeout=5)
-        except Exception:
-            pass
-        return "overflow", b""
-    if timed_out:
-        return "unavailable", b""
-    if proc.returncode != 0:
-        return "unavailable", b""
-    return "ok", bytes(buffers["out"])
+    return _run_bounded_proc(proc, cap=cap, timeout=timeout)
 
 
 class RealProbe:
@@ -855,43 +1231,55 @@ class RealProbe:
         return "unavailable"
 
     def _local_fs_fd(self, fd):
-        """True local / False non-local / None unverified for an open descriptor."""
+        """True local / False remote / None unavailable. No native ABI call."""
+        state = fs_locality(fd)
+        return {"local": True, "remote": False, "unavailable": None}[state]
+
+    def locality_for_fd(self, fd):
+        """Ordinary locality adapter: 'local'|'remote'|'unavailable'."""
+        return fs_locality(fd)
+
+    def _acl_state_fd(self, fd):
+        """ACL state from the OPENED fd (os.listxattr(fd)), never a later pathname."""
         try:
-            import ctypes
-            class Statfs(ctypes.Structure):
-                _fields_ = [("f_type", ctypes.c_ulong), ("f_bsize", ctypes.c_ulong),
-                            ("f_blocks", ctypes.c_ulong), ("f_bfree", ctypes.c_ulong),
-                            ("f_bavail", ctypes.c_ulong), ("f_files", ctypes.c_ulong),
-                            ("f_ffree", ctypes.c_ulong), ("f_fsid", ctypes.c_ulong * 2),
-                            ("f_namelen", ctypes.c_ulong), ("f_frsize", ctypes.c_ulong),
-                            ("f_flags", ctypes.c_ulong), ("f_spare", ctypes.c_ulong * 4)]
-            libc = ctypes.CDLL(None, use_errno=True)
-            buf = Statfs()
+            listxattr = getattr(os, "listxattr", None)
+            if listxattr is None:
+                return "unavailable"
+            try:
+                attrs = listxattr(fd)
+            except TypeError:
+                return "unavailable"
+            except OSError:
+                return "unavailable"
+            names = [str(a) for a in attrs]
+            if any(a in names for a in ("system.posix_acl_access", "system.posix_acl_default")):
+                return "present"
+            if any("acl" in a.lower() for a in names):
+                return "present"
+            # Linux fds with no ACL xattrs are absent; macOS listxattr(fd) is not a
+            # reliable NFS ACL probe, so treat non-Linux as unverified below.
             if sys.platform.startswith("linux"):
-                if libc.fstatfs(fd, ctypes.byref(buf)) != 0:
-                    return None
-                return int(buf.f_type) in (0xEF53, 0x58465342, 0x9123683E, 0x01021994, 0xF2F52010)
-            if sys.platform == "darwin":
-                if libc.fstatfs(fd, ctypes.byref(buf)) != 0:
-                    return None
-                return bool(int(buf.f_flags) & 0x00001000)  # MNT_LOCAL
+                return "absent"
+            return "unavailable" if sys.platform == "darwin" else "absent"
         except Exception:
-            return None
-        return None
+            return "unavailable"
 
     def read_artifact(self, path):
-        # 1) ancestors BEFORE opening the leaf; 2) lstat leaf; refuse nonregular without open.
+        # Ancestor policy runs before the leaf is classified, including when the
+        # leaf is absent. A non-regular leaf is refused with no open.
+        safe = self._ancestors_safe(path)
         info = self.file_info(path)
+        info["ancestors_safe"] = bool(safe)
         if info.get("lstat_error") or not info.get("exists"):
             return info, None
         if not info.get("is_file") or info.get("is_symlink"):
             info["refused_nonregular"] = True
             return info, None
-        flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                 | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
-        try:
-            fd = os.open(path, flags)
-        except OSError:
+        if not safe:
+            return info, None
+        fd = self._open_leaf_relative(path)
+        if fd is None:
+            info["ancestors_safe"] = False
             return info, None
         try:
             st = os.fstat(fd)
@@ -899,7 +1287,7 @@ class RealProbe:
             dst = {"is_file": _s.S_ISREG(st.st_mode), "nlink": st.st_nlink, "uid": st.st_uid,
                    "gid": st.st_gid, "mode": _s.S_IMODE(st.st_mode), "size": st.st_size,
                    "local_fs": self._local_fs_fd(fd), "local_checked": True,
-                   "acl_state": self._acl_state(path)}
+                   "acl_state": self._acl_state_fd(fd)}
             info.update({"uid": st.st_uid, "gid": st.st_gid, "mode": _s.S_IMODE(st.st_mode),
                          "nlink": st.st_nlink, "size": st.st_size, "is_file": _s.S_ISREG(st.st_mode),
                          "local_fs": dst["local_fs"], "local_checked": True, "acl_state": dst["acl_state"]})
@@ -917,40 +1305,107 @@ class RealProbe:
         finally:
             os.close(fd)
 
-    def _ancestors_safe(self, path):
-        for anc in ancestors_of(path)[:-1]:
-            if anc == "/":
+    def _pinned_chain_infos(self, path):
+        """Descriptor-relative (dir_fd, O_NOFOLLOW) infos for ancestors incl `/`.
+        Returns {ancestor_path: info} or None if dir_fd opens are unsupported."""
+        if not hasattr(os, "open") or sys.platform.startswith("win"):
+            return None
+        try:
+            root_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                              | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        except Exception:
+            return None
+        import stat as _s
+        infos, cur, fd = {}, "", root_fd
+
+        def record(apath, the_fd):
+            st = os.fstat(the_fd)
+            infos[apath] = {"exists": True, "is_symlink": False, "is_dir": _s.S_ISDIR(st.st_mode),
+                            "is_file": _s.S_ISREG(st.st_mode), "mode": _s.S_IMODE(st.st_mode),
+                            "uid": st.st_uid, "gid": st.st_gid, "dev": st.st_dev, "ino": st.st_ino,
+                            "nlink": st.st_nlink, "acl_state": self._acl_state_fd(the_fd)}
+
+        try:
+            record("/", fd)
+            for part in [c for c in path.split("/") if c][:-1]:
+                cur += "/" + part
                 try:
-                    st = os.lstat("/")
+                    next_fd = os.open(part, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                                      | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                                      dir_fd=fd)
+                except OSError as exc:
+                    # No pathname ACL probe: the component was not pinned.
+                    if classify_leaf_error(exc) == "absent":
+                        infos[cur] = {"exists": False}
+                        break
+                    try:
+                        st = os.lstat(cur)
+                        infos[cur] = {"exists": True, "is_symlink": _s.S_ISLNK(st.st_mode),
+                                      "is_dir": _s.S_ISDIR(st.st_mode), "is_file": _s.S_ISREG(st.st_mode),
+                                      "mode": _s.S_IMODE(st.st_mode), "uid": st.st_uid, "gid": st.st_gid,
+                                      "dev": st.st_dev, "ino": st.st_ino, "acl_state": "unavailable"}
+                    except OSError as follow:
+                        if classify_leaf_error(follow) == "absent":
+                            infos[cur] = {"exists": False}
+                        else:
+                            infos[cur] = {"exists": False, "lstat_error": type(follow).__name__}
+                    break
+                os.close(fd)
+                fd = next_fd
+                record(cur, fd)
+            return infos
+        except Exception:
+            return infos or None
+        finally:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
+    def _ancestors_safe(self, path):
+        """Owner policy on EVERY ancestor incl `/`, even when the leaf is absent."""
+        plat = "macos" if sys.platform == "darwin" else "linux"
+        pinned = self._pinned_chain_infos(path)
+        if pinned is not None:
+            chain = [pinned.get(anc) for anc in ancestors_of(path)[:-1]]
+        else:
+            chain = [self.file_info(anc) for anc in ancestors_of(path)[:-1]]
+        return not evaluate_owner_ancestors(chain, plat)
+
+    def _open_leaf_relative(self, path):
+        """Open the leaf via the pinned parent. None if any component cannot be pinned."""
+        flags_dir = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        flags_file = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                      | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+        parts = [c for c in path.split("/") if c]
+        if not parts:
+            return None
+        try:
+            fd = os.open("/", flags_dir)
+        except OSError:
+            return None
+        try:
+            for part in parts[:-1]:
+                try:
+                    nxt = os.open(part, flags_dir, dir_fd=fd)
                 except OSError:
-                    return False
-                import stat as _s
-                if _s.S_ISLNK(st.st_mode):
-                    return False
-                continue
-            info = self.file_info(anc)
-            if not info.get("exists") or info.get("is_symlink"):
-                return False
-            if info.get("uid") not in (0, None) and info.get("owner") not in ("root", DAEMON_ACCOUNT):
-                return False
-            mode = info.get("mode")
-            if mode is not None and int(mode) & 0o022 and not (int(mode) & 0o1000 and info.get("uid") == 0):
-                return False
-            if acl_state_of(info) != "absent":
-                return False
-        return True
+                    return None
+                os.close(fd)
+                fd = nxt
+            try:
+                return os.open(parts[-1], flags_file, dir_fd=fd)
+            except OSError:
+                return None
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def artifact_info(self, path):
-        # Inspect trusted ancestors BEFORE opening the leaf.
-        pre = self.file_info(path)
-        if pre.get("exists"):
-            pre["ancestors_safe"] = self._ancestors_safe(path)
-            if pre["ancestors_safe"] is False:
-                return pre, None
-        info, content = self.read_artifact(path)
-        if info.get("exists"):
-            info["ancestors_safe"] = pre.get("ancestors_safe", self._ancestors_safe(path))
-        return info, content
+        # Ancestor walk (including when the leaf is absent) then a relative leaf open.
+        return self.read_artifact(path)
 
     def _read_local_text(self, path, cap=OUTPUT_CAP):
         """Bounded no-follow read of a local system database; None on failure."""
@@ -989,57 +1444,106 @@ class RealProbe:
                 "shell": pw.pw_shell, "groups": [], "group_gids": [], "groups_known": False,
                 "local": None, "source_unavailable": True, "primary_group": None}
 
-    def _account_linux(self, selector):
-        passwd_text = self._read_local_text("/etc/passwd")
-        group_text = self._read_local_text("/etc/group")
-        local_users = parse_passwd(passwd_text) if passwd_text is not None else {}
-        local_groups = parse_group(group_text) if group_text is not None else {}
-        entry = None
-        if selector.isdigit():
-            for rec in local_users.values():
-                if rec["uid"] == int(selector):
-                    entry = rec
+    def _id_dash_g(self, username):
+        """Bounded `id -G` fallback when getgrouplist is unavailable."""
+        if not username or any(c in username for c in " /\n"):
+            return None
+        exe = trusted_path("id")
+        if not exe:
+            return None
+        state, out = run_bounded([exe, "-G", username], cap=4096, timeout=10)
+        if state != "ok":
+            return None
+        try:
+            return [int(part) for part in out.split()]
+        except ValueError:
+            return None
+
+    def _group_getter(self, username, primary):
+        native = getattr(os, "getgrouplist", None)
+        if native is not None:
+            try:
+                return list(native(username, int(primary)))
+            except Exception:
+                pass
+        alt = self._id_dash_g(username)
+        if alt is None:
+            raise OSError("group list unavailable")
+        return alt
+
+    def _passwd_observation(self):
+        """(text, protection) for /etc/passwd. protection is ok|rejected|unverified|missing.
+
+        The leaf is checked on the no-follow descriptor (mode 0644, root, nlink 1,
+        ACL via that fd). Ancestors use the owner-registration policy.
+        """
+        path = "/etc/passwd"
+        cap = 1024 * 1024
+        flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            return (None, "missing") if classify_leaf_error(exc) == "absent" else (None, "unverified")
+        try:
+            st = os.fstat(fd)
+            import stat as _s
+            if not _s.S_ISREG(st.st_mode) or st.st_size > cap:
+                return None, "rejected"
+            data = b""
+            while len(data) <= cap:
+                chunk = os.read(fd, 8192)
+                if not chunk:
                     break
-        else:
-            entry = local_users.get(selector)
-        # NSS lookup (by name or UID)
+                data += chunk
+            if len(data) > cap:
+                return None, "rejected"
+            text = data.decode("utf-8", "replace")
+            acl = self._acl_state_fd(fd)
+            leaf_ok = (st.st_nlink == 1 and st.st_uid == 0 and st.st_gid == 0
+                       and _s.S_IMODE(st.st_mode) == 0o644)
+            if acl == "unavailable":
+                return text, "unverified"
+            if not leaf_ok or acl != "absent" or not self._ancestors_safe(path):
+                return text, "rejected"
+            return text, "ok"
+        except Exception:
+            return None, "unverified"
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _account_linux(self, selector):
+        text, protection = self._passwd_observation()
+        if protection == "missing":
+            text = None
+            protection = "ok"
+        group_text = self._read_local_text("/etc/group")
         nss = None
         try:
             import pwd
-            nss = pwd.getpwuid(int(selector)) if selector.isdigit() else pwd.getpwnam(selector)
+            nss = pwd.getpwuid(int(selector)) if str(selector).isdigit() else pwd.getpwnam(selector)
         except Exception:
             nss = None
-        if entry is None:
-            if nss is None:
-                return None
-            # NSS-only: not in protected local passwd -> Rust refuses.
-            return {"name": nss.pw_name, "uid": nss.pw_uid, "gid": nss.pw_gid, "home": nss.pw_dir,
-                    "shell": nss.pw_shell, "groups": [], "group_gids": [], "groups_known": False,
-                    "local": False, "nss_agrees": True, "primary_group": None}
-        groups, group_gids, primary_group = [], [], None
-        for gname, grec in local_groups.items():
-            if grec["gid"] == entry["gid"]:
-                primary_group = gname
-            if entry["name"] in grec["members"] or grec["gid"] == entry["gid"]:
-                groups.append(gname)
-                group_gids.append(grec["gid"])
-        if entry["gid"] not in group_gids:
-            group_gids.append(entry["gid"])
-        agrees = bool(nss and nss.pw_uid == entry["uid"] and nss.pw_gid == entry["gid"]
-                      and nss.pw_name == entry["name"])
-        return {"name": entry["name"], "uid": entry["uid"], "gid": entry["gid"], "home": entry["home"],
-                "shell": entry["shell"], "groups": groups, "group_gids": group_gids,
-                "groups_known": group_text is not None, "local": True, "nss_agrees": agrees,
-                "primary_group": primary_group}
+
+        def resolve(name):
+            import grp
+            return grp.getgrnam(name).gr_gid
+
+        return linux_account_from_sources(
+            selector, text, group_text, nss=nss,
+            getgrouplist_fn=lambda name, gid: self._group_getter(name, gid),
+            resolve_gid=resolve, protection=protection)
 
     def _account_macos(self, selector):
         exe = trusted_path("dscl")
-        # Resolve a numeric selector to a name via NSS first.
         lookup_name = selector
         nss = None
         try:
             import pwd
-            nss = pwd.getpwuid(int(selector)) if selector.isdigit() else pwd.getpwnam(selector)
+            nss = pwd.getpwuid(int(selector)) if str(selector).isdigit() else pwd.getpwnam(selector)
             if nss:
                 lookup_name = nss.pw_name
         except Exception:
@@ -1052,7 +1556,6 @@ class RealProbe:
                     "local": None, "source_unavailable": True, "primary_group": None}
         state, out = run_bounded([exe, ".", "-read", f"/Users/{lookup_name}"], cap=OUTPUT_CAP, timeout=10)
         if state != "ok":
-            # Nonzero dscl read: absent if NSS also absent, otherwise unverified.
             if nss is None:
                 return None
             return {"name": nss.pw_name, "uid": nss.pw_uid, "gid": nss.pw_gid, "home": nss.pw_dir,
@@ -1060,31 +1563,23 @@ class RealProbe:
                     "local": None, "source_unavailable": True, "primary_group": None}
         rec = parse_dscl_user(out.decode("utf-8", "replace"))
         try:
-            uid = int(rec.get("UniqueID", ""))
             gid = int(rec.get("PrimaryGroupID", ""))
         except ValueError:
-            uid, gid = (nss.pw_uid if nss else -1), (nss.pw_gid if nss else -1)
-        uuid = rec.get("GeneratedUID", "")
-        uuid_ok = bool(re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", uuid)) and any(c not in "0-" for c in uuid)
-        groups, group_gids = [], []
+            gid = nss.pw_gid if nss else -1
+        groups, group_gids, known = [], [], False
         try:
-            gids = os.getgrouplist(lookup_name, gid)  # type: ignore[attr-defined]
-            group_gids = list(gids)
+            group_gids = [int(g) for g in self._group_getter(lookup_name, gid)]
+            known = True
             import grp
-            for g in gids:
+            for g in group_gids:
                 try:
                     groups.append(grp.getgrgid(g).gr_name)
                 except Exception:
                     pass
-            known = True
         except Exception:
             known = False
-        return {"name": rec.get("RecordName", lookup_name), "uid": uid, "gid": gid,
-                "home": rec.get("NFSHomeDirectory", nss.pw_dir if nss else ""),
-                "shell": rec.get("UserShell", ""), "groups": groups, "group_gids": group_gids,
-                "groups_known": known, "local": True, "uuid_valid": uuid_ok,
-                "remote_origin": bool(rec.get("OriginalNode") or rec.get("OriginalAuthenticationAuthority")),
-                "primary_group": None}
+        return macos_account_from_record(rec, group_gids=group_gids, groups=groups,
+                                         groups_known=known, nss=nss)
 
     def group_exists(self, name):
         if str(name).isdigit():
@@ -1143,6 +1638,89 @@ class RealProbe:
             return []
         return []
 
+    def pinned_metadata(self, path):
+        """No-follow walk from `/`. Only ENOENT on the leaf is absence."""
+        import stat as _s
+        if not isinstance(path, str) or not path.startswith("/"):
+            return {"exists": False, "lstat_error": "not-absolute"}
+        flags_dir = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        try:
+            fd = os.open("/", flags_dir)
+        except OSError as exc:
+            return {"exists": False, "lstat_error": type(exc).__name__}
+        parts = [c for c in path.split("/") if c]
+
+        def names(uid, gid):
+            owner, group = str(uid), str(gid)
+            try:
+                import pwd
+                owner = pwd.getpwuid(uid).pw_name
+            except Exception:
+                pass
+            try:
+                import grp
+                group = grp.getgrgid(gid).gr_name
+            except Exception:
+                pass
+            return owner, group
+
+        try:
+            if not parts:
+                st = os.fstat(fd)
+                owner, group = names(st.st_uid, st.st_gid)
+                acl = self._acl_state_fd(fd)
+                return {"exists": True, "is_symlink": False, "is_dir": True, "is_file": False,
+                        "mode": _s.S_IMODE(st.st_mode), "uid": st.st_uid, "gid": st.st_gid,
+                        "owner": owner, "group": group, "dev": st.st_dev, "ino": st.st_ino,
+                        "nlink": st.st_nlink, "acl_state": acl, "has_acl": acl == "present"}
+            for part in parts[:-1]:
+                try:
+                    nxt = os.open(part, flags_dir, dir_fd=fd)
+                except OSError as exc:
+                    if classify_leaf_error(exc) == "absent":
+                        return {"exists": False}
+                    return {"exists": False, "lstat_error": type(exc).__name__}
+                os.close(fd)
+                fd = nxt
+            name = parts[-1]
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except OSError as exc:
+                if classify_leaf_error(exc) == "absent":
+                    return {"exists": False}
+                return {"exists": False, "lstat_error": type(exc).__name__}
+            owner, group = names(st.st_uid, st.st_gid)
+            info = {"exists": True, "is_symlink": _s.S_ISLNK(st.st_mode),
+                    "is_dir": _s.S_ISDIR(st.st_mode), "is_file": _s.S_ISREG(st.st_mode),
+                    "mode": _s.S_IMODE(st.st_mode), "uid": st.st_uid, "gid": st.st_gid,
+                    "owner": owner, "group": group, "dev": st.st_dev, "ino": st.st_ino,
+                    "nlink": st.st_nlink, "size": st.st_size}
+            if info["is_symlink"]:
+                info["acl_state"] = "unavailable"
+                info["has_acl"] = False
+                return info
+            leaf_flags = flags_dir if info["is_dir"] else (
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+            try:
+                leaf = os.open(name, leaf_flags, dir_fd=fd)
+            except OSError:
+                info["acl_state"] = "unavailable"
+                info["has_acl"] = False
+                return info
+            try:
+                info["acl_state"] = self._acl_state_fd(leaf)
+                info["has_acl"] = info["acl_state"] == "present"
+            finally:
+                os.close(leaf)
+            return info
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
     def dir_reachable(self, path):
         return os.path.isdir(path) and os.access(path, os.R_OK | os.X_OK)
 
@@ -1189,10 +1767,15 @@ def chain_checks(checks, probe, targets, *, daemon_acct=None, operator_acct=None
     if operator_acct and operator_acct.get("gid") is not None and operator_acct["gid"] not in op_gids:
         op_gids.append(operator_acct["gid"])
     for anc in ancestors:
-        info = probe.file_info(anc)
+        info = observe(probe, anc)
+        if info and info.get("lstat_error"):
+            checks.append(Check(f"ancestor:{anc}", FAIL,
+                                f"ancestor {anc}: metadata observation failed ({info.get('lstat_error')}); not labelled absent",
+                                rem(f"Inspect permissions on {anc}")))
+            continue
         if not info or not info.get("exists"):
-            # Ancestors of a not-yet-created leaf may be missing only at the leaf's parent level;
-            # still fail closed for chain components that should exist on a provisioned host.
+            # A not-yet-created directory target is reported by check_dir.
+            # Every real ancestor, including `/`, is still required.
             if anc in targets:
                 continue
             checks.append(Check(f"ancestor:{anc}", FAIL, f"ancestor {anc} is missing or unobserved",
@@ -1238,6 +1821,17 @@ def chain_checks(checks, probe, targets, *, daemon_acct=None, operator_acct=None
                                     rem("Grant the operator search permission on every ancestor of the control directory")))
     after = len([c for c in checks if c.status == FAIL])
     return after == before
+
+
+def observe(probe, path):
+    """Prefer a descriptor-pinned observation. Injected probes keep file_info."""
+    fn = getattr(probe, "pinned_metadata", None)
+    if callable(fn):
+        try:
+            return fn(path)
+        except Exception:
+            return {"exists": False, "lstat_error": "observation-failed"}
+    return probe.file_info(path)
 
 
 def run_checks(args, probe):
@@ -1362,59 +1956,80 @@ def run_checks(args, probe):
             checks.append(Check("accounts-distinct-partial", WARN,
                                 "client/agent account not supplied; role distinctness is partial (not all 4 roles verified distinct)",
                                 rem("Re-run with --client-account <your-login> to verify all 4 roles")))
-        checks.append(check_dir(CLUSTER_ETC, probe.file_info(CLUSTER_ETC),
+        checks.append(check_dir(CLUSTER_ETC, observe(probe, CLUSTER_ETC),
                                 expected_mode=0o755, expected_owner="root", expected_group="root"))
-        checks.append(check_dir(CLUSTER_LIB, probe.file_info(CLUSTER_LIB),
+        checks.append(check_dir(CLUSTER_LIB, observe(probe, CLUSTER_LIB),
                                 expected_mode=0o755, expected_owner="root", expected_group="root"))
-        cluster_paths = [CLUSTER_ETC, CLUSTER_LIB]
+        cluster_paths = cluster_directory_targets()
         for sub in CLUSTER_PRIVATE:
             p = f"{CLUSTER_LIB}/{sub}"
-            cluster_paths.append(p)
-            checks.append(check_dir(p, probe.file_info(p), expected_mode=0o700,
+            checks.append(check_dir(p, observe(probe, p), expected_mode=0o700,
                                     expected_owner=DAEMON_ACCOUNT, expected_group=DAEMON_ACCOUNT))
-        cluster_paths.append(control_path)
-        checks.append(check_dir(control_path, probe.file_info(control_path),
+        checks.append(check_dir(control_path, observe(probe, control_path),
                                 expected_mode=0o2710, expected_owner=DAEMON_ACCOUNT,
                                 expected_group=args.control_group))
-        # Full topology: every cluster path + service roots + socket parent + workspace.
+        # Cluster directories and the config's parent chain are separate from the
+        # config file, ordinary service roots, and the build-owned workspace.
         socket_parent_path = socket_parent(args.owner_socket) if args.owner_socket else control_path
-        topology_targets = list(cluster_paths) + [CLUSTER_CONFIG, socket_parent_path] + SERVICE_ROOTS
-        workspace = getattr(args, "workspace", None)
-        if workspace:
-            topology_targets.append(workspace)
-        else:
+        workspace_arg = getattr(args, "workspace", None)
+        workspace = None
+        if not workspace_arg:
             checks.append(Check("workspace-unchecked", WARN,
                                 "build workspace was not supplied (--workspace omitted); build-workspace disjointness was unchecked",
                                 rem("Re-run with --workspace <build-workspace> to verify disjointness")))
-        # Ancestor chains from / (symlink/owner/write/ACL/search) for all targets.
-        chain_checks(checks, probe, topology_targets, daemon_acct=daemon_acct,
-                     operator_acct=operator_acct, control_gid=control_gid,
+        else:
+            workspace = canonical_abs_path(workspace_arg)
+            if workspace is None:
+                checks.append(Check("workspace-path", FAIL,
+                                    "build workspace is not a canonical absolute POSIX path",
+                                    rem("Pass --workspace as an absolute path with no '.' or '..' components")))
+        daemon_search, operator_search = cluster_search_targets(socket_parent_path)
+        # Identity search stays on cluster paths. Service roots and the workspace
+        # are compared for path and object overlap only, and the workspace leaf
+        # may be owned by the build account.
+        chain_checks(checks, probe, daemon_search,
+                     daemon_acct=daemon_acct, operator_acct=operator_acct, control_gid=control_gid,
                      require_search_for={"daemon"})
-        chain_checks(checks, probe, [control_path, socket_parent_path], daemon_acct=daemon_acct,
+        chain_checks(checks, probe, operator_search, daemon_acct=daemon_acct,
                      operator_acct=operator_acct, control_gid=control_gid,
                      require_search_for={"operator"})
-        # Preexisting cluster config: metadata/ACL only, contents never read.
-        cfg_info = probe.file_info(CLUSTER_CONFIG)
-        if cfg_info and cfg_info.get("exists"):
+        # Preexisting cluster config as a FILE: 0600 daemon-owned ACL-free, metadata only.
+        cfg_info = observe(probe, CLUSTER_CONFIG)
+        if cfg_info and cfg_info.get("lstat_error"):
+            checks.append(Check("cluster-config-file", FAIL,
+                                f"{CLUSTER_CONFIG}: metadata observation failed ({cfg_info.get('lstat_error')}); not labelled absent",
+                                rem(f"Inspect permissions on {CLUSTER_CONFIG}")))
+        elif cfg_info and cfg_info.get("exists"):
             cfg_acl = _acl_issue(cfg_info)
+            cfg_issues = []
             if cfg_acl:
-                checks.append(Check("cluster-config-file", FAIL, f"{CLUSTER_CONFIG}: {cfg_acl}",
-                                    rem(f"Remove ACLs from {CLUSTER_CONFIG}")))
-            elif cfg_info.get("is_symlink") or not cfg_info.get("is_file", True):
-                checks.append(Check("cluster-config-file", FAIL, f"{CLUSTER_CONFIG} is not a regular non-symlink file",
-                                    rem(f"Inspect {CLUSTER_CONFIG} before running cluster-config")))
+                cfg_issues.append(cfg_acl)
+            if cfg_info.get("is_symlink") or not cfg_info.get("is_file", True):
+                cfg_issues.append("is not a regular non-symlink file")
+            if cfg_info.get("mode") is not None and int(cfg_info["mode"]) != 0o600:
+                cfg_issues.append(f"mode {int(cfg_info['mode']):04o} != expected 0600")
+            if cfg_info.get("owner") not in (None, DAEMON_ACCOUNT):
+                cfg_issues.append(f"owner {cfg_info.get('owner')} != {DAEMON_ACCOUNT}")
+            if cfg_issues:
+                checks.append(Check("cluster-config-file", FAIL, f"{CLUSTER_CONFIG}: " + "; ".join(cfg_issues),
+                                    rem(f"Fix {CLUSTER_CONFIG} to 0600 {DAEMON_ACCOUNT}-owned with no ACLs (contents are never read)")))
             else:
-                checks.append(Check("cluster-config-file", PASS, f"{CLUSTER_CONFIG} metadata/ACL verified (contents not read)", ""))
+                checks.append(Check("cluster-config-file", PASS, f"{CLUSTER_CONFIG} metadata/ACL verified as 0600 daemon-owned file (contents not read)", ""))
         else:
             checks.append(Check("cluster-config-file", PASS, f"{CLUSTER_CONFIG} is absent (not yet created by cluster-config)", ""))
         # Object identities across all targets and their ancestors.
+        topology_targets = list(cluster_paths) + [socket_parent_path] + list(SERVICE_ROOTS)
+        if workspace:
+            topology_targets.append(workspace)
         all_items, seen_paths = [], set()
         for target in topology_targets:
             for anc in ancestors_of(target):
                 if anc not in seen_paths:
                     seen_paths.add(anc)
-                    all_items.append((anc, probe.file_info(anc)))
-            all_items.append((target, probe.file_info(target)))
+                    all_items.append((anc, observe(probe, anc)))
+            if target not in seen_paths:
+                seen_paths.add(target)
+                all_items.append((target, observe(probe, target)))
         checks.append(check_object_identities(all_items))
         # Canonical disjointness: cluster + socket parent vs service roots/workspace/home.
         overlap_found = False
@@ -1441,7 +2056,7 @@ def run_checks(args, probe):
                             "" if ok else rem("Use an owner socket of at most 100 bytes, charset A-Z a-z 0-9 / _ - ., not directly under /")))
         if ok and args.mode == "cluster" and plat == "linux":
             parent = socket_parent(args.owner_socket)
-            checks.append(check_dir(parent, probe.file_info(parent), expected_mode=0o2710,
+            checks.append(check_dir(parent, observe(probe, parent), expected_mode=0o2710,
                                     expected_owner=DAEMON_ACCOUNT, expected_group=args.control_group))
             for sub in CLUSTER_PRIVATE:
                 ws = f"{CLUSTER_LIB}/{sub}"
@@ -1450,9 +2065,12 @@ def run_checks(args, probe):
                                         "owner socket parent nests inside a cluster private/workspace directory",
                                         rem("Place the owner socket under the 2710 control directory, not inside workspace or private directories")))
             for anc in ancestors_of(parent):
-                if anc == "/":
+                info = observe(probe, anc)
+                if info and info.get("lstat_error"):
+                    checks.append(Check(f"ancestor:{anc}", FAIL,
+                                        f"ancestor {anc}: metadata observation failed ({info.get('lstat_error')}); not labelled absent",
+                                        rem(f"Inspect permissions on {anc}")))
                     continue
-                info = probe.file_info(anc)
                 if not info or not info.get("exists"):
                     checks.append(Check(f"ancestor:{anc}", FAIL, f"ancestor {anc} of the owner socket is missing",
                                         rem("Create every ancestor of the owner socket as a real directory")))
@@ -1475,10 +2093,10 @@ def run_checks(args, probe):
                     checks.append(Check("ancestor-search:operator", FAIL,
                                         f"operator {args.operator_account} (with {args.control_group}) cannot search an ancestor of the owner socket",
                                         rem("Grant the operator search permission on every ancestor of the control directory")))
-            sock_items = [(parent, probe.file_info(parent)),
-                          (f"{CLUSTER_LIB}/workspace", probe.file_info(f"{CLUSTER_LIB}/workspace")),
-                          ("/etc/arxcovo", probe.file_info("/etc/arxcovo")),
-                          ("/var/lib/arxcovo", probe.file_info("/var/lib/arxcovo"))]
+            sock_items = [(parent, observe(probe, parent)),
+                          (f"{CLUSTER_LIB}/workspace", observe(probe, f"{CLUSTER_LIB}/workspace")),
+                          ("/etc/arxcovo", observe(probe, "/etc/arxcovo")),
+                          ("/var/lib/arxcovo", observe(probe, "/var/lib/arxcovo"))]
             checks.append(check_object_identities(sock_items))
     elif args.mode == "cluster":
         checks.append(Check("owner-socket", WARN, "no --owner-socket supplied; socket path was not checked",
