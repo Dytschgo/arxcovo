@@ -216,10 +216,22 @@ pub fn set_password(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Both console variants stay available to the platform-independent unit
+/// tests; a non-test build constructs only its own platform's variant.
 enum InputMode {
     Piped,
+    #[cfg_attr(
+        all(windows, not(test)),
+        allow(dead_code, reason = "Unix console input")
+    )]
     Terminal,
-    WindowsConsole { skip_lf: bool },
+    #[cfg_attr(
+        all(not(windows), not(test)),
+        allow(dead_code, reason = "Windows console input")
+    )]
+    WindowsConsole {
+        skip_lf: bool,
+    },
 }
 
 fn confirm_password(
