@@ -161,22 +161,50 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
 
 - Command, before the installation file exists: `id -g arxd-cluster`,
   `id -gn arxd-cluster`, and `getent group arxd-cluster`. After
-  `/etc/arxcovo-cluster/cluster.json` exists, also read only the stored
-  number:
+  `/etc/arxcovo-cluster/cluster.json` exists, read only the stored number.
+  The privileged command walks `/`, `etc`, `arxcovo-cluster`, and
+  `cluster.json` one component at a time, does not follow a symlink, reads
+  at most 16385 bytes, and refuses a file larger than 16384 bytes, the same
+  bound as `Settings::vetted_layout`. It prints one validated integer, or
+  the fixed word `invalid-cluster-config`. It does not print the file.
 
   ```sh
   id -g arxd-cluster
-  sudo python3 -I -B -c "import json; print(json.load(open('/etc/arxcovo-cluster/cluster.json'))['daemon_gid'])"
+  sudo python3 -I -B -c '
+  import os, json, stat
+  fd = None
+  try:
+      fd = os.open("/", os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+      for name, last in (("etc", False), ("arxcovo-cluster", False), ("cluster.json", True)):
+          flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_NONBLOCK if last else os.O_DIRECTORY)
+          nxt = os.open(name, flags, dir_fd=fd)
+          os.close(fd)
+          fd = nxt
+      if not stat.S_ISREG(os.fstat(fd).st_mode):
+          raise OSError
+      data = os.read(fd, 16385)
+      if len(data) > 16384:
+          raise OSError
+      v = json.loads(data)["daemon_gid"]
+      if not (isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 0xFFFFFFFF):
+          raise OSError
+      print(v)
+  except Exception:
+      print("invalid-cluster-config")
+  finally:
+      if fd is not None:
+          try:
+              os.close(fd)
+          except OSError:
+              pass
+  '
   ```
-
-  When `jq` is installed, the same stored field is
-  `sudo jq -r '.daemon_gid' /etc/arxcovo-cluster/cluster.json`. Either
-  command prints that one number. Do not print or paste the rest of the
-  file.
 - Expected: step 6a uses `useradd --user-group`, so `id -gn` prints
   `arxd-cluster` and `id -g` equals field 3 of `getent group arxd-cluster`
   and field 4 of the files passwd line. That name is the runbook convention.
-  Once the file exists, `id -g arxd-cluster` equals the stored `daemon_gid`.
+  Once the file exists, the privileged command prints one decimal integer
+  and `id -g arxd-cluster` equals that integer. `invalid-cluster-config`
+  means the probe refused the file. Do not compare that word with `id -g`.
   The service worker keeps this primary GID and clears supplementary groups
   (`cluster_runtime.rs` `Child::spawn`, ADR 0047).
 - If wrong: primary GID 0 is administrative, so the complete step 6c command
@@ -474,12 +502,30 @@ acceptable.
   sudo readlink -f /etc/arxcovo-cluster/cluster.json
   sudo stat -c '%d:%i %n' /etc/arxcovo-cluster/cluster.json
   sudo stat -c '%a %u %d:%i %n' /var/lib/arxcovo-cluster/pki
-  sudo stat -c '%d:%i %n' \
+  sudo stat -c '%F %d:%i %n' \
     / /etc /etc/arxcovo-cluster \
     /var /var/lib /var/lib/arxcovo-cluster /var/lib/arxcovo-cluster/pki \
     /etc/arxcovo /var/lib/arxcovo \
     /run /run/arxcovo \
     /usr /usr/local /usr/local/libexec /usr/local/libexec/arxcovo
+  sudo namei -l \
+    /etc/arxcovo \
+    /var/lib/arxcovo \
+    /run/arxcovo \
+    /usr/local/libexec/arxcovo
+  ```
+
+  Before step 6d, also observe the build workspace and its ancestors. This
+  is the prefix `Child::qualify_parent` adds. Step 6c does not observe it.
+
+  ```sh
+  sudo namei -l /var/lib/arxcovo-build/work
+  sudo stat -c '%F %d:%i %n' \
+    / \
+    /var \
+    /var/lib \
+    /var/lib/arxcovo-build \
+    /var/lib/arxcovo-build/work
   ```
 
 - Expected: each `readlink -f` line for a path that exists is that same
@@ -489,13 +535,23 @@ acceptable.
   under another. `pki/custody` staying under `pki` is the prepared layout,
   not an overlap. After `cluster.json` exists, its `device:inode` differs
   from every leaf and from `control`. `pki` prints mode `700` and the
-  daemon UID. `/`, `/etc`, `/var`, and `/var/lib` may show the same
-  `device:inode` on the cluster prefix and on an ordinary prefix. No leaf
+  daemon UID. Each existing ordinary root and ancestor prints `directory`
+  as its file type, never `symbolic link`. `LayoutPass::open` rejects a
+  symlink, and `OrdinaryRoots::observe` uses that open. In each `namei -l`
+  listing, ignore the `f:` header. Every component line starts with `d`,
+  not `l`, and no line contains `->`. `/`, `/etc`, `/var`, and `/var/lib`
+  may show the same `device:inode` on the cluster prefix and on an ordinary
+  prefix. No leaf
   `device:inode` equals a component of `/etc/arxcovo`, `/var/lib/arxcovo`,
   `/run/arxcovo`, `/usr/local/libexec/arxcovo`, or the ancestors of those
   roots. No existing ordinary root's own `device:inode` equals a protected
   path or one of that path's ancestors, including `pki` and the
-  installation file. `/var/lib/arxcovo-cluster` does not overlap
+  installation file. Before step 6d, `/var/lib/arxcovo-build/work` and
+  every ancestor in that second command are real directories on the same
+  terms: `namei -l` shows `d`, not `l`, on every component, and `stat` prints
+  `directory`. The workspace `device:inode` is not a cluster leaf and does
+  not equal a protected cluster component. `/`, `/var`, and `/var/lib` may
+  still match the cluster prefix. `/var/lib/arxcovo-cluster` does not overlap
   `/var/lib/arxcovo`: both
   `cluster_install::overlaps` and `cluster_runtime.rs` `overlaps` are
   component-wise. `/home` is not one of these paths.
@@ -503,14 +559,17 @@ acceptable.
   leaves, and `control`, as those paths are spelled in the step 6c command,
   prints `arxd: cluster-config-argument` (exit 3) from `cluster_install::check`,
   before any filesystem check. A symlink, two leaves with one device/inode,
-  a cluster leaf that aliases an ordinary prefix component, an existing
-  ordinary root whose object equals a protected path or ancestor, or a
-  shared ancestor whose device/inode differs between the cluster walk and
-  the ordinary walk, prints `arxd: cluster-config-layout` (exit 3) from `vetted_layout`
+  a symlink on an ordinary service root or one of its ancestors, a cluster
+  leaf that aliases an ordinary prefix component, an existing ordinary root
+  whose object equals a protected path or ancestor, or a shared ancestor
+  whose device/inode differs between the cluster walk and the ordinary
+  walk, prints `arxd: cluster-config-layout` (exit 3) from `vetted_layout`
   and `OrdinaryRoots::disjoint`. Step 6c does not observe the build workspace.
-  Step 6d adds `/var/lib/arxcovo-build/work` in `Child::qualify_parent` and
-  compares it in `Settings::installed`; that failure prints
-  `arxd: service-config` (exit 3). A build workspace that overlaps
+  Before step 6d, a symlink in `/var/lib/arxcovo-build/work` or its
+  ancestors, or a workspace `device:inode` that overlaps a protected cluster
+  path, fails `Child::qualify_parent` or `Settings::installed`. The complete
+  step 6d command then prints `arxd: service-config` (exit 3). A missing
+  workspace is not that token. A build workspace that overlaps
   `/etc/arxcovo`, `/var/lib/arxcovo`, `/usr/local/libexec/arxcovo`, or the
   endpoint socket `/run/arxcovo/arxd.sock` prints `arxd: service-workspace`
   (exit 3) from `validate_inventory`. `workspace_disjoint` checks that
@@ -608,11 +667,13 @@ is `starting`, `deactivating` is `stopping`, `inactive` is `stopped`, and
 `failed` is `failed`. Any other active state is `Unknown` and stops there,
 including when `LoadState` is `masked`. Only after a recognized active state
 does `LoadState=masked` become `Query::Foreign`. A load state other than
-`loaded`, `not-found`, or `masked` is then `Unknown`. An empty `DropInPaths`
-is accepted. A non-empty fragment must be
+`loaded`, `not-found`, or `masked` is then `Unknown`, before the fragment
+or drop-in path is read. Only a `loaded` or `not-found` unit reaches the
+path check. An empty `DropInPaths` is accepted. A non-empty fragment must be
 `/etc/systemd/system/arxd.service`, and a non-empty drop-in must be
 `/etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf`. Any
-other non-empty path is `Query::Foreign`. `not-found` with both paths empty
+other non-empty path is `Query::Foreign` for those two load states only.
+`not-found` with both paths empty
 and `inactive` is `Query::Absent`. `loaded` with the exact fragment is
 `Query::Ours` for that active state, even when `DropInPaths` is empty.
 
@@ -628,16 +689,24 @@ path prints `arxd: service-layout` (exit 7) before the manager query.
 
 - Command: `systemctl --version`
 - Expected: the first line reports systemd 254 or a newer release.
-- If wrong: there is no token from the version command itself. Missing
-  fields, unrecognized manager output, or an `ActiveState` outside the six
-  values above makes `sudo /usr/local/libexec/arxcovo/arxd service status`
-  print `arxd: service-manager` (exit 1). That active-state result wins
-  even when `LoadState` is `masked`. With the four fields present and a
-  recognized active state, `LoadState=masked` prints
-  `arxd: service-foreign-registration` (exit 1), and so does a non-empty
-  fragment or drop-in path other than the two paths above. A load state
-  other than `loaded`, `not-found`, or `masked` prints
-  `arxd: service-manager` (exit 1).
+- If wrong: there is no token from the version command itself.
+  `owner_query.rs` `systemd` classifies
+  `sudo /usr/local/libexec/arxcovo/arxd service status` in this order:
+  1. A missing required field, unrecognized manager output, or an
+     `ActiveState` outside the six values above prints
+     `arxd: service-manager` (exit 1). That result wins even when
+     `LoadState` is `masked`.
+  2. With all four fields present and a recognized active state,
+     `LoadState=masked` prints `arxd: service-foreign-registration`
+     (exit 1).
+  3. A `LoadState` other than `loaded`, `not-found`, or `masked`, for
+     example `error`, prints `arxd: service-manager` (exit 1) before the
+     fragment or drop-in path is considered. `LoadState=error`,
+     `ActiveState=inactive`, and an unexpected fragment path are still
+     `service-manager`.
+  4. A non-empty fragment or drop-in other than the two paths above prints
+     `arxd: service-foreign-registration` (exit 1) only when `LoadState`
+     is `loaded` or `not-found`.
 
 **Unit and drop-in files.**
 
