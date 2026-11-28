@@ -1,7 +1,12 @@
-use super::{ApiError, Dashboard, instant_string, json_response, read::validate_id};
+use super::{
+    ApiError, Dashboard, instant_string, json_response,
+    read::{platform, validate_id},
+};
 use axum::{extract::Query, http::Uri, response::Response};
 use serde::{Deserialize, Serialize};
 
+/// The batch path segment under `/api/v1/hosts/`.
+pub(super) const BATCH: &str = "cpu-history";
 const MINUTE_MS: i64 = 60_000;
 const RETENTION_MINUTES: usize = 24 * 60;
 const MIN_READINGS: u64 = 30;
@@ -88,12 +93,19 @@ pub(super) async fn route(
 
     let state = state.clone();
     let id = id.map(str::to_owned);
-    tokio::task::spawn_blocking(move || respond(&state, range, id.as_deref()))
+    let running = (std::env::consts::OS, std::env::consts::ARCH);
+    tokio::task::spawn_blocking(move || respond(&state, range, id.as_deref(), running))
         .await
         .map_err(|_| ApiError::UNAVAILABLE)?
 }
 
-fn respond(state: &Dashboard, range: Range, id: Option<&str>) -> Result<Response, ApiError> {
+/// `os` and `arch` name the running platform (`std::env::consts`).
+pub(super) fn respond(
+    state: &Dashboard,
+    range: Range,
+    id: Option<&str>,
+    (os, arch): (&str, &str),
+) -> Result<Response, ApiError> {
     // The dashboard host inventory currently contains one host, so the
     // batch is bounded to one series. Cluster messages carry no CPU history.
     let host_id = state
@@ -103,6 +115,8 @@ fn respond(state: &Dashboard, range: Range, id: Option<&str>) -> Result<Response
     if id.is_some_and(|id| id != host_id) {
         return Err(ApiError::NOT_FOUND);
     }
+    // Like the host record, answer 503 on an unsupported platform.
+    platform(os, arch)?;
     let series = state
         .host
         .history(range, &host_id, state.clock.now().utc_ms)?;
@@ -178,6 +192,11 @@ impl MinuteHistory {
         });
         pending.sum += f64::from(percent);
         pending.count += 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_minute(&self) -> Option<i64> {
+        self.pending.as_ref().map(|pending| pending.index)
     }
 
     fn minute_mean(&self, minute: i64, now_minute: i64) -> Option<f64> {

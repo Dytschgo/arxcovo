@@ -189,15 +189,24 @@ pub fn set_password(dir: &Path) -> Result<()> {
     let mut input = stdin.lock();
     let password = if terminal {
         let mut guard = no_echo().context("Could not hide input on the console.")?;
-        let mode = if cfg!(windows) {
-            InputMode::WindowsConsole { skip_lf: false }
-        } else {
-            InputMode::Terminal
-        };
-        let password = confirm_password(&mut input, &mut io::stderr().lock(), mode);
+        #[cfg(windows)]
+        let password = confirm_password(
+            &mut windows_console::Input::new(),
+            &mut io::stderr().lock(),
+            InputMode::WindowsConsole { skip_lf: false },
+        );
+        #[cfg(unix)]
+        let password = confirm_password(&mut input, &mut io::stderr().lock(), InputMode::Terminal);
         guard
             .restore()
             .context("Could not restore the console input mode.")?;
+        #[cfg(windows)]
+        if password.as_ref().is_err_and(windows_console::cancelled) {
+            // Some console hosts abort the pending read on Ctrl+C but never
+            // deliver CTRL_C_EVENT. Exit as the default handler would, after
+            // the input mode is restored and before any password is saved.
+            std::process::exit(windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT);
+        }
         password?
     } else {
         read_password(&mut input, &mut InputMode::Piped)?
@@ -207,10 +216,22 @@ pub fn set_password(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Both console variants stay available to the platform-independent unit
+/// tests; a non-test build constructs only its own platform's variant.
 enum InputMode {
     Piped,
+    #[cfg_attr(
+        all(windows, not(test)),
+        allow(dead_code, reason = "Unix console input")
+    )]
     Terminal,
-    WindowsConsole { skip_lf: bool },
+    #[cfg_attr(
+        all(not(windows), not(test)),
+        allow(dead_code, reason = "Windows console input")
+    )]
+    WindowsConsole {
+        skip_lf: bool,
+    },
 }
 
 fn confirm_password(
@@ -385,11 +406,208 @@ use windows_console::{Echo, no_echo};
 
 #[cfg(windows)]
 mod windows_console {
-    use std::{io, sync::Mutex};
-    use windows_sys::Win32::{Foundation::HANDLE, System::Console::*};
+    use std::{
+        io::{self, BufRead, Read},
+        sync::Mutex,
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_OPERATION_ABORTED, GetLastError, HANDLE, SetLastError, WIN32_ERROR},
+        System::Console::*,
+    };
+    use zeroize::{Zeroize, Zeroizing};
 
     pub(super) struct Echo(Option<HANDLE>);
     static SAVED_MODE: Mutex<Option<u32>> = Mutex::new(None);
+
+    const CTRL_Z: u16 = 0x1A;
+    const READ_UNITS: usize = 512;
+
+    /// Marks a console read that Ctrl+C or Ctrl+Break aborted.
+    #[derive(Debug)]
+    struct Cancelled;
+
+    impl std::fmt::Display for Cancelled {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("console input cancelled")
+        }
+    }
+
+    impl std::error::Error for Cancelled {}
+
+    pub(super) fn cancelled(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+                .is_some_and(|inner| inner.is::<Cancelled>())
+        })
+    }
+
+    /// Reads hidden console input with `ReadConsoleW` and yields UTF-8.
+    ///
+    /// Rust's stdin silently repeats a `ReadConsoleW` that Ctrl+C aborted
+    /// and relies on the Ctrl handler to end the process. Some console hosts
+    /// (Windows build 26300 pseudoconsoles) abort the read but never deliver
+    /// `CTRL_C_EVENT`, so that loop blocks forever. This reader reports the
+    /// abort as cancellation instead. Decoded bytes are zeroized on drop.
+    pub(super) struct Input<S = Console> {
+        source: S,
+        units: Zeroizing<Vec<u16>>,
+        bytes: Zeroizing<Vec<u8>>,
+        start: usize,
+        surrogate: Option<u16>,
+        ended: bool,
+    }
+
+    /// The outcome of one raw console read: whether the call succeeded, how
+    /// many UTF-16 units it stored, and the thread's last error right after.
+    pub(super) struct RawRead {
+        succeeded: bool,
+        units: u32,
+        last_error: WIN32_ERROR,
+    }
+
+    /// One `ReadConsoleW`-shaped read into `buffer`. Tests script outcomes.
+    pub(super) trait ConsoleSource {
+        fn read(&mut self, buffer: &mut [u16]) -> RawRead;
+    }
+
+    /// The process's console input handle.
+    pub(super) struct Console(HANDLE);
+
+    impl ConsoleSource for Console {
+        fn read(&mut self, buffer: &mut [u16]) -> RawRead {
+            // Wake on Ctrl+Z as well as Enter, like Rust's stdin.
+            // ReadConsoleW writes dwControlKeyState back into this structure,
+            // so it must be passed as writable storage.
+            let mut control = CONSOLE_READCONSOLE_CONTROL {
+                nLength: size_of::<CONSOLE_READCONSOLE_CONTROL>() as u32,
+                nInitialChars: 0,
+                dwCtrlWakeupMask: 1 << CTRL_Z,
+                dwControlKeyState: 0,
+            };
+            let mut units = 0;
+            // SAFETY: buffer is writable for its full length (at most
+            // READ_UNITS units); units and control are live, exclusively
+            // borrowed locals for the whole call, and control is mutable
+            // because ReadConsoleW stores dwControlKeyState into it.
+            let succeeded = unsafe {
+                SetLastError(0);
+                ReadConsoleW(
+                    self.0,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as u32,
+                    &mut units,
+                    &raw mut control,
+                )
+            } != 0;
+            // SAFETY: reads the calling thread's last error only.
+            let last_error = unsafe { GetLastError() };
+            RawRead {
+                succeeded,
+                units: units.min(buffer.len() as u32),
+                last_error,
+            }
+        }
+    }
+
+    /// Returns the number of units a read stored. A successful read that
+    /// stored nothing with `ERROR_OPERATION_ABORTED` was aborted by Ctrl+C
+    /// or Ctrl+Break: that is cancellation, never a read to repeat.
+    fn classify(raw: RawRead) -> io::Result<usize> {
+        if !raw.succeeded {
+            return Err(io::Error::from_raw_os_error(raw.last_error as i32));
+        }
+        if raw.units == 0 && raw.last_error == ERROR_OPERATION_ABORTED {
+            return Err(io::Error::other(Cancelled));
+        }
+        Ok(raw.units as usize)
+    }
+
+    impl Input {
+        pub(super) fn new() -> Self {
+            // SAFETY: stdin is borrowed from the process; the caller has
+            // checked that it is a console.
+            Self::with(Console(unsafe { GetStdHandle(STD_INPUT_HANDLE) }))
+        }
+    }
+
+    impl<S: ConsoleSource> Input<S> {
+        fn with(source: S) -> Self {
+            Self {
+                source,
+                units: Zeroizing::new(vec![0; READ_UNITS]),
+                bytes: Zeroizing::new(Vec::with_capacity(4 * READ_UNITS)),
+                start: 0,
+                surrogate: None,
+                ended: false,
+            }
+        }
+
+        fn refill(&mut self) -> io::Result<()> {
+            self.bytes.clear();
+            self.start = 0;
+            let carried = usize::from(self.surrogate.is_some());
+            if let Some(high) = self.surrogate.take() {
+                self.units[0] = high;
+            }
+            let read = classify(self.source.read(&mut self.units[carried..]))?;
+            let (end, ended) = input_end(&self.units[..carried + read], read == 0);
+            self.ended = ended;
+            self.surrogate = decode(&self.units[..end], ended, &mut self.bytes)?;
+            Ok(())
+        }
+    }
+
+    /// Returns how many of the units read are input, and whether input ended:
+    /// on an empty read, or on Ctrl+Z, as it does for Rust's stdin.
+    fn input_end(units: &[u16], empty: bool) -> (usize, bool) {
+        match units.last() {
+            Some(&CTRL_Z) => (units.len() - 1, true),
+            _ => (units.len(), empty),
+        }
+    }
+
+    /// Appends the UTF-8 encoding of `units` to `bytes`. Unless the input
+    /// `ended`, a trailing high surrogate is returned instead, to be paired
+    /// with the next read. Unpaired surrogates are invalid input.
+    fn decode(units: &[u16], ended: bool, bytes: &mut Vec<u8>) -> io::Result<Option<u16>> {
+        let (units, carry) = match units.split_last() {
+            Some((&last, rest)) if !ended && (0xD800..0xDC00).contains(&last) => (rest, Some(last)),
+            _ => (units, None),
+        };
+        for decoded in char::decode_utf16(units.iter().copied()) {
+            let character = decoded
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid console input"))?;
+            let mut encoded = [0; 4];
+            bytes.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+            encoded.zeroize();
+        }
+        Ok(carry)
+    }
+
+    impl<S: ConsoleSource> Read for Input<S> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let available = self.fill_buf()?;
+            let count = available.len().min(out.len());
+            out[..count].copy_from_slice(&available[..count]);
+            self.consume(count);
+            Ok(count)
+        }
+    }
+
+    impl<S: ConsoleSource> BufRead for Input<S> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            while self.start == self.bytes.len() && !self.ended {
+                self.refill()?;
+            }
+            Ok(&self.bytes[self.start..])
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.start = (self.start + amount).min(self.bytes.len());
+        }
+    }
 
     fn prompt_modes(original: u32) -> (u32, u32) {
         // Keep processed input for Ctrl+C and keep the console's line editing.
@@ -457,6 +675,116 @@ mod windows_console {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn console_input_pairs_split_surrogates_and_ends_on_ctrl_z() {
+        let units: Vec<u16> = "a\u{1F600}b\r\n".encode_utf16().collect();
+        let mut bytes = Vec::new();
+        // A read that ends between the surrogates carries the high one.
+        let carry = decode(&units[..2], false, &mut bytes).unwrap();
+        assert_eq!((bytes.as_slice(), carry), (b"a".as_slice(), Some(units[1])));
+        let next = [&[units[1]], &units[2..]].concat();
+        assert_eq!(decode(&next, false, &mut bytes).unwrap(), None);
+        assert_eq!(bytes, "a\u{1F600}b\r\n".as_bytes());
+        // Unpaired surrogates are refused, including a trailing one at the end.
+        for (units, ended) in [
+            (&[0xDC00][..], false),
+            (&[0xD800][..], true),
+            (&[0xD800, 0x61][..], false),
+        ] {
+            let error = decode(units, ended, &mut Vec::new()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+        assert_eq!(input_end(&[0x61, CTRL_Z], false), (1, true));
+        assert_eq!(input_end(&[CTRL_Z], false), (0, true));
+        assert_eq!(input_end(&[0x61, 0x0D, 0x0A], false), (3, false));
+        assert_eq!(input_end(&[], true), (0, true));
+    }
+
+    /// Replays scripted reads; running out means a read was repeated.
+    #[cfg(test)]
+    struct Scripted {
+        reads: std::vec::IntoIter<(bool, &'static str, WIN32_ERROR)>,
+        calls: usize,
+    }
+
+    #[cfg(test)]
+    impl ConsoleSource for Scripted {
+        fn read(&mut self, buffer: &mut [u16]) -> RawRead {
+            self.calls += 1;
+            let Some((succeeded, text, last_error)) = self.reads.next() else {
+                panic!("console read repeated after its scripted outcomes");
+            };
+            let mut units = 0;
+            for (slot, unit) in buffer.iter_mut().zip(text.encode_utf16()) {
+                *slot = unit;
+                units += 1;
+            }
+            RawRead {
+                succeeded,
+                units,
+                last_error,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn read_scripted(
+        reads: Vec<(bool, &'static str, WIN32_ERROR)>,
+    ) -> (anyhow::Result<zeroize::Zeroizing<String>>, usize) {
+        let mut input = Input::with(Scripted {
+            reads: reads.into_iter(),
+            calls: 0,
+        });
+        let mode = &mut super::InputMode::WindowsConsole { skip_lf: false };
+        let password = super::read_password(&mut input, mode);
+        (password, input.source.calls)
+    }
+
+    #[test]
+    fn an_aborted_console_read_is_cancellation_and_is_not_repeated() {
+        // ReadConsoleW succeeded, stored nothing, and left error 995.
+        let (password, calls) = read_scripted(vec![(true, "", ERROR_OPERATION_ABORTED)]);
+        assert!(cancelled(&password.unwrap_err()));
+        assert_eq!(calls, 1);
+        // Partial input before the abort is dropped the same way.
+        let (password, calls) = read_scripted(vec![
+            (true, "typed", 0),
+            (true, "", ERROR_OPERATION_ABORTED),
+        ]);
+        assert!(cancelled(&password.unwrap_err()));
+        assert_eq!(calls, 2);
+        // A line, an empty read with no abort, and a failed call are not
+        // cancellation.
+        let (password, calls) = read_scripted(vec![(true, "secret\r\n", 0)]);
+        assert_eq!(password.unwrap().as_str(), "secret");
+        assert_eq!(calls, 1);
+        let (password, _) = read_scripted(vec![(true, "", 0)]);
+        let error = password.unwrap_err();
+        assert!(!cancelled(&error));
+        assert_eq!(
+            error.to_string(),
+            "Password entry ended before a line was received."
+        );
+        let invalid_handle = windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
+        let (password, calls) = read_scripted(vec![(false, "", invalid_handle)]);
+        let error = password.unwrap_err();
+        assert!(!cancelled(&error));
+        assert!(error.chain().any(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io| io.raw_os_error() == Some(invalid_handle as i32))
+        }));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn console_cancellation_is_found_through_error_context() {
+        let error = anyhow::Error::new(io::Error::other(Cancelled)).context("outer");
+        assert!(cancelled(&error));
+        let other = anyhow::Error::new(io::Error::other("closed")).context("outer");
+        assert!(!cancelled(&other));
     }
 
     #[test]

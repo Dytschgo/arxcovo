@@ -118,14 +118,19 @@ impl Fixture {
     }
 
     pub(super) fn with_streams(catalog: bool, streams: streams::Backends) -> Self {
-        Self::build(catalog, streams, read::HostSampler::native())
+        Self::build(catalog, streams, read::HostSampler::native)
     }
 
-    fn with_host(host: read::HostSampler) -> Self {
+    /// Builds the dashboard with a host sampler on the fixture's clock.
+    fn with_host(host: impl FnOnce(Arc<dyn Clock>) -> read::HostSampler) -> Self {
         Self::build(false, streams::Backends::new(None), host)
     }
 
-    fn build(catalog: bool, streams: streams::Backends, host: read::HostSampler) -> Self {
+    fn build(
+        catalog: bool,
+        streams: streams::Backends,
+        host: impl FnOnce(Arc<dyn Clock>) -> read::HostSampler,
+    ) -> Self {
         let dir = directory();
         let assets = dir.path().join("dist");
         fs::create_dir(&assets).unwrap();
@@ -136,6 +141,7 @@ impl Fixture {
             monotonic: tokio::time::Instant::now().into_std(),
             utc_ms: NOW,
         })));
+        let host = host(clock.clone());
         let vm_catalog = catalog.then(|| {
             let root = dir.path().join("vm");
             private_dir(&root);
@@ -348,11 +354,16 @@ async fn login_rotates_cookie_and_csrf_and_logout_revokes() {
         )
         .await;
     assert_eq!(logout.status(), 204);
-    assert!(
-        logout.headers()[header::SET_COOKIE]
-            .to_str()
-            .unwrap()
-            .ends_with("Max-Age=0")
+    // Exactly one clearing cookie, with the login cookie's name and attributes.
+    let cleared: Vec<_> = logout
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect();
+    assert_eq!(
+        cleared,
+        ["__Host-arx_session=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0"]
     );
     error(
         f.get("/api/v1/session", &new).await,
@@ -946,7 +957,7 @@ async fn dashboard_vm_catalog_shows_ready_test_snapshots_and_hides_pending_delet
         clock: clock.clone(),
         capacity: Arc::new(tokio::sync::Semaphore::new(8)),
         streams: streams::Backends::new(None),
-        host: read::HostSampler::native(),
+        host: read::HostSampler::native(clock.clone()),
         _password_lock: None,
     };
     let f = Fixture {
@@ -1212,8 +1223,8 @@ async fn host_reads_never_wait_for_an_in_flight_refresh() {
     let (release, gate) = std::sync::mpsc::channel();
     let (source, mut entered) = GatedSource::new([Some(4.0), Some(37.44)], 1, Some(gate));
     let finished = source.finished();
-    let sampler = read::HostSampler::start(source, Duration::ZERO);
-    let f = Fixture::with_host(sampler.clone());
+    let f = Fixture::with_host(|clock| read::HostSampler::start(source, Duration::ZERO, clock));
+    let sampler = f.state.host.clone();
     let (cookie, _) = f.login(None).await;
     let list = "/api/v1/hosts".to_owned();
     let detail = format!("/api/v1/hosts/{}", f.activity.host_id().unwrap());
@@ -1273,8 +1284,8 @@ async fn a_stalled_first_sample_serves_hosts_with_null_telemetry() {
     let (source, mut entered) = GatedSource::new([Some(4.0)], 0, Some(gate));
     let finished = source.finished();
     // Creating the sampler and the dashboard returns while the first refresh is held.
-    let sampler = read::HostSampler::start(source, Duration::ZERO);
-    let f = Fixture::with_host(sampler.clone());
+    let f = Fixture::with_host(|clock| read::HostSampler::start(source, Duration::ZERO, clock));
+    let sampler = f.state.host.clone();
     let (cookie, _) = f.login(None).await;
     assert_eq!(bounded("first sample", entered.recv()).await, Some(0));
     assert_eq!(finished.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -1307,8 +1318,8 @@ async fn a_panicking_refresh_keeps_hosts_serving_with_null_telemetry() {
     for panic_at in [0, 1] {
         let (mut source, mut entered) = GatedSource::new([Some(4.0)], usize::MAX, None);
         source.panic_at = panic_at;
-        let sampler = read::HostSampler::start(source, Duration::ZERO);
-        let f = Fixture::with_host(sampler.clone());
+        let f = Fixture::with_host(|clock| read::HostSampler::start(source, Duration::ZERO, clock));
+        let sampler = f.state.host.clone();
         let (cookie, _) = f.login(None).await;
         for call in 0..=panic_at {
             assert_eq!(bounded("refresh", entered.recv()).await, Some(call));
@@ -1342,7 +1353,7 @@ async fn host_sampler_stops_when_the_dashboard_is_dropped_during_a_refresh() {
     let (mut source, mut entered) = GatedSource::new([], 1, Some(gate));
     let (dropped, stopped) = tokio::sync::oneshot::channel();
     source.dropped = Some(dropped);
-    let f = Fixture::with_host(read::HostSampler::start(source, Duration::ZERO));
+    let f = Fixture::with_host(|clock| read::HostSampler::start(source, Duration::ZERO, clock));
     // Drop the dashboard while a background refresh is held at the gate.
     assert_eq!(bounded("first sample", entered.recv()).await, Some(0));
     assert_eq!(bounded("gated refresh", entered.recv()).await, Some(1));
@@ -1413,9 +1424,107 @@ async fn cpu_history_rejects_unknown_hosts_and_invalid_queries() {
 }
 
 #[tokio::test]
+async fn cpu_history_is_unavailable_on_unsupported_platforms() {
+    let f = Fixture::new();
+    let host_id = f.activity.host_id().unwrap();
+    for id in [None, Some(host_id.as_str())] {
+        for running in [
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("linux", "riscv64"),
+        ] {
+            let Err(refused) = cpu_history::respond(&f.state, cpu_history::Range::Day, id, running)
+            else {
+                panic!("{running:?} must refuse CPU history");
+            };
+            error(
+                refused.response(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+            )
+            .await;
+        }
+        for running in [("windows", "x86_64"), ("linux", "aarch64")] {
+            let response =
+                cpu_history::respond(&f.state, cpu_history::Range::Day, id, running).ok();
+            assert_eq!(
+                response.map(|response| response.status()),
+                Some(StatusCode::OK)
+            );
+        }
+    }
+    // An unknown host stays 404 first, as it does for the host record.
+    let Err(unknown) = cpu_history::respond(
+        &f.state,
+        cpu_history::Range::Hour,
+        Some("unknown"),
+        ("macos", "aarch64"),
+    ) else {
+        panic!("an unknown host must be refused");
+    };
+    error(unknown.response(), StatusCode::NOT_FOUND, "not_found").await;
+}
+
+#[tokio::test]
+async fn cpu_history_batch_segment_never_names_a_host() {
+    let f = Fixture::new();
+    let (cookie, _) = f.login(None).await;
+    // Host ids are 64 lowercase hex digits, so none can equal the segment.
+    let host_id = f.activity.host_id().unwrap();
+    assert_eq!(host_id.len(), 64);
+    assert!(
+        host_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert_ne!(host_id, cpu_history::BATCH);
+    // The reserved segment always reaches the batch, never a host lookup.
+    let batch = f
+        .get(
+            &format!("/api/v1/hosts/{}?range=24h", cpu_history::BATCH),
+            &cookie,
+        )
+        .await;
+    if host_supported() {
+        assert_eq!(batch.status(), StatusCode::OK);
+        assert_eq!(body(batch).await["series"][0]["hostId"], host_id);
+    } else {
+        error(batch, StatusCode::SERVICE_UNAVAILABLE, "unavailable").await;
+    }
+    error(
+        f.get(&format!("/api/v1/hosts/{}", cpu_history::BATCH), &cookie)
+            .await,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn host_sampler_records_cpu_history_on_the_injected_clock() {
+    // 2001-01-01T00:00:30Z: far from the real time, so a sampler reading the
+    // system clock would record into a different minute.
+    let start = 978_307_230_000;
+    let clock = Arc::new(TestClock(Mutex::new(ClockReading {
+        monotonic: tokio::time::Instant::now().into_std(),
+        utc_ms: start,
+    })));
+    let (source, _) = GatedSource::new([Some(4.0), Some(37.44)], usize::MAX, None);
+    let sampler = read::HostSampler::start(source, Duration::ZERO, clock.clone());
+    // The second refresh is the first fresh CPU value; it is recorded before
+    // its figures are published.
+    bounded(
+        "fresh sample",
+        sampler.sampled(|facts| facts.used_percent.is_some()),
+    )
+    .await;
+    assert_eq!(sampler.pending_minute(), Some(start.div_euclid(60_000)));
+}
+
+#[tokio::test]
 async fn cpu_history_returns_fixed_windows_and_a_bounded_batch() {
     let (source, _) = GatedSource::new([], usize::MAX, None);
-    let f = Fixture::with_host(read::HostSampler::start(source, Duration::ZERO));
+    let f = Fixture::with_host(|clock| read::HostSampler::start(source, Duration::ZERO, clock));
     let (cookie, _) = f.login(None).await;
     let host_id = f.activity.host_id().unwrap();
     let end = (NOW.div_euclid(600_000) + 1) * 600_000;
@@ -1428,6 +1537,10 @@ async fn cpu_history_returns_fixed_windows_and_a_bounded_batch() {
     for (range, width, points) in [("1h", 60, 60), ("6h", 300, 72), ("24h", 600, 144)] {
         let path = format!("/api/v1/hosts/{host_id}/cpu-history?range={range}");
         let response = f.get(&path, &cookie).await;
+        if !host_supported() {
+            error(response, StatusCode::SERVICE_UNAVAILABLE, "unavailable").await;
+            continue;
+        }
         assert_eq!(response.status(), StatusCode::OK);
         let series = body(response).await;
         assert_eq!(series["hostId"], host_id);

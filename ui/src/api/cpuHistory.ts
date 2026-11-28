@@ -6,7 +6,7 @@ export function summarizeCpuHistory(samples: readonly (number | null)[]): {
 } {
   let sum = 0;
   let present = 0;
-  let peak = 0;
+  let peak = Number.NEGATIVE_INFINITY;
   for (const sample of samples) {
     if (sample === null) continue;
     sum += sample;
