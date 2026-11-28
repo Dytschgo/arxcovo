@@ -7,17 +7,8 @@ use crate::cluster::{
 #[tokio::test(flavor = "current_thread")]
 async fn retained_issuer_durable_join_and_consumed_code_refusals() {
     let layout = Layout::new();
-    let mut plan = layout.plan("create-founder");
-    // Resolve the fixture's local non-loopback address without sending a datagram.
-    let route = UdpSocket::bind("0.0.0.0:0").unwrap();
-    route.connect("192.0.2.1:9").unwrap();
-    let ip = route.local_addr().unwrap().ip();
-    let peer = StdListener::bind(SocketAddr::new(ip, 0)).unwrap();
-    let enrollment = StdListener::bind(SocketAddr::new(ip, 0)).unwrap();
-    let peer_addr = peer.local_addr().unwrap();
-    let endpoint = enrollment.local_addr().unwrap();
-    plan.peer = peer_addr.to_string();
-    plan.enrollment = endpoint.to_string();
+    let (plan, [peer_addr, endpoint], listeners) =
+        plan_with_listeners(&layout, "create-founder", private_ip().unwrap()).unwrap();
     let cluster = [1; 16];
     let intent = StartIntent {
         mode: plan.mode,
@@ -32,8 +23,6 @@ async fn retained_issuer_durable_join_and_consumed_code_refusals() {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         path
     });
-    drop(peer);
-    drop(enrollment);
     let (job, mut observer, supervisor) = dispatch_founder(
         plan,
         intent,
@@ -43,6 +32,7 @@ async fn retained_issuer_durable_join_and_consumed_code_refusals() {
         HostedFixture(()),
     )
     .expect("J1 retained founder dispatch");
+    hand_off_listeners(job, listeners);
     wait_for(&mut observer, Status::FounderReady, job).await;
     let (node, root, clock, time) = {
         let state = job.state();

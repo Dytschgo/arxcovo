@@ -9,35 +9,13 @@ use crate::cluster::{
 use learner::{HostedCatchUp, Run};
 use learner_admission::{Controller, Reply, covers};
 use peer_registry::Phase;
+use runtime::InheritedListeners;
 use tokio::sync::oneshot;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const OBSERVE: Duration = Duration::from_secs(10);
 const CLEANUP: Duration = Duration::from_secs(12);
 const CLUSTER: [u8; 16] = [1; 16];
-
-fn private_ip() -> Result<std::net::IpAddr> {
-    let route = UdpSocket::bind("0.0.0.0:0").map_err(|_| "route bind")?;
-    route.connect("192.0.2.1:9").map_err(|_| "route lookup")?;
-    let addr = route.local_addr().map_err(|_| "local route")?;
-    if !matches!(addr.ip(), std::net::IpAddr::V4(ip) if ip.is_private()) {
-        return Err("fixture needs a private non-loopback route");
-    }
-    Ok(addr.ip())
-}
-
-fn plan(layout: &Layout, mode: &str, ip: std::net::IpAddr) -> Result<(Plan, [SocketAddr; 2])> {
-    let peer = StdListener::bind(SocketAddr::new(ip, 0)).map_err(|_| "reserve peer")?;
-    let enroll = StdListener::bind(SocketAddr::new(ip, 0)).map_err(|_| "reserve enrollment")?;
-    let peer = peer.local_addr().map_err(|_| "peer address")?;
-    let enroll = enroll.local_addr().map_err(|_| "enrollment address")?;
-    let mut plan = layout.plan(mode);
-    plan.peer = peer.to_string();
-    plan.enrollment = enroll.to_string();
-    peer_transport::endpoint(&plan.peer).map_err(|_| "qualify peer")?;
-    peer_transport::endpoint(&plan.enrollment).map_err(|_| "qualify enrollment")?;
-    Ok((plan, [peer, enroll]))
-}
 
 fn custody(layout: &Layout) -> Result<[std::path::PathBuf; 2]> {
     let paths = ["wrap", "custody"].map(|name| layout.root.path().join(name));
@@ -87,7 +65,7 @@ async fn mint_and_join(
     endpoint: SocketAddr,
     root: &[u8],
     observed: &Arc<Observation>,
-) -> Result<(RetainedJoin, SocketAddr)> {
+) -> Result<(RetainedJoin, SocketAddr, InheritedListeners)> {
     let (node, ready_issuer) = {
         let state = issuer.state();
         (
@@ -147,7 +125,7 @@ async fn mint_and_join(
     issuer
         .start_enrollment(Some(observed.clone()))
         .map_err(|_| "issuer ingress refused")?;
-    let (plan, [address, _]) = plan(layout, "join", endpoint.ip())?;
+    let (plan, [address, _], listeners) = plan_with_listeners(layout, "join", endpoint.ip())?;
     let [wrap, staging] = custody(layout)?;
     let paste = transfer::encode(endpoint, root, &code).map_err(|_| "paste encoding")?;
     let (join, mut observer) = durable_join::start_retained(
@@ -198,7 +176,7 @@ async fn mint_and_join(
     {
         return Err("retained publication refused");
     }
-    Ok((join, address))
+    Ok((join, address, listeners))
 }
 
 fn stored(node: &ConsensusNode, end: u64) -> Result<Vec<(LogPos, StoredEntry)>> {
@@ -507,12 +485,14 @@ async fn campaign(
         )
     };
     controller.hooks.active.store(true, Relaxed);
-    let (join, address) = mint_and_join(issuer, layout, enrollment, &root, exchange).await?;
+    let (join, address, listeners) =
+        mint_and_join(issuer, layout, enrollment, &root, exchange).await?;
     *learner = Some(
         learner::start_published(join, Params::default(), Some(HostedCatchUp(())))
             .map_err(|_| "consume retained publication")?,
     );
     let run = learner.as_mut().unwrap();
+    hand_off_listeners(run.job, listeners);
     ready(run.job, &mut run.observer, Status::LearnerReady).await?;
     run.set_admission_route(peer)
         .map_err(|_| "explicit issuer route refused")?;
@@ -578,8 +558,8 @@ async fn campaign(
 #[tokio::test(flavor = "current_thread")]
 async fn retained_learner_self_admits_once() {
     let [issuer, learner_layout] = std::array::from_fn(|_| Layout::new());
-    let (plan, [peer, enrollment]) =
-        plan(&issuer, "create-founder", private_ip().unwrap()).unwrap();
+    let (plan, [peer, enrollment], listeners) =
+        plan_with_listeners(&issuer, "create-founder", private_ip().unwrap()).unwrap();
     let issuer_state = plan.state.clone();
     let intent = StartIntent {
         mode: plan.mode,
@@ -598,6 +578,7 @@ async fn retained_learner_self_admits_once() {
         HostedFixture(()),
     )
     .expect("C10 retained founder dispatch");
+    hand_off_listeners(job, listeners);
 
     let exchange = Arc::new(Observation::default());
     let mut learner = None;

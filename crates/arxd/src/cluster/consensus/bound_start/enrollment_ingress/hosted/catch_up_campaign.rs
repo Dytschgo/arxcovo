@@ -14,34 +14,12 @@ use openraft::{
 };
 use peer_registry::{Lane, Phase};
 use peer_transport::{Event, PeerFactory};
+use runtime::InheritedListeners;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const OBSERVE: Duration = Duration::from_secs(10);
 const CLEANUP: Duration = Duration::from_secs(12);
 const CLUSTER: [u8; 16] = [1; 16];
-
-fn private_ip() -> Result<std::net::IpAddr> {
-    let route = UdpSocket::bind("0.0.0.0:0").map_err(|_| "route bind")?;
-    route.connect("192.0.2.1:9").map_err(|_| "route lookup")?;
-    let addr = route.local_addr().map_err(|_| "local route")?;
-    if !matches!(addr.ip(), std::net::IpAddr::V4(ip) if ip.is_private()) {
-        return Err("fixture needs a private non-loopback route");
-    }
-    Ok(addr.ip())
-}
-
-fn plan(layout: &Layout, mode: &str, ip: std::net::IpAddr) -> Result<(Plan, [SocketAddr; 2])> {
-    let peer = StdListener::bind(SocketAddr::new(ip, 0)).map_err(|_| "reserve peer")?;
-    let enroll = StdListener::bind(SocketAddr::new(ip, 0)).map_err(|_| "reserve enrollment")?;
-    let peer = peer.local_addr().map_err(|_| "peer address")?;
-    let enroll = enroll.local_addr().map_err(|_| "enrollment address")?;
-    let mut plan = layout.plan(mode);
-    plan.peer = peer.to_string();
-    plan.enrollment = enroll.to_string();
-    peer_transport::endpoint(&plan.peer).map_err(|_| "qualify peer")?;
-    peer_transport::endpoint(&plan.enrollment).map_err(|_| "qualify enrollment")?;
-    Ok((plan, [peer, enroll]))
-}
 
 fn custody(layout: &Layout) -> Result<[std::path::PathBuf; 2]> {
     let paths = ["wrap", "custody"].map(|name| layout.root.path().join(name));
@@ -92,7 +70,7 @@ async fn mint_and_join(
     root: &[u8],
     observed: &Arc<Observation>,
     sequence: u8,
-) -> Result<(RetainedJoin, SocketAddr)> {
+) -> Result<(RetainedJoin, SocketAddr, InheritedListeners)> {
     let (node, ready_issuer) = {
         let state = issuer.state();
         (
@@ -150,11 +128,19 @@ async fn mint_and_join(
         (code, voters)
     };
     if sequence == 1 {
+        // The issuer must still own this port immediately before activation.
+        let competing_bind = std::net::TcpListener::bind(endpoint);
+        if !matches!(competing_bind, Err(error) if error.kind() == std::io::ErrorKind::AddrInUse) {
+            return Err("issuer enrollment port was not reserved through activation");
+        }
         issuer
             .start_enrollment(Some(observed.clone()))
-            .map_err(|_| "issuer ingress refused")?;
+            .map_err(|error| {
+                eprintln!("C9 issuer ingress activation: {error:?}");
+                "issuer ingress refused"
+            })?;
     }
-    let (plan, [address, _]) = plan(layout, "join", endpoint.ip())?;
+    let (plan, [address, _], listeners) = plan_with_listeners(layout, "join", endpoint.ip())?;
     let [wrap, staging] = custody(layout)?;
     let paste = transfer::encode(endpoint, root, &code).map_err(|_| "paste encoding")?;
     let (join, mut observer) = durable_join::start_retained(
@@ -205,7 +191,7 @@ async fn mint_and_join(
     {
         return Err("retained publication refused");
     }
-    Ok((join, address))
+    Ok((join, address, listeners))
 }
 
 fn stored(node: &ConsensusNode, end: u64) -> Result<Vec<(LogPos, StoredEntry)>> {
@@ -394,12 +380,14 @@ async fn campaign(
             .factory_for_test()
     };
     let mut factory = transport;
-    let (one, address) = mint_and_join(issuer, layouts[0], endpoint, &root, observed, 1).await?;
+    let (one, address, listeners) =
+        mint_and_join(issuer, layouts[0], endpoint, &root, observed, 1).await?;
     learners.one = Some(
         learner::start_published(one, Params::default(), Some(HostedCatchUp(())))
             .map_err(|_| "consume first publication")?,
     );
     let one = learners.one.as_mut().unwrap();
+    hand_off_listeners(one.job, listeners);
     ready(one.job, &mut one.observer, Status::LearnerReady).await?;
     if one.phase() != Some(Phase::Bootstrap) {
         return Err("initial learner was not virgin");
@@ -495,12 +483,14 @@ async fn campaign(
     }
     eprintln!("C9 Append replies and durable apply checked at {prefix:?} and {e1:?}");
 
-    let (two, address2) = mint_and_join(issuer, layouts[1], endpoint, &root, observed, 2).await?;
+    let (two, address2, listeners) =
+        mint_and_join(issuer, layouts[1], endpoint, &root, observed, 2).await?;
     learners.two = Some(
         learner::start_published(two, Params::default(), Some(HostedCatchUp(())))
             .map_err(|_| "consume second publication")?,
     );
     let two = learners.two.as_mut().unwrap();
+    hand_off_listeners(two.job, listeners);
     ready(two.job, &mut two.observer, Status::LearnerReady).await?;
     let e2 = two.original();
     if two.phase() != Some(Phase::Bootstrap) || e2.index <= e1.index {
@@ -588,6 +578,7 @@ async fn campaign(
     let expectation = close_run(learners.one.take().unwrap(), true)
         .await?
         .ok_or("clean post-E close didn't yield expectation")?;
+    // Recovery must reopen the closed peer listener at its persisted address.
     learners.recovered = Some(learner::recover(
         expectation,
         Params::default(),
@@ -637,8 +628,8 @@ async fn campaign(
 #[tokio::test(flavor = "current_thread")]
 async fn retained_learner_append_snapshot_and_recover() {
     let [issuer_layout, one, two] = std::array::from_fn(|_| Layout::new());
-    let (plan, [peer, endpoint]) =
-        plan(&issuer_layout, "create-founder", private_ip().unwrap()).unwrap();
+    let (plan, [peer, endpoint], listeners) =
+        plan_with_listeners(&issuer_layout, "create-founder", private_ip().unwrap()).unwrap();
     let issuer_state = plan.state.clone();
     let intent = StartIntent {
         mode: plan.mode,
@@ -657,6 +648,7 @@ async fn retained_learner_append_snapshot_and_recover() {
         HostedFixture(()),
     )
     .expect("C9 retained founder dispatch");
+    hand_off_listeners(job, listeners);
     let observed = Arc::new(Observation::default());
     let mut learners = Learners::default();
     let first = campaign(

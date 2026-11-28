@@ -21,37 +21,6 @@ const CLEANUP: Duration = Duration::from_secs(12);
 // observation from the first inbound event and release even on a refusal.
 const GATE_OBSERVE: Duration = Duration::from_millis(30);
 
-fn fixture_ip() -> Check<std::net::IpAddr> {
-    let route = UdpSocket::bind("0.0.0.0:0").map_err(|_| "route bind")?;
-    route.connect("192.0.2.1:9").map_err(|_| "route lookup")?;
-    let ip = route.local_addr().map_err(|_| "route address")?.ip();
-    match ip {
-        std::net::IpAddr::V4(ip) if ip.is_private() => Ok(ip.into()),
-        _ => Err("fixture requires a private unicast address"),
-    }
-}
-
-fn plan(
-    layout: &Layout,
-    mode: &str,
-    ip: std::net::IpAddr,
-) -> Check<(Plan, [SocketAddr; 2], InheritedListeners)> {
-    let peer = StdListener::bind(SocketAddr::new(ip, 0)).map_err(|_| "reserve peer")?;
-    let enrollment = StdListener::bind(SocketAddr::new(ip, 0)).map_err(|_| "reserve enrollment")?;
-    let addresses = [
-        peer.local_addr().map_err(|_| "peer address")?,
-        enrollment.local_addr().map_err(|_| "enrollment address")?,
-    ];
-    let mut plan = layout.plan(mode);
-    [plan.peer, plan.enrollment] = addresses.map(|addr| addr.to_string());
-    let listeners = InheritedListeners {
-        peer: Some(peer),
-        enrollment: Some(enrollment),
-        listening: true,
-    };
-    Ok((plan, addresses, listeners))
-}
-
 fn custody(layout: &Layout) -> Check<[std::path::PathBuf; 2]> {
     let paths = ["wrap", "custody"].map(|name| layout.root.path().join(name));
     for path in &paths {
@@ -149,7 +118,7 @@ async fn mint_and_join(
         (code, voters)
     };
 
-    let (plan, [address, _], listeners) = plan(layout, "join", endpoint.ip())?;
+    let (plan, [address, _], listeners) = plan_with_listeners(layout, "join", endpoint.ip())?;
     let [wrap, staging] = custody(layout)?;
     let paste = transfer::encode(endpoint, root, &code).map_err(|_| "paste encoding refused")?;
     let (join, mut reader) = durable_join::start_retained(
@@ -219,12 +188,6 @@ async fn start_learner(
     run.set_admission_route(issuer)
         .map_err(|_| "explicit issuer route refused")?;
     Ok(run)
-}
-
-fn hand_off_listeners(job: &Job, listeners: InheritedListeners) {
-    // The current-thread runtime cannot poll the spawned startup until the
-    // fixture yields. Give it the bound sockets before that first await.
-    job.state().inherited = Some(listeners);
 }
 
 async fn admit(run: &Run, address: SocketAddr) -> Check<LogPos> {
@@ -678,7 +641,7 @@ async fn close_learner(run: Option<Run>) -> Check<()> {
 async fn retained_joiners_promote_and_reconcile() {
     let [founder, first, second] = std::array::from_fn(|_| Layout::new());
     let (plan, addresses @ [peer, enrollment], listeners) =
-        plan(&founder, "create-founder", fixture_ip().unwrap()).unwrap();
+        plan_with_listeners(&founder, "create-founder", private_ip().unwrap()).unwrap();
     let [wrap, store] = custody(&founder).unwrap();
     let intent = StartIntent {
         mode: plan.mode,
