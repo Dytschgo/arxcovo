@@ -10,6 +10,7 @@ use learner::{HostedCatchUp, Run};
 use learner_admission::{Controller, Reply, covers};
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use peer_transport::{Event, GatedCallTrace, GatedCallerOutcome, Stage};
+use runtime::InheritedListeners;
 use std::collections::BTreeSet;
 
 type Check<T> = std::result::Result<T, &'static str>;
@@ -30,7 +31,11 @@ fn fixture_ip() -> Check<std::net::IpAddr> {
     }
 }
 
-fn plan(layout: &Layout, mode: &str, ip: std::net::IpAddr) -> Check<(Plan, [SocketAddr; 2])> {
+fn plan(
+    layout: &Layout,
+    mode: &str,
+    ip: std::net::IpAddr,
+) -> Check<(Plan, [SocketAddr; 2], InheritedListeners)> {
     let peer = StdListener::bind(SocketAddr::new(ip, 0)).map_err(|_| "reserve peer")?;
     let enrollment = StdListener::bind(SocketAddr::new(ip, 0)).map_err(|_| "reserve enrollment")?;
     let addresses = [
@@ -39,7 +44,12 @@ fn plan(layout: &Layout, mode: &str, ip: std::net::IpAddr) -> Check<(Plan, [Sock
     ];
     let mut plan = layout.plan(mode);
     [plan.peer, plan.enrollment] = addresses.map(|addr| addr.to_string());
-    Ok((plan, addresses))
+    let listeners = InheritedListeners {
+        peer: Some(peer),
+        enrollment: Some(enrollment),
+        listening: true,
+    };
+    Ok((plan, addresses, listeners))
 }
 
 fn custody(layout: &Layout) -> Check<[std::path::PathBuf; 2]> {
@@ -95,7 +105,7 @@ async fn mint_and_join(
     root: &[u8],
     exchange: &Observation,
     pair: u8,
-) -> Check<(RetainedJoin, SocketAddr)> {
+) -> Check<(RetainedJoin, SocketAddr, InheritedListeners)> {
     let ready = issuer.state().issuer.clone().ok_or("issuer not ready")?;
     let live = node(issuer)?;
     let (code, voters) = {
@@ -139,7 +149,7 @@ async fn mint_and_join(
         (code, voters)
     };
 
-    let (plan, [address, _]) = plan(layout, "join", endpoint.ip())?;
+    let (plan, [address, _], listeners) = plan(layout, "join", endpoint.ip())?;
     let [wrap, staging] = custody(layout)?;
     let paste = transfer::encode(endpoint, root, &code).map_err(|_| "paste encoding refused")?;
     let (join, mut reader) = durable_join::start_retained(
@@ -190,12 +200,13 @@ async fn mint_and_join(
     {
         return Err("retained publication refused");
     }
-    Ok((join, address))
+    Ok((join, address, listeners))
 }
 
 async fn start_learner(
     run: &mut Option<Run>,
     join: RetainedJoin,
+    listeners: InheritedListeners,
     issuer: SocketAddr,
 ) -> Check<&Run> {
     *run = Some(
@@ -203,10 +214,17 @@ async fn start_learner(
             .map_err(|_| "consume retained publication")?,
     );
     let run = run.as_mut().unwrap();
+    hand_off_listeners(run.job, listeners);
     ready(run.job, &mut run.observer, Status::LearnerReady).await?;
     run.set_admission_route(issuer)
         .map_err(|_| "explicit issuer route refused")?;
     Ok(run)
+}
+
+fn hand_off_listeners(job: &Job, listeners: InheritedListeners) {
+    // The current-thread runtime cannot poll the spawned startup until the
+    // fixture yields. Give it the bound sockets before that first await.
+    job.state().inherited = Some(listeners);
 }
 
 async fn admit(run: &Run, address: SocketAddr) -> Check<LogPos> {
@@ -541,8 +559,9 @@ async fn campaign(
         .map_err(|_| "issuer ingress refused")?;
     let issuer = engine(job).await?;
 
-    let (join, addr1) = mint_and_join(job, layouts[0], enrollment, &root, exchange, 1).await?;
-    let first = start_learner(first, join, peer).await?;
+    let (join, addr1, listeners) =
+        mint_and_join(job, layouts[0], enrollment, &root, exchange, 1).await?;
+    let first = start_learner(first, join, listeners, peer).await?;
     let learner1 = first.binding().0.get();
     let l1 = admit(first, addr1).await?;
     match_through(&issuer, learner1, l1).await?;
@@ -555,8 +574,9 @@ async fn campaign(
         return Err("the first admitted host did not stay a learner");
     }
 
-    let (join, addr2) = mint_and_join(job, layouts[1], enrollment, &root, exchange, 2).await?;
-    let second = start_learner(second, join, peer).await?;
+    let (join, addr2, listeners) =
+        mint_and_join(job, layouts[1], enrollment, &root, exchange, 2).await?;
+    let second = start_learner(second, join, listeners, peer).await?;
     match_through(&issuer, learner1, second.original()).await?;
     let second_id = second.binding().0;
     let learner2 = second_id.get();
@@ -655,13 +675,9 @@ async fn close_learner(run: Option<Run>) -> Check<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[cfg_attr(
-    target_os = "linux",
-    ignore = "intermittent Linux C11 retained-joiners refusal: docs/ROADMAP.md Known issues"
-)]
 async fn retained_joiners_promote_and_reconcile() {
     let [founder, first, second] = std::array::from_fn(|_| Layout::new());
-    let (plan, addresses @ [peer, enrollment]) =
+    let (plan, addresses @ [peer, enrollment], listeners) =
         plan(&founder, "create-founder", fixture_ip().unwrap()).unwrap();
     let [wrap, store] = custody(&founder).unwrap();
     let intent = StartIntent {
@@ -680,6 +696,7 @@ async fn retained_joiners_promote_and_reconcile() {
         HostedFixture(()),
     )
     .expect("C11 retained founder dispatch");
+    hand_off_listeners(job, listeners);
     let exchange = Arc::new(Observation::default());
     let mut learners = [None, None];
     let first_failure = campaign(
