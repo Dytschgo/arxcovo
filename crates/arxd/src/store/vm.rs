@@ -1377,13 +1377,23 @@ pub(crate) fn finish_with_script(
 }
 
 pub(crate) fn prune(db: &Connection) -> Result<()> {
+    prune_retaining(db, None)
+}
+
+/// Prune the audit window while keeping `retained`, a terminal receipt
+/// written in this same transaction, outside the window's ordering. Without
+/// it a receipt that is neither tombstoned nor a cleanup pointer sorts last
+/// and is dropped by its own transaction once the window already holds
+/// [`MAX_RECEIPTS`] cleanup-linked receipts. A later prune applies the
+/// ordinary retention policy to it.
+pub(crate) fn prune_retaining(db: &Connection, retained: Option<i64>) -> Result<()> {
     db.execute(
         "DELETE FROM activity WHERE id IN
-         (SELECT id FROM activity WHERE status<>0
+         (SELECT id FROM activity WHERE status<>0 AND id IS NOT ?2
           ORDER BY (EXISTS(SELECT 1 FROM vm_tombstones WHERE activity_id=activity.id)
                  OR EXISTS(SELECT 1 FROM vm_instances WHERE cleanup_id=activity.id)) DESC,
                    terminal_order DESC LIMIT -1 OFFSET ?1)",
-        [MAX_RECEIPTS],
+        params![MAX_RECEIPTS, retained],
     )?;
     Ok(())
 }
@@ -2914,11 +2924,12 @@ pub(crate) fn cleanup_work(db: &Connection, kind: CleanupKind) -> Result<Option<
         let directory = row.get::<_, Option<Vec<u8>>>(7)?.and_then(identity_bytes);
         let file = row.get::<_, Option<Vec<u8>>>(8)?.and_then(identity_bytes);
         let volume = row.get::<_, Option<[u8; 8]>>(6)?.map(u64::from_be_bytes);
-        layout.push((ordinal, active, role.clone(), state));
+        layout.push((ordinal, active, role.clone(), state.clone()));
         artifacts.push(CleanupArtifact {
             generation: row.get(0)?,
             role,
             key: row.get(4)?,
+            state,
             directory,
             identity: volume
                 .zip(file)
@@ -3605,6 +3616,73 @@ mod tests {
                 let after = operation_status(db, "alice", settled.id, NOW)?.unwrap();
                 assert_eq!(after.state, Status::Interrupted);
                 assert_eq!(after.cleanup, Some("confirmed"));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn pruning_keeps_a_terminal_interrupted_stop_behind_a_full_cleanup_window() {
+        let dir = private_temp();
+        let store = VmStore::open(dir.path(), NOW).unwrap();
+        store
+            .transact(|db| {
+                // A full audit window of cleanup-linked (tombstoned) receipts.
+                for n in 0..MAX_RECEIPTS {
+                    let mut vm = [0xa0; 16];
+                    vm[15] = u8::try_from(n)?;
+                    db.execute(
+                        "INSERT INTO activity(principal,vm,action,started_ms,status,finished_ms,
+                            terminal_order,cleanup_confirmed,actor,vm_owner)
+                         VALUES('arxd',?1,7,?2,1,?2,
+                            (SELECT coalesce(max(terminal_order),0)+1 FROM activity),1,
+                            'daemon','alice')",
+                        params![vm, NOW],
+                    )?;
+                    db.execute(
+                        "INSERT INTO vm_tombstones VALUES(?1,'alice',?2,?3)",
+                        params![vm, db.last_insert_rowid(), NOW],
+                    )?;
+                }
+                let linked = "SELECT count(*) FROM activity a
+                    JOIN vm_tombstones t ON t.activity_id=a.id WHERE a.status<>0";
+                assert_eq!(count(db, linked, [])?, MAX_RECEIPTS);
+                // The same transaction records a terminal interrupted stop; it
+                // has the newest terminal order but no cleanup link.
+                let vm = [0xb1; 16];
+                let stop = legacy_binding(1, vm, Action::Stop).record_with_status(
+                    db,
+                    NOW,
+                    Some(vm),
+                    None,
+                    Status::Interrupted,
+                )?;
+                let id = stop.receipt.activity_id;
+                let kept = |db: &Connection| {
+                    count(
+                        db,
+                        "SELECT count(*) FROM activity WHERE id=?1 AND status=?2",
+                        params![id, Status::Interrupted.code()],
+                    )
+                };
+                assert_eq!(kept(db)?, 1);
+
+                // Control: the ordinary prune drops it in its own transaction.
+                db.execute_batch("SAVEPOINT ordinary_prune")?;
+                prune(db)?;
+                assert_eq!(kept(db)?, 0);
+                db.execute_batch("ROLLBACK TO ordinary_prune; RELEASE ordinary_prune")?;
+
+                prune_retaining(db, Some(id))?;
+                assert_eq!(kept(db)?, 1);
+                assert_eq!(count(db, linked, [])?, MAX_RECEIPTS);
+                let status = operation_status(db, "alice", stop.id, NOW)?.unwrap();
+                assert_eq!(status.state, Status::Interrupted);
+
+                // A later transaction's prune applies the ordinary policy.
+                prune(db)?;
+                assert_eq!(kept(db)?, 0);
+                assert_eq!(count(db, linked, [])?, MAX_RECEIPTS);
                 Ok(())
             })
             .unwrap();

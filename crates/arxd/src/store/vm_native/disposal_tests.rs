@@ -415,6 +415,7 @@ fn settle_cleanup_revalidates_durable_native_disposal_and_fences_static_and_reco
                 generation: clone_scope.generation,
                 role: "disk".into(),
                 key: pair.disk.key,
+                state: "active".into(),
                 directory: Some(clone_scope.workspace.file),
                 identity: Some(id(32)),
                 retain: false,

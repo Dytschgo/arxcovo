@@ -1519,7 +1519,18 @@ impl<C: Clock> VmController<C> {
                 uncertain = true;
                 continue;
             }
-            uncertain |= !self.reconcile_cleanup(&mut sweeps, &work, runtime, custody, None)?;
+            match self.reconcile_cleanup(&mut sweeps, &work, runtime, custody, None) {
+                Ok(confirmed) => uncertain |= !confirmed,
+                Err(_) => {
+                    // A failing check or claim fails closed for this item only:
+                    // its transaction rolled back before any disposal, its
+                    // claim stays durable and backs off, and custody stays
+                    // uncertain. Later items still get this turn.
+                    tracing::warn!("VM reaper item check failed; claim kept for retry");
+                    sweeps.settle(&work, self.clock.now().monotonic, false);
+                    uncertain = true;
+                }
+            }
             if reserved {
                 self.schedule.lock().unwrap().ordinary_owed = false;
                 reserved = false;
@@ -3150,6 +3161,11 @@ impl<C: Clock> VmController<C> {
     /// transaction; a receipt for any other run rolls back as busy. The
     /// worker deadline covers the guest's own timeout plus the channel's
     /// exchange slack, so a typed guest timeout still settles as a result.
+    ///
+    /// `_installation` is a capability token and is never read. Outside tests
+    /// only `Installation::selected` mints one, from the verified TEST
+    /// selection, so requiring it proves that selection was installed before
+    /// any script is admitted.
     pub(crate) fn admit_native_script(
         &self,
         _installation: &super::test_issuer::Installation,
@@ -3443,7 +3459,10 @@ impl<C: Clock> VmController<C> {
                         store::begin_recovery(db, target.vm, now)?;
                     }
                     let stop = binding.record_interrupted_stop(db, now, target.vm)?;
-                    store::prune(db)?;
+                    // Keep the terminal stop this transaction just wrote in the
+                    // audit log, even when the window is already full of
+                    // cleanup-linked receipts.
+                    store::prune_retaining(db, Some(stop.receipt.activity_id))?;
                     store::require_headroom(db)?;
                     return Ok(Ok((stop.id, OwnedStop::Recovery)));
                 }

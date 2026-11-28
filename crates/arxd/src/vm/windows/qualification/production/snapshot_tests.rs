@@ -2012,6 +2012,7 @@ fn test_delete_disposes_one_point_and_static_backup_delete_is_refused() {
                 generation: slot.generation,
                 role: slot.role.into(),
                 key: slot.key,
+                state: "sealed".into(),
                 directory: None,
                 identity: None,
                 retain: false,

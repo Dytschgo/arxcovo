@@ -100,11 +100,16 @@ impl CleanupKind {
     }
 }
 
+/// One selected leaf. The claim and settlement re-reads compare every field,
+/// including the durable leaf `state`. A leaf whose state changed after
+/// selection, such as a staged copy leaf moving from `created` to
+/// `identified`, aborts the claim with no effect and is reselected later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CleanupArtifact {
     pub generation: Id,
     pub role: String,
     pub key: Id,
+    pub state: String,
     pub directory: Option<Id>,
     pub identity: Option<FileIdentity>,
     pub retain: bool,
@@ -1822,6 +1827,192 @@ mod reaper_tests {
             1
         );
         f.assert_pair(work.candidate.unwrap(), true);
+    }
+
+    fn admit_create(
+        f: &Fixture,
+        vm: Id,
+        number: u8,
+    ) -> (store::snapshot::Work, PendingOperation, OperationRef) {
+        f.ctl
+            .admit_snapshot(
+                OWNER,
+                key(NOW, number),
+                vm,
+                Action::Snapshot as i64,
+                &snapshot::Request::Create(None),
+                None,
+                host(),
+                resources(),
+            )
+            .unwrap()
+            .unwrap()
+    }
+
+    fn snapshot_copying(f: &Fixture, activity: i64) -> i64 {
+        f.ctl
+            .reaper_test_store()
+            .transact(|db| {
+                store::count(
+                    db,
+                    "SELECT count(*) FROM vm_snapshot_work WHERE activity=?1 AND phase='copy'",
+                    [activity],
+                )
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn staged_leaf_state_change_after_selection_aborts_the_claim_without_effect() {
+        let f = Fixture::new();
+        let (vm, _) = f.clone(f.build(1, true), 2, true);
+        let (work, worker, op) = admit_create(&f, vm, 10);
+        let slots = work.candidate.unwrap();
+        // Both staged leaves are `created` with recorded identities: eligible
+        // copy-phase leaves, but not yet `identified`.
+        let evidence = [slots.disk, slots.vars].map(|slot| {
+            f.ctl.snapshot_leaf_begin(&worker, &work, slot).unwrap();
+            let evidence = f.custody.stage(slot, b"clone").unwrap();
+            f.ctl
+                .snapshot_leaf_identity(&worker, &work, slot, evidence.identity, evidence.directory)
+                .unwrap();
+            evidence
+        });
+        let selected_states = Mutex::new(Vec::new());
+        f.sweep(&Runtime::new(|selected| {
+            assert_eq!(selected.snapshot_phase.as_deref(), Some("copy"));
+            assert!(selected.accounted);
+            selected_states
+                .lock()
+                .unwrap()
+                .extend(selected.artifacts.iter().map(|leaf| leaf.state.clone()));
+            // Between selection and claim, both leaves move to `identified`
+            // with unchanged file identities. The worker then exits.
+            f.ctl
+                .snapshot_leaf_complete(&worker, &work, slots.disk, evidence[0])
+                .unwrap();
+            f.ctl
+                .snapshot_leaf_complete(&worker, &work, slots.vars, evidence[1])
+                .unwrap();
+            Quiesced::Offline
+        }));
+        assert_eq!(*selected_states.lock().unwrap(), ["created", "created"]);
+        // The stale selection is refused: no file, receipt or work row changed.
+        f.assert_pair(slots, true);
+        assert_eq!(
+            f.ctl.operation_status(OWNER, op.id).unwrap().unwrap().state,
+            Status::Pending
+        );
+        assert_eq!(snapshot_copying(&f, worker.activity_id()), 1);
+        let identified = f
+            .ctl
+            .reaper_test_store()
+            .transact(|db| {
+                store::count(
+                    db,
+                    "SELECT count(*) FROM vm_artifacts WHERE generation_id=?1 AND state='identified'",
+                    [slots.disk.generation],
+                )
+            })
+            .unwrap();
+        assert_eq!(identified, 2);
+
+        // A fresh selection of the current state disposes on the next turn.
+        f.sweep(&Runtime::new(offline));
+        f.assert_pair(slots, false);
+        assert_eq!(
+            f.ctl.operation_status(OWNER, op.id).unwrap().unwrap().state,
+            Status::Interrupted
+        );
+        assert_eq!(snapshot_copying(&f, worker.activity_id()), 0);
+    }
+
+    #[test]
+    fn a_failing_item_check_keeps_its_claim_and_the_sweep_continues() {
+        let f = Fixture::new();
+        let golden = f.build(1, true);
+        let (first_vm, _) = f.clone(golden, 2, true);
+        let (second_vm, _) = f.clone(golden, 3, true);
+        let orphan = |vm, number| {
+            let (work, worker, op) = admit_create(&f, vm, number);
+            f.stage_snapshot(&work, &worker);
+            (work.candidate.unwrap(), worker.activity_id(), op)
+        };
+        let copies = [orphan(first_vm, 10), orphan(second_vm, 11)];
+        // Whichever orphan copy the turn reaches first gets a claim fault: its
+        // claim transaction fails while interrupting the pending receipt.
+        let faulted = std::cell::Cell::new(None);
+        let runtime = Runtime::new(|selected| {
+            if faulted.get().is_none() {
+                let activity = selected.pending_worker.unwrap();
+                faulted.set(Some(activity));
+                f.ctl
+                    .reaper_test_store()
+                    .transact(|db| {
+                        db.execute_batch(&format!(
+                            "CREATE TRIGGER fail_first_claim BEFORE UPDATE OF status ON activity
+                             WHEN OLD.id={activity}
+                             BEGIN SELECT RAISE(ABORT,'injected claim fault'); END;"
+                        ))?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            Quiesced::Offline
+        });
+        assert!(f.ctl.sweep_with(&runtime, &f.custody).unwrap());
+        let faulted = faulted.get().unwrap();
+        let [(failing, _, failing_op), (eligible, _, eligible_op)] = if copies[0].1 == faulted {
+            copies
+        } else {
+            [copies[1], copies[0]]
+        };
+        assert_eq!(runtime.1.lock().unwrap().len(), 2, "both items were swept");
+        // The failing item stays fail-closed: nothing disposed or settled.
+        f.assert_pair(failing, true);
+        assert_eq!(
+            f.ctl
+                .operation_status(OWNER, failing_op.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            Status::Pending
+        );
+        assert_eq!(snapshot_copying(&f, faulted), 1);
+        assert!(f.ctl.foreground_custody_uncertain().unwrap());
+        // The eligible item behind it was processed in the same turn.
+        f.assert_pair(eligible, false);
+        assert_eq!(
+            f.ctl
+                .operation_status(OWNER, eligible_op.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            Status::Interrupted
+        );
+
+        // The failed claim backs off, then succeeds once the fault clears.
+        f.ctl
+            .reaper_test_store()
+            .transact(|db| {
+                db.execute_batch("DROP TRIGGER fail_first_claim;")?;
+                Ok(())
+            })
+            .unwrap();
+        f.sweep(&Runtime::new(offline));
+        f.assert_pair(failing, true);
+        f.clock.set(NOW + 10_000, 10);
+        f.sweep(&Runtime::new(offline));
+        f.assert_pair(failing, false);
+        assert_eq!(
+            f.ctl
+                .operation_status(OWNER, failing_op.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            Status::Interrupted
+        );
+        assert_eq!(snapshot_copying(&f, faulted), 0);
     }
 
     #[test]
