@@ -549,8 +549,11 @@ acceptable.
   installation file. Before step 6d, `/var/lib/arxcovo-build/work` and
   every ancestor in that second command are real directories on the same
   terms: `namei -l` shows `d`, not `l`, on every component, and `stat` prints
-  `directory`. The workspace `device:inode` is not a cluster leaf and does
-  not equal a protected cluster component. `/`, `/var`, and `/var/lib` may
+  `directory`. No protected path's `device:inode` (the installation file,
+  the six private leaves, or `control`) equals any line of that second
+  `stat`, including `/var/lib/arxcovo-build`, and the workspace's own
+  `device:inode` does not equal a protected path or one of its ancestors.
+  `/`, `/var`, and `/var/lib` may
   still match the cluster prefix. `/var/lib/arxcovo-cluster` does not overlap
   `/var/lib/arxcovo`: both
   `cluster_install::overlaps` and `cluster_runtime.rs` `overlaps` are
@@ -565,11 +568,14 @@ acceptable.
   whose device/inode differs between the cluster walk and the ordinary
   walk, prints `arxd: cluster-config-layout` (exit 3) from `vetted_layout`
   and `OrdinaryRoots::disjoint`. Step 6c does not observe the build workspace.
-  Before step 6d, a symlink in `/var/lib/arxcovo-build/work` or its
-  ancestors, or a workspace `device:inode` that overlaps a protected cluster
-  path, fails `Child::qualify_parent` or `Settings::installed`. The complete
-  step 6d command then prints `arxd: service-config` (exit 3). A missing
-  workspace is not that token. A build workspace that overlaps
+  Before step 6d, a missing `/var/lib/arxcovo-build/work`, or a symlink on
+  it or an ancestor, fails `NativeResolver::workspace_safe` in
+  `ServiceConfig::from_request`, and the complete step 6d command prints
+  `arxd: service-workspace` (exit 3) before cluster preflight. With a real
+  workspace, a protected path whose `device:inode` equals any workspace
+  prefix component, or a workspace equal to a protected path or ancestor,
+  fails `OrdinaryRoots::disjoint` in `Settings::installed` and prints
+  `arxd: service-config` (exit 3). A build workspace that overlaps
   `/etc/arxcovo`, `/var/lib/arxcovo`, `/usr/local/libexec/arxcovo`, or the
   endpoint socket `/run/arxcovo/arxd.sock` prints `arxd: service-workspace`
   (exit 3) from `validate_inventory`. `workspace_disjoint` checks that
