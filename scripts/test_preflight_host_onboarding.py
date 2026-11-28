@@ -13,18 +13,39 @@ P = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(P)
 
 
-def acct(uid=1001, shell="/bin/sh", home="/var/lib/arxcovo-build", groups=(), primary="arxcovo"):
-    return {"uid": uid, "shell": shell, "home": home, "groups": list(groups), "primary_group": primary}
+def acct(uid=1001, shell="/bin/sh", home="/var/lib/arxcovo-build", groups=(), primary="arxcovo",
+         gid=None, group_gids=(), groups_known=True):
+    return {"uid": uid, "gid": uid if gid is None else gid, "shell": shell, "home": home,
+            "groups": list(groups), "group_gids": list(group_gids), "groups_known": groups_known,
+            "primary_group": primary}
 
 
-def finfo(exists=True, symlink=False, is_dir=False, is_file=True, mode=0o755, owner="root", group="root", acl=False):
-    return {"exists": exists, "is_symlink": symlink, "is_dir": is_dir, "is_file": is_file,
-            "mode": mode, "owner": owner, "group": group, "has_acl": acl}
+def finfo(exists=True, symlink=False, is_dir=False, is_file=True, mode=0o755, owner="root", group="root", acl=False,
+          acl_state=None, nlink=1, dev=None, ino=None, content=None, ancestors_safe=True):
+    d = {"exists": exists, "is_symlink": symlink, "is_dir": is_dir, "is_file": is_file,
+         "mode": mode, "owner": owner, "group": group, "has_acl": acl, "nlink": nlink,
+         "ancestors_safe": ancestors_safe}
+    if acl_state is not None:
+        d["acl_state"] = acl_state
+    if dev is not None:
+        d["dev"] = dev
+    if ino is not None:
+        d["ino"] = ino
+    if content is not None:
+        d["content"] = content
+    return d
 
 
-def dinfo(mode=0o755, owner="root", group="root", acl=False, symlink=False):
-    return {"exists": True, "is_symlink": symlink, "is_dir": True, "is_file": False,
-            "mode": mode, "owner": owner, "group": group, "has_acl": acl}
+def dinfo(mode=0o755, owner="root", group="root", acl=False, symlink=False, acl_state=None, dev=None, ino=None):
+    d = {"exists": True, "is_symlink": symlink, "is_dir": True, "is_file": False,
+         "mode": mode, "owner": owner, "group": group, "has_acl": acl}
+    if acl_state is not None:
+        d["acl_state"] = acl_state
+    if dev is not None:
+        d["dev"] = dev
+    if ino is not None:
+        d["ino"] = ino
+    return d
 
 
 class FakeProbe:
@@ -41,9 +62,20 @@ class FakeProbe:
     def arch(self): return self._a
     def systemd_version_text(self): return self._s
     def launchctl_present(self): return self._l
-    def file_info(self, path): return self.files.get(path, {"exists": False})
+    def file_info(self, path): return dict(self.files.get(path, {"exists": False}))
+    def file_info_metadata(self, path):
+        info = dict(self.files.get(path, {"exists": False}))
+        info.pop("content", None)
+        return info
+    def artifact_info(self, path):
+        info = dict(self.files.get(path, {"exists": False}))
+        content = info.pop("content", None)
+        if isinstance(content, str):
+            content = content.encode()
+        return info, content
     def account(self, name): return self.accounts.get(name)
     def group_exists(self, name): return name in self.groups
+    def group_gid(self, name): return 1005 if name == "arxd-control" else None
     def interface_cidrs(self): return list(self.cidrs)
     def dir_reachable(self, path): return self.reachable
 
@@ -79,9 +111,14 @@ class AccountTests(unittest.TestCase):
         self.assertFalse(P.is_login_shell("/usr/sbin/nologin"))
 
     def test_build_admin_groups(self):
-        for g in ("sudo", "wheel", "admin"):
+        for g in ("sudo", "wheel"):
             c = P.check_account("arxcovo", acct(groups=[g]), platform_name="linux", kind="build")
             self.assertEqual(c.status, P.FAIL, g)
+        # Linux group merely named admin is not banned; macOS admin (GID 80) is
+        self.assertEqual(P.check_account("arxcovo", acct(groups=["admin"]), platform_name="linux", kind="build").status, P.PASS)
+        self.assertEqual(P.check_account("arxcovo", acct(groups=["admin"], group_gids=[80]), platform_name="macos", kind="build").status, P.FAIL)
+        self.assertEqual(P.check_account("arxcovo", acct(group_gids=[0]), platform_name="linux", kind="build").status, P.FAIL)
+        self.assertEqual(P.check_account("arxcovo", acct(gid=0), platform_name="linux", kind="build").status, P.FAIL)
 
     def test_build_home_home(self):
         c = P.check_account("arxcovo", acct(home="/home/arxcovo"), platform_name="linux", kind="build")
@@ -106,8 +143,13 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(op.status, P.PASS)
         op2 = P.check_account("arxd-operator", acct(groups=[]), platform_name="linux", kind="operator")
         self.assertEqual(op2.status, P.FAIL)
-        cl = P.check_account("alice", acct(groups=["arxd-control"]), platform_name="linux", kind="client")
+        cl = P.check_account("alice", acct(groups=["arxd-control"]), platform_name="linux", kind="client", mode="cluster")
         self.assertEqual(cl.status, P.FAIL)
+        # standalone/basic client is NOT subject to control exclusion
+        self.assertEqual(P.check_account("alice", acct(groups=["arxd-control"]), platform_name="linux", kind="client", mode="basic").status, P.PASS)
+        # build in control group fails only in cluster mode
+        self.assertEqual(P.check_account("arxcovo", acct(groups=["arxd-control"]), platform_name="linux", kind="build", mode="cluster").status, P.FAIL)
+        self.assertEqual(P.check_account("arxcovo", acct(groups=["arxd-control"]), platform_name="linux", kind="build", mode="basic").status, P.PASS)
 
 
 class DirFileTests(unittest.TestCase):
@@ -197,16 +239,18 @@ class MacTests(unittest.TestCase):
         self.assertIn("FAIL cluster-mode", out)
 
     def test_macos_plist_binary(self):
+        template = P.expected_template("com.arxcovo.arxd.plist")
+        self.assertIsNotNone(template)
         files = {
             P.MAC_SUPPORT: dinfo(mode=0o755, owner="root", group="wheel"),
             P.MAC_BINARY: finfo(mode=0o755, owner="root", group="wheel"),
-            P.MAC_PLIST: finfo(mode=0o644, owner="root", group="wheel"),
+            P.MAC_PLIST: finfo(mode=0o644, owner="root", group="wheel", content=template),
         }
         accounts = {"arxcovo": acct(home="/Users/arxcovo")}
         probe = FakeProbe(platform_name="macos", arch="arm64", files=files, accounts=accounts)
         code, out = run(["--platform", "macos", "--mode", "basic"], probe)
         self.assertEqual(code, 0, out)
-        bad = dict(files); bad[P.MAC_PLIST] = finfo(mode=0o600, owner="root", group="wheel")
+        bad = dict(files); bad[P.MAC_PLIST] = finfo(mode=0o600, owner="root", group="wheel", content=template)
         probe2 = FakeProbe(platform_name="macos", arch="arm64", files=bad, accounts=accounts)
         code2, _ = run(["--platform", "macos", "--mode", "basic"], probe2)
         self.assertEqual(code2, 1)
@@ -231,16 +275,160 @@ class LinuxFullTests(unittest.TestCase):
     def test_cluster_pass(self):
         files = {P.LINUX_BINARY: finfo(mode=0o755, owner="root", group="root"),
                  P.CLUSTER_ETC: dinfo(0o755, "root", "root"), P.CLUSTER_LIB: dinfo(0o755, "root", "root"),
+                 "/var": dinfo(0o755, "root", "root"), "/var/lib": dinfo(0o755, "root", "root"),
+                 "/etc": dinfo(0o755, "root", "root"),
                  f"{P.CLUSTER_LIB}/control": dinfo(0o2710, "arxd-cluster", "arxd-control")}
         for s in P.CLUSTER_PRIVATE:
             files[f"{P.CLUSTER_LIB}/{s}"] = dinfo(0o700, "arxd-cluster", "arxd-cluster")
-        accounts = {"arxcovo": acct(), "client1": acct(primary="client1"),
-                    "arxd-cluster": acct(primary="arxd-cluster"), "arxd-operator": acct(groups=["arxd-control"], primary="arxd-operator")}
-        probe = FakeProbe(files=files, accounts=accounts, groups=["arxd-control"], cidrs=["10.200.0.10/24"])
+        accounts = {"arxcovo": acct(uid=1001), "client1": acct(uid=1002, primary="client1"),
+                    "arxd-cluster": acct(uid=1003, primary="arxd-cluster"),
+                    "arxd-operator": acct(uid=1004, groups=["arxd-control"], primary="arxd-operator")}
+        probe = FakeProbe(files=files, accounts=accounts, groups=["arxd-control"], cidrs=[{"cidr": "10.200.0.10/24", "up": True}])
         code, out = run(["--platform", "linux", "--mode", "cluster", "--client-account", "client1",
                          "--owner-socket", "/var/lib/arxcovo-cluster/control/owner.sock",
                          "--peer-ip", "10.200.0.10", "--issuer-ip", "10.200.0.20", "--role", "joiner"], probe)
         self.assertEqual(code, 0, out)
+
+
+class ReviewFixTests(unittest.TestCase):
+    def test_systemd_anchored(self):
+        self.assertIsNone(P.parse_systemd_major("error 999"))
+        self.assertEqual(P.systemd_status("error 999")[0], P.FAIL)
+        self.assertEqual(P.parse_systemd_major("systemd 254"), 254)
+
+    def test_uid_alias_and_distinct(self):
+        c = P.check_distinct_accounts([("a", acct(uid=1001)), ("b", acct(uid=1001))])
+        self.assertEqual(c.status, P.FAIL)
+        self.assertEqual(P.check_distinct_accounts([("a", acct(uid=1001)), ("b", acct(uid=1002))]).status, P.PASS)
+
+    def test_macos_uid502_zsh(self):
+        c = P.check_account("arxcovo", acct(uid=502, shell="/bin/zsh", home="/Users/arxcovo", gid=20), platform_name="macos", kind="build")
+        self.assertEqual(c.status, P.PASS, c.detail)
+        self.assertEqual(P.check_account("arxcovo", acct(uid=500, shell="/bin/zsh", gid=20), platform_name="macos", kind="build").status, P.FAIL)
+        self.assertEqual(P.check_account("arxcovo", acct(uid=502, shell="/bin/sh", gid=0), platform_name="macos", kind="build").status, P.FAIL)
+
+    def test_fixed_daemon_and_group_lookup_warn(self):
+        probe = FakeProbe(files={P.LINUX_BINARY: finfo()}, accounts={"arxcovo": acct()})
+        code, out = run(["--platform", "linux", "--daemon-account", "evil"], probe)
+        self.assertEqual(code, 1)
+        self.assertIn("daemon-account", out)
+        c = P.check_account("arxcovo", acct(groups_known=False), platform_name="linux", kind="build")
+        self.assertEqual(c.status, P.WARN)
+
+    def test_mixed_interfaces_tailscale_peer_fails(self):
+        cidrs = [{"cidr": "100.64.1.2/32", "up": True}, {"cidr": "10.200.0.10/24", "up": True}]
+        iface, _ = P.select_peer_interface("100.64.1.2", cidrs)
+        status, _ = P.issuer_for_peer("10.200.0.20", iface)
+        self.assertEqual(status, P.FAIL)  # peer /32 cannot use unrelated LAN /24
+
+    def test_down_absent_peer_and_prefix0(self):
+        iface, err = P.select_peer_interface("10.200.0.10", [{"cidr": "10.200.0.10/24", "up": False}])
+        self.assertIsNone(iface)
+        iface2, _ = P.select_peer_interface("10.200.0.10", [{"cidr": "10.200.0.10/0", "up": True}])
+        self.assertIsNone(iface2)
+        self.assertEqual(P.issuer_in_subnet("10.200.0.20", [{"cidr": "10.200.0.10/0", "up": True}])[0], P.FAIL)
+
+    def test_ipv4_boundaries(self):
+        # network/broadcast rejected except /31,/32
+        self.assertIsNone(P.select_peer_interface("10.200.0.0", [{"cidr": "10.200.0.0/24", "up": True}])[0])
+        self.assertIsNone(P.select_peer_interface("10.200.0.255", [{"cidr": "10.200.0.255/24", "up": True}])[0])
+        self.assertIsNotNone(P.select_peer_interface("10.200.0.0", [{"cidr": "10.200.0.0/31", "up": True}])[0])
+        iface, _ = P.select_peer_interface("10.200.0.10", [{"cidr": "10.200.0.10/24", "up": True}])
+        self.assertEqual(P.issuer_for_peer("10.200.0.0", iface)[0], P.FAIL)
+        self.assertEqual(P.issuer_for_peer("10.200.0.20", iface)[0], P.PASS)
+        # equal address on /32 passes (ports unchecked, noted in detail)
+        iface32, _ = P.select_peer_interface("100.64.1.2", [{"cidr": "100.64.1.2/32", "up": True}])
+        self.assertEqual(P.issuer_for_peer("100.64.1.2", iface32)[0], P.PASS)
+
+    def test_scoped_ipv6_rejected(self):
+        self.assertFalse(P.is_private_ip("fd00::1%eth0"))
+        self.assertIsNone(P.parse_ip("fd00::1%eth0"))
+        self.assertTrue(P.is_private_ip("fd00::1"))
+
+    def test_joiner_missing_issuer_and_founder_issuer(self):
+        probe = FakeProbe(files={P.LINUX_BINARY: finfo()}, accounts={"arxcovo": acct(uid=1001)}, cidrs=[])
+        code, out = run(["--platform", "linux", "--mode", "cluster", "--role", "joiner"], probe)
+        self.assertEqual(code, 1)
+        self.assertIn("issuer-required", out)
+        probe2 = FakeProbe(files={P.LINUX_BINARY: finfo()}, accounts={"arxcovo": acct(uid=1001)})
+        code2, out2 = run(["--platform", "linux", "--mode", "cluster", "--role", "founder", "--issuer-ip", "10.200.0.20"], probe2)
+        self.assertEqual(code2, 1)
+        self.assertIn("issuer-role", out2)
+
+    def test_socket_trailing_newline_and_nested(self):
+        self.assertFalse(P.validate_owner_socket("/var/lib/arxcovo-cluster/control/owner.sock\n")[0])
+        # nested socket inside workspace is caught at run level via disjoint-socket
+        files = {P.LINUX_BINARY: finfo(),
+                 P.CLUSTER_ETC: dinfo(0o755, "root", "root"), P.CLUSTER_LIB: dinfo(0o755, "root", "root"),
+                 "/var": dinfo(), "/var/lib": dinfo(),
+                 f"{P.CLUSTER_LIB}/workspace": dinfo(0o700, "arxd-cluster", "arxd-cluster"),
+                 f"{P.CLUSTER_LIB}/control": dinfo(0o2710, "arxd-cluster", "arxd-control")}
+        for s in P.CLUSTER_PRIVATE:
+            files.setdefault(f"{P.CLUSTER_LIB}/{s}", dinfo(0o700, "arxd-cluster", "arxd-cluster"))
+        accounts = {"arxcovo": acct(uid=1001), "client1": acct(uid=1002, primary="client1"),
+                    "arxd-cluster": acct(uid=1003, primary="arxd-cluster"),
+                    "arxd-operator": acct(uid=1004, groups=["arxd-control"], primary="arxd-operator")}
+        probe = FakeProbe(files=files, accounts=accounts, groups=["arxd-control"])
+        code, out = run(["--platform", "linux", "--mode", "cluster", "--client-account", "client1",
+                         "--owner-socket", "/var/lib/arxcovo-cluster/workspace/owner.sock"], probe)
+        self.assertEqual(code, 1)
+        self.assertIn("disjoint-socket", out)
+
+    def test_ancestor_symlink_and_object_alias(self):
+        sym = P.check_dir("/x", dinfo(symlink=True), expected_mode=0o755, expected_owner="root", expected_group="root")
+        self.assertEqual(sym.status, P.FAIL)
+        alias = P.check_object_identities([("/a", dinfo(dev=1, ino=2)), ("/b", dinfo(dev=1, ino=2))])
+        self.assertEqual(alias.status, P.FAIL)
+        self.assertEqual(P.check_object_identities([("/a", dinfo(dev=1, ino=2)), ("/b", dinfo(dev=1, ino=3))]).status, P.PASS)
+
+    def test_acl_states(self):
+        for state in ("present", "unavailable"):
+            c = P.check_dir("/x", dinfo(acl_state=state), expected_mode=0o755, expected_owner="root", expected_group="root")
+            self.assertEqual(c.status, P.FAIL, state)
+        self.assertEqual(P.check_dir("/x", dinfo(acl_state="absent"), expected_mode=0o755, expected_owner="root", expected_group="root").status, P.PASS)
+        # default/mask-only fixtures arrive as present from the probe parser contract
+        c2 = P.check_file("/x", finfo(acl_state="present"), expected_mode=0o755, expected_owner="root", expected_group="root")
+        self.assertEqual(c2.status, P.FAIL)
+
+    def test_ancestor_acl_and_search(self):
+        # ancestor ACL / probe error must never be reported clean
+        self.assertIsNotNone(P._acl_issue(dinfo(acl_state="present")))
+        self.assertIsNotNone(P._acl_issue(dinfo(acl_state="unavailable")))
+        self.assertIsNone(P._acl_issue(dinfo(acl_state="absent")))
+        self.assertTrue(P.searchable(dinfo(mode=0o755, owner="root", group="root"), "arxd-cluster", ["arxd-cluster"]))
+        self.assertFalse(P.searchable(dinfo(mode=0o700, owner="root", group="root"), "arxd-cluster", ["arxd-cluster"]))
+
+    def test_foreign_and_absent_registration(self):
+        template = P.expected_template("arxd.service")
+        foreign = P.artifact_check("unit", P.LINUX_UNIT, finfo(content=b"[Unit]\nforeign"), b"[Unit]\nforeign", template)
+        self.assertEqual(foreign.status, P.FAIL)
+        absent = P.artifact_check("unit", P.LINUX_UNIT, {"exists": False}, None, template)
+        self.assertEqual(absent.status, P.PASS)
+        hard = P.artifact_check("plist", P.MAC_PLIST, finfo(content=template, nlink=2), template, template)
+        self.assertEqual(hard.status, P.FAIL)
+        unsafe = P.artifact_check("plist", P.MAC_PLIST, finfo(content=template, ancestors_safe=False), template, template)
+        self.assertEqual(unsafe.status, P.FAIL)
+        good = P.artifact_check("unit", P.LINUX_UNIT, finfo(content=template), template, template)
+        self.assertEqual(good.status, P.PASS)
+
+    def test_windows_platform_override_refused(self):
+        probe = FakeProbe(platform_name="win32")
+        code, out = run(["--platform", "linux"], probe)
+        self.assertEqual(code, 1)
+        self.assertIn("Windows host", out)
+
+    def test_dry_run_redaction(self):
+        import io as _io
+        from contextlib import redirect_stderr, redirect_stdout
+        sentinel = "SENTINEL_SECRET_12345"
+        out, err = _io.StringIO(), _io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                P.main(["--dry-run-host", "--bogus-flag", sentinel], probe=FakeProbe())
+        self.assertEqual(cm.exception.code, 2)
+        self.assertNotIn(sentinel, out.getvalue())
+        self.assertNotIn(sentinel, err.getvalue())
+        self.assertIn("preflight: invalid-arguments", err.getvalue())
 
 
 class JsonAndDryRunTests(unittest.TestCase):
