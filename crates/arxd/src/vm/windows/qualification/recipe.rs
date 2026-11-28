@@ -432,15 +432,7 @@ impl ForegroundQualification {
             .transpose()?;
         let backing_header = backing_pin.as_ref().map(header).transpose()?;
         let bundle = self.held.bundle.as_ref().ok_or(PHASE)?;
-        let image = PathPin::open(
-            &bundle
-                .root
-                .path
-                .join("qemu-system-x86_64.exe")
-                .map_err(|_| PATH)?,
-            false,
-            false,
-        )?;
+        let image = bundle.open_image("qemu-system-x86_64.exe")?;
         let data = PathPin::open(
             &bundle.root.path.join("share").map_err(|_| PATH)?,
             true,
@@ -472,11 +464,7 @@ impl ForegroundQualification {
 
     pub(crate) fn helper_image(&self) -> Result<Artifact, NativeRefusal> {
         let bundle = self.held.bundle.as_ref().ok_or(PHASE)?;
-        let path = bundle.root.path.join("qemu-img.exe").map_err(|_| PATH)?;
-        let pin = PathPin::open(&path, false, false)?;
-        if pin.identity != bundle.identity("qemu-img.exe")? {
-            return Err(NativeRefusal::DistributionUnverified);
-        }
+        let pin = bundle.open_image("qemu-img.exe")?;
         artifact(ArtifactRole::QemuImg, &pin)
     }
 
@@ -652,7 +640,7 @@ fn stage_input<A>(
     WorkspaceCustody::production(&workspace.root, &workspace.lease)?;
     let _authority = authorize(content)?;
     // Intent, create-new and identity are durable before the first byte.
-    let mut writer = workspace.create_slot(slot, ledger)?;
+    let mut writer = workspace.create_staged_slot(slot, ledger)?;
     for chunk in bytes.chunks(256 << 10) {
         check()?;
         writer.write_all(chunk)?;

@@ -121,6 +121,19 @@ impl Bundle {
         Ok(file_identity(file, false).map_err(|_| REFUSAL)?.0)
     }
 
+    pub(super) fn open_image(&self, name: &str) -> Result<PathPin, NativeRefusal> {
+        let path = self
+            .root
+            .path
+            .join(name)
+            .map_err(|_| NativeRefusal::PathCustodyUnverified)?;
+        let pin = PathPin::open(&path, false, false)?;
+        if pin.identity != self.identity(name)? {
+            return Err(REFUSAL);
+        }
+        Ok(pin)
+    }
+
     pub(in crate::vm::windows) fn directory_identity(
         &self,
         name: &str,
@@ -618,6 +631,24 @@ pub(super) mod tests {
                 Some(REFUSAL)
             );
         }
+    }
+
+    #[test]
+    fn opening_qemu_requires_the_enrolled_image_identity() {
+        const IMAGE: &str = "qemu-system-x86_64.exe";
+        let fixture = Fixture::with_payload(IMAGE, b"identical image bytes");
+        let replacement = Fixture::with_payload(IMAGE, b"identical image bytes");
+        let deadline = Instant::now() + INVENTORY_TIME;
+        let selected = fixture.inspect(deadline).unwrap();
+        let replacement_bundle = replacement.inspect(deadline).unwrap();
+
+        let image = selected.open_image(IMAGE).unwrap();
+        assert_eq!(image.identity, selected.identity(IMAGE).unwrap());
+        let substituted = Bundle {
+            root: replacement_bundle.root,
+            ..selected
+        };
+        assert_eq!(substituted.open_image(IMAGE).err(), Some(REFUSAL));
     }
 
     #[test]

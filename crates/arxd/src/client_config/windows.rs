@@ -85,6 +85,9 @@ pub(super) fn elevated() -> Result<bool, ClientError> {
     (|| {
         let t = token()?;
         let u = user(&t)?;
+        if ["S-1-5-18", "S-1-5-19", "S-1-5-20"].contains(&u.as_str()) {
+            return Ok(true);
+        }
         let mut elevation = MaybeUninit::<TOKEN_ELEVATION>::uninit();
         let mut len = 0;
         bool_result(unsafe {
@@ -96,8 +99,10 @@ pub(super) fn elevated() -> Result<bool, ClientError> {
                 &mut len,
             )
         })?;
-        Ok(unsafe { elevation.assume_init() }.TokenIsElevated != 0
-            || ["S-1-5-18", "S-1-5-19", "S-1-5-20"].contains(&u.as_str()))
+        if len as usize != size_of::<TOKEN_ELEVATION>() {
+            return Err(fail());
+        }
+        Ok(unsafe { elevation.assume_init() }.TokenIsElevated != 0)
     })()
     .map_err(|_: io::Error| ClientError::Io)
 }

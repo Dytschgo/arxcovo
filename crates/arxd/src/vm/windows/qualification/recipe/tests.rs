@@ -245,12 +245,37 @@ fn stage_requires_exact_reservation_and_preserves_the_staged_identity() {
     // Authorization precedes the durable intent.
     assert!(recorder.log.borrow().is_empty());
     assert!(!std::path::Path::new(path.as_str()).exists());
-    let staged = stage_input(&ws, &recorder, leaf(slot, b"seed", 10), &|| Ok(()), |pin| {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let checked_writer = std::cell::Cell::new(false);
+    let check = || {
+        if !checked_writer.replace(true) {
+            // The first check runs with the creation handle held, before the
+            // first write. Grant sharing back to the current writer on both
+            // attempted opens so only its share mode decides.
+            let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+            let reader = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(share)
+                .open(path.as_str())
+                .unwrap();
+            assert_eq!(reader.metadata().unwrap().len(), 0);
+            let writer = std::fs::OpenOptions::new()
+                .write(true)
+                .share_mode(share)
+                .open(path.as_str())
+                .unwrap_err();
+            assert_eq!(writer.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+        }
+        Ok(())
+    };
+    let staged = stage_input(&ws, &recorder, leaf(slot, b"seed", 10), &check, |pin| {
         assert_eq!(pin.sha256, digest(b"seed"));
         assert!(!std::path::Path::new(path.as_str()).exists());
         Ok(())
     })
     .unwrap();
+    assert!(checked_writer.get());
     assert_eq!(
         *recorder.log.borrow(),
         [

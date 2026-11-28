@@ -876,15 +876,17 @@ impl Supervisor {
                 self.lock()?.drained = Some(drained);
             }
         }
-        self.drain_vault_jobs(deadline).await?;
+        let vault_succeeded = self.drain_vault_jobs(deadline).await?;
         // Quiescent: every worker and stop joined and local ingress is down.
         // The final reconciliation decides the publication settlement; a
         // remote timeout or failure leaves the intent intact for startup
         // reconciliation and is reported as unconfirmed.
-        Ok(self
+        let publication = self
             .publisher
             .finish(&self.controller, &self.cancel, deadline)
-            .await)
+            .await;
+        anyhow::ensure!(vault_succeeded, "vault drain unconfirmed");
+        Ok(publication)
     }
 
     /// Final controller recovery, after the reaper and workers are joined,
@@ -13637,6 +13639,43 @@ pub(crate) mod tests {
         assert_eq!(phase(&a, &vm).await["phase"], "unpublished");
         assert_eq!((fake.posts.load(SeqCst), fake.deletes.load(SeqCst)), (0, 0));
         assert!(!fake.local.load(SeqCst));
+        drop(a);
+        h.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_revoking_checkpoint_keeps_the_worker_cause() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mut h = Harness::start_with_web(false, false, true).await;
+        let a = h.client(0).await;
+        let (vm, fake) = enrolled(&h, &a, 2340).await;
+        fake.health.store(1, SeqCst); // Connector exits before publication.
+        trigger(
+            &h,
+            "CREATE TRIGGER refuse_revoking BEFORE UPDATE OF phase ON vm_publication
+             WHEN NEW.phase='revoking'
+             BEGIN SELECT RAISE(ABORT, 'synthetic checkpoint failure'); END;",
+        );
+        let pending = call(
+            &a,
+            "publish_site",
+            json!({"vm_id":vm,"request_id":key(2350)}),
+        )
+        .await;
+        assert_eq!(pending["ok"], true, "{pending}");
+        until(|| h.supervisor().publisher.workers().is_empty()).await;
+        assert_eq!(fake.starts.load(SeqCst), 1);
+        assert_eq!(operation(&a, &pending).await["state"], "pending");
+        assert_eq!(phase(&a, &vm).await["phase"], "publishing");
+
+        trigger(&h, "DROP TRIGGER refuse_revoking");
+        assert_eq!(settle(&h, &a, &vm).await["reason"], "connector_exited");
+        let failed = terminal(&a, &pending).await;
+        assert_eq!(failed["state"], "failed");
+        assert_eq!(failed["reason"], "connector_exited");
+        assert_eq!(failed["cleanup"], "confirmed");
+        assert_eq!(fake.posts.load(SeqCst), 0);
         drop(a);
         h.shutdown().await.unwrap();
     }
