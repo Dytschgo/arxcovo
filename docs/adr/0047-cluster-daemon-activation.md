@@ -1,5 +1,8 @@
 # ADR 0047: Linux cluster daemon activation and process recovery
 
+Amended by [ADR 0080](0080-linux-installed-cluster-service-boundary.md) for
+the installed service configuration and layout handoff.
+
 ## Decision
 
 Linux foreground mode takes a private installation file with

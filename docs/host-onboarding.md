@@ -229,7 +229,7 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
       macOS and Windows. A malformed command line prints `arxd: usage`
       (exit 2).
 
-   d. **(admin) Start the installed cluster service.** Stop the service if
+   d. <a id="linux-step-6d"></a>**(admin) Start the installed cluster service.** Stop the service if
       it is running. Repeat your step 5 `service configure` command with
       these two options appended:
 
@@ -246,9 +246,7 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
 
       Use `join` on a joiner. After the first successful founder start or
       join, stop the service and repeat `configure` with `recover-founder`
-      or `recover-joiner` before starting it again. For a durable deployment,
-      set the recovery intent after first activation so future boot starts
-      use the appropriate role.
+      or `recover-joiner` before starting it again.
 
       The standard-rights drop-in grants the parent `CAP_SETUID CAP_SETGID
       CAP_CHOWN`. The worker reads the `0600` cluster file and searches the
