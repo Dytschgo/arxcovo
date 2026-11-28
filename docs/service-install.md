@@ -214,12 +214,13 @@ token into chat, an issue, a command line or a log.
    `INTENT` is one of `create-founder`, `join`, `recover-founder` or
    `recover-joiner`. Both options are given together or not at all; without
    them `configure` writes no `cluster` setting, as before. macOS and Windows
-   refuse both commands. On a standard-rights host, run the cluster daemon in
-   the foreground and leave the service setting out until a follow-up ADR
-   resolves the drop-in capability boundary. Follow
-   [host-onboarding.md](host-onboarding.md) Linux step 6 for the accounts,
-   layout, exact commands and refusal tokens. Installed cluster activation is
-   **unverified on real hardware**.
+   refuse both commands. On standard-rights Linux, run `arxd service start`
+   after configuring the cluster setting. The supervised worker reads the
+   private cluster files as `arxd-cluster`. Installed cluster activation
+   is **unverified on real hardware**. See
+   [ADR 0080](adr/0080-linux-installed-cluster-service-boundary.md) for the handoff
+   and [Linux onboarding step 6d](host-onboarding.md#linux-step-6d) for the
+   commands and recovery after a failed start.
 
 ## macOS
 

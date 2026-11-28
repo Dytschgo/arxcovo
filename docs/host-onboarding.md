@@ -23,7 +23,7 @@ local values; do not commit them.
 | Local MCP (`arxd mcp-stdio`) to the installed service | Implemented | Implemented | `main.rs` |
 | Agent commands as the dedicated build account (installed service) | Not available: the installed executor is inert and reports `execution.available: false` | Not available: no macOS UID-sweep executor; post-v1 | `service/executor.rs` (`Execution::configured`) |
 | Cluster join (join code, cluster CA, mutual TLS, Raft) | Implemented in source for Linux; foreground and supervised worker; container-tested only | **Not available**: the cluster runtime is Linux-only, and macOS refuses a `cluster` service setting | `service/cluster_runtime.rs`, `cluster/consensus/bound_start.rs`, `service/config.rs` |
-| Owner CLI that writes the cluster installation file and the service `cluster` setting | Implemented and unit tested (`service cluster-config`, `service configure --cluster-config --cluster-intent`); run the daemon in the foreground until a follow-up ADR resolves the drop-in capability boundary (Linux step 6d) | Refused (`cluster-config-unsupported`, `service-config`) | `service/cluster_install.rs`, `cluster_runtime/install.rs`, `config.rs` |
+| Owner CLI that writes the cluster installation file and the service `cluster` setting | Supports foreground and installed systemd activation with standard rights (Linux step 6d). Installed onboarding is **unverified on real hardware** | Refused (`cluster-config-unsupported`, `service-config`) | `service/cluster_install.rs`, `cluster_runtime/install.rs`, `config.rs` |
 | Test VMs (QEMU/KVM on Linux, HVF on Mac) | M4 is Windows/WHPX first; Linux KVM path unverified | QEMU HVF and Apple Virtualization.framework guests: post-v1 | KICKOFF, ROADMAP |
 | Installed boot behaviour, real launchd/systemd output on these machines | **unverified on real hardware** | **unverified on real hardware** | ADR 0014 |
 
@@ -229,46 +229,47 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
       macOS and Windows. A malformed command line prints `arxd: usage`
       (exit 2).
 
-   d. **Run the cluster daemon in the foreground.** On a standard-rights
-      host this is the supported route today. Run it as the daemon account in
-      a terminal or `tmux` session that stays open:
+   d. <a id="linux-step-6d"></a>**(admin) Start the installed cluster service.** Stop the service if
+      it is running. Repeat your step 5 `service configure` command with
+      these two options appended:
+
+      ```sh
+      --cluster-config /etc/arxcovo-cluster/cluster.json --cluster-intent create-founder
+      ```
+
+      Then start the service:
+
+      ```sh
+      sudo /usr/local/libexec/arxcovo/arxd service start
+      sudo /usr/local/libexec/arxcovo/arxd service status
+      ```
+
+      Use `join` on a joiner. After the first successful founder start or
+      join, stop the service and repeat `configure` with `recover-founder`
+      or `recover-joiner` before starting it again.
+
+      The standard-rights drop-in grants the parent `CAP_SETUID CAP_SETGID
+      CAP_CHOWN`. The worker reads the `0600` cluster file and searches the
+      `0700` private directories as `arxd-cluster` after clearing its
+      supplementary groups. [ADR 0080](adr/0080-linux-installed-cluster-service-boundary.md)
+      describes the handoff. Installed onboarding is **unverified on real hardware**.
+
+      `configure` checks the account, file, layout, and intent against the
+      installed service and ordinary workspace before writing the setting.
+      A refusal prints `service-config` (exit 3). Startup repeats the
+      checks. If the start fails, inspect `journalctl -u arxd`. The owner
+      command can report `service-manager` (exit 1) after enabling start at
+      boot. Run `sudo /usr/local/libexec/arxcovo/arxd service stop` to turn
+      off start at boot. Correct the settings or repeat step 5
+      `configure` without the two cluster options to remove the setting.
+
+      For foreground diagnostics, run the daemon as the cluster account
+      with the same file and intent. Stop it with Ctrl-C (SIGINT).
 
       ```sh
       sudo -u arxd-cluster /usr/local/libexec/arxcovo/arxd \
         --cluster-config /etc/arxcovo-cluster/cluster.json --cluster-intent create-founder
       ```
-
-      On a joiner, use `--cluster-intent join`. The create and join intents
-      are for the first start only. After the founder's first successful
-      start, or the joiner's join, restart with `recover-founder` or
-      `recover-joiner` (`m3_activation_linux.rs` restarts with the recover
-      intents). The daemon refuses an intent that does not fit the file's
-      role. Stop it with Ctrl-C (SIGINT); ADR 0047 covers the graceful close.
-      This is the form the CI acceptance exercises: the daemon runs directly
-      as the daemon account.
-
-      **Do not add the service `cluster` setting on a standard-rights host
-      yet.** `service configure --cluster-config FILE --cluster-intent
-      INTENT` is implemented for the time a follow-up ADR resolves the
-      capability boundary. The standard-rights drop-in limits the root
-      service to `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN`.
-      Without `CAP_DAC_READ_SEARCH` the root parent can neither read the
-      `0600` file owned by `arxd-cluster` nor search the `0700` custody
-      parent. This was found by reading the source; nobody has run it. A
-      `service start` with that setting would enable start at boot first and
-      then fail. The daemon would log `arxd: service-config` and exit 3, which
-      `journalctl -u arxd` shows. The owner command would print
-      `arxd: service-manager` and exit 1 because the systemd start failed. If
-      that happens, run `sudo /usr/local/libexec/arxcovo/arxd service stop`,
-      which also turns off start at boot. Then repeat your step 5 `configure`
-      without the two cluster options, which removes the setting.
-
-      What `configure` with the cluster options does, once the boundary is
-      resolved: it resolves `arxd-cluster` itself. Before it changes anything,
-      it repeats the checks the service runs at every start: account, file,
-      layout, role and intent pairing, and separation from the service
-      workspace. A refusal prints `service-config` (exit 3) and changes
-      nothing.
 
    e. **Mint and join.** On the founder, log in as the operator (for example
       `sudo -iu arxd-operator`) and run:
