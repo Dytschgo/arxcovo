@@ -199,14 +199,16 @@ Jobs and abort owned work if reserves drop or there is unexpected host impact.
 
    **Owner admin step.** Close any QEMU or qualification process using
    this bundle. In an elevated PowerShell under the enrolled owner's
-   login, run the following with the existing enrollment JSON. This
-   replaces ACLs only inside the reviewed bundle and on `paused-cwd`.
+   login, run the following from the reviewed repository root with the existing
+   enrollment JSON. This replaces ACLs only inside the reviewed bundle and on
+   `paused-cwd`.
    It sets Administrators as the owner so the unelevated supervisor does
    not retain implicit DACL control over these paths. The qualification
    runner itself still runs later from the non-elevated owner console.
 
    ```powershell
    $ErrorActionPreference = 'Stop'
+   . ./tools/acceptance/paused-trial-acl.ps1
    $enrollmentPath = Read-Host 'Full path of the existing qualification enrollment JSON'
    $enrollment = Get-Content -LiteralPath $enrollmentPath -Raw | ConvertFrom-Json
    $owner = [System.Security.Principal.SecurityIdentifier]::new($enrollment.owner_sid)
@@ -219,14 +221,6 @@ Jobs and abort owned work if reserves drop or there is unexpected host impact.
    $system = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
    $admins = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 
-   function Get-OrdinaryItem([string]$path) {
-       $item = Get-Item -LiteralPath $path -Force
-       if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-           throw 'A setup path is a reparse point'
-       }
-       return $item
-   }
-
    $bundle = 'D:\ArxcovoData\qemu\11.1.3'
    if ([IO.Path]::GetFullPath($enrollment.stock_bundle) -ne $bundle) {
        throw 'Expected the enrolled stock 11.1.3 bundle'
@@ -237,35 +231,25 @@ Jobs and abort owned work if reserves drop or there is unexpected host impact.
        ($trial.Split('\') | Where-Object { $_.EndsWith('.') -or $_.EndsWith(' ') })) {
        throw 'Expected the exact enrolled directory on the trial volume'
    }
-   foreach ($path in @('D:\', 'D:\ArxcovoData', 'D:\ArxcovoData\qemu', $bundle, 'T:\')) {
-       if ((Get-OrdinaryItem $path) -isnot [IO.DirectoryInfo]) { throw 'Expected a directory' }
-   }
    $parent = 'T:\'
+   $trialChain = @($parent)
    foreach ($part in $trial.Substring(3).Split('\')) {
        $parent = Join-Path $parent $part
-       if ((Get-OrdinaryItem $parent) -isnot [IO.DirectoryInfo]) { throw 'Expected a directory' }
+       $trialChain += $parent
    }
-
-   $pending = [Collections.Generic.Queue[IO.FileSystemInfo]]::new()
+   foreach ($path in $trialChain) {
+       if ((Get-PausedTrialOrdinaryItem $path) -isnot [IO.DirectoryInfo]) { throw 'Expected a directory' }
+   }
    $nodes = [Collections.Generic.List[IO.FileSystemInfo]]::new()
-   $pending.Enqueue((Get-OrdinaryItem $bundle))
-   while ($pending.Count -gt 0) {
-       $node = $pending.Dequeue()
-       if ($node.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse point in bundle' }
+   foreach ($node in Get-PausedTrialBundleNodes $bundle) {
        $nodes.Add($node)
-       if ($node -is [IO.DirectoryInfo]) {
-           foreach ($entry in Get-ChildItem -LiteralPath $node.FullName -Force) {
-               if ($pending.Count + $nodes.Count -ge 512) { throw 'Bundle exceeds setup bound' }
-               $pending.Enqueue($entry)
-           }
-       }
    }
 
    $cwd = Join-Path $trial 'paused-cwd'
    if (-not (Test-Path -LiteralPath $cwd)) {
        New-Item -ItemType Directory -Path $cwd | Out-Null
    }
-   $cwdItem = Get-OrdinaryItem $cwd
+   $cwdItem = Get-PausedTrialOrdinaryItem $cwd
    if ($cwdItem -isnot [IO.DirectoryInfo] -or (Get-ChildItem -LiteralPath $cwd -Force | Select-Object -First 1)) {
        throw 'The paused working directory must be empty'
    }
@@ -274,7 +258,7 @@ Jobs and abort owned work if reserves drop or there is unexpected host impact.
    # Protect descendants before their parents change inherited access.
    for ($index = $nodes.Count - 1; $index -ge 0; $index--) {
        $node = $nodes[$index]
-       $checked = Get-OrdinaryItem $node.FullName
+       $checked = Get-PausedTrialOrdinaryItem $node.FullName
        if (($checked -is [IO.DirectoryInfo]) -ne ($node -is [IO.DirectoryInfo])) { throw 'Setup object type changed' }
        $acl = if ($checked -is [IO.DirectoryInfo]) {
            [System.Security.AccessControl.DirectorySecurity]::new()
@@ -296,12 +280,22 @@ Jobs and abort owned work if reserves drop or there is unexpected host impact.
    [Windows ACL inheritance](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-setnamedsecurityinfow#remarks)
 
    **Owner rollback.** After the trial settles and all holds are released,
-   use the same elevated console and recheck the bundle and working
-   directory paths with the reparse-point and empty-directory checks above.
-   Run `icacls.exe $bundle /reset /T /L` to replace the protected bundle
-   DACLs with the current parent inheritance. Proceed only if it exits 0.
-   Remove the checked empty working directory with
-   `Remove-Item -LiteralPath $cwd`. Administrators remains the bundle owner.
+   keep the bundle quiescent and run the following in the same elevated console.
+   The reset helper re-enumerates the bundle immediately before running
+   `icacls.exe /reset /T /L` to restore parent DACL inheritance. Administrators
+   remains the bundle owner.
+
+   ```powershell
+   foreach ($path in $trialChain) {
+       if ((Get-PausedTrialOrdinaryItem $path) -isnot [IO.DirectoryInfo]) { throw 'Expected a directory' }
+   }
+   $cwdItem = Get-PausedTrialOrdinaryItem $cwd
+   if ($cwdItem -isnot [IO.DirectoryInfo] -or (Get-ChildItem -LiteralPath $cwd -Force | Select-Object -First 1)) {
+       throw 'The paused working directory must be empty'
+   }
+   Reset-PausedTrialBundleDacl $bundle
+   Remove-Item -LiteralPath $cwd
+   ```
 
    From the non-elevated owner console, invoke the qualification runner
    with `--paused-trial` before the existing enrollment and evidence

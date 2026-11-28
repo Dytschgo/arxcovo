@@ -336,6 +336,20 @@ async fn journey(sentinel: &str) {
     assert_eq!(foreign["activities"].as_array().unwrap().len(), 1);
     assert_eq!(foreign["activities"][0]["reason"], "not_found");
     assert!(foreign["activities"][0].get("version_id").is_none());
+
+    let escaped = call(
+        &first,
+        "vault_add_version",
+        json!({
+            "os": "ubuntu",
+            "name": "escaped",
+            "script": "\u{1}".repeat(arx_guest::MAX_SCRIPT),
+            "request_id": key(6),
+        }),
+    )
+    .await;
+    assert_eq!(escaped["ok"], true);
+
     first.cancel().await.unwrap();
     second.cancel().await.unwrap();
     shutdown.cancel();

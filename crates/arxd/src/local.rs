@@ -28,7 +28,9 @@ pub(crate) fn vm_supervisor_identity() -> Result<String> {
 
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const FRAME_TIMEOUT: Duration = Duration::from_secs(300);
-pub const FRAME_LIMIT: usize = 8192;
+// A 4 KiB vault script can occupy 24 KiB when each byte is JSON-escaped.
+// The rest is headroom for the JSON-RPC envelope and its terminating newline.
+pub const FRAME_LIMIT: usize = 32 * 1024;
 pub const RESPONSE_LIMIT: usize = 65536;
 
 #[derive(Clone, Deserialize)]
@@ -557,7 +559,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .vm
         .as_ref()
         .map(|vm| vm.connection(principal.clone()));
-    // Bound SDK requests at 8 KiB and response frames at 64 KiB. Idle authenticated
+    // Bound SDK requests at 32 KiB and response frames at 64 KiB. Idle authenticated
     // sessions may retain one of eight slots; partial frames and writes time out.
     let (sdk, pump) = tokio::io::duplex(FRAME_LIMIT);
     let (sdk_read, sdk_write) = tokio::io::split(sdk);
@@ -1163,25 +1165,49 @@ mod tests {
         assert!(task.await.unwrap().is_err());
     }
     #[tokio::test]
+    async fn bridge_forwards_worst_case_escaped_vault_script() {
+        let script = "\u{1}".repeat(arx_guest::MAX_SCRIPT);
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "vault_add_version",
+                "arguments": {
+                    "os": "ubuntu",
+                    "name": "a".repeat(48),
+                    "script": script,
+                    "request_id": "a".repeat(32),
+                }
+            }
+        });
+        let mut frame = serde_json::to_vec(&request).unwrap();
+        assert!(frame.len() > 6 * arx_guest::MAX_SCRIPT);
+        frame.push(b'\n');
+
+        let mut forwarded = Vec::new();
+        forward(frame.as_slice(), &mut forwarded).await.unwrap();
+        assert_eq!(forwarded, frame);
+    }
+    #[tokio::test]
     async fn bridge_frames_are_bounded_and_partial_frames_are_withheld() {
-        for payload in [vec![b'x'; FRAME_LIMIT + 1], b"partial".to_vec()] {
-            let (mut input, reader) = tokio::io::duplex(FRAME_LIMIT * 2);
-            let (writer, mut output) = tokio::io::duplex(FRAME_LIMIT * 2);
-            input.write_all(&payload).await.unwrap();
-            drop(input);
-            assert!(forward(reader, writer).await.is_err());
-            let mut bytes = Vec::new();
-            output.read_to_end(&mut bytes).await.unwrap();
-            assert!(bytes.is_empty());
+        let mut boundary = vec![b' '; FRAME_LIMIT - 1];
+        boundary.push(b'\n');
+        let mut forwarded = Vec::new();
+        forward(boundary.as_slice(), &mut forwarded).await.unwrap();
+        assert_eq!(forwarded, boundary);
+
+        let mut oversized = boundary;
+        oversized.insert(0, b' ');
+        for (frame, reason) in [
+            (oversized.as_slice(), "frame too large"),
+            (b"partial", "incomplete frame"),
+        ] {
+            let mut forwarded = Vec::new();
+            let error = forward(frame, &mut forwarded).await.unwrap_err();
+            assert_eq!(error.to_string(), reason);
+            assert!(forwarded.is_empty());
         }
-        let (mut input, reader) = tokio::io::duplex(128);
-        let (writer, mut output) = tokio::io::duplex(128);
-        input.write_all(b"{\"jsonrpc\":\"2.0\"}\n").await.unwrap();
-        drop(input);
-        forward(reader, writer).await.unwrap();
-        let mut bytes = Vec::new();
-        output.read_to_end(&mut bytes).await.unwrap();
-        assert_eq!(bytes, b"{\"jsonrpc\":\"2.0\"}\n");
     }
 }
 #[cfg(all(test, windows))]

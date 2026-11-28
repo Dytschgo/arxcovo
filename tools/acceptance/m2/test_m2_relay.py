@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -182,6 +183,53 @@ class PrepareTests(unittest.TestCase):
     def test_prepare_script_has_no_direct_bridge_literal(self):
         source = PREPARE.read_text(encoding="utf-8")
         self.assertNotIn("mcp-stdio", source)
+
+    def test_prepare_has_no_owner_writes_or_set_acl(self):
+        source = PREPARE.read_text(encoding="utf-8")
+        self.assertNotRegex(source.casefold(), r"\b(?:setowner|set-acl)\b")
+
+    def test_prepare_applies_protected_dacl_at_medium_integrity(self):
+        groups = subprocess.check_output(["whoami.exe", "/groups", "/fo", "csv"])
+        if re.findall(rb'"(S-1-16-\d+)"', groups) != [b"S-1-16-8192"]:
+            self.skipTest("requires a medium-integrity Windows runner")
+        # Load the exact helper without preparing a session or creating credentials.
+        script = r"""
+$ErrorActionPreference = 'Stop'
+$tokens = $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    $env:ARX_TEST_PREPARE, [ref]$tokens, [ref]$errors)
+if ($errors) { throw 'Could not parse the prepare script.' }
+$helper = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Set-OwnerSessionDacl'
+}, $false)
+. ([scriptblock]::Create($helper.Extent.Text))
+$directory = [IO.Directory]::CreateDirectory($env:ARX_TEST_SESSION)
+$sidType = [System.Security.Principal.SecurityIdentifier]
+$owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$before = [IO.FileSystemAclExtensions]::GetAccessControl($directory)
+if ($before.GetOwner($sidType) -ne $owner -or $before.AreAccessRulesProtected) {
+    throw 'Expected an owner-created directory with an unprotected DACL.'
+}
+Set-OwnerSessionDacl $directory.FullName $owner
+$after = [IO.FileSystemAclExtensions]::GetAccessControl($directory)
+$rules = @($after.GetAccessRules($true, $true, $sidType))
+if (!$after.AreAccessRulesProtected -or $after.GetOwner($sidType) -ne $before.GetOwner($sidType) -or
+    $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $owner -or
+    $rules[0].FileSystemRights -ne 'FullControl' -or $rules[0].AccessControlType -ne 'Allow' -or
+    $rules[0].InheritanceFlags -ne 'ContainerInherit, ObjectInherit' -or
+    $rules[0].PropagationFlags -ne 'None' -or $rules[0].IsInherited) {
+    throw 'Expected one explicit inheritable FullControl ACE for the unchanged owner.'
+}
+"""
+        completed = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+            env={**os.environ, "ARX_TEST_PREPARE": str(PREPARE),
+                 "ARX_TEST_SESSION": str(self.root / "owner-session")},
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_prepare_routes_through_the_relay(self):
         completed = self.write_config()
