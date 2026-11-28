@@ -616,12 +616,14 @@ pub(super) fn cleanup_work(
         .query_map([generation], |row| {
             let volume = row.get::<_, Option<[u8; 8]>>(3)?.map(u64::from_be_bytes);
             let file = row.get::<_, Option<Vec<u8>>>(5)?.and_then(identity_bytes);
+            let state = row.get::<_, String>(2)?;
             Ok((
-                row.get::<_, String>(2)?,
+                state.clone(),
                 CleanupArtifact {
                     generation,
                     role: row.get(0)?,
                     key: row.get(1)?,
+                    state,
                     directory: row.get::<_, Option<Vec<u8>>>(4)?.and_then(identity_bytes),
                     identity: volume
                         .zip(file)

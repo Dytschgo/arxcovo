@@ -4,7 +4,7 @@ use crate::store::vm::{
     self as store, Binding, VmStore,
     native::{
         Origin,
-        release::{StopReceipt, Target},
+        release::{self, Observed, StopReceipt, Target},
     },
 };
 use crate::vm::{ClockReading, RequestId, Status, Subject};
@@ -442,4 +442,271 @@ fn live_stop_release_commits_without_a_stop_receipt() -> Result<()> {
         .transact(|db| assert_release(db, slots.disk.generation, Some("dirty"), AFTER, 3))?;
     assert_admission_closed();
     Ok(())
+}
+
+fn edited(observed: &Observed, edit: impl FnOnce(&mut Observed)) -> Observed {
+    let mut copy = Observed { ..*observed };
+    edit(&mut copy);
+    copy
+}
+
+fn commit_observed(
+    fixture: &Fixture,
+    observed: &Observed,
+    stop: Option<&StopReceipt>,
+) -> Result<Option<Status>> {
+    fixture
+        .store()
+        .transact(|db| release::commit(db, observed, stop, || clock(Instant::now())))
+}
+
+fn disposition(db: &Connection, generation: Id) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT disposition FROM vm_snapshot_release WHERE generation=?1",
+        [generation],
+        |row| row.get(0),
+    )?)
+}
+
+#[test]
+fn test_release_rejects_overcharge_wrong_role_and_wrong_lease() -> Result<()> {
+    let fixture = Fixture::new();
+    let (ws, slots, ids) = clone_pair(&fixture)?;
+    let held = proof(&ws, slots, ids, StopDisposition::DirtyRelease);
+    let release = observe(&held);
+    let observed = release.observed();
+    let generation = ws.binding().generation;
+    let vars = observed.pins[1].pin.size;
+    for bad in [
+        // The pair exceeds the persistent charge by exactly one byte.
+        edited(observed, |o| o.pins[0].pin.size = CHARGE - vars + 1),
+        edited(observed, |o| o.slots.disk.role = "verification_overlay"),
+        edited(observed, |o| {
+            std::mem::swap(&mut o.slots.disk, &mut o.slots.vars)
+        }),
+        edited(observed, |o| o.scope.lease.file = [0xee; 16]),
+    ] {
+        let error = commit_observed(&fixture, &bad, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid TEST release custody or charge"),
+            "{error}"
+        );
+        fixture
+            .store()
+            .transact(|db| assert_release(db, generation, None, BEFORE, 2))?;
+    }
+    // A pair exactly at the charge commits.
+    let exact = edited(observed, |o| o.pins[0].pin.size = CHARGE - vars);
+    assert_eq!(commit_observed(&fixture, &exact, None)?, None);
+    fixture.store().transact(|db| {
+        assert_eq!(disposition(db, generation)?.as_deref(), Some("dirty"));
+        assert_eq!(
+            store::count(
+                db,
+                "SELECT count(*) FROM vm_artifacts WHERE generation_id=?1 AND role='disk'
+                 AND bytes=?2",
+                params![generation, CHARGE - vars],
+            )?,
+            1
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn test_release_rejects_conflicting_pin_bytes_under_the_same_disposition() -> Result<()> {
+    let fixture = Fixture::new();
+    let (ws, slots, ids) = clone_pair(&fixture)?;
+    let held = proof(&ws, slots, ids, StopDisposition::DirtyRelease);
+    let release = observe(&held);
+    let observed = release.observed();
+    let generation = ws.binding().generation;
+    assert_eq!(commit_observed(&fixture, observed, None)?, None);
+    // The same disposition with different content for one leaf is refused,
+    // while an exact replay is accepted without change.
+    let conflicting = edited(observed, |o| {
+        o.pins[1].pin.sha256 = crate::vm::qualification_record::digest(BEFORE)
+    });
+    assert!(!conflicting.clean);
+    let error = commit_observed(&fixture, &conflicting, None).unwrap_err();
+    assert!(
+        error.to_string().contains("conflicting TEST release pin"),
+        "{error}"
+    );
+    fixture
+        .store()
+        .transact(|db| assert_release(db, generation, Some("dirty"), AFTER, 3))?;
+    assert_eq!(commit_observed(&fixture, observed, None)?, None);
+    fixture
+        .store()
+        .transact(|db| assert_release(db, generation, Some("dirty"), AFTER, 3))
+}
+
+#[test]
+fn test_release_commits_an_unchanged_start_pair_as_clean() -> Result<()> {
+    let fixture = Fixture::new();
+    let (ws, slots, ids) = clone_pair(&fixture)?;
+    // The start epoch is installed but the guest never ran: both files keep
+    // their admitted bytes and the pair is held against that evidence.
+    fixture
+        .store()
+        .transact(|db| Ok(db.execute("UPDATE vm_instances SET state=1 WHERE id=?1", [VM])?))?;
+    for slot in [slots.disk, slots.vars] {
+        std::fs::write(slot_path(&ws.root.path, slot).unwrap().as_str(), BEFORE)?;
+    }
+    let evidence = ids.map(|identity| ArtifactEvidence {
+        identity,
+        directory: ws.binding().workspace.file,
+        pin: crate::vm::paths::ArtifactPin {
+            size: BEFORE.len() as u64,
+            sha256: crate::vm::qualification_record::digest(BEFORE),
+        },
+    });
+    let pins: std::sync::Arc<[PathPin]> = [
+        ws.pin_slot(slots.disk, ids[0], true).unwrap(),
+        ws.pin_slot(slots.vars, ids[1], true).unwrap(),
+    ]
+    .into();
+    let guards = pins
+        .iter()
+        .map(PathPin::reopen_without_writer)
+        .collect::<io::Result<_>>()
+        .unwrap();
+    let pair = StartPair { slots, evidence };
+    let held = ReleasedGeneration::checked(
+        ws.binding(),
+        ReleaseTargets::Unchanged(pair),
+        WorkspaceCustody::production(&ws.root, &ws.lease).unwrap(),
+        (pins, guards),
+    )
+    .unwrap();
+    assert!(held.matches_start(ws.binding(), pair));
+    // No stop disposition is needed: an unchanged pair releases clean with
+    // its original evidence as the pins.
+    let release = observe(&held);
+    assert!(release.observed().clean);
+    assert_eq!(release.observed().pins, evidence);
+    let now = Instant::now();
+    let (id, stop) = admit_stop(fixture.store(), now + Duration::from_secs(10))?;
+    assert_eq!(
+        release.commit(fixture.store(), Some(&stop), || clock(now))?,
+        Some(Status::Succeeded)
+    );
+    fixture.store().transact(|db| {
+        assert_release(db, slots.disk.generation, Some("clean"), BEFORE, 1)?;
+        assert_eq!(receipt(db, id)?.0, Status::Succeeded.code());
+        assert_eq!(receipt(db, id)?.3, Some(true));
+        Ok(())
+    })
+}
+
+#[test]
+fn test_release_during_recovery_interrupts_a_pending_stop() -> Result<()> {
+    let fixture = Fixture::new();
+    let (ws, slots, ids) = clone_pair(&fixture)?;
+    let held = proof(&ws, slots, ids, StopDisposition::CleanRelease);
+    let release = observe(&held);
+    let now = Instant::now();
+    let (id, stop) = admit_stop(fixture.store(), now + Duration::from_secs(10))?;
+    // Recovery takes the VM (state 3) while the stop receipt stays pending.
+    let recovery = fixture.store().transact(|db| {
+        store::begin_recovery(db, VM, 101)?;
+        assert_eq!(receipt(db, id)?.0, Status::Pending.code());
+        Ok(db.query_row(
+            "SELECT cleanup_id FROM vm_instances WHERE id=?1 AND state=3",
+            [VM],
+            |row| row.get::<_, i64>(0),
+        )?)
+    })?;
+    // Even a clean, on-time release preserves recovery's intent.
+    assert_eq!(
+        release.commit(fixture.store(), Some(&stop), || clock(now))?,
+        Some(Status::Interrupted)
+    );
+    fixture.store().transact(|db| {
+        assert_release(db, ws.binding().generation, Some("clean"), AFTER, 3)?;
+        assert_eq!(receipt(db, id)?.0, Status::Interrupted.code());
+        assert_eq!(receipt(db, id)?.1, Some(102));
+        assert_eq!(receipt(db, id)?.3, Some(false));
+        assert_ne!(
+            receipt(db, id)?.4,
+            Some(crate::vm::FailureReason::DirtyStop as i64)
+        );
+        assert_eq!(
+            store::count(
+                db,
+                "SELECT count(*) FROM vm_instances WHERE id=?1 AND state=3 AND cleanup_id=?2",
+                params![VM, recovery],
+            )?,
+            1
+        );
+        Ok(())
+    })?;
+    assert_eq!(
+        release.commit(fixture.store(), Some(&stop), || panic!(
+            "terminal stop clock"
+        ))?,
+        Some(Status::Interrupted)
+    );
+    Ok(())
+}
+
+#[test]
+fn test_release_commits_after_the_stop_receipt_is_retention_pruned() -> Result<()> {
+    let fixture = Fixture::new();
+    let (ws, slots, ids) = clone_pair(&fixture)?;
+    let held = proof(&ws, slots, ids, StopDisposition::DirtyRelease);
+    let release = observe(&held);
+    let (id, stop) = admit_stop(fixture.store(), Instant::now())?;
+    let later = 100 + crate::vm::RETRY_WINDOW_MS + 1;
+    let interrupted = fixture.store().transact(|db| {
+        store::interrupt_pending(db, VM, 101, false)?;
+        let interrupted = receipt(db, id)?;
+        // A later admission's ordinary ledger retention drops the expired,
+        // terminal stop row while its activity entry survives.
+        let retention = Binding {
+            principal: "alice",
+            key: RequestId::parse(&format!("{later:016x}{:016x}", 3)).unwrap(),
+            subject: Subject::Vm(VM),
+            action: 4,
+        };
+        assert!(matches!(retention.replay(db, later, false)?, Ok(None)));
+        assert_eq!(
+            store::count(
+                db,
+                "SELECT count(*) FROM vm_operations WHERE activity_id=?1",
+                [id]
+            )?,
+            0
+        );
+        Ok(interrupted)
+    })?;
+    // The release still commits; the absent receipt is neither settled nor
+    // recreated.
+    assert_eq!(
+        release.commit(fixture.store(), Some(&stop), || clock(Instant::now()))?,
+        None
+    );
+    fixture.store().transact(|db| {
+        assert_release(db, ws.binding().generation, Some("dirty"), AFTER, 3)?;
+        assert_eq!(
+            store::count(
+                db,
+                "SELECT count(*) FROM vm_operations WHERE activity_id=?1",
+                [id]
+            )?,
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT status,finished_ms FROM activity WHERE id=?1",
+                [id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )?,
+            (interrupted.0, interrupted.1)
+        );
+        Ok(())
+    })
 }

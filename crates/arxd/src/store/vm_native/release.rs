@@ -42,14 +42,19 @@ impl StopReceipt {
         activity: i64,
         deadline: Instant,
     ) -> Result<Self> {
+        // Mirror `status` and `vm_native::bound`: the fresh receipt and the
+        // bound native generation must already satisfy every commit check.
         let (generation, epoch, operation) = db.query_row(
             "SELECT g.id,r.epoch,o.operation_id
              FROM vm_generations g JOIN vm_snapshot_release r ON r.generation=g.id
              JOIN vm_native_generations n ON n.generation=g.id
              JOIN vm_operations o ON o.vm=g.vm_id
              JOIN activity a ON a.id=o.activity_id AND a.vm=o.vm AND a.action=o.action
+                 AND a.principal=o.principal
              WHERE g.vm_id=?1 AND g.active=1 AND g.static_id IS NULL
-               AND n.state='bound' AND r.disposition IS NULL
+               AND n.state='bound' AND n.disposal IS NULL AND n.protocol=1
+               AND n.host=(SELECT id FROM vm_state_host WHERE singleton=1)
+               AND r.disposition IS NULL
                AND o.activity_id=?2 AND o.action=4 AND o.status=0 AND a.status=0
                AND o.binding_kind='vm' AND o.subject_id=g.vm_id",
             params![vm, activity],
@@ -182,10 +187,14 @@ pub(crate) fn commit(
         ensure!(changed == 1, "invalid or conflicting TEST release pin");
     }
     if previous.is_none() {
-        db.execute(
-            "UPDATE vm_snapshot_release SET disposition=?2 WHERE generation=?1",
-            params![generation, disposition],
+        // The read above already bound the epoch and an open disposition in
+        // this transaction; the write re-asserts both.
+        let changed = db.execute(
+            "UPDATE vm_snapshot_release SET disposition=?2
+             WHERE generation=?1 AND epoch=?3 AND disposition IS NULL",
+            params![generation, disposition, epoch],
         )?;
+        ensure!(changed == 1, "stale or conflicting TEST release epoch");
     }
 
     if let Some(stop) = stop.filter(|_| receipt == Some(Status::Pending)) {
