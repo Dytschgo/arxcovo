@@ -2,7 +2,7 @@ use super::super::{
     Host, Reporter, State,
     config::{
         ServiceConfig,
-        tests::{FakeResolver, fixture},
+        tests::{FakeResolver, fixture, windows_fixture},
     },
     layout::Platform,
 };
@@ -75,6 +75,13 @@ struct Injected {
     endpoint: crate::local::Endpoint,
     events: Arc<Mutex<Vec<&'static str>>>,
     failure: Option<&'static str>,
+    dashboard: Option<DashboardFixture>,
+}
+/// ADR 0085 profile inputs: a loopback address, a UI tree and private state.
+struct DashboardFixture {
+    listen: std::net::SocketAddr,
+    dist: PathBuf,
+    state: PathBuf,
 }
 impl Injected {
     fn event(&self, name: &'static str) -> Result<(), ExitCode> {
@@ -90,8 +97,14 @@ impl Hooks for Injected {
     fn load(&self) -> Result<(Layout, ServiceConfig), ExitCode> {
         self.event("config")?;
         use sha2::{Digest, Sha256};
-        let layout = Layout::for_test(Platform::Linux);
-        let mut v = fixture();
+        let (layout, mut v) = match &self.dashboard {
+            Some(dashboard) => {
+                let mut v = windows_fixture();
+                v["dashboard"] = serde_json::json!({ "listen": dashboard.listen.to_string() });
+                (Layout::for_test(Platform::Windows), v)
+            }
+            None => (Layout::for_test(Platform::Linux), fixture()),
+        };
         v["agents"][0]["token_sha256"] =
             hex::encode(Sha256::digest("a".repeat(64).as_bytes())).into();
         let config = ServiceConfig::parse_inventory(
@@ -121,6 +134,15 @@ impl Hooks for Injected {
     fn preflight(&self, _: &Layout, _: &ServiceConfig) -> ExecutionUnavailable {
         self.event("preflight").unwrap();
         ExecutionUnavailable::PreflightFailed
+    }
+    fn dashboard(&self, _: &Layout) -> Result<DashboardPaths, ExitCode> {
+        self.event("dashboard")?;
+        let dashboard = self.dashboard.as_ref().ok_or(ExitCode::Layout)?;
+        Ok(DashboardPaths {
+            dist: dashboard.dist.clone(),
+            state: dashboard.state.clone(),
+            pins: Vec::new(),
+        })
     }
 }
 struct Report {
@@ -156,6 +178,228 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
         endpoint,
         events: Default::default(),
         failure,
+        dashboard: None,
+    }
+}
+/// Records readiness in the same ordered log as the hooks.
+struct Ordered {
+    events: Arc<Mutex<Vec<&'static str>>>,
+    ready: Arc<tokio::sync::Notify>,
+}
+impl Reporter for Ordered {
+    fn report(&mut self, state: State, _: ExitCode) -> Result<(), ExitCode> {
+        if state == State::Running {
+            self.events.lock().unwrap().push("running");
+            self.ready.notify_one();
+        }
+        Ok(())
+    }
+}
+/// A UI tree and private credential state under the test directory. The
+/// password record is the real Argon2id form `dashboard-password` writes.
+fn dashboard_fixture(
+    dir: &std::path::Path,
+    listen: std::net::SocketAddr,
+    password: bool,
+) -> DashboardFixture {
+    let dist = dir.join("ui");
+    std::fs::create_dir(&dist).unwrap();
+    std::fs::write(
+        dist.join("index.html"),
+        "<!doctype html><title>service-dashboard-marker</title>",
+    )
+    .unwrap();
+    let state = dir.join("dashboard");
+    crate::dashboard::tests::private_dir(&state);
+    if password {
+        crate::dashboard::provision_password_for_test(&state, "service-profile-test").unwrap();
+    }
+    DashboardFixture {
+        listen,
+        dist,
+        state,
+    }
+}
+fn free_loopback() -> std::net::SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+/// One raw HTTP/1.1 exchange; the dashboard closes every connection.
+async fn http(address: std::net::SocketAddr, request: String) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+async fn http_get(address: std::net::SocketAddr, path: &str) -> String {
+    let port = address.port();
+    http(
+        address,
+        format!("GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+    )
+    .await
+}
+fn json_body(response: &str) -> serde_json::Value {
+    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+/// Sign in with the service-owned credential record, read a view, and
+/// confirm that owner execution stays unavailable in this slice.
+async fn signed_in_owner_terminal_is_unavailable(listen: std::net::SocketAddr) {
+    let port = listen.port();
+    let origin = format!("http://localhost:{port}");
+    let credentials = r#"{"username":"owner","password":"service-profile-test"}"#;
+    let login = http(
+        listen,
+        format!(
+            "POST /api/v1/session HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{credentials}",
+            credentials.len()
+        ),
+    )
+    .await;
+    assert!(
+        login.starts_with("HTTP/1.1 200"),
+        "service credential signs in"
+    );
+    let cookie = login
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .starts_with("set-cookie:")
+                .then(|| line[11..].trim().split(';').next().unwrap().to_owned())
+        })
+        .unwrap();
+    let csrf = json_body(&login)["csrfToken"].as_str().unwrap().to_owned();
+    let hosts = http(
+        listen,
+        format!("GET /api/v1/hosts HTTP/1.1\r\nHost: localhost:{port}\r\nCookie: {cookie}\r\n\r\n"),
+    )
+    .await;
+    assert!(hosts.starts_with("HTTP/1.1 200"), "read views serve");
+    let host = json_body(&hosts)["hosts"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Owner execution stays unavailable in this slice.
+    let terminal = http(
+        listen,
+        format!(
+            "POST /api/v1/hosts/{host}/terminal HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: {origin}\r\nCookie: {cookie}\r\nX-Arx-Csrf: {csrf}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        terminal.starts_with("HTTP/1.1 503"),
+        "owner terminal is unavailable without a verified worker"
+    );
+}
+#[tokio::test]
+async fn dashboard_profile_is_ready_only_with_both_endpoints_and_drains_on_stop() {
+    let dir = private_temp();
+    let listen = free_loopback();
+    let mut hooks = injected(dir.path(), None);
+    hooks.dashboard = Some(dashboard_fixture(dir.path(), listen, true));
+    let events = hooks.events.clone();
+    let mut app = ServiceApplication::new(hooks);
+    let request = Shutdown::default();
+    let stop = request.clone();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let mut reporter = Ordered {
+        events: events.clone(),
+        ready: ready.clone(),
+    };
+    let observed = events.clone();
+    let client = async move {
+        ready.notified().await;
+        assert_eq!(
+            *observed.lock().unwrap(),
+            [
+                "config",
+                "layout",
+                "store",
+                "bind",
+                "dashboard",
+                "preflight",
+                "running"
+            ],
+            "readiness follows both endpoint binds"
+        );
+        let index = http_get(listen, "/").await;
+        assert!(index.starts_with("HTTP/1.1 200"), "UI is served");
+        assert!(index.contains("service-dashboard-marker"));
+        let session = http_get(listen, "/api/v1/session").await;
+        assert!(session.starts_with("HTTP/1.1 401"), "sessions are enforced");
+        let foreign = {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(listen).await.unwrap();
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: attacker.example\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        assert!(foreign.starts_with("HTTP/1.1 403"), "authority is enforced");
+        signed_in_owner_terminal_is_unavailable(listen).await;
+        stop.cancel();
+    };
+    let (code, ()) = tokio::time::timeout(std::time::Duration::from_mins(1), async {
+        tokio::join!(Host::run(&mut app, request, &mut reporter), client)
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, ExitCode::Clean);
+    // Drain closed the dashboard socket: the fixed address is free again.
+    drop(std::net::TcpListener::bind(listen).expect("dashboard listener released"));
+    let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
+    let audits: i64 = db
+        .query_row(
+            "SELECT count(*) FROM activity WHERE actor_kind='daemon' AND outcome='succeeded' AND tool IN ('service_start','service_stop')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(audits, 2);
+}
+#[tokio::test]
+async fn dashboard_bind_observation_or_credential_failure_never_reports_ready() {
+    // (dashboard failure, occupied address, password record, expected code)
+    for (failure, occupied, password, expected) in [
+        (Some("dashboard"), false, true, ExitCode::Layout),
+        (None, true, true, ExitCode::Endpoint),
+        (None, false, false, ExitCode::Config),
+    ] {
+        let dir = private_temp();
+        let blocker = occupied.then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let listen = blocker
+            .as_ref()
+            .map_or_else(free_loopback, |b| b.local_addr().unwrap());
+        let mut hooks = injected(dir.path(), failure);
+        hooks.dashboard = Some(dashboard_fixture(dir.path(), listen, password));
+        let events = hooks.events.clone();
+        let mut app = ServiceApplication::new(hooks);
+        let mut reporter = Ordered {
+            events: events.clone(),
+            ready: Arc::default(),
+        };
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            Host::run(&mut app, Shutdown::default(), &mut reporter),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, expected);
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["config", "layout", "store", "bind", "dashboard"],
+            "no preflight and no readiness after a dashboard failure"
+        );
+        drop(blocker);
+        drop(std::net::TcpListener::bind(listen).expect("no dashboard socket is left bound"));
     }
 }
 #[tokio::test]

@@ -443,5 +443,15 @@ async fn login_request(
     Ok(response)
 }
 
+/// Writes a real password record into a private state directory, the same
+/// way `dashboard-password` does, for service profile tests.
+#[cfg(test)]
+pub(crate) fn provision_password_for_test(
+    dir: &std::path::Path,
+    password: &str,
+) -> anyhow::Result<()> {
+    password::write_password(dir, password)
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

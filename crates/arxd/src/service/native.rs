@@ -102,6 +102,34 @@ pub fn observe_layout(layout: &Layout) -> Result<Vec<Observed>, Error> {
     Ok(result)
 }
 
+/// ADR 0085: observe the dashboard profile's fixed UI tree (binary integrity)
+/// and its service-owned credential state (private directory). The returned
+/// handles stay held while the dashboard serves.
+///
+/// # Errors
+///
+/// Refuses a foreign platform layout, a missing path, a reparse point, or
+/// protection that fails either policy.
+pub fn observe_dashboard(layout: &Layout) -> Result<Vec<Observed>, Error> {
+    if layout.platform() != os::PLATFORM {
+        return Err(Error::Layout);
+    }
+    Ok(vec![
+        checked(
+            &layout.dashboard_dist(),
+            true,
+            Policy::BinaryIntegrity,
+            false,
+        )?,
+        checked(
+            &layout.dashboard_state(),
+            true,
+            Policy::PrivateDirectory,
+            false,
+        )?,
+    ])
+}
+
 /// Protection and bytes come from the same no-follow handle. Only the fixed
 /// config is read. The existing parser performs fresh identity/pin checks.
 pub fn read_config(layout: &Layout) -> Result<ServiceConfig, Error> {
