@@ -491,7 +491,7 @@ impl ServerHandler for Inventory {
             .activity
             .owner_execution
             .as_ref()
-            .map(|e| e.capability())
+            .map(crate::service::owner_worker::OwnerExecution::capability)
             .or_else(|| self.activity.dedicated.as_ref().map(|e| e.capability()))
             .or_else(|| self.execution.as_ref().map(|e| e.capability()))
             .unwrap_or_else(|| json!({"available":false,"reason":"not_configured"}));
