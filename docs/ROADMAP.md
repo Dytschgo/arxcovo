@@ -2,6 +2,8 @@
 
 Milestones 1–6 remain the v1 scope in KICKOFF.md. Owner amendment 2026-11-23 ([ADR 0058](adr/0058-v1-scope-static-vms-and-cloudflare.md)): static VMs (first target an Ubuntu web server) and Cloudflare Tunnel publishing (off by default, owner credential) moved into v1. Further owner amendment the same day ([ADR 0064](adr/0064-v1-scope-docker-static-vm.md)): Docker Compose multi-service hosting on that static VM is in v1, with Calm Life as the first deployment and public-only outbound internet (the coordinator's interpretation of the owner's full-outbound grant). The patched QEMU/libslirp build (#292, `881e0966`) and the PublicEgress variant (#293, `e77d9512`) have merged. Guest Docker, the public-only egress fence, Windows custody and the live tunnel are **unverified on real hardware**. Later work, in order:
 
+Post-v1 improvement work runs as the ratchet: small measured PRs, each kept only if the scoreboard improves. See [docs/RATCHET.md](RATCHET.md) and [ADR 0082](adr/0082-ratchet-go.md) (owner go, 2026-11-29). The features below still need their own owner decision.
+
 1. Linux hosts.
 2. WireGuard overlay.
 3. Backups and maintenance updates. Static VMs moved into v1 (ADR 0058). Docker Compose hosting on the static VM is also in v1 (ADR 0064), including only a minimal protected same-host SQLite backup of the project data. Broader backups (scheduled, off-host, restore tooling) and maintenance updates stay here. The agent no-delete fence for static VMs, their volumes and backups applies now.
