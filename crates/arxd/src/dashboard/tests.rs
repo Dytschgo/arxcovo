@@ -1006,6 +1006,58 @@ fn static_snapshot_is_bounded_and_immutable() {
     assert!(Assets::load(dir.path()).is_err());
 }
 
+#[test]
+fn verified_snapshot_applies_the_loader_rules() {
+    let file = |key: &str, bytes: &[u8]| (key.to_owned(), bytes.to_vec());
+    let assets = Assets::from_verified(vec![
+        file("/index.html", b"ui"),
+        file("/assets/app.js", b"js"),
+    ])
+    .unwrap();
+    assert_eq!(&assets.get("/").unwrap().content[..], b"ui");
+    assert_eq!(
+        assets.get("/assets/app.js").unwrap().mime,
+        "text/javascript; charset=utf-8"
+    );
+    let deep = format!("/{}index.html", "d/".repeat(super::assets::DEPTH + 1));
+    for files in [
+        vec![file("/app.js", b"")],
+        vec![file("/index.html", b""), file("/.hidden.js", b"")],
+        vec![file("/index.html", b""), file("/a/../b.js", b"")],
+        vec![file("/index.html", b""), file("relative.js", b"")],
+        vec![file("/index.html", b""), file("/run.exe", b"")],
+        vec![file("/index.html", b""), file("/index.html", b"")],
+        vec![file(&deep, b"")],
+        vec![file("/index.html", &vec![0; 8 * 1024 * 1024 + 1])],
+    ] {
+        assert!(Assets::from_verified(files).is_err());
+    }
+}
+
+#[test]
+fn service_authority_is_the_literal_bound_socket() {
+    for (address, expected) in [
+        ("127.0.0.1:47613", "127.0.0.1:47613"),
+        ("127.0.0.2:8080", "127.0.0.2:8080"),
+        ("[::1]:47613", "[::1]:47613"),
+        ("127.0.0.1:80", "127.0.0.1"),
+        ("[::1]:80", "[::1]"),
+    ] {
+        assert_eq!(
+            transport::literal_authority(address.parse().unwrap()).unwrap(),
+            expected
+        );
+    }
+    for address in [
+        "0.0.0.0:47613",
+        "[::]:47613",
+        "192.168.1.2:80",
+        "127.0.0.1:0",
+    ] {
+        assert!(transport::literal_authority(address.parse().unwrap()).is_err());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn static_startup_refuses_symlinked_files_and_ancestors() {

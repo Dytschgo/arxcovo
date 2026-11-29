@@ -148,6 +148,18 @@ impl Layout {
     pub fn private_dirs(&self) -> &[PathBuf] {
         &self.private_dirs
     }
+    /// ADR 0086: the dashboard UI tree, installed beside the service binary
+    /// under the same integrity policy. It is never configurable.
+    #[must_use]
+    pub fn dashboard_dist(&self) -> PathBuf {
+        self.binary.with_file_name("dashboard")
+    }
+    /// ADR 0086: the service-owned dashboard credential state (password
+    /// record and lock), a private directory inside the service state.
+    #[must_use]
+    pub fn dashboard_state(&self) -> PathBuf {
+        self.state.join("dashboard")
+    }
     pub fn workspace_disjoint(&self, workspace: &str) -> bool {
         let Some(w) = lexical(workspace, self.platform) else {
             return false;

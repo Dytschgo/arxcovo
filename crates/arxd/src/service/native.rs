@@ -102,6 +102,184 @@ pub fn observe_layout(layout: &Layout) -> Result<Vec<Observed>, Error> {
     Ok(result)
 }
 
+/// ADR 0086 dashboard profile inputs: the held pins and the UI snapshot.
+pub struct ObservedDashboard {
+    /// The UI root (binary integrity) and the credential state directory
+    /// (private), held while the dashboard serves.
+    pub pins: Vec<Observed>,
+    /// Every UI file as `/relative/path` and the bytes read from the same
+    /// handle whose owner and DACL passed the binary-integrity policy.
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+/// ADR 0086: observe the dashboard profile's fixed UI tree and its
+/// service-owned credential state. The root ACL alone does not establish
+/// trust in a descendant, so every directory and file of the UI tree is
+/// opened without following reparse points and checked on its own handle,
+/// and each file's bytes come from that same handle. The service serves this
+/// snapshot from memory and never reopens the tree by path.
+///
+/// # Errors
+///
+/// Refuses a foreign platform layout, a missing path, a reparse point, a hard
+/// link, an invalid name or type, a bound overrun, or protection that fails
+/// either policy on any object.
+pub fn observe_dashboard(layout: &Layout) -> Result<ObservedDashboard, Error> {
+    if layout.platform() != os::PLATFORM {
+        return Err(Error::Layout);
+    }
+    let dist = layout.dashboard_dist();
+    let pins = vec![
+        checked(&dist, true, Policy::BinaryIntegrity, false)?,
+        checked(
+            &layout.dashboard_state(),
+            true,
+            Policy::PrivateDirectory,
+            false,
+        )?,
+    ];
+    let files = read_tree(&dist, os::PLATFORM, |path, directory| {
+        os::open(path, directory, !directory, true)
+    })?;
+    Ok(ObservedDashboard { pins, files })
+}
+
+/// Walks `root` with `open`, requiring the binary-integrity policy on every
+/// opened directory and file. A directory handle stays held while its
+/// entries are read, so it cannot be renamed or replaced meanwhile.
+fn read_tree(
+    root: &Path,
+    platform: super::layout::Platform,
+    open: impl Fn(&Path, bool) -> Result<Observed, Error>,
+) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    struct Walk<'a, F> {
+        platform: super::layout::Platform,
+        open: &'a F,
+        entries: usize,
+        bytes: u64,
+        files: Vec<(String, Vec<u8>)>,
+    }
+    impl<F: Fn(&Path, bool) -> Result<Observed, Error>> Walk<'_, F> {
+        fn verified(&self, path: &Path, directory: bool) -> Result<Observed, Error> {
+            let observed = (self.open)(path, directory)?;
+            check_protection(
+                self.platform,
+                Policy::BinaryIntegrity,
+                true,
+                &observed.protection,
+            )?;
+            Ok(observed)
+        }
+        fn directory(&mut self, path: &Path, prefix: &str, depth: usize) -> Result<(), Error> {
+            use crate::dashboard::{
+                ASSET_DEPTH, ASSET_ENTRIES, ASSET_FILE_BYTES, ASSET_FILES, ASSET_TOTAL_BYTES,
+                asset_segment,
+            };
+            if depth > ASSET_DEPTH {
+                return Err(Error::Layout);
+            }
+            let _held = self.verified(path, true)?;
+            for entry in std::fs::read_dir(path).map_err(|_| Error::Layout)? {
+                self.entries += 1;
+                if self.entries > ASSET_ENTRIES {
+                    return Err(Error::Layout);
+                }
+                let entry = entry.map_err(|_| Error::Layout)?;
+                let name = entry.file_name();
+                let name = name
+                    .to_str()
+                    .filter(|name| asset_segment(name))
+                    .ok_or(Error::Layout)?;
+                let kind = entry.file_type().map_err(|_| Error::Layout)?;
+                let child = path.join(name);
+                let key = format!("{prefix}/{name}");
+                if kind.is_dir() {
+                    self.directory(&child, &key, depth + 1)?;
+                } else if kind.is_file() {
+                    if self.files.len() >= ASSET_FILES {
+                        return Err(Error::Layout);
+                    }
+                    let observed = self.verified(&child, false)?;
+                    let size = observed.file.metadata().map_err(|_| Error::Layout)?.len();
+                    if size > ASSET_FILE_BYTES.min(ASSET_TOTAL_BYTES - self.bytes) {
+                        return Err(Error::Layout);
+                    }
+                    let mut content = Vec::new();
+                    (&observed.file)
+                        .take(size + 1)
+                        .read_to_end(&mut content)
+                        .map_err(|_| Error::Layout)?;
+                    if content.len() as u64 != size {
+                        return Err(Error::Layout);
+                    }
+                    self.bytes += size;
+                    self.files.push((key, content));
+                } else {
+                    // Symlinks, junctions and other reparse entries.
+                    return Err(Error::Layout);
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut walk = Walk {
+        platform,
+        open: &open,
+        entries: 0,
+        bytes: 0,
+        files: Vec::new(),
+    };
+    walk.directory(root, "", 0)?;
+    Ok(walk.files)
+}
+
+/// Test-only tree reader: the real no-follow handles, type, link and bound
+/// checks of [`read_tree`] with synthetic ownership, because an unprivileged
+/// test cannot create SYSTEM-owned objects. Paths in `untrusted` get a
+/// protection that grants Users write access (Windows) or is world-writable
+/// (Unix); everything else gets a trusted protection.
+#[cfg(test)]
+pub(super) fn read_fixture_tree(
+    root: &Path,
+    untrusted: &[std::path::PathBuf],
+) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    use super::layout::Ace;
+    read_tree(root, os::PLATFORM, |path, directory| {
+        let mut observed = os::open(path, directory, !directory, false)?;
+        let writable = untrusted.iter().any(|p| p == path);
+        observed.protection = match observed.protection {
+            Protection::Windows { .. } => Protection::Windows {
+                owner: "S-1-5-18".into(),
+                protected: true,
+                dacl_present: true,
+                aces: vec![
+                    Ace::Allow {
+                        sid: "S-1-5-18".into(),
+                        mask: 0x001f_01ff,
+                        inherit_only: false,
+                    },
+                    Ace::Allow {
+                        sid: "S-1-5-32-545".into(),
+                        // Modify for the tampered object, read/execute otherwise.
+                        mask: if writable { 0x0013_01bf } else { 0x0012_00a9 },
+                        inherit_only: false,
+                    },
+                ],
+            },
+            Protection::Unix { .. } => Protection::Unix {
+                uid: 0,
+                gid: 0,
+                mode: match (writable, directory) {
+                    (true, _) => 0o777,
+                    (false, true) => 0o755,
+                    (false, false) => 0o644,
+                },
+            },
+        };
+        Ok(observed)
+    })
+}
+
 /// Protection and bytes come from the same no-follow handle. Only the fixed
 /// config is read. The existing parser performs fresh identity/pin checks.
 pub fn read_config(layout: &Layout) -> Result<ServiceConfig, Error> {
@@ -352,6 +530,110 @@ pub(crate) fn components(path: &Path, windows: bool) -> Result<Vec<String>, Erro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A canonical temporary tree (macOS `/var` is a symlink the no-follow
+    /// walk refuses): `index.html` and `assets/app.js`.
+    fn ui_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+        #[cfg(unix)]
+        let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        #[cfg(not(unix))]
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dashboard");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("index.html"), b"<!doctype html>").unwrap();
+        std::fs::write(root.join("assets").join("app.js"), b"void 0;").unwrap();
+        (tmp, root)
+    }
+    #[test]
+    fn dashboard_tree_snapshot_reads_every_file_from_its_verified_handle() {
+        let (_tmp, root) = ui_fixture();
+        let mut files = read_fixture_tree(&root, &[]).unwrap();
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                ("/assets/app.js".to_owned(), b"void 0;".to_vec()),
+                ("/index.html".to_owned(), b"<!doctype html>".to_vec()),
+            ]
+        );
+        // The snapshot is what the dashboard serves.
+        assert!(crate::dashboard::Assets::from_verified(files).is_ok());
+    }
+    #[test]
+    fn dashboard_tree_refuses_a_descendant_that_fails_integrity() {
+        let (_tmp, root) = ui_fixture();
+        // A protected root does not vouch for a writable file or directory.
+        for tampered in [
+            root.join("assets").join("app.js"),
+            root.join("assets"),
+            root.join("index.html"),
+            root.clone(),
+        ] {
+            assert_eq!(
+                read_fixture_tree(&root, std::slice::from_ref(&tampered)),
+                Err(Error::Permissions),
+                "{} must fail integrity",
+                tampered.display()
+            );
+        }
+    }
+    #[test]
+    fn dashboard_tree_refuses_links_names_and_bounds() {
+        let (_tmp, root) = ui_fixture();
+        let extra = root.join("assets").join("extra.js");
+        std::fs::write(&extra, b"1").unwrap();
+        std::fs::hard_link(&extra, root.join("assets").join("alias.js")).unwrap();
+        assert_eq!(
+            read_fixture_tree(&root, &[]),
+            Err(Error::Layout),
+            "hard link"
+        );
+        std::fs::remove_file(root.join("assets").join("alias.js")).unwrap();
+        std::fs::write(root.join(".hidden"), b"1").unwrap();
+        assert_eq!(read_fixture_tree(&root, &[]), Err(Error::Layout), "name");
+        std::fs::remove_file(root.join(".hidden")).unwrap();
+        let mut deep = root.clone();
+        for _ in 0..=crate::dashboard::ASSET_DEPTH {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(read_fixture_tree(&root, &[]), Err(Error::Layout), "depth");
+        std::fs::remove_dir_all(root.join("d")).unwrap();
+        assert!(read_fixture_tree(&root, &[]).is_ok());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn dashboard_tree_refuses_a_symlinked_descendant() {
+        let (tmp, root) = ui_fixture();
+        std::fs::write(tmp.path().join("outside.js"), b"alert(1)").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("outside.js"), root.join("evil.js")).unwrap();
+        assert_eq!(read_fixture_tree(&root, &[]), Err(Error::Layout));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_tree_refuses_a_junction_descendant() {
+        use std::os::windows::process::CommandExt;
+        let (tmp, root) = ui_fixture();
+        std::fs::create_dir(tmp.path().join("outside")).unwrap();
+        std::fs::write(tmp.path().join("outside").join("evil.js"), b"alert(1)").unwrap();
+        let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        assert!(
+            std::process::Command::new(cmd)
+                .current_dir(&root)
+                .raw_arg(format!(
+                    "/d /c mklink /J linked \"{}\"",
+                    tmp.path().join("outside").display()
+                ))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(read_fixture_tree(&root, &[]), Err(Error::Layout));
+        std::fs::remove_dir(root.join("linked")).unwrap();
+    }
 
     #[cfg(windows)]
     #[test]
