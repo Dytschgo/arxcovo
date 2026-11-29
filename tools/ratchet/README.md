@@ -60,11 +60,20 @@ red time.
   `caught / (caught + missed)` in percent, rounded to hundredths. Timeouts
   and unviable mutants are counted but excluded. The row's `details` name the
   scope, files, tests, platform, tool version and command, so the value is
-  never read as the score of the whole safety core. A sweep is complete only
-  when its baseline passed and every shard finished. The reader rejects a
-  summary whose files, tests or command differ from the current scope
-  definition, so a changed scope needs a fresh reviewed baseline. The
-  scheduled `Mutants` workflow (`.github/workflows/mutants.yml`, weekly and
+  never read as the score of the whole safety core. Other tests that reach
+  the same code, such as `arxd` library tests of VM start admission, are not
+  part of the scope, so a broader test run could catch more mutants. A sweep
+  is complete only when its baseline passed and every shard finished. Each
+  `run` also records the scope's unsharded mutant list
+  (`scope-mutants.json`). `summarize` takes every shard as `--shard K/N
+  OUTCOMES` (`0/1` when unsharded) and refuses a missing, repeated or
+  mislabeled shard. Every shard must hold exactly its cargo-mutants slice of
+  that list, so the shards together cover each listed mutant once. It also
+  refuses any tested mutant outside the scope's package and files, and any
+  Build or Test command other than `cargo test` on the scope's package and
+  test targets. The reader rejects a summary whose files, tests or command
+  differ from the current scope definition, so a changed scope needs a fresh
+  reviewed baseline. The scheduled `Mutants` workflow (`.github/workflows/mutants.yml`, weekly and
   `workflow_dispatch`, not required) runs the same command in six shards on
   `windows-latest` and uploads `mutation-summary-vm-policy`.
 - **Flakes.** `collect_flakes.py` reads a nightly `flake-sweep.json`
@@ -106,7 +115,8 @@ each cargo-mutants copy, created under `TMP`, builds in its own `target/`:
 ```powershell
 python -B tools/ratchet/collect_mutants.py run --scope vm-policy --jobs 2 --output "$taskRoot/mutants-out"
 python -I -B tools/ratchet/collect_mutants.py summarize --scope vm-policy --commit (git rev-parse HEAD) `
-  --platform x86_64-pc-windows-msvc "$taskRoot/mutants-out/mutants.out/outcomes.json" > "$taskRoot/mutation-summary.json"
+  --platform x86_64-pc-windows-msvc --mutants "$taskRoot/mutants-out/scope-mutants.json" `
+  --shard 0/1 "$taskRoot/mutants-out/mutants.out/outcomes.json" > "$taskRoot/mutation-summary.json"
 python -B tools/ratchet/ratchet.py mutation "$taskRoot/mutation-summary.json"
 ```
 
@@ -119,7 +129,12 @@ For each metric measured in both snapshots, divide the improvement in
 its preferred direction by `max(reference value, 1)`, then multiply by
 the reference weight. Fitness is the sum of these terms. An unchanged
 snapshot scores zero. Use the same reference and measured metric set when
-comparing scores across candidates.
+comparing scores across candidates. A metric whose two rows record
+different measurement definitions is incomparable: for `mutation_score`,
+any difference in scope, package, files, tests, platform, cargo-mutants
+version or command, or a missing field. It adds nothing to fitness, is
+never judged as an improvement or regression, and `fitness` and `check`
+report it as excluded.
 
 ```powershell
 python -I -B -m unittest discover -s tools/ratchet

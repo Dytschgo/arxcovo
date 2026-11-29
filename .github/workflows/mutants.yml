@@ -46,7 +46,10 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: mutants-vm-policy-shard-${{ matrix.shard }}
-          path: ${{ runner.temp }}/mutants/mutants.out/outcomes.json
+          # The artifact root is mutants/: scope-mutants.json and mutants.out/outcomes.json.
+          path: |
+            ${{ runner.temp }}/mutants/scope-mutants.json
+            ${{ runner.temp }}/mutants/mutants.out/outcomes.json
           if-no-files-found: error
           retention-days: 30
 
@@ -69,10 +72,15 @@ jobs:
           OUT: ${{ runner.temp }}/mutation-summary.json
         run: |
           set -euo pipefail
-          files=("$SHARDS"/mutants-vm-policy-shard-*/outcomes.json)
-          test "${#files[@]}" -eq 6
+          # Name every shard explicitly; the summarizer refuses a missing,
+          # repeated or mislabeled shard and any mutant outside the scope.
+          args=()
+          for k in 0 1 2 3 4 5; do
+            dir="$SHARDS/mutants-vm-policy-shard-$k"
+            args+=(--mutants "$dir/scope-mutants.json" --shard "$k/6" "$dir/mutants.out/outcomes.json")
+          done
           python3 -I -B tools/ratchet/collect_mutants.py summarize --scope vm-policy \
-            --commit "$GITHUB_SHA" --platform x86_64-pc-windows-msvc "${files[@]}" > "$OUT"
+            --commit "$GITHUB_SHA" --platform x86_64-pc-windows-msvc "${args[@]}" > "$OUT"
           {
             echo '### Mutation score (scope vm-policy)'
             echo '```json'

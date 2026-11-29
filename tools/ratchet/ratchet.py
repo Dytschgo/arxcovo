@@ -31,6 +31,11 @@ CI = {
 }
 MUTATION = ("percent", "higher", 0, "cargo mutants")
 MUTATION_PENDING = "Needs lane E safety-core mutation sweep"
+# Row details that define what a metric measured. Values measured under
+# different definitions are incomparable and are never scored against each other.
+DEFINITIONS = {
+    "mutation_score": ("scope", "package", "files", "tests", "platform", "cargo_mutants_version", "command"),
+}
 UNMEASURED = {
     "arxd_crash_free_hours": ("hours", "higher", "installed arxd service", "Needs G2 installed service"),
     "failed_ops_per_100": ("failures/100 operations", "lower", "operation journal", "Needs G2 installed service and journal sample"),
@@ -119,6 +124,37 @@ def signed_improvement(reference, observation):
             raise ValueError("Invalid metric direction")
 
 
+def incomparable(name, reference, observation):
+    """Why two measured rows of a metric measure different things, or None.
+
+    A row whose measurement definition (for mutation_score: scope, files,
+    tests, platform, tool version and command) differs from, or is missing
+    in, the other row is never compared: it counts as neither improvement
+    nor regression.
+    """
+    keys = DEFINITIONS.get(name, ())
+    rows = (reference.get("details"), observation.get("details"))
+    for key in keys:
+        if not all(isinstance(details, dict) and key in details for details in rows):
+            return f"{key} is not recorded"
+        if rows[0][key] != rows[1][key]:
+            return f"{key} differs"
+    return None
+
+
+def excluded(reference, observations, names=None):
+    """Measured metric pairs left out of a comparison because their definitions differ."""
+    reasons = {}
+    for name in reference if names is None else names:
+        baseline, observed = reference.get(name), observations.get(name)
+        if not baseline or not observed or baseline["status"] != "measured" or observed["status"] != "measured":
+            continue
+        reason = incomparable(name, baseline, observed)
+        if reason:
+            reasons[name] = reason
+    return reasons
+
+
 def compare(reference, observations):
     """Return guarded metrics whose regression exceeds the base noise band."""
     regressions = []
@@ -126,6 +162,8 @@ def compare(reference, observations):
         baseline, observed = reference[name], observations[name]
         if baseline["status"] != "measured" or observed["status"] != "measured":
             raise ValueError(f"Guarded metric {name} needs two measurements")
+        if incomparable(name, baseline, observed):
+            continue
         improvement = signed_improvement(baseline, observed)
         if -improvement > number(baseline["noise_band"]):
             regressions.append(name)
@@ -138,6 +176,8 @@ def fitness(reference, observations):
     for name, baseline in reference.items():
         observed = observations.get(name)
         if baseline["status"] != "measured" or not observed or observed["status"] != "measured":
+            continue
+        if incomparable(name, baseline, observed):
             continue
         scale = max(number(baseline["value"]), 1)
         score += number(baseline["weight"]) * signed_improvement(baseline, observed) / scale
@@ -196,7 +236,10 @@ def main():
     mutation.add_argument("summary", type=Path)
     args = parser.parse_args()
     if args.action == "fitness":
-        print(fitness(load_snapshot(args.reference), load_snapshot(args.observation)))
+        reference, observed = load_snapshot(args.reference), load_snapshot(args.observation)
+        print(fitness(reference, observed))
+        for name, reason in excluded(reference, observed).items():
+            print(f"{name}: incomparable ({reason}); excluded from fitness", file=sys.stderr)
         return 0
     if args.action == "mutation":
         print(json.dumps(mutation_metric(bounded_json(args.summary, MAX_SUMMARY_BYTES)), indent=2))
@@ -223,9 +266,12 @@ def main():
         verify_snapshot_revision(reference, args.base_sha)
     observed = static_metrics(root, revision)
     regressions = compare(reference, observed)
+    skipped = excluded(reference, observed, GUARDED)
     for name, row in observed.items():
         base = reference[name]
         print(f"{name}: {base['value']} -> {row['value']} (band {base['noise_band']})")
+        if name in skipped:
+            print(f"  incomparable ({skipped[name]}); not judged")
         if name == "known_issue_weight":
             print(f"  open entries defaulted to P3: {row['details']['defaulted']}")
     if regressions:

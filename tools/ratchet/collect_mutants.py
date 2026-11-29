@@ -40,6 +40,8 @@ COUNTS = tuple(OUTCOME_COUNTS.values())
 SHA = re.compile(r"[0-9a-f]{40}")
 SHARD = re.compile(r"(0|[1-9][0-9]?)/([1-9][0-9]?)")
 TARGET = re.compile(r"[0-9a-z_]+-[0-9a-z_]+-[0-9a-z_]+(-[0-9a-z_]+)?")
+PACKAGE_ARG = re.compile(r"--package=([0-9A-Za-z_-]+)(@[0-9A-Za-z.+-]+)?")
+MUTANT_LIST = "scope-mutants.json"
 
 
 def scope_spec(scope):
@@ -70,6 +72,15 @@ def mutants_argv(scope, output, *, jobs=1, shard=None):
     return argv
 
 
+def list_argv(scope):
+    """List every mutant of a scope, unsharded, so a summary can prove full coverage."""
+    spec = scope_spec(scope)
+    argv = ["cargo", "mutants", "--list", "--json", "--no-shuffle", "--test-package", spec["package"]]
+    for path in spec["files"]:
+        argv += ["--file", path]
+    return argv
+
+
 def canonical_command(scope):
     """Recorded with the score; omits the job count and output directory."""
     argv = mutants_argv(scope, "OUT")
@@ -92,8 +103,59 @@ def count(value, name):
     return value
 
 
-def read_outcomes(document):
-    """Tally one cargo-mutants outcomes.json and cross-check its own totals."""
+def in_scope(spec, mutant):
+    """A mutant record (listed or tested) belongs to the scope's package and files."""
+    name, path = mutant.get("name"), mutant.get("file")
+    return (mutant.get("package") == spec["package"] and path in spec["files"]
+            and type(name) is str and name.startswith(f"{path}:"))
+
+
+def read_mutant_list(scope, document):
+    """Names, in cargo-mutants order, of every mutant the scope defines."""
+    spec = scope_spec(scope)
+    if not isinstance(document, list) or not document:
+        raise ValueError("Mutant list must be a nonempty JSON array")
+    if not all(isinstance(mutant, dict) and in_scope(spec, mutant) for mutant in document):
+        raise ValueError(f"Mutant list has a mutant outside scope {scope}")
+    names = [mutant["name"] for mutant in document]
+    if len(set(names)) != len(names):
+        raise ValueError("Mutant list repeats a mutant")
+    return names
+
+
+def phase_argv(spec, phase):
+    """The cargo arguments after the package that cargo-mutants runs for a phase of this scope."""
+    tests = [arg for target in spec["tests"] for arg in ("--test", target)]
+    match phase:
+        case "Build":
+            return ["test", "--no-run", "--verbose", "--locked", *tests]
+        case "Test":
+            return ["test", "--verbose", "--locked", *tests]
+        case _:
+            raise ValueError(f"Unexpected cargo-mutants phase {phase!r}")
+
+
+def check_phases(spec, outcome):
+    """Every recorded Build and Test ran cargo test on the scope's package and test targets only."""
+    phases = outcome.get("phase_results")
+    if not isinstance(phases, list) or not phases:
+        raise ValueError("Outcome has no recorded cargo phases")
+    for result in phases:
+        argv = result.get("argv") if isinstance(result, dict) else None
+        if not isinstance(argv, list) or len(argv) < 2 or not all(type(arg) is str for arg in argv):
+            raise ValueError("Outcome phase has no argv")
+        if re.split(r"[\\/]", argv[0])[-1] not in ("cargo", "cargo.exe"):
+            raise ValueError("Outcome phase did not run cargo")
+        packages = [arg for arg in argv[1:] if arg.startswith("--package")]
+        rest = [arg for arg in argv[1:] if not arg.startswith("--package")]
+        package = len(packages) == 1 and PACKAGE_ARG.fullmatch(packages[0])
+        if not package or package[1] != spec["package"] or rest != phase_argv(spec, result.get("phase")):
+            raise ValueError("Outcome phase command differs from the scope's package and test targets")
+
+
+def read_outcomes(scope, document):
+    """Tally one cargo-mutants outcomes.json of a scope and cross-check its own totals."""
+    spec = scope_spec(scope)
     if document.get("cargo_mutants_version") != CARGO_MUTANTS_VERSION:
         raise ValueError(f"Expected cargo-mutants {CARGO_MUTANTS_VERSION} outcomes")
     if document.get("end_time") is None:
@@ -102,14 +164,16 @@ def read_outcomes(document):
     missed, names, baselines = [], [], 0
     for outcome in document["outcomes"]:
         scenario, summary = outcome["scenario"], outcome["summary"]
+        check_phases(spec, outcome)
         if scenario == "Baseline":
             if summary != "Success":
                 raise ValueError(f"Baseline did not pass: {summary}")
             baselines += 1
             continue
-        name = scenario["Mutant"]["name"]
-        if type(name) is not str or not name:
-            raise ValueError("Mutant outcome has no name")
+        mutant = scenario["Mutant"]
+        if not isinstance(mutant, dict) or not in_scope(spec, mutant):
+            raise ValueError(f"Mutant outcome is outside scope {scope}")
+        name = mutant["name"]
         if summary not in OUTCOME_COUNTS:
             raise ValueError(f"Unclassified mutant outcome {summary!r}")
         tally[OUTCOME_COUNTS[summary]] += 1
@@ -133,22 +197,48 @@ def score_percent(caught, missed):
     return float(ratio.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
 
 
-def summarize(scope, documents, *, commit, platform):
-    """Merge the outcomes of every shard of one sweep into a summary document."""
+def shard_slice(names, index, count):
+    """cargo-mutants 27.1.0 default (slice) sharding: contiguous chunks of ceil(total / N)."""
+    size = -(-len(names) // count)
+    return names[index * size:(index + 1) * size]
+
+
+def summarize(scope, shards, mutant_lists, *, commit, platform):
+    """Merge the outcomes of every shard of one sweep into a summary document.
+
+    `shards` pairs each shard label `K/N` (`0/1` for an unsharded run) with its
+    outcomes.json. `mutant_lists` holds the scope's unsharded mutant list as
+    recorded by each shard; they must agree. Together the shards must cover
+    that list exactly: each shard holds its own slice and every mutant once.
+    """
     spec = scope_spec(scope)
     if not SHA.fullmatch(commit):
         raise ValueError("Commit must be a full lowercase SHA-1")
     if not TARGET.fullmatch(platform):
         raise ValueError("Platform must be a Rust target triple")
-    if not 1 <= len(documents) <= MAX_SHARDS:
-        raise ValueError("Expected 1 to 32 shard outcome files")
+    if not mutant_lists:
+        raise ValueError("Expected the scope's mutant list")
+    listed = read_mutant_list(scope, mutant_lists[0])
+    if any(read_mutant_list(scope, other) != listed for other in mutant_lists[1:]):
+        raise ValueError("Shards recorded different mutant lists")
+    labels = []
+    for label, _ in shards:
+        match = SHARD.fullmatch(label) if type(label) is str else None
+        if not match or int(match[1]) >= int(match[2]) or int(match[2]) > MAX_SHARDS:
+            raise ValueError("Shard must be K/N with 0 <= K < N <= 32")
+        labels.append((int(match[1]), int(match[2])))
+    if not labels or len({count for _, count in labels}) != 1:
+        raise ValueError("Every shard must name the same shard count")
+    shard_count = labels[0][1]
+    if sorted(index for index, _ in labels) != list(range(shard_count)):
+        raise ValueError(f"Expected each of the {shard_count} shards exactly once")
     totals = dict.fromkeys(COUNTS, 0)
-    seen, missed = set(), []
-    for document in documents:
-        tally, names, shard_missed = read_outcomes(document)
-        if seen.intersection(names) or len(set(names)) != len(names):
-            raise ValueError("A mutant appears in more than one outcome")
-        seen.update(names)
+    missed = []
+    for (index, _), (_, document) in zip(labels, shards):
+        tally, names, shard_missed = read_outcomes(scope, document)
+        expected = shard_slice(listed, index, shard_count)
+        if len(names) != len(expected) or set(names) != set(expected):
+            raise ValueError(f"Shard {index}/{shard_count} outcomes differ from its slice of the scope's mutants")
         missed += shard_missed
         for key in COUNTS:
             totals[key] += tally[key]
@@ -162,8 +252,8 @@ def summarize(scope, documents, *, commit, platform):
         "platform": platform,
         "cargo_mutants_version": CARGO_MUTANTS_VERSION,
         "command": canonical_command(scope),
-        "shards": len(documents),
-        "total": len(seen),
+        "shards": shard_count,
+        "total": len(listed),
         **totals,
         "score_percent": score_percent(totals["caught"], totals["missed"]),
         "missed_mutants": sorted(missed),
@@ -192,7 +282,8 @@ def read_summary(document):
         raise ValueError("Mutation summary missed list disagrees with its count")
     if document.get("score_percent") != score_percent(totals["caught"], totals["missed"]):
         raise ValueError("Mutation summary score disagrees with its counts")
-    count(document.get("shards"), "shards")
+    if not 1 <= count(document.get("shards"), "shards") <= MAX_SHARDS:
+        raise ValueError("Mutation summary shard count is out of range")
     return document
 
 
@@ -201,6 +292,14 @@ def run(scope, output, jobs, shard):
                              check=True, timeout=60).stdout.decode().split()
     if version[-1:] != [CARGO_MUTANTS_VERSION]:
         raise ValueError(f"Expected cargo-mutants {CARGO_MUTANTS_VERSION}, found {' '.join(version)}")
+    # Record the scope's full unsharded mutant list beside this shard's
+    # outcomes, so the summary can prove the shards cover it exactly.
+    listing = subprocess.run(list_argv(scope), cwd=ROOT, capture_output=True, check=True, timeout=600).stdout
+    if len(listing) > MAX_OUTCOMES_BYTES:
+        raise ValueError(f"Mutant list exceeds the {MAX_OUTCOMES_BYTES} byte read limit")
+    read_mutant_list(scope, json.loads(listing))
+    Path(output).mkdir(parents=True, exist_ok=True)
+    (Path(output) / MUTANT_LIST).write_bytes(listing)
     status = subprocess.run(mutants_argv(scope, output, jobs=jobs, shard=shard), cwd=ROOT).returncode
     if status not in MEASURED_EXITS:
         raise ValueError(f"cargo-mutants exited {status} without a complete measurement")
@@ -215,16 +314,20 @@ def main():
     sweep.add_argument("--output", required=True, type=Path)
     sweep.add_argument("--jobs", type=int, default=1)
     sweep.add_argument("--shard")
-    merge = commands.add_parser("summarize", help="merge shard outcomes.json files into a summary")
+    merge = commands.add_parser("summarize", help="merge every shard's outcomes.json into a summary")
     merge.add_argument("--scope", required=True, choices=sorted(SCOPES))
     merge.add_argument("--commit", required=True)
     merge.add_argument("--platform", required=True)
-    merge.add_argument("outcomes", nargs="+", type=Path)
+    merge.add_argument("--mutants", required=True, action="append", type=Path,
+                       help=f"a shard's {MUTANT_LIST}; repeat for every shard")
+    merge.add_argument("--shard", required=True, action="append", nargs=2, metavar=("K/N", "OUTCOMES"),
+                       help="a shard label and its outcomes.json; repeat for every shard (0/1 if unsharded)")
     args = parser.parse_args()
     if args.action == "run":
         return run(args.scope, args.output, args.jobs, args.shard)
-    documents = [bounded_json(path, MAX_OUTCOMES_BYTES) for path in args.outcomes]
-    summary = summarize(args.scope, documents, commit=args.commit, platform=args.platform)
+    shards = [(label, bounded_json(path, MAX_OUTCOMES_BYTES)) for label, path in args.shard]
+    lists = [bounded_json(path, MAX_OUTCOMES_BYTES) for path in args.mutants]
+    summary = summarize(args.scope, shards, lists, commit=args.commit, platform=args.platform)
     print(json.dumps(summary, indent=2))
     return 0
 
