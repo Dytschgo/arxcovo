@@ -1,0 +1,353 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from collect_flakes import (
+    N,
+    PROBE_NAMES,
+    PROBES,
+    UNMEASURED_REASON,
+    flake_count_metric,
+    is_flaky,
+    is_launcher_refusal,
+    iteration_record,
+    main,
+    parse_sweep,
+    reduce_rows,
+    signature_for,
+)
+from ratchet import ROOT
+
+
+HEAD = "72cf3efa60af8295a551e0270dc9a04cd39ddfa1"
+RUN_ID = "46198527165"
+WORKFLOW = ROOT / ".github/workflows/flake-sweep.yml"
+REFUSAL = "C13 launcher refused (ValueError)"
+CAMPAIGN = "C13 first phase=campaign category=timeout"
+RECORD_COMMAND = "python3 -B tools/ratchet/collect_flakes.py record"
+REDUCE_COMMAND = "python3 -B tools/ratchet/collect_flakes.py reduce"
+
+
+def pattern(signature):
+    return [signature] * N
+
+
+def fail_then_pass(signature):
+    return [signature, *([None] * (N - 1))]
+
+
+def rows_for(outcomes):
+    rows = []
+    for iteration in range(1, N + 1):
+        for name in PROBE_NAMES:
+            signature = outcomes[name][iteration - 1]
+            rows.append({
+                "name": name,
+                "iteration": iteration,
+                "exit": 0 if signature is None else 1,
+                "signature": signature,
+                "refusal": is_launcher_refusal(signature),
+            })
+    return rows
+
+
+def sweep(outcomes):
+    return reduce_rows(rows_for(outcomes), head=HEAD, run_id=RUN_ID)
+
+
+class FlakeComputationTests(unittest.TestCase):
+    def test_campaign_failure_then_pass_counts_and_steady_results_do_not(self):
+        self.assertTrue(is_flaky(1, 19))
+        self.assertTrue(is_flaky(1, 1))
+        self.assertFalse(is_flaky(20, 0))
+        self.assertFalse(is_flaky(0, 20))
+
+        artifact = sweep({PROBE_NAMES[0]: fail_then_pass(CAMPAIGN)})
+        self.assertEqual(artifact["fail_once_pass_once"], 1)
+        case = artifact["cases"][0]
+        self.assertEqual(case["fail"], 1)
+        self.assertEqual(case["pass"], 19)
+        self.assertEqual(case["refused"], 0)
+        self.assertTrue(case["measured"])
+        self.assertTrue(case["fail_once_pass_once"])
+        self.assertEqual(case["signatures"], [CAMPAIGN])
+        self.assertEqual(case["diagnostics"], [])
+        self.assertFalse(case["iterations"][0]["pass"])
+        self.assertFalse(case["iterations"][0]["refusal"])
+        self.assertTrue(case["iterations"][1]["pass"])
+        self.assertEqual(parse_sweep(artifact)["fail_once_pass_once"], 1)
+        row = flake_count_metric(artifact)
+        self.assertEqual(row["status"], "measured")
+        self.assertEqual(row["value"], 1)
+        self.assertEqual(row["measured_at_commit"], HEAD)
+
+    def test_cli_record_hides_probe_output_and_reduce_counts_fail_then_pass(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            log = root / "probe.out"
+            records = root / "records.jsonl"
+            output = root / "flake-sweep.json"
+            lines = []
+            for iteration in range(1, N + 1):
+                failed = iteration == 1
+                log.write_text(
+                    "PATH=/secret TOKEN=nope\n"
+                    + (CAMPAIGN + "\n" if failed else "ok\n"),
+                    encoding="utf-8",
+                )
+                stdout = StringIO()
+                with redirect_stdout(stdout), redirect_stderr(StringIO()):
+                    status = main([
+                        "record", "--name", PROBE_NAMES[0], "--iteration", str(iteration),
+                        "--exit", "1" if failed else "0", "--output-file", str(log),
+                    ])
+                self.assertEqual(status, 0)
+                lines.append(stdout.getvalue())
+            records.write_text("".join(lines), encoding="utf-8")
+            with patch.dict(os.environ, {"GITHUB_SHA": HEAD, "GITHUB_RUN_ID": RUN_ID}):
+                self.assertEqual(main(["reduce", "--records", str(records), "--output", str(output)]), 0)
+            text = output.read_text(encoding="utf-8")
+        self.assertNotIn("secret", text)
+        self.assertNotIn("TOKEN", text)
+        document = json.loads(text)
+        self.assertEqual(document["fail_once_pass_once"], 1)
+        self.assertEqual(document["cases"][0]["fail"], 1)
+        self.assertEqual(document["cases"][0]["pass"], 19)
+
+    def test_parser_rejects_a_count_that_treats_always_fail_as_flaky(self):
+        artifact = sweep({PROBE_NAMES[0]: pattern("exit=1")})
+        self.assertEqual(artifact["fail_once_pass_once"], 0)
+        self.assertTrue(artifact["cases"][0]["measured"])
+        self.assertEqual(artifact["cases"][0]["fail"], N)
+        artifact["fail_once_pass_once"] = 1
+        with self.assertRaisesRegex(ValueError, "fail_once_pass_once"):
+            parse_sweep(artifact)
+        row = flake_count_metric(sweep({PROBE_NAMES[0]: pattern("exit=1")}))
+        self.assertEqual(row["status"], "measured")
+        self.assertEqual(row["value"], 0)
+
+    def test_refusal_mixed_with_passes_is_a_diagnostic_not_a_flake(self):
+        artifact = sweep({PROBE_NAMES[0]: fail_then_pass(REFUSAL)})
+        case = artifact["cases"][0]
+        self.assertEqual(case["fail"], 0)
+        self.assertEqual(case["pass"], N - 1)
+        self.assertEqual(case["refused"], 1)
+        self.assertTrue(case["measured"])
+        self.assertFalse(case["fail_once_pass_once"])
+        self.assertEqual(case["signatures"], [])
+        self.assertEqual(case["diagnostics"], [REFUSAL])
+        self.assertEqual(artifact["fail_once_pass_once"], 0)
+        row = flake_count_metric(artifact)
+        self.assertEqual(row["status"], "measured")
+        self.assertEqual(row["value"], 0)
+        self.assertEqual(row["unit"], "tests")
+        self.assertEqual(row["direction"], "lower")
+        self.assertIsNone(row["noise_band"])
+        self.assertEqual(row["weight"], 1)
+        self.assertEqual(row["source"], "nightly test repeats")
+        self.assertEqual(row["measured_at_commit"], HEAD)
+        self.assertEqual(row["details"]["cases"][0]["refused"], 1)
+        self.assertEqual(row["details"]["cases"][0]["diagnostics"], [REFUSAL])
+        self.assertEqual(row["details"]["cases"][0]["fail"], 0)
+
+    def test_every_refusal_marks_the_probe_unmeasured(self):
+        artifact = sweep({PROBE_NAMES[0]: pattern(REFUSAL)})
+        case = artifact["cases"][0]
+        self.assertFalse(case["measured"])
+        self.assertEqual(case["fail"], 0)
+        self.assertEqual(case["pass"], 0)
+        self.assertEqual(case["refused"], N)
+        self.assertFalse(case["fail_once_pass_once"])
+        self.assertEqual(case["diagnostics"], [REFUSAL])
+        self.assertEqual(artifact["fail_once_pass_once"], 0)
+        case["measured"] = True
+        with self.assertRaisesRegex(ValueError, "case summary"):
+            parse_sweep(artifact)
+
+    def test_all_unmeasured_probes_leave_the_flake_metric_unmeasured(self):
+        row = flake_count_metric(sweep({PROBE_NAMES[0]: pattern(REFUSAL)}))
+        self.assertEqual(row["status"], "unmeasured")
+        self.assertIsNone(row["value"])
+        self.assertIsNone(row["measured_at_commit"])
+        self.assertEqual(row["reason"], UNMEASURED_REASON)
+        self.assertEqual(row["details"]["cases"][0]["measured"], False)
+        self.assertEqual(row["details"]["cases"][0]["diagnostics"], [REFUSAL])
+
+    def test_timeout_stays_a_failure_when_later_iterations_refuse(self):
+        # An unconfirmed C13 timeout keeps the fixed fixture roles. Later
+        # role-collision refusals are diagnostics. The timeout remains the
+        # failed iteration and does not make the probe unmeasured.
+        outcomes = [CAMPAIGN, *([REFUSAL] * (N - 1))]
+        artifact = sweep({PROBE_NAMES[0]: outcomes})
+        case = artifact["cases"][0]
+        self.assertEqual(case["fail"], 1)
+        self.assertEqual(case["pass"], 0)
+        self.assertEqual(case["refused"], N - 1)
+        self.assertTrue(case["measured"])
+        self.assertFalse(case["fail_once_pass_once"])
+        self.assertEqual(case["signatures"], [CAMPAIGN])
+        self.assertEqual(case["diagnostics"], [REFUSAL])
+        self.assertEqual(case["iterations"][0]["signature"], CAMPAIGN)
+        self.assertFalse(case["iterations"][0]["refusal"])
+        self.assertTrue(case["iterations"][1]["refusal"])
+        row = flake_count_metric(artifact)
+        self.assertEqual(row["status"], "measured")
+        self.assertEqual(row["value"], 0)
+
+    def test_baseline_flake_count_stays_unmeasured(self):
+        baseline = json.loads((ROOT / "metrics/baseline.json").read_text(encoding="utf-8"))
+        row = baseline["metrics"]["flake_count"]
+        self.assertEqual(row["status"], "unmeasured")
+        self.assertIsNone(row["value"])
+
+
+class SignatureTests(unittest.TestCase):
+    def test_quarantine_is_a_pass_and_raw_output_is_not_a_signature(self):
+        first = (
+            "C13 first phase=join category=assertion "
+            "at=m3_activation_linux.rs:1368 message=join-refused"
+        )
+        leaked = "PATH=/usr/bin HOME=/home/runner TOKEN=secret\n"
+        quarantined = f"{first}\nC13 quarantined signature=join-refused\n{leaked}"
+        self.assertIsNone(signature_for(PROBE_NAMES[0], 0, quarantined))
+        passed = iteration_record(PROBE_NAMES[0], 1, 0, quarantined)
+        self.assertFalse(passed["refusal"])
+        self.assertIsNone(passed["signature"])
+        self.assertEqual(signature_for(PROBE_NAMES[0], 1, leaked + first + "\n"), first)
+        self.assertEqual(signature_for(PROBE_NAMES[0], 1, leaked), "exit=1")
+        self.assertEqual(signature_for(PROBE_NAMES[0], 124, leaked), "timeout")
+        timed_out = iteration_record(PROBE_NAMES[0], 2, 124, leaked)
+        self.assertFalse(timed_out["refusal"])
+        self.assertEqual(timed_out["signature"], "timeout")
+
+    def test_campaign_line_beats_a_later_launcher_refusal(self):
+        text = CAMPAIGN + "\n" + REFUSAL + "\nPATH=/secret\n"
+        record = iteration_record(PROBE_NAMES[0], 1, 1, text)
+        self.assertEqual(record["signature"], CAMPAIGN)
+        self.assertFalse(record["refusal"])
+        self.assertNotIn("secret", json.dumps(record))
+
+    def test_launcher_refusal_is_a_diagnostic_signature(self):
+        record = iteration_record(PROBE_NAMES[0], 4, 1, REFUSAL + "\nTOKEN=secret\n")
+        self.assertTrue(record["refusal"])
+        self.assertEqual(record["signature"], REFUSAL)
+        self.assertNotIn("secret", json.dumps(record))
+
+
+class WorkflowCommandTests(unittest.TestCase):
+    def test_record_and_reduce_use_the_workflow_commands(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn(RECORD_COMMAND, workflow)
+        self.assertIn(REDUCE_COMMAND, workflow)
+        self.assertNotIn("python3 -I -B tools/ratchet/collect_flakes.py", workflow)
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            log = root / "probe.out"
+            records = root / "records.jsonl"
+            output = root / "flake-sweep.json"
+            lines = []
+            for iteration in range(1, N + 1):
+                refused = iteration == 1
+                log.write_text(
+                    "PATH=/secret TOKEN=nope\n" + (REFUSAL + "\n" if refused else "ok\n"),
+                    encoding="utf-8",
+                )
+                completed = run_workflow_collector([
+                    "record",
+                    "--name", PROBE_NAMES[0],
+                    "--iteration", str(iteration),
+                    "--exit", "1" if refused else "0",
+                    "--output-file", os.fspath(log),
+                ])
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertNotIn("secret", completed.stdout)
+                lines.append(completed.stdout if completed.stdout.endswith("\n") else completed.stdout + "\n")
+            records.write_text("".join(lines), encoding="utf-8")
+            completed = run_workflow_collector(
+                ["reduce", "--records", os.fspath(records), "--output", os.fspath(output)],
+                extra_env={"GITHUB_SHA": HEAD, "GITHUB_RUN_ID": RUN_ID},
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            text = output.read_text(encoding="utf-8")
+        self.assertNotIn("secret", text)
+        self.assertNotIn("TOKEN", text)
+        document = json.loads(text)
+        self.assertEqual(document["fail_once_pass_once"], 0)
+        self.assertEqual(document["cases"][0]["refused"], 1)
+        self.assertEqual(document["cases"][0]["pass"], N - 1)
+        self.assertTrue(document["cases"][0]["measured"])
+        self.assertFalse(document["cases"][0]["fail_once_pass_once"])
+
+
+def run_workflow_collector(args, extra_env=None):
+    """Run the workflow's `python3 -B tools/ratchet/collect_flakes.py` command.
+
+    The arguments are the workflow's record and reduce tokens. On this
+    Windows checkout the `python3` alias does not start, so the second
+    attempt uses the interpreter that launched the suite.
+    """
+    script = ["-B", "tools/ratchet/collect_flakes.py", *args]
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    programs = ["python3"]
+    if sys.platform == "win32":
+        programs.append(sys.executable)
+    completed = None
+    for program in programs:
+        completed = subprocess.run(
+            [program, *script],
+            cwd=os.fspath(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if "was not found" not in completed.stderr and "Microsoft Store" not in completed.stderr:
+            return completed
+    return completed
+
+
+class WorkflowContractTests(unittest.TestCase):
+    def test_schedule_is_one_ubuntu_job_and_does_not_join_main_ci(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("schedule:", text)
+        self.assertIn("workflow_dispatch:", text)
+        self.assertNotIn("pull_request:", text)
+        self.assertNotIn("\n  push:", text)
+        self.assertIn("contents: read", text)
+        self.assertIn("ubuntu-24.04", text)
+        self.assertIn("timeout-minutes: 45", text)
+        self.assertIn("group: flake-sweep", text)
+        self.assertIn("cancel-in-progress: false", text)
+        self.assertIn("CARGO_PROFILE_DEV_DEBUG: '0'", text)
+        self.assertIn('CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target"', text)
+        self.assertIn("cargo build --locked -p arxd --bin arxd", text)
+        self.assertIn(
+            "cargo test --locked -p arxd --lib --test m3_activation_linux --no-run",
+            text,
+        )
+        self.assertIn("525 seconds = 8.8 ubuntu runner-minutes", text)
+        self.assertIn("planned, needs launcher provenance admission", text)
+        self.assertIn("Hosted A10 Linux executor qualification", text)
+        self.assertIn("Hosted C16 live three-container acceptance", text)
+        self.assertNotIn("executor-probe.py", text)
+        self.assertNotIn("m3-containers/run.py", text)
+        self.assertNotIn("11.3 ubuntu runner-minutes", text)
+        self.assertIn("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", text)
+        self.assertIn("dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8", text)
+        self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", text)
+        self.assertNotIn("secrets.", text)
+        self.assertEqual(N, 20)
+        self.assertEqual(PROBES, (
+            (PROBE_NAMES[0], ("python3", "-I", "-B", "tools/ci/m3-c13/run.py"), 180),
+        ))
+        self.assertIn("python3 -I -B tools/ci/m3-c13/run.py", text)
+        self.assertTrue(Path(WORKFLOW).is_file())

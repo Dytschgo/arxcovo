@@ -67,6 +67,15 @@ red time.
   scheduled `Mutants` workflow (`.github/workflows/mutants.yml`, weekly and
   `workflow_dispatch`, not required) runs the same command in six shards on
   `windows-latest` and uploads `mutation-summary-vm-policy`.
+- **Flakes.** `collect_flakes.py` reads a nightly `flake-sweep.json`
+  artifact. v1 runs Hosted C13 N=20 times. Hosted A10 and Hosted C16 are
+  planned and need launcher provenance admission. The `flake_count` value
+  is how many measured probes failed at least once and passed at least
+  once. A quarantined C13 run exits 0 and stays a pass. A launcher refusal
+  is a diagnostic and is not a flake. A probe whose every iteration is a
+  refusal is unmeasured, and the metric is unmeasured when every probe is.
+  `metrics/baseline.json` keeps this metric `unmeasured` until a reviewed
+  follow-up records a measured run.
 
 ## Baseline measurement
 
