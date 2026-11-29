@@ -189,13 +189,13 @@
     },
     "mutation_score": {
       "status": "measured",
-      "value": 86.96,
+      "value": 100.0,
       "unit": "percent",
       "direction": "higher",
       "noise_band": 0,
       "weight": 1,
       "source": "cargo mutants",
-      "measured_at_commit": "72cf3efa60af8295a551e0270dc9a04cd39ddfa1",
+      "measured_at_commit": "5fadb077991eea10e43a95b0362b5fe52591e35f",
       "details": {
         "scope": "vm-policy",
         "package": "arxd",
@@ -209,8 +209,8 @@
         "cargo_mutants_version": "27.1.0",
         "command": "cargo mutants --no-shuffle --test-package arxd --file crates/arxd/src/vm/policy.rs -o OUT --cargo-arg=--locked --cargo-arg=--test --cargo-arg=vm_policy",
         "total": 47,
-        "caught": 40,
-        "missed": 6,
+        "caught": 46,
+        "missed": 0,
         "timeout": 0,
         "unviable": 1,
         "score": "caught / (caught + missed); timeouts and unviable mutants excluded"

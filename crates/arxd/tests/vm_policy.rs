@@ -1166,6 +1166,115 @@ fn host_unknown_owner_activity_cpu_and_ram_refuse_without_claims() {
     );
 }
 
+/// Seal a one-image template as the first claim of a fresh store, so the
+/// policy sees no prior charge and only the observation varies.
+fn seal_with(
+    f: &Fixture,
+    byte: u8,
+    observation: HostObservation,
+    resources: Resources,
+) -> Result<(), Refusal> {
+    f.controller
+        .seal_template(
+            SealedTemplate {
+                id: [byte; 16],
+                guest: Guest::UbuntuX86_64,
+                recipe_digest: [byte; 32],
+                disk_digest: [5; 32],
+                vars_digest: [6; 32],
+                disk: DiskClaim {
+                    images: MIB,
+                    ..DiskClaim::default()
+                },
+            },
+            observation,
+            resources,
+        )
+        .unwrap()
+}
+
+/// ADR 0054 qualifies "up to 8 GiB guest RAM" within a 16 GiB owner reserve:
+/// the per-guest cap is inclusive and independent of how much RAM is free,
+/// and the reserve may be met exactly (guest + overhead + reserve equal to
+/// available RAM is admitted; one byte more is refused).
+#[test]
+fn guest_ram_cap_is_inclusive_and_binds_even_with_free_host_ram() {
+    let f = Fixture::new(VmPolicy::default());
+    let cap = VmPolicy::default().max_guest_ram;
+    let reserve = VmPolicy::default().ram_reserve;
+    let plenty = HostObservation {
+        available_ram: Some(64 * 1024 * MIB),
+        ..host()
+    };
+    let guest = |guest_ram| Resources {
+        guest_ram,
+        ..resources()
+    };
+
+    // Above the cap is refused although the host could hold it many times.
+    assert_eq!(seal_with(&f, 1, plenty, guest(cap + 1)), Err(Refusal::Ram));
+    assert_eq!(
+        seal_with(&f, 1, plenty, guest(cap + 1024 * MIB)),
+        Err(Refusal::Ram)
+    );
+    // Exactly at the cap is admitted.
+    assert_eq!(seal_with(&f, 1, plenty, guest(cap)), Ok(()));
+
+    // Needed RAM exactly equal to available RAM leaves the full reserve.
+    let needed = resources().guest_ram + resources().overhead_ram + reserve;
+    let exact = |ram| HostObservation {
+        available_ram: Some(ram),
+        ..host()
+    };
+    assert_eq!(
+        seal_with(&f, 2, exact(needed - 1), resources()),
+        Err(Refusal::Ram)
+    );
+    assert_eq!(seal_with(&f, 2, exact(needed), resources()), Ok(()));
+    assert_eq!(scalar(f.dir.path(), "SELECT count(*) FROM vm_templates"), 2);
+}
+
+/// `policy::STATE_RESERVE` is crate-private, so this test mirrors the `SQLite`
+/// headroom every disk admission budgets on top of its claim; update both together.
+const STATE_RESERVE: u64 = 9 * MIB;
+
+/// ADR 0054: an aggregate 200 GiB VM disk cap with "at least 50 GiB always
+/// free". Both bounds are inclusive: an admission that brings the managed
+/// total exactly to the cap, or leaves free space exactly at the floor, is
+/// admitted; one byte past either is refused.
+#[test]
+fn disk_cap_and_free_floor_are_inclusive_at_the_exact_byte() {
+    let policy = VmPolicy::default();
+    let reserved = MIB + STATE_RESERVE;
+    let observe = |free_bytes, managed_bytes| HostObservation {
+        capacity: Some(Capacity {
+            free_bytes,
+            managed_bytes,
+        }),
+        ..host()
+    };
+
+    let f = Fixture::new(policy);
+    let at_cap = policy.disk_cap - reserved;
+    let ample = policy.disk_cap + policy.free_floor;
+    assert_eq!(
+        seal_with(&f, 1, observe(ample, at_cap + 1), resources()),
+        Err(Refusal::Disk)
+    );
+    assert_eq!(
+        seal_with(&f, 1, observe(ample, at_cap), resources()),
+        Ok(())
+    );
+
+    let f = Fixture::new(policy);
+    let at_floor = reserved + policy.free_floor;
+    assert_eq!(
+        seal_with(&f, 1, observe(at_floor - 1, 0), resources()),
+        Err(Refusal::Disk)
+    );
+    assert_eq!(seal_with(&f, 1, observe(at_floor, 0), resources()), Ok(()));
+}
+
 #[test]
 fn shutdown_is_durable_and_blocks_dispatch_after_lookup() {
     let f = Fixture::sealed();
