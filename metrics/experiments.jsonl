@@ -1,1 +1,1 @@
-{"date":"2026-11-29","lane":"G4","pr":null,"idea":"dashboard Health page","metric":"phase1_items_open","before":1,"after":0,"kept":true,"builder":"claude-opus-5.5-high","reviewer":null,"notes":"Last Phase 1 (G4) item: read-only Health page over the committed metrics snapshot"}
+{"date":"2026-11-29","lane":"G4","pr":433,"idea":"dashboard Health page","metric":"phase1_items_open","before":1,"after":0,"kept":true,"builder":"claude-opus-5.5-high","reviewer":null,"notes":"Last Phase 1 (G4) item: read-only Health page over the committed metrics snapshot"}
