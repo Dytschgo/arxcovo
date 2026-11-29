@@ -121,10 +121,10 @@ class ExecutorProbeTests(unittest.TestCase):
             "ARX_EXEC_REFUSED configuration",
         ]
         with patch.object(probe, "command", return_value="\n".join(allowed)) as command:
-            self.assertEqual(probe.journal(Path("/fixture"), 0), allowed)
+            self.assertEqual(probe.journal("arx-a10-fixture", 0), allowed)
             self.assertIn("--lines=24", command.call_args.args[0])
             command.return_value = "\n".join([allowed[-1], *unexpected])
-            self.assertEqual(probe.journal(Path("/fixture"), 0), [allowed[-1]])
+            self.assertEqual(probe.journal("arx-a10-fixture", 0), [allowed[-1]])
 
     def test_fixture_metadata_emits_only_fixed_roles_and_numeric_facts(self):
         root = Path("/fixture")
@@ -288,10 +288,12 @@ class ExecutorProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(probe.Refusal, "access-permitted"):
             probe.denied(lambda: None)
 
-    def exercise(self, failing=None, cleanup_error=False, *, mode="build", missing_drain=False, preexisting=False):
+    def exercise(self, failing=None, cleanup_error=False, *, mode="build", missing_drain=False,
+                 preexisting=False, journal_history=None):
         log = []
         out = io.StringIO()
         accounts = set()
+        active_identifier = None
 
         def record(label, value=None):
             def observed(*_args, **_kwargs):
@@ -310,6 +312,20 @@ class ExecutorProbeTests(unittest.TestCase):
                 raise probe.Refusal("cleanup-fixture")
 
         def command(args, *_rest, **_kwargs):
+            nonlocal active_identifier
+            if args[0] == "/usr/bin/systemd-run":
+                active_identifier = next(arg.split("=", 2)[2] for arg in args
+                                         if arg.startswith("--property=SyslogIdentifier="))
+                journal_history.setdefault(active_identifier, []).append("ARX_EXEC_SETUP ready")
+            if args[:2] == ["/usr/bin/systemctl", "stop"]:
+                if not missing_drain:
+                    journal_history[active_identifier].append("ARX_EXEC_DRAIN confirmed")
+                active_identifier = None
+            if args[0] == "/usr/bin/journalctl":
+                self.assertIn("_SYSTEMD_UNIT=arxd.service", args)
+                identifier = next(arg.split("=", 1)[1] for arg in args
+                                  if arg.startswith("SYSLOG_IDENTIFIER="))
+                return "\n".join(journal_history.get(identifier, []))
             if args[0] == "/usr/sbin/useradd":
                 accounts.add(args[-1])
             if args[0] == "/usr/sbin/userdel":
@@ -337,6 +353,14 @@ class ExecutorProbeTests(unittest.TestCase):
             "prove_build": record("build"),
             "UNIT": Path("/nonexistent-a10-unit"),
         }
+        if journal_history is not None:
+            def properties(_deadline):
+                if active_identifier is None:
+                    return {"LoadState": "not-found"}
+                return {"LoadState": "loaded", "Description": "owned"}
+
+            replacements.update(properties=properties, start=probe.start, stop=probe.stop,
+                                journal=probe.journal)
         with tempfile.TemporaryDirectory() as scratch, ExitStack() as stack:
             for name, value in replacements.items():
                 stack.enter_context(patch.object(probe, name, value))
@@ -421,6 +445,20 @@ class ExecutorProbeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn("build", calls)
         self.assertIn({"event": "first", "phase": "preflight-drain", "category": "broker-drain"}, records)
+        self.assertEqual(records[-1]["cleanup"], "confirmed")
+
+    def test_repeated_qualification_ignores_previous_journal_records(self):
+        journal_history = {}
+        for _ in range(2):
+            code, _, records = self.exercise(journal_history=journal_history)
+            self.assertEqual(code, 0, records)
+            self.assertEqual(records[-1]["dispatch_attempts"], 1)
+            self.assertEqual(records[-1]["cleanup"], "confirmed")
+
+        code, _, records = self.exercise(journal_history=journal_history, missing_drain=True)
+        self.assertEqual(code, 1, records)
+        self.assertEqual(records[-1]["first"], "broker-drain")
+        self.assertEqual(records[-1]["dispatch_attempts"], 0)
         self.assertEqual(records[-1]["cleanup"], "confirmed")
 
     def test_preexisting_fixture_refuses_without_reclaiming_it(self):

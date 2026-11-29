@@ -2,8 +2,9 @@
 
 The hosted workflow runs C13, A10 and C16 N=20 times each and writes
 ``flake-sweep.json``. ``flake_count`` counts measured probes that both fail
-and pass at least once. Refusals and iterations without confirmed cleanup
-are excluded. After unconfirmed cleanup, later iterations of that probe
+and pass at least once, excluding deterministic repeat failures.
+Refusals and iterations without confirmed cleanup are excluded.
+After unconfirmed cleanup, later iterations of that probe
 are unmeasured. This module does not write
 ``metrics/baseline.json``. A later reviewed run records the first measured
 value.
@@ -21,7 +22,8 @@ import tempfile
 from ratchet import metric
 
 
-SCHEMA = "arxcovo/flake-sweep/3"
+SCHEMA = "arxcovo/flake-sweep/4"
+DISPOSITION_SCHEMA = "arxcovo/flake-sweep/3"
 THREE_PROBE_SCHEMA = "arxcovo/flake-sweep/2"
 LEGACY_SCHEMA = "arxcovo/flake-sweep/1"
 N = 20
@@ -214,13 +216,20 @@ def summarize(iterations, *, include_disposition):
                 signatures.append(signature)
     if not include_disposition:
         del counts["contaminated"], counts["unmeasured"]
-    return {
+    summary = {
         **counts,
         "measured": bool(counts["pass"] or counts["fail"]),
         "fail_once_pass_once": is_flaky(counts["fail"], counts["pass"]),
         "signatures": signatures,
         "diagnostics": diagnostics,
     }
+    if include_disposition:
+        repeat_failure = (counts["pass"] == 1 and counts["fail"] == len(iterations) - 1
+                          and iterations[0]["pass"] and len(signatures) == 1)
+        summary["repeat_failure"] = repeat_failure
+        if repeat_failure:
+            summary["fail_once_pass_once"] = False
+    return summary
 
 
 def check_identity(head, run_id):
@@ -282,6 +291,7 @@ def reduce_rows(rows, *, head, run_id):
         "head": head,
         "run_id": run_id,
         "fail_once_pass_once": sum(case["fail_once_pass_once"] for case in cases),
+        "repeat_failure_count": sum(case["repeat_failure"] for case in cases),
         "cases": cases,
     }
 
@@ -317,11 +327,13 @@ def checked_iteration(item, index, *, include_disposition):
 
 
 def parse_sweep(document):
-    """Validate an artifact and recompute ``fail_once_pass_once`` from iterations."""
-    if (not isinstance(document, dict) or document.get("schema") not in (SCHEMA, THREE_PROBE_SCHEMA, LEGACY_SCHEMA)
+    """Validate an artifact and reclassify cleanup-aware historical sweeps."""
+    if (not isinstance(document, dict)
+            or document.get("schema") not in (SCHEMA, DISPOSITION_SCHEMA, THREE_PROBE_SCHEMA, LEGACY_SCHEMA)
             or document.get("workflow") != "flake-sweep"):
         raise ValueError("sweep schema")
     schema = document["schema"]
+    has_disposition = schema in (SCHEMA, DISPOSITION_SCHEMA)
     if document.get("n") != N or document.get("os") != "ubuntu-24.04":
         raise ValueError("sweep scope")
     check_identity(document.get("head"), document.get("run_id"))
@@ -331,35 +343,48 @@ def parse_sweep(document):
             or [case.get("name") if isinstance(case, dict) else None for case in cases] != list(names)):
         raise ValueError("cases")
     checked = []
+    recorded_flakes = 0
     for case in cases:
         iterations = case.get("iterations")
         if not isinstance(iterations, list) or len(iterations) != N:
             raise ValueError("iterations")
         normalized = [
-            checked_iteration(item, index, include_disposition=schema == SCHEMA)
+            checked_iteration(item, index, include_disposition=has_disposition)
             for index, item in enumerate(iterations, start=1)
         ]
-        summary = summarize(normalized, include_disposition=schema == SCHEMA)
-        if any(type(case.get(key)) is not type(value) or case[key] != value for key, value in summary.items()):
+        summary = summarize(normalized, include_disposition=has_disposition)
+        expected = summary
+        if schema == DISPOSITION_SCHEMA:
+            expected = dict(summary, fail_once_pass_once=is_flaky(summary["fail"], summary["pass"]))
+            del expected["repeat_failure"]
+        if any(type(case.get(key)) is not type(value) or case[key] != value for key, value in expected.items()):
             raise ValueError("case summary")
+        recorded_flakes += expected["fail_once_pass_once"]
         checked.append({
             "name": case["name"],
             **summary,
             "iterations": normalized,
         })
-    count = sum(case["fail_once_pass_once"] for case in checked)
-    if type(document.get("fail_once_pass_once")) is not int or document["fail_once_pass_once"] != count:
+    if (type(document.get("fail_once_pass_once")) is not int
+            or document["fail_once_pass_once"] != recorded_flakes):
         raise ValueError("fail_once_pass_once")
-    return {
-        "schema": schema,
+    result = {
+        "schema": SCHEMA if has_disposition else schema,
         "workflow": "flake-sweep",
         "n": N,
         "os": "ubuntu-24.04",
         "head": document["head"],
         "run_id": document["run_id"],
-        "fail_once_pass_once": count,
+        "fail_once_pass_once": sum(case["fail_once_pass_once"] for case in checked),
         "cases": checked,
     }
+    if has_disposition:
+        repeat_count = sum(case["repeat_failure"] for case in checked)
+        if schema == SCHEMA and (type(document.get("repeat_failure_count")) is not int
+                                 or document["repeat_failure_count"] != repeat_count):
+            raise ValueError("repeat_failure_count")
+        result["repeat_failure_count"] = repeat_count
+    return result
 
 
 def case_details(case):
@@ -372,6 +397,8 @@ def case_details(case):
         "unmeasured": case.get("unmeasured", 0),
         "measured": case["measured"],
         "fail_once_pass_once": case["fail_once_pass_once"],
+        "repeat_failure": case.get("repeat_failure", False),
+        "signatures": case["signatures"],
         "diagnostics": case["diagnostics"],
     }
 
@@ -386,6 +413,7 @@ def flake_count_metric(document):
         "run_id": parsed["run_id"],
         "n": parsed["n"],
         "os": parsed["os"],
+        "repeat_failure_count": parsed.get("repeat_failure_count", 0),
         "cases": [case_details(case) for case in parsed["cases"]],
     }
     spec = ("tests", "lower", None, "nightly test repeats")
