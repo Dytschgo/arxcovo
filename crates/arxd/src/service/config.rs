@@ -108,18 +108,12 @@ struct Wire {
     /// Dedicated-account profile (ADR 0009/0029). Exactly one of
     /// `build_account` and `owner` is present. A present key must hold a
     /// value: an explicit `null` is refused, never read as absent.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     build_account: Option<BuildAccount>,
     /// ADR 0086 owner-session profile (Windows only).
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     owner: Option<Owner>,
     rights: Rights,
     workspace: String,
@@ -184,17 +178,6 @@ pub trait Resolver {
     /// Owner configure only: existing directory, local disk, no symlinks/reparse ancestors.
     /// Service inventory/preflight must never call this method.
     fn workspace_safe(&self, path: &str) -> Result<bool, Error>;
-}
-/// A profile key that is present holds a value. Serde reads a JSON `null`
-/// for an `Option` field as absent, which would let a valid profile carry an
-/// explicit `null` for the other key; deserializing the inner type refuses it.
-/// Absence still yields `None` through `#[serde(default)]`.
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
 }
 /// Platform-only surfaces, refused as `Config` before rights or any account
 /// observation, in the same order by both parser entry points.

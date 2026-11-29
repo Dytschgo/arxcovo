@@ -1835,7 +1835,9 @@ fn validated_runtime<'de, D: serde::Deserializer<'de>>(
         .map_err(|_| serde::de::Error::custom("invalid VM profile"))
 }
 
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+/// A present key must hold a value: an explicit JSON `null` is refused, never
+/// read as absent. Absence still yields `None` through `#[serde(default)]`.
+pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
