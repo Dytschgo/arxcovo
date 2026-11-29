@@ -90,19 +90,42 @@ impl PeerProbe for FakePipe {
     }
 }
 
+/// A launch step after creation that a test makes fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The created process is not observed inside its Job.
+    Contained,
+    /// The suspended thread cannot be resumed.
+    Resume,
+}
+
 pub(crate) struct FakeChild {
     pid: u32,
     alive: Arc<AtomicBool>,
-    /// Models a process whose exit is never observed after Job termination.
-    stuck: bool,
+    /// While set, the process's exit is never observed after termination.
+    stuck: Arc<AtomicBool>,
+    fail: Option<Step>,
+    steps: Arc<Mutex<Vec<&'static str>>>,
 }
 impl Child for FakeChild {
     fn pid(&self) -> u32 {
         self.pid
     }
-    // Models terminating the kill-on-close Job and waiting for the exit.
+    fn contained(&self) -> bool {
+        self.steps.lock().unwrap().push("contained");
+        self.fail != Some(Step::Contained)
+    }
+    fn resume(&mut self) -> io::Result<()> {
+        self.steps.lock().unwrap().push("resume");
+        if self.fail == Some(Step::Resume) {
+            return Err(io::Error::other("resume refused"));
+        }
+        Ok(())
+    }
+    // Models terminating the Job and the process and waiting for the exit.
     fn release(&mut self) -> bool {
-        if self.stuck {
+        self.steps.lock().unwrap().push("release");
+        if self.stuck.load(Ordering::SeqCst) {
             return false;
         }
         self.alive.store(false, Ordering::SeqCst);
@@ -130,8 +153,12 @@ pub(crate) struct Fake {
     pub(crate) launched: Mutex<Vec<(u32, [String; 5])>>,
     pub(crate) children: Mutex<Vec<Arc<AtomicBool>>>,
     pub(crate) worker_results: Mutex<Vec<tokio::task::JoinHandle<Result<(), Refusal>>>>,
-    /// Launched children never confirm their exit.
-    pub(crate) stuck: AtomicBool,
+    /// While set, no child confirms its exit (read at each release).
+    pub(crate) stuck: Arc<AtomicBool>,
+    /// A step after creation that fails for every launch.
+    pub(crate) fail: Mutex<Option<Step>>,
+    /// The ordered create, containment, resume and release calls.
+    pub(crate) steps: Arc<Mutex<Vec<&'static str>>>,
     /// Runs once when the pipe is created, after selection and before launch.
     pub(crate) on_pipe: Mutex<Option<Script>>,
     /// Runs once when the worker connects, after the kernel facts are fixed.
@@ -159,7 +186,9 @@ impl Fake {
             launched: Mutex::default(),
             children: Mutex::default(),
             worker_results: Mutex::default(),
-            stuck: AtomicBool::new(false),
+            stuck: Arc::default(),
+            fail: Mutex::new(None),
+            steps: Arc::default(),
             on_pipe: Mutex::new(None),
             on_connect: Mutex::new(None),
             pending: Mutex::new(None),
@@ -223,7 +252,8 @@ impl Platform for Fake {
             connects: *self.peer.lock().unwrap() != Peer::Absent,
         }))
     }
-    fn launch(&self, session: u32, name: &PipeName, nonce: &Nonce) -> io::Result<FakeChild> {
+    fn create(&self, session: u32, name: &PipeName, nonce: &Nonce) -> io::Result<FakeChild> {
+        self.steps.lock().unwrap().push("create");
         let pid = self.next_pid.fetch_add(4, Ordering::SeqCst);
         self.launched
             .lock()
@@ -273,7 +303,9 @@ impl Platform for Fake {
         Ok(FakeChild {
             pid,
             alive,
-            stuck: self.stuck.load(Ordering::SeqCst),
+            stuck: self.stuck.clone(),
+            fail: *self.fail.lock().unwrap(),
+            steps: self.steps.clone(),
         })
     }
     fn connect(&self, pipe: &mut FakePipe) -> impl Future<Output = io::Result<()>> + Send {
@@ -313,6 +345,7 @@ pub(crate) fn fast() -> Timing {
         shutdown: Duration::from_millis(500),
         backoff_min: Duration::from_millis(10),
         backoff_max: Duration::from_millis(40),
+        release: Duration::from_millis(300),
     }
 }
 fn broker(fake: &Arc<Fake>, owner: &str) -> Broker<Fake> {
@@ -942,6 +975,149 @@ async fn an_unconfirmed_worker_exit_fails_the_drain() {
     let (broker, mut state) = Broker::new(fake.clone(), OWNER.into(), fast());
     let supervisor = Supervisor::spawn(broker, state.clone());
     state_becomes(&mut state, |s| matches!(s, WorkerState::Ready { .. })).await;
+    assert_eq!(
+        supervisor.drain(Duration::from_secs(2)).await,
+        Drain::Unconfirmed
+    );
+    assert_eq!(fake.alive(), 1);
+}
+
+#[tokio::test]
+async fn custody_starts_at_creation_before_containment_and_resume() {
+    let fake = Fake::owner_in(2);
+    let mut broker = broker(&fake, OWNER);
+    let worker = broker.launch().await.expect("verified");
+    assert_eq!(
+        *fake.steps.lock().unwrap(),
+        ["create", "contained", "resume"]
+    );
+    assert_eq!(broker.custody.held(), 1);
+    drop(worker);
+    assert_eq!(broker.custody.held(), 0);
+    assert_eq!(fake.steps.lock().unwrap().last(), Some(&"release"));
+}
+
+#[tokio::test]
+async fn a_failure_after_creation_keeps_custody_until_the_exit_is_confirmed() {
+    for step in [Step::Contained, Step::Resume] {
+        for stuck in [false, true] {
+            let fake = Fake::owner_in(2);
+            *fake.fail.lock().unwrap() = Some(step);
+            fake.stuck.store(stuck, Ordering::SeqCst);
+            let mut broker = broker(&fake, OWNER);
+            assert_eq!(broker.launch().await.err(), Some(Refusal::LaunchFailed));
+            let expected: &[&str] = match step {
+                // A non-member is never resumed.
+                Step::Contained => &["create", "contained", "release"],
+                Step::Resume => &["create", "contained", "resume", "release"],
+            };
+            assert_eq!(*fake.steps.lock().unwrap(), expected, "{step:?}");
+            let held = usize::from(stuck);
+            assert_eq!(broker.custody.held(), held, "{step:?} stuck={stuck}");
+            assert_eq!(fake.alive(), held, "{step:?} stuck={stuck}");
+            if stuck {
+                // One worker at most: nothing else is created meanwhile.
+                assert_eq!(
+                    broker.launch().await.err(),
+                    Some(Refusal::CustodyUnconfirmed)
+                );
+                assert_eq!(fake.launched.lock().unwrap().len(), 1);
+                // The retained handle confirms a later exit.
+                fake.stuck.store(false, Ordering::SeqCst);
+                assert_eq!(broker.custody.retry(), 0);
+                assert_eq!(fake.alive(), 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_post_creation_failure_drains_clean_only_once_the_exit_is_confirmed() {
+    for step in [Step::Contained, Step::Resume] {
+        for stuck in [false, true] {
+            let fake = Fake::owner_in(2);
+            *fake.fail.lock().unwrap() = Some(step);
+            fake.stuck.store(stuck, Ordering::SeqCst);
+            let (broker, mut state) = Broker::new(fake.clone(), OWNER.into(), fast());
+            let supervisor = Supervisor::spawn(broker, state.clone());
+            let drained = if stuck {
+                state_becomes(&mut state, |s| {
+                    *s == WorkerState::Absent(Refusal::CustodyUnconfirmed)
+                })
+                .await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(fake.launched.lock().unwrap().len(), 1, "{step:?}");
+                Drain::Unconfirmed
+            } else {
+                // Every refused launch was released: the supervisor retries.
+                while fake.launched.lock().unwrap().len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Drain::Clean
+            };
+            assert_eq!(
+                supervisor.drain(Duration::from_secs(2)).await,
+                drained,
+                "{step:?} stuck={stuck}"
+            );
+            assert_eq!(fake.alive(), usize::from(stuck));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lost_worker_with_an_unconfirmed_exit_blocks_any_relaunch_until_confirmed() {
+    let fake = Fake::owner_in(2);
+    let timing = Timing {
+        release: Duration::from_secs(30),
+        ..fast()
+    };
+    let (broker, mut state) = Broker::new(fake.clone(), OWNER.into(), timing);
+    let supervisor = Supervisor::spawn(broker, state.clone());
+    let ready = |s: &WorkerState| matches!(s, WorkerState::Ready { .. });
+    state_becomes(&mut state, ready).await;
+    // The verified worker is lost while the service continues, and its exit
+    // cannot be confirmed.
+    fake.stuck.store(true, Ordering::SeqCst);
+    fake.token_mut(2, |t| t.authentication += 1);
+    state_becomes(&mut state, |s| {
+        *s == WorkerState::Absent(Refusal::StaleGeneration)
+    })
+    .await;
+    // Many heartbeat and backoff periods pass: no second worker is created.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(fake.launched.lock().unwrap().len(), 1, "one worker at most");
+    assert_eq!(supervisor.custody.held(), 1);
+    assert_eq!(fake.alive(), 1);
+    // Once the retained handle confirms the exit, the next launch starts.
+    fake.stuck.store(false, Ordering::SeqCst);
+    let second = state_becomes(&mut state, ready).await;
+    assert!(
+        matches!(second, WorkerState::Ready { launch: 2, .. }),
+        "{second:?}"
+    );
+    assert_eq!(fake.alive(), 1, "only the second worker lives");
+    assert_eq!(supervisor.drain(Duration::from_secs(2)).await, Drain::Clean);
+}
+
+#[tokio::test]
+async fn a_release_that_stays_unconfirmed_stops_launching() {
+    let fake = Fake::owner_in(2);
+    let (broker, mut state) = Broker::new(fake.clone(), OWNER.into(), fast());
+    let supervisor = Supervisor::spawn(broker, state.clone());
+    state_becomes(&mut state, |s| matches!(s, WorkerState::Ready { .. })).await;
+    fake.stuck.store(true, Ordering::SeqCst);
+    fake.token_mut(2, |t| t.authentication += 1);
+    state_becomes(&mut state, |s| {
+        *s == WorkerState::Absent(Refusal::CustodyUnconfirmed)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fake.launched.lock().unwrap().len(), 1, "launching stopped");
+    assert_eq!(
+        *state.borrow(),
+        WorkerState::Absent(Refusal::CustodyUnconfirmed)
+    );
     assert_eq!(
         supervisor.drain(Duration::from_secs(2)).await,
         Drain::Unconfirmed

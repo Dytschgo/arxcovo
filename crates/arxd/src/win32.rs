@@ -178,12 +178,20 @@ impl Attributes {
         self.insert_words(attribute, &words, size_of_val(handles))
     }
 
+    /// Adds one attribute whose value is `words`, copied and retained by this
+    /// guard until the list is destroyed. `size` must be the byte length
+    /// `attribute` documents for its value; a zero size or one beyond `words`
+    /// is refused. Any handle in `words` must stay open until the process
+    /// creation that uses this list has returned.
     pub(crate) fn insert_words(
         &mut self,
         attribute: usize,
         words: &[usize],
         size: usize,
     ) -> io::Result<()> {
+        if size == 0 || size > size_of_val(words) {
+            return Err(io::Error::other("attribute value size"));
+        }
         // Retain the copy before the list can reference it, so even a failed
         // update leaves no dangling value.
         self.values.push(words.into());

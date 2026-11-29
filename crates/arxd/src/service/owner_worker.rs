@@ -19,7 +19,7 @@ use std::{
     future::Future,
     io,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -74,6 +74,8 @@ pub(crate) enum Refusal {
     LaunchFailed,
     /// The verified worker stopped answering or its pipe closed.
     WorkerExited,
+    /// A launched worker's exit is still unconfirmed: no other worker starts.
+    CustodyUnconfirmed,
 }
 impl Refusal {
     // PR 4 reports the worker's refusal through capability and activity.
@@ -96,6 +98,7 @@ impl Refusal {
             Self::PipeExists => "pipe_exists",
             Self::LaunchFailed => "launch_failed",
             Self::WorkerExited => "worker_exited",
+            Self::CustodyUnconfirmed => "custody_unconfirmed",
         }
     }
 }
@@ -429,41 +432,81 @@ pub(crate) struct Session {
     pub(crate) active: bool,
 }
 
-/// A launched worker process, inside its kill-on-close Job from creation.
-/// Dropping it closes the Job.
+/// A created worker process: suspended, inside its kill-on-close Job from
+/// creation. The broker counts it in custody before any further fallible
+/// step, then checks containment and resumes it. Dropping it closes the Job.
 pub(crate) trait Child: Send + 'static {
     fn pid(&self) -> u32;
-    /// Terminate the Job and wait, bounded, for the process to be gone;
-    /// `true` only when its exit is confirmed.
+    /// Whether the process was a member of its Job when observed, suspended,
+    /// right after creation.
+    fn contained(&self) -> bool;
+    /// Resume the suspended initial thread.
+    fn resume(&mut self) -> io::Result<()>;
+    /// Terminate the Job and the process and wait, bounded, for the process
+    /// to be gone; `true` only when its exit is confirmed.
     fn release(&mut self) -> bool;
 }
 
-/// How many launched workers the service still holds without a confirmed
-/// exit. Stop reports a clean drain only at zero.
-#[derive(Debug, Default)]
-pub(crate) struct Custody(AtomicUsize);
+/// Every created worker the service still holds without a confirmed exit:
+/// the ones in use, and lost ones whose release did not confirm the exit and
+/// whose handles are retained for another attempt. Stop reports a clean drain
+/// only at zero, and no worker is created while any is held (ADR 0086: one
+/// worker at most).
+#[derive(Default)]
+pub(crate) struct Custody {
+    live: AtomicUsize,
+    lost: Mutex<Vec<Box<dyn Child>>>,
+}
 impl Custody {
+    fn lost(&self) -> std::sync::MutexGuard<'_, Vec<Box<dyn Child>>> {
+        self.lost.lock().unwrap_or_else(PoisonError::into_inner)
+    }
     pub(crate) fn held(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
+        self.live.load(Ordering::SeqCst) + self.lost().len()
+    }
+    /// Release every lost child again, keeping those whose exit is still
+    /// unconfirmed. Returns the remaining custody.
+    fn retry(&self) -> usize {
+        self.lost().retain_mut(|child| !child.release());
+        self.held()
     }
 }
 
-/// A child in custody. Dropping it on any path, including an aborted task,
-/// releases the Job and counts the child out only once its exit is confirmed.
+/// A child in custody from the moment its creation succeeded. Dropping it on
+/// any path, including a failed launch step or an aborted task, releases it;
+/// an unconfirmed exit keeps it in custody with its handles retained.
 struct Held<C: Child> {
-    child: C,
+    pid: u32,
+    child: Option<C>,
     custody: Arc<Custody>,
 }
 impl<C: Child> Held<C> {
     fn new(child: C, custody: Arc<Custody>) -> Self {
-        custody.0.fetch_add(1, Ordering::SeqCst);
-        Self { child, custody }
+        custody.live.fetch_add(1, Ordering::SeqCst);
+        Self {
+            pid: child.pid(),
+            child: Some(child),
+            custody,
+        }
+    }
+    /// Check containment, then resume. Either failure leaves the child held
+    /// for the drop to release.
+    fn start(&mut self) -> Result<(), Refusal> {
+        let child = self.child.as_mut().ok_or(Refusal::LaunchFailed)?;
+        if !child.contained() {
+            return Err(Refusal::LaunchFailed);
+        }
+        child.resume().map_err(|_| Refusal::LaunchFailed)
     }
 }
 impl<C: Child> Drop for Held<C> {
     fn drop(&mut self) {
-        if self.child.release() {
-            self.custody.0.fetch_sub(1, Ordering::SeqCst);
+        if let Some(mut child) = self.child.take() {
+            // Lost before counted out, so custody never reads zero between.
+            if !child.release() {
+                self.custody.lost().push(Box::new(child));
+            }
+            self.custody.live.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -481,9 +524,10 @@ pub(crate) trait Platform: Send + Sync + 'static {
     fn profile_loaded(&self, owner: &str) -> bool;
     /// A new first-and-only instance; `Ok(None)` when the name already exists.
     fn create_pipe(&self, name: &PipeName, logon: &str) -> io::Result<Option<Self::Pipe>>;
-    /// Created suspended inside its kill-on-close Job (assigned at creation,
-    /// never afterwards), no inherited handles, then resumed.
-    fn launch(&self, token: Self::Token, name: &PipeName, nonce: &Nonce)
+    /// Create the worker suspended inside its kill-on-close Job (a creation
+    /// attribute, never assigned afterwards) with no inherited handles, and
+    /// return as soon as creation succeeded, with nothing fallible after it.
+    fn create(&self, token: Self::Token, name: &PipeName, nonce: &Nonce)
     -> io::Result<Self::Child>;
     fn connect(&self, pipe: &mut Self::Pipe) -> impl Future<Output = io::Result<()>> + Send;
 }
@@ -497,6 +541,9 @@ pub(crate) struct Timing {
     pub(crate) shutdown: Duration,
     pub(crate) backoff_min: Duration,
     pub(crate) backoff_max: Duration,
+    /// How long the supervisor retries an unconfirmed release before it
+    /// stops launching.
+    pub(crate) release: Duration,
 }
 impl Default for Timing {
     fn default() -> Self {
@@ -508,6 +555,7 @@ impl Default for Timing {
             shutdown: Duration::from_secs(2),
             backoff_min: Duration::from_secs(1),
             backoff_max: Duration::from_mins(1),
+            release: Duration::from_secs(10),
         }
     }
 }
@@ -528,7 +576,7 @@ pub(crate) struct Verified<P: Platform> {
 }
 impl<P: Platform> Verified<P> {
     pub(crate) fn pid(&self) -> u32 {
-        self.child.child.pid()
+        self.child.pid
     }
 }
 
@@ -592,10 +640,14 @@ impl<P: Platform> Broker<P> {
     }
 
     /// One complete launch: select, pipe, a live recheck, the suspended
-    /// launch inside its Job, the authoritative handshake and a final live
-    /// recheck. Any refusal drops the child, killing it. The caller publishes
-    /// readiness with no await after the final recheck.
+    /// creation inside its Job, custody, containment, resume, the
+    /// authoritative handshake and a final live recheck. Any refusal drops the
+    /// child, releasing it. The caller publishes readiness with no await after
+    /// the final recheck. Nothing launches while custody holds another child.
     pub(crate) async fn launch(&mut self) -> Result<Verified<P>, Refusal> {
+        if self.custody.held() > 0 {
+            return Err(Refusal::CustodyUnconfirmed);
+        }
         let (token, generation) = self.select()?;
         if !self.platform.profile_loaded(&self.owner) {
             return Err(Refusal::ProfileUnavailable);
@@ -617,14 +669,18 @@ impl<P: Platform> Broker<P> {
         // The selected logon may have ended while the profile and pipe were
         // prepared: never start a worker for a logon that is no longer live.
         self.check_live(&generation)?;
-        let child = self
-            .platform
-            .launch(token, &name, &nonce)
-            .map_err(|_| Refusal::LaunchFailed)?;
-        let child = Held::new(child, self.custody.clone());
+        // Custody starts the moment creation succeeds, before containment or
+        // resume can fail, so no created process escapes the drain.
+        let mut child = Held::new(
+            self.platform
+                .create(token, &name, &nonce)
+                .map_err(|_| Refusal::LaunchFailed)?,
+            self.custody.clone(),
+        );
         self.launches += 1;
+        child.start()?;
         let record = LaunchRecord {
-            pid: child.child.pid(),
+            pid: child.pid,
             generation,
         };
         match tokio::time::timeout(self.timing.connect, self.platform.connect(&mut pipe)).await {
@@ -730,11 +786,49 @@ impl<P: Platform> Broker<P> {
         }
     }
 
+    /// Retry every unconfirmed release until custody is empty (`Some(true)`),
+    /// the bound passes (`Some(false)`) or the service stops (`None`).
+    async fn await_release(&self, stop: &Shutdown) -> Option<bool> {
+        let deadline = tokio::time::Instant::now() + self.timing.release;
+        loop {
+            let custody = self.custody.clone();
+            // A native release waits on the process: keep it off the runtime.
+            let held = tokio::task::spawn_blocking(move || custody.retry())
+                .await
+                .unwrap_or_else(|_| self.custody.held());
+            if held == 0 {
+                return Some(true);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Some(false);
+            }
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return None,
+                () = tokio::time::sleep(self.timing.backoff_min) => {}
+            }
+        }
+    }
+
     /// Run at most one worker until `stop`, then drain it. Session tracking
     /// polls at the heartbeat interval; other failures back off exponentially.
+    /// No worker starts while a previous one's exit is unconfirmed; if the
+    /// release stays unconfirmed past its bound, the supervisor stops
+    /// launching and reports `custody_unconfirmed` until the service stops.
     pub(crate) async fn supervise(mut self, stop: Shutdown) {
         let mut backoff = self.timing.backoff_min;
         while !stop.is_cancelled() {
+            if self.custody.held() > 0 {
+                match self.await_release(&stop).await {
+                    Some(true) => {}
+                    Some(false) => {
+                        self.publish(WorkerState::Absent(Refusal::CustodyUnconfirmed));
+                        stop.cancelled().await;
+                        break;
+                    }
+                    None => break,
+                }
+            }
             let attempt = tokio::select! {
                 biased;
                 () = stop.cancelled() => break,

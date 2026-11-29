@@ -287,25 +287,59 @@ const RELEASE_WAIT_MS: u32 = 2_000;
 /// A worker process inside its kill-on-close Job from creation. The process
 /// handle is held for the whole launch, so its PID cannot be reused while the
 /// service checks it. The Job handle is the only one: dropping this closes the
-/// Job and the kernel kills the worker even if `release` never runs.
+/// Job and the kernel kills the worker even if `release` never runs. The
+/// initial thread's handle is held only until the thread is resumed.
 pub(crate) struct NativeChild {
     pid: u32,
     process: OwnedHandle,
+    thread: Option<OwnedHandle>,
     job: OwnedHandle,
+    /// `IsProcessInJob` succeeded and reported membership on the suspended
+    /// process, immediately after `CreateProcessAsUserW`.
+    contained: bool,
 }
 impl Child for NativeChild {
     fn pid(&self) -> u32 {
         self.pid
     }
-    /// Terminate the Job and confirm that the worker process has exited.
+    fn contained(&self) -> bool {
+        self.contained
+    }
+    fn resume(&mut self) -> io::Result<()> {
+        let thread = self
+            .thread
+            .take()
+            .ok_or_else(|| io::Error::other("already resumed"))?;
+        // SAFETY: the live initial-thread handle returned by creation, owned
+        // here and closed after this call.
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+            return Err(last());
+        }
+        Ok(())
+    }
+    /// Terminate the Job and the process (a non-member is not reached by the
+    /// Job), then wait on the retained process handle. Only that wait
+    /// confirms the exit; the termination results are not relied upon.
     fn release(&mut self) -> bool {
-        // SAFETY: both handles are live and owned by `self`. A failed
-        // termination shows up as a wait that does not observe the exit.
+        // SAFETY: both handles are live and owned by `self`. Terminating an
+        // already exited process fails harmlessly.
         unsafe {
             TerminateJobObject(self.job.as_raw_handle(), 1);
+            TerminateProcess(self.process.as_raw_handle(), 1);
             WaitForSingleObject(self.process.as_raw_handle(), RELEASE_WAIT_MS) == WAIT_OBJECT_0
         }
     }
+}
+
+/// The creation attributes: exactly one `PROC_THREAD_ATTRIBUTE_JOB_LIST`
+/// entry holding `job`, so the kernel creates the process inside it.
+pub(crate) fn job_attributes(job: &OwnedHandle) -> io::Result<Attributes> {
+    let mut attributes = Attributes::new(1)?;
+    attributes.insert(
+        PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+        &[job.as_raw_handle()],
+    )?;
+    Ok(attributes)
 }
 
 /// What the launcher starts.
@@ -434,7 +468,7 @@ impl Platform for NativePlatform {
             Err(error) => Err(error),
         }
     }
-    fn launch(
+    fn create(
         &self,
         token: OwnedHandle,
         name: &PipeName,
@@ -454,11 +488,7 @@ impl Platform for NativePlatform {
         // part of CreateProcessAsUserW, so no instant exists in which a
         // service crash could leave the suspended worker outside it.
         let job = kill_on_close_job()?;
-        let mut attributes = Attributes::new(1)?;
-        attributes.insert(
-            PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
-            &[job.as_raw_handle()],
-        )?;
+        let mut attributes = job_attributes(&job)?;
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = dword(size_of::<STARTUPINFOEXW>())?;
         startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
@@ -471,9 +501,9 @@ impl Platform for NativePlatform {
         // outlives the call; `info` is writable. bInheritHandles is FALSE and
         // no handle list or std handles are set, so no handle reaches the
         // child. On success both returned handles are valid, new and owned
-        // here at once. Membership is confirmed before the suspended thread
-        // resumes; a non-member is terminated directly, since closing the Job
-        // would not reach it.
+        // here at once, and nothing after creation can fail: membership of
+        // the suspended process is only recorded, for the broker to enforce
+        // once the child is in custody. `info` is written only on success.
         unsafe {
             if CreateProcessAsUserW(
                 token.as_raw_handle(),
@@ -497,25 +527,19 @@ impl Platform for NativePlatform {
             let process = OwnedHandle::from_raw_handle(info.hProcess);
             let thread = OwnedHandle::from_raw_handle(info.hThread);
             let mut member = 0;
-            if IsProcessInJob(
+            let contained = IsProcessInJob(
                 process.as_raw_handle(),
                 job.as_raw_handle(),
                 &raw mut member,
-            ) == 0
-                || member == 0
-            {
-                TerminateProcess(process.as_raw_handle(), 1);
-                return Err(io::Error::other("worker outside its Job"));
-            }
-            let child = NativeChild {
+            ) != 0
+                && member != 0;
+            Ok(NativeChild {
                 pid: info.dwProcessId,
                 process,
+                thread: Some(thread),
                 job,
-            };
-            if ResumeThread(thread.as_raw_handle()) == u32::MAX {
-                return Err(last());
-            }
-            Ok(child)
+                contained,
+            })
         }
     }
     fn connect(

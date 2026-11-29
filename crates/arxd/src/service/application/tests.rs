@@ -967,6 +967,64 @@ async fn owner_worker_unconfirmed_release_fails_the_drain_and_stop_audit() {
     assert_eq!(outcome, "failed");
 }
 
+/// ADR 0086 PR 3: a launch that fails after the worker process was created
+/// (outside its Job, or not resumable) stops cleanly only once that process's
+/// exit is confirmed; otherwise the exit code and the stop audit fail.
+#[tokio::test]
+async fn owner_worker_post_creation_failure_stops_clean_only_on_a_confirmed_exit() {
+    use crate::service::owner_worker::tests::{Fake, Step};
+    for step in [Step::Contained, Step::Resume] {
+        for stuck in [false, true] {
+            let dir = private_temp();
+            let mut hooks = injected(dir.path(), None);
+            let fake = Fake::owner_in(2);
+            *fake.fail.lock().unwrap() = Some(step);
+            fake.stuck.store(stuck, std::sync::atomic::Ordering::SeqCst);
+            hooks.owner = Some(fake.clone());
+            let events = hooks.events.clone();
+            let mut app = ServiceApplication::new(hooks);
+            let request = Shutdown::default();
+            let stop = request.clone();
+            let ready = Arc::new(tokio::sync::Notify::new());
+            let mut reporter = Ordered {
+                events,
+                ready: ready.clone(),
+            };
+            let created = fake.clone();
+            let client = async move {
+                ready.notified().await;
+                // The created process's release has run by the time the
+                // launch is visible: the launch has no await after creation.
+                while created.launched.lock().unwrap().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                stop.cancel();
+            };
+            let (code, ()) = tokio::time::timeout(std::time::Duration::from_mins(1), async {
+                tokio::join!(Host::run(&mut app, request, &mut reporter), client)
+            })
+            .await
+            .unwrap();
+            let (want_code, want_outcome) = if stuck {
+                (ExitCode::Store, "failed")
+            } else {
+                (ExitCode::Clean, "succeeded")
+            };
+            assert_eq!(code, want_code, "{step:?} stuck={stuck}");
+            assert_eq!(fake.alive(), usize::from(stuck));
+            let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
+            let outcome: String = db
+                .query_row(
+                    "SELECT outcome FROM activity WHERE tool='service_stop'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(outcome, want_outcome, "{step:?} stuck={stuck}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn endpoint_failure_still_drains_dedicated_worker_before_stop_audit() {
     use crate::service::executor::tests::{Gate, GatedBackend, default_fixture as backend_fixture};

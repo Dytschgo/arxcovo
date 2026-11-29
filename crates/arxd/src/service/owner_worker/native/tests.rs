@@ -5,7 +5,7 @@
 //! tests run the same launcher with the current process's own token in its
 //! own session instead.
 use super::super::{
-    Broker, PIPE_PREFIX, Platform, Refusal, Session, Timing, ToService, check_session_token,
+    Broker, Child, PIPE_PREFIX, Platform, Refusal, Session, Timing, ToService, check_session_token,
     read_frame, write_frame,
 };
 use super::*;
@@ -110,13 +110,13 @@ impl Platform for SameSession {
         }
         Ok(pipe)
     }
-    fn launch(
+    fn create(
         &self,
         token: OwnedHandle,
         name: &PipeName,
         nonce: &Nonce,
     ) -> io::Result<NativeChild> {
-        self.native.launch(token, name, nonce)
+        self.native.create(token, name, nonce)
     }
     fn connect(
         &self,
@@ -233,9 +233,15 @@ async fn launched_worker_is_the_pipe_peer_and_dies_when_its_job_handle_closes() 
     let name = PipeName::random().unwrap();
     let nonce = Nonce::random().unwrap();
     let mut server = platform.create_pipe(&name, &facts.logon).unwrap().unwrap();
-    let child = platform
-        .launch(current_primary_token().unwrap(), &name, &nonce)
+    let mut child = platform
+        .create(current_primary_token().unwrap(), &name, &nonce)
         .unwrap();
+    // A regression must not leave a suspended non-member behind.
+    if !child.contained() {
+        child.release();
+        panic!("the created worker is outside its Job");
+    }
+    child.resume().unwrap();
     tokio::time::timeout(Duration::from_secs(30), platform.connect(&mut server))
         .await
         .expect("the worker connects")
@@ -258,17 +264,86 @@ async fn launched_worker_is_the_pipe_peer_and_dies_when_its_job_handle_closes() 
     // Unanswered, the worker would wait for 30 s. Close only the Job handle,
     // as a crashed service would: the kernel kills the member at once. The
     // fresh empty Job only lets `release` wait on the retained process handle.
-    let NativeChild { pid, process, job } = child;
+    let NativeChild {
+        pid, process, job, ..
+    } = child;
     drop(job);
     let mut orphan = NativeChild {
         pid,
         process,
+        thread: None,
         job: kill_on_close_job().unwrap(),
+        contained: true,
     };
     assert!(
         orphan.release(),
         "the worker was in its Job from creation and died with it"
     );
+}
+
+/// The creation boundary: `create` returns as soon as `CreateProcessAsUserW`
+/// succeeded, with the initial thread still suspended, and the process is
+/// already a member of its Job. The old order (create, then
+/// `AssignProcessToJobObject` before resume) fails this: the suspended
+/// process is outside the Job when creation returns.
+#[test]
+fn creation_places_the_suspended_worker_in_its_job_before_any_instruction() {
+    let platform = harness(None, 0);
+    let name = PipeName::random().unwrap();
+    let nonce = Nonce::random().unwrap();
+    let mut child = platform
+        .create(current_primary_token().unwrap(), &name, &nonce)
+        .unwrap();
+    let suspended = child.thread.is_some();
+    let contained = child.contained();
+    // A never-resumed child is released and its exit confirmed, as on a
+    // membership or resume failure (released first, so no assertion below
+    // can leave it behind).
+    assert!(child.release());
+    assert!(suspended, "never resumed");
+    assert!(
+        contained,
+        "IsProcessInJob on the suspended process right after creation"
+    );
+    // The Job is passed as the one creation attribute.
+    let job = kill_on_close_job().unwrap();
+    let attributes = job_attributes(&job).unwrap();
+    assert_eq!(attributes.values().len(), 1);
+    assert_eq!(&*attributes.values()[0], &[job.as_raw_handle() as usize]);
+}
+
+#[test]
+fn an_attribute_value_size_beyond_its_words_is_refused() {
+    let job = PROC_THREAD_ATTRIBUTE_JOB_LIST as usize;
+    let mut attributes = Attributes::new(1).unwrap();
+    assert!(attributes.insert_words(job, &[0], 0).is_err());
+    assert!(
+        attributes
+            .insert_words(job, &[0], size_of::<usize>() + 1)
+            .is_err()
+    );
+    assert!(attributes.values().is_empty(), "nothing retained or listed");
+}
+
+/// No code path of the launcher, or the shared helpers it uses, assigns a
+/// process to a Job after creation.
+#[test]
+fn no_launcher_path_assigns_the_job_after_creation() {
+    let assign = ["Assign", "ProcessToJobObject"].concat();
+    for (file, source) in [
+        ("native.rs", include_str!("../native.rs")),
+        ("win32.rs", include_str!("../../../win32.rs")),
+    ] {
+        assert!(!source.contains(&assign), "{file} assigns after creation");
+    }
+    let native = include_str!("../native.rs");
+    for required in [
+        "PROC_THREAD_ATTRIBUTE_JOB_LIST",
+        "EXTENDED_STARTUPINFO_PRESENT",
+        "CREATE_SUSPENDED",
+    ] {
+        assert!(native.contains(required), "{required}");
+    }
 }
 
 async fn e2e(platform: SameSession, owner: &str) -> Result<(), Refusal> {
