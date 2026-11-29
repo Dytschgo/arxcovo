@@ -1,6 +1,146 @@
 use super::*;
 use crate::vm::windows::qualification::foreground::ReadDossier;
 
+#[test]
+fn selected_g3_cap_binds_test_and_docker_evidence() {
+    use records::*;
+
+    let work = tempfile::tempdir().unwrap();
+    let (_, mut dir) = claimed(work.path(), &[]);
+    dir.set_aggregate_backing_cap(AggregateBackingCap::G3);
+    let (test, _, test_bundle) = complete_test_fixture(&dir);
+    let (docker, docker_bundle, _) = docker_fixture(&dir);
+    let now = TEST_BOOT.on_boot(NOW).unwrap();
+
+    let test_fresh = Fresh {
+        now,
+        boot_marker: TEST_BOOT.marker,
+        dependencies: &test,
+    };
+    let test_selection = Selection {
+        scope: dir.scope(),
+        seal_sha256: digest(&test_bundle.seal),
+    };
+    assert!(
+        verify_native(
+            &test_bundle.seal,
+            &test_bundle.files,
+            &test_selection,
+            &test_fresh
+        )
+        .is_ok()
+    );
+    let docker_fresh = DockerFresh {
+        now,
+        boot_marker: TEST_BOOT.marker,
+        dependencies: &docker,
+    };
+    let docker_selection = DockerSelection {
+        scope: dir.scope(),
+        seal_sha256: digest(&docker_bundle.seal),
+    };
+    assert!(
+        read_native_docker(
+            docker_bundle.seal.as_slice(),
+            docker_bundle.seal.len() as u64,
+            |kind| Ok(docker_bundle
+                .files
+                .iter()
+                .find(|(file, _)| *file == kind)
+                .unwrap()
+                .1
+                .as_slice()),
+            &docker_selection,
+            &docker_fresh,
+        )
+        .is_ok()
+    );
+
+    // Leave the expected dependency key intact so the cap comparison itself
+    // has to catch a legacy binding in either dossier before opening a row.
+    let legacy = |bundle: &SealBundle| {
+        let mut seal: Seal = decode(&bundle.seal).unwrap();
+        seal.contract = CONTRACT;
+        seal.binding.release = release();
+        seal.binding.aggregate_backing_cap_bytes = AggregateBackingCap::M4;
+        canonical(&seal).unwrap()
+    };
+    let seal = legacy(&test_bundle);
+    assert_eq!(
+        read_native::<&[u8]>(
+            seal.as_slice(),
+            seal.len() as u64,
+            |_| panic!("mismatched TEST cap opened a row"),
+            &Selection {
+                seal_sha256: digest(&seal),
+                ..test_selection
+            },
+            &test_fresh,
+        ),
+        Err(RunError::Untrusted)
+    );
+    let seal = legacy(&docker_bundle);
+    assert!(matches!(
+        read_native_docker::<&[u8]>(
+            seal.as_slice(),
+            seal.len() as u64,
+            |_| panic!("mismatched Docker cap opened a row"),
+            &DockerSelection {
+                seal_sha256: digest(&seal),
+                ..docker_selection
+            },
+            &docker_fresh,
+        ),
+        Err(RunError::Untrusted)
+    ));
+}
+
+#[test]
+fn g3_writer_emits_contract_five_rows_and_summary() {
+    use records::*;
+
+    let work = tempfile::tempdir().unwrap();
+    let (path, mut dir) = claimed(work.path(), &[]);
+    dir.set_aggregate_backing_cap(AggregateBackingCap::G3);
+    let (test, _, test_bundle) = complete_test_fixture(&dir);
+    let (_, docker_bundle, _) = docker_fixture(&dir);
+
+    for bundle in [&test_bundle, &docker_bundle] {
+        let seal: Seal = decode(&bundle.seal).unwrap();
+        assert_eq!(seal.contract, 5);
+        assert_eq!(
+            seal.binding.aggregate_backing_cap_bytes,
+            AggregateBackingCap::G3
+        );
+        let rows = &bundle.files[0].1;
+        assert!(crate::vm::windows::qualification::schema::check(
+            DiagnosticFile::Inputs,
+            rows
+        ));
+        let downgrade = String::from_utf8(rows.clone()).unwrap().replacen(
+            r#""contract":5"#,
+            r#""contract":4"#,
+            1,
+        );
+        assert!(!crate::vm::windows::qualification::schema::check(
+            DiagnosticFile::Inputs,
+            downgrade.as_bytes()
+        ));
+    }
+
+    let results = [("inputs", raw(INPUTS))];
+    let unwritten = dir
+        .publish(&"test", &test, ISSUE.utc, &entries(&results), &body())
+        .unwrap();
+    assert!(unwritten.is_empty());
+    let summary = value(&path, "incomplete.json");
+    assert_eq!(summary["contract"], 5);
+    assert_eq!(
+        summary["binding"]["aggregate_backing_cap_bytes"],
+        289_910_292_480_u64
+    );
+}
+
 fn docker_fixture(
     dir: &EvidenceDir,
 ) -> (
@@ -18,6 +158,7 @@ fn docker_fixture(
         medium: [10; 32],
     };
     let dependencies = DockerDependencies {
+        aggregate_backing_cap_bytes: dir.aggregate_backing_cap_bytes,
         test_seal: [42; 32],
         supervisor_image: [1; 32],
         qualifier_image: [16; 32],
@@ -48,6 +189,7 @@ fn docker_fixture(
     };
     let test_seal: Seal = decode(&test_bundle.seal).unwrap();
     let binding = Binding {
+        aggregate_backing_cap_bytes: dir.aggregate_backing_cap_bytes,
         class: Class::Docker,
         dependencies: dependencies.key(dir.scope()).unwrap(),
         ..test_seal.binding
@@ -106,7 +248,7 @@ fn docker_fixture(
                     }
                 };
                 let row = Record {
-                    contract: CONTRACT,
+                    contract: binding.aggregate_backing_cap_bytes.contract(),
                     collector: COLLECTOR,
                     origin: Origin::Native,
                     binding,

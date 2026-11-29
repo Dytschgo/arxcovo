@@ -56,6 +56,8 @@ enum VmExecutionProfile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTestQualification {
+    #[serde(default)]
+    aggregate_backing_cap_bytes: crate::vm::qualification_record::AggregateBackingCap,
     enrollment: String,
     dossier: String,
     sha256: String,
@@ -72,6 +74,7 @@ struct RawTestQualification {
     allow(dead_code, reason = "the native TEST issuer is Windows x64 only")
 )]
 pub(crate) struct TestQualificationSelection {
+    pub(crate) aggregate_backing_cap_bytes: crate::vm::qualification_record::AggregateBackingCap,
     enrollment: crate::vm::paths::LocalPath,
     dossier: crate::vm::paths::LocalPath,
     selection: crate::vm::qualification_record::Selection,
@@ -120,6 +123,7 @@ impl RawTestQualification {
             return None;
         }
         Some(TestQualificationSelection {
+            aggregate_backing_cap_bytes: self.aggregate_backing_cap_bytes,
             enrollment,
             dossier,
             selection: crate::vm::qualification_record::Selection {
@@ -2396,12 +2400,23 @@ mod runtime_provenance_tests {
     /// profile, and pins the exact seal digest, scope and private paths.
     #[test]
     fn test_selection_is_opt_in_and_strictly_pinned() {
+        use crate::vm::qualification_record::AggregateBackingCap;
+
         let mut profile = current_user(runtime());
         profile["test_qualification"] = selection();
         let checked = parse(&profile).unwrap().test_qualification().unwrap();
         assert_eq!(checked.selection().seal_sha256, [0xa1; 32]);
         assert_eq!(checked.selection().scope, [0xb2; 32]);
         assert_eq!(checked.owner_sid(), "S-1-12-1-1-2-3-4");
+        assert_eq!(checked.aggregate_backing_cap_bytes, AggregateBackingCap::M4);
+        let mut g3 = profile.clone();
+        g3["test_qualification"]["aggregate_backing_cap_bytes"] = json!(289_910_292_480_u64);
+        let selected = parse(&g3).unwrap().test_qualification().unwrap();
+        assert_eq!(
+            selected.aggregate_backing_cap_bytes,
+            AggregateBackingCap::G3
+        );
+        assert_eq!(g3["disk_ceiling_bytes"], profile["disk_ceiling_bytes"]);
         let local = |path| crate::vm::paths::LocalPath::parse(path).unwrap();
         assert_eq!(checked.enrollment(), &local("D:/private/enrollment.json"));
         assert_eq!(checked.dossier(), &local("D:/private/dossier"));
@@ -2424,6 +2439,8 @@ mod runtime_provenance_tests {
             ("dossier", json!("D:/private/../qualification")),
             ("dossier", json!("private/dossier")),
             ("unknown", json!(true)),
+            ("aggregate_backing_cap_bytes", json!(null)),
+            ("aggregate_backing_cap_bytes", json!(289_910_292_481_u64)),
         ] {
             let mut refused = profile.clone();
             refused["test_qualification"][field] = bad;

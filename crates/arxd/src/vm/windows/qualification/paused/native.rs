@@ -371,6 +371,7 @@ fn verify_capacity_denials(
     live: &Live,
     base_inner: u64,
     base_outer: u64,
+    cap: AggregateBackingCap,
     aggregate_within: impl Fn(u64) -> bool,
 ) -> Result<u8, NativeRefusal> {
     let reason = NativeRefusal::DiskCeilingUnverified;
@@ -434,8 +435,8 @@ fn verify_capacity_denials(
     }
     passed += 1;
 
-    // 5. Aggregate 200 GiB reservation cap across trial + recipe + production.
-    if !aggregate_within(0) || aggregate_within(DISK_CEILING.saturating_add(1)) {
+    // 5. Selected aggregate reservation cap across trial + recipe + production.
+    if !aggregate_within(0) || aggregate_within(u64::from(cap) + 1) {
         return Err(reason);
     }
     passed += 1;
@@ -499,6 +500,7 @@ impl<'a> CapacityProbePermit<'a> {
                 &live,
                 envelope.inner_bytes,
                 envelope.outer_bytes,
+                scope.aggregate_backing_cap_bytes,
                 |extra| scope.aggregate_reservation_within_cap(&live.limits, extra),
             )?;
             let slot = Slot::claim(root, host.baseline.run())?;
@@ -1628,6 +1630,9 @@ impl Windows<'_> {
         use super::super::capacity::{MountManager, held_free, still_bound};
 
         let held = &self.baseline._held;
+        if let Some(scope) = &held.scope {
+            scope.verify_backings(&held.backing)?;
+        }
         let inner = held_free(&held.trial.leaf)?;
         let outer = held_free(&held.volumes[1].root)?;
         if inner.total != self.limits.inner_total_bytes
@@ -2677,11 +2682,13 @@ mod tests {
             outstanding_outer_bytes: 0,
         };
         assert_eq!(
-            verify_capacity_denials(&live, 1 << 20, 1 << 20, |extra| extra <= 50 * GIB),
+            verify_capacity_denials(&live, 1 << 20, 1 << 20, AggregateBackingCap::G3, |extra| {
+                AggregateBackingCap::G3.fits([269 * GIB, extra])
+            }),
             Ok(5)
         );
         assert_eq!(
-            verify_capacity_denials(&live, 1 << 20, 1 << 20, |_| true),
+            verify_capacity_denials(&live, 1 << 20, 1 << 20, AggregateBackingCap::G3, |_| true),
             Err(NativeRefusal::DiskCeilingUnverified)
         );
     }

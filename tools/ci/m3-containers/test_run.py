@@ -609,6 +609,7 @@ class RunnerTests(unittest.TestCase):
     def hosted_env(profile):
         head = "a"*40
         return {**run.FIXED, "GITHUB_RUN_ID": "661", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": head,
+                "GITHUB_JOB": "rust", "GITHUB_WORKFLOW": "CI",
                 "GITHUB_WORKFLOW_REF": run.REPO + "/.github/workflows/ci.yml@refs/pull/7/merge",
                 "GITHUB_WORKFLOW_SHA": head, "ImageOS": profile["image_os"],
                 "ImageVersion": profile["image_version"]}
@@ -634,6 +635,40 @@ class RunnerTests(unittest.TestCase):
             with self.subTest(key=key):
                 with self.assertRaises(fixture.Refusal):
                     run.provenance({**values, key: invalid}, host, head)
+
+    def test_live_sweep_provenance_keeps_workflow_checkout_and_host_pins(self):
+        host = fixture.load_pins()["host"]
+        profile = host["profiles"][0]
+        values = {**self.hosted_env(profile), "GITHUB_JOB": "sweep", "GITHUB_WORKFLOW": "flake-sweep",
+                  "GITHUB_WORKFLOW_REF": "Dytschgo/arxcovo/.github/workflows/flake-sweep.yml@refs/heads/main",
+                  "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "schedule"}
+        head = values["GITHUB_SHA"]
+        for event in ("schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                receipt, selected = run.provenance({**values, "GITHUB_EVENT_NAME": event}, host, head, live=True)
+                self.assertEqual(receipt["job"], "flake-sweep")
+                self.assertEqual(selected, profile)
+        for key, invalid in (
+            ("GITHUB_JOB", "rust"),
+            ("GITHUB_WORKFLOW", "CI"),
+            ("GITHUB_WORKFLOW_REF", values["GITHUB_WORKFLOW_REF"].replace("flake-sweep.yml", "ci.yml")),
+            ("GITHUB_WORKFLOW_REF", values["GITHUB_WORKFLOW_REF"].replace("heads/main", "pull/7/merge")),
+            ("GITHUB_WORKFLOW_REF", values["GITHUB_WORKFLOW_REF"].replace("/main", "/topic")),
+            ("GITHUB_REF", "refs/heads/topic"),
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            ("GITHUB_EVENT_NAME", "push"),
+            ("GITHUB_EVENT_NAME", ""),
+            ("GITHUB_WORKFLOW_SHA", "b" * 40),
+            ("ImageVersion", "unknown"),
+            ("RUNNER_ENVIRONMENT", "self-hosted"),
+            ("GITHUB_REPOSITORY", "other/arxcovo"),
+        ):
+            with self.subTest(key=key, invalid=invalid), self.assertRaises(fixture.Refusal):
+                run.provenance({**values, key: invalid}, host, head, live=True)
+        with self.assertRaisesRegex(fixture.Refusal, "^source-workflow-head$"):
+            run.provenance(values, host, "b" * 40, live=True)
+        with self.assertRaisesRegex(fixture.Refusal, "^hosted-profile$"):
+            run.provenance(values, host, head)
 
     def test_each_runner_profile_requires_its_own_kernel_and_package(self):
         host = fixture.load_pins()["host"]

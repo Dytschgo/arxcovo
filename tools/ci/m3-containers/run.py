@@ -27,27 +27,39 @@ from fixture import (ANCHOR_TEST, ENV, HERE, LIVE_TIME, MIB, ROOT, TIME, TOOLS, 
 from isolation import Resources, check_host_routes, json_rows, stable_rules
 
 REPO = "Dytschgo/arxcovo"
+SWEEP_REF = REPO + "/.github/workflows/flake-sweep.yml@refs/heads/main"
 FIXED = {
     "CI": "true", "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64",
-    "RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_REPOSITORY": REPO, "GITHUB_JOB": "rust",
-    "GITHUB_WORKFLOW": "CI",
+    "RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_REPOSITORY": REPO,
 }
 FIELDS = (
     "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "GITHUB_WORKFLOW_REF", "GITHUB_WORKFLOW_SHA",
     "GITHUB_WORKSPACE", "RUNNER_TEMP", "CARGO_TARGET_DIR", "ImageOS", "ImageVersion",
+    "GITHUB_JOB", "GITHUB_WORKFLOW",
 )
 ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, sqlite3.Error, subprocess.SubprocessError)
 
 
-def provenance(env, host, checkout):
+def hosted_job(env, *, live):
     require(all(env.get(name) == value for name, value in FIXED.items()), "hosted-profile")
+    identity = (env.get("GITHUB_JOB"), env.get("GITHUB_WORKFLOW"))
+    workflow = env.get("GITHUB_WORKFLOW_REF", "")
+    if identity == ("rust", "CI"):
+        require(re.fullmatch(re.escape(REPO) + r"/\.github/workflows/ci\.yml@refs/(heads/main|pull/[1-9][0-9]{0,14}/merge)",
+                             workflow), "source-workflow-head")
+        return "rust (ubuntu-latest)"
+    require(live and identity == ("sweep", "flake-sweep"), "hosted-profile")
+    require(workflow == SWEEP_REF and env.get("GITHUB_REF") == "refs/heads/main"
+            and env.get("GITHUB_EVENT_NAME") in {"schedule", "workflow_dispatch"}, "source-workflow-head")
+    return "flake-sweep"
+
+
+def provenance(env, host, checkout, *, live=False):
+    job = hosted_job(env, live=live)
     run, attempt, head = (env.get(name, "") for name in FIELDS[:3])
     require(re.fullmatch(r"[1-9][0-9]{0,14}", run) and re.fullmatch(r"[1-9][0-9]{0,3}", attempt)
             and re.fullmatch(r"[a-f0-9]{40}", head), "run-identity")
-    workflow = env.get("GITHUB_WORKFLOW_REF", "")
-    require(re.fullmatch(re.escape(REPO) + r"/\.github/workflows/ci\.yml@refs/(heads/main|pull/[1-9][0-9]{0,14}/merge)",
-                         workflow) and env.get("GITHUB_WORKFLOW_SHA") == head == checkout,
-            "source-workflow-head")
+    require(env.get("GITHUB_WORKFLOW_SHA") == head == checkout, "source-workflow-head")
     all_profiles = check_host_profiles(host["profiles"], image_category="runner-image",
                                        variant_category="runner-kernel-os")
     profiles = [profile for profile in all_profiles
@@ -55,7 +67,7 @@ def provenance(env, host, checkout):
                 == (env.get("ImageOS"), env.get("ImageVersion"))]
     require(len(profiles) == 1, "runner-image")
     profile = profiles[0]
-    return {"repo": REPO, "head": head, "run": run, "attempt": attempt, "job": "rust (ubuntu-latest)",
+    return {"repo": REPO, "head": head, "run": run, "attempt": attempt, "job": job,
             "image_os": profile["image_os"], "image_version": profile["image_version"]}, profile
 
 
@@ -75,8 +87,8 @@ def os_version(file):
     return values.get("VERSION_ID")
 
 
-def checked_runner_platform(env, host, head, end, tools):
-    receipt, profile = provenance(env, host, head)
+def checked_runner_platform(env, host, head, end, tools, *, live=False):
+    receipt, profile = provenance(env, host, head, live=live)
     uname = os.uname()
     variants = [variant for variant in profile["variants"] if variant["kernel"] == uname.release]
     require(os_version(Path("/usr/lib/os-release")) == host["os"]
@@ -100,7 +112,7 @@ def checked_metadata(env, pins, uid, end, *, live=False):
     vetted = vet_tools(host["tools"])
     head = host_command("git", end, "-c", f"safe.directory={workspace}", "-C", workspace,
                         "rev-parse", "HEAD", tools=vetted).strip()
-    receipt = checked_runner_platform(env, host, head, end, vetted)
+    receipt = checked_runner_platform(env, host, head, end, vetted, live=live)
     tools = {}
     for name in ("cc", "nft", "ip", "mkfs", "loop", "unit", "mount", "umount"):
         argument = "-V" if name in ("ip", "mkfs") else "--version"
@@ -1100,8 +1112,9 @@ def entry(args, env):
     try:
         require(sys.platform == "linux", "linux-host")
         if os.geteuid() != 0:
-            require(all(env.get(name) == value for name, value in FIXED.items()), "hosted-profile")
-            allow = [f"{name}={env.get(name, '')}" for name in (*FIXED, *FIELDS)]
+            job = hosted_job(env, live=mode == "live")
+            sweep_fields = ("GITHUB_REF", "GITHUB_EVENT_NAME") if job == "flake-sweep" else ()
+            allow = [f"{name}={env.get(name, '')}" for name in (*FIXED, *FIELDS, *sweep_fields)]
             require(all(0 < len(item) <= 512 and "\n" not in item and "\r" not in item for item in allow),
                     "environment-bound")
             budgets = LIVE_TIME if mode == "live" else TIME
