@@ -27,7 +27,23 @@ pub struct Listener {
 }
 
 impl Listener {
+    /// Binds the foreground dashboard. Plain HTTP answers to the shared
+    /// browser name `localhost[:port]` (ADR 0061).
     pub async fn bind(config: &DashboardConfig) -> Result<Self> {
+        Self::bind_with(config, false).await
+    }
+
+    /// ADR 0086 service profile: plain HTTP on one loopback socket that
+    /// answers only to that socket's literal address (`127.0.0.1:port` or
+    /// `[::1]:port`). `localhost` may resolve to either address family, so a
+    /// listener on the other family could answer it while this service runs;
+    /// a literal address reaches only the socket bound here.
+    pub(crate) async fn bind_literal(config: &DashboardConfig) -> Result<Self> {
+        ensure!(config.tls.is_none(), "service dashboard is plain loopback");
+        Self::bind_with(config, true).await
+    }
+
+    async fn bind_with(config: &DashboardConfig, literal: bool) -> Result<Self> {
         config.validate()?;
         let tls = config
             .tls
@@ -53,6 +69,7 @@ impl Listener {
         let address = socket.local_addr()?;
         let authority = match &config.tls {
             Some(tls) => canonical_authority(&tls.authority, config.listen)?,
+            None if literal => literal_authority(address)?,
             None if address.port() == 80 => "localhost".to_owned(),
             None => format!("localhost:{}", address.port()),
         };
@@ -119,6 +136,23 @@ pub(super) async fn serve(
             .with_upgrades(),
     )
     .await;
+}
+
+/// The browser (WHATWG URL) serialization of a bound loopback socket, with
+/// the port only when it is not the HTTP default 80. Only the two loopback
+/// literals a service config can name are accepted.
+pub(super) fn literal_authority(address: SocketAddr) -> Result<String> {
+    let host = match address.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_loopback() => ip.to_string(),
+        std::net::IpAddr::V6(ip) if ip.is_loopback() => format!("[{}]", ipv6_url_form(&ip)),
+        _ => anyhow::bail!("service dashboard must bind a loopback literal"),
+    };
+    ensure!(address.port() != 0, "service dashboard port required");
+    Ok(if address.port() == 80 {
+        host
+    } else {
+        format!("{host}:{}", address.port())
+    })
 }
 
 /// Returns the configured HTTPS authority in the form a browser serializes

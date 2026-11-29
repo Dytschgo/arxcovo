@@ -336,7 +336,7 @@ fn read_windows_line(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Resul
     }
 }
 
-fn write_password(dir: &Path, password: &str) -> Result<()> {
+pub(super) fn write_password(dir: &Path, password: &str) -> Result<()> {
     let value = hash(password, parameters())?;
     let path = dir.join(PASSWORD_FILE);
     match fs::symlink_metadata(&path) {
