@@ -867,6 +867,11 @@ fn wait(handle: &impl AsRawHandle, millis: u32) -> io::Result<bool> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn wait_on_process_for_test(process: &OwnedHandle, millis: u32) -> io::Result<bool> {
+    wait(process, millis)
+}
+
 /// The only argv sources. Production launches take a sealed `CommandPlan`
 /// under the restricted token; tests may re-execute their own binary.
 enum Launch<'a> {

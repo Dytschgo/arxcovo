@@ -228,6 +228,7 @@ async fn pipe_is_the_only_instance_and_reports_kernel_peer_facts() {
 
 #[tokio::test]
 async fn launched_worker_is_the_pipe_peer_and_dies_when_its_job_handle_closes() {
+    let cleanup_job = kill_on_close_job().unwrap();
     let (_, facts) = me();
     let platform = harness(None, std::process::id());
     let name = PipeName::random().unwrap();
@@ -241,7 +242,10 @@ async fn launched_worker_is_the_pipe_peer_and_dies_when_its_job_handle_closes() 
         child.release();
         panic!("the created worker is outside its Job");
     }
-    child.resume().unwrap();
+    if let Err(error) = child.resume() {
+        let released = child.release();
+        panic!("worker resume failed: {error}; cleanup confirmed exit: {released}");
+    }
     tokio::time::timeout(Duration::from_secs(30), platform.connect(&mut server))
         .await
         .expect("the worker connects")
@@ -261,24 +265,26 @@ async fn launched_worker_is_the_pipe_peer_and_dies_when_its_job_handle_closes() 
             nonce: nonce.to_hex()
         }
     );
-    // Unanswered, the worker would wait for 30 s. Close only the Job handle,
-    // as a crashed service would: the kernel kills the member at once. The
-    // fresh empty Job only lets `release` wait on the retained process handle.
-    let NativeChild {
-        pid, process, job, ..
-    } = child;
-    drop(job);
-    let mut orphan = NativeChild {
-        pid,
-        process,
-        thread: None,
-        job: kill_on_close_job().unwrap(),
-        contained: true,
-    };
-    assert!(
-        orphan.release(),
-        "the worker was in its Job from creation and died with it"
-    );
+    let live = crate::vm::windows::wait_on_process_for_test(&child.process, 0);
+    if !matches!(live, Ok(false)) {
+        let released = child.release();
+        panic!(
+            "expected a live worker before closing its Job, got {live:?}; cleanup confirmed exit: {released}"
+        );
+    }
+
+    // Keep the connected pipe and process handle open. The unanswered worker
+    // waits for 30 s. The empty Job is only for release on the failure path.
+    drop(std::mem::replace(&mut child.job, cleanup_job));
+    let exit = crate::vm::windows::wait_on_process_for_test(&child.process, RELEASE_WAIT_MS);
+    if !matches!(exit, Ok(true)) {
+        eprintln!(
+            "closing the Job alone did not signal the worker within {RELEASE_WAIT_MS} ms: {exit:?}"
+        );
+        let released = child.release();
+        panic!("expected worker exit from Job closure; forced cleanup confirmed exit: {released}");
+    }
+    drop(server);
 }
 
 /// The creation boundary: `create` returns as soon as `CreateProcessAsUserW`
