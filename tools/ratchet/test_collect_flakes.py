@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from collect_flakes import (
+    DISPOSITION_SCHEMA,
     LEGACY_SCHEMA,
     N,
     SCHEMA,
@@ -40,6 +41,7 @@ CAMPAIGN = "C13 first phase=campaign category=timeout"
 SWEEP_COMMAND = "python3 -B tools/ratchet/collect_flakes.py sweep --output flake-sweep.json"
 C13_CLEAN = "C13 teardown fixture=removed roles_removed=8 roles_retained=0 roles_unknown=0 seconds=1.234"
 A10_CLEAN = 'A10 {"event":"result","mode":"build","cleanup":"confirmed"}'
+A10_DRAIN = "A10 first phase=preflight-drain category=broker-drain"
 C16_CLEAN = 'C16 receipt {"mode":"live","cleanup":"confirmed","first":null}'
 
 
@@ -72,6 +74,64 @@ def sweep(outcomes):
 
 
 class FlakeComputationTests(unittest.TestCase):
+    def test_first_pass_followed_by_same_clean_failure_is_reported_separately(self):
+        failure = 'A10 {"event":"first","phase":"preflight-drain","category":"broker-drain"}'
+        probes = {
+            PROBES[0][1]: iter([(0, C13_CLEAN)] * N),
+            PROBES[1][1]: iter([(0, A10_CLEAN)] + [(1, failure + "\n" + A10_CLEAN)] * (N - 1)),
+            PROBES[2][1]: iter([(0, C16_CLEAN)] * N),
+        }
+        with redirect_stderr(StringIO()), patch("collect_flakes.run_probe",
+                                              side_effect=lambda argv, _: next(probes[argv])):
+            artifact = run_sweep(head=HEAD, run_id=RUN_ID)
+        a10 = artifact["cases"][1]
+        self.assertEqual((a10["pass"], a10["fail"]), (1, 19))
+        self.assertTrue(a10["repeat_failure"])
+        self.assertFalse(a10["fail_once_pass_once"])
+        self.assertEqual(artifact["repeat_failure_count"], 1)
+        self.assertEqual(artifact["fail_once_pass_once"], 0)
+        metric = flake_count_metric(artifact)
+        self.assertEqual(metric["value"], 0)
+        self.assertEqual(metric["details"]["repeat_failure_count"], 1)
+        self.assertTrue(metric["details"]["cases"][1]["repeat_failure"])
+        self.assertEqual(metric["details"]["cases"][1]["signatures"], [A10_DRAIN])
+
+    def test_repeat_failure_requires_all_repeats_to_fail_with_the_same_signature(self):
+        for tail in (None, A10_REFUSAL, "A10 first phase=cleanup category=broker-drain"):
+            with self.subTest(tail=tail):
+                artifact = sweep({PROBE_NAMES[1]: [None] + [A10_DRAIN] * (N - 2) + [tail]})
+                self.assertFalse(artifact["cases"][1]["repeat_failure"])
+                self.assertEqual(artifact["fail_once_pass_once"], 1)
+
+        rows = rows_for({PROBE_NAMES[1]: [None] + [A10_DRAIN] * (N - 1)})
+        rows[-2].update(disposition="contaminated")
+        artifact = reduce_rows(rows, head=HEAD, run_id=RUN_ID)
+        self.assertFalse(artifact["cases"][1]["repeat_failure"])
+        self.assertEqual(artifact["cases"][1]["contaminated"], 1)
+
+    def test_cleanup_aware_historical_artifact_validates_then_reclassifies(self):
+        artifact = sweep({PROBE_NAMES[1]: [None] + [A10_DRAIN] * (N - 1)})
+        historical = json.loads(json.dumps(artifact))
+        historical["schema"] = DISPOSITION_SCHEMA
+        historical["fail_once_pass_once"] = 1
+        del historical["repeat_failure_count"]
+        for case in historical["cases"]:
+            del case["repeat_failure"]
+        historical["cases"][1]["fail_once_pass_once"] = True
+        self.assertEqual(parse_sweep(historical), artifact)
+        self.assertEqual(flake_count_metric(historical)["value"], 0)
+        historical["fail_once_pass_once"] = 0
+        with self.assertRaisesRegex(ValueError, "fail_once_pass_once"):
+            parse_sweep(historical)
+
+    def test_parser_checks_repeat_failure_fields(self):
+        artifact = sweep({PROBE_NAMES[1]: [None] + [A10_DRAIN] * (N - 1)})
+        with self.assertRaisesRegex(ValueError, "repeat_failure_count"):
+            parse_sweep({**artifact, "repeat_failure_count": 0})
+        artifact["cases"][1]["repeat_failure"] = False
+        with self.assertRaisesRegex(ValueError, "case summary"):
+            parse_sweep(artifact)
+
     def test_campaign_failure_then_pass_counts_and_steady_results_do_not(self):
         self.assertTrue(is_flaky(1, 19))
         self.assertTrue(is_flaky(1, 1))
