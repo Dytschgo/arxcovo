@@ -6,8 +6,10 @@
 // iteration). Both are untrusted text to this module: `parseBaseline` and
 // `parseExperiments` accept only the documented shape and throw a readable
 // error otherwise, so a schema change fails a test (health.test.ts reads the
-// committed files) instead of rendering a wrong number. A metric id the page
-// does not know also fails: every metric needs an area and a stretch target.
+// committed files) instead of rendering a wrong number. The scoreboard must
+// hold exactly the Phase 1 catalog: an unknown metric id fails (every metric
+// needs an area and a stretch target), and so does a missing one, so the page
+// never shows a partial scoreboard as if it were complete.
 
 export const SCHEMA_VERSION = 1;
 /** tools/ratchet/ratchet.py refuses a scoreboard over 64 KiB; so does the page. */
@@ -171,6 +173,11 @@ function text(value: unknown, max = 500): value is string {
   return typeof value === 'string' && value.trim() !== '' && value.length <= max;
 }
 
+/** UTF-8 length, the unit tools/ratchet/ratchet.py and the build-time reader limit. */
+export function utf8Bytes(source: string): number {
+  return new TextEncoder().encode(source).byteLength;
+}
+
 function fail(where: string, message: string): never {
   throw new Error(`${where}: ${message}`);
 }
@@ -203,9 +210,12 @@ function parseMetric(id: string, raw: unknown): Metric {
   return fail(where, 'status must be "measured" or "unmeasured"');
 }
 
-/** Parses metrics/baseline.json text. Throws on anything but schema_version 1 in its documented shape. */
+/**
+ * Parses metrics/baseline.json text. Throws on anything but schema_version 1
+ * in its documented shape, holding every Phase 1 metric and no other.
+ */
 export function parseBaseline(source: string): Baseline {
-  if (source.length > BASELINE_MAX_BYTES) fail('baseline', `exceeds ${BASELINE_MAX_BYTES} bytes`);
+  if (utf8Bytes(source) > BASELINE_MAX_BYTES) fail('baseline', `exceeds ${BASELINE_MAX_BYTES} bytes`);
   let doc: unknown;
   try {
     doc = JSON.parse(source);
@@ -214,8 +224,11 @@ export function parseBaseline(source: string): Baseline {
   }
   if (!isRecord(doc)) fail('baseline', 'is not a JSON object');
   if (doc.schema_version !== SCHEMA_VERSION) fail('baseline', `schema_version must be ${SCHEMA_VERSION}`);
-  if (!isRecord(doc.metrics) || Object.keys(doc.metrics).length === 0) fail('baseline', 'metrics must be a non-empty object');
+  if (!isRecord(doc.metrics)) fail('baseline', 'metrics must be an object');
   const metrics = Object.entries(doc.metrics).map(([id, raw]) => parseMetric(id, raw));
+  const catalog = Object.keys(CATALOG);
+  const missing = catalog.find(id => !Object.hasOwn(doc.metrics as Record<string, unknown>, id));
+  if (missing) fail(`metric ${missing}`, `is missing; the scoreboard must hold all ${catalog.length} Phase 1 metrics`);
   return { schemaVersion: SCHEMA_VERSION, metrics };
 }
 
@@ -235,7 +248,7 @@ const measurement = (value: unknown, where: string, field: string): number | nul
  * the docs/RATCHET.md fields. Collectors may add fields; they are ignored.
  */
 export function parseExperiments(source: string): Experiment[] {
-  if (source.length > EXPERIMENTS_MAX_BYTES) fail('experiments', `exceed ${EXPERIMENTS_MAX_BYTES} bytes`);
+  if (utf8Bytes(source) > EXPERIMENTS_MAX_BYTES) fail('experiments', `exceed ${EXPERIMENTS_MAX_BYTES} bytes`);
   const out: Experiment[] = [];
   source.split(/\r?\n/).forEach((row, index) => {
     if (row.trim() === '') return;

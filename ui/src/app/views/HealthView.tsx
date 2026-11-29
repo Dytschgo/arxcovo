@@ -179,7 +179,8 @@ export function HealthView({ snapshot = BUILT_SNAPSHOT }: { snapshot?: HealthSna
     <Page title="Health" lede={lede}>
       <Summary baseline={baseline} revision={revision} />
       <div className="health-areas">
-        {metricsByArea(baseline).filter(g => g.metrics.length > 0).map(({ area, metrics }) => {
+        {/* Every area, always: parseBaseline guarantees the whole catalog, so none is ever empty or dropped. */}
+        {metricsByArea(baseline).map(({ area, metrics }) => {
           const measured = metrics.filter(m => m.status === 'measured').length;
           return (
             <Tile key={area} id={`health-area-${area.toLowerCase()}`} title={area} aside={`${measured} of ${metrics.length} measured`} className="health-area">

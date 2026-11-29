@@ -424,15 +424,22 @@ test('health: the scoreboard groups every metric by area, hatches unmeasured one
   await expect(page.getByRole('region', { name: 'Snapshot' }).getByText(/^commit [0-9a-f]{7}$/)).toBeVisible();
   const log = page.getByRole('region', { name: 'Experiments table' });
   await expect(log.getByRole('row', { name: /dashboard Health page/ })).toBeVisible();
-  // The table scrolls sideways inside itself on a phone, so it takes keyboard focus.
-  await log.focus();
-  await expect(log).toBeFocused();
   expect(await overflowX(page)).toBeLessThanOrEqual(0);
   await shot(page, '13-health-desktop-dark');
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByRole('region', { name: 'Stability', exact: true })).toBeVisible();
   expect(await overflowX(page)).toBeLessThanOrEqual(0);
   await shot(page, '14-health-mobile-dark');
+  // On a phone the table scrolls sideways inside itself, so the keyboard must
+  // reach it with Tab (not just .focus()) and scroll it with an arrow key.
+  expect(await log.evaluate(el => el.scrollWidth > el.clientWidth), 'the experiments table overflows at 390 px').toBe(true);
+  await page.getByRole('heading', { level: 1, name: 'Health' }).focus();
+  for (let i = 0; i < 80 && !(await log.evaluate(el => el === document.activeElement)); i++) await page.keyboard.press('Tab');
+  await expect(log).toBeFocused();
+  expect(await log.evaluate(el => el.scrollLeft)).toBe(0);
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(() => log.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+  expect(await overflowX(page)).toBeLessThanOrEqual(0);
 });
 
 test('keyboard: skip link and navigation reach every section', async ({ page }) => {

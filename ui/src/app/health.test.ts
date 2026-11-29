@@ -5,8 +5,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
 import {
-  AREAS, BASELINE_MAX_BYTES, CATALOG, detailText, experimentResult, fitness, metricsByArea, parseBaseline, parseExperiments, recentExperiments, targetText,
-  type Baseline, type Experiment,
+  AREAS, BASELINE_MAX_BYTES, CATALOG, detailText, EXPERIMENTS_MAX_BYTES, experimentResult, fitness, metricsByArea, parseBaseline, parseExperiments, recentExperiments, targetText,
+  type Experiment,
 } from './health';
 import { BUILT_SNAPSHOT, loadSnapshot } from './healthSnapshot';
 
@@ -24,6 +24,15 @@ const unmeasured = (over: Record<string, unknown> = {}) => ({
   source: 'cargo mutants', measured_at_commit: null, reason: 'Needs lane E safety-core mutation sweep', ...over,
 });
 const doc = (metrics: Record<string, unknown>, schema: unknown = 1) => JSON.stringify({ schema_version: schema, metrics });
+/** Every catalog metric, unmeasured unless `over` replaces it; an `undefined` entry leaves that metric out. */
+const full = (over: Record<string, unknown> = {}) => {
+  const metrics: Record<string, unknown> = Object.fromEntries(Object.keys(CATALOG).map(id => [id, unmeasured()]));
+  for (const [id, value] of Object.entries(over)) {
+    if (value === undefined) delete metrics[id];
+    else metrics[id] = value;
+  }
+  return metrics;
+};
 const exp = (over: Record<string, unknown> = {}) => JSON.stringify({
   date: '2026-11-30', lane: 'C', pr: 431, idea: 'cache cargo registry on D:', metric: 'ci_wall_p50_s', before: 720, after: 640, kept: true, ...over,
 });
@@ -41,7 +50,11 @@ describe('the committed snapshot', () => {
   test('metrics/experiments.jsonl parses line by line', () => {
     const rows = parseExperiments(committedExperiments);
     for (const row of rows) expect(row.idea.length).toBeGreaterThan(0);
-    expect(rows.some(r => r.lane === 'G4' && r.metric === 'phase1_items_open' && r.before === 1 && r.after === 0 && r.kept)).toBe(true);
+    // PR #433's own row records the page, not Phase 1 done: G4 needs every metric measured.
+    const own = rows.find(r => r.pr === 433);
+    expect(own).toMatchObject({ lane: 'G4', metric: 'health_page_views', before: 0, after: 1, kept: true, reviewer: 'sol-6.2-high' });
+    expect(own?.notes).toMatch(/G4 is not met: 7 of 17/);
+    expect(rows.some(r => r.metric === 'phase1_items_open')).toBe(false);
   });
 
   test('the snapshot built into the app is the committed one, with a recorded revision', () => {
@@ -59,7 +72,10 @@ describe('parseBaseline rejects anything off-shape', () => {
     ['not JSON', '{', /not valid JSON/],
     ['an array', '[]', /not a JSON object/],
     ['another schema version', doc({ unsafe_blocks: measured() }, 2), /schema_version must be 1/],
-    ['no metrics', doc({}), /non-empty object/],
+    ['no metrics', doc({}), /metric arxd_crash_free_hours: is missing; the scoreboard must hold all 17 Phase 1 metrics/],
+    ['metrics as a list', JSON.stringify({ schema_version: 1, metrics: [] }), /metrics must be an object/],
+    ['one Phase 1 metric left out', doc(full({ flake_count: undefined })), /metric flake_count: is missing/],
+    ['an extra metric beside the full catalog', doc(full({ shiny_new_metric: measured() })), /metric shiny_new_metric: is not in the Phase 1 catalog/],
     ['an unknown metric id', doc({ shiny_new_metric: measured() }), /not in the Phase 1 catalog/],
     ['a prototype key as id', doc({ constructor: measured() }), /not in the Phase 1 catalog/],
     ['an unknown status', doc({ unsafe_blocks: measured({ status: 'estimated' }) }), /status must be/],
@@ -76,8 +92,31 @@ describe('parseBaseline rejects anything off-shape', () => {
     expect(() => parseBaseline(source)).toThrow(message);
   });
 
-  test('an oversized scoreboard is refused like tools/ratchet does', () => {
+  test('the complete catalog parses, in any order', () => {
+    const ids = Object.keys(CATALOG);
+    expect(parseBaseline(doc(full())).metrics.map(m => m.id)).toEqual(ids);
+    const reversed = Object.fromEntries(Object.entries(full()).reverse());
+    expect(parseBaseline(doc(reversed)).metrics.map(m => m.id).sort()).toEqual([...ids].sort());
+  });
+
+  test('the committed scoreboard without flake_count is refused, naming the metric', () => {
+    const edited = JSON.parse(committedBaseline);
+    delete edited.metrics.flake_count;
+    expect(() => parseBaseline(JSON.stringify(edited))).toThrow('metric flake_count: is missing; the scoreboard must hold all 17 Phase 1 metrics');
+  });
+
+  test('an oversized scoreboard is refused like tools/ratchet does, counting UTF-8 bytes', () => {
     expect(() => parseBaseline(' '.repeat(BASELINE_MAX_BYTES + 1))).toThrow(/exceeds/);
+    // 32,769 characters but 65,538 bytes: over the limit although .length is not.
+    const wide = 'é'.repeat(BASELINE_MAX_BYTES / 2 + 1);
+    expect(wide.length).toBeLessThan(BASELINE_MAX_BYTES);
+    expect(() => parseBaseline(wide)).toThrow(/exceeds 65536 bytes/);
+    // A valid scoreboard padded with multibyte text up to exactly the limit still parses.
+    const base = doc(full({ unsafe_blocks: measured({ details: { pad: '' } }) }));
+    const room = BASELINE_MAX_BYTES - new TextEncoder().encode(base).byteLength;
+    const atLimit = doc(full({ unsafe_blocks: measured({ details: { pad: 'é'.repeat(Math.floor(room / 2)) + ' '.repeat(room % 2) } }) }));
+    expect(new TextEncoder().encode(atLimit).byteLength).toBe(BASELINE_MAX_BYTES);
+    expect(parseBaseline(atLimit).metrics).toHaveLength(17);
   });
 
   test('loadSnapshot turns a malformed file into an error result, never a partial scoreboard', () => {
@@ -96,6 +135,12 @@ describe('parseExperiments', () => {
 
   test('an empty file is no experiments', () => {
     expect(parseExperiments('')).toEqual([]);
+  });
+
+  test('the size limit counts UTF-8 bytes, not characters', () => {
+    const wide = 'é'.repeat(EXPERIMENTS_MAX_BYTES / 2 + 1);
+    expect(wide.length).toBeLessThan(EXPERIMENTS_MAX_BYTES);
+    expect(() => parseExperiments(wide)).toThrow(/exceed 2097152 bytes/);
   });
 
   test.each([
@@ -133,15 +178,35 @@ describe('fitness and targets', () => {
     expect(fitness(baseline, baseline)).toBe(0);
   });
 
-  test('improvements are normalized and directional; unmeasured metrics are skipped', () => {
-    const ref = parseBaseline(doc({ unsafe_blocks: measured({ value: 200, unit: 'blocks' }), mutation_score: unmeasured(), line_coverage: measured({ value: 40, unit: 'percent', direction: 'higher' }) }));
-    const better: Baseline = {
-      ...ref,
-      metrics: ref.metrics.map(m => (m.status !== 'measured' ? m : { ...m, value: m.id === 'unsafe_blocks' ? 150 : 50 })),
-    };
-    // unsafe_blocks: (200 - 150) / 200 = 0.25; line_coverage: (50 - 40) / 40 = 0.25.
-    expect(fitness(ref, better)).toBeCloseTo(0.5, 10);
-    expect(fitness(better, ref)).toBeLessThan(0);
+  test('improvements are weighted, normalized to the reference (at least 1) and directional; a metric unmeasured on either side is skipped', () => {
+    // The same rows as tools/ratchet/test_ratchet.py
+    // `test_fitness_weights_both_directions_and_ignores_unmeasured`, which
+    // expects 6.75 from the Python scorer.
+    const at = (value: number, direction: string, weight = 1) => measured({ value, direction, weight, unit: 'units' });
+    const pending = unmeasured({ unit: 'units' });
+    const ref = parseBaseline(doc(full({
+      unsafe_blocks: at(10, 'lower', 2), // down: 2 × (10 − 5) / 10 = 1
+      line_coverage: at(0, 'higher', 3), // up from a zero reference: 3 × (2 − 0) / max(0, 1) = 6
+      clippy_pedantic_warnings: at(4, 'lower'), // debt grew: 1 × (4 − 5) / 4 = −0.25
+      mutation_score: { ...pending, direction: 'higher' }, // unmeasured reference, measured candidate: skipped
+      branch_coverage: at(100, 'higher'), // measured reference, unmeasured candidate: skipped
+    })));
+    const candidate = parseBaseline(doc(full({
+      unsafe_blocks: at(5, 'lower'),
+      line_coverage: at(2, 'higher'),
+      clippy_pedantic_warnings: at(5, 'lower'),
+      mutation_score: at(900, 'higher'),
+      branch_coverage: { ...pending, direction: 'higher' },
+    })));
+    expect(fitness(ref, candidate)).toBe(6.75);
+    // The reference's weights apply, so the candidate's own weight of 1 changes nothing; reversed, it scores below 0.
+    expect(fitness(candidate, ref)).toBeLessThan(0);
+  });
+
+  test('a unit or direction change between snapshots is refused, as tools/ratchet refuses it', () => {
+    const ref = parseBaseline(doc(full({ unsafe_blocks: measured({ value: 10, unit: 'blocks' }) })));
+    const moved = parseBaseline(doc(full({ unsafe_blocks: measured({ value: 9, unit: 'files' }) })));
+    expect(() => fitness(ref, moved)).toThrow(/Incompatible unit or direction for unsafe_blocks/);
   });
 
   test('stretch targets follow docs/RATCHET.md, computed from the reference where the rule is relative', () => {

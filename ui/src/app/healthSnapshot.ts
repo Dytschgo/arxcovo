@@ -1,9 +1,10 @@
-// The scoreboard snapshot built into this dashboard. Vite inlines both
-// committed files as text at build time (`?raw`), and __ARX_HEALTH_REVISION__
-// (ui/vite.config.ts) records the commit they were read from. Nothing here is
-// fetched at runtime; a live endpoint is a follow-up.
-import baselineText from '../../../metrics/baseline.json?raw';
-import experimentsText from '../../../metrics/experiments.jsonl?raw';
+// The scoreboard snapshot built into this dashboard. The build inlines both
+// committed files as text through `virtual:arx-health-snapshot`
+// (ui/vite.config.ts, ui/healthSnapshotSource.ts), which refuses links,
+// junctions, paths outside the checkout's metrics/ and oversized files, and
+// __ARX_HEALTH_REVISION__ records the commit they were read from. Nothing here
+// is fetched at runtime; a live endpoint is a follow-up.
+import { baselineText, experimentsText } from 'virtual:arx-health-snapshot';
 import { parseBaseline, parseExperiments, type Baseline, type Experiment } from './health';
 
 export interface SnapshotRevision {
