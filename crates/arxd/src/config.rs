@@ -153,6 +153,11 @@ struct PublicEgressProfile {
     qemu: PinSpec,
     receipt: PinSpec,
     policy: PinSpec,
+    /// ADR 0087: the owner static VM's selected egress. Omitted means `open`;
+    /// `public_only` is the explicit lockdown. Admission and qualification
+    /// refuse a held policy whose own mode differs.
+    #[serde(default)]
+    mode: crate::vm::public_egress::EgressMode,
 }
 
 #[derive(Deserialize)]
@@ -284,6 +289,12 @@ impl VmRuntimeProfile {
     /// The enrolled policy artifact's pin.
     pub fn public_egress_policy_pin(&self) -> Option<crate::vm::paths::ArtifactPin> {
         self.0.public_egress.as_ref()?.policy()
+    }
+
+    /// The selected egress mode (ADR 0087), when a patched build is
+    /// configured. It defaults to `open` for the owner's static VMs.
+    pub fn public_egress_mode(&self) -> Option<crate::vm::public_egress::EgressMode> {
+        Some(self.0.public_egress.as_ref()?.mode)
     }
 }
 

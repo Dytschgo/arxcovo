@@ -7,10 +7,12 @@ use arxd::{
     vm::{
         paths::{Artifact, ArtifactPin, ArtifactRole, FileIdentity, InvalidPath, LocalPath},
         public_egress::{
-            CustodiedPolicy, EGRESS_MANIFEST, EgressBinaryPin, EgressEvidence, EgressRefusal,
-            FROZEN_DENY, FlowRefusal, GuestFlow, HeldExecutable, Ipv4Cidr, LocalForward,
-            MAX_POLICY_BYTES, MAX_POLICY_DENY, PublicEgressPolicy, RouteObservation,
+            CustodiedPolicy, EGRESS_MANIFEST, EgressBinaryPin, EgressEvidence, EgressMode,
+            EgressRefusal, FROZEN_DENY, FlowRefusal, GuestFlow, HOST_ALIAS, HeldExecutable,
+            Ipv4Cidr, LocalForward, MAX_POLICY_BYTES, MAX_POLICY_DENY, OPEN_FROZEN_DENY,
+            POLICY_VERSION, POLICY_VERSION_MODES, PublicEgressPolicy, RouteObservation,
             STOCK_QEMU_1113, STOCK_RECEIPT_1113_SHA256, SYNTHETIC_SUBNET, Transport, admit,
+            host_port_enrollable,
         },
         qemu_args::{BootPurpose, BootRecipe, NETWORK, PlanKind, SerialName, StaticNetwork},
         runtime::NativeRefusal,
@@ -417,8 +419,24 @@ fn policy_parse_accepts_exactly_the_v1_contract() {
     let cases: Vec<(String, EgressRefusal, &str)> = vec![
         (
             seal(&head("version=1", "version=2"), &SITE),
+            PolicyMalformed,
+            "v2 without its mode line",
+        ),
+        (
+            seal(&head("version=1", "version=3"), &SITE),
             PolicyVersion,
-            "v2",
+            "v3",
+        ),
+        (
+            seal(
+                &head(
+                    "gateway=192.168.1.1\n",
+                    "gateway=192.168.1.1\nhost_port=5000\n",
+                ),
+                &SITE,
+            ),
+            PolicyMalformed,
+            "host port in a v1 policy",
         ),
         (
             seal(&head("version=1\n", ""), &SITE),
@@ -1363,6 +1381,8 @@ fn only_parse_can_produce_the_profile_that_admission_reads() {
     assert!(VmRuntimeProfile::parse(&bytes).is_err(), "size limit");
 }
 
+/// The v1 fixture policy is public-only, so its profile selects that mode;
+/// the ADR 0087 default (`open`) would not match it.
 fn enrolled_profile(policy: ArtifactPin, binary: EgressBinaryPin) -> VmRuntimeProfile {
     let pin = |pin: ArtifactPin| json!({"length": pin.size, "sha256": hex::encode(pin.sha256)});
     let mut value = profile();
@@ -1371,6 +1391,7 @@ fn enrolled_profile(policy: ArtifactPin, binary: EgressBinaryPin) -> VmRuntimePr
         "qemu": pin(binary.qemu),
         "receipt": pin(binary.receipt),
         "policy": pin(policy),
+        "mode": "public_only",
     });
     parse(&value).unwrap()
 }
@@ -1587,4 +1608,372 @@ mod win {
             assert_eq!(owner, 0);
         }
     }
+}
+
+// ADR 0087: per-VM egress mode and the one enrolled host port.
+
+const HEAD_OPEN: &str = "version=2\nmode=open\ninterface_index=12\ninterface_luid=1689399632478208\nsource=192.168.1.20\ngateway=192.168.1.1\nhost_port=5000\n";
+const HOST_DENY: [&str; 2] = ["192.168.1.20/32", "45.12.9.7/32"];
+
+fn open_policy() -> PublicEgressPolicy {
+    PublicEgressPolicy::parse(seal(HEAD_OPEN, &HOST_DENY).as_bytes()).unwrap()
+}
+
+#[test]
+fn policy_v2_adds_the_mode_and_at_most_one_enrollable_host_port() {
+    let open = open_policy();
+    assert_eq!(open.version(), POLICY_VERSION_MODES);
+    assert_eq!(open.mode(), EgressMode::Open);
+    assert_eq!(open.host_port(), Some(5000));
+    assert_eq!(open.uplink().source, SOURCE);
+
+    let v1 = policy();
+    assert_eq!(v1.version(), POLICY_VERSION);
+    assert_eq!(v1.mode(), EgressMode::PublicOnly);
+    assert_eq!(v1.host_port(), None);
+
+    let locked = HEAD_OPEN.replacen("mode=open", "mode=public_only", 1);
+    let locked = PublicEgressPolicy::parse(seal(&locked, &SITE).as_bytes()).unwrap();
+    assert_eq!(locked.mode(), EgressMode::PublicOnly);
+    assert_eq!(locked.host_port(), Some(5000));
+    let no_port = HEAD_OPEN.replacen("host_port=5000\n", "", 1);
+    let no_port = PublicEgressPolicy::parse(seal(&no_port, &HOST_DENY).as_bytes()).unwrap();
+    assert_eq!(no_port.host_port(), None);
+
+    for port in [1024, 8080, 49151, 49216, 65535] {
+        let head = HEAD_OPEN.replacen("5000", &port.to_string(), 1);
+        let parsed = PublicEgressPolicy::parse(seal(&head, &HOST_DENY).as_bytes()).unwrap();
+        assert_eq!(parsed.host_port(), Some(port));
+        assert!(host_port_enrollable(port));
+    }
+    for port in [1, 80, 1023, ORIGIN_PORT_FIRST, 49180, ORIGIN_PORT_LAST] {
+        assert!(!host_port_enrollable(port), "{port}");
+    }
+
+    use EgressRefusal::*;
+    let head = |replace: &str, with: &str| HEAD_OPEN.replacen(replace, with, 1);
+    let cases: Vec<(String, EgressRefusal, &str)> = vec![
+        (
+            seal(&head("mode=open\n", ""), &HOST_DENY),
+            PolicyMalformed,
+            "no mode",
+        ),
+        (
+            seal(&head("mode=open", "mode=OPEN"), &HOST_DENY),
+            PolicyMalformed,
+            "mode case",
+        ),
+        (
+            seal(&head("mode=open", "mode=lan"), &HOST_DENY),
+            PolicyMalformed,
+            "unknown mode",
+        ),
+        (
+            seal(&head("mode=open", "mode= open"), &HOST_DENY),
+            PolicyMalformed,
+            "spaced mode",
+        ),
+        (
+            seal(
+                &head(
+                    "mode=open\ninterface_index=12\n",
+                    "interface_index=12\nmode=open\n",
+                ),
+                &HOST_DENY,
+            ),
+            PolicyMalformed,
+            "mode out of order",
+        ),
+        (
+            seal(&head("host_port=5000", "host_port=0"), &HOST_DENY),
+            PolicyMalformed,
+            "port 0",
+        ),
+        (
+            seal(&head("host_port=5000", "host_port=1023"), &HOST_DENY),
+            PolicyMalformed,
+            "privileged port",
+        ),
+        (
+            seal(&head("host_port=5000", "host_port=49152"), &HOST_DENY),
+            PolicyMalformed,
+            "first forward port",
+        ),
+        (
+            seal(&head("host_port=5000", "host_port=49215"), &HOST_DENY),
+            PolicyMalformed,
+            "last forward port",
+        ),
+        (
+            seal(&head("host_port=5000", "host_port=05000"), &HOST_DENY),
+            PolicyMalformed,
+            "leading zero",
+        ),
+        (
+            seal(&head("host_port=5000", "host_port=65536"), &HOST_DENY),
+            PolicyMalformed,
+            "overflow",
+        ),
+        (
+            seal(&head("host_port=5000", "host_port=+5000"), &HOST_DENY),
+            PolicyMalformed,
+            "sign",
+        ),
+        (
+            seal(
+                &head("host_port=5000\n", "host_port=5000\nhost_port=5001\n"),
+                &HOST_DENY,
+            ),
+            PolicyMalformed,
+            "two host ports",
+        ),
+        (
+            seal(
+                &head("host_port=5000\n", "deny=192.168.1.20/32\nhost_port=5000\n"),
+                &["45.12.9.7/32"],
+            ),
+            PolicyMalformed,
+            "host port after an inventory line",
+        ),
+        (
+            seal(HEAD_OPEN, &["45.12.9.7/32"]),
+            PolicyIncomplete,
+            "open policy without the host source",
+        ),
+        (
+            seal(
+                &head("mode=open", "mode=public_only")
+                    .replacen("source=192.168.1.20", "source=45.12.8.20", 1)
+                    .replacen("gateway=192.168.1.1", "gateway=45.12.8.1", 1),
+                &["45.12.8.20/32"],
+            ),
+            PolicyIncomplete,
+            "public-only v2 policy without the router",
+        ),
+    ];
+    for (text, refusal, label) in cases {
+        assert_eq!(
+            PublicEgressPolicy::parse(text.as_bytes()),
+            Err(refusal),
+            "{label}"
+        );
+    }
+}
+
+fn udp(address: Ipv4Addr, port: u16) -> GuestFlow {
+    GuestFlow {
+        transport: Transport::Udp,
+        destination: SocketAddrV4::new(address, port),
+    }
+}
+
+#[test]
+fn open_mode_reaches_public_and_lan_but_the_host_only_at_the_enrolled_port() {
+    let policy = open_policy();
+    let route = route();
+    // An on-link LAN destination: same uplink and source, no default route.
+    let on_link = RouteObservation {
+        default_route: false,
+        gateway: Ipv4Addr::new(192, 168, 1, 30),
+        ..route
+    };
+    let identity = Some;
+    let lan = [
+        Ipv4Addr::new(192, 168, 1, 30),
+        GATEWAY,
+        Ipv4Addr::new(10, 1, 2, 3),
+        Ipv4Addr::new(172, 16, 0, 5),
+        Ipv4Addr::new(100, 64, 0, 1),
+        Ipv4Addr::new(198, 18, 0, 1),
+    ];
+    for address in lan {
+        for flow in [tcp(address, 445), udp(address, 53)] {
+            assert_eq!(
+                policy.admit_flow(flow, identity, Some(&on_link)),
+                Ok(flow.destination),
+                "{address}"
+            );
+        }
+    }
+    assert_eq!(
+        policy.admit_flow(tcp(PUBLIC, 443), identity, Some(&route)),
+        Ok(SocketAddrV4::new(PUBLIC, 443))
+    );
+
+    // The compiled host-only table, independently restated.
+    let expected = [
+        "0.0.0.0/8",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "255.255.255.255/32",
+    ];
+    assert_eq!(OPEN_FROZEN_DENY.map(|cidr| cidr.to_string()), expected);
+    assert_eq!(EgressMode::Open.frozen_deny(), OPEN_FROZEN_DENY.as_slice());
+    assert_eq!(EgressMode::PublicOnly.frozen_deny(), FROZEN_DENY.as_slice());
+    for address in [
+        SOURCE,
+        Ipv4Addr::new(45, 12, 9, 7),
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::new(127, 8, 0, 1),
+        Ipv4Addr::new(169, 254, 1, 1),
+        Ipv4Addr::new(224, 0, 0, 251),
+        Ipv4Addr::BROADCAST,
+    ] {
+        assert_eq!(
+            policy.admit_flow(tcp(address, 5000), identity, Some(&on_link)),
+            Err(FlowRefusal::Denied),
+            "{address}"
+        );
+        assert_eq!(
+            policy.admit_flow(tcp(PUBLIC, 443), |_| Some(address), Some(&route)),
+            Err(FlowRefusal::DeniedAfterTranslation),
+            "{address}"
+        );
+    }
+
+    // The host alias admits TCP to exactly the enrolled port, only when slirp
+    // translates it to host loopback, and needs no uplink route.
+    let loopback = |_| Some(Ipv4Addr::LOCALHOST);
+    assert_eq!(
+        policy.admit_flow(tcp(HOST_ALIAS, 5000), loopback, None),
+        Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5000))
+    );
+    assert_eq!(
+        policy.admit_flow(tcp(HOST_ALIAS, 5000), |_| Some(SOURCE), Some(&route)),
+        Err(FlowRefusal::DeniedAfterTranslation)
+    );
+    assert_eq!(
+        policy.admit_flow(tcp(HOST_ALIAS, 5000), |_| Some(PUBLIC), Some(&route)),
+        Err(FlowRefusal::DeniedAfterTranslation)
+    );
+    assert_eq!(
+        policy.admit_flow(tcp(HOST_ALIAS, 5000), |_| None, None),
+        Err(FlowRefusal::Untranslatable)
+    );
+    for flow in [
+        tcp(HOST_ALIAS, 5001),
+        tcp(HOST_ALIAS, 443),
+        tcp(HOST_ALIAS, ORIGIN_PORT_FIRST),
+        udp(HOST_ALIAS, 5000),
+        tcp(Ipv4Addr::new(10, 0, 2, 3), 5000),
+        udp(Ipv4Addr::new(10, 0, 2, 3), 53),
+        tcp(Ipv4Addr::new(10, 0, 2, 15), 5000),
+    ] {
+        assert_eq!(
+            policy.admit_flow(flow, loopback, Some(&route)),
+            Err(FlowRefusal::Synthetic),
+            "{flow:?}"
+        );
+    }
+    assert_eq!(
+        policy.admit_flow(
+            GuestFlow {
+                transport: Transport::Icmp,
+                destination: SocketAddrV4::new(HOST_ALIAS, 5000),
+            },
+            loopback,
+            None,
+        ),
+        Err(FlowRefusal::Transport)
+    );
+
+    // LAN traffic still leaves through the enrolled uplink and source only.
+    let vpn = RouteObservation {
+        interface_index: 31,
+        interface_luid: LUID + 1,
+        ..on_link
+    };
+    let spoofed = RouteObservation {
+        source: Ipv4Addr::new(192, 168, 1, 21),
+        ..on_link
+    };
+    for drift in [vpn, spoofed] {
+        assert_eq!(
+            policy.admit_flow(tcp(Ipv4Addr::new(10, 1, 2, 3), 445), identity, Some(&drift)),
+            Err(FlowRefusal::RouteMismatch)
+        );
+    }
+    assert_eq!(
+        policy.admit_flow(tcp(Ipv4Addr::new(10, 1, 2, 3), 445), identity, None),
+        Err(FlowRefusal::RouteUnknown)
+    );
+    // Admission itself still requires the qualified default uplink route.
+    assert_eq!(policy.verify_route(Some(&route)), Ok(()));
+    assert_eq!(
+        policy.verify_route(Some(&on_link)),
+        Err(EgressRefusal::RouteMismatch)
+    );
+}
+
+#[test]
+fn lockdown_and_v1_policies_keep_the_lan_and_host_closed() {
+    let route = route();
+    let loopback = |_| Some(Ipv4Addr::LOCALHOST);
+    // A v2 public-only policy keeps the ADR 0064 matcher and may still
+    // enroll the one host port.
+    let locked = HEAD_OPEN.replacen("mode=open", "mode=public_only", 1);
+    let locked = PublicEgressPolicy::parse(seal(&locked, &SITE).as_bytes()).unwrap();
+    for policy in [&locked, &policy()] {
+        for address in [
+            GATEWAY,
+            Ipv4Addr::new(192, 168, 1, 30),
+            Ipv4Addr::new(10, 1, 2, 3),
+        ] {
+            assert_eq!(
+                policy.admit_flow(tcp(address, 445), Some, Some(&route)),
+                Err(FlowRefusal::Denied),
+                "{address}"
+            );
+        }
+        let on_link = RouteObservation {
+            default_route: false,
+            ..route
+        };
+        assert_eq!(
+            policy.admit_flow(tcp(PUBLIC, 443), Some, Some(&on_link)),
+            Err(FlowRefusal::RouteMismatch)
+        );
+    }
+    assert_eq!(
+        locked.admit_flow(tcp(HOST_ALIAS, 5000), loopback, None),
+        Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5000))
+    );
+    assert_eq!(
+        policy().admit_flow(tcp(HOST_ALIAS, 5000), loopback, None),
+        Err(FlowRefusal::Synthetic),
+        "a v1 policy enrolls no host port"
+    );
+}
+
+#[test]
+fn the_profile_selects_open_egress_unless_locked_down() {
+    let mut value = profile();
+    value["public_egress"] = egress_section();
+    assert_eq!(
+        parse(&value).unwrap().public_egress_mode(),
+        Some(EgressMode::Open)
+    );
+    value["public_egress"]["mode"] = json!("open");
+    assert_eq!(
+        parse(&value).unwrap().public_egress_mode(),
+        Some(EgressMode::Open)
+    );
+    value["public_egress"]["mode"] = json!("public_only");
+    assert_eq!(
+        parse(&value).unwrap().public_egress_mode(),
+        Some(EgressMode::PublicOnly)
+    );
+    for bad in [
+        json!("lan"),
+        json!("Open"),
+        json!(""),
+        json!(null),
+        json!(1),
+    ] {
+        value["public_egress"]["mode"] = bad.clone();
+        assert!(parse(&value).is_err(), "{bad}");
+    }
+    assert_eq!(parse(&profile()).unwrap().public_egress_mode(), None);
 }

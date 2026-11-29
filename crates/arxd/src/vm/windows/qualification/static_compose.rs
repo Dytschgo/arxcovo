@@ -13,7 +13,9 @@ use super::*;
 use crate::vm::{
     Id,
     paths::Artifact,
-    public_egress::{MAX_POLICY_BYTES, PublicEgressPolicy, RouteObservation},
+    public_egress::{
+        MAX_POLICY_BYTES, PublicEgressPolicy, RouteObservation, public_only_qualification,
+    },
     qualification_record::{
         DockerDependencies, DockerFresh, DockerRecipe, DockerSelection, Hash, HostDependency,
         VerifiedDockerEvidence, digest,
@@ -799,6 +801,7 @@ impl<'a> HeldDockerInputs<'a> {
         )?;
         let parsed_policy = PublicEgressPolicy::parse(&held_bytes(&policy, MAX_POLICY_BYTES)?)?;
         let binary = config.public_egress_binary().ok_or(REFUSAL)?.qualify()?;
+        public_only_qualification(config.public_egress_mode(), &parsed_policy, binary)?;
         if [enrollment.stock_bundle, enrollment.patched_bundle]
             .into_iter()
             .any(|bundle| {
