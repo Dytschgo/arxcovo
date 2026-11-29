@@ -202,8 +202,8 @@ pub fn set_password(dir: &Path) -> Result<()> {
             .context("Could not restore the console input mode.")?;
         #[cfg(windows)]
         if password.as_ref().is_err_and(windows_console::cancelled) {
-            // Some console hosts abort the pending read on Ctrl+C but never
-            // deliver CTRL_C_EVENT. Exit as the default handler would, after
+            // A pending read can be aborted on Ctrl+C without CTRL_C_EVENT
+            // being delivered. Exit as the default handler would, after
             // the input mode is restored and before any password is saved.
             std::process::exit(windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT);
         }
@@ -416,6 +416,7 @@ use windows_console::{Echo, no_echo};
 mod windows_console {
     use std::{
         io::{self, BufRead, Read},
+        os::windows::io::AsRawHandle,
         sync::Mutex,
     };
     use windows_sys::Win32::{
@@ -456,10 +457,11 @@ mod windows_console {
     /// Reads hidden console input with `ReadConsoleW` and yields UTF-8.
     ///
     /// Rust's stdin silently repeats a `ReadConsoleW` that Ctrl+C aborted
-    /// and relies on the Ctrl handler to end the process. Some console hosts
-    /// (Windows build 26300 pseudoconsoles) abort the read but never deliver
-    /// `CTRL_C_EVENT`, so that loop blocks forever. This reader reports the
-    /// abort as cancellation instead. Decoded bytes are zeroized on drop.
+    /// and relies on the Ctrl handler to end the process. If the read is
+    /// aborted but `CTRL_C_EVENT` never arrives, that loop blocks forever.
+    /// This reader reports the abort as cancellation instead. (A process
+    /// that inherited Ctrl+C as ignored sees neither; `no_echo` restores
+    /// normal Ctrl+C processing for that.) Decoded bytes are zeroized on drop.
     pub(super) struct Input<S = Console> {
         source: S,
         units: Zeroizing<Vec<u16>>,
@@ -537,9 +539,9 @@ mod windows_console {
 
     impl Input {
         pub(super) fn new() -> Self {
-            // SAFETY: stdin is borrowed from the process; the caller has
-            // checked that it is a console.
-            Self::with(Console(unsafe { GetStdHandle(STD_INPUT_HANDLE) }))
+            // Borrows the process's stdin; the caller has checked that it is
+            // a console.
+            Self::with(Console(io::stdin().as_raw_handle()))
         }
     }
 
@@ -644,14 +646,63 @@ mod windows_console {
             && let Ok(saved) = SAVED_MODE.lock()
             && let Some(original) = *saved
         {
+            // Discard unread input before echo comes back. Keys queued
+            // before the main thread's next ReadConsoleW would otherwise be
+            // echoed by that read, or be left for the parent shell to read.
+            // The console serializes these calls with the read, so it either
+            // took those keys while echo was still off or finds none left.
             // SAFETY: the CLI leaves its borrowed stdin handle in place.
-            unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), original) };
+            unsafe {
+                let handle = GetStdHandle(STD_INPUT_HANDLE);
+                FlushConsoleInputBuffer(handle);
+                SetConsoleMode(handle, original);
+            }
         }
         // Continue dispatch so the default cancellation behavior still runs.
         0
     }
 
+    // Lock order: the Ctrl handler list is never changed while SAVED_MODE is
+    // held. Windows runs a Ctrl handler with the handler list locked, so
+    // SetConsoleCtrlHandler waits for a running handler, and
+    // restore_on_interrupt itself waits for SAVED_MODE. A Ctrl+C that both
+    // aborts the read and raises CTRL_C_EVENT would otherwise deadlock the
+    // main thread's restore against the handler.
+
+    /// Registers (`add`) or removes `restore_on_interrupt`.
+    ///
+    /// A process started with Ctrl+C ignored (CREATE_NEW_PROCESS_GROUP, or a
+    /// launcher that called SetConsoleCtrlHandler(NULL, TRUE), which children
+    /// inherit) gets neither CTRL_C_EVENT nor an aborted read, so the hidden
+    /// prompt would never end. Ctrl+C cancels this prompt, so registering
+    /// first restores normal Ctrl+C processing. It stays on afterwards: the
+    /// saved password is written to a temporary file and renamed into place.
+    fn change_handler(add: bool) -> io::Result<()> {
+        // SAFETY: changes this process's handler list to or from a static
+        // handler; callers hold no SAVED_MODE guard (see the lock order).
+        let changed = unsafe {
+            (!add || SetConsoleCtrlHandler(None, 0) != 0)
+                && SetConsoleCtrlHandler(Some(restore_on_interrupt), i32::from(add)) != 0
+        };
+        if changed {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     pub(super) fn no_echo() -> io::Result<Echo> {
+        change_handler(true)?;
+        let hidden = hide_echo();
+        if hidden.is_err() {
+            let _ = change_handler(false);
+        }
+        hidden
+    }
+
+    /// Clears echo and saves the mode to restore. Until the mode is saved,
+    /// the registered handler leaves the console alone.
+    fn hide_echo() -> io::Result<Echo> {
         let mut saved = SAVED_MODE
             .lock()
             .map_err(|_| io::Error::other("console mode lock poisoned"))?;
@@ -663,16 +714,12 @@ mod windows_console {
         unsafe {
             let handle = GetStdHandle(STD_INPUT_HANDLE);
             let mut original = 0;
-            if GetConsoleMode(handle, &mut original) == 0
-                || SetConsoleCtrlHandler(Some(restore_on_interrupt), 1) == 0
-            {
+            if GetConsoleMode(handle, &mut original) == 0 {
                 return Err(io::Error::last_os_error());
             }
             let (hidden, restore) = prompt_modes(original);
             if SetConsoleMode(handle, hidden) == 0 {
-                let error = io::Error::last_os_error();
-                SetConsoleCtrlHandler(Some(restore_on_interrupt), 0);
-                return Err(error);
+                return Err(io::Error::last_os_error());
             }
             *saved = Some(restore);
             Ok(Echo(Some(handle)))
@@ -681,21 +728,37 @@ mod windows_console {
 
     impl Echo {
         pub(super) fn restore(&mut self) -> io::Result<()> {
-            if let Some(handle) = self.0 {
+            self.restore_with(
+                // SAFETY: the saved stdin handle is still borrowed from the process.
+                |handle, mode| unsafe { SetConsoleMode(handle, mode) != 0 },
+                || {
+                    let _ = change_handler(false);
+                },
+            )
+        }
+
+        /// Applies the saved mode once, then calls `remove` after releasing
+        /// SAVED_MODE (see the lock order above).
+        fn restore_with(
+            &mut self,
+            set_mode: impl FnOnce(HANDLE, u32) -> bool,
+            remove: impl FnOnce(),
+        ) -> io::Result<()> {
+            let Some(handle) = self.0 else {
+                return Ok(());
+            };
+            {
                 let mut saved = SAVED_MODE
                     .lock()
                     .map_err(|_| io::Error::other("console mode lock poisoned"))?;
                 let original = saved.ok_or_else(|| io::Error::other("missing console mode"))?;
-                // SAFETY: the saved stdin handle is still borrowed from the process.
-                unsafe {
-                    if SetConsoleMode(handle, original) == 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    *saved = None;
-                    self.0 = None;
-                    SetConsoleCtrlHandler(Some(restore_on_interrupt), 0);
+                if !set_mode(handle, original) {
+                    return Err(io::Error::last_os_error());
                 }
+                *saved = None;
             }
+            self.0 = None;
+            remove();
             Ok(())
         }
     }
@@ -846,6 +909,39 @@ mod windows_console {
         assert!(cancelled(&error));
         let other = anyhow::Error::new(io::Error::other("closed")).context("outer");
         assert!(!cancelled(&other));
+    }
+
+    #[test]
+    fn restore_releases_the_saved_mode_before_removing_the_handler() {
+        *SAVED_MODE.lock().unwrap() = Some(ENABLE_ECHO_INPUT);
+        let mut echo = Echo(Some(std::ptr::null_mut()));
+        let mut applied = None;
+        let mut removed = false;
+        echo.restore_with(
+            |_, mode| {
+                applied = Some(mode);
+                true
+            },
+            || {
+                // A running Ctrl handler waits for SAVED_MODE, and removing
+                // a handler waits for the running one: holding the lock here
+                // would deadlock against a concurrent Ctrl+C.
+                assert!(
+                    SAVED_MODE.try_lock().is_ok(),
+                    "handler removed while SAVED_MODE is held"
+                );
+                removed = true;
+            },
+        )
+        .unwrap();
+        assert_eq!(applied, Some(ENABLE_ECHO_INPUT));
+        assert!(removed);
+        assert_eq!(*SAVED_MODE.lock().unwrap(), None);
+        echo.restore_with(
+            |_, _| panic!("mode applied twice"),
+            || panic!("handler removed twice"),
+        )
+        .unwrap();
     }
 
     #[test]
