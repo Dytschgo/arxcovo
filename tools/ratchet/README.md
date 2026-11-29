@@ -11,19 +11,24 @@ red time.
 ## Collection rules
 
 - **Main push CI wall time.** Query `ci.yml` runs on `main` via `gh api`,
-  anchored to the main checkout's run. Use the latest 20 completed first
-  attempts at or before the cutoff, including failed attempts. Each duration
+  anchored to the main checkout's run. Use the latest 20 successful first
+  attempts at or before the cutoff. Both percentiles share the run IDs
+  recorded on the p50 row. Each duration
   is `updated_at − run_started_at` in seconds, the same wall-time fields the
   CI budget tool uses before queue credit. p50 and p90 use nearest rank
   (sort the sample and select rank `ceil(n × percentile)`).
 - **Main red time.** Sum minutes in the seven days ending at the cutoff.
   Use the highest-numbered completed main push workflow run observed at each
-  point, including reruns of that run. A non-success conclusion starts or
-  continues red time, and a success ends it. A pending run leaves the
-  previous result in effect. A late result for an older push cannot override a
-  newer completed push. Use a completed result before the window to seed
-  its initial state. Collection fails when history cannot establish that state
-  or supply the full wall-time sample.
+  point, including reruns of that run. A product failure starts or continues
+  red time, and a success ends it. An attempt with a job cancelled before
+  any steps ran is ignored when its other jobs show only cancellations,
+  successes, skips, or the dependent `verify` gate failure. A separate
+  failing step, timeout, or other failure still counts. Ignored run/attempt
+  pairs are recorded on the red-time row. Pending and ignored attempts
+  leave the previous result in effect. A late result for an older push
+  cannot override a newer completed push. Use an eligible completed result
+  before the window to seed its initial state. Collection fails when history
+  cannot establish that state or supply the full wall-time sample.
 - **Known issues.** Read top-level unordered list items under the exact
   `## Known issues / later release` heading in `docs/ROADMAP.md` until the
   next level-one or level-two heading. Nested list items, continuations, and
@@ -72,9 +77,10 @@ $cutoff = (Get-Date -AsUTC -Format 'yyyy-MM-ddTHH:mm:ssZ')
 python -B tools/ratchet/ratchet.py collect --as-of $cutoff > "$taskRoot/baseline.json"
 ```
 
-The collector invokes `gh api "repos/Dytschgo/arxcovo/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page=N"`
-and `gh api repos/Dytschgo/arxcovo/actions/runs/ID/attempts/N` for earlier
-attempts. The Rust commands also include the SQLite loader preflight
+The collector invokes `gh api "repos/Dytschgo/arxcovo/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page=N"`,
+`gh api repos/Dytschgo/arxcovo/actions/runs/ID/attempts/N` for earlier
+attempts, and the attempt-specific `/jobs` endpoint for failures and
+cancellations. The Rust commands also include the SQLite loader preflight
 (`python -I -B scripts/check-bound-sqlite.py --check-loader-env`) and
 `cargo clippy --workspace --all-targets --locked --message-format=json -- --cap-lints warn -W clippy::pedantic`.
 
@@ -89,15 +95,26 @@ comparing scores across candidates.
 ```powershell
 python -I -B -m unittest discover -s tools/ratchet
 python -B tools/ratchet/ratchet.py fitness REFERENCE.json CANDIDATE.json
-python -B tools/ratchet/ratchet.py check --baseline REFERENCE.json
+python -B tools/ratchet/ratchet.py collect-static --root BASE_CHECKOUT > BASE.json
+python -B tools/ratchet/ratchet.py check --root HEAD_CHECKOUT --baseline BASE.json --base-sha FULL_BASE_SHA
 ```
 
-The separate advisory `ratchet` job checks the static metrics against the
-PR base branch's scoreboard. The initial PR supplies the bootstrap baseline.
-A regression strictly larger than the baseline band fails the job. Each
-merged improvement moves the baseline forward through a reviewed follow-up
-PR against main. Update a metric's value and measurement provenance only
-when a fresh result improves in its preferred direction. Keep the prior
-value and provenance when a result is flat or worse, including regressions
-inside the band. This preserves the ratchet even when an advisory check
-allows a small regression or a PR changes the scoreboard file.
+Run both static commands from the base checkout to use one collector
+version. A regression strictly larger than the base collector's noise band
+fails the advisory job. The main push workflow publishes an exact-SHA static
+snapshot. If a PR has no available snapshot from a successful main push for
+its base SHA, the base job measures that checkout and supplies the result as
+an artifact in the same workflow run. The PR job uses a separate base
+checkout for the Python collectors and requires all four artifact rows to
+match the event base SHA. Windows dependency caching helps the Clippy runs
+while leaving workspace crates to be measured on each side.
+
+The workflow runs on `pull_request` with read-only permissions and flags
+changes under `tools/ratchet` or to the ratchet workflow in the job summary.
+Workflow edits still need independent review. Clippy compiles candidate
+code, including build scripts, on a disposable runner. The result is
+advisory and assumes an honest build and workflow.
+
+`metrics/baseline.json` is the fixed fitness reference. Record improvements
+to it in reviewed follow-up changes so the reference and its measurement
+provenance stay reproducible.
