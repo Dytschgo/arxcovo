@@ -77,7 +77,7 @@ struct Injected {
     failure: Option<&'static str>,
     dashboard: Option<DashboardFixture>,
 }
-/// ADR 0085 profile inputs: a loopback address, a UI tree and private state.
+/// ADR 0086 profile inputs: a loopback address, a UI tree and private state.
 struct DashboardFixture {
     listen: std::net::SocketAddr,
     dist: PathBuf,

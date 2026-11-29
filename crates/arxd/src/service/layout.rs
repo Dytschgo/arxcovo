@@ -148,13 +148,13 @@ impl Layout {
     pub fn private_dirs(&self) -> &[PathBuf] {
         &self.private_dirs
     }
-    /// ADR 0085: the dashboard UI tree, installed beside the service binary
+    /// ADR 0086: the dashboard UI tree, installed beside the service binary
     /// under the same integrity policy. It is never configurable.
     #[must_use]
     pub fn dashboard_dist(&self) -> PathBuf {
         self.binary.with_file_name("dashboard")
     }
-    /// ADR 0085: the service-owned dashboard credential state (password
+    /// ADR 0086: the service-owned dashboard credential state (password
     /// record and lock), a private directory inside the service state.
     #[must_use]
     pub fn dashboard_state(&self) -> PathBuf {

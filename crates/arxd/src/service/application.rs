@@ -19,7 +19,7 @@ use std::{
     },
 };
 
-/// ADR 0085 dashboard profile inputs: the fixed UI tree and the service-owned
+/// ADR 0086 dashboard profile inputs: the fixed UI tree and the service-owned
 /// credential state, with the observation handles that pin both.
 pub(crate) struct DashboardPaths {
     pub(crate) dist: PathBuf,
@@ -159,7 +159,7 @@ pub(crate) struct ServiceApplication<H = Native> {
     activity: Option<Arc<Activity>>,
     listener: Option<Listener>,
     serving: Option<tokio::task::JoinHandle<Result<(), ExitCode>>>,
-    /// ADR 0085: the bound dashboard listener and router, until `serve`.
+    /// ADR 0086: the bound dashboard listener and router, until `serve`.
     dashboard: Option<(crate::dashboard::Listener, axum::Router)>,
     dashboard_pins: Vec<native::Observed>,
     dashboard_serving: Option<tokio::task::JoinHandle<Result<(), ExitCode>>>,
@@ -228,7 +228,7 @@ impl<H: Hooks> ServiceApplication<H> {
             })
             .await
     }
-    /// ADR 0085: bind the loopback dashboard and build its router before
+    /// ADR 0086: bind the loopback dashboard and build its router before
     /// readiness. Owner execution stays unavailable: no executor reaches the
     /// router, so owner command streams refuse.
     async fn bind_dashboard(&mut self, listen: SocketAddr) -> Result<(), ExitCode> {

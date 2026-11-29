@@ -102,7 +102,7 @@ pub fn observe_layout(layout: &Layout) -> Result<Vec<Observed>, Error> {
     Ok(result)
 }
 
-/// ADR 0085: observe the dashboard profile's fixed UI tree (binary integrity)
+/// ADR 0086: observe the dashboard profile's fixed UI tree (binary integrity)
 /// and its service-owned credential state (private directory). The returned
 /// handles stay held while the dashboard serves.
 ///

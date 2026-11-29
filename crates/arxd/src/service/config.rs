@@ -69,7 +69,7 @@ pub(super) struct ServiceLaunch {
     pub(super) daemon_gid: u32,
 }
 
-/// ADR 0085: the dashboard-capable Windows service profile. Only the loopback
+/// ADR 0086: the dashboard-capable Windows service profile. Only the loopback
 /// listen address is configurable. The UI tree and the credential state are
 /// fixed paths in the protected layout, so neither appears here.
 #[derive(Clone, Serialize, Deserialize)]
@@ -322,7 +322,7 @@ impl ServiceConfig {
         if w.cluster.is_some() && self.platform != Platform::Linux {
             return Err(Error::Config);
         }
-        // ADR 0085: only the Windows service hosts the dashboard, and only on
+        // ADR 0086: only the Windows service hosts the dashboard, and only on
         // a fixed loopback port. Checked before any account observation.
         if let Some(dashboard) = &w.dashboard
             && (self.platform != Platform::Windows
@@ -436,7 +436,7 @@ impl ServiceConfig {
         self.wire.cluster.as_ref()
     }
 
-    /// ADR 0085: the loopback dashboard address, when the profile is enabled.
+    /// ADR 0086: the loopback dashboard address, when the profile is enabled.
     #[must_use]
     pub fn dashboard_listen(&self) -> Option<std::net::SocketAddr> {
         self.wire

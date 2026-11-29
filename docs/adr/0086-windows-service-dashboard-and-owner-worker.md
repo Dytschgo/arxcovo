@@ -1,4 +1,4 @@
-# ADR 0085: Windows service dashboard and verified owner worker
+# ADR 0086: Windows service dashboard and verified owner worker
 
 Status: Accepted for implementation (owner approval of G2 option B in [ADR 0084](0084-owner-gate-decisions-2026-11-29.md)). Each PR below still needs its own independent review. Every logged-off path is **unverified on real hardware**. Testing while the owner is logged on is the owner's stated bar.
 
