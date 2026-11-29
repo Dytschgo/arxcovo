@@ -301,10 +301,18 @@ class BudgetTests(unittest.TestCase):
     def test_anchor_cases(self):
         now = 1_800_000_000
         for raw in (None, "", "0", "abc", "012", "1.5", "-5", " 1", "1\n", "\u0661\u0662",
-                    "123456789012", str(now + 1)):
+                    "123456789012"):
             with self.subTest(raw=raw), self.assertRaises(w.Guard) as g:
                 w.check_anchor(raw, now)
-            self.assertEqual(g.exception.reason, "anchor")
+            self.assertEqual(g.exception.reason,
+                             "anchor-missing" if raw is None else "anchor-malformed")
+        with self.assertRaises(w.Guard) as future:
+            w.check_anchor(str(now + w.ANCHOR_FUTURE_SKEW_S + 1), now)
+        self.assertEqual(future.exception.reason, "anchor-future")
+        self.assertEqual(w.check_anchor(str(now + 1), now), 0)
+        for skew in range(w.ANCHOR_FUTURE_SKEW_S + 1):
+            with self.subTest(skew=skew):
+                self.assertEqual(w.check_anchor(str(now + skew), now), 0)
         self.assertEqual(w.check_anchor(str(now), now), 0)
         self.assertEqual(w.check_anchor(str(now - 720), now), 720)
         self.assertEqual(w.check_anchor(str(now - 721), now), 721)
@@ -326,7 +334,7 @@ class BudgetTests(unittest.TestCase):
     def test_missing_anchor_gates(self):
         h = Harness()
         del h.env["ARX_DIAG_T0"]
-        self.assertEqual(h.run(), (1, [h.lines[0], "ARXDIAG v1 guard reason=anchor"]))
+        self.assertEqual(h.run(), (1, [h.lines[0], "ARXDIAG v1 guard reason=anchor-missing"]))
         self.assertEqual(h.field("e_s"), "-")
 
     def test_anchor_past_cap_skips_budget_without_diagnostic_work(self):
@@ -344,8 +352,8 @@ class BudgetTests(unittest.TestCase):
 
     def test_negative_age_still_guards(self):
         h = Harness()
-        h.env["ARX_DIAG_T0"] = str(int(h.clock.time()) + 1)
-        self.assertEqual(h.run(), (1, [h.lines[0], "ARXDIAG v1 guard reason=anchor"]))
+        h.env["ARX_DIAG_T0"] = str(int(h.clock.time()) + w.ANCHOR_FUTURE_SKEW_S + 1)
+        self.assertEqual(h.run(), (1, [h.lines[0], "ARXDIAG v1 guard reason=anchor-future age_s=-6"]))
         self.assertEqual(h.field("e_s"), "-")
         self.assertEqual(h.log, [])
 
@@ -512,7 +520,9 @@ class BudgetTests(unittest.TestCase):
                 code, lines = h.run()
                 self.assertEqual(seen["n"], 1)
                 self.assertEqual(code, 1)
-                self.assertEqual(lines[-1], "ARXDIAG v1 guard reason=anchor")
+                expected = {"missing": "anchor-missing", "malformed": "anchor-malformed",
+                            "zero": "anchor-malformed", "future": "anchor-future age_s=-10"}[name]
+                self.assertEqual(lines[-1], "ARXDIAG v1 guard reason=" + expected)
                 self.assertEqual(h.log, [])
 
     def test_validation_time_consumes_admit_budget(self):

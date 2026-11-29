@@ -42,6 +42,7 @@ GUARD_SOURCE_CAP = 64 * 1024
 # Conservative, measured admission (not a guarantee): E = now - T0 + 15 s, and
 # E + 90 s step + 30 s post steps must fit the unchanged 720 s job cap.
 ANCHOR_PRE_S = 15
+ANCHOR_FUTURE_SKEW_S = 5  # PowerShell and Python whole-second clocks can differ at a boundary.
 POST_S = 30
 CAP_S = 720
 ADMIT_E_MAX = CAP_S - int(STEP_S) - POST_S  # 600
@@ -75,7 +76,8 @@ CHILD_NO_GO, CHILD_WATCHDOG, CHILD_ARGS, CHILD_SPAWN, CHILD_RANGE = 2, 3, 6, 7, 
 
 OUTCOMES = ("all_pass", "diag_fail", "diag_unparsed", "diag_incomplete",
             "skipped_budget", "skipped_event", "cancelled", "guard")
-GUARDS = ("anchor", "platform", "reparse", "job", "spawn", "cleanup", "list_exit",
+GUARDS = ("anchor", "anchor-missing", "anchor-malformed", "anchor-future",
+          "platform", "reparse", "job", "spawn", "cleanup", "list_exit",
           "list_parse", "inventory", "deadline_list", "nextest_exit", "junit_missing",
           "junit_type", "junit_inventory", "deadline", "internal")
 KINDS = ("pass", "fail", "abort", "timeout", "leak", "exec_fail", "not_run")
@@ -93,11 +95,12 @@ STEP_BYTES = 72 * 1024
 class Guard(Exception):
     """Selection, ownership or wrapper-integrity failure: exit 1."""
 
-    def __init__(self, reason):
+    def __init__(self, reason, detail=None):
         if reason not in GUARDS:
             reason = "internal"
         super().__init__(reason)
         self.reason = reason
+        self.detail = detail
 
 
 def cargo_argv(phase):
@@ -123,11 +126,15 @@ def check_anchor(raw, now):
     are misconfiguration and gate. Age past CAP_S is a slow runner: return
     it so admission records skipped_budget instead of failing the job.
     """
+    if raw is None:
+        raise Guard("anchor-missing")
     if not isinstance(raw, str) or not re.fullmatch(r"[1-9][0-9]{0,10}", raw, re.ASCII):
-        raise Guard("anchor")
+        raise Guard("anchor-malformed")
     age = int(now) - int(raw)
     if age < 0:
-        raise Guard("anchor")
+        if age < -ANCHOR_FUTURE_SKEW_S:
+            raise Guard("anchor-future", "age_s=" + str(age))
+        return 0
     return age
 
 
@@ -581,6 +588,7 @@ class Report:
     e_s: object = None
     tests: list = field(default_factory=list)
     guard: object = None
+    guard_detail: object = None
 
 
 def _u(v, mx):
@@ -617,7 +625,8 @@ def render(rep):
             if t.rejects:
                 lines.append(LINE_PREFIX + "reject id=%s n=%s" % (t.id, _u(t.rejects, U16)))
     if rep.guard is not None:
-        lines.append(LINE_PREFIX + "guard reason=" + _enum(rep.guard, GUARDS))
+        detail = " " + rep.guard_detail if rep.guard_detail else ""
+        lines.append(LINE_PREFIX + "guard reason=" + _enum(rep.guard, GUARDS) + detail)
     total = sum(len(x) + 1 for x in lines)
     if (len(lines) > STEP_LINES or total > STEP_BYTES
             or any(not x.isascii() or "\n" in x or "\r" in x for x in lines)):
@@ -1115,7 +1124,7 @@ def run(ctx, start=None):
             sample(ctx, rep, start)
             check_deadline(ctx.clock, start + STEP_S)
         except Guard as g:
-            rep.outcome, rep.guard = "guard", g.reason
+            rep.outcome, rep.guard, rep.guard_detail = "guard", g.reason, g.detail
             rep.tests = []
         rep.wall_ms = _ms(start, ctx.clock.monotonic())
         lines = render(rep)

@@ -1,0 +1,1 @@
+{"date":"2026-11-29","lane":"B","pr":null,"idea":"tolerate bounded anchor clock skew in Windows diag sample","metric":"flake_signatures_active","before":22,"after":21,"kept":true,"notes":"Windows diagnostic anchor failed then passed in main run 45539150082 and PR run 45534620306; inventory count of active unquarantined signatures visible before change: 22"}
