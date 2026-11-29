@@ -24,8 +24,9 @@ projection. The 270 GiB selection emits contract 5, with the cap in each record
 and seal binding and in the hashed dependency projection. A new reader accepts
 contract 4 only for a 200 GiB selection. An old reader refuses contract 5.
 TEST and Docker readback verify the binding against the independently selected
-cap. Docker also pins the selected TEST seal. Any disagreement requires a
-fresh qualification with matching enrollment and runtime configuration.
+cap. Docker also pins the selected TEST seal. Readers refuse cap disagreements.
+Changing the selected cap requires a fresh qualification under matching
+enrollment and runtime configuration.
 
 The fresh staging process accounts for co-resident frozen allocations and other
 outer-volume writes separately. If measured allocations require more than the
