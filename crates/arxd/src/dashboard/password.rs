@@ -188,6 +188,9 @@ pub fn set_password(dir: &Path) -> Result<()> {
     let terminal = stdin.is_terminal();
     let mut input = stdin.lock();
     let password = if terminal {
+        // Restoring the mode discards unread input first on every path
+        // (TCSAFLUSH on Unix, a console flush on Windows), so keys left
+        // queued from the hidden prompt are never echoed afterwards.
         let mut guard = no_echo().context("Could not hide input on the console.")?;
         #[cfg(windows)]
         let password = confirm_password(
@@ -199,12 +202,13 @@ pub fn set_password(dir: &Path) -> Result<()> {
         let password = confirm_password(&mut input, &mut io::stderr().lock(), InputMode::Terminal);
         guard
             .restore()
-            .context("Could not restore the console input mode.")?;
+            .context("Could not restore the console input mode; input echo stays off.")?;
         #[cfg(windows)]
         if password.as_ref().is_err_and(windows_console::cancelled) {
             // A pending read can be aborted on Ctrl+C without CTRL_C_EVENT
             // being delivered. Exit as the default handler would, after
-            // the input mode is restored and before any password is saved.
+            // queued input is discarded and the input mode restored, and
+            // before any password is saved.
             std::process::exit(windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT);
         }
         password?
@@ -415,6 +419,7 @@ use windows_console::{Echo, no_echo};
 #[cfg(windows)]
 mod windows_console {
     use std::{
+        fs::{File, OpenOptions},
         io::{self, BufRead, Read},
         os::windows::io::AsRawHandle,
         sync::Mutex,
@@ -425,8 +430,31 @@ mod windows_console {
     };
     use zeroize::{Zeroize, Zeroizing};
 
+    /// The borrowed stdin handle whose echo is hidden, until one restore
+    /// has succeeded.
     pub(super) struct Echo(Option<HANDLE>);
-    static SAVED_MODE: Mutex<Option<u32>> = Mutex::new(None);
+
+    /// What a restore needs while echo is hidden.
+    struct Saved {
+        /// The input mode to put back.
+        mode: u32,
+        /// A read-write `CONIN$` handle for discarding input, opened only
+        /// when stdin itself cannot flush: `FlushConsoleInputBuffer` needs
+        /// write access, while reads and `GetConsoleMode` need only read
+        /// access. A console has one input buffer, so either handle
+        /// discards the same queued keys.
+        flusher: Option<File>,
+    }
+
+    impl Saved {
+        fn flush_handle(&self, stdin: HANDLE) -> HANDLE {
+            self.flusher
+                .as_ref()
+                .map_or(stdin, AsRawHandle::as_raw_handle)
+        }
+    }
+
+    static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
 
     const CTRL_Z: u16 = 0x1A;
     const CR: u16 = b'\r' as u16;
@@ -639,33 +667,97 @@ mod windows_console {
         (original & !ENABLE_ECHO_INPUT, original)
     }
 
+    /// The two console calls a restore makes. Tests record them.
+    trait ConsoleOps {
+        /// `FlushConsoleInputBuffer`: true once queued input is discarded.
+        fn flush(&self, handle: HANDLE) -> bool;
+        /// `SetConsoleMode`: true once `mode` is applied.
+        fn set_mode(&self, handle: HANDLE, mode: u32) -> bool;
+    }
+
+    struct Win32;
+
+    impl ConsoleOps for Win32 {
+        fn flush(&self, handle: HANDLE) -> bool {
+            // SAFETY: handle is the borrowed stdin console handle or a
+            // CONIN$ handle that the caller keeps open for the call.
+            unsafe { FlushConsoleInputBuffer(handle) != 0 }
+        }
+
+        fn set_mode(&self, handle: HANDLE, mode: u32) -> bool {
+            // SAFETY: handle is the process's borrowed stdin console handle.
+            unsafe { SetConsoleMode(handle, mode) != 0 }
+        }
+    }
+
+    /// The one way echo comes back: discard queued input, then restore the
+    /// mode. If the discard fails, the mode stays hidden. Keys still queued
+    /// would otherwise be echoed by the next console read, or be left for
+    /// the parent shell to read and echo. Every restore path calls this,
+    /// so the order in which the main thread and the Ctrl handler run
+    /// cannot skip the discard.
+    fn discard_then_restore(ops: &impl ConsoleOps, stdin: HANDLE, saved: &Saved) -> io::Result<()> {
+        if !ops.flush(saved.flush_handle(stdin)) {
+            return Err(io::Error::other(
+                "queued console input could not be discarded",
+            ));
+        }
+        if !ops.set_mode(stdin, saved.mode) {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Picks the handle that discards input before echo is hidden, so a
+    /// prompt never starts when its input could not be discarded. Stdin
+    /// is used when it can flush; otherwise `open` supplies a read-write
+    /// console input handle. Flushing here also drops keys typed before
+    /// the prompt, as TCSAFLUSH does on Unix.
+    fn flusher<F: AsRawHandle>(
+        ops: &impl ConsoleOps,
+        stdin: HANDLE,
+        open: impl FnOnce() -> io::Result<F>,
+    ) -> io::Result<Option<F>> {
+        if ops.flush(stdin) {
+            return Ok(None);
+        }
+        let console = open()?;
+        if ops.flush(console.as_raw_handle()) {
+            Ok(Some(console))
+        } else {
+            Err(io::Error::other("console input cannot be discarded"))
+        }
+    }
+
+    /// The Ctrl handler's restore. It leaves `SAVED` in place: the main
+    /// thread may still restore, which repeats the discard harmlessly.
+    fn restore_on_event(state: &Mutex<Option<Saved>>, ops: &impl ConsoleOps, stdin: HANDLE) {
+        if let Ok(saved) = state.lock()
+            && let Some(saved) = saved.as_ref()
+        {
+            // On failure echo stays off for the rest of this short-lived
+            // process rather than echo queued password input.
+            let _ = discard_then_restore(ops, stdin, saved);
+        }
+    }
+
     unsafe extern "system" fn restore_on_interrupt(event: u32) -> i32 {
         // Windows terminates the process on a separate thread for Ctrl+C/Break,
-        // so Drop cannot restore the input mode in that case.
-        if matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT)
-            && let Ok(saved) = SAVED_MODE.lock()
-            && let Some(original) = *saved
-        {
-            // Discard unread input before echo comes back. Keys queued
-            // before the main thread's next ReadConsoleW would otherwise be
-            // echoed by that read, or be left for the parent shell to read.
-            // The console serializes these calls with the read, so it either
-            // took those keys while echo was still off or finds none left.
-            // SAFETY: the CLI leaves its borrowed stdin handle in place.
-            unsafe {
-                let handle = GetStdHandle(STD_INPUT_HANDLE);
-                FlushConsoleInputBuffer(handle);
-                SetConsoleMode(handle, original);
-            }
+        // so Drop cannot restore the input mode in that case. The console
+        // serializes the flush with the main thread's read, so that read
+        // either took the queued keys while echo was still off or finds
+        // none left.
+        if matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
+            restore_on_event(&SAVED, &Win32, io::stdin().as_raw_handle());
         }
         // Continue dispatch so the default cancellation behavior still runs.
         0
     }
 
-    // Lock order: the Ctrl handler list is never changed while SAVED_MODE is
+    // Lock order: the Ctrl handler list is never changed while SAVED is
     // held. Windows runs a Ctrl handler with the handler list locked, so
     // SetConsoleCtrlHandler waits for a running handler, and
-    // restore_on_interrupt itself waits for SAVED_MODE. A Ctrl+C that both
+    // restore_on_interrupt itself waits for SAVED. A Ctrl+C that both
     // aborts the read and raises CTRL_C_EVENT would otherwise deadlock the
     // main thread's restore against the handler.
 
@@ -679,7 +771,7 @@ mod windows_console {
     /// saved password is written to a temporary file and renamed into place.
     fn change_handler(add: bool) -> io::Result<()> {
         // SAFETY: changes this process's handler list to or from a static
-        // handler; callers hold no SAVED_MODE guard (see the lock order).
+        // handler; callers hold no SAVED guard (see the lock order).
         let changed = unsafe {
             (!add || SetConsoleCtrlHandler(None, 0) != 0)
                 && SetConsoleCtrlHandler(Some(restore_on_interrupt), i32::from(add)) != 0
@@ -700,61 +792,64 @@ mod windows_console {
         hidden
     }
 
-    /// Clears echo and saves the mode to restore. Until the mode is saved,
+    /// Clears echo and saves what a restore needs. Echo is hidden only once
+    /// a handle that can discard input is known. Until the state is saved,
     /// the registered handler leaves the console alone.
     fn hide_echo() -> io::Result<Echo> {
-        let mut saved = SAVED_MODE
+        let mut saved = SAVED
             .lock()
             .map_err(|_| io::Error::other("console mode lock poisoned"))?;
         if saved.is_some() {
             return Err(io::Error::other("console input is already hidden"));
         }
-        // SAFETY: stdin is borrowed, original has writable storage and the
-        // handler can only access the saved mode while holding the same lock.
-        unsafe {
-            let handle = GetStdHandle(STD_INPUT_HANDLE);
-            let mut original = 0;
-            if GetConsoleMode(handle, &mut original) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let (hidden, restore) = prompt_modes(original);
-            if SetConsoleMode(handle, hidden) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            *saved = Some(restore);
-            Ok(Echo(Some(handle)))
+        let handle = io::stdin().as_raw_handle();
+        let mut original = 0;
+        // SAFETY: stdin is borrowed and original is writable storage.
+        if unsafe { GetConsoleMode(handle, &mut original) } == 0 {
+            return Err(io::Error::last_os_error());
         }
+        let flusher = flusher(&Win32, handle, || {
+            OpenOptions::new().read(true).write(true).open("CONIN$")
+        })?;
+        let (hidden, restore) = prompt_modes(original);
+        if !Win32.set_mode(handle, hidden) {
+            return Err(io::Error::last_os_error());
+        }
+        *saved = Some(Saved {
+            mode: restore,
+            flusher,
+        });
+        Ok(Echo(Some(handle)))
     }
 
     impl Echo {
         pub(super) fn restore(&mut self) -> io::Result<()> {
-            self.restore_with(
-                // SAFETY: the saved stdin handle is still borrowed from the process.
-                |handle, mode| unsafe { SetConsoleMode(handle, mode) != 0 },
-                || {
-                    let _ = change_handler(false);
-                },
-            )
+            self.restore_with(&SAVED, &Win32, || {
+                let _ = change_handler(false);
+            })
         }
 
-        /// Applies the saved mode once, then calls `remove` after releasing
-        /// `SAVED_MODE` (see the lock order above).
+        /// Discards queued input and restores the saved mode once, then
+        /// calls `remove` after releasing `state` (see the lock order
+        /// above). A failure keeps the state so `Drop` retries.
         fn restore_with(
             &mut self,
-            set_mode: impl FnOnce(HANDLE, u32) -> bool,
+            state: &Mutex<Option<Saved>>,
+            ops: &impl ConsoleOps,
             remove: impl FnOnce(),
         ) -> io::Result<()> {
             let Some(handle) = self.0 else {
                 return Ok(());
             };
             {
-                let mut saved = SAVED_MODE
+                let mut saved = state
                     .lock()
                     .map_err(|_| io::Error::other("console mode lock poisoned"))?;
-                let original = saved.ok_or_else(|| io::Error::other("missing console mode"))?;
-                if !set_mode(handle, original) {
-                    return Err(io::Error::last_os_error());
-                }
+                let current = saved
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("missing console mode"))?;
+                discard_then_restore(ops, handle, current)?;
+                // Also closes a CONIN$ flusher.
                 *saved = None;
             }
             self.0 = None;
@@ -911,37 +1006,168 @@ mod windows_console {
         assert!(!cancelled(&other));
     }
 
+    /// A console call a restore made, with handles as addresses.
+    #[cfg(test)]
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Flush(usize),
+        SetMode(usize, u32),
+    }
+
+    /// Records console calls; `flushes` decides which handles can flush.
+    #[cfg(test)]
+    struct Recorder<F> {
+        flushes: F,
+        calls: std::cell::RefCell<Vec<Call>>,
+    }
+
+    #[cfg(test)]
+    impl<F: Fn(usize) -> bool> Recorder<F> {
+        fn new(flushes: F) -> Self {
+            Self {
+                flushes,
+                calls: std::cell::RefCell::default(),
+            }
+        }
+
+        fn take(&self) -> Vec<Call> {
+            self.calls.take()
+        }
+    }
+
+    #[cfg(test)]
+    impl<F: Fn(usize) -> bool> ConsoleOps for Recorder<F> {
+        fn flush(&self, handle: HANDLE) -> bool {
+            self.calls.borrow_mut().push(Call::Flush(handle.addr()));
+            (self.flushes)(handle.addr())
+        }
+
+        fn set_mode(&self, handle: HANDLE, mode: u32) -> bool {
+            self.calls
+                .borrow_mut()
+                .push(Call::SetMode(handle.addr(), mode));
+            true
+        }
+    }
+
+    #[cfg(test)]
+    const STDIN: usize = 0x10;
+
+    #[cfg(test)]
+    fn hidden_state(flusher: Option<File>) -> Mutex<Option<Saved>> {
+        Mutex::new(Some(Saved {
+            mode: ENABLE_ECHO_INPUT,
+            flusher,
+        }))
+    }
+
     #[test]
-    fn restore_releases_the_saved_mode_before_removing_the_handler() {
-        *SAVED_MODE.lock().unwrap() = Some(ENABLE_ECHO_INPUT);
-        let mut echo = Echo(Some(std::ptr::null_mut()));
-        let mut applied = None;
+    fn every_restore_discards_queued_input_before_echo_in_either_order() {
+        use Call::*;
+        let stdin = std::ptr::without_provenance_mut(STDIN);
+        let ops = Recorder::new(|_| true);
+        let restored = [Flush(STDIN), SetMode(STDIN, ENABLE_ECHO_INPUT)];
+        // An aborted read returns first, so the main thread restores, and
+        // the Ctrl handler runs afterwards. The handler then finds nothing
+        // saved, so the main thread's restore must have discarded the
+        // queued input itself.
+        let state = hidden_state(None);
+        let mut echo = Echo(Some(stdin));
         let mut removed = false;
-        echo.restore_with(
-            |_, mode| {
-                applied = Some(mode);
-                true
-            },
-            || {
-                // A running Ctrl handler waits for SAVED_MODE, and removing
-                // a handler waits for the running one: holding the lock here
-                // would deadlock against a concurrent Ctrl+C.
-                assert!(
-                    SAVED_MODE.try_lock().is_ok(),
-                    "handler removed while SAVED_MODE is held"
-                );
-                removed = true;
-            },
-        )
+        echo.restore_with(&state, &ops, || {
+            // A running Ctrl handler waits for the state lock, and removing
+            // a handler waits for the running one: holding the lock here
+            // would deadlock against a concurrent Ctrl+C.
+            assert!(
+                state.try_lock().is_ok(),
+                "handler removed while the saved state is held"
+            );
+            removed = true;
+        })
         .unwrap();
-        assert_eq!(applied, Some(ENABLE_ECHO_INPUT));
+        assert_eq!(ops.take(), restored);
         assert!(removed);
-        assert_eq!(*SAVED_MODE.lock().unwrap(), None);
-        echo.restore_with(
-            |_, _| panic!("mode applied twice"),
-            || panic!("handler removed twice"),
-        )
-        .unwrap();
+        assert!(state.lock().unwrap().is_none());
+        restore_on_event(&state, &ops, stdin);
+        assert!(ops.take().is_empty());
+        // Restoring is applied once: neither Drop nor a repeat call acts.
+        echo.restore_with(&state, &ops, || panic!("handler removed twice"))
+            .unwrap();
+        assert!(ops.take().is_empty());
+        // The handler runs first; the main thread repeats the discard.
+        let state = hidden_state(None);
+        let mut echo = Echo(Some(stdin));
+        restore_on_event(&state, &ops, stdin);
+        assert_eq!(ops.take(), restored);
+        echo.restore_with(&state, &ops, || {}).unwrap();
+        assert_eq!(ops.take(), restored);
+    }
+
+    #[test]
+    fn a_failed_discard_never_restores_echo() {
+        use Call::*;
+        let stdin = std::ptr::without_provenance_mut(STDIN);
+        // A handle without write access can read but cannot flush.
+        let ops = Recorder::new(|_| false);
+        let state = hidden_state(None);
+        restore_on_event(&state, &ops, stdin);
+        assert_eq!(ops.take(), [Flush(STDIN)]);
+        let mut echo = Echo(Some(stdin));
+        let error = echo
+            .restore_with(&state, &ops, || panic!("handler removed with echo hidden"))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "queued console input could not be discarded"
+        );
+        assert_eq!(ops.take(), [Flush(STDIN)]);
+        // The state is kept, so a later restore or Drop tries again.
+        assert!(state.lock().unwrap().is_some());
+        assert!(echo.0.is_some());
+        echo.0 = None;
+        // A separate read-write flusher discards for a read-only stdin.
+        let console = File::open(std::env::current_exe().unwrap()).unwrap();
+        let flusher = console.as_raw_handle().addr();
+        let ops = Recorder::new(|handle| handle == flusher);
+        let state = hidden_state(Some(console));
+        let mut echo = Echo(Some(stdin));
+        echo.restore_with(&state, &ops, || {}).unwrap();
+        assert_eq!(
+            ops.take(),
+            [Flush(flusher), SetMode(STDIN, ENABLE_ECHO_INPUT)]
+        );
+    }
+
+    #[test]
+    fn echo_is_hidden_only_with_a_handle_that_can_discard_input() {
+        use Call::*;
+        let stdin = std::ptr::without_provenance_mut(STDIN);
+        let open = || File::open(std::env::current_exe().unwrap());
+        // Stdin can flush, so no other handle is opened.
+        let ops = Recorder::new(|_| true);
+        let chosen = flusher(&ops, stdin, || -> io::Result<File> {
+            panic!("opened a console handle that is not needed")
+        });
+        assert!(chosen.unwrap().is_none());
+        assert_eq!(ops.take(), [Flush(STDIN)]);
+        // A read-only stdin falls back to a read-write console handle.
+        let ops = Recorder::new(|handle| handle != STDIN);
+        let console = flusher(&ops, stdin, open).unwrap().unwrap();
+        let handle = console.as_raw_handle().addr();
+        assert_eq!(ops.take(), [Flush(STDIN), Flush(handle)]);
+        // With neither able to flush, or no console to open, the prompt
+        // refuses to start, before echo is hidden.
+        let ops = Recorder::new(|_| false);
+        let error = flusher(&ops, stdin, open).unwrap_err();
+        assert_eq!(error.to_string(), "console input cannot be discarded");
+        assert_eq!(ops.calls.borrow().len(), 2);
+        let ops = Recorder::new(|_| false);
+        let error = flusher(&ops, stdin, || -> io::Result<File> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(ops.take(), [Flush(STDIN)]);
     }
 
     #[test]
