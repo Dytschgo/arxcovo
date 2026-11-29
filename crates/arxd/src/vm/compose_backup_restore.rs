@@ -47,6 +47,7 @@ struct Receipt {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Check {
     RecentEventNonce { nonce: String },
+    CalmLifeRecentConsentNonce { nonce: String },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -151,7 +152,8 @@ fn verify_plan(plan_path: &Path) -> Result<Receipt, Code> {
 
 impl Plan {
     fn validate(&self) -> Option<ArtifactPin> {
-        let Check::RecentEventNonce { nonce } = &self.check;
+        let (Check::RecentEventNonce { nonce } | Check::CalmLifeRecentConsentNonce { nonce }) =
+            &self.check;
         if self.version != 1
             || !(1..=32).contains(&self.protected_roots.len())
             || !opaque_hex(&self.receipt.backup_id, 32)
@@ -297,9 +299,8 @@ fn check_row(path: &Path, check: &Check) -> Result<(), Code> {
     .map_err(|_| Code::RowCheckFailed)?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")
         .map_err(|_| Code::RowCheckFailed)?;
-    let Check::RecentEventNonce { nonce } = check;
-    // Only the known workload layout is accepted. The integer rowid alias
-    // allows reading the latest 64 rows without sorting the entire database.
+    // Require an ordinary table with an integer rowid alias so both checks
+    // can read the latest 64 rows without sorting the entire table.
     let table = db
         .query_row(
             "SELECT EXISTS (
@@ -308,9 +309,6 @@ fn check_row(path: &Path, check: &Check) -> Result<(), Code> {
              ) AND EXISTS (
                 SELECT 1 FROM pragma_table_info('events', 'main')
                 WHERE name = 'id' AND type = 'INTEGER' AND pk = 1
-             ) AND EXISTS (
-                SELECT 1 FROM pragma_table_xinfo('events', 'main')
-                WHERE name = 'payload' AND hidden = 0
              ) AND NOT EXISTS (
                 SELECT 1 FROM pragma_index_list('events', 'main') WHERE origin = 'pk'
              )",
@@ -321,15 +319,38 @@ fn check_row(path: &Path, check: &Check) -> Result<(), Code> {
     if !table {
         return Err(Code::RowCheckFailed);
     }
-    let found = db
-        .query_row(
+    let (columns_sql, marker_sql, params): (_, _, &[&dyn rusqlite::ToSql]) = match check {
+        Check::RecentEventNonce { nonce } => (
+            "SELECT EXISTS (
+                SELECT 1 FROM pragma_table_xinfo('events', 'main')
+                WHERE name = 'payload' AND hidden = 0
+             )",
             "SELECT EXISTS (
                 SELECT 1 FROM (SELECT payload FROM main.events ORDER BY id DESC LIMIT 64)
                 WHERE instr(substr(CAST(payload AS BLOB), 1, 65536), CAST(?1 AS BLOB)) > 0
              )",
-            [nonce],
-            |row| row.get::<_, bool>(0),
-        )
+            &[nonce],
+        ),
+        Check::CalmLifeRecentConsentNonce { nonce } => (
+            "SELECT count(*) = 2 FROM pragma_table_xinfo('events', 'main')
+             WHERE name IN ('player', 't') AND type = 'TEXT' AND hidden = 0",
+            "SELECT EXISTS (
+                SELECT 1 FROM (SELECT player, t FROM main.events ORDER BY id DESC LIMIT 64)
+                WHERE typeof(player) = 'text' AND typeof(t) = 'text'
+                  AND substr(CAST(player AS BLOB), 1, 33) = CAST(?1 AS BLOB)
+                  AND substr(CAST(t AS BLOB), 1, 8) = CAST(?2 AS BLOB)
+             )",
+            &[nonce, &"consent"],
+        ),
+    };
+    let columns = db
+        .query_row(columns_sql, [], |row| row.get::<_, bool>(0))
+        .map_err(|_| Code::RowCheckFailed)?;
+    if !columns {
+        return Err(Code::RowCheckFailed);
+    }
+    let found = db
+        .query_row(marker_sql, params, |row| row.get::<_, bool>(0))
         .map_err(|_| Code::RowCheckFailed)?;
     if found { Ok(()) } else { Err(Code::RowMissing) }
 }
