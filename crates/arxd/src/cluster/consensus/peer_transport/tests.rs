@@ -4239,24 +4239,21 @@ async fn strict_client_waits_for_applied_store(expire: bool, reply_delay: Option
                 reply.add_permits(64);
             });
         }
-        let result = match expired {
-            Some(result) => {
-                tokio::time::resume();
-                result
+        let result = if let Some(result) = expired {
+            tokio::time::resume();
+            result
+        } else {
+            // Finish the store poll and authorization on the paused clock.
+            // Resume before the request and reply need real socket
+            // readiness; a paused runtime would auto-advance to the next
+            // transport deadline while loopback data is still in flight.
+            tokio::select! {
+                _ = exchange.as_mut() => panic!("outbound finished before its authenticated gate"),
+                reached = observe(&mut sender_events, Event::Stage(Stage::ClientAuthenticated)) => assert!(reached),
             }
-            None => {
-                // Finish the store poll and authorization on the paused clock.
-                // Resume before the request and reply need real socket
-                // readiness; a paused runtime would auto-advance to the next
-                // transport deadline while loopback data is still in flight.
-                tokio::select! {
-                    _ = exchange.as_mut() => panic!("outbound finished before its authenticated gate"),
-                    reached = observe(&mut sender_events, Event::Stage(Stage::ClientAuthenticated)) => assert!(reached),
-                }
-                tokio::time::resume();
-                release(&sender, Stage::ClientAuthenticated, &authenticated);
-                exchange.await
-            }
+            tokio::time::resume();
+            release(&sender, Stage::ClientAuthenticated, &authenticated);
+            exchange.await
         };
         if expire {
             assert!(matches!(result, Err(Refusal::Tls)));
