@@ -71,6 +71,47 @@ const RAM_RESERVE: u64 = 16 * GIB;
 const JOB_MEMORY_BYTES: usize = 2 * (1 << 30);
 const JOB_CPU_RATE: u32 = 2500;
 const MAX_ENROLLMENT_BYTES: u64 = 16_384;
+
+/// Migrate only the empty, privately staged G3 files under the verified owner
+/// token. No daemon, listener, VM or qualification authority is created.
+///
+/// # Errors
+///
+/// Returns an error if the owner token, root or staged files fail validation,
+/// or if the store cannot be locked or migrated.
+pub fn initialize_g3_store(root: &str) -> anyhow::Result<()> {
+    use anyhow::ensure;
+
+    let bytes = root.as_bytes();
+    ensure!(
+        bytes.first().is_some_and(u8::is_ascii_uppercase)
+            && !matches!(bytes[0], b'A'..=b'D')
+            && bytes.get(1..) == Some(b":\\arx-g3-production"),
+        "G3 production root required"
+    );
+    let user = current_user()?;
+    let owner = user_sid(&user);
+    let path = local(root).map_err(|_| anyhow::anyhow!("G3 root invalid"))?;
+    let root_pin =
+        PathPin::open(&path, true, false).map_err(|_| anyhow::anyhow!("G3 root custody"))?;
+    ensure!(sink::held_private_protected(&root_pin.leaf, owner));
+    let sid = crate::local::current_identity()?;
+    let sid = canonical_sid(&sid).map_err(|_| anyhow::anyhow!("G3 owner invalid"))?;
+    let _token =
+        VmToken::derive_current_user(sid).map_err(|_| anyhow::anyhow!("G3 owner token refused"))?;
+    for name in ["activity.lock", "activity.sqlite3"] {
+        let child = local(&format!("{root}\\{name}"))
+            .map_err(|_| anyhow::anyhow!("G3 child path refused"))?;
+        let file =
+            PathPin::open(&child, false, false).map_err(|_| anyhow::anyhow!("G3 child custody"))?;
+        ensure!(sink::held_private_protected(&file.leaf, owner));
+        ensure!(file.leaf.metadata()?.len() == 0);
+    }
+    let dir = std::path::Path::new(root);
+    ensure!(dir.read_dir()?.count() == 2, "fresh VM store required");
+    crate::store::vm::VmStore::initialize_g3(dir)
+}
+
 /// Reviewed stock distribution manifest (ADR 0054).
 pub use crate::vm::qualification_record::STOCK_MANIFEST_SHA256 as STOCK_MANIFEST_1113_SHA256;
 /// Five seconds in WTS/FILETIME 100 ns units.

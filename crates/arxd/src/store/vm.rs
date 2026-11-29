@@ -495,6 +495,18 @@ pub(crate) struct VmStore {
 }
 
 impl VmStore {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn initialize_g3(dir: &Path) -> Result<()> {
+        // The staging script exclusively creates both empty, ACL-sealed files.
+        // Check freshness inside the normal open path after taking the VM lock.
+        let store = Self::open_inner(dir, 0, |path| {
+            ensure!(fs::metadata(path)?.len() == 0, "fresh VM database required");
+            open_sqlite(path)
+        })?;
+        drop(store);
+        Ok(())
+    }
+
     pub(crate) fn open(dir: &Path, now: i64) -> Result<Self> {
         Self::open_inner(dir, now, open_sqlite)
     }
@@ -3239,6 +3251,34 @@ pub(crate) use tests::backup_owner_fixture;
 mod tests {
     use super::*;
     use crate::vm::{BUILD_ACTION, static_web::StaticState};
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn g3_initializer_runs_current_migrations_and_refuses_a_second_run() -> Result<()> {
+        let dir = private_temp();
+        let database = dir.path().join("activity.sqlite3");
+        fs::File::create_new(&database)?;
+        fs::File::create_new(dir.path().join("activity.lock"))?;
+        VmStore::initialize_g3(dir.path())?;
+        let before = fs::read(&database)?;
+        assert!(VmStore::initialize_g3(dir.path()).is_err());
+        assert_eq!(before, fs::read(&database)?);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        // Inspect the initialized bytes directly. A hosted elevated token may
+        // create fixture files owned by Administrators.
+        let db = Connection::open_with_flags(
+            &database,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+            VM_SCHEMA_VERSION
+        );
+        let mode = db.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))?;
+        assert_eq!(mode, "delete");
+        static_vm::host_id(&db)?;
+        Ok(())
+    }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
