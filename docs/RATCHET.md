@@ -11,6 +11,8 @@
 - Phase 1 (G4) starts now. The `ratchet` check stays advisory until the baseline has settled. The coordinator makes it required in a later reviewed PR.
 - Lanes A, B and C start first. Lanes D, E and F start once the `ratchet` check is live. Lanes that measure the main static VM or this PC's installed service (A's live inputs, F) use only CI, fixtures and clones until G2 and G3 are met.
 - Daily budget for ratchet iterations: up to 3 builders and 2 reviewers. This is a ratchet throughput limit, not a change to the AGENTS.md agent rules. Side work under the AGENTS.md routing (triage, CI scripts, docs) runs alongside on the side-work models.
+- Owner decisions on 2026-11-29 ([ADR 0084](adr/0084-owner-gate-decisions-2026-11-29.md)) close interim G2 on a healthy logon-task start plus a smoke check, with no 48-hour soak. A real Windows service is still built. G3 gets a 270 GiB cap for its new volumes, and Calm Life is the first service on the main VM.
+- The [G3 staging run sheet](g3-staging-run-sheet.md) covers the isolated contract-5 volumes, stock TEST, DNS recovery and the Docker evidence checklist.
 - The frozen M4 run sheet (`D:\Temp\arx-m4-stage\DYLAN-RUN-SHEET.md`, SHA-256 `98f7d0ea…`) and `D:\ArxcovoData\qualify\stage\` stay unchanged. Steps 1–2 passed on 2026-11-28.
 
 ---
@@ -49,7 +51,7 @@ All metrics are collected automatically, either in CI or by a nightly job on thi
 | Code | Clippy pedantic warnings, `unsafe` blocks, files over 2,000 lines | measure → halve each |
 | Product | Dashboard p95 latency, VM clone-to-ready time | measure → −50 % |
 
-**Fitness** = the weighted sum of the normalized metrics against `metrics/baseline.json`. **The ratchet:** the advisory CI check named `ratchet` uses the base commit's collector to compare the PR head with the exact base commit's measured static metrics. If a guarded metric worsens beyond its noise band, the advisory check fails. Each merged improvement becomes part of the next PR's comparison as soon as that improvement is in its base. See [ADR 0083](adr/0083-ratchet-base-measurements.md).
+**Fitness** = the weighted sum of the normalized metrics against `metrics/baseline.json`. The advisory `ratchet` check uses the base commit's collector to compare the PR head with the exact base commit's measured static metrics. The numeric guards fail when a metric worsens beyond its noise band. The known-issue guard compares ROADMAP entries and fails when a fixed entry is reopened or deleted, or when an existing open issue's severity increases. It reports newly recorded issues for review. The weighted open count still contributes to fitness and is measured for each new base. See [ADR 0083](adr/0083-ratchet-base-measurements.md) and the [collector rules](../tools/ratchet/README.md#fitness-and-pr-check).
 
 ---
 

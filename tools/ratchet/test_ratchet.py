@@ -2,14 +2,20 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from collect_ci import attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption
-from collect_static import count_pedantic, known_issues, pedantic_lints, unsafe_blocks, workspace_code
-from ratchet import GUARDED, compare, fitness, load_snapshot, main, metric
+from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
+from collect_mutants import (
+    CARGO_MUTANTS_VERSION, SCOPES, canonical_command, list_argv, mutants_argv, read_summary, score_percent,
+    shard_slice, summarize,
+)
+import ratchet
+from ratchet import GUARDED, compare, excluded, fitness, load_snapshot, main, metric, mutation_metric
 
 
 class StaticTests(unittest.TestCase):
@@ -37,6 +43,22 @@ class StaticTests(unittest.TestCase):
     def test_missing_known_issues_section_is_an_error(self):
         with self.assertRaisesRegex(ValueError, "heading not found"):
             known_issues("# Roadmap\n- P1 entry\n")
+
+    def test_issue_entries_reject_malformed_roadmap(self):
+        heading = "## Known issues / later release\n"
+        fixtures = (
+            ("# Roadmap\n- **Issue.**", "heading not found"),
+            (heading + heading, "Duplicate known issues heading"),
+            (heading + "- **Issue.\n", "expected a bold issue title"),
+            (heading + "- Issue.\n", "expected a bold issue title"),
+            (heading + "- **[P2]**\n", "empty or duplicate issue title"),
+            (heading + "- **Issue.**\n- **Fixed: Issue.**\n", "empty or duplicate issue title"),
+            (heading + "~~~\n- **Issue.**\n", "Unclosed fence"),
+        )
+        for roadmap, message in fixtures:
+            with self.subTest(roadmap=roadmap):
+                with self.assertRaisesRegex(ValueError, message):
+                    issue_entries(roadmap)
 
     def test_unsafe_ignores_nonblocks_comments_and_literals(self):
         self.assertEqual(unsafe_blocks(r'''
@@ -262,13 +284,22 @@ class ScoreTests(unittest.TestCase):
         self.observed["known_issue_weight"]["details"] = {"defaulted": 2}
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch).resolve()
+            (root / "docs").mkdir()
+            (root / "docs/ROADMAP.md").write_text("## Known issues / later release\n", encoding="utf-8")
             path = root / "snapshot.json"
             path.write_text(json.dumps({"schema_version": 1, "metrics": self.reference}), encoding="utf-8")
-            args = ["ratchet.py", "check", "--root", str(root), "--baseline", str(path), "--base-sha", base]
+            args = ["ratchet.py", "check", "--root", str(root), "--base-root", str(root),
+                    "--baseline", str(path), "--base-sha", base]
             output, errors = io.StringIO(), io.StringIO()
             with (
                 patch("sys.argv", args),
-                patch("ratchet.command", side_effect=[head.encode(), b""] * 3),
+                patch("ratchet.command", side_effect=[
+                    head.encode(), b"", base.encode(), b"",
+                    head.encode(), b"", base.encode(), b"",
+                    head.encode(), b"", base.encode(), b"",
+                    head.encode(), b"", head.encode(), b"",
+                ]),
+                patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}),
                 patch("ratchet.static_metrics", return_value=self.observed) as measure,
                 redirect_stdout(output),
                 redirect_stderr(errors),
@@ -281,9 +312,61 @@ class ScoreTests(unittest.TestCase):
                 path.write_text(json.dumps({"schema_version": 1, "metrics": self.reference}), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "unsafe_blocks does not match"):
                     main()
+                with self.assertRaisesRegex(ValueError, "Base checkout does not match"):
+                    main()
                 self.assertEqual(measure.call_count, 2)
             self.assertIn("unsafe_blocks: 10.1 -> 11", output.getvalue())
             self.assertIn("Ratchet regressions: unsafe_blocks", errors.getvalue())
+
+    def test_known_issue_check_uses_the_entry_changes_and_writes_the_job_summary(self):
+        cases = (
+            ("", "- **New issue.** P1\n", 0, "Newly recorded (1)", "New issue. (P1)"),
+            ("- **Issue.**\n", "- **Fixed: Issue.** Evidence.\n", 0, "Closed (1)", "marked fixed"),
+            ("- **Fixed in #7 (`123abcd`): Issue.**\n", "- **Issue.**\n", 1, "Reopened (1)", "Issue. (P3)"),
+            ("- **[P3] Issue.**\n- **Other.** P1\n", "- **[P2] Issue.**\n- **Fixed: Other.**\n",
+             1, "Severity raised (1)", "Issue. (P3 -&gt; P2)"),
+            ("- **Issue.** P2\n", "- **Issue.** P3\n", 0, "Severity lowered (1)", "Issue. (P2 -&gt; P3)"),
+            ("- **Old issue.**\n", "- **New title.**\n", 0, "Newly recorded (1)", "Old issue. (entry removed, was P3)"),
+            ("- **Fixed: Old issue.**\n", "- **Fixed: New title.**\n", 1, "Fixed record removed (1)", "Old issue."),
+            ("", "- **<img src=x> `&`.**\n", 0, "Newly recorded (1)", "&lt;img src=x&gt; `&amp;`. (P3)"),
+        )
+        base, head = "a" * 40, "b" * 40
+        for row in self.reference.values():
+            row["measured_at_commit"] = base
+        self.observed["known_issue_weight"]["details"] = {"defaulted": 0}
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            base_root, head_root = root / "base", root / "head"
+            for checkout in (base_root, head_root):
+                (checkout / "docs").mkdir(parents=True)
+            path = root / "snapshot.json"
+            summary = root / "summary.md"
+            # The workflow imports the base collector and uses its default base root.
+            args = ["ratchet.py", "check", "--root", str(head_root), "--baseline", str(path), "--base-sha", base]
+            heading = "## Known issues / later release\n"
+            for before, after, status, label, detail in cases:
+                with self.subTest(before=before, after=after):
+                    (base_root / "docs/ROADMAP.md").write_text(heading + before, encoding="utf-8")
+                    (head_root / "docs/ROADMAP.md").write_text(heading + after, encoding="utf-8")
+                    self.reference["known_issue_weight"]["value"] = known_issues(heading + before)["value"]
+                    self.observed["known_issue_weight"]["value"] = known_issues(heading + after)["value"]
+                    path.write_text(json.dumps({"schema_version": 1, "metrics": self.reference}), encoding="utf-8")
+                    summary.write_text("", encoding="utf-8")
+                    errors = io.StringIO()
+                    with (
+                        patch("sys.argv", args),
+                        patch("ratchet.ROOT", base_root),
+                        patch("ratchet.command", side_effect=[head.encode(), b"", base.encode(), b""]),
+                        patch("ratchet.static_metrics", return_value=self.observed),
+                        patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}),
+                        redirect_stdout(io.StringIO()),
+                        redirect_stderr(errors),
+                    ):
+                        self.assertEqual(main(), status)
+                    report = summary.read_text(encoding="utf-8")
+                    self.assertIn(label, report)
+                    self.assertIn(detail, report)
+                    self.assertEqual("known_issue_entries" in errors.getvalue(), bool(status))
 
     def test_regression_beyond_band_fails(self):
         self.observed["unsafe_blocks"]["value"] = 10.41
@@ -291,7 +374,7 @@ class ScoreTests(unittest.TestCase):
 
     def test_within_band_and_exact_boundary_pass(self):
         self.observed["unsafe_blocks"]["value"] = 10.4
-        self.observed["known_issue_weight"]["value"] = 10.2
+        self.observed["known_issue_weight"]["value"] = 11
         self.assertEqual(compare(self.reference, self.observed), [])
 
     def test_improvement_passes(self):
@@ -323,6 +406,394 @@ class ScoreTests(unittest.TestCase):
             "pending_observation": unmeasured,
         }
         self.assertEqual(fitness(reference, observed), 6.75)
+
+    def test_check_does_not_judge_rows_with_different_definitions(self):
+        self.observed["unsafe_blocks"]["value"] = 50
+        for row, toolchain in ((self.reference, "1.95.0"), (self.observed, "1.96.0")):
+            row["unsafe_blocks"]["details"] = {"toolchain": toolchain}
+        with patch.dict(ratchet.DEFINITIONS, {"unsafe_blocks": ("toolchain",)}):
+            self.assertEqual(compare(self.reference, self.observed), [])
+            self.assertEqual(excluded(self.reference, self.observed, GUARDED),
+                             {"unsafe_blocks": "toolchain differs"})
+            self.observed["unsafe_blocks"]["details"] = {"toolchain": "1.95.0"}
+            self.assertEqual(compare(self.reference, self.observed), ["unsafe_blocks"])
+            self.assertEqual(excluded(self.reference, self.observed, GUARDED), {})
+
+
+class MutationFitnessTests(unittest.TestCase):
+    """A mutation score only compares with a score of the same scope, tool and command."""
+
+    def setUp(self):
+        self.base = metric(ratchet.MUTATION, 86.96, COMMIT, details={
+            "scope": "vm-policy", "package": "arxd", "files": ["crates/arxd/src/vm/policy.rs"],
+            "tests": ["vm_policy"], "platform": PLATFORM, "cargo_mutants_version": CARGO_MUTANTS_VERSION,
+            "command": canonical_command("vm-policy"), "total": 47, "caught": 40, "missed": 6,
+        })
+
+    def candidate(self, value=100.0, **changes):
+        row = json.loads(json.dumps(self.base))
+        row["value"] = value
+        row["details"].update(changes)
+        return row
+
+    def test_same_definition_counts_as_improvement_or_regression(self):
+        reference = {"mutation_score": self.base}
+        self.assertAlmostEqual(fitness(reference, {"mutation_score": self.candidate(100.0)}), 13.04 / 86.96)
+        self.assertLess(fitness(reference, {"mutation_score": self.candidate(80.0)}), 0)
+        self.assertEqual(excluded(reference, {"mutation_score": self.candidate()}), {})
+
+    def test_different_scope_tool_or_command_is_incomparable(self):
+        reference = {"mutation_score": self.base}
+        cases = {
+            "scope": {"scope": "whole-core"},
+            "files": {"files": ["crates/arxd/src/vm/other.rs"]},
+            "tests": {"tests": ["other_target"]},
+            "cargo_mutants_version": {"cargo_mutants_version": "27.2.0"},
+            "command": {"command": "cargo mutants --in-place"},
+            "platform": {"platform": "x86_64-unknown-linux-gnu"},
+        }
+        for key, changes in cases.items():
+            for value in (100.0, 10.0):
+                with self.subTest(key=key, value=value):
+                    observed = {"mutation_score": self.candidate(value, **changes)}
+                    self.assertEqual(fitness(reference, observed), 0.0)
+                    self.assertEqual(excluded(reference, observed), {"mutation_score": f"{key} differs"})
+        observed = self.candidate()
+        del observed["details"]["command"]
+        self.assertEqual(fitness(reference, {"mutation_score": observed}), 0.0)
+        self.assertEqual(excluded(reference, {"mutation_score": observed}),
+                         {"mutation_score": "command is not recorded"})
+
+    def test_fitness_cli_reports_the_excluded_metric(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            paths = []
+            for name, row in (("base", self.base), ("candidate", self.candidate(scope="whole-core"))):
+                paths.append(root / f"{name}.json")
+                paths[-1].write_text(json.dumps({"schema_version": 1, "metrics": {"mutation_score": row}}),
+                                     encoding="utf-8")
+            output, errors = io.StringIO(), io.StringIO()
+            with (
+                patch("sys.argv", ["ratchet.py", "fitness", *map(str, paths)]),
+                redirect_stdout(output),
+                redirect_stderr(errors),
+            ):
+                self.assertEqual(main(), 0)
+        self.assertEqual(output.getvalue(), "0.0\n")
+        self.assertEqual(errors.getvalue(),
+                         "mutation_score: incomparable (scope differs); excluded from fitness\n")
+
+
+COMMIT = "72cf3efa60af8295a551e0270dc9a04cd39ddfa1"
+PLATFORM = "x86_64-pc-windows-msvc"
+
+
+POLICY = "crates/arxd/src/vm/policy.rs"
+
+
+def mutant(label, file=POLICY):
+    return f"{file}:{label}"
+
+
+def listing(*labels, file=POLICY, package="arxd"):
+    """A `cargo mutants --list --json` document."""
+    return [{"name": mutant(label, file), "file": file, "package": package, "genre": "BinaryOperator"}
+            for label in labels]
+
+
+def phases(summary, *, target="vm_policy", package="--package=arxd@0.1.0"):
+    """The phase_results cargo-mutants 27.1.0 records for one outcome of this scope."""
+    cargo = "C:\\Users\\x\\.rustup\\toolchains\\1.95.0-x86_64-pc-windows-msvc\\bin\\cargo.exe"
+    build = {"phase": "Build", "argv": [cargo, "test", "--no-run", "--verbose", package, "--locked",
+                                        "--test", target]}
+    test = {"phase": "Test", "argv": [cargo, "test", "--verbose", package, "--locked", "--test", target]}
+    if summary == "Unviable":
+        return [{**build, "process_status": {"Failure": 101}}]
+    tested = {"CaughtMutant": {"Failure": 101}, "Failure": {"Failure": 101}, "Timeout": "Timeout"}
+    return [{**build, "process_status": "Success"},
+            {**test, "process_status": tested.get(summary, "Success")}]
+
+
+def outcomes(*rows, baseline="Success", file=POLICY, target="vm_policy", **overrides):
+    """A cargo-mutants outcomes.json document with consistent totals."""
+    keys = {"CaughtMutant": "caught", "MissedMutant": "missed", "Timeout": "timeout", "Unviable": "unviable"}
+    document = {
+        "outcomes": [{"scenario": "Baseline", "summary": baseline, "phase_results": phases(baseline)}] + [
+            {"scenario": {"Mutant": {"name": mutant(label, file), "package": "arxd", "file": file}},
+             "summary": summary, "phase_results": phases(summary, target=target)}
+            for label, summary in rows
+        ],
+        "total_mutants": len(rows), "success": 0,
+        "end_time": "2026-11-29T12:00:00Z", "cargo_mutants_version": CARGO_MUTANTS_VERSION,
+        **{key: sum(summary == outcome for _, summary in rows) for outcome, key in keys.items()},
+    }
+    document.update(overrides)
+    return document
+
+
+LABELS = ("3:30: replace * with +", "75:13: replace || with &&", "75:36: replace > with >=",
+          "76:44: replace > with >=", "81:9: replace disk -> u64 with 0", "93:39: replace > with >=",
+          "96:35: replace > with >=")
+
+
+class MutationTests(unittest.TestCase):
+    def setUp(self):
+        self.listed = listing(*LABELS)
+        # Two shards of seven mutants: cargo-mutants slices them 4 + 3.
+        self.shards = [
+            ("0/2", outcomes((LABELS[0], "CaughtMutant"), (LABELS[1], "MissedMutant"),
+                             (LABELS[2], "Timeout"), (LABELS[3], "CaughtMutant"))),
+            ("1/2", outcomes((LABELS[4], "Unviable"), (LABELS[5], "CaughtMutant"),
+                             (LABELS[6], "MissedMutant"))),
+        ]
+
+    def summary(self, shards=None, lists=None):
+        return summarize("vm-policy", self.shards if shards is None else shards,
+                         [self.listed] * 2 if lists is None else lists, commit=COMMIT, platform=PLATFORM)
+
+    def test_command_scopes_build_and_test_to_the_declared_targets(self):
+        argv = mutants_argv("vm-policy", "D:/out", jobs=2, shard="1/4")
+        self.assertEqual(argv[:4], ["cargo", "mutants", "--no-shuffle", "-j"])
+        self.assertEqual(argv[argv.index("--file") + 1], "crates/arxd/src/vm/policy.rs")
+        self.assertEqual(argv[argv.index("--shard") + 1], "1/4")
+        # Trailing `--` arguments reach only the test phase; the build would compile every target.
+        self.assertNotIn("--", argv)
+        self.assertEqual(argv[-3:], ["--cargo-arg=--locked", "--cargo-arg=--test", "--cargo-arg=vm_policy"])
+        self.assertNotIn("-j", canonical_command("vm-policy"))
+        self.assertEqual(list_argv("vm-policy"), [
+            "cargo", "mutants", "--list", "--json", "--no-shuffle", "--test-package", "arxd",
+            "--file", "crates/arxd/src/vm/policy.rs",
+        ])
+        for shard in ("4/4", "-1/4", "01/4", "0/0", "0/33", "1", "1/4/5"):
+            with self.subTest(shard=shard), self.assertRaisesRegex(ValueError, "Shard"):
+                mutants_argv("vm-policy", "out", shard=shard)
+        with self.assertRaisesRegex(ValueError, "jobs"):
+            mutants_argv("vm-policy", "out", jobs=0)
+        with self.assertRaisesRegex(ValueError, "Unknown mutation scope"):
+            mutants_argv("whole-core", "out")
+
+    def test_shard_slices_match_cargo_mutants_listings(self):
+        # Shard sizes `cargo mutants --list --shard K/N` printed for the 47 vm-policy mutants (27.1.0).
+        names = [str(index) for index in range(47)]
+        for count, sizes in ((6, [8, 8, 8, 8, 8, 7]), (5, [10, 10, 10, 10, 7]), (10, [5] * 9 + [2])):
+            with self.subTest(count=count):
+                slices = [shard_slice(names, index, count) for index in range(count)]
+                self.assertEqual([len(part) for part in slices], sizes)
+                self.assertEqual(sum(slices, []), names)
+
+    def test_complete_shard_set_merges_and_scores_caught_over_caught_plus_missed(self):
+        summary = self.summary()
+        self.assertEqual({key: summary[key] for key in ("total", "caught", "missed", "timeout", "unviable")},
+                         {"total": 7, "caught": 3, "missed": 2, "timeout": 1, "unviable": 1})
+        self.assertEqual(summary["score_percent"], 60.0)
+        self.assertEqual(summary["missed_mutants"], sorted([mutant(LABELS[1]), mutant(LABELS[6])]))
+        self.assertEqual((summary["files"], summary["tests"], summary["shards"]),
+                         (SCOPES["vm-policy"]["files"], ["vm_policy"], 2))
+        self.assertEqual(read_summary(summary), summary)
+        self.assertEqual(self.summary(shards=self.shards[::-1]), summary)
+        unsharded = outcomes(*[(label, "CaughtMutant") for label in LABELS])
+        whole = self.summary(shards=[("0/1", unsharded)], lists=[self.listed])
+        self.assertEqual((whole["shards"], whole["total"], whole["score_percent"]), (1, 7, 100.0))
+
+    def test_missing_or_repeated_shards_are_refused(self):
+        first, second = self.shards
+        cases = {
+            "Expected each of the 2 shards exactly once": [first],
+            "Expected each of the 2 shards exactly once ": [first, first, second],
+            "Expected each of the 2 shards exactly once  ": [first, ("0/2", second[1])],
+            # One shard's outcomes offered as a complete unsharded sweep.
+            "Shard 0/1 outcomes differ from its slice": [("0/1", first[1])],
+            # Shard outcomes under the wrong label.
+            "Shard 0/2 outcomes differ from its slice": [("0/2", second[1]), ("1/2", first[1])],
+            "same shard count": [first, ("1/3", second[1])],
+            "Shard must be K/N": [("2/2", second[1]), first],
+        }
+        for message, shards in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message.strip()):
+                self.summary(shards=shards)
+        with self.assertRaisesRegex(ValueError, "same shard count"):
+            self.summary(shards=[])
+
+    def test_outcomes_or_lists_from_another_target_are_refused(self):
+        rows = [(label, "CaughtMutant") for label in LABELS]
+        foreign = {
+            "outside scope vm-policy": outcomes(*rows, file="crates/arxd/src/vm/other.rs"),
+            "package and test targets": outcomes(*rows, target="other_target"),
+        }
+        for message, document in foreign.items():
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                self.summary(shards=[("0/1", document)], lists=[self.listed])
+        wrong_build = outcomes(*rows)
+        for argv in (
+            wrong_build["outcomes"][0]["phase_results"][0]["argv"],
+            wrong_build["outcomes"][1]["phase_results"][1]["argv"],
+        ):
+            for change in ("--lib", "--workspace", "--package=other@0.1.0"):
+                with self.subTest(change=change):
+                    argv.append(change)
+                    with self.assertRaisesRegex(ValueError, "package and test targets"):
+                        self.summary(shards=[("0/1", wrong_build)], lists=[self.listed])
+                    argv.pop()
+        other = listing(*LABELS, file="crates/arxd/src/vm/other.rs")
+        for message, lists in {
+            "Mutant list has a mutant outside scope": [other],
+            "different mutant lists": [self.listed, listing(*LABELS[:-1])],
+            "repeats a mutant": [listing(*LABELS, LABELS[0])],
+            "nonempty JSON array": [[]],
+            "Expected the scope's mutant list": [],
+        }.items():
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                self.summary(lists=lists)
+        # A full sweep of an outdated list does not match the scope's current mutants.
+        with self.assertRaisesRegex(ValueError, "differ from its slice"):
+            self.summary(lists=[listing(*LABELS, "99:1: replace + with -")] * 2)
+
+    def test_score_rounds_to_hundredths_and_needs_a_judged_mutant(self):
+        self.assertEqual(score_percent(2, 1), 66.67)
+        self.assertEqual(score_percent(1, 0), 100.0)
+        with self.assertRaisesRegex(ValueError, "undefined"):
+            score_percent(0, 0)
+        labels = ("1:1: x", "2:2: y")
+        with self.assertRaisesRegex(ValueError, "undefined"):
+            self.summary(shards=[("0/1", outcomes((labels[0], "Unviable"), (labels[1], "Timeout")))],
+                         lists=[listing(*labels)])
+
+    def test_incomplete_or_inconsistent_outcomes_are_refused(self):
+        one = listing("1:1: a")
+        cases = {
+            "Baseline did not pass": outcomes(("1:1: a", "CaughtMutant"), baseline="Failure"),
+            "did not finish": outcomes(("1:1: a", "CaughtMutant"), end_time=None),
+            "Expected cargo-mutants": outcomes(("1:1: a", "CaughtMutant"), cargo_mutants_version="27.0.0"),
+            "missed total disagrees": outcomes(("1:1: a", "MissedMutant"), missed=0),
+            "mutant totals disagree": outcomes(("1:1: a", "CaughtMutant"), total_mutants=2),
+            "Unclassified": outcomes(("1:1: a", "Failure")),
+            "differ from its slice": outcomes(("1:1: a", "CaughtMutant"), ("1:1: a", "CaughtMutant")),
+            "no recorded cargo phases": outcomes(("1:1: a", "CaughtMutant")),
+        }
+        del cases["no recorded cargo phases"]["outcomes"][1]["phase_results"]
+        cases["object with an outcomes list"] = outcomes(("1:1: a", "CaughtMutant"), outcomes={})
+        for message, document in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                self.summary(shards=[("0/1", document)], lists=[one])
+        with self.assertRaisesRegex(ValueError, "Commit"):
+            summarize("vm-policy", self.shards, [self.listed], commit="72cf3efa", platform=PLATFORM)
+        with self.assertRaisesRegex(ValueError, "object with an outcomes list"):
+            self.summary(shards=[("0/1", [])], lists=[one])
+
+    def test_verdicts_need_the_build_and_test_phases_that_produce_them(self):
+        one = listing("1:1: a")
+
+        def verdict(summary, edit):
+            document = outcomes(("1:1: a", summary))
+            edit(document["outcomes"][1]["phase_results"])
+            return document
+
+        build_ok = {"process_status": "Success"}
+        test_failed = {"process_status": {"Failure": 101}}
+
+        def stripped(results):
+            results.pop()  # the Test phase
+
+        cases = {
+            "CaughtMutant without its Test": verdict("CaughtMutant", stripped),
+            "MissedMutant without its Test": verdict("MissedMutant", stripped),
+            "CaughtMutant without its Build": verdict("CaughtMutant", lambda r: r.pop(0)),
+            "CaughtMutant whose tests passed": verdict("CaughtMutant", lambda r: r[1].update(build_ok)),
+            "MissedMutant whose tests failed": verdict("MissedMutant", lambda r: r[1].update(test_failed)),
+            "timeout recorded as caught": verdict("CaughtMutant", lambda r: r[1].update(process_status="Timeout")),
+            "unviable build recorded as caught": verdict(
+                "CaughtMutant", lambda r: (r.pop(), r[0].update(test_failed))),
+            "unviable build that also ran tests": verdict("Unviable", lambda r: r.append(
+                outcomes(("1:1: a", "CaughtMutant"))["outcomes"][1]["phase_results"][1])),
+            "Test phase repeated": verdict("CaughtMutant", lambda r: r.append(r[1])),
+            "Test phase that did not run": verdict("CaughtMutant", lambda r: r[1].pop("process_status")),
+            "Test phase with an unknown exit": verdict("CaughtMutant", lambda r: r[1].update(process_status="Other")),
+            "Test phase killed by a signal": verdict(
+                "CaughtMutant", lambda r: r[1].update(process_status={"Signalled": 9})),
+            "Test failure with exit 0": verdict("CaughtMutant", lambda r: r[1].update(process_status={"Failure": 0})),
+            "Test failure with a boolean exit": verdict(
+                "CaughtMutant", lambda r: r[1].update(process_status={"Failure": True})),
+            "Test relabelled as a second Build": verdict(
+                "CaughtMutant", lambda r: r[1].update(phase="Build", argv=r[0]["argv"])),
+        }
+        for case, document in cases.items():
+            with self.subTest(case), self.assertRaisesRegex(
+                    ValueError, r"(CaughtMutant|MissedMutant|Unviable) outcome is not backed by its recorded Build "
+                                r"and Test phases"):
+                self.summary(shards=[("0/1", document)], lists=[one])
+        # A Test phase that ran a different command is refused even when its result fits the verdict.
+        for change in (["test", "--no-run"], ["test", "--doc"], ["run"]):
+            document = verdict("CaughtMutant", lambda r: r[1]["argv"][1:2].clear())
+            document["outcomes"][1]["phase_results"][1]["argv"][1:1] = change
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "package and test targets"):
+                self.summary(shards=[("0/1", document)], lists=[one])
+        # The baseline must have built and passed the scope's tests; its label alone is not enough.
+        for case, edit in {
+            "no Test": lambda r: r.pop(),
+            "failed Test": lambda r: r[1].update(test_failed),
+            "timed-out Test": lambda r: r[1].update(process_status="Timeout"),
+            "no Build": lambda r: r.pop(0),
+        }.items():
+            document = outcomes(("1:1: a", "CaughtMutant"))
+            edit(document["outcomes"][0]["phase_results"])
+            with self.subTest(baseline=case), self.assertRaisesRegex(
+                    ValueError, "Baseline outcome is not backed by its recorded Build and Test phases"):
+                self.summary(shards=[("0/1", document)], lists=[one])
+        # Build-only outcomes that cargo-mutants records are still accepted.
+        build_timeout = verdict("Timeout", lambda r: (r.pop(), r[0].update(process_status="Timeout")))
+        labels = ("1:1: a", "2:2: b", "3:3: c")
+        accepted = outcomes(("1:1: a", "Timeout"), ("2:2: b", "Unviable"), ("3:3: c", "CaughtMutant"))
+        accepted["outcomes"][1] = build_timeout["outcomes"][1]
+        self.assertEqual(accepted["outcomes"][1]["phase_results"][0]["process_status"], "Timeout")
+        self.assertEqual(len(accepted["outcomes"][1]["phase_results"]), 1)
+        summary = self.summary(shards=[("0/1", accepted)], lists=[listing(*labels)])
+        self.assertEqual({key: summary[key] for key in ("caught", "missed", "timeout", "unviable")},
+                         {"caught": 1, "missed": 0, "timeout": 1, "unviable": 1})
+
+    def test_failure_exit_codes_must_fit_cargo_mutants_signed_32_bit_exit(self):
+        one = listing("1:1: a")
+
+        def caught_with_exit(code):
+            document = outcomes(("1:1: a", "CaughtMutant"))
+            document["outcomes"][1]["phase_results"][1]["process_status"] = {"Failure": code}
+            return document
+
+        for code in (-2**31, 2**31 - 1):
+            with self.subTest(accepted=code):
+                summary = self.summary(shards=[("0/1", caught_with_exit(code))], lists=[one])
+                self.assertEqual((summary["caught"], summary["missed"]), (1, 0))
+        for code in (2**31, -2**31 - 1):
+            with self.subTest(refused=code), self.assertRaisesRegex(
+                    ValueError, "^Outcome phase exit code is outside cargo-mutants' signed 32-bit range$"):
+                self.summary(shards=[("0/1", caught_with_exit(code))], lists=[one])
+
+    def test_reader_rejects_summaries_that_no_longer_match_their_scope(self):
+        summary = self.summary()
+        for key, value in {
+            "files": ["crates/arxd/src/vm/policy.rs", "crates/arxd/src/vm/model.rs"],
+            "tests": [],
+            "command": "cargo mutants --in-place",
+            "score_percent": 99.0,
+            "missed_mutants": [],
+            "total": 8,
+            "cargo_mutants_version": "26.0.0",
+            "scope": "whole-core",
+            "shards": 0,
+        }.items():
+            with self.subTest(key), self.assertRaises(ValueError):
+                read_summary({**summary, key: value})
+
+    def test_metric_row_is_measured_with_explicit_scope_details(self):
+        row = mutation_metric(self.summary())
+        self.assertEqual((row["status"], row["value"], row["unit"], row["direction"], row["measured_at_commit"]),
+                         ("measured", 60.0, "percent", "higher", COMMIT))
+        self.assertEqual(row["details"]["scope"], "vm-policy")
+        self.assertEqual(row["details"]["files"], ["crates/arxd/src/vm/policy.rs"])
+        self.assertEqual(row["details"]["command"], canonical_command("vm-policy"))
+        self.assertEqual((row["details"]["caught"], row["details"]["missed"]), (3, 2))
+        self.assertTrue(set(ratchet.DEFINITIONS["mutation_score"]) <= set(row["details"]))
+        pending = mutation_metric()
+        self.assertEqual((pending["status"], pending["value"]), ("unmeasured", None))
 
 
 if __name__ == "__main__":

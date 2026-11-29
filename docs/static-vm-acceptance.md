@@ -163,7 +163,15 @@ Run the matching release's `arxd.exe` in the non-elevated owner session after `c
 
 The command always protects the backup root. It takes all other protected roots from the plan. Set `protected_roots` to the complete list of VM and daemon state roots, plus the dossier and secret roots when present. Each entry is an existing owner-private directory with `root` and its own independently measured `expected_root`. Set `destination` to a fresh directory under an existing owner-private parent outside those roots and the backup root. Keep the plan outside the protected roots.
 
-Set `check` to `{"kind":"recent_event_nonce","nonce":"<32 lowercase hex digits>"}` with the nonzero nonce recorded when the workload wrote its known event. This check searches the first 64 KiB of each of the latest 64 `events.payload` values ordered by the integer primary key `id`. The plan accepts this check only.
+For Calm Life, seed a synthetic consent event after private HTTPS health succeeds and immediately before requesting the backup. Generate a fresh nonzero 32-character lowercase hex player ID and a different synthetic session ID in the same format. Send one `POST /api/events` through the private Calm Life origin with the matching `Origin` header and `Content-Type: application/json`. For the controlled loopback probe, include `CF-Connecting-IP: 127.0.0.1`. Replace the placeholders below with the two IDs and the current Unix time in milliseconds as an integer.
+
+```text
+{"v":1,"player":"<marker>","session":"<synthetic-session>","events":[{"t":"consent","at":<unix-ms>,"data":{"granted":true}}]}
+```
+
+Require HTTP 204 and keep the player ID in the owner-private plan as `{"kind":"calm_life_recent_consent_nonce","nonce":"<marker>"}` in `check`. Keep other ingestion paused between seeding and backup. The verifier requires ordinary `TEXT` columns `events.player` and `events.t`. It looks for the exact player ID and type `consent` in the latest 64 events ordered by the integer primary key `id`.
+
+For the generic event fixture, set `check` to `{"kind":"recent_event_nonce","nonce":"<32 lowercase hex digits>"}` with the nonzero nonce recorded when the workload wrote its known event. This check searches the first 64 KiB of each of the latest 64 `events.payload` values ordered by `id`. Both checks use fixed SQL and a bound nonce. A missing marker returns `row_missing`, a missing or incompatible event table returns `row_check_failed`, and an unsupported check kind, invalid nonce or extra field returns `invalid_plan`.
 
 ```powershell
 & 'D:/g3/release/arxd.exe' backup-verify-restore --plan 'D:/g3/private/restore-plan.json'

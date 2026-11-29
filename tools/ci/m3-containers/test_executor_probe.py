@@ -18,6 +18,44 @@ RECEIPT = dict(zip(probe.PROVENANCE_FIELDS, ("42", "1", "a" * 40, "ubuntu26", "2
 
 
 class ExecutorProbeTests(unittest.TestCase):
+    def test_hosted_sweep_has_one_main_only_identity(self):
+        env = {
+            "CI": "true", "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux",
+            "RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_REPOSITORY": "Dytschgo/arxcovo",
+            "GITHUB_WORKFLOW": "flake-sweep", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_WORKFLOW_REF": "Dytschgo/arxcovo/.github/workflows/flake-sweep.yml@refs/heads/main",
+            "GITHUB_WORKFLOW_SHA": RECEIPT["head"], "GITHUB_EVENT_NAME": "schedule",
+        }
+        rust = tuple(RECEIPT.values())
+        sweep = (*rust[:-1], "sweep")
+        with patch.object(probe.sys, "platform", "linux"):
+            for event in ("schedule", "workflow_dispatch"):
+                with self.subTest(event=event), patch.dict(probe.os.environ, {**env, "GITHUB_EVENT_NAME": event}, clear=True):
+                    self.assertEqual(probe.hosted(sweep), {**RECEIPT, "job": "sweep"})
+                    with self.assertRaisesRegex(probe.Refusal, "^sweep-workflow$"):
+                        probe.hosted(rust)
+            for name, invalid in (
+                ("GITHUB_WORKFLOW", "CI"),
+                ("GITHUB_WORKFLOW_REF", "Dytschgo/arxcovo/.github/workflows/ci.yml@refs/heads/main"),
+                ("GITHUB_WORKFLOW_REF", env["GITHUB_WORKFLOW_REF"].replace("/main", "/topic")),
+                ("GITHUB_REF", "refs/heads/topic"),
+                ("GITHUB_EVENT_NAME", "pull_request"),
+                ("GITHUB_EVENT_NAME", "push"),
+                ("GITHUB_EVENT_NAME", ""),
+                ("GITHUB_WORKFLOW_SHA", "b" * 40),
+                ("RUNNER_ENVIRONMENT", "self-hosted"),
+                ("GITHUB_REPOSITORY", "other/arxcovo"),
+            ):
+                with self.subTest(name=name, invalid=invalid), patch.dict(probe.os.environ, {**env, name: invalid}, clear=True):
+                    with self.assertRaises(probe.Refusal):
+                        probe.hosted(sweep)
+            with patch.dict(probe.os.environ, {**env, "GITHUB_WORKFLOW": "CI", "GITHUB_WORKFLOW_REF":
+                            "Dytschgo/arxcovo/.github/workflows/ci.yml@refs/pull/7/merge",
+                            "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/7/merge"}, clear=True):
+                self.assertEqual(probe.hosted(rust), RECEIPT)
+                with self.assertRaises(probe.Refusal):
+                    probe.hosted(sweep)
+
     def test_unit_has_narrow_rights_and_delegation(self):
         argv = [str(arg) for arg in probe.start_argv(Path("/var/lib/arx-a10-1-1"))]
         for option in (

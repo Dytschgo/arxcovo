@@ -1,26 +1,12 @@
-# Nightly flake sweep v1. Not a required check. It does not edit the main CI
-# workflow and does not join the ci-pr or ci-run concurrency groups.
+# Nightly flake sweep. Advisory and separate from the main CI jobs.
 #
-# v1 measures Hosted C13 only.
-# planned, needs launcher provenance admission:
-#   Hosted A10 Linux executor qualification
-#   Hosted C16 live three-container acceptance
-#
-# Runner cost from the lane B design (Lane C p50 seconds inside an already
-# started rust job, one ubuntu-24.04 job). The 206s stand-in is the whole
-# rust workspace-test step. It overstates each of the two compile commands
-# below. The second 206s is that same stand-in for the added C13 test
-# compile, not a separate measurement.
-#   checkout 4 + rust toolchain 9
-#   + arxd bin build stand-in 206
-#   + C13 test compile stand-in 206
-#   + 20 * Hosted C13 5
-#   = 525 seconds = 8.8 ubuntu runner-minutes.
-# Windows: 0. macOS: 0.
-# Hard cap if a probe hangs: 45 ubuntu runner-minutes (this job's timeout).
-# A probe timeout is a failure for that iteration. The loop still exits 0.
-# Quarantined C13 signatures exit 0 and are passes. A launcher refusal is a
-# diagnostic and is not a flake.
+# Planning estimate from Lane C Linux CI p50s, in seconds:
+#   checkout 4 + toolchain 9 + SQLite proof 72
+#   + 3 * 206 (whole workspace-test step as a stand-in for each targeted build)
+#   + 20 * (C13 5 + A10 2 + C16 16)
+#   = 1,163 seconds, about 19.4 Ubuntu runner-minutes per run.
+# The hard bound is 45 Ubuntu runner-minutes per run, zero Windows or macOS.
+# Slow repeats can hit that cap before reduction and leave no artifact.
 name: flake-sweep
 on:
   schedule:
@@ -34,6 +20,7 @@ concurrency:
 jobs:
   sweep:
     name: flake-sweep
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -45,21 +32,111 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.95.0
-      - name: Build arxd and the C13 test executables
-        shell: bash
+      - name: Verify pinned SQLite binding build
+        shell: pwsh
         run: |
-          set -euo pipefail
-          # Linux CI's rust job sets CARGO_PROFILE_DEV_DEBUG=0 and, when
-          # CARGO_TARGET_DIR is unset, points it at the workspace target.
-          # The C13 launcher accepts only that directory.
-          if [ -z "${CARGO_TARGET_DIR:-}" ]; then
-            CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target"
-            export CARGO_TARGET_DIR
-            printf 'CARGO_TARGET_DIR=%s\n' "$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
-          fi
-          cargo build --locked -p arxd --bin arxd
-          cargo test --locked -p arxd --lib --test m3_activation_linux --no-run
-      - name: Repeat hosted C13
+          $ErrorActionPreference = 'Stop'
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+          $env:TMP = Join-Path $proofRoot 'tmp'
+          $env:TEMP = $env:TMP
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target'
+          New-Item -ItemType Directory -Force -Path $proofRoot,$env:TMP | Out-Null
+          foreach ($name in @('TMP','TEMP','CARGO_HOME','CARGO_TARGET_DIR')) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value.Contains("`n") -or $value.Contains("`r")) { throw 'Invalid build path' }
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "$name=$value"
+            Write-Output "$name=$value"
+          }
+          $metadata = Join-Path $proofRoot 'metadata.json'
+          $messages = Join-Path $proofRoot 'build-messages.jsonl'
+          python -I -B -m unittest discover -s scripts -p 'test_bound_sqlite_loader.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo metadata --locked --format-version 1 > $metadata
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --workspace --all-targets --locked --message-format=json > $messages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --metadata $metadata --build-messages $messages --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash -Algorithm SHA256 -LiteralPath $metadata,$messages | Format-List
+          rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build the C13 activation integration test
+        shell: pwsh
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p arxd --test m3_activation_linux --no-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Bind arxd daemon to the Linux build
+        shell: pwsh
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+          $messages = Join-Path $proofRoot 'build-messages.jsonl'
+          $linkMessages = Join-Path $proofRoot 'arxd-build-messages.jsonl'
+          $targetDir = $env:CARGO_TARGET_DIR.TrimEnd('/')
+          $arxd = Join-Path $targetDir 'debug/arxd'
+          $manifest = Join-Path $env:GITHUB_WORKSPACE 'crates/arxd/Cargo.toml'
+          cargo build --locked -p arxd --bin arxd --message-format=json-render-diagnostics > $linkMessages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ErrorActionPreference = 'Stop'
+          $linked = @(Get-Content -LiteralPath $linkMessages | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'arxd' -and ($_.target.kind -contains 'bin') -and $_.manifest_path -eq $manifest -and $_.executable })
+          if ($linked.Count -ne 1 -or $linked[0].executable -ne $arxd) { throw 'Invalid arxd compiler-artifact' }
+          $item = Get-Item -LiteralPath $arxd
+          if (($item.LinkType -and $item.LinkType -ne 'HardLink') -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.PSIsContainer) { throw 'Invalid arxd artifact' }
+          $receipt = [ordered]@{
+            schema = 'arxcovo/r2-artifact/1'
+            head = $env:GITHUB_SHA
+            run = $env:GITHUB_RUN_ID
+            attempt = $env:GITHUB_RUN_ATTEMPT
+            target_dir = $targetDir
+            executable = $arxd
+            sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $arxd).Hash.ToLowerInvariant()
+            bytes = [int64]$item.Length
+            build_messages_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $messages).Hash.ToLowerInvariant()
+            link_messages_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $linkMessages).Hash.ToLowerInvariant()
+          }
+          $receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $proofRoot 'arxd-receipt.json') -Encoding ascii -NoNewline
+      - name: Bind ignored C16 AnchorQuery helper to the Linux build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+          $anchorMessages = Join-Path $proofRoot 'c16-anchor-build.jsonl'
+          $targetDir = $env:CARGO_TARGET_DIR.TrimEnd('/')
+          $manifest = Join-Path $env:GITHUB_WORKSPACE 'crates/arxd/Cargo.toml'
+          cargo test --locked -p arxd --lib --no-run --message-format=json-render-diagnostics > $anchorMessages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $linked = @(Get-Content -LiteralPath $anchorMessages | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'arxd' -and ($_.target.kind -contains 'lib') -and $_.profile.test -eq $true -and $_.manifest_path -eq $manifest -and $_.executable })
+          if ($linked.Count -ne 1) { throw 'Invalid C16 anchor compiler-artifact' }
+          $anchor = $linked[0].executable
+          if ((Split-Path -Parent $anchor) -ne "$targetDir/debug/deps" -or (Split-Path -Leaf $anchor) -cnotmatch '^arxd-[a-f0-9]{16}$') { throw 'Invalid C16 anchor artifact path' }
+          $item = Get-Item -LiteralPath $anchor
+          if (($item.LinkType -and $item.LinkType -ne 'HardLink') -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.PSIsContainer) { throw 'Invalid anchor artifact' }
+          $receipt = [ordered]@{
+            schema = 'arxcovo/c16-anchor/1'
+            head = $env:GITHUB_SHA
+            run = $env:GITHUB_RUN_ID
+            attempt = $env:GITHUB_RUN_ATTEMPT
+            target_dir = $targetDir
+            executable = $anchor
+            sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $anchor).Hash.ToLowerInvariant()
+            bytes = [int64]$item.Length
+            messages_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $anchorMessages).Hash.ToLowerInvariant()
+            selector = 'cluster::consensus::bound_start::runtime::c16_probe::c16_distinct_reconnect_anchor_only'
+          }
+          $receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $proofRoot 'c16-anchor-receipt.json') -Encoding ascii -NoNewline
+      - name: Repeat hosted C13, A10 and C16
         shell: bash
         run: |
           set -euo pipefail
@@ -83,6 +160,10 @@ jobs:
           for iteration in $(seq 1 20); do
             run_probe "Hosted C13 cluster process activation" 180 \
               python3 -I -B tools/ci/m3-c13/run.py
+            run_probe "Hosted A10 Linux executor qualification" 120 \
+              env ARX_EXEC_QUALIFICATION_MODE=build python3 -I -B tools/ci/m3-containers/executor-probe.py
+            run_probe "Hosted C16 live three-container acceptance" 300 \
+              python3 -I -B tools/ci/m3-containers/run.py --mode live
           done
           python3 -B tools/ratchet/collect_flakes.py reduce \
             --records "$records" \

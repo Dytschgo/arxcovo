@@ -188,6 +188,7 @@ impl<C: Clock> TestIssuer<'static, ForegroundQualification, C> {
             config.enrollment().as_str(),
             config.dossier().as_str(),
             config.selection(),
+            config.aggregate_backing_cap_bytes,
         )?;
         Self::verify_selection(ControllerHandle::Owned(controller), source, config)
     }

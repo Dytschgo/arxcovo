@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import stat
 import struct
 import subprocess
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -608,6 +609,7 @@ class RunnerTests(unittest.TestCase):
     def hosted_env(profile):
         head = "a"*40
         return {**run.FIXED, "GITHUB_RUN_ID": "661", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": head,
+                "GITHUB_JOB": "rust", "GITHUB_WORKFLOW": "CI",
                 "GITHUB_WORKFLOW_REF": run.REPO + "/.github/workflows/ci.yml@refs/pull/7/merge",
                 "GITHUB_WORKFLOW_SHA": head, "ImageOS": profile["image_os"],
                 "ImageVersion": profile["image_version"]}
@@ -633,6 +635,40 @@ class RunnerTests(unittest.TestCase):
             with self.subTest(key=key):
                 with self.assertRaises(fixture.Refusal):
                     run.provenance({**values, key: invalid}, host, head)
+
+    def test_live_sweep_provenance_keeps_workflow_checkout_and_host_pins(self):
+        host = fixture.load_pins()["host"]
+        profile = host["profiles"][0]
+        values = {**self.hosted_env(profile), "GITHUB_JOB": "sweep", "GITHUB_WORKFLOW": "flake-sweep",
+                  "GITHUB_WORKFLOW_REF": "Dytschgo/arxcovo/.github/workflows/flake-sweep.yml@refs/heads/main",
+                  "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "schedule"}
+        head = values["GITHUB_SHA"]
+        for event in ("schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                receipt, selected = run.provenance({**values, "GITHUB_EVENT_NAME": event}, host, head, live=True)
+                self.assertEqual(receipt["job"], "flake-sweep")
+                self.assertEqual(selected, profile)
+        for key, invalid in (
+            ("GITHUB_JOB", "rust"),
+            ("GITHUB_WORKFLOW", "CI"),
+            ("GITHUB_WORKFLOW_REF", values["GITHUB_WORKFLOW_REF"].replace("flake-sweep.yml", "ci.yml")),
+            ("GITHUB_WORKFLOW_REF", values["GITHUB_WORKFLOW_REF"].replace("heads/main", "pull/7/merge")),
+            ("GITHUB_WORKFLOW_REF", values["GITHUB_WORKFLOW_REF"].replace("/main", "/topic")),
+            ("GITHUB_REF", "refs/heads/topic"),
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            ("GITHUB_EVENT_NAME", "push"),
+            ("GITHUB_EVENT_NAME", ""),
+            ("GITHUB_WORKFLOW_SHA", "b" * 40),
+            ("ImageVersion", "unknown"),
+            ("RUNNER_ENVIRONMENT", "self-hosted"),
+            ("GITHUB_REPOSITORY", "other/arxcovo"),
+        ):
+            with self.subTest(key=key, invalid=invalid), self.assertRaises(fixture.Refusal):
+                run.provenance({**values, key: invalid}, host, head, live=True)
+        with self.assertRaisesRegex(fixture.Refusal, "^source-workflow-head$"):
+            run.provenance(values, host, "b" * 40, live=True)
+        with self.assertRaisesRegex(fixture.Refusal, "^hosted-profile$"):
+            run.provenance(values, host, head)
 
     def test_each_runner_profile_requires_its_own_kernel_and_package(self):
         host = fixture.load_pins()["host"]
@@ -1359,6 +1395,76 @@ class LiveCampaign(unittest.TestCase):
             call.start("a3", (3, 4, 5), 100), call.observe("after_recovery", "abc", 100, expected_epoch=(6, 3)),
         ])
         self.assertEqual(driver.status["leader_kill"], 1)
+
+    def test_live_setup_probe_exit_fails_before_the_deadline(self):
+        identity = {"repo": run.REPO, "run": "1", "attempt": "1", "head": "0" * 40, "modules": {}}
+        resources = isolation.Resources(identity, fixture.load_pins(), live=True)
+        process = (f"arx-r2-{resources.id}-a0.service", "0" * 32, 1)
+        resources.probe_units = {"a0": process}
+        clock = Mock(return_value=100.0)
+
+        def sleep(seconds):
+            clock.return_value += seconds
+
+        with TemporaryDirectory() as folder:
+            resources.root = Path(folder)
+            trigger = resources.root / "a/probe/daemon/build-go"
+            trigger.parent.mkdir(parents=True)
+            with patch.object(Path, "exists", autospec=True, return_value=False), \
+                 patch.object(run.time, "monotonic", clock), patch.object(run.time, "sleep", side_effect=sleep), \
+                 patch.object(run, "checked_metadata", return_value=(identity, None, None, None, None)), \
+                 patch.object(run, "Resources", return_value=resources), \
+                 patch.object(run, "stage", return_value={"staged": True}), \
+                 patch.object(resources, "contain"), patch.object(resources, "counters", return_value={}), \
+                 patch.object(resources, "rule_receipt", {}, create=True), patch.object(resources, "diagnose_exit"), \
+                 patch.object(resources, "cleanup", return_value=[]) as cleanup, \
+                 patch.object(run.Campaign, "activate") as activate:
+                result = json.loads(run.encode_receipt(run.live_run({}, 1001)))
+                self.assertEqual(result["first"], {"phase": "setup", "category": "probe-exited-without-result"})
+                resources.diagnose_exit.assert_called_once_with("a", "daemon/build-result", *process[:2], 160.0)
+                cleanup.assert_called_once()
+                activate.assert_not_called()
+            self.assertEqual(trigger.read_bytes(), b"r2-network-v1\n")
+
+        self.assertEqual(result["cleanup"], "confirmed")
+        self.assertEqual(result["durations_seconds"]["setup"], 0.0)
+        self.assertEqual(result["setup_steps_seconds"]["network-build-route"],
+                         {"start": 0.0, "end": 0.0, "completed": False})
+        self.assertNotIn("retirement", result["setup_steps_seconds"])
+
+    def test_live_setup_marks_retirement_when_it_reaches_the_deadline(self):
+        identity = {"repo": run.REPO, "run": "1", "attempt": "1", "head": "0" * 40, "modules": {}}
+        resources = isolation.Resources(identity, fixture.load_pins(), live=True)
+        process = (f"arx-r2-{resources.id}-a0.service", "0" * 32, 1)
+        resources.probe_units = {"a0": process}
+        clock = Mock(return_value=100.0)
+
+        def stage(*_args, **_kwargs):
+            clock.return_value += 11.0
+            return {"staged": True}
+
+        def late_stop(_unit, _invocation, end):
+            clock.return_value = end + 0.003
+            fixture.remaining(end)
+
+        with patch.object(run.time, "monotonic", clock), \
+             patch.object(run, "checked_metadata", return_value=(identity, None, None, None, None)), \
+             patch.object(run, "Resources", return_value=resources), patch.object(run, "stage", side_effect=stage), \
+             patch.object(resources, "contain"), patch.object(resources, "network"), \
+             patch.object(resources, "stop_unit", side_effect=late_stop) as stop, \
+             patch.object(resources, "cleanup", return_value=[]) as cleanup, \
+             patch.object(run.Campaign, "activate") as activate:
+            result = json.loads(run.encode_receipt(run.live_run({}, 1001)))
+            stop.assert_called_once_with(*process[:2], 160.0)
+            cleanup.assert_called_once()
+            activate.assert_not_called()
+
+        self.assertEqual(result["first"], {"phase": "setup", "category": "phase-deadline"})
+        self.assertEqual(result["durations_seconds"]["setup"], 60.003)
+        self.assertEqual(result["cleanup"], "confirmed")
+        steps = result["setup_steps_seconds"]
+        self.assertEqual(steps["stage"], {"start": 0.0, "end": 11.0, "completed": True})
+        self.assertEqual(steps["retirement"], {"start": 11.0, "end": 60.003, "completed": False})
 
     def test_live_setup_and_campaign_order_including_cleanup_failure(self):
         events = Mock()

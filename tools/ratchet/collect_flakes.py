@@ -1,15 +1,12 @@
 """Read a nightly flake-sweep artifact into the scoreboard flake metric.
 
-The hosted workflow runs Hosted C13 N=20 times and writes
+The hosted workflow runs C13, A10 and C16 N=20 times each and writes
 ``flake-sweep.json``. ``flake_count`` counts measured probes that both fail
 and pass at least once. A launcher refusal is a diagnostic, not a pass or a
 failure. A probe whose every iteration is a refusal is unmeasured, and the
 metric is unmeasured when every probe is. This module does not write
 ``metrics/baseline.json``. A later reviewed run records the first measured
 value.
-
-Hosted A10 and Hosted C16 are planned and need launcher provenance admission
-before they join this sweep.
 """
 
 import argparse
@@ -22,18 +19,23 @@ import sys
 from ratchet import metric
 
 
-SCHEMA = "arxcovo/flake-sweep/1"
+SCHEMA = "arxcovo/flake-sweep/2"
+LEGACY_SCHEMA = "arxcovo/flake-sweep/1"
 N = 20
-PROBE_NAMES = (
-    "Hosted C13 cluster process activation",
-)
 PROBES = (
-    (PROBE_NAMES[0], ("python3", "-I", "-B", "tools/ci/m3-c13/run.py"), 180),
+    ("Hosted C13 cluster process activation", ("python3", "-I", "-B", "tools/ci/m3-c13/run.py"), 180),
+    ("Hosted A10 Linux executor qualification", ("env", "ARX_EXEC_QUALIFICATION_MODE=build",
+                                                "python3", "-I", "-B", "tools/ci/m3-containers/executor-probe.py"), 120),
+    ("Hosted C16 live three-container acceptance", ("python3", "-I", "-B",
+                                                   "tools/ci/m3-containers/run.py", "--mode", "live"), 300),
 )
-ROOT = Path(__file__).resolve().parents[2]
+PROBE_NAMES = tuple(name for name, _, _ in PROBES)
 READ_LIMIT = 65536
 C13_FIRST = re.compile(r"^C13 first [A-Za-z0-9=_:.\- ]{1,160}$")
 C13_LAUNCHER = re.compile(r"^C13 launcher refused \([A-Za-z][A-Za-z0-9]{0,40}\)$")
+CONTAINER_LAUNCHER = re.compile(r"^(A10|C16) launcher refused \([A-Za-z0-9-]{1,80}\)$")
+PHASE = re.compile(r"[a-z][a-z-]{0,39}")
+CATEGORY = re.compile(r"[A-Za-z0-9-]{1,80}")
 STORED = re.compile(r'^[A-Za-z0-9=_:.\-{} ",()]{1,200}$')
 HEAD = re.compile(r"[0-9a-f]{40}")
 RUN_ID = re.compile(r"[0-9]{1,20}")
@@ -48,7 +50,9 @@ def is_flaky(fail, passed):
 
 
 def is_launcher_refusal(signature):
-    return isinstance(signature, str) and C13_LAUNCHER.fullmatch(signature) is not None
+    return isinstance(signature, str) and (
+        C13_LAUNCHER.fullmatch(signature) is not None or CONTAINER_LAUNCHER.fullmatch(signature) is not None
+    )
 
 
 def lines_of(output):
@@ -66,6 +70,40 @@ def c13_signature(lines):
     for line in lines:
         if C13_LAUNCHER.fullmatch(line):
             return line
+    return None
+
+
+def container_signature(probe, lines):
+    prefix = "A10 " if probe == "A10" else "C16 receipt "
+    for line in lines:
+        if not line.startswith(prefix) or len(line) > 12544:
+            continue
+        try:
+            payload = json.loads(line[len(prefix):])
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if probe == "A10":
+            first = payload if payload.get("event") == "first" else None
+        else:
+            first = payload.get("first") if payload.get("mode") == "live" else None
+        if not isinstance(first, dict):
+            continue
+        phase, category = first.get("phase"), first.get("category")
+        if (not isinstance(phase, str) or not PHASE.fullmatch(phase)
+                or not isinstance(category, str) or not CATEGORY.fullmatch(category)):
+            continue
+        if probe == "A10":
+            refused = phase == "launcher" or (phase == "stage" and category in {"role-collision", "unit-collision"})
+        else:
+            # C16 adds runner evidence after validating the host and build inputs.
+            refused = phase == "setup" and (
+                "runner" not in payload or category in {"arena-residue", "network-preexisting"}
+            )
+        if refused and category not in {"deadline", "phase-deadline", "TimeoutExpired"}:
+            return f"{probe} launcher refused ({category})"
+        return f"{probe} first phase={phase} category={category}"
     return None
 
 
@@ -88,7 +126,13 @@ def signature_for(name, exit_code, output):
         raise ValueError("unknown probe")
     if exit_code == 0:
         return None
-    found = c13_signature(lines_of(output))
+    lines = lines_of(output)
+    if name == PROBE_NAMES[0]:
+        found = c13_signature(lines)
+    else:
+        found = container_signature("A10" if name == PROBE_NAMES[1] else "C16", lines)
+    if exit_code in (124, 137, 143) and is_launcher_refusal(found):
+        return "timeout"
     return found or fallback_signature(exit_code)
 
 
@@ -230,14 +274,17 @@ def checked_iteration(item, index):
 
 def parse_sweep(document):
     """Validate an artifact and recompute ``fail_once_pass_once`` from iterations."""
-    if not isinstance(document, dict) or document.get("schema") != SCHEMA or document.get("workflow") != "flake-sweep":
+    if (not isinstance(document, dict) or document.get("schema") not in (SCHEMA, LEGACY_SCHEMA)
+            or document.get("workflow") != "flake-sweep"):
         raise ValueError("sweep schema")
+    schema = document["schema"]
     if document.get("n") != N or document.get("os") != "ubuntu-24.04":
         raise ValueError("sweep scope")
     check_identity(document.get("head"), document.get("run_id"))
     cases = document.get("cases")
-    if (not isinstance(cases, list) or len(cases) != len(PROBE_NAMES)
-            or [case.get("name") if isinstance(case, dict) else None for case in cases] != list(PROBE_NAMES)):
+    names = PROBE_NAMES if schema == SCHEMA else PROBE_NAMES[:1]
+    if (not isinstance(cases, list)
+            or [case.get("name") if isinstance(case, dict) else None for case in cases] != list(names)):
         raise ValueError("cases")
     checked = []
     for case in cases:
@@ -265,7 +312,7 @@ def parse_sweep(document):
     if type(document.get("fail_once_pass_once")) is not int or document["fail_once_pass_once"] != count:
         raise ValueError("fail_once_pass_once")
     return {
-        "schema": SCHEMA,
+        "schema": schema,
         "workflow": "flake-sweep",
         "n": N,
         "os": "ubuntu-24.04",

@@ -188,15 +188,33 @@
       "reason": "Needs linked bug-report and fix timestamps"
     },
     "mutation_score": {
-      "status": "unmeasured",
-      "value": null,
+      "status": "measured",
+      "value": 86.96,
       "unit": "percent",
       "direction": "higher",
-      "noise_band": null,
+      "noise_band": 0,
       "weight": 1,
       "source": "cargo mutants",
-      "measured_at_commit": null,
-      "reason": "Needs lane E safety-core mutation sweep"
+      "measured_at_commit": "72cf3efa60af8295a551e0270dc9a04cd39ddfa1",
+      "details": {
+        "scope": "vm-policy",
+        "package": "arxd",
+        "files": [
+          "crates/arxd/src/vm/policy.rs"
+        ],
+        "tests": [
+          "vm_policy"
+        ],
+        "platform": "x86_64-pc-windows-msvc",
+        "cargo_mutants_version": "27.1.0",
+        "command": "cargo mutants --no-shuffle --test-package arxd --file crates/arxd/src/vm/policy.rs -o OUT --cargo-arg=--locked --cargo-arg=--test --cargo-arg=vm_policy",
+        "total": 47,
+        "caught": 40,
+        "missed": 6,
+        "timeout": 0,
+        "unviable": 1,
+        "score": "caught / (caught + missed); timeouts and unviable mutants excluded"
+      }
     },
     "line_coverage": {
       "status": "unmeasured",
