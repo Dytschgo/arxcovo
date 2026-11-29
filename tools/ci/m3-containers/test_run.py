@@ -1,6 +1,7 @@
 """Pure controls for the R2 launcher and stage receipts."""
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import io
 import json
@@ -1395,6 +1396,28 @@ class LiveCampaign(unittest.TestCase):
             call.start("a3", (3, 4, 5), 100), call.observe("after_recovery", "abc", 100, expected_epoch=(6, 3)),
         ])
         self.assertEqual(driver.status["leader_kill"], 1)
+
+    def test_live_setup_oserror_keeps_errno_and_source_without_exception_text(self):
+        resources = Mock()
+        resources.cleanup.return_value = []
+        resources.failure_diagnostic = None
+
+        def stage(*_args, **_kwargs):
+            with patch.object(Path, "open", side_effect=OSError(errno.EIO, "private", "/private/source")):
+                fixture.bounded_read(Path("/private/source"), 32)
+
+        with patch.object(run, "checked_metadata", return_value=({"modules": {}}, None, None, None, None)), \
+             patch.object(run, "Resources", return_value=resources), patch.object(run, "stage", side_effect=stage):
+            encoded = run.encode_receipt(run.live_run({}, 1001))
+        result = json.loads(encoded)
+        self.assertEqual(result["first"], {"phase": "setup", "category": "OSError"})
+        diagnostic = result["setup_os_error"]
+        self.assertEqual(diagnostic["errno"], errno.EIO)
+        self.assertEqual(diagnostic["source"], "fixture.py")
+        self.assertGreater(diagnostic["line"], 0)
+        self.assertNotIn("private", encoded)
+        self.assertEqual(result["cleanup"], "confirmed")
+        resources.cleanup.assert_called_once()
 
     def test_live_setup_probe_exit_fails_before_the_deadline(self):
         identity = {"repo": run.REPO, "run": "1", "attempt": "1", "head": "0" * 40, "modules": {}}
