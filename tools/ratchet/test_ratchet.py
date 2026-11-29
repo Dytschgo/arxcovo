@@ -672,6 +672,23 @@ class MutationTests(unittest.TestCase):
         self.assertEqual({key: summary[key] for key in ("caught", "missed", "timeout", "unviable")},
                          {"caught": 1, "missed": 0, "timeout": 1, "unviable": 1})
 
+    def test_failure_exit_codes_must_fit_cargo_mutants_signed_32_bit_exit(self):
+        one = listing("1:1: a")
+
+        def caught_with_exit(code):
+            document = outcomes(("1:1: a", "CaughtMutant"))
+            document["outcomes"][1]["phase_results"][1]["process_status"] = {"Failure": code}
+            return document
+
+        for code in (-2**31, 2**31 - 1):
+            with self.subTest(accepted=code):
+                summary = self.summary(shards=[("0/1", caught_with_exit(code))], lists=[one])
+                self.assertEqual((summary["caught"], summary["missed"]), (1, 0))
+        for code in (2**31, -2**31 - 1):
+            with self.subTest(refused=code), self.assertRaisesRegex(
+                    ValueError, "^Outcome phase exit code is outside cargo-mutants' signed 32-bit range$"):
+                self.summary(shards=[("0/1", caught_with_exit(code))], lists=[one])
+
     def test_reader_rejects_summaries_that_no_longer_match_their_scope(self):
         summary = self.summary()
         for key, value in {

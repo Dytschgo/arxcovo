@@ -135,13 +135,19 @@ def phase_argv(spec, phase):
             raise ValueError(f"Unexpected cargo-mutants phase {phase!r}")
 
 
+# cargo-mutants 27.1.0 records a failed process as `Failure(i32)` (process.rs `Exit`).
+EXIT_CODE_MIN, EXIT_CODE_MAX = -2**31, 2**31 - 1
+
+
 def phase_status(status):
     """Classify a recorded cargo-mutants 27.1.0 `Exit`; anything but a definite exit is None."""
     if status in ("Success", "Timeout"):
         return status
-    if (isinstance(status, dict) and list(status) == ["Failure"]
-            and type(status["Failure"]) is int and status["Failure"] != 0):
-        return "Failure"
+    if isinstance(status, dict) and list(status) == ["Failure"] and type(status["Failure"]) is int:
+        if not EXIT_CODE_MIN <= status["Failure"] <= EXIT_CODE_MAX:
+            raise ValueError("Outcome phase exit code is outside cargo-mutants' signed 32-bit range")
+        if status["Failure"] != 0:
+            return "Failure"
     return None
 
 
