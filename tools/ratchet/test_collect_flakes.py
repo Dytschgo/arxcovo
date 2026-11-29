@@ -13,6 +13,7 @@ from collect_flakes import (
     LEGACY_SCHEMA,
     N,
     SCHEMA,
+    THREE_PROBE_SCHEMA,
     PROBE_NAMES,
     PROBES,
     UNMEASURED_REASON,
@@ -23,6 +24,7 @@ from collect_flakes import (
     main,
     parse_sweep,
     reduce_rows,
+    run_sweep,
     signature_for,
 )
 from ratchet import ROOT
@@ -35,8 +37,10 @@ REFUSAL = "C13 launcher refused (ValueError)"
 A10_REFUSAL = "A10 launcher refused (sweep-workflow)"
 C16_REFUSAL = "C16 launcher refused (runner-image)"
 CAMPAIGN = "C13 first phase=campaign category=timeout"
-RECORD_COMMAND = "python3 -B tools/ratchet/collect_flakes.py record"
-REDUCE_COMMAND = "python3 -B tools/ratchet/collect_flakes.py reduce"
+SWEEP_COMMAND = "python3 -B tools/ratchet/collect_flakes.py sweep --output flake-sweep.json"
+C13_CLEAN = "C13 teardown fixture=removed roles_removed=8 roles_retained=0 roles_unknown=0 seconds=1.234"
+A10_CLEAN = 'A10 {"event":"result","mode":"build","cleanup":"confirmed"}'
+C16_CLEAN = 'C16 receipt {"mode":"live","cleanup":"confirmed","first":null}'
 
 
 def pattern(signature):
@@ -105,9 +109,16 @@ class FlakeComputationTests(unittest.TestCase):
         self.assertEqual([case["measured"] for case in artifact["cases"]], [True, False, True])
         self.assertEqual(artifact["cases"][1]["diagnostics"], [A10_REFUSAL])
         self.assertEqual(flake_count_metric(artifact)["value"], 2)
-        c13_only = {**artifact, "cases": artifact["cases"][:1], "fail_once_pass_once": 1}
+        previous = json.loads(json.dumps(artifact))
+        previous["schema"] = THREE_PROBE_SCHEMA
+        for case in previous["cases"]:
+            del case["contaminated"], case["unmeasured"]
+            for item in case["iterations"]:
+                del item["disposition"]
+        self.assertEqual(flake_count_metric(previous)["value"], 2)
+        c13_only = {**previous, "cases": previous["cases"][:1], "fail_once_pass_once": 1}
         with self.assertRaisesRegex(ValueError, "cases"):
-            parse_sweep(c13_only)
+            parse_sweep({**c13_only, "schema": SCHEMA})
         self.assertEqual(flake_count_metric({**c13_only, "schema": LEGACY_SCHEMA})["value"], 1)
 
     def test_cli_record_hides_probe_output_and_reduce_counts_fail_then_pass(self):
@@ -309,11 +320,7 @@ class SignatureTests(unittest.TestCase):
 
 
 class WorkflowCommandTests(unittest.TestCase):
-    def test_record_and_reduce_use_the_workflow_commands(self):
-        workflow = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn(RECORD_COMMAND, workflow)
-        self.assertIn(REDUCE_COMMAND, workflow)
-        self.assertNotIn("python3 -I -B tools/ratchet/collect_flakes.py", workflow)
+    def test_record_and_reduce_cli(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             log = root / "probe.out"
@@ -352,6 +359,62 @@ class WorkflowCommandTests(unittest.TestCase):
         self.assertTrue(document["cases"][0]["measured"])
         self.assertFalse(document["cases"][0]["fail_once_pass_once"])
 
+    def test_sweep_continues_after_clean_failure_and_stops_only_dirty_probe(self):
+        c13, a10, c16 = PROBE_NAMES
+        a10_failure = 'A10 {"event":"first","phase":"preflight-drain","category":"broker-drain"}'
+        c16_failure = "C16 receipt " + json.dumps({
+            "mode": "live", "cleanup": "incomplete", "runner": {},
+            "first": {"phase": "setup", "category": "OSError"},
+            "setup_os_error": {"errno": 5, "source": "fixture.py", "line": 535, "path": "/private/path"},
+        })
+        probes = {
+            PROBES[0][1]: iter([(0, C13_CLEAN)] * N),
+            PROBES[1][1]: iter([(0, A10_CLEAN), (1, a10_failure + "\n" + A10_CLEAN), *([(0, A10_CLEAN)] * (N - 2))]),
+            PROBES[2][1]: iter([(0, C16_CLEAN), (1, c16_failure)]),
+        }
+        stderr = StringIO()
+        with tempfile.TemporaryDirectory() as scratch, redirect_stderr(stderr), \
+             patch.dict(os.environ, {"GITHUB_SHA": HEAD, "GITHUB_RUN_ID": RUN_ID}), \
+             patch("collect_flakes.run_probe", side_effect=lambda argv, _: next(probes[argv])) as launch:
+            path = Path(scratch) / "flake-sweep.json"
+            self.assertEqual(main(["sweep", "--output", str(path)]), 0)
+            artifact = parse_sweep(json.loads(path.read_bytes()))
+        self.assertEqual(launch.call_count, 2 * N + 2)
+        cases = {case["name"]: case for case in artifact["cases"]}
+        self.assertEqual(cases[c13]["pass"], N)
+        self.assertEqual(cases[a10]["pass"], N - 1)
+        self.assertEqual(cases[a10]["fail"], 1)
+        self.assertEqual(cases[a10]["contaminated"], 0)
+        self.assertEqual(cases[c16]["pass"], 1)
+        self.assertEqual(cases[c16]["fail"], 0)
+        self.assertEqual(cases[c16]["contaminated"], 1)
+        self.assertEqual(cases[c16]["unmeasured"], N - 2)
+        self.assertEqual(cases[c16]["iterations"][1]["disposition"], "contaminated")
+        self.assertEqual(cases[c16]["iterations"][2]["disposition"], "unmeasured")
+        self.assertEqual(artifact["fail_once_pass_once"], 1)
+        self.assertIn("errno=5 source=fixture.py:535", stderr.getvalue())
+        self.assertNotIn("/private/path", stderr.getvalue() + json.dumps(artifact))
+        cases[c16]["iterations"][2]["disposition"] = "sampled"
+        cases[c16]["iterations"][2]["pass"] = True
+        with self.assertRaisesRegex(ValueError, "contamination order"):
+            parse_sweep(artifact)
+
+    def test_missing_cleanup_timeout_and_preexisting_state_stop_the_first_sample(self):
+        outputs = [
+            (0, ""),
+            (124, A10_CLEAN),
+            (1, 'C16 receipt {"mode":"live","cleanup":"confirmed","first":'
+                '{"phase":"setup","category":"arena-residue"}}'),
+        ]
+        with redirect_stderr(StringIO()), patch("collect_flakes.run_probe", side_effect=outputs) as launch:
+            result = run_sweep(head=HEAD, run_id=RUN_ID)
+        self.assertEqual(launch.call_count, len(PROBES))
+        self.assertEqual(flake_count_metric(result)["status"], "unmeasured")
+        for case in result["cases"]:
+            self.assertEqual(case["contaminated"], 1)
+            self.assertEqual(case["unmeasured"], N - 1)
+            self.assertEqual(case["pass"] + case["fail"] + case["refused"], 0)
+
 
 def interleave_passes(c13_rows):
     return "".join(
@@ -363,10 +426,9 @@ def interleave_passes(c13_rows):
 
 
 def run_workflow_collector(args, extra_env=None):
-    """Run the workflow's `python3 -B tools/ratchet/collect_flakes.py` command.
+    """Run the collector as a subprocess.
 
-    The arguments are the workflow's record and reduce tokens. On this
-    Windows checkout the `python3` alias does not start, so the second
+    On this Windows checkout the `python3` alias does not start, so the second
     attempt uses the interpreter that launched the suite.
     """
     script = ["-B", "tools/ratchet/collect_flakes.py", *args]
@@ -421,8 +483,11 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("secrets.", text)
         self.assertEqual(N, 20)
         self.assertEqual(len(PROBES), 3)
-        calls = [f'run_probe "{name}" {seconds} ' + chr(92) + "\n" + " " * 14 + " ".join(argv)
-                 for name, argv, seconds in PROBES]
-        self.assertEqual(text.count("run_probe \""), len(calls))
-        self.assertIn("for iteration in $(seq 1 20); do\n" + "\n".join(" " * 12 + call for call in calls), text)
+        self.assertIn(SWEEP_COMMAND, text)
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for _, argv, _ in PROBES:
+            if argv[0] == "env":
+                self.assertIn("ARX_EXEC_QUALIFICATION_MODE: build", ci)
+                argv = argv[2:]
+            self.assertIn("run: " + " ".join(argv), ci)
         self.assertTrue(Path(WORKFLOW).is_file())

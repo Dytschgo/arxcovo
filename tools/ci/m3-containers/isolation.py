@@ -1,6 +1,7 @@
 """Attributed hosted-only resources for R2 containment and live C16."""
 
 from contextlib import nullcontext
+import errno
 import hashlib
 import ipaddress
 import json
@@ -127,6 +128,30 @@ def check_host_routes(rows):
         require(not network.overlaps(route), "host-route-collision")
 
 
+def bind_local_input(listener, address):
+    try:
+        listener.bind(address)
+    except OSError as error:
+        if error.errno == errno.EADDRINUSE:
+            raise Refusal("network-preexisting") from None
+        raise
+
+
+def check_local_input(listener, address, end):
+    listener.listen(4)
+    listener.settimeout(remaining(end))
+    with socket.create_connection(address, timeout=remaining(end)) as control:
+        control.sendall(b"r2")
+        # Let the client initiate close so TIME_WAIT belongs to its ephemeral
+        # port. The next probe uses the same fixed listener address and port.
+        control.shutdown(socket.SHUT_WR)
+        with listener.accept()[0] as accepted:
+            accepted.settimeout(remaining(end))
+            require(accepted.recv(2) == b"r2" and accepted.recv(1) == b"",
+                    "local-input-positive-control")
+        require(control.recv(1) == b"", "local-input-positive-control")
+
+
 class Resources:
     def __init__(self, receipt, pins, tools=None, *, live=False):
         self.id = token(receipt)
@@ -165,14 +190,20 @@ class Resources:
         parent = self.root.parent.lstat()
         require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0 and not parent.st_mode & 0o022,
                 "arena-parent")
-        private_directory(self.root, 0o700)
-        identity = self.root.stat()
+        try:
+            self.root.mkdir(mode=0o700)
+        except FileExistsError:
+            raise Refusal("arena-residue") from None
+        identity = None
         self.remember("arena", lambda end: self.remove_arena(identity, end))
+        identity = self.root.lstat()
+        self.root.chmod(0o700)
+        os.chown(self.root, 0, 0)
 
     def remove_arena(self, identity, end):
         remaining(end)
         current = self.root.lstat()
-        require(stat.S_ISDIR(current.st_mode) and current.st_uid == 0
+        require(identity is not None and stat.S_ISDIR(current.st_mode) and current.st_uid == 0
                 and (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino), "arena-identity")
         views = bounded_read(Path("/proc/self/mountinfo"), 256*1024).decode("ascii").splitlines()
         require(all(not Path(line.split()[4]).is_relative_to(self.root) for line in views), "mount-residue")
@@ -838,21 +869,19 @@ class Resources:
             latest = self.counters(end)
             self.facts["build_route"] = counter_delta(counters, latest, required={"build", "build-return"})
             counters = latest
+        address = (NETWORK["local"][0], NETWORK["ports"]["forbidden"])
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             with step("network-local-input"):
-                address = (NETWORK["local"][0], NETWORK["ports"]["forbidden"])
-                listener.bind(address)
-                listener.listen(4)
-                with socket.create_connection(address, timeout=remaining(end)) as control:
-                    with listener.accept()[0] as accepted:
-                        control.sendall(b"r2")
-                        require(accepted.recv(2) == b"r2", "local-input-positive-control")
+                bind_local_input(listener, address)
+                check_local_input(listener, address, end)
             for role in ("daemon", "build"):
                 with step(f"network-b-{role}"):
                     probe("b1", f"{role}/go", f"{role}/result")
                     latest = self.counters(end)
                     self.facts[role] = counter_delta(counters, latest)
                     counters = latest
+        with step("network-local-port-clean"), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as verification:
+            bind_local_input(verification, address)
         with step("network-listener-close"):
             probe("c0", "daemon/finish", "daemon/closed")
         self.clear_synthetic(end)

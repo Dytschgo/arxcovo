@@ -69,6 +69,15 @@ pub(super) struct ServiceLaunch {
     pub(super) daemon_gid: u32,
 }
 
+/// ADR 0086: the dashboard-capable Windows service profile. Only the loopback
+/// listen address is configurable. The UI tree and the credential state are
+/// fixed paths in the protected layout, so neither appears here.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceDashboard {
+    listen: std::net::SocketAddr,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wire {
@@ -83,6 +92,8 @@ struct Wire {
     granted_batch_right: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cluster: Option<ServiceLaunch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dashboard: Option<ServiceDashboard>,
 }
 /// No Debug implementation: names, paths and hashes must not appear in errors.
 #[derive(Clone)]
@@ -202,6 +213,7 @@ impl ServiceConfig {
                 .collect(),
             granted_batch_right: false,
             cluster,
+            dashboard: None,
         };
         Self::parse(
             &serde_json::to_vec(&wire).map_err(|_| Error::Config)?,
@@ -215,7 +227,9 @@ impl ServiceConfig {
             return Err(Error::Config);
         }
         let wire: Wire = serde_json::from_slice(bytes).map_err(|_| Error::Config)?;
-        if wire.cluster.is_some() && layout.platform() != Platform::Linux {
+        if (wire.cluster.is_some() && layout.platform() != Platform::Linux)
+            || (wire.dashboard.is_some() && layout.platform() != Platform::Windows)
+        {
             return Err(Error::Config);
         }
         // Revision resolution is also native account observation.
@@ -306,6 +320,15 @@ impl ServiceConfig {
         // the worker vet every launch at start. Only the platform refusal
         // applies here: macOS and Windows never accept a cluster setting.
         if w.cluster.is_some() && self.platform != Platform::Linux {
+            return Err(Error::Config);
+        }
+        // ADR 0086: only the Windows service hosts the dashboard, and only on
+        // a fixed loopback port. Checked before any account observation.
+        if let Some(dashboard) = &w.dashboard
+            && (self.platform != Platform::Windows
+                || !dashboard.listen.ip().is_loopback()
+                || dashboard.listen.port() == 0)
+        {
             return Err(Error::Config);
         }
         let client = resolver
@@ -413,6 +436,14 @@ impl ServiceConfig {
         self.wire.cluster.as_ref()
     }
 
+    /// ADR 0086: the loopback dashboard address, when the profile is enabled.
+    #[must_use]
+    pub fn dashboard_listen(&self) -> Option<std::net::SocketAddr> {
+        self.wire
+            .dashboard
+            .as_ref()
+            .map(|dashboard| dashboard.listen)
+    }
     pub fn client_identity(&self) -> &str {
         &self.wire.client.identity
     }
@@ -545,6 +576,100 @@ pub(crate) mod tests {
             &Layout::for_test(Platform::Linux),
             r,
         )
+    }
+    /// A Windows inventory config whose identities the fake resolver echoes.
+    pub fn windows_fixture() -> serde_json::Value {
+        let mut v = fixture();
+        v["client"]["identity"] = "S-1-5-21-1-2-3-1001".into();
+        v["build_account"] =
+            serde_json::json!({"name":"builder","identity":"S-1-5-21-1-2-3-1002","gid":null});
+        v["workspace"] = r"D:\work".into();
+        v["environment"] = serde_json::json!({"PATH": r"C:\Windows"});
+        v
+    }
+    #[test]
+    fn dashboard_profile_is_windows_loopback_only_and_names_no_paths() {
+        let r = FakeResolver::default();
+        let inventory = |v: &serde_json::Value, platform| {
+            ServiceConfig::parse_inventory(
+                &serde_json::to_vec(v).unwrap(),
+                &Layout::for_test(platform),
+                &r,
+            )
+        };
+        let plain = inventory(&windows_fixture(), Platform::Windows).unwrap();
+        assert_eq!(plain.dashboard_listen(), None);
+        let bytes = String::from_utf8(plain.serialized(false).unwrap()).unwrap();
+        assert!(!bytes.contains("dashboard"), "absent profile adds no key");
+        for listen in ["127.0.0.1:47613", "[::1]:47613", "127.0.0.2:8080"] {
+            let mut v = windows_fixture();
+            v["dashboard"] = serde_json::json!({ "listen": listen });
+            let config = inventory(&v, Platform::Windows).unwrap();
+            assert_eq!(config.dashboard_listen(), Some(listen.parse().unwrap()));
+            let again: serde_json::Value =
+                serde_json::from_slice(&config.serialized(false).unwrap()).unwrap();
+            assert_eq!(
+                again["dashboard"], v["dashboard"],
+                "profile survives rewrite"
+            );
+            assert_eq!(
+                inventory(&again, Platform::Windows)
+                    .unwrap()
+                    .dashboard_listen(),
+                config.dashboard_listen()
+            );
+        }
+        for listen in [
+            "0.0.0.0:47613",
+            "192.168.1.10:47613",
+            "[::]:47613",
+            "[::ffff:127.0.0.1]:47613",
+            "127.0.0.1:0",
+            "localhost:47613",
+        ] {
+            let mut v = windows_fixture();
+            v["dashboard"] = serde_json::json!({ "listen": listen });
+            assert!(
+                matches!(inventory(&v, Platform::Windows), Err(Error::Config)),
+                "{listen} must be refused"
+            );
+        }
+        // The UI tree, TLS and VM state are layout-fixed or out of profile.
+        for (key, value) in [
+            ("dist", serde_json::json!(r"C:\ui")),
+            ("tls", serde_json::json!({})),
+            ("vm_state", serde_json::json!(r"D:\vm")),
+        ] {
+            let mut v = windows_fixture();
+            v["dashboard"] = serde_json::json!({ "listen": "127.0.0.1:47613" });
+            v["dashboard"][key] = value;
+            assert!(matches!(
+                inventory(&v, Platform::Windows),
+                Err(Error::Config)
+            ));
+        }
+        // Only the Windows service hosts the dashboard, refused before the
+        // full parser observes any account revision.
+        let mut v = fixture();
+        v["dashboard"] = serde_json::json!({ "listen": "127.0.0.1:47613" });
+        assert!(matches!(parse(v.clone(), &r), Err(Error::Config)));
+        for platform in [Platform::Linux, Platform::Macos] {
+            assert!(matches!(inventory(&v, platform), Err(Error::Config)));
+        }
+    }
+    #[test]
+    fn dashboard_paths_are_fixed_inside_the_protected_layout() {
+        for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
+            let layout = Layout::for_test(platform);
+            assert_eq!(
+                layout.dashboard_dist(),
+                layout.binary().parent().unwrap().join("dashboard")
+            );
+            assert_eq!(layout.dashboard_state(), layout.state().join("dashboard"));
+            for path in [layout.dashboard_dist(), layout.dashboard_state()] {
+                assert!(!layout.workspace_disjoint(&path.to_string_lossy()));
+            }
+        }
     }
     #[test]
     fn macos_admin_refuses_before_observation_or_owner_operations() {

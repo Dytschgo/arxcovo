@@ -8,14 +8,15 @@ use std::{
     path::Path,
 };
 
-const FILE_LIMIT: u64 = 8 * 1024 * 1024;
-const TOTAL_LIMIT: u64 = 32 * 1024 * 1024;
-const ENTRY_LIMIT: usize = 512;
-const FILE_COUNT: usize = 256;
-const DEPTH: usize = 8;
+// Shared with the service's handle-verified loader (ADR 0086).
+pub(crate) const FILE_LIMIT: u64 = 8 * 1024 * 1024;
+pub(crate) const TOTAL_LIMIT: u64 = 32 * 1024 * 1024;
+pub(crate) const ENTRY_LIMIT: usize = 512;
+pub(crate) const FILE_COUNT: usize = 256;
+pub(crate) const DEPTH: usize = 8;
 
 #[derive(Default)]
-pub(super) struct Assets(HashMap<String, Asset>);
+pub(crate) struct Assets(HashMap<String, Asset>);
 
 pub(super) struct Asset {
     pub content: Bytes,
@@ -51,6 +52,47 @@ impl Assets {
         )?;
         for (path, pin) in root.ancestors().zip(pins.iter().rev()) {
             same_path(path, pin, true)?;
+        }
+        ensure!(
+            assets.0.contains_key("/index.html"),
+            "dashboard index required"
+        );
+        Ok(assets)
+    }
+
+    /// ADR 0086: an in-memory tree whose bytes the service already read from
+    /// handles it verified (owner, DACL, no reparse point, single link). The
+    /// same name, type, count, size and index rules as [`Assets::load`] apply,
+    /// and nothing is reopened by path while serving.
+    pub(crate) fn from_verified(files: Vec<(String, Vec<u8>)>) -> Result<Self> {
+        ensure!(files.len() <= FILE_COUNT, "dashboard asset count exceeded");
+        let mut assets = Self::default();
+        let mut total = 0u64;
+        for (key, content) in files {
+            let relative = key
+                .strip_prefix('/')
+                .filter(|relative| {
+                    relative.len() <= 1024
+                        && relative.split('/').count() <= DEPTH + 1
+                        && relative.split('/').all(segment)
+                })
+                .ok_or_else(|| anyhow::anyhow!("invalid dashboard asset name"))?;
+            let mime = mime(Path::new(relative))
+                .ok_or_else(|| anyhow::anyhow!("unsupported dashboard asset type"))?;
+            let size = content.len() as u64;
+            total += size;
+            ensure!(
+                size <= FILE_LIMIT && total <= TOTAL_LIMIT,
+                "dashboard asset size exceeded"
+            );
+            let previous = assets.0.insert(
+                key,
+                Asset {
+                    content: content.into(),
+                    mime,
+                },
+            );
+            ensure!(previous.is_none(), "duplicate dashboard asset");
         }
         ensure!(
             assets.0.contains_key("/index.html"),
@@ -145,7 +187,8 @@ impl Assets {
     }
 }
 
-fn segment(name: &str) -> bool {
+/// One asset path component: the same rule for every loader.
+pub(crate) fn segment(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('.')

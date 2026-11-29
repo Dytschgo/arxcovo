@@ -73,6 +73,10 @@ impl Shutdown {
     pub fn is_cancelled(&self) -> bool {
         *self.0.borrow()
     }
+    /// A receiver for listeners that take a `watch` stop signal.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
+        self.0.subscribe()
+    }
     pub async fn cancelled(&self) {
         let mut rx = self.0.subscribe();
         let _ = rx.wait_for(|value| *value).await;
