@@ -16,11 +16,13 @@ use super::DiagnosticFile;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::fmt;
 
+use crate::vm::qualification_record::{
+    Binding, MAX_TRIAL_MS, PausedFailure, ReserveFailure, decode,
+};
 /// The runner's record contract and collector versions.
 pub use crate::vm::qualification_record::{
     COLLECTOR as RECORD_COLLECTOR, CONTRACT as RECORD_CONTRACT,
 };
-use crate::vm::qualification_record::{MAX_TRIAL_MS, PausedFailure, ReserveFailure, decode};
 use serde_json::value::RawValue;
 const U16: u64 = u16::MAX as u64;
 const U32: u64 = u32::MAX as u64;
@@ -32,6 +34,8 @@ enum Shape {
     Uint(u64),
     /// Exactly this unsigned integer.
     Const(u64),
+    Contract,
+    Binding,
     Bool,
     /// A fixed-length array of bytes.
     Bytes(usize),
@@ -144,32 +148,14 @@ const RECORD_FILES: &[&str] = &[
     "cleanup.json",
 ];
 
-const BINDING: &[(&str, Shape)] = &[
-    ("class", Shape::Enum(&["test", "static_origin", "docker"])),
-    ("scope", Shape::Bytes(32)),
-    ("release", Shape::Bytes(32)),
-    ("run", Shape::Bytes(16)),
-    ("dependencies", Shape::Bytes(32)),
-    (
-        "boot",
-        Shape::Object(&[
-            ("marker", Shape::Bytes(32)),
-            ("origin_mono_ms", Shape::Uint(U64)),
-        ]),
-    ),
-    ("issued_mono_ms", Shape::Uint(MAX_TRIAL_MS)),
-    ("issued_utc", Shape::Uint(U64)),
-    ("expires_utc", Shape::Uint(U64)),
-];
-
 /// Only native records reach the native writer.
 const NATIVE: Shape = Shape::Enum(&["native"]);
 
 const RECORD: &[(&str, Shape)] = &[
-    ("contract", Shape::Const(RECORD_CONTRACT as u64)),
+    ("contract", Shape::Contract),
     ("collector", Shape::Const(RECORD_COLLECTOR as u64)),
     ("origin", NATIVE),
-    ("binding", Shape::Object(BINDING)),
+    ("binding", Shape::Binding),
     ("stage", Shape::FileStage),
     ("started_ms", Shape::Uint(MAX_TRIAL_MS)),
     ("finished_ms", Shape::Uint(MAX_TRIAL_MS)),
@@ -215,9 +201,9 @@ const RECIPE_IDENTITY: Shape = Shape::Object(&[
 ]);
 
 const INCOMPLETE: &[(&str, Shape)] = &[
-    ("contract", Shape::Const(RECORD_CONTRACT as u64)),
+    ("contract", Shape::Contract),
     ("origin", NATIVE),
-    ("binding", Shape::Object(BINDING)),
+    ("binding", Shape::Binding),
     ("blocked_at", Shape::Optional(&ANY_STAGE)),
     ("unattempted", Shape::List(&ANY_STAGE, 24)),
     (
@@ -773,12 +759,25 @@ impl<'de> Visitor<'de> for Check<'_> {
             }
             _ => return reject(),
         };
+        let mut contract = None;
         for (name, shape) in fields {
             let key: String = map.next_key()?.map_or_else(reject, Ok)?;
             if key != *name {
                 return reject();
             }
-            map.next_value_seed(self.with(shape))?;
+            match shape {
+                Shape::Contract => contract = Some(map.next_value::<u16>()?),
+                Shape::Binding => {
+                    let raw: &RawValue = map.next_value()?;
+                    let binding: Binding = decode(raw.get().as_bytes()).or_else(|_| reject())?;
+                    if contract != Some(binding.aggregate_backing_cap_bytes.contract())
+                        || binding.issued_mono_ms > MAX_TRIAL_MS
+                    {
+                        return reject();
+                    }
+                }
+                _ => map.next_value_seed(self.with(shape))?,
+            }
         }
         end(map)
     }

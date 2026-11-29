@@ -782,12 +782,14 @@ impl<'a> HeldDockerInputs<'a> {
         let config =
             crate::config::VmRuntimeProfile::parse(&held_bytes(&profile, MAX_ENROLLMENT_BYTES)?)
                 .map_err(|_| REFUSAL)?;
-        let m4_seal = config
+        let selected = config
             .test_qualification()
             .filter(|_| config.enabled())
-            .ok_or(REFUSAL)?
-            .selection()
-            .seal_sha256;
+            .ok_or(REFUSAL)?;
+        if selected.aggregate_backing_cap_bytes != scope.aggregate_backing_cap_bytes {
+            return Err(NativeRefusal::DiskCeilingUnverified);
+        }
+        let m4_seal = selected.selection().seal_sha256;
         let policy = private_input(
             EnrolledFile {
                 path: enrollment.policy,
@@ -937,6 +939,7 @@ impl<'a> HeldDockerInputs<'a> {
         let [daemon, qualifier] = &self.release;
         let [code, vars] = &self.recipe.firmware;
         Ok(DockerDependencies {
+            aggregate_backing_cap_bytes: self.scope.aggregate_backing_cap_bytes,
             test_seal: self.m4_seal,
             supervisor_image: measured(daemon)?,
             qualifier_image: measured(qualifier)?,

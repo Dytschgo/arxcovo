@@ -25,6 +25,7 @@ type Files = Vec<(FileKind, Vec<u8>)>;
 
 fn deps() -> Dependencies {
     Dependencies {
+        aggregate_backing_cap_bytes: AggregateBackingCap::M4,
         release: release(),
         artifact: Measured::Measured([13; 32]),
         host: Measured::Measured(HostDependency {
@@ -1441,6 +1442,7 @@ fn every_dependency_participates_in_the_invalidation_key() {
         drift(&mut changed);
         assert_ne!(changed.key(SCOPE), key, "{name}");
         let binding = Binding {
+            aggregate_backing_cap_bytes: AggregateBackingCap::M4,
             class: Class::Test,
             scope: SCOPE,
             release: release(),
@@ -1501,6 +1503,7 @@ fn every_dependency_participates_in_the_invalidation_key() {
 #[test]
 fn validity_is_seven_days_exclusive_and_clocks_must_agree() {
     let binding = Binding {
+        aggregate_backing_cap_bytes: AggregateBackingCap::M4,
         class: Class::Test,
         scope: SCOPE,
         release: release(),
@@ -1853,6 +1856,7 @@ mod native_glue {
         collect_limits: impl FnOnce() -> Taken<Limits>,
     ) -> Preflight {
         Preflight {
+            aggregate_backing_cap_bytes: AggregateBackingCap::M4,
             inputs: timed(
                 0,
                 Inputs {
@@ -2224,6 +2228,7 @@ mod native_glue {
         use arxd::vm::qualification::{RECORD_COLLECTOR, RECORD_CONTRACT, schema_accepts};
         assert_eq!((CONTRACT, COLLECTOR), (RECORD_CONTRACT, RECORD_COLLECTOR));
         let binding = Binding {
+            aggregate_backing_cap_bytes: AggregateBackingCap::M4,
             class: Class::Test,
             scope: SCOPE,
             release: release(),
@@ -2462,6 +2467,7 @@ fn typed_host_observations_validate_and_match_the_closed_writer_schema() {
                 collector: COLLECTOR,
                 origin: Origin::Native,
                 binding: Binding {
+                    aggregate_backing_cap_bytes: AggregateBackingCap::M4,
                     class: Class::Test,
                     scope: SCOPE,
                     release: release(),
