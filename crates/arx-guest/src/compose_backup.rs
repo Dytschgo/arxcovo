@@ -345,6 +345,8 @@ pub fn verify_portable_sqlite_file(
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| BackupHelperError::Corrupt)?;
+    conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")
+        .map_err(|_| BackupHelperError::Corrupt)?;
     verify_sqlite_quick_check(&conn)?;
 
     let chunks = chunk_count(total).ok_or(BackupHelperError::TooLarge)?;
@@ -523,15 +525,44 @@ pub fn backup_sqlite_online(
     result
 }
 
-/// Verifies and restores a settled SQLite backup offline into a disposable
+/// Verifies and restores a settled `SQLite` backup offline into a disposable
 /// owner-controlled target directory, checking path isolation, SHA-256 digest,
 /// size ceiling, exclusive creation, flush, and `PRAGMA quick_check`.
+///
+/// # Errors
+///
+/// Returns a backup error if the input, copy, or `SQLite` verification fails.
 pub fn restore_sqlite_offline(
     backup_file: &Path,
     target_dir: &Path,
     target_basename: &str,
     expected_sha256: &str,
     max_bytes: u64,
+) -> Result<BackupRestoreReport, BackupHelperError> {
+    restore_sqlite_offline_with(
+        backup_file,
+        target_dir,
+        target_basename,
+        expected_sha256,
+        max_bytes,
+        create_exclusive_private,
+    )
+}
+
+/// Restores a backup using the caller's platform-specific private file creator.
+///
+/// The creator must open a fresh, owner-private file exclusively at the supplied path.
+///
+/// # Errors
+///
+/// Returns a backup error if the input, copy, or `SQLite` verification fails.
+pub fn restore_sqlite_offline_with(
+    backup_file: &Path,
+    target_dir: &Path,
+    target_basename: &str,
+    expected_sha256: &str,
+    max_bytes: u64,
+    create_output: impl FnOnce(&Path) -> Result<File, BackupHelperError>,
 ) -> Result<BackupRestoreReport, BackupHelperError> {
     verify_pinned_sqlite()?;
     if !is_db_basename(target_basename)
@@ -558,7 +589,7 @@ pub fn restore_sqlite_offline(
 
     let dest = target_dir.join(target_basename);
     let mut src = open_readonly_no_follow(backup_file)?;
-    let mut out = create_exclusive_private(&dest)?;
+    let mut out = create_output(&dest)?;
 
     let copy_result = (|| -> Result<String, BackupHelperError> {
         let mut hasher = Sha256::new();

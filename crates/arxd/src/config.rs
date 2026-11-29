@@ -744,7 +744,22 @@ impl VmStatePath {
 }
 
 impl RootPin {
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    pub(crate) fn directory(&self) -> &std::fs::File {
+        &self.leaf
+    }
+
     pub(crate) fn acquire(root: &Path) -> Result<Self> {
+        Self::acquire_with(root, false)
+    }
+
+    /// Like [`Self::acquire`], but with `publish_leaf` the final directory is
+    /// held so a file can be renamed into it (Windows write sharing, never
+    /// delete sharing). Ancestors stay read-share-only. Unix has no share
+    /// modes and ignores the flag.
+    pub(crate) fn acquire_with(root: &Path, publish_leaf: bool) -> Result<Self> {
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let _ = publish_leaf;
         #[cfg(windows)]
         {
             let mut ancestors = Vec::new();
@@ -758,7 +773,11 @@ impl RootPin {
                 #[cfg(target_arch = "x86_64")]
                 let handle = if let Some(parent) = ancestors.last() {
                     let name = part.as_os_str().to_str().ok_or(VmStoreIdentityRefusal)?;
-                    crate::vm::windows::hold_child_directory(parent, name)?
+                    if publish_leaf && components.peek().is_none() {
+                        crate::vm::windows::hold_publish_directory(parent, name)?
+                    } else {
+                        crate::vm::windows::hold_child_directory(parent, name)?
+                    }
                 } else {
                     pin_directory(&prefix)?
                 };
@@ -861,7 +880,7 @@ impl RootPin {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 impl RootPin {
-    fn verify_mounted_name(&self, configured: &Path) -> Result<()> {
+    pub(crate) fn verify_mounted_name(&self, configured: &Path) -> Result<()> {
         use crate::vm::paths::LocalPath;
         let raw = LocalPath::parse(configured.to_str().ok_or(ComposeCustodyRefusal)?)
             .map_err(|_| ComposeCustodyRefusal)?;
@@ -918,7 +937,7 @@ impl RootPin {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn windows_path_contains(parent: &Path, child: &Path) -> bool {
+pub(crate) fn windows_path_contains(parent: &Path, child: &Path) -> bool {
     // The raw configured spellings have already passed LocalPath. These
     // components come from held handles or a verified volume-root name.
     let mut child = child.components();
@@ -1199,7 +1218,7 @@ fn full_directory_identity(file: &std::fs::File) -> Result<crate::vm::paths::Fil
 }
 
 #[cfg(windows)]
-fn held_volume_path(file: &std::fs::File) -> Result<PathBuf> {
+pub(crate) fn held_volume_path(file: &std::fs::File) -> Result<PathBuf> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
     let mut output = [0; 512];
@@ -2125,7 +2144,7 @@ impl RecipePins {
     }
 }
 
-fn vm_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn vm_path(path: &Path) -> Result<PathBuf> {
     let name = path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("invalid VM path"))?;

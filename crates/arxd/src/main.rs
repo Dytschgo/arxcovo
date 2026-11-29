@@ -5,6 +5,13 @@ fn main() {
     if args.first().is_some_and(|arg| arg == "backup-retire") {
         std::process::exit(arxd::vm::backup_retire_cli(&args[1..]));
     }
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    if args
+        .first()
+        .is_some_and(|arg| arg == "backup-verify-restore")
+    {
+        std::process::exit(arxd::vm::backup_verify_restore_cli(&args[1..]));
+    }
     if args.first().is_some_and(|arg| arg == "dashboard-password") {
         if args.len() != 3 || args[1] != "--state-dir" {
             eprintln!("arxd: usage: arxd dashboard-password --state-dir DIRECTORY");
