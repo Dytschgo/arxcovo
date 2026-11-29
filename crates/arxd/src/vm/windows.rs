@@ -266,6 +266,16 @@ pub(crate) fn hold_child_directory(parent: &File, name: &str) -> io::Result<File
     open_relative(parent, name, Node::Directory, false, false)
 }
 
+/// Holds a directory that a verified file will be renamed into. The I/O
+/// manager opens a rename target's parent for write, so every handle already
+/// held on that directory must share write or the rename fails with a sharing
+/// violation. Delete sharing is still never granted, so the directory's own
+/// name stays pinned while it is held. Use only for a publish destination;
+/// every other pin stays read-share-only so nothing can be renamed into it.
+pub(crate) fn hold_publish_directory(parent: &File, name: &str) -> io::Result<File> {
+    open_relative(parent, name, Node::Directory, true, false)
+}
+
 pub(crate) fn read_private_child(parent: &File, name: &str, volume: u64) -> io::Result<File> {
     let file = open_relative(parent, name, Node::File, false, false)?;
     if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK

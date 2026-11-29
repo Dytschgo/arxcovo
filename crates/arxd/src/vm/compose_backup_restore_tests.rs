@@ -391,10 +391,13 @@ fn publish_refuses_to_replace_an_existing_final_name() {
     let output = destination.join(OUTPUT);
     private_write(&output, b"fixture sentinel");
 
-    let held = HeldDir::private(destination).unwrap();
+    // Hold the directory as the verifier does, so the rename itself is what
+    // refuses, not a sharing conflict on the directory pin.
+    let held = HeldDir::private_with(destination, true).unwrap();
     assert_eq!(
         held.publish(identity, fixture.plan.validate().unwrap()),
-        Err(Code::RestoreFailed)
+        Err(Code::DestinationExists)
     );
     assert_eq!(fs::read(&output).unwrap(), b"fixture sentinel");
+    assert_eq!(fs::read(&staging).unwrap(), bytes);
 }

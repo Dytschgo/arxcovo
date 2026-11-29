@@ -750,6 +750,16 @@ impl RootPin {
     }
 
     pub(crate) fn acquire(root: &Path) -> Result<Self> {
+        Self::acquire_with(root, false)
+    }
+
+    /// Like [`Self::acquire`], but with `publish_leaf` the final directory is
+    /// held so a file can be renamed into it (Windows write sharing, never
+    /// delete sharing). Ancestors stay read-share-only. Unix has no share
+    /// modes and ignores the flag.
+    pub(crate) fn acquire_with(root: &Path, publish_leaf: bool) -> Result<Self> {
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let _ = publish_leaf;
         #[cfg(windows)]
         {
             let mut ancestors = Vec::new();
@@ -763,7 +773,11 @@ impl RootPin {
                 #[cfg(target_arch = "x86_64")]
                 let handle = if let Some(parent) = ancestors.last() {
                     let name = part.as_os_str().to_str().ok_or(VmStoreIdentityRefusal)?;
-                    crate::vm::windows::hold_child_directory(parent, name)?
+                    if publish_leaf && components.peek().is_none() {
+                        crate::vm::windows::hold_publish_directory(parent, name)?
+                    } else {
+                        crate::vm::windows::hold_child_directory(parent, name)?
+                    }
                 } else {
                     pin_directory(&prefix)?
                 };

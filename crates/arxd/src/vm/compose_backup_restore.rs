@@ -368,8 +368,15 @@ struct HeldDir {
 
 impl HeldDir {
     fn private(path: &Path) -> Result<Self> {
+        Self::private_with(path, false)
+    }
+
+    /// `publish_leaf` holds the directory so a verified file can be renamed
+    /// into it. Only the restore output directory uses it; backup, settled,
+    /// protected and parent pins stay read-share-only.
+    fn private_with(path: &Path, publish_leaf: bool) -> Result<Self> {
         let name = vm_path(path)?;
-        let pin = RootPin::acquire(&name)?;
+        let pin = RootPin::acquire_with(&name, publish_leaf)?;
         #[cfg(windows)]
         let io_path = crate::config::held_volume_path(pin.directory())?;
         #[cfg(unix)]
@@ -380,7 +387,7 @@ impl HeldDir {
     }
 
     fn open(name: &Path, io_path: &Path) -> Result<Self> {
-        let dir = Self::private(name)?;
+        let dir = Self::private_with(name, true)?;
         ensure!(dir.io_path == io_path, "directory name changed");
         Ok(dir)
     }
@@ -493,13 +500,22 @@ impl HeldDir {
             return Err(Code::CopyMismatch);
         }
         verify_bytes(&mut file, pin).map_err(|_| Code::CopyMismatch)?;
+        // Never replaces an existing final name. On failure the staging copy
+        // stays in place on every platform; it is never mistaken for evidence
+        // because only the final name is.
         #[cfg(windows)]
         super::super::windows::qualification::rename_within(&file, self.pin.directory(), OUTPUT)
-            .map_err(|_| Code::RestoreFailed)?;
+            .map_err(|error| publish_error(&error))?;
         #[cfg(unix)]
         tempfile::TempPath::from_path(self.io_path.join(STAGING))
             .persist_noclobber(self.io_path.join(OUTPUT))
-            .map_err(|_| Code::RestoreFailed)?;
+            .map_err(|failure| {
+                let code = publish_error(&failure.error);
+                // Dropping the returned TempPath would delete the staging copy
+                // by path; keep it so Unix matches Windows.
+                let _ = failure.path.keep();
+                code
+            })?;
         Ok(())
     }
 
@@ -510,6 +526,14 @@ impl HeldDir {
             "file identity changed"
         );
         Ok(())
+    }
+}
+
+fn publish_error(error: &io::Error) -> Code {
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        Code::DestinationExists
+    } else {
+        Code::RestoreFailed
     }
 }
 
