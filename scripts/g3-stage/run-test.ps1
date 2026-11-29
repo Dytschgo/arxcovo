@@ -986,11 +986,11 @@ function Format-DeadlineError([string]$State, [string]$EvidenceDir) {
         'late' { 'arx-vm-qualify --full-test exited, but not in time: its exit was observed at or after the DNS-window run budget, or its kernel exit time was after the cutoff (5 minutes before the DNS watchdog fires) or unreadable' }
         default { 'the launcher could not observe whether arx-vm-qualify --full-test finished before the DNS-window run budget expired; treat it as still running' }
     }
-    return ("{0} (code=ERR_QUALIFY_DNS_DEADLINE). The launcher did not terminate anything: the qualifier owns its own child-process cleanup. The reviewed SYSTEM DNS watchdog restores Ethernet IPv4 DNS when the Step 3 DNS window expires (180 minutes after Step 3), so this qualification fails closed. In Task Manager > Details (Command line column), check only for an arx-vm-qualify.exe whose command line names evidence directory '{1}'; once none is running, run Step 5 (-Restore). Never end other processes, other qemu processes or existing VMs. Then free resources, re-run Step 3 and retry. Evidence directory '{1}' is consumed." -f $what, $EvidenceDir)
+    return ("{0} (code=ERR_QUALIFY_DNS_DEADLINE). The qualifier owns its child-process cleanup. Use Status to confirm its exit. The SYSTEM watchdog restores Ethernet IPv4 DNS at expiry. Follow the G3 run sheet to confirm restoration and reconcile this attempt before starting a fresh one. The consumed evidence directory is '{1}'." -f $what, $EvidenceDir)
 }
 
 function New-EvidenceDirName {
-    $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmssZ')
+    $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmssZ', [Globalization.CultureInfo]::InvariantCulture)
     $suffix = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(4)).ToLowerInvariant()
     return "full-test-$stamp-$suffix"
 }
@@ -999,7 +999,7 @@ function New-EvidenceDirName {
 # DACL on the held handle, then creates the child EXCLUSIVELY relative to that same held handle
 # with its final private security descriptor, and verifies the child through its own handle.
 function New-PrivateEvidenceDir([string]$Root, [string]$Name = (New-EvidenceDirName)) {
-    if ($Name -cnotmatch '^full-test-[0-9]{8}-[0-9]{6}Z-[0-9a-f]{8}$') { throw 'Evidence directory name is malformed.' }
+    if ($Name -cnotmatch $G3EvidenceNamePattern) { throw 'Evidence directory name is malformed.' }
     $chain = $null
     $child = $null
     try {
@@ -1013,7 +1013,7 @@ function New-PrivateEvidenceDir([string]$Root, [string]$Name = (New-EvidenceDirN
         if ($rootProblem) { throw "EvidenceRoot custody rejected: $rootProblem; no evidence directory was created." }
         $st = $Native::CreateDirExclusive($parent, $Name, (New-PrivateDirectorySd), [ref]$child)
         if ($st -eq $Native::STATUS_OBJECT_NAME_COLLISION) {
-            throw 'Evidence directory name already exists (code=ERR_EVIDENCE_NAME_COLLISION); nothing was reused or overwritten. Re-run to pick a new name.'
+            throw 'Evidence directory name already exists (code=ERR_EVIDENCE_NAME_COLLISION); use a fresh G3 attempt after recovery.'
         }
         if ($st -ne 0) { throw ('Evidence directory create failed ({0}).' -f (Format-NtStatus $st)) }
         $null = Assert-HandleKind -Handle $child -ExpectDirectory $true
@@ -1501,7 +1501,7 @@ if (-not $BeforeDns) {
 Write-Host ''
 Write-Host ("=== Preflight Summary: {0} failure(s), {1} warning(s) ===" -f $PreflightFailures.Count, $PreflightWarnings.Count)
 $qualCmdDisplay = if ($qualifierExe) { $qualifierExe } else { '<path-to-reviewed-arx-vm-qualify.exe>' }
-Write-Host ("Planned command : '{0}' --full-test '{1}' '{2}'" -f $qualCmdDisplay, $EnrollmentPath, ($EvidenceRoot + '\full-test-g3'))
+Write-Host ("Planned command : '{0}' --full-test '{1}' '{2}'" -f $qualCmdDisplay, $EnrollmentPath, ($EvidenceRoot + '\full-test-<UTC timestamp>-<random suffix>'))
 Write-Host 'Console witness : Follow the six stderr prompts in order; after prompt 6 leave the owner session unlocked and untouched for the full 600 s WTS idle window (any input restarts it).'
 Write-Host 'Hardware status : Native --full-test qualification remains UNVERIFIED ON REAL HARDWARE until executed and independently reviewed.'
 
@@ -1531,7 +1531,7 @@ Write-Host ("[PASS] {0}" -f $dnsTask.Text)
 # exclusive evidence directory, then at the launch boundary a fresh task verification and
 # 150-minute check under ONE monotonic deadline that also covers process startup.
 $launch = Invoke-HeldQualifierRun -QualifierPath $qualifierExe -ExpectedSize $qualifierSize -ExpectedSha256 $qualifierSha -WorkingDirectory $tmpDir -Prepare {
-    $d = New-PrivateEvidenceDir -Root $EvidenceRoot -Name 'full-test-g3'
+    $d = New-PrivateEvidenceDir -Root $EvidenceRoot
     Write-Host ("[PASS] Evidence directory created exclusively with owner-private protected DACL: {0}" -f $d)
     @{ EvidenceDir = $d; Arguments = [string[]]@('--full-test', $EnrollmentPath, $d) }
 } -Admit {
@@ -1545,7 +1545,7 @@ if ($run.TimedOut) {
     throw (Format-DeadlineError -State $run.State -EvidenceDir $plannedEvidenceDir)
 }
 if ($run.ExitCode -ne 0) {
-    throw ("arx-vm-qualify --full-test exited with code {0}; evidence directory '{1}' is consumed, so retry with a fresh run of this launcher." -f $run.ExitCode, $plannedEvidenceDir)
+    throw ("arx-vm-qualify --full-test exited with code {0}; evidence directory '{1}' is consumed. Follow the G3 run sheet before starting a fresh attempt." -f $run.ExitCode, $plannedEvidenceDir)
 }
 Write-Host ("arx-vm-qualify --full-test exited 0; evidence directory: {0}" -f $plannedEvidenceDir)
 # Affirmative Step 4 verdict: reached only for an exit code 0 observed before the monotonic budget with a

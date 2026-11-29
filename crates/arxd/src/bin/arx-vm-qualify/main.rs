@@ -34,17 +34,14 @@ fn main() -> std::process::ExitCode {
     if let [mode, root] = args.as_slice()
         && mode == "--init-g3-store"
     {
-        return match root
+        if root
             .to_str()
-            .ok_or(())
-            .and_then(|root| arxd::vm::qualification::initialize_g3_store(root).map_err(|_| ()))
+            .is_some_and(|root| arxd::vm::qualification::initialize_g3_store(root).is_ok())
         {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(()) => {
-                eprintln!("ERR_G3_STORE_INIT");
-                ExitCode::FAILURE
-            }
-        };
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("ERR_G3_STORE_INIT");
+        return ExitCode::FAILURE;
     }
     let Some((enrollment, evidence, mode)) = parse_args(&args) else {
         eprintln!(

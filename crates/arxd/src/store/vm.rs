@@ -3264,18 +3264,20 @@ mod tests {
         assert!(VmStore::initialize_g3(dir.path()).is_err());
         assert_eq!(before, fs::read(&database)?);
         assert_eq!(fs::read_dir(dir.path())?.count(), 2);
-        let store = VmStore::open_for_backup_owner(dir.path(), false)?;
-        store.read_backup_owner(|db| {
-            assert_eq!(
-                db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
-                VM_SCHEMA_VERSION
-            );
-            let mode =
-                db.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))?;
-            assert_eq!(mode, "delete");
-            static_vm::host_id(db)?;
-            Ok(())
-        })
+        // Inspect the initialized bytes directly. A hosted elevated token may
+        // create fixture files owned by Administrators.
+        let db = Connection::open_with_flags(
+            &database,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+            VM_SCHEMA_VERSION
+        );
+        let mode = db.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))?;
+        assert_eq!(mode, "delete");
+        static_vm::host_id(&db)?;
+        Ok(())
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]

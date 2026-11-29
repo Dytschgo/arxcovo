@@ -5,6 +5,7 @@ $G3Roles = @('trial','recipe','production')
 $G3Children = @('backings','private','release','inputs','scratch','test','docker','mailbox','backup','restore','secrets')
 $G3Cap = 289910292480L
 $G3Floor = 50GB
+$G3EvidenceNamePattern = '\Afull-test-[0-9]{8}-[0-9]{6}Z-[0-9a-f]{8}\z'
 
 function Get-G3Sha256([byte[]]$Bytes) {
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
@@ -283,19 +284,21 @@ function Get-G3IdentityKey($Identity) {
     '{0:x16}:{1}' -f [uint64]$Identity.volume,[Convert]::ToHexString([byte[]]$Identity.file)
 }
 
-function Get-G3ProcessStatus([object[]]$Rows,[string]$Qualifier,[string]$Enrollment,[string]$Evidence) {
-    $command = '"' + $Qualifier + '" --full-test ' + $Enrollment + ' ' + $Evidence
+function Get-G3ProcessStatus([object[]]$Rows,[string]$Qualifier,[string]$Enrollment,[string]$EvidenceRoot) {
+    $evidencePrefix = $EvidenceRoot + '\'
+    $commandPrefix = '"' + $Qualifier + '" --full-test ' + $Enrollment + ' ' + $evidencePrefix
     $uncertain = $false
     $matched = 0
     foreach ($row in $Rows) {
         if ([string]::IsNullOrEmpty($row.ExecutablePath)) { $uncertain = $true; continue }
         if ($row.ExecutablePath -ine $Qualifier) {
-            if ($row.CommandLine -and $row.CommandLine.Contains($Evidence,[StringComparison]::OrdinalIgnoreCase)) { $uncertain = $true }
+            if ($row.CommandLine -and $row.CommandLine.Contains($evidencePrefix,[StringComparison]::OrdinalIgnoreCase)) { $uncertain = $true }
             continue
         }
         if ([string]::IsNullOrEmpty($row.CommandLine)) { $uncertain = $true; continue }
-        if ($row.CommandLine -ceq $command) { $matched++; continue }
-        if ($row.CommandLine.Contains($Evidence,[StringComparison]::OrdinalIgnoreCase)) { $uncertain = $true }
+        if ($row.CommandLine.StartsWith($commandPrefix,[StringComparison]::Ordinal) -and
+            $row.CommandLine.Substring($commandPrefix.Length) -cmatch $G3EvidenceNamePattern) { $matched++; continue }
+        if ($row.CommandLine.Contains($evidencePrefix,[StringComparison]::OrdinalIgnoreCase)) { $uncertain = $true }
     }
     if ($uncertain -or $matched -gt 1) { return 'Inconclusive' }
     if ($matched -eq 1) { return 'Active' }
@@ -306,7 +309,7 @@ function Read-G3TestStatus($Layout) {
     try {
         $rows = @(Get-CimInstance Win32_Process -Filter "Name='arx-vm-qualify.exe'" -Property ExecutablePath,CommandLine -OperationTimeoutSec 10)
         if ($rows.Count -gt 256) { return 'Inconclusive' }
-        Get-G3ProcessStatus $rows ($Layout.Root + '\release\arx-vm-qualify.exe') ($Layout.Root + '\private\test-enrollment.json') ($Layout.Root + '\test\full-test-g3')
+        Get-G3ProcessStatus $rows ($Layout.Root + '\release\arx-vm-qualify.exe') ($Layout.Root + '\private\test-enrollment.json') ($Layout.Root + '\test')
     } catch { 'Inconclusive' }
 }
 

@@ -141,7 +141,7 @@ try {
         }
     }
     # Fail closed BEFORE any mutation if the linked medium-integrity owner token is unavailable/invalid
-    $probeToken = [ArxG3StorageNative]::OpenLinkedMediumOwnerToken($currentUserSid.Value)
+    $probeToken = [ArxG3StorageNative]::OpenLinkedMediumOwnerToken($ownerSid.Value)
     [ArxG3StorageNative]::CloseToken($probeToken)
     function Add-CheckedInt64([int64]$A, [int64]$B) {
         if ($A -lt 0 -or $B -lt 0 -or $A -gt ([int64]::MaxValue - $B)) {

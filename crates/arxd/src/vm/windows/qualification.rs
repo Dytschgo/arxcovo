@@ -74,6 +74,11 @@ const MAX_ENROLLMENT_BYTES: u64 = 16_384;
 
 /// Migrate only the empty, privately staged G3 files under the verified owner
 /// token. No daemon, listener, VM or qualification authority is created.
+///
+/// # Errors
+///
+/// Returns an error if the owner token, root or staged files fail validation,
+/// or if the store cannot be locked or migrated.
 pub fn initialize_g3_store(root: &str) -> anyhow::Result<()> {
     use anyhow::ensure;
 

@@ -49,6 +49,37 @@ foreach ($name in @('Invoke-DnsWindowRestore','Wait-DnsRestored','Parse-Registry
 . (Select-Function $entry 'Get-G3BootstrapCommand')
 . (Select-Function $owner 'Assert-LiveThreeBackingCapHard')
 
+class FakeG3OwnerToken {
+    static [IntPtr] OpenLinkedMediumOwnerToken([string]$Sid) {
+        if ($Sid -cne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { throw 'wrong fixture owner SID' }
+        return [IntPtr]42
+    }
+    static [void] CloseToken([IntPtr]$Token) {
+        if ($Token -ne [IntPtr]42) { throw 'wrong fixture token' }
+    }
+}
+
+# Execute the real strict-mode preamble and token probe. The intervening disk custody
+# block and all later provisioning statements are excluded, and native token calls are stubbed.
+& {
+    function Test-G3Elevated { $true }
+    function Get-G3Reserves([long]$ExternalBytes) {
+        if ($ExternalBytes -ne 272GB) { throw 'wrong fixture reserve' }
+    }
+    $statements = $owner.EndBlock.Statements
+    $ownerTry = $statements[-1]
+    $probe = @($ownerTry.Body.Statements | Where-Object {
+        $_.Extent.Text -match '\[ArxG3StorageNative\]::(?:OpenLinkedMediumOwnerToken|CloseToken)\('
+    })
+    if ($probe.Count -ne 2) { throw 'Fixture token probe is missing or changed' }
+    $body = ($statements[0..($statements.Count - 2)].Extent.Text -join "`n") + "`n" +
+        (($probe.Extent.Text -join "`n").Replace('[ArxG3StorageNative]', '[FakeG3OwnerToken]'))
+    $fixtureLayout = @{ Root = [IO.Path]::GetFullPath($ScratchRoot); ExternalBytes = 2GB
+        OwnerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+    & ([scriptblock]::Create("param(`$Layout)`n$body")) -Layout $fixtureLayout
+    Check $true 'owner preamble passes mocked elevation and probes the linked token with the layout owner SID'
+}
+
 $Attempt = 'fedcba9876543210'
 $LayoutSha256 = '1' * 64
 $plan = [ordered]@{
@@ -111,14 +142,17 @@ Check ($receipt -notmatch 'S-1-|fixture_login|192\.0\.2|[A-Z]:\\' -and $receipt 
 
 $qual = "$($layout.Root)\release\arx-vm-qualify.exe"
 $enroll = "$($layout.Root)\private\test-enrollment.json"
-$evidence = "$($layout.Root)\test\full-test-g3"
+$testRoot = "$($layout.Root)\test"
+$evidence = "$testRoot\full-test-20261129-151500Z-01234567"
 $exact = [pscustomobject]@{ ExecutablePath = $qual; CommandLine = '"' + $qual + '" --full-test ' + $enroll + ' ' + $evidence }
-$other = [pscustomobject]@{ ExecutablePath = $qual; CommandLine = '"' + $qual + '" --full-test ' + $enroll + ' unrelated' }
+$other = [pscustomobject]@{ ExecutablePath = $qual; CommandLine = $exact.CommandLine.Replace($Attempt, '0123456789abcdef') }
+$extra = [pscustomobject]@{ ExecutablePath = $qual; CommandLine = $exact.CommandLine + ' extra' }
 $unreadable = [pscustomobject]@{ ExecutablePath = $null; CommandLine = $null }
-Check ((Get-G3ProcessStatus @($exact,$other) $qual $enroll $evidence) -ceq 'Active') 'exact path and argv identify active TEST'
-Check ((Get-G3ProcessStatus @($other) $qual $enroll $evidence) -ceq 'Absent') 'different evidence is outside status scope'
-Check ((Get-G3ProcessStatus @($unreadable) $qual $enroll $evidence) -ceq 'Inconclusive') 'unreadable process does not prove absence'
-Check ((Get-G3ProcessStatus @($exact,$exact) $qual $enroll $evidence) -ceq 'Inconclusive') 'multiple exact instances fail attribution'
+Check ((Get-G3ProcessStatus @($exact,$other) $qual $enroll $testRoot) -ceq 'Active') 'exact path and argv identify active TEST'
+Check ((Get-G3ProcessStatus @($other) $qual $enroll $testRoot) -ceq 'Absent') 'another attempt is outside status scope'
+Check ((Get-G3ProcessStatus @($extra) $qual $enroll $testRoot) -ceq 'Inconclusive') 'noncanonical arguments referring to this evidence root fail attribution'
+Check ((Get-G3ProcessStatus @($unreadable) $qual $enroll $testRoot) -ceq 'Inconclusive') 'unreadable process does not prove absence'
+Check ((Get-G3ProcessStatus @($exact,$exact) $qual $enroll $testRoot) -ceq 'Inconclusive') 'multiple exact instances fail attribution'
 Refuses { Assert-G3DnsTaskAbsent { [pscustomobject]@{ State = 'Ready' } } } 'ERR_G3_DNS_TASK_COLLISION' 'task collision refuses'
 Refuses { Assert-G3DnsTaskAbsent { throw 'provider unavailable' } } 'ERR_G3_DNS_TASK_LOOKUP' 'task lookup failure is inconclusive'
 
@@ -246,6 +280,50 @@ Check ([ArxG3StorageNative]::ResolveFixedDriveGuid($drive) -match '^\\\\\?\\Volu
 New-G3Directory $fixture
 try { New-G3Directory $fixture; throw 'FAIL create collision accepted' }
 catch { Check ($_.Exception.InnerException.NativeErrorCode -eq 183) 'native directory create refuses collision' }
+& {
+    $nativeSourceAssignment = $runner.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -ceq '$NativeSource'
+    }
+    . ([scriptblock]::Create($nativeSourceAssignment.Extent.Text))
+    Add-Type -TypeDefinition $NativeSource -Language CSharp
+    $Native = [ArxG3TestFs]
+    $CurrentUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $SystemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $AdminsSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    foreach ($name in @('New-EvidenceDirName','New-PrivateEvidenceDir','Get-PrivateSdProblem','New-PrivateDirectorySd',
+        'Get-ExactPrivateDirSdProblem','Assert-HandleKind','Close-HandleList','Format-NtStatus')) {
+        . (Select-Function $runner $name)
+    }
+    $EvidenceRoot = Join-Path $fixture 'test'
+    $EnrollmentPath = $enroll
+    New-G3Directory $EvidenceRoot
+    # Hosted scratch can be on C:. Replace the D: root walk with a held, isolated fixture
+    # parent. Directory creation, ACL verification and the collision use the real NT API.
+    function Open-DDirectory([string]$Path, [uint32]$LeafExtraAccess) {
+        if ($Path -cne $EvidenceRoot) { throw 'fixture path outside evidence root' }
+        $parent = [ArxG3StorageNative]::OpenHeldDirGuard($fixture)
+        $child = $null
+        try {
+            $status = $Native::OpenDir($parent, 'test', $LeafExtraAccess, [ref]$child)
+            if ($status -ne 0) { throw (Format-NtStatus $status) }
+        } finally { $parent.Dispose() }
+        return , @($child)
+    }
+    $prepare = $runner.Find({
+        param($node)
+        $node -is [Management.Automation.Language.ScriptBlockExpressionAst] -and
+            $node.ScriptBlock.EndBlock.Statements[0].Extent.Text -like '$d = New-PrivateEvidenceDir *'
+    }, $true).ScriptBlock.GetScriptBlock()
+    $first = & $prepare
+    $second = & $prepare
+    $leaf = [IO.Path]::GetFileName($first.EvidenceDir)
+    Check ($first.EvidenceDir -cne $second.EvidenceDir -and $leaf -cmatch $G3EvidenceNamePattern -and
+        [IO.Directory]::Exists($first.EvidenceDir) -and [IO.Directory]::Exists($second.EvidenceDir)) 'TEST preparation creates fresh timestamped evidence'
+    $row = [pscustomobject]@{ ExecutablePath = $qual; CommandLine = '"' + $qual + '" ' + ($first.Arguments -join ' ') }
+    Check ((Get-G3ProcessStatus @($row) $qual $enroll $EvidenceRoot) -ceq 'Active') 'status recognizes the exact argv from TEST preparation'
+    Refuses { New-PrivateEvidenceDir -Root $EvidenceRoot -Name $leaf } 'ERR_EVIDENCE_NAME_COLLISION' 'TEST evidence creation refuses reuse'
+    Refuses { New-PrivateEvidenceDir -Root $EvidenceRoot -Name 'full-test-g3' } 'Evidence directory name is malformed' 'TEST evidence guard rejects the old fixed name'
+}
 $protected = New-G3Acl -Directory
 $aclBytes = $protected.GetSecurityDescriptorBinaryForm()
 Assert-G3Acl $aclBytes
