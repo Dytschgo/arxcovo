@@ -5,7 +5,7 @@ use super::{file_identity, is_reparse};
 use crate::config::{RootPin, vm_path};
 use crate::vm::paths::{ArtifactPin, FileIdentity};
 use anyhow::{Result, ensure};
-use arx_guest::compose_backup::{BackupHelperError, MAX_BACKUP_BYTES, restore_sqlite_offline};
+use arx_guest::compose_backup::{BackupHelperError, MAX_BACKUP_BYTES, restore_sqlite_offline_with};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_PLAN_BYTES: u64 = 16 * 1024;
 const OUTPUT: &str = "restored.sqlite3";
+const STAGING: &str = "restore-pending.sqlite3";
 
 #[cfg(windows)]
 use crate::config::ExpectedVmStore as ExpectedRoot;
@@ -86,9 +87,26 @@ struct Evidence {
     receipt: Option<Receipt>,
 }
 
+#[must_use]
 pub fn backup_verify_restore_cli(args: &[OsString]) -> i32 {
+    write_cli_evidence(args, io::stdout().lock(), || {
+        crate::client_config::elevated().unwrap_or(true)
+    })
+}
+
+fn write_cli_evidence(
+    args: &[OsString],
+    mut output: impl Write,
+    elevated: impl FnOnce() -> bool,
+) -> i32 {
     let result = match args {
-        [flag, plan] if flag == "--plan" => verify(Path::new(plan)),
+        [flag, plan] if flag == "--plan" => {
+            if elevated() {
+                Err(Code::OwnerRequired)
+            } else {
+                verify_plan(Path::new(plan))
+            }
+        }
         _ => Err(Code::InvalidPlan),
     };
     let evidence = match result {
@@ -103,8 +121,7 @@ pub fn backup_verify_restore_cli(args: &[OsString]) -> i32 {
             receipt: None,
         },
     };
-    let mut stdout = io::stdout().lock();
-    if serde_json::to_writer(&mut stdout, &evidence).is_err() || writeln!(stdout).is_err() {
+    if serde_json::to_writer(&mut output, &evidence).is_err() || writeln!(output).is_err() {
         return 1;
     }
     match evidence.code {
@@ -114,10 +131,7 @@ pub fn backup_verify_restore_cli(args: &[OsString]) -> i32 {
     }
 }
 
-fn verify(plan_path: &Path) -> Result<Receipt, Code> {
-    if !matches!(crate::client_config::elevated(), Ok(false)) {
-        return Err(Code::OwnerRequired);
-    }
+fn verify_plan(plan_path: &Path) -> Result<Receipt, Code> {
     let plan_path = vm_path(plan_path).map_err(|_| Code::InvalidPlan)?;
     let (parent, leaf) = split_leaf(&plan_path).ok_or(Code::InvalidPlan)?;
     let plan_parent = HeldDir::private(parent).map_err(|_| Code::InvalidPlan)?;
@@ -211,7 +225,7 @@ fn run(plan: Plan, receipt_pin: ArtifactPin) -> Result<Receipt, Code> {
             Code::DestinationRefused
         }
     })?;
-    let output = HeldDir::open(destination.name.join(dest_leaf), dest)
+    let output = HeldDir::open(&destination.name.join(dest_leaf), &dest)
         .map_err(|_| Code::DestinationRefused)?;
     let source_path = settled.io_path.join(&leaf);
     let result = verify_copy(&source_path, &output, &plan, identity, receipt_pin);
@@ -221,7 +235,7 @@ fn run(plan: Plan, receipt_pin: ArtifactPin) -> Result<Receipt, Code> {
         .verify_file(&leaf, &source, identity)
         .map_err(|_| Code::SourceChanged)?;
     verify_bytes(&mut source, receipt_pin).map_err(|_| Code::SourceChanged)?;
-    result?;
+    let copy_identity = result?;
     if !sidecars_absent(&source_path) {
         return Err(Code::SourceChanged);
     }
@@ -229,6 +243,7 @@ fn run(plan: Plan, receipt_pin: ArtifactPin) -> Result<Receipt, Code> {
     for root in &protected {
         root.verify().map_err(|_| Code::RootRefused)?;
     }
+    output.publish(copy_identity, receipt_pin)?;
     Ok(plan.receipt)
 }
 
@@ -238,13 +253,14 @@ fn verify_copy(
     plan: &Plan,
     source_identity: FileIdentity,
     receipt_pin: ArtifactPin,
-) -> Result<(), Code> {
-    let restored = restore_sqlite_offline(
+) -> Result<FileIdentity, Code> {
+    let restored = restore_sqlite_offline_with(
         source,
         &output.io_path,
-        OUTPUT,
+        STAGING,
         &plan.receipt.sha256,
         receipt_pin.size,
+        |path| create_private_file(path).map_err(|_| BackupHelperError::StoreFailed),
     )
     .map_err(|error| match error {
         BackupHelperError::Corrupt => Code::InvalidSqlite,
@@ -253,22 +269,14 @@ fn verify_copy(
     if restored.size_bytes != receipt_pin.size || restored.digest != plan.receipt.sha256 {
         return Err(Code::CopyMismatch);
     }
-    let mut copy = output.open_file(OUTPUT).map_err(|_| Code::CopyMismatch)?;
+    let mut copy = output.open_file(STAGING).map_err(|_| Code::CopyMismatch)?;
     let copy_identity = file_identity(&copy).map_err(|_| Code::CopyMismatch)?;
     if copy_identity == source_identity {
         return Err(Code::CopyMismatch);
     }
     verify_bytes(&mut copy, receipt_pin).map_err(|_| Code::CopyMismatch)?;
-    let check = check_row(&restored.path, &plan.check);
-    output.verify().map_err(|_| Code::DestinationRefused)?;
-    output
-        .verify_file(OUTPUT, &copy, copy_identity)
-        .map_err(|_| Code::CopyMismatch)?;
-    verify_bytes(&mut copy, receipt_pin).map_err(|_| Code::CopyMismatch)?;
-    if !sidecars_absent(&restored.path) {
-        return Err(Code::CopyMismatch);
-    }
-    check
+    check_row(&restored.path, &plan.check)?;
+    Ok(copy_identity)
 }
 
 fn sidecars_absent(path: &Path) -> bool {
@@ -371,8 +379,8 @@ impl HeldDir {
         Ok(dir)
     }
 
-    fn open(name: PathBuf, io_path: PathBuf) -> Result<Self> {
-        let dir = Self::private(&name)?;
+    fn open(name: &Path, io_path: &Path) -> Result<Self> {
+        let dir = Self::private(name)?;
         ensure!(dir.io_path == io_path, "directory name changed");
         Ok(dir)
     }
@@ -456,16 +464,12 @@ impl HeldDir {
         };
         #[cfg(unix)]
         let file = {
-            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            use std::os::unix::fs::OpenOptionsExt;
             let file = fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(self.io_path.join(leaf))?;
-            let meta = file.metadata()?;
-            ensure!(
-                meta.mode() & 0o077 == 0 && meta.uid() == unsafe { libc::geteuid() },
-                "private file required"
-            );
+            crate::security::private_metadata(&file.metadata()?)?;
             #[cfg(target_os = "macos")]
             crate::service::native::macos_empty_acl(&file)
                 .map_err(|_| anyhow::anyhow!("extended ACL on private file"))?;
@@ -473,6 +477,30 @@ impl HeldDir {
         };
         check_regular(&file)?;
         Ok(file)
+    }
+
+    fn publish(&self, identity: FileIdentity, pin: ArtifactPin) -> Result<(), Code> {
+        self.verify().map_err(|_| Code::DestinationRefused)?;
+        #[cfg(windows)]
+        let mut file =
+            super::super::windows::open_private_child_for_rename(self.pin.directory(), STAGING)
+                .map_err(|_| Code::CopyMismatch)?;
+        #[cfg(unix)]
+        let mut file = self.open_file(STAGING).map_err(|_| Code::CopyMismatch)?;
+        if file_identity(&file).map_err(|_| Code::CopyMismatch)? != identity
+            || !sidecars_absent(&self.io_path.join(STAGING))
+        {
+            return Err(Code::CopyMismatch);
+        }
+        verify_bytes(&mut file, pin).map_err(|_| Code::CopyMismatch)?;
+        #[cfg(windows)]
+        super::super::windows::qualification::rename_within(&file, self.pin.directory(), OUTPUT)
+            .map_err(|_| Code::RestoreFailed)?;
+        #[cfg(unix)]
+        tempfile::TempPath::from_path(self.io_path.join(STAGING))
+            .persist_noclobber(self.io_path.join(OUTPUT))
+            .map_err(|_| Code::RestoreFailed)?;
+        Ok(())
     }
 
     fn verify_file(&self, leaf: &str, file: &File, identity: FileIdentity) -> Result<()> {
@@ -512,6 +540,26 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     {
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().mode(0o700).create(path)
+    }
+}
+
+fn create_private_file(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        let path = path
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid path"))?;
+        crate::client_config::create_private_file(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
     }
 }
 

@@ -277,6 +277,15 @@ pub(crate) fn read_private_child(parent: &File, name: &str, volume: u64) -> io::
     Ok(file)
 }
 
+pub(crate) fn open_private_child_for_rename(parent: &File, name: &str) -> io::Result<File> {
+    let file = open_relative_delete(parent, name, Node::File)?;
+    if file_identity(&file, false)?.0.volume != file_identity(parent, true)?.0.volume {
+        return Err(io::Error::other("invalid private file"));
+    }
+    qualification::require_held_private(&file)?;
+    Ok(file)
+}
+
 /// Opens one name relative to a held, already-checked directory handle. The
 /// parent's current name is never parsed again, a reparse point on the named
 /// object is opened rather than followed, and any reparse encountered fails.

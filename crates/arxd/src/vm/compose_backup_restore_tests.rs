@@ -62,7 +62,7 @@ impl Fixture {
 
     fn run(&self) -> Code {
         private_write(&self.plan_path, &serde_json::to_vec(&self.plan).unwrap());
-        match verify(&self.plan_path) {
+        match verify_plan(&self.plan_path) {
             Ok(receipt) => {
                 assert_eq!(receipt.backup_id, self.plan.receipt.backup_id);
                 assert_eq!(receipt.sha256, self.plan.receipt.sha256);
@@ -75,14 +75,16 @@ impl Fixture {
 }
 
 fn private_write(path: &Path, contents: &[u8]) {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path).unwrap().write_all(contents).unwrap();
+    let mut file = match create_private_file(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .unwrap(),
+        Err(error) => panic!("cannot create private fixture: {error}"),
+    };
+    file.write_all(contents).unwrap();
 }
 
 fn pinned_root(root: PathBuf) -> PinnedRoot {
@@ -281,6 +283,7 @@ fn detects_a_missing_workload_event() {
         nonce: "55".repeat(16),
     };
     assert_eq!(fixture.run(), Code::RowMissing);
+    assert!(!fixture.plan.destination.join(OUTPUT).exists());
 }
 
 #[test]
@@ -289,7 +292,10 @@ fn rejects_sql_in_the_plan_and_redacts_failure_evidence() {
     let mut raw = serde_json::to_value(&fixture.plan).unwrap();
     raw["check"]["query"] = json!("SELECT payload FROM events");
     private_write(&fixture.plan_path, &serde_json::to_vec(&raw).unwrap());
-    assert!(matches!(verify(&fixture.plan_path), Err(Code::InvalidPlan)));
+    assert!(matches!(
+        verify_plan(&fixture.plan_path),
+        Err(Code::InvalidPlan)
+    ));
     assert!(!fixture.plan.destination.exists());
     let evidence = Evidence {
         version: 1,
@@ -300,4 +306,95 @@ fn rejects_sql_in_the_plan_and_redacts_failure_evidence() {
         serde_json::to_value(evidence).unwrap(),
         json!({"version": 1, "code": "invalid_plan"})
     );
+}
+
+#[test]
+fn refuses_a_backup_root_inside_a_protected_root() {
+    let mut fixture = Fixture::new();
+    let parent = fixture.plan.backup.root.parent().unwrap().to_owned();
+    fixture.plan.protected_roots = vec![pinned_root(parent)];
+    assert_eq!(fixture.run(), Code::RootRefused);
+    assert!(!fixture.plan.destination.exists());
+}
+
+#[test]
+fn rejects_a_plan_file_with_nonprivate_permissions() {
+    let fixture = Fixture::new();
+    private_write(
+        &fixture.plan_path,
+        &serde_json::to_vec(&fixture.plan).unwrap(),
+    );
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("icacls")
+            .arg(&fixture.plan_path)
+            .args(["/grant", "*S-1-1-0:R"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fixture.plan_path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert!(matches!(
+        verify_plan(&fixture.plan_path),
+        Err(Code::InvalidPlan)
+    ));
+    assert!(!fixture.plan.destination.exists());
+}
+
+#[test]
+fn rejects_an_oversize_plan_with_valid_json() {
+    let fixture = Fixture::new();
+    let mut bytes = serde_json::to_vec(&fixture.plan).unwrap();
+    bytes.resize(16 * 1024 + 1, b' ');
+    private_write(&fixture.plan_path, &bytes);
+    assert!(matches!(
+        verify_plan(&fixture.plan_path),
+        Err(Code::InvalidPlan)
+    ));
+    assert!(!fixture.plan.destination.exists());
+}
+
+#[test]
+fn cli_declines_elevated_owner_before_creating_a_destination() {
+    let fixture = Fixture::new();
+    private_write(
+        &fixture.plan_path,
+        &serde_json::to_vec(&fixture.plan).unwrap(),
+    );
+    let args = [
+        OsString::from("--plan"),
+        fixture.plan_path.clone().into_os_string(),
+    ];
+    let mut output = Vec::new();
+    assert_eq!(write_cli_evidence(&args, &mut output, || true), 1);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output).unwrap(),
+        json!({"version": 1, "code": "owner_required"})
+    );
+    assert!(!fixture.plan.destination.exists());
+}
+
+#[test]
+fn publish_refuses_to_replace_an_existing_final_name() {
+    let fixture = Fixture::new();
+    let destination = &fixture.plan.destination;
+    create_private_dir(destination).unwrap();
+    let staging = destination.join(STAGING);
+    let bytes = fs::read(&fixture.source).unwrap();
+    private_write(&staging, &bytes);
+    let identity = file_identity(&File::open(&staging).unwrap()).unwrap();
+    let output = destination.join(OUTPUT);
+    private_write(&output, b"fixture sentinel");
+
+    let held = HeldDir::private(destination).unwrap();
+    assert_eq!(
+        held.publish(identity, fixture.plan.validate().unwrap()),
+        Err(Code::RestoreFailed)
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"fixture sentinel");
 }

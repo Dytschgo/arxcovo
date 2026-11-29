@@ -161,7 +161,7 @@ Require a successful drain and successful owner evidence. The client demands a t
 
 Run the matching release's `arxd.exe` in the non-elevated owner session after `compose_backup` succeeds. The running VM can stay up. Save the version 1 JSON plan in an owner-private directory and use absolute local paths without reparse points. Copy `backup_id`, `size_bytes` and `sha256` into `receipt` from the settled result. Copy `root` and the independent `expected_root` pin into `backup` from the reviewed backup enrollment. Each pin has `volume_guid`, `volume_serial` and `directory_file_id`, using the same format as `test_vms.expected_store`.
 
-Set `protected_roots` to the complete list of VM and daemon state roots, plus the dossier and secret roots when present. Each entry is an existing owner-private directory with `root` and its own independently measured `expected_root`. Set `destination` to a fresh directory under an existing owner-private parent outside those roots and the backup root. Keep the plan outside the protected roots.
+The command always protects the backup root. It takes all other protected roots from the plan. Set `protected_roots` to the complete list of VM and daemon state roots, plus the dossier and secret roots when present. Each entry is an existing owner-private directory with `root` and its own independently measured `expected_root`. Set `destination` to a fresh directory under an existing owner-private parent outside those roots and the backup root. Keep the plan outside the protected roots.
 
 Set `check` to `{"kind":"recent_event_nonce","nonce":"<32 lowercase hex digits>"}` with the nonzero nonce recorded when the workload wrote its known event. This check searches the first 64 KiB of each of the latest 64 `events.payload` values ordered by the integer primary key `id`. The plan accepts this check only.
 
@@ -169,7 +169,7 @@ Set `check` to `{"kind":"recent_event_nonce","nonce":"<32 lowercase hex digits>"
 & 'D:/g3/release/arxd.exe' backup-verify-restore --plan 'D:/g3/private/restore-plan.json'
 ```
 
-Require exit code 0 and JSON `{"version":1,"code":"verified","receipt":{...}}` with the settled receipt. This confirms the source and fresh `restored.sqlite3` retained their separate identities and receipt bytes, the restored SQLite database passed its portable-file checks, and the event was present. Failures return a fixed code with no local paths or row values. Keep the plan and any output directory in owner custody, and use a fresh destination for each attempt. The G3 journey remains **unverified on real hardware** until the owner runs it.
+Require exit code 0 and JSON `{"version":1,"code":"verified","receipt":{...}}` with the settled receipt. This confirms the source and fresh `restored.sqlite3` retained their separate identities and receipt bytes, the restored SQLite database passed its portable-file checks, and the event was present. Failures return a fixed code with no local paths or row values. The command publishes `restored.sqlite3` only after all checks pass. A failed attempt may leave an owner-private staging copy. Keep the plan and any output directory in owner custody, and use a fresh destination for each attempt. The G3 journey remains **unverified on real hardware** until the owner runs it.
 
 ## Optional public tunnel journey
 
