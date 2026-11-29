@@ -78,6 +78,7 @@ struct Injected {
     dashboard: Option<DashboardFixture>,
     /// ADR 0086 PR 3: a scripted owner session for the worker supervisor.
     owner: Option<Arc<crate::service::owner_worker::tests::Fake>>,
+    owner_profile: bool,
 }
 /// ADR 0086 profile inputs: a loopback address, a UI tree and private state.
 struct DashboardFixture {
@@ -111,6 +112,13 @@ impl Hooks for Injected {
         };
         v["agents"][0]["token_sha256"] =
             hex::encode(Sha256::digest("a".repeat(64).as_bytes())).into();
+        if self.owner_profile {
+            let owner = crate::service::owner_worker::tests::OWNER;
+            v.as_object_mut().unwrap().remove("build_account");
+            v["owner"] = serde_json::json!({"identity":owner});
+            v["client"]["identity"] = owner.into();
+            v["granted_batch_right"] = false.into();
+        }
         let config = ServiceConfig::parse_inventory(
             &serde_json::to_vec(&v).unwrap(),
             &layout,
@@ -195,6 +203,7 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
         failure,
         dashboard: None,
         owner: None,
+        owner_profile: false,
     }
 }
 /// Records readiness in the same ordered log as the hooks.
@@ -273,6 +282,7 @@ fn json_body(response: &str) -> serde_json::Value {
 async fn signed_in_owner_terminal_is_unavailable(
     listen: std::net::SocketAddr,
     activity: &std::path::Path,
+    reason: &str,
 ) {
     let host_header = authority(listen);
     let origin = format!("http://{host_header}");
@@ -334,6 +344,8 @@ async fn signed_in_owner_terminal_is_unavailable(
         terminal.starts_with("HTTP/1.1 503"),
         "owner terminal is unavailable without a verified worker"
     );
+    assert_eq!(json_body(&terminal)["error"]["code"], reason);
+    assert!(read("/api/v1/activity").await.starts_with("HTTP/1.1 200"));
 }
 #[tokio::test]
 async fn dashboard_profile_is_ready_only_with_both_endpoints_and_drains_on_stop() {
@@ -384,7 +396,7 @@ async fn dashboard_profile_is_ready_only_with_both_endpoints_and_drains_on_stop(
             response
         };
         assert!(foreign.starts_with("HTTP/1.1 403"), "authority is enforced");
-        signed_in_owner_terminal_is_unavailable(listen, &activity_db).await;
+        signed_in_owner_terminal_is_unavailable(listen, &activity_db, "unavailable").await;
         stop.cancel();
     };
     let (code, ()) = tokio::time::timeout(std::time::Duration::from_mins(1), async {
@@ -404,6 +416,117 @@ async fn dashboard_profile_is_ready_only_with_both_endpoints_and_drains_on_stop(
         )
         .unwrap();
     assert_eq!(audits, 2);
+}
+
+#[tokio::test]
+async fn owner_profile_preserves_read_views_and_audits_specific_execution_refusals() {
+    use crate::service::owner_worker::tests::Fake;
+    use rmcp::{ServiceExt, model::CallToolRequestParams, transport::async_rw::AsyncRwTransport};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = private_temp();
+    let listen = free_loopback();
+    let mut hooks = injected(dir.path(), None);
+    hooks.dashboard = Some(dashboard_fixture(dir.path(), listen, true));
+    let fake = Fake::owner_in(2);
+    hooks.owner = Some(fake.clone());
+    hooks.owner_profile = true;
+    let endpoint = hooks.endpoint.clone();
+    let mut app = ServiceApplication::new(hooks);
+    let request = Shutdown::default();
+    let stop = request.clone();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let mut reporter = Report {
+        ready: ready.clone(),
+        running: false,
+    };
+    let db_path = dir.path().join("activity.sqlite3");
+    let client = async {
+        ready.notified().await;
+        let mut stream = crate::local::fixture_connect(endpoint).await;
+        stream
+            .write_all(format!("ARX1 {}\n", "a".repeat(64)).as_bytes())
+            .await
+            .unwrap();
+        let mut ack = [0; 3];
+        stream.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"OK\n");
+        let (r, w) = tokio::io::split(stream);
+        let peer = ().serve(AsyncRwTransport::new_client(r, w)).await.unwrap();
+        for (reason, dashboard_reason) in [
+            (
+                "owner_dispatch_unverified",
+                "owner_dashboard_isolation_unverified",
+            ),
+            ("owner_session_absent", "owner_session_absent"),
+        ] {
+            loop {
+                let result = peer
+                    .call_tool(CallToolRequestParams::new("list_hosts"))
+                    .await
+                    .unwrap();
+                let text = &result.content[0].as_text().unwrap().text;
+                let value: Value = serde_json::from_str(text).unwrap();
+                let execution = &value["hosts"][0]["execution"];
+                assert_eq!(execution["mode"], "current_user");
+                assert_eq!(execution["available"], false);
+                if execution["reason"] == reason {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            for (tool, args) in [
+                ("run_command", json!({"tool":"cargo"})),
+                ("discover_tools", json!({})),
+            ] {
+                let error = peer
+                    .call_tool(
+                        CallToolRequestParams::new(tool)
+                            .with_arguments(args.as_object().unwrap().clone()),
+                    )
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(reason), "{error}");
+            }
+            let activity = peer
+                .call_tool(CallToolRequestParams::new("list_activity"))
+                .await
+                .unwrap();
+            assert!(
+                activity.content[0]
+                    .as_text()
+                    .unwrap()
+                    .text
+                    .contains("current_user")
+            );
+            signed_in_owner_terminal_is_unavailable(listen, &db_path, dashboard_reason).await;
+            fake.sessions.lock().unwrap().0.clear();
+        }
+        peer.cancel().await.unwrap();
+        stop.cancel();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(Host::run(&mut app, request, &mut reporter), client)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, ExitCode::Clean);
+    assert_owner_refusal_rows(&db_path);
+    assert_eq!(fake.alive(), 0);
+}
+
+fn assert_owner_refusal_rows(db_path: &std::path::Path) {
+    let db = rusqlite::Connection::open(db_path).unwrap();
+    for (actor, count) in [("agent", 4), ("owner", 2)] {
+        let rows: i64 = db.query_row(
+            "SELECT count(*) FROM activity WHERE actor_kind=?1 AND tool IN ('run_command','discover_tools') AND identity_mode='current_user' AND outcome='refused' AND reason='unavailable'",
+            [actor],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(rows, count);
+    }
 }
 /// How a failure case alters the UI tree before startup.
 #[derive(Clone, Copy)]

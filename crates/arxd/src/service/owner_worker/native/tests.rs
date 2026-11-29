@@ -20,10 +20,11 @@ pub(crate) struct Harness {
     pub(crate) exe: PathBuf,
     server_pid: u32,
     nonce: Option<String>,
+    exit_gate: Option<PathBuf>,
 }
 impl Harness {
     pub(crate) fn line(&self, name: &PipeName, nonce: &Nonce) -> io::Result<Vec<u16>> {
-        let args = [
+        let mut args = vec![
             "--exact".into(),
             CHILD.into(),
             "--ignored".into(),
@@ -33,6 +34,9 @@ impl Harness {
             self.nonce.clone().unwrap_or_else(|| nonce.to_hex()),
             self.server_pid.to_string(),
         ];
+        if let Some(gate) = &self.exit_gate {
+            args.push(gate.to_string_lossy().into_owned());
+        }
         command_line(&self.exe, &args)
     }
 }
@@ -49,6 +53,17 @@ fn worker_child() {
     let name = PipeName::parse(&args[at]).unwrap();
     let nonce = Nonce::parse(&args[at + 1]).unwrap();
     let server: u32 = args[at + 2].parse().unwrap();
+    if let Some(gate) = args.get(at + 3).map(PathBuf::from) {
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(25);
+            while std::time::Instant::now() < deadline {
+                if gate.is_file() {
+                    std::process::exit(5);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+    }
     std::process::exit(run_worker(&name, &nonce, || Some(server)));
 }
 
@@ -68,6 +83,7 @@ fn harness(nonce: Option<String>, server_pid: u32) -> NativePlatform {
             exe: std::env::current_exe().unwrap(),
             server_pid,
             nonce,
+            exit_gate: None,
         }),
     )
 }
@@ -409,4 +425,108 @@ async fn same_session_launch_verifies_the_worker_and_each_refusal() {
         e2e(same(None, pid, false), group).await,
         Err(Refusal::OwnerSessionAbsent)
     );
+}
+
+const ACTIVE_COMMAND: &str = "service::owner_worker::native::tests::active_command_child";
+
+#[test]
+#[ignore = "child command of the same-session owner dispatch test"]
+fn active_command_child() {
+    std::fs::write("owner-command-started", b"started").unwrap();
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn same_session_worker_exit_revokes_an_active_native_command() {
+    use super::super::{Drain, Operation, Settings, Supervisor, WorkerState};
+    use crate::{development::Request, service::Shutdown};
+    let (owner, facts) = me();
+    if let Err(reason) = check_session_token(&facts, &owner, facts.session) {
+        eprintln!(
+            "SKIPPED same-session dispatch: current token fails owner policy ({})",
+            reason.as_str()
+        );
+        return;
+    }
+
+    let (_dir, options) = crate::development::fixture_settings("");
+    let marker = options.workspace.join("owner-command-started");
+    let exit_gate = options.workspace.join("fixture-worker-exit");
+    let settings = Settings {
+        workspace: options.workspace,
+        environment: options.environment,
+        limits: options.limits,
+    };
+    let mut native = harness(None, std::process::id());
+    if let Command::Harness(harness) = &mut native.command {
+        harness.exit_gate = Some(exit_gate.clone());
+    }
+    let platform = SameSession {
+        native,
+        session: facts.session,
+        impostor: false,
+        held: Mutex::new(None),
+    };
+    let (mut broker, mut state) = Broker::new(Arc::new(platform), owner, Timing::default());
+    broker.arm_for_test();
+    let supervisor = Supervisor::spawn(broker, state.clone());
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        state.wait_for(|state| matches!(state, WorkerState::Ready { .. })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let lease = supervisor.client().capability().unwrap();
+    let command = |args: &[&str]| {
+        Operation::Run(Request {
+            tool: "cargo".into(),
+            args: args.iter().map(|arg| (*arg).into()).collect(),
+            cwd: String::new(),
+            timeout_s: 45,
+            output_bytes: 4096,
+        })
+    };
+    let probe = lease
+        .execute(
+            settings.clone(),
+            command(&["--list", "--exact", ACTIVE_COMMAND]),
+            Shutdown::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let (value, outcome, _) = probe.into_result(None);
+    assert_eq!(outcome, crate::store::Outcome::Succeeded);
+    assert_eq!(value["matches_current_user"], true);
+    assert!(value["stdout"].as_str().unwrap().contains(ACTIVE_COMMAND));
+
+    let active = command(&["--exact", ACTIVE_COMMAND, "--ignored", "--nocapture"]);
+    let lease_for_command = lease.clone();
+    let request = tokio::spawn(async move {
+        lease_for_command
+            .execute(settings, active, Shutdown::default())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !marker.is_file() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !request.is_finished(),
+        "the native child was active before stop"
+    );
+    std::fs::write(exit_gate, b"exit").unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(Refusal::WorkerExited)
+    );
+    assert_eq!(lease.check(), Err(Refusal::WorkerExited));
+    assert_eq!(supervisor.drain(Duration::from_secs(3)).await, Drain::Clean);
 }

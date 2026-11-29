@@ -252,7 +252,9 @@ impl ServerHandler for Inventory {
             .into());
         }
         let observation = if label == "discover_tools"
-            && (self.activity.dedicated.is_some() || self.execution.is_some())
+            && (self.activity.dedicated.is_some()
+                || self.activity.owner_execution.is_some()
+                || self.execution.is_some())
         {
             Some(
                 self.activity
@@ -262,6 +264,42 @@ impl ServerHandler for Inventory {
         } else {
             None
         };
+        if let Some(owner) = &self.activity.owner_execution
+            && matches!(label, "run_command" | "discover_tools")
+        {
+            use crate::service::owner_worker::{Failure, Operation};
+            use crate::store::Reason;
+            let args = request.arguments.unwrap_or_default();
+            let operation = if self.principal.is_none() {
+                None
+            } else if label == "discover_tools" {
+                args.is_empty().then_some(Operation::Discover)
+            } else if args.values().any(serde_json::Value::is_null) {
+                None
+            } else {
+                serde_json::from_value::<crate::development::Request>(args.into())
+                    .ok()
+                    .filter(crate::development::Request::validate)
+                    .map(Operation::Run)
+            };
+            let work = owner.call(self.activity.clone(), &principal.0, label, operation);
+            let (id, result) = tokio::select! {
+                result = work => result,
+                () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+            }
+            .map_err(|reason| ErrorData::internal_error(reason.as_str(), None))?;
+            let value = result.map_err(|failure| match failure {
+                Failure::Worker(reason) => ErrorData::internal_error(reason.as_str(),
+                    Some(json!({"activity_id":id,"outcome":"refused","execution_mode":"current_user","execution_reason":reason.as_str()}))),
+                Failure::Executor(Reason::InvalidArguments) => ErrorData::invalid_params("invalid execution arguments", None),
+                Failure::Executor(reason) => ErrorData::internal_error(reason.as_str(),
+                    Some(json!({"activity_id":id,"outcome":"refused","execution_mode":"current_user","execution_reason":reason.as_str()}))),
+            })?;
+            if let Some(observation) = observation {
+                self.activity.cache_discovery(observation, &value);
+            }
+            return Ok(CallToolResult::success(vec![ContentBlock::text(value.to_string())]).into());
+        }
         let dedicated_row =
             self.activity.dedicated.is_some() && matches!(label, "run_command" | "discover_tools");
         let id = if dedicated_row {
@@ -451,9 +489,10 @@ impl ServerHandler for Inventory {
         let mut value = json!({"hosts":[{"host_id":host_id,"os":std::env::consts::OS,"arch":sysinfo::System::cpu_arch(),"logical_cpus":system.cpus().len(),"ram_bytes":system.total_memory(),"disk_total_bytes":disks.iter().fold(0u64, |sum,d| sum.saturating_add(d.total_space())),"disk_available_bytes":disks.iter().fold(0u64, |sum,d| sum.saturating_add(d.available_space())),"execution_available":false,"execution_unavailable_reason":"dedicated account backend not implemented","tool_discovery":"unavailable until dedicated account backend exists"}]});
         let execution = self
             .activity
-            .dedicated
+            .owner_execution
             .as_ref()
             .map(|e| e.capability())
+            .or_else(|| self.activity.dedicated.as_ref().map(|e| e.capability()))
             .or_else(|| self.execution.as_ref().map(|e| e.capability()))
             .unwrap_or_else(|| json!({"available":false,"reason":"not_configured"}));
         value["hosts"][0]["execution_available"] = execution["available"].clone();
@@ -464,7 +503,13 @@ impl ServerHandler for Inventory {
             value["hosts"][0]["tools"] = json!([]);
             value["hosts"][0]["tools_observed_at"] = serde_json::Value::Null;
         }
-        value["hosts"][0]["tool_discovery"] = json!(if self.activity.dedicated.is_some() {
+        value["hosts"][0]["tool_discovery"] = json!(if self.activity.owner_execution.is_some() {
+            if value["hosts"][0]["execution_available"] == true {
+                "discover_tools"
+            } else {
+                "unavailable"
+            }
+        } else if self.activity.dedicated.is_some() {
             "unavailable"
         } else if self
             .execution

@@ -99,6 +99,25 @@ pub(super) async fn mint(
         if id != local {
             return Err(ApiError::NOT_FOUND);
         }
+        if let Some(owner) = &state.activity.owner_execution {
+            use crate::store::{Outcome, Reason};
+            let refusal = owner.dashboard_refusal();
+            let activity = state.activity.clone();
+            tokio::task::spawn_blocking(move || {
+                let metadata =
+                    crate::service::owner_worker::metadata(None, None, Some(Reason::Unavailable));
+                let row = activity.start_owner_command(&metadata)?;
+                activity.finish_typed(row, Outcome::Refused, &metadata)
+            })
+            .await
+            .map_err(|_| ApiError::UNAVAILABLE)?
+            .map_err(|_| ApiError::UNAVAILABLE)?;
+            return Err(ApiError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                refusal.as_str(),
+                "Owner terminal is unavailable.",
+            ));
+        }
         state
             .streams
             .terminal

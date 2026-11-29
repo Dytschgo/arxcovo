@@ -1,13 +1,13 @@
-//! ADR 0086 PR 3: the owner worker launcher and its verified IPC.
+//! ADR 0086: the owner worker launcher and its verified IPC.
 //!
 //! The service (`LocalSystem`) supervises at most one `arxd owner-worker`
 //! process in the owner's active interactive session, launched with that
 //! session's own non-elevated token. The two talk over one per-launch named
 //! pipe. This module holds the portable half: the startup arguments, the
-//! bounded strict frames (hello, ping and shutdown only), the token policy,
+//! bounded strict frames, the token policy,
 //! the server-side handshake and the supervisor loop. The Win32 half is
-//! `owner_worker/native.rs`. No owner request is forwarded yet: owner
-//! execution keeps returning `owner_session_absent` (PR 4 adds dispatch).
+//! `owner_worker/native.rs`. Production execution is fenced pending the
+//! installed service's cross-session launch proof.
 // The supervisor runs only in the Windows owner profile; the portable half
 // is still built and unit tested on every platform.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -28,6 +28,13 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::watch,
 };
+
+mod dispatch;
+mod protocol;
+mod surface;
+pub(crate) use dispatch::{Client, Lease};
+pub(crate) use protocol::{Operation, Settings, metadata};
+pub(crate) use surface::{Failure, OwnerExecution};
 
 #[cfg(windows)]
 pub(crate) mod native;
@@ -76,10 +83,12 @@ pub(crate) enum Refusal {
     WorkerExited,
     /// A launched worker's exit is still unconfirmed: no other worker starts.
     CustodyUnconfirmed,
+    DispatchUnverified,
+    DashboardIsolation,
+    Busy,
+    Cancelled,
 }
 impl Refusal {
-    // PR 4 reports the worker's refusal through capability and activity.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::OwnerSessionAbsent => "owner_session_absent",
@@ -99,6 +108,10 @@ impl Refusal {
             Self::LaunchFailed => "launch_failed",
             Self::WorkerExited => "worker_exited",
             Self::CustodyUnconfirmed => "custody_unconfirmed",
+            Self::DispatchUnverified => "owner_dispatch_unverified",
+            Self::DashboardIsolation => "owner_dashboard_isolation_unverified",
+            Self::Busy => "owner_worker_busy",
+            Self::Cancelled => "owner_request_cancelled",
         }
     }
 }
@@ -188,17 +201,32 @@ pub(crate) fn parse_worker_args(args: &[OsString]) -> Option<(PipeName, Nonce)> 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ToService {
-    Hello { nonce: String },
-    Pong { seq: u64 },
+    Hello {
+        nonce: String,
+    },
+    Pong {
+        seq: u64,
+    },
     ShutdownOk,
+    Executed {
+        seq: u64,
+        result: Result<protocol::Output, crate::store::Reason>,
+    },
 }
 /// Frames the service sends to the worker.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ToWorker {
     HelloOk,
-    Ping { seq: u64 },
+    Ping {
+        seq: u64,
+    },
     Shutdown,
+    Execute {
+        seq: u64,
+        settings: Settings,
+        operation: Operation,
+    },
 }
 
 /// A little-endian `u32` length, then that many bytes of strict JSON.
@@ -206,9 +234,16 @@ pub(crate) async fn write_frame<T: Serialize>(
     io: &mut (impl AsyncWrite + Unpin),
     value: &T,
 ) -> io::Result<()> {
+    write_bounded(io, value, MAX_FRAME).await
+}
+async fn write_bounded<T: Serialize>(
+    io: &mut (impl AsyncWrite + Unpin),
+    value: &T,
+    max: usize,
+) -> io::Result<()> {
     let body = serde_json::to_vec(value)?;
-    if body.is_empty() || body.len() > MAX_FRAME {
-        return Err(io::Error::other("frame bounds"));
+    if body.is_empty() || body.len() > max {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame bounds"));
     }
     let length = u32::try_from(body.len()).map_err(io::Error::other)?;
     let mut frame = length.to_le_bytes().to_vec();
@@ -219,15 +254,21 @@ pub(crate) async fn write_frame<T: Serialize>(
 pub(crate) async fn read_frame<T: DeserializeOwned>(
     io: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<T> {
+    read_bounded(io, MAX_FRAME).await
+}
+async fn read_bounded<T: DeserializeOwned>(
+    io: &mut (impl AsyncRead + Unpin),
+    max: usize,
+) -> io::Result<T> {
     let mut length = [0; 4];
     io.read_exact(&mut length).await?;
     let length = u32::from_le_bytes(length) as usize;
-    if length == 0 || length > MAX_FRAME {
-        return Err(io::Error::other("frame bounds"));
+    if length == 0 || length > max {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame bounds"));
     }
     let mut body = vec![0; length];
     io.read_exact(&mut body).await?;
-    serde_json::from_slice(&body).map_err(io::Error::other)
+    serde_json::from_slice(&body).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,8 +429,7 @@ where
         .map_err(|_| Refusal::Protocol)
 }
 
-/// The worker's side after it verified the server PID: hello, then answer
-/// ping and shutdown until shutdown or a closed pipe. Nothing else runs.
+/// The worker's side after it verified the server PID.
 pub(crate) async fn worker_session(
     io: &mut (impl AsyncRead + AsyncWrite + Unpin),
     nonce: &Nonce,
@@ -407,16 +447,46 @@ pub(crate) async fn worker_session(
         Ok(Ok(ToWorker::HelloOk)) => {}
         _ => return Err(Refusal::Protocol),
     }
+    let mut runner = protocol::Runner::default();
+    let mut last_seq = 0;
     loop {
-        let reply = match tokio::time::timeout(idle, read_frame(io)).await {
-            // A closed pipe is the service going away: exit.
-            Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(_) | Ok(Err(_) | Ok(ToWorker::HelloOk)) => return Err(Refusal::Protocol),
-            Ok(Ok(ToWorker::Ping { seq })) => ToService::Pong { seq },
-            Ok(Ok(ToWorker::Shutdown)) => ToService::ShutdownOk,
-        };
+        let reply =
+            match tokio::time::timeout(idle, read_bounded(io, protocol::REQUEST_FRAME)).await {
+                // A closed pipe is the service going away: exit.
+                Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(_) | Ok(Err(_) | Ok(ToWorker::HelloOk)) => return Err(Refusal::Protocol),
+                Ok(Ok(ToWorker::Ping { seq })) if seq > last_seq => {
+                    last_seq = seq;
+                    ToService::Pong { seq }
+                }
+                Ok(Ok(ToWorker::Shutdown)) => ToService::ShutdownOk,
+                Ok(Ok(ToWorker::Execute {
+                    seq,
+                    settings,
+                    operation,
+                })) if seq > last_seq => {
+                    last_seq = seq;
+                    let cancel = crate::development::Cancellation::default();
+                    let mut unexpected = [0];
+                    let result = tokio::select! {
+                        biased;
+                        read = io.read(&mut unexpected) => {
+                            cancel.cancel();
+                            return match read {
+                                Ok(0) => Ok(()),
+                                _ => Err(Refusal::Protocol),
+                            };
+                        }
+                        result = runner.execute(settings, operation, cancel.clone()) => result,
+                    };
+                    ToService::Executed { seq, result }
+                }
+                Ok(Ok(ToWorker::Ping { .. } | ToWorker::Execute { .. })) => {
+                    return Err(Refusal::Protocol);
+                }
+            };
         let done = reply == ToService::ShutdownOk;
-        write_frame(io, &reply)
+        write_bounded(io, &reply, protocol::REPLY_FRAME)
             .await
             .map_err(|_| Refusal::Protocol)?;
         if done {
@@ -437,6 +507,7 @@ pub(crate) struct Session {
 /// step, then checks containment and resumes it. Dropping it closes the Job.
 pub(crate) trait Child: Send + 'static {
     fn pid(&self) -> u32;
+    fn alive(&self) -> bool;
     /// Whether the process was a member of its Job when observed, suspended,
     /// right after creation.
     fn contained(&self) -> bool;
@@ -560,11 +631,17 @@ impl Default for Timing {
     }
 }
 
-/// The supervisor's published view. Nothing reads it for execution yet.
+/// The supervisor's published state. A lease is unique to this verified
+/// logon, process and nonce-bound pipe, even across supervisor restarts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WorkerState {
     Absent(Refusal),
-    Ready { session: u32, pid: u32, launch: u64 },
+    Ready {
+        session: u32,
+        pid: u32,
+        launch: u64,
+        lease: Lease,
+    },
 }
 
 /// A worker that passed every check. Dropping it kills the launch's Job.
@@ -587,6 +664,9 @@ pub(crate) struct Broker<P: Platform> {
     launches: u64,
     state: watch::Sender<WorkerState>,
     custody: Arc<Custody>,
+    // No production input can arm dispatch. PR 7 must prove the actual
+    // LocalSystem launch before a reviewed change can arm it.
+    armed: bool,
 }
 impl<P: Platform> Broker<P> {
     pub(crate) fn new(
@@ -603,9 +683,15 @@ impl<P: Platform> Broker<P> {
                 launches: 0,
                 state,
                 custody: Arc::default(),
+                armed: false,
             },
             receiver,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_for_test(&mut self) {
+        self.armed = true;
     }
 
     /// The owner's active session: the console session first, then the lowest
@@ -701,6 +787,9 @@ impl<P: Platform> Broker<P> {
         // The handshake proves the worker holds the launch generation, not
         // that this generation is still the live one: recheck before Ready.
         self.check_live(&record.generation)?;
+        if !child.child.as_ref().is_some_and(Child::alive) {
+            return Err(Refusal::WorkerExited);
+        }
         Ok(Verified {
             pipe,
             child,
@@ -713,22 +802,24 @@ impl<P: Platform> Broker<P> {
     /// logon. A logoff, a new logon in the same session ID or a policy change
     /// refuses the launch or ends its worker.
     fn check_live(&self, generation: &Generation) -> Result<(), Refusal> {
-        let session = generation.session;
-        let (sessions, _) = self
-            .platform
-            .sessions()
-            .map_err(|_| Refusal::OwnerSessionAbsent)?;
-        if !sessions.iter().any(|s| s.id == session && s.active) {
-            return Err(Refusal::OwnerSessionAbsent);
+        let (_, live) = self.select()?;
+        if live.session != generation.session {
+            return Err(Refusal::SessionMismatch);
         }
-        let (_, facts) = self
-            .platform
-            .session_token(session)
-            .map_err(|_| Refusal::OwnerSessionAbsent)?;
-        if check_session_token(&facts, &self.owner, session)? != *generation {
+        if live != *generation {
             return Err(Refusal::StaleGeneration);
         }
+        if !self.platform.profile_loaded(&self.owner) {
+            return Err(Refusal::ProfileUnavailable);
+        }
         Ok(())
+    }
+
+    fn check_worker(&self, worker: &Verified<P>) -> Result<(), Refusal> {
+        if !worker.child.child.as_ref().is_some_and(Child::alive) {
+            return Err(Refusal::WorkerExited);
+        }
+        self.check_live(&worker.generation)
     }
 
     pub(crate) async fn ping(&self, worker: &mut Verified<P>, seq: u64) -> Result<(), Refusal> {
@@ -762,18 +853,61 @@ impl<P: Platform> Broker<P> {
 
     /// Heartbeat and session tracking for one verified worker. `None` means
     /// the service is stopping.
-    async fn watch(&self, worker: &mut Verified<P>, stop: &Shutdown) -> Option<Refusal> {
+    async fn watch(
+        &self,
+        worker: &mut Verified<P>,
+        stop: &Shutdown,
+        authority: &dispatch::Authority,
+    ) -> Option<Refusal> {
         let mut seq = 0;
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + self.timing.heartbeat,
+            self.timing.heartbeat,
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => return None,
-                () = tokio::time::sleep(self.timing.heartbeat) => {}
+            let mut offer = authority.offer();
+            if seq == 0 {
+                self.publish(WorkerState::Ready {
+                    session: worker.generation.session,
+                    pid: worker.pid(),
+                    launch: worker.launch,
+                    lease: authority.lease.clone(),
+                });
             }
-            if let Err(reason) = self.check_live(&worker.generation) {
+            let mut unexpected = [0];
+            let call = tokio::select! {
+                biased;
+                () = stop.cancelled() => {
+                    authority.revoke(Refusal::OwnerSessionAbsent);
+                    return None;
+                }
+                read = worker.pipe.read(&mut unexpected) => {
+                    let reason = if matches!(read, Ok(1)) { Refusal::Protocol } else { Refusal::WorkerExited };
+                    authority.revoke(reason);
+                    return Some(reason);
+                }
+                _ = tick.tick() => {
+                    authority.withdraw();
+                    offer.try_recv().ok()
+                }
+                call = &mut offer, if self.armed => call.ok(),
+            };
+            authority.withdraw();
+            seq += 1;
+            if let Err(reason) = self.check_worker(worker) {
+                authority.revoke(reason);
                 return Some(reason);
             }
-            seq += 1;
+            if let Some(call) = call {
+                if let Err(reason) = self
+                    .execute(worker, seq, call, stop, &mut tick, authority)
+                    .await
+                {
+                    return Some(reason);
+                }
+                continue;
+            }
             // A stop during an in-flight ping is observed at once.
             let pinged = tokio::select! {
                 biased;
@@ -784,6 +918,53 @@ impl<P: Platform> Broker<P> {
                 return Some(reason);
             }
         }
+    }
+
+    async fn execute(
+        &self,
+        worker: &mut Verified<P>,
+        seq: u64,
+        call: dispatch::Call,
+        stop: &Shutdown,
+        tick: &mut tokio::time::Interval,
+        authority: &dispatch::Authority,
+    ) -> Result<(), Refusal> {
+        let dispatch::Call {
+            settings,
+            operation,
+            mut reply,
+            cancel,
+        } = call;
+        let result = {
+            let exchange = dispatch::exchange(&mut worker.pipe, seq, settings, operation);
+            tokio::pin!(exchange);
+            // Sample the session during a long request, not only once the
+            // worker replies. Never ping into an execution exchange.
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => break Err(Refusal::OwnerSessionAbsent),
+                    () = cancel.cancelled() => break Err(Refusal::Cancelled),
+                    () = reply.closed() => break Err(Refusal::Cancelled),
+                    _ = tick.tick() => {
+                        if let Err(reason) = self.check_live(&worker.generation) {
+                            break Err(reason);
+                        }
+                        if !worker.child.child.as_ref().is_some_and(Child::alive) {
+                            break Err(Refusal::WorkerExited);
+                        }
+                    }
+                    result = &mut exchange => break result,
+                }
+            }
+        };
+        let result = result.and_then(|reply| self.check_worker(worker).map(|()| reply));
+        if let Err(reason) = result {
+            authority.revoke(reason);
+        }
+        let status = result.as_ref().map(|_| ()).map_err(|reason| *reason);
+        let _ = reply.send(result);
+        status
     }
 
     /// Retry every unconfirmed release until custody is empty (`Some(true)`),
@@ -837,18 +1018,16 @@ impl<P: Platform> Broker<P> {
             let delay = match attempt {
                 Ok(mut worker) => {
                     backoff = self.timing.backoff_min;
-                    self.publish(WorkerState::Ready {
-                        session: worker.generation.session,
-                        pid: worker.pid(),
-                        launch: worker.launch,
-                    });
-                    let Some(reason) = self.watch(&mut worker, &stop).await else {
+                    let authority = dispatch::Authority::new(self.armed);
+                    let Some(reason) = self.watch(&mut worker, &stop, &authority).await else {
+                        authority.revoke(Refusal::OwnerSessionAbsent);
                         self.publish(WorkerState::Absent(Refusal::OwnerSessionAbsent));
                         self.shutdown(worker).await;
                         break;
                     };
-                    drop(worker);
+                    authority.revoke(reason);
                     self.publish(WorkerState::Absent(reason));
+                    drop(worker);
                     self.timing.backoff_min
                 }
                 Err(Refusal::OwnerSessionAbsent) => {
@@ -913,11 +1092,25 @@ impl Supervisor {
     pub(crate) fn state(&self) -> WorkerState {
         self.state.borrow().clone()
     }
+    pub(crate) fn client(&self) -> Client {
+        Client {
+            state: self.state.clone(),
+        }
+    }
+    pub(crate) fn stop(&self) {
+        self.stop.cancel();
+        self.revoke(Refusal::OwnerSessionAbsent);
+    }
+    fn revoke(&self, reason: Refusal) {
+        if let WorkerState::Ready { lease, .. } = &*self.state.borrow() {
+            lease.revoke(reason);
+        }
+    }
     /// Send shutdown and wait within `bound`. Past it, abort the task and
     /// wait up to `bound` again for the drop to release every worker. Clean or
     /// forced only once every launched worker's exit is confirmed.
     pub(crate) async fn drain(mut self, bound: Duration) -> Drain {
-        self.stop.cancel();
+        self.stop();
         let cooperative = tokio::time::timeout(bound, &mut self.task).await.is_ok();
         if !cooperative {
             // Aborting drops the task's worker, which releases its Job. The
@@ -934,6 +1127,7 @@ impl Supervisor {
         }
     }
     pub(crate) fn abort(&self) {
+        self.revoke(Refusal::WorkerExited);
         self.task.abort();
     }
 }

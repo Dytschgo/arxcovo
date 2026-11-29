@@ -52,7 +52,7 @@ pub enum Acknowledge {
     #[serde(rename = "shares_owner_user_files_and_credentials")]
     Shared,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     pub memory_bytes: usize,
@@ -159,7 +159,7 @@ impl Settings {
         Ok(())
     }
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub tool: String,
@@ -471,7 +471,7 @@ impl Execution {
             worker.await.map_err(|_| Reason::ExecutionFailed)?
         }
     }
-    fn work(
+    pub(crate) fn work(
         &self,
         request: Option<&Request>,
         cancellation: &Cancellation,
