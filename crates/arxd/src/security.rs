@@ -3,13 +3,15 @@ use std::path::Path;
 
 #[cfg(unix)]
 pub fn private(path: &Path) -> Result<()> {
+    private_metadata(&std::fs::metadata(path)?)
+}
+
+#[cfg(unix)]
+pub(crate) fn private_metadata(metadata: &std::fs::Metadata) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path)?;
-    // Ownership checked against the foreground identity, never a configured execution identity.
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    if m.mode() & 0o077 != 0 || m.uid() != unsafe { geteuid() } {
+    // SAFETY: geteuid takes no arguments and has no memory-safety preconditions.
+    let effective_uid = unsafe { libc::geteuid() };
+    if metadata.mode() & 0o077 != 0 || metadata.uid() != effective_uid {
         bail!("private owner-only permissions required");
     }
     Ok(())

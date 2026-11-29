@@ -3,6 +3,9 @@ pub(crate) mod compose;
 pub(crate) mod compose_backup;
 #[doc(hidden)]
 pub use compose_backup::backup_retire_cli;
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[doc(hidden)]
+pub use compose_backup::backup_verify_restore_cli;
 pub(crate) mod compose_secrets;
 pub mod console;
 mod controller;

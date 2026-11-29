@@ -122,6 +122,33 @@ impl Descriptor {
         })?;
         Ok(Self(Local(sd)))
     }
+    fn create_directory(&self, path: &str) -> io::Result<()> {
+        let attributes = self.attributes();
+        // SAFETY: The NUL-terminated path and security descriptor live through the call.
+        bool_result(unsafe { CreateDirectoryW(wide(path).as_ptr(), &raw const attributes) })
+    }
+
+    fn create_file(&self, path: &str) -> io::Result<File> {
+        let attributes = self.attributes();
+        // SAFETY: The NUL-terminated path and security descriptor live through the call.
+        let handle = unsafe {
+            CreateFileW(
+                wide(path).as_ptr(),
+                GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
+                0,
+                &raw const attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: A successful CreateFileW transfers this fresh handle.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
     fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -130,6 +157,17 @@ impl Descriptor {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn create_private_directory(path: &str) -> io::Result<()> {
+    Descriptor::new(&user(&token()?)?, true)?.create_directory(path)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn create_private_file(path: &str) -> io::Result<File> {
+    Descriptor::new(&user(&token()?)?, false)?.create_file(path)
+}
+
 fn open_dir(path: &str) -> io::Result<OwnedHandle> {
     let h = unsafe {
         CreateFileW(
@@ -286,10 +324,10 @@ impl Parent {
                 Ok(h) => h,
                 Err(e) if e.kind() == io::ErrorKind::NotFound && final_parent => {
                     let sd = Descriptor::new(&user, true).map_err(|_| ClientError::Parent)?;
-                    if unsafe { CreateDirectoryW(wide(&path).as_ptr(), &sd.attributes()) } == 0
-                        && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
-                    {
-                        return Err(ClientError::Parent);
+                    match sd.create_directory(&path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(_) => return Err(ClientError::Parent),
                     }
                     open_dir(&path).map_err(|_| ClientError::Parent)?
                 }
@@ -316,28 +354,13 @@ impl Parent {
     }
     pub(super) fn create(&self) -> Result<File, ClientError> {
         let sd = Descriptor::new(&self.user, false).map_err(|_| ClientError::Io)?;
-        let h = unsafe {
-            CreateFileW(
-                wide(&self.path).as_ptr(),
-                GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
-                0,
-                &sd.attributes(),
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                ptr::null_mut(),
-            )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            let code = unsafe { GetLastError() };
-            return Err(
-                if code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS {
-                    ClientError::Exists
-                } else {
-                    ClientError::Io
-                },
-            );
-        }
-        Ok(unsafe { File::from_raw_handle(h) })
+        sd.create_file(&self.path).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                ClientError::Exists
+            } else {
+                ClientError::Io
+            }
+        })
     }
 }
 pub(super) struct NativeFileOps {
