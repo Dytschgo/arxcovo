@@ -642,7 +642,7 @@ def start(root, deadline):
     command(start_argv(root), deadline, "unit-start")
 
 
-def stop(root, deadline, expected_drain, close_requested):
+def stop(root, deadline, close_requested):
     data = properties(deadline)
     if data["LoadState"] != "not-found":
         require(data["Description"] == root.name, "cleanup-unit-identity")
@@ -651,10 +651,15 @@ def stop(root, deadline, expected_drain, close_requested):
             command(["/usr/bin/systemctl", "stop", UNIT_NAME], deadline, "unit-stop", limit=8)
         else:
             require(data["ActiveState"] in {"inactive", "failed"}, "unit-close-unconfirmed")
+    require(not UNIT.exists() and not os.path.lexists(root / "control/executor.sock"), "unit-residue")
+
+
+def verify_drain(root, deadline, expected_drain, *, report=False):
     messages = journal(root, deadline)
-    require(not UNIT.exists() and not (root / "control/executor.sock").exists(), "unit-residue")
-    require(messages.count("ARX_EXEC_DRAIN confirmed") == expected_drain, "broker-drain")
-    return messages
+    confirmed = messages.count("ARX_EXEC_DRAIN confirmed") == expected_drain
+    if report or not confirmed:
+        emit("broker-records", records=messages)
+    require(confirmed, "broker-drain")
 
 
 def prove_build(root, pid, deadline):
@@ -724,7 +729,10 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
                 and re.fullmatch(r"[0-9]{3,4}(?:[.][A-Za-z0-9._+-]{1,64})?", version)
                 and int(version.split(".")[0]) >= 254, "image-contract")
         emit("platform", pid1=pid1, systemd=version, kernel=kernel)
-        root.mkdir(mode=0o755)
+        try:
+            root.mkdir(mode=0o755)
+        except FileExistsError:
+            raise Refusal("fixture-collision") from None
         created = True
         for name, uid in ROLES:
             owned.append((name, uid))
@@ -751,8 +759,9 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
         phase = "preflight-peer"
         peer_controls(root, deadline, probe_peer)
         phase = "preflight-drain"
-        stop(root, deadline, stop_expected, close_requested)
+        stop(root, deadline, close_requested)
         state = False
+        verify_drain(root, deadline, stop_expected)
         close_requested.clear()
         emit("preflight", setup="ready", drain="confirmed", identity_probes=identity_probes,
              daemon_identity_probes=daemon_probe_attempts, runner_dispatches=0, consensus_invocations=0)
@@ -772,12 +781,18 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
         try:
             end = time.monotonic() + CLEANUP
             if state:
-                if first:
-                    try:
-                        emit("broker-records", records=journal(root, end))
-                    except (Refusal, OSError, subprocess.SubprocessError, UnicodeError, ValueError):
-                        emit("broker-records", records_unavailable=True)
-                stop(root, end, stop_expected, close_requested)
+                stop(root, end, close_requested)
+                try:
+                    verify_drain(root, end, stop_expected, report=first is not None)
+                except (Refusal, OSError, subprocess.SubprocessError, UnicodeError, ValueError) as error:
+                    # A stopped unit can be reclaimed even if its graceful drain
+                    # was not proved. The missing evidence still fails the probe.
+                    category = str(error) if isinstance(error, Refusal) else type(error).__name__
+                    if first is None:
+                        first = category
+                        emit("first", phase="cleanup", category=first)
+                    else:
+                        emit("drain-unconfirmed", category=category)
             for name, uid in reversed(owned):
                 if role_unused(name, uid):
                     continue
@@ -790,6 +805,8 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
             if created:
                 ancestry(root)
                 shutil.rmtree(root)
+                require(not os.path.lexists(root) and properties(end)["LoadState"] == "not-found"
+                        and not UNIT.exists(), "fixture-residue")
             cleanup = "confirmed"
         except (Refusal, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
             cleanup = str(error) if isinstance(error, Refusal) else type(error).__name__

@@ -2,9 +2,9 @@
 
 The hosted workflow runs C13, A10 and C16 N=20 times each and writes
 ``flake-sweep.json``. ``flake_count`` counts measured probes that both fail
-and pass at least once. A launcher refusal is a diagnostic, not a pass or a
-failure. A probe whose every iteration is a refusal is unmeasured, and the
-metric is unmeasured when every probe is. This module does not write
+and pass at least once. Refusals and iterations without confirmed cleanup
+are excluded. After unconfirmed cleanup, later iterations of that probe
+are unmeasured. This module does not write
 ``metrics/baseline.json``. A later reviewed run records the first measured
 value.
 """
@@ -14,12 +14,15 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 
 from ratchet import metric
 
 
-SCHEMA = "arxcovo/flake-sweep/2"
+SCHEMA = "arxcovo/flake-sweep/3"
+THREE_PROBE_SCHEMA = "arxcovo/flake-sweep/2"
 LEGACY_SCHEMA = "arxcovo/flake-sweep/1"
 N = 20
 PROBES = (
@@ -33,6 +36,8 @@ PROBE_NAMES = tuple(name for name, _, _ in PROBES)
 READ_LIMIT = 65536
 C13_FIRST = re.compile(r"^C13 first [A-Za-z0-9=_:.\- ]{1,160}$")
 C13_LAUNCHER = re.compile(r"^C13 launcher refused \([A-Za-z][A-Za-z0-9]{0,40}\)$")
+C13_CLEAN = re.compile(r"C13 teardown fixture=(?:removed|absent) roles_removed=[0-9]{1,2} "
+                       r"roles_retained=0 roles_unknown=0 seconds=[0-9]{1,4}\.[0-9]{3}")
 CONTAINER_LAUNCHER = re.compile(r"^(A10|C16) launcher refused \([A-Za-z0-9-]{1,80}\)$")
 PHASE = re.compile(r"[a-z][a-z-]{0,39}")
 CATEGORY = re.compile(r"[A-Za-z0-9-]{1,80}")
@@ -40,6 +45,11 @@ STORED = re.compile(r'^[A-Za-z0-9=_:.\-{} ",()]{1,200}$')
 HEAD = re.compile(r"[0-9a-f]{40}")
 RUN_ID = re.compile(r"[0-9]{1,20}")
 UNMEASURED_REASON = "all probes unmeasured"
+TIMEOUT_EXITS = {124, 137, 143}
+A10_COLLISIONS = {"role-collision", "unit-collision", "fixture-collision"}
+C16_COLLISIONS = {"arena-residue", "network-preexisting"}
+COLLISIONS = ({f"A10 launcher refused ({category})" for category in A10_COLLISIONS}
+              | {f"C16 launcher refused ({category})" for category in C16_COLLISIONS})
 
 
 def is_flaky(fail, passed):
@@ -73,8 +83,7 @@ def c13_signature(lines):
     return None
 
 
-def container_signature(probe, lines):
-    prefix = "A10 " if probe == "A10" else "C16 receipt "
+def json_records(lines, prefix):
     for line in lines:
         if not line.startswith(prefix) or len(line) > 12544:
             continue
@@ -82,8 +91,13 @@ def container_signature(probe, lines):
             payload = json.loads(line[len(prefix):])
         except (ValueError, RecursionError):
             continue
-        if not isinstance(payload, dict):
-            continue
+        if isinstance(payload, dict):
+            yield payload
+
+
+def container_signature(probe, lines):
+    prefix = "A10 " if probe == "A10" else "C16 receipt "
+    for payload in json_records(lines, prefix):
         if probe == "A10":
             first = payload if payload.get("event") == "first" else None
         else:
@@ -95,20 +109,42 @@ def container_signature(probe, lines):
                 or not isinstance(category, str) or not CATEGORY.fullmatch(category)):
             continue
         if probe == "A10":
-            refused = phase == "launcher" or (phase == "stage" and category in {"role-collision", "unit-collision"})
+            refused = phase == "launcher" or (phase == "stage" and category in A10_COLLISIONS)
         else:
             # C16 adds runner evidence after validating the host and build inputs.
             refused = phase == "setup" and (
-                "runner" not in payload or category in {"arena-residue", "network-preexisting"}
+                "runner" not in payload or category in C16_COLLISIONS
             )
         if refused and category not in {"deadline", "phase-deadline", "TimeoutExpired"}:
             return f"{probe} launcher refused ({category})"
-        return f"{probe} first phase={phase} category={category}"
+        signature = f"{probe} first phase={phase} category={category}"
+        diagnostic = payload.get("setup_os_error")
+        if probe == "C16" and phase == "setup" and isinstance(diagnostic, dict):
+            errno, source, line = (diagnostic.get(key) for key in ("errno", "source", "line"))
+            if type(errno) is int and 0 < errno <= 4095:
+                signature += f" errno={errno}"
+            if source in ("run.py", "isolation.py", "fixture.py") and type(line) is int and 0 < line <= 99999:
+                signature += f" source={source}:{line}"
+        return signature
     return None
 
 
+def cleanup_confirmed(name, output):
+    lines = lines_of(output)
+    if name == PROBE_NAMES[0]:
+        teardowns = [line for line in lines if line.startswith("C13 teardown ")]
+        return len(teardowns) == 1 and C13_CLEAN.fullmatch(teardowns[0]) is not None
+    if name == PROBE_NAMES[1]:
+        results = [row for row in json_records(lines, "A10 ") if row.get("event") == "result"]
+        mode = "build"
+    else:
+        results = list(json_records(lines, "C16 receipt "))
+        mode = "live"
+    return len(results) == 1 and results[0].get("mode") == mode and results[0].get("cleanup") == "confirmed"
+
+
 def fallback_signature(exit_code):
-    if exit_code in (124, 137, 143):
+    if exit_code in TIMEOUT_EXITS:
         return "timeout"
     if exit_code > 128:
         return f"signal={exit_code - 128}"
@@ -131,7 +167,7 @@ def signature_for(name, exit_code, output):
         found = c13_signature(lines)
     else:
         found = container_signature("A10" if name == PROBE_NAMES[1] else "C16", lines)
-    if exit_code in (124, 137, 143) and is_launcher_refusal(found):
+    if exit_code in TIMEOUT_EXITS and is_launcher_refusal(found):
         return "timeout"
     return found or fallback_signature(exit_code)
 
@@ -153,28 +189,38 @@ def iteration_record(name, iteration, exit_code, output):
     }
 
 
-def summarize(iterations):
-    signatures = []
-    diagnostics = []
-    fail = 0
-    passed = 0
-    refused = 0
+def summarize(iterations, *, include_disposition):
+    counts = dict.fromkeys(("pass", "fail", "refused", "contaminated", "unmeasured"), 0)
+    signatures, diagnostics = [], []
     for item in iterations:
-        if item["pass"]:
-            passed += 1
-            continue
-        if item["refusal"]:
-            refused += 1
-            if item["signature"] not in diagnostics:
-                diagnostics.append(item["signature"])
-            continue
-        fail += 1
-        if item["signature"] not in signatures:
-            signatures.append(item["signature"])
-    if fail + passed + refused != len(iterations):
-        raise ValueError("counts")
-    measured = refused != len(iterations)
-    return fail, passed, refused, measured, measured and is_flaky(fail, passed), signatures, diagnostics
+        disposition = item.get("disposition", "sampled")
+        if (disposition == "unmeasured") != bool(counts["contaminated"]):
+            raise ValueError("contamination order")
+        signature = item["signature"]
+        if disposition == "unmeasured":
+            counts["unmeasured"] += 1
+        elif disposition == "contaminated":
+            counts["contaminated"] += 1
+            diagnostics.append("contaminated: " + signature)
+        elif item["pass"]:
+            counts["pass"] += 1
+        elif item["refusal"]:
+            counts["refused"] += 1
+            if signature not in diagnostics:
+                diagnostics.append(signature)
+        else:
+            counts["fail"] += 1
+            if signature not in signatures:
+                signatures.append(signature)
+    if not include_disposition:
+        del counts["contaminated"], counts["unmeasured"]
+    return {
+        **counts,
+        "measured": bool(counts["pass"] or counts["fail"]),
+        "fail_once_pass_once": is_flaky(counts["fail"], counts["pass"]),
+        "signatures": signatures,
+        "diagnostics": diagnostics,
+    }
 
 
 def check_identity(head, run_id):
@@ -204,43 +250,30 @@ def reduce_rows(rows, *, head, run_id):
     expected = [(iteration, name) for iteration in range(1, N + 1) for name in PROBE_NAMES]
     if not isinstance(rows, list) or len(rows) != len(expected):
         raise ValueError("probe iteration count")
-    normalized = []
+    by_probe = {name: [] for name in PROBE_NAMES}
     for row, (iteration, name) in zip(rows, expected):
         if not isinstance(row, dict) or row.get("name") != name or row.get("iteration") != iteration:
             raise ValueError("iteration order")
-        passed, refusal, signature = classify_iteration(
-            row.get("exit"), row.get("signature"), row.get("refusal"),
-        )
-        normalized.append({
-            "name": name,
+        disposition = row.get("disposition", "sampled")
+        if disposition == "sampled":
+            passed, refusal, signature = classify_iteration(row.get("exit"), row.get("signature"), row.get("refusal"))
+        else:
+            passed, refusal, signature = False, row.get("refusal"), row.get("signature")
+        by_probe[name].append(checked_iteration({
             "iteration": iteration,
             "pass": passed,
             "refusal": refusal,
             "signature": signature,
-        })
-    cases = []
-    for name in PROBE_NAMES:
-        iterations = [item for item in normalized if item["name"] == name]
-        fail, passed, refused, measured, flaky, signatures, diagnostics = summarize(iterations)
-        cases.append({
+            "disposition": disposition,
+        }, iteration, include_disposition=True))
+    cases = [
+        {
             "name": name,
-            "fail": fail,
-            "pass": passed,
-            "refused": refused,
-            "measured": measured,
-            "fail_once_pass_once": flaky,
-            "signatures": signatures,
-            "diagnostics": diagnostics,
-            "iterations": [
-                {
-                    "iteration": item["iteration"],
-                    "pass": item["pass"],
-                    "refusal": item["refusal"],
-                    "signature": item["signature"],
-                }
-                for item in iterations
-            ],
-        })
+            **summarize(iterations, include_disposition=True),
+            "iterations": iterations,
+        }
+        for name, iterations in by_probe.items()
+    ]
     return {
         "schema": SCHEMA,
         "workflow": "flake-sweep",
@@ -253,7 +286,7 @@ def reduce_rows(rows, *, head, run_id):
     }
 
 
-def checked_iteration(item, index):
+def checked_iteration(item, index, *, include_disposition):
     if not isinstance(item, dict) or item.get("iteration") != index:
         raise ValueError("iteration")
     passed = item.get("pass")
@@ -261,20 +294,31 @@ def checked_iteration(item, index):
     signature = item.get("signature")
     if type(passed) is not bool or type(refusal) is not bool:
         raise ValueError("iteration")
-    if passed:
-        if signature is not None or refusal:
+    disposition = item.get("disposition", "sampled")
+    if include_disposition:
+        if disposition not in ("sampled", "contaminated", "unmeasured") or "disposition" not in item:
+            raise ValueError("disposition")
+    elif "disposition" in item:
+        raise ValueError("legacy disposition")
+    if disposition == "contaminated":
+        if passed or refusal or not isinstance(signature, str) or STORED.fullmatch(signature) is None:
+            raise ValueError("contaminated signature")
+    elif passed or disposition == "unmeasured":
+        if signature is not None or refusal or (passed and disposition == "unmeasured"):
             raise ValueError("pass signature")
-        return {"iteration": index, "pass": True, "refusal": False, "signature": None}
-    if not isinstance(signature, str) or STORED.fullmatch(signature) is None:
+    elif not isinstance(signature, str) or STORED.fullmatch(signature) is None:
         raise ValueError("failure signature")
-    if refusal is not is_launcher_refusal(signature):
+    elif refusal is not is_launcher_refusal(signature):
         raise ValueError("refusal")
-    return {"iteration": index, "pass": False, "refusal": refusal, "signature": signature}
+    checked = {"iteration": index, "pass": passed, "refusal": refusal, "signature": signature}
+    if include_disposition:
+        checked["disposition"] = disposition
+    return checked
 
 
 def parse_sweep(document):
     """Validate an artifact and recompute ``fail_once_pass_once`` from iterations."""
-    if (not isinstance(document, dict) or document.get("schema") not in (SCHEMA, LEGACY_SCHEMA)
+    if (not isinstance(document, dict) or document.get("schema") not in (SCHEMA, THREE_PROBE_SCHEMA, LEGACY_SCHEMA)
             or document.get("workflow") != "flake-sweep"):
         raise ValueError("sweep schema")
     schema = document["schema"]
@@ -282,7 +326,7 @@ def parse_sweep(document):
         raise ValueError("sweep scope")
     check_identity(document.get("head"), document.get("run_id"))
     cases = document.get("cases")
-    names = PROBE_NAMES if schema == SCHEMA else PROBE_NAMES[:1]
+    names = PROBE_NAMES[:1] if schema == LEGACY_SCHEMA else PROBE_NAMES
     if (not isinstance(cases, list)
             or [case.get("name") if isinstance(case, dict) else None for case in cases] != list(names)):
         raise ValueError("cases")
@@ -291,21 +335,16 @@ def parse_sweep(document):
         iterations = case.get("iterations")
         if not isinstance(iterations, list) or len(iterations) != N:
             raise ValueError("iterations")
-        normalized = [checked_iteration(item, index) for index, item in enumerate(iterations, start=1)]
-        fail, passed, refused, measured, flaky, signatures, diagnostics = summarize(normalized)
-        if (case.get("fail") != fail or case.get("pass") != passed or case.get("refused") != refused
-                or case.get("measured") is not measured or case.get("fail_once_pass_once") is not flaky
-                or case.get("signatures") != signatures or case.get("diagnostics") != diagnostics):
+        normalized = [
+            checked_iteration(item, index, include_disposition=schema == SCHEMA)
+            for index, item in enumerate(iterations, start=1)
+        ]
+        summary = summarize(normalized, include_disposition=schema == SCHEMA)
+        if any(type(case.get(key)) is not type(value) or case[key] != value for key, value in summary.items()):
             raise ValueError("case summary")
         checked.append({
             "name": case["name"],
-            "fail": fail,
-            "pass": passed,
-            "refused": refused,
-            "measured": measured,
-            "fail_once_pass_once": flaky,
-            "signatures": signatures,
-            "diagnostics": diagnostics,
+            **summary,
             "iterations": normalized,
         })
     count = sum(case["fail_once_pass_once"] for case in checked)
@@ -329,6 +368,8 @@ def case_details(case):
         "fail": case["fail"],
         "pass": case["pass"],
         "refused": case["refused"],
+        "contaminated": case.get("contaminated", 0),
+        "unmeasured": case.get("unmeasured", 0),
         "measured": case["measured"],
         "fail_once_pass_once": case["fail_once_pass_once"],
         "diagnostics": case["diagnostics"],
@@ -338,9 +379,7 @@ def case_details(case):
 def flake_count_metric(document):
     """Return the ``flake_count`` row for a validated sweep.
 
-    The row is measured only when at least one probe has an iteration that
-    is not a launcher refusal. Refusals stay in ``details`` and do not add
-    to the value.
+    The row is measured when at least one probe has a valid pass or failure.
     """
     parsed = parse_sweep(document)
     details = {
@@ -397,6 +436,49 @@ def load_records(path):
     return rows
 
 
+def run_probe(argv, seconds):
+    with tempfile.TemporaryFile() as log:
+        completed = subprocess.run(
+            ["timeout", "--signal=TERM", "--kill-after=15s", f"{seconds}s", *argv],
+            stdout=log, stderr=subprocess.STDOUT, check=False,
+        )
+        code = completed.returncode
+        log.seek(0)
+        return code if code >= 0 else 128 - code, log.read(READ_LIMIT)
+
+
+def report_iteration(row):
+    print(
+        f"iteration={row['iteration']} probe={row['name']} exit={row.get('exit', '-')} "
+        f"disposition={row.get('disposition', 'sampled')} refusal={int(row['refusal'])} "
+        f"signature={row['signature'] or '-'}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def run_sweep(*, head, run_id):
+    check_identity(head, run_id)
+    stopped = set()
+    rows = []
+    for iteration in range(1, N + 1):
+        for name, argv, seconds in PROBES:
+            if name in stopped:
+                row = {"name": name, "iteration": iteration, "disposition": "unmeasured",
+                       "signature": None, "refusal": False}
+            else:
+                code, output = run_probe(argv, seconds)
+                row = iteration_record(name, iteration, code, output)
+                if (code in TIMEOUT_EXITS or row["signature"] in COLLISIONS
+                        or not cleanup_confirmed(name, output)):
+                    stopped.add(name)
+                    row.update(disposition="contaminated", refusal=False,
+                               signature=row["signature"] or "cleanup-unconfirmed")
+            rows.append(row)
+            report_iteration(row)
+    return reduce_rows(rows, head=head, run_id=run_id)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -408,21 +490,23 @@ def main(argv=None):
     reduce = commands.add_parser("reduce", help="write flake-sweep.json from iteration records")
     reduce.add_argument("--records", type=Path, required=True)
     reduce.add_argument("--output", type=Path, required=True)
+    sweep = commands.add_parser("sweep", help="run the hosted probes and write flake-sweep.json")
+    sweep.add_argument("--output", type=Path, required=True)
     show = commands.add_parser("metric", help="print the flake_count scoreboard row")
     show.add_argument("artifact", type=Path)
     args = parser.parse_args(argv)
     if args.action == "record":
         row = iteration_record(args.name, args.iteration, args.exit_code, read_bounded(args.output_file))
         print(json.dumps(row, sort_keys=True), flush=True)
-        print(
-            f"iteration={row['iteration']} probe={row['name']} exit={row['exit']} "
-            f"refusal={int(row['refusal'])} signature={row['signature'] or '-'}",
-            file=sys.stderr,
-        )
+        report_iteration(row)
         return 0
     if args.action == "reduce":
         head, run_id = run_identity()
         write_sweep(args.output, reduce_rows(load_records(args.records), head=head, run_id=run_id))
+        return 0
+    if args.action == "sweep":
+        head, run_id = run_identity()
+        write_sweep(args.output, run_sweep(head=head, run_id=run_id))
         return 0
     print(json.dumps(flake_count_metric(load_sweep(args.artifact)), indent=2))
     return 0

@@ -288,9 +288,10 @@ class ExecutorProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(probe.Refusal, "access-permitted"):
             probe.denied(lambda: None)
 
-    def exercise(self, failing=None, cleanup_error=False, *, mode="build"):
+    def exercise(self, failing=None, cleanup_error=False, *, mode="build", missing_drain=False, preexisting=False):
         log = []
         out = io.StringIO()
+        accounts = set()
 
         def record(label, value=None):
             def observed(*_args, **_kwargs):
@@ -309,6 +310,10 @@ class ExecutorProbeTests(unittest.TestCase):
                 raise probe.Refusal("cleanup-fixture")
 
         def command(args, *_rest, **_kwargs):
+            if args[0] == "/usr/sbin/useradd":
+                accounts.add(args[-1])
+            if args[0] == "/usr/sbin/userdel":
+                accounts.remove(args[-1])
             if "--property=Version" in args:
                 return "255.4\n"
             if "--identity" in args:
@@ -317,7 +322,7 @@ class ExecutorProbeTests(unittest.TestCase):
 
         replacements = {
             "ancestry": lambda _path: [],
-            "role_unused": lambda *_: True,
+            "role_unused": lambda name, _uid: name not in accounts,
             "properties": lambda _d: {"LoadState": "not-found"},
             "read": lambda *_a, **_k: "systemd",
             "command": command,
@@ -327,8 +332,8 @@ class ExecutorProbeTests(unittest.TestCase):
             "start": record("start"),
             "wait_ready": record("ready", 20),
             "peer_controls": record("peer"),
-            "stop": stop,
-            "journal": lambda *_: [],
+            "stop": probe.stop if missing_drain else stop,
+            "journal": lambda *_: [] if missing_drain else ["ARX_EXEC_DRAIN confirmed"] * log.count("stop"),
             "prove_build": record("build"),
             "UNIT": Path("/nonexistent-a10-unit"),
         }
@@ -337,7 +342,17 @@ class ExecutorProbeTests(unittest.TestCase):
                 stack.enter_context(patch.object(probe, name, value))
             stack.enter_context(patch.object(probe.os, "uname", return_value=type("Uname", (), {"release": "6.17.0"})(), create=True))
             stack.enter_context(redirect_stdout(out))
-            result = probe.qualify(Path(scratch) / "owned", Path(scratch), None, 0, RECEIPT, mode=mode)
+            root = Path(scratch) / "owned"
+            if preexisting:
+                root.mkdir()
+                (root / "sentinel").touch()
+            result = probe.qualify(root, Path(scratch), None, 0, RECEIPT, mode=mode)
+            if missing_drain:
+                self.assertEqual(accounts, set())
+                self.assertFalse(root.exists())
+            if preexisting:
+                self.assertEqual(accounts, set())
+                self.assertTrue((root / "sentinel").is_file())
         records = [probe.json.loads(line.removeprefix("A10 ")) for line in out.getvalue().splitlines()]
         return result, log, records
 
@@ -349,9 +364,9 @@ class ExecutorProbeTests(unittest.TestCase):
             command = stack.enter_context(patch.object(probe, "command", side_effect=probe.Refusal("unit-stop")))
             requested = []
             with self.assertRaisesRegex(probe.Refusal, "unit-stop"):
-                probe.stop(Path("fixture"), 0, 0, requested)
+                probe.stop(Path("fixture"), 0, requested)
             with self.assertRaisesRegex(probe.Refusal, "unit-close-unconfirmed"):
-                probe.stop(Path("fixture"), 0, 0, requested)
+                probe.stop(Path("fixture"), 0, requested)
         command.assert_called_once()
 
     def test_failed_control_restoration_retains_primary_error(self):
@@ -400,6 +415,19 @@ class ExecutorProbeTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertNotIn("build", calls)
                 self.assertEqual(records[-1]["dispatch_attempts"], 0)
+
+    def test_missing_drain_fails_but_reclaims_stopped_fixture(self):
+        code, calls, records = self.exercise(missing_drain=True)
+        self.assertEqual(code, 1)
+        self.assertNotIn("build", calls)
+        self.assertIn({"event": "first", "phase": "preflight-drain", "category": "broker-drain"}, records)
+        self.assertEqual(records[-1]["cleanup"], "confirmed")
+
+    def test_preexisting_fixture_refuses_without_reclaiming_it(self):
+        code, calls, records = self.exercise(preexisting=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, [])
+        self.assertIn({"event": "first", "phase": "stage", "category": "fixture-collision"}, records)
 
     def test_cleanup_preserves_original_refusal(self):
         code, calls, records = self.exercise("build", cleanup_error=True)
