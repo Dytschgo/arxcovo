@@ -6,10 +6,16 @@ mod session;
 mod streams;
 mod transport;
 
+/// ADR 0086: the service profile reads the UI tree through verified handles
+/// under the same bounds and name rules, then serves that snapshot.
+pub(crate) use assets::{
+    Assets, DEPTH as ASSET_DEPTH, ENTRY_LIMIT as ASSET_ENTRIES, FILE_COUNT as ASSET_FILES,
+    FILE_LIMIT as ASSET_FILE_BYTES, TOTAL_LIMIT as ASSET_TOTAL_BYTES, segment as asset_segment,
+};
 pub use password::set_password;
 pub use transport::Listener;
 
-use self::{assets::Assets, password::Verifier, session::Sessions};
+use self::{password::Verifier, session::Sessions};
 use crate::{
     store::Activity,
     vm::{Clock, ClockReading},
@@ -131,6 +137,21 @@ impl Listener {
         state_dir: &std::path::Path,
         owner_executor: Option<Arc<crate::development::Execution>>,
     ) -> anyhow::Result<Router> {
+        let assets = Assets::load(&config.dist)?;
+        self.router_with_assets(config, assets, activity, state_dir, owner_executor)
+    }
+
+    /// Builds the router over an already loaded asset tree. The service
+    /// profile passes the snapshot it read from verified handles, so
+    /// `config.dist` is never reopened by path.
+    pub(crate) fn router_with_assets(
+        &self,
+        config: &DashboardConfig,
+        assets: Assets,
+        activity: Arc<Activity>,
+        state_dir: &std::path::Path,
+        owner_executor: Option<Arc<crate::development::Execution>>,
+    ) -> anyhow::Result<Router> {
         let (verifier, lock) = Verifier::load(state_dir)?;
         let vm_catalog = config
             .vm_state
@@ -140,7 +161,7 @@ impl Listener {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         Ok(Dashboard {
             boundary: self.boundary.clone(),
-            assets: Arc::new(Assets::load(&config.dist)?),
+            assets: Arc::new(assets),
             activity,
             vm_catalog: vm_catalog.map(Arc::new),
             verifier: Arc::new(verifier),

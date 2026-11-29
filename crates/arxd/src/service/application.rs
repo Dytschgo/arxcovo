@@ -19,10 +19,11 @@ use std::{
     },
 };
 
-/// ADR 0086 dashboard profile inputs: the fixed UI tree and the service-owned
-/// credential state, with the observation handles that pin both.
+/// ADR 0086 dashboard profile inputs: the UI snapshot read from verified
+/// handles, the service-owned credential state, and the observation handles
+/// that pin the UI root and that state.
 pub(crate) struct DashboardPaths {
-    pub(crate) dist: PathBuf,
+    pub(crate) assets: crate::dashboard::Assets,
     pub(crate) state: PathBuf,
     pub(crate) pins: Vec<native::Observed>,
 }
@@ -83,11 +84,12 @@ impl Hooks for Native {
         Listener::bind_service(layout, client).map_err(|_| ExitCode::Endpoint)
     }
     fn dashboard(&self, layout: &Layout) -> Result<DashboardPaths, ExitCode> {
-        let pins = native::observe_dashboard(layout).map_err(category)?;
+        let observed = native::observe_dashboard(layout).map_err(category)?;
         Ok(DashboardPaths {
-            dist: layout.dashboard_dist(),
+            assets: crate::dashboard::Assets::from_verified(observed.files)
+                .map_err(|_| ExitCode::Layout)?,
             state: layout.dashboard_state(),
-            pins,
+            pins: observed.pins,
         })
     }
     fn preflight(&self, layout: &Layout, config: &ServiceConfig) -> ExecutionUnavailable {
@@ -234,23 +236,25 @@ impl<H: Hooks> ServiceApplication<H> {
     async fn bind_dashboard(&mut self, listen: SocketAddr) -> Result<(), ExitCode> {
         let hooks = self.hooks.clone();
         let layout = self.layout.clone().ok_or(ExitCode::Layout)?;
+        let dist = layout.dashboard_dist();
         let paths = self.blocking.run(move || hooks.dashboard(&layout)).await?;
+        // `dist` names the verified root; the router serves the snapshot.
         let settings = crate::dashboard::DashboardConfig {
             listen,
-            dist: paths.dist,
+            dist,
             tls: None,
             vm_state: None,
         };
-        let listener = crate::dashboard::Listener::bind(&settings)
+        let listener = crate::dashboard::Listener::bind_literal(&settings)
             .await
             .map_err(|_| ExitCode::Endpoint)?;
         let activity = self.activity.clone().ok_or(ExitCode::Store)?;
-        let state = paths.state;
+        let (assets, state) = (paths.assets, paths.state);
         let prepared = self
             .blocking
             .run(move || {
                 let router = listener
-                    .router(&settings, activity, &state, None)
+                    .router_with_assets(&settings, assets, activity, &state, None)
                     .map_err(|_| ExitCode::Config)?;
                 Ok((listener, router))
             })

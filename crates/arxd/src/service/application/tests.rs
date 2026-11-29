@@ -82,6 +82,8 @@ struct DashboardFixture {
     listen: std::net::SocketAddr,
     dist: PathBuf,
     state: PathBuf,
+    /// UI objects given a writable protection, as a tampered install would.
+    untrusted: Vec<PathBuf>,
 }
 impl Injected {
     fn event(&self, name: &'static str) -> Result<(), ExitCode> {
@@ -138,8 +140,12 @@ impl Hooks for Injected {
     fn dashboard(&self, _: &Layout) -> Result<DashboardPaths, ExitCode> {
         self.event("dashboard")?;
         let dashboard = self.dashboard.as_ref().ok_or(ExitCode::Layout)?;
+        // The production tree walk and integrity policy with synthetic
+        // ownership; the empty pins mean no real ACL is asserted here.
+        let files =
+            native::read_fixture_tree(&dashboard.dist, &dashboard.untrusted).map_err(category)?;
         Ok(DashboardPaths {
-            dist: dashboard.dist.clone(),
+            assets: crate::dashboard::Assets::from_verified(files).map_err(|_| ExitCode::Layout)?,
             state: dashboard.state.clone(),
             pins: Vec::new(),
         })
@@ -218,6 +224,7 @@ fn dashboard_fixture(
         listen,
         dist,
         state,
+        untrusted: Vec::new(),
     }
 }
 fn free_loopback() -> std::net::SocketAddr {
@@ -235,27 +242,35 @@ async fn http(address: std::net::SocketAddr, request: String) -> String {
     stream.read_to_string(&mut response).await.unwrap();
     response
 }
+/// The only browser authority the service dashboard answers to: the literal
+/// bound socket (`127.0.0.1:port` or `[::1]:port`), never `localhost`.
+fn authority(address: std::net::SocketAddr) -> String {
+    address.to_string()
+}
 async fn http_get(address: std::net::SocketAddr, path: &str) -> String {
-    let port = address.port();
+    let host = authority(address);
     http(
         address,
-        format!("GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n"),
     )
     .await
 }
 fn json_body(response: &str) -> serde_json::Value {
     serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
-/// Sign in with the service-owned credential record, read a view, and
+/// Sign in with the service-owned credential record, read views, and
 /// confirm that owner execution stays unavailable in this slice.
-async fn signed_in_owner_terminal_is_unavailable(listen: std::net::SocketAddr) {
-    let port = listen.port();
-    let origin = format!("http://localhost:{port}");
+async fn signed_in_owner_terminal_is_unavailable(
+    listen: std::net::SocketAddr,
+    activity: &std::path::Path,
+) {
+    let host_header = authority(listen);
+    let origin = format!("http://{host_header}");
     let credentials = r#"{"username":"owner","password":"service-profile-test"}"#;
     let login = http(
         listen,
         format!(
-            "POST /api/v1/session HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{credentials}",
+            "POST /api/v1/session HTTP/1.1\r\nHost: {host_header}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{credentials}",
             credentials.len()
         ),
     )
@@ -273,21 +288,35 @@ async fn signed_in_owner_terminal_is_unavailable(listen: std::net::SocketAddr) {
         })
         .unwrap();
     let csrf = json_body(&login)["csrfToken"].as_str().unwrap().to_owned();
-    let hosts = http(
-        listen,
-        format!("GET /api/v1/hosts HTTP/1.1\r\nHost: localhost:{port}\r\nCookie: {cookie}\r\n\r\n"),
-    )
-    .await;
-    assert!(hosts.starts_with("HTTP/1.1 200"), "read views serve");
-    let host = json_body(&hosts)["hosts"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let read = |path: &str| {
+        http(
+            listen,
+            format!("GET {path} HTTP/1.1\r\nHost: {host_header}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+    };
+    let vms = read("/api/v1/vms").await;
+    assert!(vms.starts_with("HTTP/1.1 200"), "portable read view serves");
+    assert_eq!(json_body(&vms)["vms"], serde_json::json!([]));
+    let host: String = {
+        let db = rusqlite::Connection::open(activity).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+        db.query_row("SELECT host_id FROM local_host_identity", [], |r| r.get(0))
+            .unwrap()
+    };
+    // Host views answer only on supported host platforms (macOS refuses).
+    // The profile itself is Windows-only; this fixture runs everywhere.
+    let hosts = read("/api/v1/hosts").await;
+    if cfg!(any(windows, target_os = "linux")) {
+        assert!(hosts.starts_with("HTTP/1.1 200"), "host view serves");
+        assert_eq!(json_body(&hosts)["hosts"][0]["id"], host.as_str());
+    } else {
+        assert!(hosts.starts_with("HTTP/1.1 503"), "unsupported host view");
+    }
     // Owner execution stays unavailable in this slice.
     let terminal = http(
         listen,
         format!(
-            "POST /api/v1/hosts/{host}/terminal HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: {origin}\r\nCookie: {cookie}\r\nX-Arx-Csrf: {csrf}\r\nContent-Length: 0\r\n\r\n"
+            "POST /api/v1/hosts/{host}/terminal HTTP/1.1\r\nHost: {host_header}\r\nOrigin: {origin}\r\nCookie: {cookie}\r\nX-Arx-Csrf: {csrf}\r\nContent-Length: 0\r\n\r\n"
         ),
     )
     .await;
@@ -312,6 +341,7 @@ async fn dashboard_profile_is_ready_only_with_both_endpoints_and_drains_on_stop(
         ready: ready.clone(),
     };
     let observed = events.clone();
+    let activity_db = dir.path().join("activity.sqlite3");
     let client = async move {
         ready.notified().await;
         assert_eq!(
@@ -344,7 +374,7 @@ async fn dashboard_profile_is_ready_only_with_both_endpoints_and_drains_on_stop(
             response
         };
         assert!(foreign.starts_with("HTTP/1.1 403"), "authority is enforced");
-        signed_in_owner_terminal_is_unavailable(listen).await;
+        signed_in_owner_terminal_is_unavailable(listen, &activity_db).await;
         stop.cancel();
     };
     let (code, ()) = tokio::time::timeout(std::time::Duration::from_mins(1), async {
@@ -365,13 +395,39 @@ async fn dashboard_profile_is_ready_only_with_both_endpoints_and_drains_on_stop(
         .unwrap();
     assert_eq!(audits, 2);
 }
+/// How a failure case alters the UI tree before startup.
+#[derive(Clone, Copy)]
+enum Tree {
+    Intact,
+    /// A descendant whose own protection grants Users write access.
+    WritableDescendant,
+    /// A descendant name the asset rules refuse.
+    HiddenEntry,
+}
 #[tokio::test]
 async fn dashboard_bind_observation_or_credential_failure_never_reports_ready() {
-    // (dashboard failure, occupied address, password record, expected code)
-    for (failure, occupied, password, expected) in [
-        (Some("dashboard"), false, true, ExitCode::Layout),
-        (None, true, true, ExitCode::Endpoint),
-        (None, false, false, ExitCode::Config),
+    // (dashboard failure, occupied address, password record, tree, expected code)
+    for (failure, occupied, password, tree, expected) in [
+        (
+            Some("dashboard"),
+            false,
+            true,
+            Tree::Intact,
+            ExitCode::Layout,
+        ),
+        (None, true, true, Tree::Intact, ExitCode::Endpoint),
+        (None, false, false, Tree::Intact, ExitCode::Config),
+        // A protected root does not vouch for its descendants: each served
+        // object passes the integrity policy on its own handle or nothing
+        // is served (ADR 0086, finding 1 of the #448 review).
+        (
+            None,
+            false,
+            true,
+            Tree::WritableDescendant,
+            ExitCode::Permissions,
+        ),
+        (None, false, true, Tree::HiddenEntry, ExitCode::Layout),
     ] {
         let dir = private_temp();
         let blocker = occupied.then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
@@ -379,7 +435,18 @@ async fn dashboard_bind_observation_or_credential_failure_never_reports_ready() 
             .as_ref()
             .map_or_else(free_loopback, |b| b.local_addr().unwrap());
         let mut hooks = injected(dir.path(), failure);
-        hooks.dashboard = Some(dashboard_fixture(dir.path(), listen, password));
+        let mut fixture = dashboard_fixture(dir.path(), listen, password);
+        match tree {
+            Tree::Intact => {}
+            Tree::WritableDescendant => {
+                std::fs::create_dir(fixture.dist.join("assets")).unwrap();
+                let injected = fixture.dist.join("assets").join("app.js");
+                std::fs::write(&injected, "fetch('/api/v1/session')").unwrap();
+                fixture.untrusted.push(injected);
+            }
+            Tree::HiddenEntry => std::fs::write(fixture.dist.join(".app.js"), "1").unwrap(),
+        }
+        hooks.dashboard = Some(fixture);
         let events = hooks.events.clone();
         let mut app = ServiceApplication::new(hooks);
         let mut reporter = Ordered {
@@ -401,6 +468,99 @@ async fn dashboard_bind_observation_or_credential_failure_never_reports_ready() 
         drop(blocker);
         drop(std::net::TcpListener::bind(listen).expect("no dashboard socket is left bound"));
     }
+}
+/// Runs the service profile on `listen` until `client` returns, then stops.
+async fn with_running_dashboard<F, Fut>(listen: std::net::SocketAddr, client: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let dir = private_temp();
+    let mut hooks = injected(dir.path(), None);
+    hooks.dashboard = Some(dashboard_fixture(dir.path(), listen, true));
+    let events = hooks.events.clone();
+    let mut app = ServiceApplication::new(hooks);
+    let request = Shutdown::default();
+    let stop = request.clone();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let mut reporter = Ordered {
+        events,
+        ready: ready.clone(),
+    };
+    let client = async move {
+        ready.notified().await;
+        client().await;
+        stop.cancel();
+    };
+    let (code, ()) = tokio::time::timeout(std::time::Duration::from_mins(1), async {
+        tokio::join!(Host::run(&mut app, request, &mut reporter), client)
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, ExitCode::Clean);
+}
+#[tokio::test]
+async fn dashboard_answers_only_the_literal_socket_it_holds() {
+    // A foreign listener holds the other address family on the same port,
+    // as a local process could. `localhost` might reach it, so the service
+    // answers only to the literal address of the socket it bound.
+    let listen = free_loopback();
+    let squatter = std::net::TcpListener::bind(("::1", listen.port())).ok();
+    with_running_dashboard(listen, || async move {
+        let index = http_get(listen, "/").await;
+        assert!(
+            index.starts_with("HTTP/1.1 200"),
+            "literal authority serves"
+        );
+        assert!(index.contains("service-dashboard-marker"));
+        let ambiguous = http(
+            listen,
+            format!(
+                "GET / HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+                listen.port()
+            ),
+        )
+        .await;
+        assert!(
+            ambiguous.starts_with("HTTP/1.1 403"),
+            "localhost is refused"
+        );
+        let other = http(
+            listen,
+            format!("GET / HTTP/1.1\r\nHost: [::1]:{}\r\n\r\n", listen.port()),
+        )
+        .await;
+        assert!(other.starts_with("HTTP/1.1 403"), "other family is refused");
+        if let Some(squatter) = &squatter {
+            // The other family really belongs to someone else.
+            let addr = squatter.local_addr().unwrap();
+            assert_ne!(addr, listen);
+            assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
+        }
+    })
+    .await;
+    // An IPv6 profile answers to `[::1]:port` and never to `127.0.0.1`.
+    let Some(listen6) = std::net::TcpListener::bind("[::1]:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+    else {
+        return; // No IPv6 loopback on this host.
+    };
+    with_running_dashboard(listen6, || async move {
+        assert_eq!(authority(listen6), format!("[::1]:{}", listen6.port()));
+        let index = http_get(listen6, "/").await;
+        assert!(index.starts_with("HTTP/1.1 200"), "IPv6 literal serves");
+        let v4 = http(
+            listen6,
+            format!(
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                listen6.port()
+            ),
+        )
+        .await;
+        assert!(v4.starts_with("HTTP/1.1 403"));
+    })
+    .await;
 }
 #[tokio::test]
 async fn production_refuses_normal_user_before_fixed_config_access() {
