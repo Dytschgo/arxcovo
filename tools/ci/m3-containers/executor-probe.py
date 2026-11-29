@@ -26,6 +26,9 @@ if sys.platform == "linux":
 ROOT = Path(__file__).resolve().parents[3]
 PARENT = Path("/var/lib")
 PROVENANCE_FIELDS = ("run", "attempt", "head", "image", "image_version", "job")
+SWEEP_PATH = "Dytschgo/arxcovo/.github/workflows/flake-sweep.yml"
+SWEEP_FIELDS = ("GITHUB_WORKFLOW", "GITHUB_WORKFLOW_REF", "GITHUB_WORKFLOW_SHA",
+                "GITHUB_REF", "GITHUB_EVENT_NAME")
 DAEMON_OBJECTS = (
     ("daemon/wrap", stat.S_ISREG),
     ("daemon/custody/object", stat.S_ISREG),
@@ -135,7 +138,7 @@ def provenance(values):
     require(ID.fullmatch(run) and ID.fullmatch(attempt)
             and re.fullmatch(r"[a-f0-9]{40}", head)
             and SAFE_VALUE.fullmatch(image) and SAFE_VALUE.fullmatch(version)
-            and job == "rust", "provenance")
+            and job in {"rust", "sweep"}, "provenance")
     return dict(zip(PROVENANCE_FIELDS, values))
 
 
@@ -149,7 +152,17 @@ def hosted(values):
             "GITHUB_REPOSITORY": "Dytschgo/arxcovo",
         }.items()
     ), "hosted-runner")
-    return provenance(values)
+    receipt = provenance(values)
+    workflow = os.environ.get("GITHUB_WORKFLOW_REF", "")
+    if (receipt["job"] == "sweep" or os.environ.get("GITHUB_WORKFLOW") == "flake-sweep"
+            or workflow.startswith(SWEEP_PATH + "@")):
+        require(receipt["job"] == "sweep"
+                and os.environ.get("GITHUB_WORKFLOW") == "flake-sweep"
+                and workflow == SWEEP_PATH + "@refs/heads/main"
+                and os.environ.get("GITHUB_REF") == "refs/heads/main"
+                and os.environ.get("GITHUB_EVENT_NAME") in {"schedule", "workflow_dispatch"}
+                and os.environ.get("GITHUB_WORKFLOW_SHA") == receipt["head"], "sweep-workflow")
+    return receipt
 
 
 def role_unused(name, uid):
@@ -844,6 +857,8 @@ def main():
         facts = [f"{name}={os.environ[name]}" for name in (
             "CI", "GITHUB_ACTIONS", "RUNNER_OS", "RUNNER_ENVIRONMENT", "GITHUB_REPOSITORY"
         )]
+        if receipt["job"] == "sweep":
+            facts.extend(f"{name}={os.environ[name]}" for name in SWEEP_FIELDS)
         return subprocess.run(
             ["/usr/bin/sudo", "-n", "/usr/bin/env", *facts, f"{MODE_ENV}={mode}", "/usr/bin/python3", "-I", "-B",
              Path(__file__).resolve(), "--staged", stage, *values],
