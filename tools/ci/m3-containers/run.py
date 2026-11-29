@@ -1025,15 +1025,31 @@ def live_run(env, uid):
     try:
         def setup(end):
             started = time.monotonic()
-            pins = load_pins()
-            receipt, daemon, tools, vetted, anchor = checked_metadata(env, pins, uid, min(end, started + 8), live=True)
-            resources = driver.resources = Resources(receipt, pins, vetted, live=True)
-            driver.receipt["runner"] = receipt
-            driver.receipt["images"] = stage(resources, (pins, daemon, tools, uid, receipt["modules"], vetted),
-                                             min(end, started + 32), anchor=anchor)
-            resources.contain(min(end, started + 48))
-            resources.network(end)
-            resources.retire_probes(end)
+            steps = driver.receipt["setup_steps_seconds"] = {}
+
+            @contextmanager
+            def step(name):
+                marker = steps[name] = {"start": round(time.monotonic() - started, 3), "completed": False}
+                try:
+                    yield
+                    marker["completed"] = True
+                finally:
+                    marker["end"] = round(time.monotonic() - started, 3)
+
+            with step("preflight"):
+                pins = load_pins()
+                receipt, daemon, tools, vetted, anchor = checked_metadata(env, pins, uid, min(end, started + 8), live=True)
+                resources = driver.resources = Resources(receipt, pins, vetted, live=True)
+                driver.receipt["runner"] = receipt
+            with step("stage"):
+                driver.receipt["images"] = stage(resources, (pins, daemon, tools, uid, receipt["modules"], vetted),
+                                                 min(end, started + 32), anchor=anchor)
+            with step("containment"):
+                resources.contain(min(end, started + 48), step=step)
+            with step("network"):
+                resources.network(end, step=step)
+            with step("retirement"):
+                resources.retire_probes(end)
             driver.receipt["containment"] = resources.facts
             return Campaign(resources)
 
