@@ -106,6 +106,7 @@ impl Storage {
 }
 
 pub(super) struct Scope {
+    pub(super) aggregate_backing_cap_bytes: AggregateBackingCap,
     pub(super) recipe: Storage,
     pub(super) production: Storage,
     _database: PathPin,
@@ -133,6 +134,7 @@ impl Scope {
         let db = PathPin::open(&to_local(&db_path), false, false).unwrap();
         let lock = PathPin::open(&to_local(&lock_path), false, false).unwrap();
         Self {
+            aggregate_backing_cap_bytes: AggregateBackingCap::M4,
             recipe: tests::test_storage(&to_local(&recipe_dir), &to_local(&recipe_backing)),
             production: tests::test_storage(&to_local(&prod_dir), &to_local(&prod_backing)),
             _database: db,
@@ -164,9 +166,9 @@ impl Scope {
         backing: &PathPin,
         volumes: [&capacity::AnchoredVolume; 2],
         evidence: &LocalPath,
-        guard: (PSID, CollectMode<'_>),
+        guard: (PSID, CollectMode<'_>, AggregateBackingCap),
     ) -> Result<Self, NativeRefusal> {
-        let (owner, mode) = guard;
+        let (owner, mode, aggregate_backing_cap_bytes) = guard;
         let reason = NativeRefusal::PathCustodyUnverified;
         let [trial_volume, outer] = volumes;
         let recipe = Storage::hold(names, &enrollment.recipe, outer, owner)?;
@@ -251,6 +253,7 @@ impl Scope {
             .map_err(|_| reason)?,
         );
         Ok(Self {
+            aggregate_backing_cap_bytes,
             recipe,
             production,
             _database: database,
@@ -292,13 +295,17 @@ impl Scope {
         Ok(())
     }
 
-    pub(super) fn within_shared_cap(&self, trial: &Limits) -> bool {
-        aggregate_within_cap(
-            trial.backing_allocated_bytes,
-            self.recipe.limits.backing_allocated_bytes,
-            self.production.limits.backing_allocated_bytes,
-            0,
-        )
+    /// Fixed, fully allocated backings must retain their observed allocation.
+    pub(super) fn verify_backings(&self, trial: &PathPin) -> Result<(), Invalidation> {
+        let reason = NativeRefusal::DiskCeilingUnverified;
+        for pin in [trial, &self.recipe.backing, &self.production.backing] {
+            let (identity, allocated) = file_identity_typed(&pin.leaf, false)
+                .map_err(|error| CustodyCheckError::from(error).into_invalidation(reason))?;
+            if identity != pin.identity || allocated != pin.allocated {
+                return Err(Invalidation::Confirmed(reason));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn aggregate_reservation_within_cap(
@@ -306,12 +313,12 @@ impl Scope {
         trial: &Limits,
         extra_bytes: u64,
     ) -> bool {
-        aggregate_within_cap(
+        self.aggregate_backing_cap_bytes.fits([
             trial.backing_allocated_bytes,
             self.recipe.limits.backing_allocated_bytes,
             self.production.limits.backing_allocated_bytes,
             extra_bytes,
-        )
+        ])
     }
 }
 
@@ -340,23 +347,6 @@ pub(super) fn read_guarded_host(
     store
         .read_host_for_identity(database.identity, lock.identity)
         .map_err(|error| Invalidation::from_store(&error, reason))
-}
-
-pub(super) fn aggregate_within_cap(
-    trial_allocated: u64,
-    recipe_allocated: u64,
-    production_allocated: u64,
-    extra_bytes: u64,
-) -> bool {
-    [
-        trial_allocated,
-        recipe_allocated,
-        production_allocated,
-        extra_bytes,
-    ]
-    .into_iter()
-    .try_fold(0u64, u64::checked_add)
-    .is_some_and(|sum| sum <= DISK_CEILING)
 }
 
 fn distinct<T: Eq>(values: &[T; 3]) -> bool {
@@ -731,13 +721,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn aggregate_cap_enforces_200_gib_ceiling_across_all_volumes_and_extra() {
-        assert!(aggregate_within_cap(GIB, 100 * GIB, 98 * GIB, GIB));
-        assert!(!aggregate_within_cap(GIB, 100 * GIB, 98 * GIB, GIB + 1));
-        assert!(!aggregate_within_cap(u64::MAX, 1, 0, 0));
-    }
-
     pub(super) fn test_storage(root_path: &LocalPath, backing_path: &LocalPath) -> Storage {
         let drive = &root_path.as_str()[..3];
         let volume = capacity::anchor_volume(&capacity::MountManager, drive).unwrap();
@@ -902,6 +885,7 @@ mod tests {
         // Scope::validate_foreground accepts the matching store and refuses a
         // different store or host-ID drift.
         let mut scope = Scope {
+            aggregate_backing_cap_bytes: AggregateBackingCap::M4,
             recipe: test_storage(
                 &recipe_path,
                 &LocalPath::parse(backing_r.to_str().unwrap()).unwrap(),
@@ -983,6 +967,7 @@ mod tests {
         );
 
         let scope = Scope {
+            aggregate_backing_cap_bytes: AggregateBackingCap::M4,
             recipe: test_storage(
                 &recipe_path,
                 &LocalPath::parse(backing_r.to_str().unwrap()).unwrap(),

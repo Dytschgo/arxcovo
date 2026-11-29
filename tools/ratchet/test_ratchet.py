@@ -2,13 +2,14 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from collect_ci import attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption
-from collect_static import count_pedantic, known_issues, pedantic_lints, unsafe_blocks, workspace_code
+from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
 from collect_mutants import (
     CARGO_MUTANTS_VERSION, SCOPES, canonical_command, list_argv, mutants_argv, read_summary, score_percent,
     shard_slice, summarize,
@@ -42,6 +43,22 @@ class StaticTests(unittest.TestCase):
     def test_missing_known_issues_section_is_an_error(self):
         with self.assertRaisesRegex(ValueError, "heading not found"):
             known_issues("# Roadmap\n- P1 entry\n")
+
+    def test_issue_entries_reject_malformed_roadmap(self):
+        heading = "## Known issues / later release\n"
+        fixtures = (
+            ("# Roadmap\n- **Issue.**", "heading not found"),
+            (heading + heading, "Duplicate known issues heading"),
+            (heading + "- **Issue.\n", "expected a bold issue title"),
+            (heading + "- Issue.\n", "expected a bold issue title"),
+            (heading + "- **[P2]**\n", "empty or duplicate issue title"),
+            (heading + "- **Issue.**\n- **Fixed: Issue.**\n", "empty or duplicate issue title"),
+            (heading + "~~~\n- **Issue.**\n", "Unclosed fence"),
+        )
+        for roadmap, message in fixtures:
+            with self.subTest(roadmap=roadmap):
+                with self.assertRaisesRegex(ValueError, message):
+                    issue_entries(roadmap)
 
     def test_unsafe_ignores_nonblocks_comments_and_literals(self):
         self.assertEqual(unsafe_blocks(r'''
@@ -267,13 +284,22 @@ class ScoreTests(unittest.TestCase):
         self.observed["known_issue_weight"]["details"] = {"defaulted": 2}
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch).resolve()
+            (root / "docs").mkdir()
+            (root / "docs/ROADMAP.md").write_text("## Known issues / later release\n", encoding="utf-8")
             path = root / "snapshot.json"
             path.write_text(json.dumps({"schema_version": 1, "metrics": self.reference}), encoding="utf-8")
-            args = ["ratchet.py", "check", "--root", str(root), "--baseline", str(path), "--base-sha", base]
+            args = ["ratchet.py", "check", "--root", str(root), "--base-root", str(root),
+                    "--baseline", str(path), "--base-sha", base]
             output, errors = io.StringIO(), io.StringIO()
             with (
                 patch("sys.argv", args),
-                patch("ratchet.command", side_effect=[head.encode(), b""] * 3),
+                patch("ratchet.command", side_effect=[
+                    head.encode(), b"", base.encode(), b"",
+                    head.encode(), b"", base.encode(), b"",
+                    head.encode(), b"", base.encode(), b"",
+                    head.encode(), b"", head.encode(), b"",
+                ]),
+                patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}),
                 patch("ratchet.static_metrics", return_value=self.observed) as measure,
                 redirect_stdout(output),
                 redirect_stderr(errors),
@@ -286,9 +312,61 @@ class ScoreTests(unittest.TestCase):
                 path.write_text(json.dumps({"schema_version": 1, "metrics": self.reference}), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "unsafe_blocks does not match"):
                     main()
+                with self.assertRaisesRegex(ValueError, "Base checkout does not match"):
+                    main()
                 self.assertEqual(measure.call_count, 2)
             self.assertIn("unsafe_blocks: 10.1 -> 11", output.getvalue())
             self.assertIn("Ratchet regressions: unsafe_blocks", errors.getvalue())
+
+    def test_known_issue_check_uses_the_entry_changes_and_writes_the_job_summary(self):
+        cases = (
+            ("", "- **New issue.** P1\n", 0, "Newly recorded (1)", "New issue. (P1)"),
+            ("- **Issue.**\n", "- **Fixed: Issue.** Evidence.\n", 0, "Closed (1)", "marked fixed"),
+            ("- **Fixed in #7 (`123abcd`): Issue.**\n", "- **Issue.**\n", 1, "Reopened (1)", "Issue. (P3)"),
+            ("- **[P3] Issue.**\n- **Other.** P1\n", "- **[P2] Issue.**\n- **Fixed: Other.**\n",
+             1, "Severity raised (1)", "Issue. (P3 -&gt; P2)"),
+            ("- **Issue.** P2\n", "- **Issue.** P3\n", 0, "Severity lowered (1)", "Issue. (P2 -&gt; P3)"),
+            ("- **Old issue.**\n", "- **New title.**\n", 0, "Newly recorded (1)", "Old issue. (entry removed, was P3)"),
+            ("- **Fixed: Old issue.**\n", "- **Fixed: New title.**\n", 1, "Fixed record removed (1)", "Old issue."),
+            ("", "- **<img src=x> `&`.**\n", 0, "Newly recorded (1)", "&lt;img src=x&gt; `&amp;`. (P3)"),
+        )
+        base, head = "a" * 40, "b" * 40
+        for row in self.reference.values():
+            row["measured_at_commit"] = base
+        self.observed["known_issue_weight"]["details"] = {"defaulted": 0}
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            base_root, head_root = root / "base", root / "head"
+            for checkout in (base_root, head_root):
+                (checkout / "docs").mkdir(parents=True)
+            path = root / "snapshot.json"
+            summary = root / "summary.md"
+            # The workflow imports the base collector and uses its default base root.
+            args = ["ratchet.py", "check", "--root", str(head_root), "--baseline", str(path), "--base-sha", base]
+            heading = "## Known issues / later release\n"
+            for before, after, status, label, detail in cases:
+                with self.subTest(before=before, after=after):
+                    (base_root / "docs/ROADMAP.md").write_text(heading + before, encoding="utf-8")
+                    (head_root / "docs/ROADMAP.md").write_text(heading + after, encoding="utf-8")
+                    self.reference["known_issue_weight"]["value"] = known_issues(heading + before)["value"]
+                    self.observed["known_issue_weight"]["value"] = known_issues(heading + after)["value"]
+                    path.write_text(json.dumps({"schema_version": 1, "metrics": self.reference}), encoding="utf-8")
+                    summary.write_text("", encoding="utf-8")
+                    errors = io.StringIO()
+                    with (
+                        patch("sys.argv", args),
+                        patch("ratchet.ROOT", base_root),
+                        patch("ratchet.command", side_effect=[head.encode(), b"", base.encode(), b""]),
+                        patch("ratchet.static_metrics", return_value=self.observed),
+                        patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}),
+                        redirect_stdout(io.StringIO()),
+                        redirect_stderr(errors),
+                    ):
+                        self.assertEqual(main(), status)
+                    report = summary.read_text(encoding="utf-8")
+                    self.assertIn(label, report)
+                    self.assertIn(detail, report)
+                    self.assertEqual("known_issue_entries" in errors.getvalue(), bool(status))
 
     def test_regression_beyond_band_fails(self):
         self.observed["unsafe_blocks"]["value"] = 10.41
@@ -296,7 +374,7 @@ class ScoreTests(unittest.TestCase):
 
     def test_within_band_and_exact_boundary_pass(self):
         self.observed["unsafe_blocks"]["value"] = 10.4
-        self.observed["known_issue_weight"]["value"] = 10.2
+        self.observed["known_issue_weight"]["value"] = 11
         self.assertEqual(compare(self.reference, self.observed), [])
 
     def test_improvement_passes(self):

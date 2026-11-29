@@ -144,18 +144,41 @@ report it as excluded.
 python -I -B -m unittest discover -s tools/ratchet
 python -B tools/ratchet/ratchet.py fitness REFERENCE.json CANDIDATE.json
 python -B tools/ratchet/ratchet.py collect-static --root BASE_CHECKOUT > BASE.json
-python -B tools/ratchet/ratchet.py check --root HEAD_CHECKOUT --baseline BASE.json --base-sha FULL_BASE_SHA
+python -B tools/ratchet/ratchet.py check --root HEAD_CHECKOUT --base-root BASE_CHECKOUT --baseline BASE.json --base-sha FULL_BASE_SHA
 ```
 
-Run both static commands from the base checkout to use one collector
-version. A regression strictly larger than the base collector's noise band
-fails the advisory job. The main push workflow publishes an exact-SHA static
+Run both static commands with the base checkout's collector. The
+`--base-root` option defaults to the checkout containing that collector.
+A numeric guard fails for a regression strictly larger than its noise band.
+The main push workflow publishes an exact-SHA static
 snapshot. If a PR has no available snapshot from a successful main push for
 its base SHA, the base job measures that checkout and supplies the result as
 an artifact in the same workflow run. The PR job uses a separate base
 checkout for the Python collectors and requires all four artifact rows to
 match the event base SHA. Windows dependency caching helps the Clippy runs
 while leaving workspace crates to be measured on each side.
+
+The known-issue guard compares the ROADMAP in the exact base and head
+checkouts. Keep one bold title per top-level entry. Identity is the
+case-sensitive title text, including its punctuation, with surrounding
+whitespace and leading severity and fixed labels stripped. To close an
+issue, keep its title and add `Fixed:` inside the bold text, for example
+`**Fixed: Example issue.** Evidence of the fix.` Keep the fixed entry to
+carry closure history into later comparisons. The same rule recognizes
+`Fixed in #123:`, ``Fixed in #123 (`abc1234`):``, and `Fixed in Batch 20:`.
+Other legacy titles beginning with `Fixed` keep their literal title as their
+identity. Missing or duplicate section headings, unclosed fences in the
+section, and missing, empty, or duplicate titles fail measurement.
+
+Newly recorded issues, closures, and severity changes appear in the job
+summary. Reopening an issue, removing a fixed record, or increasing an open
+issue's severity fails even if other entries close. An open title rename
+appears as a removal and a newly recorded entry. Keep titles stable so
+severity and status changes remain attributable. Renaming a fixed entry
+removes its old record and fails the guard. Reviewers use the summary to
+evaluate reports introduced with product changes and to detect open-title
+rewrites. The scoreboard and the fitness calculation still use the
+weighted open count.
 
 The workflow runs on `pull_request` with read-only permissions and flags
 changes under `tools/ratchet` or to the ratchet workflow in the job summary.
