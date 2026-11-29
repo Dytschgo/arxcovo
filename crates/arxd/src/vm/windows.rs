@@ -858,14 +858,7 @@ impl Child {
     }
 }
 
-fn wait(handle: &impl AsRawHandle, millis: u32) -> io::Result<bool> {
-    // The handle is retained throughout the wait.
-    match unsafe { WaitForSingleObject(handle.as_raw_handle(), millis) } {
-        WAIT_OBJECT_0 => Ok(true),
-        WAIT_TIMEOUT => Ok(false),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
+use crate::win32::process_signaled as wait;
 
 #[cfg(test)]
 pub(crate) fn wait_on_process_for_test(process: &OwnedHandle, millis: u32) -> io::Result<bool> {

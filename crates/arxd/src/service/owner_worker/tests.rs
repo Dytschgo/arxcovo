@@ -13,6 +13,8 @@ use std::{
 };
 use tokio::io::{DuplexStream, ReadBuf};
 
+mod execution;
+
 // Synthetic SIDs only.
 pub(crate) const OWNER: &str = "S-1-12-1-1111111111-2222222222-3333333333-4000000000";
 const OTHER: &str = "S-1-5-21-100-200-300-1001";
@@ -52,6 +54,7 @@ pub(crate) enum Peer {
     Absent,
     /// Answers hello, then never answers a ping.
     Unresponsive,
+    Executing,
 }
 
 pub(crate) struct FakePipe {
@@ -111,6 +114,9 @@ impl Child for FakeChild {
     fn pid(&self) -> u32 {
         self.pid
     }
+    fn alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
     fn contained(&self) -> bool {
         self.steps.lock().unwrap().push("contained");
         self.fail != Some(Step::Contained)
@@ -163,6 +169,7 @@ pub(crate) struct Fake {
     pub(crate) on_pipe: Mutex<Option<Script>>,
     /// Runs once when the worker connects, after the kernel facts are fixed.
     pub(crate) on_connect: Mutex<Option<Script>>,
+    exchange: Arc<execution::PeerControl>,
     pending: Mutex<Option<(DuplexStream, Arc<AtomicU32>)>>,
     next_pid: AtomicU32,
 }
@@ -191,6 +198,7 @@ impl Fake {
             steps: Arc::default(),
             on_pipe: Mutex::new(None),
             on_connect: Mutex::new(None),
+            exchange: Arc::default(),
             pending: Mutex::new(None),
             next_pid: AtomicU32::new(4000),
         })
@@ -270,6 +278,7 @@ impl Platform for Fake {
             _ => Nonce::parse(&nonce.to_hex()).unwrap(),
         };
         let idle = Duration::from_secs(5);
+        let exchange = self.exchange.clone();
         self.worker_results
             .lock()
             .unwrap()
@@ -296,6 +305,7 @@ impl Platform for Fake {
                     Peer::Worker | Peer::WrongNonce => {
                         worker_session(&mut client, &offered, idle).await
                     }
+                    Peer::Executing => exchange.run(&mut client, &offered).await,
                 }
             }));
         let alive = Arc::new(AtomicBool::new(true));

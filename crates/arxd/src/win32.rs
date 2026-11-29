@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
-    Foundation::{HANDLE, INVALID_HANDLE_VALUE, LocalFree},
+    Foundation::{HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Security::{
         Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, GetTokenInformation,
         SECURITY_ATTRIBUTES, TOKEN_ACCESS_MASK, TOKEN_INFORMATION_CLASS,
@@ -23,9 +23,19 @@ use windows_sys::Win32::{
         Threading::{
             DeleteProcThreadAttributeList, GetCurrentProcess, InitializeProcThreadAttributeList,
             LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, UpdateProcThreadAttribute,
+            WaitForSingleObject,
         },
     },
 };
+
+pub(crate) fn process_signaled(handle: &OwnedHandle, millis: u32) -> io::Result<bool> {
+    // SAFETY: the owned process handle is retained throughout the wait.
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), millis) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
 
 pub(crate) fn succeeded(ok: windows_sys::core::BOOL) -> io::Result<()> {
     if ok == 0 {

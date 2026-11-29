@@ -6,7 +6,7 @@ use super::{
     Child, Elevation, Nonce, PeerProbe, PipeName, Platform, Refusal, Session, TokenFacts,
     TokenLevel, worker_args, worker_session,
 };
-use crate::win32::{Attributes, kill_on_close_job, pipe_server, token_data};
+use crate::win32::{Attributes, kill_on_close_job, pipe_server, process_signaled, token_data};
 use std::{
     ffi::c_void,
     io,
@@ -27,12 +27,12 @@ use tokio::{
 use windows_sys::Win32::{
     Foundation::{INVALID_HANDLE_VALUE, LUID, WAIT_OBJECT_0},
     Security::{
-        GetSidSubAuthority, GetSidSubAuthorityCount, IsTokenRestricted, IsWellKnownSid,
-        RevertToSelf, SID_AND_ATTRIBUTES, SecurityAnonymous, SecurityDelegation,
-        SecurityIdentification, SecurityImpersonation, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL,
-        TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenElevation, TokenElevationType,
-        TokenElevationTypeDefault, TokenElevationTypeLimited, TokenGroups, TokenIntegrityLevel,
-        TokenIsAppContainer, TokenLogonSid, TokenPrimary, TokenSessionId, TokenStatistics,
+        GetSidSubAuthority, GetSidSubAuthorityCount, IsWellKnownSid, RevertToSelf,
+        SID_AND_ATTRIBUTES, SecurityAnonymous, SecurityDelegation, SecurityIdentification,
+        SecurityImpersonation, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_STATISTICS,
+        TOKEN_USER, TokenElevation, TokenElevationType, TokenElevationTypeDefault,
+        TokenElevationTypeLimited, TokenGroups, TokenIntegrityLevel, TokenIsAppContainer,
+        TokenLogonSid, TokenPrimary, TokenRestrictedSids, TokenSessionId, TokenStatistics,
         TokenUser, WinBuiltinAdministratorsSid,
     },
     Storage::FileSystem::{
@@ -97,6 +97,7 @@ pub(crate) fn token_facts(token: &OwnedHandle) -> io::Result<TokenFacts> {
     let elevated = token_data(token, TokenElevation)?;
     let elevation = token_data(token, TokenElevationType)?;
     let container = token_data(token, TokenIsAppContainer)?;
+    let restrictions = token_data(token, TokenRestrictedSids)?;
     let groups = token_data(token, TokenGroups)?;
     let layout = || io::Error::other("unexpected token layout");
     // SAFETY: trust precondition: each successful class query returned the
@@ -153,7 +154,9 @@ pub(crate) fn token_facts(token: &OwnedHandle) -> io::Result<TokenFacts> {
                 _ => Elevation::Full,
             },
             admin_enabled,
-            confined: IsTokenRestricted(token.as_raw_handle()) != 0
+            // A failed TokenRestrictedSids query refused above. The leading
+            // group count alone tells us whether restricting SIDs exist.
+            confined: *restrictions.as_ptr().cast::<u32>() != 0
                 || *container.as_ptr().cast::<u32>() != 0,
             level,
         })
@@ -301,6 +304,9 @@ pub(crate) struct NativeChild {
 impl Child for NativeChild {
     fn pid(&self) -> u32 {
         self.pid
+    }
+    fn alive(&self) -> bool {
+        matches!(process_signaled(&self.process, 0), Ok(false))
     }
     fn contained(&self) -> bool {
         self.contained

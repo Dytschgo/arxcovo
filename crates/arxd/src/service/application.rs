@@ -4,7 +4,7 @@ use super::{
     config::ServiceConfig,
     layout::{Error, Layout},
     native,
-    owner_worker::{Drain, Supervisor},
+    owner_worker::{Drain, OwnerExecution, Settings, Supervisor},
     preflight::ExecutionUnavailable,
 };
 use crate::{
@@ -51,9 +51,7 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     fn dashboard(&self, _: &Layout) -> Result<DashboardPaths, ExitCode> {
         Err(ExitCode::Layout)
     }
-    /// ADR 0086 PR 3: the owner-worker supervisor of the owner profile. The
-    /// default starts none. It forwards no execution, so owner execution stays
-    /// `owner_session_absent`.
+    /// ADR 0086: no worker is started by the default hooks.
     fn owner_worker(&self, _: &Layout, _: &ServiceConfig) -> Option<Supervisor> {
         None
     }
@@ -302,10 +300,24 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         let hooks = self.hooks.clone();
         let layout = self.layout.clone().ok_or(ExitCode::Layout)?;
         let mut activity = self.blocking.run(move || hooks.store(&layout)).await?;
-        activity.dedicated = Some(self.hooks.executor(
-            self.layout.as_ref().ok_or(ExitCode::Layout)?,
-            self.config.as_ref().ok_or(ExitCode::Config)?,
-        ));
+        let config = self.config.as_ref().ok_or(ExitCode::Config)?;
+        if config.owner_identity().is_some() {
+            let (_, memory_bytes, pids) = config.limits();
+            activity.dedicated = None;
+            activity.owner_execution = Some(OwnerExecution::new(Settings {
+                workspace: config.workspace().into(),
+                environment: config.environment().clone(),
+                limits: crate::development::Limits {
+                    memory_bytes: usize::try_from(memory_bytes).unwrap_or(0),
+                    pids,
+                },
+            }));
+        } else {
+            activity.dedicated = Some(
+                self.hooks
+                    .executor(self.layout.as_ref().ok_or(ExitCode::Layout)?, config),
+            );
+        }
         self.activity = Some(Arc::new(activity));
         Ok(())
     }
@@ -453,6 +465,9 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             let layout = self.layout.as_ref().ok_or(ExitCode::Layout)?;
             self.owner_worker = self.hooks.owner_worker(layout, config);
         }
+        if let (Some(owner), Some(worker)) = (&activity.owner_execution, &self.owner_worker) {
+            owner.attach(worker.client());
+        }
         if let Some((dashboard, router)) = self.dashboard.take() {
             let stop = self.dashboard_stop.subscribe();
             self.dashboard_serving = Some(tokio::spawn(async move {
@@ -503,6 +518,16 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         if let Some(e) = self.activity.as_ref().and_then(|a| a.dedicated.as_ref()) {
             e.shutdown();
         }
+        if let Some(owner) = self
+            .activity
+            .as_ref()
+            .and_then(|a| a.owner_execution.as_ref())
+        {
+            owner.close();
+        }
+        if let Some(worker) = &self.owner_worker {
+            worker.stop();
+        }
         self.dashboard_stop.cancel();
         self.dashboard.take();
         #[cfg(target_os = "linux")]
@@ -541,6 +566,13 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             if result.is_ok() {
                 result = Err(ExitCode::Store);
             }
+        }
+        if let Some(owner) = self
+            .activity
+            .as_ref()
+            .and_then(|a| a.owner_execution.as_ref())
+        {
+            owner.drain().await;
         }
         if let Some(e) = self.activity.as_ref().and_then(|a| a.dedicated.as_ref()) {
             #[cfg(test)]
