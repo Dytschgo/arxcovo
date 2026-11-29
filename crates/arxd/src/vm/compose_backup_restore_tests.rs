@@ -13,6 +13,50 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_db(
+            Check::RecentEventNonce {
+                nonce: NONCE.into(),
+            },
+            |db| {
+                db.execute_batch(
+                    "CREATE TABLE events (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO events (payload) VALUES (?1)",
+                    [format!(r#"{{"message":"restore {NONCE}"}}"#)],
+                )
+                .unwrap();
+            },
+        )
+    }
+
+    fn calm_life(nonce: &str, update: impl FnOnce(&Connection)) -> Self {
+        Self::with_db(
+            Check::CalmLifeRecentConsentNonce {
+                nonce: nonce.into(),
+            },
+            |db| {
+                db.execute_batch(include_str!("compose_backup_restore_calmlife_schema.sql"))
+                    .unwrap();
+                db.execute(
+                    "INSERT INTO players (id, first_seen, last_seen, consented_at)
+                     VALUES (?1, 1, 1, 1)",
+                    [NONCE],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO events (player, session, t, at, received, data)
+                     VALUES (?1, ?2, 'consent', 1, 1, '{\"granted\":true}')",
+                    [NONCE, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+                )
+                .unwrap();
+                update(db);
+            },
+        )
+    }
+
+    fn with_db(check: Check, initialize: impl FnOnce(&Connection)) -> Self {
         let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         #[cfg(windows)]
         let base = PathBuf::from(temp.path().to_str().unwrap().trim_start_matches(r"\\?\"));
@@ -30,13 +74,7 @@ impl Fixture {
         let source = settled.join(format!("{backup_id}.sqlite3"));
         private_write(&source, &[]);
         let db = Connection::open(&source).unwrap();
-        db.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);")
-            .unwrap();
-        db.execute(
-            "INSERT INTO events (payload) VALUES (?1)",
-            [format!(r#"{{"message":"restore {NONCE}"}}"#)],
-        )
-        .unwrap();
+        initialize(&db);
         drop(db);
         let bytes = fs::read(&source).unwrap();
         Self {
@@ -50,9 +88,7 @@ impl Fixture {
                 },
                 protected_roots: vec![pinned_root(state)],
                 destination: owner.join("restore"),
-                check: Check::RecentEventNonce {
-                    nonce: NONCE.into(),
-                },
+                check,
             },
             plan_path: owner.join("plan.json"),
             source,
@@ -284,6 +320,106 @@ fn detects_a_missing_workload_event() {
     };
     assert_eq!(fixture.run(), Code::RowMissing);
     assert!(!fixture.plan.destination.join(OUTPUT).exists());
+}
+
+#[test]
+fn restores_the_calm_life_consent_marker_without_changing_source_bytes() {
+    let fixture = Fixture::calm_life(NONCE, |_| {});
+    let before = fs::read(&fixture.source).unwrap();
+    assert_eq!(fixture.run(), Code::Verified);
+    assert_eq!(
+        fs::read(fixture.plan.destination.join(OUTPUT)).unwrap(),
+        before
+    );
+    assert_eq!(fs::read(&fixture.source).unwrap(), before);
+}
+
+#[test]
+fn calm_life_reports_a_missing_nonce_or_nonexact_match() {
+    let wrong_nonce = Fixture::calm_life("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", |_| {});
+    for fixture in [
+        wrong_nonce,
+        Fixture::calm_life(NONCE, |db| {
+            db.execute("UPDATE events SET t = 'start'", []).unwrap();
+        }),
+        Fixture::calm_life(NONCE, |db| {
+            db.execute("UPDATE events SET t = ?1", ["consent\0extra"])
+                .unwrap();
+        }),
+        Fixture::calm_life(NONCE, |db| {
+            db.execute_batch(
+                "INSERT INTO players (id, first_seen, last_seen, consented_at)
+                 SELECT id || char(0), first_seen, last_seen, consented_at FROM players;
+                 UPDATE events SET player = player || char(0);",
+            )
+            .unwrap();
+        }),
+    ] {
+        assert_eq!(fixture.run(), Code::RowMissing);
+        assert!(!fixture.plan.destination.join(OUTPUT).exists());
+    }
+}
+
+#[test]
+fn calm_life_checks_only_the_latest_64_events() {
+    for (newer, expected) in [(63, Code::Verified), (64, Code::RowMissing)] {
+        let fixture = Fixture::calm_life(NONCE, |db| {
+            for _ in 0..newer {
+                db.execute(
+                    "INSERT INTO events (player, session, t, at, received)
+                     SELECT player, session, 'start', at, received FROM events WHERE id = 1",
+                    [],
+                )
+                .unwrap();
+            }
+        });
+        assert_eq!(fixture.run(), expected);
+        assert_eq!(
+            fixture.plan.destination.join(OUTPUT).exists(),
+            expected == Code::Verified
+        );
+    }
+}
+
+#[test]
+fn calm_life_refuses_a_missing_table_or_incompatible_layout() {
+    for schema in [
+        "CREATE TABLE other (id INTEGER PRIMARY KEY)",
+        "CREATE VIEW events AS SELECT 1 AS id, 'player' AS player, 'consent' AS t",
+        "CREATE TABLE events (id INTEGER PRIMARY KEY DESC, player TEXT, t TEXT)",
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, player BLOB, t TEXT)",
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, player TEXT, t TEXT AS ('consent'))",
+    ] {
+        let fixture = Fixture::with_db(
+            Check::CalmLifeRecentConsentNonce {
+                nonce: NONCE.into(),
+            },
+            |db| db.execute_batch(schema).unwrap(),
+        );
+        assert_eq!(fixture.run(), Code::RowCheckFailed);
+        assert!(!fixture.plan.destination.join(OUTPUT).exists());
+    }
+}
+
+#[test]
+fn calm_life_rejects_sql_and_invalid_marker_values_in_the_plan() {
+    let fixture = Fixture::calm_life(NONCE, |_| {});
+    for check in [
+        json!({"kind": "sql", "query": "SELECT 1"}),
+        json!({"kind": "calm_life_recent_consent_nonce", "nonce": NONCE, "query": "SELECT 1"}),
+        json!({"kind": "calm_life_recent_consent_nonce", "nonce": "' OR 1=1 --"}),
+        json!({"kind": "calm_life_recent_consent_nonce", "nonce": "0".repeat(32)}),
+        json!({"kind": "calm_life_recent_consent_nonce", "nonce": NONCE.to_uppercase()}),
+    ] {
+        let mut raw = serde_json::to_value(&fixture.plan).unwrap();
+        raw["check"] = check;
+        private_write(&fixture.plan_path, &serde_json::to_vec(&raw).unwrap());
+        assert!(matches!(
+            verify_plan(&fixture.plan_path),
+            Err(Code::InvalidPlan)
+        ));
+        assert!(!fixture.plan.destination.exists());
+    }
 }
 
 #[test]
