@@ -1,6 +1,7 @@
 //! Small Win32 helpers shared by the VM launcher, the tunnel connector, the
 //! local endpoint and the ADR 0086 owner-worker launcher. Each helper owns its
 //! handles from the moment they exist and states the invariant it relies on.
+#![cfg(windows)]
 use std::{
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
