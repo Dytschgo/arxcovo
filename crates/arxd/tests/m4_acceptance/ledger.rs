@@ -478,18 +478,14 @@ fn verify_native_lease(
         "native_lease_identity",
     )?;
     check(held_private(&lease, owner), "native_lease_acl")?;
-    // Bounded nonblocking lock check: mirrors ProductionWorkspace's exclusive
-    // lease acquisition without ever waiting on a live holder.
-    safe(lease.try_lock(), "native_lease_locked")?;
+    // The share-0 open excludes data handles, including byte-range lock holders.
+    // Keep the lease handle open while rechecking the directory and root.
     let pinned_dir = identity(dir.as_raw_handle(), true)?;
     let pinned_root = identity(root_handle.as_raw_handle(), true)?;
-    let unlocked = lease.unlock();
     check(
         pinned_dir == *dir_id && pinned_root == *root_id,
         "native_lease_identity",
-    )?;
-    safe(unlocked, "native_lease_locked")?;
-    Ok(())
+    )
 }
 
 pub(super) fn open(path: &Path, directory: bool, share: u32) -> Result<File> {
