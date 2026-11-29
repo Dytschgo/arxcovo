@@ -66,8 +66,8 @@ cargo nextest {list -T json | run} --workspace --locked --cargo-quiet --user-con
 - `diag_incomplete`: the wrapper's external deadline killed `run`. JUnit is then missing or truncated and is **not parsed**; only the `sample` line is released. This conflates a nextest stall with test-caused stalls; `run_ms` is the only evidence.
 - `skipped_budget`; `cancelled` (signal, after verified cleanup).
 
-**Gating (exit 1, `ARXDIAG v1 guard reason=<enum>`):** selection, ownership and wrapper integrity only.
-- `anchor` (T0 missing, not an integer, in the future or older than 720 s), `platform` (not Windows, or venv), `reparse`.
+**Gating (exit 1, `ARXDIAG v1 guard reason=<enum>`, with `age_s=<signed>` only on `anchor-future`):** selection, ownership and wrapper integrity only.
+- `anchor-missing` (T0 absent), `anchor-malformed` (not a positive integer), `anchor-future` (any timestamp after now; the line carries `age_s=<signed seconds>`, the computed age), `platform` (not Windows, or venv), `reparse`.
 - `job` (create, limit, assign or `IsProcessInJob` failed; child already reaped), `spawn`, `cleanup` (`ActiveProcesses` not 0, or owned child not exited).
 - `list_exit`, `list_parse`, `inventory`, `deadline_list` (list runs no test bodies; an overrun means a rebuild or tool drift).
 - `nextest_exit`: `run` exit outside {0, 100} when the wrapper did not kill it (101, 110, 4, …).
@@ -83,7 +83,7 @@ Every released line starts `ARXDIAG v1 ` and is **re-rendered from parsed, typed
 sample event=<push|pull_request> outcome=<enum> nextest=<0|100|killed|none> wall_ms=<u32> list_ms=<u32> run_ms=<u32> cleanup_ms=<u32> orphans=<u8> e_s=<u16>
 test id=<T1|T2|T3|T4|U6|R6c|R6s|R6p> kind=<pass|fail|abort|timeout|leak|exec_fail|not_run> ms=<u32>
 diag id=<ID> <one D1 form below>
-trunc id=<ID> dropped_lines=<u16> dropped_bytes=<u32>    reject id=<ID> n=<u16>    guard reason=<enum>
+trunc id=<ID> dropped_lines=<u16> dropped_bytes=<u32>    reject id=<ID> n=<u16>    guard reason=anchor-missing    guard reason=anchor-malformed    guard reason=anchor-future age_s=<signed>    guard reason=<enum>
 ```
 
 **D1 forms** (whole stored line after an exact `[DIAG-3n] ` prefix, anchored at both ends). `B` = `u32:u32:u32:u32:u32^u32`; `S` = `u32,u64,<L|F|C|l|S|?>,o,o,o,o,o` with `o` = `u64|-`; `cand` ∈ `None|Cpu|Store|Both`.

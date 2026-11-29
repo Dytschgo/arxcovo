@@ -49,7 +49,7 @@ All metrics are collected automatically, either in CI or by a nightly job on thi
 | Code | Clippy pedantic warnings, `unsafe` blocks, files over 2,000 lines | measure → halve each |
 | Product | Dashboard p95 latency, VM clone-to-ready time | measure → −50 % |
 
-**Fitness** = the weighted sum of the normalized metrics. **The ratchet:** a CI check named `ratchet` compares each PR against `metrics/baseline.json`. If any guarded metric gets worse beyond its noise band, the PR fails. Each merged improvement then moves the baseline up, and it never moves back down.
+**Fitness** = the weighted sum of the normalized metrics against `metrics/baseline.json`. **The ratchet:** the advisory CI check named `ratchet` uses the base commit's collector to compare the PR head with the exact base commit's measured static metrics. If a guarded metric worsens beyond its noise band, the advisory check fails. Each merged improvement becomes part of the next PR's comparison as soon as that improvement is in its base. See [ADR 0083](adr/0083-ratchet-base-measurements.md).
 
 ---
 

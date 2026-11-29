@@ -1,13 +1,15 @@
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from collect_ci import ci_metrics, nearest_rank
+from collect_ci import attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption
 from collect_static import count_pedantic, known_issues, pedantic_lints, unsafe_blocks, workspace_code
-from ratchet import GUARDED, compare, fitness, metric
+from ratchet import GUARDED, compare, fitness, load_snapshot, main, metric
 
 
 class StaticTests(unittest.TestCase):
@@ -109,12 +111,13 @@ class CiTests(unittest.TestCase):
         now = datetime(2026, 11, 29, tzinfo=timezone.utc)
         start = now - timedelta(days=7)
 
-        def run(number, end, status="success", *, attempt=1, seconds=60):
+        def run(number, end, status="success", *, attempt=1, seconds=60, interrupted=False):
             return {
                 "id": 100 + number, "run_number": number, "run_attempt": attempt,
                 "status": "completed", "conclusion": status,
                 "run_started_at": (end - timedelta(seconds=seconds)).isoformat(),
                 "updated_at": end.isoformat(),
+                "runner_interruption": interrupted,
             }
 
         rows = [run(n, start - timedelta(hours=30 - n)) for n in range(1, 21)]
@@ -123,14 +126,87 @@ class CiTests(unittest.TestCase):
             run(21, start + timedelta(minutes=30), attempt=2),
             run(22, start + timedelta(minutes=70), "failure"),  # Older than 23.
             run(23, start + timedelta(minutes=60)),
-            run(24, now - timedelta(minutes=15), "cancelled", seconds=180),
-            run(25, now + timedelta(minutes=1)),
+            run(24, now - timedelta(minutes=30), "failure", seconds=180, interrupted=True),
+            run(25, now - timedelta(minutes=15), "cancelled", seconds=180),
+            run(26, now + timedelta(minutes=1)),
         ]
-        values, ids = ci_metrics(rows, now)
+        values, ids, ignored = ci_metrics(rows, now)
         self.assertEqual(values, {
             "ci_wall_p50_s": 60, "ci_wall_p90_s": 60, "main_red_minutes_per_week": 45,
         })
-        self.assertEqual(ids, list(range(124, 104, -1)))
+        self.assertEqual(ids, [123, *range(120, 101, -1)])
+        self.assertEqual(ignored, [[124, 1]])
+
+    def test_cancelled_runner_and_aggregate_gate_only_are_infrastructure(self):
+        jobs = [
+            {"name": "rust (macos-latest)", "conclusion": "cancelled", "steps": []},
+            {"name": "verify (macos-latest)", "conclusion": "failure", "steps": [
+                {"name": "Require every Rust and UI worker to succeed", "conclusion": "failure"},
+            ]},
+        ]
+        payload = {"total_count": 2, "jobs": jobs}
+        with patch("collect_ci.gh_json", return_value=payload) as api:
+            self.assertTrue(runner_interruption({"id": 456, "run_attempt": 2}))
+            self.assertEqual(api.call_args.args[0], "runs/456/attempts/2/jobs?per_page=100")
+            jobs[1]["steps"].append({"name": "Test workspace", "conclusion": "failure"})
+            self.assertFalse(runner_interruption({"id": 456, "run_attempt": 2}))
+
+    def test_prior_attempt_must_match_identity_and_be_complete(self):
+        latest = self.run_row(30, self.cutoff, run_attempt=2)
+        prior = {**latest, "run_attempt": 1}
+        with patch("collect_ci.gh_json", return_value=prior) as api:
+            self.assertEqual(attempts(latest), [prior, latest])
+            self.assertEqual(api.call_args.args[0], "runs/30/attempts/1")
+        for change in ({"head_sha": "different"}, {"run_attempt": 2}, {"status": "in_progress"}):
+            with self.subTest(change=change), patch("collect_ci.gh_json", return_value=prior | change):
+                with self.assertRaisesRegex(ValueError, "attempt"):
+                    attempts(latest)
+
+    cutoff = datetime(2026, 11, 29, tzinfo=timezone.utc)
+
+    @staticmethod
+    def run_row(number, end, **changes):
+        return {
+            "id": number, "run_number": number, "run_attempt": 1,
+            "head_sha": f"sha-{number}", "status": "completed", "conclusion": "success",
+            "run_started_at": (end - timedelta(minutes=2)).isoformat(),
+            "updated_at": end.isoformat(), **changes,
+        }
+
+    def test_paging_skips_newer_runs_and_seeds_from_older_page(self):
+        def page(endpoint, _projection):
+            if endpoint.endswith("page=1"):
+                return [self.run_row(n, self.cutoff) for n in range(130, 30, -1)]
+            if endpoint.endswith("page=2"):
+                return [self.run_row(n, self.cutoff) for n in range(30, 10, -1)] + [
+                    self.run_row(10, self.cutoff - timedelta(days=8)),
+                ]
+            self.fail(f"Unexpected endpoint {endpoint}")
+
+        with patch("collect_ci.gh_json", side_effect=page) as api:
+            values, details = collect_ci("sha-30", self.cutoff)
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(values, {
+            "ci_wall_p50_s": 120, "ci_wall_p90_s": 120, "main_red_minutes_per_week": 0,
+        })
+        self.assertEqual(details["ci_wall_p50_s"]["sample_run_ids"], list(range(30, 10, -1)))
+        self.assertEqual(details["ci_wall_p90_s"]["sample_run_ids_from"], "ci_wall_p50_s")
+
+    def test_missing_anchor_or_seed_is_rejected(self):
+        rows = [self.run_row(n, self.cutoff) for n in range(30, 10, -1)]
+        with patch("collect_ci.gh_json", return_value=rows):
+            for sha in ("sha-42", "sha-30"):
+                with self.subTest(sha=sha), self.assertRaisesRegex(ValueError, "revision or a completed pre-window"):
+                    collect_ci(sha, self.cutoff)
+
+    def test_anchor_must_be_completed_as_of_cutoff(self):
+        rows = [
+            self.run_row(30, self.cutoff + timedelta(seconds=1)),
+            self.run_row(29, self.cutoff - timedelta(days=8)),
+        ]
+        with patch("collect_ci.gh_json", return_value=rows):
+            with self.assertRaisesRegex(ValueError, "no completed CI attempt"):
+                collect_ci("sha-30", self.cutoff)
 
     def test_incomplete_history_does_not_supply_zero(self):
         with self.assertRaisesRegex(ValueError, "Insufficient"):
@@ -144,6 +220,70 @@ class ScoreTests(unittest.TestCase):
             for name, (unit, direction, _, source) in GUARDED.items()
         }
         self.observed = {name: dict(row) for name, row in self.reference.items()}
+
+    def test_snapshot_loader_rejects_large_wrong_version_and_invalid_metrics(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch).resolve() / "snapshot.json"
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                load_snapshot(path.parent)
+            fixtures = (
+                (b" " * 65537, "64 KiB"),
+                (b'{"schema_version": 2, "metrics": {}}', "schema version"),
+                (b'{"schema_version": true, "metrics": {}}', "schema version"),
+                (b'{"schema_version": 1, "metrics": {"invalid": []}}', "metric ID"),
+            )
+            for data, message in fixtures:
+                with self.subTest(message=message):
+                    path.write_bytes(data)
+                    with self.assertRaisesRegex(ValueError, message):
+                        load_snapshot(path)
+
+    def test_collect_static_uses_the_requested_checkout_revision(self):
+        revision = "a" * 40
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            with (
+                patch("sys.argv", ["ratchet.py", "collect-static", "--root", str(root)]),
+                patch("ratchet.command", side_effect=[revision.encode(), b""]),
+                patch("ratchet.static_metrics", return_value=self.observed) as measure,
+                redirect_stdout(output),
+            ):
+                self.assertEqual(main(), 0)
+                measure.assert_called_once_with(root, revision)
+        self.assertEqual(json.loads(output.getvalue()), {
+            "schema_version": 1, "metrics": self.observed,
+        })
+
+    def test_check_cli_compares_explicit_root_with_exact_base_snapshot(self):
+        base, head = "a" * 40, "b" * 40
+        for row in self.reference.values():
+            row["measured_at_commit"] = base
+        self.observed["known_issue_weight"]["details"] = {"defaulted": 2}
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            path = root / "snapshot.json"
+            path.write_text(json.dumps({"schema_version": 1, "metrics": self.reference}), encoding="utf-8")
+            args = ["ratchet.py", "check", "--root", str(root), "--baseline", str(path), "--base-sha", base]
+            output, errors = io.StringIO(), io.StringIO()
+            with (
+                patch("sys.argv", args),
+                patch("ratchet.command", side_effect=[head.encode(), b""] * 3),
+                patch("ratchet.static_metrics", return_value=self.observed) as measure,
+                redirect_stdout(output),
+                redirect_stderr(errors),
+            ):
+                self.assertEqual(main(), 0)
+                measure.assert_called_once_with(root, head)
+                self.observed["unsafe_blocks"]["value"] = 11
+                self.assertEqual(main(), 1)
+                self.reference["unsafe_blocks"]["measured_at_commit"] = head
+                path.write_text(json.dumps({"schema_version": 1, "metrics": self.reference}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "unsafe_blocks does not match"):
+                    main()
+                self.assertEqual(measure.call_count, 2)
+            self.assertIn("unsafe_blocks: 10.1 -> 11", output.getvalue())
+            self.assertIn("Ratchet regressions: unsafe_blocks", errors.getvalue())
 
     def test_regression_beyond_band_fails(self):
         self.observed["unsafe_blocks"]["value"] = 10.41
