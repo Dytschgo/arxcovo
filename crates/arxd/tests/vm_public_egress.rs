@@ -1686,41 +1686,6 @@ fn policy_v2_refuses_malformed_modes_and_host_ports() {
             "mode out of order",
         ),
         (
-            seal(&head("host_port=5000", "host_port=0"), &HOST_DENY),
-            PolicyMalformed,
-            "port 0",
-        ),
-        (
-            seal(&head("host_port=5000", "host_port=1023"), &HOST_DENY),
-            PolicyMalformed,
-            "privileged port",
-        ),
-        (
-            seal(&head("host_port=5000", "host_port=49152"), &HOST_DENY),
-            PolicyMalformed,
-            "first forward port",
-        ),
-        (
-            seal(&head("host_port=5000", "host_port=49215"), &HOST_DENY),
-            PolicyMalformed,
-            "last forward port",
-        ),
-        (
-            seal(&head("host_port=5000", "host_port=05000"), &HOST_DENY),
-            PolicyMalformed,
-            "leading zero",
-        ),
-        (
-            seal(&head("host_port=5000", "host_port=65536"), &HOST_DENY),
-            PolicyMalformed,
-            "overflow",
-        ),
-        (
-            seal(&head("host_port=5000", "host_port=+5000"), &HOST_DENY),
-            PolicyMalformed,
-            "sign",
-        ),
-        (
             seal(
                 &head("host_port=5000\n", "host_port=5000\nhost_port=5001\n"),
                 &HOST_DENY,
@@ -1756,6 +1721,26 @@ fn policy_v2_refuses_malformed_modes_and_host_ports() {
         assert_eq!(
             PublicEgressPolicy::parse(text.as_bytes()),
             Err(refusal),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn policy_v2_refuses_unenrollable_host_port_values() {
+    for (value, label) in [
+        ("0", "port 0"),
+        ("1023", "privileged port"),
+        ("49152", "first forward port"),
+        ("49215", "last forward port"),
+        ("05000", "leading zero"),
+        ("65536", "overflow"),
+        ("+5000", "sign"),
+    ] {
+        let head = HEAD_OPEN.replacen("host_port=5000", &format!("host_port={value}"), 1);
+        assert_eq!(
+            PublicEgressPolicy::parse(seal(&head, &HOST_DENY).as_bytes()),
+            Err(EgressRefusal::PolicyMalformed),
             "{label}"
         );
     }

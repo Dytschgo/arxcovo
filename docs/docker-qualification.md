@@ -58,10 +58,12 @@ Leave existing VMs, their hypervisor settings and the old Lab Manager untouched.
   Prepare it for UEFI and the enrolled guest network profile and include the
   digest-pinned benign container. The independent observer runs the fixture
   measurements against those enrolled inputs. This qualifier proves the
-  public-only matrix only. The runtime profile's `public_egress` section must
-  therefore set `"mode": "public_only"` to match the v1 policy, because an
-  omitted mode means `open` ([ADR 0087](adr/0087-open-egress-for-owner-static-vms.md)).
-  Open and host-port policies are refused until the open-mode matrix lands.
+  public-only matrix only, so it accepts the v1 policy and refuses open and
+  host-port policies until the open-mode matrix lands. Each static VM's own
+  mode is selected separately, in the service config's `static_compose.egress`
+  list. A Compose VM that should boot on this qualification must be listed
+  as `public_only`, because an unlisted Compose VM is `open`
+  ([ADR 0087](adr/0087-open-egress-for-owner-static-vms.md)).
   Independently
   enroll the policy and complete topology/deny inventory, the public
   TCP/UDP and recursive DNS receivers, the denial targets, and the bounded
