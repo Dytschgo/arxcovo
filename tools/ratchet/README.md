@@ -47,6 +47,12 @@ red time.
   within a package, so a library warning repeated by its test target counts
   once. Platform-gated code follows the Windows configuration for this
   metric. Project allowances still apply.
+- **Flakes.** `collect_flakes.py` reads a nightly `flake-sweep.json`
+  artifact. The `flake_count` value is `fail_once_pass_once`: how many of
+  the hosted C13, A10, and C16 probes failed at least once and passed at
+  least once across N=20. A quarantined C13 run exits 0 and stays a pass.
+  `metrics/baseline.json` keeps this metric `unmeasured` until a reviewed
+  follow-up records a measured run.
 
 ## Baseline measurement
 
