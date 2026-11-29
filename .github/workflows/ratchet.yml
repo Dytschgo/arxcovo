@@ -1,0 +1,46 @@
+name: Ratchet
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ratchet-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ratchet:
+    name: ratchet
+    runs-on: windows-latest
+    timeout-minutes: 5
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+          components: clippy
+      - name: Test collectors and compare guarded metrics
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python -I -B -m unittest discover -s tools/ratchet
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $baseline = Join-Path $env:RUNNER_TEMP 'ratchet-baseline.json'
+          $entry = git ls-tree $env:BASE_SHA -- metrics/baseline.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($entry) {
+            git show "${env:BASE_SHA}:metrics/baseline.json" > $baseline
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            # The first scoreboard PR contributes the bootstrap baseline.
+            $baseline = 'metrics/baseline.json'
+          }
+          python -B tools/ratchet/ratchet.py check --baseline $baseline
+          exit $LASTEXITCODE
