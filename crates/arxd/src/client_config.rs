@@ -39,6 +39,9 @@ pub(crate) fn elevated() -> Result<bool, ClientError> {
     platform::elevated()
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use platform::{create_private_directory, create_private_file};
+
 pub(crate) fn create(principal: &str, out: &str) -> Result<String, ClientError> {
     let layout = crate::service::layout::Layout::system().map_err(|_| ClientError::Io)?;
     let address = layout.endpoint().to_str().ok_or(ClientError::Io)?;
