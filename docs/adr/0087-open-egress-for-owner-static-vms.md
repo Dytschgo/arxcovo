@@ -120,6 +120,8 @@ Until PR 2b lands, the qualifier refuses any open or host-port policy even if a 
 
 PRs 2a and 2b can be built in parallel after PR 1. PR 3 and PR 4 can run in parallel with them.
 
+**PR 2a layout (deviation).** The v2 backend ships as a separate full patch, `tools/qemu/arxcovo-public-egress-v2.patch`. It is not an edit of `arxcovo-public-egress.patch`. The new build is `11.1.3-arx-egress-3` and its receipt is `tools/qemu/public-egress-v2-receipt.json`. This keeps the E1a patch, its receipt and its pin byte-identical and rebuildable for v1 policies. The build script `tools/qemu/build-public-egress-v2.ps1` is checked in, and the receipt binds its hash.
+
 ## Consequences
 
 - Owner static VMs bound to `open` fail closed until PRs 2a and 2b merge. `public_only` VMs keep booting on the qualified v1 policy. The TEST qualification path, stock pins and E1a pins are untouched.

@@ -317,3 +317,73 @@ impl Rows {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::public_egress::{E1A_EGRESS_BUILD, MODES_EGRESS_BUILD, ReviewedEgressBuild};
+
+    fn dependencies(build: ReviewedEgressBuild) -> DockerDependencies {
+        DockerDependencies {
+            aggregate_backing_cap_bytes: AggregateBackingCap::M4,
+            test_seal: [1; 32],
+            supervisor_image: [2; 32],
+            qualifier_image: [3; 32],
+            host: HostDependency {
+                windows_build: 26_100,
+                windows_revision: 1,
+                machine: [4; 16],
+            },
+            owner_logon: [5; 32],
+            production_store: [6; 32],
+            disposable_store: [7; 32],
+            profile: [8; 32],
+            installer: [9; 32],
+            guest: [10; 32],
+            firmware: [11; 32],
+            stock_inventory: [12; 32],
+            network_fixture: [13; 32],
+            signed_inputs: [14; 32],
+            recipe: DockerRecipe {
+                identity: DockerRecipe::identity([15; 32]),
+                web: [16; 32],
+                closure: [15; 32],
+                medium: [17; 32],
+            },
+            compose_protocol: arx_guest::compose::COMPOSE_PROTOCOL_VERSION,
+            origin_profile: [18; 32],
+            manifest: build.manifest.sha256,
+            executable: build.qemu.sha256,
+            receipt: build.receipt.sha256,
+            loaded_artifacts: build.dependency_inventory(),
+            policy: [19; 32],
+            topology: [20; 32],
+        }
+    }
+
+    /// Each reviewed egress build keys its own Docker evidence, and a
+    /// distribution that mixes members of two reviewed builds keys nothing.
+    #[test]
+    fn docker_key_needs_every_distribution_pin_from_one_reviewed_build() {
+        let scope = [21; 32];
+        let (e1a, modes) = (
+            dependencies(E1A_EGRESS_BUILD),
+            dependencies(MODES_EGRESS_BUILD),
+        );
+        let (old, new) = (e1a.key(scope).unwrap(), modes.key(scope).unwrap());
+        assert_ne!(old, new);
+        let swaps: [fn(&mut DockerDependencies, &DockerDependencies); 4] = [
+            |to, from| to.manifest = from.manifest,
+            |to, from| to.executable = from.executable,
+            |to, from| to.receipt = from.receipt,
+            |to, from| to.loaded_artifacts = from.loaded_artifacts,
+        ];
+        for swap in swaps {
+            for (base, other) in [(&e1a, &modes), (&modes, &e1a)] {
+                let mut mixed = base.clone();
+                swap(&mut mixed, other);
+                assert_eq!(mixed.key(scope), None);
+            }
+        }
+    }
+}

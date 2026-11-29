@@ -45,10 +45,18 @@ fn reviewed_e1a_build_requires_the_exact_executable_and_receipt_pins() {
             sha256: hex32("68cbd5c35db0f270b82808ed7167920823e7d678667cefe9357191f0eded5402"),
         },
     };
-    assert_eq!(REVIEWED_EGRESS_BUILDS.len(), 1);
+    assert_eq!(
+        REVIEWED_EGRESS_BUILDS,
+        &[E1A_EGRESS_BUILD, MODES_EGRESS_BUILD]
+    );
     assert_eq!(
         reviewed.qualify().map(QualifiedEgressBinary::pin),
         Ok(reviewed)
+    );
+    // The E1a build stays pinned for policy v1 only.
+    assert_eq!(
+        reviewed.qualify().map(|binary| binary.max_policy_version),
+        Ok(POLICY_VERSION)
     );
 
     for (change_executable, expected) in [(true, reviewed.qemu), (false, reviewed.receipt)] {
@@ -85,6 +93,117 @@ fn reviewed_e1a_build_requires_the_exact_executable_and_receipt_pins() {
         ..reviewed
     };
     assert_eq!(stock_receipt.qualify(), Err(EgressRefusal::BinaryStock));
+}
+
+/// ADR 0087 PR 2a: the reviewed v2 build qualifies for policy v2 by its own
+/// executable and receipt. A pin that mixes the two reviewed builds selects
+/// neither, and each build keeps its own held inventory.
+#[test]
+fn reviewed_builds_qualify_only_their_own_pins_and_policy_versions() {
+    let pins = |build: ReviewedEgressBuild| EgressBinaryPin {
+        qemu: build.qemu,
+        receipt: build.receipt,
+    };
+    let (e1a, modes) = (pins(E1A_EGRESS_BUILD), pins(MODES_EGRESS_BUILD));
+    let v1 = PublicEgressPolicy::parse(fixtures::policy_text().as_bytes()).unwrap();
+    let open = PublicEgressPolicy::parse(fixtures::open_policy_text().as_bytes()).unwrap();
+    let locked = PublicEgressPolicy::parse(fixtures::locked_policy_text().as_bytes()).unwrap();
+
+    let qualified = modes.qualify().unwrap();
+    assert_eq!(qualified.pin(), modes);
+    assert_eq!(qualified.max_policy_version, POLICY_VERSION_MODES);
+    for policy in [&v1, &open, &locked] {
+        assert_eq!(qualified.supports(policy), Ok(()));
+    }
+    let e1a = e1a.qualify().unwrap();
+    assert_eq!(e1a.supports(&v1), Ok(()));
+    assert_eq!(e1a.supports(&open), Err(EgressRefusal::PolicyUnsupported));
+    assert_eq!(e1a.supports(&locked), Err(EgressRefusal::PolicyUnsupported));
+
+    for mixed in [
+        EgressBinaryPin {
+            qemu: E1A_EGRESS_BUILD.qemu,
+            receipt: MODES_EGRESS_BUILD.receipt,
+        },
+        EgressBinaryPin {
+            qemu: MODES_EGRESS_BUILD.qemu,
+            receipt: E1A_EGRESS_BUILD.receipt,
+        },
+    ] {
+        assert_eq!(mixed.qualify(), Err(EgressRefusal::BinaryUnqualified));
+    }
+
+    // The executables, manifest and receipt differ, so the held inventories
+    // differ. Unchanged firmware blobs may be byte-identical across builds.
+    let (a, b) = (E1A_EGRESS_BUILD, MODES_EGRESS_BUILD);
+    assert_ne!(a.dependency_inventory(), b.dependency_inventory());
+    assert_ne!(a.qemu, b.qemu);
+    assert_ne!(a.manifest, b.manifest);
+    assert_ne!(a.receipt, b.receipt);
+    assert!(b.payload_count > 0 && b.qemu.size > 0 && b.receipt.size > 0);
+}
+
+/// The checked-in v2 receipt, patch and build scripts are the ones the
+/// pinned PR 2a build came from, and the Rust pins repeat its payload pins.
+#[test]
+fn shipped_v2_receipt_binds_the_modes_build_pins() {
+    const RECEIPT: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/public-egress-v2-receipt.json"
+    ));
+    const PATCH: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/arxcovo-public-egress-v2.patch"
+    ));
+    const SCRIPT: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/build-public-egress-v2.ps1"
+    ));
+    const EXTRACT: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/extract-source.py"
+    ));
+    let receipt: serde_json::Value = serde_json::from_slice(RECEIPT).unwrap();
+    let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+    let pin = |record: &serde_json::Value| ArtifactPin {
+        size: record["size"].as_u64().unwrap(),
+        sha256: hex::decode(record["sha256"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    };
+    let named = |hash: &str, size: &str| {
+        pin(&serde_json::json!({"size": receipt[size], "sha256": receipt[hash]}))
+    };
+    let build = MODES_EGRESS_BUILD;
+    assert_eq!(receipt["build"], "11.1.3-arx-egress-3");
+    assert_eq!(receipt["manifest_id"], EGRESS_MANIFEST);
+    assert_eq!(receipt["max_policy_version"], build.max_policy_version);
+    assert_eq!(receipt["patch_sha256"], sha(PATCH));
+    assert_eq!(receipt["build_script_sha256"], sha(SCRIPT));
+    assert_eq!(receipt["extract_script_sha256"], sha(EXTRACT));
+    assert_eq!(pin(&receipt["qemu_system"]), build.qemu);
+    assert_eq!(pin(&receipt["qemu_img"]), build.qemu_img);
+    assert_eq!(pin(&receipt["firmware_code"]), build.firmware_code);
+    assert_eq!(pin(&receipt["firmware_vars"]), build.firmware_vars);
+    assert_eq!(named("receipt_sha256", "receipt_size"), build.receipt);
+    assert_eq!(named("manifest_sha256", "manifest_size"), build.manifest);
+    assert_eq!(receipt["payload_file_count"], build.payload_count);
+    // The E1a receipt and patch are unchanged by PR 2a.
+    const E1A_RECEIPT: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/public-egress-receipt.json"
+    ));
+    const E1A_PATCH: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/arxcovo-public-egress.patch"
+    ));
+    let e1a: serde_json::Value = serde_json::from_slice(E1A_RECEIPT).unwrap();
+    assert_eq!(e1a["patch_sha256"], sha(E1A_PATCH));
+    assert_eq!(
+        e1a["receipt_sha256"],
+        hex::encode(E1A_EGRESS_BUILD.receipt.sha256)
+    );
 }
 
 /// A reviewed receipt vouches only for its own executable bytes.
@@ -515,8 +634,8 @@ fn admission_binds_the_vm_mode_the_build_version_and_the_host_port_gate() {
         };
         let (checked, reviewed) = fixtures::admit_static_web(evidence, build);
         assert_eq!(checked.map(QualifiedEgressBinary::pin), expected, "{label}");
-        // The checked-in reviewed list has no v2 build.
-        assert!(reviewed.is_err(), "{label}");
+        // The fixture executable is in no checked-in reviewed build.
+        assert_eq!(reviewed, Err(BinaryUnqualified), "{label}");
     }
 }
 
@@ -629,11 +748,14 @@ fn only_a_v2_build_supports_a_v2_policy() {
     assert_eq!(e1a.supports(&v2), Err(EgressRefusal::PolicyUnsupported));
     assert_eq!(modes.supports(&v1), Ok(()));
     assert_eq!(modes.supports(&v2), Ok(()));
-    assert!(
-        REVIEWED_EGRESS_BUILDS
-            .iter()
-            .all(|build| build.max_policy_version == POLICY_VERSION),
-        "no reviewed backend implements policy v2 yet"
+    let versions: Vec<_> = REVIEWED_EGRESS_BUILDS
+        .iter()
+        .map(|build| build.max_policy_version)
+        .collect();
+    assert_eq!(
+        versions,
+        [POLICY_VERSION, POLICY_VERSION_MODES],
+        "E1a stays v1; only the PR 2a build implements v2"
     );
 }
 
