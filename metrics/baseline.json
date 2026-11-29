@@ -1,0 +1,246 @@
+{
+  "schema_version": 1,
+  "metrics": {
+    "known_issue_weight": {
+      "status": "measured",
+      "value": 33,
+      "unit": "points",
+      "direction": "lower",
+      "noise_band": 0,
+      "weight": 1,
+      "source": "docs/ROADMAP.md",
+      "measured_at_commit": "628b6d4d1af84249089045a29b4f345da5773841",
+      "details": {
+        "defaulted": 28,
+        "open_by_severity": {
+          "P1": 0,
+          "P2": 0,
+          "P3": 33
+        },
+        "closed": 41
+      }
+    },
+    "clippy_pedantic_warnings": {
+      "status": "measured",
+      "value": 4049,
+      "unit": "warnings",
+      "direction": "lower",
+      "noise_band": 0,
+      "weight": 1,
+      "source": "cargo clippy (Windows MSVC)",
+      "measured_at_commit": "628b6d4d1af84249089045a29b4f345da5773841",
+      "details": {
+        "rust_version": "rustc 1.95.0 (59807616e 2026-04-14)",
+        "rust_host": "x86_64-pc-windows-msvc"
+      }
+    },
+    "unsafe_blocks": {
+      "status": "measured",
+      "value": 1545,
+      "unit": "blocks",
+      "direction": "lower",
+      "noise_band": 0,
+      "weight": 1,
+      "source": "tracked Rust workspace source",
+      "measured_at_commit": "628b6d4d1af84249089045a29b4f345da5773841",
+      "details": {
+        "files_scanned": 400
+      }
+    },
+    "rust_files_over_2000_lines": {
+      "status": "measured",
+      "value": 32,
+      "unit": "files",
+      "direction": "lower",
+      "noise_band": 0,
+      "weight": 1,
+      "source": "tracked Rust workspace source",
+      "measured_at_commit": "628b6d4d1af84249089045a29b4f345da5773841",
+      "details": {
+        "files_scanned": 400
+      }
+    },
+    "ci_wall_p50_s": {
+      "status": "measured",
+      "value": 769.0,
+      "unit": "seconds",
+      "direction": "lower",
+      "noise_band": 60,
+      "weight": 1,
+      "source": "GitHub Actions main push CI",
+      "measured_at_commit": "628b6d4d1af84249089045a29b4f345da5773841",
+      "details": {
+        "as_of": "2026-11-29T08:43:15+00:00",
+        "sample_run_ids": [
+          46212262993,
+          46206310737,
+          46204498099,
+          46202433461,
+          46200482507,
+          46198527165,
+          46195206295,
+          46194001045,
+          46192137737,
+          46189154722,
+          46187855292,
+          46052851609,
+          46049673627,
+          46046837043,
+          46044832898,
+          46039587653,
+          46028953160,
+          46025086829,
+          46020869785,
+          46018588899
+        ]
+      }
+    },
+    "ci_wall_p90_s": {
+      "status": "measured",
+      "value": 1189.0,
+      "unit": "seconds",
+      "direction": "lower",
+      "noise_band": 120,
+      "weight": 1,
+      "source": "GitHub Actions main push CI",
+      "measured_at_commit": "628b6d4d1af84249089045a29b4f345da5773841",
+      "details": {
+        "as_of": "2026-11-29T08:43:15+00:00",
+        "sample_run_ids_from": "ci_wall_p50_s"
+      }
+    },
+    "main_red_minutes_per_week": {
+      "status": "measured",
+      "value": 926.28,
+      "unit": "minutes/week",
+      "direction": "lower",
+      "noise_band": 30,
+      "weight": 1,
+      "source": "GitHub Actions main push CI",
+      "measured_at_commit": "628b6d4d1af84249089045a29b4f345da5773841",
+      "details": {
+        "as_of": "2026-11-29T08:43:15+00:00",
+        "ignored_runner_interruptions": [
+          [
+            45420442928,
+            1
+          ],
+          [
+            45478203866,
+            1
+          ]
+        ]
+      }
+    },
+    "arxd_crash_free_hours": {
+      "status": "unmeasured",
+      "value": null,
+      "unit": "hours",
+      "direction": "higher",
+      "noise_band": null,
+      "weight": 1,
+      "source": "installed arxd service",
+      "measured_at_commit": null,
+      "reason": "Needs G2 installed service"
+    },
+    "failed_ops_per_100": {
+      "status": "unmeasured",
+      "value": null,
+      "unit": "failures/100 operations",
+      "direction": "lower",
+      "noise_band": null,
+      "weight": 1,
+      "source": "operation journal",
+      "measured_at_commit": null,
+      "reason": "Needs G2 installed service and journal sample"
+    },
+    "main_static_vm_uptime": {
+      "status": "unmeasured",
+      "value": null,
+      "unit": "percent",
+      "direction": "higher",
+      "noise_band": null,
+      "weight": 1,
+      "source": "external probe",
+      "measured_at_commit": null,
+      "reason": "Needs G3 main static VM and external probe"
+    },
+    "flake_count": {
+      "status": "unmeasured",
+      "value": null,
+      "unit": "tests",
+      "direction": "lower",
+      "noise_band": null,
+      "weight": 1,
+      "source": "nightly test repeats",
+      "measured_at_commit": null,
+      "reason": "Needs lane B nightly sweep"
+    },
+    "bug_to_fix_hours": {
+      "status": "unmeasured",
+      "value": null,
+      "unit": "hours",
+      "direction": "lower",
+      "noise_band": null,
+      "weight": 1,
+      "source": "bug report and merged PR",
+      "measured_at_commit": null,
+      "reason": "Needs linked bug-report and fix timestamps"
+    },
+    "mutation_score": {
+      "status": "unmeasured",
+      "value": null,
+      "unit": "percent",
+      "direction": "higher",
+      "noise_band": null,
+      "weight": 1,
+      "source": "cargo mutants",
+      "measured_at_commit": null,
+      "reason": "Needs lane E safety-core mutation sweep"
+    },
+    "line_coverage": {
+      "status": "unmeasured",
+      "value": null,
+      "unit": "percent",
+      "direction": "higher",
+      "noise_band": null,
+      "weight": 1,
+      "source": "cargo llvm-cov",
+      "measured_at_commit": null,
+      "reason": "Needs lane E nightly coverage"
+    },
+    "branch_coverage": {
+      "status": "unmeasured",
+      "value": null,
+      "unit": "percent",
+      "direction": "higher",
+      "noise_band": null,
+      "weight": 1,
+      "source": "cargo llvm-cov",
+      "measured_at_commit": null,
+      "reason": "Needs lane E nightly coverage"
+    },
+    "dashboard_p95_ms": {
+      "status": "unmeasured",
+      "value": null,
+      "unit": "milliseconds",
+      "direction": "lower",
+      "noise_band": null,
+      "weight": 1,
+      "source": "dashboard latency probe",
+      "measured_at_commit": null,
+      "reason": "Needs repeatable dashboard latency probe"
+    },
+    "clone_to_ready_seconds": {
+      "status": "unmeasured",
+      "value": null,
+      "unit": "seconds",
+      "direction": "lower",
+      "noise_band": null,
+      "weight": 1,
+      "source": "VM clone and readiness probe",
+      "measured_at_commit": null,
+      "reason": "Needs G3 and lane F clone-to-ready probe"
+    }
+  }
+}

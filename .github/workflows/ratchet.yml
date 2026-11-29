@@ -1,0 +1,210 @@
+name: Ratchet
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ratchet-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  RUSTUP_TOOLCHAIN: '1.95.0'
+
+jobs:
+  base-snapshot:
+    name: ratchet base snapshot
+    runs-on: windows-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact-id: ${{ steps.publish.outputs.artifact-id }}
+    steps:
+      - name: Locate snapshot from the exact main push
+        if: github.event_name == 'pull_request'
+        id: lookup
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:BASE_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid base SHA' }
+          $runs = "repos/$env:GITHUB_REPOSITORY/actions/workflows/ratchet.yml/runs"
+          $run = gh api "${runs}?event=push&branch=main&head_sha=$env:BASE_SHA&status=success&per_page=1" --jq '.workflow_runs[0] // empty' | ConvertFrom-Json
+          if (-not $run) { exit 0 }
+          if ($run.head_sha -cne $env:BASE_SHA -or $run.event -ne 'push' -or $run.head_branch -ne 'main') {
+            throw 'Unexpected provenance for the ratchet snapshot run'
+          }
+          $name = "ratchet-base-$env:BASE_SHA-$($run.run_attempt)"
+          $artifacts = "repos/$env:GITHUB_REPOSITORY/actions/runs/$($run.id)/artifacts"
+          $artifact = gh api "${artifacts}?name=$name&per_page=1" --jq '.artifacts[] | select(.expired == false) | .id'
+          if ($artifact) {
+            "run-id=$($run.id)" >> $env:GITHUB_OUTPUT
+            "artifact-id=$artifact" >> $env:GITHUB_OUTPUT
+          }
+      - name: Download measured main snapshot
+        if: steps.lookup.outputs.artifact-id != ''
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          artifact-ids: ${{ steps.lookup.outputs.artifact-id }}
+          run-id: ${{ steps.lookup.outputs.run-id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/ratchet-snapshot
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: steps.lookup.outputs.artifact-id == ''
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: source
+          persist-credentials: false
+      - &python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.10'
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        if: steps.lookup.outputs.artifact-id == ''
+        with:
+          toolchain: 1.95.0
+          components: clippy
+      - name: Restore and save Windows dependencies on main
+        if: github.event_name == 'push'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with: &base-cache
+          workspaces: source
+          shared-key: ratchet-windows
+          key: ${{ hashFiles('source/Cargo.lock', 'source/vendor/**') }}
+          env-vars: ImageOS ImageVersion
+          cache-workspace-crates: 'false'
+          cache-bin: 'false'
+      - name: Measure the exact base on a snapshot miss
+        if: steps.lookup.outputs.artifact-id == ''
+        working-directory: source
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD) -cne $env:BASE_SHA) { throw 'Wrong base checkout' }
+          $snapshot = Join-Path $env:RUNNER_TEMP 'ratchet-snapshot'
+          New-Item -ItemType Directory -Path $snapshot -Force | Out-Null
+          # Call the original static collector API so this works against #429.
+          @'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          sys.path.insert(0, str(Path.cwd() / "tools" / "ratchet"))
+          from ratchet import SCHEMA_VERSION, static_metrics
+
+          print(json.dumps({
+              "schema_version": SCHEMA_VERSION,
+              "metrics": static_metrics(Path.cwd(), os.environ["BASE_SHA"]),
+          }))
+          '@ | python -I -B - > (Join-Path $snapshot 'base.json')
+      - name: Publish base snapshot
+        id: publish
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ratchet-base-${{ env.BASE_SHA }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ratchet-snapshot/base.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Prime Windows dependency cache from the base build
+        # The fallback base measurement runs before any PR-scoped restore.
+        if: github.event_name == 'pull_request' && steps.lookup.outputs.artifact-id == ''
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with: *base-cache
+
+  ratchet:
+    name: ratchet
+    if: github.event_name == 'pull_request'
+    needs: base-snapshot
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: judge
+          persist-credentials: false
+      - name: Flag changes to the ratchet judge
+        working-directory: source
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git fetch --no-tags --depth=1 origin $env:BASE_SHA
+          $changed = git diff --name-only --no-renames $env:BASE_SHA HEAD -- tools/ratchet .github/workflows/ratchet.yml
+          if ($changed) {
+            $notice = 'This PR changes the ratchet tools or workflow. Review these changes independently of the advisory result.'
+            "## Ratchet judge changed" >> $env:GITHUB_STEP_SUMMARY
+            $notice >> $env:GITHUB_STEP_SUMMARY
+            Write-Output "::notice::$notice"
+          }
+      - *python
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+          components: clippy
+      - name: Restore Windows dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: source
+          shared-key: ratchet-windows
+          key: ${{ hashFiles('source/Cargo.lock', 'source/vendor/**') }}
+          env-vars: ImageOS ImageVersion
+          cache-workspace-crates: 'false'
+          cache-bin: 'false'
+          save-if: 'false'
+      - name: Download base measurement from this run
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          artifact-ids: ${{ needs.base-snapshot.outputs.artifact-id }}
+          path: ${{ runner.temp }}/ratchet-snapshot
+      - name: Compare guarded metrics with the base collector
+        working-directory: source
+        shell: pwsh
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD) -cne $env:HEAD_SHA) { throw 'Wrong head checkout' }
+          $judge = Join-Path $env:GITHUB_WORKSPACE 'judge'
+          if ((git -C $judge rev-parse HEAD) -cne $env:BASE_SHA) { throw 'Wrong judge checkout' }
+          @'
+          import os
+          from pathlib import Path
+          import sys
+
+          # Isolated startup and an explicit import path keep Python on the base code.
+          sys.path.insert(0, str(Path(os.environ["GITHUB_WORKSPACE"]) / "judge/tools/ratchet"))
+          import ratchet
+
+          base = os.environ["BASE_SHA"]
+          snapshot = Path(os.environ["RUNNER_TEMP"]) / "ratchet-snapshot/base.json"
+          print(f"Comparing with base snapshot measured at {base}", flush=True)
+          if hasattr(ratchet, "verify_snapshot_revision"):
+              sys.argv = ["ratchet.py", "check", "--root", os.getcwd(),
+                          "--baseline", str(snapshot), "--base-sha", base]
+          else:
+              # Compatibility with the #429 collector during rollout.
+              rows = ratchet.load_snapshot(snapshot)
+              if any(rows[key]["measured_at_commit"] != base for key in ratchet.GUARDED):
+                  sys.exit("Base snapshot does not match the event SHA")
+              ratchet.ROOT = Path.cwd()
+              sys.argv = ["ratchet.py", "check", "--baseline", str(snapshot)]
+          sys.exit(ratchet.main())
+          '@ | python -I -B -
+      - name: Test proposed collector changes
+        if: ${{ !cancelled() }}
+        working-directory: source
+        run: python -I -B -m unittest discover -s tools/ratchet
