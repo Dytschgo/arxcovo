@@ -332,6 +332,9 @@ pub(crate) struct Supervisor {
     static_runs: owned_worker::Registry<Arc<selected_static::Run>>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     static_private_routes: Option<compose::PrivateRoutes>,
+    /// ADR 0087: each owner static VM's own egress selection.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    static_egress: crate::vm::public_egress::EgressSelection,
     native_refusal: NativeRefusal,
     /// The runtime profile also serves the independent legacy candidate.
     runtime: Option<VmRuntimeProfile>,
@@ -491,6 +494,7 @@ impl Supervisor {
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
             state.static_private_routes = profile.take_static_private_routes();
+            state.static_egress = profile.take_static_egress();
         }
         state.custody = Some(custody);
         let gate = state
@@ -558,6 +562,8 @@ impl Supervisor {
             static_runs: Default::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             static_private_routes: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            static_egress: crate::vm::public_egress::EgressSelection::default(),
             native_refusal,
             runtime,
             publisher: Publication::default(),

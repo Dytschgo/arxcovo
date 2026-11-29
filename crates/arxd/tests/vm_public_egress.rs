@@ -1168,6 +1168,7 @@ fn admission_refuses_missing_or_mismatched_evidence_with_typed_reasons() {
         profile: Some(&enrolled),
         route: Some(&route),
         executable: Some(&executable),
+        bound: Some(EgressMode::PublicOnly),
     };
 
     use EgressRefusal::*;
@@ -1381,8 +1382,6 @@ fn only_parse_can_produce_the_profile_that_admission_reads() {
     assert!(VmRuntimeProfile::parse(&bytes).is_err(), "size limit");
 }
 
-/// The v1 fixture policy is public-only, so its profile selects that mode;
-/// the ADR 0087 default (`open`) would not match it.
 fn enrolled_profile(policy: ArtifactPin, binary: EgressBinaryPin) -> VmRuntimeProfile {
     let pin = |pin: ArtifactPin| json!({"length": pin.size, "sha256": hex::encode(pin.sha256)});
     let mut value = profile();
@@ -1391,7 +1390,6 @@ fn enrolled_profile(policy: ArtifactPin, binary: EgressBinaryPin) -> VmRuntimePr
         "qemu": pin(binary.qemu),
         "receipt": pin(binary.receipt),
         "policy": pin(policy),
-        "mode": "public_only",
     });
     parse(&value).unwrap()
 }
@@ -1649,7 +1647,10 @@ fn policy_v2_adds_the_mode_and_at_most_one_enrollable_host_port() {
     for port in [1, 80, 1023, ORIGIN_PORT_FIRST, 49180, ORIGIN_PORT_LAST] {
         assert!(!host_port_enrollable(port), "{port}");
     }
+}
 
+#[test]
+fn policy_v2_refuses_malformed_modes_and_host_ports() {
     use EgressRefusal::*;
     let head = |replace: &str, with: &str| HEAD_OPEN.replacen(replace, with, 1);
     let cases: Vec<(String, EgressRefusal, &str)> = vec![
@@ -1768,7 +1769,7 @@ fn udp(address: Ipv4Addr, port: u16) -> GuestFlow {
 }
 
 #[test]
-fn open_mode_reaches_public_and_lan_but_the_host_only_at_the_enrolled_port() {
+fn open_mode_reaches_public_and_lan_but_denies_host_addresses() {
     let policy = open_policy();
     let route = route();
     // An on-link LAN destination: same uplink and source, no default route.
@@ -1832,7 +1833,18 @@ fn open_mode_reaches_public_and_lan_but_the_host_only_at_the_enrolled_port() {
             "{address}"
         );
     }
+}
 
+#[test]
+fn open_mode_reaches_the_host_only_at_the_enrolled_port_and_keeps_the_uplink() {
+    let policy = open_policy();
+    let route = route();
+    let on_link = RouteObservation {
+        default_route: false,
+        gateway: Ipv4Addr::new(192, 168, 1, 30),
+        ..route
+    };
+    let identity = Some;
     // The host alias admits TCP to exactly the enrolled port, only when slirp
     // translates it to host loopback, and needs no uplink route.
     let loopback = |_| Some(Ipv4Addr::LOCALHOST);
@@ -1945,35 +1957,4 @@ fn lockdown_and_v1_policies_keep_the_lan_and_host_closed() {
         Err(FlowRefusal::Synthetic),
         "a v1 policy enrolls no host port"
     );
-}
-
-#[test]
-fn the_profile_selects_open_egress_unless_locked_down() {
-    let mut value = profile();
-    value["public_egress"] = egress_section();
-    assert_eq!(
-        parse(&value).unwrap().public_egress_mode(),
-        Some(EgressMode::Open)
-    );
-    value["public_egress"]["mode"] = json!("open");
-    assert_eq!(
-        parse(&value).unwrap().public_egress_mode(),
-        Some(EgressMode::Open)
-    );
-    value["public_egress"]["mode"] = json!("public_only");
-    assert_eq!(
-        parse(&value).unwrap().public_egress_mode(),
-        Some(EgressMode::PublicOnly)
-    );
-    for bad in [
-        json!("lan"),
-        json!("Open"),
-        json!(""),
-        json!(null),
-        json!(1),
-    ] {
-        value["public_egress"]["mode"] = bad.clone();
-        assert!(parse(&value).is_err(), "{bad}");
-    }
-    assert_eq!(parse(&profile()).unwrap().public_egress_mode(), None);
 }

@@ -2,6 +2,7 @@
 use super::*;
 use crate::store::vm::Binding;
 use crate::vm::{
+    public_egress::BoundEgress,
     qualification::{StaticDossier, StaticMachine, StaticRecipe, TEST_RESOURCES},
     runtime::StopDisposition,
     static_web::FullCopyReservation,
@@ -271,6 +272,16 @@ impl SelectedStatic {
                 {
                     return refuse(Refusal::RecipeUnqualified.into());
                 }
+                // ADR 0087: bind this VM's own egress selection before any
+                // admission. A selection the recipe cannot run is refused,
+                // and a mode the dossier holds no qualified policy for fails
+                // closed; neither falls back to another network.
+                let Ok(egress) = supervisor.static_egress.bind(id, recipe.network()) else {
+                    return refuse(Refusal::RecipeUnqualified.into());
+                };
+                if let BoundEgress::Policy(mode) = egress {
+                    dossier.admits(mode).map_err(unavailable)?;
+                }
                 let (stop, stops) = mpsc::unbounded_channel();
                 let run = Arc::new(Run {
                     stop,
@@ -309,7 +320,13 @@ impl SelectedStatic {
                             }
                         };
                         runtime.block_on(run_static(
-                            supervisor, run, stops, id, &principal, recipe, &worker,
+                            supervisor,
+                            run,
+                            stops,
+                            id,
+                            &principal,
+                            (recipe, egress),
+                            &worker,
                         ))
                     },
                 );
@@ -383,7 +400,7 @@ async fn run_static(
     mut stops: mpsc::UnboundedReceiver<PendingOperation>,
     vm: Id,
     principal: &str,
-    recipe: StaticRecipe,
+    (recipe, egress): (StaticRecipe, BoundEgress),
     worker: &PendingOperation,
 ) -> anyhow::Result<()> {
     let machine = installed(supervisor)?;
@@ -397,7 +414,14 @@ async fn run_static(
         }
     };
     let started = match machine
-        .start(&workspace, pair, generation, recipe, worker.deadline())
+        .start(
+            &workspace,
+            pair,
+            generation,
+            recipe,
+            egress,
+            worker.deadline(),
+        )
         .await
     {
         Ok(boot) => boot,
