@@ -671,9 +671,9 @@ mod windows_console {
 
     /// Registers (`add`) or removes `restore_on_interrupt`.
     ///
-    /// A process started with Ctrl+C ignored (CREATE_NEW_PROCESS_GROUP, or a
-    /// launcher that called SetConsoleCtrlHandler(NULL, TRUE), which children
-    /// inherit) gets neither CTRL_C_EVENT nor an aborted read, so the hidden
+    /// A process started with Ctrl+C ignored (`CREATE_NEW_PROCESS_GROUP`, or a
+    /// launcher that called `SetConsoleCtrlHandler(NULL, TRUE)`, which children
+    /// inherit) gets neither `CTRL_C_EVENT` nor an aborted read, so the hidden
     /// prompt would never end. Ctrl+C cancels this prompt, so registering
     /// first restores normal Ctrl+C processing. It stays on afterwards: the
     /// saved password is written to a temporary file and renamed into place.
@@ -738,7 +738,7 @@ mod windows_console {
         }
 
         /// Applies the saved mode once, then calls `remove` after releasing
-        /// SAVED_MODE (see the lock order above).
+        /// `SAVED_MODE` (see the lock order above).
         fn restore_with(
             &mut self,
             set_mode: impl FnOnce(HANDLE, u32) -> bool,
