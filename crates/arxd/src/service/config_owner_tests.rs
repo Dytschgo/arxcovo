@@ -130,6 +130,24 @@ fn owner_profile_refuses_build_accounts_bad_sids_and_bad_combinations() {
     let mut null_owner = owner_fixture(ENTRA_OWNER);
     null_owner["owner"] = serde_json::Value::Null;
     assert_eq!(on(Platform::Windows, &null_owner, &r), config);
+    // A valid profile with an explicit null for the other key is refused by
+    // both entry points; a null is never read as an absent key.
+    let mut owner_null_build = owner_fixture(ENTRA_OWNER);
+    owner_null_build["build_account"] = serde_json::Value::Null;
+    assert_eq!(on(Platform::Windows, &owner_null_build, &r), config);
+    let mut dedicated_null_owner = windows_fixture();
+    dedicated_null_owner["owner"] = serde_json::Value::Null;
+    assert_eq!(on(Platform::Windows, &dedicated_null_owner, &r), config);
+    let mut null_both = owner_fixture(ENTRA_OWNER);
+    null_both["owner"] = serde_json::Value::Null;
+    null_both["build_account"] = serde_json::Value::Null;
+    assert_eq!(on(Platform::Windows, &null_both, &r), config);
+    // Unix dedicated configs refuse an explicit null owner the same way.
+    for platform in [Platform::Linux, Platform::Macos] {
+        let mut v = super::tests::fixture();
+        v["owner"] = serde_json::Value::Null;
+        assert_eq!(on(platform, &v, &r), config, "{platform:?}");
+    }
     // Strict shape: unknown fields and wrong types are refused.
     for (key, value) in [
         ("name", serde_json::json!("owner")),
@@ -151,10 +169,15 @@ fn owner_profile_refuses_build_accounts_bad_sids_and_bad_combinations() {
     let mut v = owner_fixture(ENTRA_OWNER);
     v["worker"] = serde_json::json!({});
     assert_eq!(on(Platform::Windows, &v, &r), config);
-    // Windows only, refused before any observation.
+    // Windows only, refused before any observation. Both entry points
+    // refuse the platform surface as `Config` ahead of the macOS admin
+    // rights refusal, so the error does not depend on the entry point.
     for platform in [Platform::Linux, Platform::Macos] {
         let r = NoSam::default();
         assert_eq!(on(platform, &owner_fixture(ENTRA_OWNER), &r), config);
+        let mut admin = owner_fixture(ENTRA_OWNER);
+        admin["rights"] = "admin".into();
+        assert_eq!(on(platform, &admin, &r), config, "{platform:?}");
         assert_eq!(r.lookups.get(), 0);
     }
     // The worker is non-elevated: standard rights and no batch right.

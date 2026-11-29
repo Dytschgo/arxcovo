@@ -106,11 +106,20 @@ struct Wire {
     schema: String,
     client: Client,
     /// Dedicated-account profile (ADR 0009/0029). Exactly one of
-    /// `build_account` and `owner` is present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `build_account` and `owner` is present. A present key must hold a
+    /// value: an explicit `null` is refused, never read as absent.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     build_account: Option<BuildAccount>,
     /// ADR 0086 owner-session profile (Windows only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     owner: Option<Owner>,
     rights: Rights,
     workspace: String,
@@ -175,6 +184,27 @@ pub trait Resolver {
     /// Owner configure only: existing directory, local disk, no symlinks/reparse ancestors.
     /// Service inventory/preflight must never call this method.
     fn workspace_safe(&self, path: &str) -> Result<bool, Error>;
+}
+/// A profile key that is present holds a value. Serde reads a JSON `null`
+/// for an `Option` field as absent, which would let a valid profile carry an
+/// explicit `null` for the other key; deserializing the inner type refuses it.
+/// Absence still yields `None` through `#[serde(default)]`.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+/// Platform-only surfaces, refused as `Config` before rights or any account
+/// observation, in the same order by both parser entry points.
+fn validate_platform_surfaces(wire: &Wire, platform: Platform) -> Result<(), Error> {
+    if (wire.cluster.is_some() && platform != Platform::Linux)
+        || ((wire.dashboard.is_some() || wire.owner.is_some()) && platform != Platform::Windows)
+    {
+        return Err(Error::Config);
+    }
+    Ok(())
 }
 fn validate_platform_rights(platform: Platform, rights: Rights) -> Result<(), Error> {
     if platform == Platform::Macos && rights == Rights::Admin {
@@ -356,12 +386,7 @@ impl ServiceConfig {
             return Err(Error::Config);
         }
         let wire: Wire = serde_json::from_slice(bytes).map_err(|_| Error::Config)?;
-        if (wire.cluster.is_some() && layout.platform() != Platform::Linux)
-            || ((wire.dashboard.is_some() || wire.owner.is_some())
-                && layout.platform() != Platform::Windows)
-        {
-            return Err(Error::Config);
-        }
+        validate_platform_surfaces(&wire, layout.platform())?;
         // Revision resolution is also native account observation.
         validate_platform_rights(layout.platform(), wire.rights)?;
         let revisions = revisions(&wire, resolver)?;
@@ -411,6 +436,7 @@ impl ServiceConfig {
             return Err(Error::Config);
         }
         let wire: Wire = serde_json::from_slice(bytes).map_err(|_| Error::Config)?;
+        validate_platform_surfaces(&wire, layout.platform())?;
         validate_platform_rights(layout.platform(), wire.rights)?;
         let config = Self {
             wire,
