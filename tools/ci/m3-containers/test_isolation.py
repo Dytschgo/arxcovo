@@ -752,6 +752,23 @@ class ProbeExit(unittest.TestCase):
         capture.assert_not_called()
         self.assertIsNone(self.resources.failure_diagnostic)
 
+    def test_result_arriving_as_the_process_exits_is_still_validated(self):
+        unit = f"arx-r2-{self.resources.id}-b1.service"
+        for raw in (b"r2-network-v1\n", b"wrong"):
+            with self.subTest(raw=raw), patch.object(Path, "exists", side_effect=(False, False, True)), \
+                 patch.object(Path, "lstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG)), \
+                 patch.object(isolation, "bounded_read", return_value=raw) as read, \
+                 patch.object(self.resources, "diagnose_exit") as diagnose:
+                args = ("b", "build/result", b"r2-network-v1\n", self.end)
+                options = {"process": (unit, self.invocation, 123), "exit_category": "probe-exited-without-result"}
+                if raw == args[2]:
+                    self.resources.event(*args, **options)
+                else:
+                    with self.assertRaisesRegex(Refusal, "^probe-receipt$"):
+                        self.resources.event(*args, **options)
+                read.assert_called_once_with(self.resources.root / "b/probe/build/result", 256)
+                diagnose.assert_not_called()
+
 
 class Cleanup(unittest.TestCase):
     @staticmethod
