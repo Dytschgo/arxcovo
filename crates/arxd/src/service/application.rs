@@ -10,10 +10,23 @@ use crate::{
     local::Listener,
     store::{Activity, Lifecycle},
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
+
+/// ADR 0086 dashboard profile inputs: the UI snapshot read from verified
+/// handles, the service-owned credential state, and the observation handles
+/// that pin the UI root and that state.
+pub(crate) struct DashboardPaths {
+    pub(crate) assets: crate::dashboard::Assets,
+    pub(crate) state: PathBuf,
+    pub(crate) pins: Vec<native::Observed>,
+}
 
 pub(crate) trait Hooks: Send + Sync + 'static {
     #[cfg(test)]
@@ -31,6 +44,11 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     fn preflight(&self, layout: &Layout, config: &ServiceConfig) -> ExecutionUnavailable;
     fn executor(&self, _: &Layout, _: &ServiceConfig) -> Arc<super::executor::Execution> {
         super::executor::Execution::unavailable()
+    }
+    /// Observe the dashboard profile's UI tree and credential state. The
+    /// default refuses, so no hook set serves a dashboard it did not observe.
+    fn dashboard(&self, _: &Layout) -> Result<DashboardPaths, ExitCode> {
+        Err(ExitCode::Layout)
     }
 }
 pub(crate) struct Native;
@@ -64,6 +82,15 @@ impl Hooks for Native {
     }
     fn bind(&self, layout: &Layout, client: String) -> Result<Listener, ExitCode> {
         Listener::bind_service(layout, client).map_err(|_| ExitCode::Endpoint)
+    }
+    fn dashboard(&self, layout: &Layout) -> Result<DashboardPaths, ExitCode> {
+        let observed = native::observe_dashboard(layout).map_err(category)?;
+        Ok(DashboardPaths {
+            assets: crate::dashboard::Assets::from_verified(observed.files)
+                .map_err(|_| ExitCode::Layout)?,
+            state: layout.dashboard_state(),
+            pins: observed.pins,
+        })
     }
     fn preflight(&self, layout: &Layout, config: &ServiceConfig) -> ExecutionUnavailable {
         match config.execution_preflight(layout, &native::NativeResolver) {
@@ -134,6 +161,11 @@ pub(crate) struct ServiceApplication<H = Native> {
     activity: Option<Arc<Activity>>,
     listener: Option<Listener>,
     serving: Option<tokio::task::JoinHandle<Result<(), ExitCode>>>,
+    /// ADR 0086: the bound dashboard listener and router, until `serve`.
+    dashboard: Option<(crate::dashboard::Listener, axum::Router)>,
+    dashboard_pins: Vec<native::Observed>,
+    dashboard_serving: Option<tokio::task::JoinHandle<Result<(), ExitCode>>>,
+    dashboard_stop: Shutdown,
     #[cfg(target_os = "linux")]
     cluster: Option<super::cluster_runtime::Child>,
     #[cfg(test)]
@@ -170,6 +202,10 @@ impl<H: Hooks> ServiceApplication<H> {
             activity: None,
             listener: None,
             serving: None,
+            dashboard: None,
+            dashboard_pins: Vec::new(),
+            dashboard_serving: None,
+            dashboard_stop: Shutdown::default(),
             #[cfg(target_os = "linux")]
             cluster: None,
             #[cfg(test)]
@@ -193,6 +229,39 @@ impl<H: Hooks> ServiceApplication<H> {
                     .map_err(|_| ExitCode::Store)
             })
             .await
+    }
+    /// ADR 0086: bind the loopback dashboard and build its router before
+    /// readiness. Owner execution stays unavailable: no executor reaches the
+    /// router, so owner command streams refuse.
+    async fn bind_dashboard(&mut self, listen: SocketAddr) -> Result<(), ExitCode> {
+        let hooks = self.hooks.clone();
+        let layout = self.layout.clone().ok_or(ExitCode::Layout)?;
+        let dist = layout.dashboard_dist();
+        let paths = self.blocking.run(move || hooks.dashboard(&layout)).await?;
+        // `dist` names the verified root; the router serves the snapshot.
+        let settings = crate::dashboard::DashboardConfig {
+            listen,
+            dist,
+            tls: None,
+            vm_state: None,
+        };
+        let listener = crate::dashboard::Listener::bind_literal(&settings)
+            .await
+            .map_err(|_| ExitCode::Endpoint)?;
+        let activity = self.activity.clone().ok_or(ExitCode::Store)?;
+        let (assets, state) = (paths.assets, paths.state);
+        let prepared = self
+            .blocking
+            .run(move || {
+                let router = listener
+                    .router_with_assets(&settings, assets, activity, &state, None)
+                    .map_err(|_| ExitCode::Config)?;
+                Ok((listener, router))
+            })
+            .await?;
+        self.dashboard_pins = paths.pins;
+        self.dashboard = Some(prepared);
+        Ok(())
     }
 }
 impl<H: Hooks> Application for ServiceApplication<H> {
@@ -237,6 +306,15 @@ impl<H: Hooks> Application for ServiceApplication<H> {
                 .run(move || hooks.bind(&layout, client))
                 .await?,
         );
+        // Both endpoints are bound before the host reports readiness.
+        if let Some(listen) = self
+            .config
+            .as_ref()
+            .ok_or(ExitCode::Config)?
+            .dashboard_listen()
+        {
+            self.bind_dashboard(listen).await?;
+        }
         #[cfg(target_os = "linux")]
         if let Some(config) = &self.config
             && let Some(launch) = config.cluster()
@@ -350,6 +428,15 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         let listener = self.listener.take().ok_or(ExitCode::Endpoint)?;
         let activity = self.activity.clone().ok_or(ExitCode::Store)?;
         let stop = self.stop.clone();
+        if let Some((dashboard, router)) = self.dashboard.take() {
+            let stop = self.dashboard_stop.subscribe();
+            self.dashboard_serving = Some(tokio::spawn(async move {
+                dashboard
+                    .run(router, stop)
+                    .await
+                    .map_err(|_| ExitCode::Endpoint)
+            }));
+        }
         self.serving = Some(tokio::spawn(async move {
             listener
                 .run_service(transport, activity, stop)
@@ -357,17 +444,33 @@ impl<H: Hooks> Application for ServiceApplication<H> {
                 .map_err(|_| ExitCode::Endpoint)
         }));
         let task = self.serving.as_mut().unwrap();
-        #[cfg(target_os = "linux")]
-        let returned = if let Some(cluster) = self.cluster.as_mut() {
+        let dashboard = self.dashboard_serving.as_mut();
+        // `None` means the dashboard listener ended while serving.
+        let served = async move {
+            let Some(dashboard) = dashboard else {
+                return Some(task.await);
+            };
             tokio::select! {
-                returned = task => returned,
+                returned = task => Some(returned),
+                _ = dashboard => None,
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let served = if let Some(cluster) = self.cluster.as_mut() {
+            tokio::select! {
+                served = served => served,
                 returned = cluster.failed_or_exited() => return returned,
             }
         } else {
-            task.await
+            served.await
         };
         #[cfg(not(target_os = "linux"))]
-        let returned = task.await;
+        let served = served.await;
+        let Some(returned) = served else {
+            // Its handle has completed; drain must not poll it again.
+            self.dashboard_serving.take();
+            return Err(ExitCode::Endpoint);
+        };
         self.serving.take();
         returned.map_err(|_| ExitCode::Endpoint)?
     }
@@ -375,6 +478,8 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         if let Some(e) = self.activity.as_ref().and_then(|a| a.dedicated.as_ref()) {
             e.shutdown();
         }
+        self.dashboard_stop.cancel();
+        self.dashboard.take();
         #[cfg(target_os = "linux")]
         if self.cluster.is_some() {
             return Ok(());
@@ -396,6 +501,11 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             result = result.and(served);
         }
         self.serving.take();
+        if let Some(task) = self.dashboard_serving.as_mut() {
+            let served = task.await.map_err(|_| ExitCode::Endpoint).and_then(|r| r);
+            result = result.and(served);
+        }
+        self.dashboard_serving.take();
         if let Some(e) = self.activity.as_ref().and_then(|a| a.dedicated.as_ref()) {
             #[cfg(test)]
             self.hooks.discovery_barrier("drain_execution");
@@ -443,6 +553,11 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         if let Some(task) = self.serving.take() {
             task.abort();
         }
+        if let Some(task) = self.dashboard_serving.take() {
+            task.abort();
+        }
+        self.dashboard.take();
+        self.dashboard_pins.clear();
         self.listener.take();
         self.activity.take();
         self.pins.clear();

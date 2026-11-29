@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import re
+import socket
 import stat
 import subprocess
 import time
@@ -907,6 +908,24 @@ class Cleanup(unittest.TestCase):
             self.assertEqual(resources.cleanup(end), ["unit-c0", "unit-b0"])
         self.assertEqual([command.args[0] for command in cmd.call_args_list], ["unit", "unit"])
 
+    def test_local_input_listener_rebinds_without_address_reuse(self):
+        address = ("127.0.0.1", 0)
+        for _ in range(20):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                isolation.bind_local_input(listener, address)
+                address = listener.getsockname()
+                isolation.check_local_input(listener, address, time.monotonic() + 2)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            isolation.bind_local_input(listener, address)
+
+    def test_local_input_refuses_an_active_listener(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                with self.assertRaisesRegex(Refusal, "network-preexisting"):
+                    isolation.bind_local_input(listener, occupied.getsockname())
+
     def test_cleanup_keeps_trying_and_refuses_ambiguous_mount(self):
         resources = self.make_resources()
         calls = []
@@ -925,6 +944,29 @@ class Cleanup(unittest.TestCase):
              patch.object(resources, "mounts", return_value=["one", "two"]):
             with self.assertRaisesRegex(Refusal, "mount-identity"):
                 resources.release_mount(mount_path, "/dev/loop0", 142, 0)
+
+    def test_existing_arena_is_refused_and_never_registered_for_removal(self):
+        resources = self.make_resources()
+        parent = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        with patch.object(Path, "lstat", return_value=parent), \
+             patch.object(Path, "mkdir", side_effect=FileExistsError), \
+             patch.object(resources, "remove_arena") as remove:
+            with self.assertRaisesRegex(Refusal, "arena-residue"):
+                resources.arena()
+            self.assertEqual(resources.cleanup(0), [])
+            remove.assert_not_called()
+
+    def test_owned_arena_is_registered_before_metadata_changes(self):
+        resources = self.make_resources()
+        parent = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        identity = SimpleNamespace(st_dev=17, st_ino=42)
+        with patch.object(Path, "lstat", side_effect=[parent, identity]), patch.object(Path, "mkdir"), \
+             patch.object(Path, "chmod", side_effect=PermissionError), \
+             patch.object(resources, "remove_arena") as remove:
+            with self.assertRaises(PermissionError):
+                resources.arena()
+            self.assertEqual(resources.cleanup(0), [])
+            remove.assert_called_once_with(identity, 0)
 
     def test_cleanup_timeout_runs_later_callbacks_and_preserves_first_failure(self):
         resources = self.make_resources()
