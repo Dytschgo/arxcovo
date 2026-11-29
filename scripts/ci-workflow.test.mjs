@@ -322,7 +322,8 @@ test('Rust retains every native, Python and package validation with exact comman
         run: |
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p arxd --locked --lib service::native::stock_directory_observations::fixed_system_directory_observations -- --exact --nocapture
+          # Use the same Cargo build selection as the workspace run below.
+          cargo nextest run --workspace --locked -E 'package(=arxd) & kind(=lib) & test(=service::native::stock_directory_observations::fixed_system_directory_observations)' --no-tests fail --success-output immediate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
     `name: Preflight loader environment and run workspace tests
         shell: pwsh
