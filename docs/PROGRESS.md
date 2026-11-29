@@ -1,5 +1,53 @@
 # Arxcovo progress
 
+## Ratchet (2026-11-29, coordinator Claude Opus 5.5 / high)
+
+The owner started the post-v1 ratchet on 2026-11-29 ([ADR 0082](adr/0082-ratchet-go.md), plan [docs/RATCHET.md](RATCHET.md)). Last merged PR is **#436** at `fb66330f`. Deferred owner-host paths stay **unverified on real hardware**.
+
+**Merged.** #427 (`e4b13200`, plan and ADR 0082), #429 (`72cf3efa`, advisory scoreboard and `ratchet` job), #428 (`5e6464f0`, Windows Rust dependency cache, on probation), #432 (`260e9b40`, `ratchet` judges with the base commit's collector and an exact-SHA snapshot), #434 (`ffb15bd5`, nightly N=20 C13 flake sweep), #431 (`cb70e447`, Windows diagnostic anchor guard reason codes), #430 (`fd326e0e`, `arxd backup-verify-restore` offline restore verifier for G3), #436 (`fb66330f`, strict-client test resumes Tokio time before socket I/O).
+
+**Closed without merge.** #433 (dashboard Health page, parked in ROADMAP) and #438 (macOS test-build reuse, failed its pre-registered keep rule).
+
+**Gates.**
+- G1 counts as met only through the ADR 0079 deferral. That is not a pass.
+- G2 (installed service) is blocked by design. The Windows SCM service refuses Entra ID (`S-1-12-1-…`) logins (`crates/arxd/src/service/native_windows.rs` ~149) and `ServiceApplication::serve` sets `dashboard: None` (`application.rs` ~339). The interim logon-task soak packet failed two independent reviews and is paused at 2/3. The owner decides whether a hardened logon-task soak counts as interim G2 or whether a dashboard-capable service gets built (ADR and owner approval).
+- G3 (main static VM) needs a fresh TEST plus Docker qualification on one current release. Docker needs 133 GiB on the recipe volume, and the fresh layout needs about 270 GiB against the 200 GiB cap, so the cap is an owner decision. Gap 4 (offline restore verifier) closed in #430. Gaps 1–3 wait on the cap decision. Plan files are under `D:\Temp\arx-ratchet-g3\`.
+- G4 is partly met: 7 of 17 Phase 1 metrics are measured.
+
+**Probation.** #428: revert if the first 10 full-cache attempt-1 main pushes give wall p50 of 706 s or more, p90 above 1309 s, or Windows compile p50 of 300 s or more. Readings so far: the cold merge run (excluded), then run `46254226418` at 703 s wall and a 240 s compile proxy (1 of 10).
+
+**Open.**
+- #435: Lane A console password Ctrl+C fix, last builder attempt.
+- #437: Lane E mutation baseline, 86.96 % on `vm/policy.rs`. The builder is at 3/3 and the last review failed on unbounded exit codes. It waits on a fresh-builder approval or parking.
+- #439: Lane C macOS dependency cache, in review.
+- Lane A iteration 3 (P3-4 lease lock) is building.
+
+**Process changes.**
+- Builders put their experiment line in the PR description. The coordinator appends lines to `metrics/experiments.jsonl` in batched docs-only PRs.
+- Disk: finished task targets were reclaimed on 2026-11-29. D: free went from 1,114 GB to 1,608 GB.
+
+**Per-task provider, effort and outcome.**
+
+| Task | Builder | Reviewer | Outcome |
+|---|---|---|---|
+| Plan docs #427 | coordinator | Grok 4.7 high (FAIL, then PASS) | merged |
+| Scoreboard #429 | Sol 6.2 high | Opus 5.5 high PASS | merged |
+| Ratchet hardening #432 | Sol 6.2 high | Opus 5.5 high PASS | merged |
+| Windows cache #428 | Sol 6.2 high | Opus 5.5 high PASS | merged, on probation |
+| macOS test-build reuse #438 | Sol 6.2 high | none | closed, keep rule missed |
+| macOS cache #439 | Sol 6.2 high | Opus 5.5 high | in review |
+| Anchor guard #431 | Luna (clamp rejected), Luna stall, then Grok 4.7 | Sol 6.2 high (FAIL, then PASS) | merged, diagnostics only |
+| Flake inventory | Muse Spark 1.3 (quota) then Grok 4.7 | none | delivered |
+| Flake sweep #434 | Grok 4.7 | Sol 6.2 high (FAIL, then PASS) | merged, C13 only |
+| strict_client flake #436 | Sol (provider content block) then Opus 5.5 high, plus Grok lint | Sol 6.2 high PASS, delta PASS | merged |
+| Restore verifier #430 | Sol 6.2 high (3/3), fresh Opus diagnosis, then new Opus builder | Opus FAIL, then Sol PASS | merged |
+| Health page #433 | Opus 5.5 high (2 builders) | Sol 6.2 high (3 FAIL) | parked |
+| Mutation baseline #437 | Opus 5.5 high (3/3) | Sol 6.2 high (3 FAIL) | waiting on approval |
+| ConPTY Ctrl+C #435 | Opus 5.5 high | Sol 6.2 high FAIL | final fix round |
+| Owner scan P3-5 | Sol 6.2 high | none | not a bug, moved to m4-acceptance |
+| Phase 0 packets | Gemini 4 Neon high | Sol 6.2 high (2 FAIL) | paused for owner decision |
+| G3 readiness plan | Sol 6.2 high | none | delivered |
+
 ## Current state (2026-11-29)
 
 - **Main and last merges.** Last merged PR is **#425** at `ec8111cd` (single mount-manager lookup in legacy `capacity::still_bound`, advisory E1a ancestor revalidation, and the enqueue-recovery comment). Main push CI `46206310737` on that commit completed with conclusion success on attempt 1. All nine jobs succeeded (`rust`, `ui`, and `verify` on Ubuntu, Windows, and macOS). The Actions window is `2026-11-29T00:25:27Z` to `2026-11-29T00:37:29Z`. The squash has no `ci-time-budget` status, so this reading does not state charged seconds. Native qualification, mount-manager rebinding, and the live Windows enqueue path stay **unverified on real hardware**. The batch is **Since #416** below. Docs batch 19 is on main as `2c00d682` (#417). The previous batch's header left last merged PR as **#416** at `a6e7205c` and left main push CI `46189154722` in progress. This reading finds that run completed with conclusion success on attempt 1. `ci-time-budget` status `60121406290` on later head `9bfc7ef6` records wall 1170 s, charged 1166 s, over the advisory 900 s. Root-only paths and real Linux systemd activation stay **unverified on real hardware**. The prior merge in that snapshot is **#415** at `626ac162` (M4 stage helpers for the local-user description limit, group SID binding, and medium-integrity DACL writes). Main push CI `46187855292` on that commit succeeded on attempt 1 (9/9 jobs, 624 s wall / 619 s charged, `ci-time-budget` status `60120462871`). Live M4 owner-host acceptance (run sheet Steps 3–5), live M5, the live static VM on the owner host, and the live Cloudflare tunnel are **accepted as deferred (owner 2026-11-28)** ([ADR 0079](adr/0079-defer-m4-owner-host-acceptance.md)) and are not v1 blockers. Steps 1 and 2 of the owner run sheet passed on real hardware on 2026-11-28. Those deferred paths stay **unverified on real hardware**. The prior merge is **#413** at `f5cb2c86` (docs batch 18). Main push CI `46052851609` on that commit succeeded on attempt 1 (1201 s wall / 1196 s charged, over the advisory 900 s). Before that, **#412** at `1258a46e` (post-B2 Static Compose route-config polish) has main push CI `46049673627`, which succeeded on attempt 1 (740 s wall / 736 s charged, budget satisfied). Since #410 left that run as in progress. This header does not rewrite that sentence. The prior merge in that batch is **#411** at `424e5cdb` (standalone Cloudflare DPAPI credential-sealing helper). Main push CI `46046837043` on that commit succeeded on attempt 1 (1201 s wall / 1195 s charged, over the advisory 900 s). That batch is **Since #413** below. Docs batch 18 is on main as `f5cb2c86` (#413). Docs batch 17 is on main as `7ed970ea` (#410). Main push CI `46044832898` on that commit succeeded on attempt 1. The previous batch recorded **#409** at `83fe67b2` (Static Compose Part B2i, ADR 0078). Main push CI `46039587653` on that commit succeeded on attempt 1 (800 s wall / 796 s charged, budget satisfied). That batch's prior merge is **#408** at `d6184327` (Static Compose Part B2h, ADR 0077). That batch is **Since #404** below. Docs batch 16 is on main as `e7123c3d` (#404). The previous batch recorded **#400** at `a4ea21cf` (Linux cluster host-onboarding CLI) as its last merged PR. Main push CI `46006118471` on that commit succeeded on attempt 1 (9 CI jobs: rust, ui, and verify on Ubuntu, Windows, and macOS). That batch's prior merge is **#401** at `8f0fcef4` (Static Compose Part B2c). That batch is **Since #391** below. **Since #389** is the snapshot at **#390** `7b7a44af`. Docs batch 15 is on main as `4eb24e29` (#391). **Since #382** is the snapshot at **#388** `1d1a046b`. Docs batch 14 is on main as `67f56261` (#389). **Since #374** is the snapshot at **#381** `0408cbf0`. Docs batch 13 is on main as `78021b1b` (#382). **Since #366** is the snapshot at **#368** `47997a13`. Docs batch 12 is on main as `0b57abf6` (#374). **Since #354** is the snapshot whose merge table ends at **#344** `0e1a16cd`. Its coordinator notes closed with **#361** at `a41d4890`, and #344 landed after those notes. Docs batch 11 is on main as `a3897e1c` (#366). **Since #347** is the snapshot at **#353** `575e8a21`. Docs batch 10 is on main as `ec6af37f` (#354). **Since #340** is the snapshot at **#346** `afbd10de`. Docs batch 9 is on main as `4938e525` (#347). **Since #336** is the snapshot at **#338** `36adf6ac`. Docs batch 8 is on main as `c010a59b` (#340); GitHub records that PR closed. **Since #322** is the snapshot at **#334** `58e64d89`. **Since #315** is the snapshot at **#321** `44d10191`. **Since #305** is the snapshot at **#307** `9fa26b98`. The batch before that ended at **#303** `ae2df911` (Docker E2a) and **#302** `ba71d096` (M4 7b1).
