@@ -6,6 +6,8 @@ from decimal import Decimal
 import json
 import math
 from pathlib import Path
+import re
+import stat
 import subprocess
 import sys
 
@@ -74,7 +76,7 @@ def static_metrics(root, revision):
 def snapshot(root, revision, as_of):
     values, ci_details = collect_ci(revision, as_of)
     rows = static_metrics(root, revision)
-    rows.update({name: metric(CI[name], value, revision, details=ci_details)
+    rows.update({name: metric(CI[name], value, revision, details=ci_details[name])
                  for name, value in values.items()})
     rows.update({name: metric((unit, direction, None, source), reason=reason)
                  for name, (unit, direction, source, reason) in UNMEASURED.items()})
@@ -126,14 +128,35 @@ def fitness(reference, observations):
 
 
 def load_snapshot(path):
+    path = path.absolute()
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()
+        if stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("Scoreboard path is a link or reparse point")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Scoreboard must be a regular file")
     with path.open("rb") as source:
         data = source.read(65537)
     if len(data) > 65536:
         raise ValueError("Scoreboard JSON exceeds the 64 KiB read limit")
     document = json.loads(data)
-    if document["schema_version"] != SCHEMA_VERSION:
+    if (not isinstance(document, dict) or type(document.get("schema_version")) is not int
+            or document["schema_version"] != SCHEMA_VERSION):
         raise ValueError("Unsupported scoreboard schema version")
-    return document["metrics"]
+    rows = document.get("metrics")
+    if not isinstance(rows, dict) or not all(isinstance(row, dict) for row in rows.values()):
+        raise ValueError("Scoreboard metrics must be objects keyed by metric ID")
+    return rows
+
+
+def verify_snapshot_revision(rows, revision):
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("Expected a full Git commit SHA for the base snapshot")
+    for name in GUARDED:
+        if rows.get(name, {}).get("measured_at_commit") != revision:
+            raise ValueError(f"Base snapshot metric {name} does not match {revision}")
 
 
 def main():
@@ -141,8 +164,12 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     collect = commands.add_parser("collect", help="print a full baseline snapshot for this main checkout")
     collect.add_argument("--as-of", type=timestamp, help="UTC cutoff for GitHub Actions data")
-    check = commands.add_parser("check", help="compare the checkout with a baseline file")
-    check.add_argument("--baseline", type=Path, default=ROOT / "metrics/baseline.json")
+    static = commands.add_parser("collect-static", help="print the four guarded metrics for a checkout")
+    static.add_argument("--root", type=Path, default=ROOT)
+    check = commands.add_parser("check", help="compare a checkout with a snapshot")
+    check.add_argument("--root", type=Path, default=ROOT)
+    check.add_argument("--baseline", type=Path)
+    check.add_argument("--base-sha", help="require the guarded rows to come from this commit")
     score = commands.add_parser("fitness", help="score a snapshot against a fixed reference")
     score.add_argument("reference", type=Path)
     score.add_argument("observation", type=Path)
@@ -151,16 +178,25 @@ def main():
         print(fitness(load_snapshot(args.reference), load_snapshot(args.observation)))
         return 0
 
-    revision = command(ROOT, ["git", "rev-parse", "HEAD"]).decode().strip()
-    if command(ROOT, ["git", "status", "--porcelain", "--untracked-files=no"]):
+    root = getattr(args, "root", ROOT).resolve(strict=True)
+    revision = command(root, ["git", "rev-parse", "HEAD"]).decode().strip()
+    if command(root, ["git", "status", "--porcelain", "--untracked-files=no"]):
         raise ValueError("Tracked files must match HEAD for a source measurement")
     if args.action == "collect":
         as_of = args.as_of or datetime.now(timezone.utc).replace(microsecond=0)
-        print(json.dumps(snapshot(ROOT, revision, as_of), indent=2))
+        print(json.dumps(snapshot(root, revision, as_of), indent=2))
+        return 0
+    if args.action == "collect-static":
+        print(json.dumps({
+            "schema_version": SCHEMA_VERSION,
+            "metrics": static_metrics(root, revision),
+        }, indent=2))
         return 0
 
-    reference = load_snapshot(args.baseline)
-    observed = static_metrics(ROOT, revision)
+    reference = load_snapshot(args.baseline or root / "metrics/baseline.json")
+    if args.base_sha:
+        verify_snapshot_revision(reference, args.base_sha)
+    observed = static_metrics(root, revision)
     regressions = compare(reference, observed)
     for name, row in observed.items():
         base = reference[name]
