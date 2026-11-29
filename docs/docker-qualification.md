@@ -84,11 +84,11 @@ Leave existing VMs, their hypervisor settings and the old Lab Manager untouched.
 Use the D: scratch environment from [dev-scratch.md](dev-scratch.md) in both
 consoles. From non-elevated PowerShell, set `$preflight` to the full path of
 the checked-in `tools/qemu/e1a-bundle-preflight.ps1` in the reviewed checkout.
-Run the read-only check against the candidate. The output uses sorted tree
-node numbers, the root/data/payload role and the exact failing ACE index,
-type, flags and mask. Trustees are reported by role. Exit 0 means the ACL
-shape passed, 1 means a violation and 2 means the tree could not be inspected
-safely.
+Keep the candidate tree quiescent throughout the advisory read-only preflight.
+The output uses sorted tree node numbers, the root/data/payload role and the
+exact failing ACE index, type, flags and mask. Trustees are reported by role.
+Exit 0 means the ACL shape passed, 1 means a violation and 2 means the tree
+could not be inspected safely.
 
 ```powershell
 $preflight = (Resolve-Path -LiteralPath 'tools/qemu/e1a-bundle-preflight.ps1').Path
@@ -99,8 +99,8 @@ $LASTEXITCODE
 
 The check requires Administrators ownership and a protected DACL with one
 explicit allow each for Administrators and SYSTEM with FullControl and the
-owner login with ReadAndExecute. Use it for preparation. The qualifier still
-requires held identity, contents and custody checks at use.
+owner login with ReadAndExecute. arxd's held inventory check remains
+authoritative for identity, contents and custody at use.
 
 **Owner admin step.** Open an elevated PowerShell under the same owner's
 login. Close processes using the source bundle and keep both trees quiescent

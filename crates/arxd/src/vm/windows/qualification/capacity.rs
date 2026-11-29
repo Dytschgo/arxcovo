@@ -277,10 +277,11 @@ pub(super) fn walk(
 /// Checked after enrollment and capacity observations that derive GUID-form
 /// query paths from `volume.guid`: a rebinding during them closes the run.
 pub(super) fn still_bound(names: &impl VolumeNames, volume: &AnchoredVolume) -> bool {
-    names
-        .drive_guid(&volume.drive)
-        .is_some_and(|guid| guid.eq_ignore_ascii_case(&volume.guid))
-        && check_still_bound(names, volume).is_ok()
+    names.drive_guid(&volume.drive).is_some_and(|guid| {
+        guid_spelling(&guid)
+            && guid.eq_ignore_ascii_case(&volume.guid)
+            && check_root_identity(names, &guid, volume).is_ok()
+    })
 }
 
 /// Typed volume-binding check for the selection epoch. Windows may return a
@@ -300,9 +301,15 @@ pub(super) fn check_still_bound(
         .ok_or_else(|| {
             CustodyCheckError::Unavailable(io::Error::other("volume GUID unavailable"))
         })?;
-    let identity = names
-        .root_identity(&guid)
-        .map_err(CustodyCheckError::from)?;
+    check_root_identity(names, &guid, volume)
+}
+
+fn check_root_identity(
+    names: &impl VolumeNames,
+    guid: &str,
+    volume: &AnchoredVolume,
+) -> Result<(), CustodyCheckError> {
+    let identity = names.root_identity(guid).map_err(CustodyCheckError::from)?;
     if identity != volume.identity {
         return Err(CustodyCheckError::Mismatch);
     }
@@ -673,6 +680,72 @@ mod tests {
     }
 
     const OTHER: &str = r"\\?\Volume{00000000-0000-0000-0000-000000000001}\";
+
+    #[test]
+    fn legacy_binding_checks_the_root_of_its_only_drive_lookup() {
+        struct ObservedNames {
+            guid: Option<&'static str>,
+            identity: Option<FileIdentity>,
+            drive_calls: Cell<u32>,
+            root_called: Cell<bool>,
+        }
+
+        impl VolumeNames for ObservedNames {
+            fn drive_guid(&self, drive: &str) -> Option<String> {
+                assert_eq!(drive, r"X:\");
+                self.drive_calls.set(self.drive_calls.get() + 1);
+                self.guid.map(str::to_owned)
+            }
+
+            fn final_guid_path(&self, _: &File) -> Option<String> {
+                unreachable!("the binding check does not query a held path")
+            }
+
+            fn root_identity(&self, guid: &str) -> Result<FileIdentity, FileIdentityError> {
+                assert_eq!(Some(guid), self.guid);
+                assert!(!self.root_called.replace(true));
+                self.identity
+                    .ok_or_else(|| FileIdentityError::Io(io::Error::other("root unavailable")))
+            }
+        }
+
+        let identity = FileIdentity {
+            volume: 42,
+            file: [0; 16],
+        };
+        let volume = AnchoredVolume {
+            drive: r"X:\".to_owned(),
+            guid: r"\\?\Volume{0123abcd-4567-89ab-cdef-0123456789ab}\".to_owned(),
+            guid_bytes: [0; 16],
+            root: tempfile::tempfile().unwrap(),
+            identity,
+        };
+        let observed_guid = r"\\?\Volume{0123ABCD-4567-89AB-CDEF-0123456789AB}\";
+        let malformed_guid = r"\\?\volume{0123abcd-4567-89ab-cdef-0123456789ab}\";
+        let changed = FileIdentity {
+            file: [1; 16],
+            ..identity
+        };
+
+        for (guid, identity, reads_root, bound) in [
+            (Some(observed_guid), Some(identity), true, true),
+            (Some(observed_guid), Some(changed), true, false),
+            (Some(observed_guid), None, true, false),
+            (Some(OTHER), Some(identity), false, false),
+            (Some(malformed_guid), Some(identity), false, false),
+            (None, Some(identity), false, false),
+        ] {
+            let names = ObservedNames {
+                guid,
+                identity,
+                drive_calls: Cell::new(0),
+                root_called: Cell::new(false),
+            };
+            assert_eq!(still_bound(&names, &volume), bound);
+            assert_eq!(names.drive_calls.get(), 1);
+            assert_eq!(names.root_called.get(), reads_root);
+        }
+    }
 
     /// Real names, except where a test injects a rebinding.
     #[derive(Default)]
