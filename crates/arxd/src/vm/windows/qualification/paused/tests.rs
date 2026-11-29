@@ -2077,11 +2077,22 @@ fn accounting_checks_both_free_bounds_cap_and_outstanding_charges() {
         Err(DISK)
     );
     sample.outstanding_outer_bytes = 0;
+    sample.limits.outer_caller_free_bytes = OUTER_FLOOR + PEAK.outer_bytes;
+    sample.limits.outer_total_free_bytes = OUTER_FLOOR + PEAK.outer_bytes;
+    assert_eq!(
+        sample.check_disk(PEAK.inner_bytes, PEAK.outer_bytes),
+        Ok(())
+    );
+    assert_eq!(
+        sample.check_disk(PEAK.inner_bytes, PEAK.outer_bytes + 1),
+        Err(DISK)
+    );
     sample.limits.outer_total_free_bytes = OUTER_FLOOR;
     assert_eq!(
         sample.check_disk(PEAK.inner_bytes, PEAK.outer_bytes),
         Err(DISK)
     );
+    sample.limits.outer_caller_free_bytes = 60 * GIB;
     sample.limits.outer_total_free_bytes = 60 * GIB;
     sample.limits.disk_budget_bytes = 98 * GIB;
     assert_eq!(

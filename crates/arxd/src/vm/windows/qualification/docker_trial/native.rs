@@ -77,6 +77,7 @@ fn reserves(
     let held = &m4.held;
     let scope = held.scope.as_ref().ok_or(REFUSED)?;
     scope.validate_live()?;
+    scope.verify_backings(&held.backing)?;
     inventory::binding(root)?;
     if !sink::held_private(&root.leaf, held.token.account.0) {
         return Err(REFUSED);

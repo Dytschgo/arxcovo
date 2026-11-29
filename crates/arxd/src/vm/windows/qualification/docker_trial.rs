@@ -6,7 +6,7 @@ use crate::vm::{
     paths::Artifact,
     qemu_args::BootRecipe,
     qualification_record::{
-        COLLECTOR, CONTRACT, Class, Diagnostic, DockerDependencies, Hash, Instant2, MAX_TRIAL_MS,
+        COLLECTOR, Class, Diagnostic, DockerDependencies, Hash, Instant2, MAX_TRIAL_MS,
         Observation, Origin, Record, RunError, Stage, StageResult, canonical, clocks_agree, digest,
         produce_bundle, stages,
     },
@@ -974,7 +974,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
             late |= !in_time(self.cancel, issued, cutoff, finished);
             passed &= result.passes(stage, Origin::Native) && !late;
             let row = Record {
-                contract: CONTRACT,
+                contract: binding.aggregate_backing_cap_bytes.contract(),
                 collector: COLLECTOR,
                 origin: Origin::Native,
                 binding,
