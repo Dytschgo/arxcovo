@@ -1,8 +1,10 @@
-//! Public-only egress for an installed static boot (ADR 0064, design §2).
+//! Egress for an installed static boot (ADR 0064, design §2; ADR 0087).
 //!
 //! The patched QEMU/libslirp backend enforces the policy outside the guest.
 //! This module owns the Rust side of that fence: the strict policy v1
-//! artifact (the E1a backend contract), its read-only custody, the reference
+//! artifact (the E1a backend contract, always public-only), the v2 artifact
+//! that adds the per-VM [`EgressMode`] and at most one enrolled host port
+//! (ADR 0087), its read-only custody, the reference
 //! deny matcher that mirrors the backend's pre- and post-translation checks,
 //! the enrolled-uplink route check, the separately pinned patched-binary
 //! manifest and the admission gate. Admission success grants nothing by
@@ -24,8 +26,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The only policy version this build accepts.
+/// The E1a policy version: public-only, no host port.
 pub const POLICY_VERSION: u32 = 1;
+/// The ADR 0087 policy version: an explicit [`EgressMode`] and an optional
+/// enrolled host port. No reviewed backend implements it yet, so admission
+/// and qualification refuse it with [`EgressRefusal::PolicyUnsupported`].
+pub const POLICY_VERSION_MODES: u32 = 2;
 /// Upper bound of the policy artifact, checked before parsing.
 pub const MAX_POLICY_BYTES: u64 = 32 * 1024;
 /// Upper bound of `deny=` lines in the policy.
@@ -145,6 +151,13 @@ pub fn parse_ipv4(text: &str) -> Option<Ipv4Addr> {
 /// dropped before translation, including the 10.0.2.2 gateway and 10.0.2.3
 /// DNS aliases that slirp would otherwise map to the Windows host.
 pub const SYNTHETIC_SUBNET: Ipv4Cidr = Ipv4Cidr::frozen(10, 0, 2, 0, 24);
+/// slirp's host alias. Without an enrolled host port every guest flow to it
+/// is dropped before translation. With one, only TCP to that exact port is
+/// admitted, and only when slirp translates it to host IPv4 loopback.
+pub const HOST_ALIAS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+/// The lowest enrollable host port. Privileged ports are never enrolled.
+pub const HOST_PORT_FIRST: u16 = 1024;
+
 /// The fixed guest origin that the single loopback forward targets.
 pub const GUEST_ORIGIN: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 15), 443);
 
@@ -169,6 +182,148 @@ pub const FROZEN_DENY: [Ipv4Cidr; 16] = [
     Ipv4Cidr::frozen(240, 0, 0, 0, 4),        // reserved
     Ipv4Cidr::frozen(255, 255, 255, 255, 32), // limited broadcast
 ];
+
+/// The host-only special-purpose deny table of an [`EgressMode::Open`]
+/// policy (ADR 0087). Private, CGNAT and other site ranges are reachable, so
+/// the host's own addresses must come from the enrolled `deny=` inventory and
+/// the backend's runtime interface capture. Loopback, "this network",
+/// link-local (host-internal adapters), multicast, reserved and broadcast stay
+/// denied.
+pub const OPEN_FROZEN_DENY: [Ipv4Cidr; 6] = [
+    Ipv4Cidr::frozen(0, 0, 0, 0, 8),          // "this network"
+    Ipv4Cidr::frozen(127, 0, 0, 0, 8),        // loopback
+    Ipv4Cidr::frozen(169, 254, 0, 0, 16),     // link-local
+    Ipv4Cidr::frozen(224, 0, 0, 0, 4),        // multicast
+    Ipv4Cidr::frozen(240, 0, 0, 0, 4),        // reserved
+    Ipv4Cidr::frozen(255, 255, 255, 255, 32), // limited broadcast
+];
+
+/// The egress mode a policy artifact enforces (ADR 0087). Which mode a VM
+/// boots with is the VM's own [`VmEgress`] selection; TEST VMs never use
+/// this module and keep the restricted stock network.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum EgressMode {
+    /// Public internet and the site LAN. The Windows host stays denied:
+    /// loopback, the slirp aliases and every host address, except the one
+    /// enrolled host port through [`HOST_ALIAS`].
+    Open,
+    /// ADR 0064: the public internet only.
+    PublicOnly,
+}
+
+impl EgressMode {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "open" => Some(Self::Open),
+            "public_only" => Some(Self::PublicOnly),
+            _ => None,
+        }
+    }
+
+    /// The compiled table that applies before the enrolled inventory.
+    #[must_use]
+    pub fn frozen_deny(self) -> &'static [Ipv4Cidr] {
+        match self {
+            Self::Open => &OPEN_FROZEN_DENY,
+            Self::PublicOnly => &FROZEN_DENY,
+        }
+    }
+}
+
+/// One owner static VM's egress selection (ADR 0087), enrolled by VM ID in
+/// the service config's `static_compose.egress` list. An unlisted VM takes
+/// its recipe's default ([`EgressSelection::bind`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmEgress {
+    /// [`EgressMode::Open`]: the internet and the site LAN, host denied.
+    Open,
+    /// [`EgressMode::PublicOnly`]: the ADR 0064 lockdown.
+    PublicOnly,
+    /// No egress: the stock restricted user network (`restrict=on`).
+    Restricted,
+}
+
+/// The network a static recipe's qualified boot can run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecipeNetwork {
+    /// The Web recipe: the stock QEMU build and the restricted user network.
+    /// It cannot enforce an egress policy.
+    Restricted,
+    /// The Compose recipe: the patched backend enforcing a held policy.
+    Policy,
+}
+
+/// The network bound to one static VM's boot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BoundEgress {
+    Restricted,
+    /// A held, qualified policy of exactly this mode.
+    Policy(EgressMode),
+}
+
+/// The owner's per-VM egress selections (ADR 0087). Each VM binds its own
+/// mode at installed-static start, so one VM's lockdown never changes the
+/// network of another.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(transparent)]
+pub struct EgressSelection(Vec<VmEgressEntry>);
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VmEgressEntry {
+    #[serde(rename = "vm_id", deserialize_with = "super::compose::enrolled_vm_id")]
+    vm: super::Id,
+    mode: VmEgress,
+}
+
+impl EgressSelection {
+    /// At most one entry per VM.
+    ///
+    /// # Errors
+    ///
+    /// [`EgressRefusal::SelectionMalformed`] when a VM is listed twice.
+    pub fn validate(&self) -> Result<(), EgressRefusal> {
+        let mut seen = std::collections::HashSet::new();
+        if self.0.iter().all(|entry| seen.insert(entry.vm)) {
+            Ok(())
+        } else {
+            Err(EgressRefusal::SelectionMalformed)
+        }
+    }
+
+    #[must_use]
+    pub fn selected(&self, vm: super::Id) -> Option<VmEgress> {
+        self.0
+            .iter()
+            .find(|entry| entry.vm == vm)
+            .map(|entry| entry.mode)
+    }
+
+    /// Binds one VM's selection to what its recipe's qualified boot can
+    /// run. An unlisted Compose VM is open (the owner default); an unlisted
+    /// Web VM keeps its restricted network. A selection the recipe cannot
+    /// honour is refused, never silently replaced.
+    ///
+    /// # Errors
+    ///
+    /// [`EgressRefusal::RecipeEgress`] when the recipe cannot run the
+    /// selected network.
+    pub fn bind(&self, vm: super::Id, recipe: RecipeNetwork) -> Result<BoundEgress, EgressRefusal> {
+        use VmEgress::{Open, PublicOnly, Restricted};
+        match (recipe, self.selected(vm)) {
+            (RecipeNetwork::Policy, None | Some(Open)) => Ok(BoundEgress::Policy(EgressMode::Open)),
+            (RecipeNetwork::Policy, Some(PublicOnly)) => {
+                Ok(BoundEgress::Policy(EgressMode::PublicOnly))
+            }
+            (RecipeNetwork::Restricted, None | Some(Restricted)) => Ok(BoundEgress::Restricted),
+            (RecipeNetwork::Policy, Some(Restricted))
+            | (RecipeNetwork::Restricted, Some(Open | PublicOnly)) => {
+                Err(EgressRefusal::RecipeEgress)
+            }
+        }
+    }
+}
 
 /// The enrolled stable IPv4 uplink (design §2 step 3).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -206,18 +361,33 @@ pub enum EgressRefusal {
     Unenrolled,
     /// The anchored path, privacy, link or identity checks failed.
     PolicyCustody,
-    /// A first line other than `version=1`.
+    /// A first line other than `version=1` or `version=2`.
     PolicyVersion,
-    /// Not the exact v1 line grammar: encoding, order, field, CIDR, address,
-    /// duplicate, bounds or final LF.
+    /// Not the exact line grammar of the artifact's version: encoding,
+    /// order, field, mode, port, CIDR, address, duplicate, bounds or final
+    /// LF.
     PolicyMalformed,
     /// The enrolled uplink source or gateway is outside the deny union.
     PolicyIncomplete,
     /// The in-file digest does not match the preceding bytes.
     PolicyFingerprint,
-    /// The held policy differs from the profile's enrolled pin or from the
-    /// exact path, identity or pin the plan names.
+    /// The held policy differs from the profile's enrolled pin, from the
+    /// VM's bound mode, or from the exact path, identity or pin the plan
+    /// names.
     PolicyMismatch,
+    /// The qualified build does not implement the held policy's version
+    /// (ADR 0087: no reviewed build implements v2 yet).
+    PolicyUnsupported,
+    /// No held, qualified policy enforces the mode the VM selected. The VM
+    /// is refused; it never falls back to another mode.
+    ModeUnqualified,
+    /// The VM's selection names a network its recipe cannot run.
+    RecipeEgress,
+    /// The per-VM selection list names a VM twice.
+    SelectionMalformed,
+    /// A production boot of a policy that enrolls a host port, before arxd
+    /// can verify and hold the registry listener on it (ADR 0087 PR 4).
+    HostPortUnheld,
     RouteUnknown,
     RouteMismatch,
     BinaryMissing,
@@ -274,9 +444,13 @@ pub struct GuestFlow {
     pub destination: SocketAddrV4,
 }
 
-/// A parsed, validated, fingerprint-checked policy.
+/// A parsed, validated, fingerprint-checked policy. A v1 artifact is always
+/// [`EgressMode::PublicOnly`] without a host port.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicEgressPolicy {
+    version: u32,
+    mode: EgressMode,
+    host_port: Option<u16>,
     uplink: Uplink,
     deny: Vec<Ipv4Cidr>,
     fingerprint: [u8; 32],
@@ -295,12 +469,20 @@ fn nonzero_decimal<T: std::str::FromStr>(text: &str) -> Option<T> {
     text.parse().ok()
 }
 
+/// An enrollable host port: unprivileged and never one of the static origin
+/// forward listeners, which would loop a guest back into a forward.
+#[must_use]
+pub fn host_port_enrollable(port: u16) -> bool {
+    use super::static_web::{ORIGIN_PORT_FIRST, ORIGIN_PORT_LAST};
+    port >= HOST_PORT_FIRST && !(ORIGIN_PORT_FIRST..=ORIGIN_PORT_LAST).contains(&port)
+}
+
 const FINGERPRINT_LINE: usize = "fingerprint=".len() + 64 + 1;
 
 impl PublicEgressPolicy {
-    /// Parse a policy v1 artifact, the E1a backend contract: ASCII, LF line
-    /// endings and a final LF, at most 32 KiB, no spaces or blank lines, and
-    /// the fields in this order:
+    /// Parse a policy artifact: ASCII, LF line endings and a final LF, at
+    /// most 32 KiB, no spaces or blank lines, and the fields in this order.
+    /// Version 1 is the E1a backend contract:
     ///
     /// ```text
     /// version=1
@@ -312,9 +494,14 @@ impl PublicEgressPolicy {
     /// fingerprint=<lowercase SHA-256 of every preceding byte>
     /// ```
     ///
-    /// The compiled special-purpose table and the synthetic subnet apply in
-    /// addition to the `deny=` lines. The in-file digest checks integrity
-    /// only; the supervisor authenticates the whole file by its pin.
+    /// Version 2 (ADR 0087) adds a `mode=open|public_only` line after the
+    /// version and an optional `host_port=<canonical decimal>` line after the
+    /// gateway. The port is at least 1024 and outside the static origin
+    /// forward range.
+    ///
+    /// The mode's compiled special-purpose table and the synthetic subnet
+    /// apply in addition to the `deny=` lines. The in-file digest checks
+    /// integrity only; the supervisor authenticates the whole file by its pin.
     pub fn parse(bytes: &[u8]) -> Result<Self, EgressRefusal> {
         use EgressRefusal::{PolicyFingerprint, PolicyMalformed, PolicyVersion};
         if bytes.is_empty() || bytes.len() as u64 > MAX_POLICY_BYTES {
@@ -332,9 +519,18 @@ impl PublicEgressPolicy {
                 .next()
                 .and_then(|line| line.strip_prefix(name)?.strip_prefix('='))
         };
-        if field("version") != Some("1") {
-            return Err(PolicyVersion);
-        }
+        let version = match field("version") {
+            Some("1") => POLICY_VERSION,
+            Some("2") => POLICY_VERSION_MODES,
+            _ => return Err(PolicyVersion),
+        };
+        let mode = if version == POLICY_VERSION {
+            EgressMode::PublicOnly
+        } else {
+            field("mode")
+                .and_then(EgressMode::parse)
+                .ok_or(PolicyMalformed)?
+        };
         let uplink = Uplink {
             interface_index: field("interface_index")
                 .and_then(nonzero_decimal)
@@ -351,9 +547,9 @@ impl PublicEgressPolicy {
                 .filter(|address| !address.is_unspecified())
                 .ok_or(PolicyMalformed)?,
         };
+        let (host_port, mut line) = Self::host_port_line(version, &mut lines)?;
         let mut deny = Vec::new();
         let digest = loop {
-            let line = lines.next().ok_or(PolicyMalformed)?;
             let Some(value) = line.strip_prefix("deny=") else {
                 break line.strip_prefix("fingerprint=").ok_or(PolicyMalformed)?;
             };
@@ -364,6 +560,7 @@ impl PublicEgressPolicy {
                 return Err(PolicyMalformed);
             }
             deny.push(entry);
+            line = lines.next().ok_or(PolicyMalformed)?;
         };
         if lines.next().is_some()
             || digest.len() != 64
@@ -381,6 +578,9 @@ impl PublicEgressPolicy {
             return Err(PolicyFingerprint);
         }
         let policy = Self {
+            version,
+            mode,
+            host_port,
             uplink,
             deny,
             fingerprint,
@@ -389,14 +589,36 @@ impl PublicEgressPolicy {
         Ok(policy)
     }
 
+    /// The optional v2 `host_port=` line after the gateway, and the line
+    /// that follows the host-port field or takes its place.
+    fn host_port_line<'a>(
+        version: u32,
+        lines: &mut impl Iterator<Item = &'a str>,
+    ) -> Result<(Option<u16>, &'a str), EgressRefusal> {
+        let line = lines.next().ok_or(EgressRefusal::PolicyMalformed)?;
+        let Some(value) = line
+            .strip_prefix("host_port=")
+            .filter(|_| version == POLICY_VERSION_MODES)
+        else {
+            return Ok((None, line));
+        };
+        let port = nonzero_decimal::<u16>(value)
+            .filter(|port| host_port_enrollable(*port))
+            .ok_or(EgressRefusal::PolicyMalformed)?;
+        let next = lines.next().ok_or(EgressRefusal::PolicyMalformed)?;
+        Ok((Some(port), next))
+    }
+
     /// Admission is stricter than the backend, which also captures interface
-    /// addresses at runtime: the enrolled source and gateway must already be
-    /// in the deny union, so the uplink's own host and router are refused.
+    /// addresses at runtime: the enrolled source must already be in the deny
+    /// union, so the uplink's own host is refused. A public-only policy also
+    /// denies the router; an open policy leaves the site LAN, router
+    /// included, reachable (ADR 0087).
     fn check_complete(&self) -> Result<(), EgressRefusal> {
         let uplink = self.uplink;
         if uplink.source == uplink.gateway
             || !self.denies(uplink.source)
-            || !self.denies(uplink.gateway)
+            || (self.mode == EgressMode::PublicOnly && !self.denies(uplink.gateway))
         {
             return Err(EgressRefusal::PolicyIncomplete);
         }
@@ -405,6 +627,23 @@ impl PublicEgressPolicy {
 
     pub fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
+    }
+
+    /// The artifact version: [`POLICY_VERSION`] or [`POLICY_VERSION_MODES`].
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    #[must_use]
+    pub fn mode(&self) -> EgressMode {
+        self.mode
+    }
+
+    /// The one enrolled host TCP port reachable through [`HOST_ALIAS`].
+    #[must_use]
+    pub fn host_port(&self) -> Option<u16> {
+        self.host_port
     }
 
     pub fn uplink(&self) -> Uplink {
@@ -416,10 +655,11 @@ impl PublicEgressPolicy {
         &self.deny
     }
 
-    /// The deny union for the boot: the compiled frozen table, the synthetic
-    /// subnet and the enrolled `deny=` inventory.
+    /// The deny union for the boot: the mode's compiled frozen table, the
+    /// synthetic subnet and the enrolled `deny=` inventory.
     pub fn denies(&self, address: Ipv4Addr) -> bool {
-        FROZEN_DENY
+        self.mode
+            .frozen_deny()
             .iter()
             .chain([&SYNTHETIC_SUBNET])
             .chain(&self.deny)
@@ -442,10 +682,28 @@ impl PublicEgressPolicy {
         Ok(())
     }
 
+    /// The per-flow route check of an open policy: the flow still leaves
+    /// through the enrolled uplink interface and source, but an on-link LAN
+    /// destination need not use the default route or the router.
+    fn verify_uplink(&self, route: Option<&RouteObservation>) -> Result<(), EgressRefusal> {
+        let route = route.ok_or(EgressRefusal::RouteUnknown)?;
+        let uplink = self.uplink;
+        if route.interface_index != uplink.interface_index
+            || route.interface_luid != uplink.interface_luid
+            || route.source != uplink.source
+        {
+            return Err(EgressRefusal::RouteMismatch);
+        }
+        Ok(())
+    }
+
     /// The reference matcher for one guest-initiated flow, mirroring the
-    /// backend: transport, synthetic subnet and deny union before
-    /// translation, the deny union again on the final socket destination,
-    /// then the route. `translate` is slirp's address translation.
+    /// backend: transport, the enrolled host port, synthetic subnet and deny
+    /// union before translation, the deny union again on the final socket
+    /// destination, then the route. `translate` is slirp's address
+    /// translation. The enrolled host port is the only flow that may reach
+    /// the host: TCP to [`HOST_ALIAS`] at exactly that port, translated to
+    /// host IPv4 loopback at the same port, with no route involved.
     pub fn admit_flow(
         &self,
         flow: GuestFlow,
@@ -459,6 +717,16 @@ impl PublicEgressPolicy {
             return Err(FlowRefusal::Port);
         }
         let before = *flow.destination.ip();
+        if before == HOST_ALIAS
+            && flow.transport == Transport::Tcp
+            && self.host_port == Some(flow.destination.port())
+        {
+            let after = translate(before).ok_or(FlowRefusal::Untranslatable)?;
+            if after != Ipv4Addr::LOCALHOST {
+                return Err(FlowRefusal::DeniedAfterTranslation);
+            }
+            return Ok(SocketAddrV4::new(after, flow.destination.port()));
+        }
         if SYNTHETIC_SUBNET.contains(before) {
             return Err(FlowRefusal::Synthetic);
         }
@@ -469,7 +737,11 @@ impl PublicEgressPolicy {
         if self.denies(after) {
             return Err(FlowRefusal::DeniedAfterTranslation);
         }
-        self.verify_route(route).map_err(|refusal| match refusal {
+        let route = match self.mode {
+            EgressMode::PublicOnly => self.verify_route(route),
+            EgressMode::Open => self.verify_uplink(route),
+        };
+        route.map_err(|refusal| match refusal {
             EgressRefusal::RouteUnknown => FlowRefusal::RouteUnknown,
             _ => FlowRefusal::RouteMismatch,
         })?;
@@ -528,6 +800,10 @@ pub struct ReviewedEgressBuild {
     pub qemu_img: ArtifactPin,
     pub firmware_code: ArtifactPin,
     pub firmware_vars: ArtifactPin,
+    /// The highest policy artifact version the reviewed backend implements.
+    /// It is a reviewed property of the pinned bytes, not an input, so it is
+    /// not part of the held dependency inventory.
+    pub max_policy_version: u32,
 }
 
 impl ReviewedEgressBuild {
@@ -591,15 +867,33 @@ pub const REVIEWED_EGRESS_BUILDS: &[ReviewedEgressBuild] = &[ReviewedEgressBuild
         size: 540_672,
         sha256: hex32("5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e"),
     },
+    // The E1a patch parses only `version=1`: public-only, no host port.
+    max_policy_version: POLICY_VERSION,
 }];
 
 /// Proof that a configured pin is a reviewed, qualified patched build.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct QualifiedEgressBinary(EgressBinaryPin);
+pub struct QualifiedEgressBinary {
+    pin: EgressBinaryPin,
+    max_policy_version: u32,
+}
 
 impl QualifiedEgressBinary {
     pub fn pin(self) -> EgressBinaryPin {
-        self.0
+        self.pin
+    }
+
+    /// Refuses a policy whose artifact version the reviewed backend does not
+    /// implement. A v2 policy (ADR 0087) needs a reviewed v2 backend.
+    ///
+    /// # Errors
+    ///
+    /// [`EgressRefusal::PolicyUnsupported`] for a newer policy version.
+    pub fn supports(self, policy: &PublicEgressPolicy) -> Result<(), EgressRefusal> {
+        if policy.version() > self.max_policy_version {
+            return Err(EgressRefusal::PolicyUnsupported);
+        }
+        Ok(())
     }
 }
 
@@ -622,14 +916,60 @@ impl EgressBinaryPin {
         }) {
             return Err(EgressRefusal::BinaryStock);
         }
-        if !reviewed
+        let build = reviewed
             .iter()
-            .any(|build| build.receipt == self.receipt && build.qemu == self.qemu)
-        {
-            return Err(EgressRefusal::BinaryUnqualified);
-        }
-        Ok(QualifiedEgressBinary(self))
+            .find(|build| build.receipt == self.receipt && build.qemu == self.qemu)
+            .ok_or(EgressRefusal::BinaryUnqualified)?;
+        Ok(QualifiedEgressBinary {
+            pin: self,
+            max_policy_version: build.max_policy_version,
+        })
     }
+}
+
+/// The input gate of the ADR 0064 Docker qualifier (ADR 0087). The qualified
+/// build must implement the policy version. The qualifier proves only the
+/// public-only matrix, so it also refuses an open or host-port policy even
+/// when a v2 build is pinned; the open-mode matrix and a qualification-owned
+/// host-port receiver land in PR 2b.
+///
+/// # Errors
+///
+/// [`EgressRefusal::PolicyUnsupported`] for a version the build does not
+/// implement, an open policy or an enrolled host port.
+pub fn public_only_qualification(
+    policy: &PublicEgressPolicy,
+    binary: QualifiedEgressBinary,
+) -> Result<(), EgressRefusal> {
+    binary.supports(policy)?;
+    if policy.mode() != EgressMode::PublicOnly || policy.host_port().is_some() {
+        return Err(EgressRefusal::PolicyUnsupported);
+    }
+    Ok(())
+}
+
+/// The production gate of one VM's boot (ADR 0087). The held, qualified
+/// policy must enforce exactly the mode bound to the VM, and a production
+/// boot never admits an enrolled host port until arxd verifies and holds the
+/// registry listener on `127.0.0.1:<port>`. That ownership check lands in
+/// PR 4; until then every host-port policy is refused here. Qualification
+/// may exercise the port earlier only with its own receiver.
+///
+/// # Errors
+///
+/// [`EgressRefusal::ModeUnqualified`] when the policy enforces another mode,
+/// and [`EgressRefusal::HostPortUnheld`] for any enrolled host port.
+pub fn production_policy(
+    bound: EgressMode,
+    policy: &PublicEgressPolicy,
+) -> Result<(), EgressRefusal> {
+    if policy.mode() != bound {
+        return Err(EgressRefusal::ModeUnqualified);
+    }
+    if policy.host_port().is_some() {
+        return Err(EgressRefusal::HostPortUnheld);
+    }
+    Ok(())
 }
 
 /// Evidence presented to admission. Every member is required.
@@ -644,6 +984,9 @@ pub struct EgressEvidence<'a> {
     pub route: Option<&'a RouteObservation>,
     /// The patched executable object held read-only by the supervisor.
     pub executable: Option<&'a HeldExecutable>,
+    /// The mode bound to this VM by its own selection
+    /// ([`EgressSelection::bind`]), never a host-wide default.
+    pub bound: Option<EgressMode>,
 }
 
 /// Admission of a sealed public-egress plan. Success is a portable check
@@ -691,6 +1034,11 @@ fn admit_against(
     }
     policy.policy().verify_route(evidence.route)?;
     let qualified = binary.qualify_against(reviewed)?;
+    qualified.supports(policy.policy())?;
+    production_policy(
+        evidence.bound.ok_or(EgressRefusal::Unenrolled)?,
+        policy.policy(),
+    )?;
     let executable = evidence.executable.ok_or(EgressRefusal::BinaryMissing)?;
     executable.verify()?;
     if executable.held.pin != qualified.pin().qemu
@@ -1204,634 +1552,4 @@ mod custody {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pin(byte: u8) -> ArtifactPin {
-        ArtifactPin {
-            size: 1000 + u64::from(byte),
-            sha256: [byte; 32],
-        }
-    }
-
-    fn binary() -> EgressBinaryPin {
-        EgressBinaryPin {
-            qemu: pin(1),
-            receipt: pin(3),
-        }
-    }
-
-    fn review(binary: EgressBinaryPin) -> [ReviewedEgressBuild; 1] {
-        [ReviewedEgressBuild {
-            qemu: binary.qemu,
-            receipt: binary.receipt,
-            ..REVIEWED_EGRESS_BUILDS[0]
-        }]
-    }
-
-    #[test]
-    fn frozen_table_is_canonical_and_the_stock_constants_decode() {
-        assert!(
-            FROZEN_DENY
-                .iter()
-                .all(|entry| Ipv4Cidr::parse(&entry.to_string()) == Some(*entry))
-        );
-        assert_eq!(STOCK_QEMU_1113.sha256[..2], [0x0e, 0xff]);
-        assert_eq!(STOCK_RECEIPT_1113_SHA256[31], 0x2e);
-    }
-
-    #[test]
-    fn reviewed_e1a_build_requires_the_exact_executable_and_receipt_pins() {
-        let reviewed = EgressBinaryPin {
-            qemu: ArtifactPin {
-                size: 28_692_871,
-                sha256: hex32("8a9ba75905f7026003a4c4bf87cfb70a5099f18500969f185590e742b367b0ee"),
-            },
-            receipt: ArtifactPin {
-                size: 5_192,
-                sha256: hex32("68cbd5c35db0f270b82808ed7167920823e7d678667cefe9357191f0eded5402"),
-            },
-        };
-        assert_eq!(REVIEWED_EGRESS_BUILDS.len(), 1);
-        assert_eq!(
-            reviewed.qualify().map(QualifiedEgressBinary::pin),
-            Ok(reviewed)
-        );
-
-        for (change_executable, expected) in [(true, reviewed.qemu), (false, reviewed.receipt)] {
-            for other in [
-                ArtifactPin {
-                    sha256: [0x42; 32],
-                    ..expected
-                },
-                ArtifactPin {
-                    size: expected.size + 1,
-                    ..expected
-                },
-            ] {
-                let mut configured = reviewed;
-                if change_executable {
-                    configured.qemu = other;
-                } else {
-                    configured.receipt = other;
-                }
-                assert_eq!(configured.qualify(), Err(EgressRefusal::BinaryUnqualified));
-            }
-        }
-
-        let stock_executable = EgressBinaryPin {
-            qemu: STOCK_QEMU_1113,
-            ..reviewed
-        };
-        assert_eq!(stock_executable.qualify(), Err(EgressRefusal::BinaryStock));
-        let stock_receipt = EgressBinaryPin {
-            receipt: ArtifactPin {
-                sha256: STOCK_RECEIPT_1113_SHA256,
-                ..reviewed.receipt
-            },
-            ..reviewed
-        };
-        assert_eq!(stock_receipt.qualify(), Err(EgressRefusal::BinaryStock));
-    }
-
-    /// A reviewed receipt vouches only for its own executable bytes.
-    #[test]
-    fn only_a_reviewed_executable_and_receipt_pair_qualifies() {
-        let reviewed = review(binary());
-        assert_eq!(binary().qualify(), Err(EgressRefusal::BinaryUnqualified));
-        assert_eq!(
-            binary()
-                .qualify_against(&reviewed)
-                .map(QualifiedEgressBinary::pin),
-            Ok(binary())
-        );
-        for other in [
-            EgressBinaryPin {
-                qemu: pin(9),
-                ..binary()
-            },
-            EgressBinaryPin {
-                qemu: ArtifactPin { size: 7, ..pin(1) },
-                ..binary()
-            },
-            EgressBinaryPin {
-                receipt: pin(8),
-                ..binary()
-            },
-        ] {
-            assert_eq!(
-                other.qualify_against(&reviewed),
-                Err(EgressRefusal::BinaryUnqualified)
-            );
-        }
-        let mut stock = binary();
-        stock.qemu = STOCK_QEMU_1113;
-        assert_eq!(
-            stock.qualify_against(&review(stock)),
-            Err(EgressRefusal::BinaryStock)
-        );
-        let mut stock = binary();
-        stock.receipt.sha256 = STOCK_RECEIPT_1113_SHA256;
-        assert_eq!(
-            stock.qualify_against(&review(stock)),
-            Err(EgressRefusal::BinaryStock)
-        );
-        let mut empty = binary();
-        empty.qemu.size = 0;
-        assert_eq!(
-            empty.qualify_against(&review(empty)),
-            Err(EgressRefusal::BinaryMissing)
-        );
-    }
-
-    /// POSIX custody has no drive path, so it can never seal or bind a plan.
-    #[cfg(unix)]
-    #[test]
-    fn posix_custody_cannot_name_a_plan_input() {
-        let dir = fixtures::private_dir();
-        let body = fixtures::policy_text();
-        let expected = fixtures::write_private(dir.path(), "policy.txt", body.as_bytes());
-        let custodied = CustodiedPolicy::open(dir.path(), "policy.txt", expected).unwrap();
-        assert_eq!(
-            custodied.artifact().unwrap_err(),
-            EgressRefusal::PolicyCustody
-        );
-        let exe = fixtures::write_executable(dir.path(), "qemu", b"patched");
-        let held = HeldExecutable::open(&dir.path().join("qemu"), exe).unwrap();
-        assert_eq!(held.artifact().unwrap_err(), EgressRefusal::BinaryCustody);
-    }
-
-    /// The positive path uses a fixture build pinned through the private seam.
-    /// Every mismatch keeps the same digest, bytes, identity or pin where it
-    /// can, so only the binding under test refuses it.
-    #[cfg(windows)]
-    #[test]
-    fn admission_binds_the_held_objects_to_the_exact_plan_inputs() {
-        use crate::vm::qemu_args::{BootPurpose, BootRecipe, SerialName, StaticNetwork};
-        let dir = fixtures::private_dir();
-        let twin = fixtures::private_dir();
-        let body = fixtures::policy_text();
-        let policy_pin = fixtures::write_private(dir.path(), "policy.txt", body.as_bytes());
-        fixtures::write_private(twin.path(), "policy.txt", body.as_bytes());
-        let custodied = CustodiedPolicy::open(dir.path(), "policy.txt", policy_pin).unwrap();
-        let same_digest = CustodiedPolicy::open(twin.path(), "policy.txt", policy_pin).unwrap();
-        let exe_pin = fixtures::write_executable(dir.path(), "qemu.exe", b"patched qemu");
-        fixtures::write_executable(twin.path(), "qemu.exe", b"patched qemu");
-        let other_pin = fixtures::write_executable(dir.path(), "other.exe", b"other qemu");
-        let executable = HeldExecutable::open(&dir.path().join("qemu.exe"), exe_pin).unwrap();
-        let copy = HeldExecutable::open(&twin.path().join("qemu.exe"), exe_pin).unwrap();
-        let other = HeldExecutable::open(&dir.path().join("other.exe"), other_pin).unwrap();
-
-        let lease = OriginPortLease::acquire().unwrap();
-        let artifact =
-            |role, path: &str| Artifact::new(role, LocalPath::parse(path).unwrap()).unwrap();
-        let policy = custodied.artifact().unwrap();
-        let image = executable.artifact().unwrap();
-        let data = artifact(ArtifactRole::Data, "D:/egress/share");
-        let firmware = artifact(ArtifactRole::FirmwareCode, "D:/firmware/code.fd");
-        let vars = artifact(ArtifactRole::StaticVars, "D:/vm/vars.fd");
-        let disk = artifact(ArtifactRole::StaticDisk, "D:/vm/disk.qcow2");
-        let header = fixtures::qcow2_header();
-        let serial = SerialName::generate().unwrap();
-        let recipe = |image, policy| BootRecipe {
-            image,
-            data: &data,
-            firmware: &firmware,
-            vars: &vars,
-            disk: &disk,
-            disk_header: &header,
-            backing: None,
-            backing_header: None,
-            serial: &serial,
-            boot: BootPurpose::InstalledStaticWeb(&lease, StaticNetwork::PublicEgress(policy)),
-            ram_mib: 4096,
-            vcpus: 2,
-        };
-        let sealed = recipe(&image, &policy);
-        let plan = sealed.plan().unwrap();
-        let route = fixtures::route();
-        let configured = EgressBinaryPin {
-            qemu: exe_pin,
-            receipt: pin(3),
-        };
-        let reviewed = review(configured);
-        let enrolled = fixtures::profile(Some((policy_pin, configured)));
-        let evidence = EgressEvidence {
-            policy: Some(&custodied),
-            profile: Some(&enrolled),
-            route: Some(&route),
-            executable: Some(&executable),
-        };
-        assert_eq!(
-            admit_against(&plan, evidence, &reviewed).map(QualifiedEgressBinary::pin),
-            Ok(configured)
-        );
-        assert_eq!(
-            admit(&plan, evidence),
-            Err(EgressRefusal::BinaryUnqualified)
-        );
-        // Real validated profiles that enroll something else.
-        let unenrolled = fixtures::profile(None);
-        let other_policy = fixtures::profile(Some((pin(4), configured)));
-        let unrelated = fixtures::profile(Some((
-            policy_pin,
-            EgressBinaryPin {
-                qemu: other_pin,
-                ..configured
-            },
-        )));
-        use EgressRefusal::*;
-        for (case, refusal, label) in [
-            (
-                EgressEvidence {
-                    profile: None,
-                    ..evidence
-                },
-                Unenrolled,
-                "no profile",
-            ),
-            (
-                EgressEvidence {
-                    profile: Some(&unenrolled),
-                    ..evidence
-                },
-                Unenrolled,
-                "profile without a public-egress enrollment",
-            ),
-            (
-                EgressEvidence {
-                    profile: Some(&other_policy),
-                    ..evidence
-                },
-                PolicyMismatch,
-                "profile enrolls another policy pin",
-            ),
-            (
-                EgressEvidence {
-                    profile: Some(&unrelated),
-                    ..evidence
-                },
-                BinaryUnqualified,
-                "receipt reused for another executable",
-            ),
-            (
-                EgressEvidence {
-                    policy: Some(&same_digest),
-                    ..evidence
-                },
-                PolicyMismatch,
-                "same-digest policy at another path",
-            ),
-            (
-                EgressEvidence {
-                    executable: Some(&copy),
-                    ..evidence
-                },
-                BinaryMismatch,
-                "same-bytes executable at another path",
-            ),
-            (
-                EgressEvidence {
-                    executable: Some(&other),
-                    ..evidence
-                },
-                BinaryMismatch,
-                "different executable bytes",
-            ),
-            (
-                EgressEvidence {
-                    executable: None,
-                    ..evidence
-                },
-                BinaryMissing,
-                "no held executable",
-            ),
-        ] {
-            assert_eq!(
-                admit_against(&plan, case, &reviewed),
-                Err(refusal),
-                "{label}"
-            );
-        }
-        // Plans whose spelling differs from the held path while they advertise
-        // the held identity and pin, or whose identity is forged.
-        let held_policy_path = policy
-            .path_for(ArtifactRole::PublicEgressPolicy)
-            .unwrap()
-            .as_str()
-            .to_owned();
-        let held_image_path = image
-            .path_for(ArtifactRole::PublicEgressQemu)
-            .unwrap()
-            .as_str()
-            .to_owned();
-        let advertise = |role, path: &str, identity, pin| {
-            Artifact::new(role, LocalPath::parse(path).unwrap())
-                .unwrap()
-                .with_identity(identity)
-                .with_pin(pin)
-        };
-        let fake = FileIdentity {
-            volume: 1,
-            file: [7; 16],
-        };
-        let twin_policy_path = same_digest.artifact().unwrap();
-        let twin_policy_path = twin_policy_path
-            .path_for(ArtifactRole::PublicEgressPolicy)
-            .unwrap()
-            .as_str();
-        let copy_image_path = copy.artifact().unwrap();
-        let copy_image_path = copy_image_path
-            .path_for(ArtifactRole::PublicEgressQemu)
-            .unwrap()
-            .as_str();
-        let policy_role = ArtifactRole::PublicEgressPolicy;
-        let image_role = ArtifactRole::PublicEgressQemu;
-        let case_policy = advertise(
-            policy_role,
-            &held_policy_path.replace("policy.txt", "POLICY.TXT"),
-            custodied.identity(),
-            policy_pin,
-        );
-        let moved_policy = advertise(
-            policy_role,
-            twin_policy_path,
-            custodied.identity(),
-            policy_pin,
-        );
-        let forged_policy = advertise(policy_role, &held_policy_path, fake, policy_pin);
-        let case_image = advertise(
-            image_role,
-            &held_image_path.replace("qemu.exe", "QEMU.EXE"),
-            executable.identity(),
-            exe_pin,
-        );
-        let moved_image = advertise(image_role, copy_image_path, executable.identity(), exe_pin);
-        let forged_image = advertise(image_role, &held_image_path, fake, exe_pin);
-        for (image, policy, refusal, label) in [
-            (
-                &image,
-                &case_policy,
-                PolicyMismatch,
-                "policy path in another case",
-            ),
-            (
-                &image,
-                &moved_policy,
-                PolicyMismatch,
-                "policy path of the twin",
-            ),
-            (
-                &image,
-                &forged_policy,
-                PolicyMismatch,
-                "forged policy identity",
-            ),
-            (
-                &case_image,
-                &policy,
-                BinaryMismatch,
-                "image path in another case",
-            ),
-            (
-                &moved_image,
-                &policy,
-                BinaryMismatch,
-                "image path of the copy",
-            ),
-            (
-                &forged_image,
-                &policy,
-                BinaryMismatch,
-                "forged image identity",
-            ),
-        ] {
-            let sealed = recipe(image, policy);
-            let plan = sealed.plan().unwrap();
-            assert_eq!(
-                admit_against(&plan, evidence, &reviewed),
-                Err(refusal),
-                "{label}"
-            );
-        }
-        // A plan that faithfully names and holds other executable bytes is
-        // still refused: the held bytes must be the qualified build.
-        let other_image = other.artifact().unwrap();
-        let sealed = recipe(&other_image, &policy);
-        let other_plan = sealed.plan().unwrap();
-        let faithful = EgressEvidence {
-            executable: Some(&other),
-            ..evidence
-        };
-        assert_eq!(
-            admit_against(&other_plan, faithful, &reviewed),
-            Err(BinaryMismatch)
-        );
-        // Anchor drift after custody opened: admission re-verifies the held
-        // directory handle, not just the leaf.
-        fixtures::set_dacl(dir.path(), "(A;;FA;;;{u})(A;;FA;;;SY)");
-        assert_eq!(
-            admit_against(&plan, evidence, &reviewed),
-            Err(PolicyCustody),
-            "anchor gained a second entry"
-        );
-        fixtures::set_dacl(dir.path(), "(A;;FA;;;{u})");
-        assert!(admit_against(&plan, evidence, &reviewed).is_ok());
-    }
-
-    mod fixtures {
-        use super::*;
-
-        #[cfg(windows)]
-        pub(super) fn route() -> RouteObservation {
-            RouteObservation {
-                interface_index: 12,
-                interface_luid: 1_689_399_632_478_208,
-                source: Ipv4Addr::new(192, 168, 1, 20),
-                gateway: Ipv4Addr::new(192, 168, 1, 1),
-                default_route: true,
-            }
-        }
-
-        pub(super) fn policy_text() -> String {
-            let mut text = String::from(
-                "version=1\ninterface_index=12\ninterface_luid=1689399632478208\nsource=192.168.1.20\ngateway=192.168.1.1\ndeny=45.12.8.0/24\n",
-            );
-            let digest = hex::encode(Sha256::digest(text.as_bytes()));
-            text.push_str(&format!("fingerprint={digest}\n"));
-            text
-        }
-
-        pub(super) struct PrivateDir(tempfile::TempDir);
-
-        impl PrivateDir {
-            pub(super) fn path(&self) -> &Path {
-                self.0.path()
-            }
-        }
-
-        /// 0700, or TokenUser owner with a protected TokenUser-only DACL.
-        pub(super) fn private_dir() -> PrivateDir {
-            let root = std::env::temp_dir().canonicalize().unwrap();
-            #[cfg(windows)]
-            let root = PathBuf::from(
-                root.to_str()
-                    .and_then(|path| path.strip_prefix(r"\\?\"))
-                    .unwrap(),
-            );
-            let dir = tempfile::tempdir_in(root).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-                    .unwrap();
-            }
-            #[cfg(windows)]
-            protect(dir.path());
-            PrivateDir(dir)
-        }
-
-        fn digest(body: &[u8]) -> ArtifactPin {
-            ArtifactPin {
-                size: body.len() as u64,
-                sha256: Sha256::digest(body).into(),
-            }
-        }
-
-        pub(super) fn write_private(dir: &Path, name: &str, body: &[u8]) -> ArtifactPin {
-            let path = dir.join(name);
-            std::fs::write(&path, body).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            }
-            #[cfg(windows)]
-            protect(&path);
-            digest(body)
-        }
-
-        pub(super) fn write_executable(dir: &Path, name: &str, body: &[u8]) -> ArtifactPin {
-            std::fs::write(dir.join(name), body).unwrap();
-            digest(body)
-        }
-
-        /// TokenUser owner and a protected DACL with one explicit,
-        /// non-inheritable TokenUser FullControl entry.
-        #[cfg(windows)]
-        fn protect(path: &Path) {
-            set_dacl(path, "(A;;FA;;;{u})");
-        }
-
-        /// A validated profile, optionally enrolling a policy pin and a
-        /// patched-binary pin.
-        #[cfg(windows)]
-        pub(super) fn profile(
-            enrollment: Option<(ArtifactPin, EgressBinaryPin)>,
-        ) -> crate::config::VmRuntimeProfile {
-            let pin = |pin: ArtifactPin| serde_json::json!({"length": pin.size, "sha256": hex::encode(pin.sha256)});
-            let mut value = serde_json::json!({
-                "enabled": true, "owner_sid": "S-1-5-21-1-2-3-1001",
-                "supervisor_sid": "S-1-5-21-1-2-3-1002", "bundle": "E:/pinned bundle",
-                "volume": "D:/", "state": "D:/test_vms/state",
-                "disk_ceiling_bytes": 10_737_418_240_u64, "manifest": "qemu-11.1.3-windows-x64",
-            });
-            if let Some((policy, binary)) = enrollment {
-                value["public_egress"] = serde_json::json!({
-                    "manifest": EGRESS_MANIFEST,
-                    "qemu": pin(binary.qemu),
-                    "receipt": pin(binary.receipt),
-                    "policy": pin(policy),
-                });
-            }
-            crate::config::VmRuntimeProfile::parse(&serde_json::to_vec(&value).unwrap()).unwrap()
-        }
-
-        /// TokenUser owner and a protected DACL `aces`, where `{u}` names
-        /// TokenUser.
-        #[cfg(windows)]
-        pub(super) fn set_dacl(path: &Path, aces: &str) {
-            use std::{os::windows::ffi::OsStrExt, ptr};
-            use windows_sys::Win32::{
-                Foundation::{CloseHandle, LocalFree},
-                Security::{Authorization::*, *},
-                System::Threading::{GetCurrentProcess, OpenProcessToken},
-            };
-            // Test-only Win32 calls on owned buffers that outlive each use.
-            unsafe {
-                let mut token = ptr::null_mut();
-                assert_ne!(
-                    OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
-                    0
-                );
-                let mut len = 0;
-                GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut len);
-                let mut user = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
-                let ok =
-                    GetTokenInformation(token, TokenUser, user.as_mut_ptr().cast(), len, &mut len);
-                CloseHandle(token);
-                assert_ne!(ok, 0);
-                let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-                let mut text = ptr::null_mut();
-                assert_ne!(ConvertSidToStringSidW(sid, &mut text), 0);
-                let n = (0..184).find(|i| *text.add(*i) == 0).unwrap();
-                let sid_text = String::from_utf16(std::slice::from_raw_parts(text, n)).unwrap();
-                LocalFree(text.cast());
-                let sddl: Vec<u16> = format!("D:P{}", aces.replace("{u}", &sid_text))
-                    .encode_utf16()
-                    .chain(Some(0))
-                    .collect();
-                let mut descriptor = ptr::null_mut();
-                assert_ne!(
-                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                        sddl.as_ptr(),
-                        1,
-                        &mut descriptor,
-                        ptr::null_mut()
-                    ),
-                    0
-                );
-                let (mut present, mut defaulted, mut acl) = (0, 0, ptr::null_mut());
-                assert_ne!(
-                    GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted),
-                    0
-                );
-                let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-                let dacl = SetNamedSecurityInfoW(
-                    wide.as_ptr(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    acl,
-                    ptr::null_mut(),
-                );
-                LocalFree(descriptor);
-                assert_eq!(dacl, 0);
-                let owner = SetNamedSecurityInfoW(
-                    wide.as_ptr(),
-                    SE_FILE_OBJECT,
-                    OWNER_SECURITY_INFORMATION,
-                    sid,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                );
-                assert_eq!(owner, 0);
-            }
-        }
-
-        /// An unbacked 11.1.x qcow2 v3 header: magic, version 3, cluster bits
-        /// 16, 1 MiB size, refcount order 4 and a 112-byte header length.
-        #[cfg(windows)]
-        pub(super) fn qcow2_header() -> Vec<u8> {
-            let mut header = vec![0; crate::vm::qemu_img::CLUSTER];
-            header[..4].copy_from_slice(&[b'Q', b'F', b'I', 0xfb]);
-            for (at, val) in [(4, 3u32), (20, 16), (96, 4), (100, 112)] {
-                header[at..at + 4].copy_from_slice(&val.to_be_bytes());
-            }
-            header[24..32].copy_from_slice(&(32_u64 << 30).to_be_bytes());
-            header
-        }
-    }
-}
+mod tests;
