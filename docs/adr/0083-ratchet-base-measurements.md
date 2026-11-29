@@ -17,6 +17,10 @@ workflow and SHA. It measures the base on a miss and passes the snapshot to
 the PR job by artifact ID. The comparison verifies the guarded rows' SHA.
 The checked-in scoreboard remains the fixed reference for fitness.
 
+The known-issue guard reads the ROADMAP from the exact base and head
+checkouts and compares entries. The snapshot continues to carry the
+weighted open count for fitness. See the [collector rules](../../tools/ratchet/README.md#fitness-and-pr-check).
+
 The PR workflow uses read-only permissions and disposable Windows runners.
 Dependency caching excludes workspace crates and has a distinct cache key
 partition for the lockfile and vendored sources. Candidate code is compiled
