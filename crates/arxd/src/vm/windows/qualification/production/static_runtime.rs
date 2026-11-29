@@ -31,6 +31,15 @@ pub(crate) enum StaticRecipe {
 }
 
 impl StaticRecipe {
+    /// The network this recipe's qualified boot can run (ADR 0087).
+    pub(crate) fn network(self) -> crate::vm::public_egress::RecipeNetwork {
+        use crate::vm::public_egress::RecipeNetwork;
+        match self {
+            Self::Web => RecipeNetwork::Restricted,
+            Self::Compose => RecipeNetwork::Policy,
+        }
+    }
+
     pub(crate) fn identity(
         self,
         dossier: &StaticDossier,
@@ -1026,8 +1035,10 @@ impl StaticMachine<'_> {
         pair: Pair,
         origin_generation: Id,
         recipe: StaticRecipe,
+        egress: crate::vm::public_egress::BoundEgress,
         deadline: Instant,
     ) -> Result<StartedStatic<'a>, NativeRefusal> {
+        use crate::vm::public_egress::BoundEgress;
         use crate::vm::runtime::publication::Origin;
         use ArtifactRole::*;
         use arx_guest::static_origin::{self, Request, Response};
@@ -1050,14 +1061,20 @@ impl StaticMachine<'_> {
         let lease = OriginPortLease::acquire().map_err(|_| ENDPOINT)?;
         let port = lease.port();
         let compose = recipe == StaticRecipe::Compose;
+        // The VM's own bound egress (ADR 0087), never a dossier-wide mode.
+        let policy_file = match egress {
+            BoundEgress::Policy(mode) if compose => Some(self.dossier.policy_for(mode)?),
+            BoundEgress::Restricted if !compose => None,
+            BoundEgress::Policy(_) | BoundEgress::Restricted => return Err(QUALIFICATION),
+        };
         let loader = self.loader(compose, deadline)?;
         let [image, data, firmware] = Self::loader_artifacts(&loader)?;
-        let policy = launch::artifact(PublicEgressPolicy, &self.dossier.policy_file)?;
-        let network = if compose {
-            StaticNetwork::PublicEgress(&policy)
-        } else {
-            StaticNetwork::RestrictedOrigin
-        };
+        let policy = policy_file
+            .map(|file| launch::artifact(PublicEgressPolicy, file))
+            .transpose()?;
+        let network = policy
+            .as_ref()
+            .map_or(StaticNetwork::RestrictedOrigin, StaticNetwork::PublicEgress);
         let serial = Self::serial()?;
         let boot = BootRecipe {
             image: &image,
@@ -1081,8 +1098,8 @@ impl StaticMachine<'_> {
             .map_err(|_| PATH)?;
         let mut pins = loader.into_iter().map(|(_, pin)| pin).collect::<Vec<_>>();
         pins.extend([disk_pin, vars_pin]);
-        if compose {
-            pins.push(duplicate(&self.dossier.policy_file)?);
+        if let Some(file) = policy_file {
+            pins.push(duplicate(file)?);
         }
         let (mut core, io) = self.launch(workspace, plan, pins, None, deadline)?;
         let (mut qmp, mut pipe) = match self
