@@ -52,6 +52,21 @@ red time.
   within a package, so a library warning repeated by its test target counts
   once. Platform-gated code follows the Windows configuration for this
   metric. Project allowances still apply.
+- **Mutation score.** `collect_mutants.py` defines each measured scope: the
+  mutated files and the test targets that judge them. The first scope is
+  `vm-policy`: `crates/arxd/src/vm/policy.rs` (the owner-PC resource fence:
+  owner idle, CPU and RAM reserve, disk cap, free-space floor and lease
+  bounds), judged by `cargo test -p arxd --test vm_policy`. The score is
+  `caught / (caught + missed)` in percent, rounded to hundredths. Timeouts
+  and unviable mutants are counted but excluded. The row's `details` name the
+  scope, files, tests, platform, tool version and command, so the value is
+  never read as the score of the whole safety core. A sweep is complete only
+  when its baseline passed and every shard finished. The reader rejects a
+  summary whose files, tests or command differ from the current scope
+  definition, so a changed scope needs a fresh reviewed baseline. The
+  scheduled `Mutants` workflow (`.github/workflows/mutants.yml`, weekly and
+  `workflow_dispatch`, not required) runs the same command in six shards on
+  `windows-latest` and uploads `mutation-summary-vm-policy`.
 
 ## Baseline measurement
 
@@ -74,6 +89,20 @@ attempts, and the attempt-specific `/jobs` endpoint for failures and
 cancellations. The Rust commands also include the SQLite loader preflight
 (`python -I -B scripts/check-bound-sqlite.py --check-loader-env`) and
 `cargo clippy --workspace --all-targets --locked --message-format=json -- --cap-lints warn -W clippy::pedantic`.
+
+Measure a mutation scope locally with cargo-mutants 27.1.0 installed under
+the task's D: `CARGO_HOME`. Leave `CARGO_TARGET_DIR` unset for the sweep so
+each cargo-mutants copy, created under `TMP`, builds in its own `target/`:
+
+```powershell
+python -B tools/ratchet/collect_mutants.py run --scope vm-policy --jobs 2 --output "$taskRoot/mutants-out"
+python -I -B tools/ratchet/collect_mutants.py summarize --scope vm-policy --commit (git rev-parse HEAD) `
+  --platform x86_64-pc-windows-msvc "$taskRoot/mutants-out/mutants.out/outcomes.json" > "$taskRoot/mutation-summary.json"
+python -B tools/ratchet/ratchet.py mutation "$taskRoot/mutation-summary.json"
+```
+
+`ratchet.py collect --mutation-summary FILE` includes the row in a full
+snapshot; without it, `mutation_score` is reported as unmeasured.
 
 ## Fitness and PR check
 

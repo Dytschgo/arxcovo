@@ -9,7 +9,10 @@ from unittest.mock import patch
 
 from collect_ci import attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption
 from collect_static import count_pedantic, known_issues, pedantic_lints, unsafe_blocks, workspace_code
-from ratchet import GUARDED, compare, fitness, load_snapshot, main, metric
+from collect_mutants import (
+    CARGO_MUTANTS_VERSION, SCOPES, canonical_command, mutants_argv, read_summary, score_percent, summarize,
+)
+from ratchet import GUARDED, compare, fitness, load_snapshot, main, metric, mutation_metric
 
 
 class StaticTests(unittest.TestCase):
@@ -323,6 +326,118 @@ class ScoreTests(unittest.TestCase):
             "pending_observation": unmeasured,
         }
         self.assertEqual(fitness(reference, observed), 6.75)
+
+
+COMMIT = "72cf3efa60af8295a551e0270dc9a04cd39ddfa1"
+PLATFORM = "x86_64-pc-windows-msvc"
+
+
+def outcomes(*rows, baseline="Success", **overrides):
+    """A cargo-mutants outcomes.json document with consistent totals."""
+    keys = {"CaughtMutant": "caught", "MissedMutant": "missed", "Timeout": "timeout", "Unviable": "unviable"}
+    document = {
+        "outcomes": [{"scenario": "Baseline", "summary": baseline}] + [
+            {"scenario": {"Mutant": {"name": name}}, "summary": summary} for name, summary in rows
+        ],
+        "total_mutants": len(rows), "success": 0,
+        "end_time": "2026-11-29T12:00:00Z", "cargo_mutants_version": CARGO_MUTANTS_VERSION,
+        **{key: sum(summary == outcome for _, summary in rows) for outcome, key in keys.items()},
+    }
+    document.update(overrides)
+    return document
+
+
+class MutationTests(unittest.TestCase):
+    def setUp(self):
+        self.shards = [
+            outcomes(("a: replace > with >=", "CaughtMutant"), ("b: delete !", "MissedMutant"),
+                     ("c: replace * with +", "Timeout")),
+            outcomes(("d: replace || with &&", "CaughtMutant"), ("e: with Ok(0)", "Unviable"),
+                     ("f: replace / with %", "CaughtMutant"), ("g: replace == with !=", "MissedMutant")),
+        ]
+
+    def summary(self):
+        return summarize("vm-policy", self.shards, commit=COMMIT, platform=PLATFORM)
+
+    def test_command_scopes_build_and_test_to_the_declared_targets(self):
+        argv = mutants_argv("vm-policy", "D:/out", jobs=2, shard="1/4")
+        self.assertEqual(argv[:4], ["cargo", "mutants", "--no-shuffle", "-j"])
+        self.assertEqual(argv[argv.index("--file") + 1], "crates/arxd/src/vm/policy.rs")
+        self.assertEqual(argv[argv.index("--shard") + 1], "1/4")
+        # Trailing `--` arguments reach only the test phase; the build would compile every target.
+        self.assertNotIn("--", argv)
+        self.assertEqual(argv[-3:], ["--cargo-arg=--locked", "--cargo-arg=--test", "--cargo-arg=vm_policy"])
+        self.assertNotIn("-j", canonical_command("vm-policy"))
+        for shard in ("4/4", "-1/4", "01/4", "0/0", "0/33", "1", "1/4/5"):
+            with self.subTest(shard=shard), self.assertRaisesRegex(ValueError, "Shard"):
+                mutants_argv("vm-policy", "out", shard=shard)
+        with self.assertRaisesRegex(ValueError, "jobs"):
+            mutants_argv("vm-policy", "out", jobs=0)
+        with self.assertRaisesRegex(ValueError, "Unknown mutation scope"):
+            mutants_argv("whole-core", "out")
+
+    def test_summary_merges_shards_and_scores_caught_over_caught_plus_missed(self):
+        summary = self.summary()
+        self.assertEqual({key: summary[key] for key in ("total", "caught", "missed", "timeout", "unviable")},
+                         {"total": 7, "caught": 3, "missed": 2, "timeout": 1, "unviable": 1})
+        self.assertEqual(summary["score_percent"], 60.0)
+        self.assertEqual(summary["missed_mutants"], ["b: delete !", "g: replace == with !="])
+        self.assertEqual((summary["files"], summary["tests"], summary["shards"]),
+                         (SCOPES["vm-policy"]["files"], ["vm_policy"], 2))
+        self.assertEqual(read_summary(summary), summary)
+
+    def test_score_rounds_to_hundredths_and_needs_a_judged_mutant(self):
+        self.assertEqual(score_percent(2, 1), 66.67)
+        self.assertEqual(score_percent(1, 0), 100.0)
+        with self.assertRaisesRegex(ValueError, "undefined"):
+            score_percent(0, 0)
+        self.shards = [outcomes(("x", "Unviable"), ("y", "Timeout"))]
+        with self.assertRaisesRegex(ValueError, "undefined"):
+            self.summary()
+
+    def test_incomplete_or_inconsistent_outcomes_are_refused(self):
+        cases = {
+            "Baseline did not pass": outcomes(("a", "CaughtMutant"), baseline="Failure"),
+            "did not finish": outcomes(("a", "CaughtMutant"), end_time=None),
+            "Expected cargo-mutants": outcomes(("a", "CaughtMutant"), cargo_mutants_version="27.0.0"),
+            "missed total disagrees": outcomes(("a", "MissedMutant"), missed=0),
+            "mutant totals disagree": outcomes(("a", "CaughtMutant"), total_mutants=2),
+            "Unclassified": outcomes(("a", "Failure")),
+        }
+        for message, document in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                summarize("vm-policy", [document], commit=COMMIT, platform=PLATFORM)
+        duplicate = outcomes(("a: delete !", "CaughtMutant"))
+        with self.assertRaisesRegex(ValueError, "more than one outcome"):
+            summarize("vm-policy", [duplicate, duplicate], commit=COMMIT, platform=PLATFORM)
+        with self.assertRaisesRegex(ValueError, "Commit"):
+            summarize("vm-policy", self.shards, commit="72cf3efa", platform=PLATFORM)
+
+    def test_reader_rejects_summaries_that_no_longer_match_their_scope(self):
+        summary = self.summary()
+        for key, value in {
+            "files": ["crates/arxd/src/vm/policy.rs", "crates/arxd/src/vm/model.rs"],
+            "tests": [],
+            "command": "cargo mutants --in-place",
+            "score_percent": 99.0,
+            "missed_mutants": [],
+            "total": 8,
+            "cargo_mutants_version": "26.0.0",
+            "scope": "whole-core",
+        }.items():
+            with self.subTest(key), self.assertRaises(ValueError):
+                read_summary({**summary, key: value})
+
+    def test_metric_row_is_measured_with_explicit_scope_details(self):
+        row = mutation_metric(self.summary())
+        self.assertEqual((row["status"], row["value"], row["unit"], row["direction"], row["measured_at_commit"]),
+                         ("measured", 60.0, "percent", "higher", COMMIT))
+        self.assertEqual(row["details"]["scope"], "vm-policy")
+        self.assertEqual(row["details"]["files"], ["crates/arxd/src/vm/policy.rs"])
+        self.assertEqual(row["details"]["command"], canonical_command("vm-policy"))
+        self.assertEqual((row["details"]["caught"], row["details"]["missed"]), (3, 2))
+        pending = mutation_metric()
+        self.assertEqual((pending["status"], pending["value"]), ("unmeasured", None))
 
 
 if __name__ == "__main__":

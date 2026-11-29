@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from collect_ci import collect_ci, timestamp
+from collect_mutants import MAX_SUMMARY_BYTES, bounded_json, read_summary
 from collect_static import clippy_count, command, known_issues, read_source, workspace_code
 
 
@@ -28,13 +29,14 @@ CI = {
     "ci_wall_p90_s": ("seconds", "lower", 120, "GitHub Actions main push CI"),
     "main_red_minutes_per_week": ("minutes/week", "lower", 30, "GitHub Actions main push CI"),
 }
+MUTATION = ("percent", "higher", 0, "cargo mutants")
+MUTATION_PENDING = "Needs lane E safety-core mutation sweep"
 UNMEASURED = {
     "arxd_crash_free_hours": ("hours", "higher", "installed arxd service", "Needs G2 installed service"),
     "failed_ops_per_100": ("failures/100 operations", "lower", "operation journal", "Needs G2 installed service and journal sample"),
     "main_static_vm_uptime": ("percent", "higher", "external probe", "Needs G3 main static VM and external probe"),
     "flake_count": ("tests", "lower", "nightly test repeats", "Needs lane B nightly sweep"),
     "bug_to_fix_hours": ("hours", "lower", "bug report and merged PR", "Needs linked bug-report and fix timestamps"),
-    "mutation_score": ("percent", "higher", "cargo mutants", "Needs lane E safety-core mutation sweep"),
     "line_coverage": ("percent", "higher", "cargo llvm-cov", "Needs lane E nightly coverage"),
     "branch_coverage": ("percent", "higher", "cargo llvm-cov", "Needs lane E nightly coverage"),
     "dashboard_p95_ms": ("milliseconds", "lower", "dashboard latency probe", "Needs repeatable dashboard latency probe"),
@@ -73,13 +75,28 @@ def static_metrics(root, revision):
     }
 
 
-def snapshot(root, revision, as_of):
+def mutation_metric(summary=None):
+    """The mutation score row; its details name the scope so it is never read as the whole core."""
+    if summary is None:
+        unit, direction, _, source = MUTATION
+        return metric((unit, direction, None, source), reason=MUTATION_PENDING)
+    summary = read_summary(summary)
+    details = {key: summary[key] for key in (
+        "scope", "package", "files", "tests", "platform", "cargo_mutants_version", "command",
+        "total", "caught", "missed", "timeout", "unviable",
+    )}
+    details["score"] = "caught / (caught + missed); timeouts and unviable mutants excluded"
+    return metric(MUTATION, summary["score_percent"], summary["commit"], details=details)
+
+
+def snapshot(root, revision, as_of, mutation=None):
     values, ci_details = collect_ci(revision, as_of)
     rows = static_metrics(root, revision)
     rows.update({name: metric(CI[name], value, revision, details=ci_details[name])
                  for name, value in values.items()})
     rows.update({name: metric((unit, direction, None, source), reason=reason)
                  for name, (unit, direction, source, reason) in UNMEASURED.items()})
+    rows["mutation_score"] = mutation_metric(mutation)
     return {"schema_version": SCHEMA_VERSION, "metrics": rows}
 
 
@@ -164,6 +181,8 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     collect = commands.add_parser("collect", help="print a full baseline snapshot for this main checkout")
     collect.add_argument("--as-of", type=timestamp, help="UTC cutoff for GitHub Actions data")
+    collect.add_argument("--mutation-summary", type=Path,
+                         help="summary from collect_mutants.py; otherwise mutation_score is unmeasured")
     static = commands.add_parser("collect-static", help="print the four guarded metrics for a checkout")
     static.add_argument("--root", type=Path, default=ROOT)
     check = commands.add_parser("check", help="compare a checkout with a snapshot")
@@ -173,9 +192,14 @@ def main():
     score = commands.add_parser("fitness", help="score a snapshot against a fixed reference")
     score.add_argument("reference", type=Path)
     score.add_argument("observation", type=Path)
+    mutation = commands.add_parser("mutation", help="print the mutation_score row for a mutation summary")
+    mutation.add_argument("summary", type=Path)
     args = parser.parse_args()
     if args.action == "fitness":
         print(fitness(load_snapshot(args.reference), load_snapshot(args.observation)))
+        return 0
+    if args.action == "mutation":
+        print(json.dumps(mutation_metric(bounded_json(args.summary, MAX_SUMMARY_BYTES)), indent=2))
         return 0
 
     root = getattr(args, "root", ROOT).resolve(strict=True)
@@ -184,7 +208,8 @@ def main():
         raise ValueError("Tracked files must match HEAD for a source measurement")
     if args.action == "collect":
         as_of = args.as_of or datetime.now(timezone.utc).replace(microsecond=0)
-        print(json.dumps(snapshot(root, revision, as_of), indent=2))
+        mutation = args.mutation_summary and bounded_json(args.mutation_summary, MAX_SUMMARY_BYTES)
+        print(json.dumps(snapshot(root, revision, as_of, mutation), indent=2))
         return 0
     if args.action == "collect-static":
         print(json.dumps({
