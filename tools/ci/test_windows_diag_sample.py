@@ -306,13 +306,13 @@ class BudgetTests(unittest.TestCase):
                 w.check_anchor(raw, now)
             self.assertEqual(g.exception.reason,
                              "anchor-missing" if raw is None else "anchor-malformed")
-        with self.assertRaises(w.Guard) as future:
-            w.check_anchor(str(now + w.ANCHOR_FUTURE_SKEW_S + 1), now)
-        self.assertEqual(future.exception.reason, "anchor-future")
-        self.assertEqual(w.check_anchor(str(now + 1), now), 0)
-        for skew in range(w.ANCHOR_FUTURE_SKEW_S + 1):
-            with self.subTest(skew=skew):
-                self.assertEqual(w.check_anchor(str(now + skew), now), 0)
+            self.assertIsNone(g.exception.detail)
+        for ahead in (1, 5, 6):
+            with self.subTest(ahead=ahead):
+                with self.assertRaises(w.Guard) as future:
+                    w.check_anchor(str(now + ahead), now)
+                self.assertEqual(future.exception.reason, "anchor-future")
+                self.assertEqual(future.exception.detail, "age_s=%d" % -ahead)
         self.assertEqual(w.check_anchor(str(now), now), 0)
         self.assertEqual(w.check_anchor(str(now - 720), now), 720)
         self.assertEqual(w.check_anchor(str(now - 721), now), 721)
@@ -336,6 +336,15 @@ class BudgetTests(unittest.TestCase):
         del h.env["ARX_DIAG_T0"]
         self.assertEqual(h.run(), (1, [h.lines[0], "ARXDIAG v1 guard reason=anchor-missing"]))
         self.assertEqual(h.field("e_s"), "-")
+        self.assertEqual(h.log, [])
+
+    def test_malformed_anchor_gates(self):
+        h = Harness()
+        h.env["ARX_DIAG_T0"] = "abc"
+        self.assertEqual(h.run(), (1, [h.lines[0], "ARXDIAG v1 guard reason=anchor-malformed"]))
+        self.assertEqual(h.field("e_s"), "-")
+        self.assertEqual(h.log, [])
+        self.assertNotIn("abc", "\n".join(h.lines))
 
     def test_anchor_past_cap_skips_budget_without_diagnostic_work(self):
         for age in (w.CAP_S + 1, 3600):
@@ -350,12 +359,18 @@ class BudgetTests(unittest.TestCase):
                 self.assertNotIn("guard", lines[0])
                 self.assertEqual(h.log, [])
 
-    def test_negative_age_still_guards(self):
-        h = Harness()
-        h.env["ARX_DIAG_T0"] = str(int(h.clock.time()) + w.ANCHOR_FUTURE_SKEW_S + 1)
-        self.assertEqual(h.run(), (1, [h.lines[0], "ARXDIAG v1 guard reason=anchor-future age_s=-6"]))
-        self.assertEqual(h.field("e_s"), "-")
-        self.assertEqual(h.log, [])
+    def test_future_anchors_guard_with_signed_age(self):
+        for ahead in (1, 5, 6):
+            with self.subTest(ahead=ahead):
+                h = Harness()
+                raw = str(int(h.clock.time()) + ahead)
+                h.env["ARX_DIAG_T0"] = raw
+                self.assertEqual(
+                    h.run(),
+                    (1, [h.lines[0], "ARXDIAG v1 guard reason=anchor-future age_s=%d" % -ahead]))
+                self.assertEqual(h.field("e_s"), "-")
+                self.assertEqual(h.log, [])
+                self.assertNotIn(raw, "\n".join(h.lines))
 
     def _shift_later_wall_read(self, clock, delta):
         original = clock.time
@@ -524,6 +539,24 @@ class BudgetTests(unittest.TestCase):
                             "zero": "anchor-malformed", "future": "anchor-future age_s=-10"}[name]
                 self.assertEqual(lines[-1], "ARXDIAG v1 guard reason=" + expected)
                 self.assertEqual(h.log, [])
+
+        for ahead in (1, 5, 6):
+            with self.subTest(second_ahead=ahead):
+                h = Harness()
+                raw = {}
+
+                def move_ahead(clock, ahead=ahead, raw=raw):
+                    raw["v"] = str(int(clock.time()) + ahead)
+                    h.env["ARX_DIAG_T0"] = raw["v"]
+
+                seen = self._on_first_junit_kind(h, move_ahead)
+                code, lines = h.run()
+                self.assertEqual(seen["n"], 1)
+                self.assertEqual(code, 1)
+                self.assertEqual(
+                    lines[-1], "ARXDIAG v1 guard reason=anchor-future age_s=%d" % -ahead)
+                self.assertEqual(h.log, [])
+                self.assertNotIn(raw["v"], "\n".join(lines))
 
     def test_validation_time_consumes_admit_budget(self):
         # Age 585 s would admit. One second on the deadline clock makes E=601.

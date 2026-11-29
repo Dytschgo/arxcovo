@@ -42,7 +42,6 @@ GUARD_SOURCE_CAP = 64 * 1024
 # Conservative, measured admission (not a guarantee): E = now - T0 + 15 s, and
 # E + 90 s step + 30 s post steps must fit the unchanged 720 s job cap.
 ANCHOR_PRE_S = 15
-ANCHOR_FUTURE_SKEW_S = 5  # PowerShell and Python whole-second clocks can differ at a boundary.
 POST_S = 30
 CAP_S = 720
 ADMIT_E_MAX = CAP_S - int(STEP_S) - POST_S  # 600
@@ -122,9 +121,11 @@ def cargo_argv(phase):
 def check_anchor(raw, now):
     """Return the anchor age in whole seconds, or gate a bad anchor.
 
-    A missing, malformed, or non-positive timestamp, and a future anchor,
-    are misconfiguration and gate. Age past CAP_S is a slow runner: return
-    it so admission records skipped_budget instead of failing the job.
+    Missing input gates as anchor-missing. A value that is not a positive
+    decimal integer gates as anchor-malformed. Any future anchor gates as
+    anchor-future with signed age_s and no raw environment value. Age past
+    CAP_S is a slow runner: return it so admission records skipped_budget
+    instead of failing the job.
     """
     if raw is None:
         raise Guard("anchor-missing")
@@ -132,9 +133,7 @@ def check_anchor(raw, now):
         raise Guard("anchor-malformed")
     age = int(now) - int(raw)
     if age < 0:
-        if age < -ANCHOR_FUTURE_SKEW_S:
-            raise Guard("anchor-future", "age_s=" + str(age))
-        return 0
+        raise Guard("anchor-future", "age_s=" + str(age))
     return age
 
 
