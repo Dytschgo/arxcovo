@@ -10,7 +10,9 @@ import unittest
 from unittest.mock import patch
 
 from collect_flakes import (
+    LEGACY_SCHEMA,
     N,
+    SCHEMA,
     PROBE_NAMES,
     PROBES,
     UNMEASURED_REASON,
@@ -30,6 +32,8 @@ HEAD = "72cf3efa60af8295a551e0270dc9a04cd39ddfa1"
 RUN_ID = "46198527165"
 WORKFLOW = ROOT / ".github/workflows/flake-sweep.yml"
 REFUSAL = "C13 launcher refused (ValueError)"
+A10_REFUSAL = "A10 launcher refused (sweep-workflow)"
+C16_REFUSAL = "C16 launcher refused (runner-image)"
 CAMPAIGN = "C13 first phase=campaign category=timeout"
 RECORD_COMMAND = "python3 -B tools/ratchet/collect_flakes.py record"
 REDUCE_COMMAND = "python3 -B tools/ratchet/collect_flakes.py reduce"
@@ -45,9 +49,10 @@ def fail_then_pass(signature):
 
 def rows_for(outcomes):
     rows = []
+    sequences = {name: outcomes.get(name, pattern(None)) for name in PROBE_NAMES}
     for iteration in range(1, N + 1):
         for name in PROBE_NAMES:
-            signature = outcomes[name][iteration - 1]
+            signature = sequences[name][iteration - 1]
             rows.append({
                 "name": name,
                 "iteration": iteration,
@@ -88,6 +93,23 @@ class FlakeComputationTests(unittest.TestCase):
         self.assertEqual(row["value"], 1)
         self.assertEqual(row["measured_at_commit"], HEAD)
 
+    def test_three_probe_counts_and_legacy_c13_artifact(self):
+        c13, a10, c16 = PROBE_NAMES
+        artifact = sweep({
+            c13: fail_then_pass(CAMPAIGN),
+            a10: pattern(A10_REFUSAL),
+            c16: fail_then_pass("C16 first phase=activation category=anchor-client-refusal"),
+        })
+        self.assertEqual(artifact["schema"], SCHEMA)
+        self.assertEqual([case["name"] for case in artifact["cases"]], list(PROBE_NAMES))
+        self.assertEqual([case["measured"] for case in artifact["cases"]], [True, False, True])
+        self.assertEqual(artifact["cases"][1]["diagnostics"], [A10_REFUSAL])
+        self.assertEqual(flake_count_metric(artifact)["value"], 2)
+        c13_only = {**artifact, "cases": artifact["cases"][:1], "fail_once_pass_once": 1}
+        with self.assertRaisesRegex(ValueError, "cases"):
+            parse_sweep(c13_only)
+        self.assertEqual(flake_count_metric({**c13_only, "schema": LEGACY_SCHEMA})["value"], 1)
+
     def test_cli_record_hides_probe_output_and_reduce_counts_fail_then_pass(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -110,7 +132,7 @@ class FlakeComputationTests(unittest.TestCase):
                     ])
                 self.assertEqual(status, 0)
                 lines.append(stdout.getvalue())
-            records.write_text("".join(lines), encoding="utf-8")
+            records.write_text(interleave_passes(lines), encoding="utf-8")
             with patch.dict(os.environ, {"GITHUB_SHA": HEAD, "GITHUB_RUN_ID": RUN_ID}):
                 self.assertEqual(main(["reduce", "--records", str(records), "--output", str(output)]), 0)
             text = output.read_text(encoding="utf-8")
@@ -172,13 +194,18 @@ class FlakeComputationTests(unittest.TestCase):
             parse_sweep(artifact)
 
     def test_all_unmeasured_probes_leave_the_flake_metric_unmeasured(self):
-        row = flake_count_metric(sweep({PROBE_NAMES[0]: pattern(REFUSAL)}))
+        row = flake_count_metric(sweep({
+            PROBE_NAMES[0]: pattern(REFUSAL),
+            PROBE_NAMES[1]: pattern(A10_REFUSAL),
+            PROBE_NAMES[2]: pattern(C16_REFUSAL),
+        }))
         self.assertEqual(row["status"], "unmeasured")
         self.assertIsNone(row["value"])
         self.assertIsNone(row["measured_at_commit"])
         self.assertEqual(row["reason"], UNMEASURED_REASON)
-        self.assertEqual(row["details"]["cases"][0]["measured"], False)
-        self.assertEqual(row["details"]["cases"][0]["diagnostics"], [REFUSAL])
+        self.assertEqual([case["measured"] for case in row["details"]["cases"]], [False] * 3)
+        self.assertEqual([case["diagnostics"] for case in row["details"]["cases"]],
+                         [[REFUSAL], [A10_REFUSAL], [C16_REFUSAL]])
 
     def test_timeout_stays_a_failure_when_later_iterations_refuse(self):
         # An unconfirmed C13 timeout keeps the fixed fixture roles. Later
@@ -209,6 +236,46 @@ class FlakeComputationTests(unittest.TestCase):
 
 
 class SignatureTests(unittest.TestCase):
+    def test_a10_and_c16_only_emit_bounded_failure_or_refusal_signatures(self):
+        a10, c16 = PROBE_NAMES[1:]
+        for name, prefix, payload, signature, refused in (
+            (a10, "A10 ", {"event": "first", "phase": "launcher", "category": "sweep-workflow"}, A10_REFUSAL, True),
+            (a10, "A10 ", {"event": "first", "phase": "stage", "category": "role-collision"},
+             "A10 launcher refused (role-collision)", True),
+            (a10, "A10 ", {"event": "first", "phase": "single-build", "category": "build-exit"},
+             "A10 first phase=single-build category=build-exit", False),
+            (c16, "C16 receipt ", {"mode": "live", "first": {"phase": "setup", "category": "runner-image"}},
+             C16_REFUSAL, True),
+            (c16, "C16 receipt ", {"mode": "live", "runner": {}, "first": {"phase": "setup", "category": "arena-residue"}},
+             "C16 launcher refused (arena-residue)", True),
+            (c16, "C16 receipt ", {"mode": "live", "runner": {}, "first": {"phase": "setup", "category": "containment"}},
+             "C16 first phase=setup category=containment", False),
+            (c16, "C16 receipt ", {"mode": "live", "first": {"phase": "setup", "category": "phase-deadline"}},
+             "C16 first phase=setup category=phase-deadline", False),
+            (c16, "C16 receipt ", {"mode": "live", "first": {"phase": "activation", "category": "anchor-client-refusal"}},
+             "C16 first phase=activation category=anchor-client-refusal", False),
+        ):
+            with self.subTest(signature=signature):
+                output = "TOKEN=secret\n" + prefix + json.dumps({**payload, "path": "/private/path"})
+                record = iteration_record(name, 1, 1, output)
+                self.assertEqual(record["signature"], signature)
+                self.assertIs(record["refusal"], refused)
+                self.assertNotIn("secret", json.dumps(record))
+                self.assertNotIn("/private/path", json.dumps(record))
+                self.assertIsNone(signature_for(name, 0, output))
+                if refused:
+                    self.assertEqual(signature_for(name, 124, output), "timeout")
+
+    def test_container_logs_reject_malformed_or_free_form_diagnostics(self):
+        for name, output in (
+            (PROBE_NAMES[1], 'A10 {"event":"first","phase":"launcher","category":"/private/path"}'),
+            (PROBE_NAMES[2], 'C16 receipt {"mode":"live","first":[]}'),
+            (PROBE_NAMES[2], 'C16 receipt {"mode":"dry","first":{"phase":"setup","category":"runner-image"}}'),
+            (PROBE_NAMES[2], "C16 receipt invalid JSON"),
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(signature_for(name, 1, output), "exit=1")
+
     def test_quarantine_is_a_pass_and_raw_output_is_not_a_signature(self):
         first = (
             "C13 first phase=join category=assertion "
@@ -269,7 +336,7 @@ class WorkflowCommandTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 self.assertNotIn("secret", completed.stdout)
                 lines.append(completed.stdout if completed.stdout.endswith("\n") else completed.stdout + "\n")
-            records.write_text("".join(lines), encoding="utf-8")
+            records.write_text(interleave_passes(lines), encoding="utf-8")
             completed = run_workflow_collector(
                 ["reduce", "--records", os.fspath(records), "--output", os.fspath(output)],
                 extra_env={"GITHUB_SHA": HEAD, "GITHUB_RUN_ID": RUN_ID},
@@ -284,6 +351,15 @@ class WorkflowCommandTests(unittest.TestCase):
         self.assertEqual(document["cases"][0]["pass"], N - 1)
         self.assertTrue(document["cases"][0]["measured"])
         self.assertFalse(document["cases"][0]["fail_once_pass_once"])
+
+
+def interleave_passes(c13_rows):
+    return "".join(
+        c13_row + "".join(
+            json.dumps(iteration_record(name, iteration, 0, "")) + "\n" for name in PROBE_NAMES[1:]
+        )
+        for iteration, c13_row in enumerate(c13_rows, start=1)
+    )
 
 
 def run_workflow_collector(args, extra_env=None):
@@ -328,26 +404,25 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("group: flake-sweep", text)
         self.assertIn("cancel-in-progress: false", text)
         self.assertIn("CARGO_PROFILE_DEV_DEBUG: '0'", text)
-        self.assertIn('CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target"', text)
-        self.assertIn("cargo build --locked -p arxd --bin arxd", text)
-        self.assertIn(
-            "cargo test --locked -p arxd --lib --test m3_activation_linux --no-run",
-            text,
+        self.assertIn("github.ref == 'refs/heads/main'", text)
+        self.assertIn("github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'", text)
+        build_commands = (
+            'cargo check --workspace --all-targets --locked --message-format=json > $messages',
+            'cargo test --locked -p arxd --test m3_activation_linux --no-run',
+            'cargo build --locked -p arxd --bin arxd --message-format=json-render-diagnostics > $linkMessages',
+            'cargo test --locked -p arxd --lib --no-run --message-format=json-render-diagnostics > $anchorMessages',
         )
-        self.assertIn("525 seconds = 8.8 ubuntu runner-minutes", text)
-        self.assertIn("planned, needs launcher provenance admission", text)
-        self.assertIn("Hosted A10 Linux executor qualification", text)
-        self.assertIn("Hosted C16 live three-container acceptance", text)
-        self.assertNotIn("executor-probe.py", text)
-        self.assertNotIn("m3-containers/run.py", text)
-        self.assertNotIn("11.3 ubuntu runner-minutes", text)
+        self.assertEqual(sorted(build_commands, key=text.index), list(build_commands))
+        for receipt in ("arxd-receipt.json", "c16-anchor-receipt.json"):
+            self.assertIn(receipt, text)
         self.assertIn("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", text)
         self.assertIn("dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8", text)
         self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", text)
         self.assertNotIn("secrets.", text)
         self.assertEqual(N, 20)
-        self.assertEqual(PROBES, (
-            (PROBE_NAMES[0], ("python3", "-I", "-B", "tools/ci/m3-c13/run.py"), 180),
-        ))
-        self.assertIn("python3 -I -B tools/ci/m3-c13/run.py", text)
+        self.assertEqual(len(PROBES), 3)
+        calls = [f'run_probe "{name}" {seconds} ' + chr(92) + "\n" + " " * 14 + " ".join(argv)
+                 for name, argv, seconds in PROBES]
+        self.assertEqual(text.count("run_probe \""), len(calls))
+        self.assertIn("for iteration in $(seq 1 20); do\n" + "\n".join(" " * 12 + call for call in calls), text)
         self.assertTrue(Path(WORKFLOW).is_file())

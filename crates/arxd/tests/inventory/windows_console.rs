@@ -67,7 +67,7 @@ fn ok(result: i32) {
 }
 
 impl Pseudoconsole {
-    fn spawn(&self, application: &[u16], command: &mut [u16]) -> OwnedHandle {
+    fn spawn(&self, application: &[u16], command: &mut [u16], flags: u32) -> OwnedHandle {
         // SAFETY: all buffers outlive their calls, the list has aligned backing storage,
         // and a successful CreateProcessW returns two handles owned by this caller.
         unsafe {
@@ -103,7 +103,7 @@ impl Pseudoconsole {
                 null(),
                 null(),
                 0,
-                EXTENDED_STARTUPINFO_PRESENT,
+                EXTENDED_STARTUPINFO_PRESENT | flags,
                 null(),
                 null(),
                 &startup.StartupInfo,
@@ -115,7 +115,9 @@ impl Pseudoconsole {
     }
 }
 
-fn provision_with_console_input(state: &Path, input_bytes: &[u8]) -> (u32, String) {
+/// Runs `arxd dashboard-password` on a fresh pseudoconsole, created with the
+/// extra process creation `flags`, and writes `input_bytes` after its prompt.
+fn provision_with_console_input(state: &Path, input_bytes: &[u8], flags: u32) -> (u32, String) {
     let (input, mut keys) = io::pipe().unwrap();
     let (mut output, screen) = io::pipe().unwrap();
     let mut console = 0;
@@ -156,7 +158,11 @@ fn provision_with_console_input(state: &Path, input_bytes: &[u8]) -> (u32, Strin
         "\"{binary}\" dashboard-password --state-dir \"{}\"",
         state.display()
     );
-    let child = Child(console.spawn(&wide(OsStr::new(binary)), &mut wide(OsStr::new(&command))));
+    let child = Child(console.spawn(
+        &wide(OsStr::new(binary)),
+        &mut wide(OsStr::new(&command)),
+        flags,
+    ));
     prompt
         .recv_timeout(Duration::from_secs(10))
         .expect("arxd did not show the console password prompt");
@@ -185,8 +191,11 @@ fn windows_console_enter_provisions_password_without_echo() {
 
     let state = super::private_dir();
     let fixture = "synthetic-console-sentinel";
-    let (status, output) =
-        provision_with_console_input(state.path(), format!("{fixture}\r{fixture}\r").as_bytes());
+    let (status, output) = provision_with_console_input(
+        state.path(),
+        format!("{fixture}\r{fixture}\r").as_bytes(),
+        0,
+    );
     assert_eq!(status, 0, "arxd refused synthetic console input");
     assert!(!output.contains(fixture));
     assert!(output.contains("Repeat password (input hidden):"));
@@ -197,15 +206,29 @@ fn windows_console_enter_provisions_password_without_echo() {
         .unwrap();
 }
 
-#[test]
-fn windows_console_ctrl_c_cancels_password_entry() {
+fn assert_ctrl_c_cancels(flags: u32) {
     use windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT;
 
     let state = super::private_dir();
     let fixture = "synthetic-cancelled-console-sentinel";
     let (status, output) =
-        provision_with_console_input(state.path(), format!("{fixture}\x03").as_bytes());
-    assert_eq!(status, STATUS_CONTROL_C_EXIT as u32);
-    assert!(!output.contains(fixture));
+        provision_with_console_input(state.path(), format!("{fixture}\x03").as_bytes(), flags);
+    assert_eq!(status, STATUS_CONTROL_C_EXIT as u32, "screen: {output:?}");
+    assert!(!output.contains(fixture), "echoed: {output:?}");
     assert!(!state.path().join("dashboard-owner.phc").exists());
+}
+
+#[test]
+fn windows_console_ctrl_c_cancels_password_entry() {
+    assert_ctrl_c_cancels(0);
+}
+
+/// `CREATE_NEW_PROCESS_GROUP` starts arxd with Ctrl+C ignored: the same
+/// state a child inherits from any launcher that called
+/// `SetConsoleCtrlHandler(NULL, TRUE)` or was itself started that way. The
+/// console then neither raises `CTRL_C_EVENT` in arxd nor aborts its pending
+/// read, so the prompt has to restore normal Ctrl+C processing itself.
+#[test]
+fn windows_console_ctrl_c_cancels_password_entry_when_launched_ignoring_ctrl_c() {
+    assert_ctrl_c_cancels(CREATE_NEW_PROCESS_GROUP);
 }
