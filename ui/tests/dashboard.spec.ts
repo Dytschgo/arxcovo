@@ -396,13 +396,15 @@ test('responsive: the narrow layout stays usable without page overflow', async (
   await page.getByRole('link', { name: 'VMs' }).click();
   await expect(page.getByRole('table')).toBeVisible();
   await shot(page, '10-vms-mobile-dark');
-  // Five sections, the name and sign-out keep one row under the brand in every section.
+  // With five sections the top bar keeps its two rows in every section: the
+  // brand beside the nav, then the name beside sign-out (never a lone row).
+  const middle = async (locator: ReturnType<Page['locator']>) => { const box = (await locator.boundingBox())!; return box.y + box.height / 2; };
   for (const name of ['Hosts', 'VMs', 'Activity', 'Terminal', 'Health']) {
     await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name }).click();
     await expect(page.getByRole('heading', { level: 1 })).toBeAttached();
-    const nav = await page.getByRole('navigation', { name: 'Main' }).boundingBox();
-    const signOut = await page.getByRole('button', { name: 'Sign out' }).boundingBox();
-    expect(Math.abs((nav!.y + nav!.height / 2) - (signOut!.y + signOut!.height / 2)), `${name}: sign-out shares the nav row`).toBeLessThan(4);
+    const nav = await middle(page.getByRole('navigation', { name: 'Main' }));
+    expect(Math.abs(nav - await middle(page.getByRole('link', { name: 'Arxcovo home' }))), `${name}: the nav shares the brand row`).toBeLessThan(4);
+    expect(Math.abs(await middle(page.locator('.top .me')) - await middle(page.getByRole('button', { name: 'Sign out' }))), `${name}: sign-out shares the name row`).toBeLessThan(4);
     expect(await overflowX(page), name).toBeLessThanOrEqual(0);
   }
 });
