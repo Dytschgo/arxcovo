@@ -119,7 +119,8 @@ impl<S: Source> TrialAuthority<S> {
             binding: Binding {
                 class,
                 scope,
-                release: release(),
+                release: release_for(dependencies.aggregate_backing_cap_bytes),
+                aggregate_backing_cap_bytes: dependencies.aggregate_backing_cap_bytes,
                 run,
                 dependencies: dependencies.key(scope),
                 boot,
@@ -387,7 +388,7 @@ impl<S: Source> State<S> {
             self.settled = true;
         }
         self.records.push(Record {
-            contract: CONTRACT,
+            contract: self.binding.aggregate_backing_cap_bytes.contract(),
             collector: COLLECTOR,
             origin: S::ORIGIN,
             binding: self.binding(),
@@ -558,7 +559,7 @@ impl<S: Source> State<S> {
     fn incomplete(&self) -> Incomplete {
         let attempted: Vec<Stage> = self.records.iter().map(|record| record.stage).collect();
         Incomplete {
-            contract: CONTRACT,
+            contract: self.binding.aggregate_backing_cap_bytes.contract(),
             origin: S::ORIGIN,
             binding: self.binding(),
             blocked_at: self.blocked_at,

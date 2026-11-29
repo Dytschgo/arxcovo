@@ -227,6 +227,7 @@ pub(super) struct EvidenceDir {
     scope: [u8; 32],
     run: [u8; 16],
     boot: records::BootAnchor,
+    aggregate_backing_cap_bytes: AggregateBackingCap,
     closed: Cell<bool>,
 }
 
@@ -273,6 +274,7 @@ impl EvidenceDir {
             scope,
             run,
             boot,
+            aggregate_backing_cap_bytes: AggregateBackingCap::M4,
             closed: Cell::new(false),
         };
         dir.commit(CLAIM, CLAIM_BYTES).map_err(|_| reason)?;
@@ -300,6 +302,10 @@ impl EvidenceDir {
     /// stage, times and result, and chains it to the previous record in the
     /// caller's order. It returns the record files it could not commit,
     /// which the summary lists; a summary it cannot commit is an error.
+    pub(super) fn set_aggregate_backing_cap(&mut self, cap: AggregateBackingCap) {
+        self.aggregate_backing_cap_bytes = cap;
+    }
+
     pub(super) fn publish<C, D, St, R, B>(
         &self,
         class: &C,
@@ -319,7 +325,12 @@ impl EvidenceDir {
             return Err(SinkError::Closed);
         }
         let binding = self.binding(class, dependencies, issued_utc)?;
-        self.write_diagnostics(&binding, entries, summary)
+        self.write_diagnostics(
+            self.aggregate_backing_cap_bytes.contract(),
+            &binding,
+            entries,
+            summary,
+        )
     }
 
     pub(super) fn publish_docker_diagnostics<St: Serialize, R: Serialize, B: Serialize>(
@@ -333,7 +344,12 @@ impl EvidenceDir {
             return Err(SinkError::Closed);
         }
         let binding = self.docker_binding(dependencies, issued)?;
-        self.write_diagnostics(&json(&binding)?, entries, summary)
+        self.write_diagnostics(
+            binding.aggregate_backing_cap_bytes.contract(),
+            &json(&binding)?,
+            entries,
+            summary,
+        )
     }
 
     pub(super) fn docker_binding(
@@ -344,7 +360,8 @@ impl EvidenceDir {
         Ok(records::Binding {
             class: records::Class::Docker,
             scope: self.scope,
-            release: records::release(),
+            release: records::release_for(dependencies.aggregate_backing_cap_bytes),
+            aggregate_backing_cap_bytes: dependencies.aggregate_backing_cap_bytes,
             run: self.run,
             dependencies: dependencies.key(self.scope).ok_or(SinkError::Invalid)?,
             boot: self.boot,
@@ -356,6 +373,7 @@ impl EvidenceDir {
 
     fn write_diagnostics<St: Serialize, R: Serialize, B: Serialize>(
         &self,
+        contract: u16,
         binding: &str,
         entries: &[Entry<'_, St, R>],
         summary: &B,
@@ -364,7 +382,7 @@ impl EvidenceDir {
         let mut prior = [0u8; 32];
         let mut composed = true;
         for entry in entries {
-            match record(binding, entry, prior) {
+            match record(contract, binding, entry, prior) {
                 Some((index, bytes)) => {
                     prior = Sha256::digest(&bytes).into();
                     grouped[index].push(bytes);
@@ -393,7 +411,7 @@ impl EvidenceDir {
             .filter(|fields| !fields.is_empty())
             .ok_or(SinkError::Invalid)?;
         let bytes = format!(
-            r#"{{"contract":{RECORD_CONTRACT},"origin":"native","binding":{binding},{fields},"unwritten":{}}}"#,
+            r#"{{"contract":{contract},"origin":"native","binding":{binding},{fields},"unwritten":{}}}"#,
             json(&names)?
         );
         self.commit_checked(DiagnosticFile::Incomplete, bytes.as_bytes())?;
@@ -574,11 +592,17 @@ impl EvidenceDir {
         issued_utc: u64,
     ) -> Result<String, SinkError> {
         let keyed: [u8; 32] = Sha256::digest(json(&(&self.scope, dependencies))?).into();
+        let cap = self.aggregate_backing_cap_bytes;
+        let cap_field = if cap.is_default() {
+            String::new()
+        } else {
+            format!(r#","aggregate_backing_cap_bytes":{}"#, u64::from(cap))
+        };
         Ok(format!(
-            r#"{{"class":{},"scope":{},"release":{},"run":{},"dependencies":{},"boot":{},"issued_mono_ms":0,"issued_utc":{issued_utc},"expires_utc":{}}}"#,
+            r#"{{"class":{},"scope":{},"release":{},"run":{},"dependencies":{},"boot":{},"issued_mono_ms":0,"issued_utc":{issued_utc},"expires_utc":{}{cap_field}}}"#,
             json(class)?,
             json(&self.scope)?,
-            json(&super::schema::release())?,
+            json(&records::release_for(cap))?,
             json(&self.run)?,
             json(&keyed)?,
             json(&self.boot)?,
@@ -632,6 +656,7 @@ impl EvidenceDir {
 /// One record around the caller's stage, times and result, and the index of
 /// the record file that holds its stage.
 fn record<St: Serialize, R: Serialize>(
+    contract: u16,
     binding: &str,
     entry: &Entry<'_, St, R>,
     prior: [u8; 32],
@@ -639,7 +664,7 @@ fn record<St: Serialize, R: Serialize>(
     let stage = serde_json::to_string(entry.stage).ok()?;
     let index = super::schema::record_file(&stage)?;
     let record = format!(
-        r#"{{"contract":{RECORD_CONTRACT},"collector":{RECORD_COLLECTOR},"origin":"native","binding":{binding},"stage":{stage},"started_ms":{},"finished_ms":{},"prior":{},"result":{}}}"#,
+        r#"{{"contract":{contract},"collector":{RECORD_COLLECTOR},"origin":"native","binding":{binding},"stage":{stage},"started_ms":{},"finished_ms":{},"prior":{},"result":{}}}"#,
         entry.started_ms,
         entry.finished_ms,
         serde_json::to_string(&prior).ok()?,
@@ -1429,7 +1454,8 @@ pub(super) mod tests {
             },
         };
         let deps = Dependencies {
-            release: release(),
+            aggregate_backing_cap_bytes: dir.aggregate_backing_cap_bytes,
+            release: release_for(dir.aggregate_backing_cap_bytes),
             artifact: Measured::Measured([5; 32]),
             host: Measured::Measured(HostDependency {
                 windows_build: 26_100,
@@ -1462,9 +1488,10 @@ pub(super) mod tests {
             policy: PolicyDependency::CURRENT,
         };
         let binding = Binding {
+            aggregate_backing_cap_bytes: dir.aggregate_backing_cap_bytes,
             class: Class::Test,
             scope: dir.scope(),
-            release: release(),
+            release: release_for(dir.aggregate_backing_cap_bytes),
             run: dir.run(),
             dependencies: deps.key(dir.scope()),
             boot: TEST_BOOT,
@@ -1624,7 +1651,7 @@ pub(super) mod tests {
                     _ => unreachable!("TEST stage"),
                 });
                 let row = Record {
-                    contract: CONTRACT,
+                    contract: binding.aggregate_backing_cap_bytes.contract(),
                     collector: COLLECTOR,
                     origin: Origin::Native,
                     binding,

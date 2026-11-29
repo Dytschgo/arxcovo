@@ -339,6 +339,7 @@ fn recipe_live(baseline: &Baseline, peak: u64, allocated: u64) -> Result<Instant
     let captured = baseline.paused_live()?;
     let held = &baseline._held;
     let scope = held.scope.as_ref().ok_or(reason)?;
+    scope.verify_backings(&held.backing)?;
     use super::capacity::{MountManager, held_free, still_bound};
     let free = held_free(&scope.recipe.root.leaf)?;
     let outer = held_free(&held.volumes[1].root)?;
