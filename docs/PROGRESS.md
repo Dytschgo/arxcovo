@@ -2,9 +2,9 @@
 
 ## Ratchet (2026-11-29, coordinator Claude Opus 5.5 / high)
 
-The owner started the post-v1 ratchet on 2026-11-29 ([ADR 0082](adr/0082-ratchet-go.md), plan [docs/RATCHET.md](RATCHET.md)). Last merged PR is **#436** at `fb66330f`. Deferred owner-host paths stay **unverified on real hardware**.
+The owner started the post-v1 ratchet on 2026-11-29 ([ADR 0082](adr/0082-ratchet-go.md), plan [docs/RATCHET.md](RATCHET.md)). Last merged PR is **#440** at `c0555559`. Deferred owner-host paths stay **unverified on real hardware**.
 
-**Merged.** #427 (`e4b13200`, plan and ADR 0082), #429 (`72cf3efa`, advisory scoreboard and `ratchet` job), #428 (`5e6464f0`, Windows Rust dependency cache, on probation), #432 (`260e9b40`, `ratchet` judges with the base commit's collector and an exact-SHA snapshot), #434 (`ffb15bd5`, nightly N=20 C13 flake sweep), #431 (`cb70e447`, Windows diagnostic anchor guard reason codes), #430 (`fd326e0e`, `arxd backup-verify-restore` offline restore verifier for G3), #436 (`fb66330f`, strict-client test resumes Tokio time before socket I/O).
+**Merged.** #427 (`e4b13200`, plan and ADR 0082), #429 (`72cf3efa`, advisory scoreboard and `ratchet` job), #428 (`5e6464f0`, Windows Rust dependency cache, on probation), #432 (`260e9b40`, `ratchet` judges with the base commit's collector and an exact-SHA snapshot), #434 (`ffb15bd5`, nightly N=20 C13 flake sweep), #431 (`cb70e447`, Windows diagnostic anchor guard reason codes), #430 (`fd326e0e`, `arxd backup-verify-restore` offline restore verifier for G3), #436 (`fb66330f`, strict-client test resumes Tokio time before socket I/O), #440 (`c0555559`, the Windows acceptance ledger relies on the exclusive lease open; ROADMAP P3-4 fixed).
 
 **Closed without merge.** #433 (dashboard Health page, parked in ROADMAP) and #438 (macOS test-build reuse, failed its pre-registered keep rule).
 
@@ -14,13 +14,12 @@ The owner started the post-v1 ratchet on 2026-11-29 ([ADR 0082](adr/0082-ratchet
 - G3 (main static VM) needs a fresh TEST plus Docker qualification on one current release. Docker needs 133 GiB on the recipe volume, and the fresh layout needs about 270 GiB against the 200 GiB cap, so the cap is an owner decision. Gap 4 (offline restore verifier) closed in #430. Gaps 1–3 wait on the cap decision. Plan files are under `D:\Temp\arx-ratchet-g3\`.
 - G4 is partly met: 7 of 17 Phase 1 metrics are measured.
 
-**Probation.** #428: revert if the first 10 full-cache attempt-1 main pushes give wall p50 of 706 s or more, p90 above 1309 s, or Windows compile p50 of 300 s or more. Readings so far exclude the cold merge run. Four full-cache attempt-1 main pushes have wall times of 703 s (`46254226418`, 240 s compile proxy), 794 s (`46255380096`), 916 s (`46257061398`) and 1029 s (`46260512726`). That is 4 of 10. The guard is judged on all 10, so it has not fired. The median of these four (855 s) is above the 706 s wall threshold, so a revert is likely unless later runs come in faster. Lane C will compare the Windows compile proxy, which the cache affects, with test-execution time, which it does not.
+**Probation.** #428: revert if the first 10 full-cache attempt-1 main pushes give wall p50 of 706 s or more, p90 above 1309 s, or Windows compile p50 of 300 s or more. Readings so far exclude the cold merge run and one partial restore (`46258428798`). Five full-cache attempt-1 main pushes have wall times of 704 s (`46254226418`), 795 s (`46255380096`), 916 s (`46257061398`), 1029 s (`46260512726`) and 669 s (`46262831322`, the #440 merge). That is 5 of 10, with wall p50 795 s, p90 1029 s and compile proxy p50 287 s (nearest rank). No clause is decided yet. Their Windows compile proxies (229–302 s) are all below the 406 s pre-cache median, so the cache helps compile. The slow walls come from Windows test execution (240–621 s), which the cache does not affect. The analysis is `D:\Temp\arx-ratchet-probation428\probation.md` (SHA-256 `aef24e0d…`). The guard stays as pre-registered. If its wall clause fires while the compile clause passes, the coordinator reverts #428 and re-runs it as an experiment gated on compile time.
 
 **Open.**
 - #435: Lane A console password Ctrl+C fix, last builder attempt.
 - #437: Lane E mutation baseline, 86.96 % on `vm/policy.rs`. The builder is at 3/3 and the last review failed on unbounded exit codes. It waits on a fresh-builder approval or parking.
 - #439: Lane C macOS dependency cache, in review.
-- Lane A iteration 3 (P3-4 lease lock) is building.
 
 **Process changes.**
 - Builders put their experiment line in the PR description. The coordinator appends lines to `metrics/experiments.jsonl` in batched docs-only PRs.
