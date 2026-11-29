@@ -1,0 +1,1 @@
+{"date":"2026-11-29","lane":"B","pr":434,"idea":"nightly N=20 probe flake sweep v1","metric":"flake_sweep_coverage","before":0,"after":3,"kept":true,"builder":"grok-4.7","reviewer":null,"notes":"hosted C13, A10, and C16; flake_count baseline stays unmeasured"}
