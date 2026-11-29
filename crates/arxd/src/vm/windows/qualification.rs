@@ -55,6 +55,7 @@ pub use schema::{RECORD_COLLECTOR, RECORD_CONTRACT};
 pub use sink::{DiagnosticFile, Entry, SinkError};
 
 use super::*;
+use crate::vm::qualification_record::{AggregateBackingCap, DISK_CEILING, OUTER_FLOOR};
 use serde::{Deserialize, Serialize};
 use std::{io::Read, time::Instant};
 use windows_sys::{
@@ -66,12 +67,51 @@ use windows_sys::{
 };
 
 const GIB: u64 = 1 << 30;
-const DISK_CEILING: u64 = 200 * GIB;
-const OUTER_FLOOR: u64 = 50 * GIB;
 const RAM_RESERVE: u64 = 16 * GIB;
 const JOB_MEMORY_BYTES: usize = 2 * (1 << 30);
 const JOB_CPU_RATE: u32 = 2500;
 const MAX_ENROLLMENT_BYTES: u64 = 16_384;
+
+/// Migrate only the empty, privately staged G3 files under the verified owner
+/// token. No daemon, listener, VM or qualification authority is created.
+///
+/// # Errors
+///
+/// Returns an error if the owner token, root or staged files fail validation,
+/// or if the store cannot be locked or migrated.
+pub fn initialize_g3_store(root: &str) -> anyhow::Result<()> {
+    use anyhow::ensure;
+
+    let bytes = root.as_bytes();
+    ensure!(
+        bytes.first().is_some_and(u8::is_ascii_uppercase)
+            && !matches!(bytes[0], b'A'..=b'D')
+            && bytes.get(1..) == Some(b":\\arx-g3-production"),
+        "G3 production root required"
+    );
+    let user = current_user()?;
+    let owner = user_sid(&user);
+    let path = local(root).map_err(|_| anyhow::anyhow!("G3 root invalid"))?;
+    let root_pin =
+        PathPin::open(&path, true, false).map_err(|_| anyhow::anyhow!("G3 root custody"))?;
+    ensure!(sink::held_private_protected(&root_pin.leaf, owner));
+    let sid = crate::local::current_identity()?;
+    let sid = canonical_sid(&sid).map_err(|_| anyhow::anyhow!("G3 owner invalid"))?;
+    let _token =
+        VmToken::derive_current_user(sid).map_err(|_| anyhow::anyhow!("G3 owner token refused"))?;
+    for name in ["activity.lock", "activity.sqlite3"] {
+        let child = local(&format!("{root}\\{name}"))
+            .map_err(|_| anyhow::anyhow!("G3 child path refused"))?;
+        let file =
+            PathPin::open(&child, false, false).map_err(|_| anyhow::anyhow!("G3 child custody"))?;
+        ensure!(sink::held_private_protected(&file.leaf, owner));
+        ensure!(file.leaf.metadata()?.len() == 0);
+    }
+    let dir = std::path::Path::new(root);
+    ensure!(dir.read_dir()?.count() == 2, "fresh VM store required");
+    crate::store::vm::VmStore::initialize_g3(dir)
+}
+
 /// Reviewed stock distribution manifest (ADR 0054).
 pub use crate::vm::qualification_record::STOCK_MANIFEST_SHA256 as STOCK_MANIFEST_1113_SHA256;
 /// Five seconds in WTS/FILETIME 100 ns units.
@@ -114,6 +154,8 @@ struct Enrollment {
     execution_profile: Option<ExecutionProfile>,
     release: Option<ReleaseEnrollment>,
     storage: Option<test::StorageEnrollment>,
+    #[serde(default)]
+    aggregate_backing_cap_bytes: AggregateBackingCap,
     network: Option<test::NetworkEnrollment>,
     windows_setup_vars: Option<ReleaseImage>,
     windows_recipe: Option<launch::WindowsEnrollment>,
@@ -314,6 +356,7 @@ pub struct StoreIdentity {
 }
 
 pub struct Preflight {
+    pub aggregate_backing_cap_bytes: AggregateBackingCap,
     pub inputs: Observation<Inputs>,
     pub host: Taken<Host>,
     pub distribution: Taken<Distribution>,
@@ -429,7 +472,7 @@ struct Held {
     ubuntu_guest: Result<launch::HeldAsset, NativeRefusal>,
     witness_session: Option<WtsAccount>,
     trial: PathPin,
-    _backing: PathPin,
+    backing: PathPin,
     volumes: [capacity::AnchoredVolume; 2],
     token: std::sync::Arc<VmToken>,
     activity: activity::Collector,
@@ -468,6 +511,8 @@ impl Baseline {
         use crate::vm::qualification_record::Measured;
         let held = &self._held;
         if !held.full_test
+            || dependencies.aggregate_backing_cap_bytes
+                != self.observations.aggregate_backing_cap_bytes
             || projection.run != self.run()
             || projection.scope != self.scope()
             || dependencies.install_media != Measured::Measured(projection.install_media)
@@ -495,6 +540,9 @@ impl Baseline {
                 }
                 let scope = held.scope.as_ref().ok_or(SinkError::Invalid)?;
                 scope.validate_live().map_err(|_| SinkError::Invalid)?;
+                scope
+                    .verify_backings(&held.backing)
+                    .map_err(|_| SinkError::Invalid)?;
                 for volume in &held.volumes {
                     if !capacity::still_bound(&capacity::MountManager, volume) {
                         return Err(SinkError::Invalid);
@@ -690,7 +738,8 @@ fn dependencies(p: &Preflight) -> Dependencies {
     use crate::vm::qualification_record::*;
     let s = &p.store;
     Dependencies {
-        release: release(),
+        release: release_for(p.aggregate_backing_cap_bytes),
+        aggregate_backing_cap_bytes: p.aggregate_backing_cap_bytes,
         artifact: measured(p.reviewed_release),
         host: measured(observed(&p.host).map(|host| HostDependency {
             windows_build: host.windows_build,
@@ -880,7 +929,7 @@ fn preflight_with(
     paused: bool,
     full_test: bool,
 ) -> Result<Baseline, NativeRefusal> {
-    let (observations, origin, _held, evidence) = collect_preflight(
+    let (observations, origin, _held, mut evidence) = collect_preflight(
         names,
         enrollment_file,
         evidence_dir,
@@ -889,6 +938,7 @@ fn preflight_with(
         CollectMode::Qualifier,
         sink::EvidenceDir::claim,
     )?;
+    evidence.set_aggregate_backing_cap(observations.aggregate_backing_cap_bytes);
     Ok(Baseline {
         observations,
         origin,
@@ -930,6 +980,10 @@ fn collect_preflight<E>(
         .map_err(|_| NativeRefusal::QualificationMissing)?;
     let enrollment: Enrollment =
         serde_json::from_slice(&bytes).map_err(|_| NativeRefusal::QualificationMissing)?;
+    let aggregate_backing_cap_bytes = enrollment.aggregate_backing_cap_bytes;
+    if !full_test && !aggregate_backing_cap_bytes.is_default() {
+        return Err(NativeRefusal::QualificationMissing);
+    }
     // Identity first, before any root is pinned or output claimed: the
     // enrolled owner must be this process's interactive, non-elevated,
     // non-impersonating console token. An elevated or mismatched invocation
@@ -1006,7 +1060,7 @@ fn collect_preflight<E>(
             &backing_pin,
             [&trial_volume, &outer_volume],
             &evidence_path,
-            (user_sid, mode),
+            (user_sid, mode, aggregate_backing_cap_bytes),
         )?)
     } else {
         None
@@ -1120,9 +1174,10 @@ fn collect_preflight<E>(
             backing_allocated: backing_pin.allocated,
         };
         let limits = capacity::check_capacity(&sample)?;
-        if test_scope
-            .as_ref()
-            .is_some_and(|scope| !scope.within_shared_cap(&limits))
+        if !aggregate_backing_cap_bytes.fits([limits.backing_allocated_bytes])
+            || test_scope
+                .as_ref()
+                .is_some_and(|scope| !scope.aggregate_reservation_within_cap(&limits, 0))
         {
             return Err(reason);
         }
@@ -1170,6 +1225,7 @@ fn collect_preflight<E>(
     };
     Ok((
         Preflight {
+            aggregate_backing_cap_bytes,
             inputs,
             host,
             distribution,
@@ -1193,7 +1249,7 @@ fn collect_preflight<E>(
             ubuntu_guest,
             witness_session,
             trial: trial_pin,
-            _backing: backing_pin,
+            backing: backing_pin,
             volumes: [trial_volume, outer_volume],
             token,
             activity: activity_collector,

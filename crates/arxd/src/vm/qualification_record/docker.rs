@@ -46,6 +46,8 @@ pub(super) fn recipe_id_valid(identity: RecipeIdentity) -> bool {
 /// key is distinct from TEST even where individual measurements are shared.
 #[derive(Clone, Serialize)]
 pub struct DockerDependencies {
+    #[serde(skip_serializing_if = "AggregateBackingCap::is_default")]
+    pub aggregate_backing_cap_bytes: AggregateBackingCap,
     pub test_seal: Hash,
     pub supervisor_image: Hash,
     pub qualifier_image: Hash,
@@ -110,8 +112,13 @@ impl DockerDependencies {
             .all(|hash| *hash != [0; 32]);
         complete.then(|| {
             digest(
-                &serde_json::to_vec(&("arx-vm-docker-v1", release(), scope, self))
-                    .expect("fixed Docker dependency projection"),
+                &serde_json::to_vec(&(
+                    "arx-vm-docker-v1",
+                    release_for(self.aggregate_backing_cap_bytes),
+                    scope,
+                    self,
+                ))
+                .expect("fixed Docker dependency projection"),
             )
         })
     }
@@ -154,6 +161,7 @@ impl VerifiedDockerEvidence {
                 collector: 0,
                 origin: Origin::Fixture,
                 binding: Binding {
+                    aggregate_backing_cap_bytes: AggregateBackingCap::M4,
                     class: Class::Docker,
                     scope: [1; 32],
                     release: [2; 32],
@@ -193,6 +201,9 @@ pub fn read_native_docker<R: Read>(
         fresh.boot_marker,
         dependencies.key(selection.scope),
     )?;
+    if seal.binding.aggregate_backing_cap_bytes != dependencies.aggregate_backing_cap_bytes {
+        return Err(RunError::Untrusted);
+    }
     let mut files = Vec::with_capacity(seal.manifest.len());
     for entry in &seal.manifest {
         files.push((

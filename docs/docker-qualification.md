@@ -254,7 +254,10 @@ qualifier host and the signer and signing key on the independent observer.
    $seal = Join-Path $evidence 'qualification.json'
    Get-FileHash -Algorithm SHA256 -LiteralPath $seal | Select-Object -ExpandProperty Hash
    ```
-4. Review the emitted contract 4 Docker dossier and marker-last settlement.
+4. Review the emitted Docker dossier and marker-last settlement. The default
+   200 GiB TEST selection emits contract 4. A fresh G3 selection emits
+   contract 5 and binds the selected 270 GiB backing cap across TEST, Docker,
+   and foreground readback. See [ADR 0085](adr/0085-g3-qualification-backing-cap.md).
    The public fixture must demonstrate TCP, UDP and valid recursive DNS,
    zero arrivals at denied receivers across the full inventory, LAN inbound refusal,
    IPv6/ICMP refusal and flow closure on controlled route drift. Establish

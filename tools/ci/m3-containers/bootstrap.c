@@ -1108,7 +1108,8 @@ static void attempt(const struct network_case *probe)
     CHECK(close(fd) == 0, "network-close");
 }
 
-static void serve(const struct network_case *probes, size_t count, bool synthetic, const char *receipt)
+static void serve(const struct network_case *probes, size_t count, bool synthetic, const char *receipt,
+                  pid_t actor)
 {
     struct pollfd fds[8];
     CHECK(count <= sizeof(fds)/sizeof(fds[0]), "listener-count");
@@ -1127,6 +1128,9 @@ static void serve(const struct network_case *probes, size_t count, bool syntheti
     }
     bool proven = false;
     while (true) {
+        // A's build-route actor stays alive until teardown. Propagate its exit to PID 1.
+        if (actor > 0)
+            CHECK(waitpid(actor, NULL, WNOHANG) == 0, "unexpected-probe-exit");
         if (!proven) {
             int status;
             pid_t completed = waitpid(control, &status, WNOHANG);
@@ -1200,14 +1204,14 @@ static void network(char node, uid_t uid, char generation)
             while (true)
                 pause();
         }
-        serve(a, sizeof(a)/sizeof(a[0]), false, "/data/probe/daemon/listeners");
+        serve(a, sizeof(a)/sizeof(a[0]), false, "/data/probe/daemon/listeners", actor);
     }
     if (node == 'c')
-        serve(c, sizeof(c)/sizeof(c[0]), true, "/data/probe/daemon/listeners");
+        serve(c, sizeof(c)/sizeof(c[0]), true, "/data/probe/daemon/listeners", 0);
     bool build = uid == BUILD;
     if (!build && fork_child() == 0)
         serve(&build_route, 1, false, generation == '0'
-              ? "/data/probe/daemon/listeners0" : "/data/probe/daemon/listeners1");
+              ? "/data/probe/daemon/listeners0" : "/data/probe/daemon/listeners1", 0);
     const char *trigger = build ? "/data/probe/build/go" : "/data/probe/daemon/go";
     const char *results = build ? "/data/probe/build/result" : "/data/probe/daemon/result";
     wait_path(trigger, "await-network-go");

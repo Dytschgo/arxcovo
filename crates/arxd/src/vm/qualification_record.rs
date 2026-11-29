@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
+mod backing_cap;
 mod docker;
+pub use backing_cap::{AggregateBackingCap, release_for};
 pub use docker::{
     DockerDependencies, DockerFresh, DockerRecipe, DockerSelection, VerifiedDockerEvidence,
     read_native_docker,
@@ -41,6 +43,7 @@ pub const HELD_ROOTS: u8 = 5;
 pub const GIB: u64 = 1 << 30;
 pub const DISK_CEILING: u64 = 200 * GIB;
 pub const OUTER_FLOOR: u64 = 50 * GIB;
+
 pub const RAM_RESERVE: u64 = 16 * GIB;
 pub const JOB_MEMORY_BYTES: u64 = 2 * GIB;
 pub const JOB_CPU_RATE: u32 = 2500;
@@ -1322,6 +1325,8 @@ pub struct Binding {
     pub issued_mono_ms: u64,
     pub issued_utc: u64,
     pub expires_utc: u64,
+    #[serde(default, skip_serializing_if = "AggregateBackingCap::is_default")]
+    pub aggregate_backing_cap_bytes: AggregateBackingCap,
 }
 
 impl Binding {
@@ -1337,7 +1342,7 @@ impl Binding {
 
     pub fn live_at(self, now_utc: u64, dependencies: Hash) -> bool {
         self.scope != [0; 32]
-            && self.release == release()
+            && self.release == release_for(self.aggregate_backing_cap_bytes)
             && self.run != [0; 16]
             && self.dependencies == dependencies
             && self.issued_utc > 0
@@ -1370,17 +1375,7 @@ impl BootAnchor {
 /// artifact is a separate `artifact` dependency, which stays unmeasured
 /// until 7c binds the owner-selected reviewed digest.
 pub fn release() -> Hash {
-    digest(
-        &serde_json::to_vec(&(
-            "arx-vm-qualify",
-            CONTRACT,
-            COLLECTOR,
-            env!("CARGO_PKG_VERSION"),
-            crate::vm::public_egress::STOCK_RECEIPT_1113_SHA256,
-            stock_manifest(),
-        ))
-        .expect("fixed tuple"),
-    )
+    release_for(AggregateBackingCap::M4)
 }
 
 /// One monotonic and one UTC observation taken together.
@@ -1496,6 +1491,8 @@ pub struct Dependencies {
     pub guest_protocol: Measured<u32>,
     pub network_topology: Measured<Hash>,
     pub policy: PolicyDependency,
+    #[serde(default, skip_serializing_if = "AggregateBackingCap::is_default")]
+    pub aggregate_backing_cap_bytes: AggregateBackingCap,
 }
 
 impl Dependencies {
@@ -1523,7 +1520,7 @@ impl Dependencies {
     }
 
     pub fn complete(&self) -> bool {
-        self.release == release()
+        self.release == release_for(self.aggregate_backing_cap_bytes)
             && self.policy == PolicyDependency::CURRENT
             && self.unmeasured().is_empty()
             && matches!(&self.store, Measured::Measured(store) if store.test_scope.is_some())
@@ -1587,7 +1584,7 @@ pub fn produce_bundle(
         })
         .collect::<Result<_, _>>()?;
     let seal = Seal {
-        contract: CONTRACT,
+        contract: binding.aggregate_backing_cap_bytes.contract(),
         collector: COLLECTOR,
         origin,
         binding,
@@ -1747,7 +1744,7 @@ fn selected_seal(
     selection: &Selection,
     fresh: &Fresh<'_>,
 ) -> Result<Seal, RunError> {
-    selected_native_seal(
+    let seal = selected_native_seal(
         seal_bytes,
         selection.seal_sha256,
         selection.scope,
@@ -1758,7 +1755,11 @@ fn selected_seal(
             .dependencies
             .complete()
             .then(|| fresh.dependencies.key(selection.scope)),
-    )
+    )?;
+    if seal.binding.aggregate_backing_cap_bytes != fresh.dependencies.aggregate_backing_cap_bytes {
+        return Err(RunError::Untrusted);
+    }
+    Ok(seal)
 }
 
 fn selected_native_seal(
@@ -1796,7 +1797,7 @@ fn check_manifest(seal: &Seal, origin: Origin) -> Result<(), RunError> {
     let required = FileKind::ALL
         .into_iter()
         .filter(|kind| kind.required(seal.binding.class));
-    if seal.contract != CONTRACT
+    if seal.contract != seal.binding.aggregate_backing_cap_bytes.contract()
         || seal.collector != COLLECTOR
         || seal.origin != origin
         || seal.manifest.len() != required.clone().count()
@@ -1870,7 +1871,7 @@ fn bundle_rows(
     let mut docker = docker::Rows::default();
     for (slot, stage) in by_position.into_iter().zip(sequence) {
         let record = slot.ok_or(RunError::Incomplete)?;
-        if record.contract != CONTRACT
+        if record.contract != seal.contract
             || record.collector != COLLECTOR
             || record.origin != origin
             || record.stage != *stage
@@ -1886,6 +1887,17 @@ fn bundle_rows(
         }
         when = record.finished_ms;
         previous = digest(&canonical(&record)?);
+        if let StageResult::Passed(Observation::Capacity {
+            backing_allocated_bytes,
+            ..
+        }) = &record.result
+            && !seal
+                .binding
+                .aggregate_backing_cap_bytes
+                .fits([*backing_allocated_bytes])
+        {
+            return Err(RunError::Incomplete);
+        }
         if origin == Origin::Native {
             docker.observe(class, record.stage, &record.result)?;
         }

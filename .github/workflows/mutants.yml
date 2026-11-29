@@ -1,0 +1,95 @@
+name: Mutants
+# Advisory ratchet measurement (docs/RATCHET.md, lane E). Not part of ci.yml
+# and not a required check. Each scope is defined in tools/ratchet/collect_mutants.py.
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  shard:
+    name: mutants (vm-policy ${{ matrix.shard }}/6)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    # The local baseline was measured on Windows MSVC; keep the same target.
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+      - name: Install cargo-mutants
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'cargo-mutants-build'
+          cargo install --locked cargo-mutants --version 27.1.0
+          exit $LASTEXITCODE
+      - name: Run the scoped sweep
+        shell: pwsh
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python -B tools/ratchet/collect_mutants.py run --scope vm-policy --shard "$env:SHARD/6" --output (Join-Path $env:RUNNER_TEMP 'mutants')
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mutants-vm-policy-shard-${{ matrix.shard }}
+          # The artifact root is mutants/: scope-mutants.json and mutants.out/outcomes.json.
+          path: |
+            ${{ runner.temp }}/mutants/scope-mutants.json
+            ${{ runner.temp }}/mutants/mutants.out/outcomes.json
+          if-no-files-found: error
+          retention-days: 30
+
+  summary:
+    name: mutants summary
+    needs: shard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: mutants-vm-policy-shard-*
+          path: ${{ runner.temp }}/shards
+      - name: Summarize and render the scoreboard row
+        env:
+          SHARDS: ${{ runner.temp }}/shards
+          OUT: ${{ runner.temp }}/mutation-summary.json
+        run: |
+          set -euo pipefail
+          # Name every shard explicitly; the summarizer refuses a missing,
+          # repeated or mislabeled shard and any mutant outside the scope.
+          args=()
+          for k in 0 1 2 3 4 5; do
+            dir="$SHARDS/mutants-vm-policy-shard-$k"
+            args+=(--mutants "$dir/scope-mutants.json" --shard "$k/6" "$dir/mutants.out/outcomes.json")
+          done
+          python3 -I -B tools/ratchet/collect_mutants.py summarize --scope vm-policy \
+            --commit "$GITHUB_SHA" --platform x86_64-pc-windows-msvc "${args[@]}" > "$OUT"
+          {
+            echo '### Mutation score (scope vm-policy)'
+            echo '```json'
+            python3 -B tools/ratchet/ratchet.py mutation "$OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mutation-summary-vm-policy
+          path: ${{ runner.temp }}/mutation-summary.json
+          if-no-files-found: error
+          retention-days: 90

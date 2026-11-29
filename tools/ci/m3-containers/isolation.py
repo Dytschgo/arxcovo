@@ -1,5 +1,6 @@
 """Attributed hosted-only resources for R2 containment and live C16."""
 
+from contextlib import nullcontext
 import hashlib
 import ipaddress
 import json
@@ -23,8 +24,14 @@ LIVENESS_GATES = {
     ("a", "boot0"): ("a0", "boot0"),
     ("b", "boot0"): ("b0", "boot0"),
     ("c", "boot0"): ("c0", "boot0"),
+    ("a", "daemon/listeners"): ("a0", "listeners"),
+    ("c", "daemon/listeners"): ("c0", "listeners"),
     ("b", "boot1"): ("b1", "boot1"),
     ("b", "daemon/listeners1"): ("b1", "listeners1"),
+    ("a", "daemon/build-result"): ("a0", "build-result"),
+    ("b", "daemon/result"): ("b1", "daemon-result"),
+    ("b", "build/result"): ("b1", "build-result"),
+    ("c", "daemon/closed"): ("c0", "listeners-closed"),
     ("a", "live2"): ("a2", "live-boot"),
     ("b", "live2"): ("b2", "live-boot"),
     ("c", "live2"): ("c2", "live-boot"),
@@ -133,7 +140,7 @@ class Resources:
         self.live = live
         self.nodes = {}
         self.daemons = {}
-        self.probe_units = []
+        self.probe_units = {}
         self.node_links = {}
         self.cleanup_stack = []
         self.facts = {}
@@ -667,7 +674,7 @@ class Resources:
         observe_limits(group)
         process = unit, invocation, int(facts["MainPID"])
         if not live:
-            self.probe_units.append(process)
+            self.probe_units[instance] = process
         return process
 
     def diagnose_exit(self, node, path, unit, invocation, end):
@@ -697,34 +704,41 @@ class Resources:
             diagnostic["journal"] = "unavailable"
         self.failure_diagnostic = diagnostic
 
-    def event(self, node, path, expected, end, *, process=None):
+    def event(self, node, path, expected, end, *, process=None, exit_category="probe-process-exited"):
         file = self.root / node / "probe" / path
         while not file.exists():
             remaining(end)
             if process is not None:
                 unit, invocation, pid = process
+                # The result may have arrived between the first check and process exit.
                 if not Path(f"/proc/{pid}").exists():
+                    if file.exists():
+                        break
                     self.diagnose_exit(node, path, unit, invocation, end)
-                    raise Refusal("probe-process-exited")
+                    raise Refusal(exit_category)
             time.sleep(0.01)
         require(stat.S_ISREG(file.lstat().st_mode), "probe-receipt-type")
         raw = bounded_read(file, 256)
         require(raw == expected, "probe-receipt")
 
-    def contain(self, end):
+    def contain(self, end, *, step=nullcontext):
         self.make_links(end)
         self.apply_policy(end)
         self.activate(end)
         self.synthetic(end)
         self.endpoint_inventory(end, temporary=True)
-        a = self.start("a0", end)
-        c = self.start("c0", end)
-        b = self.start("b0", end)
-        for node, process in zip("acb", (a, c, b)):
+        for instance in ("a0", "c0", "b0"):
+            with step(f"unit-start-{instance}"):
+                self.start(instance, end)
+        for node in "acb":
+            process = self.probe_units[f"{node}0"]
             self.event(node, "boot0", b"r2-init-v1\n", end, process=process)
             self.check_namespace(node, process[0], process[2], end)
         for node in "ac":
-            self.event(node, "daemon/listeners", b"r2-listeners-v1\n", end)
+            with step(f"network-listeners-{node}"):
+                self.event(node, "daemon/listeners", b"r2-listeners-v1\n", end,
+                           process=self.probe_units[f"{node}0"], exit_category="probe-exited-without-result")
+        b = self.probe_units["b0"]
         marker = self.root / "b/probe/persistent"
         before = marker.stat()
         with_pid = os.pidfd_open(b[2], 0)
@@ -739,9 +753,12 @@ class Resources:
             require(not self.ip(end, "netns", "pids", self.namespaces["b"]).strip(), "restart-netns-pids")
         finally:
             os.close(with_pid)
-        restarted = self.start("b1", end)
+        with step("unit-start-b1"):
+            restarted = self.start("b1", end)
         self.event("b", "boot1", b"r2-init-v1\n", end, process=restarted)
-        self.event("b", "daemon/listeners1", b"r2-listeners-v1\n", end, process=restarted)
+        with step("network-listeners-b"):
+            self.event("b", "daemon/listeners1", b"r2-listeners-v1\n", end,
+                       process=restarted, exit_category="probe-exited-without-result")
         after = marker.stat()
         require((after.st_dev, after.st_ino, after.st_mtime_ns) == (before.st_dev, before.st_ino, before.st_mtime_ns),
                 "restart-image-identity")
@@ -804,45 +821,46 @@ class Resources:
             require(sorted(path.name for path in (process / "fd").iterdir()) == ["0", "1", "2"], "extra-fd")
         return {"caps": 193, "nnp": 1, "memory": INNER["memory"], "swap": INNER["swap"], "pids": INNER["pids"]}
 
-    def network(self, end):
+    def network(self, end, *, step=nullcontext):
+        def probe(instance, trigger_path, result_path):
+            node = instance[0]
+            trigger = self.root / node / "probe" / trigger_path
+            with trigger.open("xb") as output:
+                output.write(b"r2-network-v1\n")
+            trigger.chmod(0o644)
+            self.event(node, result_path, b"r2-network-v1\n", end,
+                       process=self.probe_units[instance], exit_category="probe-exited-without-result")
+
         counters = self.counters(end)
         stable_rules(self.rule_receipt, counters)
-        trigger = self.root / "a/probe/daemon/build-go"
-        with trigger.open("xb") as output:
-            output.write(b"r2-network-v1\n")
-        trigger.chmod(0o644)
-        self.event("a", "daemon/build-result", b"r2-network-v1\n", end)
-        latest = self.counters(end)
-        self.facts["build_route"] = counter_delta(counters, latest, required={"build", "build-return"})
-        counters = latest
+        with step("network-build-route"):
+            probe("a0", "daemon/build-go", "daemon/build-result")
+            latest = self.counters(end)
+            self.facts["build_route"] = counter_delta(counters, latest, required={"build", "build-return"})
+            counters = latest
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-            address = (NETWORK["local"][0], NETWORK["ports"]["forbidden"])
-            listener.bind(address)
-            listener.listen(4)
-            with socket.create_connection(address, timeout=remaining(end)) as control:
-                with listener.accept()[0] as accepted:
-                    control.sendall(b"r2")
-                    require(accepted.recv(2) == b"r2", "local-input-positive-control")
+            with step("network-local-input"):
+                address = (NETWORK["local"][0], NETWORK["ports"]["forbidden"])
+                listener.bind(address)
+                listener.listen(4)
+                with socket.create_connection(address, timeout=remaining(end)) as control:
+                    with listener.accept()[0] as accepted:
+                        control.sendall(b"r2")
+                        require(accepted.recv(2) == b"r2", "local-input-positive-control")
             for role in ("daemon", "build"):
-                trigger = self.root / "b/probe" / role / "go"
-                with trigger.open("xb") as output:
-                    output.write(b"r2-network-v1\n")
-                trigger.chmod(0o644)
-                self.event("b", f"{role}/result", b"r2-network-v1\n", end)
-                latest = self.counters(end)
-                self.facts[role] = counter_delta(counters, latest)
-                counters = latest
-        trigger = self.root / "c/probe/daemon/finish"
-        with trigger.open("xb") as output:
-            output.write(b"r2-network-v1\n")
-        trigger.chmod(0o644)
-        self.event("c", "daemon/closed", b"r2-network-v1\n", end)
+                with step(f"network-b-{role}"):
+                    probe("b1", f"{role}/go", f"{role}/result")
+                    latest = self.counters(end)
+                    self.facts[role] = counter_delta(counters, latest)
+                    counters = latest
+        with step("network-listener-close"):
+            probe("c0", "daemon/finish", "daemon/closed")
         self.clear_synthetic(end)
         stable_rules(counters, self.counters(end))
 
 
     def retire_probes(self, end):
-        for unit, invocation, pid in reversed(self.probe_units):
+        for unit, invocation, pid in reversed(self.probe_units.values()):
             self.stop_unit(unit, invocation, end)
             require(not Path(f"/proc/{pid}").exists(), "probe-retire")
         for namespace in self.namespaces.values():

@@ -24,6 +24,7 @@ impl ForegroundQualification {
         enrollment: &str,
         dossier: &str,
         selection: &Selection,
+        aggregate_backing_cap_bytes: AggregateBackingCap,
     ) -> Result<Self, NativeRefusal> {
         let (observations, _, held, dossier) = collect_preflight(
             &capacity::MountManager,
@@ -34,6 +35,9 @@ impl ForegroundQualification {
             CollectMode::Foreground(&store),
             |pin, owner, _, _| ReadDossier::open(pin, owner),
         )?;
+        if observations.aggregate_backing_cap_bytes != aggregate_backing_cap_bytes {
+            return Err(NativeRefusal::DiskCeilingUnverified);
+        }
         let mut dependencies = observations.dependencies();
         // This projection precedes all reads of the selected seal and rows.
         let recipes = launch::measure_recipes(&held, [0; 16], [0; 32])?;
@@ -193,7 +197,8 @@ fn measure_fresh<'a>(
             .map_err(|error| error.into_invalidation(NativeRefusal::PathCustodyUnverified))?;
     }
     inventory::check_binding(&held.trial)?;
-    inventory::check_binding(&held._backing)?;
+    inventory::check_binding(&held.backing)?;
+    scope.verify_backings(&held.backing)?;
     launch::revalidate_assets(held)?;
     let live = (
         platform(),
@@ -252,6 +257,9 @@ impl QualifierTestInputs {
             mode,
             |pin, owner, _, _| ReadDossier::open(pin, owner),
         )?;
+        if observations.aggregate_backing_cap_bytes != selected.aggregate_backing_cap_bytes {
+            return Err(NativeRefusal::DiskCeilingUnverified);
+        }
         if !sid_matches(&held.token.account, selected.owner_sid()) {
             return Err(NativeRefusal::IdentityUnverified);
         }
