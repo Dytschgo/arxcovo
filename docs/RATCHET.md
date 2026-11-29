@@ -6,16 +6,18 @@
 
 **Owner go, 2026-11-29 (overrides the draft rollout where they differ):**
 
-- G1 is met. [docs/PROGRESS.md](PROGRESS.md) shows v1 complete, and the live owner-host runs are accepted as deferred ([ADR 0079](adr/0079-defer-m4-owner-host-acceptance.md)).
+- G1 counts as met only through the owner's deferral. [docs/PROGRESS.md](PROGRESS.md) records that M4 acceptance has not passed, and live M4 Steps 3–5, live M5, the live static VM and the live Cloudflare tunnel are **accepted as deferred** ([ADR 0079](adr/0079-defer-m4-owner-host-acceptance.md)). That deferral is not a pass. Those paths stay **unverified on real hardware**.
 - Agents prepare G2 and G3 in parallel with Phase 1 and get them ready to execute. Both need owner steps: the deferred M4 run sheet Steps 3–5, UAC prompts, and a Cloudflare token if services will be public. The coordinator gives the owner one ordered list of those steps. Other lanes do not wait for G2 or G3.
 - Phase 1 (G4) starts now. The `ratchet` check stays advisory until the baseline has settled. The coordinator makes it required in a later reviewed PR.
 - Lanes A, B and C start first. Lanes D, E and F start once the `ratchet` check is live. Lanes that measure the main static VM or this PC's installed service (A's live inputs, F) use only CI, fixtures and clones until G2 and G3 are met.
-- Daily budget: up to 3 builders and 2 reviewers. Side work under the AGENTS.md routing (triage, CI scripts, docs) runs alongside on the side-work models.
+- Daily budget for ratchet iterations: up to 3 builders and 2 reviewers. This is a ratchet throughput limit, not a change to the AGENTS.md agent rules. Side work under the AGENTS.md routing (triage, CI scripts, docs) runs alongside on the side-work models.
 - The frozen M4 run sheet (`D:\Temp\arx-m4-stage\DYLAN-RUN-SHEET.md`, SHA-256 `98f7d0ea…`) and `D:\ArxcovoData\qualify\stage\` stay unchanged. Steps 1–2 passed on 2026-11-28.
 
 ---
 
 ## Phase 0: Gates (all must be true before any hill-climbing)
+
+> The owner go above overrides this rule: G2 and G3 are prepared in parallel, and lanes do not wait for them.
 
 | Gate | Done when |
 |---|---|
@@ -95,6 +97,8 @@ Each iteration is one small PR with one concern:
 ---
 
 ## Rollout
+
+> The owner go above overrides this draft schedule.
 
 | When | What |
 |---|---|
