@@ -1,19 +1,17 @@
-// The Health page's snapshot contract: the committed metrics/ files parse,
-// cover the Phase 1 catalog exactly, and anything off-shape is rejected.
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+// The Health page's snapshot contract: the committed scoreboard (as the build
+// step generated it, ui/scripts/health-snapshot.mjs) parses, covers the Phase 1
+// catalog exactly, and anything off-shape is rejected.
 import { describe, expect, test } from 'vitest';
 import {
   AREAS, BASELINE_MAX_BYTES, CATALOG, detailText, EXPERIMENTS_MAX_BYTES, experimentResult, fitness, metricsByArea, parseBaseline, parseExperiments, recentExperiments, targetText,
   type Experiment,
 } from './health';
+import generated from '../generated/health-snapshot.json';
 import { BUILT_SNAPSHOT, loadSnapshot } from './healthSnapshot';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const repo = join(here, '../../..');
-const committedBaseline = readFileSync(join(repo, 'metrics/baseline.json'), 'utf8');
-const committedExperiments = readFileSync(join(repo, 'metrics/experiments.jsonl'), 'utf8');
+// ui/health-snapshot.test.mjs proves these are the committed files byte for byte.
+const committedBaseline = generated.baseline;
+const committedExperiments = generated.experiments;
 
 const measured = (over: Record<string, unknown> = {}) => ({
   status: 'measured', value: 10, unit: 'files', direction: 'lower', noise_band: 0, weight: 1,
@@ -38,7 +36,7 @@ const exp = (over: Record<string, unknown> = {}) => JSON.stringify({
 });
 
 describe('the committed snapshot', () => {
-  test('metrics/baseline.json parses and holds exactly the Phase 1 catalog, every metric in an area', () => {
+  test('the committed baseline parses and holds exactly the Phase 1 catalog, every metric in an area', () => {
     const baseline = parseBaseline(committedBaseline);
     expect(baseline.metrics.map(m => m.id).sort()).toEqual(Object.keys(CATALOG).sort());
     const grouped = metricsByArea(baseline);
@@ -47,7 +45,7 @@ describe('the committed snapshot', () => {
     expect(grouped.flatMap(g => g.metrics)).toHaveLength(baseline.metrics.length);
   });
 
-  test('metrics/experiments.jsonl parses line by line', () => {
+  test('the committed experiments log parses line by line', () => {
     const rows = parseExperiments(committedExperiments);
     for (const row of rows) expect(row.idea.length).toBeGreaterThan(0);
     // PR #433's own row records the page, not Phase 1 done: G4 needs every metric measured.

@@ -1,17 +1,25 @@
-// The scoreboard snapshot built into this dashboard. The build inlines both
-// committed files as text through `virtual:arx-health-snapshot`
-// (ui/vite.config.ts, ui/healthSnapshotSource.ts), which refuses links,
-// junctions, paths outside the checkout's metrics/ and oversized files, and
-// __ARX_HEALTH_REVISION__ records the commit they were read from. Nothing here
-// is fetched at runtime; a live endpoint is a follow-up.
-import { baselineText, experimentsText } from 'virtual:arx-health-snapshot';
+// The scoreboard snapshot built into this dashboard. ui/scripts/health-snapshot.mjs
+// validates the two repo-tracked scoreboard files at build time and writes
+// them, with the commit they were read from, to the generated JSON imported
+// here; that file is the page's only scoreboard input (nothing in ui/ imports
+// metrics/ directly, ui/metrics-imports.test.mjs). The texts are parsed again
+// here with the same parser, so the page can only ever show what passed it.
+// Nothing is fetched at runtime; a live endpoint is a follow-up.
+import generated from '../generated/health-snapshot.json';
 import { parseBaseline, parseExperiments, type Baseline, type Experiment } from './health';
 
 export interface SnapshotRevision {
   /** Full commit id the files were read from, or null when the build had no Git. */
   commit: string | null;
-  /** True when metrics/ had uncommitted changes at build time. */
+  /** True when the scoreboard files had uncommitted changes at build time. */
   dirty: boolean;
+}
+
+/** The shape ui/scripts/health-snapshot.mjs writes. */
+export interface GeneratedSnapshot {
+  revision: SnapshotRevision;
+  baseline: string;
+  experiments: string;
 }
 
 export type HealthSnapshot =
@@ -26,4 +34,6 @@ export function loadSnapshot(baseline: string, experiments: string, revision: Sn
   }
 }
 
-export const BUILT_SNAPSHOT: HealthSnapshot = loadSnapshot(baselineText, experimentsText, __ARX_HEALTH_REVISION__);
+const built: GeneratedSnapshot = generated;
+
+export const BUILT_SNAPSHOT: HealthSnapshot = loadSnapshot(built.baseline, built.experiments, built.revision);

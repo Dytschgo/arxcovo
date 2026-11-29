@@ -1,150 +1,104 @@
-// Proves the Health page's build-time snapshot is read only from ordinary
-// files inside the checkout's own metrics/ directory: links, junctions,
-// redirected paths, hard links, oversized and non-UTF-8 files are refused,
-// both by the reader and through a real Vite build.
+// The Health page's build step (ui/scripts/health-snapshot.mjs): it writes
+// exactly the committed scoreboard texts, and refuses (writing nothing, and
+// removing any older output) a source that breaks the schema, misses a Phase 1
+// metric, exceeds its UTF-8 byte limit or is not UTF-8.
 import assert from 'node:assert/strict';
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { build } from 'vite';
-import { readHealthSnapshot, readSnapshotFile } from './healthSnapshotSource.ts';
-import { healthSnapshot } from './vite.config.ts';
+import { DEFAULT_OUT, DEFAULT_REPO, generateHealthSnapshot, revisionOf } from './scripts/health-snapshot.mjs';
 
-const repo = fileURLToPath(new URL('..', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'arx-health-snapshot-'));
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
-const BASELINE = '{"schema_version":1,"metrics":{}}\n';
-const EXPERIMENTS = '{"marker":"inside-checkout"}\n';
-const OUTSIDE = 'arx-outside-checkout-marker';
+const committed = {
+  baseline: readFileSync(join(DEFAULT_REPO, 'metrics/baseline.json'), 'utf8'),
+  experiments: readFileSync(join(DEFAULT_REPO, 'metrics/experiments.jsonl'), 'utf8'),
+};
+const REVISION = { commit: 'a'.repeat(40), dirty: false };
 let count = 0;
 
-/** A disposable checkout with metrics/ holding both files, plus a sibling directory outside it. */
-function checkout({ baseline = BASELINE, experiments = EXPERIMENTS } = {}) {
-  const root = join(scratch, `case-${++count}`);
-  const checkoutRoot = join(root, 'checkout');
-  const outside = join(root, 'outside');
-  mkdirSync(join(checkoutRoot, 'metrics'), { recursive: true });
-  mkdirSync(outside);
-  writeFileSync(join(checkoutRoot, 'metrics', 'baseline.json'), baseline);
-  writeFileSync(join(checkoutRoot, 'metrics', 'experiments.jsonl'), experiments);
-  writeFileSync(join(outside, 'baseline.json'), `{"schema_version":1,"note":"${OUTSIDE}"}`);
-  writeFileSync(join(outside, 'experiments.jsonl'), `{"note":"${OUTSIDE}"}\n`);
-  return { root: checkoutRoot, metrics: join(checkoutRoot, 'metrics'), outside };
+/** A disposable repo with metrics/ holding both files (the committed ones unless overridden). */
+function fixture({ baseline = committed.baseline, experiments = committed.experiments } = {}) {
+  const repo = join(scratch, `case-${++count}`);
+  mkdirSync(join(repo, 'metrics'), { recursive: true });
+  writeFileSync(join(repo, 'metrics', 'baseline.json'), baseline);
+  writeFileSync(join(repo, 'metrics', 'experiments.jsonl'), experiments);
+  return { repo, out: join(repo, 'out', 'health-snapshot.json') };
 }
 
-/** Creates a link, or returns a skip reason when this platform or account cannot. */
-function tryLink(make) {
-  try {
-    make();
-    return null;
-  } catch (error) {
-    if (['EPERM', 'EACCES', 'ENOSYS', 'ENOTSUP'].includes(error.code)) return `cannot create this link here (${error.code})`;
-    throw error;
-  }
+const generate = (f) => generateHealthSnapshot({ repo: f.repo, out: f.out, revision: REVISION });
+const baselineWith = (edit) => {
+  const doc = JSON.parse(committed.baseline);
+  edit(doc);
+  return JSON.stringify(doc);
+};
+
+/** Expects a refusal matching `message`, with no output left behind (even a previous valid one). */
+function assertRefused(f, message) {
+  mkdirSync(join(f.repo, 'out'), { recursive: true });
+  writeFileSync(f.out, '{"stale":true}\n');
+  assert.throws(() => generate(f), message);
+  assert.equal(existsSync(f.out), false, 'a refused snapshot leaves no output');
 }
 
-/** Replaces metrics/ with a directory link to the sibling: a junction on Windows, a symlink elsewhere. */
-function redirectMetrics(c) {
-  rmSync(c.metrics, { recursive: true });
-  return tryLink(() => symlinkSync(c.outside, c.metrics, process.platform === 'win32' ? 'junction' : 'dir'));
-}
-
-test('the committed snapshot in this checkout reads as ordinary files', () => {
-  const snapshot = readHealthSnapshot(repo);
-  assert.equal(snapshot.baseline, readFileSync(join(repo, 'metrics/baseline.json'), 'utf8'));
-  assert.equal(snapshot.experiments, readFileSync(join(repo, 'metrics/experiments.jsonl'), 'utf8'));
+test('the committed scoreboard generates, byte for byte, into the module the page imports', () => {
+  const snapshot = generateHealthSnapshot();
+  const written = JSON.parse(readFileSync(DEFAULT_OUT, 'utf8'));
+  assert.deepEqual(written, snapshot);
+  assert.equal(written.baseline, committed.baseline);
+  assert.equal(written.experiments, committed.experiments);
+  assert.ok(written.revision.commit === null || /^[0-9a-f]{40}$/.test(written.revision.commit));
+  assert.equal(typeof written.revision.dirty, 'boolean');
 });
 
-test('ordinary files inside metrics/ are read exactly', () => {
-  const c = checkout();
-  assert.deepEqual(readHealthSnapshot(c.root), { baseline: BASELINE, experiments: EXPERIMENTS });
+test('the output holds the revision and both texts, and is not rewritten when unchanged', () => {
+  const f = fixture();
+  generate(f);
+  assert.deepEqual(JSON.parse(readFileSync(f.out, 'utf8')), { revision: REVISION, ...committed });
+  const before = statSync(f.out).mtimeMs;
+  const text = readFileSync(f.out, 'utf8');
+  generate(f);
+  assert.equal(readFileSync(f.out, 'utf8'), text);
+  assert.equal(statSync(f.out).mtimeMs, before);
 });
 
-test('metrics/ redirected by a junction or directory symlink is refused', t => {
-  const c = checkout();
-  const skip = redirectMetrics(c);
-  if (skip) return t.skip(skip);
-  assert.throws(() => readHealthSnapshot(c.root), /metrics\/ is a symbolic link or junction/);
+test('a baseline missing a Phase 1 metric is refused, naming it', () => {
+  const f = fixture({ baseline: baselineWith(doc => delete doc.metrics.flake_count) });
+  assertRefused(f, /metrics\/baseline\.json: metric flake_count: is missing; the scoreboard must hold all 17 Phase 1 metrics/);
 });
 
-test('a symlinked snapshot file is refused', t => {
-  const c = checkout();
-  const file = join(c.metrics, 'baseline.json');
-  rmSync(file);
-  const skip = tryLink(() => symlinkSync(join(c.outside, 'baseline.json'), file, 'file'));
-  if (skip) return t.skip(`${skip}; Windows file symlinks need Developer Mode or elevation`);
-  assert.throws(() => readHealthSnapshot(c.root), /metrics\/baseline\.json is a symbolic link or junction/);
+test('a metric outside the catalog, another schema version or a wrong field type is refused', () => {
+  assertRefused(fixture({ baseline: baselineWith(doc => { doc.metrics.extra_metric = doc.metrics.flake_count; }) }), /metric extra_metric: is not in the Phase 1 catalog/);
+  assertRefused(fixture({ baseline: baselineWith(doc => { doc.schema_version = 2; }) }), /metrics\/baseline\.json: baseline: schema_version must be 1/);
+  const measured = Object.entries(JSON.parse(committed.baseline).metrics).find(([, m]) => m.status === 'measured')[0];
+  assertRefused(fixture({ baseline: baselineWith(doc => { doc.metrics[measured].value = '1'; }) }), new RegExp(`metric ${measured}: a measured value must be a finite number`));
 });
 
-test('a hard link to a file outside the checkout is refused', t => {
-  const c = checkout();
-  const file = join(c.metrics, 'experiments.jsonl');
-  rmSync(file);
-  const skip = tryLink(() => linkSync(join(c.outside, 'experiments.jsonl'), file));
-  if (skip) return t.skip(skip);
-  assert.throws(() => readHealthSnapshot(c.root), /metrics\/experiments\.jsonl has 2 hard links/);
+test('a malformed experiments row is refused with its line number', () => {
+  const rows = `${committed.experiments.trimEnd()}\n{"date":"2026-11-30","lane":"C","pr":1,"idea":"x","metric":"ci_wall_p50_s","before":1,"after":1,"kept":"probation"}\n`;
+  const line = rows.trimEnd().split('\n').length;
+  assertRefused(fixture({ experiments: rows }), new RegExp(`metrics/experiments\\.jsonl: experiments line ${line}: kept must be true or false`));
 });
 
-test('a missing file or a directory in place of a file is refused', () => {
-  const c = checkout();
-  rmSync(join(c.metrics, 'experiments.jsonl'));
-  assert.throws(() => readHealthSnapshot(c.root), /metrics\/experiments\.jsonl cannot be read \(ENOENT\)/);
-  mkdirSync(join(c.metrics, 'experiments.jsonl'));
-  assert.throws(() => readHealthSnapshot(c.root), /metrics\/experiments\.jsonl is not an ordinary file/);
+test('the byte limit counts UTF-8 bytes: 65,538 bytes in 32,769 characters are refused', () => {
+  assertRefused(fixture({ baseline: 'é'.repeat(32_769) }), /metrics\/baseline\.json is 65538 bytes, over the 65536-byte limit/);
 });
 
-test('the size limit counts bytes: 65,536 bytes pass, 65,538 bytes in 32,769 characters do not', () => {
-  const exact = checkout({ baseline: 'é'.repeat(32_768) });
-  assert.equal(readSnapshotFile(exact.root, 'baseline.json', 65_536).length, 32_768);
-  const over = checkout({ baseline: 'é'.repeat(32_769) });
-  assert.throws(() => readHealthSnapshot(over.root), /metrics\/baseline\.json is 65538 bytes, over the 65536-byte limit/);
+test('text that is not UTF-8, or a missing file, is refused', () => {
+  const f = fixture();
+  writeFileSync(join(f.repo, 'metrics', 'baseline.json'), Buffer.from([0x7b, 0xff, 0x7d]));
+  assertRefused(f, /metrics\/baseline\.json is not UTF-8 text/);
+  const g = fixture();
+  rmSync(join(g.repo, 'metrics', 'experiments.jsonl'));
+  assertRefused(g, /metrics\/experiments\.jsonl cannot be read \(ENOENT\)/);
 });
 
-test('text that is not UTF-8 is refused', () => {
-  const c = checkout();
-  writeFileSync(join(c.metrics, 'baseline.json'), Buffer.from([0x7b, 0xff, 0x7d]));
-  assert.throws(() => readHealthSnapshot(c.root), /metrics\/baseline\.json is not UTF-8 text/);
-});
-
-/** Builds a one-file app importing `source` with the snapshot plugin pointed at `checkoutRoot`. */
-async function buildWith(checkoutRoot, source) {
-  const project = join(checkoutRoot, '..', `app-${++count}`);
-  const outDir = join(project, 'dist');
-  mkdirSync(join(project, 'src'), { recursive: true });
-  writeFileSync(join(project, 'src', 'main.js'), source);
-  await build({
-    root: project, configFile: false, logLevel: 'silent', plugins: [healthSnapshot(checkoutRoot)],
-    build: { outDir, emptyOutDir: true, rollupOptions: { input: join(project, 'src', 'main.js') } },
-  });
-  return readdirSync(join(outDir, 'assets')).filter(f => f.endsWith('.js')).map(f => readFileSync(join(outDir, 'assets', f), 'utf8')).join('\n');
-}
-
-const VIRTUAL_IMPORT = "import { baselineText, experimentsText } from 'virtual:arx-health-snapshot';\nconsole.log(baselineText, experimentsText);\n";
-
-test('a build embeds the validated snapshot through the virtual module', async () => {
-  const c = checkout();
-  const js = await buildWith(c.root, VIRTUAL_IMPORT);
-  assert.match(js, /inside-checkout/);
-});
-
-test('a build fails, embedding nothing, when metrics/ is a junction or directory symlink', async t => {
-  const c = checkout();
-  const skip = redirectMetrics(c);
-  if (skip) return t.skip(skip);
-  await assert.rejects(buildWith(c.root, VIRTUAL_IMPORT), /Health snapshot refused: metrics\/ is a symbolic link or junction/);
-});
-
-test('a direct ?raw import of a file under metrics/ fails the build, even through a junction', async t => {
-  const c = checkout();
-  const importer = (target) => `import text from ${JSON.stringify(target)};\nconsole.log(text);\n`;
-  // The app's src/ sits at <case>/app-N/src, beside <case>/checkout.
-  const raw = `${relative(join(c.root, '..', 'app-x', 'src'), join(c.metrics, 'baseline.json')).replace(/\\/g, '/')}?raw`;
-  assert.match(raw, /^\.\.\/\.\.\/checkout\/metrics\/baseline\.json\?raw$/);
-  await assert.rejects(buildWith(c.root, importer(raw)), /is under metrics\//);
-  const skip = redirectMetrics(c);
-  if (skip) return t.skip(skip);
-  await assert.rejects(buildWith(c.root, importer(raw)), /is under metrics\//);
+test('a repo without Git records no commit rather than a wrong one', t => {
+  const f = fixture();
+  const revision = revisionOf(f.repo);
+  // docs/dev-scratch.md puts TMP outside any checkout; a scratch inside one cannot show this.
+  if (revision.commit !== null) return t.skip('the scratch directory is inside a Git checkout');
+  assert.deepEqual(revision, { commit: null, dirty: false });
 });

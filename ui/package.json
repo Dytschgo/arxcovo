@@ -4,7 +4,10 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "snapshot": "node scripts/health-snapshot.mjs",
+    "predev": "npm run snapshot",
     "dev": "vite --host 127.0.0.1",
+    "prebuild": "npm run snapshot",
     "build": "tsc --noEmit && vite build",
     "test": "vitest run"
   },
