@@ -193,7 +193,7 @@ pub fn set_password(dir: &Path) -> Result<()> {
         let password = confirm_password(
             &mut windows_console::Input::new(),
             &mut io::stderr().lock(),
-            InputMode::WindowsConsole { skip_lf: false },
+            InputMode::WindowsConsole,
         );
         #[cfg(unix)]
         let password = confirm_password(&mut input, &mut io::stderr().lock(), InputMode::Terminal);
@@ -209,7 +209,7 @@ pub fn set_password(dir: &Path) -> Result<()> {
         }
         password?
     } else {
-        read_password(&mut input, &mut InputMode::Piped)?
+        read_password(&mut input, &InputMode::Piped)?
     };
     write_password(dir, &password).context("Could not save the dashboard password.")?;
     let _ = writeln!(io::stdout().lock(), "{SUCCESS}");
@@ -229,21 +229,19 @@ enum InputMode {
         all(not(windows), not(test)),
         allow(dead_code, reason = "Windows console input")
     )]
-    WindowsConsole {
-        skip_lf: bool,
-    },
+    WindowsConsole,
 }
 
 fn confirm_password(
     input: &mut impl BufRead,
     output: &mut impl Write,
-    mut mode: InputMode,
+    mode: InputMode,
 ) -> Result<Zeroizing<String>> {
     for attempt in 1..=PROMPT_ATTEMPTS {
         let mut ask = |prompt| {
             write!(output, "{prompt}").context(PROMPT_IO_ERROR)?;
             output.flush().context(PROMPT_IO_ERROR)?;
-            let password = read_password(input, &mut mode);
+            let password = read_password(input, &mode);
             writeln!(output).context(PROMPT_IO_ERROR)?;
             password
         };
@@ -259,11 +257,11 @@ fn confirm_password(
     bail!("Passwords did not match after {PROMPT_ATTEMPTS} attempts.")
 }
 
-fn read_password(input: &mut impl BufRead, mode: &mut InputMode) -> Result<Zeroizing<String>> {
+fn read_password(input: &mut impl BufRead, mode: &InputMode) -> Result<Zeroizing<String>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(PASSWORD_READ_LIMIT));
     let mut input = input.take(PASSWORD_READ_LIMIT as u64);
     match mode {
-        InputMode::WindowsConsole { skip_lf } => read_windows_line(&mut input, &mut bytes, skip_lf),
+        InputMode::WindowsConsole => read_windows_line(&mut input, &mut bytes),
         _ => input.read_until(b'\n', &mut bytes).map(|_| ()),
     }
     .context("Could not read the password from standard input.")?;
@@ -314,16 +312,10 @@ fn windows_line_end(bytes: &[u8]) -> Option<usize> {
     )
 }
 
-fn read_windows_line(
-    input: &mut impl BufRead,
-    bytes: &mut Vec<u8>,
-    skip_lf: &mut bool,
-) -> io::Result<()> {
-    // A bare CR ends the read immediately. If CRLF straddles a buffer boundary,
-    // discard its LF on the next line read, without waiting for it after CR.
-    if std::mem::take(skip_lf) && input.fill_buf()?.starts_with(b"\n") {
-        input.consume(1);
-    }
+fn read_windows_line(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<()> {
+    // A bare CR ends the read immediately, without waiting for an LF. Only
+    // the console source knows whether a CRLF straddles two of its reads, so
+    // it drops that LF itself; any LF that reaches this point is input.
     loop {
         let chunk = input.fill_buf()?;
         if chunk.is_empty() {
@@ -331,7 +323,6 @@ fn read_windows_line(
         }
         if let Some(end) = windows_line_end(chunk) {
             bytes.extend_from_slice(&chunk[..end]);
-            *skip_lf = end == chunk.len() && chunk.ends_with(b"\r");
             input.consume(end);
             return Ok(());
         }
@@ -370,8 +361,9 @@ fn write_password(dir: &Path, password: &str) -> Result<()> {
     write
 }
 
+/// The terminal mode to restore, until one restore has succeeded.
 #[cfg(unix)]
-struct Echo(libc::termios);
+struct Echo(Option<libc::termios>);
 
 #[cfg(unix)]
 fn no_echo() -> std::io::Result<Echo> {
@@ -387,15 +379,31 @@ fn no_echo() -> std::io::Result<Echo> {
     if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &hidden) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(Echo(original))
+    Ok(Echo(Some(original)))
 }
 
 #[cfg(unix)]
 impl Echo {
     fn restore(&mut self) -> std::io::Result<()> {
-        // SAFETY: the saved termios remains initialized.
-        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.0) } != 0 {
-            return Err(std::io::Error::last_os_error());
+        self.restore_with(|mode| {
+            // SAFETY: the saved termios is initialized and stdin is borrowed.
+            if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, mode) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    }
+
+    /// Applies the saved mode at most once. A failure keeps it so `Drop`
+    /// retries; a success clears it so `Drop` after an explicit restore
+    /// leaves the terminal alone.
+    fn restore_with(
+        &mut self,
+        apply: impl FnOnce(&libc::termios) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if let Some(mode) = &self.0 {
+            apply(mode)?;
+            self.0 = None;
         }
         Ok(())
     }
@@ -420,6 +428,8 @@ mod windows_console {
     static SAVED_MODE: Mutex<Option<u32>> = Mutex::new(None);
 
     const CTRL_Z: u16 = 0x1A;
+    const CR: u16 = b'\r' as u16;
+    const LF: u16 = b'\n' as u16;
     const READ_UNITS: usize = 512;
 
     /// Marks a console read that Ctrl+C or Ctrl+Break aborted.
@@ -456,6 +466,7 @@ mod windows_console {
         bytes: Zeroizing<Vec<u8>>,
         start: usize,
         surrogate: Option<u16>,
+        split_crlf: bool,
         ended: bool,
     }
 
@@ -540,6 +551,7 @@ mod windows_console {
                 bytes: Zeroizing::new(Vec::with_capacity(4 * READ_UNITS)),
                 start: 0,
                 surrogate: None,
+                split_crlf: false,
                 ended: false,
             }
         }
@@ -551,10 +563,21 @@ mod windows_console {
             if let Some(high) = self.surrogate.take() {
                 self.units[0] = high;
             }
+            let requested = self.units.len() - carried;
             let read = classify(self.source.read(&mut self.units[carried..]))?;
-            let (end, ended) = input_end(&self.units[..carried + read], read == 0);
+            let mut units = &self.units[..carried + read];
+            // A console read returns at most one line. Only a read that
+            // filled its buffer can end in the CR of a CRLF whose LF is still
+            // queued; that LF opens the next read and is dropped there. After
+            // any shorter read, a leading LF is input of its own, such as
+            // Ctrl+J at an empty prompt, and reaches the line reader.
+            if std::mem::take(&mut self.split_crlf) && units.first() == Some(&LF) {
+                units = &units[1..];
+            }
+            let (end, ended) = input_end(units, read == 0);
             self.ended = ended;
-            self.surrogate = decode(&self.units[..end], ended, &mut self.bytes)?;
+            self.split_crlf = !ended && read == requested && units.last() == Some(&CR);
+            self.surrogate = decode(&units[..end], ended, &mut self.bytes)?;
             Ok(())
         }
     }
@@ -737,9 +760,47 @@ mod windows_console {
             reads: reads.into_iter(),
             calls: 0,
         });
-        let mode = &mut super::InputMode::WindowsConsole { skip_lf: false };
-        let password = super::read_password(&mut input, mode);
+        let password = super::read_password(&mut input, &super::InputMode::WindowsConsole);
         (password, input.source.calls)
+    }
+
+    #[test]
+    fn only_a_full_read_ending_in_cr_drops_the_next_reads_leading_lf() {
+        let mode = super::InputMode::WindowsConsole;
+        let scripted = |reads: Vec<&'static str>| {
+            Input::with(Scripted {
+                reads: reads
+                    .into_iter()
+                    .map(|text| (true, text, 0))
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+                calls: 0,
+            })
+        };
+        // The line filled the read buffer, so its CRLF straddles two reads.
+        let typed = "x".repeat(READ_UNITS - 1);
+        let full: &'static str = format!("{typed}\r").leak();
+        let mut input = scripted(vec![full, "\nnext\r\n"]);
+        let first = super::read_password(&mut input, &mode).unwrap();
+        assert_eq!(first.as_str(), typed);
+        assert_eq!(
+            super::read_password(&mut input, &mode).unwrap().as_str(),
+            "next"
+        );
+        assert_eq!(input.source.calls, 2);
+        // A shorter read ending in a bare CR finished its line, so an
+        // immediate bare LF is the next (empty) line and is never discarded.
+        let mut input = scripted(vec!["abc\r", "\n"]);
+        assert_eq!(
+            super::read_password(&mut input, &mode).unwrap().as_str(),
+            "abc"
+        );
+        let error = super::read_password(&mut input, &mode).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Password is too short. Enter at least one character."
+        );
+        assert_eq!(input.source.calls, 2);
     }
 
     #[test]
@@ -838,21 +899,29 @@ mod tests {
 
     #[test]
     fn confirmation_retries_a_mismatch_and_accepts_a_match() {
-        // Force CR and LF into different reads for the first line.
-        let mut input = io::BufReader::with_capacity(4, b"one\r\ntwo\rthree\rthree\r".as_slice());
+        let mut input = b"one\r\ntwo\rthree\rthree\r".as_slice();
         let mut output = Vec::new();
-        let password = confirm_password(
-            &mut input,
-            &mut output,
-            InputMode::WindowsConsole { skip_lf: false },
-        )
-        .unwrap();
+        let password =
+            confirm_password(&mut input, &mut output, InputMode::WindowsConsole).unwrap();
         assert_eq!(password.as_str(), "three");
         assert_eq!(
             String::from_utf8(output).unwrap(),
             format!(
                 "{CHOOSE_PROMPT}\n{REPEAT_PROMPT}\nPasswords do not match. Try again.\n{CHOOSE_PROMPT}\n{REPEAT_PROMPT}\n"
             )
+        );
+    }
+
+    #[test]
+    fn windows_console_reads_a_bare_lf_after_a_bare_cr_line_as_the_next_line() {
+        // CR and LF arrive in different reads. The line reader keeps them
+        // apart; only the console source rejoins a CRLF it split itself.
+        let mut input = io::BufReader::with_capacity(4, b"abc\r\n".as_slice());
+        let mode = InputMode::WindowsConsole;
+        assert_eq!(read_password(&mut input, &mode).unwrap().as_str(), "abc");
+        assert_eq!(
+            read_password(&mut input, &mode).unwrap_err().to_string(),
+            "Password is too short. Enter at least one character."
         );
     }
 
@@ -885,7 +954,7 @@ mod tests {
                 "No password received. Use a console or supply one UTF-8 line on standard input.",
             ),
         ] {
-            let error = read_password(&mut input.as_slice(), &mut InputMode::Piped).unwrap_err();
+            let error = read_password(&mut input.as_slice(), &InputMode::Piped).unwrap_err();
             assert_eq!(error.to_string(), message);
         }
         struct BrokenStdin;
@@ -895,7 +964,7 @@ mod tests {
             }
         }
         let mut unreadable = io::BufReader::new(BrokenStdin);
-        let error = read_password(&mut unreadable, &mut InputMode::Piped).unwrap_err();
+        let error = read_password(&mut unreadable, &InputMode::Piped).unwrap_err();
         assert_eq!(
             error.to_string(),
             "Could not read the password from standard input."
@@ -906,12 +975,42 @@ mod tests {
     fn piping_keeps_an_interior_cr_and_reads_only_the_first_line() {
         let mut input = b"a\rb\r\nunused\n".as_slice();
         assert_eq!(
-            read_password(&mut input, &mut InputMode::Piped)
+            read_password(&mut input, &InputMode::Piped)
                 .unwrap()
                 .as_str(),
             "a\rb"
         );
         assert_eq!(input, b"unused\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_echo_restores_the_terminal_mode_once() {
+        // SAFETY: termios is a plain C structure, so all-zero is a valid
+        // value; restore_with never hands it to the terminal in this test.
+        let mut echo = Echo(Some(unsafe { std::mem::zeroed() }));
+        let mut calls = 0;
+        let failed = echo.restore_with(|_| {
+            calls += 1;
+            Err(io::Error::other("tcsetattr failed"))
+        });
+        assert!(failed.is_err());
+        assert!(echo.0.is_some(), "a failed restore is retried by Drop");
+        echo.restore_with(|_| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(echo.0.is_none());
+        echo.restore_with(|_| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 2, "a restored mode is never applied again");
+        // Neither the explicit restore nor Drop reaches tcsetattr now.
+        echo.restore().unwrap();
+        drop(echo);
     }
 
     #[test]
