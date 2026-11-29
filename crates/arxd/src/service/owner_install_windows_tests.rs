@@ -104,6 +104,7 @@ impl ScmCalls for Fake {
         }
         Ok(Snapshot {
             state: if self.active { RUNNING } else { STOPPED },
+            pid: 0,
             win32_exit: 0,
             specific_exit: 0,
         })

@@ -48,7 +48,7 @@ pub fn validate_address(value: &str) -> Result<()> {
     }
     Ok(())
 }
-unsafe fn sid_text(sid: *mut c_void) -> Result<String> {
+pub(crate) unsafe fn sid_text(sid: *mut c_void) -> Result<String> {
     unsafe {
         let mut text = ptr::null_mut();
         if ConvertSidToStringSidW(sid, &mut text) == 0 {
@@ -291,7 +291,7 @@ pub async fn bind_foreground_bridge(
     .await
 }
 
-fn kernel_server_pid(pipe: &NamedPipeClient) -> Option<u32> {
+pub(crate) fn kernel_server_pid(pipe: &NamedPipeClient) -> Option<u32> {
     let mut pid = 0;
     // The client owns this live pipe handle and the output is one writable DWORD.
     (unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } != 0).then_some(pid)

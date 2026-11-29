@@ -133,6 +133,8 @@ pub(super) struct BaseConfig {
 #[derive(Clone, Copy)]
 pub(super) struct Snapshot {
     pub state: u32,
+    /// `dwProcessId`; nonzero only while the service process runs.
+    pub pid: u32,
     pub win32_exit: u32,
     pub specific_exit: u32,
 }
