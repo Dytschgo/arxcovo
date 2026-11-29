@@ -93,18 +93,25 @@ impl PeerProbe for FakePipe {
 pub(crate) struct FakeChild {
     pid: u32,
     alive: Arc<AtomicBool>,
+    /// Models a process whose exit is never observed after Job termination.
+    stuck: bool,
 }
 impl Child for FakeChild {
     fn pid(&self) -> u32 {
         self.pid
     }
-}
-impl Drop for FakeChild {
-    // Models the kill-on-close Job.
-    fn drop(&mut self) {
+    // Models terminating the kill-on-close Job and waiting for the exit.
+    fn release(&mut self) -> bool {
+        if self.stuck {
+            return false;
+        }
         self.alive.store(false, Ordering::SeqCst);
+        true
     }
 }
+
+/// A scripted change to the live sessions at one point of a launch.
+pub(crate) type Script = fn(&Fake);
 
 /// Every seam, scripted per test.
 pub(crate) struct Fake {
@@ -123,6 +130,12 @@ pub(crate) struct Fake {
     pub(crate) launched: Mutex<Vec<(u32, [String; 5])>>,
     pub(crate) children: Mutex<Vec<Arc<AtomicBool>>>,
     pub(crate) worker_results: Mutex<Vec<tokio::task::JoinHandle<Result<(), Refusal>>>>,
+    /// Launched children never confirm their exit.
+    pub(crate) stuck: AtomicBool,
+    /// Runs once when the pipe is created, after selection and before launch.
+    pub(crate) on_pipe: Mutex<Option<Script>>,
+    /// Runs once when the worker connects, after the kernel facts are fixed.
+    pub(crate) on_connect: Mutex<Option<Script>>,
     pending: Mutex<Option<(DuplexStream, Arc<AtomicU32>)>>,
     next_pid: AtomicU32,
 }
@@ -146,6 +159,9 @@ impl Fake {
             launched: Mutex::default(),
             children: Mutex::default(),
             worker_results: Mutex::default(),
+            stuck: AtomicBool::new(false),
+            on_pipe: Mutex::new(None),
+            on_connect: Mutex::new(None),
             pending: Mutex::new(None),
             next_pid: AtomicU32::new(4000),
         })
@@ -185,6 +201,10 @@ impl Platform for Fake {
     fn create_pipe(&self, name: &PipeName, logon: &str) -> io::Result<Option<FakePipe>> {
         assert!(PipeName::parse(name.as_str()).is_some());
         assert_eq!(logon, LOGON, "the DACL names the launch token's logon SID");
+        let script = self.on_pipe.lock().unwrap().take();
+        if let Some(script) = script {
+            script(self);
+        }
         if self
             .existing
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -250,7 +270,11 @@ impl Platform for Fake {
             }));
         let alive = Arc::new(AtomicBool::new(true));
         self.children.lock().unwrap().push(alive.clone());
-        Ok(FakeChild { pid, alive })
+        Ok(FakeChild {
+            pid,
+            alive,
+            stuck: self.stuck.load(Ordering::SeqCst),
+        })
     }
     fn connect(&self, pipe: &mut FakePipe) -> impl Future<Output = io::Result<()>> + Send {
         // The kernel facts are fixed once a client has connected.
@@ -265,6 +289,11 @@ impl Platform for Fake {
                 level: TokenLevel::Identification,
                 ..self.tokens.lock().unwrap()[&session].clone()
             }));
+        // The worker already holds the launch generation; the live one moves.
+        let script = self.on_connect.lock().unwrap().take();
+        if let Some(script) = script {
+            script(self);
+        }
         let connects = pipe.connects;
         async move {
             if !connects {
@@ -746,7 +775,7 @@ async fn logoff_and_new_logon_generation_kill_the_worker_and_relaunch() {
     })
     .await;
     assert_eq!(fake.alive(), 0, "logoff kills the worker via its Job");
-    assert!(supervisor.drain(Duration::from_secs(2)).await);
+    assert_eq!(supervisor.drain(Duration::from_secs(2)).await, Drain::Clean);
 }
 
 #[tokio::test]
@@ -767,7 +796,7 @@ async fn unresponsive_worker_is_killed_and_restarts_back_off() {
     *fake.peer.lock().unwrap() = Peer::Worker;
     state_becomes(&mut state, |s| matches!(s, WorkerState::Ready { .. })).await;
     assert_eq!(fake.alive(), 1, "only the verified worker lives");
-    assert!(supervisor.drain(Duration::from_secs(2)).await);
+    assert_eq!(supervisor.drain(Duration::from_secs(2)).await, Drain::Clean);
     assert_eq!(fake.alive(), 0);
     assert_eq!(
         *state.borrow(),
@@ -782,8 +811,140 @@ async fn drain_sends_shutdown_before_closing_the_job() {
     let supervisor = Supervisor::spawn(broker, state.clone());
     state_becomes(&mut state, |s| matches!(s, WorkerState::Ready { .. })).await;
     assert!(matches!(supervisor.state(), WorkerState::Ready { .. }));
-    assert!(supervisor.drain(Duration::from_secs(2)).await);
+    assert_eq!(supervisor.drain(Duration::from_secs(2)).await, Drain::Clean);
     assert_eq!(fake.alive(), 0);
     let result = fake.worker_results.lock().unwrap().pop().unwrap();
     assert_eq!(result.await.unwrap(), Ok(()), "the worker saw shutdown");
+}
+
+const STARTUP_CHANGES: [(Script, Refusal); 3] = [
+    // A new logon in the same session ID: a new AuthenticationId.
+    (
+        |f| f.token_mut(2, |t| t.authentication += 1),
+        Refusal::StaleGeneration,
+    ),
+    // Disconnect: the session is no longer active.
+    (
+        |f| f.sessions.lock().unwrap().0[0].active = false,
+        Refusal::OwnerSessionAbsent,
+    ),
+    // Logoff: no user token for the session.
+    (
+        |f| {
+            f.tokens.lock().unwrap().clear();
+        },
+        Refusal::OwnerSessionAbsent,
+    ),
+];
+
+#[tokio::test]
+async fn a_session_change_before_launch_starts_no_worker() {
+    for (script, reason) in STARTUP_CHANGES {
+        let fake = Fake::owner_in(2);
+        *fake.on_pipe.lock().unwrap() = Some(script);
+        let mut broker = broker(&fake, OWNER);
+        assert_eq!(broker.launch().await.err(), Some(reason));
+        assert!(fake.launched.lock().unwrap().is_empty(), "{reason:?}");
+        assert_eq!(broker.custody.held(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_session_change_during_the_handshake_refuses_and_kills_the_worker() {
+    for (script, reason) in STARTUP_CHANGES {
+        let fake = Fake::owner_in(2);
+        *fake.on_connect.lock().unwrap() = Some(script);
+        let mut broker = broker(&fake, OWNER);
+        // The old logon's worker passes every handshake check, then the live
+        // recheck before readiness refuses it.
+        assert_eq!(broker.launch().await.err(), Some(reason));
+        assert_eq!(fake.launched.lock().unwrap().len(), 1, "it was launched");
+        assert_eq!(fake.alive(), 0, "{reason:?}: its Job was closed");
+        assert_eq!(broker.custody.held(), 0, "its exit was confirmed");
+    }
+}
+
+#[tokio::test]
+async fn the_supervisor_never_publishes_a_worker_of_an_ended_logon() {
+    let fake = Fake::owner_in(2);
+    *fake.on_connect.lock().unwrap() = Some(STARTUP_CHANGES[0].0);
+    let (broker, mut state) = Broker::new(fake.clone(), OWNER.into(), fast());
+    let supervisor = Supervisor::spawn(broker, state.clone());
+    let ready = state_becomes(&mut state, |s| matches!(s, WorkerState::Ready { .. })).await;
+    assert!(
+        matches!(ready, WorkerState::Ready { launch: 2, .. }),
+        "the first launch was refused before Ready: {ready:?}"
+    );
+    assert_eq!(fake.alive(), 1, "only the live logon's worker runs");
+    assert_eq!(supervisor.drain(Duration::from_secs(2)).await, Drain::Clean);
+}
+
+#[tokio::test]
+async fn stop_during_a_pending_heartbeat_drains_within_the_bound() {
+    let fake = Fake::owner_in(2);
+    *fake.peer.lock().unwrap() = Peer::Unresponsive;
+    let timing = Timing {
+        reply: Duration::from_secs(30),
+        ..fast()
+    };
+    let (broker, mut state) = Broker::new(fake.clone(), OWNER.into(), timing);
+    let supervisor = Supervisor::spawn(broker, state.clone());
+    state_becomes(&mut state, |s| matches!(s, WorkerState::Ready { .. })).await;
+    // The first ping is now waiting on a worker that never answers.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = tokio::time::Instant::now();
+    assert_eq!(supervisor.drain(Duration::from_secs(2)).await, Drain::Clean);
+    assert!(started.elapsed() < Duration::from_secs(2), "not the bound");
+    assert_eq!(fake.alive(), 0);
+}
+
+#[tokio::test]
+async fn stop_during_the_handshake_releases_the_launch() {
+    let fake = Fake::owner_in(2);
+    *fake.peer.lock().unwrap() = Peer::Silent;
+    let timing = Timing {
+        hello: Duration::from_secs(30),
+        ..fast()
+    };
+    let (broker, state) = Broker::new(fake.clone(), OWNER.into(), timing);
+    let supervisor = Supervisor::spawn(broker, state);
+    while fake.alive() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(supervisor.drain(Duration::from_secs(2)).await, Drain::Clean);
+    assert_eq!(fake.alive(), 0, "the half-launched worker was released");
+}
+
+#[tokio::test]
+async fn a_drain_past_its_bound_aborts_and_confirms_the_release() {
+    let fake = Fake::owner_in(2);
+    *fake.peer.lock().unwrap() = Peer::Unresponsive;
+    let timing = Timing {
+        reply: Duration::from_secs(30),
+        shutdown: Duration::from_secs(30),
+        ..fast()
+    };
+    let (broker, mut state) = Broker::new(fake.clone(), OWNER.into(), timing);
+    let supervisor = Supervisor::spawn(broker, state.clone());
+    state_becomes(&mut state, |s| matches!(s, WorkerState::Ready { .. })).await;
+    // The shutdown exchange outlasts the bound: the task is aborted.
+    assert_eq!(
+        supervisor.drain(Duration::from_millis(200)).await,
+        Drain::Forced
+    );
+    assert_eq!(fake.alive(), 0, "the abort released the worker's Job");
+}
+
+#[tokio::test]
+async fn an_unconfirmed_worker_exit_fails_the_drain() {
+    let fake = Fake::owner_in(2);
+    fake.stuck.store(true, Ordering::SeqCst);
+    let (broker, mut state) = Broker::new(fake.clone(), OWNER.into(), fast());
+    let supervisor = Supervisor::spawn(broker, state.clone());
+    state_becomes(&mut state, |s| matches!(s, WorkerState::Ready { .. })).await;
+    assert_eq!(
+        supervisor.drain(Duration::from_secs(2)).await,
+        Drain::Unconfirmed
+    );
+    assert_eq!(fake.alive(), 1);
 }

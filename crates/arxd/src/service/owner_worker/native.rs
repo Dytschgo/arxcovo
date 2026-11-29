@@ -1,10 +1,12 @@
 //! Win32 half of the ADR 0086 owner worker launcher (PR 3). Each handle is an
 //! `OwnedHandle` from the moment it exists, and every unsafe block states the
-//! invariant it relies on.
+//! invariant it relies on. Token queries, the kill-on-close Job, the
+//! attribute list and the SDDL pipe come from the shared `crate::win32`.
 use super::{
     Child, Elevation, Nonce, PeerProbe, PipeName, Platform, Refusal, Session, TokenFacts,
     TokenLevel, worker_args, worker_session,
 };
+use crate::win32::{Attributes, kill_on_close_job, pipe_server, token_data};
 use std::{
     ffi::c_void,
     io,
@@ -23,16 +25,15 @@ use tokio::{
     net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions},
 };
 use windows_sys::Win32::{
-    Foundation::{HANDLE, INVALID_HANDLE_VALUE, LUID, LocalFree, WAIT_OBJECT_0},
+    Foundation::{INVALID_HANDLE_VALUE, LUID, WAIT_OBJECT_0},
     Security::{
-        Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSidSubAuthority,
-        GetSidSubAuthorityCount, GetTokenInformation, IsTokenRestricted, IsWellKnownSid,
-        RevertToSelf, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SecurityAnonymous,
-        SecurityDelegation, SecurityIdentification, SecurityImpersonation, TOKEN_GROUPS,
-        TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER,
-        TokenElevation, TokenElevationType, TokenElevationTypeDefault, TokenElevationTypeLimited,
-        TokenGroups, TokenIntegrityLevel, TokenIsAppContainer, TokenLogonSid, TokenPrimary,
-        TokenSessionId, TokenStatistics, TokenUser, WinBuiltinAdministratorsSid,
+        GetSidSubAuthority, GetSidSubAuthorityCount, IsTokenRestricted, IsWellKnownSid,
+        RevertToSelf, SID_AND_ATTRIBUTES, SecurityAnonymous, SecurityDelegation,
+        SecurityIdentification, SecurityImpersonation, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenElevation, TokenElevationType,
+        TokenElevationTypeDefault, TokenElevationTypeLimited, TokenGroups, TokenIntegrityLevel,
+        TokenIsAppContainer, TokenLogonSid, TokenPrimary, TokenSessionId, TokenStatistics,
+        TokenUser, WinBuiltinAdministratorsSid,
     },
     Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_IDENTIFICATION,
@@ -40,11 +41,7 @@ use windows_sys::Win32::{
     },
     System::{
         Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
-        JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject,
-        },
+        JobObjects::{IsProcessInJob, TerminateJobObject},
         Pipes::{
             GetNamedPipeClientProcessId, GetNamedPipeClientSessionId, ImpersonateNamedPipeClient,
         },
@@ -57,7 +54,8 @@ use windows_sys::Win32::{
         SystemServices::SE_GROUP_ENABLED,
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-            GetCurrentThread, OpenThreadToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
+            EXTENDED_STARTUPINFO_PRESENT, GetCurrentThread, OpenThreadToken,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW,
             TerminateProcess, WaitForSingleObject,
         },
     },
@@ -88,49 +86,23 @@ fn sid_shape(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || b == b'S' || b == b'-')
 }
 
-/// One token information class in a `usize`-aligned buffer.
-fn token_info(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<usize>> {
-    let mut size = 0;
-    let mut buffer = Vec::new();
-    // SAFETY: the size query passes no buffer and the kernel writes only
-    // `size`; the second call gets a `usize`-aligned buffer of at least
-    // `size` writable bytes.
-    unsafe {
-        GetTokenInformation(token, class, null_mut(), 0, &raw mut size);
-        if size == 0 || size > 65_536 {
-            return Err(io::Error::other("token information unavailable"));
-        }
-        buffer.resize((size as usize).div_ceil(size_of::<usize>()), 0usize);
-        if GetTokenInformation(
-            token,
-            class,
-            buffer.as_mut_ptr().cast(),
-            size,
-            &raw mut size,
-        ) == 0
-        {
-            return Err(last());
-        }
-    }
-    Ok(buffer)
-}
-
 /// Read the facts the policy decides on from a primary or impersonation token
 /// opened with `TOKEN_QUERY`.
-pub(crate) fn token_facts(token: HANDLE) -> io::Result<TokenFacts> {
-    let user = token_info(token, TokenUser)?;
-    let logon = token_info(token, TokenLogonSid)?;
-    let label = token_info(token, TokenIntegrityLevel)?;
-    let stats = token_info(token, TokenStatistics)?;
-    let session = token_info(token, TokenSessionId)?;
-    let elevated = token_info(token, TokenElevation)?;
-    let elevation = token_info(token, TokenElevationType)?;
-    let container = token_info(token, TokenIsAppContainer)?;
-    let groups = token_info(token, TokenGroups)?;
+pub(crate) fn token_facts(token: &OwnedHandle) -> io::Result<TokenFacts> {
+    let user = token_data(token, TokenUser)?;
+    let logon = token_data(token, TokenLogonSid)?;
+    let label = token_data(token, TokenIntegrityLevel)?;
+    let stats = token_data(token, TokenStatistics)?;
+    let session = token_data(token, TokenSessionId)?;
+    let elevated = token_data(token, TokenElevation)?;
+    let elevation = token_data(token, TokenElevationType)?;
+    let container = token_data(token, TokenIsAppContainer)?;
+    let groups = token_data(token, TokenGroups)?;
     let layout = || io::Error::other("unexpected token layout");
-    // SAFETY: each buffer holds the documented structure of its class as the
-    // kernel wrote it, `usize`-aligned. Every SID pointer read here points into
-    // its own live buffer, and the group count is bounded by the buffer length.
+    // SAFETY: trust precondition: each successful class query returned the
+    // documented fixed-layout structure of its class, `usize`-aligned, with
+    // non-null SIDs. Every SID pointer read here points into its own live
+    // buffer, and the group count is bounded by the buffer length.
     unsafe {
         let logon = &*logon.as_ptr().cast::<TOKEN_GROUPS>();
         if logon.GroupCount != 1 {
@@ -181,7 +153,8 @@ pub(crate) fn token_facts(token: HANDLE) -> io::Result<TokenFacts> {
                 _ => Elevation::Full,
             },
             admin_enabled,
-            confined: IsTokenRestricted(token) != 0 || *container.as_ptr().cast::<u32>() != 0,
+            confined: IsTokenRestricted(token.as_raw_handle()) != 0
+                || *container.as_ptr().cast::<u32>() != 0,
             level,
         })
     }
@@ -257,7 +230,7 @@ impl PeerProbe for ServerPipe {
             }
             OwnedHandle::from_raw_handle(raw)
         };
-        token_facts(token.as_raw_handle()).map_err(|_| Refusal::ImpersonationLevel)
+        token_facts(&token).map_err(|_| Refusal::ImpersonationLevel)
     }
 }
 
@@ -278,31 +251,6 @@ impl Drop for Environment {
     fn drop(&mut self) {
         // SAFETY: the block came from CreateEnvironmentBlock and is freed once.
         unsafe { DestroyEnvironmentBlock(self.0) };
-    }
-}
-
-fn kill_on_close_job() -> io::Result<OwnedHandle> {
-    let size = dword(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())?;
-    // SAFETY: creates an unnamed, non-inheritable Job, owned at once; the
-    // limit structure outlives the call that reads it.
-    unsafe {
-        let raw = CreateJobObjectW(null(), null());
-        if raw.is_null() {
-            return Err(last());
-        }
-        let job = OwnedHandle::from_raw_handle(raw);
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            size,
-        ) == 0
-        {
-            return Err(last());
-        }
-        Ok(job)
     }
 }
 
@@ -333,8 +281,13 @@ pub(crate) fn command_line(image: &Path, args: &[String]) -> io::Result<Vec<u16>
     Ok(wide(line.trim_end()))
 }
 
-/// A worker process in its kill-on-close Job. The process handle is held for
-/// the whole launch, so its PID cannot be reused while the service checks it.
+/// How long releasing a worker waits for its process to be gone.
+const RELEASE_WAIT_MS: u32 = 2_000;
+
+/// A worker process inside its kill-on-close Job from creation. The process
+/// handle is held for the whole launch, so its PID cannot be reused while the
+/// service checks it. The Job handle is the only one: dropping this closes the
+/// Job and the kernel kills the worker even if `release` never runs.
 pub(crate) struct NativeChild {
     pid: u32,
     process: OwnedHandle,
@@ -344,21 +297,14 @@ impl Child for NativeChild {
     fn pid(&self) -> u32 {
         self.pid
     }
-}
-impl NativeChild {
-    /// Terminate the Job and wait up to `wait_ms` for the worker to be gone.
-    pub(crate) fn terminate(&self, wait_ms: u32) -> bool {
-        // SAFETY: both handles are live and owned by `self`.
+    /// Terminate the Job and confirm that the worker process has exited.
+    fn release(&mut self) -> bool {
+        // SAFETY: both handles are live and owned by `self`. A failed
+        // termination shows up as a wait that does not observe the exit.
         unsafe {
             TerminateJobObject(self.job.as_raw_handle(), 1);
-            WaitForSingleObject(self.process.as_raw_handle(), wait_ms) == WAIT_OBJECT_0
+            WaitForSingleObject(self.process.as_raw_handle(), RELEASE_WAIT_MS) == WAIT_OBJECT_0
         }
-    }
-}
-impl Drop for NativeChild {
-    fn drop(&mut self) {
-        // Closing the Job alone kills too; waiting makes the exit observable.
-        self.terminate(2_000);
     }
 }
 
@@ -442,14 +388,15 @@ impl Platform for NativePlatform {
     fn session_token(&self, session: u32) -> io::Result<(OwnedHandle, TokenFacts)> {
         let mut raw = null_mut();
         // SAFETY: on success WTSQueryUserToken returns a new primary token
-        // handle (the filtered token for a UAC admin), owned at once.
+        // handle of that session's logged-on user, owned at once. Its
+        // elevation is decided by the token policy, never assumed here.
         let token = unsafe {
             if WTSQueryUserToken(session, &raw mut raw) == 0 {
                 return Err(last());
             }
             OwnedHandle::from_raw_handle(raw)
         };
-        let facts = token_facts(token.as_raw_handle())?;
+        let facts = token_facts(&token)?;
         Ok((token, facts))
     }
     fn profile_loaded(&self, owner: &str) -> bool {
@@ -469,36 +416,17 @@ impl Platform for NativePlatform {
         true
     }
     fn create_pipe(&self, name: &PipeName, logon: &str) -> io::Result<Option<ServerPipe>> {
-        let sddl = wide(&pipe_sddl(&self.server, logon)?);
-        let length = dword(size_of::<SECURITY_ATTRIBUTES>())?;
-        // SAFETY: the converted descriptor stays allocated through the pipe
-        // creation and is freed after; the attributes are not inheritable.
-        let created = unsafe {
-            let mut descriptor = null_mut();
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                1,
-                &raw mut descriptor,
-                null_mut(),
-            ) == 0
-            {
-                return Err(last());
-            }
-            let mut attributes = SECURITY_ATTRIBUTES {
-                nLength: length,
-                lpSecurityDescriptor: descriptor,
-                bInheritHandle: 0,
-            };
-            let created = ServerOptions::new()
+        let sddl = pipe_sddl(&self.server, logon)?;
+        let created = pipe_server(
+            name.as_str(),
+            &sddl,
+            ServerOptions::new()
                 .first_pipe_instance(true)
                 .reject_remote_clients(true)
                 .max_instances(1)
                 .in_buffer_size(4096)
-                .out_buffer_size(4096)
-                .create_with_security_attributes_raw(name.as_str(), (&raw mut attributes).cast());
-            LocalFree(descriptor);
-            created
-        };
+                .out_buffer_size(4096),
+        );
         match created {
             Ok(pipe) => Ok(Some(ServerPipe(pipe))),
             // ERROR_ACCESS_DENIED (an existing first instance) or ERROR_PIPE_BUSY.
@@ -521,19 +449,31 @@ impl Platform for NativePlatform {
             .collect();
         let mut command = self.command.line(name, nonce)?;
         let mut desktop = wide(r"winsta0\default");
-        let job = kill_on_close_job()?;
         let environment = Environment::for_token(&token)?;
-        let startup = STARTUPINFOW {
-            cb: dword(size_of::<STARTUPINFOW>())?,
-            lpDesktop: desktop.as_mut_ptr(),
-            ..Default::default()
-        };
+        // Custody from creation: the kernel places the process in this Job as
+        // part of CreateProcessAsUserW, so no instant exists in which a
+        // service crash could leave the suspended worker outside it.
+        let job = kill_on_close_job()?;
+        let mut attributes = Attributes::new(1)?;
+        attributes.insert(
+            PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+            &[job.as_raw_handle()],
+        )?;
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = dword(size_of::<STARTUPINFOEXW>())?;
+        startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
+        startup.lpAttributeList = attributes.pointer();
         let mut info = PROCESS_INFORMATION::default();
-        // SAFETY: every pointer refers to a live NUL-terminated buffer of this
-        // frame. bInheritHandles is FALSE, so no handle reaches the child, and
-        // CREATE_SUSPENDED keeps it from running before the Job holds it. On
-        // success both handles are new and owned only here; the suspended
-        // child is assigned to the Job (or terminated) before it is resumed.
+        // SAFETY: `image`, `command` and `desktop` are live NUL-terminated
+        // buffers of this frame; `environment` is a live unicode block built
+        // for this token; `startup` is a fully initialized STARTUPINFOEXW whose
+        // attribute list (one Job handle, copied and retained by `attributes`)
+        // outlives the call; `info` is writable. bInheritHandles is FALSE and
+        // no handle list or std handles are set, so no handle reaches the
+        // child. On success both returned handles are valid, new and owned
+        // here at once. Membership is confirmed before the suspended thread
+        // resumes; a non-member is terminated directly, since closing the Job
+        // would not reach it.
         unsafe {
             if CreateProcessAsUserW(
                 token.as_raw_handle(),
@@ -542,10 +482,13 @@ impl Platform for NativePlatform {
                 null(),
                 null(),
                 0,
-                CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_SUSPENDED
+                    | CREATE_NO_WINDOW
+                    | CREATE_UNICODE_ENVIRONMENT,
                 environment.0,
                 null(),
-                &raw const startup,
+                &raw const startup.StartupInfo,
                 &raw mut info,
             ) == 0
             {
@@ -553,10 +496,16 @@ impl Platform for NativePlatform {
             }
             let process = OwnedHandle::from_raw_handle(info.hProcess);
             let thread = OwnedHandle::from_raw_handle(info.hThread);
-            if AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) == 0 {
-                let error = last();
+            let mut member = 0;
+            if IsProcessInJob(
+                process.as_raw_handle(),
+                job.as_raw_handle(),
+                &raw mut member,
+            ) == 0
+                || member == 0
+            {
                 TerminateProcess(process.as_raw_handle(), 1);
-                return Err(error);
+                return Err(io::Error::other("worker outside its Job"));
             }
             let child = NativeChild {
                 pid: info.dwProcessId,

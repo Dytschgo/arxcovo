@@ -114,36 +114,18 @@ fn create(endpoint: &Endpoint, first: bool) -> Result<NamedPipeServer> {
         "O:{owner}D:P(D;;GA;;;NU)(A;;GA;;;{owner})(A;;0x12019b;;;{})",
         endpoint.client_identity
     );
-    unsafe {
-        let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
-        let mut sd = ptr::null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide.as_ptr(),
-            1,
-            &mut sd,
-            ptr::null_mut(),
-        ) == 0
-        {
-            bail!("endpoint security unavailable");
-        }
-        let mut attrs = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
-            bInheritHandle: 0,
-        };
-        let result = ServerOptions::new()
-            .first_pipe_instance(first)
-            .reject_remote_clients(true)
-            .max_instances(16)
-            .in_buffer_size(8192)
-            .out_buffer_size(8192)
-            .create_with_security_attributes_raw(
-                &endpoint.address,
-                (&mut attrs as *mut SECURITY_ATTRIBUTES).cast(),
-            );
-        LocalFree(sd);
-        Ok(result?)
-    }
+    let options = ServerOptions::new()
+        .first_pipe_instance(first)
+        .reject_remote_clients(true)
+        .max_instances(16)
+        .in_buffer_size(8192)
+        .out_buffer_size(8192)
+        .clone();
+    Ok(crate::win32::pipe_server(
+        &endpoint.address,
+        &sddl,
+        &options,
+    )?)
 }
 pub struct Listener {
     next: NamedPipeServer,

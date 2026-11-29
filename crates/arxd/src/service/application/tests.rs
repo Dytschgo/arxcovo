@@ -924,6 +924,49 @@ async fn owner_worker_starts_after_readiness_and_drains_before_stop_audit() {
     assert_eq!(stops, 1);
 }
 
+/// ADR 0086 PR 3: a worker whose exit cannot be confirmed fails the drain,
+/// the exit code and the stop audit instead of reporting a clean stop.
+#[tokio::test]
+async fn owner_worker_unconfirmed_release_fails_the_drain_and_stop_audit() {
+    let dir = private_temp();
+    let mut hooks = injected(dir.path(), None);
+    let fake = crate::service::owner_worker::tests::Fake::owner_in(2);
+    fake.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+    hooks.owner = Some(fake.clone());
+    let events = hooks.events.clone();
+    let mut app = ServiceApplication::new(hooks);
+    let request = Shutdown::default();
+    let stop = request.clone();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let mut reporter = Ordered {
+        events,
+        ready: ready.clone(),
+    };
+    let worker = fake.clone();
+    let client = async move {
+        ready.notified().await;
+        while worker.alive() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+    };
+    let (code, ()) = tokio::time::timeout(std::time::Duration::from_mins(1), async {
+        tokio::join!(Host::run(&mut app, request, &mut reporter), client)
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, ExitCode::Store, "never a clean stop");
+    let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
+    let outcome: String = db
+        .query_row(
+            "SELECT outcome FROM activity WHERE tool='service_stop'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(outcome, "failed");
+}
+
 #[tokio::test]
 async fn endpoint_failure_still_drains_dedicated_worker_before_stop_audit() {
     use crate::service::executor::tests::{Gate, GatedBackend, default_fixture as backend_fixture};

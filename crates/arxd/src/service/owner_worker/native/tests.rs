@@ -10,13 +10,7 @@ use super::super::{
 };
 use super::*;
 use std::sync::{Arc, Mutex};
-use windows_sys::Win32::{
-    Security::{
-        DuplicateTokenEx, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-        TokenPrimary,
-    },
-    System::Threading::{GetCurrentProcess, OpenProcessToken},
-};
+use windows_sys::Win32::Security::{TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE};
 
 const CHILD: &str = "service::owner_worker::native::tests::worker_child";
 
@@ -58,37 +52,13 @@ fn worker_child() {
     std::process::exit(run_worker(&name, &nonce, || Some(server)));
 }
 
+/// The current process's own primary token, which it may assign to a child.
 fn current_primary_token() -> io::Result<OwnedHandle> {
-    let (mut process, mut primary) = (null_mut(), null_mut());
-    // SAFETY: test only. The current-process pseudo-handle needs no close, and
-    // both new token handles are owned as soon as they exist.
-    unsafe {
-        if OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_QUERY | TOKEN_DUPLICATE,
-            &raw mut process,
-        ) == 0
-        {
-            return Err(last());
-        }
-        let process = OwnedHandle::from_raw_handle(process);
-        if DuplicateTokenEx(
-            process.as_raw_handle(),
-            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
-            null(),
-            SecurityImpersonation,
-            TokenPrimary,
-            &raw mut primary,
-        ) == 0
-        {
-            return Err(last());
-        }
-        Ok(OwnedHandle::from_raw_handle(primary))
-    }
+    crate::win32::current_process_token(TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY)
 }
 fn me() -> (String, TokenFacts) {
     let token = current_primary_token().unwrap();
-    let facts = token_facts(token.as_raw_handle()).unwrap();
+    let facts = token_facts(&token).unwrap();
     (crate::local::current_identity().unwrap(), facts)
 }
 fn harness(nonce: Option<String>, server_pid: u32) -> NativePlatform {
@@ -126,7 +96,7 @@ impl Platform for SameSession {
     fn session_token(&self, session: u32) -> io::Result<(OwnedHandle, TokenFacts)> {
         assert_eq!(session, self.session);
         let token = current_primary_token()?;
-        let facts = token_facts(token.as_raw_handle())?;
+        let facts = token_facts(&token)?;
         Ok((token, facts))
     }
     fn profile_loaded(&self, owner: &str) -> bool {
@@ -257,7 +227,7 @@ async fn pipe_is_the_only_instance_and_reports_kernel_peer_facts() {
 }
 
 #[tokio::test]
-async fn launched_worker_is_the_pipe_peer_and_dies_with_its_job() {
+async fn launched_worker_is_the_pipe_peer_and_dies_when_its_job_handle_closes() {
     let (_, facts) = me();
     let platform = harness(None, std::process::id());
     let name = PipeName::random().unwrap();
@@ -285,8 +255,20 @@ async fn launched_worker_is_the_pipe_peer_and_dies_with_its_job() {
             nonce: nonce.to_hex()
         }
     );
-    // Never answered, the worker would wait; the Job ends it now.
-    assert!(child.terminate(10_000), "the Job kills the worker");
+    // Unanswered, the worker would wait for 30 s. Close only the Job handle,
+    // as a crashed service would: the kernel kills the member at once. The
+    // fresh empty Job only lets `release` wait on the retained process handle.
+    let NativeChild { pid, process, job } = child;
+    drop(job);
+    let mut orphan = NativeChild {
+        pid,
+        process,
+        job: kill_on_close_job().unwrap(),
+    };
+    assert!(
+        orphan.release(),
+        "the worker was in its Job from creation and died with it"
+    );
 }
 
 async fn e2e(platform: SameSession, owner: &str) -> Result<(), Refusal> {

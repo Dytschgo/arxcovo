@@ -4,7 +4,7 @@ use super::{
     config::ServiceConfig,
     layout::{Error, Layout},
     native,
-    owner_worker::Supervisor,
+    owner_worker::{Drain, Supervisor},
     preflight::ExecutionUnavailable,
 };
 use crate::{
@@ -184,6 +184,8 @@ pub(crate) struct ServiceApplication<H = Native> {
     dashboard_stop: Shutdown,
     /// ADR 0086 PR 3: the owner-worker supervisor, from `serve` until drain.
     owner_worker: Option<Supervisor>,
+    /// A worker's exit was not confirmed at drain: stop is audited as failed.
+    owner_custody_unconfirmed: bool,
     #[cfg(target_os = "linux")]
     cluster: Option<super::cluster_runtime::Child>,
     #[cfg(test)]
@@ -225,6 +227,7 @@ impl<H: Hooks> ServiceApplication<H> {
             dashboard_serving: None,
             dashboard_stop: Shutdown::default(),
             owner_worker: None,
+            owner_custody_unconfirmed: false,
             #[cfg(target_os = "linux")]
             cluster: None,
             #[cfg(test)]
@@ -234,7 +237,7 @@ impl<H: Hooks> ServiceApplication<H> {
             stop: Shutdown::default(),
         }
     }
-    async fn audit(&self, event: Lifecycle) -> Result<(), ExitCode> {
+    async fn audit(&self, event: Lifecycle, outcome: &'static str) -> Result<(), ExitCode> {
         let Some(activity) = self.activity.clone() else {
             return Err(ExitCode::Store);
         };
@@ -243,9 +246,7 @@ impl<H: Hooks> ServiceApplication<H> {
                 let id = activity
                     .start_lifecycle(event)
                     .map_err(|_| ExitCode::Store)?;
-                activity
-                    .finish(id, "succeeded")
-                    .map_err(|_| ExitCode::Store)
+                activity.finish(id, outcome).map_err(|_| ExitCode::Store)
             })
             .await
     }
@@ -309,7 +310,7 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         Ok(())
     }
     async fn service_start(&mut self) -> Result<(), ExitCode> {
-        self.audit(Lifecycle::Start).await
+        self.audit(Lifecycle::Start, "succeeded").await
     }
     async fn bind(&mut self, _: Shutdown) -> Result<(), ExitCode> {
         let hooks = self.hooks.clone();
@@ -530,9 +531,16 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             result = result.and(served);
         }
         self.dashboard_serving.take();
-        // Send shutdown, wait within the bound, then close the worker's Job.
-        if let Some(worker) = self.owner_worker.take() {
-            worker.drain(std::time::Duration::from_secs(3)).await;
+        // Send shutdown and wait within the bound; past it, abort and confirm
+        // that each worker's Job closed and its process exited. An
+        // unconfirmed release fails the drain and the stop audit.
+        if let Some(worker) = self.owner_worker.take()
+            && worker.drain(std::time::Duration::from_secs(3)).await == Drain::Unconfirmed
+        {
+            self.owner_custody_unconfirmed = true;
+            if result.is_ok() {
+                result = Err(ExitCode::Store);
+            }
         }
         if let Some(e) = self.activity.as_ref().and_then(|a| a.dedicated.as_ref()) {
             #[cfg(test)]
@@ -575,7 +583,13 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         Ok(())
     }
     async fn service_stop(&mut self) -> Result<(), ExitCode> {
-        self.audit(Lifecycle::Stop).await
+        // An unconfirmed worker release is never audited as a clean stop.
+        let outcome = if self.owner_custody_unconfirmed {
+            "failed"
+        } else {
+            "succeeded"
+        };
+        self.audit(Lifecycle::Stop, outcome).await
     }
     fn release(&mut self) -> Result<(), ExitCode> {
         if let Some(task) = self.serving.take() {

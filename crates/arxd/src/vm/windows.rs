@@ -15,7 +15,11 @@ use super::{
     },
     selection_epoch::Invalidation,
 };
-use crate::{security::vm_acl, service::Shutdown};
+use crate::{
+    security::vm_acl,
+    service::Shutdown,
+    win32::{Attributes, current_process_token, owned, process_token, succeeded, token_data},
+};
 use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},
@@ -23,7 +27,7 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
+        io::{AsRawHandle, IntoRawHandle, OwnedHandle},
     },
     path::Path,
     ptr::{null, null_mut},
@@ -57,24 +61,6 @@ use qualification::WorkspaceCustody;
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain(Some(0)).collect()
-}
-
-fn succeeded(ok: windows_sys::core::BOOL) -> io::Result<()> {
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-/// Takes a fresh, uniquely owned Win32 handle.
-unsafe fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        Err(io::Error::last_os_error())
-    } else {
-        // The caller transfers ownership of the valid handle.
-        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
-    }
 }
 
 struct PathPin {
@@ -602,35 +588,8 @@ fn ptr_of<T>(value: &mut T) -> *mut core::ffi::c_void {
     std::ptr::from_mut(value).cast()
 }
 
-/// Owns a proc-thread attribute list and every value it references. Values
-/// are copied into boxed slices whose heap addresses never move. `Drop`
-/// destroys the list in its body, and Rust drops the fields, including the
-/// values, only afterwards. Every exit path, including creation errors,
-/// therefore keeps each value live through `DeleteProcThreadAttributeList`.
-struct Attributes {
-    storage: Vec<usize>,
-    values: Vec<Box<[usize]>>,
-}
-
+// The shared attribute guard, with the VM's creation-time image policy.
 impl Attributes {
-    fn new(count: u32) -> io::Result<Self> {
-        let mut bytes = 0;
-        // The first call obtains the required size.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes) };
-        if bytes == 0 || bytes > 65_536 {
-            return Err(io::Error::other("invalid attribute list size"));
-        }
-        let mut storage = vec![0; bytes.div_ceil(size_of::<usize>())];
-        // The heap allocation is aligned and lives until DeleteProcThreadAttributeList.
-        succeeded(unsafe {
-            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut bytes)
-        })?;
-        Ok(Self {
-            storage,
-            values: Vec::with_capacity(count as usize),
-        })
-    }
-
     fn insert_paused_policy(&mut self) -> io::Result<()> {
         // Enforce no remote/Low-label images and prefer System32 from creation.
         let image_policy = (1u64 << 52) | (1u64 << 56) | (1u64 << 60);
@@ -645,43 +604,6 @@ impl Attributes {
             &[1],
             size_of::<u32>(),
         )
-    }
-
-    fn pointer(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.storage.as_mut_ptr().cast()
-    }
-
-    fn insert(&mut self, attribute: usize, handles: &[HANDLE]) -> io::Result<()> {
-        let words: Vec<_> = handles.iter().map(|handle| *handle as usize).collect();
-        self.insert_words(attribute, &words, size_of_val(handles))
-    }
-
-    fn insert_words(&mut self, attribute: usize, words: &[usize], size: usize) -> io::Result<()> {
-        // Retain the copy before the list can reference it, so even a failed
-        // update leaves no dangling value.
-        self.values.push(words.into());
-        let value = self.values.last().expect("value retained above");
-        let address = value.as_ptr();
-        // The boxed value lives in this guard until after list destruction.
-        succeeded(unsafe {
-            UpdateProcThreadAttribute(
-                self.pointer(),
-                0,
-                attribute,
-                address.cast(),
-                size,
-                null_mut(),
-                null_mut(),
-            )
-        })
-    }
-}
-
-impl Drop for Attributes {
-    fn drop(&mut self) {
-        // Created by InitializeProcThreadAttributeList in this allocation.
-        // `self.values` is dropped only after this body returns.
-        unsafe { DeleteProcThreadAttributeList(self.pointer()) };
     }
 }
 
@@ -1401,35 +1323,6 @@ impl Drop for LocalSid {
     }
 }
 
-fn token_data(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<usize>> {
-    let mut size = 0;
-    // The first query supplies the needed allocation size.
-    unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &mut size) };
-    if size == 0 || size > 65_536 {
-        return Err(io::Error::other("unavailable token information"));
-    }
-    let mut result = vec![0; (size as usize).div_ceil(size_of::<usize>())];
-    // The aligned allocation remains alive while its interior SID views are used.
-    succeeded(unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            class,
-            result.as_mut_ptr().cast(),
-            size,
-            &mut size,
-        )
-    })?;
-    Ok(result)
-}
-
-fn process_token(process: HANDLE, access: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
-    let mut token = null_mut();
-    // Request only the access needed at the current trust boundary.
-    succeeded(unsafe { OpenProcessToken(process, access, &mut token) })?;
-    // OpenProcessToken transferred a new handle.
-    unsafe { owned(token) }
-}
-
 struct Identity {
     logon: Vec<usize>,
     authentication: LUID,
@@ -1785,7 +1678,7 @@ impl VmToken {
 
     #[cfg(test)]
     fn test_current_user() -> Self {
-        let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
+        let token = current_process_token(TOKEN_QUERY).unwrap();
         let (_, user) = tests::current_user();
         let logon = token_data(&token, TokenLogonSid).unwrap();
         assert_eq!(
@@ -1812,8 +1705,7 @@ impl VmToken {
     }
 
     fn derive_for(account: LocalSid, mode: TokenMode) -> io::Result<Self> {
-        let supervisor = process_token(
-            unsafe { GetCurrentProcess() },
+        let supervisor = current_process_token(
             TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
         )?;
         let identity = token_identity(&supervisor, &account, false, mode)?;
@@ -1889,8 +1781,7 @@ impl VmToken {
         self.verify_current_profile_with(
             require_unimpersonated_typed,
             || {
-                let parent = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)
-                    .map_err(TokenCheckError::Io)?;
+                let parent = current_process_token(TOKEN_QUERY).map_err(TokenCheckError::Io)?;
                 let current =
                     inspect_token_identity_typed(&parent, &self.account, false, self.mode, true)?;
                 let groups_data = token_data(&parent, TokenGroups).map_err(TokenCheckError::Io)?;
@@ -4425,8 +4316,8 @@ mod tests {
     fn paused_launch_attributes_and_single_process_job_are_applied() {
         let mut attributes = Attributes::new(4).unwrap();
         attributes.insert_paused_policy().unwrap();
-        assert_eq!(&*attributes.values[0], &[0x1110_0000_0000_0000]);
-        assert_eq!(&*attributes.values[1], &[1]);
+        assert_eq!(&*attributes.values()[0], &[0x1110_0000_0000_0000]);
+        assert_eq!(&*attributes.values()[1], &[1]);
         let job = Job::with_process_limit(2 << 30, None, Some(1)).unwrap();
         let mut actual = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         job.query(JobObjectExtendedLimitInformation, &mut actual)
@@ -5079,7 +4970,7 @@ mod tests {
     /// The current TokenUser allocation and its SDDL string form.
     pub(super) fn current_user() -> (Vec<usize>, String) {
         // The pseudo-handle needs no close; the token handle is owned.
-        let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
+        let token = current_process_token(TOKEN_QUERY).unwrap();
         let data = token_data(&token, TokenUser).unwrap();
         let mut text = null_mut();
         // The SID stays inside `data`; the string is LocalFree'd after copying.
@@ -5561,11 +5452,11 @@ mod tests {
                 .insert(PROC_THREAD_ATTRIBUTE_JOB_LIST as usize, &temporary)
                 .unwrap();
             assert_ne!(
-                attributes.values[0].as_ptr(),
+                attributes.values()[0].as_ptr(),
                 temporary.as_ptr().cast::<usize>()
             );
         }
-        assert_eq!(&*attributes.values[0], &[job.0.as_raw_handle() as usize]);
+        assert_eq!(&*attributes.values()[0], &[job.0.as_raw_handle() as usize]);
         drop(attributes);
         // Failure injection: both attributes are set, then creation fails.
         let (child_io, _parent_io) = fixture_stdio();
@@ -6331,7 +6222,7 @@ mod tests {
         // Real Win32 checks on inspect_token_identity_typed:
         // 1) A real process token against an enrolled SID that does not match
         //    is a measured mismatch -> Confirmed.
-        let parent = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
+        let parent = current_process_token(TOKEN_QUERY).unwrap();
         let wrong_sid = LocalSid::parse("S-1-5-21-1-2-3-9999").unwrap();
         let mismatch =
             inspect_token_identity_typed(&parent, &wrong_sid, false, TokenMode::CurrentUser, false)

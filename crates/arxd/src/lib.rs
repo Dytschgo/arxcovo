@@ -11,6 +11,8 @@ pub mod service;
 pub mod store;
 pub mod vault;
 pub mod vm;
+#[cfg(windows)]
+pub(crate) mod win32;
 
 pub mod cluster;
 pub mod development;

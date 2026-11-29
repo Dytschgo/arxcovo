@@ -14,7 +14,16 @@
 
 use super::Shutdown;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{ffi::OsString, future::Future, io, sync::Arc, time::Duration};
+use std::{
+    ffi::OsString,
+    future::Future,
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::watch,
@@ -420,9 +429,43 @@ pub(crate) struct Session {
     pub(crate) active: bool,
 }
 
-/// A launched worker process. Dropping it closes the kill-on-close Job.
+/// A launched worker process, inside its kill-on-close Job from creation.
+/// Dropping it closes the Job.
 pub(crate) trait Child: Send + 'static {
     fn pid(&self) -> u32;
+    /// Terminate the Job and wait, bounded, for the process to be gone;
+    /// `true` only when its exit is confirmed.
+    fn release(&mut self) -> bool;
+}
+
+/// How many launched workers the service still holds without a confirmed
+/// exit. Stop reports a clean drain only at zero.
+#[derive(Debug, Default)]
+pub(crate) struct Custody(AtomicUsize);
+impl Custody {
+    pub(crate) fn held(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A child in custody. Dropping it on any path, including an aborted task,
+/// releases the Job and counts the child out only once its exit is confirmed.
+struct Held<C: Child> {
+    child: C,
+    custody: Arc<Custody>,
+}
+impl<C: Child> Held<C> {
+    fn new(child: C, custody: Arc<Custody>) -> Self {
+        custody.0.fetch_add(1, Ordering::SeqCst);
+        Self { child, custody }
+    }
+}
+impl<C: Child> Drop for Held<C> {
+    fn drop(&mut self) {
+        if self.child.release() {
+            self.custody.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 /// The native seams the supervisor uses; tests inject each refusal.
@@ -438,7 +481,8 @@ pub(crate) trait Platform: Send + Sync + 'static {
     fn profile_loaded(&self, owner: &str) -> bool;
     /// A new first-and-only instance; `Ok(None)` when the name already exists.
     fn create_pipe(&self, name: &PipeName, logon: &str) -> io::Result<Option<Self::Pipe>>;
-    /// Suspended, no inherited handles, Job attached, then resumed.
+    /// Created suspended inside its kill-on-close Job (assigned at creation,
+    /// never afterwards), no inherited handles, then resumed.
     fn launch(&self, token: Self::Token, name: &PipeName, nonce: &Nonce)
     -> io::Result<Self::Child>;
     fn connect(&self, pipe: &mut Self::Pipe) -> impl Future<Output = io::Result<()>> + Send;
@@ -478,13 +522,13 @@ pub(crate) enum WorkerState {
 /// A worker that passed every check. Dropping it kills the launch's Job.
 pub(crate) struct Verified<P: Platform> {
     pipe: P::Pipe,
-    child: P::Child,
+    child: Held<P::Child>,
     generation: Generation,
     launch: u64,
 }
 impl<P: Platform> Verified<P> {
     pub(crate) fn pid(&self) -> u32 {
-        self.child.pid()
+        self.child.child.pid()
     }
 }
 
@@ -494,6 +538,7 @@ pub(crate) struct Broker<P: Platform> {
     timing: Timing,
     launches: u64,
     state: watch::Sender<WorkerState>,
+    custody: Arc<Custody>,
 }
 impl<P: Platform> Broker<P> {
     pub(crate) fn new(
@@ -509,6 +554,7 @@ impl<P: Platform> Broker<P> {
                 timing,
                 launches: 0,
                 state,
+                custody: Arc::default(),
             },
             receiver,
         )
@@ -545,8 +591,10 @@ impl<P: Platform> Broker<P> {
         Err(refusal)
     }
 
-    /// One complete launch: select, pipe, suspended launch with the Job, then
-    /// the authoritative handshake. Any refusal drops the child, killing it.
+    /// One complete launch: select, pipe, a live recheck, the suspended
+    /// launch inside its Job, the authoritative handshake and a final live
+    /// recheck. Any refusal drops the child, killing it. The caller publishes
+    /// readiness with no await after the final recheck.
     pub(crate) async fn launch(&mut self) -> Result<Verified<P>, Refusal> {
         let (token, generation) = self.select()?;
         if !self.platform.profile_loaded(&self.owner) {
@@ -566,13 +614,17 @@ impl<P: Platform> Broker<P> {
             }
         }
         let (name, mut pipe) = created.ok_or(Refusal::PipeExists)?;
+        // The selected logon may have ended while the profile and pipe were
+        // prepared: never start a worker for a logon that is no longer live.
+        self.check_live(&generation)?;
         let child = self
             .platform
             .launch(token, &name, &nonce)
             .map_err(|_| Refusal::LaunchFailed)?;
+        let child = Held::new(child, self.custody.clone());
         self.launches += 1;
         let record = LaunchRecord {
-            pid: child.pid(),
+            pid: child.child.pid(),
             generation,
         };
         match tokio::time::timeout(self.timing.connect, self.platform.connect(&mut pipe)).await {
@@ -590,6 +642,9 @@ impl<P: Platform> Broker<P> {
             Ok(Err(reason)) => return Err(reason),
             Err(_) => return Err(Refusal::Protocol),
         }
+        // The handshake proves the worker holds the launch generation, not
+        // that this generation is still the live one: recheck before Ready.
+        self.check_live(&record.generation)?;
         Ok(Verified {
             pipe,
             child,
@@ -598,11 +653,11 @@ impl<P: Platform> Broker<P> {
         })
     }
 
-    /// The worker's session must still be active and hold the same owner
+    /// The launch's session must still be active and hold the same owner
     /// logon. A logoff, a new logon in the same session ID or a policy change
-    /// ends this worker.
-    fn revalidate(&self, worker: &Verified<P>) -> Result<(), Refusal> {
-        let session = worker.generation.session;
+    /// refuses the launch or ends its worker.
+    fn check_live(&self, generation: &Generation) -> Result<(), Refusal> {
+        let session = generation.session;
         let (sessions, _) = self
             .platform
             .sessions()
@@ -614,7 +669,7 @@ impl<P: Platform> Broker<P> {
             .platform
             .session_token(session)
             .map_err(|_| Refusal::OwnerSessionAbsent)?;
-        if check_session_token(&facts, &self.owner, session)? != worker.generation {
+        if check_session_token(&facts, &self.owner, session)? != *generation {
             return Err(Refusal::StaleGeneration);
         }
         Ok(())
@@ -659,11 +714,17 @@ impl<P: Platform> Broker<P> {
                 () = stop.cancelled() => return None,
                 () = tokio::time::sleep(self.timing.heartbeat) => {}
             }
-            if let Err(reason) = self.revalidate(worker) {
+            if let Err(reason) = self.check_live(&worker.generation) {
                 return Some(reason);
             }
             seq += 1;
-            if let Err(reason) = self.ping(worker, seq).await {
+            // A stop during an in-flight ping is observed at once.
+            let pinged = tokio::select! {
+                biased;
+                () = stop.cancelled() => return None,
+                pinged = self.ping(worker, seq) => pinged,
+            };
+            if let Err(reason) = pinged {
                 return Some(reason);
             }
         }
@@ -717,10 +778,24 @@ impl<P: Platform> Broker<P> {
     }
 }
 
+/// How a supervisor drain ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Drain {
+    /// The supervisor stopped within the bound and every worker's exit is
+    /// confirmed.
+    Clean,
+    /// The supervisor was aborted after the bound; dropping it released every
+    /// worker and each exit is confirmed.
+    Forced,
+    /// A worker's exit could not be confirmed: custody is not released.
+    Unconfirmed,
+}
+
 /// The running supervisor task the service drains on stop.
 pub(crate) struct Supervisor {
     stop: Shutdown,
     task: tokio::task::JoinHandle<()>,
+    custody: Arc<Custody>,
     // PR 4 binds owner capabilities to this verified worker state.
     #[cfg_attr(not(test), allow(dead_code))]
     state: watch::Receiver<WorkerState>,
@@ -731,22 +806,38 @@ impl Supervisor {
         state: watch::Receiver<WorkerState>,
     ) -> Self {
         let stop = Shutdown::default();
+        let custody = broker.custody.clone();
         let task = tokio::spawn(broker.supervise(stop.clone()));
-        Self { stop, task, state }
+        Self {
+            stop,
+            task,
+            custody,
+            state,
+        }
     }
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn state(&self) -> WorkerState {
         self.state.borrow().clone()
     }
-    /// Send shutdown, wait within the bound, then close the Job.
-    pub(crate) async fn drain(mut self, bound: Duration) -> bool {
+    /// Send shutdown and wait within `bound`. Past it, abort the task and
+    /// wait up to `bound` again for the drop to release every worker. Clean or
+    /// forced only once every launched worker's exit is confirmed.
+    pub(crate) async fn drain(mut self, bound: Duration) -> Drain {
         self.stop.cancel();
-        if tokio::time::timeout(bound, &mut self.task).await.is_ok() {
-            return true;
+        let cooperative = tokio::time::timeout(bound, &mut self.task).await.is_ok();
+        if !cooperative {
+            // Aborting drops the task's worker, which releases its Job. The
+            // drop runs on the runtime; await it rather than assume it.
+            self.task.abort();
+            if tokio::time::timeout(bound, &mut self.task).await.is_err() {
+                return Drain::Unconfirmed;
+            }
         }
-        // Aborting drops the verified worker, which closes its Job.
-        self.task.abort();
-        false
+        match (self.custody.held(), cooperative) {
+            (0, true) => Drain::Clean,
+            (0, false) => Drain::Forced,
+            _ => Drain::Unconfirmed,
+        }
     }
     pub(crate) fn abort(&self) {
         self.task.abort();
