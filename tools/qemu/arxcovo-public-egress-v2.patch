@@ -199,10 +199,10 @@ index 26a0b60..1b82233 100644
 +endif
 diff --git a/subprojects/slirp/src/arx-egress.c b/subprojects/slirp/src/arx-egress.c
 new file mode 100644
-index 0000000..eed9abc
+index 0000000..83b8a2b
 --- /dev/null
 +++ b/subprojects/slirp/src/arx-egress.c
-@@ -0,0 +1,646 @@
+@@ -0,0 +1,673 @@
 +/* SPDX-License-Identifier: BSD-3-Clause */
 +#include "slirp.h"
 +
@@ -482,19 +482,46 @@ index 0000000..eed9abc
 +           luid.Value == policy->luid.Value;
 +}
 +
++/* The best route over all interfaces, with no source address, must use the
++ * enrolled interface index and LUID. Windows uses the strong host model, so
++ * a source address limits the lookup to the interface that owns it. That
++ * lookup reports the uplink even when a more specific route on another
++ * adapter (VPN, host-internal switch) wins for an unbound flow. */
++static bool unconstrained_route(struct ArxEgress *policy, uint32_t destination,
++                                MIB_IPFORWARDROW *route)
++{
++    NET_LUID luid;
++
++    return GetBestRoute(destination, 0, route) == NO_ERROR &&
++           route->dwForwardIfIndex == policy->index &&
++           ConvertInterfaceIndexToLuid(route->dwForwardIfIndex, &luid) == NO_ERROR &&
++           luid.Value == policy->luid.Value;
++}
++
 +/* An open-mode flow must leave through the enrolled uplink interface. An
 + * on-link LAN destination needs neither the default route nor the router.
 + * A mismatch refuses only this flow; uplink_present still latches a drift of
-+ * the default route. */
++ * the default route. The socket keeps its enrolled source and
++ * IP_UNICAST_IF binding. */
 +static bool uplink_route(struct ArxEgress *policy, uint32_t destination)
 +{
 +    MIB_IPFORWARDROW route;
-+    NET_LUID luid;
 +
-+    return GetBestRoute(destination, policy->source.s_addr, &route) == NO_ERROR &&
-+           route.dwForwardIfIndex == policy->index &&
-+           ConvertInterfaceIndexToLuid(policy->index, &luid) == NO_ERROR &&
-+           luid.Value == policy->luid.Value;
++    return unconstrained_route(policy, destination, &route);
++}
++
++/* Default-route health. Version 1 and public_only keep the E1a lookup. Open
++ * mode also needs the unconstrained default route on the enrolled uplink and
++ * gateway, so a VPN or adapter that takes the default route latches it. */
++static bool default_route_ok(struct ArxEgress *policy)
++{
++    MIB_IPFORWARDROW route;
++
++    return route_matches(policy, 0) &&
++           (!policy->open ||
++            (unconstrained_route(policy, 0, &route) && route.dwForwardDest == 0 &&
++             route.dwForwardMask == 0 &&
++             route.dwForwardNextHop == policy->gateway.s_addr));
 +}
 +
 +/* A public-only policy denies each host address and its on-link prefix. An
@@ -586,7 +613,7 @@ index 0000000..eed9abc
 +           iface.OperStatus == IfOperStatusUp &&
 +           GetUnicastIpAddressEntry(&addr) == NO_ERROR &&
 +           addr.DadState == IpDadStatePreferred && !addr.SkipAsSource &&
-+           route_matches(policy, 0);
++           default_route_ok(policy);
 +}
 +
 +bool slirp_arx_enable(Slirp *slirp, const char *path, void (*fault)(void))
@@ -1249,10 +1276,10 @@ index f2558c4..c647899 100644
      }
 diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/arx-egress-test.c
 new file mode 100644
-index 0000000..dba4bf1
+index 0000000..ba9f842
 --- /dev/null
 +++ b/subprojects/slirp/test/arx-egress-test.c
-@@ -0,0 +1,833 @@
+@@ -0,0 +1,902 @@
 +/* SPDX-License-Identifier: BSD-3-Clause */
 +#include "../src/slirp.h"
 +
@@ -1268,18 +1295,30 @@ index 0000000..dba4bf1
 +#define TEST_LAN_HOST 0xc0a80114u   /* 192.168.1.20, the host's uplink address */
 +#define TEST_VPN_PEER 0x0a080001u   /* 10.8.0.1, routed through another adapter */
 +
++#define TEST_VPN_GATEWAY 0x0a0800feu /* 10.8.0.254, the VPN's next hop */
++
 +static unsigned route_calls, fail_route_call;
++static bool vpn_default; /* A full-tunnel VPN also takes the default route. */
 +static gint64 now;
 +
 +static gint64 fake_time(void) { return now; }
 +
-+/* The default route leaves through interface 7. The on-link LAN uses a
-+ * more specific route on the same interface; the VPN peer uses interface 9. */
++/* Windows strong-host route lookup. Interface 7 is the uplink and owns
++ * TEST_LAN_HOST; interface 9 is a VPN. Its default route leaves through
++ * TEST_ROUTE_GATEWAY and the on-link LAN uses a more specific route on the
++ * same interface. Without a source the lookup picks the best route over all
++ * interfaces: 10.0.0.0/8, and with vpn_default the default route, use
++ * interface 9. A source address restricts the lookup to the routes of the
++ * interface that owns it, so it never returns the VPN for an uplink source. */
 +static DWORD fake_route(DWORD destination, DWORD source, PMIB_IPFORWARDROW row)
 +{
 +    uint32_t host = ntohl(destination);
++    bool uplink_only = source != 0;
 +
 +    if (++route_calls == fail_route_call) {
++        return ERROR_NOT_FOUND;
++    }
++    if (uplink_only && ntohl(source) != TEST_LAN_HOST) {
 +        return ERROR_NOT_FOUND;
 +    }
 +    *row = (MIB_IPFORWARDROW) {
@@ -1290,9 +1329,13 @@ index 0000000..dba4bf1
 +        row->dwForwardDest = htonl(0xc0a80100u);
 +        row->dwForwardMask = htonl(0xffffff00u);
 +        row->dwForwardNextHop = destination;
-+    } else if ((host & 0xff000000u) == 0x0a000000u) {
++    } else if (!uplink_only && (host & 0xff000000u) == 0x0a000000u) {
 +        row->dwForwardDest = htonl(0x0a000000u);
 +        row->dwForwardMask = htonl(0xff000000u);
++        row->dwForwardNextHop = htonl(TEST_VPN_GATEWAY);
++        row->dwForwardIfIndex = 9;
++    } else if (!uplink_only && vpn_default) {
++        row->dwForwardNextHop = htonl(TEST_VPN_GATEWAY);
 +        row->dwForwardIfIndex = 9;
 +    }
 +    return NO_ERROR;
@@ -1300,7 +1343,10 @@ index 0000000..dba4bf1
 +
 +static NETIO_STATUS fake_luid(NET_IFINDEX index, PNET_LUID luid)
 +{
-+    luid->Value = 1234;
++    if (index != 7 && index != 9) {
++        return ERROR_NOT_FOUND;
++    }
++    luid->Value = index == 7 ? 1234 : 5678;
 +    return NO_ERROR;
 +}
 +
@@ -1448,6 +1494,7 @@ index 0000000..dba4bf1
 +    };
 +    memset(&host, 0, sizeof(host));
 +    route_calls = fail_route_call = 0;
++    vpn_default = false;
 +    now = G_USEC_PER_SEC;
 +    Slirp *slirp = slirp_new(&cfg, &cb, NULL);
 +    if (policy) {
@@ -1973,6 +2020,54 @@ index 0000000..dba4bf1
 +    cleanup(slirp);
 +}
 +
++/* Review regression: on Windows a source address constrains the route
++ * lookup to its own interface, so a source-constrained lookup reports the
++ * uplink for a destination that an unbound flow routes through the VPN. */
++static void test_open_route_source(void)
++{
++    MIB_IPFORWARDROW row;
++    struct sockaddr_storage peer = { 0 };
++    struct sockaddr_in *ipv4 = (struct sockaddr_in *)&peer;
++    Slirp *slirp = mode_fixture(true, 0);
++
++    g_assert_cmpuint(fake_route(htonl(TEST_VPN_PEER), htonl(TEST_LAN_HOST), &row), ==,
++                     NO_ERROR);
++    g_assert_cmpuint(row.dwForwardIfIndex, ==, 7);
++    g_assert_cmpuint(fake_route(htonl(TEST_VPN_PEER), 0, &row), ==, NO_ERROR);
++    g_assert_cmpuint(row.dwForwardIfIndex, ==, 9);
++
++    ipv4->sin_family = AF_INET;
++    ipv4->sin_port = htons(443);
++    ipv4->sin_addr.s_addr = htonl(TEST_VPN_PEER);
++    g_assert_true(arx_allows(slirp, ipv4->sin_addr));
++    g_assert_false(arx_check_peer(slirp, &peer));
++    packet(slirp, IPPROTO_TCP, TEST_VPN_PEER, 80);
++    packet(slirp, IPPROTO_UDP, TEST_VPN_PEER, 53);
++    g_assert_cmpuint(host.connects, ==, 0);
++    g_assert_cmpuint(host.live, ==, 0);
++
++    /* A full-tunnel VPN also takes public destinations off the uplink. */
++    vpn_default = true;
++    packet(slirp, IPPROTO_TCP, TEST_PUBLIC, 443);
++    packet(slirp, IPPROTO_UDP, TEST_PUBLIC, 53);
++    g_assert_cmpuint(host.connects, ==, 0);
++    g_assert_cmpuint(host.live, ==, 0);
++    g_assert_false(g_atomic_int_get(&slirp->arx->faulted));
++
++    /* Open-mode health reads the unconstrained default route, which the
++     * VPN now holds; the uplink-sourced lookup still reports the uplink. */
++    g_assert_false(default_route_ok(slirp->arx));
++    vpn_default = false;
++    g_assert_true(default_route_ok(slirp->arx));
++    cleanup(slirp);
++
++    /* Public-only and version 1 keep the E1a source-constrained health. */
++    slirp = mode_fixture(false, 0);
++    vpn_default = true;
++    g_assert_true(default_route_ok(slirp->arx));
++    cleanup(slirp);
++}
++
 +static void test_host_port(void)
 +{
 +    for (int open = 0; open <= 1; open++) {
@@ -2081,6 +2176,7 @@ index 0000000..dba4bf1
 +    g_test_add_func("/arx-egress/policy-parser-v2", test_parser_v2);
 +    g_test_add_func("/arx-egress/open-matcher", test_open_matcher);
 +    g_test_add_func("/arx-egress/open-routes", test_open_routes);
++    g_test_add_func("/arx-egress/open-route-source", test_open_route_source);
 +    g_test_add_func("/arx-egress/host-port", test_host_port);
 +    int result = g_test_run();
 +    WSACleanup();

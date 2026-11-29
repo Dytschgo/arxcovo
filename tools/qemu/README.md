@@ -68,10 +68,18 @@ fingerprint=<as in version 1>
   directed broadcast of each on-link prefix up to /30. It does not deny the
   prefix itself. The enrolled `deny=` inventory and the synthetic subnet
   still apply. Each flow must leave through the enrolled interface index and
-  LUID. It does not need the default route, so on-link LAN peers work. A flow
-  routed through another adapter (VPN, host-internal switch) or a failed
-  lookup refuses only that flow. The once-per-second health check still
-  latches the backend and pauses the VM when the default route drifts.
+  LUID. The check reads the best route over all interfaces with no source
+  address. Windows uses the strong host model, so a lookup from the enrolled
+  source only considers the uplink's own routes and would hide a more
+  specific route on another adapter. It does not need the default route, so
+  on-link LAN peers work. A flow routed through another adapter (VPN,
+  host-internal switch) or a failed lookup refuses only that flow. The
+  socket still binds the enrolled source and sets IP_UNICAST_IF. The
+  once-per-second health check still latches the backend and pauses the VM
+  when the default route drifts. In open mode it also needs the
+  unconstrained default route on the enrolled interface and gateway, so a
+  VPN that takes the default route latches the backend. Version 1 and
+  `public_only` keep the E1a source-constrained check.
 - **`host_port`** (either mode): guest TCP to `10.0.2.2:<port>`, and nothing
   else, is translated to `127.0.0.1:<port>`. The host socket binds
   `127.0.0.1` without the uplink interface binding and needs no route.
@@ -162,20 +170,30 @@ boot, socket binding under traffic, route transitions and actual egress
 
 [build-public-egress-v2.ps1](build-public-egress-v2.ps1) is the only
 supported way to build `11.1.3-arx-egress-3`. It needs no elevation. It
-writes only under a new `-Root` on D:. `-InstallPath` is just the configure
-prefix, and the script never writes there. The script:
+writes only under a new or empty `-Root` on D:, and refuses a root with a
+junction or symbolic link anywhere in its path. `-InstallPath` is just the
+configure prefix, and the script never writes there. The script:
 
-- checks the pinned archives, the QEMU signature and the locked UCRT64
-  package set;
+- checks the pinned archives, the QEMU signature, the locked UCRT64
+  package versions and the SHA-256 of the full `pacman -Q` inventory;
+- checks every installed file of each UCRT64 package against its package
+  SHA-256 with `pacman -Qkk`;
 - extracts with [extract-source.py](extract-source.py), which skips the
-  archive links and refuses unsafe names;
+  archive links and refuses unsafe names, including Windows drive, stream
+  and backslash syntax, before writing;
 - applies the v2 patch, then configures with the version 1 arguments plus a
   build-root prefix map;
 - builds with `SOURCE_DATE_EPOCH=315532800` under the owner RAM and C:
   reserves;
-- runs the libslirp policy harness;
+- runs the libslirp policy harness with a fixed GLib seed;
 - packages the portable payload;
 - writes `MANIFEST.sha256`, `RECEIPT.txt` and the JSON receipt.
+
+The receipts hold no machine-specific data. The build root appears only as
+`<root>`, the job count is left out, and the receipt keeps only the harness
+plan and result lines; the raw TAP stays in the build logs. Two clean builds
+from distinct roots must produce byte-identical payloads, manifests and
+receipts before their pins are recorded.
 
 ```powershell
 pwsh -NoProfile -File tools/qemu/build-public-egress-v2.ps1 `

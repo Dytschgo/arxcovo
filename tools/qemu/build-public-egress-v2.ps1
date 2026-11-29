@@ -14,11 +14,16 @@ package the portable payload, then write MANIFEST.sha256, RECEIPT.txt and
 the JSON receipt (public-egress-v2-receipt.json) under -Root.
 
 Determinism: the inputs are pinned by SHA-256, the toolchain package set
-is checked against the lock below, SOURCE_DATE_EPOCH=315532800 (1980-01-01,
-the earliest ZIP time QEMU's Python venv accepts) fixes embedded and PE
-timestamps, and -ffile-prefix-map removes the build root from debug and
-__FILE__ strings, so a rebuild from another -Root should produce the same
-payload. A second-build byte comparison is a separate check.
+is checked against the lock and full inventory pin below, every UCRT64
+package's installed files are checked against their package hashes,
+SOURCE_DATE_EPOCH=315532800 (1980-01-01, the earliest ZIP time QEMU's Python
+venv accepts) fixes embedded and PE timestamps, and -ffile-prefix-map removes
+the build root from debug and __FILE__ strings, so a rebuild from another
+-Root produces the same payload. The receipts record no machine-specific
+data: the build root appears only as <root>, the job count is omitted, and
+the policy harness runs with a fixed GLib seed. Two builds from distinct
+roots must match byte-for-byte in the payload, MANIFEST.sha256, RECEIPT.txt
+and the JSON receipt; that comparison is a separate check.
 #>
 [CmdletBinding()]
 param(
@@ -57,6 +62,11 @@ $Packages = @(
     'mingw-w64-ucrt-x86_64-zlib 1.4-2'
     'mingw-w64-ucrt-x86_64-zstd 1.5.7-2'
 )
+# SHA-256 of the complete `pacman -Q` inventory, one LF-terminated line per
+# package (132 packages, 45 of them UCRT64).
+$Inventory = '91484b418f4684a8e908926adc8780534eb1dc3930c93eac50ba6781b439cbad'
+# A fixed GLib test seed keeps the harness output reproducible.
+$TestSeed = 'R02S00000000000000000000000000000000'
 $Targets = @(
     'qemu-system-x86_64.exe', 'qemu-img.exe', 'trace/trace-events-all',
     'pc-bios/edk2-aarch64-code.fd', 'pc-bios/edk2-arm-code.fd', 'pc-bios/edk2-arm-vars.fd',
@@ -78,10 +88,15 @@ function Step([string] $Name) { "== $Name $([DateTime]::UtcNow.ToString('o'))" }
 
 # --- Root, scratch and resource admission ---------------------------------
 $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
-if ($Root -notmatch '^D:\\') { throw 'Root must be on D:' }
-if ((Test-Path -LiteralPath $Root) -and (Get-ChildItem -LiteralPath $Root -Force |
-        Where-Object Name -NotIn 'tmp', 'logs', 'msys-home')) {
-    throw 'Root must be new or hold only tmp, logs and msys-home'
+if ($Root -notmatch '^D:\\[^\\]') { throw 'Root must be a directory on D:' }
+if ((Test-Path -LiteralPath $Root) -and (Get-ChildItem -LiteralPath $Root -Force)) {
+    throw 'Root must be new or empty'
+}
+New-Item -ItemType Directory -Force -Path $Root | Out-Null
+# Neither the root nor any ancestor may be a junction, symlink or other
+# reparse point, so every write stays on the verified D: path.
+for ($dir = Get-Item -LiteralPath $Root -Force; $dir; $dir = $dir.Parent) {
+    if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Reparse point at $($dir.FullName)" }
 }
 foreach ($dir in 'tmp', 'logs', 'msys-home', 'gnupg', 'stage') {
     New-Item -ItemType Directory -Force -Path "$Root\$dir" | Out-Null
@@ -132,6 +147,17 @@ $installed | Set-Content -LiteralPath "$Log/pacman-versions.txt"
 foreach ($package in $Packages) {
     if ($installed -notcontains $package) { throw "Toolchain lock mismatch: $package" }
 }
+$inventoryHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+        [Text.Encoding]::ASCII.GetBytes(($installed -join "`n") + "`n"))).ToLowerInvariant()
+if ($inventoryHash -ne $Inventory) { throw "Toolchain inventory has SHA-256 $inventoryHash" }
+# Every installed UCRT64 file must match its package's recorded SHA-256.
+$ucrt = @($installed | ForEach-Object { ($_ -split ' ')[0] } | Where-Object { $_ -like 'mingw-w64-ucrt-x86_64-*' })
+$check = & "$Toolchain/usr/bin/pacman.exe" -Qkk --root $Toolchain @ucrt 2>&1
+$check | Set-Content -LiteralPath "$Log/pacman-verify.log"
+$clean = @($check | Where-Object { $_ -match '^\S+: \d+ total files, 0 altered files$' })
+if ($LASTEXITCODE -or $clean.Count -ne $ucrt.Count -or $check.Count -ne $ucrt.Count) {
+    throw 'UCRT64 toolchain files do not match their packages'
+}
 $patchHash = Sha $Patch
 "patch $patchHash"
 
@@ -164,6 +190,10 @@ $arguments = @(
     '--with-suffix=share'
 )
 $quoted = ($arguments | ForEach-Object { "'" + $_.Replace("'", "'\''") + "'" }) -join ' '
+# The receipts name the build root only as <root>.
+$recordedArguments = @($arguments | ForEach-Object {
+        if ($_ -eq "--extra-cflags=$prefixMap") { '--extra-cflags=-ffile-prefix-map=<root>=/arx' } else { $_ }
+    })
 $configure = "set -euo pipefail; export PATH=/ucrt64/bin:/usr/bin:/c/Windows/System32:/c/Windows " +
     "TMPDIR=$(Posix "$Root\tmp") SOURCE_DATE_EPOCH=315532800; cd $(Posix $buildDir); " +
     "$(Posix $source)/configure $quoted"
@@ -190,10 +220,14 @@ if ($ninja.ExitCode) { Get-Content "$Log/build.log" -Tail 30; throw 'build faile
 
 # --- libslirp policy tests ---------------------------------------------------
 Step 'test'
-& "$buildDir\subprojects\slirp\arx-egress-test.exe" *> "$Log/unit.log"
+& "$buildDir\subprojects\slirp\arx-egress-test.exe" "--seed=$TestSeed" *> "$Log/unit.log"
 $unit = $LASTEXITCODE
 Get-Content "$Log/unit.log"
 if ($unit -or (Select-String -Quiet -LiteralPath "$Log/unit.log" '^not ok')) { throw 'arx-egress tests failed' }
+# The receipt keeps only the plan and result lines; the raw TAP stays in logs.
+$results = @(Get-Content -LiteralPath "$Log/unit.log" | Where-Object { $_ -match '^(1\.\.\d+|ok \d+ \S+)$' })
+$plan = @($results | Where-Object { $_ -match '^1\.\.' })
+if ($plan.Count -ne 1 -or $results.Count -ne 1 + [int]$plan[0].Substring(3)) { throw 'Incomplete arx-egress TAP' }
 
 # --- Package -----------------------------------------------------------------
 Step 'package'
@@ -274,8 +308,11 @@ Policy versions implemented: 1 (public-only) and 2 (mode=open|public_only, optio
 
 MSYS2 UCRT64 from the verified x64 base 20261120, SOURCE_DATE_EPOCH=315532800.
 $($tools -join "`n")
-Configure arguments: $($arguments -join ' ')
-Build jobs: $Jobs. slirp: patched 4.9.7 statically linked.
+Full pacman inventory: $($installed.Count) packages, SHA-256 $Inventory.
+Every file of the $($ucrt.Count) UCRT64 packages matched its package SHA-256 (pacman -Qkk).
+The MSYS runtime packages are inventoried by version only.
+Configure arguments: $($recordedArguments -join ' ')
+slirp: patched 4.9.7 statically linked.
 
 ## Payload
 
@@ -289,7 +326,9 @@ Neither executable imports a shared libslirp. Imports resolved from UCRT64 or Wi
 
 ## libslirp policy tests
 
-$(Get-Content -Raw -LiteralPath "$Log/unit.log")
+arx-egress-test --seed=$TestSeed
+$($results -join "`n")
+
 Guest boot, open and public-only egress, the host-port path and route drift are
 **unverified on real hardware**.
 "@
@@ -321,8 +360,12 @@ $json = [ordered]@{
         name = 'MSYS2 UCRT64'; msys2_base = '20261120'
         base_sha256 = 'adde59fcb53760bd0fd2aa3c3e8da516f03159b771dc62b77c340e4ac187fcdd'
         source_date_epoch = 315532800; packages = $tools
+        inventory_count = $installed.Count; inventory_sha256 = $Inventory
+        ucrt64_verified_packages = $ucrt.Count
     }
-    configure = [ordered]@{ arguments = $arguments; jobs = $Jobs }
+    configure = [ordered]@{ arguments = $recordedArguments }
+    test_seed = $TestSeed
+    test_results = $results
     manifest_file = 'MANIFEST.sha256'; manifest_sha256 = $manifest
     manifest_size = (& $size 'MANIFEST.sha256')
     payload_file_count = $files.Count
