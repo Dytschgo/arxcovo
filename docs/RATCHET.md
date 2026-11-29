@@ -72,6 +72,8 @@ Each iteration is one small PR with one concern:
 {"date":"2026-11-30","lane":"C","pr":431,"idea":"cache cargo registry on D:","metric":"ci_wall_p50_s","before":720,"after":640,"kept":true,"builder":"sol-6.2-high","reviewer":"opus-5.5-high","notes":"3 main runs each side"}
 ```
 
+**Who writes the line (coordinator, 2026-11-29).** The builder puts the experiment line in the PR description. The coordinator appends the lines to `metrics/experiments.jsonl` in batched docs-only PRs. Builder PRs do not edit the file. Every builder PR used to append its own line, and each merge then conflicted every open PR on this file.
+
 `pr` is `null` when an idea was dropped before a PR. A reverted or dropped experiment keeps its line with `"kept":false` and a reason in `notes`. Lines are only ever added, never edited or removed. The Phase 1 collectors may add fields. They do not rename these.
 
 **Parallel lanes**, three at first and up to six once things are stable:

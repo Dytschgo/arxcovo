@@ -167,6 +167,8 @@ the ledger and charged artifacts after a timeout or uncertain release and use th
 [host rollback procedure](dev-host-setup.md). The journey is **unverified on real
 hardware**.
 
+The final owner scan requires every retired generation directory to be physically absent. Native disposal proves that absence before it clears the ledger rows. The owner journey checks all four retired generations before the scan, so a directory still pending deletion cannot reach it through normal retirement. Ratchet Lane A probed this on 2026-11-29: a directory held pending deletion across a real reaper sweep kept its generation and disk claim until the handle closed, in 20 of 20 runs (`D:/Temp/arx-ratchet-lanea-it2/pending-delete-probe.log`). This was ROADMAP P3-5 from #377. The owner-host journey stays **unverified on real hardware**.
+
 ## M5 journey
 
 The TEST VM foreground opens the vault with its throwaway-VM tester after the
