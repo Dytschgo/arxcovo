@@ -2,9 +2,11 @@
 
 ## Ratchet (2026-11-29, coordinator Claude Opus 5.5 / high)
 
-The owner started the post-v1 ratchet on 2026-11-29 ([ADR 0082](adr/0082-ratchet-go.md), plan [docs/RATCHET.md](RATCHET.md)). Last merged PR is **#440** at `c0555559`. Deferred owner-host paths stay **unverified on real hardware**.
+*Snapshot as of main `7bb523bd` (after #439). Merges after that commit are recorded in the next batch, not here.*
 
-**Merged.** #427 (`e4b13200`, plan and ADR 0082), #429 (`72cf3efa`, advisory scoreboard and `ratchet` job), #428 (`5e6464f0`, Windows Rust dependency cache, on probation), #432 (`260e9b40`, `ratchet` judges with the base commit's collector and an exact-SHA snapshot), #434 (`ffb15bd5`, nightly N=20 C13 flake sweep), #431 (`cb70e447`, Windows diagnostic anchor guard reason codes), #430 (`fd326e0e`, `arxd backup-verify-restore` offline restore verifier for G3), #436 (`fb66330f`, strict-client test resumes Tokio time before socket I/O), #440 (`c0555559`, the Windows acceptance ledger relies on the exclusive lease open; ROADMAP P3-4 fixed).
+The owner started the post-v1 ratchet on 2026-11-29 ([ADR 0082](adr/0082-ratchet-go.md), plan [docs/RATCHET.md](RATCHET.md)). Last merged PR is **#439** at `7bb523bd`. Deferred owner-host paths stay **unverified on real hardware**.
+
+**Merged.** #427 (`e4b13200`, plan and ADR 0082), #429 (`72cf3efa`, advisory scoreboard and `ratchet` job), #428 (`5e6464f0`, Windows Rust dependency cache, on probation), #432 (`260e9b40`, `ratchet` judges with the base commit's collector and an exact-SHA snapshot), #434 (`ffb15bd5`, nightly N=20 C13 flake sweep), #431 (`cb70e447`, Windows diagnostic anchor guard reason codes), #430 (`fd326e0e`, `arxd backup-verify-restore` offline restore verifier for G3), #436 (`fb66330f`, strict-client test resumes Tokio time before socket I/O), #440 (`c0555559`, the Windows acceptance ledger relies on the exclusive lease open; ROADMAP P3-4 fixed), #439 (`7bb523bd`, macOS Rust dependency cache with main-only saves, on probation: revert if the first 10 full-match attempt-1 main pushes give macOS compile median above 300 s or macOS job p50 above 491 s, or if any run where macOS finishes last reaches 900 s, or if the cache causes a validation failure).
 
 **Closed without merge.** #433 (dashboard Health page, parked in ROADMAP) and #438 (macOS test-build reuse, failed its pre-registered keep rule).
 
@@ -19,7 +21,6 @@ The owner started the post-v1 ratchet on 2026-11-29 ([ADR 0082](adr/0082-ratchet
 **Open.**
 - #435: Lane A console password Ctrl+C fix, last builder attempt.
 - #437: Lane E mutation baseline, 86.96 % on `vm/policy.rs`. The builder is at 3/3 and the last review failed on unbounded exit codes. It waits on a fresh-builder approval or parking.
-- #439: Lane C macOS dependency cache, in review.
 
 **Process changes.**
 - Builders put their experiment line in the PR description. The coordinator appends lines to `metrics/experiments.jsonl` in batched docs-only PRs.
@@ -34,7 +35,7 @@ The owner started the post-v1 ratchet on 2026-11-29 ([ADR 0082](adr/0082-ratchet
 | Ratchet hardening #432 | Sol 6.2 high | Opus 5.5 high PASS | merged |
 | Windows cache #428 | Sol 6.2 high | Opus 5.5 high PASS | merged, on probation |
 | macOS test-build reuse #438 | Sol 6.2 high | none | closed, keep rule missed |
-| macOS cache #439 | Sol 6.2 high | Opus 5.5 high | in review |
+| macOS cache #439 | Sol 6.2 high | Opus 5.5 high PASS | merged, on probation |
 | Anchor guard #431 | Luna (clamp rejected), Luna stall, then Grok 4.7 | Sol 6.2 high (FAIL, then PASS) | merged, diagnostics only |
 | Flake inventory | Muse Spark 1.3 (quota) then Grok 4.7 | none | delivered |
 | Flake sweep #434 | Grok 4.7 | Sol 6.2 high (FAIL, then PASS) | merged, C13 only |
