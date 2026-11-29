@@ -4155,7 +4155,7 @@ async fn poll_while_store_is_held<F: Future>(
     result
 }
 
-async fn strict_client_waits_for_applied_store(expire: bool) {
+async fn strict_client_waits_for_applied_store(expire: bool, reply_delay: Option<Duration>) {
     let f = Fixture::new();
     let dir = private_temp();
     let mut local_store = StateStore::open(
@@ -4187,9 +4187,11 @@ async fn strict_client_waits_for_applied_store(expire: bool) {
     let mut receiver = f.owner(2, spy.clone());
     let mut receiver_events = events(&receiver);
     let address = listening(&mut receiver).await;
+    let reply_gate = reply_delay.map(|delay| (gate(&receiver, Stage::BeforeReply), delay));
     let mut sender_events = events(&sender);
     let boundary = Stage::BeforeClientAuthorization;
     let hold = gate(&sender, boundary);
+    let authenticated = gate(&sender, Stage::ClientAuthenticated);
     {
         let resources = sender
             .shared
@@ -4229,9 +4231,29 @@ async fn strict_client_waits_for_applied_store(expire: bool) {
             expire,
         )
         .await;
-        let result = match expired {
-            Some(result) => result,
-            None => exchange.await,
+        // Model reply readiness that reaches the runtime only after real
+        // time, as loopback delivery can on a slow hosted runner.
+        if let Some((reply, delay)) = reply_gate {
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                reply.add_permits(64);
+            });
+        }
+        let result = if let Some(result) = expired {
+            tokio::time::resume();
+            result
+        } else {
+            // Finish the store poll and authorization on the paused clock.
+            // Resume before the request and reply need real socket
+            // readiness; a paused runtime would auto-advance to the next
+            // transport deadline while loopback data is still in flight.
+            tokio::select! {
+                _ = exchange.as_mut() => panic!("outbound finished before its authenticated gate"),
+                reached = observe(&mut sender_events, Event::Stage(Stage::ClientAuthenticated)) => assert!(reached),
+            }
+            tokio::time::resume();
+            release(&sender, Stage::ClientAuthenticated, &authenticated);
+            exchange.await
         };
         if expire {
             assert!(matches!(result, Err(Refusal::Tls)));
@@ -4260,12 +4282,17 @@ async fn strict_client_waits_for_applied_store(expire: bool) {
 
 #[tokio::test]
 async fn strict_client_authorizes_after_store_release_within_budget() {
-    strict_client_waits_for_applied_store(false).await;
+    strict_client_waits_for_applied_store(false, None).await;
+}
+
+#[tokio::test]
+async fn strict_client_authorizes_after_store_release_with_delayed_reply() {
+    strict_client_waits_for_applied_store(false, Some(Duration::from_millis(5))).await;
 }
 
 #[tokio::test]
 async fn strict_client_refuses_before_writing_when_store_outlasts_budget() {
-    strict_client_waits_for_applied_store(true).await;
+    strict_client_waits_for_applied_store(true, None).await;
 }
 
 async fn dispatch_waits_for_applied_store(learner: bool, expire: bool) {
