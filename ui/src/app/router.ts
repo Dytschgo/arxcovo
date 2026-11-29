@@ -11,6 +11,7 @@ export type Route =
   | { name: 'console'; id: string }
   | { name: 'activity' }
   | { name: 'terminal'; hostId: string | null }
+  | { name: 'health' }
   | { name: 'not_found'; path: string };
 
 const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -35,6 +36,9 @@ export function parseRoute(hash: string): Route {
     case 'activity':
       if (parts.length === 1) return { name: 'activity' };
       break;
+    case 'health':
+      if (parts.length === 1) return { name: 'health' };
+      break;
     case 'terminal':
       if (parts.length === 1) return { name: 'terminal', hostId: null };
       if (parts.length === 2 && id) return { name: 'terminal', hostId: id };
@@ -53,6 +57,7 @@ export function href(route: Route): string {
     case 'console': return `#/vms/${encodeURIComponent(route.id)}/console`;
     case 'activity': return '#/activity';
     case 'terminal': return route.hostId ? `#/terminal/${encodeURIComponent(route.hostId)}` : '#/terminal';
+    case 'health': return '#/health';
     case 'not_found': return '#/hosts';
   }
 }

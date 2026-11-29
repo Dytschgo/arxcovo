@@ -7,6 +7,7 @@ import { Search } from './app/Search';
 import { Loading, Page, ViewBoundary } from './app/ui';
 import { ActivityView } from './app/views/ActivityView';
 import { ConsoleView } from './app/views/ConsoleView';
+import { HealthView } from './app/views/HealthView';
 import { HostDetailView } from './app/views/HostDetailView';
 import { HostsView } from './app/views/HostsView';
 import { LoginView } from './app/views/LoginView';
@@ -22,6 +23,7 @@ const NAV: { label: string; icon: IconName; route: Route; matches: Route['name']
   { label: 'VMs', icon: 'vm', route: { name: 'vms' }, matches: ['vms', 'vm', 'console'] },
   { label: 'Activity', icon: 'act', route: { name: 'activity' }, matches: ['activity'] },
   { label: 'Terminal', icon: 'term', route: { name: 'terminal', hostId: null }, matches: ['terminal'] },
+  { label: 'Health', icon: 'gauge', route: { name: 'health' }, matches: ['health'] },
 ];
 
 export function DemoBanner() {
@@ -41,6 +43,7 @@ function View({ route }: { route: Route }) {
     case 'console': return <ConsoleView id={route.id} />;
     case 'activity': return <ActivityView />;
     case 'terminal': return <TerminalView hostId={route.hostId} />;
+    case 'health': return <HealthView />;
     case 'login': return <HostsView />;
     case 'not_found':
       return (

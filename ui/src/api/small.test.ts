@@ -48,6 +48,7 @@ describe('routing', () => {
     const routes: Route[] = [
       { name: 'login' }, { name: 'hosts' }, { name: 'host', id: 'atlas' }, { name: 'vms' }, { name: 'vm', id: 'win11-ci-01' },
       { name: 'console', id: 'web-static' }, { name: 'activity' }, { name: 'terminal', hostId: null }, { name: 'terminal', hostId: 'harbor' },
+      { name: 'health' },
     ];
     for (const route of routes) expect(parseRoute(href(route))).toEqual(route);
     expect(parseRoute('')).toEqual({ name: 'hosts' });

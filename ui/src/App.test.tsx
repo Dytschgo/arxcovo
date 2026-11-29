@@ -331,7 +331,7 @@ describe('shell', () => {
     const home = screen.getByRole('link', { name: 'Arxcovo home' });
     expect(home.querySelector('svg.logo')).toBeTruthy();
     const nav = screen.getByRole('navigation', { name: 'Main' });
-    for (const name of ['Hosts', 'VMs', 'Activity', 'Terminal']) {
+    for (const name of ['Hosts', 'VMs', 'Activity', 'Terminal', 'Health']) {
       const link = within(nav).getByRole('link', { name });
       const word = within(link).getByText(name);
       expect(link.querySelector('svg.i')).toBeTruthy();
@@ -340,6 +340,19 @@ describe('shell', () => {
     expect(screen.getByText('Signed in as').parentElement!.textContent).toBe('Signed in as owner');
     expect(screen.queryByRole('button', { name: /theme/i })).toBeNull();
     expect(document.documentElement.dataset.theme).toBeUndefined();
+  });
+
+  test('Health is a section in the top bar and opens the scoreboard from the built-in snapshot', async () => {
+    await signIn({}, '#/hosts');
+    await screen.findByRole('heading', { level: 1, name: 'Hosts' });
+    const link = within(screen.getByRole('navigation', { name: 'Main' })).getByRole('link', { name: 'Health' });
+    expect(link.getAttribute('href')).toBe('#/health');
+    go('#/health');
+    expect(await screen.findByRole('heading', { level: 1, name: 'Health' })).toBeTruthy();
+    expect(link.getAttribute('aria-current')).toBe('page');
+    expect(document.title).toBe('Health · Arxcovo');
+    expect(screen.getByRole('region', { name: 'Stability' })).toBeTruthy();
+    expect(screen.getByRole('region', { name: 'Recent experiments' })).toBeTruthy();
   });
 });
 

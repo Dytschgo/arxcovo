@@ -185,7 +185,9 @@ svg.i { inline-size: 16px; block-size: 16px; fill: none; stroke: currentColor; s
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--sp-3) 22px;
+  /* Narrow screens shrink the gaps (and nav padding below) so the five
+     sections, the name and sign-out still share one row at 390 px. */
+  gap: var(--sp-3) clamp(12px, 3vw, 22px);
   min-block-size: 64px;
   padding-block: var(--sp-3);
 }
@@ -222,7 +224,7 @@ svg.i { inline-size: 16px; block-size: 16px; fill: none; stroke: currentColor; s
   align-items: center;
   gap: 7px;
   min-block-size: 32px;
-  padding: 6px 10px;
+  padding: 6px clamp(7px, 2vw, 10px);
   border-radius: var(--r-ctl);
   color: var(--ink3);
   text-decoration: none;
@@ -988,6 +990,49 @@ a.hp[aria-current] { border-color: var(--edge); background: var(--tile2); }
 .chip-version { color: var(--ink3); font: var(--fs-xs) var(--mono); }
 .chip-button { min-block-size: 30px; cursor: pointer; }
 .chip-button:active { transform: scale(0.97); }
+
+/* --- Health (ratchet scoreboard) ----------------------------------------------- */
+/* Summary tiles, one tile per Phase 1 area, then the experiment log. Grids
+   adapt by width (auto-fill), so no breakpoint ladder; an unmeasured value is
+   hatched with its reason, never a number. */
+.health-sum { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: var(--sp-3); }
+.health-n { display: flex; align-items: baseline; gap: var(--sp-2); }
+.health-n b { font-size: clamp(36px, 28px + 1.6vw, var(--fs-hero)); font-weight: 600; letter-spacing: -.04em; line-height: 1; }
+.health-n .of { color: var(--ink3); font-size: var(--fs-lg); }
+.health-stat .sub code, .foot-note code, .state code { color: var(--ink2); }
+.health-stat .facts dd { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+
+.health-areas { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 24rem), 1fr)); gap: var(--sp-3); align-items: start; }
+.metrics { display: grid; margin: 0; padding: 0; list-style: none; }
+.metrics > li + li { margin-block-start: var(--sp-4); padding-block-start: var(--sp-4); border-block-start: 1px solid var(--line); }
+.metric { display: grid; gap: var(--sp-2); }
+.metric-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--sp-3); }
+.metric-head h3 { color: var(--ink); font-size: var(--fs-body); font-weight: 500; }
+.metric-id { color: var(--ink3); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.metric-value { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px var(--sp-2); }
+.metric-value b { font-size: 30px; font-weight: 600; letter-spacing: -.03em; line-height: 1.1; }
+.metric-unit { color: var(--ink2); font-size: var(--fs-ui); }
+.metric-aside, .metric-detail { color: var(--ink3); font-size: var(--fs-sm); }
+.metric-unmeasured { display: grid; gap: 6px; }
+.metric-reason { display: flex; align-items: flex-start; gap: 6px; color: var(--ink2); font-size: var(--fs-ui); }
+.metric-reason svg.i { inline-size: 13px; block-size: 13px; margin-block-start: 3px; }
+.metric-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr)); gap: var(--sp-2) var(--sp-4); margin: 0; padding-block-start: var(--sp-1); }
+.metric-facts > div { display: grid; gap: 2px; align-content: start; }
+.metric-facts dt { color: var(--ink4); font-size: var(--fs-micro); letter-spacing: .06em; text-transform: uppercase; }
+.metric-facts dd { margin: 0; color: var(--ink2); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.metric-facts .na { font-size: var(--fs-sm); }
+.metric-facts .na::before { inline-size: 14px; block-size: 8px; }
+.dir { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.dir svg.i { inline-size: 13px; block-size: 13px; }
+.commit { color: var(--ink2); }
+
+.health-exp .tile-head { padding: var(--sp-5) var(--sp-5) var(--sp-3); }
+.health-exp > .state { margin: 0 var(--sp-5) var(--sp-5); }
+.table-scroll:focus-visible { outline-offset: -2px; border-radius: 0; }
+.table tbody th.exp-idea { min-inline-size: 14rem; font-family: var(--font); font-weight: 500; white-space: normal; }
+.exp-notes { display: block; color: var(--ink3); font-size: var(--fs-sm); font-weight: 400; }
+.ba { display: inline-flex; align-items: baseline; gap: 6px; }
+.ba-unit { color: var(--ink3); font-family: var(--font); }
 
 /* --- States ----------------------------------------------------------------- */
 .state {

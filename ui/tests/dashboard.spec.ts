@@ -350,7 +350,7 @@ test('search: Tab leaves the combobox and closes the list; at 390 px the open li
 
 test('layout: no view overflows the page at 1280 px', async ({ page }) => {
   await signIn(page);
-  for (const hash of ['#/hosts', '#/hosts/atlas', '#/hosts/pebble', '#/vms', '#/vms/ubuntu-build-02', '#/vms/web-static/console', '#/terminal/atlas', '#/activity', '#/nowhere']) {
+  for (const hash of ['#/hosts', '#/hosts/atlas', '#/hosts/pebble', '#/vms', '#/vms/ubuntu-build-02', '#/vms/web-static/console', '#/terminal/atlas', '#/activity', '#/health', '#/nowhere']) {
     await page.goto(`/${hash}`);
     await expect(page.getByRole('heading', { level: 1 })).toBeAttached();
     await page.waitForLoadState('networkidle');
@@ -396,6 +396,41 @@ test('responsive: the narrow layout stays usable without page overflow', async (
   await page.getByRole('link', { name: 'VMs' }).click();
   await expect(page.getByRole('table')).toBeVisible();
   await shot(page, '10-vms-mobile-dark');
+  // Five sections, the name and sign-out keep one row under the brand in every section.
+  for (const name of ['Hosts', 'VMs', 'Activity', 'Terminal', 'Health']) {
+    await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name }).click();
+    await expect(page.getByRole('heading', { level: 1 })).toBeAttached();
+    const nav = await page.getByRole('navigation', { name: 'Main' }).boundingBox();
+    const signOut = await page.getByRole('button', { name: 'Sign out' }).boundingBox();
+    expect(Math.abs((nav!.y + nav!.height / 2) - (signOut!.y + signOut!.height / 2)), `${name}: sign-out shares the nav row`).toBeLessThan(4);
+    expect(await overflowX(page), name).toBeLessThanOrEqual(0);
+  }
+});
+
+test('health: the scoreboard groups every metric by area, hatches unmeasured ones with a reason, and lists experiments', async ({ page }) => {
+  await signIn(page);
+  await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Health' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Health' })).toBeFocused();
+  for (const area of ['Stability', 'Flakes', 'CI', 'Bugs', 'Tests', 'Code', 'Product']) {
+    await expect(page.getByRole('region', { name: area, exact: true })).toBeVisible();
+  }
+  await expect(page.getByRole('article')).toHaveCount(17);
+  const unmeasured = page.getByRole('article', { name: 'arxd crash-free hours on this PC' });
+  await expect(unmeasured.getByText('Needs G2 installed service')).toBeVisible();
+  await expect(unmeasured.locator('.metric-value b')).toHaveCount(0);
+  await expect(page.getByRole('article', { name: 'Main CI wall time, p50' }).getByText('lower is better')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Snapshot' }).getByText(/^commit [0-9a-f]{7}$/)).toBeVisible();
+  const log = page.getByRole('region', { name: 'Experiments table' });
+  await expect(log.getByRole('row', { name: /dashboard Health page/ })).toBeVisible();
+  // The table scrolls sideways inside itself on a phone, so it takes keyboard focus.
+  await log.focus();
+  await expect(log).toBeFocused();
+  expect(await overflowX(page)).toBeLessThanOrEqual(0);
+  await shot(page, '13-health-desktop-dark');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByRole('region', { name: 'Stability', exact: true })).toBeVisible();
+  expect(await overflowX(page)).toBeLessThanOrEqual(0);
+  await shot(page, '14-health-mobile-dark');
 });
 
 test('keyboard: skip link and navigation reach every section', async ({ page }) => {
@@ -404,7 +439,7 @@ test('keyboard: skip link and navigation reach every section', async ({ page }) 
   await expect(page.getByRole('button', { name: 'Skip to content' })).toBeInViewport();
   await page.keyboard.press('Enter');
   await expect(page.getByRole('main')).toBeFocused();
-  for (const [name, heading] of [['VMs', 'Virtual machines'], ['Activity', 'Activity'], ['Terminal', 'Terminal'], ['Hosts', 'Hosts']] as const) {
+  for (const [name, heading] of [['VMs', 'Virtual machines'], ['Activity', 'Activity'], ['Terminal', 'Terminal'], ['Health', 'Health'], ['Hosts', 'Hosts']] as const) {
     await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name }).focus();
     await page.keyboard.press('Enter');
     await expect(page.getByRole('heading', { level: 1, name: heading })).toBeFocused();
@@ -449,6 +484,7 @@ for (const motion of ['no-preference', 'reduce'] as const) {
       ['#/vms/web-static', 'Never (static)'],
       ['#/vms/ubuntu-arm-03', 'No snapshots yet'],
       ['#/nowhere', 'Nothing lives at this address.'],
+      ['#/health', 'Recent experiments'],
       ['#/activity', 'Page 1'],
     ] as const) {
       await page.goto(`/${hash}`);
