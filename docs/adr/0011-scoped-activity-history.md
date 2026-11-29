@@ -41,8 +41,11 @@ rows. The extra row determines the next cursor. R is excluded from its own
 result, and completion must succeed before any result is returned.
 
 Requests remain limited to 8 KiB. Responses allow 64 KiB through the SDK pump
-and stdio bridge. Maximum-field 50-row pages are checked using actual SDK
-serialization over HTTP and subprocess stdio. Oversized or incomplete frames
+and stdio bridge. Amendment: [ADR 0081](0081-local-mcp-request-frame-32kib.md)
+(PR #418, `0c8b27a6`) raises that request cap from 8 KiB (8192 bytes) to
+32 KiB (32768 bytes). Response frames stay at 64 KiB. Maximum-field 50-row
+pages are checked using actual SDK serialization over HTTP and subprocess
+stdio. Oversized or incomplete frames
 are withheld.
 
 ## Verification boundary

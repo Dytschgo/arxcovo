@@ -9,10 +9,12 @@ tester. HTTP and the installed service retain their existing authority.
 
 The adapter selects the pinned, sealed TEST template for the requested OS
 and uses the VM foreground's operation admission and worker receipts. Each
-job gets a ten-minute TEST lease and separate VM request keys. On every
-post-clone path, the adapter brings forward expiry for the daemon-owned VM
-and runs a custody turn for that exact clone under the periodic reaper's
-lock. The turn uses the same release, disposal and accounting checks.
+job gets a ten-minute TEST lease and separate VM request keys. On a
+post-clone path the adapter brings the daemon-owned clone's lease forward.
+A settled worker then runs a custody turn for that exact clone under the
+periodic reaper's lock. Shutdown during the worker wait, or an unsettled
+worker, skips that targeted turn after expiry is armed. The turn uses the
+same release, disposal and accounting checks.
 A waiting vault teardown gives the active reaper item time to finish, with
 a separate six-second acquisition bound. A yield reserves the next ordinary
 opportunity so successive vault jobs cannot starve periodic cleanup. The
