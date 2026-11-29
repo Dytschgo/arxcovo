@@ -778,6 +778,11 @@ async fn response_only_reason_table_completes_and_reads_back_without_private_dat
         (Quarantined, "quarantined", Reason::Quarantined),
         (Busy, "busy", Reason::Busy),
         (Stopping, "stopping", Reason::Shutdown),
+        (
+            OwnerSessionAbsent,
+            "owner_session_absent",
+            Reason::Unavailable,
+        ),
     ];
     for (detail, token, stored) in table {
         activity.set_service_reason(detail);

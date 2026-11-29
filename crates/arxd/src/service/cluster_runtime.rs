@@ -1739,11 +1739,12 @@ impl Child {
             .account(super::cluster_install::DAEMON_ACCOUNT)
             .map_err(|_| ExitCode::Config)?;
         let uid = launch.daemon_uid.to_string();
+        let build = service.build().ok_or(ExitCode::Config)?;
         if account.kind != AccountKind::User
             || account.identity != uid
             || account.gid != Some(launch.daemon_gid)
             || account.administrative
-            || service.build_identity() == uid
+            || build.identity == uid
             || service.client_identity() == uid
         {
             return Err(ExitCode::Config);
@@ -1756,11 +1757,8 @@ impl Child {
         ordinary.push(layout.binary().parent().ok_or(ExitCode::Layout)?);
         ordinary.push(layout.endpoint().parent().ok_or(ExitCode::Layout)?);
         let mut ordinary = OrdinaryRoots::observe(ordinary).map_err(|_| ExitCode::Config)?;
-        let uid = service
-            .build_identity()
-            .parse()
-            .map_err(|_| ExitCode::Config)?;
-        let gid = service.build_gid().ok_or(ExitCode::Config)?;
+        let uid = build.identity.parse().map_err(|_| ExitCode::Config)?;
+        let gid = build.gid.ok_or(ExitCode::Config)?;
         if [uid, gid].iter().any(|id| *id == 0 || *id == u32::MAX) {
             return Err(ExitCode::Config);
         }

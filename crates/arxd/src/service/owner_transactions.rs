@@ -121,9 +121,10 @@ impl Configure {
             .map(|b| ServiceConfig::parse(b, layout, resolver))
             .transpose()
             .map_err(|_| Failure::InvalidPlan)?;
+        let build = config.build().ok_or(Failure::InvalidPlan)?.identity;
         if old
             .as_ref()
-            .is_some_and(|o| o.build_identity() != config.build_identity())
+            .is_some_and(|o| o.build().map(|b| b.identity) != Some(build))
         {
             return Err(Failure::InvalidPlan);
         }
@@ -131,15 +132,11 @@ impl Configure {
         for op in &ops[..ops.len() - 1] {
             match op {
                 Operation::Verify { .. } if !add => {}
-                Operation::BatchRight { sid, add: true }
-                    if !add && sid == config.build_identity() =>
-                {
-                    add = true
-                }
+                Operation::BatchRight { sid, add: true } if !add && sid == build => add = true,
                 _ => return Err(Failure::InvalidPlan),
             }
         }
-        if !ordinary_sid(config.build_identity())
+        if !ordinary_sid(build)
             || config.granted_batch_right() != (add || batch.recorded_grant)
             || add == batch.present
         {
@@ -148,7 +145,7 @@ impl Configure {
         Ok(Self {
             bytes: bytes.clone(),
             expected: expected.clone(),
-            sid: config.build_identity().into(),
+            sid: build.into(),
             add,
             batch,
         })

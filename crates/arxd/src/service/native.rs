@@ -1,6 +1,6 @@
 //! Protected native observations and fixed macOS service endpoint creation.
 use super::{
-    config::{Account, MAX_CONFIG_BYTES, Resolver, ServiceConfig},
+    config::{Account, MAX_CONFIG_BYTES, OwnerTokens, Resolver, ServiceConfig},
     layout::{Error, Layout, Policy, Protection, check_protection},
 };
 use std::{fs::File, io::Read, path::Path};
@@ -48,6 +48,20 @@ impl Resolver for NativeResolver {
         os::open(Path::new(value), true, false, false)
             .map(|_| true)
             .map_err(|_| Error::Workspace)
+    }
+}
+
+/// ADR 0086 configure-time owner check: the `TokenUser` of this process's own
+/// live token, never a SAM lookup. Only Windows has an owner profile.
+pub struct NativeOwnerTokens;
+impl OwnerTokens for NativeOwnerTokens {
+    #[cfg(windows)]
+    fn caller(&self) -> Result<String, Error> {
+        crate::local::current_identity().map_err(|_| Error::Identity)
+    }
+    #[cfg(not(windows))]
+    fn caller(&self) -> Result<String, Error> {
+        Err(Error::Config)
     }
 }
 

@@ -388,7 +388,7 @@ fn windows_configure(
         .as_ref()
         .map(|b| ServiceConfig::parse(b, l, res))
         .transpose()?;
-    let batch = session.observe_batch(new.build_identity())?;
+    let batch = session.observe_batch(new.build().ok_or(Error::Identity)?.identity)?;
     let plan = owner_plan::configure_plan(l, ctx, new, old.as_ref(), Some(batch), res)?;
     let req = super::owner_transactions::Configure::from_plan(l, &plan, res, batch)?;
     session.configure(&req)?;

@@ -16,6 +16,21 @@ pub struct ConfigureRequest<'a> {
     /// Linux only: the private cluster installation file and launch intent.
     pub cluster: Option<ClusterRequest<'a>>,
 }
+/// ADR 0086 owner-session profile input (Windows only). The owner is named by
+/// SID and verified against the configuring caller's live token, never SAM.
+/// There is no build account: the later owner worker replaces it. Deliberately
+/// neither Debug nor Clone.
+pub struct OwnerConfigureRequest<'a> {
+    /// `S-1-5-21-…` (local or domain) or `S-1-12-1-…` (Entra ID) user SID.
+    pub owner: &'a str,
+    /// The MCP pipe client. It may equal the owner; any other client must be
+    /// a local SAM user, as in the dedicated profile.
+    pub client_account: &'a str,
+    pub workspace: &'a str,
+    pub environment: &'a [(String, String)],
+    pub agents: &'a [(String, String)],
+    pub dashboard: Option<std::net::SocketAddr>,
+}
 /// Owner input for the optional Linux `cluster` launch setting (ADR 0047).
 pub struct ClusterRequest<'a> {
     pub config: &'a str,
@@ -69,6 +84,13 @@ pub(super) struct ServiceLaunch {
     pub(super) daemon_gid: u32,
 }
 
+/// ADR 0086: the owner of the owner-session profile, by user SID only.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Owner {
+    identity: String,
+}
+
 /// ADR 0086: the dashboard-capable Windows service profile. Only the loopback
 /// listen address is configurable. The UI tree and the credential state are
 /// fixed paths in the protected layout, so neither appears here.
@@ -83,7 +105,16 @@ struct ServiceDashboard {
 struct Wire {
     schema: String,
     client: Client,
-    build_account: BuildAccount,
+    /// Dedicated-account profile (ADR 0009/0029). Exactly one of
+    /// `build_account` and `owner` is present. A present key must hold a
+    /// value: an explicit `null` is refused, never read as absent.
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_account: Option<BuildAccount>,
+    /// ADR 0086 owner-session profile (Windows only).
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<Owner>,
     rights: Rights,
     workspace: String,
     environment: BTreeMap<String, String>,
@@ -101,6 +132,30 @@ pub struct ServiceConfig {
     wire: Wire,
     platform: Platform,
     revisions: [Option<String>; 2],
+}
+/// Which execution identity a service config names (ADR 0086).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    /// A dedicated SAM/Unix build account, distinct from the client.
+    Dedicated,
+    /// The owner's own non-elevated session, through the later owner worker.
+    OwnerSession,
+}
+/// The dedicated build account pin.
+#[derive(Clone, Copy)]
+pub struct Build<'a> {
+    pub name: &'a str,
+    pub identity: &'a str,
+    pub gid: Option<u32>,
+}
+/// ADR 0086 owner verification from live tokens. Never SAM.
+pub trait OwnerTokens {
+    /// `TokenUser` of the configuring caller's own process token.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the caller's token cannot be queried.
+    fn caller(&self) -> Result<String, Error>;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountKind {
@@ -123,6 +178,16 @@ pub trait Resolver {
     /// Owner configure only: existing directory, local disk, no symlinks/reparse ancestors.
     /// Service inventory/preflight must never call this method.
     fn workspace_safe(&self, path: &str) -> Result<bool, Error>;
+}
+/// Platform-only surfaces, refused as `Config` before rights or any account
+/// observation, in the same order by both parser entry points.
+fn validate_platform_surfaces(wire: &Wire, platform: Platform) -> Result<(), Error> {
+    if (wire.cluster.is_some() && platform != Platform::Linux)
+        || ((wire.dashboard.is_some() || wire.owner.is_some()) && platform != Platform::Windows)
+    {
+        return Err(Error::Config);
+    }
+    Ok(())
 }
 fn validate_platform_rights(platform: Platform, rights: Rights) -> Result<(), Error> {
     if platform == Platform::Macos && rights == Rights::Admin {
@@ -190,11 +255,12 @@ impl ServiceConfig {
             client: Client {
                 identity: client.identity,
             },
-            build_account: BuildAccount {
+            build_account: Some(BuildAccount {
                 name: r.build_account.into(),
                 identity: build.identity,
                 gid: build.gid,
-            },
+            }),
+            owner: None,
             rights: r.rights,
             workspace: r.workspace.into(),
             environment,
@@ -222,22 +288,91 @@ impl ServiceConfig {
         )
     }
 
+    /// ADR 0086 owner-session profile (Windows only). The owner SID must be a
+    /// local, domain or Entra ID user SID and must equal the configuring
+    /// caller's live `TokenUser`. The owner never goes through the SAM check;
+    /// a client other than the owner still does. There is no build account,
+    /// and no execution is possible from this profile until a verified owner
+    /// worker exists.
+    ///
+    /// # Errors
+    ///
+    /// `Config` off Windows or for invalid settings, `Identity` for an owner
+    /// SID outside the accepted forms, a caller token that differs from it or
+    /// cannot be read, or a distinct client that is not a SAM user.
+    pub fn from_owner_request(
+        r: &OwnerConfigureRequest<'_>,
+        l: &Layout,
+        res: &impl Resolver,
+        tokens: &impl OwnerTokens,
+    ) -> Result<Self, Error> {
+        if l.platform() != Platform::Windows {
+            return Err(Error::Config);
+        }
+        if !owner_sid_valid(r.owner) {
+            return Err(Error::Identity);
+        }
+        if tokens.caller().map_err(|_| Error::Identity)? != r.owner {
+            return Err(Error::Identity);
+        }
+        let mut environment = BTreeMap::new();
+        for (key, value) in r.environment {
+            if environment.insert(key.clone(), value.clone()).is_some() {
+                return Err(Error::Config);
+            }
+        }
+        let client = if r.client_account == r.owner {
+            r.owner.to_owned()
+        } else {
+            let client = res.account(r.client_account)?;
+            if client.kind != AccountKind::User {
+                return Err(Error::Identity);
+            }
+            client.identity
+        };
+        let wire = Wire {
+            schema: "arxd-service/1".into(),
+            client: Client { identity: client },
+            build_account: None,
+            owner: Some(Owner {
+                identity: r.owner.into(),
+            }),
+            rights: Rights::Standard,
+            workspace: r.workspace.into(),
+            environment,
+            limits: Limits {
+                max_concurrent_runs: DEFAULT_LIMITS.0,
+                memory_bytes: DEFAULT_LIMITS.1,
+                pids: DEFAULT_LIMITS.2,
+            },
+            agents: r
+                .agents
+                .iter()
+                .map(|(p, h)| Agent {
+                    principal: p.clone(),
+                    token_sha256: h.clone(),
+                })
+                .collect(),
+            granted_batch_right: false,
+            cluster: None,
+            dashboard: r.dashboard.map(|listen| ServiceDashboard { listen }),
+        };
+        Self::parse(
+            &serde_json::to_vec(&wire).map_err(|_| Error::Config)?,
+            l,
+            res,
+        )
+    }
+
     pub fn parse(bytes: &[u8], layout: &Layout, resolver: &impl Resolver) -> Result<Self, Error> {
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err(Error::Config);
         }
         let wire: Wire = serde_json::from_slice(bytes).map_err(|_| Error::Config)?;
-        if (wire.cluster.is_some() && layout.platform() != Platform::Linux)
-            || (wire.dashboard.is_some() && layout.platform() != Platform::Windows)
-        {
-            return Err(Error::Config);
-        }
+        validate_platform_surfaces(&wire, layout.platform())?;
         // Revision resolution is also native account observation.
         validate_platform_rights(layout.platform(), wire.rights)?;
-        let revisions = [
-            resolver.revision(&wire.build_account.name)?,
-            resolver.revision(&wire.client.identity)?,
-        ];
+        let revisions = revisions(&wire, resolver)?;
         let config = Self {
             wire,
             platform: layout.platform(),
@@ -248,24 +383,24 @@ impl ServiceConfig {
     }
     pub fn revalidate(&self, layout: &Layout, resolver: &impl Resolver) -> Result<(), Error> {
         self.validate(layout, resolver)?;
-        if self.revisions
-            != [
-                resolver.revision(&self.wire.build_account.name)?,
-                resolver.revision(&self.wire.client.identity)?,
-            ]
-        {
+        if self.revisions != revisions(&self.wire, resolver)? {
             return Err(Error::Identity);
         }
         Ok(())
     }
     fn validate(&self, layout: &Layout, resolver: &impl Resolver) -> Result<(), Error> {
         self.validate_inventory(layout, resolver)?;
-        self.execution_preflight(layout, resolver)
-            .map_err(|reason| match reason {
-                ExecutionUnavailable::RightsMismatch
-                | ExecutionUnavailable::AdminUnsupportedOnPlatform => Error::Rights,
-                _ => Error::Identity,
-            })?;
+        // The owner profile has no build account to observe. Its execution
+        // is always unavailable here (owner_session_absent), which is not a
+        // configuration error.
+        if self.profile() == Profile::Dedicated {
+            self.execution_preflight(layout, resolver)
+                .map_err(|reason| match reason {
+                    ExecutionUnavailable::RightsMismatch
+                    | ExecutionUnavailable::AdminUnsupportedOnPlatform => Error::Rights,
+                    _ => Error::Identity,
+                })?;
+        }
         if !resolver
             .workspace_safe(&self.wire.workspace)
             .map_err(|_| Error::Workspace)?
@@ -284,6 +419,7 @@ impl ServiceConfig {
             return Err(Error::Config);
         }
         let wire: Wire = serde_json::from_slice(bytes).map_err(|_| Error::Config)?;
+        validate_platform_surfaces(&wire, layout.platform())?;
         validate_platform_rights(layout.platform(), wire.rights)?;
         let config = Self {
             wire,
@@ -295,25 +431,10 @@ impl ServiceConfig {
     }
     fn validate_inventory(&self, layout: &Layout, resolver: &impl Resolver) -> Result<(), Error> {
         let w = &self.wire;
-        if self.platform != layout.platform()
-            || w.schema != "arxd-service/1"
-            || w.build_account.name.is_empty()
-            || w.build_account.name.len() > 256
-            || w.build_account.name.contains('\0')
-        {
+        if self.platform != layout.platform() || w.schema != "arxd-service/1" {
             return Err(Error::Config);
         }
-        // A build-UID sweep cannot contain descendants that acquired root.
-        // Refuse before resolving accounts or preparing owner operations.
-        validate_platform_rights(self.platform, w.rights)?;
-        if !identity_valid(&w.client.identity, self.platform)
-            || !identity_valid(&w.build_account.identity, self.platform)
-            || w.client.identity == w.build_account.identity
-            || service_identity(&w.client.identity, self.platform)
-            || service_identity(&w.build_account.identity, self.platform)
-        {
-            return Err(Error::Identity);
-        }
+        self.validate_profile()?;
         // Stored `arxd-service/1` launch values keep the reader's existing
         // acceptance, so a flag-free configure can always replace them.
         // New owner input is strict (`from_request`), and `Child::spawn` and
@@ -331,15 +452,7 @@ impl ServiceConfig {
         {
             return Err(Error::Config);
         }
-        let client = resolver
-            .account(&w.client.identity)
-            .map_err(|_| Error::Identity)?;
-        if client.kind != AccountKind::User
-            || client.identity != w.client.identity
-            || (self.platform == Platform::Windows && w.build_account.gid.is_some())
-        {
-            return Err(Error::Identity);
-        }
+        self.validate_client(resolver)?;
         if !layout.workspace_disjoint(&w.workspace) {
             return Err(Error::Workspace);
         }
@@ -398,6 +511,79 @@ impl ServiceConfig {
         }
         Ok(())
     }
+    /// Static profile checks, before any account observation: exactly one of
+    /// the dedicated build account and the ADR 0086 owner (Windows only).
+    fn validate_profile(&self) -> Result<(), Error> {
+        let w = &self.wire;
+        // Exactly one profile. The owner profile exists only on Windows.
+        match (&w.build_account, &w.owner) {
+            (Some(build), None) => {
+                if build.name.is_empty() || build.name.len() > 256 || build.name.contains('\0') {
+                    return Err(Error::Config);
+                }
+            }
+            (None, Some(_)) if self.platform == Platform::Windows => {}
+            _ => return Err(Error::Config),
+        }
+        // A build-UID sweep cannot contain descendants that acquired root.
+        // Refuse before resolving accounts or preparing owner operations.
+        validate_platform_rights(self.platform, w.rights)?;
+        match (&w.build_account, &w.owner) {
+            (Some(build), _) => {
+                if !identity_valid(&w.client.identity, self.platform)
+                    || !identity_valid(&build.identity, self.platform)
+                    || w.client.identity == build.identity
+                    || service_identity(&w.client.identity, self.platform)
+                    || service_identity(&build.identity, self.platform)
+                {
+                    return Err(Error::Identity);
+                }
+            }
+            (None, Some(owner)) => {
+                // The owner worker runs non-elevated (ADR 0086), so the
+                // profile states standard rights and holds no batch right.
+                if w.rights != Rights::Standard {
+                    return Err(Error::Rights);
+                }
+                if w.granted_batch_right {
+                    return Err(Error::Config);
+                }
+                if !owner_sid_valid(&owner.identity)
+                    || !identity_valid(&w.client.identity, self.platform)
+                    || service_identity(&w.client.identity, self.platform)
+                {
+                    return Err(Error::Identity);
+                }
+            }
+            (None, None) => return Err(Error::Config),
+        }
+        Ok(())
+    }
+    /// The client is a SAM user unless it is the ADR 0086 owner.
+    fn validate_client(&self, resolver: &impl Resolver) -> Result<(), Error> {
+        let w = &self.wire;
+        // ADR 0086: the owner is never a SAM observation; live tokens verify
+        // it (at configure time, and at worker launch from PR 3). A client
+        // equal to the owner inherits that check; any other client stays a
+        // SAM user.
+        if w.owner
+            .as_ref()
+            .is_none_or(|owner| owner.identity != w.client.identity)
+        {
+            let client = resolver
+                .account(&w.client.identity)
+                .map_err(|_| Error::Identity)?;
+            if client.kind != AccountKind::User || client.identity != w.client.identity {
+                return Err(Error::Identity);
+            }
+        }
+        if self.platform == Platform::Windows
+            && w.build_account.as_ref().is_some_and(|b| b.gid.is_some())
+        {
+            return Err(Error::Identity);
+        }
+        Ok(())
+    }
     /// Dynamic execution facts are independent of inventory availability.
     pub fn execution_preflight(
         &self,
@@ -406,19 +592,21 @@ impl ServiceConfig {
     ) -> Result<(), ExecutionUnavailable> {
         validate_platform_rights(self.platform, self.wire.rights)
             .map_err(|_| ExecutionUnavailable::AdminUnsupportedOnPlatform)?;
-        let build =
-            resolver
-                .account(&self.wire.build_account.name)
-                .map_err(|error| match error {
-                    Error::AccountMissing => ExecutionUnavailable::AccountMissing,
-                    _ => ExecutionUnavailable::PreflightFailed,
-                })?;
+        // ADR 0086: owner execution needs a verified owner worker, which this
+        // service does not launch yet. Never fall back to the service identity.
+        let Some(configured) = &self.wire.build_account else {
+            return Err(ExecutionUnavailable::OwnerSessionAbsent);
+        };
+        let build = resolver
+            .account(&configured.name)
+            .map_err(|error| match error {
+                Error::AccountMissing => ExecutionUnavailable::AccountMissing,
+                _ => ExecutionUnavailable::PreflightFailed,
+            })?;
         if build.kind != AccountKind::User {
             return Err(ExecutionUnavailable::PreflightFailed);
         }
-        if build.identity != self.wire.build_account.identity
-            || build.gid != self.wire.build_account.gid
-        {
+        if build.identity != configured.identity || build.gid != configured.gid {
             return Err(ExecutionUnavailable::AccountIdentityChanged);
         }
         if build.administrative != (self.wire.rights == Rights::Admin) {
@@ -447,11 +635,30 @@ impl ServiceConfig {
     pub fn client_identity(&self) -> &str {
         &self.wire.client.identity
     }
-    pub fn build_name(&self) -> &str {
-        &self.wire.build_account.name
+    /// The profile of a validated config. Validation guarantees exactly one
+    /// of the build account and the owner.
+    #[must_use]
+    pub fn profile(&self) -> Profile {
+        if self.wire.owner.is_some() {
+            Profile::OwnerSession
+        } else {
+            Profile::Dedicated
+        }
     }
-    pub fn build_gid(&self) -> Option<u32> {
-        self.wire.build_account.gid
+    /// The dedicated build account pin; `None` in the owner profile.
+    #[must_use]
+    pub fn build(&self) -> Option<Build<'_>> {
+        self.wire.build_account.as_ref().map(|b| Build {
+            name: &b.name,
+            identity: &b.identity,
+            gid: b.gid,
+        })
+    }
+    /// ADR 0086: the owner SID the later worker launcher verifies against a
+    /// live session token; `None` in the dedicated profile.
+    #[must_use]
+    pub fn owner_identity(&self) -> Option<&str> {
+        self.wire.owner.as_ref().map(|o| o.identity.as_str())
     }
     pub fn workspace(&self) -> &str {
         &self.wire.workspace
@@ -475,9 +682,6 @@ impl ServiceConfig {
     pub fn rights(&self) -> Rights {
         self.wire.rights
     }
-    pub fn build_identity(&self) -> &str {
-        &self.wire.build_account.identity
-    }
     pub fn granted_batch_right(&self) -> bool {
         self.wire.granted_batch_right
     }
@@ -489,6 +693,35 @@ impl ServiceConfig {
             return Err(Error::Config);
         }
         Ok(bytes)
+    }
+}
+/// Native revision evidence for the build account (dedicated profile) and the
+/// client. The owner profile has no build account to observe.
+fn revisions(wire: &Wire, resolver: &impl Resolver) -> Result<[Option<String>; 2], Error> {
+    Ok([
+        match &wire.build_account {
+            Some(build) => resolver.revision(&build.name)?,
+            None => None,
+        },
+        resolver.revision(&wire.client.identity)?,
+    ])
+}
+/// ADR 0086 owner SIDs: a local or domain user (`S-1-5-21-` + three domain
+/// sub-authorities + a RID of at least 1000, which excludes the well-known
+/// accounts and groups such as Administrator, Guest and Domain Users) or an
+/// Entra ID user (`S-1-12-1-` + four sub-authorities). Service, virtual and
+/// well-known SIDs never match. A group SID sharing one of these shapes is
+/// refused by the live token checks, because a group is never a token's
+/// `TokenUser`.
+pub(crate) fn owner_sid_valid(s: &str) -> bool {
+    if !identity_valid(s, Platform::Windows) {
+        return false;
+    }
+    let parts: Vec<&str> = s.split('-').collect();
+    match parts.as_slice() {
+        ["S", "1", "5", "21", _, _, _, rid] => rid.parse::<u32>().is_ok_and(|rid| rid >= 1000),
+        ["S", "1", "12", "1", _, _, _, _] => true,
+        _ => false,
     }
 }
 /// Strict static facts for new owner input, checked before any observation.
@@ -526,6 +759,10 @@ fn identity_valid(s: &str, os: Platform) -> bool {
     }
 }
 
+// ADR 0086 PR 2: the owner-session profile.
+#[cfg(test)]
+#[path = "config_owner_tests.rs"]
+pub(crate) mod owner_tests;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -657,6 +894,7 @@ pub(crate) mod tests {
             assert!(matches!(inventory(&v, platform), Err(Error::Config)));
         }
     }
+
     #[test]
     fn dashboard_paths_are_fixed_inside_the_protected_layout() {
         for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
