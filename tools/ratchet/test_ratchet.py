@@ -223,7 +223,9 @@ class ScoreTests(unittest.TestCase):
 
     def test_snapshot_loader_rejects_large_wrong_version_and_invalid_metrics(self):
         with tempfile.TemporaryDirectory() as scratch:
-            path = Path(scratch) / "snapshot.json"
+            path = Path(scratch).resolve() / "snapshot.json"
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                load_snapshot(path.parent)
             fixtures = (
                 (b" " * 65537, "64 KiB"),
                 (b'{"schema_version": 2, "metrics": {}}', "schema version"),
@@ -235,6 +237,23 @@ class ScoreTests(unittest.TestCase):
                     path.write_bytes(data)
                     with self.assertRaisesRegex(ValueError, message):
                         load_snapshot(path)
+
+    def test_collect_static_uses_the_requested_checkout_revision(self):
+        revision = "a" * 40
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            with (
+                patch("sys.argv", ["ratchet.py", "collect-static", "--root", str(root)]),
+                patch("ratchet.command", side_effect=[revision.encode(), b""]),
+                patch("ratchet.static_metrics", return_value=self.observed) as measure,
+                redirect_stdout(output),
+            ):
+                self.assertEqual(main(), 0)
+                measure.assert_called_once_with(root, revision)
+        self.assertEqual(json.loads(output.getvalue()), {
+            "schema_version": 1, "metrics": self.observed,
+        })
 
     def test_check_cli_compares_explicit_root_with_exact_base_snapshot(self):
         base, head = "a" * 40, "b" * 40

@@ -72,6 +72,16 @@ jobs:
         with:
           toolchain: 1.95.0
           components: clippy
+      - name: Restore and save Windows dependencies on main
+        if: github.event_name == 'push'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with: &base-cache
+          workspaces: source
+          shared-key: ratchet-windows
+          key: ${{ hashFiles('source/Cargo.lock', 'source/vendor/**') }}
+          env-vars: ImageOS ImageVersion
+          cache-workspace-crates: 'false'
+          cache-bin: 'false'
       - name: Measure the exact base on a snapshot miss
         if: steps.lookup.outputs.artifact-id == ''
         working-directory: source
@@ -105,16 +115,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Prime Windows dependency cache from the base build
-        if: steps.lookup.outputs.artifact-id == ''
+        # The fallback base measurement runs before any PR-scoped restore.
+        if: github.event_name == 'pull_request' && steps.lookup.outputs.artifact-id == ''
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: source
-          shared-key: ratchet-windows
-          key: ${{ hashFiles('source/Cargo.lock', 'source/vendor/**') }}
-          env-vars: ImageOS ImageVersion
-          cache-workspace-crates: 'false'
-          cache-bin: 'false'
-          cache-on-failure: 'false'
+        with: *base-cache
 
   ratchet:
     name: ratchet
