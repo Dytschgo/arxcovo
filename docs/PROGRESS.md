@@ -14,7 +14,7 @@ The owner started the post-v1 ratchet on 2026-11-29 ([ADR 0082](adr/0082-ratchet
 - G3 (main static VM) needs a fresh TEST plus Docker qualification on one current release. Docker needs 133 GiB on the recipe volume, and the fresh layout needs about 270 GiB against the 200 GiB cap, so the cap is an owner decision. Gap 4 (offline restore verifier) closed in #430. Gaps 1–3 wait on the cap decision. Plan files are under `D:\Temp\arx-ratchet-g3\`.
 - G4 is partly met: 7 of 17 Phase 1 metrics are measured.
 
-**Probation.** #428: revert if the first 10 full-cache attempt-1 main pushes give wall p50 of 706 s or more, p90 above 1309 s, or Windows compile p50 of 300 s or more. Readings so far: the cold merge run (excluded), then run `46254226418` at 703 s wall and a 240 s compile proxy (1 of 10).
+**Probation.** #428: revert if the first 10 full-cache attempt-1 main pushes give wall p50 of 706 s or more, p90 above 1309 s, or Windows compile p50 of 300 s or more. Readings so far exclude the cold merge run. Four full-cache attempt-1 main pushes have wall times of 703 s (`46254226418`, 240 s compile proxy), 794 s (`46255380096`), 916 s (`46257061398`) and 1029 s (`46260512726`). That is 4 of 10. The guard is judged on all 10, so it has not fired. The median of these four (855 s) is above the 706 s wall threshold, so a revert is likely unless later runs come in faster. Lane C will compare the Windows compile proxy, which the cache affects, with test-execution time, which it does not.
 
 **Open.**
 - #435: Lane A console password Ctrl+C fix, last builder attempt.
