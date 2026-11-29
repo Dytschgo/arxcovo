@@ -32,14 +32,15 @@ const UNDER_METRICS = /(?:^|[\\/])metrics(?:[\\/?#]|$)/;
 
 /** Every module specifier or asset path in `source` that points under metrics/. */
 function metricsReferences(source) {
-  const found = [];
+  // A set: one reference can match two patterns (`@import '...'` is also `import '...'`).
+  const found = new Set();
   for (const pattern of SPECIFIERS) {
-    for (const match of source.matchAll(pattern)) if (UNDER_METRICS.test(match[2])) found.push(match[2]);
+    for (const match of source.matchAll(pattern)) if (UNDER_METRICS.test(match[2])) found.add(match[2]);
   }
   for (const match of source.matchAll(GLOB)) {
-    for (const literal of match[1].matchAll(STRING)) if (UNDER_METRICS.test(literal[2])) found.push(literal[2]);
+    for (const literal of match[1].matchAll(STRING)) if (UNDER_METRICS.test(literal[2])) found.add(literal[2]);
   }
-  return found;
+  return [...found];
 }
 
 function* sourceFiles(dir) {
