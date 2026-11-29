@@ -1432,6 +1432,10 @@ struct StaticComposeProfile {
     backup: Option<StaticComposeBackup>,
     #[serde(default, deserialize_with = "present")]
     private_routes: Option<crate::vm::compose::PrivateRoutes>,
+    /// ADR 0087: each owner static VM's egress, by VM ID. Unlisted Compose
+    /// VMs are open and unlisted Web VMs keep the restricted network.
+    #[serde(default)]
+    egress: crate::vm::public_egress::EgressSelection,
 }
 
 #[derive(Deserialize)]
@@ -1470,6 +1474,9 @@ impl StaticComposeProfile {
         // are acquired only on Windows x64.
         self.selection.pins()?;
         self.selection.expected_dossier_root.identity()?;
+        self.egress
+            .validate()
+            .map_err(|_| anyhow::anyhow!("invalid static VM egress selection"))?;
         if let Some(backup) = &self.backup {
             let root = path(&backup.root)?;
             anyhow::ensure!(
@@ -1794,6 +1801,39 @@ mod static_compose_profile_tests {
                 .is::<ComposeCustodyRefusal>()
         );
         assert!(!state.exists());
+        // ADR 0087: each owner static VM selects its own egress by VM ID.
+        let (open, locked) = ("aa".repeat(16), "bb".repeat(16));
+        let mut selected = raw.clone();
+        selected["static_compose"]["egress"] = json!([
+            {"vm_id": open, "mode": "open"},
+            {"vm_id": locked, "mode": "public_only"},
+        ]);
+        let profile: TestVms = serde_json::from_value(selected.clone()).unwrap();
+        let compose = profile.static_compose.unwrap();
+        assert!(compose.validate().is_ok());
+        assert_eq!(
+            compose.egress.selected([0xaa; 16]),
+            Some(crate::vm::public_egress::VmEgress::Open)
+        );
+        assert_eq!(
+            compose.egress.selected([0xbb; 16]),
+            Some(crate::vm::public_egress::VmEgress::PublicOnly)
+        );
+        assert_eq!(compose.egress.selected([0xcc; 16]), None);
+        selected["static_compose"]["egress"][1]["vm_id"] = json!(open);
+        let duplicate: TestVms = serde_json::from_value(selected.clone()).unwrap();
+        assert!(duplicate.static_compose.unwrap().validate().is_err());
+        for (field, bad) in [
+            ("mode", json!("lan")),
+            ("mode", json!("Open")),
+            ("vm_id", json!("00".repeat(16))),
+            ("vm_id", json!("AA".repeat(16))),
+            ("extra", json!(1)),
+        ] {
+            let mut value = selected.clone();
+            value["static_compose"]["egress"][1][field] = bad;
+            assert!(serde_json::from_value::<TestVms>(value).is_err(), "{field}");
+        }
         raw["static_compose"]["backup"]["root"] = json!("C:/backup");
         let profile: TestVms = serde_json::from_value(raw.clone()).unwrap();
         assert!(profile.static_compose.unwrap().validate().is_err());
@@ -2077,6 +2117,14 @@ impl TestVms {
         &mut self,
     ) -> Option<crate::vm::compose::PrivateRoutes> {
         self.static_compose.as_mut()?.private_routes.take()
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn take_static_egress(&mut self) -> crate::vm::public_egress::EgressSelection {
+        self.static_compose
+            .as_mut()
+            .map(|profile| std::mem::take(&mut profile.egress))
+            .unwrap_or_default()
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]

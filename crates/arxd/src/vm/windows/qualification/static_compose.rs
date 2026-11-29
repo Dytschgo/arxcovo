@@ -13,7 +13,9 @@ use super::*;
 use crate::vm::{
     Id,
     paths::Artifact,
-    public_egress::{MAX_POLICY_BYTES, PublicEgressPolicy, RouteObservation},
+    public_egress::{
+        MAX_POLICY_BYTES, PublicEgressPolicy, RouteObservation, public_only_qualification,
+    },
     qualification_record::{
         DockerDependencies, DockerFresh, DockerRecipe, DockerSelection, Hash, HostDependency,
         VerifiedDockerEvidence, digest,
@@ -197,7 +199,7 @@ pub(crate) struct StaticDossier {
     pub(crate) seal_sha256: Hash,
     pub(super) watch: route_watch::RouteWatch,
     policy: PublicEgressPolicy,
-    pub(super) policy_file: PathPin,
+    policy_file: PathPin,
     reviewed: PathPin,
     public_targets: [std::net::Ipv4Addr; 2],
     dependencies: DockerDependencies,
@@ -223,6 +225,29 @@ impl StaticDossier {
             &self.public_targets,
             self.dependencies.topology,
         )
+    }
+
+    /// The held, qualified policy file for a VM whose selection bound
+    /// `mode` (ADR 0087). The dossier holds one qualified policy; a VM whose
+    /// mode it does not enforce, or a host-port policy before the registry
+    /// listener can be held, is refused.
+    pub(super) fn policy_for(
+        &self,
+        mode: crate::vm::public_egress::EgressMode,
+    ) -> Result<&PathPin, NativeRefusal> {
+        self.admits(mode)?;
+        Ok(&self.policy_file)
+    }
+
+    /// Whether a VM bound to `mode` may boot against this dossier.
+    pub(crate) fn admits(
+        &self,
+        mode: crate::vm::public_egress::EgressMode,
+    ) -> Result<(), NativeRefusal> {
+        Ok(crate::vm::public_egress::production_policy(
+            mode,
+            &self.policy,
+        )?)
     }
 
     pub(super) fn public_dns(&self) -> std::net::Ipv4Addr {
@@ -799,6 +824,7 @@ impl<'a> HeldDockerInputs<'a> {
         )?;
         let parsed_policy = PublicEgressPolicy::parse(&held_bytes(&policy, MAX_POLICY_BYTES)?)?;
         let binary = config.public_egress_binary().ok_or(REFUSAL)?.qualify()?;
+        public_only_qualification(&parsed_policy, binary)?;
         if [enrollment.stock_bundle, enrollment.patched_bundle]
             .into_iter()
             .any(|bundle| {
