@@ -1,16 +1,26 @@
 # Nightly flake sweep v1. Not a required check. It does not edit the main CI
 # workflow and does not join the ci-pr or ci-run concurrency groups.
 #
+# v1 measures Hosted C13 only.
+# planned, needs launcher provenance admission:
+#   Hosted A10 Linux executor qualification
+#   Hosted C16 live three-container acceptance
+#
 # Runner cost from the lane B design (Lane C p50 seconds inside an already
-# started rust job, one ubuntu-24.04 job):
-#   checkout 4 + rust toolchain 9 + arxd bin build stand-in 206
-#   + 20 * (Hosted C13 5 + Hosted A10 2 + Hosted C16 16)
-#   = 679 seconds = 11.3 ubuntu runner-minutes.
-# The 206s stand-in is the whole rust workspace-test step, which overstates
-# one `cargo build --locked -p arxd --bin arxd`. Windows: 0. macOS: 0.
+# started rust job, one ubuntu-24.04 job). The 206s stand-in is the whole
+# rust workspace-test step. It overstates each of the two compile commands
+# below. The second 206s is that same stand-in for the added C13 test
+# compile, not a separate measurement.
+#   checkout 4 + rust toolchain 9
+#   + arxd bin build stand-in 206
+#   + C13 test compile stand-in 206
+#   + 20 * Hosted C13 5
+#   = 525 seconds = 8.8 ubuntu runner-minutes.
+# Windows: 0. macOS: 0.
 # Hard cap if a probe hangs: 45 ubuntu runner-minutes (this job's timeout).
 # A probe timeout is a failure for that iteration. The loop still exits 0.
-# Quarantined C13 signatures exit 0 and are passes.
+# Quarantined C13 signatures exit 0 and are passes. A launcher refusal is a
+# diagnostic and is not a flake.
 name: flake-sweep
 on:
   schedule:
@@ -26,6 +36,8 @@ jobs:
     name: flake-sweep
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -33,10 +45,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.95.0
-      - name: Build arxd
+      - name: Build arxd and the C13 test executables
         shell: bash
-        run: cargo build --locked -p arxd --bin arxd
-      - name: Repeat hosted C13, A10, and C16
+        run: |
+          set -euo pipefail
+          # Linux CI's rust job sets CARGO_PROFILE_DEV_DEBUG=0 and, when
+          # CARGO_TARGET_DIR is unset, points it at the workspace target.
+          # The C13 launcher accepts only that directory.
+          if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+            CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target"
+            export CARGO_TARGET_DIR
+            printf 'CARGO_TARGET_DIR=%s\n' "$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+          fi
+          cargo build --locked -p arxd --bin arxd
+          cargo test --locked -p arxd --lib --test m3_activation_linux --no-run
+      - name: Repeat hosted C13
         shell: bash
         run: |
           set -euo pipefail
@@ -50,7 +73,7 @@ jobs:
             shift 2
             local code=0
             timeout --signal=TERM --kill-after=15s "${seconds}s" "$@" >"$log" 2>&1 || code=$?
-            python3 -I -B tools/ratchet/collect_flakes.py record \
+            python3 -B tools/ratchet/collect_flakes.py record \
               --name "$name" \
               --iteration "$iteration" \
               --exit "$code" \
@@ -60,13 +83,8 @@ jobs:
           for iteration in $(seq 1 20); do
             run_probe "Hosted C13 cluster process activation" 180 \
               python3 -I -B tools/ci/m3-c13/run.py
-            ARX_EXEC_QUALIFICATION_MODE=build \
-              run_probe "Hosted A10 Linux executor qualification" 120 \
-              python3 -I -B tools/ci/m3-containers/executor-probe.py
-            run_probe "Hosted C16 live three-container acceptance" 300 \
-              python3 -I -B tools/ci/m3-containers/run.py --mode live
           done
-          python3 -I -B tools/ratchet/collect_flakes.py reduce \
+          python3 -B tools/ratchet/collect_flakes.py reduce \
             --records "$records" \
             --output flake-sweep.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

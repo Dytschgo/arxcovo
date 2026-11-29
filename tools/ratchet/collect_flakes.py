@@ -1,10 +1,15 @@
 """Read a nightly flake-sweep artifact into the scoreboard flake metric.
 
-The hosted workflow runs three probes N=20 times and writes
-``flake-sweep.json``. ``flake_count`` on the scoreboard is the number of
-those probes that fail at least once and pass at least once. This module
-does not write ``metrics/baseline.json``. A later reviewed run records the
-first measured value.
+The hosted workflow runs Hosted C13 N=20 times and writes
+``flake-sweep.json``. ``flake_count`` counts measured probes that both fail
+and pass at least once. A launcher refusal is a diagnostic, not a pass or a
+failure. A probe whose every iteration is a refusal is unmeasured, and the
+metric is unmeasured when every probe is. This module does not write
+``metrics/baseline.json``. A later reviewed run records the first measured
+value.
+
+Hosted A10 and Hosted C16 are planned and need launcher provenance admission
+before they join this sweep.
 """
 
 import argparse
@@ -21,22 +26,18 @@ SCHEMA = "arxcovo/flake-sweep/1"
 N = 20
 PROBE_NAMES = (
     "Hosted C13 cluster process activation",
-    "Hosted A10 Linux executor qualification",
-    "Hosted C16 live three-container acceptance",
 )
 PROBES = (
     (PROBE_NAMES[0], ("python3", "-I", "-B", "tools/ci/m3-c13/run.py"), 180),
-    (PROBE_NAMES[1], ("python3", "-I", "-B", "tools/ci/m3-containers/executor-probe.py"), 120),
-    (PROBE_NAMES[2], ("python3", "-I", "-B", "tools/ci/m3-containers/run.py", "--mode", "live"), 300),
 )
 ROOT = Path(__file__).resolve().parents[2]
 READ_LIMIT = 65536
 C13_FIRST = re.compile(r"^C13 first [A-Za-z0-9=_:.\- ]{1,160}$")
 C13_LAUNCHER = re.compile(r"^C13 launcher refused \([A-Za-z][A-Za-z0-9]{0,40}\)$")
-TOKEN = re.compile(r"[A-Za-z0-9-]{1,80}")
 STORED = re.compile(r'^[A-Za-z0-9=_:.\-{} ",()]{1,200}$')
 HEAD = re.compile(r"[0-9a-f]{40}")
 RUN_ID = re.compile(r"[0-9]{1,20}")
+UNMEASURED_REASON = "all probes unmeasured"
 
 
 def is_flaky(fail, passed):
@@ -44,6 +45,10 @@ def is_flaky(fail, passed):
     if type(fail) is not int or type(passed) is not int or fail < 0 or passed < 0:
         raise ValueError("counts")
     return fail >= 1 and passed >= 1
+
+
+def is_launcher_refusal(signature):
+    return isinstance(signature, str) and C13_LAUNCHER.fullmatch(signature) is not None
 
 
 def lines_of(output):
@@ -64,56 +69,6 @@ def c13_signature(lines):
     return None
 
 
-def json_line(line, prefix, limit):
-    if not line.startswith(prefix) or len(line) > limit:
-        return None
-    try:
-        data = json.loads(line[len(prefix):])
-    except ValueError:
-        return None
-    if not isinstance(data, dict):
-        return None
-    return data
-
-
-def a10_signature(lines):
-    category = None
-    for line in lines:
-        data = json_line(line, "A10 ", 8192)
-        if data is None:
-            continue
-        event = data.get("event")
-        if event == "result":
-            value = data.get("first")
-            if isinstance(value, str) and TOKEN.fullmatch(value):
-                return value
-            return None
-        if event == "first" and category is None:
-            value = data.get("category")
-            if isinstance(value, str) and TOKEN.fullmatch(value):
-                category = value
-    return category
-
-
-def c16_signature(lines):
-    for line in lines:
-        data = json_line(line, "C16 receipt ", 16384)
-        if data is None:
-            continue
-        first = data.get("first")
-        if isinstance(first, dict):
-            phase = first.get("phase")
-            category = first.get("category")
-            if (isinstance(phase, str) and isinstance(category, str)
-                    and TOKEN.fullmatch(phase) and TOKEN.fullmatch(category)):
-                return json.dumps(
-                    {"category": category, "phase": phase},
-                    sort_keys=True, separators=(",", ":"),
-                )
-        return None
-    return None
-
-
 def fallback_signature(exit_code):
     if exit_code in (124, 137, 143):
         return "timeout"
@@ -125,23 +80,16 @@ def fallback_signature(exit_code):
 def signature_for(name, exit_code, output):
     """Return one bounded failure signature, or None when the probe passed.
 
-    Quarantined C13 exits 0. That pass contributes no signature. Raw output
-    is never returned: only a recognized probe line, or a generic exit token.
+    Quarantined C13 exits 0. That pass contributes no signature. A launcher
+    refusal is still a signature so the diagnostic can be stored, and the
+    caller excludes it from flake counts. Raw output is never returned.
     """
+    if name not in PROBE_NAMES:
+        raise ValueError("unknown probe")
     if exit_code == 0:
         return None
-    found = {
-        PROBE_NAMES[0]: c13_signature,
-        PROBE_NAMES[1]: a10_signature,
-        PROBE_NAMES[2]: c16_signature,
-    }[name](lines_of(output))
+    found = c13_signature(lines_of(output))
     return found or fallback_signature(exit_code)
-
-
-def env_for(name, base):
-    if name == PROBE_NAMES[1]:
-        return {**base, "ARX_EXEC_QUALIFICATION_MODE": "build"}
-    return dict(base)
 
 
 def iteration_record(name, iteration, exit_code, output):
@@ -151,25 +99,38 @@ def iteration_record(name, iteration, exit_code, output):
         raise ValueError("iteration")
     if type(exit_code) is not int or not 0 <= exit_code <= 255:
         raise ValueError("exit")
+    signature = signature_for(name, exit_code, output)
     return {
         "name": name,
         "iteration": iteration,
         "exit": exit_code,
-        "signature": signature_for(name, exit_code, output),
+        "signature": signature,
+        "refusal": exit_code != 0 and is_launcher_refusal(signature),
     }
 
 
 def summarize(iterations):
     signatures = []
+    diagnostics = []
     fail = 0
+    passed = 0
+    refused = 0
     for item in iterations:
         if item["pass"]:
+            passed += 1
+            continue
+        if item["refusal"]:
+            refused += 1
+            if item["signature"] not in diagnostics:
+                diagnostics.append(item["signature"])
             continue
         fail += 1
         if item["signature"] not in signatures:
             signatures.append(item["signature"])
-    passed = len(iterations) - fail
-    return fail, passed, is_flaky(fail, passed), signatures
+    if fail + passed + refused != len(iterations):
+        raise ValueError("counts")
+    measured = refused != len(iterations)
+    return fail, passed, refused, measured, measured and is_flaky(fail, passed), signatures, diagnostics
 
 
 def check_identity(head, run_id):
@@ -177,6 +138,21 @@ def check_identity(head, run_id):
         raise ValueError("head")
     if not isinstance(run_id, str) or RUN_ID.fullmatch(run_id) is None:
         raise ValueError("run_id")
+
+
+def classify_iteration(exit_code, signature, refusal):
+    if type(exit_code) is not int or not 0 <= exit_code <= 255:
+        raise ValueError("exit")
+    if exit_code == 0:
+        if signature is not None or refusal is not False:
+            raise ValueError("pass signature")
+        return True, False, None
+    if not isinstance(signature, str) or STORED.fullmatch(signature) is None:
+        raise ValueError("failure signature")
+    expected = is_launcher_refusal(signature)
+    if refusal is not expected:
+        raise ValueError("refusal")
+    return False, expected, signature
 
 
 def reduce_rows(rows, *, head, run_id):
@@ -188,34 +164,36 @@ def reduce_rows(rows, *, head, run_id):
     for row, (iteration, name) in zip(rows, expected):
         if not isinstance(row, dict) or row.get("name") != name or row.get("iteration") != iteration:
             raise ValueError("iteration order")
-        exit_code = row.get("exit")
-        signature = row.get("signature")
-        if type(exit_code) is not int or not 0 <= exit_code <= 255:
-            raise ValueError("exit")
-        if exit_code == 0:
-            if signature is not None:
-                raise ValueError("pass signature")
-            passed = True
-            signature = None
-        else:
-            if not isinstance(signature, str) or STORED.fullmatch(signature) is None:
-                raise ValueError("failure signature")
-            passed = False
+        passed, refusal, signature = classify_iteration(
+            row.get("exit"), row.get("signature"), row.get("refusal"),
+        )
         normalized.append({
-            "name": name, "iteration": iteration, "pass": passed, "signature": signature,
+            "name": name,
+            "iteration": iteration,
+            "pass": passed,
+            "refusal": refusal,
+            "signature": signature,
         })
     cases = []
     for name in PROBE_NAMES:
         iterations = [item for item in normalized if item["name"] == name]
-        fail, passed, flaky, signatures = summarize(iterations)
+        fail, passed, refused, measured, flaky, signatures, diagnostics = summarize(iterations)
         cases.append({
             "name": name,
             "fail": fail,
             "pass": passed,
+            "refused": refused,
+            "measured": measured,
             "fail_once_pass_once": flaky,
             "signatures": signatures,
+            "diagnostics": diagnostics,
             "iterations": [
-                {"iteration": item["iteration"], "pass": item["pass"], "signature": item["signature"]}
+                {
+                    "iteration": item["iteration"],
+                    "pass": item["pass"],
+                    "refusal": item["refusal"],
+                    "signature": item["signature"],
+                }
                 for item in iterations
             ],
         })
@@ -229,6 +207,25 @@ def reduce_rows(rows, *, head, run_id):
         "fail_once_pass_once": sum(case["fail_once_pass_once"] for case in cases),
         "cases": cases,
     }
+
+
+def checked_iteration(item, index):
+    if not isinstance(item, dict) or item.get("iteration") != index:
+        raise ValueError("iteration")
+    passed = item.get("pass")
+    refusal = item.get("refusal")
+    signature = item.get("signature")
+    if type(passed) is not bool or type(refusal) is not bool:
+        raise ValueError("iteration")
+    if passed:
+        if signature is not None or refusal:
+            raise ValueError("pass signature")
+        return {"iteration": index, "pass": True, "refusal": False, "signature": None}
+    if not isinstance(signature, str) or STORED.fullmatch(signature) is None:
+        raise ValueError("failure signature")
+    if refusal is not is_launcher_refusal(signature):
+        raise ValueError("refusal")
+    return {"iteration": index, "pass": False, "refusal": refusal, "signature": signature}
 
 
 def parse_sweep(document):
@@ -247,27 +244,21 @@ def parse_sweep(document):
         iterations = case.get("iterations")
         if not isinstance(iterations, list) or len(iterations) != N:
             raise ValueError("iterations")
-        normalized = []
-        for index, item in enumerate(iterations, start=1):
-            if not isinstance(item, dict) or item.get("iteration") != index or type(item.get("pass")) is not bool:
-                raise ValueError("iteration")
-            signature = item.get("signature")
-            if item["pass"]:
-                if signature is not None:
-                    raise ValueError("pass signature")
-            elif not isinstance(signature, str) or STORED.fullmatch(signature) is None:
-                raise ValueError("failure signature")
-            normalized.append({"iteration": index, "pass": item["pass"], "signature": signature})
-        fail, passed, flaky, signatures = summarize(normalized)
-        if (case.get("fail") != fail or case.get("pass") != passed
-                or case.get("fail_once_pass_once") is not flaky or case.get("signatures") != signatures):
+        normalized = [checked_iteration(item, index) for index, item in enumerate(iterations, start=1)]
+        fail, passed, refused, measured, flaky, signatures, diagnostics = summarize(normalized)
+        if (case.get("fail") != fail or case.get("pass") != passed or case.get("refused") != refused
+                or case.get("measured") is not measured or case.get("fail_once_pass_once") is not flaky
+                or case.get("signatures") != signatures or case.get("diagnostics") != diagnostics):
             raise ValueError("case summary")
         checked.append({
             "name": case["name"],
             "fail": fail,
             "pass": passed,
+            "refused": refused,
+            "measured": measured,
             "fail_once_pass_once": flaky,
             "signatures": signatures,
+            "diagnostics": diagnostics,
             "iterations": normalized,
         })
     count = sum(case["fail_once_pass_once"] for case in checked)
@@ -285,28 +276,36 @@ def parse_sweep(document):
     }
 
 
+def case_details(case):
+    return {
+        "name": case["name"],
+        "fail": case["fail"],
+        "pass": case["pass"],
+        "refused": case["refused"],
+        "measured": case["measured"],
+        "fail_once_pass_once": case["fail_once_pass_once"],
+        "diagnostics": case["diagnostics"],
+    }
+
+
 def flake_count_metric(document):
-    """Return the measured ``flake_count`` row for a validated sweep."""
+    """Return the ``flake_count`` row for a validated sweep.
+
+    The row is measured only when at least one probe has an iteration that
+    is not a launcher refusal. Refusals stay in ``details`` and do not add
+    to the value.
+    """
     parsed = parse_sweep(document)
-    return metric(
-        ("tests", "lower", None, "nightly test repeats"),
-        parsed["fail_once_pass_once"],
-        parsed["head"],
-        details={
-            "run_id": parsed["run_id"],
-            "n": parsed["n"],
-            "os": parsed["os"],
-            "cases": [
-                {
-                    "name": case["name"],
-                    "fail": case["fail"],
-                    "pass": case["pass"],
-                    "fail_once_pass_once": case["fail_once_pass_once"],
-                }
-                for case in parsed["cases"]
-            ],
-        },
-    )
+    details = {
+        "run_id": parsed["run_id"],
+        "n": parsed["n"],
+        "os": parsed["os"],
+        "cases": [case_details(case) for case in parsed["cases"]],
+    }
+    spec = ("tests", "lower", None, "nightly test repeats")
+    if not any(case["measured"] for case in parsed["cases"]):
+        return metric(spec, reason=UNMEASURED_REASON, details=details)
+    return metric(spec, parsed["fail_once_pass_once"], parsed["head"], details=details)
 
 
 def read_bounded(path):
@@ -370,7 +369,7 @@ def main(argv=None):
         print(json.dumps(row, sort_keys=True), flush=True)
         print(
             f"iteration={row['iteration']} probe={row['name']} exit={row['exit']} "
-            f"signature={row['signature'] or '-'}",
+            f"refusal={int(row['refusal'])} signature={row['signature'] or '-'}",
             file=sys.stderr,
         )
         return 0
