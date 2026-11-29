@@ -3,8 +3,10 @@
 import argparse
 from datetime import datetime, timezone
 from decimal import Decimal
+from html import escape
 import json
 import math
+import os
 from pathlib import Path
 import re
 import stat
@@ -12,11 +14,14 @@ import subprocess
 import sys
 
 from collect_ci import collect_ci, timestamp
-from collect_static import clippy_count, command, known_issues, read_source, workspace_code
+from collect_static import (
+    ISSUE_WEIGHTS, clippy_count, command, issue_entries, known_issues, read_source, workspace_code,
+)
 
 
 SCHEMA_VERSION = 1
 ROOT = Path(__file__).resolve().parents[2]
+ROADMAP = Path("docs/ROADMAP.md")
 GUARDED = {
     "known_issue_weight": ("points", "lower", 0, "docs/ROADMAP.md"),
     "clippy_pedantic_warnings": ("warnings", "lower", 0, "cargo clippy (Windows MSVC)"),
@@ -62,7 +67,7 @@ def metric(spec, value=None, revision=None, *, reason=None, details=None):
 
 
 def static_metrics(root, revision):
-    issues = known_issues(read_source(root, root / "docs/ROADMAP.md"))
+    issues = known_issues(read_source(root, root / ROADMAP))
     code, scanned = workspace_code(root)
     clippy, clippy_details = clippy_count(root)
     return {
@@ -103,16 +108,67 @@ def signed_improvement(reference, observation):
 
 
 def compare(reference, observations):
-    """Return guarded metrics whose regression exceeds the base noise band."""
+    """Return numeric guard regressions outside their base noise bands."""
     regressions = []
     for name in GUARDED:
         baseline, observed = reference[name], observations[name]
         if baseline["status"] != "measured" or observed["status"] != "measured":
             raise ValueError(f"Guarded metric {name} needs two measurements")
         improvement = signed_improvement(baseline, observed)
-        if -improvement > number(baseline["noise_band"]):
+        if name != "known_issue_weight" and -improvement > number(baseline["noise_band"]):
             regressions.append(name)
     return regressions
+
+
+def compare_issues(base, head):
+    changes = {
+        "Newly recorded": [],
+        "Closed": [],
+        "Reopened": [],
+        "Fixed record removed": [],
+        "Severity raised": [],
+        "Severity lowered": [],
+    }
+    for title in sorted(head.keys() - base.keys()):
+        changes["Newly recorded"].append(f"{title} ({head[title] or 'Fixed'})")
+    for title in sorted(base.keys() - head.keys()):
+        if base[title] is None:
+            changes["Fixed record removed"].append(title)
+        else:
+            changes["Closed"].append(f"{title} (entry removed, was {base[title]})")
+    for title in sorted(base.keys() & head.keys()):
+        before, after = base[title], head[title]
+        if before == after:
+            continue
+        if before is None:
+            changes["Reopened"].append(f"{title} ({after})")
+        elif after is None:
+            changes["Closed"].append(f"{title} (marked fixed)")
+        else:
+            label = "Severity raised" if ISSUE_WEIGHTS[after] > ISSUE_WEIGHTS[before] else "Severity lowered"
+            changes[label].append(f"{title} ({before} -> {after})")
+    return changes
+
+
+def report_issue_changes(changes):
+    lines = []
+    for label, entries in changes.items():
+        if not entries:
+            continue
+        lines.append(f"{label} ({len(entries)})")
+        for entry in entries[:100]:
+            title = "".join(char if char.isprintable() else " " for char in entry[:200])
+            lines.append(f"  - {title}{'…' if len(entry) > 200 else ''}")
+        if len(entries) > 100:
+            lines.append(f"  … {len(entries) - 100} more")
+    report = "\n".join(lines) or "No known-issue changes."
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        # Treat candidate titles as text rather than rendering their Markdown or HTML.
+        with Path(summary).open("a", encoding="utf-8") as output:
+            output.write(f"\n## Known-issue changes\n\n<pre>{escape(report)}</pre>\n")
+    else:
+        print(report)
 
 
 def fitness(reference, observations):
@@ -159,6 +215,13 @@ def verify_snapshot_revision(rows, revision):
             raise ValueError(f"Base snapshot metric {name} does not match {revision}")
 
 
+def checkout_revision(root):
+    revision = command(root, ["git", "rev-parse", "HEAD"]).decode().strip()
+    if command(root, ["git", "status", "--porcelain", "--untracked-files=no"]):
+        raise ValueError("Tracked files must match HEAD for a source measurement")
+    return revision
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -168,6 +231,7 @@ def main():
     static.add_argument("--root", type=Path, default=ROOT)
     check = commands.add_parser("check", help="compare a checkout with a snapshot")
     check.add_argument("--root", type=Path, default=ROOT)
+    check.add_argument("--base-root", type=Path, default=ROOT, help="checkout for the base ROADMAP")
     check.add_argument("--baseline", type=Path)
     check.add_argument("--base-sha", help="require the guarded rows to come from this commit")
     score = commands.add_parser("fitness", help="score a snapshot against a fixed reference")
@@ -179,9 +243,7 @@ def main():
         return 0
 
     root = getattr(args, "root", ROOT).resolve(strict=True)
-    revision = command(root, ["git", "rev-parse", "HEAD"]).decode().strip()
-    if command(root, ["git", "status", "--porcelain", "--untracked-files=no"]):
-        raise ValueError("Tracked files must match HEAD for a source measurement")
+    revision = checkout_revision(root)
     if args.action == "collect":
         as_of = args.as_of or datetime.now(timezone.utc).replace(microsecond=0)
         print(json.dumps(snapshot(root, revision, as_of), indent=2))
@@ -194,10 +256,20 @@ def main():
         return 0
 
     reference = load_snapshot(args.baseline or root / "metrics/baseline.json")
-    if args.base_sha:
-        verify_snapshot_revision(reference, args.base_sha)
+    base_root = args.base_root.resolve(strict=True)
+    base_revision = checkout_revision(base_root)
+    if args.base_sha and args.base_sha != base_revision:
+        raise ValueError("Base checkout does not match the requested SHA")
+    verify_snapshot_revision(reference, base_revision)
+    changes = compare_issues(
+        issue_entries(read_source(base_root, base_root / ROADMAP)),
+        issue_entries(read_source(root, root / ROADMAP)),
+    )
+    report_issue_changes(changes)
     observed = static_metrics(root, revision)
     regressions = compare(reference, observed)
+    if any(changes[label] for label in ("Reopened", "Fixed record removed", "Severity raised")):
+        regressions.append("known_issue_entries")
     for name, row in observed.items():
         base = reference[name]
         print(f"{name}: {base['value']} -> {row['value']} (band {base['noise_band']})")

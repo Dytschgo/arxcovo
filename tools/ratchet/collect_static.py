@@ -9,7 +9,8 @@ import subprocess
 
 ISSUE_HEADING = "## Known issues / later release"
 ISSUE_WEIGHTS = {"P1": 10, "P2": 3, "P3": 1}
-SEVERITY = re.compile(r"^\[?(P[123])\b")
+SEVERITY = re.compile(r"^\[?(P[123])\b\]?\s*:?\s*")
+FIXED_LABEL = re.compile(r"^Fixed(?: in (?:#\d+(?: \(`[0-9a-f]+`\))?|Batch \d+))?:\s*")
 FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
 SOURCE_LIMIT = 16 * 1024 * 1024
 RUST_HOST = "x86_64-pc-windows-msvc"
@@ -19,12 +20,11 @@ CLIPPY_COMMAND = [
 ]
 
 
-def known_issues(text):
+def issue_bullets(text):
     in_section = False
+    found = False
     fence = None
-    counts = dict.fromkeys(ISSUE_WEIGHTS, 0)
-    closed = defaulted = 0
-    for line in text.splitlines():
+    for line_number, line in enumerate(text.splitlines(), start=1):
         marker = FENCE.match(line)
         if fence:
             if marker and marker[1].startswith(fence) and not marker[2].strip():
@@ -34,37 +34,72 @@ def known_issues(text):
             fence = marker[1]
             continue
         if line.rstrip() == ISSUE_HEADING:
-            in_section = True
+            if found:
+                raise ValueError("Duplicate known issues heading in ROADMAP.md")
+            found = in_section = True
             continue
         if not in_section:
             continue
         if re.match(r"^#{1,2}(?:\s|$)", line):
-            break
-        bullet = re.match(r"^[-+*][ \t]+(.+)", line)
-        if not bullet:
+            in_section = False
             continue
-        entry = bullet[1].lstrip("*_ ")
-        if not entry.strip():
+        bullet = re.match(r"^[-+*](?:[ \t]+(.*))?$", line)
+        if bullet:
+            yield line_number, bullet[1] or ""
+    if not found:
+        raise ValueError("Known issues heading not found in ROADMAP.md")
+    if in_section and fence:
+        raise ValueError("Unclosed fence in ROADMAP.md known issues")
+
+
+def issue_status(bullet):
+    """Return whether the bullet is fixed and its explicit open severity."""
+    entry = bullet.lstrip("*_ ")
+    if re.match(r"Fixed\b", entry):
+        return True, None
+    severity = SEVERITY.match(entry)
+    if not severity and bullet.startswith("**"):
+        _, delimiter, body = entry.partition("**")
+        if delimiter:
+            severity = SEVERITY.match(body.lstrip("*_ "))
+    return False, severity[1] if severity else None
+
+
+def known_issues(text):
+    counts = dict.fromkeys(ISSUE_WEIGHTS, 0)
+    closed = defaulted = 0
+    for _, bullet in issue_bullets(text):
+        if not bullet.lstrip("*_ ").strip():
             continue
-        if re.match(r"Fixed\b", entry):
+        fixed, severity = issue_status(bullet)
+        if fixed:
             closed += 1
             continue
-        severity = SEVERITY.match(entry)
-        if not severity and bullet[1].startswith("**"):
-            _, delimiter, body = entry.partition("**")
-            if delimiter:
-                severity = SEVERITY.match(body.lstrip("*_ "))
         if not severity:
             defaulted += 1
-        counts[severity[1] if severity else "P3"] += 1
-    if not in_section:
-        raise ValueError("Known issues heading not found in ROADMAP.md")
+        counts[severity or "P3"] += 1
     return {
         "value": sum(counts[level] * weight for level, weight in ISSUE_WEIGHTS.items()),
         "defaulted": defaulted,
         "open_by_severity": counts,
         "closed": closed,
     }
+
+
+def issue_entries(text):
+    """Map stable bold titles to open severities, with None for fixed entries."""
+    entries = {}
+    for line_number, bullet in issue_bullets(text):
+        title = re.match(r"^\*\*(.+?)\*\*", bullet)
+        if not title:
+            raise ValueError(f"ROADMAP.md line {line_number}: expected a bold issue title")
+        identity = FIXED_LABEL.sub("", title[1].strip())
+        identity = SEVERITY.sub("", identity).strip()
+        if not identity or identity in entries:
+            raise ValueError(f"ROADMAP.md line {line_number}: empty or duplicate issue title")
+        fixed, severity = issue_status(bullet)
+        entries[identity] = None if fixed else severity or "P3"
+    return entries
 
 
 RUST_TOKEN = re.compile(
