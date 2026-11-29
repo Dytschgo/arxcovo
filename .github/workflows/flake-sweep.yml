@@ -141,33 +141,7 @@ jobs:
         run: |
           set -euo pipefail
           unset ARX_EXEC_QUALIFICATION_MODE
-          records="${RUNNER_TEMP}/flake-iterations.jsonl"
-          log="${RUNNER_TEMP}/flake-probe.out"
-          : >"$records"
-          run_probe() {
-            local name="$1"
-            local seconds="$2"
-            shift 2
-            local code=0
-            timeout --signal=TERM --kill-after=15s "${seconds}s" "$@" >"$log" 2>&1 || code=$?
-            python3 -B tools/ratchet/collect_flakes.py record \
-              --name "$name" \
-              --iteration "$iteration" \
-              --exit "$code" \
-              --output-file "$log" >>"$records"
-            rm -f "$log"
-          }
-          for iteration in $(seq 1 20); do
-            run_probe "Hosted C13 cluster process activation" 180 \
-              python3 -I -B tools/ci/m3-c13/run.py
-            run_probe "Hosted A10 Linux executor qualification" 120 \
-              env ARX_EXEC_QUALIFICATION_MODE=build python3 -I -B tools/ci/m3-containers/executor-probe.py
-            run_probe "Hosted C16 live three-container acceptance" 300 \
-              python3 -I -B tools/ci/m3-containers/run.py --mode live
-          done
-          python3 -B tools/ratchet/collect_flakes.py reduce \
-            --records "$records" \
-            --output flake-sweep.json
+          python3 -B tools/ratchet/collect_flakes.py sweep --output flake-sweep.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

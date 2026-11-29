@@ -199,6 +199,19 @@ class Qualification:
             category = str(error) if isinstance(error, Refusal) else type(error).__name__
             require(re.fullmatch(r"[A-Za-z0-9-]{1,80}", category), "error-category")
             self.receipt["first"] = {"phase": self.phase_name, "category": category}
+            if self.phase_name == "setup" and isinstance(error, OSError):
+                # Preserve only numeric errno and the innermost project source
+                # location. The exception message and paths can contain secrets.
+                diagnostic = {}
+                if type(error.errno) is int and 0 < error.errno <= 4095:
+                    diagnostic["errno"] = error.errno
+                trace = error.__traceback__
+                while trace is not None:
+                    source = Path(trace.tb_frame.f_code.co_filename)
+                    if source.parent == HERE and source.name in {"run.py", "isolation.py", "fixture.py"}:
+                        diagnostic.update(source=source.name, line=trace.tb_lineno)
+                    trace = trace.tb_next
+                self.receipt["setup_os_error"] = diagnostic
 
 
 def stage(resources, assets, end, *, anchor=None):
