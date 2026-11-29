@@ -135,8 +135,30 @@ def phase_argv(spec, phase):
             raise ValueError(f"Unexpected cargo-mutants phase {phase!r}")
 
 
-def check_phases(spec, outcome):
-    """Every recorded Build and Test ran cargo test on the scope's package and test targets only."""
+def phase_status(status):
+    """Classify a recorded cargo-mutants 27.1.0 `Exit`; anything but a definite exit is None."""
+    if status in ("Success", "Timeout"):
+        return status
+    if (isinstance(status, dict) and list(status) == ["Failure"]
+            and type(status["Failure"]) is int and status["Failure"] != 0):
+        return "Failure"
+    return None
+
+
+# The exact phases and process results cargo-mutants 27.1.0 records for each
+# verdict it reaches (outcome.rs `summary`). A verdict is trusted only when its
+# recorded phases produce it; the baseline must build and pass its tests.
+VERDICT_PHASES = {
+    "Baseline": {(("Build", "Success"), ("Test", "Success"))},
+    "CaughtMutant": {(("Build", "Success"), ("Test", "Failure"))},
+    "MissedMutant": {(("Build", "Success"), ("Test", "Success"))},
+    "Unviable": {(("Build", "Failure"),)},
+    "Timeout": {(("Build", "Timeout"),), (("Build", "Success"), ("Test", "Timeout"))},
+}
+
+
+def check_phases(spec, outcome, verdict):
+    """The outcome's recorded cargo runs are the scope's exact Build and Test and produce `verdict`."""
     phases = outcome.get("phase_results")
     if not isinstance(phases, list) or not phases:
         raise ValueError("Outcome has no recorded cargo phases")
@@ -151,11 +173,16 @@ def check_phases(spec, outcome):
         package = len(packages) == 1 and PACKAGE_ARG.fullmatch(packages[0])
         if not package or package[1] != spec["package"] or rest != phase_argv(spec, result.get("phase")):
             raise ValueError("Outcome phase command differs from the scope's package and test targets")
+    recorded = tuple((result["phase"], phase_status(result.get("process_status"))) for result in phases)
+    if recorded not in VERDICT_PHASES[verdict]:
+        raise ValueError(f"{verdict} outcome is not backed by its recorded Build and Test phases")
 
 
 def read_outcomes(scope, document):
     """Tally one cargo-mutants outcomes.json of a scope and cross-check its own totals."""
     spec = scope_spec(scope)
+    if not isinstance(document, dict) or not isinstance(document.get("outcomes"), list):
+        raise ValueError("outcomes.json must be an object with an outcomes list")
     if document.get("cargo_mutants_version") != CARGO_MUTANTS_VERSION:
         raise ValueError(f"Expected cargo-mutants {CARGO_MUTANTS_VERSION} outcomes")
     if document.get("end_time") is None:
@@ -164,10 +191,10 @@ def read_outcomes(scope, document):
     missed, names, baselines = [], [], 0
     for outcome in document["outcomes"]:
         scenario, summary = outcome["scenario"], outcome["summary"]
-        check_phases(spec, outcome)
         if scenario == "Baseline":
             if summary != "Success":
                 raise ValueError(f"Baseline did not pass: {summary}")
+            check_phases(spec, outcome, "Baseline")
             baselines += 1
             continue
         mutant = scenario["Mutant"]
@@ -176,6 +203,7 @@ def read_outcomes(scope, document):
         name = mutant["name"]
         if summary not in OUTCOME_COUNTS:
             raise ValueError(f"Unclassified mutant outcome {summary!r}")
+        check_phases(spec, outcome, summary)
         tally[OUTCOME_COUNTS[summary]] += 1
         names.append(name)
         if summary == "MissedMutant":

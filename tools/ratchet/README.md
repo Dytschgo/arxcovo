@@ -71,7 +71,11 @@ red time.
   that list, so the shards together cover each listed mutant once. It also
   refuses any tested mutant outside the scope's package and files, and any
   Build or Test command other than `cargo test` on the scope's package and
-  test targets. The reader rejects a summary whose files, tests or command
+  test targets. A verdict counts only when its recorded phases produce it:
+  the baseline and a missed mutant need a successful Build and a passing
+  Test, a caught mutant a successful Build and a Test that exited nonzero,
+  an unviable mutant only a failed Build, and a timeout a timed-out Build or
+  Test. Any other phase sequence or exit is refused. The reader rejects a summary whose files, tests or command
   differ from the current scope definition, so a changed scope needs a fresh
   reviewed baseline. The scheduled `Mutants` workflow (`.github/workflows/mutants.yml`, weekly and
   `workflow_dispatch`, not required) runs the same command in six shards on

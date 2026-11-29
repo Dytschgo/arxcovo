@@ -429,7 +429,11 @@ def phases(summary, *, target="vm_policy", package="--package=arxd@0.1.0"):
     build = {"phase": "Build", "argv": [cargo, "test", "--no-run", "--verbose", package, "--locked",
                                         "--test", target]}
     test = {"phase": "Test", "argv": [cargo, "test", "--verbose", package, "--locked", "--test", target]}
-    return [build] if summary == "Unviable" else [build, test]
+    if summary == "Unviable":
+        return [{**build, "process_status": {"Failure": 101}}]
+    tested = {"CaughtMutant": {"Failure": 101}, "Failure": {"Failure": 101}, "Timeout": "Timeout"}
+    return [{**build, "process_status": "Success"},
+            {**test, "process_status": tested.get(summary, "Success")}]
 
 
 def outcomes(*rows, baseline="Success", file=POLICY, target="vm_policy", **overrides):
@@ -589,11 +593,84 @@ class MutationTests(unittest.TestCase):
             "no recorded cargo phases": outcomes(("1:1: a", "CaughtMutant")),
         }
         del cases["no recorded cargo phases"]["outcomes"][1]["phase_results"]
+        cases["object with an outcomes list"] = outcomes(("1:1: a", "CaughtMutant"), outcomes={})
         for message, document in cases.items():
             with self.subTest(message), self.assertRaisesRegex(ValueError, message):
                 self.summary(shards=[("0/1", document)], lists=[one])
         with self.assertRaisesRegex(ValueError, "Commit"):
             summarize("vm-policy", self.shards, [self.listed], commit="72cf3efa", platform=PLATFORM)
+        with self.assertRaisesRegex(ValueError, "object with an outcomes list"):
+            self.summary(shards=[("0/1", [])], lists=[one])
+
+    def test_verdicts_need_the_build_and_test_phases_that_produce_them(self):
+        one = listing("1:1: a")
+
+        def verdict(summary, edit):
+            document = outcomes(("1:1: a", summary))
+            edit(document["outcomes"][1]["phase_results"])
+            return document
+
+        build_ok = {"process_status": "Success"}
+        test_failed = {"process_status": {"Failure": 101}}
+
+        def stripped(results):
+            results.pop()  # the Test phase
+
+        cases = {
+            "CaughtMutant without its Test": verdict("CaughtMutant", stripped),
+            "MissedMutant without its Test": verdict("MissedMutant", stripped),
+            "CaughtMutant without its Build": verdict("CaughtMutant", lambda r: r.pop(0)),
+            "CaughtMutant whose tests passed": verdict("CaughtMutant", lambda r: r[1].update(build_ok)),
+            "MissedMutant whose tests failed": verdict("MissedMutant", lambda r: r[1].update(test_failed)),
+            "timeout recorded as caught": verdict("CaughtMutant", lambda r: r[1].update(process_status="Timeout")),
+            "unviable build recorded as caught": verdict(
+                "CaughtMutant", lambda r: (r.pop(), r[0].update(test_failed))),
+            "unviable build that also ran tests": verdict("Unviable", lambda r: r.append(
+                outcomes(("1:1: a", "CaughtMutant"))["outcomes"][1]["phase_results"][1])),
+            "Test phase repeated": verdict("CaughtMutant", lambda r: r.append(r[1])),
+            "Test phase that did not run": verdict("CaughtMutant", lambda r: r[1].pop("process_status")),
+            "Test phase with an unknown exit": verdict("CaughtMutant", lambda r: r[1].update(process_status="Other")),
+            "Test phase killed by a signal": verdict(
+                "CaughtMutant", lambda r: r[1].update(process_status={"Signalled": 9})),
+            "Test failure with exit 0": verdict("CaughtMutant", lambda r: r[1].update(process_status={"Failure": 0})),
+            "Test failure with a boolean exit": verdict(
+                "CaughtMutant", lambda r: r[1].update(process_status={"Failure": True})),
+            "Test relabelled as a second Build": verdict(
+                "CaughtMutant", lambda r: r[1].update(phase="Build", argv=r[0]["argv"])),
+        }
+        for case, document in cases.items():
+            with self.subTest(case), self.assertRaisesRegex(
+                    ValueError, r"(CaughtMutant|MissedMutant|Unviable) outcome is not backed by its recorded Build "
+                                r"and Test phases"):
+                self.summary(shards=[("0/1", document)], lists=[one])
+        # A Test phase that ran a different command is refused even when its result fits the verdict.
+        for change in (["test", "--no-run"], ["test", "--doc"], ["run"]):
+            document = verdict("CaughtMutant", lambda r: r[1]["argv"][1:2].clear())
+            document["outcomes"][1]["phase_results"][1]["argv"][1:1] = change
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "package and test targets"):
+                self.summary(shards=[("0/1", document)], lists=[one])
+        # The baseline must have built and passed the scope's tests; its label alone is not enough.
+        for case, edit in {
+            "no Test": lambda r: r.pop(),
+            "failed Test": lambda r: r[1].update(test_failed),
+            "timed-out Test": lambda r: r[1].update(process_status="Timeout"),
+            "no Build": lambda r: r.pop(0),
+        }.items():
+            document = outcomes(("1:1: a", "CaughtMutant"))
+            edit(document["outcomes"][0]["phase_results"])
+            with self.subTest(baseline=case), self.assertRaisesRegex(
+                    ValueError, "Baseline outcome is not backed by its recorded Build and Test phases"):
+                self.summary(shards=[("0/1", document)], lists=[one])
+        # Build-only outcomes that cargo-mutants records are still accepted.
+        build_timeout = verdict("Timeout", lambda r: (r.pop(), r[0].update(process_status="Timeout")))
+        labels = ("1:1: a", "2:2: b", "3:3: c")
+        accepted = outcomes(("1:1: a", "Timeout"), ("2:2: b", "Unviable"), ("3:3: c", "CaughtMutant"))
+        accepted["outcomes"][1] = build_timeout["outcomes"][1]
+        self.assertEqual(accepted["outcomes"][1]["phase_results"][0]["process_status"], "Timeout")
+        self.assertEqual(len(accepted["outcomes"][1]["phase_results"]), 1)
+        summary = self.summary(shards=[("0/1", accepted)], lists=[listing(*labels)])
+        self.assertEqual({key: summary[key] for key in ("caught", "missed", "timeout", "unviable")},
+                         {"caught": 1, "missed": 0, "timeout": 1, "unviable": 1})
 
     def test_reader_rejects_summaries_that_no_longer_match_their_scope(self):
         summary = self.summary()
