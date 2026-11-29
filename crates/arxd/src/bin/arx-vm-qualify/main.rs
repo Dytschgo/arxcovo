@@ -31,6 +31,21 @@ fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
 
     let args: Vec<_> = std::env::args_os().skip(1).take(4).collect();
+    if let [mode, root] = args.as_slice()
+        && mode == "--init-g3-store"
+    {
+        return match root
+            .to_str()
+            .ok_or(())
+            .and_then(|root| arxd::vm::qualification::initialize_g3_store(root).map_err(|_| ()))
+        {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(()) => {
+                eprintln!("ERR_G3_STORE_INIT");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let Some((enrollment, evidence, mode)) = parse_args(&args) else {
         eprintln!(
             "usage: arx-vm-qualify [--paused-trial | --full-test | --full-docker] ENROLLMENT_JSON EMPTY_EVIDENCE_DIRECTORY"
