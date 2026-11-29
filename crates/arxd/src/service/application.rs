@@ -4,6 +4,7 @@ use super::{
     config::ServiceConfig,
     layout::{Error, Layout},
     native,
+    owner_worker::{Drain, Supervisor},
     preflight::ExecutionUnavailable,
 };
 use crate::{
@@ -50,6 +51,12 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     fn dashboard(&self, _: &Layout) -> Result<DashboardPaths, ExitCode> {
         Err(ExitCode::Layout)
     }
+    /// ADR 0086 PR 3: the owner-worker supervisor of the owner profile. The
+    /// default starts none. It forwards no execution, so owner execution stays
+    /// `owner_session_absent`.
+    fn owner_worker(&self, _: &Layout, _: &ServiceConfig) -> Option<Supervisor> {
+        None
+    }
 }
 pub(crate) struct Native;
 impl Hooks for Native {
@@ -91,6 +98,15 @@ impl Hooks for Native {
             state: layout.dashboard_state(),
             pins: observed.pins,
         })
+    }
+    #[cfg(windows)]
+    fn owner_worker(&self, layout: &Layout, config: &ServiceConfig) -> Option<Supervisor> {
+        use super::owner_worker::{Broker, Timing, native::NativePlatform};
+        let owner = config.owner_identity()?;
+        // The worker executable is the pinned service binary.
+        let platform = NativePlatform::service(layout.binary().to_path_buf()).ok()?;
+        let (broker, state) = Broker::new(Arc::new(platform), owner.to_owned(), Timing::default());
+        Some(Supervisor::spawn(broker, state))
     }
     fn preflight(&self, layout: &Layout, config: &ServiceConfig) -> ExecutionUnavailable {
         match config.execution_preflight(layout, &native::NativeResolver) {
@@ -166,6 +182,10 @@ pub(crate) struct ServiceApplication<H = Native> {
     dashboard_pins: Vec<native::Observed>,
     dashboard_serving: Option<tokio::task::JoinHandle<Result<(), ExitCode>>>,
     dashboard_stop: Shutdown,
+    /// ADR 0086 PR 3: the owner-worker supervisor, from `serve` until drain.
+    owner_worker: Option<Supervisor>,
+    /// A worker's exit was not confirmed at drain: stop is audited as failed.
+    owner_custody_unconfirmed: bool,
     #[cfg(target_os = "linux")]
     cluster: Option<super::cluster_runtime::Child>,
     #[cfg(test)]
@@ -206,6 +226,8 @@ impl<H: Hooks> ServiceApplication<H> {
             dashboard_pins: Vec::new(),
             dashboard_serving: None,
             dashboard_stop: Shutdown::default(),
+            owner_worker: None,
+            owner_custody_unconfirmed: false,
             #[cfg(target_os = "linux")]
             cluster: None,
             #[cfg(test)]
@@ -215,7 +237,7 @@ impl<H: Hooks> ServiceApplication<H> {
             stop: Shutdown::default(),
         }
     }
-    async fn audit(&self, event: Lifecycle) -> Result<(), ExitCode> {
+    async fn audit(&self, event: Lifecycle, outcome: &'static str) -> Result<(), ExitCode> {
         let Some(activity) = self.activity.clone() else {
             return Err(ExitCode::Store);
         };
@@ -224,9 +246,7 @@ impl<H: Hooks> ServiceApplication<H> {
                 let id = activity
                     .start_lifecycle(event)
                     .map_err(|_| ExitCode::Store)?;
-                activity
-                    .finish(id, "succeeded")
-                    .map_err(|_| ExitCode::Store)
+                activity.finish(id, outcome).map_err(|_| ExitCode::Store)
             })
             .await
     }
@@ -290,7 +310,7 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         Ok(())
     }
     async fn service_start(&mut self) -> Result<(), ExitCode> {
-        self.audit(Lifecycle::Start).await
+        self.audit(Lifecycle::Start, "succeeded").await
     }
     async fn bind(&mut self, _: Shutdown) -> Result<(), ExitCode> {
         let hooks = self.hooks.clone();
@@ -428,6 +448,11 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         let listener = self.listener.take().ok_or(ExitCode::Endpoint)?;
         let activity = self.activity.clone().ok_or(ExitCode::Store)?;
         let stop = self.stop.clone();
+        // Worker readiness is not SCM readiness: the owner may be logged off.
+        if self.owner_worker.is_none() {
+            let layout = self.layout.as_ref().ok_or(ExitCode::Layout)?;
+            self.owner_worker = self.hooks.owner_worker(layout, config);
+        }
         if let Some((dashboard, router)) = self.dashboard.take() {
             let stop = self.dashboard_stop.subscribe();
             self.dashboard_serving = Some(tokio::spawn(async move {
@@ -506,6 +531,17 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             result = result.and(served);
         }
         self.dashboard_serving.take();
+        // Send shutdown and wait within the bound; past it, abort and confirm
+        // that each worker's Job closed and its process exited. An
+        // unconfirmed release fails the drain and the stop audit.
+        if let Some(worker) = self.owner_worker.take()
+            && worker.drain(std::time::Duration::from_secs(3)).await == Drain::Unconfirmed
+        {
+            self.owner_custody_unconfirmed = true;
+            if result.is_ok() {
+                result = Err(ExitCode::Store);
+            }
+        }
         if let Some(e) = self.activity.as_ref().and_then(|a| a.dedicated.as_ref()) {
             #[cfg(test)]
             self.hooks.discovery_barrier("drain_execution");
@@ -547,7 +583,13 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         Ok(())
     }
     async fn service_stop(&mut self) -> Result<(), ExitCode> {
-        self.audit(Lifecycle::Stop).await
+        // An unconfirmed worker release is never audited as a clean stop.
+        let outcome = if self.owner_custody_unconfirmed {
+            "failed"
+        } else {
+            "succeeded"
+        };
+        self.audit(Lifecycle::Stop, outcome).await
     }
     fn release(&mut self) -> Result<(), ExitCode> {
         if let Some(task) = self.serving.take() {
@@ -555,6 +597,9 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         }
         if let Some(task) = self.dashboard_serving.take() {
             task.abort();
+        }
+        if let Some(worker) = self.owner_worker.take() {
+            worker.abort();
         }
         self.dashboard.take();
         self.dashboard_pins.clear();

@@ -13,9 +13,9 @@ mod platform;
 mod platform;
 
 #[cfg(windows)]
-pub(crate) use platform::current_identity;
-#[cfg(windows)]
 pub use platform::{ForegroundBridge, ForegroundBridgeError, bind_foreground_bridge};
+#[cfg(windows)]
+pub(crate) use platform::{current_identity, kernel_server_pid, sid_text};
 
 pub(crate) use platform::owned as require_owner;
 

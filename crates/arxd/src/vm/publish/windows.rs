@@ -22,7 +22,10 @@ use windows_sys::Win32::{
 };
 use windows_sys::core::BOOL;
 
-use crate::vm::paths::LocalPath;
+use crate::{
+    vm::paths::LocalPath,
+    win32::{Attributes, current_process_token, kill_on_close_job, token_data},
+};
 
 fn ok(result: BOOL) -> io::Result<()> {
     if result == 0 {
@@ -137,25 +140,7 @@ fn open_object(path: &Path, directory: bool) -> io::Result<File> {
 
 /// A word-aligned TOKEN_USER buffer for the current process token.
 fn token_user() -> io::Result<Vec<usize>> {
-    let mut token = null_mut();
-    ok(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
-    let token = owned(token)?;
-    let mut size = 0;
-    unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut size) };
-    if size == 0 || size > 4096 {
-        return Err(refuse());
-    }
-    let mut user = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-    ok(unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            user.as_mut_ptr().cast(),
-            size,
-            &mut size,
-        )
-    })?;
-    Ok(user)
+    token_data(&current_process_token(TOKEN_QUERY)?, TokenUser)
 }
 
 /// Creates `path` exclusively with TokenUser as owner and a protected DACL
@@ -286,50 +271,6 @@ fn require_owner(file: &File) -> io::Result<()> {
     if matches { Ok(()) } else { Err(refuse()) }
 }
 
-struct Attributes {
-    storage: Vec<usize>,
-}
-
-impl Attributes {
-    fn new() -> io::Result<Self> {
-        let mut size = 0;
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) };
-        if size == 0 || size > 64 * 1024 {
-            return Err(refuse());
-        }
-        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
-        ok(unsafe {
-            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 2, 0, &mut size)
-        })?;
-        Ok(Self { storage })
-    }
-
-    fn ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.storage.as_mut_ptr().cast()
-    }
-
-    fn add(&mut self, kind: u32, handle: &HANDLE) -> io::Result<()> {
-        // The referenced handles are retained by the calling frame until spawn returns.
-        ok(unsafe {
-            UpdateProcThreadAttribute(
-                self.ptr(),
-                0,
-                kind as usize,
-                (handle as *const HANDLE).cast(),
-                size_of::<HANDLE>(),
-                null_mut(),
-                null_mut(),
-            )
-        })
-    }
-}
-
-impl Drop for Attributes {
-    fn drop(&mut self) {
-        unsafe { DeleteProcThreadAttributeList(self.ptr()) };
-    }
-}
-
 pub(super) struct Process {
     job: OwnedHandle,
     process: OwnedHandle,
@@ -343,17 +284,7 @@ impl Process {
         cwd: &Path,
         credential: &str,
     ) -> io::Result<Self> {
-        let job = owned(unsafe { CreateJobObjectW(null(), null()) })?;
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        ok(unsafe {
-            SetInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of_val(&limits) as u32,
-            )
-        })?;
+        let job = kill_on_close_job()?;
 
         // The kernel null device is a bounded sink for both output streams. No
         // subprocess text enters a Rust buffer or an application log.
@@ -375,9 +306,9 @@ impl Process {
         })?;
         let job_handle = job.as_raw_handle();
         let io_handle = device.as_raw_handle();
-        let mut attributes = Attributes::new()?;
-        attributes.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, &job_handle)?;
-        attributes.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &io_handle)?;
+        let mut attributes = Attributes::new(2)?;
+        attributes.insert(PROC_THREAD_ATTRIBUTE_JOB_LIST as usize, &[job_handle])?;
+        attributes.insert(PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, &[io_handle])?;
 
         // These paths came through LocalPath. The remaining args are fixed flags
         // and a loopback address. There are no embedded quotes or trailing slashes.
@@ -397,7 +328,7 @@ impl Process {
         startup.StartupInfo.hStdInput = io_handle;
         startup.StartupInfo.hStdOutput = io_handle;
         startup.StartupInfo.hStdError = io_handle;
-        startup.lpAttributeList = attributes.ptr();
+        startup.lpAttributeList = attributes.pointer();
         let mut info = PROCESS_INFORMATION::default();
         let flags = EXTENDED_STARTUPINFO_PRESENT
             | CREATE_SUSPENDED

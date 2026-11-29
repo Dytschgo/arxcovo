@@ -76,6 +76,8 @@ struct Injected {
     events: Arc<Mutex<Vec<&'static str>>>,
     failure: Option<&'static str>,
     dashboard: Option<DashboardFixture>,
+    /// ADR 0086 PR 3: a scripted owner session for the worker supervisor.
+    owner: Option<Arc<crate::service::owner_worker::tests::Fake>>,
 }
 /// ADR 0086 profile inputs: a loopback address, a UI tree and private state.
 struct DashboardFixture {
@@ -150,6 +152,13 @@ impl Hooks for Injected {
             pins: Vec::new(),
         })
     }
+    fn owner_worker(&self, _: &Layout, _: &ServiceConfig) -> Option<Supervisor> {
+        use crate::service::owner_worker::{Broker, tests};
+        let fake = self.owner.clone()?;
+        self.events.lock().unwrap().push("owner_worker");
+        let (broker, state) = Broker::new(fake, tests::OWNER.into(), tests::fast());
+        Some(Supervisor::spawn(broker, state))
+    }
 }
 struct Report {
     ready: Arc<tokio::sync::Notify>,
@@ -185,6 +194,7 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
         events: Default::default(),
         failure,
         dashboard: None,
+        owner: None,
     }
 }
 /// Records readiness in the same ordered log as the hooks.
@@ -863,6 +873,155 @@ async fn response_only_reason_table_completes_and_reads_back_without_private_dat
         "private-argument-marker",
     ] {
         assert!(!bytes.windows(token.len()).any(|w| w == token.as_bytes()));
+    }
+}
+
+/// ADR 0086 PR 3: the supervisor starts after readiness and its drain sends
+/// shutdown and closes the worker's Job before the stop audit.
+#[tokio::test]
+async fn owner_worker_starts_after_readiness_and_drains_before_stop_audit() {
+    let dir = private_temp();
+    let mut hooks = injected(dir.path(), None);
+    let fake = crate::service::owner_worker::tests::Fake::owner_in(2);
+    hooks.owner = Some(fake.clone());
+    let events = hooks.events.clone();
+    let mut app = ServiceApplication::new(hooks);
+    let request = Shutdown::default();
+    let stop = request.clone();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let mut reporter = Ordered {
+        events: events.clone(),
+        ready: ready.clone(),
+    };
+    let worker = fake.clone();
+    let client = async move {
+        ready.notified().await;
+        while worker.alive() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+    };
+    let (code, ()) = tokio::time::timeout(std::time::Duration::from_mins(1), async {
+        tokio::join!(Host::run(&mut app, request, &mut reporter), client)
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, ExitCode::Clean);
+    let order = events.lock().unwrap().clone();
+    let at = |name| order.iter().position(|e| *e == name).unwrap();
+    assert!(at("running") < at("owner_worker"), "{order:?}");
+    assert_eq!(fake.alive(), 0, "drain closed the worker's Job");
+    let result = fake.worker_results.lock().unwrap().pop().unwrap();
+    assert_eq!(result.await.unwrap(), Ok(()), "the worker saw shutdown");
+    let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
+    let stops: i64 = db
+        .query_row(
+            "SELECT count(*) FROM activity WHERE tool='service_stop'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stops, 1);
+}
+
+/// ADR 0086 PR 3: a worker whose exit cannot be confirmed fails the drain,
+/// the exit code and the stop audit instead of reporting a clean stop.
+#[tokio::test]
+async fn owner_worker_unconfirmed_release_fails_the_drain_and_stop_audit() {
+    let dir = private_temp();
+    let mut hooks = injected(dir.path(), None);
+    let fake = crate::service::owner_worker::tests::Fake::owner_in(2);
+    fake.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+    hooks.owner = Some(fake.clone());
+    let events = hooks.events.clone();
+    let mut app = ServiceApplication::new(hooks);
+    let request = Shutdown::default();
+    let stop = request.clone();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let mut reporter = Ordered {
+        events,
+        ready: ready.clone(),
+    };
+    let worker = fake.clone();
+    let client = async move {
+        ready.notified().await;
+        while worker.alive() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+    };
+    let (code, ()) = tokio::time::timeout(std::time::Duration::from_mins(1), async {
+        tokio::join!(Host::run(&mut app, request, &mut reporter), client)
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, ExitCode::Store, "never a clean stop");
+    let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
+    let outcome: String = db
+        .query_row(
+            "SELECT outcome FROM activity WHERE tool='service_stop'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(outcome, "failed");
+}
+
+/// ADR 0086 PR 3: a launch that fails after the worker process was created
+/// (outside its Job, or not resumable) stops cleanly only once that process's
+/// exit is confirmed; otherwise the exit code and the stop audit fail.
+#[tokio::test]
+async fn owner_worker_post_creation_failure_stops_clean_only_on_a_confirmed_exit() {
+    use crate::service::owner_worker::tests::{Fake, Step};
+    for step in [Step::Contained, Step::Resume] {
+        for stuck in [false, true] {
+            let dir = private_temp();
+            let mut hooks = injected(dir.path(), None);
+            let fake = Fake::owner_in(2);
+            *fake.fail.lock().unwrap() = Some(step);
+            fake.stuck.store(stuck, std::sync::atomic::Ordering::SeqCst);
+            hooks.owner = Some(fake.clone());
+            let events = hooks.events.clone();
+            let mut app = ServiceApplication::new(hooks);
+            let request = Shutdown::default();
+            let stop = request.clone();
+            let ready = Arc::new(tokio::sync::Notify::new());
+            let mut reporter = Ordered {
+                events,
+                ready: ready.clone(),
+            };
+            let created = fake.clone();
+            let client = async move {
+                ready.notified().await;
+                // The created process's release has run by the time the
+                // launch is visible: the launch has no await after creation.
+                while created.launched.lock().unwrap().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                stop.cancel();
+            };
+            let (code, ()) = tokio::time::timeout(std::time::Duration::from_mins(1), async {
+                tokio::join!(Host::run(&mut app, request, &mut reporter), client)
+            })
+            .await
+            .unwrap();
+            let (want_code, want_outcome) = if stuck {
+                (ExitCode::Store, "failed")
+            } else {
+                (ExitCode::Clean, "succeeded")
+            };
+            assert_eq!(code, want_code, "{step:?} stuck={stuck}");
+            assert_eq!(fake.alive(), usize::from(stuck));
+            let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
+            let outcome: String = db
+                .query_row(
+                    "SELECT outcome FROM activity WHERE tool='service_stop'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(outcome, want_outcome, "{step:?} stuck={stuck}");
+        }
     }
 }
 

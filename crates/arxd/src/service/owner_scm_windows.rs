@@ -202,6 +202,7 @@ fn snapshot(s: &SERVICE_STATUS_PROCESS) -> Result<Snapshot, Fault> {
     }
     Ok(Snapshot {
         state: s.dwCurrentState,
+        pid: s.dwProcessId,
         win32_exit: s.dwWin32ExitCode,
         specific_exit: s.dwServiceSpecificExitCode,
     })
