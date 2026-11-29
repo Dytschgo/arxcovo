@@ -54,6 +54,9 @@ Replace the 300-second total lease with bounded slots and partial-frame deadline
 eight initialized authenticated clients may stay idle indefinitely; unauthenticated
 or uninitialized clients have five seconds each. A started frame has 300 seconds;
 writes have five seconds, both directions have an 8192-byte including-newline cap.
+Amendment: [ADR 0081](0081-local-mcp-request-frame-32kib.md) (PR #418,
+`0c8b27a6`) raises the local MCP request frame from 8192 bytes to 32768
+bytes. Response frames stay at 65536 bytes.
 This accepts same-user slot occupancy rather than silently ending normal Claude
 Code idle sessions. Oversized responses terminate that connection and withhold
 partial bytes; pagination is required before inventory exceeds the cap. HTTP

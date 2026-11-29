@@ -629,6 +629,9 @@ These are integration requirements on the local transport (merged in #15 and
   applies only while no request is in flight, so a Claude Code session and a
   3600 s run survive.
 - Request frames stay at 8 KiB. Response frames may be up to 64 KiB.
+  Amendment: [ADR 0081](0081-local-mcp-request-frame-32kib.md) (PR #418,
+  `0c8b27a6`) raises that request cap from 8 KiB (8192 bytes) to 32 KiB
+  (32768 bytes). Response frames stay at 64 KiB.
 - The bridge has the same idle rule on stdin.
 
 ## Activity schema v2 and audit semantics
