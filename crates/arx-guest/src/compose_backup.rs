@@ -345,6 +345,8 @@ pub fn verify_portable_sqlite_file(
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| BackupHelperError::Corrupt)?;
+    conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")
+        .map_err(|_| BackupHelperError::Corrupt)?;
     verify_sqlite_quick_check(&conn)?;
 
     let chunks = chunk_count(total).ok_or(BackupHelperError::TooLarge)?;

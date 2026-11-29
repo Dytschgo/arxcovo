@@ -55,6 +55,12 @@ mod owner;
 pub use owner::backup_retire_cli;
 pub(crate) use owner::{OwnerBackup, OwnerRetirementProof};
 
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[path = "compose_backup_restore.rs"]
+mod offline_restore;
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+pub use offline_restore::backup_verify_restore_cli;
+
 /// Maximum settled backups retained per project before owner-only maintenance.
 pub const MAX_RETAINED_BACKUPS_PER_PROJECT: i64 = 2;
 /// Default idle deadline per guest backup frame / chunk exchange.

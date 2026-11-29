@@ -130,6 +130,14 @@ impl Descriptor {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn create_private_directory(path: &str) -> io::Result<()> {
+    let descriptor = Descriptor::new(&user(&token()?)?, true)?;
+    // The protected, inheritable owner-only DACL is applied at creation.
+    bool_result(unsafe { CreateDirectoryW(wide(path).as_ptr(), &descriptor.attributes()) })
+}
+
 fn open_dir(path: &str) -> io::Result<OwnedHandle> {
     let h = unsafe {
         CreateFileW(
