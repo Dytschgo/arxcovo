@@ -1234,7 +1234,7 @@ fn guest_ram_cap_is_inclusive_and_binds_even_with_free_host_ram() {
     assert_eq!(scalar(f.dir.path(), "SELECT count(*) FROM vm_templates"), 2);
 }
 
-/// `policy::STATE_RESERVE` is crate-private, so this test mirrors the SQLite
+/// `policy::STATE_RESERVE` is crate-private, so this test mirrors the `SQLite`
 /// headroom every disk admission budgets on top of its claim; update both together.
 const STATE_RESERVE: u64 = 9 * MIB;
 
