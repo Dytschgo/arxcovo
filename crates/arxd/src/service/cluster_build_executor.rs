@@ -218,12 +218,13 @@ impl Policy {
             &NativeResolver,
         )
         .map_err(|_| BrokerRefusal::PolicyAccount)?;
+        let build = service.build().ok_or(BrokerRefusal::OwnerPolicy)?;
         let pin = Pin {
-            uid: service
-                .build_identity()
+            uid: build
+                .identity
                 .parse()
                 .map_err(|_| BrokerRefusal::OwnerPolicy)?,
-            gid: service.build_gid().ok_or(BrokerRefusal::OwnerPolicy)?,
+            gid: build.gid.ok_or(BrokerRefusal::OwnerPolicy)?,
             slots: service.limits().0,
         };
         if service.rights() != Rights::Standard

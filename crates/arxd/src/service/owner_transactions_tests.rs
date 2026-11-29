@@ -1104,3 +1104,51 @@ fn unresolved_intent_refuses_uninstall_before_any_right_observation() {
         assert_eq!(world.calls, ["record"]);
     }
 }
+/// ADR 0086 PR 2: the dedicated configure surface never writes or replaces an
+/// owner-session profile. Moving between profiles requires uninstall, and an
+/// owner profile has no build SID to grant a batch right to.
+#[test]
+fn adr0086_dedicated_configure_never_crosses_the_owner_profile() {
+    use super::super::owner_plan::{OwnerContext, configure_plan};
+    let owner = "S-1-12-1-1234567890-2234567890-3234567890-4234567890";
+    let (l, dedicated) = windows_config(false);
+    let session = ServiceConfig::parse(
+        &serde_json::to_vec(&super::super::config::owner_tests::owner_fixture(owner)).unwrap(),
+        &l,
+        &ResolverFixture,
+    )
+    .unwrap();
+    let ctx = OwnerContext {
+        admin: true,
+        running_binary: l.binary(),
+    };
+    let (mut s, mut r) = adapters(World::default());
+    let batch = observe_batch(SID, &mut s, &mut r).unwrap();
+    for (config, previous) in [
+        (&dedicated, Some(&session)),
+        (&session, None),
+        (&session, Some(&dedicated)),
+        (&session, Some(&session)),
+    ] {
+        assert_eq!(
+            configure_plan(&l, &ctx, config, previous, Some(batch), &ResolverFixture).err(),
+            Some(super::super::layout::Error::Identity)
+        );
+    }
+    // The dedicated route itself is unchanged.
+    let plan = configure_plan(
+        &l,
+        &ctx,
+        &dedicated,
+        Some(&dedicated),
+        Some(batch),
+        &ResolverFixture,
+    )
+    .unwrap();
+    assert_eq!(
+        Configure::from_plan(&l, &plan, &ResolverFixture, batch)
+            .unwrap()
+            .sid(),
+        SID
+    );
+}

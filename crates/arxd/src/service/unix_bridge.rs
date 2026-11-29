@@ -395,13 +395,14 @@ fn derive_with_roots(
     if layout.platform() != Platform::Linux || config.rights() != Rights::Standard {
         return Err(Unavailable::MechanismUnavailable);
     }
-    let uid = config
-        .build_identity()
+    let build = config.build().ok_or(Unavailable::PreflightFailed)?;
+    let uid = build
+        .identity
         .parse::<u32>()
         .map_err(|_| Unavailable::PreflightFailed)?;
-    let gid = config.build_gid().ok_or(Unavailable::PreflightFailed)?;
+    let gid = build.gid.ok_or(Unavailable::PreflightFailed)?;
     let (_, memory_bytes, pids) = config.limits();
-    let account = config.build_name();
+    let account = build.name;
     let workspace = config.workspace();
     if uid == 0
         || gid == 0

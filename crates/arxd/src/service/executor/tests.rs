@@ -2202,3 +2202,43 @@ fn shared_windows_component_rule_preserves_device_controls() {
         assert!(super::windows_component_safe(p));
     }
 }
+
+/// ADR 0086 PR 2: the owner-session profile has no build account, so the
+/// executor holds no pin and its preflight reports `owner_session_absent`
+/// without observing any account. No request can reach a backend.
+#[tokio::test]
+async fn adr0086_owner_profile_executor_has_no_pin_and_refuses() {
+    use crate::service::{
+        config::{Account, Resolver, ServiceConfig, owner_tests::owner_fixture},
+        layout::{Error, Layout},
+    };
+    struct NoSam;
+    impl Resolver for NoSam {
+        fn account(&self, _: &str) -> Result<Account, Error> {
+            Err(Error::Identity)
+        }
+        fn workspace_safe(&self, _: &str) -> Result<bool, Error> {
+            Ok(true)
+        }
+    }
+    for owner in [
+        "S-1-12-1-1234567890-2234567890-3234567890-4234567890",
+        "S-1-5-21-100-200-300-1001",
+    ] {
+        let layout = Layout::for_test(Platform::Windows);
+        let config = ServiceConfig::parse_inventory(
+            &serde_json::to_vec(&owner_fixture(owner)).unwrap(),
+            &layout,
+            &NoSam,
+        )
+        .unwrap();
+        let e = Execution::configured(layout, config);
+        assert!(matches!(e.pin, Err(Unavailable::OwnerSessionAbsent)));
+        assert_eq!(e.preflight(), Err(Unavailable::OwnerSessionAbsent));
+        e.set_reason(Unavailable::OwnerSessionAbsent);
+        let capability = e.capability();
+        assert_eq!(capability["available"], false);
+        assert_eq!(capability["reason"], "owner_session_absent");
+        e.drain().await.unwrap();
+    }
+}

@@ -16,6 +16,8 @@ pub enum ExecutionUnavailable {
     Quarantined,
     Busy,
     Stopping,
+    /// ADR 0086 owner-session profile: no verified owner worker is available.
+    OwnerSessionAbsent,
 }
 impl ExecutionUnavailable {
     pub fn as_str(self) -> &'static str {
@@ -34,13 +36,14 @@ impl ExecutionUnavailable {
             Self::Quarantined => "quarantined",
             Self::Busy => "busy",
             Self::Stopping => "stopping",
+            Self::OwnerSessionAbsent => "owner_session_absent",
         }
     }
     pub fn stored_reason(self) -> Reason {
         match self {
             Self::NotConfigured => Reason::Unavailable,
             Self::ServiceModeRequired => Reason::Unavailable,
-            Self::PlatformUnsupported => Reason::Unavailable,
+            Self::PlatformUnsupported | Self::OwnerSessionAbsent => Reason::Unavailable,
             Self::AccountMissing => Reason::PreflightFailed,
             Self::AccountIdentityChanged => Reason::PreflightFailed,
             Self::RightsMismatch => Reason::PreflightFailed,
