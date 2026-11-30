@@ -26,11 +26,10 @@ $EnrollmentPath = $Layout.Root + '\private\test-enrollment.json'
 $EvidenceRoot = $Layout.Root + '\test'
 $ScratchRoot = $Layout.Root + '\scratch'
 $MinDnsWindowMinutes = 150
-$MinFreeRamGiB = 23.0
 if ($BeforeDns -and $Execute) { throw 'ERR_G3_PREFLIGHT_MODE' }
 
 # Launch gate (inlined; formerly an external coordinator script): live-VM thresholds.
-$GateMinFreeRamGiB = 24.0
+$GateMinFreeRamGiB = $Layout.FreeRamFloorBytes / $GiB
 $GateMinFreeCommitGiB = 10.0
 $GateBudget = [TimeSpan]::FromMinutes(5)
 $DnsHelperPath = $Layout.Root + '\dns-window.ps1'
@@ -795,16 +794,27 @@ function Test-DnsRecoveryTask([object]$WitnessIpv4, [int]$MinMinutes) {
 }
 
 function Get-LaunchGateSample {
-    $sample = Get-G3Reserves -ExternalBytes $Layout.ExternalBytes -MeasureOnly
+    $sample = Get-G3Reserves $Layout -MeasureOnly
     $reservesOk = $true
-    try { Assert-G3Reserves $sample $Layout.ExternalBytes } catch { $reservesOk = $false }
-    $gOs = Get-CimInstance Win32_OperatingSystem
-    $ram = ([double]$gOs.FreePhysicalMemory * 1024.0) / [double]$GiB
-    $commit = ([double]$gOs.FreeVirtualMemory * 1024.0) / [double]$GiB
-    $cFree = [int64][IO.DriveInfo]::new('C:\').AvailableFreeSpace
+    try { Assert-G3Reserves $sample $Layout } catch { $reservesOk = $false }
     return @{
-        Ok   = $reservesOk -and ($ram -ge $GateMinFreeRamGiB) -and ($commit -ge $GateMinFreeCommitGiB) -and ($cFree -gt $CFloorBytes)
-        Text = ("free RAM {0:N1} GiB, free commit {1:N1} GiB, C: {2:N2} GB" -f $ram, $commit, ($cFree / 1e9))
+        Ok   = $reservesOk
+        Text = ("free RAM {0:N1} GiB, free commit {1:N1} GiB, C: {2:N2} GB" -f
+            ($sample.free_ram_bytes / $GiB), ($sample.free_commit_bytes / $GiB), ($sample.c_free_bytes / 1e9))
+    }
+}
+
+function Write-G3RamPreflight($Layout, [double]$FreeRamGiB, [double]$TotalRamGiB, [double]$FreeCommitGiB) {
+    $launchFloorGiB = $Layout.FreeRamFloorBytes / 1GB
+    # Keep the one-GiB preflight warning band without falling below the owner reserve.
+    $preflightFloorGiB = [Math]::Max(($G3OwnerRamReserve / 1GB), ($launchFloorGiB - 1.0))
+    if ($FreeRamGiB -lt $preflightFloorGiB) {
+        Add-Fail ("Live free RAM {0:N2} GiB < {1:N2} GiB required by G3 preflight. Pause concurrent workloads before running --full-test." -f $FreeRamGiB, $preflightFloorGiB)
+        return
+    }
+    Add-Pass ("Live free RAM {0:N2} GiB / {1:N2} GiB total (>= {2:N2} GiB preflight floor; free commit {3:N2} GiB)." -f $FreeRamGiB, $TotalRamGiB, $preflightFloorGiB, $FreeCommitGiB)
+    if ($FreeRamGiB -lt ($preflightFloorGiB + 1.0)) {
+        Add-Warn ("Free RAM headroom above the {0:N1} GiB preflight floor is below 1.0 GiB. The -Execute launch gate requires at least {1:N1} GiB free." -f $preflightFloorGiB, $launchFloorGiB)
     }
 }
 
@@ -1102,14 +1112,7 @@ if ($logicalCpus -lt 4) {
 } else {
     Add-Pass ("Logical CPUs: {0} (owner half-CPU reserve={1}, VM budget={2} >= 2 vCPUs)." -f $logicalCpus, $ownerCpuReserve, ($logicalCpus - $ownerCpuReserve))
 }
-if ($freeRamGiB -lt $MinFreeRamGiB) {
-    Add-Fail ("Live free RAM {0:N2} GiB < {1:N2} GiB required (16 GiB owner reserve + 6 GiB TEST_JOB_MEMORY + 1 GiB WHPX overhead). Pause concurrent workloads before running --full-test." -f $freeRamGiB, $MinFreeRamGiB)
-} else {
-    Add-Pass ("Live free RAM {0:N2} GiB / {1:N2} GiB total (>= {2:N2} GiB live gate; free commit {3:N2} GiB)." -f $freeRamGiB, $totalRamGiB, $MinFreeRamGiB, $freeCommitGiB)
-    if ($freeRamGiB -lt ($MinFreeRamGiB + 1.0)) {
-        Add-Warn ("Free RAM headroom above {0:N1} GiB gate is < 1.0 GiB; the -Execute launch gate requires >= 24 GiB free." -f $MinFreeRamGiB)
-    }
-}
+Write-G3RamPreflight $Layout $freeRamGiB $totalRamGiB $freeCommitGiB
 
 # 4. Evidence root custody (anchored no-reparse chain; owner + protected DACL on the held handle)
 $evChain = $null

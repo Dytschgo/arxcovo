@@ -312,7 +312,7 @@ try {
                 (Get-G3Sha256 (Get-G3PrivateBytes "$private\test-enrollment.json" 16384)) -cne $ready.test_enrollment_sha256) {
                 throw 'ERR_G3_READY_RECEIPT'
             }
-            $null = Get-G3Reserves $layout.ExternalBytes
+            $null = Get-G3Reserves $layout
             if ((Read-G3TestStatus $layout) -cne 'Absent') { throw 'ERR_G3_TEST_EXIT_UNCONFIRMED' }
             $expiry = [DateTimeOffset]::ParseExact((Invoke-G3Dns),"yyyy-MM-dd'T'HH:mm:ss'Z'",
                 [Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal)
@@ -352,7 +352,7 @@ try {
             Write-G3Json "$private\test-enrollment.json" $enrollment
             $enrollmentHash = Get-G3Sha256 (Get-G3PrivateBytes "$private\test-enrollment.json" 16384)
             & (Get-G3ScriptBlock "$root\run-test.ps1" $layout.Scripts['run-test.ps1']) -Layout $layout -EnrollmentSha256 $enrollmentHash -BeforeDns
-            $reserves = Get-G3Reserves $layout.ExternalBytes
+            $reserves = Get-G3Reserves $layout
             Write-G3Json "$private\redacted-receipt.json" (New-G3Receipt $layout $reserves $measured.Allocation $enrollmentHash)
             Write-G3Json "$private\agent-ready.json" @{ layout_sha256 = $layout.Hash; test_enrollment_sha256 = $enrollmentHash }
             Write-Host 'G3_AGENT_READY'
