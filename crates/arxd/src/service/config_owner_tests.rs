@@ -285,6 +285,7 @@ fn owner_request_is_verified_against_the_live_caller_token() {
         environment: &environment,
         agents: &agents,
         dashboard: Some("127.0.0.1:47613".parse().unwrap()),
+        vm_config: None,
     };
     for owner in [ENTRA_OWNER, LOCAL_OWNER] {
         let r = NoSam::default();
@@ -363,6 +364,7 @@ fn owner_request_keeps_client_environment_and_listen_rules() {
         environment: &environment,
         agents: &agents,
         dashboard: None,
+        vm_config: None,
     };
     // A distinct client is still a SAM user; duplicates are refused.
     let tokens = Caller::new(Ok(ENTRA_OWNER));
@@ -417,6 +419,7 @@ fn owner_request_uses_the_real_current_token_without_sam() {
         environment: &[],
         agents: &agents,
         dashboard: None,
+        vm_config: None,
     };
     let r = NoSam::default();
     let result = ServiceConfig::from_owner_request(

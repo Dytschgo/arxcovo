@@ -30,6 +30,7 @@ pub struct OwnerConfigureRequest<'a> {
     pub environment: &'a [(String, String)],
     pub agents: &'a [(String, String)],
     pub dashboard: Option<std::net::SocketAddr>,
+    pub vm_config: Option<&'a str>,
 }
 /// Owner input for the optional Linux `cluster` launch setting (ADR 0047).
 pub struct ClusterRequest<'a> {
@@ -293,6 +294,15 @@ impl ServiceConfig {
         )
     }
 
+    #[cfg(any(windows, test))]
+    pub(super) fn with_dashboard(mut self, listen: std::net::SocketAddr) -> Result<Self, Error> {
+        if self.platform != Platform::Windows || !listen.ip().is_loopback() || listen.port() == 0 {
+            return Err(Error::Config);
+        }
+        self.wire.dashboard = Some(ServiceDashboard { listen });
+        Ok(self)
+    }
+
     /// ADR 0086 owner-session profile (Windows only). The owner SID must be a
     /// local, domain or Entra ID user SID and must equal the configuring
     /// caller's live `TokenUser`. The owner never goes through the SAM check;
@@ -340,7 +350,7 @@ impl ServiceConfig {
             client: Client { identity: client },
             build_account: None,
             owner: Some(Owner {
-                vm_config: None,
+                vm_config: r.vm_config.map(str::to_owned),
                 identity: r.owner.into(),
             }),
             rights: Rights::Standard,
@@ -870,6 +880,17 @@ pub(crate) mod tests {
         assert_eq!(plain.dashboard_listen(), None);
         let bytes = String::from_utf8(plain.serialized(false).unwrap()).unwrap();
         assert!(!bytes.contains("dashboard"), "absent profile adds no key");
+        assert!(
+            plain
+                .clone()
+                .with_dashboard("0.0.0.0:1".parse().unwrap())
+                .is_err()
+        );
+        let addr = "[::1]:47613".parse().unwrap();
+        assert_eq!(
+            plain.with_dashboard(addr).unwrap().dashboard_listen(),
+            Some(addr)
+        );
         for listen in ["127.0.0.1:47613", "[::1]:47613", "127.0.0.2:8080"] {
             let mut v = windows_fixture();
             v["dashboard"] = serde_json::json!({ "listen": listen });

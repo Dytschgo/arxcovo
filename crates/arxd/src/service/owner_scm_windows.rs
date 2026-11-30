@@ -41,10 +41,13 @@ fn success(v: i32) -> Result<(), Win32> {
     }
 }
 fn rights(a: Access) -> u32 {
+    if a == Access::WorkerStatus {
+        return SERVICE_QUERY_STATUS;
+    }
     SERVICE_QUERY_CONFIG
         | SERVICE_QUERY_STATUS
         | match a {
-            Access::Status => 0,
+            Access::Status | Access::WorkerStatus => 0,
             Access::Start | Access::Install => SERVICE_CHANGE_CONFIG | SERVICE_START,
             Access::Stop => SERVICE_CHANGE_CONFIG | SERVICE_STOP,
             Access::Uninstall => SERVICE_CHANGE_CONFIG | SERVICE_STOP | 0x10000,

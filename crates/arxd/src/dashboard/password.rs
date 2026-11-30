@@ -13,8 +13,8 @@ use zeroize::Zeroizing;
 
 const MEMORY_KIB: u32 = 64 * 1024;
 const ITERATIONS: u32 = 3;
-const PASSWORD_FILE: &str = "dashboard-owner.phc";
-const LOCK_FILE: &str = "dashboard-owner.lock";
+pub(crate) const PASSWORD_FILE: &str = "dashboard-owner.phc";
+pub(crate) const LOCK_FILE: &str = "dashboard-owner.lock";
 const MAX_PASSWORD_CHARS: usize = 1024;
 // A UTF-8 scalar takes up to four bytes. Allow CRLF and one overflow byte.
 const PASSWORD_READ_LIMIT: usize = 4 * MAX_PASSWORD_CHARS + 3;
@@ -39,12 +39,16 @@ fn hash(password: &str, params: Params) -> Result<String> {
         .map_err(|_| anyhow::anyhow!("password hashing unavailable"))
 }
 
-pub(super) struct Verifier(String);
+pub(crate) struct Verifier(String);
 
 impl Verifier {
-    pub(super) fn load(dir: &Path) -> Result<(Self, File)> {
+    pub(crate) fn load(dir: &Path) -> Result<(Self, File)> {
         let lock = lock(dir)?;
         let text = String::from_utf8(crate::local::private_file(&dir.join(PASSWORD_FILE))?)?;
+        Ok((Self::from_record(text)?, lock))
+    }
+
+    pub(crate) fn from_record(text: String) -> Result<Self> {
         ensure!(text.len() <= 256, "invalid password hash");
         let phc = PasswordHash::new(&text).map_err(|_| anyhow::anyhow!("invalid password hash"))?;
         ensure!(
@@ -55,10 +59,10 @@ impl Verifier {
                 && phc.salt.is_some_and(|salt| salt.len() == 22),
             "invalid password hash"
         );
-        Ok((Self(text), lock))
+        Ok(Self(text))
     }
 
-    pub(super) fn accepts(&self, username: &str, password: &str) -> bool {
+    pub(crate) fn accepts(&self, username: &str, password: &str) -> bool {
         // Do the same Argon2id verification for every admitted username.
         // password-hash compares the derived output in constant time.
         let matched = PasswordHash::new(&self.0).is_ok_and(|hash| {
@@ -105,53 +109,19 @@ fn create_new(path: &Path) -> std::io::Result<File> {
 /// inherits the private directory's DACL.
 #[cfg(windows)]
 fn create_new(path: &Path) -> std::io::Result<File> {
-    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
-    use windows_sys::Win32::{
-        Foundation::{INVALID_HANDLE_VALUE, LocalFree},
-        Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, *},
-        Storage::FileSystem::*,
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
     };
     let identity = crate::local::current_identity().map_err(std::io::Error::other)?;
-    let sddl: Vec<u16> = format!("O:{identity}")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: both strings are NUL-terminated and outlive the calls; the
-    // descriptor is allocated by the conversion, used only while live and
-    // freed once; a valid returned handle is owned by the new File.
-    unsafe {
-        let mut descriptor = std::ptr::null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            1,
-            &mut descriptor,
-            std::ptr::null_mut(),
-        ) == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor,
-            bInheritHandle: 0,
-        };
-        let handle = CreateFileW(
-            wide.as_ptr(),
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            &attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            std::ptr::null_mut(),
-        );
-        let error = std::io::Error::last_os_error();
-        LocalFree(descriptor);
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(error);
-        }
-        Ok(File::from_raw_handle(handle))
-    }
+    let descriptor = crate::win32::LocalSecurity::parse(&format!("O:{identity}"))?;
+    crate::win32::open_file(
+        path,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        CREATE_NEW,
+        Some(&descriptor),
+    )
 }
 
 fn lock(dir: &Path) -> Result<File> {
@@ -184,6 +154,13 @@ pub fn set_password(dir: &Path) -> Result<()> {
     let _lock = lock(dir).context(
         "Could not lock the dashboard password file. Check the private state directory and stop the dashboard daemon before retrying.",
     )?;
+    let password = prompt_password()?;
+    write_password(dir, &password).context("Could not save the dashboard password.")?;
+    let _ = writeln!(io::stdout().lock(), "{SUCCESS}");
+    Ok(())
+}
+
+pub(crate) fn prompt_password() -> Result<Zeroizing<String>> {
     let stdin = io::stdin();
     let terminal = stdin.is_terminal();
     let mut input = stdin.lock();
@@ -215,9 +192,7 @@ pub fn set_password(dir: &Path) -> Result<()> {
     } else {
         read_password(&mut input, &InputMode::Piped)?
     };
-    write_password(dir, &password).context("Could not save the dashboard password.")?;
-    let _ = writeln!(io::stdout().lock(), "{SUCCESS}");
-    Ok(())
+    Ok(password)
 }
 
 /// Both console variants stay available to the platform-independent unit
@@ -336,8 +311,12 @@ fn read_windows_line(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Resul
     }
 }
 
+pub(crate) fn password_record(password: &str) -> Result<String> {
+    hash(password, parameters())
+}
+
 pub(super) fn write_password(dir: &Path, password: &str) -> Result<()> {
-    let value = hash(password, parameters())?;
+    let value = password_record(password)?;
     let path = dir.join(PASSWORD_FILE);
     match fs::symlink_metadata(&path) {
         Ok(metadata) => {

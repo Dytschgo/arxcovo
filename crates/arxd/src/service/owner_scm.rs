@@ -75,6 +75,7 @@ pub(super) enum Fault {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Access {
     Status,
+    WorkerStatus,
     Start,
     Stop,
     Install,
@@ -149,6 +150,14 @@ pub(super) trait ScmCalls {
     fn start(&mut self) -> Result<(), Win32>;
     fn control_stop(&mut self) -> Result<(), Win32>;
     fn delete(&mut self) -> Result<(), Win32>;
+}
+#[cfg(any(windows, test))]
+pub(super) fn running_worker_service_pid(scm: &mut impl ScmCalls) -> Option<u32> {
+    if !scm.open(Access::WorkerStatus).ok()? {
+        return None;
+    }
+    let status = scm.state().ok()?;
+    (status.state == RUNNING && status.pid != 0).then_some(status.pid)
 }
 pub(super) trait Clock {
     fn now(&self) -> Duration;

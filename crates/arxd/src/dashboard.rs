@@ -1,6 +1,6 @@
 mod assets;
 mod cpu_history;
-mod password;
+pub(crate) mod password;
 mod read;
 mod session;
 mod streams;
@@ -153,6 +153,17 @@ impl Listener {
         owner_executor: Option<Arc<crate::development::Execution>>,
     ) -> anyhow::Result<Router> {
         let (verifier, lock) = Verifier::load(state_dir)?;
+        self.router_with_credentials(config, assets, activity, (verifier, lock), owner_executor)
+    }
+
+    pub(crate) fn router_with_credentials(
+        &self,
+        config: &DashboardConfig,
+        assets: Assets,
+        activity: Arc<Activity>,
+        (verifier, lock): (Verifier, std::fs::File),
+        owner_executor: Option<Arc<crate::development::Execution>>,
+    ) -> anyhow::Result<Router> {
         let vm_catalog = config
             .vm_state
             .as_deref()

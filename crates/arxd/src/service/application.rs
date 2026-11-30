@@ -51,12 +51,21 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     fn dashboard(&self, _: &Layout) -> Result<DashboardPaths, ExitCode> {
         Err(ExitCode::Layout)
     }
+    fn dashboard_credentials(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<(crate::dashboard::password::Verifier, std::fs::File), ExitCode> {
+        crate::dashboard::password::Verifier::load(path).map_err(|_| ExitCode::Config)
+    }
     /// ADR 0086: no worker is started by the default hooks.
     fn owner_worker(&self, _: &Layout, _: &ServiceConfig) -> Option<Supervisor> {
         None
     }
 }
-pub(crate) struct Native;
+pub(crate) struct Native {
+    #[cfg(windows)]
+    session_changes: Arc<tokio::sync::Notify>,
+}
 impl Hooks for Native {
     fn executor(&self, layout: &Layout, config: &ServiceConfig) -> Arc<super::executor::Execution> {
         super::executor::Execution::configured(layout.clone(), config.clone())
@@ -98,13 +107,24 @@ impl Hooks for Native {
         })
     }
     #[cfg(windows)]
+    fn dashboard_credentials(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<(crate::dashboard::password::Verifier, std::fs::File), ExitCode> {
+        super::owner_windows::dashboard::load(path)
+    }
+    #[cfg(windows)]
     fn owner_worker(&self, layout: &Layout, config: &ServiceConfig) -> Option<Supervisor> {
         use super::owner_worker::{Broker, Timing, native::NativePlatform};
         let owner = config.owner_identity()?;
         // The worker executable is the pinned service binary.
         let platform = NativePlatform::service(layout.binary().to_path_buf()).ok()?;
         let (broker, state) = Broker::new(Arc::new(platform), owner.to_owned(), Timing::default());
-        Some(Supervisor::spawn(broker, state))
+        Some(Supervisor::spawn_with_session_changes(
+            broker,
+            state,
+            self.session_changes.clone(),
+        ))
     }
     fn preflight(&self, layout: &Layout, config: &ServiceConfig) -> ExecutionUnavailable {
         match config.execution_preflight(layout, &native::NativeResolver) {
@@ -194,8 +214,14 @@ pub(crate) struct ServiceApplication<H = Native> {
     stop: Shutdown,
 }
 impl ServiceApplication<Native> {
+    #[cfg(unix)]
     pub(crate) fn native() -> Self {
-        Self::new(Native)
+        Self::new(Native {})
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn native(session_changes: Arc<tokio::sync::Notify>) -> Self {
+        Self::new(Native { session_changes })
     }
 }
 impl<H: Hooks> ServiceApplication<H> {
@@ -256,7 +282,13 @@ impl<H: Hooks> ServiceApplication<H> {
         let hooks = self.hooks.clone();
         let layout = self.layout.clone().ok_or(ExitCode::Layout)?;
         let dist = layout.dashboard_dist();
-        let paths = self.blocking.run(move || hooks.dashboard(&layout)).await?;
+        let paths = self
+            .blocking
+            .run({
+                let hooks = hooks.clone();
+                move || hooks.dashboard(&layout)
+            })
+            .await?;
         // `dist` names the verified root; the router serves the snapshot.
         let settings = crate::dashboard::DashboardConfig {
             listen,
@@ -272,8 +304,9 @@ impl<H: Hooks> ServiceApplication<H> {
         let prepared = self
             .blocking
             .run(move || {
+                let credentials = hooks.dashboard_credentials(&state)?;
                 let router = listener
-                    .router_with_assets(&settings, assets, activity, &state, None)
+                    .router_with_credentials(&settings, assets, activity, credentials, None)
                     .map_err(|_| ExitCode::Config)?;
                 Ok((listener, router))
             })
