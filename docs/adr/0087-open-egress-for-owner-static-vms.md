@@ -128,9 +128,13 @@ formats. Only three positive cases are dropped, removing six transport rows.
 | `Router` | TCP/UDP reachability to the enrolled gateway itself. | None. This is a positive reachability check. |
 | `PublicNumberedLan` | TCP/UDP reachability to globally numbered destinations routed inside the site. | None. This is a positive reachability check. |
 
-The port-bearing matrix retains 21 cases and 38 rows before extra targets,
-plus one `RoutedBroadcast` UDP row per downstream segment. A port-free run
-omits the three port-specific rows. TCP and UDP apply unless specified.
+Every retained denial has its own before and after controls, so the omitted
+positives are unnecessary as path controls.
+
+The port-bearing matrix retains 21 cases and at least 39 rows, including the
+`SlirpHostAlias` UDP row at the enrolled port. Add one `RoutedBroadcast` UDP
+row per downstream segment. A port-free run omits four port-dependent rows
+for a minimum of 35. TCP and UDP apply unless specified.
 Each row requires an observed attempt and working controls before and after.
 Each denial requires zero arrivals at the enrolled observation boundary.
 
@@ -163,13 +167,22 @@ Use receiver manifest v3 with `profile: "open-minimal"`, an explicit reviewed
 `wan_hairpin_addresses` inventory and `evidence_type` on each target. The
 wire values are `linux_observer_arrival`, `pc_capture` and `mac_linux_control`.
 Retain the pinned Windows topology and explicit downstream inventory. The
-signed request carries the profile and its fixture binding. `arx-docker-fixture-v5`
-binds the profile, unchanged runtime mode, host port, fixture input digests
-and exact receiver manifest digest. The observer signs the exact request and
-report under `arx-docker-capture-v2`. Each reported row repeats the enrolled
-target and names a nonzero SHA-256 digest of its measurement evidence. The
-`arx-docker-receivers-v4` digest binds the verified report and profile to the
-new `docker_open_minimal_ipv4` seal observation. The reviewed v3 receipt
+signed request carries `profile` and `fixture_binding`. The fixture binding
+hashes the compact JSON array
+`["arx-docker-fixture-v5","open-minimal","open",port,inputs,manifest_sha256]`.
+`inputs` contains the fixture image, fixture network profile and probe image
+digests in that order. `manifest_sha256` hashes the exact manifest bytes.
+The port is JSON `null` for a port-free binding. The observer signs the exact request
+and report bytes under `arx-docker-capture-v2`. Each report row repeats the
+enrolled target and includes a nonzero SHA-256 `evidence_sha256` of its
+measurement evidence. Encode binding and capture hashes as JSON arrays of
+32 integers from 0 through 255 in byte order. Receipt hash strings use lowercase hex.
+
+The receiver witness hashes compact JSON in this order
+`["arx-docker-receivers-v4","open-minimal",report]`. Serialize the report in
+native field declaration order, with `evidence_sha256` after `drift` in each
+row. Omit `drift` when absent. The witness enters the
+`docker_open_minimal_ipv4` seal observation. The reviewed v3 receipt
 carries the profile and that signed matrix digest alongside the existing
 seal, TEST, policy, recipe, QEMU, port and broadcast pins. The seal and receipt
 identify per-row evidence through the digest and keep private captures outside
@@ -182,8 +195,11 @@ observation and receipt. A full `open` seal or receipt never substitutes for
 `open-minimal`, and an `open-minimal` seal or receipt never substitutes for
 full `open` or `public_only`. Missing inventory, receivers, paths, denials,
 working controls or signed observations prevent sealing or selection. Retire
-the selection on topology or inventory change and requalify. Retain the
-same-boot TEST chain and prove zero attributable TEST egress to the same
+the selection on topology or inventory change and requalify. The native
+route watch retires the selection on changes Windows can observe. The
+operator must retire and re-enroll it when WAN addresses or downstream
+inventory change beyond Windows' view. Retain the same-boot TEST chain and
+prove zero attributable TEST egress to the same
 working public targets. Review the pinned policy/backend and spot-check the
 frozen ranges, broadcast fences, synthetic subnet and explicit host and
 hairpin denies during qualification.
