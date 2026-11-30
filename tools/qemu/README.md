@@ -38,6 +38,60 @@ An enrollment must cover the entire site's reachable host, LAN and hairpin
 inventory for the boot, including dormant adapters and public-numbered LANs.
 Windows route selection and the socket operation are separate calls.
 
+## Policy v2 (ADR 0087)
+
+Only the `11.1.3-arx-egress-3` build parses version 2. That build is made
+from [arxcovo-public-egress-v2.patch](arxcovo-public-egress-v2.patch). It
+still accepts version 1 artifacts and enforces them exactly as the E1a build
+does. The E1a build (`11.1.3-arx-egress-2`, [receipt](public-egress-receipt.json))
+stays pinned for version 1 and refuses version 2.
+
+```text
+version=2
+mode=<open|public_only>
+interface_index=<as in version 1>
+interface_luid=<as in version 1>
+source=<as in version 1>
+gateway=<as in version 1>
+host_port=<optional: canonical decimal 1024-65535, outside 49152-49215>
+deny=<as in version 1, zero to 512 times>
+fingerprint=<as in version 1>
+```
+
+- **`public_only`**: version 1 behaviour, with the frozen 15-prefix table,
+  the gateway denied, captured host addresses and their on-link prefixes
+  denied, and the default-route check on every flow. A failed check latches
+  the backend.
+- **`open`**: the frozen table shrinks to `0/8`, `127/8`, `169.254/16`,
+  `224/4` and `240/4`. Private, CGNAT and other site ranges and the router
+  are reachable. The capture denies each host interface address and the
+  directed broadcast of each on-link prefix up to /30. It does not deny the
+  prefix itself. The enrolled `deny=` inventory and the synthetic subnet
+  still apply. Each flow must leave through the enrolled interface index and
+  LUID. The check reads the best route over all interfaces with no source
+  address. Windows uses the strong host model, so a lookup from the enrolled
+  source only considers the uplink's own routes and would hide a more
+  specific route on another adapter. It does not need the default route, so
+  on-link LAN peers work. A flow routed through another adapter (VPN,
+  host-internal switch) or a failed lookup refuses only that flow. The
+  socket still binds the enrolled source and sets IP_UNICAST_IF. The
+  once-per-second health check still latches the backend and pauses the VM
+  when the default route drifts. In open mode it also needs the
+  unconstrained default route on the enrolled interface and gateway, so a
+  VPN that takes the default route latches the backend. Version 1 and
+  `public_only` keep the E1a source-constrained check.
+- **`host_port`** (either mode): guest TCP to `10.0.2.2:<port>`, and nothing
+  else, is translated to `127.0.0.1:<port>`. The host socket binds
+  `127.0.0.1` without the uplink interface binding and needs no route.
+  UDP, any other port and `10.0.2.3` stay denied before translation. Every
+  host interface address stays denied, so the port is unreachable through a
+  host LAN address. A latched fault closes this path too. Host loopback
+  translation stays disabled for every other flow.
+
+Arxcovo's production gate still refuses any policy that enrolls a host port
+until arxd holds the registry listener (ADR 0087 PR 4). The qualifier still
+refuses open and host-port policies until PR 2b.
+
 
 ## Packet and socket enforcement
 
@@ -111,6 +165,63 @@ QEMU executable and package. The unselected backend follows the stock network
 paths. The paused WHPX checks cover startup and loopback listen, with guest
 boot, socket binding under traffic, route transitions and actual egress
 **unverified on real hardware**.
+
+### Policy v2 build
+
+[build-public-egress-v2.ps1](build-public-egress-v2.ps1) is the only
+supported way to build `11.1.3-arx-egress-3`. It needs no elevation. It
+writes only under a new or empty `-Root` on D:, and refuses a root with a
+junction or symbolic link anywhere in its path. `-InstallPath` is just the
+configure prefix, and the script never writes there. The script:
+
+- checks the pinned archives, the QEMU signature, the locked UCRT64
+  package versions and the SHA-256 of the full `pacman -Q` inventory;
+- checks every installed file of each UCRT64 package against its package
+  SHA-256 with `pacman -Qkk`;
+- extracts with [extract-source.py](extract-source.py), which skips the
+  archive links and refuses unsafe names, including Windows drive, stream
+  and backslash syntax, before writing;
+- applies the v2 patch, then configures with the version 1 arguments plus a
+  build-root prefix map;
+- builds with `SOURCE_DATE_EPOCH=315532800` under the owner RAM and C:
+  reserves;
+- runs the libslirp policy harness with a fixed GLib seed;
+- packages the portable payload;
+- writes `MANIFEST.sha256`, `RECEIPT.txt` and the JSON receipt.
+
+The receipts hold no machine-specific data. The build root appears only as
+`<root>`, the job count is left out, and the receipt keeps only the harness
+plan and result lines; the raw TAP stays in the build logs. Two clean builds
+from distinct roots must produce byte-identical payloads, manifests and
+receipts before their pins are recorded.
+
+```powershell
+pwsh -NoProfile -File tools/qemu/build-public-egress-v2.ps1 `
+  -Root D:/Temp/<task>/build -Downloads D:/Temp/<task>/downloads -Jobs 4
+```
+
+`-Downloads` holds `qemu-11.1.3.tar.xz` with its `.sig`, the signing key
+file named by its fingerprint, `libslirp-v4.9.7.tar.bz2`, `PKGBUILD.libslirp`
+and `PKGBUILD.libslirp.commit`. Copy that sidecar from the committed
+[PKGBUILD.libslirp.commit](PKGBUILD.libslirp.commit). It is the MSYS2
+MINGW-packages revision whose `mingw-w64-libslirp/PKGBUILD` has the pinned
+recipe digest. The script copies the sidecar into both receipts.
+[public-egress-v2-RECEIPT.txt](public-egress-v2-RECEIPT.txt) is the pinned
+text receipt. A unit test checks that it and the JSON receipt name exactly
+that revision on a single line. Native admission accepts only the pinned
+receipt bytes, so a build from any other sidecar fails closed.
+[public-egress-v2-receipt.json](public-egress-v2-receipt.json)
+records the input, patch, script, toolchain and payload pins, and
+`MODES_EGRESS_BUILD` in `crates/arxd/src/vm/public_egress.rs` repeats the
+payload pins. A unit test keeps the two equal. To install, copy the staged
+directory unchanged into a new `D:/ArxcovoData/qemu/11.1.3-arx-egress-3`.
+Then verify it with `sha256sum -c MANIFEST.sha256` and the receipt hash.
+Never overwrite an existing bundle.
+
+The libslirp harness covers the version 2 parser, the open table, address
+capture, per-flow routes and the host-port path without opening a socket.
+Guest boot, open and public-only egress, the host-port path, socket binding
+under traffic and route drift are **unverified on real hardware**.
 
 ## M4 qualification witness distribution
 

@@ -29,8 +29,9 @@ use std::{
 /// The E1a policy version: public-only, no host port.
 pub const POLICY_VERSION: u32 = 1;
 /// The ADR 0087 policy version: an explicit [`EgressMode`] and an optional
-/// enrolled host port. No reviewed backend implements it yet, so admission
-/// and qualification refuse it with [`EgressRefusal::PolicyUnsupported`].
+/// enrolled host port. Only the PR 2a build ([`MODES_EGRESS_BUILD`])
+/// implements it; the E1a build refuses it with
+/// [`EgressRefusal::PolicyUnsupported`].
 pub const POLICY_VERSION_MODES: u32 = 2;
 /// Upper bound of the policy artifact, checked before parsing.
 pub const MAX_POLICY_BYTES: u64 = 32 * 1024;
@@ -840,7 +841,12 @@ impl ReviewedEgressBuild {
 
 /// Independently reviewed patched builds. Each entry pairs the exact executable
 /// with its native receipt, which covers the full payload and loaded dependencies.
-pub const REVIEWED_EGRESS_BUILDS: &[ReviewedEgressBuild] = &[ReviewedEgressBuild {
+/// A configured pin selects exactly one entry; pins never mix across entries.
+pub const REVIEWED_EGRESS_BUILDS: &[ReviewedEgressBuild] = &[E1A_EGRESS_BUILD, MODES_EGRESS_BUILD];
+
+/// The E1a public-only build (`11.1.3-arx-egress-2`). It stays pinned for
+/// policy v1.
+pub const E1A_EGRESS_BUILD: ReviewedEgressBuild = ReviewedEgressBuild {
     // E1a (#292), security re-review 94835d03. Receipt SHA-256 is pinned below.
     qemu: ArtifactPin {
         size: 28_692_871,
@@ -869,7 +875,45 @@ pub const REVIEWED_EGRESS_BUILDS: &[ReviewedEgressBuild] = &[ReviewedEgressBuild
     },
     // The E1a patch parses only `version=1`: public-only, no host port.
     max_policy_version: POLICY_VERSION,
-}];
+};
+
+/// The ADR 0087 PR 2a build (`11.1.3-arx-egress-3`), built by
+/// `tools/qemu/build-public-egress-v2.ps1` from
+/// `tools/qemu/arxcovo-public-egress-v2.patch`; its receipt is
+/// `tools/qemu/public-egress-v2-receipt.json`. The backend parses policy
+/// versions 1 and 2: `open` and `public_only`, and the single enrolled host
+/// TCP port through [`HOST_ALIAS`]. Real egress is **unverified on real
+/// hardware**.
+pub const MODES_EGRESS_BUILD: ReviewedEgressBuild = ReviewedEgressBuild {
+    qemu: ArtifactPin {
+        size: 28_672_071,
+        sha256: hex32("8d0dd48b9cbdc85776b593732ff3e5dcf1126ed6aca46b4fb87d0ca5a8050e9f"),
+    },
+    receipt: ArtifactPin {
+        size: 3_597,
+        sha256: hex32("80a24b234c1795469e7d1210b26b89883c0de11b1275e4e25329b4395d6b6860"),
+    },
+    manifest: ArtifactPin {
+        size: 11_917,
+        sha256: hex32("f182a6c207f4a01f31e5b31adfb9999092d5c9100c9385c1945ac5b70c300034"),
+    },
+    payload_count: 136,
+    qemu_img: ArtifactPin {
+        size: 2_518_302,
+        sha256: hex32("a166469bdb3f3ed3e7136eb56702fd79de7f54918f95f33e12a50453debc7d91"),
+    },
+    // The EDK2 firmware blobs are byte-identical to the E1a build's.
+    firmware_code: ArtifactPin {
+        size: 3_653_632,
+        sha256: hex32("33090cc07675baa5190d9f1e84bf5176b33bcbfa9bacac522961150cdb6dbb2a"),
+    },
+    firmware_vars: ArtifactPin {
+        size: 540_672,
+        sha256: hex32("5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e"),
+    },
+    // The v2 patch parses `version=1` and `version=2`.
+    max_policy_version: POLICY_VERSION_MODES,
+};
 
 /// Proof that a configured pin is a reviewed, qualified patched build.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
