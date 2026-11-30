@@ -21,9 +21,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fixture import (ANCHOR_TEST, ENV, HERE, LIVE_TIME, MIB, ROOT, TIME, TOOLS, Refusal, bounded_read, capture,
-                     check_host_profiles, file_digest, host_command, load_pins, plain_path, require, select_daemon,
-                     stage_copy, stage_rootfs, verify_manifest, vet_tools, build_descriptor, install_live,
-                     node_endpoint, open_artifact, remaining, select_anchor_probe)
+                     check_host_profiles, file_digest, host_command, load_pins, plain_path, publish_exclusive,
+                     require, select_daemon, stage_copy, stage_rootfs, verify_manifest, vet_tools, build_descriptor,
+                     install_live, node_endpoint, open_artifact, remaining, select_anchor_probe)
 from isolation import Resources, check_host_routes, json_rows, stable_rules
 
 REPO = "Dytschgo/arxcovo"
@@ -869,9 +869,7 @@ class Campaign:
         for name, value in (("memory.max", b"134217728"), ("pids.max", b"32"), ("memory.swap.max", b"0")):
             require(bounded_read(group / name, 32).strip() == value, "build-leaf-limit")
         ack = self.data("b") / "probe/build-ack"
-        with ack.open("xb") as out:
-            os.fchmod(out.fileno(), 0o644)
-            out.write(match[1] + b"\n")
+        publish_exclusive(ack, match[1] + b"\n")
         return runs, leaf
 
     def mint_ledger(self, node, end):

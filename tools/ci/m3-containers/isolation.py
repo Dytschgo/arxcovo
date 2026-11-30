@@ -17,7 +17,7 @@ import subprocess
 import time
 
 from fixture import (INNER, NETWORK, OUTER, Refusal, allocate, bounded_read, capture, data_layout,
-                     filesystem_facts, host_command, image_stat, private_directory,
+                     filesystem_facts, host_command, image_stat, private_directory, publish_exclusive,
                      remaining, require, unique_pairs, vet_tool)
 
 
@@ -856,9 +856,7 @@ class Resources:
         def probe(instance, trigger_path, result_path):
             node = instance[0]
             trigger = self.root / node / "probe" / trigger_path
-            with trigger.open("xb") as output:
-                output.write(b"r2-network-v1\n")
-            trigger.chmod(0o644)
+            publish_exclusive(trigger, b"r2-network-v1\n")
             self.event(node, result_path, b"r2-network-v1\n", end,
                        process=self.probe_units[instance], exit_category="probe-exited-without-result")
 
