@@ -171,13 +171,13 @@ function Read-G3LaunchMarkers([string]$Path,[string]$LaunchId,[string]$Attempt,[
     $stamp = '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z'
     if ($lines.Count -lt 2) { return ,$rows }
     $started = [regex]::Match($lines[0], "\A$stamp G3_LAUNCH_STARTED (?<detail>pid=(?<pid>[1-9][0-9]{0,9}) start=(?<start>[1-9][0-9]{0,18}) " +
-        "launch=$LaunchId) attempt=$Attempt layout=$LayoutHash action=(?<action>Owner|Restore)\z")
+        "launch=$LaunchId) attempt=$Attempt layout=$LayoutHash action=(?<action>Owner|Restore|RouteApply|RouteRecover)\z")
     if (-not $started.Success) { throw 'ERR_G3_MARKER_SCHEMA' }
     $rows.Add(@{ Token = 'G3_LAUNCH_STARTED'; Detail = $started.Groups['detail'].Value
         ProcessId = [int]$started.Groups['pid'].Value; StartTicks = [long]$started.Groups['start'].Value
         Action = $started.Groups['action'].Value })
     for ($i = 1; $i -lt $lines.Count - 1; $i++) {
-        $m = [regex]::Match($lines[$i], "\A$stamp (?<token>G3_[A-Za-z0-9_]+)(?: (?<detail>expiry=$($stamp.Replace('\.[0-9]{3}', ''))|OK|ERR_[A-Z0-9_]+))?\z")
+        $m = [regex]::Match($lines[$i], "\A$stamp (?<token>G3_[A-Za-z0-9_]+)(?: (?<detail>expiry=$($stamp.Replace('\.[0-9]{3}', ''))|plan=[0-9a-f]{64} boot=[0-9a-f]{8} created=[0-9]{1,19} expires=[0-9]{1,19} row=[0-9a-f]{64}|OK|ERR_[A-Z0-9_]+))?\z")
         if (-not $m.Success -or $m.Groups['token'].Value -ceq 'G3_LAUNCH_STARTED' -or $rows[-1].Token -ceq 'G3_LAUNCH_EXIT') {
             throw 'ERR_G3_MARKER_SCHEMA'
         }
@@ -198,8 +198,24 @@ function Write-G3LaunchMarker([IO.FileStream]$File,[string]$Line) {
     $File.Flush($true)
 }
 
+function Open-G3RouteLock($Pins,[string]$Directory,[string]$Volume,[string]$AuthoritySid) {
+    $path = [IO.Path]::Combine($Directory,'route.lock')
+    $acl = New-G3LaunchAcl $Pins.owner $AuthoritySid
+    try {
+        $file = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($path),'OpenOrCreate','Read,Write','None',4096,'None',$acl)
+    } catch [IO.IOException] {
+        if (($_.Exception.HResult -band 0xffff) -eq 32) { throw 'ERR_G3_LAUNCH_BUSY' }
+        throw
+    }
+    try {
+        Assert-G3LaunchFacts $file.SafeFileHandle ($Volume + $path.Substring(3))
+        Assert-G3LaunchAcl ([ArxG3StorageNative]::QueryHeldSecurityDescriptor($file.SafeFileHandle)) $Pins.owner $AuthoritySid
+        $file
+    } catch { $file.Dispose(); throw }
+}
+
 function Invoke-G3ElevatedSession($Pins,[string]$Directory,[string]$Volume,[string]$AuthoritySid) {
-    $guard = Open-G3LaunchDirectory $Directory $Volume $Pins.owner $AuthoritySid -Create:($Pins.action -ceq 'Owner')
+    $guard = Open-G3LaunchDirectory $Directory $Volume $Pins.owner $AuthoritySid -Create:($Pins.action -cin @('Owner','RouteApply'))
     try {
         $acl = New-G3LaunchAcl $Pins.owner $AuthoritySid
         $path = [IO.Path]::Combine($Directory,"$($Pins.nonce).markers")
@@ -213,12 +229,18 @@ function Invoke-G3ElevatedSession($Pins,[string]$Directory,[string]$Volume,[stri
             $code = 'OK'
             $lock = $null
             try {
-                if ([Environment]::TickCount64 -ge $Pins.notAfter) { throw 'ERR_G3_LAUNCH_STALE' }
-                $lock = Open-G3OwnerLock $Pins $Directory $Volume $AuthoritySid
-                & ([scriptblock]::Create($Pins.command)) *>&1 | ForEach-Object {
+                if ($Pins.action -cin @('RouteApply','RouteRecover')) {
+                    $lock = Open-G3RouteLock $Pins $Directory $Volume $AuthoritySid
+                    $payload = { Invoke-G3RouteSession $Pins $Directory $Volume $AuthoritySid }
+                } else {
+                    if ([Environment]::TickCount64 -ge $Pins.notAfter) { throw 'ERR_G3_LAUNCH_STALE' }
+                    $lock = Open-G3OwnerLock $Pins $Directory $Volume $AuthoritySid
+                    $payload = [scriptblock]::Create($Pins.command)
+                }
+                & $payload *>&1 | ForEach-Object {
                     $line = [string]$_
                     [Console]::Out.WriteLine($line)
-                    if ($line -cmatch '\AG3_(?!LAUNCH_)[A-Za-z0-9_]+(?: expiry=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?\z') {
+                    if ($line -cmatch '\AG3_(?!LAUNCH_)[A-Za-z0-9_]+(?: expiry=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z| plan=[0-9a-f]{64} boot=[0-9a-f]{8} created=[0-9]{1,19} expires=[0-9]{1,19} row=[0-9a-f]{64})?\z') {
                         Write-G3LaunchMarker $markers $line
                     }
                 }
@@ -237,11 +259,15 @@ function Invoke-G3ElevatedSession($Pins,[string]$Directory,[string]$Volume,[stri
 if ($null -eq $LaunchSpec) { return }
 if (-not (Test-G3LaunchElevated)) { throw 'ERR_G3_TOKEN_ELEVATION' }
 if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $LaunchSpec.owner) { throw 'ERR_G3_OWNER_TOKEN' }
-if ($LaunchSpec.action -cnotin @('Owner','Restore') -or $LaunchSpec.nonce -cnotmatch '\A[0-9a-f]{32}\z' -or
+if ($LaunchSpec.action -cnotin @('Owner','Restore','RouteApply','RouteRecover') -or $LaunchSpec.nonce -cnotmatch '\A[0-9a-f]{32}\z' -or
     $LaunchSpec.layout -cnotmatch '\A[0-9a-f]{64}\z') { throw 'ERR_G3_LAUNCH_INPUT' }
 
 $directory = Get-G3LaunchEvidenceDir $LaunchSpec.attempt
 . (Read-BundleScript $LaunchSpec.native $LaunchSpec.nativeHash)
+if ($LaunchSpec.action -cin @('RouteApply','RouteRecover')) {
+    . (Read-BundleScript $LaunchSpec.route.script $LaunchSpec.route.scriptHash)
+    Initialize-G3RouteClock
+}
 $volume = [ArxG3StorageNative]::ResolveFixedDriveGuid('D:\')
 $drive = [ArxG3StorageNative]::OpenHeldDirGuard('D:\')
 try {
