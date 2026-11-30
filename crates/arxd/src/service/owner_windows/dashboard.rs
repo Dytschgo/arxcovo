@@ -8,7 +8,10 @@ use crate::{
     service::ExitCode,
 };
 use std::{fs::File, path::Path};
-use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*};
+use windows_sys::Win32::{
+    Foundation::{GENERIC_READ, GENERIC_WRITE},
+    Storage::FileSystem::{CREATE_NEW, FILE_SHARE_READ, OPEN_EXISTING, READ_CONTROL},
+};
 
 const RECORD_LIMIT: usize = 256;
 
@@ -79,7 +82,7 @@ fn read_record(dir: &Path, policy: &ProtectionPolicy) -> Result<Option<Vec<u8>>,
 }
 
 #[cfg(not(test))]
-pub(in crate::service) fn provision(guard: super::OwnerGuard) -> Result<(), OpenError> {
+pub(in crate::service) fn provision(guard: &super::OwnerGuard) -> Result<(), OpenError> {
     use super::{enable_restore, pin_private_dirs};
     use crate::dashboard::password::{password_record, prompt_password};
     let layout = guard.layout();
@@ -102,20 +105,19 @@ fn provision_with(
     files: &ProtectedFiles,
     record: impl FnOnce() -> Result<String, Error>,
 ) -> Result<(), OpenError> {
-    let lock = match open_lock(&files.root)? {
-        Some(lock) => lock,
-        None => {
-            let descriptor = super::descriptor(&files.policy.creation_descriptor())?;
-            let lock = raw_open(
-                &files.root.join(LOCK_FILE),
-                GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
-                0,
-                CREATE_NEW,
-                Some(&descriptor),
-            )?;
-            lock.sync_all().map_err(|_| Failure::Io)?;
-            lock
-        }
+    let lock = if let Some(lock) = open_lock(&files.root)? {
+        lock
+    } else {
+        let descriptor = super::descriptor(&files.policy.creation_descriptor())?;
+        let lock = raw_open(
+            &files.root.join(LOCK_FILE),
+            GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
+            0,
+            CREATE_NEW,
+            Some(&descriptor),
+        )?;
+        lock.sync_all().map_err(|_| Failure::Io)?;
+        lock
     };
     check_lock(&lock, &files.policy)?;
     let old = read_record(&files.root, &files.policy)?;

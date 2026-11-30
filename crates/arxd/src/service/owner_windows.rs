@@ -875,7 +875,8 @@ impl BatchRight for WindowsBatchRight {
         let p = policy(false)?;
         let mut names = null_mut();
         let mut count = 0;
-        let status = unsafe { LsaEnumerateAccountRights(p.0, s.as_ptr(), &mut names, &mut count) };
+        let status =
+            unsafe { LsaEnumerateAccountRights(p.0, s.as_ptr(), &raw mut names, &raw mut count) };
         let _memory = LsaMemory(names.cast());
         unsafe { observed(status, names, count) }
     }
@@ -897,9 +898,9 @@ fn mutate(value: &str, add: bool) -> Result<(), Failure> {
     };
     let status = unsafe {
         if add {
-            LsaAddAccountRights(p.0, s.as_ptr(), &right, 1)
+            LsaAddAccountRights(p.0, s.as_ptr(), &raw const right, 1)
         } else {
-            LsaRemoveAccountRights(p.0, s.as_ptr(), false, &right, 1)
+            LsaRemoveAccountRights(p.0, s.as_ptr(), false, &raw const right, 1)
         }
     };
     mutation_status(status)

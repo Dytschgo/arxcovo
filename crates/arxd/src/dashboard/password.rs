@@ -109,8 +109,11 @@ fn create_new(path: &Path) -> std::io::Result<File> {
 /// inherits the private directory's DACL.
 #[cfg(windows)]
 fn create_new(path: &Path) -> std::io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
     let identity = crate::local::current_identity().map_err(std::io::Error::other)?;
-    use windows_sys::Win32::Storage::FileSystem::*;
     let descriptor = crate::win32::LocalSecurity::parse(&format!("O:{identity}"))?;
     crate::win32::open_file(
         path,

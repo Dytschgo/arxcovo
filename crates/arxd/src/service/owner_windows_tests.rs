@@ -1168,7 +1168,7 @@ fn s1_installer_source_fences() {
     assert!(
         sequence(
             install,
-            "install_dashboard_tree(&dist, native::dashboard_files)?"
+            "verify_installed_dashboard(&dist, native::dashboard_files)?"
         ) < sequence(install, "scm.register()?")
     );
     let tests = code_tokens(include_str!("owner_install_windows_tests.rs"));

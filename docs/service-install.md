@@ -190,6 +190,8 @@ Program Files path and complete the Windows binary placement above.
    ```powershell
    $install = 'C:\Program Files\Arxcovo'
    $stage = Join-Path $install 'dashboard.staging'
+   $published = Join-Path $install 'dashboard'
+   if (Test-Path -LiteralPath $published) { throw 'Dashboard already exists' }
    $dist = 'D:\path\to\reviewed\dashboard\dist'
    New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
    icacls.exe $stage /inheritancelevel:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
@@ -199,17 +201,18 @@ Program Files path and complete the Windows binary placement above.
    if ($LASTEXITCODE) { throw 'Dashboard descendant ACL failed' }
    icacls.exe $stage /setowner '*S-1-5-32-544' /T
    if ($LASTEXITCODE) { throw 'Dashboard staging ownership failed' }
+   Rename-Item -LiteralPath $stage -NewName 'dashboard' -ErrorAction Stop
    & "$install\arxd.exe" service install
    if ($LASTEXITCODE) { throw 'Service install failed' }
    ```
 
-   Install verifies and publishes the staged tree as dashboard. It also
-   creates the private ProgramData state\dashboard directory and registers
-   SCM in demand-start mode. Without a stage, install verifies an existing
-   dashboard tree if present. An install with neither tree can serve MCP
-   alone. For a UI update, stop the service and move the old tree out of
-   the installation directory before staging the replacement. Install
-   refuses if both trees exist.
+   Publish the ACL-protected tree before calling the installer. The
+   installer pins the binary directory against replacement, verifies each
+   object in the fixed dashboard tree, creates the private ProgramData
+   state\dashboard directory and registers SCM in demand-start mode.
+   A deployment without a dashboard tree can serve MCP alone. For a UI
+   update, stop the service and move the old tree out of the installation
+   directory before staging the replacement.
 
 2. In the owner's normal session, create the private client config as
    described above. Get the owner's SID locally with whoami.exe /user.

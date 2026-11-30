@@ -132,7 +132,7 @@ impl LocalSecurity {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
                 1,
-                &mut descriptor,
+                &raw mut descriptor,
                 null_mut(),
             )
         })?;
@@ -143,7 +143,7 @@ impl LocalSecurity {
         let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
         let mut sid = null_mut();
         // The NUL-terminated input and the out pointer live through conversion.
-        succeeded(unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) })?;
+        succeeded(unsafe { ConvertStringSidToSidW(text.as_ptr(), &raw mut sid) })?;
         Ok(Self(sid))
     }
 
@@ -151,12 +151,12 @@ impl LocalSecurity {
         self.0
     }
 
-    fn attributes(&self) -> SECURITY_ATTRIBUTES {
-        SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+    fn attributes(&self) -> io::Result<SECURITY_ATTRIBUTES> {
+        Ok(SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,
             lpSecurityDescriptor: self.0,
             bInheritHandle: 0,
-        }
+        })
     }
 }
 
@@ -176,9 +176,11 @@ pub(crate) fn open_file(
     disposition: u32,
     descriptor: Option<&LocalSecurity>,
 ) -> io::Result<File> {
-    use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let attributes = descriptor.map(LocalSecurity::attributes);
+    let attributes = descriptor.map(LocalSecurity::attributes).transpose()?;
     // The string, descriptor and optional attributes live through the call.
     // A successful call transfers a fresh handle.
     unsafe {
@@ -203,7 +205,7 @@ pub(crate) fn pipe_server(
     options: &ServerOptions,
 ) -> io::Result<NamedPipeServer> {
     let descriptor = LocalSecurity::parse(sddl)?;
-    let mut attributes = descriptor.attributes();
+    let mut attributes = descriptor.attributes()?;
     // The descriptor and attributes remain live through pipe creation.
     unsafe { options.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) }
 }
@@ -218,6 +220,7 @@ pub(crate) fn socket_option(
     use windows_sys::Win32::Networking::WinSock::{
         SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, setsockopt,
     };
+    let size = i32::try_from(size_of_val(&value)).map_err(io::Error::other)?;
     // The socket is borrowed and the i32 matches the WinSock option payload.
     unsafe {
         if setsockopt(
@@ -225,7 +228,7 @@ pub(crate) fn socket_option(
             SOL_SOCKET,
             option,
             (&raw const value).cast(),
-            size_of_val(&value) as i32,
+            size,
         ) == SOCKET_ERROR
         {
             return Err(io::Error::from_raw_os_error(WSAGetLastError()));

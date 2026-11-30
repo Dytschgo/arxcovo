@@ -194,43 +194,24 @@ fn install_with<C: ScmCalls, K: Clock>(
         FILE_SHARE_READ,
     )?);
     if let Some(dist) = dashboard {
-        install_dashboard_tree(&dist, native::dashboard_files)?;
+        verify_installed_dashboard(&dist, native::dashboard_files)?;
     }
     scm.register()?;
     Ok(())
 }
 
-/// Publish an optional owner-staged package already protected by the binary
-/// integrity policy. Both names are under the pinned installation directory.
-fn install_dashboard_tree(
+/// Verify the optional owner-installed tree before registering SCM. The
+/// binary directory remains pinned against replacement throughout install.
+fn verify_installed_dashboard(
     dist: &Path,
-    snapshot: impl Fn(&Path) -> Result<Vec<(String, Vec<u8>)>, Error>,
+    snapshot: impl FnOnce(&Path) -> Result<Vec<(String, Vec<u8>)>, Error>,
 ) -> Result<(), Error> {
-    fn present(path: &Path) -> Result<bool, Error> {
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(_) => Err(Error::Layout),
-        }
+    match std::fs::symlink_metadata(dist) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(Error::Layout),
     }
-    let stage = dist.with_extension("staging");
-    let staged = present(&stage)?;
-    let installed = present(dist)?;
-    if staged && installed {
-        return Err(Error::Layout);
-    }
-    let path = if staged {
-        &stage
-    } else if installed {
-        dist
-    } else {
-        return Ok(());
-    };
-    crate::dashboard::Assets::from_verified(snapshot(path)?).map_err(|_| Error::Layout)?;
-    if staged {
-        std::fs::rename(&stage, dist).map_err(|_| Error::Layout)?;
-        crate::dashboard::Assets::from_verified(snapshot(dist)?).map_err(|_| Error::Layout)?;
-    }
+    crate::dashboard::Assets::from_verified(snapshot(dist)?).map_err(|_| Error::Layout)?;
     Ok(())
 }
 

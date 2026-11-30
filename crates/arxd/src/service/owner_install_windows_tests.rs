@@ -867,29 +867,25 @@ fn i5_unsafe_owner_lock_and_wal_directory_tokens() {
 }
 
 #[test]
-fn dashboard_tree_promotion_requires_a_verified_complete_snapshot() {
+fn installed_dashboard_requires_a_verified_complete_snapshot() {
     let parent = tempfile::tempdir().unwrap();
     let dist = parent.path().join("dashboard");
-    let stage = dist.with_extension("staging");
-    let snapshot = |path: &Path| {
-        Ok(vec![(
-            "/index.html".to_owned(),
-            std::fs::read(path.join("index.html")).map_err(|_| Error::Layout)?,
-        )])
-    };
-    assert!(install_dashboard_tree(&dist, snapshot).is_ok());
-    std::fs::create_dir(&stage).unwrap();
-    assert_eq!(install_dashboard_tree(&dist, snapshot), Err(Error::Layout));
-    std::fs::write(stage.join("index.html"), "<!doctype html>").unwrap();
+    assert!(verify_installed_dashboard(&dist, |_| panic!("absent optional dashboard")).is_ok());
+    std::fs::create_dir(&dist).unwrap();
     assert_eq!(
-        install_dashboard_tree(&dist, |_| Err(Error::Permissions)),
+        verify_installed_dashboard(&dist, |_| Ok(Vec::new())),
+        Err(Error::Layout)
+    );
+    assert_eq!(
+        verify_installed_dashboard(&dist, |_| Err(Error::Permissions)),
         Err(Error::Permissions)
     );
-    assert!(!dist.exists());
-    install_dashboard_tree(&dist, snapshot).unwrap();
-    assert!(!stage.exists());
-    assert!(dist.join("index.html").is_file());
-    install_dashboard_tree(&dist, snapshot).unwrap();
-    std::fs::create_dir(&stage).unwrap();
-    assert_eq!(install_dashboard_tree(&dist, snapshot), Err(Error::Layout));
+    verify_installed_dashboard(&dist, |path| {
+        assert_eq!(path, dist);
+        Ok(vec![(
+            "/index.html".to_owned(),
+            b"<!doctype html>".to_vec(),
+        )])
+    })
+    .unwrap();
 }

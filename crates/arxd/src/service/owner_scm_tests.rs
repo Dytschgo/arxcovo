@@ -812,7 +812,8 @@ fn worker_pid_uses_only_status_and_requires_a_running_nonzero_pid() {
     ] {
         let mut engine = engine(present, state);
         engine.calls.snapshot.pid = pid;
-        engine.calls.malformed = fault;
+        engine.calls.fail = (fault == Some(1)).then_some((1, 5));
+        engine.calls.malformed = fault.filter(|index| *index == 2);
         assert_eq!(running_worker_service_pid(&mut engine.calls), expected);
         assert_eq!(engine.calls.calls[0], "open:WorkerStatus");
         assert_eq!(

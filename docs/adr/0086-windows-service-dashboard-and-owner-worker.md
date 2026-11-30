@@ -221,11 +221,10 @@ Each PR covers one concern with meaningful tests. None installs or starts a serv
   every write and requires an existing owner pin to match on updates.
   It writes under the existing owner lock with the protected atomic
   writer, grants no batch right, and never opens the VM config.
-- Install accepts an optional owner-staged, integrity-protected
-  `dashboard.staging` beside the binary. It checks every object with the
-  runtime snapshot reader, promotes the tree to the fixed `dashboard`
-  path, and verifies the final tree. If only the installed tree exists,
-  install also checks every object. Install creates `state\dashboard`
+- The owner stages the UI with integrity ACLs and publishes it at the
+  fixed `dashboard` path beside the binary. Install pins the binary
+  directory and checks every installed UI object with the runtime
+  snapshot reader before registration. Install creates `state\dashboard`
   under the existing private-directory policy.
 - `service dashboard-password` requires the elevated owner and pinned
   executable. It uses the shared prompt and Argon2id record format.

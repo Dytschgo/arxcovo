@@ -509,7 +509,7 @@ impl OwnerOps for NativeOps {
     }
     fn dashboard_password(&mut self) -> Result<(), CliError> {
         let guard = super::owner_windows::OwnerGuard::acquire()?;
-        Ok(super::owner_windows::dashboard::provision(guard)?)
+        Ok(super::owner_windows::dashboard::provision(&guard)?)
     }
     fn start(&mut self) -> Result<(), CliError> {
         let guard = super::owner_windows::OwnerGuard::acquire()?;
