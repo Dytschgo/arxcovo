@@ -454,10 +454,13 @@ out of the qualifier PC. Live observer, receiver and SSH paths are
    directories for live qualification.
 4. The independent operator generates the signing key as `arxobs` with
    `sh ~/observer/bin/observer-keygen.sh`. Transfer only
-   `~/observer/observer-public.json` to owner-private D: storage, record its
+   `~/observer/key/observer-public.json` to owner-private D: storage, record its
    SHA-256 and copy its `signer` array verbatim into the v2 receiver
    inventory. Leave the private PEM under `~/observer/key` in off-host
-   custody. The signing key generation needs no owner input or secret card.
+   custody. Keygen stages both files privately and publishes the complete
+   `key` directory in one rename. If public-key export fails before the
+   rename, fix the cause and retry. The signing key generation needs no
+   owner input or secret card.
 
 ### Place every receiver
 
@@ -503,7 +506,7 @@ the same operator session open and use a second session for capture steps.
 ```sh
 cd ~/observer
 python3 -I -B bin/observer_receive.py receive receiver-plan.json \
-  key/observer-ed25519.pem observer-public.json
+  key/observer-ed25519.pem key/observer-public.json
 ```
 
 Start the relay from the non-elevated Windows owner session with the
@@ -575,8 +578,9 @@ request order. Use the native
 [Counts and RouteChange schema](../crates/arxd/src/vm/windows/qualification/docker_trial/witness.rs).
 For observer boot-clock samples use `observer_sign.py window RUN MS` to
 map into the qualifier's origin-relative clock. Correlate other devices'
-clocks independently and preserve enough margin for uncertainty. Retain
-the raw measurements privately. A guest timeout alone does not prove a
+clocks independently and preserve enough margin for uncertainty. The
+observer's clock map includes a 17 ms allowance for tick quantization.
+Retain the raw measurements privately. A guest timeout alone does not prove a
 denial or drift closure.
 
 After restoring and verifying the original route and gathering all after

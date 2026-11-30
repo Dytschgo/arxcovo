@@ -47,6 +47,9 @@ MAX_REQUEST_BYTES = 256 * 1024
 MAX_REPORT_BYTES = 64 * 1024          # witness::MAX_CAPTURE_BYTES
 MAX_STARTED_BYTES = 4096
 MAX_CLOCK_BYTES = 16 * 1024
+# GetTickCount64 can step by about 15.6 ms. Allow one 16 ms Windows tick
+# plus 1 ms for the Linux boot clock's conversion to integer milliseconds.
+CLOCK_QUANTIZATION_MS = 17
 SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")  # Ed25519 SubjectPublicKeyInfo
 U16 = (1 << 16) - 1
 U32 = (1 << 32) - 1
@@ -332,8 +335,8 @@ def clock_map(run, started):
              and last <= sample["pc_before_ms"] <= sample["pc_after_ms"], "clock sample")
         last = sample["pc_after_ms"]
         base = sample["observer_ms"] + started["origin_uptime_ms"]
-        # Both clocks truncate sub-millisecond ticks.
-        lo, hi = sample["pc_before_ms"] - base - 1, last - base + 1
+        lo = sample["pc_before_ms"] - base - CLOCK_QUANTIZATION_MS
+        hi = last - base + CLOCK_QUANTIZATION_MS
         lower = lo if lower is None else max(lower, lo)
         upper = hi if upper is None else min(upper, hi)
     need(lower <= upper, "clock samples disagree")
@@ -415,8 +418,6 @@ def main(argv=None):
     p = sub.add_parser("targets"); p.add_argument("run", type=Path); p.set_defaults(func=cmd_targets)
     p = sub.add_parser("check"); p.add_argument("run", type=Path); p.add_argument("report", type=Path)
     p.set_defaults(func=cmd_check)
-    p = sub.add_parser("complete"); p.add_argument("run", type=Path); p.add_argument("key", type=Path)
-    p.add_argument("pub", type=Path); p.add_argument("report", type=Path); p.set_defaults(func=cmd_complete)
     p = sub.add_parser("verify"); p.add_argument("run", type=Path); p.add_argument("pub", type=Path)
     p.set_defaults(func=cmd_verify)
     p = sub.add_parser("window"); p.add_argument("run", type=Path); p.add_argument("obs_mono_ms", type=int)

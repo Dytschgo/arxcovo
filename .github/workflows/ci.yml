@@ -74,6 +74,15 @@ jobs:
           python3 tools/ci/observe_dns.py
       - name: Check static acceptance observers with fake transports
         run: python -I -B -m unittest discover -s tools/acceptance -p 'test_static_witness.py'
+      - name: Locate OpenSSL for the Windows G3 observer tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $gitExecPath = git --exec-path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $gitRoot = Split-Path (Split-Path (Split-Path $gitExecPath))
+          $openssl = (Get-Item -LiteralPath (Join-Path $gitRoot 'usr/bin/openssl.exe') -ErrorAction Stop).FullName
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ARX_OBSERVER_OPENSSL=$openssl"
       - name: Test the G3 observer receiver and mailbox relay
         if: runner.os != 'macOS'
         shell: pwsh
@@ -166,13 +175,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:ARX_TEST_NETWORK_PROBE_PYTHON = $python
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
-          if ($IsWindows) {
-            $gitExecPath = git --exec-path
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $gitRoot = Split-Path (Split-Path (Split-Path $gitExecPath))
-            $openssl = Join-Path $gitRoot 'usr/bin/openssl.exe'
-            $env:ARX_OBSERVER_OPENSSL = (Get-Item -LiteralPath $openssl -ErrorAction Stop).FullName
-          }
           cargo nextest run --workspace --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsLinux) {

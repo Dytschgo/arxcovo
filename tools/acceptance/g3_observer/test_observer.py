@@ -1,5 +1,6 @@
 """Synthetic tests for the off-host receiver, signer, forced command, and relay."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -173,7 +174,11 @@ class GateTests(unittest.TestCase):
                                for t in range(200, 360, 20)]}
         clock = self.root / "clock.json"
         clock.write_bytes(compact(sampled))
-        self.assertEqual(clock_map(self.root, {"origin_uptime_ms": 100}), (-5, 6))
+        self.assertEqual(clock_map(self.root, {"origin_uptime_ms": 100}), (-5, 22))
+        # A one-tick change between samples must fit the uncertainty bound.
+        sampled["samples"][-1]["observer_ms"] += 16
+        clock.write_bytes(compact(sampled))
+        self.assertEqual(clock_map(self.root, {"origin_uptime_ms": 100}), (-13, 14))
         sampled["samples"][-1]["observer_ms"] += 100
         clock.write_bytes(compact(sampled))
         with self.assertRaisesRegex(Refused, "disagree"):
@@ -183,17 +188,26 @@ class GateTests(unittest.TestCase):
     def test_throwaway_keygen_and_signature_never_replace_existing_files(self):
         binary = self.root / "bin"
         binary.mkdir()
+        signer_cli = binary / "observer_sign.py"
+        signer_cli.write_text("raise SystemExit(9)\n", encoding="utf-8")
+        command = ["sh", str(HERE / "observer-keygen.sh"), str(self.root)]
+        failed = subprocess.run(command, capture_output=True, timeout=15)
+        self.assertEqual(failed.returncode, 9, failed.stderr)
+        self.assertFalse((self.root / "key").exists())
+        self.assertFalse(list(self.root.glob(".keygen.*")))
+
         for name in ("observer_files.py", "observer_sign.py"):
             shutil.copyfile(HERE / name, binary / name)
         (self.root / "out").mkdir()
-        command = ["sh", str(HERE / "observer-keygen.sh"), str(self.root)]
         subprocess.run(command, check=True, capture_output=True, timeout=15)
         pem = self.root / "key" / "observer-ed25519.pem"
+        pub = self.root / "key" / "observer-public.json"
         original = pem.read_bytes()
+        original_public = pub.read_bytes()
         self.assertEqual(pem.stat().st_mode & 0o777, 0o400)
         self.assertNotEqual(subprocess.run(command, capture_output=True, timeout=15).returncode, 0)
         self.assertEqual(pem.read_bytes(), original)
-        pub = self.root / "observer-public.json"
+        self.assertEqual(pub.read_bytes(), original_public)
         raw = b'{"test":"synthetic"}'
         write_armed(self.root, pem, pub, raw, monotonic_ms() + 10_000)
         signature = (self.root / "out" / "armed.sig").read_bytes()
@@ -203,6 +217,52 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             write_armed(self.root, pem, pub, raw + b" ", monotonic_ms() + 10_000)
         self.assertEqual((self.root / "out" / "armed.sig").read_bytes(), signature)
+
+
+class SignerCliTests(unittest.TestCase):
+    def test_all_signer_subcommands_execute_with_a_throwaway_capture(self):
+        def run(script, *args):
+            result = subprocess.run([sys.executable, "-I", "-B", str(HERE / script), *map(str, args)],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            signer = "observer_sign.py"
+            fixture = "observer_fixture.py"
+            help_text = run(signer, "--help")
+            for command in ("pubkey", "check", "verify", "targets", "window"):
+                self.assertIn(command, help_text)
+
+            run(fixture, "init", root)
+            export = root / "export.json"
+            run(signer, "pubkey", root / "throwaway.pem", export)
+            self.assertEqual(export.read_bytes(), (root / "observer-public.json").read_bytes())
+            route = dict(interface_index=1, interface_luid=2, source="192.0.2.2",
+                         gateway="192.0.2.1", default_route=True)
+            request = dict(run=[1] * 16, boot=[2] * 16, generation=1, nonce=[3] * 16,
+                           route=route, topology=[4] * 32, policy=[5] * 32, origin_port=40800,
+                           targets=[target()], issued_ms=1, cutoff_ms=10_000, mode="open")
+            raw = compact(request)
+            (root / "request.json").write_bytes(raw)
+            run(signer, "targets", root)
+            self.assertEqual(json.loads((root / "targets.json").read_bytes()), request["targets"])
+            started = dict(request_sha256=list(hashlib.sha256(raw).digest()), origin_uptime_ms=100,
+                           window_start_ms=10, cutoff_ms=request["cutoff_ms"])
+            (root / "started.json").write_bytes(compact(started))
+            samples = [dict(pc_before_ms=t, observer_ms=t - 90, pc_after_ms=t + 10)
+                       for t in range(200, 360, 20)]
+            (root / "clock.json").write_bytes(compact(dict(samples=samples)))
+            self.assertEqual(json.loads(run(signer, "window", root, 210)),
+                             dict(relative_ms=205, uncertainty_ms=22))
+
+            run(fixture, "arm", root)
+            run(fixture, "capture", root)
+            report = root / "report.json"
+            report.write_bytes((root / "out" / "capture.bin").read_bytes()[64:])
+            self.assertIn("report verifies", run(signer, "check", root, report))
+            self.assertEqual(run(signer, "verify", root, export).splitlines(), ["armed.sig OK", "capture.bin OK"])
 
 
 @unittest.skipUnless(os.name == "nt", "Windows relay")
