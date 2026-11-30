@@ -376,7 +376,9 @@ async fn a_typed_failure_after_dispatch_is_failed_in_the_row_and_the_reply() {
     }
 }
 
-#[tokio::test]
+// Paused time keeps the 20 ms heartbeat from withdrawing the idle offer
+// while the audit start is still being written.
+#[tokio::test(start_paused = true)]
 async fn request_cancel_after_rendezvous_prevents_commit_without_polling_the_waiter() {
     let (fake, supervisor, _) = setup(true).await;
     let bench = bench(&supervisor);
@@ -407,7 +409,10 @@ async fn request_cancel_after_rendezvous_prevents_commit_without_polling_the_wai
     .await
     .expect("the broker refused without waiting for a worker reply")
     .unwrap();
-    assert!(matches!(result, Err(Failure::Worker(Refusal::Cancelled))));
+    assert!(
+        matches!(result, Err(Failure::Worker(Refusal::Cancelled))),
+        "{result:?}"
+    );
     assert_eq!(outcome, Outcome::Refused);
     assert_eq!(
         row(bench.dir.path(), id),
