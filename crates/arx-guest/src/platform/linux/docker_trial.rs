@@ -53,7 +53,10 @@ fn health() -> io::Result<Health> {
     let swaps = bounded_read(File::open("/proc/swaps")?, 4096)?;
     let mountinfo = bounded_read(File::open("/proc/self/mountinfo")?, 128 << 10)?;
     Ok(Health {
-        recipe_layout: effective_uid() == ROOT_UID && compose_finalized()? && backups_empty,
+        recipe_layout: effective_uid() == ROOT_UID
+            && compose_finalized()?
+            && backups_empty
+            && daemon_config(),
         media_and_residue_absent: absent("/dev/disk/by-label/ARXCOMPOSE")?
             && absent("/var/lib/arxcovo/compose-install")?
             && absent("/run/arx-compose-install")?
@@ -75,6 +78,38 @@ fn health() -> io::Result<Health> {
             && is_tmpfs(secrets.as_fd())?
             && docker_trial::secret_mount_matches(&mountinfo),
     })
+}
+
+/// ADR 0087 PR 3: the recipe's Docker daemon configuration, exactly. The
+/// directories are walked without following links, and each must be
+/// root-owned and not group- or other-writable. The file is opened
+/// no-follow and checked on the held descriptor.
+fn daemon_config() -> bool {
+    walk_owned_dirs("/etc/docker", ROOT_UID)
+        .is_ok_and(|dir| daemon_config_at(dir.as_fd(), (ROOT_UID, 0)))
+}
+
+/// A regular file owned by exactly `uid:gid`, mode exactly 0644, holding
+/// exactly [`docker_trial::DAEMON_JSON`]. Any error refuses.
+fn daemon_config_at(dir: BorrowedFd<'_>, owner: (u32, u32)) -> bool {
+    exact_daemon_config(dir, owner).unwrap_or(false)
+}
+
+fn exact_daemon_config(dir: BorrowedFd<'_>, (uid, gid): (u32, u32)) -> io::Result<bool> {
+    let expected = docker_trial::DAEMON_JSON;
+    let file = File::from(open_at(
+        dir,
+        "daemon.json",
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
+        0,
+    )?);
+    let meta = file.metadata()?;
+    Ok(meta.is_file()
+        && meta.uid() == uid
+        && meta.gid() == gid
+        && meta.mode() & 0o7777 == 0o644
+        && meta.len() == expected.len() as u64
+        && bounded_read(file, expected.len() as u64)? == expected)
 }
 
 fn call(program: &'static str, args: &[&str]) -> RunResult {
@@ -314,4 +349,82 @@ fn upstream(version: &str) -> &str {
     version
         .split_once('-')
         .map_or(version, |(version, _)| version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("arx-daemon-config-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(fs::canonicalize(&path).unwrap())
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write(path: &Path, bytes: &[u8], mode: u32) {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// ADR 0087 PR 3: the detached responder's own predicate admits only the
+    /// exact recipe file on a held, no-follow descriptor.
+    #[test]
+    fn daemon_config_requires_the_exact_file_owner_mode_and_bytes() {
+        let dir = Dir::new("predicate");
+        let file = dir.0.join("daemon.json");
+        let held = File::open(&dir.0).unwrap();
+        let expected = docker_trial::DAEMON_JSON.as_bytes();
+        assert_eq!(expected.len(), 40);
+        write(&file, expected, 0o644);
+        let meta = fs::metadata(&file).unwrap();
+        let owner = (meta.uid(), meta.gid());
+        let check = |owner| daemon_config_at(held.as_fd(), owner);
+        assert!(check(owner), "exact file");
+
+        assert!(!check((owner.0.wrapping_add(1), owner.1)), "other owner");
+        assert!(!check((owner.0, owner.1.wrapping_add(1))), "other group");
+        for mode in [0o600, 0o640, 0o664, 0o666, 0o755, 0o4644] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!check(owner), "mode {mode:o}");
+        }
+        for bytes in [
+            &b"{\"insecure-registries\":[\"10.0.2.3/32\"]}\n"[..],
+            b"{\"insecure-registries\":[\"10.0.2.2/32\"]}",
+            b"{\"insecure-registries\":[\"10.0.2.2/32\"]}\n\n",
+            b"{\"insecure-registries\":[\"0.0.0.0/0\"]}\n",
+            b"{}\n",
+            b"",
+        ] {
+            write(&file, bytes, 0o644);
+            assert!(!check(owner), "bytes {:?}", String::from_utf8_lossy(bytes));
+        }
+
+        // A link to an exact file is refused rather than followed.
+        let target = dir.0.join("target.json");
+        write(&target, expected, 0o644);
+        fs::remove_file(&file).unwrap();
+        symlink(&target, &file).unwrap();
+        assert!(!check(owner), "symlink");
+        fs::remove_file(&file).unwrap();
+        assert!(!check(owner), "missing");
+        fs::DirBuilder::new().mode(0o755).create(&file).unwrap();
+        assert!(!check(owner), "directory");
+        fs::remove_dir(&file).unwrap();
+
+        write(&file, expected, 0o644);
+        assert!(check(owner), "restored");
+    }
 }

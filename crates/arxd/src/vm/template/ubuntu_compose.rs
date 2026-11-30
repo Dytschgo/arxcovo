@@ -15,9 +15,10 @@ pub const MAX_MEDIUM: u64 = 512 * 1024 * 1024;
 /// slirp's host alias as a plain-HTTP registry, for any port, so the recipe
 /// digest stays independent of the site. Host-side release validation
 /// narrows a `10.0.2.2` image to the enrolled host port, and the egress
-/// policy admits only that port. The install script and detached health
-/// check embed these bytes literally.
-pub const DAEMON_JSON: &str = "{\"insecure-registries\":[\"10.0.2.2/32\"]}\n";
+/// policy admits only that port. The install script and the shell detached
+/// check embed these bytes literally. The guest's typed detached responder
+/// is the authority: it checks the same constant on a held descriptor.
+pub const DAEMON_JSON: &str = arx_guest::docker_trial::DAEMON_JSON;
 const REQUIRED: [&str; 4] = [
     "docker-ce",
     "docker-ce-cli",

@@ -4,7 +4,11 @@
 //! plain-HTTP registry for any port, so the recipe digest stays independent
 //! of the site. Release validation narrows that allowance to the single host
 //! port that the VM's held egress policy enrolls. It refuses every other
-//! private, loopback, single-label or numeric registry host by name.
+//! private, loopback, single-label or numeric registry host by name. That
+//! refusal guards against mistakes and is not a security boundary: in `open`
+//! mode a public-looking name may resolve to a LAN registry, and pulls follow
+//! the VM's egress policy (ADR 0087, "Pull destinations in open mode").
+//! Digest pinning fixes image identity whatever the source.
 //!
 //! This check grants no network access. Every production boot still refuses
 //! a host-port policy (`HostPortUnheld`) until PR 4 holds the registry
