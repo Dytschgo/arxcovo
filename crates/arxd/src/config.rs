@@ -9,6 +9,11 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+mod static_compose;
+#[cfg(all(windows, target_arch = "x86_64"))]
+use static_compose::StaticComposeCustody;
+use static_compose::StaticComposeProfile;
+
 /// Candidate-only VM profile. The installed and foreground schemas stay closed.
 ///
 /// Every value of this type went through [`VmRuntimeProfile::parse`], with
@@ -1055,7 +1060,8 @@ impl VmCustody {
     pub(crate) fn select_static_dossier(
         &self,
         m4: Option<&crate::vm::qualification::ForegroundQualification>,
-    ) -> Result<crate::vm::qualification::StaticDossier, crate::vm::runtime::NativeRefusal> {
+    ) -> Result<Vec<crate::vm::qualification::StaticDossier>, crate::vm::runtime::NativeRefusal>
+    {
         use crate::vm::runtime::NativeRefusal;
         self.verify()
             .map_err(|_| NativeRefusal::PathCustodyUnverified)?;
@@ -1063,9 +1069,12 @@ impl VmCustody {
             .static_inputs
             .as_ref()
             .ok_or(NativeRefusal::QualificationMissing)?;
+        let m4 = m4.ok_or(NativeRefusal::QualificationMissing)?;
         inputs
-            .qualification
-            .select(m4.ok_or(NativeRefusal::QualificationMissing)?)
+            .qualifications
+            .iter()
+            .map(|dossier| dossier.select(m4))
+            .collect()
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1422,191 +1431,6 @@ pub(crate) struct TestVms {
     expected_compose_secret_root: Option<Box<ExpectedComposeSecretRoot>>,
     #[serde(default, deserialize_with = "present")]
     static_compose: Option<Box<StaticComposeProfile>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StaticComposeProfile {
-    selection: StaticComposeSelection,
-    #[serde(default, deserialize_with = "present")]
-    backup: Option<StaticComposeBackup>,
-    #[serde(default, deserialize_with = "present")]
-    private_routes: Option<crate::vm::compose::PrivateRoutes>,
-    /// ADR 0087: each owner static VM's egress, by VM ID. Unlisted Compose
-    /// VMs are open and unlisted Web VMs keep the restricted network.
-    #[serde(default)]
-    egress: crate::vm::public_egress::EgressSelection,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StaticComposeSelection {
-    enrollment: String,
-    dossier: String,
-    expected_dossier_root: ExpectedVmStore,
-    seal_sha256: String,
-    scope: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StaticComposeBackup {
-    root: String,
-    expected_root: ExpectedVmStore,
-    targets: Vec<crate::vm::compose_backup::TargetEnrollment>,
-}
-
-impl StaticComposeProfile {
-    fn validate(&self) -> Result<()> {
-        let path = |raw: &str| {
-            let path = crate::vm::paths::LocalPath::parse(raw)
-                .map_err(|_| anyhow::anyhow!("invalid static Compose path"))?;
-            anyhow::ensure!(!path.is_drive_root(), "invalid static Compose path");
-            Ok(path)
-        };
-        let enrollment = path(&self.selection.enrollment)?;
-        let dossier = path(&self.selection.dossier)?;
-        anyhow::ensure!(
-            !enrollment.overlaps(&dossier),
-            "static Compose path overlap"
-        );
-        // Parse the full pins even on diagnostic platforms. The handles
-        // are acquired only on Windows x64.
-        self.selection.pins()?;
-        self.selection.expected_dossier_root.identity()?;
-        self.egress
-            .validate()
-            .map_err(|_| anyhow::anyhow!("invalid static VM egress selection"))?;
-        if let Some(backup) = &self.backup {
-            let root = path(&backup.root)?;
-            anyhow::ensure!(
-                root.as_str().as_bytes()[0].eq_ignore_ascii_case(&b'D')
-                    && !backup.targets.is_empty(),
-                "invalid static Compose backup profile"
-            );
-            backup.expected_root.identity()?;
-            crate::vm::compose_backup::validate_targets(&backup.targets)?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-struct StaticComposeCustody {
-    backup: Option<ComposeRoot>,
-    dossier: ComposeRoot,
-    qualification: crate::vm::qualification::PreparedStaticDossier,
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-impl StaticComposeCustody {
-    fn acquire(
-        profile: &StaticComposeProfile,
-        state_path: &Path,
-        state: &RootPin,
-        secret: Option<&ComposeRoot>,
-    ) -> Result<Self> {
-        use crate::vm::{paths::LocalPath, qualification::PreparedStaticDossier};
-        let acquire = || {
-            let local = |raw: &str| LocalPath::parse(raw).map_err(|_| StaticComposeCustodyRefusal);
-            let hold = |raw: &str, expected: &ExpectedVmStore| {
-                let configured = PathBuf::from(local(raw)?.as_str());
-                let path = vm_path(&configured)?;
-                let pin = RootPin::acquire_enrolled(&path, expected)?;
-                pin.verify_static_root(&configured)?;
-                Ok::<_, anyhow::Error>(ComposeRoot { configured, pin })
-            };
-            state.verify_static_root(state_path)?;
-            if let Some(root) = secret {
-                root.pin.verify_static_root(&root.configured)?;
-            }
-            let backup = profile
-                .backup
-                .as_ref()
-                .map(|backup| hold(&backup.root, &backup.expected_root))
-                .transpose()?;
-            let selected = &profile.selection;
-            let dossier = hold(&selected.dossier, &selected.expected_dossier_root)?;
-            let mut roots = vec![(state_path, state)];
-            roots.extend(
-                secret
-                    .into_iter()
-                    .chain(&backup)
-                    .chain(std::iter::once(&dossier))
-                    .map(|root| (root.configured.as_path(), &root.pin)),
-            );
-            let enrollment = local(&selected.enrollment)?;
-            for (index, (name, root)) in roots.iter().enumerate() {
-                anyhow::ensure!(
-                    !local(name.to_str().ok_or(StaticComposeCustodyRefusal)?)?
-                        .overlaps(&enrollment),
-                    StaticComposeCustodyRefusal
-                );
-                for (_, other) in &roots[..index] {
-                    root.require_disjoint(other)?;
-                }
-            }
-            // Forbid an alternate drive spelling of an enrollment underneath
-            // any held root, including aliases that bypass lexical checks.
-            let enrollment_path = vm_path(Path::new(enrollment.as_str()))?;
-            let enrollment_parent = enrollment_path
-                .parent()
-                .ok_or(StaticComposeCustodyRefusal)?;
-            let parent = RootPin::acquire(enrollment_parent)?;
-            parent.verify_mounted_name(enrollment_parent)?;
-            let parent_path = held_volume_path(&parent.leaf)?;
-            for (_, root) in &roots {
-                anyhow::ensure!(
-                    !windows_path_contains(&held_volume_path(&root.leaf)?, &parent_path),
-                    StaticComposeCustodyRefusal
-                );
-            }
-            let qualification = PreparedStaticDossier::hold(
-                &local(&selected.dossier)?,
-                &selected.expected_dossier_root,
-                &enrollment,
-                selected.pins()?,
-            )
-            .map_err(|_| StaticComposeCustodyRefusal)?;
-            Ok(Self {
-                backup,
-                dossier,
-                qualification,
-            })
-        };
-        acquire().map_err(|_: anyhow::Error| StaticComposeCustodyRefusal.into())
-    }
-
-    fn verify(&self) -> Result<()> {
-        for root in self.backup.iter().chain(std::iter::once(&self.dossier)) {
-            root.pin.verify_static_root(&root.configured)?;
-        }
-        self.qualification
-            .verify()
-            .map_err(|_| StaticComposeCustodyRefusal.into())
-    }
-}
-
-impl StaticComposeSelection {
-    fn pins(&self) -> Result<crate::vm::qualification_record::DockerSelection> {
-        let hash = |text: &str| {
-            let mut bytes = [0; 32];
-            anyhow::ensure!(
-                text.len() == 64
-                    && text
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    && hex::decode_to_slice(text, &mut bytes).is_ok()
-                    && bytes != [0; 32],
-                "invalid static Compose selection"
-            );
-            Ok(bytes)
-        };
-        Ok(crate::vm::qualification_record::DockerSelection {
-            seal_sha256: hash(&self.seal_sha256)?,
-            scope: hash(&self.scope)?,
-        })
-    }
 }
 
 #[cfg(test)]

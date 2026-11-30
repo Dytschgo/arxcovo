@@ -37,10 +37,24 @@ impl Run {
 impl SelectedStatic {
     fn dossier(&self) -> Option<&StaticDossier> {
         match &self.0 {
-            Source::Native(dossier) => Some(dossier),
+            Source::Native(dossiers) => dossiers.iter().find(|lane| lane.require_current().is_ok()),
             #[cfg(test)]
             Source::Fixture(_) => None,
         }
+    }
+
+    fn launch_dossier(&self, egress: BoundEgress) -> Result<&StaticDossier, NativeRefusal> {
+        let BoundEgress::Policy(mode) = egress else {
+            return self.dossier().ok_or(NativeRefusal::NetworkFenceUnverified);
+        };
+        let lane = match &self.0 {
+            Source::Native(dossiers) => dossiers.iter().find(|lane| lane.mode() == mode),
+            #[cfg(test)]
+            Source::Fixture(_) => None,
+        }
+        .ok_or(crate::vm::public_egress::EgressRefusal::ModeUnqualified)?;
+        lane.admits(mode)?;
+        Ok(lane)
     }
 
     pub(in crate::mcp::vm) fn runtime_current(
@@ -161,7 +175,7 @@ impl SelectedStatic {
                     held,
                     |_| {},
                     move |supervisor| {
-                        let machine = installed(supervisor)?;
+                        let machine = installed(supervisor, BoundEgress::Restricted)?;
                         let controller = &supervisor.controller;
                         let spec = BuildRequest {
                             principal: &principal,
@@ -247,13 +261,17 @@ impl SelectedStatic {
                     held,
                     |_| {},
                     move |supervisor| {
-                        installed(supervisor)?.copy(&supervisor.controller, &worker, slots, &golden)
+                        installed(supervisor, BoundEgress::Restricted)?.copy(
+                            &supervisor.controller,
+                            &worker,
+                            slots,
+                            &golden,
+                        )
                     },
                 );
                 Ok(receipt(reference.id, None))
             }
             Work::Start => {
-                let host = live()?;
                 let Some(row) = controller
                     .foreground_static_rows(principal, Some(id), None, 1)?
                     .pop()
@@ -281,9 +299,13 @@ impl SelectedStatic {
                 let Ok(egress) = supervisor.static_egress.bind(id, recipe.network()) else {
                     return refuse(Refusal::RecipeUnqualified.into());
                 };
-                if let BoundEgress::Policy(mode) = egress {
-                    dossier.admits(mode).map_err(unavailable)?;
+                let dossier = self.launch_dossier(egress).map_err(unavailable)?;
+                let (_, host) = StaticMachine {
+                    dossier,
+                    ..native()
                 }
+                .live()
+                .map_err(unavailable)?;
                 let (stop, stops) = mpsc::unbounded_channel();
                 let run = Arc::new(Run {
                     stop,
@@ -374,12 +396,13 @@ fn worker_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     Builder::new_current_thread().enable_all().build()
 }
 
-fn installed(supervisor: &Supervisor) -> anyhow::Result<StaticMachine<'_>> {
+fn installed(supervisor: &Supervisor, egress: BoundEgress) -> anyhow::Result<StaticMachine<'_>> {
     let unavailable = || anyhow::anyhow!("qualified static worker unavailable");
     let dossier = supervisor
         .static_selection()
-        .and_then(SelectedStatic::dossier)
-        .ok_or_else(unavailable)?;
+        .ok_or_else(unavailable)?
+        .launch_dossier(egress)
+        .map_err(|reason| anyhow::anyhow!(native_reason(reason)))?;
     let m4 = supervisor
         .selected_test
         .as_ref()
@@ -406,7 +429,7 @@ async fn run_static(
     (recipe, egress): (StaticRecipe, BoundEgress),
     worker: &PendingOperation,
 ) -> anyhow::Result<()> {
-    let machine = installed(supervisor)?;
+    let machine = installed(supervisor, egress)?;
     let controller = &supervisor.controller;
     let (workspace, pair, generation) = match machine.hold_static(principal, vm, recipe) {
         Ok(held) => held,

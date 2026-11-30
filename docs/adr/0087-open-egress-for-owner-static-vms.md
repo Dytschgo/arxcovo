@@ -130,10 +130,42 @@ PRs 2a and 2b can be built in parallel after PR 1. PR 3 and PR 4 can run in para
 
 **PR 2a layout (deviation).** The v2 backend ships as a separate full patch, `tools/qemu/arxcovo-public-egress-v2.patch`. It is not an edit of `arxcovo-public-egress.patch`. The new build is `11.1.3-arx-egress-3` and its receipt is `tools/qemu/public-egress-v2-receipt.json`. This keeps the E1a patch, its receipt and its pin byte-identical and rebuildable for v1 policies. The build script `tools/qemu/build-public-egress-v2.ps1` is checked in, and the receipt binds its hash. Its receipts carry no build root, job count or random test seed, so two clean builds reproduce them byte-for-byte. The open-mode interface check reads the Windows best route with no source address: under the strong host model a lookup from the enrolled source considers only the uplink's routes. Open-mode health also requires that unconstrained default route on the enrolled uplink and gateway.
 
+### PR 2b (as built)
+
+Open qualification uses the v2 receiver inventory, the v4 fixture binding and
+a separate open IPv4 seal row. The reviewed v2 network receipt names
+the mode, the enrolled host port (or null), the signed receiver witness and
+the exact directed broadcast observations. Public-only keeps the original
+inventory, fixture binding, signed messages, seal row and reviewed receipt.
+
+The open profile declares the complete downstream LAN inventory for the
+enrolled uplink, including LANs reached through the default gateway. Windows
+cannot enumerate the router's downstream subnets from its local route table.
+The held route watch checks every explicit routed uplink subnet against the
+inventory. Each declared directed broadcast requires an exact policy /32
+deny and a signed UDP zero-arrival observation with working receiver controls.
+The topology fingerprint includes the pinned inventory. The qualifier refuses
+an uncovered route, an unproved broadcast, or a change in the observed
+Windows topology. It does not discover routing changes behind the gateway.
+The reviewed inventory applies only to the enrolled routing domain.
+
+A policy with a host port must deliver a tagged TCP connection to a
+qualification-owned exclusive IPv4 loopback listener. The same port on the
+host uplink address requires zero arrivals. Open policies without a host port
+are qualified separately and omit those port-specific cases. Production still
+refuses the port-bearing policy with the PR 4 gate.
+
+Foreground can hold an additional, independently pinned Docker selection in
+`static_compose.additional_selection`. Both selections use the same guest
+recipe and TEST baseline, and the held policies must enforce distinct modes.
+The VM's bound mode determines its policy, binary and route watch. Static
+acceptance binds the selected mode's catalog evidence to the reviewed receipt.
+Live guest boots, egress and route drift are **unverified on real hardware**.
+
 **PR 3 (as built).**
 
 - **Recipe.** The Compose install writes `/etc/docker/daemon.json` as exactly `{"insecure-registries":["10.0.2.2/32"]}` plus a final LF, root-owned and mode 0644. The bytes are `arx_guest::docker_trial::DAEMON_JSON`, re-exported as `ubuntu_compose::DAEMON_JSON`. The guest's typed detached responder, which feeds `DockerTrialHealth` for both the Windows qualifier and the static template build, is the authority. It opens `/` as a held anchor with `O_DIRECTORY | O_NOFOLLOW`. It then opens `etc`, `docker` and `daemon.json` with `openat` relative to the previous held descriptor, without following links, so nothing is re-resolved by path. The anchor, `etc` and `docker` must each be a directory owned by UID 0 with no group or other write bit. On the held leaf descriptor it requires a regular file owned 0:0, mode exactly 0644 and exactly those 40 bytes. Its result is folded into `recipe_layout`, so the wire protocol is unchanged. Both live health paths, the Compose qualification and the static template build, use this typed responder. The shell assertion is retained in the recipe's detached script, and the receipt pins its bytes. In the current tree, no live path executes that script. The recipe ID stays `ubuntu-noble-amd64-compose-v1`. The recipe digest changes because the receipt hashes the install script and the detached check. Every enrolled Compose qualification and its signed-input review must be regenerated against the new digest. The synthetic installer fixture's `compose_closure` and review pins move with it.
-- **Release validation.** It runs at release enrollment (`compose_registry::admit`). The selected static path passes the host port of the dossier's held policy, and every other path passes none.
+- **Release validation.** It runs at release enrollment (`compose_registry::admit`). The selected static path passes the host port of the dossier's held policy for the release VM's bound mode, and every other path passes none. A missing policy for that mode is refused with `ModeUnqualified`.
   - A `10.0.2.2` image must name exactly that port, in canonical decimal, and the port must be enrollable. A missing, different, zero-padded or implicit port is refused (`HostPort`), and so is any `10.0.2.2` image when the policy enrolls no port. That covers every v1 `public_only` policy and the restricted Web network.
   - Images stay digest-pinned through the existing `is_image_ref` grammar. Tags, userinfo, IPv6 literals, schemes and uppercase are malformed.
   - Every other private or numeric registry host is refused (`Private`): single-label names, any host whose last label starts with a digit (all IPv4 spellings, such as `010.0.2.2` or `0x0a.0.2.2`), embedded dotted quads (such as `10.0.2.2.nip.io`), and the `localhost`, `local`, `internal`, `lan` and `arpa` suffixes.

@@ -3,6 +3,10 @@
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::selected_test::SelectedTest;
 use super::*;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+use crate::vm::public_egress::{
+    BoundEgress, EgressMode, EgressRefusal, EgressSelection, RecipeNetwork,
+};
 use crate::vm::qualification_record::{Hash, RecipeIdentity, VerifiedDockerEvidence};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -14,7 +18,7 @@ pub(super) struct SelectedStatic(Source);
 
 enum Source {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    Native(Arc<crate::vm::qualification::StaticDossier>),
+    Native(Arc<[crate::vm::qualification::StaticDossier]>),
     #[cfg(test)]
     Fixture(Box<FixtureStaticQualification>),
 }
@@ -25,14 +29,33 @@ impl SelectedStatic {
         custody: &crate::config::VmCustody,
         m4: &SelectedTest,
     ) -> Result<Self, NativeRefusal> {
-        let dossier = custody.select_static_dossier(Some(m4.native_source()))?;
-        Ok(Self(Source::Native(Arc::new(dossier))))
+        let dossiers = custody.select_static_dossier(Some(m4.native_source()))?;
+        let [first, rest @ ..] = dossiers.as_slice() else {
+            return Err(NativeRefusal::QualificationMissing);
+        };
+        if rest.iter().any(|lane| {
+            lane.mode() == first.mode() || lane.evidence.recipe() != first.evidence.recipe()
+        }) {
+            return Err(NativeRefusal::QualificationMissing);
+        }
+        Ok(Self(Source::Native(dossiers.into())))
     }
 
-    pub(super) fn refusal(&self, _supervisor: &Supervisor) -> Option<NativeRefusal> {
+    pub(super) fn refusal(&self, supervisor: &Supervisor) -> Option<NativeRefusal> {
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let _ = supervisor;
         match self.0 {
             #[cfg(all(windows, target_arch = "x86_64"))]
-            Source::Native(ref dossier) => Self::runtime_current(dossier, _supervisor).err(),
+            Source::Native(ref dossiers) => {
+                let mut refusal = NativeRefusal::QualificationMissing;
+                for lane in dossiers.iter() {
+                    match Self::runtime_current(lane, supervisor) {
+                        Ok(()) => return None,
+                        Err(reason) => refusal = reason,
+                    }
+                }
+                Some(refusal)
+            }
             #[cfg(test)]
             Source::Fixture(ref fixture) => (!fixture.network_live.load(Ordering::Acquire))
                 .then_some(NativeRefusal::NetworkFenceUnverified),
@@ -44,31 +67,42 @@ impl SelectedStatic {
         &self,
         store: &crate::store::vm::VmStore,
         backup_host: &mut compose_backup::BackupHost,
+        egress: &EgressSelection,
         profile: &mut TestVms,
         custody: &Arc<crate::config::VmCustody>,
     ) -> anyhow::Result<()> {
         #[cfg(not(test))]
-        let Source::Native(dossier) = &self.0;
+        let Source::Native(dossiers) = &self.0;
         #[cfg(test)]
-        let Source::Native(dossier) = &self.0 else {
+        let Source::Native(dossiers) = &self.0 else {
             unreachable!("native foreground selection required")
         };
-        let current = || {
-            dossier
-                .require_current()
-                .map_err(|reason| anyhow::anyhow!(native_reason(reason)))?;
-            custody.verify()
-        };
         // A retired selection still reports its refusal through the catalog.
-        if dossier.require_current().is_err() {
+        let any_current = || dossiers.iter().any(|lane| lane.require_current().is_ok());
+        if !any_current() {
             return Ok(());
         }
-        // A `10.0.2.2` image must name the held policy's host port (ADR 0087).
-        let host_port = dossier.host_port();
-        let releases = std::mem::take(&mut profile.compose_releases)
-            .into_iter()
-            .map(|release| release.enroll_for(host_port))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut release_modes = std::collections::HashSet::new();
+        let mut releases = Vec::new();
+        for release in std::mem::take(&mut profile.compose_releases) {
+            let policies = dossiers.iter().map(|lane| (lane.mode(), lane.host_port()));
+            let (enrolled, mode) = enroll_release(release, egress, policies)?;
+            release_modes.insert(mode);
+            releases.push(enrolled);
+        }
+        let current = || {
+            if release_modes.is_empty() {
+                anyhow::ensure!(any_current(), "selected static network retired");
+            }
+            for lane in dossiers
+                .iter()
+                .filter(|lane| release_modes.contains(&lane.mode()))
+            {
+                lane.require_current()
+                    .map_err(|reason| anyhow::anyhow!(native_reason(reason)))?;
+            }
+            custody.verify()
+        };
         let targets = profile.take_static_backup_targets();
         anyhow::ensure!(
             releases.iter().all(|release| release.secrets.is_empty()) || custody.has_compose_root(),
@@ -89,9 +123,11 @@ impl SelectedStatic {
         }
         if let Some(backup) = backup {
             let custody = custody.clone();
-            let dossier = dossier.clone();
+            let dossiers = dossiers.clone();
             backup_host.install_native(store, Arc::new(backup), move || {
-                dossier.require_current().ok()?;
+                if !dossiers.iter().any(|lane| lane.require_current().is_ok()) {
+                    return None;
+                }
                 custody.static_backup_capacity().ok()
             })?;
         }
@@ -102,7 +138,7 @@ impl SelectedStatic {
         // In production on other platforms the source is uninhabited.
         match self.0 {
             #[cfg(all(windows, target_arch = "x86_64"))]
-            Source::Native(ref dossier) => (&dossier.evidence, dossier.seal_sha256),
+            Source::Native(ref dossiers) => (&dossiers[0].evidence, dossiers[0].seal_sha256),
             #[cfg(test)]
             Source::Fixture(ref fixture) => (&fixture.evidence, fixture.seal_sha256),
         }
@@ -115,14 +151,43 @@ impl SelectedStatic {
     pub(super) fn catalog(&self) -> Value {
         let (evidence, digest) = self.evidence();
         let recipe = evidence.recipe().identity;
-        json!({
+        let catalog = json!({
             "sha256":hex::encode(digest),
             "compose_recipe":{
                 "recipe_id":hex::encode(recipe.recipe_id),
                 "recipe_sha256":hex::encode(recipe.recipe_sha256),
             },
             "live_available":true,
-        })
+        });
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        return self.network_catalog(catalog);
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        catalog
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn network_catalog(&self, mut catalog: Value) -> Value {
+        match &self.0 {
+            Source::Native(dossiers) => {
+                catalog["public_egress"] = dossiers[0].network_catalog();
+                catalog["egress_modes"] = dossiers
+                    .iter()
+                    .map(|lane| {
+                        (
+                            lane.mode().as_str().to_owned(),
+                            json!({
+                                "sha256": hex::encode(lane.seal_sha256),
+                                "public_egress": lane.network_catalog(),
+                            }),
+                        )
+                    })
+                    .collect::<serde_json::Map<_, _>>()
+                    .into();
+            }
+            #[cfg(test)]
+            Source::Fixture(_) => {}
+        }
+        catalog
     }
 
     #[cfg(test)]
@@ -153,6 +218,26 @@ impl SelectedStatic {
     }
 }
 
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn enroll_release(
+    release: compose::ReleaseInput,
+    egress: &EgressSelection,
+    policies: impl IntoIterator<Item = (EgressMode, Option<u16>)>,
+) -> anyhow::Result<(compose::Enrollment, EgressMode)> {
+    let refuse = |reason| anyhow::anyhow!("static Compose egress refused: {reason:?}");
+    let BoundEgress::Policy(mode) = egress
+        .bind(release.vm_id()?, RecipeNetwork::Policy)
+        .map_err(refuse)?
+    else {
+        return Err(refuse(EgressRefusal::RecipeEgress));
+    };
+    let (_, host_port) = policies
+        .into_iter()
+        .find(|(candidate, _)| *candidate == mode)
+        .ok_or_else(|| refuse(EgressRefusal::ModeUnqualified))?;
+    Ok((release.enroll_for(host_port)?, mode))
+}
+
 #[cfg(test)]
 pub(super) struct FixtureStaticQualification {
     network_live: AtomicBool,
@@ -177,4 +262,73 @@ impl FixtureStaticQualification {
             }),
         })))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn selected_release_uses_the_vm_modes_qualified_registry_port() {
+    use crate::vm::public_egress::{PublicEgressPolicy, production_policy};
+    use crate::vm::qualification_record::digest;
+
+    let bound: EgressSelection = serde_json::from_value(json!([
+        {"vm_id": "22".repeat(16), "mode": "public_only"}
+    ]))
+    .unwrap();
+    let policy = |body: &str| {
+        PublicEgressPolicy::parse(
+            format!(
+                "{body}fingerprint={}\n",
+                hex::encode(digest(body.as_bytes()))
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    };
+    let open = policy(concat!(
+        "version=2\nmode=open\ninterface_index=7\ninterface_luid=8\n",
+        "source=10.8.0.4\ngateway=10.8.0.1\nhost_port=5000\ndeny=10.8.0.4/32\n",
+    ));
+    let public_only = policy(concat!(
+        "version=1\ninterface_index=7\ninterface_luid=8\n",
+        "source=10.8.0.4\ngateway=10.8.0.1\ndeny=10.8.0.4/32\n",
+    ));
+    let policies = [&public_only, &open].map(|policy| (policy.mode(), policy.host_port()));
+    let release = |vm: &str, registry: &str| {
+        serde_json::from_value(json!({
+            "vm_id": vm.repeat(16), "release_id": "33".repeat(16),
+            "manifest": {
+                "schema": arx_guest::compose::MANIFEST_SCHEMA,
+                "project_id": "fixture", "volumes": [], "secrets": [],
+                "services": [{
+                    "name": "api",
+                    "image": format!("{registry}/app@sha256:{}", "ab".repeat(32)),
+                    "platform": arx_guest::compose::PLATFORM,
+                    "uid": 10001, "gid": 10001, "read_only_rootfs": true,
+                    "environment": [], "mounts": [], "secrets": [],
+                    "limits": {"cpu_millis": 500, "memory_mib": 512, "pids": 32}
+                }]
+            }
+        }))
+        .unwrap()
+    };
+
+    let (opened, mode) = enroll_release(release("11", "10.0.2.2:5000"), &bound, policies).unwrap();
+    assert_eq!(opened.target.vm, [0x11; 16]);
+    assert_eq!(mode, EgressMode::Open);
+    assert!(matches!(
+        enroll_release(release("22", "10.0.2.2:5000"), &bound, policies),
+        Err(error) if error.to_string().contains("HostPort")
+    ));
+    assert!(matches!(
+        enroll_release(release("11", "10.0.2.2:5001"), &bound, policies),
+        Err(error) if error.to_string().contains("HostPort")
+    ));
+    assert!(matches!(
+        enroll_release(release("11", "10.0.2.2:5000"), &bound, [policies[0]]),
+        Err(error) if error.to_string().contains("ModeUnqualified")
+    ));
+    assert_eq!(
+        production_policy(mode, &open),
+        Err(EgressRefusal::HostPortUnheld)
+    );
 }

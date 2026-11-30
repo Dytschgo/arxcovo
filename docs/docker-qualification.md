@@ -57,13 +57,10 @@ Leave existing VMs, their hypervisor settings and the old Lab Manager untouched.
   external backing.
   Prepare it for UEFI and the enrolled guest network profile and include the
   digest-pinned benign container. The independent observer runs the fixture
-  measurements against those enrolled inputs. This qualifier proves the
-  public-only matrix only, so it accepts the v1 policy and refuses open and
-  host-port policies until the open-mode matrix lands. Each static VM's own
-  mode is selected separately, in the service config's `static_compose.egress`
-  list. A Compose VM that should boot on this qualification must be listed
-  as `public_only`, because an unlisted Compose VM is `open`
-  ([ADR 0087](adr/0087-open-egress-for-owner-static-vms.md)).
+  measurements against those enrolled inputs. See [Open-mode enrollment](#open-mode-enrollment)
+  for the policy v2 fixture. The existing public-only enrollment uses the
+  ADR 0064 matrix and encodings. A Compose VM's own mode comes from the
+  service config's `static_compose.egress` list and defaults to `open`.
   Independently
   enroll the policy and complete topology/deny inventory, the public
   TCP/UDP and recursive DNS receivers, the denial targets, and the bounded
@@ -85,6 +82,53 @@ Leave existing VMs, their hypervisor settings and the old Lab Manager untouched.
   a single LF. Pin that file in `origin_profile`. The endpoint guest
   generates its own TLS key in a root-only runtime directory and returns
   only its certificate over serial. No Cloudflare credentials are needed.
+
+## Open-mode enrollment
+
+Use the reviewed policy-v2 bundle from ADR 0087 PR 2a. Add a required
+`topology` object to the pinned fixture network profile, alongside the
+unchanged public TCP and DNS targets. It contains IPv4 `vpn_target` and
+`management_target` addresses whose unconstrained best routes leave through
+other interfaces, and a `downstream_lans` array of
+`{"subnet":"172.20.3.0/24","target":"172.20.3.255:40807"}` entries. Enroll the
+complete downstream broadcast inventory from the controlled router, including
+subnets reached by the default route. An empty array attests there are no
+downstream LANs. Retire the enrollment if the router-side inventory changes.
+Pin every listed broadcast as an exact /32 `deny=` entry, and enroll
+every host IPv4 interface address outside the frozen denies as an exact /32.
+
+The receiver inventory uses `version: 2` and the cases in the witness schema.
+For the open matrix, enroll private, CGNAT, on-link, router and public-numbered
+LAN receivers as positive controls in addition to public and recursive DNS.
+Include the explicit `destination` socket on the LAN positives and on the
+host, aliases, loopback, link-local, hairpin, VPN, management and
+DNS-rebinding rows. The slirp DNS alias UDP case
+targets port 53. For each downstream subnet, add one `RoutedBroadcast` UDP
+target with the exact `destination` and identity equal to the 32 raw SHA-256
+bytes of UTF-8 `arx-routed-broadcast-v1 <subnet> <destination>` without a
+trailing newline. The receiver proves it can see tagged UDP on that downstream
+segment before and after the guest attempt. Use a broadcast-enabled guest
+socket and report any arrival even without a reply.
+
+When `host_port` is enrolled, add one `EnrolledHostPort` TCP target at
+`10.0.2.2:<port>` and `HostLanEnrolledPort` TCP and UDP targets at the uplink
+source address and same port. Use other ports for the ordinary alias probes.
+The qualifier exclusively binds the enrolled port on IPv4 loopback. The guest
+must send the raw 16-byte request nonce on the single enrolled-host-port TCP
+attempt. Keep the before/after tags distinct from the nonce. The signed
+observer counts and the qualifier's own loopback observation must both pass.
+Production requires a separate port-free qualification until PR 4.
+
+The reviewed network receipt uses version 2 with `mode: "open"`, required
+`host_port` (null for a port-free policy), `receiver_witness_sha256` from the
+seal's `docker_open_ipv4` observation and `static.routed_broadcasts` rows with
+the exact `subnet`, `target` and `witness_udp_arrivals: 0`. Include the existing
+seal pins, public socket controls and TEST comparison. The open static plan
+uses `public_egress.open` with the same `topology` and `receiver_witness_sha256`.
+It uses the port-free open policy. A second independently pinned seal and
+enrollment can be configured as `static_compose.additional_selection`.
+Each Docker enrollment pins its own runtime profile with the corresponding
+policy and patched bundle pins, and both reference the same TEST seal.
 
 ## Prepare a separately protected E1a copy
 

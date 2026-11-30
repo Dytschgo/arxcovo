@@ -131,6 +131,11 @@ pub(crate) struct Enrollment {
 }
 
 impl ReleaseInput {
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    pub(crate) fn vm_id(&self) -> Result<Id> {
+        opaque_id(&self.vm_id)
+    }
+
     /// Enroll a release for a VM whose policy enrolls no host port, so a
     /// `10.0.2.2` image reference is refused.
     pub(crate) fn enroll(self) -> Result<Enrollment> {
