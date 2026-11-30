@@ -460,9 +460,14 @@ async fn run_static(
     let boot = started.boot;
     let origin = started.origin;
     let route = machine.dossier.retirement();
+    // ADR 0087 PR 4a: a host-port boot also ends when its registry is lost.
+    let registry = (recipe == StaticRecipe::Compose)
+        .then(|| machine.dossier.registry_lost())
+        .flatten();
     let current = || {
         !supervisor.cancel.is_cancelled()
             && !route.is_cancelled()
+            && !registry.as_ref().is_some_and(Shutdown::is_cancelled)
             && machine.dossier.require_current().is_ok()
             && supervisor
                 .custody

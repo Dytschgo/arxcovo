@@ -1169,6 +1169,7 @@ fn admission_refuses_missing_or_mismatched_evidence_with_typed_reasons() {
         route: Some(&route),
         executable: Some(&executable),
         bound: Some(EgressMode::PublicOnly),
+        registry: None,
     };
 
     use EgressRefusal::*;
