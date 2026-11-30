@@ -29,7 +29,7 @@ impl SelectedStatic {
         custody: &crate::config::VmCustody,
         m4: &SelectedTest,
     ) -> Result<Self, NativeRefusal> {
-        let dossiers = custody.select_static_dossier(Some(m4.native_source()))?;
+        let mut dossiers = custody.select_static_dossier(Some(m4.native_source()))?;
         let [first, rest @ ..] = dossiers.as_slice() else {
             return Err(NativeRefusal::QualificationMissing);
         };
@@ -38,7 +38,40 @@ impl SelectedStatic {
         }) {
             return Err(NativeRefusal::QualificationMissing);
         }
+        Self::hold_registry(custody, &mut dossiers);
         Ok(Self(Source::Native(dossiers.into())))
+    }
+
+    /// ADR 0087 PR 4a: when a held policy enrolls a host port, hold arxd's
+    /// registry on that port from the enrolled content store for as long as
+    /// this selection lives, which outlasts every boot on it. Each host-port
+    /// lane gets the same registry, whose check compares the lane's port.
+    /// Without a configured store, or when the store or the exclusive bind
+    /// is refused, no registry is held and every host-port boot is refused
+    /// (`HostPortUnheld`). Lanes without a host port are unaffected.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn hold_registry(
+        custody: &crate::config::VmCustody,
+        dossiers: &mut [crate::vm::qualification::StaticDossier],
+    ) {
+        use crate::vm::host_registry::{HeldImages, HostRegistry};
+        use crate::vm::qualification::StaticDossier;
+        let Some(port) = dossiers.iter().find_map(StaticDossier::host_port) else {
+            return;
+        };
+        let Ok(Some(store)) = custody.static_registry_store() else {
+            return;
+        };
+        let Some(registry) = HeldImages::hold(&store)
+            .ok()
+            .and_then(|images| HostRegistry::bind(port, images).ok())
+        else {
+            return;
+        };
+        let registry = Arc::new(registry);
+        for lane in dossiers.iter_mut() {
+            lane.hold_registry(registry.clone());
+        }
     }
 
     pub(super) fn refusal(&self, supervisor: &Supervisor) -> Option<NativeRefusal> {
@@ -328,7 +361,7 @@ fn selected_release_uses_the_vm_modes_qualified_registry_port() {
         Err(error) if error.to_string().contains("ModeUnqualified")
     ));
     assert_eq!(
-        production_policy(mode, &open),
+        production_policy(mode, &open, None),
         Err(EgressRefusal::HostPortUnheld)
     );
 }
