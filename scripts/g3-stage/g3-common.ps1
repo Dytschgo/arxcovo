@@ -5,6 +5,9 @@ $G3Roles = @('trial','recipe','production')
 $G3Children = @('backings','private','release','inputs','scratch','test','docker','mailbox','backup','restore','secrets')
 $G3Cap = 289910292480L
 $G3Floor = 50GB
+$G3OwnerRamReserve = 16GB
+$G3DefaultFreeRamFloor = 24GB
+$G3OwnerWaiverReason = 'owner-approved-16-gib-reserve'
 $G3EvidenceNamePattern = '\Afull-test-[0-9]{8}-[0-9]{6}Z-[0-9a-f]{8}\z'
 
 function Get-G3Sha256([byte[]]$Bytes) {
@@ -61,14 +64,32 @@ function Get-G3Root([string]$Attempt) {
 function ConvertTo-G3Layout([byte[]]$Bytes, [string]$Attempt, [string]$Hash) {
     if ((Get-G3Sha256 $Bytes) -cne $Hash) { throw 'ERR_G3_LAYOUT_HASH' }
     $j = ConvertFrom-G3Json $Bytes
-    Assert-G3Keys $j @('version','attempt','owner_sid','release_commit','aggregate_backing_cap_bytes',
+    $keys = @('version','attempt','owner_sid','release_commit','aggregate_backing_cap_bytes',
         'drive_letters','external_reserve_bytes','adapter_guid','dns_witness_ipv4','test_inputs_sha256','scripts')
+    $hasOwnerWaiver = $j.Keys -ccontains 'owner_waiver'
+    if ($hasOwnerWaiver) { $keys += 'owner_waiver' }
+    Assert-G3Keys $j $keys
     if ($j.version -isnot [long] -or $j.version -ne 1 -or $j.attempt -cne $Attempt -or
         $j.owner_sid -isnot [string] -or $j.owner_sid -cnotmatch '^S-1-(5-21|12-1)(-[0-9]+){3,}$' -or
         $j.release_commit -isnot [string] -or $j.release_commit -cnotmatch '^[0-9a-f]{40}$' -or
         $j.aggregate_backing_cap_bytes -isnot [long] -or $j.aggregate_backing_cap_bytes -ne $G3Cap -or
         $j.external_reserve_bytes -isnot [long] -or $j.external_reserve_bytes -lt 1GB -or
         $j.external_reserve_bytes -gt ([long]::MaxValue - $G3Cap - $G3Floor)) { throw 'ERR_G3_LAYOUT_VALUE' }
+    $ownerWaiver = $null
+    $freeRamFloor = $G3DefaultFreeRamFloor
+    if ($hasOwnerWaiver) {
+        $waiver = $j.owner_waiver
+        Assert-G3Keys $waiver @('date','reason','free_ram_floor_bytes')
+        $date = [DateOnly]::MinValue
+        if ($waiver.date -isnot [string] -or -not [DateOnly]::TryParseExact($waiver.date,'yyyy-MM-dd',
+                [Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$date) -or
+            $waiver.reason -isnot [string] -or $waiver.reason -cne $G3OwnerWaiverReason -or
+            $waiver.free_ram_floor_bytes -isnot [long] -or $waiver.free_ram_floor_bytes -ne $G3OwnerRamReserve) {
+            throw 'ERR_G3_OWNER_WAIVER'
+        }
+        $ownerWaiver = $waiver
+        $freeRamFloor = $G3OwnerRamReserve
+    }
     $adapter = [guid]::Empty
     $ip = $null
     if ($j.adapter_guid -isnot [string] -or -not [guid]::TryParseExact($j.adapter_guid,'D',[ref]$adapter) -or
@@ -102,6 +123,7 @@ function ConvertTo-G3Layout([byte[]]$Bytes, [string]$Attempt, [string]$Hash) {
         Attempt = $Attempt; Root = $root; Hash = $Hash; OwnerSid = $j.owner_sid
         ReleaseCommit = $j.release_commit; Scripts = $j.scripts; InputsHash = $j.test_inputs_sha256
         Adapter = $adapter; Witness = $j.dns_witness_ipv4; ExternalBytes = $j.external_reserve_bytes
+        FreeRamFloorBytes = $freeRamFloor; OwnerWaiver = $ownerWaiver
         Volumes = @($specs)
     }
 }
@@ -120,7 +142,7 @@ function Set-G3Scratch([string]$Root) {
     $env:ARX_OBSERVER_ROOT = "$Root\observer"
 }
 
-function Get-G3Reserves([long]$ExternalBytes, [switch]$MeasureOnly) {
+function Get-G3Reserves($Layout, [long]$ExternalBytes = $Layout.ExternalBytes, [switch]$MeasureOnly) {
     $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 10
     $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 10
     $cpus = [Math]::Min([int]$cs.NumberOfLogicalProcessors,[Environment]::ProcessorCount)
@@ -131,15 +153,15 @@ function Get-G3Reserves([long]$ExternalBytes, [switch]$MeasureOnly) {
         free_commit_bytes = [long]$os.FreeVirtualMemory * 1KB
         logical_cpus = $cpus
         owner_cpu_reserve = [int][Math]::Ceiling($cpus / 2.0)
-        owner_ram_reserve_bytes = 16GB
+        owner_ram_reserve_bytes = $G3OwnerRamReserve
     }
-    if (-not $MeasureOnly) { Assert-G3Reserves $sample $ExternalBytes }
+    if (-not $MeasureOnly) { Assert-G3Reserves $sample $Layout $ExternalBytes }
     $sample
 }
 
-function Assert-G3Reserves($Sample, [long]$ExternalBytes) {
+function Assert-G3Reserves($Sample, $Layout, [long]$ExternalBytes = $Layout.ExternalBytes) {
     if ($Sample.c_free_bytes -le 20000000000L -or $Sample.d_free_bytes -lt ($G3Floor + $ExternalBytes) -or
-        $Sample.free_ram_bytes -lt 24GB -or $Sample.free_commit_bytes -lt 10GB -or
+        $Sample.free_ram_bytes -lt $Layout.FreeRamFloorBytes -or $Sample.free_commit_bytes -lt 10GB -or
         $Sample.logical_cpus -lt 4 -or $Sample.owner_cpu_reserve -lt [Math]::Ceiling($Sample.logical_cpus / 2.0)) {
         throw 'ERR_G3_RESERVES'
     }
@@ -324,6 +346,7 @@ function New-G3Receipt($Layout,$Reserve,[long[]]$Bytes,[string]$EnrollmentHash) 
         qualification_contract = 5; aggregate_backing_cap_bytes = $G3Cap
         backing_allocated_bytes = (Get-G3Allocation $Bytes)
         outer_free_floor_bytes = $G3Floor; external_reserve_bytes = $Layout.ExternalBytes
+        free_ram_floor_bytes = $Layout.FreeRamFloorBytes; owner_waiver = $Layout.OwnerWaiver
         reserves = $safeReserves; status = 'STAGED'; real_hardware_verified = $false
     }
 }

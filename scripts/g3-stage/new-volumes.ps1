@@ -24,7 +24,7 @@ $ownerOnly = @($ownerSid)
 $heldHandles = [Collections.Generic.List[IDisposable]]::new()
 
 if (-not (Test-G3Elevated) -or $Layout.OwnerSid -cne $ownerSid.Value) { throw 'ERR_G3_OWNER_TOKEN' }
-$null = Get-G3Reserves -ExternalBytes ($Layout.ExternalBytes + $DiskCapBytes)
+$null = Get-G3Reserves $Layout -ExternalBytes ($Layout.ExternalBytes + $DiskCapBytes)
 
 function Assert-PrivateSdNoUntrustedMutation(
     [byte[]]$SdBytes,
@@ -664,7 +664,7 @@ try {
         Assert-PreAllocCapBudget -PhaseLabel $spec.Name
         $out = New-G3FixedVhdxVolume -Spec $spec
         $volumes[$spec.Name] = $out
-        $null = Get-G3Reserves -ExternalBytes $Layout.ExternalBytes
+        $null = Get-G3Reserves $Layout
     }
 
     $measured = [ordered]@{}
