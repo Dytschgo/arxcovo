@@ -14758,8 +14758,9 @@ pub(crate) mod tests {
         assert_eq!(call(&a, tool, args).await["reason"], "busy");
 
         // Once release is proven the same generation returns to stopped.
+        // The admission fence clears only when the blocking sweep returns.
         h.fixture(|f| f.live.lock().unwrap().stuck.clear());
-        h.tick().await;
+        h.tick_and_wait().await;
         tokio::time::timeout(Duration::from_secs(2), async {
             while call(&a, "static_vm_get", get(&site_b)).await["state"] != "stopped" {
                 tokio::task::yield_now().await;

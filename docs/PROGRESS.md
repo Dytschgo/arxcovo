@@ -1,5 +1,32 @@
 # Arxcovo progress
 
+## Ratchet batch 3 (2026-11-30, coordinator Claude Opus 5.5 / high)
+
+*Snapshot as of main `726b6be9` (after #459).*
+
+**Merged since batch 2 (`1ace2f73`).**
+- **G2 service:** #458 (`40b7febf`, owner worker launcher and verified per-launch IPC, ADR 0086 PR 3) and #459 (`726b6be9`, owner execution routed through the verified worker, ADR 0086 PR 4).
+- **Docs:** #456 (`fa8fcd2f`, docs batch 2).
+
+**Gates.**
+- **G2 real service:** PRs 1–4 of 7 are merged, and PR 5 (VM, qualification and DPAPI through the worker) is building.
+  - #458 needed four review rounds. The first builder used all three fix attempts; the last review failed only because the kill-on-close test was masked by an explicit terminate. With oversight approval a fresh builder rewrote that test, which now fails with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` removed (the reviewer reproduced this), and the delta review passed.
+  - #459 binds each owner request to one verified worker generation, refuses in-flight work on any revocation, never queues and never falls back to SYSTEM. Production dispatch stays **disarmed** (`owner_dispatch_unverified`) until the installed session-0 to owner-session launch is proven on real hardware in PR 7. Dashboard execution answers `owner_dashboard_isolation_unverified` until dashboard session isolation is proven.
+  - Installed SCM, cross-session launch, UAC and Entra tokens and logged-off behaviour remain **unverified on real hardware**.
+- **G3:** egress PR 2a (#457) is paused on host memory, not code. The route-check and deterministic-receipt fixes are done locally, and the two reproducibility builds wait for the owner's 16 GiB RAM reserve to have headroom (available memory was 16.6 GB of 61.6 GB before any Arxcovo build). Its attempt counter stays at 1 of 3.
+
+**Flake sweep.**
+- Run 46298081115 on `7a885eb8` (after #455): A10 20/20, C13 20/20, C16 19/20. The one C16 failure (iteration 15) is the known setup `probe-receipt` signature from #445. #455 is confirmed.
+- The earlier sweep workflows also concluded `success` while A10 was failing, because the sweep reports samples instead of failing the job. Read the per-probe lines, not the job conclusion.
+
+**Corrections to batch 2.**
+- #449 added Calm Life checks to a file that has 23 `offline_restore` tests (5 of them Calm Life), not 22.
+- The C16 wording for run 46266773544 above now matches #451.
+
+**Process.**
+- The D: drop on 2026-11-29 came from the owner's Runtrace project, not Arxcovo; the owner is cleaning it up.
+- `__pycache__/` from the ratchet collectors is now ignored.
+
 ## Ratchet batch 2 (2026-11-29, coordinator Claude Opus 5.5 / high)
 
 *Snapshot as of main `1ace2f73` (after #454). Merges after that commit go in the next batch.*
@@ -32,7 +59,7 @@
 - **#439 macOS cache:** the window opened at its merge. Its first push restores a cold cache and does not count.
 
 **Flake sweep.**
-- Run 46266773544 exposed cross-iteration contamination (A10 role collisions, C16 TIME_WAIT on its fixed port).
+- Run 46266773544 exposed cross-iteration contamination (A10 role collisions; C16 failed with a hosted `OSError`, which a local run reproduced as a fixed-port `TIME_WAIT` bind failure).
 - After #451, run 46289071718 gave C13 20/20 and C16 20/20. A10 failed every repeat because drain confirmations from earlier runs piled up in the journal; #455 fixes that.
 - Run 46298081115 verifies #455.
 
