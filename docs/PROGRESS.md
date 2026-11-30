@@ -1,5 +1,26 @@
 # Arxcovo progress
 
+## Ratchet batch 4 (2026-11-30, coordinator Claude Opus 5.5 / high)
+
+*Snapshot as of main `23c3eb28` (after #465).*
+
+**Merged since batch 3 (`c56ac7b8`).**
+- **G2 service:** #464 (`9c207a8a`, VM, qualification and DPAPI through the verified worker, ADR 0086 PR 5) and #465 (`23c3eb28`, install and provisioning surfaces, ADR 0086 PR 6).
+- **Lane B:** #462 (`31b08127`, atomic custody release marker) and #463 (`c873b2db`, static VM recovery test waits for the sweep). Both were diagnosed first (`D:/Temp/arx-laneb-custody/diagnosis.md`) and are test-only.
+- **Lane B/C:** #461 (`1b5e37a4`, the 120 m3-containers harness unit tests now run in CI, about 0.3 s).
+
+**Gates.**
+- **G2 real service:** PRs 1–6 of 7 are merged. PR 7 is the owner-present smoke on this PC; its exact checks are in `docs/service-install.md`. Production dispatch stays disarmed (`owner_dispatch_unverified`), and dashboard owner operations stay behind `owner_dashboard_isolation_unverified`. Arming is a later reviewed change that needs the PR 7 live proof.
+  - #464 took five review rounds. The first builder (Opus) used its three attempts on cancellation and teardown races that each review found next to the last fix. With oversight approval a fresh Sol builder restructured the work around five written invariants (I1–I5 in ADR 0086): cancel is checked at one commit-to-send point, every VM release path feeds one drain latch, and the shutdown reader requires the outstanding Pong before any acknowledgement. The Opus invariant review passed, and a one-test fix passed a delta review.
+  - **Pending owner decision:** in this design the owner's VMs run inside the session worker, so signing out stops static VMs, including `arx-main-web`. Oversight chose to merge with this recorded as pending; it must be settled before PR 7 arms VM hosting.
+  - #465's first builder used its budget on a Unix compile error and four test paths mangled by interpreted escapes, which also hid about 1,070 Windows tests behind fail-fast. A fresh builder fixed both; Windows then ran 2,366 of 2,366 tests.
+  - Installed SCM, cross-session launch, UAC and Entra tokens, installed ACLs and logged-off behaviour remain **unverified on real hardware**.
+- **G3:** egress PR 2a (#457) is on its final attempt. The route-check finding is closed and two `-Jobs 1` builds matched byte-for-byte. The remaining blocker is an unchecked recipe sidecar in the receipt; the junction-before-create finding was triaged to ROADMAP as P3. Routed-LAN broadcast denial gates PR 2b qualification.
+
+**Host memory.** Available RAM has sat at 16–20 GB against the owner's 16 GiB reserve for most of the day, so builders and reviewers often ran only hosted CI. Only one memory-heavy local job runs at a time.
+
+**Corrections.** The experiment lines in the #462 and #463 PR bodies each said `flake_signatures_active` 3 → 2. Together they take it from 3 to 1 (C16's setup signature remains); the rows below record that.
+
 ## Ratchet batch 3 (2026-11-30, coordinator Claude Opus 5.5 / high)
 
 *Snapshot as of main `726b6be9` (after #459).*
