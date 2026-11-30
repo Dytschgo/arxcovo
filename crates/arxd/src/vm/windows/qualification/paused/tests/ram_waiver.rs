@@ -12,7 +12,7 @@ fn pinned_floor_is_used_for_the_full_test_network_envelope() {
         )
     };
     assert!(check(sample).is_err());
-    sample.ram_policy = ram_policy::TestRamPolicy::OwnerWaiver;
+    sample.ram_policy = ram_policy::tests::waived_policy(1, 2);
     assert_eq!(check(sample), Ok(()));
     sample.available_ram_bytes = RAM_RESERVE;
     assert_eq!(check(sample), Ok(()));

@@ -646,6 +646,10 @@ Live qualifier execution and route drift are **unverified on real hardware**.
    Docker host pins and owner reserves after the stock run.
 3. Invoke the exact pinned runner from the reviewed release with a fresh,
    existing empty evidence directory.
+   For the G3 RAM waiver, copy the layout's exact `owner_waiver` object into
+   the private Docker enrollment before reviewing its digest. Its UTC window
+   and fixed floor are specified in the [G3 run sheet](g3-staging-run-sheet.md#native-test-and-docker-ram-floor).
+   The qualifier records the floor and waiver in `claim.json`.
    Fill these three paths from the reviewed private enrollment and verified
    release. Keep them out of transcripts and shared logs.
 
@@ -661,7 +665,7 @@ Live qualifier execution and route drift are **unverified on real hardware**.
            throw 'Reviewed input pin mismatch'
        }
    }
-   & $qualifier --full-docker $enrollment $evidence
+   & $qualifier "--full-docker=$($enrollmentPin.ToLowerInvariant())" $enrollment $evidence
    $status = $LASTEXITCODE
    if ($status -ne 0) { throw "Docker qualification stopped with code $status" }
    $seal = Join-Path $evidence 'qualification.json'
