@@ -321,3 +321,60 @@ impl Drop for Attributes {
         unsafe { DeleteProcThreadAttributeList(self.pointer()) };
     }
 }
+
+/// One `GetExtendedTcpTable` listener snapshot (`TCP_TABLE_OWNER_PID_LISTENER`)
+/// for `family` (`AF_INET` 2 or `AF_INET6` 23), as rows of `row_words` 32-bit
+/// words without the leading count. Table churn between the sizing call and
+/// the read, an oversize table or a short read is an error, never a partial
+/// table.
+pub(crate) fn tcp_listener_table(family: u32, row_words: usize) -> io::Result<Vec<u32>> {
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    const OWNER_PID_LISTENER: i32 = 3;
+    let refused = || io::Error::new(io::ErrorKind::InvalidData, "listener table unavailable");
+    let mut bytes = 0;
+    // Call once for the size and refuse table churn, oversize or short reads.
+    let sizing = unsafe {
+        GetExtendedTcpTable(null_mut(), &raw mut bytes, 0, family, OWNER_PID_LISTENER, 0)
+    };
+    if sizing != ERROR_INSUFFICIENT_BUFFER || !(4..=1024 * 1024).contains(&bytes) {
+        return Err(refused());
+    }
+    let capacity = bytes as usize;
+    let mut data = vec![0u32; capacity.div_ceil(4)];
+    let result = unsafe {
+        GetExtendedTcpTable(
+            data.as_mut_ptr().cast(),
+            &raw mut bytes,
+            0,
+            family,
+            OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    let words = (data[0] as usize)
+        .checked_mul(row_words)
+        .ok_or_else(refused)?;
+    let needed = words
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(refused)?;
+    if result != 0 || bytes as usize > capacity || needed > bytes as usize {
+        return Err(refused());
+    }
+    data.truncate(words + 1);
+    data.remove(0);
+    Ok(data)
+}
+
+// Win32_NetworkManagement_IpHelper is outside the manifest fence.
+#[link(name = "iphlpapi")]
+unsafe extern "system" {
+    fn GetExtendedTcpTable(
+        table: *mut std::ffi::c_void,
+        size: *mut u32,
+        order: windows_sys::core::BOOL,
+        family: u32,
+        class: i32,
+        reserved: u32,
+    ) -> u32;
+}
