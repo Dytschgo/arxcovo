@@ -84,22 +84,19 @@ foreach ($dir in @($true, $false)) {
     Check (@(Get-E1aAclViolation $descriptor $owner).Count -eq 0) "exact reviewed DACL and owner, directory=$dir"
 }
 
-# Extract the real inline bootstrap. The harmless fixture runs without UAC.
+# Exercise the shared bootstrap using the protected bundle's real payload.
+. "$PSScriptRoot/elevation-bootstrap.ps1"
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     "$PSScriptRoot/launch-protected-bundle.ps1", [ref]$null, [ref]$null)
 $assignment = $ast.Find({
     param($n)
     $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$bootstrap'
 }, $true)
-$bootstrap = [scriptblock]::Create($assignment.Right.Extent.Text.Trim().Substring(1, $assignment.Right.Extent.Text.Trim().Length - 2))
-$reader = $bootstrap.Ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
-    $n.Name -ceq 'Read-BundleScript' }, $true)
-$pathCheck = $bootstrap.Ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
-    $n.Name -ceq 'Assert-BundleBootstrapPath' }, $true)
-. ([scriptblock]::Create($pathCheck.Extent.Text + [char]10 + $reader.Extent.Text))
-foreach ($name in @('Assert-BundleLaunchAcl', 'Assert-BundleLaunchNode', 'Assert-BundlePowerShellInstall',
-        'Assert-BundleStartupVariables', 'New-BundleChildArguments')) {
-    $definition = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
+$literal = $assignment.Right.Extent.Text.Trim()
+$bootstrap = [scriptblock]::Create($literal.Substring(1, $literal.Length - 2))
+$shared = [scriptblock]::Create($G3ElevationBootstrap.Replace('@PAYLOAD@', ''))
+foreach ($name in @('Assert-BundleBootstrapPath', 'Read-BundleScript')) {
+    $definition = $shared.Ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
 Assert-BundleLaunchAcl ([Security.AccessControl.RawSecurityDescriptor]::new('O:SYD:(A;;FA;;;BA)(A;;FRFX;;;BU)'))
