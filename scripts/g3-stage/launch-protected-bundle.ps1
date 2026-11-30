@@ -10,6 +10,8 @@ param(
     [Parameter(Mandatory)][string]$CommonSha256,
     [Parameter(Mandatory)][string]$NativeSha256,
     [Parameter(Mandatory)][string]$PreflightSha256,
+    [string]$ManifestSha256,
+    [switch]$Inspect,
     [switch]$Verify
 )
 
@@ -22,6 +24,12 @@ if ($PowerShellExe -cne [IO.Path]::Combine($PSHOME, 'pwsh.exe')) {
     throw 'Use the reviewed absolute executable of the current PowerShell installation'
 }
 if ($Attempt -cnotmatch '\A[0-9a-f]{16}\z' -or $Build -cnotin @('stock', 'v2')) { throw 'Invalid bundle selection' }
+if ($Inspect -and ($Verify -or $PSBoundParameters.ContainsKey('ManifestSha256'))) {
+    throw 'Inspect produces the source inventory for review'
+}
+if (-not $Inspect -and $ManifestSha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+    throw 'Expected the independently reviewed source manifest SHA-256'
+}
 foreach ($sha in @($InputSha256, $LayoutSha256, $EntrySha256, $CommonSha256, $NativeSha256, $PreflightSha256)) {
     if ($sha -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Expected a reviewed lowercase SHA-256 pin' }
 }
@@ -84,16 +92,17 @@ $pins = @{
     build = $Build
     inputHash = $InputSha256
     layoutHash = $LayoutSha256
-    verify = [bool]$Verify
+    manifestHash = $ManifestSha256
+    mode = if ($Inspect) { 'Inspect' } elseif ($Verify) { 'Verify' } else { 'Stage' }
 }
 $data = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($pins | ConvertTo-Json -Compress)))
 $command = "& {$bootstrap} ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$data')) | ConvertFrom-Json -AsHashtable)"
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
 $childArguments = @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
-if ($Verify) {
+if ($Inspect -or $Verify) {
     & $PowerShellExe @childArguments
-    if ($LASTEXITCODE -ne 0) { throw "Protected bundle verification exited $LASTEXITCODE" }
-    Write-Output 'Protected bundle bytes, ACLs and receipt verified at Medium'
+    if ($LASTEXITCODE -ne 0) { throw "Protected bundle $($pins.mode) exited $LASTEXITCODE" }
+    if ($Verify) { Write-Output 'Protected bundle bytes, ACLs and receipt verified at Medium' }
 } else {
     $launch = @{
         FilePath = $PowerShellExe

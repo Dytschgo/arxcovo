@@ -44,6 +44,21 @@ Refuses { Read-Plan ($stock.Replace('D:\\reviewed\\QEMU stock','D:\\ArxcovoG3Sto
 foreach ($bad in @('C:\foo','D:\QEMU\..\foo','D:\foo.','D:\foo ', 'D:\COM1 .txt','D:\foo:alternate','D:\<source>','\\host\share')) {
     Refuses { Assert-BundlePath $bad } 'ERR_BUNDLE_PATH' "unsafe path $bad"
 }
+Refuses { Assert-BundlePath 'D:\source,with-comma' } 'ERR_BUNDLE_PATH' 'bundle input roots keep the strict allowlist'
+$unsafeChildren = [ordered]@{
+    control = "bad$([char]0x7f)name"
+    stream = 'file.bin:stream'
+    separator = 'dir\file.bin'
+    slash = 'dir/file.bin'
+    dot = 'file.bin.'
+    space = 'file.bin '
+    device = 'CONOUT$.txt'
+    superscriptDevice = "LPT$([char]0xb9).txt"
+    wildcard = 'file?.bin'
+}
+foreach ($case in $unsafeChildren.Keys) {
+    Refuses { Assert-BundleChildName $unsafeChildren[$case] } 'ERR_BUNDLE_CHILD_NAME' "unsafe child name $case"
+}
 $sourceOffset = $stock.IndexOf('QEMU', [StringComparison]::Ordinal)
 $badUtf8 = [byte[]]([Text.Encoding]::UTF8.GetBytes($stock.Substring(0, $sourceOffset)) +
     @(0xC0, 0xAF) + [Text.Encoding]::UTF8.GetBytes($stock.Substring($sourceOffset)))
@@ -87,22 +102,52 @@ $pathCheck = $bootstrap.Ast.Find({ param($n) $n -is [Management.Automation.Langu
     $n.Name -ceq 'Assert-BundleBootstrapPath' }, $true)
 . ([scriptblock]::Create($pathCheck.Extent.Text + [char]10 + $reader.Extent.Text))
 
-# Only the privileged descriptor write and the injected outage are substituted.
-# Actual directories, file data, held handles, collision checks and receipt
-# publication run on isolated scratch at the caller's existing privilege.
-function New-BundleDirectory([string]$Path, $Acl) {
-    [ArxG3StorageNative]::CreateFreshDirectory($Path, (New-G3Acl -Directory).GetSecurityDescriptorBinaryForm())
+function Write-FixtureJson([string]$Path, $Value) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $Value -Depth 5 -Compress))
+    [IO.File]::WriteAllBytes($Path, $bytes)
+    Get-G3Sha256 $bytes
 }
-function New-BundleFile([string]$Path, $Acl) {
-    if ($Path.EndsWith('interrupted.bin')) { throw 'FIXTURE_INTERRUPTION' }
-    [IO.File]::Open($Path, 'CreateNew', 'Write', 'None')
-}
-function Get-BundleDescriptor($Node) {
-    if ($rejectCopiedAcl) {
-        return [Security.AccessControl.RawSecurityDescriptor]::new(
-            [ArxG3StorageNative]::QueryHeldSecurityDescriptor($Node.Handle), 0)
+
+function Test-BundleEntryFlow([string]$Root, [string]$Source) {
+    # The production caller derives this root from the attempt. Use scratch
+    # for the input files here and keep the actual stock destination absent.
+    $attempt = [Guid]::NewGuid().ToString('N').Substring(0, 16)
+    $destination = "D:\ArxcovoG3Stock-$attempt"
+    Assert-BundleAbsent $destination
+    $layoutPath = Join-Path $Root 'layout.json'
+    $layout = @{
+        version = 1; attempt = $attempt; owner_sid = $owner.Value
+        release_commit = 'a' * 40; aggregate_backing_cap_bytes = 289910292480L
+        external_reserve_bytes = 2GB; drive_letters = @{ trial = 'V'; recipe = 'W'; production = 'X' }
+        adapter_guid = '44000000-0000-4000-8000-000000000003'; dns_witness_ipv4 = '192.0.2.9'
+        test_inputs_sha256 = 'b' * 64; scripts = @{}
     }
-    [Security.AccessControl.RawSecurityDescriptor]::new((New-BundleAcl $true $owner).GetSecurityDescriptorBinaryForm(), 0)
+    foreach ($name in $G3ScriptNames) { $layout.scripts[$name] = 'c' * 64 }
+    $inputPath = Join-Path $Root 'bundle-stock.json'
+    $inputHash = Write-FixtureJson $inputPath @{ source = $Source; build = 'stock'; attempt = $attempt; parent = $null }
+    $pins = @{ mode = 'Inspect'; build = 'stock'; attempt = $attempt; inputHash = $inputHash
+        layoutHash = Write-FixtureJson $layoutPath $layout; manifestHash = '' }
+    $inventory = Invoke-BundleStage $pins $Root | ConvertFrom-Json -AsHashtable
+    Check ($inventory.sha256 -cmatch '\A[0-9a-f]{64}\z' -and
+        'sub\QEMU,tcx.bin' -cin $inventory.manifest.path -and
+        'sub\QEMU,cgthree.bin' -cin $inventory.manifest.path) 'Medium Inspect reads the pinned layout and both firmware files'
+    $pins.mode = 'Verify'
+    $pins.manifestHash = $inventory.sha256
+    [IO.File]::WriteAllText((Join-Path $Source 'sub\QEMU,tcx.bin'), 'changed source')
+    Refuses { Invoke-BundleStage $pins $Root } 'ERR_BUNDLE_SOURCE_HASH' 'Verify rejects changed source before opening the destination'
+    [IO.File]::WriteAllText((Join-Path $Source 'sub\QEMU,tcx.bin'), 'second bytes')
+    Refuses { Invoke-BundleStage $pins $Root } 'ERR_BUNDLE_CUSTODY' 'matching source pin reaches verification of the absent destination'
+    $pins.mode = 'Stage'
+    Refuses { Invoke-BundleStage $pins $Root } 'ERR_BUNDLE_TOKEN' 'Medium cannot enter the staging branch'
+    $pins.mode = 'Inspect'
+    $pins.inputHash = '0' * 64
+    Refuses { Invoke-BundleStage $pins $Root } 'ERR_BUNDLE_INPUT_HASH' 'main flow refuses a changed input pin'
+    $pins.layoutHash = '0' * 64
+    Refuses { Invoke-BundleStage $pins $Root } 'ERR_BUNDLE_LAYOUT' 'main flow refuses a changed layout pin'
+    $layout.owner_sid = 'S-1-5-21-42-431-157-1111'
+    $pins.layoutHash = Write-FixtureJson $layoutPath $layout
+    Refuses { Invoke-BundleStage $pins $Root } 'ERR_BUNDLE_OWNER' 'main flow refuses an enrolled SID mismatch'
+    Check (-not [IO.Directory]::Exists($destination) -and -not [IO.File]::Exists("$destination.receipt.json")) 'Medium main flow writes no destination or receipt'
 }
 
 $root = Join-Path ([IO.Path]::GetFullPath($ScratchRoot)) "bundle-fixture-$([guid]::NewGuid().ToString('N'))"
@@ -126,7 +171,39 @@ try {
     New-G3Directory $source
     [IO.File]::WriteAllText((Join-Path $source 'one.bin'), 'first bytes')
     New-G3Directory (Join-Path $source 'sub')
-    [IO.File]::WriteAllText((Join-Path $source 'sub\two.bin'), 'second bytes')
+    [IO.File]::WriteAllText((Join-Path $source 'sub\QEMU,tcx.bin'), 'second bytes')
+    [IO.File]::WriteAllText((Join-Path $source 'sub\QEMU,cgthree.bin'), 'third bytes')
+    if ($root.StartsWith('D:\', [StringComparison]::Ordinal) -and -not (Test-G3Elevated)) {
+        Test-BundleEntryFlow $root $source
+    } else { Write-Output 'SKIP G3 main entry flow requires fixed D: scratch and a Medium token' }
+
+    $aclProbe = Join-Path $root 'acl-probe'
+    New-BundleDirectory $aclProbe (New-G3Acl -Directory)
+    $probeFile = Join-Path $aclProbe 'file.bin'
+    $file = New-BundleFile $probeFile (New-G3Acl)
+    try { $file.WriteByte(42) } finally { $file.Dispose() }
+    foreach ($path in @($aclProbe, $probeFile)) {
+        $node = Hold-BundleNode $path $volume ($path -ceq $aclProbe) $held
+        $sd = Get-BundleDescriptor $node
+        Check ($sd.Owner -eq $owner -and ($sd.ControlFlags -band 'DiscretionaryAclProtected')) 'real create-with-descriptor and held readback with a Medium-compatible ACL'
+    }
+
+    # Substitute only the privileged owner of the output and inject one
+    # interruption. The copy, held handles and atomic receipt are real.
+    function New-BundleDirectory([string]$Path, $Acl) {
+        [ArxG3StorageNative]::CreateFreshDirectory($Path, (New-G3Acl -Directory).GetSecurityDescriptorBinaryForm())
+    }
+    function New-BundleFile([string]$Path, $Acl) {
+        if ($Path.EndsWith('interrupted.bin')) { throw 'FIXTURE_INTERRUPTION' }
+        [IO.File]::Open($Path, 'CreateNew', 'Write', 'None')
+    }
+    function Get-BundleDescriptor($Node) {
+        if ($rejectCopiedAcl) {
+            return [Security.AccessControl.RawSecurityDescriptor]::new(
+                [ArxG3StorageNative]::QueryHeldSecurityDescriptor($Node.Handle), 0)
+        }
+        [Security.AccessControl.RawSecurityDescriptor]::new((New-BundleAcl $true $owner).GetSecurityDescriptorBinaryForm(), 0)
+    }
     $null = New-Item -ItemType Junction -Path $junction -Target $source
     Refuses { Get-BundleTree $junction $volume $held } 'ERR_BUNDLE_CUSTODY' 'reparse source'
     Refuses { Get-BundleTree "$junction\sub" $volume $held } 'ERR_BUNDLE_CUSTODY' 'reparse ancestor'
@@ -135,7 +212,8 @@ try {
     $plan = @{ Source = $source; Copy = $copy; Receipt = "$copy.receipt.json" }
     $manifest = Get-BundleTree $source $volume $held
     Invoke-BundleCopy $plan $manifest $volume $held $owner ([ordered]@{ version = 1; manifest = $null })
-    Check ([IO.File]::Exists($plan.Receipt) -and $manifest.Count -eq 4) 'complete copy publishes a receipt'
+    Check ([IO.File]::Exists($plan.Receipt) -and $manifest.Count -eq 5 -and
+        [IO.File]::Exists("$copy\sub\QEMU,tcx.bin") -and [IO.File]::Exists("$copy\sub\QEMU,cgthree.bin")) 'complete copy includes both QEMU firmware names and publishes a receipt'
     $expected = Get-BundleReceiptBytes $manifest ([ordered]@{ version = 1; manifest = $null })
     Confirm-BundleCopy $plan $expected $volume $held $owner ([ordered]@{ version = 1; manifest = $null })
     Confirm-BundleReceipt $plan.Receipt $expected $volume $held $owner

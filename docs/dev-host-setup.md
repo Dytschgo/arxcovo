@@ -637,8 +637,13 @@ for the exact reviewed checkout bytes of `stage-protected-bundle.ps1`,
 PowerShell executable path before running the command. Keep the paths, pins,
 receipt contents and the generated invocation local.
 
-Use the independently reviewed values for the variables below. For each
-bundle, the agent starts the launch at Medium and the owner clicks Yes once.
+Use the independently reviewed values for the variables below. In each
+`-Inspect` run, the Medium child emits the held source inventory and its
+SHA-256 as local JSON. Compare that inventory with the applicable reviewed
+release receipt and record its approved digest as `$stockManifestSha256` or
+`$v2ManifestSha256`. Use those reviewed digests for `ManifestSha256`.
+Once each launch has been reviewed, the agent runs it at Medium and the
+owner clicks Yes once.
 
 ```powershell
 $bundleLaunch = @{
@@ -652,17 +657,26 @@ $bundleLaunch = @{
     NativeSha256    = $g3NativeSha256
     PreflightSha256 = $bundlePreflightSha256
 }
+.\scripts\g3-stage\launch-protected-bundle.ps1 @bundleLaunch -Inspect
+# After independent review of the stock source inventory:
+$bundleLaunch.ManifestSha256 = $stockManifestSha256
 .\scripts\g3-stage\launch-protected-bundle.ps1 @bundleLaunch
 .\scripts\g3-stage\launch-protected-bundle.ps1 @bundleLaunch -Verify
 
 $bundleLaunch.Build = 'v2'
 $bundleLaunch.InputSha256 = $v2InputSha256
+$bundleLaunch.Remove('ManifestSha256')
+.\scripts\g3-stage\launch-protected-bundle.ps1 @bundleLaunch -Inspect
+# After independent review of the v2 source inventory:
+$bundleLaunch.ManifestSha256 = $v2ManifestSha256
 .\scripts\g3-stage\launch-protected-bundle.ps1 @bundleLaunch
 .\scripts\g3-stage\launch-protected-bundle.ps1 @bundleLaunch -Verify
 ```
 
 The launcher starts the pinned entrypoint with `RunAs`, `-NoProfile` and
 `-NonInteractive`. The child checks the elevated split token and enrolled SID.
+It holds the source files against writers and verifies the reviewed source
+inventory digest before creating any destination.
 It stages stock at `D:\ArxcovoG3Stock-<attempt>` and v2 at
 `<parent>\11.1.3-arx-egress-3-qualification`. The v2 parent must have a
 protected DACL and Administrators or SYSTEM ownership, with at most
