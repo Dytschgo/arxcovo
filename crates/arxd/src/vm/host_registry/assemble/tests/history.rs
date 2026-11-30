@@ -82,15 +82,9 @@ fn missing_or_corrupt_history_fails_closed() {
     assert_eq!(unmarked.epoch, unmarked.newest_mtime);
     assert!(assemble(&stale, &fixture.out("unmarked")).is_ok());
 
-    let marker = store.join(format!(
-        "repositories/{REPOSITORY}/{}",
-        image.manifest.hex()
-    ));
-    put(
-        store,
-        &format!("repositories/{REPOSITORY}/{}", image.manifest.hex()),
-        b"x",
-    );
+    let marker_path = format!("repositories/{REPOSITORY}/{}", image.manifest.hex());
+    let marker = store.join(&marker_path);
+    put(store, &marker_path, b"x");
     assert_eq!(
         inventory(fixture.context.path(), store),
         Err(AssembleRefusal::Store),
