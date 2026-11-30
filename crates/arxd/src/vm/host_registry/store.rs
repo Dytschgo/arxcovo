@@ -131,6 +131,10 @@ impl Digest {
         Self(Sha256::digest(bytes).into())
     }
 
+    pub(super) fn of_hasher(hasher: Sha256) -> Self {
+        Self(hasher.finalize().into())
+    }
+
     pub(crate) fn hex(self) -> String {
         hex::encode(self.0)
     }

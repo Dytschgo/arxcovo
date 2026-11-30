@@ -109,7 +109,7 @@ pub(super) fn import_layout(
 
 /// Holds every directory of `store` from its drive root, never following a
 /// reparse point. The last handle is the store root.
-fn walk(store: &Path) -> Result<Vec<File>, StoreRefusal> {
+pub(super) fn walk(store: &Path) -> Result<Vec<File>, StoreRefusal> {
     let mut components = store.components();
     let letter = match components.next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {

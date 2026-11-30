@@ -380,22 +380,28 @@ the deterministic Calm Life assembler.
 PR 4b is the deterministic Calm Life assembler,
 `vm/host_registry/assemble.rs`. It builds the image without Docker and
 writes an OCI image layout that `arxd registry-import` accepts. Agents run
-it non-elevated. The [Calm Life image runbook](../static-vm-acceptance.md#build-and-import-the-calm-life-image)
+it non-elevated on the Windows VM host. Other platforms refuse it
+(`Unsupported`), as `registry-import` does. The
+[Calm Life image runbook](../static-vm-acceptance.md#build-and-import-the-calm-life-image)
 has the exact commands.
 
-- **Commands.** `arxd calm-life-image inventory --context DIR` prints the
-  context inventory digest and the newest selected mtime.
-  `arxd calm-life-image assemble --base DIR --base-manifest sha256:HEX
-  --context DIR --context-inventory sha256:HEX --epoch SECONDS --port PORT
-  --out DIR` writes the layout into a new directory. It prints the
-  manifest digest and the release reference
-  `10.0.2.2:<port>/calm-life@sha256:<manifest>`. Each command prints one
-  JSON line. Every flag is required exactly once, and numbers must be
-  canonical decimals.
+- **Commands.** Each command prints one JSON line. Every flag is required
+  exactly once, and numbers must be canonical decimals.
+  - `arxd calm-life-image inventory --context DIR --store DIR` prints the
+    context inventory digest, the newest selected mtime and the epoch the
+    store's history requires.
+  - `arxd calm-life-image assemble --base DIR --base-manifest sha256:HEX
+    --context DIR --context-inventory sha256:HEX --epoch SECONDS --port PORT
+    --store DIR --out DIR` writes the layout into a new directory. It
+    prints the manifest digest and the release reference
+    `10.0.2.2:<port>/calm-life@sha256:<manifest>`.
+
+  `--store` is the registry's content store, which both commands only
+  read.
 - **The image.** It is the Calm Life `Dockerfile` image:
   - the pinned `node:24-alpine` child manifest
-    (`sha256:d8d97e47…bd7c`), with its config and gzip layers copied
-    unchanged and verified against that manifest;
+    (`sha256:d8d97e47…bd7c`), with its config and layers copied unchanged
+    and verified against that manifest;
   - one uncompressed OCI layer with `/app` and `/data`:
     - `/app` holds `package.json`, `src/telemetry-catalog.ts`, `server/`
       without `*.test.*` names, and the prebuilt `dist/`;
@@ -407,26 +413,44 @@ has the exact commands.
     `HEALTHCHECK` and `CMD ["node","server/index.mjs"]` applied. The
     base `ENTRYPOINT` is kept.
 
-  The base must be one `linux/amd64` OCI image manifest with an OCI config,
-  plain OCI layers, matching diff IDs and no foreign `urls`. A Docker
-  media type, an index or another platform is refused (`BaseImage`).
-  A build must contain `server/index.mjs`, `dist/index.html`, `dist/sw.js`
-  and `dist/cinematics/intro.mp4` (`Context`). Empty directories are not
-  copied.
+  The manifest records the base digest, the epoch and the context
+  inventory digest as annotations. A build must contain `server/index.mjs`,
+  `dist/index.html`, `dist/sw.js` and `dist/cinematics/intro.mp4`
+  (`Context`). Empty directories are not copied.
+- **Base layers Docker can unpack.** The base must be one `linux/amd64` OCI
+  image manifest with an OCI config, matching DiffIDs and no foreign `urls`.
+  A Docker media type, an index or another platform is refused
+  (`BaseImage`).
+  - A layer must be plain tar or gzip. Its digest and size are verified
+    while it is copied.
+  - The SHA-256 of its uncompressed bytes must equal its DiffID (`Digest`).
+    Gzip is decoded in a bounded stream, as Docker's multistream reader
+    decodes it.
+  - A stream that does not decode, or bytes after the stream, refuse
+    (`BaseImage`). zstd cannot be verified here, so it is refused.
+  - Base whiteouts are standard OCI layer semantics, which Docker applies
+    to the unchanged base layers before the app layer. The app layer
+    contains no whiteouts (next item).
 - **Pins.** Every input is pinned by digest and checked:
   - the base manifest by its digest (`BasePin`), and the base config and
-    layers by the manifest's descriptors (`Digest`);
+    layers by the manifest's descriptors and DiffIDs (`Digest`);
   - the build context by its inventory digest (`ContextPin`). The
     inventory has one `<sha256 hex>  <path>` line per selected regular
     file, sorted by path bytes, in `sha256sum` format. Each file is hashed
     in the same pass that writes it into the layer, so the image holds
     exactly the bytes the pin covers;
   - the epoch, which is every entry's mtime and the config's `created`.
-
-  Calm Life's static server builds `ETag` and `Last-Modified` from file
-  size and mtime. A constant epoch could therefore make a new release
-  serve a stale same-size `sw.js` as not modified. The runbook pins the
-  newest selected mtime of the retained build, which `inventory` reports.
+- **Epoch history.** Calm Life's static server builds `ETag` and
+  `Last-Modified` from file size and mtime. Both commands therefore read
+  the store's `calm-life` manifests through held directories, taking each
+  one's recorded inventory and epoch:
+  - a build the store already holds must keep its recorded epoch, so a
+    rebuild reproduces its digest;
+  - a new build's epoch must be later than every imported one (`Epoch`).
+  A changed file of the same size can never keep an earlier validator.
+  `inventory` reports the required epoch: the recorded one, or the later of
+  the build's newest mtime and one past the newest imported epoch. An
+  unreadable or malformed history refuses (`Store`).
 - **Determinism.** The output is a function of those pins alone:
   - layer entries are sorted by path components, parents first;
   - every entry has fixed modes, numeric owners, empty user and group
@@ -438,31 +462,70 @@ has the exact commands.
 
   The registry port enters only the printed reference, never the image
   bytes.
-- **Fail closed.**
-  - The context is walked without following links. A link, junction,
-    reparse point, special file, non-UTF-8 name, control character or
-    backslash in a name, or a relative path is refused (`Path`). So is a
-    name that does not fit the ustar name and prefix fields.
-  - A file that changes size while it is read is refused (`Changed`).
-  - Sizes are checked against the #474 store limits before anything large
-    is written: 4 GiB per blob, 16 GiB per image and 128 layers. The
-    context is limited to 65,536 files and 32 levels (`Bounds`). The port
-    must be enrollable and the epoch must fit a ustar mtime (`Argument`).
-  - The output must not exist yet (`Output`). A refused assembly removes
-    the directory it created.
-  - The finished layout is read back through the import's own reader, and
-    the reference must pass the PR 3 release guard for the given port.
-- **Tests.** Portable tests cover:
+- **Held reads.** Inputs are read only through held directories, the PR 4a
+  custody pattern:
+  - every directory from the drive root to the context, base and store is
+    held by a handle that never shares delete, so none can be renamed,
+    replaced or redirected while it is held;
+  - every child directory and file is opened relative to its held parent
+    with `OBJ_DONT_REPARSE`, and each handle is checked not to be a reparse
+    point;
+  - a held directory is listed through its path only after the path
+    reopens to the held directory's identity;
+  - files are held read-only without write or delete sharing.
+
+  A link, junction or reparse point anywhere, a special file, a non-UTF-8
+  name, a control character or backslash, a relative path, or a name that
+  does not fit the ustar name and prefix fields is refused (`Path`). So is
+  an OCI whiteout name (a `.wh.` component), which Docker would read as a
+  deletion marker. A file that changes size while it is read is refused
+  (`Changed`).
+- **Held output and cleanup.** The output directory must be new and empty
+  (`Output`). It is created under its held parent chain and held with its
+  `blobs/sha256` without delete sharing, so it cannot be renamed or
+  replaced during the run. Every file is created under a new name through a
+  handle with delete access and no sharing. The layer is staged and renamed
+  within the held directory without replacement. A refused assembly
+  disposes of exactly the files it created, through those handles. It
+  deletes no directory and no entry that anything else put there. Layout
+  files carry the hidden attribute, like the store's.
+- **Bounds before writing.** Digests have a fixed length, so the generated
+  config and manifest are sized with placeholder digests before anything
+  is written. The exact image size is then checked against the #474 store
+  limits: 4 GiB per blob, 16 GiB per image, 4 MiB per manifest and 128
+  layers. The context is limited to 65,536 files and 32 levels, and each
+  base layer to 16 GiB uncompressed (`Bounds`). The port must be enrollable
+  and the epoch must fit a ustar mtime (`Argument`). The finished manifest
+  passes the import's own validation, and the reference must pass the PR 3
+  release guard for the given port.
+- **Tests.** The held backend runs on the Windows VM host. A portable path
+  backend with the same interface runs the determinism tests on Linux and
+  macOS, where the commands refuse. The tests cover:
   - two assemblies into fresh directories compared byte for byte, also
     from a copied context with every mtime moved and from another port;
-  - a golden manifest digest that every CI platform must reproduce;
+  - a golden manifest digest that every CI platform must reproduce. The
+    fixture base is a real gzip layer with its true DiffID;
   - the config and layer against the Dockerfile, read with an
     independent ustar parser;
-  - every pin mismatch, tampered, truncated or missing base blobs, foreign
-    bases, and refusals leaving no output;
-  - links (a Unix symlink, a Windows junction), control characters,
-    unrepresentable names, incomplete builds, arguments, the scaled-down
-    store limits and an existing output;
+  - every pin mismatch, tampered, truncated or missing base blobs, and
+    refusals leaving none of their files;
+  - bases Docker cannot unpack: a wrong gzip or plain DiffID, bytes that
+    are not gzip, trailing bytes, zstd, Docker media, an index, other
+    platforms and foreign `urls`;
+  - whiteout names, unsafe names, unrepresentable names and incomplete
+    builds;
+  - links inside the context and at an ancestor of the context and the
+    base. On Windows, renaming a held context directory during the
+    assembly fails;
+  - cleanup that keeps foreign files added to the output during a refused
+    run and keeps its directories. On Windows, renaming the held output
+    during the run fails;
+  - the exact size bound one byte under the image size, which only the
+    generated JSON exceeds, and the scaled-down blob and file limits;
+  - the epoch history: a rebuild keeps its recorded epoch, a moved or
+    stale epoch refuses, a same-size changed `sw.js` gets a later mtime,
+    and a malformed history refuses;
+  - the runbook's download verification and import check;
   - the real `registry-import` on the Windows VM host. Elsewhere, where
     import is refused, the same store tree is written after the import
     reader accepted the layout. Then the registry endpoint, bound to
@@ -477,19 +540,23 @@ has the exact commands.
   a concurrent test's connection left in `TIME_WAIT`, which
   `SO_EXCLUSIVEADDRUSE` refuses.
 - **Real inputs (local evidence, not a promoted release).** The PR's
-  builder ran the binary twice on this PC against the real pinned base
-  and a `dist/` built from the verified bundle (`faa8538d`, lockfile
-  `322c12ec…78e7`). Both runs produced byte-identical layouts:
-  - manifest `sha256:991bd1bcfc8d74b42422aed6e5238ecc8e0f4777eca07a4c4fcb33a1a4306f94`;
-  - 141,559,797 image bytes;
+  builder ran the binary twice on this PC against the real pinned base,
+  with an empty scratch store. It used a `dist/` built from the verified
+  bundle (`faa8538d`, lockfile `322c12ec…78e7`). Both runs produced
+  byte-identical layouts:
+  - manifest `sha256:ee2fd775a0fcd4f63bdeb58f9f76b754a1f486c9fc447bfe3e6fd5d6aeb3e352`;
+  - 141,559,913 image bytes;
   - context inventory `sha256:2c0a1613…9902`, 145 files.
 
-  The real `registry-import` accepted the layout into a scratch store,
-  twice, idempotently. That build is not the promoted G3 release. A
-  verbatim run of the runbook commands, with a second `dist/` build of
-  the same commit, also passed. That build's inventory differed, as the
-  image delivery memo predicts for the mtime-based service worker cache
-  name. A release therefore pins its one retained build.
+  The real base's gzip DiffIDs verified. The real `registry-import`
+  accepted the layout into the scratch store. After that, `inventory`
+  required the recorded epoch, a moved epoch was refused, and the recorded
+  epoch reproduced the same manifest. A verbatim run of the runbook
+  commands, including the verified base download, also passed. That run's
+  second `dist/` build of the same commit had a different inventory, as
+  the image delivery memo predicts for the mtime-based service worker
+  cache name. A release therefore pins its one retained build. None of
+  these builds is the promoted G3 release.
 - An actual guest pull of the assembled image through slirp is
   **unverified on real hardware**.
 

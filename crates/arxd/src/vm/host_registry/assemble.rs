@@ -4,8 +4,9 @@
 //! OCI image layout that `arxd registry-import` accepts. The image is the one
 //! the Calm Life `Dockerfile` describes:
 //!
-//! - the pinned `node:24-alpine` base, by manifest digest, with its config
-//!   and layers verified against that manifest;
+//! - the pinned `node:24-alpine` base, by manifest digest. Its config and
+//!   layers are verified against that manifest, and every layer's `DiffID` is
+//!   verified over its uncompressed bytes;
 //! - one uncompressed layer holding `/app` (`package.json`,
 //!   `src/telemetry-catalog.ts`, `server/` without `*.test.*` names, and the
 //!   prebuilt `dist/`), owned by root, and `/data` owned by `node`
@@ -26,34 +27,40 @@
 //! `<sha256 hex>  <path>\n` line per selected regular file, sorted by path
 //! bytes, as `sha256sum` prints it. Each file is hashed in the same pass
 //! that writes it into the layer, so the bytes in the image are exactly the
-//! bytes the pin covers. Any mismatch refuses, and a refused assembly
-//! removes the output directory it created.
+//! bytes the pin covers. The manifest records the inventory digest.
 //!
 //! **Epoch.** Calm Life's static server derives `ETag` and `Last-Modified`
-//! from file size and mtime. The epoch is therefore a per-build pin, not a
-//! constant: two releases with one epoch could serve a stale `sw.js` as not
-//! modified. The runbook pins the newest mtime of the retained build, which
-//! `inventory` reports.
+//! from file size and mtime. The epoch is checked against the Calm Life
+//! history in the registry store: a build already imported keeps its
+//! recorded epoch, and a new build needs an epoch later than every imported
+//! one, so a changed file never keeps an earlier validator.
 //!
-//! **Bounds.** Sizes are checked against the #474 store limits before
-//! anything large is written, and the finished layout is read back through
-//! the same reader `registry-import` uses.
+//! **Custody.** Inputs are read and the output is written through held
+//! directories ([`held`]). A refused assembly disposes of exactly the files
+//! it created, through their own handles, and deletes nothing else.
+//!
+//! **Bounds.** The exact image size, including the generated config and
+//! manifest, is checked against the #474 store limits before the output
+//! exists.
+
+mod held;
 
 use super::super::{
     compose_registry,
     public_egress::{HOST_ALIAS, host_port_enrollable},
 };
 use super::store::{
-    self, CONFIG_MEDIA, Digest, LAYER_MEDIA, MANIFEST_MEDIA, MAX_BLOB, MAX_IMAGE, MAX_LAYERS,
-    MAX_LAYOUT_FILE, MAX_MANIFEST, StoreRefusal,
+    self, CONFIG_MEDIA, Digest, LAYER_MEDIA, Limits, MANIFEST_MEDIA, MAX_BLOB, MAX_IMAGE,
+    MAX_LAYERS, MAX_LAYOUT_FILE, MAX_MANIFEST, StoreRefusal,
 };
+use held::{Created, HeldDir, Kind};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    fs::{self, File},
+    fs::File,
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
@@ -63,6 +70,10 @@ pub(crate) const REPOSITORY: &str = "calm-life";
 /// The uncompressed OCI layer: byte-for-byte reproducible without a
 /// compressor, and the transfer is host loopback only.
 const APP_LAYER_MEDIA: &str = LAYER_MEDIA[0];
+/// The manifest annotation that records the context inventory digest.
+pub(super) const INVENTORY_ANNOTATION: &str = "org.arxcovo.calm-life.context-inventory";
+const CREATED_ANNOTATION: &str = "org.opencontainers.image.created";
+const BASE_ANNOTATION: &str = "org.opencontainers.image.base.digest";
 
 /// The Dockerfile's single-file `COPY` sources, relative to the context.
 const FILES: [&str; 2] = ["package.json", "src/telemetry-catalog.ts"];
@@ -77,6 +88,9 @@ const REQUIRED: [&str; 4] = [
     "dist/sw.js",
     "dist/cinematics/intro.mp4",
 ];
+/// The OCI whiteout prefix: layer application treats such names as
+/// deletion markers, so a context file may not carry it.
+const WHITEOUT: &str = ".wh.";
 
 /// `ENV` from the Dockerfile, applied in order over the base environment.
 const ENV: [(&str, &str); 6] = [
@@ -95,36 +109,48 @@ const NODE_ID: u32 = 1000;
 
 /// At most this many selected files.
 const MAX_FILES: usize = 65_536;
+/// At most this many entries in one context directory.
+const MAX_ENTRIES: usize = 65_536;
 /// At most this many path components below the context root.
 const MAX_DEPTH: usize = 32;
 /// The largest mtime the 11 octal digits of a ustar header encode.
 const MAX_EPOCH: u64 = 0o77_777_777_777;
+/// At most this many uncompressed bytes per base layer.
+const MAX_UNCOMPRESSED: u64 = MAX_IMAGE;
 
-/// A typed refusal. A refused assembly leaves no output directory behind.
+/// A typed refusal. A refused assembly leaves none of its files behind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AssembleRefusal {
     /// The pinned base manifest is missing or does not hash to its pin.
     BasePin,
     /// The base is not one `linux/amd64` OCI image manifest with an OCI
-    /// config and plain OCI layers.
+    /// config and plain or gzip OCI layers that decode to its `DiffID`s'
+    /// format.
     BaseImage,
-    /// A base config or layer does not match its descriptor.
+    /// A base config or layer does not match its descriptor or `DiffID`.
     Digest,
     /// The context inventory does not hash to its pin.
     ContextPin,
     /// A required Calm Life input is missing.
     Context,
-    /// A link, reparse point or special file, a name that is unsafe or
-    /// does not fit a ustar header, or a relative or linked path.
+    /// A link, reparse point or special file, a name that is unsafe, a
+    /// whiteout or does not fit a ustar header, or a relative or linked
+    /// path.
     Path,
-    /// A context file changed size while it was read.
+    /// A context file changed while it was read.
     Changed,
     /// A count, depth or size bound, including the #474 store limits.
     Bounds,
     /// The epoch or the host port is outside its range.
     Argument,
+    /// The epoch does not follow the store's Calm Life history.
+    Epoch,
+    /// The registry store's Calm Life history is unreadable or malformed.
+    Store,
     /// The output directory exists or cannot be created.
     Output,
+    /// The commands run only on the Windows VM host.
+    Unsupported,
     /// The filesystem refused an operation.
     Io,
 }
@@ -180,6 +206,9 @@ pub(super) struct Inputs {
     /// The enrolled host registry port. It enters only the reference, never
     /// the image bytes.
     pub(super) port: u16,
+    /// The registry's content store, whose Calm Life history the epoch must
+    /// follow. It is only read.
+    pub(super) store: PathBuf,
 }
 
 /// One assembled image.
@@ -199,24 +228,27 @@ pub(super) struct ContextInventory {
     pub(super) digest: Digest,
     pub(super) files: usize,
     pub(super) bytes: u64,
-    /// The newest selected file's mtime in whole seconds, the epoch the
-    /// runbook pins for this build.
+    /// The newest selected file's mtime in whole seconds.
     pub(super) newest_mtime: u64,
+    /// The epoch this build must use: its recorded epoch when the store
+    /// already holds it, otherwise the later of `newest_mtime` and one past
+    /// the newest imported epoch.
+    pub(super) epoch: u64,
 }
 
-/// One selected regular file of the context.
-struct ContextFile {
-    /// Context-relative, `/`-separated.
-    relative: String,
-    path: PathBuf,
-    size: u64,
-    mtime: u64,
+/// A point at which the tests observe an assembly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Stage {
+    /// Every input is held and the context has been listed.
+    Scanned,
+    /// The base and app layers are written, before the pins are compared.
+    Written,
 }
 
-/// `arxd calm-life-image inventory --context DIR` and
+/// `arxd calm-life-image inventory --context DIR --store DIR` and
 /// `arxd calm-life-image assemble --base DIR --base-manifest sha256:HEX
 /// --context DIR --context-inventory sha256:HEX --epoch SECONDS --port PORT
-/// --out DIR`. Each prints one JSON line.
+/// --store DIR --out DIR`. Each prints one JSON line.
 #[must_use]
 pub fn calm_life_image_cli(args: &[OsString]) -> i32 {
     let result = match args.split_first() {
@@ -227,9 +259,10 @@ pub fn calm_life_image_cli(args: &[OsString]) -> i32 {
     match result {
         None => {
             eprintln!(
-                "usage: arxd calm-life-image inventory --context DIR\n       \
+                "usage: arxd calm-life-image inventory --context DIR --store DIR\n       \
                  arxd calm-life-image assemble --base DIR --base-manifest sha256:HEX \
-                 --context DIR --context-inventory sha256:HEX --epoch SECONDS --port PORT --out DIR"
+                 --context DIR --context-inventory sha256:HEX --epoch SECONDS --port PORT \
+                 --store DIR --out DIR"
             );
             2
         }
@@ -263,16 +296,30 @@ fn flags<'a, const N: usize>(args: &'a [OsString], names: [&str; N]) -> Option<[
     Some(out)
 }
 
+/// The commands write only on the Windows VM host.
+fn supported() -> Result<(), AssembleRefusal> {
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        Ok(())
+    } else {
+        Err(AssembleRefusal::Unsupported)
+    }
+}
+
 fn inventory_cli(args: &[OsString]) -> Option<Result<Value, AssembleRefusal>> {
-    let [context] = flags(args, ["--context"])?;
-    Some(inventory(Path::new(context)).map(|inventory| {
-        json!({
-            "context_inventory": inventory.digest.to_string(),
-            "files": inventory.files,
-            "bytes": inventory.bytes,
-            "newest_mtime": inventory.newest_mtime,
-        })
-    }))
+    let [context, store] = flags(args, ["--context", "--store"])?;
+    Some(
+        supported()
+            .and_then(|()| inventory(Path::new(context), Path::new(store)))
+            .map(|inventory| {
+                json!({
+                    "context_inventory": inventory.digest.to_string(),
+                    "files": inventory.files,
+                    "bytes": inventory.bytes,
+                    "newest_mtime": inventory.newest_mtime,
+                    "epoch": inventory.epoch,
+                })
+            }),
+    )
 }
 
 /// A canonical decimal: digits only, without a leading zero.
@@ -292,6 +339,7 @@ fn assemble_cli(args: &[OsString]) -> Option<Result<Value, AssembleRefusal>> {
         context_inventory,
         epoch,
         port,
+        store,
         out,
     ] = flags(
         args,
@@ -302,6 +350,7 @@ fn assemble_cli(args: &[OsString]) -> Option<Result<Value, AssembleRefusal>> {
             "--context-inventory",
             "--epoch",
             "--port",
+            "--store",
             "--out",
         ],
     )?;
@@ -312,141 +361,153 @@ fn assemble_cli(args: &[OsString]) -> Option<Result<Value, AssembleRefusal>> {
         context_inventory: context_inventory.to_str().and_then(Digest::parse)?,
         epoch: decimal(epoch)?,
         port: decimal(port)?,
+        store: PathBuf::from(store),
     };
     let out = Path::new(out);
-    Some(assemble(&inputs, out).map(|image| {
-        json!({
-            "layout": out.display().to_string(),
-            "repository": REPOSITORY,
-            "manifest": image.manifest.to_string(),
-            "layer": image.layer.to_string(),
-            "reference": image.reference,
-            "context_inventory": inputs.context_inventory.to_string(),
-            "bytes": image.bytes,
-        })
-    }))
+    Some(
+        supported()
+            .and_then(|()| assemble(&inputs, out))
+            .map(|image| {
+                json!({
+                    "layout": out.display().to_string(),
+                    "repository": REPOSITORY,
+                    "manifest": image.manifest.to_string(),
+                    "layer": image.layer.to_string(),
+                    "reference": image.reference,
+                    "context_inventory": inputs.context_inventory.to_string(),
+                    "epoch": inputs.epoch,
+                    "bytes": image.bytes,
+                })
+            }),
+    )
 }
 
-/// The inventory of the Calm Life inputs under `context`.
-pub(super) fn inventory(context: &Path) -> Result<ContextInventory, AssembleRefusal> {
-    let files = scan(context, Caps::STORE)?;
+/// The inventory of the Calm Life inputs under `context`, and the epoch the
+/// store's history requires for it.
+pub(super) fn inventory(context: &Path, store: &Path) -> Result<ContextInventory, AssembleRefusal> {
+    let history = History::read(store)?;
+    let context = Context::scan(context, Caps::STORE)?;
     let mut lines = Vec::new();
     let mut bytes = 0_u64;
-    for file in &files {
+    for file in &context.files {
         let mut hasher = Sha256::new();
-        copy_exact(file, &mut io::sink(), &mut hasher)?;
+        context.copy(file, &mut io::sink(), &mut hasher)?;
         line(&mut lines, &hex::encode(hasher.finalize()), &file.relative);
         bytes = bytes
             .checked_add(file.size)
             .ok_or(AssembleRefusal::Bounds)?;
     }
+    let digest = Digest::of(&lines);
+    let newest_mtime = context
+        .files
+        .iter()
+        .map(|file| file.mtime)
+        .max()
+        .unwrap_or(0);
     Ok(ContextInventory {
-        digest: Digest::of(&lines),
-        files: files.len(),
+        digest,
+        files: context.files.len(),
         bytes,
-        newest_mtime: files.iter().map(|file| file.mtime).max().unwrap_or(0),
+        newest_mtime,
+        epoch: history.epoch_for(digest, newest_mtime),
     })
 }
 
 /// Assembles the image into the new directory `out`.
 pub(super) fn assemble(inputs: &Inputs, out: &Path) -> Result<Assembled, AssembleRefusal> {
-    assemble_with(inputs, out, Caps::STORE)
+    assemble_with(inputs, out, Caps::STORE, &mut |_, _| {})
 }
 
-pub(super) fn assemble_with(
-    inputs: &Inputs,
-    out: &Path,
-    caps: Caps,
-) -> Result<Assembled, AssembleRefusal> {
-    if !host_port_enrollable(inputs.port) || !(1..=MAX_EPOCH).contains(&inputs.epoch) {
-        return Err(AssembleRefusal::Argument);
-    }
-    let created = i64::try_from(inputs.epoch)
+fn created_text(epoch: u64) -> Result<String, AssembleRefusal> {
+    i64::try_from(epoch)
         .ok()
         .and_then(|epoch| time::OffsetDateTime::from_unix_timestamp(epoch).ok())
         .and_then(|time| {
             time.format(&time::format_description::well_known::Rfc3339)
                 .ok()
         })
-        .ok_or(AssembleRefusal::Argument)?;
+        .ok_or(AssembleRefusal::Argument)
+}
+
+pub(super) fn assemble_with(
+    inputs: &Inputs,
+    out: &Path,
+    caps: Caps,
+    probe: &mut dyn FnMut(Stage, &Path),
+) -> Result<Assembled, AssembleRefusal> {
+    if !host_port_enrollable(inputs.port) || !(1..=MAX_EPOCH).contains(&inputs.epoch) {
+        return Err(AssembleRefusal::Argument);
+    }
+    let created = created_text(inputs.epoch)?;
+    History::read(&inputs.store)?.admit(inputs.context_inventory, inputs.epoch)?;
     let base = Base::read(&inputs.base, inputs.base_manifest)?;
-    let files = scan(&inputs.context, caps)?;
-    let entries = entries(&files);
-    let layer_size = layer_size(&entries, &files)?;
+    let context = Context::scan(&inputs.context, caps)?;
+    probe(Stage::Scanned, &inputs.context);
+    let entries = entries(&context.files);
+    let layer_size = layer_size(&entries, &context.files)?;
+
+    // The exact image size before anything is written: digests have a fixed
+    // length, so placeholders give the generated JSON its final size.
+    let placeholder = Digest::of(b"");
+    let plan = Image {
+        base: &base,
+        base_manifest: inputs.base_manifest,
+        inventory: inputs.context_inventory,
+        created: &created,
+    };
+    let config_size = plan.config(placeholder)?.len() as u64;
+    let manifest_size = plan
+        .manifest(placeholder, config_size, placeholder, layer_size)?
+        .len() as u64;
     let base_bytes = base
         .layers
         .iter()
         .try_fold(0_u64, |total, layer| total.checked_add(layer.size))
         .ok_or(AssembleRefusal::Bounds)?;
+    let bytes = [base_bytes, layer_size, config_size, manifest_size]
+        .into_iter()
+        .try_fold(0_u64, u64::checked_add)
+        .ok_or(AssembleRefusal::Bounds)?;
     if base.layers.len() + 1 > MAX_LAYERS
         || layer_size > caps.blob
-        || base_bytes
-            .checked_add(layer_size)
-            .is_none_or(|total| total > caps.image)
+        || config_size > caps.blob
+        || manifest_size > MAX_MANIFEST
+        || bytes > caps.image
     {
         return Err(AssembleRefusal::Bounds);
     }
 
-    let output = Output::create(out)?;
-    let blobs = output.blobs();
-    for layer in &base.layers {
-        let source = base.blob(layer.digest)?;
-        let mut sink = BufWriter::new(new_file(&blobs.join(layer.digest.hex()))?);
-        store::copy_verified(source, &mut sink, layer.digest, layer.size)?;
-        sink.into_inner()
-            .map_err(|_| AssembleRefusal::Io)?
-            .sync_all()?;
+    let mut output = Output::create(out)?;
+    for (layer, diff_id) in base.layers.iter().zip(&base.diff_ids) {
+        let created = output.blobs.create_file(&layer.digest.hex())?;
+        base.copy_layer(layer, *diff_id, created.file())?;
+        output.created.push(created);
     }
-
-    let (layer, inventory) = write_layer(&blobs, &entries, &files, inputs.epoch, layer_size)?;
+    let (layer, inventory) =
+        write_layer(&mut output, &context, &entries, inputs.epoch, layer_size)?;
+    probe(Stage::Written, out);
     if inventory != inputs.context_inventory {
         return Err(AssembleRefusal::ContextPin);
     }
-    let config = base.config(layer, &created)?;
-    let config_digest = write_blob(&blobs, &config)?;
-    let mut layers: Vec<Value> = base
-        .layers
-        .iter()
-        .map(|layer| descriptor(layer.media, layer.digest, layer.size))
-        .collect();
-    layers.push(descriptor(APP_LAYER_MEDIA, layer, layer_size));
-    let manifest = canonical(&json!({
-        "schemaVersion": 2,
-        "mediaType": MANIFEST_MEDIA,
-        "config": descriptor(CONFIG_MEDIA, config_digest, config.len() as u64),
-        "layers": layers,
-        "annotations": {
-            "org.opencontainers.image.base.digest": inputs.base_manifest.to_string(),
-            "org.opencontainers.image.created": created,
-        },
-    }))?;
-    let bytes = [
-        config.len() as u64,
-        manifest.len() as u64,
-        base_bytes,
-        layer_size,
-    ]
-    .into_iter()
-    .try_fold(0_u64, u64::checked_add)
-    .filter(|total| *total <= caps.image)
-    .ok_or(AssembleRefusal::Bounds)?;
-    if manifest.len() as u64 > MAX_MANIFEST {
-        return Err(AssembleRefusal::Bounds);
+    let config = plan.config(layer)?;
+    let config_digest = Digest::of(&config);
+    let manifest = plan.manifest(config_digest, config_size, layer, layer_size)?;
+    if config.len() as u64 != config_size || manifest.len() as u64 != manifest_size {
+        return Err(AssembleRefusal::Io);
     }
-    let manifest_digest = write_blob(&blobs, &manifest)?;
+    // The manifest passes the import's own validation and limits.
+    store::manifest_blobs(&manifest)?;
+    let manifest_digest = Digest::of(&manifest);
     let index = canonical(&json!({
         "schemaVersion": 2,
         "mediaType": "application/vnd.oci.image.index.v1+json",
-        "manifests": [descriptor(MANIFEST_MEDIA, manifest_digest, manifest.len() as u64)],
+        "manifests": [descriptor(MANIFEST_MEDIA, manifest_digest, manifest_size)],
     }))?;
-    write_new(&out.join("index.json"), &index)?;
-    write_new(
-        &out.join("oci-layout"),
-        br#"{"imageLayoutVersion":"1.0.0"}"#,
-    )?;
+    output.write(true, &config_digest.hex(), &config)?;
+    output.write(true, &manifest_digest.hex(), &manifest)?;
+    output.write(false, "index.json", &index)?;
+    output.write(false, "oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#)?;
 
-    // Read the layout back through the import's own reader and limits.
-    store::SourceImage::read(out, manifest_digest)?;
     let reference = format!(
         "{HOST_ALIAS}:{}/{REPOSITORY}@{manifest_digest}",
         inputs.port
@@ -474,6 +535,135 @@ fn line(lines: &mut Vec<u8>, hex: &str, relative: &str) {
     lines.push(b'\n');
 }
 
+/// Reads at most `limit` bytes of a held file, requiring exactly `size`
+/// when given.
+fn read_held(mut file: File, limit: u64, size: Option<u64>) -> Result<Vec<u8>, AssembleRefusal> {
+    let mut bytes = Vec::new();
+    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(AssembleRefusal::Bounds);
+    }
+    if size.is_some_and(|size| size != bytes.len() as u64) {
+        return Err(AssembleRefusal::Digest);
+    }
+    Ok(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Store history
+// ---------------------------------------------------------------------------
+
+/// The Calm Life images already in the registry store: each one's recorded
+/// context inventory, when it has one, and its epoch.
+#[derive(Debug, Default)]
+pub(super) struct History {
+    images: Vec<(Option<Digest>, u64)>,
+}
+
+impl History {
+    /// Reads the store's `calm-life` manifests through held directories.
+    pub(super) fn read(store: &Path) -> Result<Self, AssembleRefusal> {
+        let refused = |_| AssembleRefusal::Store;
+        let root = HeldDir::open(store).map_err(refused)?;
+        let mut history = Self::default();
+        let Some(images) = root
+            .child("repositories")
+            .and_then(|repositories| match repositories {
+                Some(repositories) => repositories.child(REPOSITORY),
+                None => Ok(None),
+            })
+            .map_err(refused)?
+        else {
+            return Ok(history);
+        };
+        let blobs = root
+            .child("blobs")
+            .and_then(|blobs| blobs.map_or(Ok(None), |blobs| blobs.child("sha256")))
+            .map_err(refused)?;
+        for (name, kind) in images.entries(Limits::STORE.images).map_err(refused)? {
+            let manifest = Digest::from_hex(&name)
+                .filter(|_| kind == Kind::File)
+                .ok_or(AssembleRefusal::Store)?;
+            let file = blobs
+                .as_ref()
+                .ok_or(AssembleRefusal::Store)?
+                .file(&manifest.hex())
+                .map_err(refused)?
+                .ok_or(AssembleRefusal::Store)?;
+            let bytes = read_held(file, MAX_MANIFEST, None).map_err(refused)?;
+            if Digest::of(&bytes) != manifest {
+                return Err(AssembleRefusal::Store);
+            }
+            history.images.push(Self::recorded(&bytes)?);
+        }
+        Ok(history)
+    }
+
+    /// The inventory and epoch a manifest records.
+    fn recorded(manifest: &[u8]) -> Result<(Option<Digest>, u64), AssembleRefusal> {
+        #[derive(Deserialize)]
+        struct Annotated {
+            #[serde(default)]
+            annotations: BTreeMap<String, String>,
+        }
+        let annotated: Annotated =
+            serde_json::from_slice(manifest).map_err(|_| AssembleRefusal::Store)?;
+        let epoch = annotated
+            .annotations
+            .get(CREATED_ANNOTATION)
+            .and_then(|text| {
+                time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+            .and_then(|time| u64::try_from(time.unix_timestamp()).ok())
+            .ok_or(AssembleRefusal::Store)?;
+        let inventory = match annotated.annotations.get(INVENTORY_ANNOTATION) {
+            None => None,
+            Some(text) => Some(Digest::parse(text).ok_or(AssembleRefusal::Store)?),
+        };
+        Ok((inventory, epoch))
+    }
+
+    fn newest(&self) -> u64 {
+        self.images
+            .iter()
+            .map(|(_, epoch)| *epoch)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn recorded_epoch(&self, inventory: Digest) -> Option<u64> {
+        self.images
+            .iter()
+            .find(|(recorded, _)| *recorded == Some(inventory))
+            .map(|(_, epoch)| *epoch)
+    }
+
+    /// The epoch a build with `inventory` must use.
+    fn epoch_for(&self, inventory: Digest, newest_mtime: u64) -> u64 {
+        self.recorded_epoch(inventory)
+            .unwrap_or_else(|| newest_mtime.max(self.newest().saturating_add(1)))
+    }
+
+    /// A build already imported keeps its recorded epoch; a new build's
+    /// epoch must be later than every imported one.
+    pub(super) fn admit(&self, inventory: Digest, epoch: u64) -> Result<(), AssembleRefusal> {
+        let valid = match self.recorded_epoch(inventory) {
+            Some(recorded) => self
+                .images
+                .iter()
+                .filter(|(other, _)| *other == Some(inventory))
+                .all(|(_, other)| *other == epoch && recorded == epoch),
+            None => epoch > self.newest(),
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(AssembleRefusal::Epoch)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Base image
 // ---------------------------------------------------------------------------
@@ -485,8 +675,9 @@ struct BaseLayer {
 }
 
 struct Base {
-    blobs: PathBuf,
+    blobs: HeldDir,
     config: Map<String, Value>,
+    diff_ids: Vec<Digest>,
     layers: Vec<BaseLayer>,
 }
 
@@ -501,21 +692,45 @@ struct LayerMedia {
     layers: Vec<MediaOnly>,
 }
 
-impl Base {
-    /// Reads the base manifest by its pin and its config, and checks that
-    /// every layer is present at its descriptor size. Layer bytes are
-    /// verified while they are copied.
-    fn read(base: &Path, pin: Digest) -> Result<Self, AssembleRefusal> {
-        crate::config::checked_path(base).map_err(|_| AssembleRefusal::Path)?;
-        store::real_directory(base)?;
-        store::real_directory(&base.join("blobs"))?;
-        let blobs = base.join("blobs").join("sha256");
-        store::real_directory(&blobs)?;
-        let manifest_path = blobs.join(pin.hex());
-        if !exists(&manifest_path)? {
-            return Err(AssembleRefusal::BasePin);
+/// A reader that copies, hashes and counts every byte it passes on, and
+/// refuses to read past `limit`.
+struct Tee<'a> {
+    source: File,
+    sink: BufWriter<&'a File>,
+    hasher: Sha256,
+    read: u64,
+    limit: u64,
+    overrun: bool,
+}
+
+impl Read for Tee<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.source.read(buffer)?;
+        self.read += read as u64;
+        if self.read > self.limit {
+            self.overrun = true;
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        let manifest = store::read_bounded(&manifest_path, MAX_MANIFEST, None)?;
+        self.hasher.update(&buffer[..read]);
+        self.sink.write_all(&buffer[..read])?;
+        Ok(read)
+    }
+}
+
+impl Base {
+    /// Reads the base manifest by its pin and its config through the held
+    /// base directory, and checks that every layer is present at its
+    /// descriptor size. Layer bytes and `DiffID`s are verified while they are
+    /// copied.
+    fn read(base: &Path, pin: Digest) -> Result<Self, AssembleRefusal> {
+        let root = HeldDir::open(base)?;
+        let blobs = root
+            .child("blobs")?
+            .ok_or(AssembleRefusal::BasePin)?
+            .child("sha256")?
+            .ok_or(AssembleRefusal::BasePin)?;
+        let manifest = blobs.file(&pin.hex())?.ok_or(AssembleRefusal::BasePin)?;
+        let manifest = read_held(manifest, MAX_MANIFEST, None)?;
         if Digest::of(&manifest) != pin {
             return Err(AssembleRefusal::BasePin);
         }
@@ -526,49 +741,160 @@ impl Base {
         if config_size > MAX_LAYOUT_FILE {
             return Err(AssembleRefusal::Bounds);
         }
-        let config_path = blobs.join(config_digest.hex());
-        if !exists(&config_path)? {
-            return Err(AssembleRefusal::Digest);
-        }
-        let config = store::read_bounded(&config_path, MAX_LAYOUT_FILE, Some(config_size))?;
+        let config = blobs
+            .file(&config_digest.hex())?
+            .ok_or(AssembleRefusal::Digest)?;
+        let config = read_held(config, MAX_LAYOUT_FILE, Some(config_size))?;
         if Digest::of(&config) != config_digest {
             return Err(AssembleRefusal::Digest);
         }
         let mut layers = Vec::with_capacity(media.layers.len());
         for (&(digest, size), layer) in contents[1..].iter().zip(&media.layers) {
-            let media = LAYER_MEDIA
-                .into_iter()
+            // Plain and gzip layers are verified against their DiffIDs here.
+            // A zstd layer cannot be, so it is refused.
+            let media = LAYER_MEDIA[..2]
+                .iter()
+                .copied()
                 .find(|known| *known == layer.media_type)
                 .ok_or(AssembleRefusal::BaseImage)?;
+            let present = blobs.file(&digest.hex())?.ok_or(AssembleRefusal::Digest)?;
+            if present.metadata()?.len() != size {
+                return Err(AssembleRefusal::Digest);
+            }
             layers.push(BaseLayer {
                 media,
                 digest,
                 size,
             });
         }
-        let config = base_config(&config, layers.len())?;
-        let base = Self {
+        let (config, diff_ids) = base_config(&config, layers.len())?;
+        Ok(Self {
             blobs,
             config,
+            diff_ids,
             layers,
+        })
+    }
+
+    /// Copies one base layer into `sink`, verifying its digest and size and
+    /// the SHA-256 of its uncompressed bytes against its `DiffID`.
+    fn copy_layer(
+        &self,
+        layer: &BaseLayer,
+        diff_id: Digest,
+        sink: &File,
+    ) -> Result<(), AssembleRefusal> {
+        let source = self
+            .blobs
+            .file(&layer.digest.hex())?
+            .ok_or(AssembleRefusal::Digest)?;
+        let mut tee = Tee {
+            source,
+            sink: BufWriter::new(sink),
+            hasher: Sha256::new(),
+            read: 0,
+            limit: layer.size,
+            overrun: false,
         };
-        for layer in &base.layers {
-            let path = base.blobs.join(layer.digest.hex());
-            if !exists(&path)? || store::held_file(&path)?.metadata()?.len() != layer.size {
-                return Err(AssembleRefusal::Digest);
-            }
+        // The whole compressed stream is always copied and hashed, so a
+        // layer that does not match its descriptor is a digest refusal even
+        // when it also fails to decode.
+        let decoded = if layer.media == LAYER_MEDIA[0] {
+            Ok(None)
+        } else {
+            let mut hasher = Sha256::new();
+            let mut decoder = flate2::read::MultiGzDecoder::new(&mut tee);
+            let mut buffer = vec![0_u8; 256 << 10];
+            let mut total = 0_u64;
+            let stream = loop {
+                match decoder.read(&mut buffer) {
+                    Ok(0) => break Ok(Some(Digest::of_hasher(hasher))),
+                    Ok(read) => {
+                        total += read as u64;
+                        if total > MAX_UNCOMPRESSED {
+                            break Err(AssembleRefusal::Bounds);
+                        }
+                        hasher.update(&buffer[..read]);
+                    }
+                    Err(_) => break Err(AssembleRefusal::BaseImage),
+                }
+            };
+            drop(decoder);
+            stream
+        };
+        // Bytes after the stream belong to no stream.
+        let trailing = io::copy(&mut tee, &mut io::sink()).map_err(|_| AssembleRefusal::Digest)?;
+        if tee.overrun {
+            return Err(AssembleRefusal::Digest);
         }
-        Ok(base)
+        let Tee {
+            sink, hasher, read, ..
+        } = tee;
+        sink.into_inner()
+            .map_err(|_| AssembleRefusal::Io)?
+            .sync_all()?;
+        let digest = Digest::of_hasher(hasher);
+        if read != layer.size || digest != layer.digest {
+            return Err(AssembleRefusal::Digest);
+        }
+        let uncompressed = decoded?;
+        if uncompressed.is_some() && trailing != 0 {
+            return Err(AssembleRefusal::BaseImage);
+        }
+        if uncompressed.unwrap_or(digest) != diff_id {
+            return Err(AssembleRefusal::Digest);
+        }
+        Ok(())
     }
+}
 
-    fn blob(&self, digest: Digest) -> Result<File, AssembleRefusal> {
-        Ok(store::held_file(&self.blobs.join(digest.hex()))?)
+/// The base config must be a `linux/amd64` image config with one `DiffID` per
+/// layer.
+fn base_config(
+    bytes: &[u8],
+    layers: usize,
+) -> Result<(Map<String, Value>, Vec<Digest>), AssembleRefusal> {
+    let Ok(Value::Object(config)) = serde_json::from_slice(bytes) else {
+        return Err(AssembleRefusal::BaseImage);
+    };
+    let text = |key: &str| config.get(key).and_then(Value::as_str);
+    let diff_ids = config
+        .get("rootfs")
+        .filter(|rootfs| rootfs.get("type").and_then(Value::as_str) == Some("layers"))
+        .and_then(|rootfs| rootfs.get("diff_ids"))
+        .and_then(Value::as_array)
+        .and_then(|ids| {
+            ids.iter()
+                .map(|id| id.as_str().and_then(Digest::parse))
+                .collect::<Option<Vec<_>>>()
+        })
+        .filter(|ids| ids.len() == layers);
+    match diff_ids {
+        Some(diff_ids)
+            if text("architecture") == Some("amd64")
+                && text("os") == Some("linux")
+                && config.get("variant").is_none() =>
+        {
+            Ok((config, diff_ids))
+        }
+        _ => Err(AssembleRefusal::BaseImage),
     }
+}
 
-    /// The image config: the base config with the Dockerfile applied and
-    /// the app layer appended.
-    fn config(&self, layer: Digest, created: &str) -> Result<Vec<u8>, AssembleRefusal> {
-        let mut config = self.config.clone();
+/// The generated config and manifest of one image.
+struct Image<'a> {
+    base: &'a Base,
+    base_manifest: Digest,
+    inventory: Digest,
+    created: &'a str,
+}
+
+impl Image<'_> {
+    /// The base config with the Dockerfile applied and the app layer
+    /// appended.
+    fn config(&self, layer: Digest) -> Result<Vec<u8>, AssembleRefusal> {
+        let created = self.created;
+        let mut config = self.base.config.clone();
         config.insert("created".into(), created.into());
         let runtime = config
             .entry("config")
@@ -635,33 +961,32 @@ impl Base {
         }
         canonical(&Value::Object(config))
     }
-}
 
-/// The base config must be a `linux/amd64` image config whose diff IDs
-/// match its layers.
-fn base_config(bytes: &[u8], layers: usize) -> Result<Map<String, Value>, AssembleRefusal> {
-    let Ok(Value::Object(config)) = serde_json::from_slice(bytes) else {
-        return Err(AssembleRefusal::BaseImage);
-    };
-    let text = |key: &str| config.get(key).and_then(Value::as_str);
-    let diff_ids = config
-        .get("rootfs")
-        .filter(|rootfs| rootfs.get("type").and_then(Value::as_str) == Some("layers"))
-        .and_then(|rootfs| rootfs.get("diff_ids"))
-        .and_then(Value::as_array);
-    let valid = text("architecture") == Some("amd64")
-        && text("os") == Some("linux")
-        && config.get("variant").is_none()
-        && diff_ids.is_some_and(|ids| {
-            ids.len() == layers
-                && ids
-                    .iter()
-                    .all(|id| id.as_str().and_then(Digest::parse).is_some())
-        });
-    if valid {
-        Ok(config)
-    } else {
-        Err(AssembleRefusal::BaseImage)
+    fn manifest(
+        &self,
+        config: Digest,
+        config_size: u64,
+        layer: Digest,
+        layer_size: u64,
+    ) -> Result<Vec<u8>, AssembleRefusal> {
+        let mut layers: Vec<Value> = self
+            .base
+            .layers
+            .iter()
+            .map(|layer| descriptor(layer.media, layer.digest, layer.size))
+            .collect();
+        layers.push(descriptor(APP_LAYER_MEDIA, layer, layer_size));
+        canonical(&json!({
+            "schemaVersion": 2,
+            "mediaType": MANIFEST_MEDIA,
+            "config": descriptor(CONFIG_MEDIA, config, config_size),
+            "layers": layers,
+            "annotations": {
+                BASE_ANNOTATION: self.base_manifest.to_string(),
+                CREATED_ANNOTATION: self.created,
+                INVENTORY_ANNOTATION: self.inventory.to_string(),
+            },
+        }))
     }
 }
 
@@ -707,31 +1032,13 @@ pub(super) fn canonical(value: &Value) -> Result<Vec<u8>, AssembleRefusal> {
 // Build context
 // ---------------------------------------------------------------------------
 
-fn exists(path: &Path) -> Result<bool, AssembleRefusal> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(AssembleRefusal::Io),
-    }
-}
-
-/// Whether `metadata` is a link or a Windows reparse point.
-fn linked(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    metadata.file_type().is_symlink()
-}
-
-/// One path component that is safe to name in a layer.
+/// One path component that is safe to name in a layer: not empty, `.` or
+/// `..`, without separators or control characters, and not an OCI whiteout.
 fn safe_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
+        && !name.starts_with(WHITEOUT)
         && !name
             .chars()
             .any(|c| c == '/' || c == '\\' || c.is_control())
@@ -742,7 +1049,7 @@ fn test_name(name: &str) -> bool {
     name.contains(".test.")
 }
 
-fn mtime(metadata: &fs::Metadata) -> u64 {
+fn mtime(metadata: &std::fs::Metadata) -> u64 {
     metadata
         .modified()
         .ok()
@@ -750,132 +1057,159 @@ fn mtime(metadata: &fs::Metadata) -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-/// The selected regular files under `context`, sorted by path bytes.
-fn scan(context: &Path, caps: Caps) -> Result<Vec<ContextFile>, AssembleRefusal> {
-    crate::config::checked_path(context).map_err(|_| AssembleRefusal::Path)?;
-    store::real_directory(context)?;
-    let mut files = Vec::new();
-    for relative in FILES {
-        let path = relative
-            .split('/')
-            .fold(context.to_path_buf(), |path, part| path.join(part));
-        let metadata = match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(AssembleRefusal::Context);
-            }
-            other => other?,
+/// One selected regular file of the context.
+struct ContextFile {
+    /// Context-relative, `/`-separated.
+    relative: String,
+    /// Its held parent directory, an index into [`Context::dirs`].
+    dir: usize,
+    name: String,
+    size: u64,
+    mtime: u64,
+}
+
+/// The held context: every directory on the way to a selected file, and
+/// the selected files sorted by path bytes.
+struct Context {
+    dirs: Vec<HeldDir>,
+    files: Vec<ContextFile>,
+}
+
+impl Context {
+    fn scan(context: &Path, caps: Caps) -> Result<Self, AssembleRefusal> {
+        let mut scan = Self {
+            dirs: vec![HeldDir::open(context)?],
+            files: Vec::new(),
         };
-        if linked(&metadata) || !metadata.is_file() {
-            return Err(AssembleRefusal::Path);
+        for relative in FILES {
+            let (parents, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+            let mut dir = 0;
+            for part in parents.split('/').filter(|part| !part.is_empty()) {
+                let child = scan.dirs[dir]
+                    .child(part)?
+                    .ok_or(AssembleRefusal::Context)?;
+                scan.dirs.push(child);
+                dir = scan.dirs.len() - 1;
+            }
+            let file = scan.dirs[dir].file(name)?.ok_or(AssembleRefusal::Context)?;
+            scan.push(dir, name, relative.to_owned(), &file.metadata()?, caps)?;
         }
-        files.push(ContextFile {
-            relative: relative.to_owned(),
-            path,
-            size: metadata.len(),
-            mtime: mtime(&metadata),
-        });
-    }
-    for tree in TREES {
-        let path = context.join(tree);
-        if !exists(&path)? {
+        for tree in TREES {
+            let child = scan.dirs[0].child(tree)?.ok_or(AssembleRefusal::Context)?;
+            scan.dirs.push(child);
+            scan.walk(
+                scan.dirs.len() - 1,
+                tree,
+                tree == TEST_EXCLUDED_TREE,
+                1,
+                caps,
+            )?;
+        }
+        if REQUIRED
+            .iter()
+            .any(|required| !scan.files.iter().any(|file| file.relative == *required))
+        {
             return Err(AssembleRefusal::Context);
         }
-        walk(&path, tree, tree == TEST_EXCLUDED_TREE, 1, caps, &mut files)?;
+        scan.files
+            .sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
+        Ok(scan)
     }
-    if files.len() > caps.files {
-        return Err(AssembleRefusal::Bounds);
-    }
-    if REQUIRED
-        .iter()
-        .any(|required| !files.iter().any(|file| file.relative == *required))
-    {
-        return Err(AssembleRefusal::Context);
-    }
-    files.sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
-    Ok(files)
-}
 
-fn walk(
-    directory: &Path,
-    relative: &str,
-    exclude_tests: bool,
-    depth: usize,
-    caps: Caps,
-    files: &mut Vec<ContextFile>,
-) -> Result<(), AssembleRefusal> {
-    let metadata = fs::symlink_metadata(directory)?;
-    if linked(&metadata) || !metadata.is_dir() {
-        return Err(AssembleRefusal::Path);
+    fn push(
+        &mut self,
+        dir: usize,
+        name: &str,
+        relative: String,
+        metadata: &std::fs::Metadata,
+        caps: Caps,
+    ) -> Result<(), AssembleRefusal> {
+        if self.files.len() >= caps.files {
+            return Err(AssembleRefusal::Bounds);
+        }
+        self.files.push(ContextFile {
+            relative,
+            dir,
+            name: name.to_owned(),
+            size: metadata.len(),
+            mtime: mtime(metadata),
+        });
+        Ok(())
     }
-    if depth > MAX_DEPTH {
-        return Err(AssembleRefusal::Bounds);
-    }
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| AssembleRefusal::Path)?;
-        if !safe_name(&name) {
-            return Err(AssembleRefusal::Path);
+
+    fn walk(
+        &mut self,
+        dir: usize,
+        relative: &str,
+        exclude_tests: bool,
+        depth: usize,
+        caps: Caps,
+    ) -> Result<(), AssembleRefusal> {
+        if depth > MAX_DEPTH {
+            return Err(AssembleRefusal::Bounds);
         }
-        if exclude_tests && test_name(&name) {
-            continue;
-        }
-        let path = entry.path();
-        let child = format!("{relative}/{name}");
-        let metadata = fs::symlink_metadata(&path)?;
-        if linked(&metadata) {
-            return Err(AssembleRefusal::Path);
-        }
-        if metadata.is_dir() {
-            walk(&path, &child, exclude_tests, depth + 1, caps, files)?;
-        } else if metadata.is_file() {
-            if files.len() >= caps.files {
-                return Err(AssembleRefusal::Bounds);
+        for (name, kind) in self.dirs[dir].entries(MAX_ENTRIES)? {
+            if !safe_name(&name) {
+                return Err(AssembleRefusal::Path);
             }
-            files.push(ContextFile {
-                relative: child,
-                path,
-                size: metadata.len(),
-                mtime: mtime(&metadata),
-            });
-        } else {
-            return Err(AssembleRefusal::Path);
+            if exclude_tests && test_name(&name) {
+                continue;
+            }
+            let child = format!("{relative}/{name}");
+            match kind {
+                Kind::Directory => {
+                    let held = self.dirs[dir]
+                        .child(&name)?
+                        .ok_or(AssembleRefusal::Changed)?;
+                    self.dirs.push(held);
+                    self.walk(self.dirs.len() - 1, &child, exclude_tests, depth + 1, caps)?;
+                }
+                Kind::File => {
+                    let file = self.dirs[dir]
+                        .file(&name)?
+                        .ok_or(AssembleRefusal::Changed)?;
+                    self.push(dir, &name, child, &file.metadata()?, caps)?;
+                }
+                Kind::Other => return Err(AssembleRefusal::Path),
+            }
         }
+        Ok(())
     }
-    Ok(())
-}
 
-/// Streams exactly `file.size` bytes of a held context file into `sink`
-/// and `hasher`. A file that grew or shrank is refused.
-fn copy_exact(
-    file: &ContextFile,
-    sink: &mut impl Write,
-    hasher: &mut Sha256,
-) -> Result<(), AssembleRefusal> {
-    let mut source = store::held_file(&file.path)?;
-    if source.metadata()?.len() != file.size {
-        return Err(AssembleRefusal::Changed);
-    }
-    let mut buffer = vec![0_u8; 256 << 10];
-    let mut copied = 0_u64;
-    loop {
-        let read = source.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        copied += read as u64;
-        if copied > file.size {
+    /// Streams exactly `file.size` bytes of a context file, opened relative
+    /// to its held parent, into `sink` and `hasher`. A file that grew or
+    /// shrank is refused.
+    fn copy(
+        &self,
+        file: &ContextFile,
+        sink: &mut impl Write,
+        hasher: &mut Sha256,
+    ) -> Result<(), AssembleRefusal> {
+        let mut source = self.dirs[file.dir]
+            .file(&file.name)?
+            .ok_or(AssembleRefusal::Changed)?;
+        if source.metadata()?.len() != file.size {
             return Err(AssembleRefusal::Changed);
         }
-        hasher.update(&buffer[..read]);
-        sink.write_all(&buffer[..read])?;
+        let mut buffer = vec![0_u8; 256 << 10];
+        let mut copied = 0_u64;
+        loop {
+            let read = source.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            copied += read as u64;
+            if copied > file.size {
+                return Err(AssembleRefusal::Changed);
+            }
+            hasher.update(&buffer[..read]);
+            sink.write_all(&buffer[..read])?;
+        }
+        if copied != file.size {
+            return Err(AssembleRefusal::Changed);
+        }
+        Ok(())
     }
-    if copied != file.size {
-        return Err(AssembleRefusal::Changed);
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -915,21 +1249,29 @@ fn padded(size: u64) -> Option<u64> {
 }
 
 /// The exact layer size: one header per entry, padded file data and the
-/// two-block end marker.
+/// two-block end marker. Every name must also fit a ustar header.
 fn layer_size(
     entries: &BTreeMap<Vec<String>, Entry>,
     files: &[ContextFile],
 ) -> Result<u64, AssembleRefusal> {
-    entries
-        .values()
-        .try_fold(2 * BLOCK, |total, entry| {
-            let data = match entry {
-                Entry::Directory(_) => 0,
-                Entry::File(index) => padded(files[*index].size)?,
-            };
-            total.checked_add(BLOCK)?.checked_add(data)
-        })
-        .ok_or(AssembleRefusal::Bounds)
+    let mut total = 2 * BLOCK;
+    for (components, entry) in entries {
+        let data = match entry {
+            Entry::Directory(_) => {
+                split_name(&tar_name(components, true))?;
+                0
+            }
+            Entry::File(index) => {
+                split_name(&tar_name(components, false))?;
+                padded(files[*index].size).ok_or(AssembleRefusal::Bounds)?
+            }
+        };
+        total = total
+            .checked_add(BLOCK)
+            .and_then(|total| total.checked_add(data))
+            .ok_or(AssembleRefusal::Bounds)?;
+    }
+    Ok(total)
 }
 
 /// The tar name of an entry: `/`-joined components, with a trailing `/`
@@ -1020,60 +1362,58 @@ impl<W: Write> Write for Hashing<W> {
 /// Writes the app layer and returns its digest and the context inventory
 /// digest of the bytes it wrote.
 fn write_layer(
-    blobs: &Path,
+    output: &mut Output,
+    context: &Context,
     entries: &BTreeMap<Vec<String>, Entry>,
-    files: &[ContextFile],
     epoch: u64,
     size: u64,
 ) -> Result<(Digest, Digest), AssembleRefusal> {
-    let staging = blobs.join(".layer");
-    let mut layer = Hashing {
-        inner: BufWriter::new(new_file(&staging)?),
-        hasher: Sha256::new(),
-        written: 0,
-    };
-    let mut inventory = Vec::with_capacity(files.len());
-    let zeros = [0_u8; 512];
-    for (components, entry) in entries {
-        match *entry {
-            Entry::Directory(owner) => {
-                layer.write_all(&header(&tar_name(components, true), true, 0, owner, epoch)?)?;
-            }
-            Entry::File(index) => {
-                let file = &files[index];
-                layer.write_all(&header(
-                    &tar_name(components, false),
-                    false,
-                    file.size,
-                    0,
-                    epoch,
-                )?)?;
-                let mut hasher = Sha256::new();
-                copy_exact(file, &mut layer, &mut hasher)?;
-                let pad = padded(file.size).ok_or(AssembleRefusal::Bounds)? - file.size;
-                layer.write_all(
-                    &zeros[..usize::try_from(pad).map_err(|_| AssembleRefusal::Bounds)?],
-                )?;
-                inventory.push((file.relative.as_str(), hex::encode(hasher.finalize())));
+    let mut staging = output.blobs.create_file(".layer")?;
+    let mut inventory = Vec::with_capacity(context.files.len());
+    let (digest, written) = {
+        let mut layer = Hashing {
+            inner: BufWriter::new(staging.file()),
+            hasher: Sha256::new(),
+            written: 0,
+        };
+        let zeros = [0_u8; 512];
+        for (components, entry) in entries {
+            match *entry {
+                Entry::Directory(owner) => {
+                    let block = header(&tar_name(components, true), true, 0, owner, epoch)?;
+                    layer.write_all(&block)?;
+                }
+                Entry::File(index) => {
+                    let file = &context.files[index];
+                    let block = header(&tar_name(components, false), false, file.size, 0, epoch)?;
+                    layer.write_all(&block)?;
+                    let mut hasher = Sha256::new();
+                    context.copy(file, &mut layer, &mut hasher)?;
+                    let pad = padded(file.size).ok_or(AssembleRefusal::Bounds)? - file.size;
+                    let pad = usize::try_from(pad).map_err(|_| AssembleRefusal::Bounds)?;
+                    layer.write_all(&zeros[..pad])?;
+                    inventory.push((file.relative.as_str(), hex::encode(hasher.finalize())));
+                }
             }
         }
-    }
-    layer.write_all(&zeros)?;
-    layer.write_all(&zeros)?;
-    let Hashing {
-        inner,
-        hasher,
-        written,
-    } = layer;
-    inner
-        .into_inner()
-        .map_err(|_| AssembleRefusal::Io)?
-        .sync_all()?;
+        layer.write_all(&zeros)?;
+        layer.write_all(&zeros)?;
+        let Hashing {
+            inner,
+            hasher,
+            written,
+        } = layer;
+        inner
+            .into_inner()
+            .map_err(|_| AssembleRefusal::Io)?
+            .sync_all()?;
+        (Digest::of_hasher(hasher), written)
+    };
     if written != size {
         return Err(AssembleRefusal::Changed);
     }
-    let digest = Digest::from_hex(&hex::encode(hasher.finalize())).ok_or(AssembleRefusal::Io)?;
-    fs::rename(&staging, blobs.join(digest.hex()))?;
+    output.blobs.publish(&mut staging, &digest.hex())?;
+    output.created.push(staging);
     inventory.sort_unstable();
     let mut lines = Vec::new();
     for (relative, hex) in &inventory {
@@ -1086,11 +1426,14 @@ fn write_layer(
 // Output
 // ---------------------------------------------------------------------------
 
-/// The new output directory. It is removed on drop unless kept, so a
-/// refused or unwound assembly leaves nothing behind.
+/// The new output directory, held with its parent chain. Every file it
+/// creates is disposed of through its own handle unless the assembly
+/// succeeds; its directories are never deleted.
 struct Output {
-    root: PathBuf,
-    kept: bool,
+    root: HeldDir,
+    _blobs_parent: HeldDir,
+    blobs: HeldDir,
+    created: Vec<Created>,
 }
 
 impl Output {
@@ -1099,55 +1442,37 @@ impl Output {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .ok_or(AssembleRefusal::Output)?;
-        crate::config::checked_path(parent).map_err(|_| AssembleRefusal::Path)?;
-        store::real_directory(parent)?;
-        if out.file_name().is_none() {
-            return Err(AssembleRefusal::Output);
+        let name = out
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| safe_name(name) && !name.ends_with(['.', ' ']))
+            .ok_or(AssembleRefusal::Output)?;
+        let root = HeldDir::open(parent)?.create_child(name)?;
+        let blobs_parent = root.create_child("blobs")?;
+        let blobs = blobs_parent.create_child("sha256")?;
+        Ok(Self {
+            root,
+            _blobs_parent: blobs_parent,
+            blobs,
+            created: Vec::new(),
+        })
+    }
+
+    /// Writes the new file `name` in `blobs/sha256` or the layout root.
+    fn write(&mut self, in_blobs: bool, name: &str, bytes: &[u8]) -> Result<(), AssembleRefusal> {
+        let dir = if in_blobs { &self.blobs } else { &self.root };
+        let created = dir.create_file(name)?;
+        let mut file = created.file();
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        self.created.push(created);
+        Ok(written?)
+    }
+
+    fn keep(self) {
+        for created in self.created {
+            created.keep();
         }
-        fs::create_dir(out).map_err(|_| AssembleRefusal::Output)?;
-        let output = Self {
-            root: out.to_path_buf(),
-            kept: false,
-        };
-        fs::create_dir_all(output.blobs())?;
-        Ok(output)
     }
-
-    fn blobs(&self) -> PathBuf {
-        self.root.join("blobs").join("sha256")
-    }
-
-    fn keep(mut self) {
-        self.kept = true;
-    }
-}
-
-impl Drop for Output {
-    fn drop(&mut self) {
-        if !self.kept {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
-}
-
-fn new_file(path: &Path) -> Result<File, AssembleRefusal> {
-    Ok(fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?)
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), AssembleRefusal> {
-    let mut file = new_file(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
-}
-
-fn write_blob(blobs: &Path, bytes: &[u8]) -> Result<Digest, AssembleRefusal> {
-    let digest = Digest::of(bytes);
-    write_new(&blobs.join(digest.hex()), bytes)?;
-    Ok(digest)
 }
 
 #[cfg(test)]

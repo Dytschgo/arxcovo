@@ -125,48 +125,60 @@ result is **unverified on real hardware**.
    Pop-Location
    ```
 
-3. Fetch the pinned base anonymously by digest. The base is public. The
-   assembler verifies every byte against the pinned manifest, so the
-   fetch path needs no trust.
+3. Fetch the pinned base anonymously by digest. The base is public. Each
+   download is verified against its digest before it is parsed or named:
+   the manifest against the pin, then each blob against the manifest's
+   descriptor, whose syntax is checked before it becomes a filename. The
+   assembler verifies everything again, including every layer's DiffID.
 
    ```powershell
    $base = 'sha256:d8d97e479cdc64f052f81f129362168717c59783ade8dcc1abd22e1cca8dbd7c'
    $blobs = "$s\base\blobs\sha256"; New-Item -ItemType Directory -Force $blobs | Out-Null
    $token = (Invoke-RestMethod 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/node:pull').token
    $hub = 'https://registry-1.docker.io/v2/library/node'
-   $manifest = "$blobs\$($base.Substring(7))"
-   Invoke-WebRequest "$hub/manifests/$base" -OutFile $manifest -Headers @{
+   function Get-PinnedBlob($url, $digest, $headers) {
+       if ($digest -cnotmatch '^sha256:[0-9a-f]{64}$') { throw "digest syntax $digest" }
+       $hex = $digest.Substring(7); $partial = "$blobs\$hex.partial"
+       Invoke-WebRequest $url -OutFile $partial -Headers $headers
+       if ((Get-FileHash $partial).Hash.ToLower() -ne $hex) { throw "digest mismatch $digest" }
+       Move-Item -LiteralPath $partial -Destination "$blobs\$hex"
+   }
+   Get-PinnedBlob "$hub/manifests/$base" $base @{
        Authorization = "Bearer $token"; Accept = 'application/vnd.oci.image.manifest.v1+json' }
-   $m = Get-Content -Raw $manifest | ConvertFrom-Json
+   $m = Get-Content -Raw "$blobs\$($base.Substring(7))" | ConvertFrom-Json
    foreach ($b in @($m.config) + @($m.layers)) {
-       Invoke-WebRequest "$hub/blobs/$($b.digest)" -OutFile "$blobs\$($b.digest.Substring(7))" `
-           -Headers @{ Authorization = "Bearer $token" }
+       Get-PinnedBlob "$hub/blobs/$($b.digest)" $b.digest @{ Authorization = "Bearer $token" }
    }
    ```
 
-4. Pin the retained build. Record `context_inventory` and `newest_mtime`
-   privately, beside the commit and the base digest. `newest_mtime` is the
-   epoch pin. Each build has a new one, so Calm Life's mtime-based `ETag`s
-   change with every release.
+4. Pin the retained build. Record `context_inventory` and `epoch`
+   privately, beside the commit and the base digest. The epoch follows the
+   store's Calm Life history, which `assemble` enforces. A build the store
+   already holds keeps its recorded epoch. A new build gets an epoch later
+   than every imported one, so Calm Life's size-and-mtime `ETag`s change
+   with every release.
 
    ```powershell
-   $inventory = & $arxd calm-life-image inventory --context "$s\calm-life" | ConvertFrom-Json
+   $inventory = & $arxd calm-life-image inventory --context "$s\calm-life" --store $store |
+       ConvertFrom-Json
+   if ($LASTEXITCODE) { throw 'inventory' }
    $inventory
    ```
 
-5. Assemble twice into fresh directories and require identical bytes.
+5. Assemble twice into fresh directories and require identical bytes. The
+   layout's files are hidden, as the store's are.
 
    ```powershell
    foreach ($run in 'a', 'b') {
        New-Item -ItemType Directory -Force "$s\$run" | Out-Null
        & $arxd calm-life-image assemble --base "$s\base" --base-manifest $base `
            --context "$s\calm-life" --context-inventory $inventory.context_inventory `
-           --epoch $inventory.newest_mtime --port $port --out "$s\$run\calm-life" |
+           --epoch $inventory.epoch --port $port --store $store --out "$s\$run\calm-life" |
            Set-Content "$s\$run.json"
        if ($LASTEXITCODE) { throw "assemble $run" }
    }
    $hashes = foreach ($run in 'a', 'b') {
-       (Get-ChildItem "$s\$run\calm-life" -Recurse -File | ForEach-Object {
+       (Get-ChildItem "$s\$run\calm-life" -Recurse -File -Force | ForEach-Object {
            (Get-FileHash $_.FullName).Hash + ' ' + $_.FullName.Substring("$s\$run".Length) } |
            Sort-Object) -join "`n"
    }
@@ -180,10 +192,12 @@ result is **unverified on real hardware**.
    ```powershell
    & $arxd registry-import --store $store --layout "$s\a\calm-life" `
        --repository calm-life --manifest $image.manifest
+   if ($LASTEXITCODE) { throw 'import' }
    ```
 
 7. Pin `$image.reference` as the Calm Life service `image` in the release
-   ([next section](#g3-calm-life-release-draft)). It names
+   ([next section](#g3-calm-life-release-draft)) only after the import
+   succeeded. It names
    `10.0.2.2:<enrolled port>/calm-life@sha256:<manifest digest>`
    and passes the PR 3 release guard for that port only. The daemon serves
    the image from its next registry hold. Keep the private pin record. The
