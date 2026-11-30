@@ -118,14 +118,14 @@ Jobs and abort owned work if reserves drop or there is unexpected host impact.
    [Microsoft fixed-VHDX procedure](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/boot-to-vhd--native-boot--add-a-virtual-hard-disk-to-the-boot-menu?view=windows-11#step-1-create-a-vhdx-from-diskpart) · [DiskPart scripts](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/diskpart-scripts-and-examples)
 
    ```powershell
-   @'
-   create vdisk file=D:\ArxcovoData\qualify\trial.vhdx maximum=1024 type=fixed
-   select vdisk file=D:\ArxcovoData\qualify\trial.vhdx
-   attach vdisk
-   create partition primary
-   format quick fs=ntfs label=ArxcovoTrial
-   assign letter=T
-   '@ | Set-Content -LiteralPath 'D:\Temp\arx-m4-activation\trial-create.txt' -Encoding ascii -ErrorAction Stop
+   @(
+       'create vdisk file=D:\ArxcovoData\qualify\trial.vhdx maximum=1024 type=fixed'
+       'select vdisk file=D:\ArxcovoData\qualify\trial.vhdx'
+       'attach vdisk'
+       'create partition primary'
+       'format quick fs=ntfs label=ArxcovoTrial'
+       'assign letter=T'
+   ) | Set-Content -LiteralPath 'D:\Temp\arx-m4-activation\trial-create.txt' -Encoding ascii -ErrorAction Stop
    diskpart.exe /s 'D:\Temp\arx-m4-activation\trial-create.txt'
    if ($LASTEXITCODE -ne 0) { throw 'Trial volume provisioning failed' }
    ```
@@ -162,10 +162,10 @@ Jobs and abort owned work if reserves drop or there is unexpected host impact.
    # New-Item without -Force fails if any entry, including a link, already has this name.
    $null = New-Item -ItemType File -Path $trialAttachScript -ErrorAction Stop
    try {
-       @'
-   select vdisk file=D:\ArxcovoData\qualify\trial.vhdx
-   attach vdisk
-   '@ | Set-Content -LiteralPath $trialAttachScript -Encoding ascii -ErrorAction Stop
+       @(
+           'select vdisk file=D:\ArxcovoData\qualify\trial.vhdx'
+           'attach vdisk'
+       ) | Set-Content -LiteralPath $trialAttachScript -Encoding ascii -ErrorAction Stop
        diskpart.exe /s $trialAttachScript
        if ($LASTEXITCODE -ne 0) { throw 'Trial volume reattachment failed' }
    } finally {
@@ -490,10 +490,10 @@ Jobs and abort owned work if reserves drop or there is unexpected host impact.
        throw 'Trial volume attachment state is uncertain'
    }
    if ($trialImage[0].Attached) {
-   @'
-   select vdisk file=D:\ArxcovoData\qualify\trial.vhdx
-   detach vdisk
-   '@ | Set-Content -LiteralPath 'D:\Temp\arx-m4-activation\trial-detach.txt' -Encoding ascii -ErrorAction Stop
+       @(
+           'select vdisk file=D:\ArxcovoData\qualify\trial.vhdx'
+           'detach vdisk'
+       ) | Set-Content -LiteralPath 'D:\Temp\arx-m4-activation\trial-detach.txt' -Encoding ascii -ErrorAction Stop
        diskpart.exe /s 'D:\Temp\arx-m4-activation\trial-detach.txt'
        if ($LASTEXITCODE -ne 0) { throw 'Trial volume detach failed' }
    }
@@ -636,6 +636,26 @@ if ($null -eq $driftRoute) { throw 'No exact created route is held for restorati
 Remove-NetRoute -InputObject $driftRoute -Confirm:$false -ErrorAction Stop
 Find-NetRoute -RemoteIPAddress $driftReceiver -ErrorAction Stop
 ```
+
+If that console is lost, open a new elevated owner PowerShell (**UAC**).
+Use the exact receiver, interface index and next hop from the private
+drift plan to remove only the route the test added. Verify that the
+original route is selected before sending the signed capture.
+
+```powershell
+$driftReceiver = '<dedicated drift receiver IPv4>'
+$driftInterface = [uint32]'<isolated secondary interface index>'
+$driftNextHop = '<reviewed secondary-interface IPv4 next hop>'
+$driftPrefix = "$driftReceiver/32"
+$matchedRoutes = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -DestinationPrefix $driftPrefix `
+    -InterfaceIndex $driftInterface -NextHop $driftNextHop -ErrorAction Stop)
+if ($matchedRoutes.Count -ne 1) { throw 'Expected one exact drift route' }
+Remove-NetRoute -InputObject $matchedRoutes[0] -Confirm:$false -ErrorAction Stop
+Find-NetRoute -RemoteIPAddress $driftReceiver -ErrorAction Stop
+```
+
+A reboot also clears the temporary `ActiveStore` route. Follow the staging
+run sheet's same-boot requirements before further qualification.
 
 ## Static VM public-egress build
 
