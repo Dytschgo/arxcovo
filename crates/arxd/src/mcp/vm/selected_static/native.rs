@@ -483,10 +483,11 @@ async fn run_static(
             origin.retired.retire();
             return boot
                 .stop(async |disposition| {
-                    note_forced(supervisor, None, disposition);
-                    controller
+                    let settled = controller
                         .finish(worker, Completion::CleanupUnconfirmed)
-                        .map(|_| ())
+                        .map(|_| ());
+                    note_drain_release(supervisor, disposition);
+                    settled
                 })
                 .await;
         }
@@ -529,24 +530,37 @@ async fn run_static(
         } else {
             StopDisposition::ChargedQuarantine
         };
-        note_forced(supervisor, stop.as_ref(), disposition);
-        settle_static_stop(controller, vm, stop.as_ref(), disposition)
+        settle_run(supervisor, controller, vm, stop.as_ref(), disposition)
     })
     .await
 }
 
-/// ADR 0086 PR 5: a stop the supervisor's shutdown requested (no explicit
-/// stop operation) that ended without a clean guest shutdown and release is a
-/// forced VM teardown, which the worker drain reports instead of a clean one.
-fn note_forced(
+/// Settle one static run's release, then record its drain evidence.
+fn settle_run(
     supervisor: &Supervisor,
+    controller: &Controller,
+    vm: Id,
     stop: Option<&PendingOperation>,
     disposition: StopDisposition,
-) {
-    if stop.is_none()
-        && supervisor.cancel.is_cancelled()
-        && disposition != StopDisposition::CleanRelease
-    {
+) -> anyhow::Result<()> {
+    let settled = settle_static_stop(controller, vm, stop, disposition);
+    note_drain_release(supervisor, disposition);
+    settled
+}
+
+/// ADR 0086 PR 5: the drain evidence of one static run's release. A run
+/// that settles while the supervisor's shutdown is under way overlaps the
+/// worker's drain, whoever asked for its stop: the drain's own fence, or an
+/// explicit stop operation queued or running when the fence came. Unless its
+/// guest shut down and released cleanly it is a forced VM teardown, which
+/// the drain reports instead of a clean one, even though the explicit stop's
+/// own receipt records it and recovery may later confirm custody: neither
+/// proves the guest's in-flight writes completed. It is sampled after the
+/// settlement, so a stop that began before the fence and settles after it
+/// counts, and nothing resets the latch. A run that settled entirely before
+/// the fence is that stop's own evidence, not the drain's.
+fn note_drain_release(supervisor: &Supervisor, disposition: StopDisposition) {
+    if supervisor.cancel.is_cancelled() && disposition != StopDisposition::CleanRelease {
         supervisor.note_forced_release();
     }
 }

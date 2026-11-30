@@ -563,11 +563,16 @@ async fn verified_worker_answers_ping_and_drains_on_shutdown() {
     assert_eq!(session, 2, "launched with that session's token");
     assert_eq!(&args[..2], ["owner-worker", "--pipe"]);
     assert_eq!(worker.pid(), 4000);
-    broker.ping(&mut worker, 1).await.unwrap();
-    broker.ping(&mut worker, 2).await.unwrap();
+    let running = Shutdown::default();
+    for seq in [1, 2] {
+        assert_eq!(
+            broker.ping(&mut worker, seq, &running).await,
+            Ok(Heartbeat::Answered)
+        );
+    }
     assert_eq!(fake.alive(), 1);
     assert_eq!(
-        broker.shutdown(worker).await,
+        broker.shutdown(worker, None).await,
         Some(super::vm::Teardown::Clean),
         "shutdown acknowledged: no VM hosted"
     );

@@ -5,8 +5,8 @@
 //! tests run the same launcher with the current process's own token in its
 //! own session instead.
 use super::super::{
-    Broker, Child, PIPE_PREFIX, Platform, Refusal, Session, Timing, ToService, check_session_token,
-    read_frame, write_frame,
+    Broker, Child, Heartbeat, PIPE_PREFIX, Platform, Refusal, Session, Shutdown, Timing, ToService,
+    check_session_token, read_frame, write_frame,
 };
 use super::*;
 use std::sync::{Arc, Mutex};
@@ -376,9 +376,12 @@ async fn e2e(platform: SameSession, owner: &str) -> Result<(), Refusal> {
     };
     let (mut broker, _) = Broker::new(Arc::new(platform), owner.into(), timing);
     let mut worker = broker.launch().await?;
-    broker.ping(&mut worker, 1).await?;
     assert_eq!(
-        broker.shutdown(worker).await,
+        broker.ping(&mut worker, 1, &Shutdown::default()).await?,
+        Heartbeat::Answered
+    );
+    assert_eq!(
+        broker.shutdown(worker, None).await,
         Some(super::super::vm::Teardown::Clean),
         "the worker acknowledged shutdown with no VM hosted"
     );

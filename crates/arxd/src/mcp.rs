@@ -144,7 +144,11 @@ pub(crate) fn owner_execution_error(
 ) -> ErrorData {
     use crate::service::owner_worker::Failure;
     let reason = match *failure {
-        Failure::Executor(crate::store::Reason::InvalidArguments) => {
+        // The service's own argument rejection; once the request may have
+        // reached the worker the reply reports the `failed` row instead.
+        Failure::Executor(crate::store::Reason::InvalidArguments)
+            if outcome != crate::store::Outcome::Failed =>
+        {
             return ErrorData::invalid_params("invalid execution arguments", None);
         }
         Failure::Executor(reason) => reason.as_str(),
@@ -373,12 +377,27 @@ impl ServerHandler for Inventory {
                     .filter(crate::development::Request::validate)
                     .map(Operation::Run)
             };
-            // Dropping `work` on cancellation cancels the request; its owner
-            // task still commits the audit row (ADR 0086 PR 5).
-            let work = owner.call(self.activity.clone(), &principal.0, label, operation);
+            // A request already cancelled never reaches admission: no row,
+            // no frame. The call also samples the context itself before
+            // admission and before submission, and the select below polls
+            // cancellation first; dropping `work` later still cancels the
+            // request while its owner task commits the audit row (ADR 0086
+            // PR 5).
+            if context.ct.is_cancelled() {
+                return Err(ErrorData::internal_error("cancelled", None));
+            }
+            let caller = context.ct.clone();
+            let work = owner.call(
+                self.activity.clone(),
+                &principal.0,
+                label,
+                operation,
+                move || caller.is_cancelled(),
+            );
             let called = tokio::select! {
-                result = work => result,
+                biased;
                 () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+                result = work => result,
             }
             .map_err(|reason| ErrorData::internal_error(reason.as_str(), None))?;
             let (id, outcome) = (called.id, called.outcome);

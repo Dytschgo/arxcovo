@@ -14,6 +14,9 @@ pub(super) enum Response {
     ExcessOutput,
     /// A reply of exactly this many bytes, within or past the bound in use.
     Sized(usize),
+    /// The worker's typed failure after it took the request, for example a
+    /// cleanup it could not confirm after the command ran.
+    Typed(Reason),
 }
 
 /// How the scripted peer answers shutdown.
@@ -26,6 +29,9 @@ pub(crate) enum ShutdownReply {
     Report(super::super::vm::Teardown),
     /// No reply: the worker is lost; only the service's Job close ends it.
     Silent,
+    /// An uncorrelated `Pong` (no heartbeat outstanding), then a clean
+    /// `shutdown_ok`: a ping reply is never the shutdown reply.
+    StrayPongFirst,
 }
 
 #[derive(Default)]
@@ -39,6 +45,11 @@ pub(super) struct PeerControl {
     /// The `Ok` payload of the next VM reply, as wire JSON.
     pub(super) vm_reply: Mutex<Option<serde_json::Value>>,
     pub(super) shutdown: Mutex<ShutdownReply>,
+    /// Holds the next `Pong` until `pong_permit`; `pinged` signals that the
+    /// held `Ping` arrived.
+    pub(super) hold_pong: AtomicBool,
+    pub(super) pinged: Notify,
+    pub(super) pong_permit: Notify,
 }
 impl PeerControl {
     pub(super) async fn run(&self, pipe: &mut DuplexStream, nonce: &Nonce) -> Result<(), Refusal> {
@@ -55,12 +66,22 @@ impl PeerControl {
         assert_eq!(read_frame::<ToWorker>(pipe).await?, ToWorker::HelloOk);
         loop {
             match read_bounded(pipe, protocol::REQUEST_FRAME).await? {
-                ToWorker::Ping { seq } => write_frame(pipe, &ToService::Pong { seq }).await?,
+                ToWorker::Ping { seq } => {
+                    if self.hold_pong.swap(false, Ordering::SeqCst) {
+                        self.pinged.notify_one();
+                        self.pong_permit.notified().await;
+                    }
+                    write_frame(pipe, &ToService::Pong { seq }).await?;
+                }
                 ToWorker::Shutdown => {
                     let reply = *self.shutdown.lock().unwrap();
                     let vm = match reply {
                         ShutdownReply::Clean => super::super::vm::Teardown::Clean,
                         ShutdownReply::Report(teardown) => teardown,
+                        ShutdownReply::StrayPongFirst => {
+                            write_frame(pipe, &ToService::Pong { seq: u64::MAX }).await?;
+                            super::super::vm::Teardown::Clean
+                        }
                         ShutdownReply::Silent => {
                             let mut byte = [0];
                             while pipe.read(&mut byte).await? > 0 {}
@@ -101,6 +122,11 @@ impl PeerControl {
                     }
                     if let Response::Sized(size) = response {
                         sized_reply(pipe, seq, size).await?;
+                        continue;
+                    }
+                    if let Response::Typed(reason) = response {
+                        let reply = json!({"executed":{"seq":seq,"result":{"Err":reason}}});
+                        write_bounded(pipe, &reply, protocol::REPLY_FRAME).await?;
                         continue;
                     }
                     if vm {

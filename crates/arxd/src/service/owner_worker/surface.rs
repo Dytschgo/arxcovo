@@ -60,12 +60,21 @@ impl Drop for CancelOnDrop {
 }
 
 /// The terminal row of a request that may have reached the worker but whose
-/// result the lease withheld: `failed`, never `refused`, because it may have
-/// run with side effects (ADR 0086 PR 5).
-fn dispatched_metadata(request: Option<&crate::development::Request>, reason: Refusal) -> Metadata {
-    let (reason, stop) = match reason {
-        Refusal::Cancelled => (Reason::Shutdown, StopReason::Cancelled),
-        _ => (Reason::Unavailable, StopReason::Failed),
+/// result is a failure: `failed`, never `refused`, because it may have run
+/// with side effects (ADR 0086 PR 5). A worker refusal sampled by the lease
+/// and a typed failure the worker returned (for example a cleanup it could
+/// not confirm after the command ran) are both dispatched failures: neither
+/// proves the command never started.
+fn dispatched_metadata(
+    request: Option<&crate::development::Request>,
+    failure: &Failure,
+) -> Metadata {
+    let (reason, stop) = match *failure {
+        Failure::Worker(Refusal::Cancelled) | Failure::Executor(Reason::Shutdown) => {
+            (Reason::Shutdown, StopReason::Cancelled)
+        }
+        Failure::Worker(_) => (Reason::Unavailable, StopReason::Failed),
+        Failure::Executor(reason) => (reason, StopReason::Failed),
     };
     let mut metadata = metadata(request, None, Some(reason));
     metadata.stop_reason = Some(stop);
@@ -73,6 +82,8 @@ fn dispatched_metadata(request: Option<&crate::development::Request>, reason: Re
 }
 
 /// The terminal outcome, audit metadata and caller result of one execution.
+/// `refused` is reserved for a request that never reached the worker; once it
+/// may have, every failure is `failed`.
 fn terminal(
     result: Result<super::protocol::Output, Failure>,
     dispatched: bool,
@@ -84,10 +95,10 @@ fn terminal(
             (outcome, metadata, Ok(value))
         }
         // Dispatched work may have run: never audit it as refused.
-        Err(Failure::Worker(reason)) if dispatched => (
+        Err(failure) if dispatched => (
             Outcome::Failed,
-            dispatched_metadata(request, reason),
-            Err(Failure::Worker(reason)),
+            dispatched_metadata(request, &failure),
+            Err(failure),
         ),
         Err(failure) => {
             let reason = match failure {
@@ -195,13 +206,25 @@ impl OwnerExecution {
     /// the request but can neither strand a `started` row nor release the
     /// admission drain waits on while an audit write is still running. A
     /// cancellation before submission refuses it before any frame is sent.
+    ///
+    /// `cancelled` samples the caller's own cancellation (the MCP request
+    /// context), not only the drop of this future: the select that races this
+    /// call against cancellation may poll it first even when the request is
+    /// already cancelled. A request already cancelled is terminal here, before
+    /// admission: no row, no admission and no frame (`Err(Shutdown)`). A
+    /// cancellation observed after the start insert and before submission
+    /// refuses the row and sends nothing.
     pub(crate) async fn call(
         &self,
         activity: Arc<Activity>,
         principal: &str,
         tool: &str,
         operation: Option<Operation>,
+        cancelled: impl Fn() -> bool + Send + 'static,
     ) -> Result<Called, Reason> {
+        if cancelled() {
+            return Err(Reason::Shutdown);
+        }
         let admitted = self.admit()?;
         let lease = self.client().and_then(Client::capability);
         let settings = self.settings.clone();
@@ -241,8 +264,11 @@ impl OwnerExecution {
                 });
             };
             // Submission samples the caller's cancellation: a caller that
-            // stopped waiting during the start insert is refused here, before
-            // the broker can take the call or write a frame.
+            // cancelled or stopped waiting during the start insert is refused
+            // here, before the broker can take the call or write a frame.
+            if cancelled() {
+                cancel.cancel();
+            }
             let pending = lease.and_then(|lease| {
                 let pending = lease.submit(settings, operation, cancel)?;
                 Ok::<_, Refusal>((lease, pending))

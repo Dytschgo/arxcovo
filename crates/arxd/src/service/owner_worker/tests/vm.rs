@@ -540,3 +540,55 @@ async fn a_launch_without_vm_work_keeps_the_confirmed_release_semantics() {
         assert_eq!(fake.exchange.received.load(Ordering::SeqCst), 0);
     }
 }
+
+/// A launch that hosted VM work, idle and answered: the next heartbeat runs.
+async fn hosted_launch() -> (Arc<Fake>, Supervisor, watch::Receiver<WorkerState>) {
+    let (fake, supervisor, state) = setup(true).await;
+    let owner = surface(&supervisor);
+    *fake.exchange.vm_reply.lock().unwrap() = Some(catalog_reply(&[]));
+    let request = spawn_vm(&owner, catalog(None));
+    began(&fake).await;
+    fake.exchange.permit.notify_one();
+    assert!(request.await.unwrap().is_ok());
+    (fake, supervisor, state)
+}
+
+/// Review finding (PR 5, round 2): the stop can arrive while a heartbeat is
+/// on the wire, after `Ping` was written and before its `Pong` was read. The
+/// worker answers in order, so that `Pong` precedes `shutdown_ok`. The broker
+/// settles it by kind and sequence within the shutdown bound and still reads
+/// the healthy worker's clean teardown, instead of taking the `Pong` as no
+/// acknowledgement and terminating the Job under a guest mid checked stop.
+#[tokio::test]
+async fn a_late_pong_in_flight_at_stop_never_cuts_short_a_hosted_shutdown() {
+    let (fake, supervisor, mut state) = hosted_launch().await;
+    fake.exchange.hold_pong.store(true, Ordering::SeqCst);
+    timeout(Duration::from_secs(2), fake.exchange.pinged.notified())
+        .await
+        .expect("the next heartbeat's Ping arrived and its Pong is held");
+    let drain = tokio::spawn(supervisor.drain(Duration::from_secs(2)));
+    // The broker observed the stop with the heartbeat outstanding: it left
+    // the heartbeat and is in (or entering) the shutdown exchange.
+    state_becomes(&mut state, |s| matches!(s, WorkerState::Absent(_))).await;
+    fake.exchange.pong_permit.notify_one();
+    assert_eq!(
+        drain.await.unwrap(),
+        Drain::Clean,
+        "the late Pong is settled, then the clean teardown is read"
+    );
+    assert_eq!(fake.alive(), 0);
+}
+
+/// A `Pong` with no heartbeat outstanding is never the shutdown reply, nor
+/// skipped as one: a hosted launch then has no confirmed teardown.
+#[tokio::test]
+async fn an_uncorrelated_pong_is_no_shutdown_acknowledgement() {
+    use super::execution::ShutdownReply;
+    let (fake, supervisor, _) = hosted_launch().await;
+    *fake.exchange.shutdown.lock().unwrap() = ShutdownReply::StrayPongFirst;
+    assert_eq!(
+        supervisor.drain(Duration::from_secs(2)).await,
+        Drain::VmUnconfirmed
+    );
+    assert_eq!(fake.alive(), 0);
+}

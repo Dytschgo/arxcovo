@@ -269,6 +269,23 @@ async fn read_bounded<T: DeserializeOwned>(
 ) -> io::Result<T> {
     let mut length = [0; 4];
     io.read_exact(&mut length).await?;
+    read_body(io, length, max).await
+}
+/// [`read_bounded`] once the frame's first byte was already read.
+async fn read_after<T: DeserializeOwned>(
+    io: &mut (impl AsyncRead + Unpin),
+    first: u8,
+    max: usize,
+) -> io::Result<T> {
+    let mut length = [first, 0, 0, 0];
+    io.read_exact(&mut length[1..]).await?;
+    read_body(io, length, max).await
+}
+async fn read_body<T: DeserializeOwned>(
+    io: &mut (impl AsyncRead + Unpin),
+    length: [u8; 4],
+    max: usize,
+) -> io::Result<T> {
     let length = u32::from_le_bytes(length) as usize;
     if length == 0 || length > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame bounds"));
@@ -884,13 +901,40 @@ impl<P: Platform> Broker<P> {
         self.check_live(&worker.generation)
     }
 
-    pub(crate) async fn ping(&self, worker: &mut Verified<P>, seq: u64) -> Result<(), Refusal> {
-        let exchange = async {
-            write_frame(&mut worker.pipe, &ToWorker::Ping { seq }).await?;
-            read_frame::<ToService>(&mut worker.pipe).await
+    /// One heartbeat within [`Timing::reply`]. A stop is observed at once
+    /// while the reply is awaited, without corrupting the pipe the shutdown
+    /// exchange then uses: the `Ping` write is never cut (a partial frame
+    /// would run into the `Shutdown` frame), and the stop races only a
+    /// one-byte read, which consumes nothing when the stop wins. The `Pong`
+    /// then stays whole on the pipe, and the shutdown exchange settles it by
+    /// its sequence ([`Heartbeat::Stopped`]).
+    pub(crate) async fn ping(
+        &self,
+        worker: &mut Verified<P>,
+        seq: u64,
+        stop: &Shutdown,
+    ) -> Result<Heartbeat, Refusal> {
+        if stop.is_cancelled() {
+            return Ok(Heartbeat::Stopped { outstanding: None });
+        }
+        let deadline = tokio::time::Instant::now() + self.timing.reply;
+        let frame = ToWorker::Ping { seq };
+        let ping = write_frame(&mut worker.pipe, &frame);
+        if !matches!(tokio::time::timeout_at(deadline, ping).await, Ok(Ok(()))) {
+            return Err(Refusal::WorkerExited);
+        }
+        let mut first = [0];
+        let read = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Ok(Heartbeat::Stopped { outstanding: Some(seq) }),
+            read = tokio::time::timeout_at(deadline, worker.pipe.read(&mut first)) => read,
         };
-        match tokio::time::timeout(self.timing.reply, exchange).await {
-            Ok(Ok(ToService::Pong { seq: echoed })) if echoed == seq => Ok(()),
+        if !matches!(read, Ok(Ok(1))) {
+            return Err(Refusal::WorkerExited);
+        }
+        let pong = read_after::<ToService>(&mut worker.pipe, first[0], MAX_FRAME);
+        match tokio::time::timeout_at(deadline, pong).await {
+            Ok(Ok(ToService::Pong { seq: echoed })) if echoed == seq => Ok(Heartbeat::Answered),
             _ => Err(Refusal::WorkerExited),
         }
     }
@@ -898,15 +942,34 @@ impl<P: Platform> Broker<P> {
     /// Ask the worker to tear down and exit within the bound; the Job closes
     /// either way. `Some` is the worker's reported VM teardown; `None` means
     /// no shutdown reply arrived in time.
-    pub(crate) async fn shutdown(&self, mut worker: Verified<P>) -> Option<vm::Teardown> {
+    ///
+    /// `outstanding` is the sequence of a heartbeat the stop cut after its
+    /// `Ping` was written. The worker answers frames in order, so that `Pong`
+    /// precedes the shutdown reply: it is consumed once, by kind and exact
+    /// sequence, within the same shutdown bound, and is never the shutdown
+    /// reply nor its end. Any other frame before `ShutdownOk` (a second or
+    /// mismatched `Pong`, or an execution reply) is no acknowledgement.
+    pub(crate) async fn shutdown(
+        &self,
+        mut worker: Verified<P>,
+        outstanding: Option<u64>,
+    ) -> Option<vm::Teardown> {
         let exchange = async {
             write_frame(&mut worker.pipe, &ToWorker::Shutdown).await?;
-            read_frame::<ToService>(&mut worker.pipe).await
+            let mut outstanding = outstanding;
+            loop {
+                match read_frame::<ToService>(&mut worker.pipe).await? {
+                    ToService::ShutdownOk { vm } => return Ok::<_, io::Error>(Some(vm)),
+                    ToService::Pong { seq } if outstanding == Some(seq) => outstanding = None,
+                    _ => return Ok(None),
+                }
+            }
         };
-        let teardown = match tokio::time::timeout(self.timing.shutdown, exchange).await {
-            Ok(Ok(ToService::ShutdownOk { vm })) => Some(vm),
-            _ => None,
-        };
+        let teardown = tokio::time::timeout(self.timing.shutdown, exchange)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
         drop(worker);
         teardown
     }
@@ -915,14 +978,14 @@ impl<P: Platform> Broker<P> {
         self.state.send_replace(state);
     }
 
-    /// Heartbeat and session tracking for one verified worker. `None` means
-    /// the service is stopping.
+    /// Heartbeat and session tracking for one verified worker until the
+    /// service stops it or the launch is lost.
     async fn watch(
         &self,
         worker: &mut Verified<P>,
         stop: &Shutdown,
         authority: &dispatch::Authority,
-    ) -> Option<Refusal> {
+    ) -> Watched {
         let mut seq = 0;
         let mut tick = tokio::time::interval_at(
             tokio::time::Instant::now() + self.timing.heartbeat,
@@ -944,12 +1007,12 @@ impl<P: Platform> Broker<P> {
                 biased;
                 () = stop.cancelled() => {
                     authority.revoke(Refusal::OwnerSessionAbsent);
-                    return None;
+                    return Watched::Stopped { outstanding: None };
                 }
                 read = worker.pipe.read(&mut unexpected) => {
                     let reason = if matches!(read, Ok(1)) { Refusal::Protocol } else { Refusal::WorkerExited };
                     authority.revoke(reason);
-                    return Some(reason);
+                    return Watched::Lost(reason);
                 }
                 _ = tick.tick() => {
                     authority.withdraw();
@@ -961,25 +1024,25 @@ impl<P: Platform> Broker<P> {
             seq += 1;
             if let Err(reason) = self.check_worker(worker) {
                 authority.revoke(reason);
-                return Some(reason);
+                return Watched::Lost(reason);
             }
             if let Some(call) = call {
                 if let Err(reason) = self
                     .execute(worker, seq, call, stop, &mut tick, authority)
                     .await
                 {
-                    return Some(reason);
+                    return Watched::Lost(reason);
                 }
                 continue;
             }
-            // A stop during an in-flight ping is observed at once.
-            let pinged = tokio::select! {
-                biased;
-                () = stop.cancelled() => return None,
-                pinged = self.ping(worker, seq) => pinged,
-            };
-            if let Err(reason) = pinged {
-                return Some(reason);
+            // A stop during an in-flight ping is observed at once; a `Pong`
+            // still on the wire is settled by the shutdown exchange.
+            match self.ping(worker, seq, stop).await {
+                Ok(Heartbeat::Answered) => {}
+                Ok(Heartbeat::Stopped { outstanding }) => {
+                    return Watched::Stopped { outstanding };
+                }
+                Err(reason) => return Watched::Lost(reason),
             }
         }
     }
@@ -1091,12 +1154,15 @@ impl<P: Platform> Broker<P> {
                     backoff = self.timing.backoff_min;
                     self.vm.reset();
                     let authority = dispatch::Authority::new(self.armed);
-                    let Some(reason) = self.watch(&mut worker, &stop, &authority).await else {
-                        authority.revoke(Refusal::OwnerSessionAbsent);
-                        self.publish(WorkerState::Absent(Refusal::OwnerSessionAbsent));
-                        let teardown = self.shutdown(worker).await;
-                        self.vm.reported(teardown);
-                        break;
+                    let reason = match self.watch(&mut worker, &stop, &authority).await {
+                        Watched::Lost(reason) => reason,
+                        Watched::Stopped { outstanding } => {
+                            authority.revoke(Refusal::OwnerSessionAbsent);
+                            self.publish(WorkerState::Absent(Refusal::OwnerSessionAbsent));
+                            let teardown = self.shutdown(worker, outstanding).await;
+                            self.vm.reported(teardown);
+                            break;
+                        }
                     };
                     authority.revoke(reason);
                     self.publish(WorkerState::Absent(reason));
@@ -1130,6 +1196,25 @@ impl<P: Platform> Broker<P> {
         }
         self.publish(WorkerState::Absent(Refusal::OwnerSessionAbsent));
     }
+}
+
+/// How one heartbeat ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Heartbeat {
+    /// The worker echoed this sequence.
+    Answered,
+    /// The service is stopping. `outstanding` is the sequence of a `Ping`
+    /// already written whose `Pong` was not read: it is still on the wire
+    /// and arrives before the shutdown reply.
+    Stopped { outstanding: Option<u64> },
+}
+
+/// How [`Broker::watch`] ended for one verified worker.
+enum Watched {
+    /// The service is stopping; see [`Heartbeat::Stopped`].
+    Stopped { outstanding: Option<u64> },
+    /// The launch was lost or refused.
+    Lost(Refusal),
 }
 
 /// The VM teardown evidence of the current launch, shared by the broker and

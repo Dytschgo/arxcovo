@@ -2,7 +2,7 @@
 //! reached the worker is recorded as dispatched (`failed` with a stop reason),
 //! never as `refused`; the terminal commit runs off the lease lock and still
 //! precedes the release of a result.
-use super::execution::{began, command, setup};
+use super::execution::{Response, began, command, setup};
 use super::vm::vm_settings;
 use super::*;
 use crate::{
@@ -54,7 +54,9 @@ fn spawn_call(bench: &Bench) -> tokio::task::JoinHandle<Result<Called, crate::st
     let (owner, activity) = (bench.owner.clone(), bench.activity.clone());
     tokio::spawn(async move {
         owner
-            .call(activity, PRINCIPAL, "run_command", Some(command()))
+            .call(activity, PRINCIPAL, "run_command", Some(command()), || {
+                false
+            })
             .await
     })
 }
@@ -112,7 +114,9 @@ async fn a_cancelled_dispatched_command_is_audited_failed_cancelled() {
     let (owner, activity) = (bench.owner.clone(), bench.activity.clone());
     // The caller stops waiting once the worker has the request: dropping the
     // call cancels it, which revokes the launch (ADR 0086 PR 4 behaviour).
-    let work = owner.call(activity, PRINCIPAL, "run_command", Some(command()));
+    let work = owner.call(activity, PRINCIPAL, "run_command", Some(command()), || {
+        false
+    });
     tokio::select! {
         _ = work => panic!("the command never completes in this test"),
         () = began(&fake) => {}
@@ -235,4 +239,121 @@ async fn a_cancel_during_the_start_insert_terminalizes_the_row_before_drain_retu
     );
     assert_eq!(fake.exchange.received.load(Ordering::SeqCst), 0, "no frame");
     assert_eq!(supervisor.drain(Duration::from_secs(1)).await, Drain::Clean);
+}
+
+/// Review finding (PR 5, round 2): a request whose MCP context is already
+/// cancelled can win the select's first poll. It is terminal before
+/// admission: no audit row, no admission for drain to wait on and no frame.
+#[tokio::test]
+async fn an_already_cancelled_request_never_reaches_admission() {
+    let (fake, supervisor, _) = setup(true).await;
+    let bench = bench(&supervisor);
+    let (owner, activity) = (bench.owner.clone(), bench.activity.clone());
+    let refused = owner
+        .call(activity, PRINCIPAL, "run_command", Some(command()), || true)
+        .await;
+    assert_eq!(refused.unwrap_err(), crate::store::Reason::Shutdown);
+    assert_eq!(last_row(bench.dir.path()), None, "no audit row");
+    // Nothing holds the admission: drain returns at once.
+    tokio::time::timeout(Duration::from_secs(1), bench.owner.drain())
+        .await
+        .expect("no admission was taken");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fake.exchange.received.load(Ordering::SeqCst), 0, "no frame");
+    assert_eq!(supervisor.drain(Duration::from_secs(1)).await, Drain::Clean);
+}
+
+/// Review finding (PR 5, round 2): the caller's cancellation is sampled
+/// through the pre-dispatch handoff, not only when its future is dropped. A
+/// cancellation during the start insert, with the caller still polling,
+/// refuses the row before submission and sends nothing.
+#[tokio::test]
+async fn a_cancellation_during_the_start_insert_refuses_before_submission() {
+    let (fake, supervisor, _) = setup(true).await;
+    let bench = bench(&supervisor);
+    let (entered, inserting) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    bench.owner.hold_next_start(StartHold {
+        entered,
+        release: released,
+    });
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let call = {
+        let (owner, activity) = (bench.owner.clone(), bench.activity.clone());
+        let cancelled = cancelled.clone();
+        tokio::spawn(async move {
+            owner
+                .call(
+                    activity,
+                    PRINCIPAL,
+                    "run_command",
+                    Some(command()),
+                    move || cancelled.load(Ordering::SeqCst),
+                )
+                .await
+        })
+    };
+    inserting.await.unwrap();
+    cancelled.store(true, Ordering::SeqCst);
+    release.send(()).unwrap();
+    let Called {
+        id,
+        outcome,
+        result,
+    } = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .expect("refused before submission, not dispatched")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(Failure::Worker(Refusal::Cancelled))));
+    assert_eq!(outcome, Outcome::Refused);
+    assert_eq!(
+        row(bench.dir.path(), id),
+        expect("refused", Some("shutdown"), None)
+    );
+    assert_eq!(fake.exchange.received.load(Ordering::SeqCst), 0, "no frame");
+    assert_eq!(supervisor.drain(Duration::from_secs(1)).await, Drain::Clean);
+}
+
+/// Review finding (PR 5, round 2): a typed failure the worker returns after
+/// it took the request (for example a cleanup it could not confirm once the
+/// command ran) is a dispatched failure. The row and the MCP reply both say
+/// `failed`, never `refused`; even an argument rejection from the worker is
+/// not reported as the service's own `invalid_params`.
+#[tokio::test]
+async fn a_typed_failure_after_dispatch_is_failed_in_the_row_and_the_reply() {
+    use crate::store::Reason;
+    for reason in [Reason::CleanupUnconfirmed, Reason::InvalidArguments] {
+        let (fake, supervisor, _) = setup(true).await;
+        *fake.exchange.response.lock().unwrap() = Response::Typed(reason);
+        let bench = bench(&supervisor);
+        let call = spawn_call(&bench);
+        began(&fake).await;
+        fake.exchange.permit.notify_one();
+        let Called {
+            id,
+            outcome,
+            result,
+        } = tokio::time::timeout(Duration::from_secs(2), call)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Err(failure @ Failure::Executor(typed)) = result else {
+            panic!("{reason:?}: expected the worker's typed failure");
+        };
+        assert_eq!(typed, reason);
+        assert_eq!(outcome, Outcome::Failed, "{reason:?}");
+        assert_eq!(
+            row(bench.dir.path(), id),
+            expect("failed", Some(reason.as_str()), Some("failed")),
+            "{reason:?}"
+        );
+        let error = crate::mcp::owner_execution_error(id, outcome, &failure);
+        let data = error.data.expect("the audited failure, not invalid_params");
+        assert_eq!(data["outcome"], "failed", "{reason:?}");
+        assert_eq!(data["activity_id"], id, "{reason:?}");
+        assert_eq!(data["execution_reason"], reason.as_str(), "{reason:?}");
+        assert_eq!(supervisor.drain(Duration::from_secs(1)).await, Drain::Clean);
+    }
 }
