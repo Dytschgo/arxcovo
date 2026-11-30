@@ -14,7 +14,7 @@ The agent uses PowerShell 7.4 or later in the owner's Medium-integrity session. 
 
 Build `arxd.exe`, `arx-vm-qualify.exe` and the Windows x64 and Ubuntu amd64 guest agents from one clean reviewed main commit containing this pack and [ADR 0085](adr/0085-g3-qualification-backing-cap.md). Use the repo toolchain, `Cargo.lock` and locked release builds. The Ubuntu artifact must be compatible with the Ubuntu 24.04.3 guest and include the static origin TLS handshake. Record toolchain, target, build command, length and SHA-256 for each binary and its recipe inputs. Keep source, build, media, observer and scratch provenance with the private inventory. Set `TMP`, `TEMP`, `CARGO_TARGET_DIR`, `CARGO_HOME` and observer scratch under the attempt's D: scratch root, including for readback. Confirm the effective paths and C: free space before compiling. [Scratch setup](dev-scratch.md)
 
-Choose a random 16-character lowercase hex attempt ID and three unused E:–Z: letters. The pack derives the only provisioning targets from those inputs. It assigns fixed 1 / 134 / 134 GiB VHDXs to trial, recipe and production. Their actual combined allocation must fit the approved 270 GiB cap (289,910,292,480 bytes). Reserve 50 GiB of caller-available D: space plus the separately measured outstanding external writes, including the policy-v2 QEMU copy, Docker evidence, backup and restore. Account for frozen and other co-resident data through the actual D: free-space reading. The launch gate defaults to 24 GiB of free RAM, including the 16 GiB owner reserve. It requires at least 10 GiB of free commit, more than 20 GB on C: and at least half of effective logical CPUs reserved for the owner.
+Choose a random 16-character lowercase hex attempt ID and three unused E:–Z: letters. The pack derives the only provisioning targets from those inputs. It assigns fixed 1 / 134 / 134 GiB VHDXs to trial, recipe and production. Their actual combined allocation must fit the approved 270 GiB cap (289,910,292,480 bytes). Reserve 50 GiB of caller-available D: space plus the separately measured outstanding external writes, including the policy-v2 QEMU copy, Docker evidence, backup and restore. Account for frozen and other co-resident data through the actual D: free-space reading. The PowerShell launch gate requires 24 GiB of free RAM by default and 16 GiB with the pinned waiver. It requires at least 10 GiB of free commit, more than 20 GB on C: and at least half of effective logical CPUs reserved for the owner.
 
 Keep the private source plan and source TEST inputs in the new owner-private `D:\Temp\arx-g3-<attempt>` directory. Use strict UTF-8 JSON. Review the exact bytes and record the two digests privately.
 
@@ -28,23 +28,25 @@ Keep the private source plan and source TEST inputs in the new owner-private `D:
 | `adapter_guid`, `dns_witness_ipv4` | Enrolled Ethernet adapter GUID in hyphenated form without braces and the canonical local IPv4 witness |
 | `test_inputs_sha256` | Reviewed digest of the private TEST inputs below |
 | `scripts` | Reviewed lowercase SHA-256 for each exact basename `g3-stage.ps1`, `g3-common.ps1`, `storage-native.ps1`, `new-volumes.ps1`, `dns-window.ps1`, `run-test.ps1` |
-| `owner_waiver` (optional) | For the owner-approved 2026-11-30 session, pin `{"date":"2026-11-30","reason":"owner-approved-16-gib-reserve","free_ram_floor_bytes":17179869184}` before Prepare. Refresh the six-script hash list and the layout digest for this pack. The G3 scripts and native TEST both use the 16 GiB floor with this waiver. |
+| `owner_waiver` (optional) | Pin the four fields `reason: "owner-approved-16-gib-reserve"`, `free_ram_floor_bytes: 17179869184`, `valid_from` and `valid_until` before Prepare. Use positive integer UTC Unix seconds for both bounds. Include the start, exclude the end and allow at most 604,800 seconds. Choose a window covering Prepare through Docker qualification. Refresh the six-script hash list and the layout digest for this pack. |
 
 The TEST inputs object has exactly `release`, `network`, `windows_setup_vars`, `windows_recipe`, `ubuntu_guest`, `witness_session` and `stock_bundle`. Use the release's [Windows recipe and witness schema](dev-host-setup.md#native-qualification-runbook). Each file pin is `{path,size,sha256}`. Use the attempt's `release` directory for the binaries, `inputs` for media and drivers, and the separate protected stock root above. The first-party paths end in `release\arxd.exe` and `release\arx-vm-qualify.exe`. Supply the authenticated Ubuntu ISO and extracted casper kernel/initrd, all three witness addresses, reviewed BootNext VARS, approved Windows image metadata, driver medium with the three INF/CAT/SYS rows and receipt, Windows provisioner size/digest, and the witness session's local user and domain. The DNS witness matches the private layout. The generated enrollment adds the volume/backing identities, current-user profile, owner and cap. Keep login names, SIDs, addresses, raw command lines, capture data and private configs in local custody.
 
-### Native TEST RAM floor
+### Native TEST and Docker RAM floor
 
-The native qualifier requires 23 GiB of free RAM by default. Stage copies
-the reviewed layout waiver into the generated TEST enrollment and pins the
-resulting bytes. Test passes that pin in `--full-test=ENROLLMENT_SHA256`.
-The native qualifier verifies it against the held enrollment before it claims
-the evidence directory. Both launch gates then use a 16 GiB free-RAM floor.
-The G3 wrapper still requires 10 GiB of free commit. Native TEST also checks
-that commit floor when using the waiver.
+Both native qualifiers require 23 GiB of free RAM by default. Stage copies
+the reviewed layout's `owner_waiver` into the generated TEST enrollment and
+pins the resulting bytes. Test passes that pin in
+`--full-test=ENROLLMENT_SHA256`. Copy the same waiver into the private Docker
+enrollment before reviewing and pinning its bytes. Pass its own digest in
+`--full-docker=ENROLLMENT_SHA256`. Each native qualifier verifies the digest
+against the held enrollment bytes and requires the host UTC clock to be
+inside the enrolled window before using the 16 GiB floor. Waived native runs
+require 10 GiB of free commit.
 
-Keep `claim.json` from the native TEST evidence alongside the redacted staging
-receipt. It records the native floor and the waiver date and reason. Omit the
-waiver on a fresh attempt to use the default floors.
+Keep `claim.json` from each native evidence directory alongside the redacted
+staging receipt. They record the applied floor and the waiver's reason and
+UTC bounds. Omit the waiver on a fresh attempt to use the default floors.
 
 ## Execution and recovery
 

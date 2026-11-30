@@ -56,6 +56,7 @@ pub(super) fn preclaim(
     cwd: &LocalPath,
     inputs: &static_compose::HeldDockerInputs<'_>,
     owner: PSID,
+    ram_policy: ram_policy::RamPolicy,
 ) -> Result<(), NativeRefusal> {
     let cwd = PathPin::open(cwd, true, false)?;
     for bundle in [&inputs.stock, &inputs.patched.bundle] {
@@ -64,7 +65,7 @@ pub(super) fn preclaim(
         }
         inventory::validate_launch_namespace(bundle, &cwd, owner, inventory::safe_dll_search())?;
     }
-    reserves(m4, root, 0)?;
+    reserves(m4, root, 0, ram_policy)?;
     Ok(())
 }
 
@@ -72,6 +73,7 @@ fn reserves(
     m4: &foreground::QualifierTestInputs,
     root: &PathPin,
     allocated: u64,
+    ram_policy: ram_policy::RamPolicy,
 ) -> Result<Instant, NativeRefusal> {
     let captured = Instant::now();
     let held = &m4.held;
@@ -94,14 +96,10 @@ fn reserves(
     {
         return Err(NativeRefusal::DiskCeilingUnverified);
     }
-    let (cores, free_ram) = host_resources()?;
+    let (cores, _) = ram_policy.check_preflight_host()?;
     let effective_cores = super::super::paused::qualifier_cpu_scope()
         .map_err(|_| NativeRefusal::ReservesUnverified)?;
-    if cores != effective_cores
-        || cores < 2
-        || free_ram < RAM_RESERVE + 7 * GIB
-        || !hypervisor_present()?
-    {
+    if cores != effective_cores || !hypervisor_present()? {
         return Err(NativeRefusal::ReservesUnverified);
     }
     if !held.current_console_idle()? {
@@ -181,6 +179,7 @@ pub(super) struct HostInputs<'a> {
     pub inputs: &'a static_compose::HeldDockerInputs<'a>,
     pub assets: &'a Assets<'a>,
     pub root: &'a PathPin,
+    pub ram_policy: ram_policy::RamPolicy,
     pub journal: &'a File,
     pub scope: Scope,
     pub cwd: LocalPath,
@@ -225,7 +224,7 @@ impl<'a> HostInputs<'a> {
         }
         inventory::binding(self.source)?;
         let allocated = allocated_under(&self.root.path, self.root.identity.volume, 10)?;
-        let captured = reserves(self.m4, self.root, allocated)?;
+        let captured = reserves(self.m4, self.root, allocated, self.ram_policy)?;
         if require_route {
             self.sample_route()?;
         }

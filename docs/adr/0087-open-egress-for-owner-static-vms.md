@@ -493,18 +493,26 @@ has the exact commands.
 - An actual guest pull of the assembled image through slirp is
   **unverified on real hardware**.
 
-### G3 TEST RAM waiver (as built)
+### G3 qualification RAM waiver (as built)
 
-The owner approved a 16 GiB physical RAM floor for G3 TEST on 2026-11-30.
-The reviewed layout supplies one waiver to the PowerShell gate and to the
-generated TEST enrollment. The native qualifier verifies the propagated
-enrollment digest and accepts the exact dated decision and 16 GiB floor.
-The default native floor is 23 GiB. Native preflight, paused and network
-admission, recipe launch, and completion publication enforce the selected
-floor. Waived TEST still requires 10 GiB of free commit, and the existing
-CPU and disk checks still apply. The native `claim.json` records the floor
-and waiver. The waiver applies to the stock TEST run. Live qualification
-is **unverified on real hardware**.
+The owner approved a 16 GiB physical RAM floor for the G3 session on
+2026-11-30. The hash-pinned layout supplies the PowerShell waiver, Stage
+copies it into the TEST enrollment, and the operator copies it into the
+private Docker enrollment before reviewing its digest. Both native
+qualifiers verify the supplied SHA-256 over the held bytes they parse.
+The waiver records the fixed reason and floor and an enrollment window
+of at most seven days. All three gates use the host UTC clock and accept
+from `valid_from` inclusive until `valid_until` exclusive. These fields
+are positive integer Unix seconds. Readback of sealed dossiers uses
+the dossier's own validity and conveys no waiver to production. Both native
+qualifiers recheck the waiver at completion publication.
+
+The PowerShell launch floor defaults to 24 GiB, and native TEST and Docker
+default to 23 GiB. The waived floor is 16 GiB. Waived native admission
+requires 10 GiB of free commit, and the CPU and disk checks still apply.
+The redacted staging receipt and both native `claim.json` files record the
+floor and the waiver with its window. Live qualification is
+**unverified on real hardware**.
 
 ## Consequences
 

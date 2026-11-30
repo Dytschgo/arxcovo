@@ -84,6 +84,7 @@ try {
 $layout = ConvertTo-G3Layout $layoutBytes $Attempt $LayoutSha256
 if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $layout.OwnerSid) { throw 'ERR_G3_OWNER_TOKEN' }
 if ((Test-G3Elevated) -ne ($Action -in @('Owner','Restore'))) { throw 'ERR_G3_TOKEN_ELEVATION' }
+if ($Action -in @('Prepare','Owner','Stage','Test')) { Assert-G3WaiverCurrent $layout.OwnerWaiver }
 if ($Action -ne 'Prepare') { Set-G3Scratch "$root\scratch" }
 . (Get-G3ScriptBlock "$scriptSource\storage-native.ps1" $layout.Scripts['storage-native.ps1'])
 if ($Action -notin @('Owner','Restore')) { [ArxG3StorageNative]::AssertCurrentMediumOwner($layout.OwnerSid) }

@@ -1725,6 +1725,7 @@ impl<'a> Host for Windows<'a> {
         let reserve = |failure| Failure::reserve(step, failure);
         let (active_cpus, available_ram_bytes) = measured_host_resources().map_err(reserve)?;
         let ram_policy = held.test_ram_policy;
+        ram_policy.validate_current(boot::now().utc)?;
         let effective_cpus = cpu_scope().map_err(reserve)?;
         let whpx = hypervisor_present()?;
         let limits = self.live_limits()?;
@@ -1776,12 +1777,7 @@ impl<'a> Host for Windows<'a> {
                     live.effective_cpus = 1;
                 }
                 ControlledFault::RamReserve => {
-                    live.available_ram_bytes =
-                        if ram_policy == ram_policy::TestRamPolicy::OwnerWaiver {
-                            RAM_RESERVE - 1
-                        } else {
-                            RAM_RESERVE
-                        };
+                    live.available_ram_bytes = RAM_RESERVE - u64::from(ram_policy.is_waived());
                 }
                 ControlledFault::DiskReserve => {
                     live.limits.inner_caller_free_bytes = 0;
@@ -2658,7 +2654,7 @@ mod tests {
             active_cpus: 8,
             effective_cpus: 8,
             available_ram_bytes: 32 * GIB,
-            ram_policy: ram_policy::TestRamPolicy::default(),
+            ram_policy: ram_policy::RamPolicy::default(),
             whpx: true,
             limits: Limits {
                 inner_caller_free_bytes: 70 * GIB,

@@ -532,6 +532,60 @@ fn docker_marker_requires_a_fresh_settled_readback_and_create_new_rename() {
 }
 
 #[test]
+fn expired_ram_waiver_refuses_both_native_markers_at_rename() {
+    for docker in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let (path, mut dir) = claimed(work.path(), &[]);
+        let expiry = Instant2 {
+            utc: NOW.utc + 1,
+            mono_ms: NOW.mono_ms + 1000,
+        };
+        dir.ram_policy = ram_policy::tests::waived_policy(ISSUE.utc, expiry.utc);
+        let cancel = crate::service::Shutdown::default();
+        let clock_reads = Cell::new(0);
+        let clock = || {
+            let reads = clock_reads.get() + 1;
+            clock_reads.set(reads);
+            if reads == 4 {
+                assert!(names(&path).contains(&temporary_name(COMPLETE)));
+                expiry
+            } else {
+                NOW
+            }
+        };
+        let result = if docker {
+            let (dependencies, bundle, _) = docker_fixture(&dir);
+            dir.publish_docker_with_clock(
+                &bundle,
+                ISSUE,
+                &cancel,
+                || {
+                    Ok(DockerPublishSample {
+                        dependencies: &dependencies,
+                        captured_uptime_ms: TEST_BOOT.on_boot(NOW).unwrap().mono_ms,
+                        settled: true,
+                    })
+                },
+                || Ok((TEST_BOOT.on_boot(clock()).unwrap(), TEST_BOOT.marker)),
+            )
+        } else {
+            let (dependencies, _, bundle) = complete_test_fixture(&dir);
+            dir.publish_complete(&bundle, ISSUE, &cancel, clock, || {
+                Ok(PublishSample {
+                    dependencies: &dependencies,
+                    live_captured_ms: NOW.mono_ms,
+                    settled: true,
+                })
+            })
+        };
+        assert_eq!(result, Err(SinkError::Io), "Docker = {docker}");
+        assert_eq!(clock_reads.get(), 4);
+        assert!(!names(&path).contains(&COMPLETE.to_owned()));
+        assert!(!names(&path).contains(&temporary_name(COMPLETE)));
+    }
+}
+
+#[test]
 fn docker_selection_rejects_modified_rows_even_with_updated_manifest_pins() {
     use records::*;
     let work = tempfile::tempdir().unwrap();
