@@ -218,6 +218,66 @@ fn shipped_v2_receipt_binds_the_modes_build_pins() {
     );
 }
 
+/// The MSYS2 MINGW-packages revision whose `mingw-w64-libslirp/PKGBUILD`
+/// hashes to the pinned recipe digest (checked against upstream for PR 2a).
+const MODES_RECIPE_COMMIT: &str = "9e6d9cf944bcef12dfa1af20cb37a90ae01a6ba7";
+const MODES_RECIPE_SHA256: &str =
+    "a5ed73ec3656c530a2c92dd136a0ecdb7ed15c0087f1c3630141829e420bbebc";
+
+/// Review 457b finding 2: the build script copies the recipe sidecar into
+/// both receipts. The pinned text receipt (the only bytes native admission
+/// accepts) and the JSON receipt must name exactly the pinned revision on one
+/// line, and the committed sidecar must be that revision byte-for-byte. A
+/// rebuild from any other sidecar yields different receipt bytes and fails
+/// closed against the receipt pin.
+#[test]
+fn v2_receipts_record_exactly_the_pinned_recipe_revision() {
+    const RECEIPT_TEXT: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/public-egress-v2-RECEIPT.txt"
+    ));
+    const RECEIPT_JSON: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/public-egress-v2-receipt.json"
+    ));
+    const SIDECAR: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/PKGBUILD.libslirp.commit"
+    ));
+    let digest: [u8; 32] = Sha256::digest(RECEIPT_TEXT).into();
+    assert_eq!(
+        ArtifactPin {
+            size: RECEIPT_TEXT.len() as u64,
+            sha256: digest,
+        },
+        MODES_EGRESS_BUILD.receipt
+    );
+    let text = std::str::from_utf8(RECEIPT_TEXT).unwrap();
+    assert!(!text.contains('\r'));
+    let lines: Vec<&str> = text.split('\n').collect();
+    let provenance: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].contains("recipe"))
+        .collect();
+    assert_eq!(provenance.len(), 1, "one recipe line");
+    let line = provenance[0];
+    assert_eq!(
+        lines[line],
+        format!(
+            "libslirp provenance: MSYS2 4.9.7-2 recipe at {MODES_RECIPE_COMMIT}, \
+             recipe SHA-256 {MODES_RECIPE_SHA256}"
+        )
+    );
+    // Nothing injected around it: the receipt's fixed neighbours follow.
+    assert!(lines[line - 1].starts_with("libslirp archive libslirp-v4.9.7.tar.bz2 SHA-256 "));
+    assert!(lines[line + 1].starts_with("Patch tools/qemu/arxcovo-public-egress-v2.patch "));
+
+    let receipt: serde_json::Value = serde_json::from_slice(RECEIPT_JSON).unwrap();
+    let source = &receipt["libslirp_source"];
+    assert_eq!(source["msys2_recipe_commit"], MODES_RECIPE_COMMIT);
+    assert_eq!(source["msys2_recipe_sha256"], MODES_RECIPE_SHA256);
+    assert_eq!(SIDECAR, format!("{MODES_RECIPE_COMMIT}\n").as_bytes());
+}
+
 /// A reviewed receipt vouches only for its own executable bytes.
 #[test]
 fn only_a_reviewed_executable_and_receipt_pair_qualifies() {

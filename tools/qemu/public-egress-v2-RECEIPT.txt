@@ -1,0 +1,65 @@
+# QEMU 11.1.3-arx-egress-3 Windows x64 receipt
+
+Build: ADR 0087 PR 2a, patched libslirp implementing egress policy versions 1 and 2.
+Configure prefix: D:/ArxcovoData/qemu/11.1.3-arx-egress-3 (the staged payload is relocatable).
+
+## Pinned inputs
+
+QEMU archive qemu-11.1.3.tar.xz SHA-256 5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22
+QEMU detached signature SHA-256 362dc9aacb38575aea217380b55065416843dc84cbaf0dd58aab5a5e44d41c8f, GnuPG VALIDSIG CEACC9E15534EBABB82D3FA03353C9CEF108B584
+libslirp archive libslirp-v4.9.7.tar.bz2 SHA-256 363dfacf2821758c52388303b691093030b43ce8fd63142a55e878cbeb9a889c
+libslirp provenance: MSYS2 4.9.7-2 recipe at 9e6d9cf944bcef12dfa1af20cb37a90ae01a6ba7, recipe SHA-256 a5ed73ec3656c530a2c92dd136a0ecdb7ed15c0087f1c3630141829e420bbebc
+Patch tools/qemu/arxcovo-public-egress-v2.patch SHA-256 b20625f199645995b7b6d4b7194463966994ba73bfd6e25cce04cfb7332aa297
+Policy versions implemented: 1 (public-only) and 2 (mode=open|public_only, optional host_port).
+
+## Toolchain and configure
+
+MSYS2 UCRT64 from the verified x64 base 20261120, SOURCE_DATE_EPOCH=315532800.
+mingw-w64-ucrt-x86_64-binutils 2.47-5
+mingw-w64-ucrt-x86_64-gcc 16.2.0-7
+mingw-w64-ucrt-x86_64-gettext-runtime 1.0-1
+mingw-w64-ucrt-x86_64-glib2 2.90.1-1
+mingw-w64-ucrt-x86_64-libiconv 1.19.1-1
+mingw-w64-ucrt-x86_64-meson 1.12.1-2
+mingw-w64-ucrt-x86_64-ninja 1.13.2-1
+mingw-w64-ucrt-x86_64-pcre2 10.49-2
+mingw-w64-ucrt-x86_64-pixman 0.46.4-3
+mingw-w64-ucrt-x86_64-pkgconf 1~3.0.11-2
+mingw-w64-ucrt-x86_64-python 3.14.10-4
+mingw-w64-ucrt-x86_64-zlib 1.4-2
+mingw-w64-ucrt-x86_64-zstd 1.5.7-2
+Full pacman inventory: 132 packages, SHA-256 91484b418f4684a8e908926adc8780534eb1dc3930c93eac50ba6781b439cbad.
+Every file of the 45 UCRT64 packages matched its package SHA-256 (pacman -Qkk).
+The MSYS runtime packages are inventoried by version only.
+Configure arguments: --target-list=x86_64-softmmu --enable-whpx --enable-tools --enable-slirp --enable-zstd --disable-gtk --disable-sdl --disable-opengl --disable-vnc --disable-spice --disable-guest-agent --disable-docs --disable-werror --disable-download --enable-strip --extra-cflags=-ffile-prefix-map=<root>=/arx --prefix=D:/ArxcovoData/qemu/11.1.3-arx-egress-3 --bindir=. --datadir=. --with-suffix=share
+slirp: patched 4.9.7 statically linked.
+
+## Payload
+
+qemu-system-x86_64.exe 28672071 bytes SHA-256 8d0dd48b9cbdc85776b593732ff3e5dcf1126ed6aca46b4fb87d0ca5a8050e9f
+qemu-img.exe 2518302 bytes SHA-256 a166469bdb3f3ed3e7136eb56702fd79de7f54918f95f33e12a50453debc7d91
+share/edk2-x86_64-code.fd 3653632 bytes SHA-256 33090cc07675baa5190d9f1e84bf5176b33bcbfa9bacac522961150cdb6dbb2a
+share/edk2-i386-vars.fd 540672 bytes SHA-256 5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e
+MANIFEST.sha256 lists 136 payload files, excluding itself and this receipt.
+MANIFEST.sha256 SHA-256 f182a6c207f4a01f31e5b31adfb9999092d5c9100c9385c1945ac5b70c300034
+Neither executable imports a shared libslirp. Imports resolved from UCRT64 or Windows only.
+
+## libslirp policy tests
+
+arx-egress-test --seed=R02S00000000000000000000000000000000
+1..12
+ok 1 /arx-egress/matcher
+ok 2 /arx-egress/policy-parser
+ok 3 /arx-egress/pre-translation
+ok 4 /arx-egress/post-translation
+ok 5 /arx-egress/public-and-stock
+ok 6 /arx-egress/udp-lifetime
+ok 7 /arx-egress/route-fault-and-forward
+ok 8 /arx-egress/policy-parser-v2
+ok 9 /arx-egress/open-matcher
+ok 10 /arx-egress/open-routes
+ok 11 /arx-egress/open-route-source
+ok 12 /arx-egress/host-port
+
+Guest boot, open and public-only egress, the host-port path and route drift are
+**unverified on real hardware**.

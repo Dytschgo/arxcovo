@@ -202,7 +202,15 @@ pwsh -NoProfile -File tools/qemu/build-public-egress-v2.ps1 `
 
 `-Downloads` holds `qemu-11.1.3.tar.xz` with its `.sig`, the signing key
 file named by its fingerprint, `libslirp-v4.9.7.tar.bz2`, `PKGBUILD.libslirp`
-and `PKGBUILD.libslirp.commit`. [public-egress-v2-receipt.json](public-egress-v2-receipt.json)
+and `PKGBUILD.libslirp.commit`. Copy that sidecar from the committed
+[PKGBUILD.libslirp.commit](PKGBUILD.libslirp.commit). It is the MSYS2
+MINGW-packages revision whose `mingw-w64-libslirp/PKGBUILD` has the pinned
+recipe digest. The script copies the sidecar into both receipts.
+[public-egress-v2-RECEIPT.txt](public-egress-v2-RECEIPT.txt) is the pinned
+text receipt. A unit test checks that it and the JSON receipt name exactly
+that revision on a single line. Native admission accepts only the pinned
+receipt bytes, so a build from any other sidecar fails closed.
+[public-egress-v2-receipt.json](public-egress-v2-receipt.json)
 records the input, patch, script, toolchain and payload pins, and
 `MODES_EGRESS_BUILD` in `crates/arxd/src/vm/public_egress.rs` repeats the
 payload pins. A unit test keeps the two equal. To install, copy the staged
