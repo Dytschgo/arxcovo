@@ -475,6 +475,7 @@ impl From<ChannelError> for Failure {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Live {
     captured: Tick,
     /// Already bound to the enrolled console incarnation.
@@ -482,6 +483,7 @@ struct Live {
     active_cpus: u32,
     effective_cpus: u32,
     available_ram_bytes: u64,
+    ram_policy: ram_policy::TestRamPolicy,
     /// Verified actual WHPX capability, independent of the QMP exchange.
     whpx: bool,
     limits: Limits,
@@ -534,6 +536,7 @@ impl Live {
                 allowed_basis_points: (capacity / active).min(10_000),
             }));
         }
+        let ram_needed = self.ram_policy.apply_waiver(ram_needed);
         if self.available_ram_bytes < ram_needed {
             return Err(refuse(ReserveCheck::AvailableRam {
                 available_bytes: self.available_ram_bytes,

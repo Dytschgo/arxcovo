@@ -18,6 +18,8 @@
 //! Once a claim exists the directory belongs to that run whatever its
 //! outcome, and a retry uses a fresh empty directory.
 
+mod claim;
+
 use super::*;
 use crate::vm::qualification_record::{self as records, Fresh, Instant2, SealBundle, Selection};
 use serde::Serialize;
@@ -236,51 +238,6 @@ fn json<T: Serialize + ?Sized>(value: &T) -> Result<String, SinkError> {
 }
 
 impl EvidenceDir {
-    /// Hold the directory, require private ownership and emptiness through
-    /// the held object, draw the run's opaque identifiers, then claim the
-    /// directory with an exclusive commit. A concurrent runner loses the
-    /// claim and writes nothing; an interrupted claim leaves no claim entry.
-    pub(super) fn claim(
-        pin: PathPin,
-        owner: PSID,
-        private_values: &[&str],
-        boot: records::BootAnchor,
-    ) -> Result<Self, NativeRefusal> {
-        let reason = NativeRefusal::PathCustodyUnverified;
-        if !pin.mutable || !held_private(&pin.leaf, owner) {
-            return Err(reason);
-        }
-        clear_debris(&pin.leaf).map_err(|_| reason)?;
-        if !empty(&pin.leaf)? {
-            return Err(reason);
-        }
-        let (mut scope, mut run) = ([0; 32], [0; 16]);
-        getrandom::fill(&mut scope).map_err(|_| reason)?;
-        getrandom::fill(&mut run).map_err(|_| reason)?;
-        let dir = Self {
-            pin,
-            canaries: private_values
-                .iter()
-                .filter(|value| value.len() >= 3)
-                .flat_map(|value| {
-                    let lower = value.to_ascii_lowercase();
-                    [
-                        lower.clone().into_bytes(),
-                        lower.replace('\\', "\\\\").into_bytes(),
-                        lower.replace('\\', "/").into_bytes(),
-                    ]
-                })
-                .collect(),
-            scope,
-            run,
-            boot,
-            aggregate_backing_cap_bytes: AggregateBackingCap::M4,
-            closed: Cell::new(false),
-        };
-        dir.commit(CLAIM, CLAIM_BYTES).map_err(|_| reason)?;
-        Ok(dir)
-    }
-
     pub(super) fn path(&self) -> &LocalPath {
         &self.pin.path
     }

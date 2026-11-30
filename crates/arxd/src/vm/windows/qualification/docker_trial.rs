@@ -222,6 +222,8 @@ pub(super) fn bind_preflight_inputs(
 #[cfg(test)]
 #[test]
 fn only_docker_enrollment_reaches_the_docker_gate() {
+    use super::ram_policy::Enrollment;
+
     for bad in [
         br#"{"owner_sid":"example"}"#.as_slice(),
         br#"{"class":"test"}"#,

@@ -1050,7 +1050,7 @@ impl Observation {
                 *console_idle
                     && *active_cpus > 1
                     && *owner_ram_reserve_bytes == RAM_RESERVE
-                    && available_ram_bytes > owner_ram_reserve_bytes
+                    && available_ram_bytes >= owner_ram_reserve_bytes
                     && *owner_cpu_reserve == active_cpus.div_ceil(2)
             }
             (
@@ -1164,7 +1164,7 @@ impl Observation {
                             row.fault == expected
                                 && row.console_idle
                                 && row.effective_cpus >= 2
-                                && row.available_ram_bytes > RAM_RESERVE
+                                && row.available_ram_bytes >= RAM_RESERVE
                                 && row.outer_free_bytes >= OUTER_FLOOR
                                 && row.inner_free_bytes > 0
                                 && row.sampled_ms < row.settled_ms

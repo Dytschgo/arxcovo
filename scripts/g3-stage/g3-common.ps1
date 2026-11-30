@@ -306,9 +306,17 @@ function Get-G3IdentityKey($Identity) {
     '{0:x16}:{1}' -f [uint64]$Identity.volume,[Convert]::ToHexString([byte[]]$Identity.file)
 }
 
+function Get-G3TestMode($Layout, [string]$EnrollmentSha256) {
+    if ($null -eq $Layout['OwnerWaiver']) { return '--full-test' }
+    Assert-G3Pin $EnrollmentSha256
+    "--full-test=$EnrollmentSha256"
+}
+
 function Get-G3ProcessStatus([object[]]$Rows,[string]$Qualifier,[string]$Enrollment,[string]$EvidenceRoot) {
     $evidencePrefix = $EvidenceRoot + '\'
-    $commandPrefix = '"' + $Qualifier + '" --full-test ' + $Enrollment + ' ' + $evidencePrefix
+    $commandPattern = '\A' + [regex]::Escape('"' + $Qualifier + '" --full-test') +
+        '(?:=[0-9a-f]{64})?' + [regex]::Escape(' ' + $Enrollment + ' ' + $evidencePrefix) +
+        '(?<leaf>[^ ]+)\z'
     $uncertain = $false
     $matched = 0
     foreach ($row in $Rows) {
@@ -318,8 +326,8 @@ function Get-G3ProcessStatus([object[]]$Rows,[string]$Qualifier,[string]$Enrollm
             continue
         }
         if ([string]::IsNullOrEmpty($row.CommandLine)) { $uncertain = $true; continue }
-        if ($row.CommandLine.StartsWith($commandPrefix,[StringComparison]::Ordinal) -and
-            $row.CommandLine.Substring($commandPrefix.Length) -cmatch $G3EvidenceNamePattern) { $matched++; continue }
+        $command = [regex]::Match($row.CommandLine, $commandPattern)
+        if ($command.Success -and $command.Groups['leaf'].Value -cmatch $G3EvidenceNamePattern) { $matched++; continue }
         if ($row.CommandLine.Contains($evidencePrefix,[StringComparison]::OrdinalIgnoreCase)) { $uncertain = $true }
     }
     if ($uncertain -or $matched -gt 1) { return 'Inconclusive' }
