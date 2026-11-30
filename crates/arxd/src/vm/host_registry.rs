@@ -37,6 +37,7 @@
 //!
 //! [`lost`]: HostRegistry::lost
 
+mod assemble;
 mod http;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod import;
@@ -44,6 +45,7 @@ pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 
+pub use assemble::calm_life_image_cli;
 pub(crate) use store::{Digest, HeldImages, import_layout};
 
 use super::public_egress::{EgressRefusal, HostPortCustody, host_port_enrollable};

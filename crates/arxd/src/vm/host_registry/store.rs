@@ -33,18 +33,18 @@ use std::{
 
 /// The only manifest media type the registry stores and serves.
 pub(crate) const MANIFEST_MEDIA: &str = "application/vnd.oci.image.manifest.v1+json";
-const CONFIG_MEDIA: &str = "application/vnd.oci.image.config.v1+json";
-const LAYER_MEDIA: [&str; 3] = [
+pub(super) const CONFIG_MEDIA: &str = "application/vnd.oci.image.config.v1+json";
+pub(super) const LAYER_MEDIA: [&str; 3] = [
     "application/vnd.oci.image.layer.v1.tar",
     "application/vnd.oci.image.layer.v1.tar+gzip",
     "application/vnd.oci.image.layer.v1.tar+zstd",
 ];
 /// Docker's own manifest bound.
 pub(crate) const MAX_MANIFEST: u64 = 4 << 20;
-const MAX_LAYOUT_FILE: u64 = 1 << 20;
-const MAX_BLOB: u64 = 4 << 30;
-const MAX_IMAGE: u64 = 16 << 30;
-const MAX_LAYERS: usize = 128;
+pub(super) const MAX_LAYOUT_FILE: u64 = 1 << 20;
+pub(super) const MAX_BLOB: u64 = 4 << 30;
+pub(super) const MAX_IMAGE: u64 = 16 << 30;
+pub(super) const MAX_LAYERS: usize = 128;
 const MAX_INDEX_ENTRIES: usize = 64;
 const MAX_NAME: usize = 64;
 
@@ -261,7 +261,11 @@ pub(super) fn real_directory(path: &Path) -> Result<(), StoreRefusal> {
 
 /// Reads at most `limit` bytes of a held file and requires exactly `size`
 /// when given.
-fn read_bounded(path: &Path, limit: u64, size: Option<u64>) -> Result<Vec<u8>, StoreRefusal> {
+pub(super) fn read_bounded(
+    path: &Path,
+    limit: u64,
+    size: Option<u64>,
+) -> Result<Vec<u8>, StoreRefusal> {
     let file = held_file(path)?;
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;

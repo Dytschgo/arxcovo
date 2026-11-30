@@ -397,12 +397,30 @@ impl ListenerTable for Table {
     }
 }
 
+/// A loopback port that the registry's exclusive bind accepts right now.
+/// A plain bind can be handed a port that a closed connection of a
+/// concurrent test left in `TIME_WAIT`, which Windows refuses to an
+/// `SO_EXCLUSIVEADDRUSE` bind, so each candidate is probed with that bind.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    loop {
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let exclusive = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .unwrap()
+                .block_on(async { exclusive_listener(port).is_ok() })
+        })
+        .join()
+        .unwrap();
+        if exclusive {
+            return port;
+        }
+    }
 }
 
 fn held(source: &Layout) -> (tempfile::TempDir, HeldImages) {
@@ -419,13 +437,27 @@ struct Scripted {
     _store: tempfile::TempDir,
 }
 
+/// Binds a registry over an owning scripted table on a free port. A
+/// concurrent test can take the probed port before this bind, so a
+/// foreign-port refusal retries with another port.
+fn bind_owned(images: impl Fn() -> HeldImages, watch: Duration) -> (HostRegistry, Arc<Table>) {
+    for _ in 0..32 {
+        let table = Arc::new(Table {
+            port: free_port(),
+            mode: Mutex::new(Mode::Own),
+        });
+        match HostRegistry::bind_with(table.port, images(), table.clone(), watch) {
+            Ok(registry) => return (registry, table),
+            Err(EgressRefusal::HostPortForeign) => {}
+            Err(refusal) => panic!("registry bind refused: {refusal:?}"),
+        }
+    }
+    panic!("no free exclusive loopback port");
+}
+
 fn scripted(source: &Layout, watch: Duration) -> Scripted {
-    let table = Arc::new(Table {
-        port: free_port(),
-        mode: Mutex::new(Mode::Own),
-    });
-    let (store, images) = held(source);
-    let registry = HostRegistry::bind_with(table.port, images, table.clone(), watch).unwrap();
+    let store = staged_store(source, "calm-life");
+    let (registry, table) = bind_owned(|| HeldImages::hold(store.path()).unwrap(), watch);
     Scripted {
         registry,
         table,
@@ -530,17 +562,10 @@ async fn endpoint_refuses_every_push_and_write() {
     let source = layout();
     let store = staged_store(&source, "calm-life");
     let before = tree(store.path());
-    let table = Arc::new(Table {
-        port: free_port(),
-        mode: Mutex::new(Mode::Own),
-    });
-    let registry = HostRegistry::bind_with(
-        table.port,
-        HeldImages::hold(store.path()).unwrap(),
-        table.clone(),
+    let (registry, _table) = bind_owned(
+        || HeldImages::hold(store.path()).unwrap(),
         Duration::from_mins(1),
-    )
-    .unwrap();
+    );
     let base = format!("http://127.0.0.1:{}", registry.port());
     let client = reqwest::Client::new();
     let manifest = format!("/v2/calm-life/manifests/{}", source.manifest);

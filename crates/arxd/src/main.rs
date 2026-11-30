@@ -15,6 +15,9 @@ fn main() {
     if args.first().is_some_and(|arg| arg == "registry-import") {
         std::process::exit(arxd::vm::registry_import_cli(&args[1..]));
     }
+    if args.first().is_some_and(|arg| arg == "calm-life-image") {
+        std::process::exit(arxd::vm::calm_life_image_cli(&args[1..]));
+    }
     if args.first().is_some_and(|arg| arg == "owner-worker") {
         std::process::exit(arxd::service::owner_worker_entry(&args));
     }

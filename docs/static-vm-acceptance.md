@@ -90,6 +90,105 @@ lowercase hex digits. Reuse the key only for a retry of the same request.
 Verify the new VM is stopped and matches the pinned recipe. Record its ID
 privately and drain the bootstrap daemon.
 
+## Build and import the Calm Life image
+
+Agents build the exact Calm Life image on this PC without Docker and
+import it into the host registry's held store (ADR 0087 PR 4b). Run every
+step non-elevated in the owner's PowerShell session, with all scratch on
+D:. Pushing to any public registry is forbidden. A guest pull of the
+result is **unverified on real hardware**.
+
+1. Set a fresh task scratch directory, the PR 4 release binary and the
+   enrolled host port. `$store` is the `static_compose.registry.root` of
+   the workload config. Clone the verified bundle, then check the commit
+   and lockfile from the G3 prep packet.
+
+   ```powershell
+   $s = 'D:\Temp\<task>'; $arxd = '<release>\arxd.exe'; $port = <enrolled port>
+   $store = '<static_compose.registry.root>'
+   New-Item -ItemType Directory -Force "$s\tmp", "$s\npm-cache" | Out-Null
+   $env:TMP = "$s\tmp"; $env:TEMP = "$s\tmp"; $env:npm_config_cache = "$s\npm-cache"
+   $env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = '1'
+   git -c core.autocrlf=false clone -q --branch main 'D:\Temp\arx-g3-calmlife\calm-life-faa8538.bundle' "$s\calm-life"
+   if ((git -C "$s\calm-life" rev-parse HEAD) -ne 'faa8538d40f46b12b7f749b64fa4e2926cee9add') { throw 'commit' }
+   if ((Get-FileHash "$s\calm-life\package-lock.json").Hash.ToLower() -ne
+       '322c12ec96e22d1fcc0e3e49bc35120f830991e399af61760345831e32c378e7') { throw 'lockfile' }
+   ```
+
+2. Build `dist/` once. This build is the retained build: its bytes become
+   the image.
+
+   ```powershell
+   Push-Location "$s\calm-life"
+   npm ci --no-audit --no-fund; if ($LASTEXITCODE) { throw 'npm ci' }
+   $env:VITE_TELEMETRY_URL = '/api'; npm run build:selfhost; if ($LASTEXITCODE) { throw 'build' }
+   Pop-Location
+   ```
+
+3. Fetch the pinned base anonymously by digest. The base is public. The
+   assembler verifies every byte against the pinned manifest, so the
+   fetch path needs no trust.
+
+   ```powershell
+   $base = 'sha256:d8d97e479cdc64f052f81f129362168717c59783ade8dcc1abd22e1cca8dbd7c'
+   $blobs = "$s\base\blobs\sha256"; New-Item -ItemType Directory -Force $blobs | Out-Null
+   $token = (Invoke-RestMethod 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/node:pull').token
+   $hub = 'https://registry-1.docker.io/v2/library/node'
+   $manifest = "$blobs\$($base.Substring(7))"
+   Invoke-WebRequest "$hub/manifests/$base" -OutFile $manifest -Headers @{
+       Authorization = "Bearer $token"; Accept = 'application/vnd.oci.image.manifest.v1+json' }
+   $m = Get-Content -Raw $manifest | ConvertFrom-Json
+   foreach ($b in @($m.config) + @($m.layers)) {
+       Invoke-WebRequest "$hub/blobs/$($b.digest)" -OutFile "$blobs\$($b.digest.Substring(7))" `
+           -Headers @{ Authorization = "Bearer $token" }
+   }
+   ```
+
+4. Pin the retained build. Record `context_inventory` and `newest_mtime`
+   privately, beside the commit and the base digest. `newest_mtime` is the
+   epoch pin. Each build has a new one, so Calm Life's mtime-based `ETag`s
+   change with every release.
+
+   ```powershell
+   $inventory = & $arxd calm-life-image inventory --context "$s\calm-life" | ConvertFrom-Json
+   $inventory
+   ```
+
+5. Assemble twice into fresh directories and require identical bytes.
+
+   ```powershell
+   foreach ($run in 'a', 'b') {
+       New-Item -ItemType Directory -Force "$s\$run" | Out-Null
+       & $arxd calm-life-image assemble --base "$s\base" --base-manifest $base `
+           --context "$s\calm-life" --context-inventory $inventory.context_inventory `
+           --epoch $inventory.newest_mtime --port $port --out "$s\$run\calm-life" |
+           Set-Content "$s\$run.json"
+       if ($LASTEXITCODE) { throw "assemble $run" }
+   }
+   $hashes = foreach ($run in 'a', 'b') {
+       (Get-ChildItem "$s\$run\calm-life" -Recurse -File | ForEach-Object {
+           (Get-FileHash $_.FullName).Hash + ' ' + $_.FullName.Substring("$s\$run".Length) } |
+           Sort-Object) -join "`n"
+   }
+   if ($hashes[0] -ne $hashes[1]) { throw 'not reproducible' }
+   $image = Get-Content "$s\a.json" | ConvertFrom-Json
+   ```
+
+6. Import by manifest digest while no daemon holds the registry. The
+   store only adds content, and agents cannot delete it.
+
+   ```powershell
+   & $arxd registry-import --store $store --layout "$s\a\calm-life" `
+       --repository calm-life --manifest $image.manifest
+   ```
+
+7. Pin `$image.reference` as the Calm Life service `image` in the release
+   ([next section](#g3-calm-life-release-draft)). It names
+   `10.0.2.2:<enrolled port>/calm-life@sha256:<manifest digest>`
+   and passes the PR 3 release guard for that port only. The daemon serves
+   the image from its next registry hold. Keep the private pin record. The
+   held store is the retained image.
+
 ## G3 Calm Life release draft
 
 Calm Life is the first workload on `arx-main-web`. Its registry pull,
@@ -110,8 +209,9 @@ In the Calm Life service entry under the enrolled
 Substitute the policy's canonical decimal port and the 64 lowercase hex
 digits of the imported OCI manifest digest. The release enrolls against
 the same VM ID and matching held policy at daemon startup. Use the
-reviewed PR 4 command and configuration contract for registry import and
-startup. With the reviewed config at `$workloadConfig`, run
+image from [the build and import steps](#build-and-import-the-calm-life-image)
+and the reviewed PR 4 configuration contract for startup. With the
+reviewed config at `$workloadConfig`, run
 `& $daemon --config $workloadConfig` in the non-elevated owner console.
 Use the authenticated MCP client with the same VM and enrolled project.
 
