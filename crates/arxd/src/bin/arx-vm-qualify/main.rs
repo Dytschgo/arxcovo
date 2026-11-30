@@ -57,7 +57,7 @@ fn main() -> std::process::ExitCode {
     }
     let Some((enrollment, evidence, mode)) = parse_args(&args) else {
         eprintln!(concat!(
-            "usage: arx-vm-qualify [--paused-trial | --full-test | --full-docker] ENROLLMENT_JSON EMPTY_EVIDENCE_DIRECTORY\n",
+            "usage: arx-vm-qualify [--paused-trial | --full-test[=ENROLLMENT_SHA256] | --full-docker] ENROLLMENT_JSON EMPTY_EVIDENCE_DIRECTORY\n",
             "       arx-vm-qualify --measure-topology POLICY_FILE FIXTURE_NETWORK_PROFILE_JSON NEW_D_DRIVE_FILE"
         ));
         eprintln!("{}", failure_line(&frame::RunError::Input));
@@ -101,7 +101,7 @@ fn parse_topology_args(args: &[std::ffi::OsString]) -> Option<(&str, &str, &str)
 enum Mode {
     Baseline,
     Paused,
-    Test,
+    Test(Option<[u8; 32]>),
     Docker,
 }
 
@@ -112,9 +112,20 @@ fn parse_args(args: &[std::ffi::OsString]) -> Option<(&str, &str, Mode)> {
         [flag, enrollment, evidence] => {
             let mode = match flag.to_str()? {
                 "--paused-trial" => Mode::Paused,
-                "--full-test" => Mode::Test,
+                "--full-test" => Mode::Test(None),
                 "--full-docker" => Mode::Docker,
-                _ => return None,
+                pinned => {
+                    let hex = pinned.strip_prefix("--full-test=")?;
+                    if !hex
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    {
+                        return None;
+                    }
+                    let mut sha256 = [0; 32];
+                    hex::decode_to_slice(hex, &mut sha256).ok()?;
+                    Mode::Test(Some(sha256))
+                }
             };
             (enrollment, evidence, mode)
         }
@@ -139,7 +150,7 @@ fn qualification_cli_requires_the_exact_opt_in_and_both_paths() {
         ),
         (
             vec!["--full-test", "enrollment", "evidence"],
-            Some(("enrollment", "evidence", Mode::Test)),
+            Some(("enrollment", "evidence", Mode::Test(None))),
         ),
         (
             vec!["--full-docker", "enrollment", "evidence"],
@@ -165,6 +176,27 @@ fn qualification_cli_requires_the_exact_opt_in_and_both_paths() {
             .into_iter()
             .map(std::ffi::OsString::from)
             .collect::<Vec<_>>();
+        assert_eq!(parse_args(&args), expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn full_test_accepts_only_a_canonical_enrollment_pin() {
+    for (suffix, expected) in [
+        (
+            "ab".repeat(32),
+            Some(("enrollment", "evidence", Mode::Test(Some([0xab; 32])))),
+        ),
+        ("AB".repeat(32), None),
+        ("a".repeat(63), None),
+        ("16".to_owned(), None),
+    ] {
+        let args = [
+            format!("--full-test={suffix}").into(),
+            "enrollment".into(),
+            "evidence".into(),
+        ];
         assert_eq!(parse_args(&args), expected);
     }
 }

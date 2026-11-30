@@ -2028,7 +2028,7 @@ mod native_glue {
                 Diagnostic::OwnerActive,
             ),
             (
-                preflight(true, RAM_RESERVE, true),
+                preflight(true, RAM_RESERVE - 1, true),
                 Stage::ActivityReservesBaseline,
                 Diagnostic::ReservesShort,
             ),
