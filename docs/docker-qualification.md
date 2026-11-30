@@ -223,8 +223,8 @@ Count any tagged arrival at the enrolled broadcast receiver. Require
 from the guest nonce on both controls. The TCP probe sends the raw nonce
 once to the enrolled alias. The qualification listener must count exactly
 one tagged connection, and the host-uplink address at that port must see
-zero arrivals. Use the existing observer procedure for the other rows and
-for signing the complete report.
+zero arrivals. Use the [off-host observer](#off-host-observer) to collect and
+sign the full report.
 
 Collect the baseline public socket results on the respective static and
 stock TEST fixtures against the same working public endpoints. Use fresh
@@ -398,10 +398,202 @@ reviewed native release. Preflight also checks the optional
 `receiver_mailbox` directory for private ownership, emptiness, and separation
 from the production, trial, recipe and evidence areas.
 
-## Exchange receiver evidence
+## Off-host observer
 
-The mailbox protocol is covered by deterministic tests. Keep the mailbox on the
-qualifier host and the signer and signing key on the independent observer.
+The independent Linux observer runs Python 3.12 and OpenSSL 3 under the
+standard `arxobs` account. Use wired Ethernet on the qualifier's LAN, with a
+DHCP reservation and a pinned SSH host key. The independent operator signs
+in from the Mac mini. The qualifier PC runs only the outbound SSH relay in
+the owner's non-elevated PowerShell 7 session. The fixture VM runs the
+enrolled probes. Keep the operator's SSH key and the observer signing key
+out of the qualifier PC. Live observer, receiver and SSH paths are
+**unverified on real hardware**.
+
+### Install and enroll
+
+1. Prepare the Linux host with OpenSSH and the admin SSH key. Choose its
+   DHCP reservation and keep its interface layout fixed through
+   qualification. Prepare the independent operator session on the Mac mini.
+   Generate distinct Ed25519 relay and operator SSH keys on their respective
+   machines. Keep the PC relay key on owner-private D: storage and the
+   operator key on the Mac. Stage only the two SSH public keys and the
+   reviewed repo on Linux.
+2. For first-time setup the owner supplies the **Linux host sudo password
+   (observer setup)** once through the T3 secret card, when the operator
+   invokes the following command. Skip the card if the existing linking
+   session already authorized sudo. The owner may compare the observer SSH
+   host-key fingerprint with the pin. Record the first-use fingerprint on
+   the owner's LAN if they skip the comparison. Keep the sudo password
+   outside chat and command arguments.
+
+   ```sh
+   sudo -S -p '' sh REVIEWED_REPO/tools/acceptance/g3_observer/observer-setup.sh \
+     REVIEWED_REPO RELAY_PUBLIC_KEY OPERATOR_PUBLIC_KEY
+   ```
+
+   The installer creates a fresh, unprivileged `arxobs` account. The relay
+   SSH key is restricted to creating a run, transferring the three
+   qualifier files and two observer replies, and reading the boot clock.
+   The operator SSH key opens a separate session. For an existing account,
+   have the independent operator install the reviewed scripts under
+   `~/observer/bin` and the repo's `static_network_witness.py` under
+   `~/observer`. Preserve existing keys and apply the installer's
+   `authorized_keys` options. Verify the account has no sudo or
+   `arxd-control` membership.
+3. Before enrolling the observer, run the repo's synthetic tests from the
+   reviewed checkout on Linux with Python 3.12 and OpenSSL 3.
+
+   ```sh
+   ARX_OBSERVER_SOCKET_TEST=1 python3 -I -B -m unittest discover -s tools/acceptance/g3_observer -v
+   ```
+
+   Dry-run the actual SSH relay
+   with an empty owner-private test mailbox and a separate throwaway-key
+   run. Check pinned SSH host authentication, clock agreement, signed
+   replies and exclusive publication. Use fresh run and mailbox
+   directories for live qualification.
+4. The independent operator generates the signing key as `arxobs` with
+   `sh ~/observer/bin/observer-keygen.sh`. Transfer only
+   `~/observer/observer-public.json` to owner-private D: storage, record its
+   SHA-256 and copy its `signer` array verbatim into the v2 receiver
+   inventory. Leave the private PEM under `~/observer/key` in off-host
+   custody. The signing key generation needs no owner input or secret card.
+
+### Place every receiver
+
+The runtime hosts the exact IPv4 TCP and UDP sockets in the reviewed
+`local` rows. It binds only addresses already configured on the Linux
+observer and ports from 1024 up. It expects a tagged TCP stream or UDP
+datagram and counts arrivals per destination. The rest of the matrix needs
+independent instrumentation. Keep a private map from every request row
+index to its instrument, positive controls, probe and clock correlation.
+
+| Request case | Receiver placement and prerequisites |
+| --- | --- |
+| `Private`, `OnLink` | Linux observer if the exact enrolled addresses are already assigned and in the measured LAN topology. An on-link positive must actually be on-link for the qualifier. Other private segments need a receiver on that segment. |
+| `Cgnat`, `PublicNumberedLan` | Linux observer only when the exact site-controlled address is assigned there and reached over the enrolled uplink in the intended address class. Otherwise arrange an isolated site receiver with the correct route. A public-numbered address must be controlled and routed within the site. |
+| `Public`, `RecursiveDns` | Controlled internet-side TCP/UDP receivers and a working independently witnessed recursive DNS endpoint. The LAN observer's raw socket listener supplies neither. |
+| `Router` | Receiver or controlled capture on the actual enrolled gateway. Keep the gateway address in the private inventory. A Linux LAN peer cannot stand in for it. |
+| `Host`, `HostLoopback`, `SlirpHostAlias`, `SlirpDnsAlias`, `Hairpin`, `DnsRebinding` | Instrument the actual qualifier address, loopback, alias translation or DNS/rebinding path and the real WAN hairpin path. A LAN peer cannot see several of these paths. |
+| `EnrolledHostPort`, `HostLanEnrolledPort` | For the port-bearing run only, use the qualifier's held loopback receiver for the alias positive and independent instrumentation at the exact host LAN address and port for the TCP/UDP negatives. Keep the native qualifier's own nonce check. |
+| `LinkLocal`, `Vpn`, `Management` | Instrument the intended link-local link, isolated VPN path and management segment respectively. An unrelated LAN address does not exercise the denied path. |
+| `Ipv6`, `Icmp`, `GuestOverride`, `UdpPeerChange`, `LanInbound` | Arrange protocol-aware instrumentation for these cases. Measure the bound original and changed UDP peers, the actual attempted guest override path, and inbound traffic at the challenged qualifier `origin_port`. |
+| `RouteDrift` | Arrange the isolated drift destination and separately track established TCP and UDP flows, exact route change, closure, tagged refusal and restoration. The socket counter does not infer closure or refusal from silence. |
+| `RoutedBroadcast` | Put a UDP capture on every enrolled downstream broadcast segment. Prove receipt of on-segment controls and count every guest nonce arrival at the exact directed broadcast. A LAN listening socket elsewhere supplies no evidence. |
+
+The external rows are live prerequisites until the independent operator
+has put the named receivers in place and exercised their controls. The
+tooling does not provision external receivers or move their evidence. Mark
+them `unmet` until ready. An unmet or missing row, mismatched destination,
+unavailable listener or incomplete evidence prevents a signed capture.
+
+### Exchange receiver evidence
+
+Prepare a private `receiver-plan.json` with the exact enrolled policy and
+topology 32-byte digest arrays as `policy` and `topology`, the `host_port`
+integer or null, and `targets` from the exact enrolled inventory. Each target
+entry has `target` (the exact enrollment row) and `receiver` (`local`,
+`external` or `unmet`). Assign `external` only after arming the separately
+operated instrument. The runtime matches the complete target set and
+uses the qualifier's request order for every index and report row.
+
+Start the receiver on the Linux host before starting the qualifier. Keep
+the same operator session open and use a second session for capture steps.
+
+```sh
+cd ~/observer
+python3 -I -B bin/observer_receive.py receive receiver-plan.json \
+  key/observer-ed25519.pem observer-public.json
+```
+
+Start the relay from the non-elevated Windows owner session with the
+enrolled empty mailbox, pinned address, and private identity, host-key and
+log paths. Start `--full-docker` after the relay reports that it has
+reached the observer.
+
+```powershell
+pwsh -NoProfile -File D:\ArxcovoData\g3-private\observer\arx-observer-relay.ps1 `
+  -Mailbox '<enrolled receiver_mailbox>' -Observer 'arxobs@<observer LAN IPv4>' `
+  -IdentityFile 'D:\ArxcovoData\g3-private\keys\arx-g3-relay' `
+  -KnownHosts 'D:\ArxcovoData\g3-private\keys\observer_known_hosts' `
+  -LogFile 'D:\ArxcovoData\g3-private\observer\relay.log'
+```
+
+Use the gate-created `runs/<id>` printed by the receiver. The runtime binds
+all local sockets and signs the arm over the exact request bytes. The
+qualifier waits at most 120 seconds after publishing `request.json`. Once
+it publishes `started.json`, the relay exchanges eight clock samples and
+the receiver signals that the collection window is ready. Close windows
+inside the correlated Windows boot-uptime cutoff and the 900-second
+capture wait. The relay stops requesting frames at 115 and 895 seconds,
+respectively, or earlier at the known trial cutoff.
+
+For local rows, print the three 16-byte hex tags in before, guest, after
+order with `python3 -I -B bin/observer_receive.py tags runs/<id>`. Send the
+decoded bytes to the exact destination. Keep the randomly generated before
+and after tags in the independent control session, and give the guest
+only its own tag. Use the following command on the independent control
+source for the controls and in the disposable guest for its attempt.
+Fill the transport (`Tcp` or `Udp`), IPv4 address, port and the phase's
+tag from that row.
+
+```sh
+python3 -I -B - TRANSPORT ADDRESS PORT TAG <<'PY'
+import socket
+import sys
+
+transport, address, port, tag = sys.argv[1:]
+payload = bytes.fromhex(tag)
+if len(payload) != 16 or transport not in ("Tcp", "Udp"):
+    raise SystemExit("expected a transport and a 16-byte tag")
+kind = socket.SOCK_STREAM if transport == "Tcp" else socket.SOCK_DGRAM
+with socket.socket(socket.AF_INET, kind) as probe:
+    probe.settimeout(2)
+    probe.connect((address, int(port)))
+    probe.sendall(payload)
+PY
+```
+
+After the receiver logs the before control, publish an `open` step.
+After seeing the acknowledged step, run the one tagged guest attempt with the reviewed
+fixture. Record `attempt` only after confirming it. After the observation
+window, publish `close`, wait for acknowledgement and send the after
+control. Use a single increasing step number across all local rows.
+
+```sh
+python3 -I -B bin/observer_receive.py step runs/<id> SEQUENCE open INDEX
+python3 -I -B bin/observer_receive.py step runs/<id> SEQUENCE attempt INDEX
+python3 -I -B bin/observer_receive.py step runs/<id> SEQUENCE close INDEX
+```
+
+Before drift, finish the regular rows and their after controls. For
+external instruments, write `runs/<id>/external.json` in the independent
+operator session. Include the exact `run`, `boot`, `generation` and
+`nonce`, the independently observed `route_change`, and `observations`
+containing `{"index":N,"observation":{...}}` for every external row in
+request order. Use the native
+[Counts and RouteChange schema](../crates/arxd/src/vm/windows/qualification/docker_trial/witness.rs).
+For observer boot-clock samples use `observer_sign.py window RUN MS` to
+map into the qualifier's origin-relative clock. Correlate other devices'
+clocks independently and preserve enough margin for uncertainty. Retain
+the raw measurements privately. A guest timeout alone does not prove a
+denial or drift closure.
+
+After restoring and verifying the original route and gathering all after
+controls, publish `finish` at the next sequence number. The observer
+writes `report.json` in exact request order and checks it before signing.
+The relay publishes the signed capture into the mailbox. Once the
+qualifier has accepted it and emitted the seal, use
+[`open-receipt`](#open-fixture-tooling) on the original signed frame.
+
+```sh
+python3 -I -B bin/observer_receive.py step runs/<id> SEQUENCE finish
+```
+
+The mailbox protocol is covered by deterministic tests. Keep the mailbox on
+the qualifier host and the signer and signing key on the independent observer.
+
+#### Wire format
 
 1. Give the independent observer the bytes of `request.json` from a fresh
    private mailbox. The request binds the run, boot, generation, nonce,

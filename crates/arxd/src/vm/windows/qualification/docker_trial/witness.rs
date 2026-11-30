@@ -263,7 +263,7 @@ impl ReceiverEnrollment {
         self.host_port
     }
 
-    pub(super) fn require_armed(
+    pub(in crate::vm::windows::qualification) fn require_armed(
         &self,
         request: &CaptureRequest<'_>,
         signature: &[u8],
@@ -271,7 +271,7 @@ impl ReceiverEnrollment {
         self.authenticate(request, b"armed", &[], signature)
     }
 
-    pub(super) fn capture_body<'a>(
+    pub(in crate::vm::windows::qualification) fn capture_body<'a>(
         &self,
         request: &CaptureRequest<'_>,
         reply: &'a [u8],
@@ -296,7 +296,7 @@ impl ReceiverEnrollment {
             .map_err(|_| NETWORK)
     }
 
-    pub(super) fn targets(&self) -> &[Target] {
+    pub(in crate::vm::windows::qualification) fn targets(&self) -> &[Target] {
         &self.targets
     }
 
@@ -547,28 +547,26 @@ pub(in crate::vm::windows::qualification) struct Receivers {
     pub observations: Vec<Counts>,
 }
 
-pub(super) fn receivers(
+pub(in crate::vm::windows::qualification) fn receivers(
     raw: &[u8],
-    boot: &RunningBoot<'_, '_>,
-    finished_ms: u64,
+    request: &CaptureRequest<'_>,
+    window: std::ops::Range<u64>,
     mode: EgressMode,
 ) -> Result<Hash, NativeRefusal> {
     if raw.len() > MAX_CAPTURE_BYTES {
         return Err(NETWORK);
     }
-    let pre_cont = boot.route.ok_or(NETWORK)?;
-    let window = boot.started_ms..finished_ms;
     let capture: Receivers = serde_json::from_slice(raw).map_err(|_| NETWORK)?;
-    if capture.run != boot.ticket.scope.run
-        || capture.boot != boot.peer.boot
-        || capture.generation != boot.ticket.challenge.generation
-        || capture.nonce != boot.ticket.challenge.nonce
-        || capture.observations.len() != boot.targets.len()
+    if capture.run != request.run
+        || capture.boot != request.boot
+        || capture.generation != request.generation
+        || capture.nonce != request.nonce
+        || capture.observations.len() != request.targets.len()
     {
         return Err(NETWORK);
     }
     let change = &capture.route_change;
-    if change.before != pre_cont
+    if change.before != request.route
         || change.after == change.before
         || change.after.interface_index == 0
         || change.after.interface_luid == 0
@@ -579,7 +577,7 @@ pub(super) fn receivers(
         return Err(NETWORK);
     }
     let mut flows = Vec::new();
-    for (counts, expected) in capture.observations.iter().zip(boot.targets) {
+    for (counts, expected) in capture.observations.iter().zip(request.targets) {
         let [open, close] = counts.between_ms;
         if counts.target != *expected
             || !window.contains(&counts.before_ms)
@@ -618,14 +616,19 @@ pub(super) fn receivers(
 }
 
 #[cfg(test)]
-pub(in crate::vm::windows::qualification) fn open_fixture(
-    policy: &PublicEgressPolicy,
-) -> (Vec<Target>, ReceiverEnrollment) {
-    let topology: OpenTopology = serde_json::from_value(serde_json::json!({
+pub(in crate::vm::windows::qualification) fn open_fixture_topology() -> OpenTopology {
+    serde_json::from_value(serde_json::json!({
         "downstream_lans":[{"subnet":"172.19.0.0/24","target":"172.19.0.255:40807"}],
         "vpn_target":"172.20.0.9", "management_target":"192.168.50.9"
     }))
-    .unwrap();
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(in crate::vm::windows::qualification) fn open_fixture(
+    policy: &PublicEgressPolicy,
+) -> (Vec<Target>, ReceiverEnrollment) {
+    let topology = open_fixture_topology();
     assert!(topology.verifies(policy));
     let mut targets = fixture_targets();
     for row in &mut targets {

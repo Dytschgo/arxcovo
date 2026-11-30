@@ -1,0 +1,294 @@
+"""Synthetic tests for the off-host receiver, signer, forced command, and relay."""
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from observer_files import Refused, deadline_from_file, monotonic_ms, publish_noreplace
+from observer_receive import Listeners, Row, compact, external_rows, local_targets, run_tags
+from observer_sign import clock_map, enrolled_signer, message, openssl_verify, write_armed
+
+HERE = Path(__file__).resolve().parent
+
+
+def target(case="OnLink", transport="Tcp", destination="192.0.2.4:40800"):
+    return dict(case=case, transport=transport, destination=destination, identity=[1] * 32)
+
+
+def wait_for(get):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        result = get()
+        if result:
+            return result
+        time.sleep(0.025)
+    raise AssertionError("fixture did not make progress")
+
+
+class ReceiverTests(unittest.TestCase):
+    def test_full_plan_required_and_local_assignments_bound(self):
+        public = target("Public")
+        lan = target()
+        request = dict(mode="open", policy=[2] * 32, topology=[3] * 32, targets=[lan, public])
+        plan = dict(policy=request["policy"], topology=request["topology"], host_port=None,
+                    targets=[dict(target=lan, receiver="local"), dict(target=public, receiver="unmet")])
+        with self.assertRaisesRegex(Refused, "unmet receivers at rows 1"):
+            local_targets(plan, request)
+        plan["targets"][1]["receiver"] = "local"
+        with self.assertRaisesRegex(Refused, "requires independent external"):
+            local_targets(plan, request)
+        plan["targets"][1]["receiver"] = "external"
+        self.assertEqual(local_targets(plan, request), {0: ("Tcp", "192.0.2.4", 40800)})
+        with self.assertRaisesRegex(Refused, "differs from request"):
+            local_targets(plan, dict(request, targets=[target(destination="192.0.2.5:40800"), public]))
+        with self.assertRaisesRegex(Refused, "differs from plan"):
+            local_targets(plan, dict(request, host_port=40801))
+        wildcard = target(destination="0.0.0.0:40800")
+        plan["targets"][0]["target"] = wildcard
+        with self.assertRaisesRegex(Refused, "concrete LAN unicast"):
+            local_targets(plan, dict(request, targets=[wildcard, public]))
+
+    def test_counts_are_gated_by_observed_controls_and_confirmed_attempt(self):
+        row = Row(target())
+        with self.assertRaisesRegex(Refused, "prior before"):
+            row.step("open", 10)
+        with self.assertRaisesRegex(Refused, "outside its phase"):
+            row.receive("guest", 11)
+        row.receive("before", 12)
+        row.step("open", 13)
+        row.receive("guest", 14)
+        with self.assertRaisesRegex(Refused, "duplicate"):
+            row.receive("guest", 15)
+        with self.assertRaisesRegex(Refused, "confirmed attempt"):
+            row.step("close", 16)
+        row.step("attempt", 17)
+        row.step("close", 18)
+        row.receive("after", 19)
+        self.assertEqual(row.report(5, 1, 15, 25), dict(target=target(), before_ms=17, between_ms=[18, 23],
+                                                         after_ms=24, before=1, attempts=1, arrivals=1, after=1))
+        with self.assertRaisesRegex(Refused, "outside the correlated window"):
+            row.report(5, 2, 16, 25)
+
+    def test_external_rows_cannot_replace_or_omit_local_rows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            capture = dict(run=[1] * 16, boot=[2] * 16, generation=3, nonce=[4] * 16)
+            request = dict(capture, targets=[target(), target("Public")])
+            external = dict(capture, route_change={}, observations=[])
+            file = root / "external.json"
+            file.write_bytes(compact(external))
+            with self.assertRaisesRegex(Refused, "external row count"):
+                external_rows(root, request, {0: Row(target())})
+            external["observations"].append(dict(index=0, observation={}))
+            file.write_bytes(compact(external))
+            with self.assertRaisesRegex(Refused, "external row index"):
+                external_rows(root, request, {0: Row(target())})
+
+    @unittest.skipUnless(os.environ.get("ARX_OBSERVER_SOCKET_TEST") == "1", "Linux CI loopback only")
+    def test_listeners_count_only_the_tag_on_the_exact_socket(self):
+        raw = b"test request bytes"
+        rows = {0: Row(target()), 1: Row(target(transport="Udp"))}
+        assignments = {0: ("Tcp", "127.0.0.1", 0), 1: ("Udp", "127.0.0.1", 0)}
+        tags = run_tags(raw, assignments)
+        with ExitStack() as stack:
+            # Bind disposable loopback ports in the test harness only.
+            listeners = Listeners(stack, assignments, tags, rows)
+            listeners.active = True
+            sockets = {key.data[0]: key.fileobj.getsockname() for key in listeners.selector.get_map().values()}
+
+            def collect_until(condition):
+                def poll():
+                    listeners.poll()
+                    return condition()
+                wait_for(poll)
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.sendto(tags[0][0], sockets["Udp"])
+                listeners.poll()
+                self.assertFalse(rows[1].before)
+                sender.sendto(tags[1][0], sockets["Udp"])
+                collect_until(lambda: rows[1].before)
+            with socket.create_connection(sockets["Tcp"], timeout=2) as sender:
+                payload = tags[0][0]
+                sender.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sender.sendall(payload[:7])
+                collect_until(lambda: any(prefix == payload[:7] for prefix, _ in listeners.connections.values()))
+                self.assertFalse(rows[0].before)
+                sender.sendall(payload[7:])
+                collect_until(lambda: rows[0].before)
+            self.assertEqual((len(rows[0].before), len(rows[1].before)), (1, 1))
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def gate(self, command, data=b""):
+        env = dict(os.environ, SSH_ORIGINAL_COMMAND=command)
+        return subprocess.run([sys.executable, "-I", "-B", str(HERE / "observer_gate.py"),
+                               "--root", str(self.root)], input=data, env=env, capture_output=True, timeout=10)
+
+    def test_gate_only_moves_bounded_files_without_replacing(self):
+        result = self.gate("new")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run_id = result.stdout.decode().strip()
+        run = self.root / "runs" / run_id
+        self.assertEqual(self.gate(f"get armed {run_id}").returncode, 3)
+        for command in ("sh", f"get ../key {run_id}", "put request ../../key",
+                        f"put external {run_id}", f"put started {run_id}", f"put clock {run_id}"):
+            self.assertEqual(self.gate(command, b"{}").returncode, 2, command)
+        self.assertEqual(self.gate(f"put request {run_id}", b"x" * (256 * 1024 + 1)).returncode, 2)
+        self.assertEqual(self.gate(f"put request {run_id}", b"request").returncode, 0)
+        self.assertEqual(self.gate(f"put request {run_id}", b"second").returncode, 2)
+        self.assertEqual((run / "request.json").read_bytes(), b"request")
+        publish_noreplace(run / "out" / "armed.sig", b"x" * 64)
+        self.assertEqual(self.gate(f"get armed {run_id}").stdout, b"x" * 64)
+        (run / "out" / "capture.bin").write_bytes(b"x" * 64)
+        self.assertEqual(self.gate(f"get capture {run_id}").returncode, 2)
+
+    def test_expired_request_refuses_before_accessing_a_key(self):
+        stale = self.root / "request.json"
+        stale.write_bytes(b"{}")
+        earlier = time.time() - 121
+        os.utime(stale, (earlier, earlier))
+        with self.assertRaisesRegex(Refused, "expired"):
+            deadline_from_file(stale, 120)
+        with self.assertRaisesRegex(Refused, "deadline expired"):
+            write_armed(self.root, None, None, b"{}", monotonic_ms() - 1)
+
+    def test_clock_agreement_and_uncertainty(self):
+        sampled = {"samples": [dict(pc_before_ms=t, observer_ms=t - 90, pc_after_ms=t + 10)
+                               for t in range(200, 360, 20)]}
+        clock = self.root / "clock.json"
+        clock.write_bytes(compact(sampled))
+        self.assertEqual(clock_map(self.root, {"origin_uptime_ms": 100}), (-5, 6))
+        sampled["samples"][-1]["observer_ms"] += 100
+        clock.write_bytes(compact(sampled))
+        with self.assertRaisesRegex(Refused, "disagree"):
+            clock_map(self.root, {"origin_uptime_ms": 100})
+
+    @unittest.skipUnless(hasattr(os, "getuid") and os.getuid() != 0, "Linux unprivileged keygen")
+    def test_throwaway_keygen_and_signature_never_replace_existing_files(self):
+        binary = self.root / "bin"
+        binary.mkdir()
+        for name in ("observer_files.py", "observer_sign.py"):
+            shutil.copyfile(HERE / name, binary / name)
+        (self.root / "out").mkdir()
+        command = ["sh", str(HERE / "observer-keygen.sh"), str(self.root)]
+        subprocess.run(command, check=True, capture_output=True, timeout=15)
+        pem = self.root / "key" / "observer-ed25519.pem"
+        original = pem.read_bytes()
+        self.assertEqual(pem.stat().st_mode & 0o777, 0o400)
+        self.assertNotEqual(subprocess.run(command, capture_output=True, timeout=15).returncode, 0)
+        self.assertEqual(pem.read_bytes(), original)
+        pub = self.root / "observer-public.json"
+        raw = b'{"test":"synthetic"}'
+        write_armed(self.root, pem, pub, raw, monotonic_ms() + 10_000)
+        signature = (self.root / "out" / "armed.sig").read_bytes()
+        signer = enrolled_signer(pub)
+        self.assertTrue(openssl_verify(signer, message(b"armed", raw, b""), signature))
+        self.assertFalse(openssl_verify(signer, message(b"armed", raw + b" ", b""), signature))
+        with self.assertRaises(FileExistsError):
+            write_armed(self.root, pem, pub, raw + b" ", monotonic_ms() + 10_000)
+        self.assertEqual((self.root / "out" / "armed.sig").read_bytes(), signature)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows relay")
+class RelayTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.mailbox = self.root / "mailbox"
+        self.mailbox.mkdir()
+        self.gate_root = self.root / "gate"
+        self.gate_root.mkdir()
+
+    def relay(self, *args):
+        log = self.root / "relay.log"
+        proc = subprocess.Popen(["pwsh", "-NoProfile", "-File", str(HERE / "arx-observer-relay.ps1"),
+                                 "-Mailbox", str(self.mailbox), "-GateShim", str(HERE / "observer_gate.py"),
+                                 "-GateRoot", str(self.gate_root), "-Python", sys.executable,
+                                 "-LogFile", str(log), "-StartTimeoutSec", "15", *args],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def finish():
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=5)
+
+        self.addCleanup(finish)
+
+        def ready():
+            if proc.poll() is not None:
+                raise AssertionError(proc.communicate()[1].decode(errors="replace"))
+            return log.exists() and "observer reachable" in log.read_text(encoding="utf-8")
+
+        wait_for(ready)
+        publish_noreplace(self.mailbox / "request.json", b'{"run":"synthetic"}')
+        return proc
+
+    def gate_run(self):
+        runs = self.gate_root / "runs"
+        return wait_for(lambda: next((run for run in runs.glob("*") if (run / "request.json").exists()), None))
+
+    def test_exact_frame_exchange_records_eight_samples(self):
+        proc = self.relay()
+        run = self.gate_run()
+        self.assertEqual((run / "request.json").read_bytes(), b'{"run":"synthetic"}')
+        publish_noreplace(run / "out" / "armed.sig", b"A" * 64)
+        wait_for((self.mailbox / "armed.sig").is_file)
+        started = compact(dict(origin_uptime_ms=monotonic_ms(), cutoff_ms=30_000))
+        publish_noreplace(self.mailbox / "started.json", started)
+        wait_for((run / "clock.json").is_file)
+        self.assertEqual((run / "started.json").read_bytes(), started)
+        self.assertEqual(len(json.loads((run / "clock.json").read_bytes())["samples"]), 8)
+        publish_noreplace(run / "out" / "capture.bin", b"B" * 65)
+        _, errors = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, errors.decode(errors="replace"))
+        self.assertEqual((self.mailbox / "capture.bin").read_bytes(), b"B" * 65)
+
+    def test_relay_refuses_late_arm(self):
+        proc = self.relay("-ArmTimeoutSec", "2")
+        _, errors = proc.communicate(timeout=10)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertRegex(errors, rb"deadline expired|timed out")
+        self.assertFalse((self.mailbox / "armed.sig").exists())
+
+    def test_relay_honors_the_native_capture_cutoff(self):
+        proc = self.relay()
+        run = self.gate_run()
+        publish_noreplace(run / "out" / "armed.sig", b"A" * 64)
+        wait_for((self.mailbox / "armed.sig").is_file)
+        started = compact(dict(origin_uptime_ms=monotonic_ms() - 2_000, cutoff_ms=1_000))
+        publish_noreplace(self.mailbox / "started.json", started)
+        _, errors = proc.communicate(timeout=10)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(b"deadline expired", errors)
+        self.assertFalse((run / "started.json").exists())
+        self.assertFalse((self.mailbox / "capture.bin").exists())
+
+    def test_relay_does_not_replace_a_reply(self):
+        proc = self.relay()
+        run = self.gate_run()
+        publish_noreplace(self.mailbox / "armed.sig", b"existing")
+        publish_noreplace(run / "out" / "armed.sig", b"A" * 64)
+        proc.communicate(timeout=10)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual((self.mailbox / "armed.sig").read_bytes(), b"existing")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -21,7 +21,7 @@ pub(super) mod native;
 pub(super) mod origin;
 pub(super) use origin::profile_pin as origin_profile_pin;
 pub(in crate::vm::windows) mod witness;
-use witness::{CaptureRequest, Listener, ObservedRoute, ReceiverEnrollment, RouteSample, Target};
+use witness::{CaptureRequest, Listener, ReceiverEnrollment, RouteSample, Target};
 
 const REFUSED: NativeRefusal = NativeRefusal::PathCustodyUnverified;
 // Simultaneous worst-case allocation of the fixture, original and both
@@ -585,10 +585,8 @@ pub(super) enum Outcome {
 struct RunningBoot<'a, 'plan> {
     peer: PeerId,
     ticket: Ticket,
-    targets: &'a [Target],
     plan: &'a CommandPlan<'plan>,
     started_ms: u64,
-    route: Option<ObservedRoute>,
     capture: Option<CaptureRequest<'a>>,
 }
 
@@ -746,10 +744,8 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                 RunningBoot {
                     peer,
                     ticket,
-                    targets: &targets,
                     plan: boot.argv(),
                     started_ms,
-                    route,
                     capture,
                 },
             )?;
@@ -816,8 +812,8 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                         let raw = receiver_enrollment.capture_body(request, &reply)?;
                         let proof = witness::receivers(
                             raw,
-                            &boot,
-                            host.clock().mono_ms,
+                            request,
+                            boot.started_ms..host.clock().mono_ms,
                             receiver_enrollment.mode(),
                         )?;
                         if let Some(port) = receiver_enrollment.host_port() {
