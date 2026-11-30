@@ -145,8 +145,11 @@ Check ($defaultReceipt.free_ram_floor_bytes -eq 24GB -and $null -eq $defaultRece
 
 $sample.free_ram_bytes = 18GB
 Refuses { Assert-G3Reserves $sample $layout } 'ERR_G3_RESERVES' 'default 24 GiB floor refuses 18 GiB free'
+$waiverNow = 1796169600L
+function Get-G3UtcSeconds { $script:waiverNow }
 $plan.owner_waiver = @{
-    date = '2026-11-30'; reason = 'owner-approved-16-gib-reserve'; free_ram_floor_bytes = 16GB
+    valid_from = 1796083200L; valid_until = 1796688000L
+    reason = 'owner-approved-16-gib-reserve'; free_ram_floor_bytes = 16GB
 }
 Refuses { ConvertTo-G3Layout (LayoutBytes) $Attempt (Get-G3Sha256 $encoded) } 'ERR_G3_LAYOUT_HASH' 'waiver cannot be added without updating the layout pin'
 $waivedLayout = ParseLayout
@@ -157,20 +160,39 @@ Refuses { Assert-G3Reserves $sample $waivedLayout } 'ERR_G3_RESERVES' 'waiver re
 $plan.owner_waiver.free_ram_floor_bytes = 16GB - 1L
 Refuses { ParseLayout } 'ERR_G3_OWNER_WAIVER' 'waiver requesting even one byte below 16 GiB is malformed'
 $plan.owner_waiver.free_ram_floor_bytes = 16GB
-$plan.owner_waiver.date = '2026-02-30'
-Refuses { ParseLayout } 'ERR_G3_OWNER_WAIVER' 'waiver requires a valid calendar date'
-$plan.owner_waiver.date = '2026-11-30'
+$plan.owner_waiver.extra = $false
+Refuses { ParseLayout } 'ERR_G3_SCHEMA' 'waiver refuses extra fields'
+$plan.owner_waiver.Remove('extra')
+$plan.owner_waiver.valid_until = '1796688000'
+Refuses { ParseLayout } 'ERR_G3_OWNER_WAIVER' 'waiver requires an integer expiry'
+$plan.owner_waiver.valid_until = 1796688000L
 $plan.owner_waiver.reason = 'fixture_login'
 Refuses { ParseLayout } 'ERR_G3_OWNER_WAIVER' 'waiver receipt cannot carry arbitrary private text'
-$plan.Remove('owner_waiver')
+$plan.owner_waiver.reason = 'owner-approved-16-gib-reserve'
 $sample.free_ram_bytes = 18GB
+$vectors = ConvertFrom-G3Json ([IO.File]::ReadAllBytes("$PSScriptRoot/waiver-vectors.json"))
+foreach ($vector in $vectors.cases) {
+    $plan.owner_waiver.valid_from = $vector.valid_from
+    $plan.owner_waiver.valid_until = $vector.valid_until
+    $waiverNow = $vector.now
+    if (-not $vector.well_formed) {
+        Refuses { ParseLayout } 'ERR_G3_OWNER_WAIVER' "waiver vector $($vector.name)"
+    } elseif ($vector.accept) {
+        Assert-G3Reserves $sample (ParseLayout)
+        Check $true "waiver vector $($vector.name)"
+    } else {
+        Refuses { Assert-G3Reserves $sample (ParseLayout) } 'ERR_G3_OWNER_WAIVER_WINDOW' "waiver vector $($vector.name)"
+    }
+}
+$waiverNow = 1796169600L
+$plan.Remove('owner_waiver')
 $sample.free_commit_bytes = 10GB - 1L
 Refuses { Assert-G3Reserves $sample $waivedLayout } 'ERR_G3_RESERVES' 'waiver still refuses below 10 GiB of free commit'
 $sample.free_commit_bytes = 10GB
 $waivedReceipt = New-G3Receipt $waivedLayout $sample @(1GB,134GB,134GB) ('d' * 64) |
     ConvertTo-Json -Depth 8 | ConvertFrom-Json -AsHashtable
 Check ($waivedReceipt.free_ram_floor_bytes -eq 16GB -and $waivedReceipt.owner_waiver.free_ram_floor_bytes -eq 16GB -and
-    $waivedReceipt.owner_waiver.date -ceq '2026-11-30' -and
+    $waivedReceipt.owner_waiver.valid_from -eq 1796083200L -and $waivedReceipt.owner_waiver.valid_until -eq 1796688000L -and
     $waivedReceipt.owner_waiver.reason -ceq 'owner-approved-16-gib-reserve') 'receipt records the applied floor and owner waiver'
 
 & {
@@ -184,6 +206,9 @@ Check ($waivedReceipt.free_ram_floor_bytes -eq 16GB -and $waivedReceipt.owner_wa
     $sample.free_commit_bytes = 10GB - 1L
     Check (-not (Get-LaunchGateSample).Ok) 'TEST launch still refuses insufficient commit with a waiver'
     $sample.free_commit_bytes = 10GB
+    $script:waiverNow = 1796688000L
+    Check (-not (Get-LaunchGateSample).Ok) 'TEST launch rechecks expiry after admission'
+    $script:waiverNow = 1796169600L
 }
 & {
     function Add-Fail([string]$Message) { "failure: $Message" }
@@ -194,6 +219,9 @@ Check ($waivedReceipt.free_ram_floor_bytes -eq 16GB -and $waivedReceipt.owner_wa
     Check (@(Write-G3RamPreflight $waivedLayout 18 32 10).Count -eq 1 -and
         (Write-G3RamPreflight $waivedLayout 18 32 10) -like 'pass:*') 'waived TEST preflight clears the 23 GiB warning'
     Check ((Write-G3RamPreflight $waivedLayout 15.9 32 10) -like 'failure:*') 'waived TEST preflight refuses below 16 GiB'
+    $script:waiverNow = 1796083199L
+    Check ((Write-G3RamPreflight $waivedLayout 18 32 10) -like 'failure:*') 'TEST preflight refuses before waiver starts'
+    $script:waiverNow = 1796169600L
 }
 
 $qual = "$($layout.Root)\release\arx-vm-qualify.exe"
