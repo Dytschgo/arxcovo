@@ -218,6 +218,11 @@ Write-Utf8 $fixture @'
 param($Pins)
 . (Read-BundleScript $Pins.native $Pins.nativeHash)
 . (Read-BundleScript $Pins.session $Pins.sessionHash)
+if ($Pins.ContainsKey('route')) {
+    . (Read-BundleScript $Pins.route.script $Pins.route.scriptHash)
+    . (Read-BundleScript $Pins.route.fixtureOps $Pins.route.fixtureOpsHash)
+    Initialize-G3RouteClock
+}
 Invoke-G3ElevatedSession $Pins $Pins.directory $Pins.volume $Pins.owner
 if ($Pins.ContainsKey('linger')) {
     [IO.File]::WriteAllText($Pins.lingering, 'lock released')
@@ -336,6 +341,229 @@ Refuses { Start-G3Launch $ops $context $pending $evidenceDir } 'ERR_G3_LAUNCH_FA
 $missing = FixturePins 'Owner' "throw 'ERR_FIXTURE_RAN'"
 $missing.notAfter = [Environment]::TickCount64
 Refuses { Watch-Fixture $missing 'G3_LAUNCH_STARTED' 0 } 'ERR_G3_LAUNCH_NO_START' 'missing start evidence fails closed'
+
+
+# These children use the real kernel clock, mailbox, signal reader, protected
+# lock and progress evidence. The test substitutes the NetTCPIP cmdlets.
+$routeScript = [IO.Path]::Combine($testRoot,'g3-route-drift.ps1')
+$routeScriptHash = Hex ([IO.File]::ReadAllBytes($routeScript))
+. $routeScript
+Initialize-G3RouteClock
+$boot = [ArxG3RouteClock]::BootId()
+Check ($boot -cmatch '\A[0-9a-f]{8}\z' -and $boot -ceq [ArxG3RouteClock]::BootId()) 'kernel boot ID is stable'
+$first = [ArxG3RouteClock]::GetTickCount64()
+Check ([ArxG3RouteClock]::GetTickCount64() -ge $first) 'kernel uptime is monotonic'
+
+function JsonBytes($Value) {
+    ,([Text.Encoding]::UTF8.GetBytes(($Value | ConvertTo-Json -Compress)))
+}
+function NewPlan {
+    [ordered]@{ version = 1; attempt = $attempt; receiver_ipv4 = '198.51.100.7'; drift_interface_index = 23
+        drift_next_hop_ipv4 = '192.0.2.1'; baseline_interface_index = 7; baseline_next_hop_ipv4 = '203.0.113.1'; observe_seconds = 30 }
+}
+$planBytes = JsonBytes (NewPlan)
+$planHash = Hex $planBytes
+$plan = ConvertFrom-G3RoutePlan $planBytes $planHash
+Check ($plan.Prefix -ceq '198.51.100.7/32' -and $plan.DriftIf -eq 23 -and $plan.BaseHop -ceq '203.0.113.1') 'closed route plan parses'
+Refuses { ConvertFrom-G3RoutePlan $planBytes ('0' * 64) } 'ERR_G3_ROUTE_PLAN_HASH' 'wrong route plan digest refuses'
+foreach ($case in @(
+    @{ k = 'extra'; v = 1 }, @{ k = 'drift_interface_index'; v = 7 }, @{ k = 'observe_seconds'; v = 10 },
+    @{ k = 'observe_seconds'; v = 600 }, @{ k = 'receiver_ipv4'; v = '198.051.100.7' }, @{ k = 'drift_next_hop_ipv4'; v = '0.0.0.0' },
+    @{ k = 'drift_interface_index'; v = '23' }, @{ k = 'attempt'; v = 'ABCDEF9876543210' })) {
+    $shape = NewPlan
+    $shape[$case.k] = $case.v
+    $bytes = JsonBytes $shape
+    Refuses { ConvertFrom-G3RoutePlan $bytes (Hex $bytes) } 'ERR_G3_ROUTE_PLAN' "route plan refuses bad $($case.k)"
+}
+$dupe = [Text.Encoding]::UTF8.GetBytes(([Text.Encoding]::UTF8.GetString($planBytes)).TrimEnd('}') + ',"version":1}')
+Refuses { ConvertFrom-G3RoutePlan $dupe (Hex $dupe) } 'ERR_G3_ROUTE_PLAN' 'duplicate route plan field refuses'
+
+function StartedBytes([long]$Origin,[long]$Start,[long]$Cutoff,[string]$RequestHash) {
+    JsonBytes ([ordered]@{
+        request_sha256 = @([Convert]::FromHexString($RequestHash) | ForEach-Object { [int]$_ })
+        origin_uptime_ms = $Origin; window_start_ms = $Start; cutoff_ms = $Cutoff
+    })
+}
+$request = JsonBytes @{ run = 'fixture'; issued_ms = 100L; cutoff_ms = 5000000L }
+$requestHash = Hex $request
+$timing = StartedBytes 900000 100000 5000000 $requestHash
+$timingHash = Hex $timing
+Check ((Get-G3CaptureDeadlineTick $timing $request $requestHash $timingHash 1100000) -eq 1870000) 'request and timing bind the capture deadline'
+$early = JsonBytes @{ run = 'fixture'; issued_ms = 100L; cutoff_ms = 400000L }
+$earlyHash = Hex $early
+$earlyTiming = StartedBytes 900000 100000 400000 $earlyHash
+Check ((Get-G3CaptureDeadlineTick $earlyTiming $early $earlyHash (Hex $earlyTiming) 1100000) -eq 1270000) 'authenticated early cutoff bounds the deadline'
+$forged = StartedBytes 950000 100000 5000000 $requestHash
+Refuses { Get-G3CaptureDeadlineTick $forged $request $requestHash $timingHash 1100000 } 'ERR_G3_ROUTE_CAPTURE_TIMING' 'matching request with altered origin timing refuses'
+$forged = StartedBytes 900000 100000 5000100 $requestHash
+Refuses { Get-G3CaptureDeadlineTick $forged $request $requestHash (Hex $forged) 1100000 } 'ERR_G3_ROUTE_STARTED' 'an altered timing pin cannot lengthen the cutoff in the request'
+$forged = StartedBytes 900000 99 5000000 $requestHash
+Refuses { Get-G3CaptureDeadlineTick $forged $request $requestHash (Hex $forged) 1100000 } 'ERR_G3_ROUTE_STARTED' 'timing cannot precede request issuance'
+$forged = StartedBytes 900000 300000 5000000 $requestHash
+Refuses { Get-G3CaptureDeadlineTick $forged $request $requestHash (Hex $forged) 1100000 } 'ERR_G3_ROUTE_STARTED' 'unopened capture window refuses'
+$foreign = StartedBytes 900000 100000 5000000 ('0' * 64)
+Refuses { Get-G3CaptureDeadlineTick $foreign $request $requestHash (Hex $foreign) 1100000 } 'ERR_G3_ROUTE_CAPTURE_REQUEST' 'timing record for another request refuses'
+Refuses { Get-G3CaptureDeadlineTick $timing $early $requestHash $timingHash 1100000 } 'ERR_G3_ROUTE_CAPTURE_REQUEST' 'changed request bytes refuse'
+$dupe = [Text.Encoding]::UTF8.GetBytes(([Text.Encoding]::UTF8.GetString($timing)).TrimEnd('}') + ',"cutoff_ms":5000000}')
+Refuses { Get-G3CaptureDeadlineTick $dupe $request $requestHash (Hex $dupe) 1100000 } 'ERR_G3_ROUTE_STARTED' 'duplicate timing refuses'
+Check ((Get-G3RouteWindow 1000000 1900000 240) -eq 1120000) 'UAC reserves observation, readback and publication margins'
+Refuses { Get-G3RouteWindow 1000000 1500000 240 } 'ERR_G3_ROUTE_WINDOW_SHORT' 'too little capture time refuses'
+Refuses { Get-G3RouteWindow 1000000 1900001 240 } 'ERR_G3_ROUTE_WINDOW' 'deadline beyond qualifier wait refuses'
+
+$routeFx = "$fx\route"
+$signals = "$routeFx\signals"
+$mailbox = "$routeFx\mailbox"
+$null = New-Item -ItemType Directory -Path $routeFx,$signals,$mailbox
+$fixtureOps = "$routeFx\route-ops.ps1"
+Write-Utf8 $fixtureOps @'
+$routeFixtureState = @{ Row = $null; Until = 0L; ConfiguredExpiry = 0L }
+function New-NetRoute {
+    [CmdletBinding(SupportsShouldProcess)]
+    param($AddressFamily,$DestinationPrefix,$InterfaceIndex,$NextHop,$PolicyStore,$RouteMetric,$Publish,$ValidLifetime,$PreferredLifetime)
+    if ($PolicyStore -cne 'ActiveStore' -or $Publish -cne 'No' -or $AddressFamily -cne 'IPv4' -or
+        $ValidLifetime -ne $PreferredLifetime -or $ValidLifetime.TotalSeconds -lt 1 -or $ValidLifetime.TotalSeconds -gt 480) {
+        throw 'Fixture received an invalid lease'
+    }
+    [IO.File]::WriteAllText($Pins.route.added,[string]$RouteMetric)
+    $routeFixtureState.Row = [pscustomobject]@{
+        DestinationPrefix = $DestinationPrefix; InterfaceIndex = $InterfaceIndex; NextHop = $NextHop
+        InstanceId = 'provider-key'; RouteMetric = $RouteMetric; ValidLifetime = $ValidLifetime
+    }
+    $tick = [ArxG3RouteClock]::GetTickCount64()
+    $routeFixtureState.Until = $tick + $Pins.route.mockLease
+    $routeFixtureState.ConfiguredExpiry = $tick + $ValidLifetime.TotalMilliseconds
+    if ($Pins.route.behavior -ceq 'uncertain') { throw 'The mocked provider failed after add' }
+    $signal = if ($Pins.route.behavior -ceq 'abort') { 'abort' } else { 'observed' }
+    [IO.File]::WriteAllText("$($Pins.route.signals)\$($Pins.nonce).$signal",'fixture')
+    $routeFixtureState.Row
+}
+function Get-NetRoute {
+    [CmdletBinding()]
+    param($AddressFamily,$PolicyStore,$DestinationPrefix)
+    if (($Pins.route.behavior -ceq 'persistent' -and $PolicyStore -ceq 'PersistentStore') -or
+        ($Pins.route.behavior -ceq 'replacement' -and $PolicyStore -ceq 'ActiveStore')) {
+        return [pscustomobject]@{
+            DestinationPrefix = '198.51.100.7/32'; InterfaceIndex = 23; NextHop = '192.0.2.1'
+            InstanceId = 'provider-key'; RouteMetric = 12; ValidLifetime = [TimeSpan]::FromSeconds(30)
+        }
+    }
+    $tick = [ArxG3RouteClock]::GetTickCount64()
+    if ($PolicyStore -ceq 'ActiveStore' -and $null -ne $routeFixtureState.Row -and $tick -lt $routeFixtureState.Until) {
+        $row = $routeFixtureState.Row.PSObject.Copy()
+        $row.ValidLifetime = [TimeSpan]::FromMilliseconds([Math]::Max(0,$routeFixtureState.ConfiguredExpiry - $tick))
+        $row
+    }
+}
+function Find-NetRoute {
+    [CmdletBinding()]
+    param($RemoteIPAddress)
+    $active = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore)
+    if ($active.Count -eq 1) { return $active[0] }
+    if ($Pins.route.behavior -ceq 'late' -and $null -ne $routeFixtureState.Row) { Start-Sleep -Milliseconds 1900 }
+    $index = if ($Pins.route.behavior -ceq 'wrong-baseline') { 8 } else { 7 }
+    [pscustomobject]@{ DestinationPrefix = '0.0.0.0/0'; InterfaceIndex = $index; NextHop = '203.0.113.1' }
+}
+function Remove-NetRoute { throw 'UNEXPECTED_ROUTE_DELETE' }
+function Set-NetRoute { throw 'UNEXPECTED_ROUTE_UPDATE' }
+'@
+$fixtureOpsHash = Hex ([IO.File]::ReadAllBytes($fixtureOps))
+function RoutePins([string]$Action,[string]$Behavior = 'observed') {
+    $spec = FixturePins $Action ''
+    $spec.route = @{
+        script = $routeScript; scriptHash = $routeScriptHash; boot = $boot; signals = $signals
+        plan = [Convert]::ToBase64String($planBytes); planHash = $planHash; mailbox = $mailbox
+        requestHash = $requestHash; startedHash = $timingHash; apply = ''
+        fixtureOps = $fixtureOps; fixtureOpsHash = $fixtureOpsHash; behavior = $Behavior
+        added = "$routeFx\$($spec.nonce).created"; mockLease = 1200
+    }
+    $spec
+}
+$now = [ArxG3RouteClock]::GetTickCount64()
+$origin = [Math]::Max(0L, $now - 1000L)
+$timing = StartedBytes $origin 100 5000000 $requestHash
+$timingHash = Hex $timing
+[IO.File]::WriteAllBytes("$mailbox\request.json",$request)
+[IO.File]::WriteAllBytes("$mailbox\started.json",$timing)
+
+$hostRoute = New-G3RouteHostOps $signals ('a' * 32)
+Check (-not (& $hostRoute.SignalPresent 'observed') -and -not (& $hostRoute.SignalPresent 'abort')) 'production signal reader retains its paths after the factory returns'
+Refuses { & $hostRoute.SignalPresent 'other' } 'ERR_G3_ROUTE_SIGNAL' 'production signal reader rejects unknown signals'
+
+$apply = RoutePins 'RouteApply'
+[IO.File]::WriteAllBytes("$mailbox\started.json",(StartedBytes ($origin + 5) 100 5000000 $requestHash))
+$result = Complete-Fixture (Start-Fixture $apply)
+Check ($result.Code -eq 1 -and $result.Err.Contains('ERR_G3_ROUTE_CAPTURE_TIMING') -and
+    -not [IO.File]::Exists($apply.route.added)) 'mailbox timing changed between pin and child reaches no route creation'
+[IO.File]::WriteAllBytes("$mailbox\started.json",$timing)
+$apply = RoutePins 'RouteApply'
+$result = Complete-Fixture (Start-Fixture $apply)
+Check ($result.Code -eq 0 -and [IO.File]::Exists($apply.route.added)) "actual child requests a finite ActiveStore lease from the mock cmdlet ($($result.Err))"
+$applyRows = Read-G3LaunchMarkers "$evidenceDir\$($apply.nonce).markers" $apply.nonce $attempt $layoutSha256 $userSid $userSid
+$expected = 'G3_LAUNCH_STARTED,G3_ROUTE_BASELINE_OK,G3_ROUTE_CREATED,G3_ROUTE_APPLIED,G3_ROUTE_OBSERVED,G3_ROUTE_RESTORED,G3_LAUNCH_EXIT'
+Check (($applyRows.Token -join ',') -ceq $expected) 'protected markers order apply, observed, expiry readback and successful exit'
+Check ($applyRows[2].Detail -cmatch "plan=$planHash boot=$boot created=[0-9]+ expires=[0-9]+ row=[0-9a-f]{64}") 'protected creation marker binds plan, boot, tick and returned row to the launch'
+Check ((Watch-Fixture $apply 'G3_ROUTE_RESTORED').State -ceq 'Reached') 'verified observed restoration opens the publication gate'
+$otherBoot = if ($boot -ceq '12345678') { '12345679' } else { '12345678' }
+$earlierBootRows = @($applyRows | ForEach-Object { $_.Clone() })
+$earlierBootRows[2].Detail = $earlierBootRows[2].Detail.Replace("boot=$boot","boot=$otherBoot")
+Refuses { Confirm-G3RouteRecovery $plan $hostRoute $apply.nonce $boot $earlierBootRows } 'ERR_G3_ROUTE_RECOVER_BOOT' 'creation evidence from an earlier boot refuses even in a new launch on the current boot'
+
+$abort = RoutePins 'RouteApply' 'abort'
+$result = Complete-Fixture (Start-Fixture $abort)
+Check ($result.Code -eq 1 -and $result.Err.Contains('ERR_G3_ROUTE_ABORTED')) 'production signal reader sees the actual abort file'
+Refuses { Watch-Fixture $abort 'G3_ROUTE_RESTORED' } 'ERR_G3_ROUTE_ABORTED' 'abort leaves publication blocked after expiry'
+foreach ($behavior in @('persistent','wrong-baseline')) {
+    $blocked = RoutePins 'RouteApply' $behavior
+    $result = Complete-Fixture (Start-Fixture $blocked)
+    Check ($result.Code -eq 1 -and -not [IO.File]::Exists($blocked.route.added)) "$behavior prevents route creation"
+}
+$uncertain = RoutePins 'RouteApply' 'uncertain'
+$result = Complete-Fixture (Start-Fixture $uncertain)
+Check ($result.Code -eq 1 -and $result.Err.Contains('ERR_G3_ROUTE_APPLY_UNCERTAIN')) 'uncertain creation takes no cleanup mutation path'
+$recover = RoutePins 'RouteRecover'
+$recover.route.apply = $uncertain.nonce
+$result = Complete-Fixture (Start-Fixture $recover)
+Check ($result.Code -eq 1 -and $result.Err.Contains('ERR_G3_ROUTE_ATTRIBUTION')) 'recovery requires protected proof of creation'
+
+$recover = RoutePins 'RouteRecover' 'replacement'
+$recover.route.apply = $abort.nonce
+$result = Complete-Fixture (Start-Fixture $recover)
+Check ($result.Code -eq 1 -and $result.Err.Contains('ERR_G3_ROUTE_RECOVER_AMBIGUOUS')) 'same prefix, interface, next hop and provider key leave the replacement in place'
+Refuses { Watch-Fixture $recover 'G3_ROUTE_RESTORED' } 'ERR_G3_ROUTE_RECOVER_AMBIGUOUS' 'replacement cannot authorize publication'
+$recover = RoutePins 'RouteRecover'
+$recover.route.apply = $abort.nonce
+$recover.route.boot = $otherBoot
+$result = Complete-Fixture (Start-Fixture $recover)
+Check ($result.Code -eq 1 -and $result.Err.Contains('ERR_G3_ROUTE_RECOVER_BOOT')) 'different boot ID refuses recovery'
+$recover = RoutePins 'RouteRecover'
+$recover.route.apply = $abort.nonce
+$result = Complete-Fixture (Start-Fixture $recover)
+Check ($result.Code -eq 0 -and [IO.File]::Exists("$evidenceDir\$($abort.nonce).recovered")) 'recovery confirms baseline and durably consumes evidence'
+Check ((Watch-Fixture $recover 'G3_ROUTE_ABSENT').State -ceq 'Reached') 'recovery reports absence'
+Refuses { Watch-Fixture $recover 'G3_ROUTE_RESTORED' } 'ERR_G3_MARKER_MISSING' 'recovery cannot authorize capture publication'
+$recover = RoutePins 'RouteRecover' 'replacement'
+$recover.route.apply = $abort.nonce
+$result = Complete-Fixture (Start-Fixture $recover)
+Check ($result.Code -eq 1 -and $result.Err.Contains('ERR_G3_ROUTE_ALREADY_RESTORED')) 'consumed evidence cannot act on a later route'
+
+# Delay the mocked provider's readback with the real clock and use a short
+# fixture lease to exercise both sides of the publication deadline.
+$Pins = RoutePins 'RouteApply' 'late'
+$Pins.route.mockLease = 400
+. $fixtureOps
+$shortPlan = $plan.Clone()
+$shortPlan.ObserveSeconds = 1
+$lateOps = New-G3RouteHostOps $signals $Pins.nonce
+$markers = [Collections.Generic.List[string]]::new()
+$lateOps.Emit = { param($line) $markers.Add($line) }
+$begin = [ArxG3RouteClock]::GetTickCount64()
+$originalBudget = $G3RouteRestoreMs
+$G3RouteRestoreMs = 100L
+try {
+    $deadline = $begin + $G3RoutePublishMs + 1550
+    Refuses { Invoke-G3RouteApply $shortPlan $lateOps $Pins.nonce $boot ($begin + 20000) $deadline } 'ERR_G3_ROUTE_RESTORE_LATE' 'late route readback reports a late restore'
+    Check ($markers -ccontains 'G3_ROUTE_OBSERVED' -and $markers -cnotcontains 'G3_ROUTE_RESTORED') 'late restore never exposes the publication gate marker'
+} finally { $G3RouteRestoreMs = $originalBudget }
 
 $docs = Join-Path $testRoot '..\..\docs'
 foreach ($doc in @('g3-staging-run-sheet.md','dev-host-setup.md')) {
