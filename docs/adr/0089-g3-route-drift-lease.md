@@ -1,4 +1,4 @@
-# ADR 0088: Use a route lease for isolated G3 drift
+# ADR 0089: Use a route lease for isolated G3 drift
 
 Status: Proposed.
 

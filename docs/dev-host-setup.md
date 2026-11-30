@@ -782,7 +782,7 @@ under the route lock. An active lease or a replacement row refuses. If
 the prefix is absent and the baseline is selected, it consumes the
 creation evidence and reports `G3_ROUTE_ABSENT`. Reconcile an unexpected
 remaining route separately. A recovered or rebooted attempt needs a
-fresh qualification window. [Route lease decision](adr/0088-g3-route-drift-lease.md)
+fresh qualification window. [Route lease decision](adr/0089-g3-route-drift-lease.md)
 
 ```powershell
 .\scripts\g3-stage\g3-launch.ps1 -Action RouteRecover @route -Launch $watch.Launch
