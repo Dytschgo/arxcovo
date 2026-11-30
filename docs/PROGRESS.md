@@ -1,5 +1,49 @@
 # Arxcovo progress
 
+## Ratchet batch 5 (2026-11-30, coordinator Claude Opus 5.5 / high)
+
+*Snapshot as of main `fcb7c6cb` (after #475).*
+
+**Merged since batch 4 (`ba7ca4b3`).**
+- **G3 egress (ADR 0087):**
+  - #457 (`7c1c3782`, PR 2a: patched QEMU/libslirp v2 build, two byte-identical reproducibility builds);
+  - #469 (`a61f1d5a`, PR 2b: per-mode qualification, routed-LAN broadcast denial);
+  - #471 (`05bab7cb`, PR 2c: open-matrix fixture and receipt tooling);
+  - #468 (`bc2bd63c`, PR 3: guest registry pull guard and `daemon.json`);
+  - #473 (`f25187c9`, `--measure-topology`);
+  - #472 (`dd1e70fa`) and #475 (`fcb7c6cb`), the session runbook.
+- **Lane B:** #467 (`13415a11`, C16 fixture publication races), #470 (`52fc2d2c`, UI contrast smoke race; this was a fix-forward for a red main).
+
+**Gates.**
+- **G3:** the owner path through creating a stopped `arx-main-web` is on main. The Calm Life workload half still needs PR 4a (#474, host registry) and PR 4b (the deterministic OCI assembler).
+  - **#457:** ended under the oversight P3 ruling. The sidecar-CR provenance gap and the reparse-before-create tooling gap are ROADMAP P3s for the next rebuild.
+  - **#468:** oversight approved an ADR 0087 clarification. In open mode, pulls follow the VM's egress policy, and plain HTTP goes only to `10.0.2.2/32`.
+  - **#474:** the abrupt-death port window is P3. A fresh Sol builder is fixing cfg gating, pedantic warnings and two test assertions. Windows `SO_EXCLUSIVEADDRUSE` does not block a wildcard bind; the ownership gate refuses a foreign listener with `HostPortForeign`.
+- **First G3 live attempt (2026-11-30, owner remote by phone).** The operator stopped at non-elevated preflight after about 3 minutes, and nothing on the host changed. Report: `D:/Temp/arx-g3-live/SESSION-REPORT.md`. It found:
+  - no pinned release that contains `--measure-topology`;
+  - free RAM below the 24 GiB / 10 GiB commit gate;
+  - `Read-Host` inside the elevated bundle-staging block;
+  - six console-witness prompts in TEST step 5;
+  - a Docker run that needs route drift and an off-host observer.
+
+**G3 readiness checklist** (plan: `D:/Temp/arx-g3-ready/plan.md`).
+- [ ] Non-interactive protected bundle staging (hash-pinned input files, click-only RunAs). A Sol builder is on it.
+- [ ] Click-only launchers for the G3 owner command, Restore/recovery and route-drift apply/restore. An Opus builder is on it.
+- [ ] Observer packet and an off-host Ed25519 signer. The owner supplies no private input; the observer keeps the key off this PC.
+- [ ] #474 merged, then PR 4b, the Calm Life OCI assembler.
+- [ ] One pinned release build from main that contains `--measure-topology` and the registry, staged and hashed.
+- [x] Router downstream inventory. The owner answered on 2026-11-30 that there are no other networks, so the inventory is `192.168.1.0/24` only.
+- [ ] Owner, physically present: about 20 minutes for TEST step 5's six console-witness prompts, including 10 consecutive idle minutes. These cannot move to clicks or a secret card.
+- [ ] Owner, remote: click Yes on the batched UAC launches. The total budget is about 39–40 owner minutes, 30 of them on site.
+- [ ] RAM: at least 24 GiB free RAM and 10 GiB free commit at Stage and TEST launch (book at 26 / 12). The Android emulator was shut down at the owner's request, which brought free RAM to about 18.3 GB. Plan section F lists further apps to close.
+- [x] WHPX enabled, Ethernet uplink up, C: free space. These were checked at preflight.
+
+**Process.**
+- Builders run a cross-OS `cargo check` (Linux, and macOS where installed) before every push. #465 and #474 lost attempts to Windows-only code that wasn't cfg-gated.
+- Main CI is checked after every merge.
+- **Builder budgets:** #474's first builder exhausted its attempts.
+- **Flake notes:** observations are recorded in ROADMAP Known issues.
+
 ## Ratchet batch 4 (2026-11-30, coordinator Claude Opus 5.5 / high)
 
 *Snapshot as of main `23c3eb28` (after #465).*
