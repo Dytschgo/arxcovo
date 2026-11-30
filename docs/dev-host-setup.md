@@ -576,11 +576,78 @@ Linux-specific A7/A11 sudo/NNP and A12 need a qualifying Linux host and remain
 hardware-pending. Existing Lab Manager paths/state and agent-windows-test stay
 untouched. No admin or native acceptance action has been performed here.
 
+## G3 host preparation and elevation
+
+The G3 staging, protected bundle custody, open-mode qualification and
+installed VM path are **unverified on real hardware**. Use the
+[G3 staging run sheet](g3-staging-run-sheet.md) for the isolated 270 GiB
+contract-5 layout on D:. Preserve the 50 GiB D: and 16 GiB RAM reserves
+and half the effective CPU for the owner. Use the owner's Medium console
+for TEST, Docker qualification, foreground VM work and workload acceptance.
+
+Keep the following commands in the private owner elevation batch.
+
+| Owner step | Exact command to use |
+| --- | --- |
+| Enable WHPX only if the checked prerequisite is missing (**UAC**) | `dism.exe /Online /Enable-Feature /FeatureName:HypervisorPlatform /All /NoRestart`. Finish any required reboot before G3 staging. |
+| Provision a fresh protected stock copy if needed (**UAC**) | Run the [copy and ACL PowerShell block](docker-qualification.md#prepare-a-separately-protected-bundle-copy) with `stock`, the reviewed stock source and the G3 attempt ID. |
+| Provision the protected v2 patched bundle (**UAC**) | Run the same [copy and ACL block](docker-qualification.md#prepare-a-separately-protected-bundle-copy) with `v2` and the independently reviewed v2 source. Close the elevated console before preflight. |
+| Create the three G3 volumes, open the temporary DNS window and restore DNS (**UAC**) | Paste the hash-pinned `Owner` command emitted by [G3 `Prepare`](g3-staging-run-sheet.md#execution-and-recovery) in one elevated PowerShell 7 console. |
+| Recover DNS after losing that console (**UAC**, conditional) | After Medium `Recover`, paste `Restore` from `D:\ArxcovoData\g3\<attempt>\private\commands.json` in an elevated owner console. |
+| Inspect the controlled router and apply/reverse the isolated drift | Record the exact commands for the router in the [private G3 preparation](g3-staging-run-sheet.md#before-pr-4-open-qualification-and-vm-creation). For a Windows route change, add the apply and restore blocks below to the owner batch (**UAC**, conditional). |
+
+### Conditional Windows route drift (UAC)
+
+This step is **unverified on real hardware**. For an isolated open-mode
+drift test, use a temporary IPv4 /32 route for the dedicated drift
+receiver. Confirm that both tagged TCP and UDP flows use the enrolled
+uplink before the change. Use the reviewed next hop on an isolated
+secondary interface so Windows selects a route off the enrolled uplink
+for that receiver. Keep the interface, next hop and receiver local to
+the private plan. Run this only in the controlled observer window. The
+observer must see the route change, watch retirement and the actual flow
+closures and refusals required by the Docker trial.
+
+Fill in the exact reviewed values below. In the elevated owner console,
+read the baseline and add only the previously absent receiver route to
+`ActiveStore`.
+
+```powershell
+$driftReceiver = '<dedicated drift receiver IPv4>'
+$driftInterface = [uint32]'<isolated secondary interface index>'
+$driftNextHop = '<reviewed secondary-interface IPv4 next hop>'
+$driftPrefix = "$driftReceiver/32"
+Find-NetRoute -RemoteIPAddress $driftReceiver -ErrorAction Stop
+$existing = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |
+    Where-Object DestinationPrefix -EQ $driftPrefix)
+if ($existing.Count -ne 0) { throw 'A route for this exact prefix already exists' }
+$driftRoute = New-NetRoute -AddressFamily IPv4 -DestinationPrefix $driftPrefix `
+    -InterfaceIndex $driftInterface -NextHop $driftNextHop -PolicyStore ActiveStore -ErrorAction Stop
+Find-NetRoute -RemoteIPAddress $driftReceiver -ErrorAction Stop
+```
+
+In the same elevated console, restore immediately after the observer
+finishes the drift measurements, or on failure. Remove only the route
+returned by the create command and verify that the original route is
+selected again before sending the signed capture.
+
+```powershell
+if ($null -eq $driftRoute) { throw 'No exact created route is held for restoration' }
+Remove-NetRoute -InputObject $driftRoute -Confirm:$false -ErrorAction Stop
+Find-NetRoute -RemoteIPAddress $driftReceiver -ErrorAction Stop
+```
+
 ## Static VM public-egress build
 
-Use the [owner Docker qualification runbook](docker-qualification.md) for the separately protected E1a copy, preflight and Docker dossier.
+Use the [owner Docker qualification runbook](docker-qualification.md) for
+the protected bundle preflight and the per-mode Docker dossier. G3 open
+mode uses `11.1.3-arx-egress-3` and the
+[policy v2 receipt pin](../tools/qemu/public-egress-v2-receipt.json).
+The stock TEST bundle remains separate. Before PR 4, use a port-free open
+policy for production. A host-port policy can qualify with a disposable
+listener but production returns `HostPortUnheld`.
 
-ADR 0064 uses the separate Windows x64 build at
+The legacy public-only path in ADR 0064 uses the separate Windows x64 build at
 `D:\ArxcovoData\qemu\11.1.3-arx-egress-2`. Its executable contains the
 patched libslirp. Verify its receipt and full payload manifest against the
 checked-in pin before using it for owner qualification. The paused WHPX
