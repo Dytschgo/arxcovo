@@ -447,3 +447,4 @@ Check ((& ([scriptblock]::Create($command))) -ceq 'Owner-window' -and $command -
 [IO.File]::AppendAllText($harmless,' # changed')
 Refuses { & ([scriptblock]::Create($command)) } 'ERR_G3_SCRIPT_HASH' 'single command refuses changed bytes'
 Write-Host "$count deterministic G3 checks passed"
+& "$PSScriptRoot/test-protected-bundle.ps1" -ScratchRoot $ScratchRoot
