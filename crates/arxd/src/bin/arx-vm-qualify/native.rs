@@ -147,7 +147,7 @@ pub(crate) fn project(p: &Preflight, stage: Stage) -> Collected {
         Stage::ActivityReservesBaseline => settle(&p.activity, |a| {
             if !a.console_idle {
                 StageResult::Failed(Diagnostic::OwnerActive)
-            } else if a.active_cpus <= 1 || a.available_ram_bytes <= a.owner_ram_reserve_bytes {
+            } else if a.active_cpus <= 1 || a.available_ram_bytes < a.owner_ram_reserve_bytes {
                 StageResult::Failed(Diagnostic::ReservesShort)
             } else {
                 StageResult::Passed(Observation::Activity {
@@ -866,20 +866,15 @@ impl DiagnosticSink for BaselineSink<'_> {
 }
 
 pub(crate) fn run(enrollment: &str, evidence: &str, mode: Mode) -> Result<Outcome, RunError> {
-    let preflight = match mode {
-        Mode::Baseline => qualification::preflight,
-        Mode::Paused => qualification::preflight_paused,
-        Mode::Test => qualification::preflight_full_test,
-        Mode::Docker => {
-            return qualification::qualify_docker(enrollment, evidence).map(|complete| {
-                if complete {
-                    Outcome::Complete
-                } else {
-                    Outcome::Incomplete
-                }
-            });
-        }
-    };
+    if mode == Mode::Docker {
+        return qualification::qualify_docker(enrollment, evidence).map(|complete| {
+            if complete {
+                Outcome::Complete
+            } else {
+                Outcome::Incomplete
+            }
+        });
+    }
     let runtime = (mode != Mode::Baseline)
         .then(|| {
             tokio::runtime::Builder::new_multi_thread()
@@ -892,7 +887,14 @@ pub(crate) fn run(enrollment: &str, evidence: &str, mode: Mode) -> Result<Outcom
     // Everything fallible happens before the preflight claims the output,
     // including the writer's own random scope and run. After the claim,
     // every failure settles as a typed diagnostic.
-    let baseline = preflight(enrollment, evidence).map_err(RunError::Native)?;
+    let full_test = matches!(mode, Mode::Test(_));
+    let baseline = match mode {
+        Mode::Baseline => qualification::preflight(enrollment, evidence),
+        Mode::Paused => qualification::preflight_paused(enrollment, evidence),
+        Mode::Test(pin) => qualification::preflight_full_test(enrollment, evidence, pin),
+        Mode::Docker => unreachable!("Docker uses its own qualifier"),
+    }
+    .map_err(RunError::Native)?;
     let cancel = Shutdown::default();
     let interrupt = runtime.as_ref().map(|rt| {
         let signal = cancel.clone();
@@ -906,7 +908,7 @@ pub(crate) fn run(enrollment: &str, evidence: &str, mode: Mode) -> Result<Outcom
         cancel: cancel.clone(),
     };
     let mut dependencies = baseline.dependencies();
-    let projection = (mode == Mode::Test)
+    let projection = full_test
         .then(|| baseline.recipe_projection().ok())
         .flatten();
     if let Some(value) = &projection {
@@ -917,7 +919,7 @@ pub(crate) fn run(enrollment: &str, evidence: &str, mode: Mode) -> Result<Outcom
     // observations are reached only through the trial's own reference.
     let trial_authority = TrialAuthority::issue(baseline, Class::Test, dependencies, issued);
     let mut trial = Trial::begin(trial_authority);
-    trial.drive_native(runtime.as_ref(), mode == Mode::Test, &cancel, &clock);
+    trial.drive_native(runtime.as_ref(), full_test, &cancel, &clock);
     let outcome = if let (Some(projection), Ok(complete)) = (projection, trial.finish(&clock)) {
         trial
             .publish_native_complete(complete, &projection, &cancel, &clock)

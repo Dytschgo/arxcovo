@@ -1203,6 +1203,7 @@ if ($null -ne $enroll) {
         'stock_bundle', 'trial_root', 'trial_volume', 'trial_volume_guid',
         'trial_identity', 'outer_root', 'backing_file', 'backing_identity', 'aggregate_backing_cap_bytes'
     )
+    if ($null -ne $Layout['OwnerWaiver']) { $expectedTop += 'owner_waiver' }
     $topOk = Test-KeysExact -Obj $enroll -ExpectedKeys $expectedTop -Label 'Enrollment'
     if ($topOk) {
         Add-Pass 'Enrollment top-level keys match G3 contract 5.'
@@ -1504,7 +1505,7 @@ if (-not $BeforeDns) {
 Write-Host ''
 Write-Host ("=== Preflight Summary: {0} failure(s), {1} warning(s) ===" -f $PreflightFailures.Count, $PreflightWarnings.Count)
 $qualCmdDisplay = if ($qualifierExe) { $qualifierExe } else { '<path-to-reviewed-arx-vm-qualify.exe>' }
-Write-Host ("Planned command : '{0}' --full-test '{1}' '{2}'" -f $qualCmdDisplay, $EnrollmentPath, ($EvidenceRoot + '\full-test-<UTC timestamp>-<random suffix>'))
+Write-Host ("Planned command : '{0}' {1} '{2}' '{3}'" -f $qualCmdDisplay, (Get-G3TestMode $Layout $EnrollmentSha256), $EnrollmentPath, ($EvidenceRoot + '\full-test-<UTC timestamp>-<random suffix>'))
 Write-Host 'Console witness : Follow the six stderr prompts in order; after prompt 6 leave the owner session unlocked and untouched for the full 600 s WTS idle window (any input restarts it).'
 Write-Host 'Hardware status : Native --full-test qualification remains UNVERIFIED ON REAL HARDWARE until executed and independently reviewed.'
 
@@ -1536,7 +1537,8 @@ Write-Host ("[PASS] {0}" -f $dnsTask.Text)
 $launch = Invoke-HeldQualifierRun -QualifierPath $qualifierExe -ExpectedSize $qualifierSize -ExpectedSha256 $qualifierSha -WorkingDirectory $tmpDir -Prepare {
     $d = New-PrivateEvidenceDir -Root $EvidenceRoot
     Write-Host ("[PASS] Evidence directory created exclusively with owner-private protected DACL: {0}" -f $d)
-    @{ EvidenceDir = $d; Arguments = [string[]]@('--full-test', $EnrollmentPath, $d) }
+    $mode = Get-G3TestMode $Layout $EnrollmentSha256
+    @{ EvidenceDir = $d; Arguments = [string[]]@($mode, $EnrollmentPath, $d) }
 } -Admit {
     $t = Test-DnsRecoveryTask -WitnessIpv4 $witnessDns -MinMinutes $MinDnsWindowMinutes
     if (-not $t.Ok) { return @{ Ok = $false; Budget = [TimeSpan]::Zero; Text = $t.Text } }
