@@ -1389,9 +1389,9 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
         Some((scope.generation, epoch))
     );
     assert_eq!(vm_state(&h, vm), 3, "an unreceipted release hands the VM to recovery");
+    // The drain fence closes MCP admission before the release settles.
     let released = call(&client, "vm_get", args).await;
-    assert_eq!(released["ready"], false);
-    assert!(released.get("native_boot_witness").is_none());
+    assert_eq!(released, json!({"ok":false,"reason":"shutdown"}));
     drop(cleanup);
     assert_admission_closed(&h);
     drop((supervisor, client));
