@@ -57,29 +57,55 @@ refuses an elevated token. It reads the private `layout.json`, checks it
 against `-LayoutSha256`, hash-checks the attempt's copy of `g3-stage.ps1`
 against the layout pin, and regenerates the `Owner` line with that file's
 own generator. A line that differs by one byte refuses with
-`ERR_G3_LAUNCH_COMMAND`. `Restore` must also equal the stored
-`commands.json` entry. The launcher then starts the trusted
-`pwsh.exe` under `C:\Program Files\PowerShell\` with `-Verb RunAs`,
-`-NoLogo -NoProfile -NonInteractive` and a fixed `-EncodedCommand`. The
-encoded wrapper embeds the exact generated line as a quoted literal and
-runs it unchanged, preserving its pins, token checks, markers and DNS
-watchdog. Because the session is non-interactive, any prompt fails
-instead of waiting. The wrapper refuses a UAC approval more than 10
-minutes late (`ERR_G3_LAUNCH_STALE`).
+`ERR_G3_LAUNCH_COMMAND`. `Restore` and the `Status` gate are regenerated
+the same way and must also equal the stored `commands.json` entries.
 
-The wrapper writes `D:\ArxcovoData\g3\<attempt>\scratch\launch\<launch>.markers`
-with exclusive create. It records its own process ID and start time
-first, then only `G3_*` lines from the command (`G3_VOLUMES_READY`,
+The UAC prompt names **Windows Command Processor**. The launcher starts
+`%SystemRoot%\System32\cmd.exe /d` with `-Verb RunAs`. Because cmd.exe is
+native code, it can clear the .NET startup-hook, profiler and diagnostics
+variables (`DOTNET_STARTUP_HOOKS`, `CORECLR_*`, `COR_*` and others) before
+any managed code starts. `/d` skips the per-user AutoRun command. These
+variables come from the user's registry environment, so cmd.exe is the
+only place to clear them before managed code runs. cmd.exe then starts
+the trusted `pwsh.exe` under `C:\Program Files\PowerShell\` with
+`-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned` and a
+short `-EncodedCommand`. That stage calls no cmdlets. It hash-checks the
+held bytes of `scratch\launch\<launch>.wrapper.ps1` and runs them. The
+wrapper refuses if any cleared variable is still set or diagnostics are
+on. It sets `PSModulePath` to `$PSHOME\Modules` and
+`System32\WindowsPowerShell\v1.0\Modules`, sets `PATH` to System32,
+`Wbem`, Windows PowerShell and `$PSHOME`, and changes to `$PSHOME`.
+Module autoload therefore cannot reach a user-writable directory. The
+wrapper then runs the exact generated line, embedded as a quoted literal,
+preserving its pins, token checks, markers and DNS watchdog. Because the
+session is non-interactive, any prompt fails instead of waiting. The
+wrapper refuses a UAC approval more than 10 minutes late on the
+`GetTickCount64` clock (`ERR_G3_LAUNCH_STALE`).
+
+The wrapper creates `D:\ArxcovoData\g3\<attempt>\scratch\launch\<launch>.markers`
+exclusively. The file is owned by Administrators, has a protected DACL
+with full control for SYSTEM and Administrators only, and gives the
+owner read access. A Medium process cannot create a file owned by
+Administrators, so `Watch` refuses evidence with any other owner or any
+write grant to another principal (`ERR_G3_EVIDENCE`). The first line
+records the wrapper's process ID, start time and launch ID. Then come
+only the `G3_*` lines from the command (`G3_VOLUMES_READY`,
 `G3_DNS_ENTERED expiry=…`, `G3_DNS_RESTORE_<status>`, `G3_DNS_SETTLED`),
 then `G3_LAUNCH_EXIT OK` or the `ERR_` code. Progress text with private
-paths stays in the elevated window. The `Owner` command keeps itself
-alive between markers. It waits up to 30 minutes for `G3_AGENT_READY`
-and up to 190 minutes for the TEST end marker, with no console input.
-`Watch` returns when the marker appears. It fails with the logged
-`ERR_` code if the session exits without it, `ERR_G3_LAUNCH_LOST` if that
-exact process (same ID and start time) is gone without an exit line, and
-`ERR_G3_LAUNCH_TIMEOUT` otherwise. An unreadable process state counts as
-still running.
+paths stays in the elevated window.
+
+Owner and Restore share an elevated class lock, `scratch\launch\g3-owner.lock`.
+The wrapper holds it with no sharing for its whole life. A second
+Owner-class session refuses with `ERR_G3_LAUNCH_BUSY` before running
+anything. The Medium launcher also holds `launcher.lock` from its checks
+until the wrapper starts, which covers a pending UAC prompt. The `Owner`
+command keeps itself alive between markers. It waits up to 30 minutes
+for `G3_AGENT_READY` and up to 190 minutes for the TEST end marker, with
+no console input. `Watch` returns when the marker appears. It fails with
+the logged `ERR_` code if the session exits without it,
+`ERR_G3_LAUNCH_LOST` if that exact process (the recorded ID and start
+time) is gone without an exit line, and `ERR_G3_LAUNCH_TIMEOUT`
+otherwise. An unreadable process state counts as still running.
 
 The agent runs these lines in its Medium console, after `Prepare` and the
 release and input copies:
@@ -113,11 +139,15 @@ $watch.Launch = '<id printed by the Restore launch>'
 .\scripts\g3-stage\g3-launch.ps1 -Action Watch @watch -Marker G3_DNS_SETTLED -TimeoutSeconds 1800
 ```
 
-`Restore` refuses while any earlier Owner or Restore launch still runs
-or its absence is unproven (`ERR_G3_LAUNCH_ACTIVE`,
-`ERR_G3_LAUNCH_INCONCLUSIVE`), before `Recover` has written
-`test-ended.json` (`ERR_G3_RECOVER_FIRST`), and unless the generated
-`Status` reports `Absent` at Medium (`ERR_G3_TEST_EXIT_UNCONFIRMED`).
+`Restore` refuses while any earlier Owner or Restore launch has no
+authenticated exit and its recorded process ID and start time still
+match a live process, or when that is unproven (`ERR_G3_LAUNCH_ACTIVE`,
+`ERR_G3_LAUNCH_INCONCLUSIVE`). It also refuses before `Recover` has written
+`test-ended.json` (`ERR_G3_RECOVER_FIRST`), and unless the regenerated
+`Status` reports `Absent` at Medium (`ERR_G3_TEST_EXIT_UNCONFIRMED`). In
+the elevated session, the Restore wrapper must also take the Owner-class
+lock. The kernel releases that lock only when the earlier Owner process
+has ended.
 
 Launch the agent's other commands (`Stage`, `Test`, `Status`, `Recover`)
 in clean Medium consoles from `private\commands.json`. Inside `Test`, the

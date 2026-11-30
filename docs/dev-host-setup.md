@@ -610,11 +610,17 @@ closures and refusals required by the Docker trial.
 
 The agent starts each elevated step with
 [`g3-launch.ps1`](../scripts/g3-stage/g3-launch.ps1) at Medium. The owner
-clicks **Yes** on one UAC prompt and types nothing. The elevated process
-runs the reviewed, non-interactive
-[`g3-route-drift.ps1`](../scripts/g3-stage/g3-route-drift.ps1) after a
-held-byte SHA-256 check against `-RouteScriptSha256`. The route plan is
-embedded in the launch and rechecked against `-RoutePlanSha256`.
+clicks **Yes** on one UAC prompt for **Windows Command Processor** and
+types nothing. The elevation path, environment sanitizing, pinned
+module path and administrator-owned evidence are the same as for the
+[click-only owner elevation](g3-staging-run-sheet.md#click-only-owner-elevation).
+Route launches hold their own class lock, `g3-route.lock`, so Apply and
+recovery never run at once. The elevated process runs the reviewed,
+non-interactive [`g3-route-drift.ps1`](../scripts/g3-stage/g3-route-drift.ps1)
+after a held-byte SHA-256 check against `-RouteScriptSha256`. The script
+refuses unless the token is elevated and belongs to the layout's owner
+SID (`ERR_G3_ROUTE_TOKEN`). The route plan is embedded in the launch and
+rechecked against `-RoutePlanSha256`.
 
 Write the private plan as strict UTF-8 JSON in
 `D:\Temp\arx-g3-<attempt>\route-drift.json`. It is a closed object with
@@ -634,27 +640,38 @@ interface index and next hop.
 interface and next hop (`ERR_G3_ROUTE_BASELINE`) and no route for the
 exact prefix exists in `ActiveStore` or `PersistentStore`
 (`ERR_G3_ROUTE_EXISTS`). It adds one `ActiveStore` route with the exact
-prefix, interface and next hop. It reads back one matching prefix row
-and confirms Windows selects it (`ERR_G3_ROUTE_READBACK`), and only then
-logs `G3_ROUTE_APPLIED`. It waits for the agent's `observed` or `abort`
-signal or the deadline. Every exit, including apply and readback
-failures, then removes only that route while it is still the sole exact
-match. A row that no longer matches the plan is left in place for owner
-reconciliation (`ERR_G3_ROUTE_RESTORE_DRIFT`). The script requires that
-no prefix route remains and that the baseline is selected again before
-it logs `G3_ROUTE_RESTORED`. A missing signal restores at the deadline
-and reports `ERR_G3_ROUTE_OBSERVE_TIMEOUT`.
+prefix, interface and next hop. Only after that call returns the new
+route does it log `G3_ROUTE_CREATED` with the plan digest, the boot
+(wall-clock time minus `GetTickCount64`) and the creation tick. If the add
+fails, nothing is removed. A prefix row that appeared anyway is reported
+as `ERR_G3_ROUTE_APPLY_UNCERTAIN` for owner reconciliation. After the
+add, the script reads back one matching prefix row, confirms Windows
+selects it (`ERR_G3_ROUTE_READBACK`), and logs `G3_ROUTE_APPLIED`. It
+waits for the agent's `observed` or `abort` signal file or the deadline.
+On every later exit it removes only the route object it created, while
+that route is still the sole exact match. A row that no longer matches
+the plan is left in place (`ERR_G3_ROUTE_RESTORE_DRIFT`). The script
+requires that no prefix route remains and that the baseline is selected
+again before it logs `G3_ROUTE_RESTORED`. A missing signal restores at
+the deadline and reports `ERR_G3_ROUTE_OBSERVE_TIMEOUT`.
 
-Timing follows the [mailbox protocol](docker-qualification.md#exchange-receiver-evidence).
-The launcher reads the mailbox's `started.json` and derives the capture
-deadline as the earlier of the file's creation plus 900 seconds and the
-trial cutoff on the qualifier's `GetTickCount64` clock, less 30 seconds.
-It refuses before UAC unless 120 seconds for the click, `observe_seconds`,
-60 seconds to restore and a 120-second publication margin all fit. The
-elevated script refuses an approval after the 120-second click window
-(`ERR_G3_ROUTE_LAUNCH_STALE`). It restores no later than the deadline
-less 180 seconds, so the observer can publish `capture.bin` after
-`G3_ROUTE_RESTORED`.
+Timing follows the [mailbox protocol](docker-qualification.md#exchange-receiver-evidence)
+on the qualifier's `GetTickCount64` clock and is bound to the exact
+capture request. Pass the mailbox directory and the observer's reviewed
+SHA-256 of `request.json`. The launcher, and again the elevated script,
+require that the `request.json` bytes match that digest and that
+`started.json` names the same digest. The capture deadline is the
+earlier of the window opening plus 900 seconds and the trial cutoff,
+less 30 seconds. The window opens before the qualifier starts its reply
+wait, so the 900-second bound can only fall early. The launcher refuses
+before UAC unless 120 seconds for the click, `observe_seconds`, a
+60-second restore allowance and a 120-second publication margin all fit
+(`ERR_G3_ROUTE_WINDOW_SHORT`). The elevated script refuses an approval
+after the click window (`ERR_G3_ROUTE_LAUNCH_STALE`). Its observation
+loop ends no later than the deadline less 180 seconds. The restore
+allowance is a budget, not proof. Only the authenticated
+`G3_ROUTE_RESTORED` marker proves restoration. A restore that ends inside
+the publication margin also reports `ERR_G3_ROUTE_RESTORE_LATE`.
 
 The ordering in the observer window is:
 
@@ -666,15 +683,17 @@ The ordering in the observer window is:
    retirement, both flow closures and the refused tagged traffic.
 5. The agent signals `observed` (or `abort`) and waits for
    `G3_ROUTE_RESTORED`.
-6. Only then does the observer publish the signed `capture.bin`.
+6. Only then does the observer publish the signed `capture.bin`. Without
+   that marker, it does not publish, and the capture fails closed.
 
 ```powershell
 $routePlan = "D:\Temp\arx-g3-$attempt\route-drift.json"
 $routePlanSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $routePlan).Hash.ToLowerInvariant()
 $routeScriptSha256 = '<reviewed g3-route-drift.ps1 SHA-256>'
+$requestSha256 = '<observer-reviewed SHA-256 of the mailbox request.json>'
 $route = @{ Attempt = $attempt; LayoutSha256 = $layoutSha256; RoutePlan = $routePlan
     RoutePlanSha256 = $routePlanSha256; RouteScriptSha256 = $routeScriptSha256 }
-.\scripts\g3-stage\g3-launch.ps1 -Action RouteApply @route -StartedJson "$mailbox\started.json"
+.\scripts\g3-stage\g3-launch.ps1 -Action RouteApply @route -Mailbox $mailbox -CaptureRequestSha256 $requestSha256
 $launch = '<id printed by RouteApply>'
 $watch = @{ Attempt = $attempt; LayoutSha256 = $layoutSha256; Launch = $launch }
 .\scripts\g3-stage\g3-launch.ps1 -Action Watch @watch -Marker G3_ROUTE_APPLIED -TimeoutSeconds 180
@@ -685,13 +704,23 @@ $watch = @{ Attempt = $attempt; LayoutSha256 = $layoutSha256; Launch = $launch }
 ```
 
 If the watch reports `ERR_G3_LAUNCH_LOST` before `G3_ROUTE_RESTORED`,
-recover with one more click. `RouteRecover` refuses unless the named
-apply launch used the same plan digest, started, has no restored marker
-and its exact process is absent. The elevated recovery removes the one
-route matching the exact prefix, interface and next hop and confirms the
-baseline. Any other route for the prefix refuses
-(`ERR_G3_ROUTE_RECOVER_AMBIGUOUS`). If the route is already gone, for
-example after a reboot, it logs `G3_ROUTE_ABSENT` after the baseline check.
+recover with one more click. `RouteRecover` removes a route only when this
+run created it. The elevated script re-reads the named Apply's
+administrator-owned evidence. It requires exactly one `G3_ROUTE_CREATED`
+for the same plan digest and no `G3_ROUTE_RESTORED`
+(`ERR_G3_ROUTE_ATTRIBUTION`, `ERR_G3_ROUTE_ALREADY_RESTORED`). It also
+requires the same boot, with the tick count at or above the creation
+tick and the boot time within 120 seconds (`ERR_G3_ROUTE_RECOVER_BOOT`).
+An Apply that was lost before creating its route, or that refused an
+existing route, therefore never authorizes removal of a matching route
+that was already there. The class lock refuses recovery while the Apply
+session still runs. The script then removes the one route matching the
+exact prefix, interface and next hop, and confirms the baseline. Any
+other route for the prefix refuses (`ERR_G3_ROUTE_RECOVER_AMBIGUOUS`). If
+the route is already gone, for example after a reboot, it logs
+`G3_ROUTE_ABSENT` after the baseline check. An identical route re-added
+by someone else after the Apply was lost cannot be told apart, because
+the tuple is the `ActiveStore` identity.
 
 ```powershell
 .\scripts\g3-stage\g3-launch.ps1 -Action RouteRecover @route -Launch $launch
