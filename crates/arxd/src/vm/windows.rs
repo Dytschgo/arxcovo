@@ -4431,7 +4431,7 @@ mod tests {
 
     /// A disposable NTFS directory under its final long spelling, so neither
     /// an 8.3 TEMP alias nor a junctioned TEMP ancestor decides a result.
-    fn fixture_root() -> (tempfile::TempDir, String) {
+    pub(super) fn fixture_root() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         let canonical = std::fs::canonicalize(dir.path()).unwrap();
         let text = canonical.to_str().unwrap();

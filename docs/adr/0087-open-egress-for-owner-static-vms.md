@@ -1,6 +1,6 @@
 # ADR 0087: Open egress for owner static VMs and host-registry image delivery
 
-Status: Accepted (owner decision, 2026-11-29, relayed through delegated oversight). PRs 1 (#453), 2a (#457), 2b (#469), 2c (#471) and 3 (#468) are merged. PR 4 (host registry) is in progress: PR 4a is built (see "PR 4a (as built)"). PR 5 supplies the [G3 owner runbook](../g3-staging-run-sheet.md). Live acceptance remains **unverified on real hardware**.
+Status: Accepted (owner decision, 2026-11-29, relayed through delegated oversight). PRs 1 (#453), 2a (#457), 2b (#469), 2c (#471) and 3 (#468) are merged. PR 4 (host registry) is in progress: PR 4a is built (see "PR 4a (as built)"). The [G3 owner runbook](../g3-staging-run-sheet.md) (#472) and topology pin tooling (#473) are merged. Live acceptance remains **unverified on real hardware**.
 
 ## Owner decision
 
@@ -148,6 +148,15 @@ The topology fingerprint includes the pinned inventory. The qualifier refuses
 an uncovered route, an unproved broadcast, or a change in the observed
 Windows topology. It does not discover routing changes behind the gateway.
 The reviewed inventory applies only to the enrolled routing domain.
+
+**Topology pin tooling (as built).** From the non-elevated owner session, run
+`arx-vm-qualify --measure-topology POLICY_FILE FIXTURE_NETWORK_PROFILE_JSON NEW_D_DRIVE_FILE`
+with the exact policy and fixture network profile that Docker qualification
+will use. The profile supplies the owner-reviewed downstream LAN inventory.
+Use a fresh output filename in a private subdirectory on D:. The qualifier tool
+atomically publishes the canonical bytes and prints their SHA-256 and byte
+count for the enrollment's `topology` pin. Docker qualification compares
+that pin with a fresh measurement.
 
 A policy with a host port must deliver a tagged TCP connection to a
 qualification-owned exclusive IPv4 loopback listener. The same port on the

@@ -644,12 +644,13 @@ impl EvidenceDir {
         bytes: &[u8],
         final_check: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        let temporary = create_hidden(&self.pin.leaf, &temporary_name(name))?;
-        let committed = finish_commit(&temporary, &self.pin.leaf, name, bytes, final_check);
-        if committed.is_err() {
-            let _ = discard(&temporary);
-        }
-        committed
+        commit_new(
+            &self.pin.leaf,
+            &temporary_name(name),
+            name,
+            bytes,
+            final_check,
+        )
     }
 }
 
@@ -671,6 +672,23 @@ fn record<St: Serialize, R: Serialize>(
         serde_json::to_string(entry.result).ok()?,
     );
     Some((index, record.into_bytes()))
+}
+
+/// Publish a fresh file relative to a held directory and discard our staging
+/// entry if the write or exclusive rename fails.
+pub(super) fn commit_new(
+    dir: &File,
+    temporary_name: &str,
+    name: &str,
+    bytes: &[u8],
+    final_check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let temporary = create_hidden(dir, temporary_name)?;
+    let committed = finish_commit(&temporary, dir, name, bytes, final_check);
+    if committed.is_err() {
+        let _ = discard(&temporary);
+    }
+    committed
 }
 
 fn finish_commit(

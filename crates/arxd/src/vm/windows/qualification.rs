@@ -44,6 +44,7 @@ pub(crate) use sink::{
     create_staging, discard_abandoned, discard_staging, open_exclusive, rename_within,
 };
 mod static_compose;
+pub use static_compose::measure_topology;
 pub(crate) use static_compose::{PreparedStaticDossier, StaticDossier};
 mod test;
 
