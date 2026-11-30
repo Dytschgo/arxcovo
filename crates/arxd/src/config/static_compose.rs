@@ -1,4 +1,14 @@
-use super::*;
+use super::{ExpectedVmStore, present};
+use anyhow::Result;
+use serde::Deserialize;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+use super::{
+    ComposeRoot, RootPin, StaticComposeCustodyRefusal, held_volume_path, vm_path,
+    windows_path_contains,
+};
+#[cfg(all(windows, target_arch = "x86_64"))]
+use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

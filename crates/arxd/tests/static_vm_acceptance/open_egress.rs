@@ -1,5 +1,15 @@
-use super::*;
+#[cfg(test)]
+use super::{EGRESS_MANIFEST, sample_plan_json, static_qualification_digest};
+use super::{
+    EgressMode, Failure, Ipv4Addr, PublicEgressPolicy, PublicEgressSpec, Result, SYNTHETIC_SUBNET,
+    StaticPlan, check, is_public_ipv4, opaque_nonzero_hex, parse_ipv4_endpoint,
+};
 use arxd::vm::public_egress::qualification::{OpenTopology, ReceiptPins, verify_open_receipt};
+use serde::Deserialize;
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

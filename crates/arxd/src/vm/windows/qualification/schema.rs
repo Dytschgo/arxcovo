@@ -594,7 +594,10 @@ fn rules(file: DiagnosticFile) -> Rules {
         F::RecipeWindows => records(&["windows_recipe"], &["windows_recipe_verified"]),
         F::NetworkRestrictedOrigin => records(&["restricted_origin_network"], &[]),
         F::RecipeStaticWeb => records(&["static_web_recipe"], &[]),
-        F::NetworkPublicIpv4 => records(&["public_ipv4_network"], &["docker_public_ipv4"]),
+        F::NetworkPublicIpv4 => records(
+            &["public_ipv4_network"],
+            &["docker_public_ipv4", "docker_open_ipv4"],
+        ),
         F::RecipeDocker => records(&["docker_recipe"], &["docker_recipe_verified"]),
         F::Cleanup => records(&["cleanup"], &["cleanup"]),
         F::Incomplete => Rules {

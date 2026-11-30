@@ -1,4 +1,5 @@
-use super::*;
+use super::{Binding, Diagnostic, FileKind, Origin, Stage};
+use serde::{Deserialize, Serialize};
 
 /// The final diagnostic written by an incomplete run, after every record.
 /// It lists the unattempted stages and the unmeasured dependencies.

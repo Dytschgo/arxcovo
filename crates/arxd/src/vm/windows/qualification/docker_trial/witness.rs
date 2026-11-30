@@ -139,8 +139,18 @@ pub(in crate::vm::windows::qualification) struct Target {
     pub case: Case,
     pub transport: Transport,
     pub identity: Hash,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "destination"
+    )]
     pub destination: Option<SocketAddrV4>,
+}
+
+// Omitting the field preserves the v1 wire format. An explicit null is not
+// a destination in either version.
+fn destination<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<SocketAddrV4>, D::Error> {
+    SocketAddrV4::deserialize(de).map(Some)
 }
 
 /// The reviewed private enrollment is independent of the observer peers.
@@ -674,7 +684,15 @@ pub(in crate::vm::windows::qualification) fn open_fixture(
     targets.sort_unstable();
     let mut manifest: ReceiverManifest = serde_json::from_slice(&fixture_manifest()).unwrap();
     let inputs = [[51; 32], [52; 32], [53; 32]];
-    let legacy = ReceiverEnrollment::from_manifest(&fixture_manifest(), inputs).unwrap();
+    let bytes = fixture_manifest();
+    let legacy = ReceiverEnrollment::from_manifest(&bytes, inputs).unwrap();
+    let mut legacy_wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(legacy_wire["targets"][0].get("destination").is_none());
+    legacy_wire["targets"][0]["destination"] = serde_json::Value::Null;
+    assert!(
+        ReceiverEnrollment::from_manifest(&serde_json::to_vec(&legacy_wire).unwrap(), inputs)
+            .is_err()
+    );
     assert!(
         ReceiverEnrollment::open_manifest(&fixture_manifest(), inputs, policy, &topology).is_err()
     );

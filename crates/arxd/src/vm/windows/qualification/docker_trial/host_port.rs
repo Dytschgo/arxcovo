@@ -1,8 +1,9 @@
 //! Disposable TCP witness for the enrolled slirp host exception.
-use super::*;
+use super::{Id, NativeRefusal};
 use std::{
     io::{ErrorKind, Read},
     net::{Ipv4Addr, SocketAddr, TcpListener},
+    time::Duration,
 };
 use tokio::{net::TcpSocket, runtime::Runtime};
 use windows_sys::Win32::Networking::WinSock::SO_EXCLUSIVEADDRUSE;

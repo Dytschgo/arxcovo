@@ -37,13 +37,15 @@ impl SelectedStatic {
         Ok(Self(Source::Native(dossiers.into())))
     }
 
-    pub(super) fn refusal(&self, _supervisor: &Supervisor) -> Option<NativeRefusal> {
+    pub(super) fn refusal(&self, supervisor: &Supervisor) -> Option<NativeRefusal> {
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let _ = supervisor;
         match self.0 {
             #[cfg(all(windows, target_arch = "x86_64"))]
             Source::Native(ref dossiers) => {
                 let mut refusal = NativeRefusal::QualificationMissing;
                 for lane in dossiers.iter() {
-                    match Self::runtime_current(lane, _supervisor) {
+                    match Self::runtime_current(lane, supervisor) {
                         Ok(()) => return None,
                         Err(reason) => refusal = reason,
                     }
