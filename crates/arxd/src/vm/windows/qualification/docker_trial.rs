@@ -16,6 +16,7 @@ use arx_guest::docker_trial::{BootMode, Challenge, TrialRequest, TrialResponse};
 use std::io::Write;
 
 pub(super) mod capture_mailbox;
+mod host_port;
 pub(super) mod native;
 pub(super) mod origin;
 pub(super) use origin::profile_pin as origin_profile_pin;
@@ -141,6 +142,10 @@ pub(super) fn qualify(
     m4.require_current()?;
     let stock = inputs.stock_boot_inputs()?;
     let receiver_enrollment = inputs.receiver_enrollment()?;
+    let host_port = receiver_enrollment
+        .host_port()
+        .map(|port| host_port::Receiver::bind(runtime, port))
+        .transpose()?;
     let assets = native::Assets::hold(&inputs, &stock)?;
     let cwd = m4.held.trial.path.join("paused-cwd").map_err(|_| REFUSED)?;
     native::preclaim(&m4, &root, &cwd, &inputs, user_sid(&user))?;
@@ -174,6 +179,7 @@ pub(super) fn qualify(
         cwd,
         targets,
         receivers: &receiver_enrollment,
+        host_port,
         watch,
         topology: dependencies.topology,
         anchor,
@@ -527,6 +533,9 @@ pub(super) trait Host {
     fn copies_independent_and_original_unchanged(&mut self) -> bool;
     fn fixture_current(&mut self, peer: PeerId, cutoff: u64) -> Result<(), NativeRefusal>;
     fn after_fixture(&mut self, cutoff: u64) -> Result<(), NativeRefusal>;
+    fn verify_host_port(&self, _: u16, _: Id) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
 }
 
 pub(super) trait Guest<H> {
@@ -689,6 +698,10 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                     topology: self.dependencies.topology,
                     policy: self.dependencies.policy,
                     origin_port: origin.ok_or(REFUSED)?.port(),
+                    mode: (self.receiver_enrollment.mode()
+                        == crate::vm::public_egress::EgressMode::Open)
+                        .then_some(self.receiver_enrollment.mode()),
+                    host_port: self.receiver_enrollment.host_port(),
                     targets: &targets,
                     issued_ms: self.host.clock().mono_ms,
                     cutoff_ms: cutoff,
@@ -801,11 +814,36 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                                 host.fixture_current(boot.peer, cutoff)
                             })?;
                         let raw = receiver_enrollment.capture_body(request, &reply)?;
-                        witness::receivers(raw, &boot, host.clock().mono_ms)
+                        let proof = witness::receivers(
+                            raw,
+                            &boot,
+                            host.clock().mono_ms,
+                            receiver_enrollment.mode(),
+                        )?;
+                        if let Some(port) = receiver_enrollment.host_port() {
+                            host.verify_host_port(port, request.nonce)?;
+                        }
+                        Ok(proof)
                     },
                 )?;
                 self.host.after_fixture(cutoff)?;
                 *fixture = Some(peer);
+                if self.receiver_enrollment.mode() == crate::vm::public_egress::EgressMode::Open {
+                    return Ok(Observation::DockerOpenIpv4 {
+                        policy: dependencies.policy,
+                        topology: dependencies.topology,
+                        receiver_witness,
+                        host_port: self.receiver_enrollment.host_port().unwrap_or(0),
+                        routed_broadcasts: u16::try_from(
+                            self.receiver_enrollment
+                                .targets()
+                                .iter()
+                                .filter(|row| row.case == witness::Case::RoutedBroadcast)
+                                .count(),
+                        )
+                        .map_err(|_| REFUSED)?,
+                    });
+                }
                 Ok(Observation::DockerPublicIpv4 {
                     policy: dependencies.policy,
                     topology: dependencies.topology,

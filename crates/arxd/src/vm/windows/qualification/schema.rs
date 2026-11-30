@@ -259,6 +259,16 @@ const OBSERVATIONS: &[(&str, &[(&str, Shape)])] = &[
         ],
     ),
     (
+        "docker_open_ipv4",
+        &[
+            ("policy", Shape::Bytes(32)),
+            ("topology", Shape::Bytes(32)),
+            ("receiver_witness", Shape::Bytes(32)),
+            ("host_port", Shape::Uint(U16)),
+            ("routed_broadcasts", Shape::Uint(U16)),
+        ],
+    ),
+    (
         "docker_installed_endpoint",
         &[
             ("recipe", RECIPE_IDENTITY),

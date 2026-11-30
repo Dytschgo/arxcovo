@@ -202,7 +202,8 @@ pub const OPEN_FROZEN_DENY: [Ipv4Cidr; 6] = [
 /// The egress mode a policy artifact enforces (ADR 0087). Which mode a VM
 /// boots with is the VM's own [`VmEgress`] selection; TEST VMs never use
 /// this module and keep the restricted stock network.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EgressMode {
     /// Public internet and the site LAN. The Windows host stays denied:
     /// loopback, the slirp aliases and every host address, except the one
@@ -213,6 +214,14 @@ pub enum EgressMode {
 }
 
 impl EgressMode {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::PublicOnly => "public_only",
+        }
+    }
+
     fn parse(text: &str) -> Option<Self> {
         match text {
             "open" => Some(Self::Open),
@@ -971,11 +980,7 @@ impl EgressBinaryPin {
     }
 }
 
-/// The input gate of the ADR 0064 Docker qualifier (ADR 0087). The qualified
-/// build must implement the policy version. The qualifier proves only the
-/// public-only matrix, so it also refuses an open or host-port policy even
-/// when a v2 build is pinned; the open-mode matrix and a qualification-owned
-/// host-port receiver land in PR 2b.
+/// The input gate of the legacy ADR 0064 Docker qualification matrix.
 ///
 /// # Errors
 ///
@@ -1594,6 +1599,8 @@ mod custody {
         })
     }
 }
+
+pub mod qualification;
 
 #[cfg(test)]
 mod tests;

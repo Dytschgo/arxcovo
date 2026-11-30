@@ -2,7 +2,10 @@
 //! QEMU's reviewed backend also checks the route at the socket boundary.
 
 use super::*;
-use crate::vm::public_egress::FROZEN_DENY;
+use crate::vm::public_egress::{
+    EgressMode, FROZEN_DENY, Ipv4Cidr,
+    qualification::{OpenTopology, denies_host_address},
+};
 use std::{
     collections::BTreeSet,
     ffi::c_void,
@@ -30,6 +33,7 @@ type Interface = (u32, u64);
 
 struct WatchContext {
     policy: PublicEgressPolicy,
+    open: Option<OpenTopology>,
     changed: AtomicBool,
     retired: Shutdown,
     interfaces: OnceLock<BTreeSet<Interface>>,
@@ -86,9 +90,16 @@ pub(in crate::vm::windows::qualification) struct RouteWatch {
 impl RouteWatch {
     pub(in crate::vm::windows::qualification) fn arm(
         policy: &PublicEgressPolicy,
+        open: Option<OpenTopology>,
     ) -> Result<Self, NativeRefusal> {
+        if (policy.mode() == EgressMode::Open) != open.is_some()
+            || open.as_ref().is_some_and(|open| !open.verifies(policy))
+        {
+            return Err(NETWORK);
+        }
         let context = Arc::new(WatchContext {
             policy: policy.clone(),
+            open,
             changed: AtomicBool::new(false),
             retired: Shutdown::default(),
             interfaces: OnceLock::new(),
@@ -148,7 +159,8 @@ impl RouteWatch {
             if policy != &self.context.policy {
                 return Err(NETWORK);
             }
-            let (route, fingerprint, interfaces) = topology(policy, public_targets)?;
+            let (route, fingerprint, interfaces) =
+                topology(policy, public_targets, self.context.open.as_ref())?;
             if self.context.interfaces.get_or_init(|| interfaces.clone()) != &interfaces {
                 return Err(NETWORK);
             }
@@ -224,7 +236,8 @@ unsafe extern "system" fn interface_changed(
         mark_changed(context, |context| {
             row.as_ref().is_none_or(|row| {
                 let key = (row.InterfaceIndex, row.InterfaceLuid.Value);
-                context.on_uplink(key)
+                context.policy.mode() == EgressMode::Open
+                    || context.on_uplink(key)
                     || context
                         .interfaces
                         .get()
@@ -337,6 +350,7 @@ fn address_relevant(
     let ip = ipv4(row.Address)?;
     Ok(row.InterfaceIndex == uplink.interface_index
         || unsafe { row.InterfaceLuid.Value } == uplink.interface_luid
+        || policy.mode() == EgressMode::Open
         || !unrelated_prefix(policy, ip, row.OnLinkPrefixLength))
 }
 
@@ -352,6 +366,7 @@ fn route_relevant(
     // non-uplink private route irrelevant to the public egress policy.
     Ok(row.InterfaceIndex == uplink.interface_index
         || unsafe { row.InterfaceLuid.Value } == uplink.interface_luid
+        || policy.mode() == EgressMode::Open
         || !unrelated_prefix(policy, ip, row.DestinationPrefix.PrefixLength)
         || (!gateway.is_unspecified() && !unrelated_prefix(policy, gateway, 32)))
 }
@@ -359,6 +374,7 @@ fn route_relevant(
 fn topology(
     policy: &PublicEgressPolicy,
     public_targets: &[Ipv4Addr],
+    open: Option<&OpenTopology>,
 ) -> Result<(RouteObservation, Hash, BTreeSet<Interface>), NativeRefusal> {
     if public_targets.is_empty()
         || public_targets.len() > MAX_TARGETS
@@ -369,8 +385,15 @@ fn topology(
     let uplink = policy.uplink();
     let route = best_route(uplink.source, Ipv4Addr::UNSPECIFIED)?;
     policy.verify_route(Some(&route))?;
-    for &target in public_targets {
-        policy.verify_route(Some(&best_route(uplink.source, target)?))?;
+    if let Some(open) = open {
+        let default = best_route(Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED)?;
+        verify_open_routes(policy, open, default, public_targets, |target| {
+            best_route(Ipv4Addr::UNSPECIFIED, target)
+        })?;
+    } else {
+        for &target in public_targets {
+            policy.verify_route(Some(&best_route(uplink.source, target)?))?;
+        }
     }
 
     let addresses = Table::read(|out| unsafe { GetUnicastIpAddressTable(AF_INET, out) })?;
@@ -406,7 +429,7 @@ fn topology(
         }
         relevant.insert((row.InterfaceIndex, unsafe { row.InterfaceLuid.Value }));
         let ip = ipv4(row.Address)?;
-        if !deny_covers_prefix(policy, ip, row.OnLinkPrefixLength) {
+        if !address_is_fenced(policy, ip, row.OnLinkPrefixLength) {
             return Err(NETWORK);
         }
         address_projection.push((
@@ -433,19 +456,15 @@ fn topology(
         if !route_relevant(policy, row)? {
             continue;
         }
-        relevant.insert((row.InterfaceIndex, unsafe { row.InterfaceLuid.Value }));
+        let interface = (row.InterfaceIndex, unsafe { row.InterfaceLuid.Value });
+        relevant.insert(interface);
         let address = ipv4(row.DestinationPrefix.Prefix)?;
         let prefix = row.DestinationPrefix.PrefixLength;
         let next_hop = ipv4(row.NextHop)?;
-        if (prefix == 0 && !address.is_unspecified())
-            || (prefix != 0 && !deny_covers_prefix(policy, address, prefix))
-            || (!next_hop.is_unspecified() && !policy.denies(next_hop))
-        {
-            return Err(NETWORK);
-        }
+        verify_route_row(policy, open, interface, address, prefix, next_hop)?;
         route_projection.push((
-            row.InterfaceIndex,
-            unsafe { row.InterfaceLuid.Value },
+            interface.0,
+            interface.1,
             address,
             prefix,
             next_hop,
@@ -493,17 +512,96 @@ fn topology(
     route_projection.sort_unstable();
     interface_projection.sort_unstable();
     link_projection.sort_unstable();
-    let hash = projection(
-        "arx-docker-ipv4-topology-v2",
-        (
-            address_projection,
-            route_projection,
-            interface_projection,
-            link_projection,
-        ),
-    )
+    let rows = (
+        address_projection,
+        route_projection,
+        interface_projection,
+        link_projection,
+    );
+    let hash = match open {
+        Some(open) => projection("arx-docker-ipv4-topology-v3", (rows, open)),
+        None => projection("arx-docker-ipv4-topology-v2", rows),
+    }
     .map_err(|_| NETWORK)?;
     Ok((route, hash, relevant))
+}
+
+fn address_is_fenced(policy: &PublicEgressPolicy, ip: Ipv4Addr, prefix: u8) -> bool {
+    match policy.mode() {
+        EgressMode::PublicOnly => deny_covers_prefix(policy, ip, prefix),
+        EgressMode::Open => {
+            policy
+                .mode()
+                .frozen_deny()
+                .iter()
+                .any(|deny| deny.contains(ip))
+                || denies_host_address(policy, ip)
+        }
+    }
+}
+
+fn verify_route_row(
+    policy: &PublicEgressPolicy,
+    open: Option<&OpenTopology>,
+    interface: Interface,
+    address: Ipv4Addr,
+    prefix: u8,
+    next_hop: Ipv4Addr,
+) -> Result<(), NativeRefusal> {
+    let valid = if prefix == 0 {
+        address.is_unspecified()
+            && (open.is_some() || next_hop.is_unspecified() || policy.denies(next_hop))
+    } else if let Some(open) = open {
+        let network = Ipv4Cidr::parse(&format!("{address}/{prefix}")).ok_or(NETWORK)?;
+        let uplink = policy.uplink();
+        // On-link broadcast is fenced by the backend's interface prefixes.
+        // Off-uplink traffic is fenced by the unconstrained best-route lookup.
+        interface != (uplink.interface_index, uplink.interface_luid)
+            || next_hop.is_unspecified()
+            || prefix > 30
+            || open
+                .downstream_lans
+                .iter()
+                .any(|probe| probe.subnet == network.to_string())
+    } else {
+        deny_covers_prefix(policy, address, prefix)
+            && (next_hop.is_unspecified() || policy.denies(next_hop))
+    };
+    valid.then_some(()).ok_or(NETWORK)
+}
+
+fn verify_open_routes(
+    policy: &PublicEgressPolicy,
+    open: &OpenTopology,
+    default: RouteObservation,
+    public_targets: &[Ipv4Addr],
+    mut best: impl FnMut(Ipv4Addr) -> Result<RouteObservation, NativeRefusal>,
+) -> Result<(), NativeRefusal> {
+    let uplink = policy.uplink();
+    let on_uplink = |route: RouteObservation| {
+        (route.interface_index, route.interface_luid)
+            == (uplink.interface_index, uplink.interface_luid)
+    };
+    if !on_uplink(default) || !default.default_route || default.gateway != uplink.gateway {
+        return Err(NETWORK);
+    }
+    for &target in public_targets {
+        if !on_uplink(best(target)?) {
+            return Err(NETWORK);
+        }
+    }
+    for target in [open.vpn_target, open.management_target] {
+        if on_uplink(best(target)?) {
+            return Err(NETWORK);
+        }
+    }
+    for probe in &open.downstream_lans {
+        let route = best(*probe.target.ip())?;
+        if !on_uplink(route) || route.gateway.is_unspecified() {
+            return Err(NETWORK);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -517,6 +615,125 @@ mod tests {
             hex::encode(digest(body.as_bytes()))
         );
         PublicEgressPolicy::parse(bytes.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn open_topology_requires_host_addresses_and_routed_broadcast_inventory() {
+        let body = "version=2\nmode=open\ninterface_index=7\ninterface_luid=8\nsource=10.8.0.4\ngateway=10.8.0.1\ndeny=10.8.0.4/32\ndeny=172.20.3.255/32\n";
+        let policy = PublicEgressPolicy::parse(
+            format!(
+                "{body}fingerprint={}\n",
+                hex::encode(digest(body.as_bytes()))
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let open: OpenTopology = serde_json::from_value(serde_json::json!({
+            "downstream_lans":[{"subnet":"172.20.3.0/24","target":"172.20.3.255:40807"}],
+            "vpn_target":"10.10.5.9", "management_target":"192.168.50.9"
+        }))
+        .unwrap();
+        let uplink = policy.uplink();
+        assert!(open.verifies(&policy));
+        assert!(address_is_fenced(&policy, uplink.source, 24));
+        assert!(!address_is_fenced(&policy, uplink.gateway, 24));
+        assert!(!address_is_fenced(
+            &policy,
+            Ipv4Addr::new(192, 168, 50, 4),
+            24
+        ));
+        let interface = (7, 8);
+        let downstream = Ipv4Addr::new(172, 20, 3, 0);
+        assert!(!policy.denies(Ipv4Addr::new(172, 20, 3, 9)));
+        assert_eq!(
+            verify_route_row(
+                &policy,
+                Some(&open),
+                interface,
+                downstream,
+                24,
+                uplink.gateway
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_route_row(
+                &policy,
+                Some(&open),
+                interface,
+                Ipv4Addr::new(172, 20, 4, 0),
+                24,
+                uplink.gateway
+            ),
+            Err(NETWORK)
+        );
+        assert_eq!(
+            verify_route_row(
+                &policy,
+                Some(&open),
+                (11, 12),
+                downstream,
+                24,
+                uplink.gateway
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_route_row(
+                &policy,
+                Some(&open),
+                interface,
+                Ipv4Addr::new(10, 8, 0, 0),
+                24,
+                Ipv4Addr::UNSPECIFIED
+            ),
+            Ok(())
+        );
+
+        let default = RouteObservation {
+            interface_index: 7,
+            interface_luid: 8,
+            source: Ipv4Addr::UNSPECIFIED,
+            gateway: uplink.gateway,
+            default_route: true,
+        };
+        let off_uplink = RouteObservation {
+            interface_index: 11,
+            interface_luid: 12,
+            ..default
+        };
+        let targets = [Ipv4Addr::new(8, 8, 8, 8)];
+        let best = |target| {
+            Ok(
+                if [open.vpn_target, open.management_target].contains(&target) {
+                    off_uplink
+                } else {
+                    default // This includes the downstream broadcast via the default gateway.
+                },
+            )
+        };
+        assert_eq!(
+            verify_open_routes(&policy, &open, default, &targets, best),
+            Ok(())
+        );
+        assert_eq!(
+            verify_open_routes(&policy, &open, off_uplink, &targets, best),
+            Err(NETWORK)
+        );
+        assert_eq!(
+            verify_open_routes(&policy, &open, default, &targets, |_| Ok(default)),
+            Err(NETWORK)
+        );
+        let mut wrong_broadcast = open.clone();
+        wrong_broadcast.downstream_lans[0]
+            .target
+            .set_ip(Ipv4Addr::new(172, 20, 3, 254));
+        assert!(!wrong_broadcast.verifies(&policy));
+        wrong_broadcast.downstream_lans[0].subnet = "172.20.4.0/24".into();
+        wrong_broadcast.downstream_lans[0]
+            .target
+            .set_ip(Ipv4Addr::new(172, 20, 4, 255));
+        assert!(!wrong_broadcast.verifies(&policy));
     }
 
     #[test]
@@ -543,6 +760,7 @@ mod tests {
         };
         let context = WatchContext {
             policy: policy(),
+            open: None,
             changed: AtomicBool::new(false),
             retired: Shutdown::default(),
             interfaces: OnceLock::from(BTreeSet::from([(7, 8)])),
@@ -581,6 +799,7 @@ mod tests {
     fn observation_failure_and_notifications_permanently_retire_the_sample() {
         let context = WatchContext {
             policy: policy(),
+            open: None,
             changed: AtomicBool::new(false),
             retired: Shutdown::default(),
             interfaces: OnceLock::new(),

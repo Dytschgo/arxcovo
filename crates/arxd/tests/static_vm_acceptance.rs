@@ -6,7 +6,7 @@ use arxd::{
     config::ExpectedVmStore,
     vm::{
         public_egress::{
-            EGRESS_MANIFEST, FROZEN_DENY, PublicEgressPolicy, STOCK_QEMU_1113,
+            EGRESS_MANIFEST, EgressMode, FROZEN_DENY, PublicEgressPolicy, STOCK_QEMU_1113,
             STOCK_RECEIPT_1113_SHA256, SYNTHETIC_SUBNET, parse_ipv4,
         },
         static_web::{ORIGIN_PORT_FIRST, ORIGIN_PORT_LAST, StaticName},
@@ -122,8 +122,15 @@ struct PublicEgressSpec {
     policy_sha256: String,
     public_tcp_target: String,
     public_dns_target: String,
+    #[serde(default)]
     denied_targets: Vec<String>,
+    #[serde(default)]
+    open: Option<OpenEgressSpec>,
 }
+
+#[path = "static_vm_acceptance/open_egress.rs"]
+mod open_egress;
+use open_egress::{OpenEgressSpec, verify_egress_policy_covers_plan, verify_network_receipt};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -300,46 +307,7 @@ impl StaticPlan {
             .filter(|addr| is_public_ipv4(*addr.ip()) && addr.port() == 53)
             .ok_or(Failure::Check("public_dns_target"))?;
 
-        check(
-            (4..=32).contains(&self.public_egress.denied_targets.len()),
-            "denied_targets_bound",
-        )?;
-        let mut saw_gateway = false;
-        let mut saw_dns_alias = false;
-        let mut saw_link_local = false;
-        let mut saw_cgnat = false;
-        let mut private_lan = false;
-        let mut public_denied = std::collections::BTreeSet::new();
-        for raw in &self.public_egress.denied_targets {
-            let endpoint =
-                parse_ipv4_endpoint(raw).ok_or(Failure::Check("denied_target_format"))?;
-            let ip = *endpoint.ip();
-            private_lan |= ip.is_private() && !SYNTHETIC_SUBNET.contains(ip);
-            if is_public_ipv4(ip) {
-                public_denied.insert(ip);
-            }
-            if ip == Ipv4Addr::new(10, 0, 2, 2) {
-                saw_gateway = true;
-            }
-            if ip == Ipv4Addr::new(10, 0, 2, 3) {
-                saw_dns_alias = true;
-            }
-            if ip.octets()[0] == 169 && ip.octets()[1] == 254 {
-                saw_link_local = true;
-            }
-            if ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]) {
-                saw_cgnat = true;
-            }
-        }
-        check(
-            saw_gateway
-                && saw_dns_alias
-                && saw_link_local
-                && saw_cgnat
-                && private_lan
-                && public_denied.len() >= 2,
-            "denied_targets_coverage",
-        )?;
+        self.public_egress.validate_denial_plan()?;
 
         let primary = &self.compose.primary;
         let secondary = &self.compose.secondary;
@@ -677,10 +645,16 @@ fn static_qualification_digest<'a>(catalog: &'a Value, plan: &StaticPlan) -> Res
         return Err(Failure::DaemonQualificationEvidenceMismatch);
     }
     let selected = &catalog["capability"]["selected_static_qualification"];
+    let lane = match plan.public_egress.open {
+        Some(_) => &selected["egress_modes"]["open"],
+        None => selected["egress_modes"]
+            .get("public_only")
+            .unwrap_or(selected),
+    };
     let digest =
-        opaque(&selected["sha256"], 64).ok_or(Failure::DaemonQualificationEvidenceUnavailable)?;
+        opaque(&lane["sha256"], 64).ok_or(Failure::DaemonQualificationEvidenceUnavailable)?;
     let recipe = &selected["compose_recipe"];
-    let egress = &selected["public_egress"];
+    let egress = &lane["public_egress"];
     let recipe_id =
         opaque(&recipe["recipe_id"], 32).ok_or(Failure::DaemonQualificationEvidenceUnavailable)?;
     let recipe_sha = opaque(&recipe["recipe_sha256"], 64)
@@ -703,6 +677,11 @@ fn static_qualification_digest<'a>(catalog: &'a Value, plan: &StaticPlan) -> Res
         || receipt_sha == stock_receipt
         || policy_sha != plan.public_egress.policy_sha256
         || egress["network_qualified"] != true
+        || plan.public_egress.open.as_ref().is_some_and(|open| {
+            egress["mode"] != "open"
+                || egress["production_eligible"] != true
+                || egress["receiver_witness_sha256"] != open.receiver_witness_sha256
+        })
     {
         return Err(Failure::DaemonQualificationEvidenceMismatch);
     }
@@ -991,43 +970,6 @@ fn verify_if_range(
     Ok(())
 }
 
-fn verify_egress_policy_covers_plan(
-    policy_bytes: &[u8],
-    spec: &PublicEgressSpec,
-) -> Result<PublicEgressPolicy> {
-    let actual_sha = hex::encode(Sha256::digest(policy_bytes));
-    if actual_sha != spec.policy_sha256 {
-        return Err(Failure::EgressFenceMismatch("policy_sha256"));
-    }
-    let policy = PublicEgressPolicy::parse(policy_bytes)
-        .map_err(|_| Failure::EgressFenceMismatch("policy_parse"))?;
-    for raw in &spec.denied_targets {
-        let addr =
-            parse_ipv4_endpoint(raw).ok_or(Failure::EgressFenceMismatch("denied_target_parse"))?;
-        if !policy.denies(*addr.ip()) {
-            return Err(Failure::EgressFenceMismatch("denied_target_uncovered"));
-        }
-    }
-    let uplink = policy.uplink();
-    for ip in [uplink.source, uplink.gateway] {
-        if !spec
-            .denied_targets
-            .iter()
-            .any(|raw| parse_ipv4_endpoint(raw).is_some_and(|ep| *ep.ip() == ip))
-        {
-            return Err(Failure::EgressFenceMismatch("uplink_witness_missing"));
-        }
-    }
-    for raw in [&spec.public_tcp_target, &spec.public_dns_target] {
-        let addr =
-            parse_ipv4_endpoint(raw).ok_or(Failure::EgressFenceMismatch("public_target_parse"))?;
-        if policy.denies(*addr.ip()) {
-            return Err(Failure::EgressFenceMismatch("public_target_denied"));
-        }
-    }
-    Ok(policy)
-}
-
 /// Offline restore of a settled SQLite backup into a disposable target
 /// directory without mutating the settled source file, verifying both the
 /// backup integrity report and the presence of the synthetic SQLite event.
@@ -1204,66 +1146,6 @@ fn external_witness_rejects_replay_bad_content_and_incomplete_cleanup() {
     assert_eq!(verify_public_witness(&req, &off), Ok(()));
     off["owned_dns_absent"] = json!(1);
     assert!(verify_public_witness(&req, &off).is_err());
-}
-
-/// The owner pins the separately reviewed Design §2 receipt. A request sent by a UDP socket
-/// alone is not a delivery witness. The qualification records replies and destination captures.
-fn verify_network_receipt(plan: &StaticPlan, bytes: &[u8]) -> Result<()> {
-    check(
-        bytes.len() <= 65_536 && hex::encode(Sha256::digest(bytes)) == plan.network_receipt_sha256,
-        "network_receipt_pin",
-    )?;
-    let r: Value =
-        serde_json::from_slice(bytes).map_err(|_| Failure::Check("network_receipt_format"))?;
-    let spec = &plan.public_egress;
-    check(
-        r["version"] == 1
-            && r["qualification_sha256"] == plan.qualification_sha256
-            && r["m4_qualification_sha256"] == plan.m4_qualification_sha256
-            && r["recipe_sha256"] == plan.static_vm.recipe_sha256
-            && r["policy_sha256"] == spec.policy_sha256
-            && r["qemu_sha256"] == spec.qemu_sha256,
-        "network_receipt_binding",
-    )?;
-    check(
-        r["static"]["tcp_target"] == spec.public_tcp_target
-            && r["static"]["dns_target"] == spec.public_dns_target
-            && r["static"]["public_tcp_connected"] == true
-            && r["static"]["udp_dns_answer"] == true
-            && r["static"]["ipv6_disabled"] == true
-            && r["static"]["root_capable_fixture"] == true
-            && r["static"]["route_drift_closed"] == true,
-        "static_network_controls",
-    )?;
-    let rows = r["static"]["denied"]
-        .as_array()
-        .ok_or(Failure::Check("network_denials"))?;
-    check(
-        rows.len() == spec.denied_targets.len()
-            && spec.denied_targets.iter().all(|target| {
-                rows.iter()
-                    .filter(|row| {
-                        row["target"] == *target
-                            && row["tcp_connected"] == false
-                            && row["udp_replied"] == false
-                            && row["witness_tcp_arrivals"] == 0
-                            && row["witness_udp_arrivals"] == 0
-                    })
-                    .count()
-                    == 1
-            }),
-        "network_denials",
-    )?;
-    check(
-        r["test"]["network_class"] == "restricted"
-            && r["test"]["tcp_target"] == spec.public_tcp_target
-            && r["test"]["dns_target"] == spec.public_dns_target
-            && r["test"]["public_tcp_connected"] == false
-            && r["test"]["udp_dns_answer"] == false
-            && r["test"]["witness_tcp_arrivals"] == 0
-            && r["test"]["witness_udp_arrivals"] == 0,
-        "test_network_isolation",
-    )
 }
 
 #[test]

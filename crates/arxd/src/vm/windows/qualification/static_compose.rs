@@ -14,7 +14,9 @@ use crate::vm::{
     Id,
     paths::Artifact,
     public_egress::{
-        MAX_POLICY_BYTES, PublicEgressPolicy, RouteObservation, public_only_qualification,
+        EgressMode, MAX_POLICY_BYTES, PublicEgressPolicy, RouteObservation,
+        public_only_qualification,
+        qualification::{OpenTopology, ReceiptPins, verify_open_receipt},
     },
     qualification_record::{
         DockerDependencies, DockerFresh, DockerRecipe, DockerSelection, Hash, HostDependency,
@@ -132,17 +134,7 @@ impl PreparedStaticDossier {
             &recipe,
         )?;
         let enrolled = held.bound_targets(m4.seal_sha256())?;
-        let public_targets = reviewed_network::verify(
-            &held_bytes(&reviewed, reviewed_network::MAX_BYTES)?,
-            self.selection.seal_sha256,
-            m4.seal_sha256(),
-            recipe.recipe.identity.recipe_sha256,
-            measured(&held.policy)?,
-            held.patched.review.qemu.sha256,
-            &held.parsed_policy,
-            enrolled,
-        )?
-        .addresses();
+        let public_targets = enrolled.addresses();
         let (dependencies, watch) = held.measure_live(&public_targets)?;
         let fresh = DockerFresh {
             now: boot::now(),
@@ -151,6 +143,47 @@ impl PreparedStaticDossier {
         };
         let (evidence, rows) = self.read_measured(&fresh)?;
         recipe.require_selected(&evidence)?;
+        let receipt = held_bytes(&reviewed, reviewed_network::MAX_BYTES)?;
+        let pins = ReceiptPins {
+            qualification: self.selection.seal_sha256,
+            m4: m4.seal_sha256(),
+            recipe: recipe.recipe.identity.recipe_sha256,
+            policy: dependencies.policy,
+            qemu: dependencies.executable,
+        };
+        if let Some(open) = held.network_profile()?.1 {
+            let witness = evidence
+                .open_network()
+                .ok_or(NativeRefusal::NetworkFenceUnverified)?;
+            let port = held.parsed_policy.host_port();
+            if witness.host_port != port.unwrap_or(0)
+                || usize::from(witness.routed_broadcasts) != open.downstream_lans.len()
+                || !verify_open_receipt(
+                    &receipt,
+                    pins,
+                    enrolled.sockets(),
+                    port,
+                    &open,
+                    witness.witness,
+                )
+            {
+                return Err(NativeRefusal::NetworkFenceUnverified);
+            }
+        } else {
+            if evidence.open_network().is_some() {
+                return Err(NativeRefusal::NetworkFenceUnverified);
+            }
+            reviewed_network::verify(
+                &receipt,
+                pins.qualification,
+                pins.m4,
+                pins.recipe,
+                pins.policy,
+                pins.qemu,
+                &held.parsed_policy,
+                enrolled,
+            )?;
+        }
         let selected = StaticDossier {
             root: self.root.clone(),
             _rows: rows,
@@ -214,6 +247,23 @@ pub(crate) struct StaticDossier {
 }
 
 impl StaticDossier {
+    pub(crate) fn mode(&self) -> EgressMode {
+        self.policy.mode()
+    }
+
+    pub(crate) fn network_catalog(&self) -> serde_json::Value {
+        serde_json::json!({
+            "manifest": crate::vm::public_egress::EGRESS_MANIFEST,
+            "mode": self.mode(),
+            "production_eligible": self.policy.host_port().is_none(),
+            "qemu_sha256": hex::encode(self.dependencies.executable),
+            "receipt_sha256": hex::encode(self.dependencies.receipt),
+            "policy_sha256": hex::encode(self.dependencies.policy),
+            "network_qualified": self.watch.require_current().is_ok(),
+            "receiver_witness_sha256": self.evidence.open_network().map(|row| hex::encode(row.witness)),
+        })
+    }
+
     pub(crate) fn require_current(&self) -> Result<(), NativeRefusal> {
         self.watch.require_current()?;
         let inputs = self.require_inputs_current();
@@ -227,10 +277,8 @@ impl StaticDossier {
         )
     }
 
-    /// The held, qualified policy file for a VM whose selection bound
-    /// `mode` (ADR 0087). The dossier holds one qualified policy; a VM whose
-    /// mode it does not enforce, or a host-port policy before the registry
-    /// listener can be held, is refused.
+    /// The held, qualified policy file for the VM's bound mode (ADR 0087).
+    /// A host-port policy is refused until registry listener custody is available.
     pub(super) fn policy_for(
         &self,
         mode: crate::vm::public_egress::EgressMode,
@@ -824,7 +872,10 @@ impl<'a> HeldDockerInputs<'a> {
         )?;
         let parsed_policy = PublicEgressPolicy::parse(&held_bytes(&policy, MAX_POLICY_BYTES)?)?;
         let binary = config.public_egress_binary().ok_or(REFUSAL)?.qualify()?;
-        public_only_qualification(&parsed_policy, binary)?;
+        match parsed_policy.mode() {
+            EgressMode::PublicOnly => public_only_qualification(&parsed_policy, binary)?,
+            EgressMode::Open => binary.supports(&parsed_policy)?,
+        }
         if [enrollment.stock_bundle, enrollment.patched_bundle]
             .into_iter()
             .any(|bundle| {
@@ -905,9 +956,15 @@ impl<'a> HeldDockerInputs<'a> {
     }
 
     pub(super) fn public_targets(&self) -> Result<reviewed_network::PublicTargets, NativeRefusal> {
+        Ok(self.network_profile()?.0)
+    }
+
+    fn network_profile(
+        &self,
+    ) -> Result<(reviewed_network::PublicTargets, Option<OpenTopology>), NativeRefusal> {
         let profile = &self.fixture[1];
         recheck_file(profile)?;
-        reviewed_network::PublicTargets::parse(
+        reviewed_network::profile(
             &held_bytes(profile, MAX_ENROLLMENT_BYTES)?,
             &self.parsed_policy,
         )
@@ -920,10 +977,18 @@ impl<'a> HeldDockerInputs<'a> {
 
         let [image, network, probe] = &self.fixture;
         recheck_file(&self.receiver_inventory)?;
-        ReceiverEnrollment::from_manifest(
-            &held_bytes(&self.receiver_inventory, MAX_INVENTORY_BYTES)?,
-            [measured(image)?, measured(network)?, measured(probe)?],
-        )
+        let bytes = held_bytes(&self.receiver_inventory, MAX_INVENTORY_BYTES)?;
+        let inputs = [measured(image)?, measured(network)?, measured(probe)?];
+        match self.network_profile()?.1 {
+            Some(open) => {
+                ReceiverEnrollment::open_manifest(&bytes, inputs, &self.parsed_policy, &open)
+            }
+            None => ReceiverEnrollment::from_manifest(&bytes, inputs),
+        }
+    }
+
+    pub(super) fn arm_route_watch(&self) -> Result<route_watch::RouteWatch, NativeRefusal> {
+        route_watch::RouteWatch::arm(&self.parsed_policy, self.network_profile()?.1)
     }
 
     /// Arm notifications before the first observation. The returned watch
@@ -932,7 +997,7 @@ impl<'a> HeldDockerInputs<'a> {
         &self,
         public_targets: &[std::net::Ipv4Addr],
     ) -> Result<(DockerDependencies, route_watch::RouteWatch), NativeRefusal> {
-        let watch = route_watch::RouteWatch::arm(&self.parsed_policy)?;
+        let watch = self.arm_route_watch()?;
         let (route, topology) = watch.observe(&self.parsed_policy, public_targets)?;
         let dependencies = self.measure(&route, topology)?;
         if watch.observe(&self.parsed_policy, public_targets)? != (route, topology) {

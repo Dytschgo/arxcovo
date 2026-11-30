@@ -1,5 +1,6 @@
 //! Independently reviewed acceptance witness for a selected Docker and TEST seal.
 use super::*;
+use crate::vm::public_egress::{EgressMode, FROZEN_DENY, qualification::OpenTopology};
 use std::{collections::BTreeSet, net::SocketAddrV4};
 
 pub(super) const MAX_BYTES: u64 = 65_536;
@@ -14,7 +15,38 @@ pub(in crate::vm::windows::qualification) struct PublicTargets {
     public_dns_target: SocketAddrV4,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenProfile {
+    public_tcp_target: SocketAddrV4,
+    public_dns_target: SocketAddrV4,
+    topology: OpenTopology,
+}
+
+pub(super) fn profile(
+    bytes: &[u8],
+    policy: &PublicEgressPolicy,
+) -> Result<(PublicTargets, Option<OpenTopology>), NativeRefusal> {
+    if policy.mode() == EgressMode::PublicOnly {
+        return Ok((PublicTargets::parse(bytes, policy)?, None));
+    }
+    let open: OpenProfile = serde_json::from_slice(bytes).map_err(|_| NETWORK)?;
+    let targets = PublicTargets {
+        public_tcp_target: open.public_tcp_target,
+        public_dns_target: open.public_dns_target,
+    };
+    targets.verify(policy)?;
+    if !open.topology.verifies(policy) {
+        return Err(NETWORK);
+    }
+    Ok((targets, Some(open.topology)))
+}
+
 impl PublicTargets {
+    pub(super) fn sockets(self) -> [SocketAddrV4; 2] {
+        [self.public_tcp_target, self.public_dns_target]
+    }
+
     pub(in crate::vm::windows::qualification) fn parse(
         bytes: &[u8],
         policy: &PublicEgressPolicy,
@@ -27,7 +59,10 @@ impl PublicTargets {
     fn verify(self, policy: &PublicEgressPolicy) -> Result<(), NativeRefusal> {
         if self.public_tcp_target.port() == 0
             || self.public_dns_target.port() != 53
-            || self.addresses().iter().any(|ip| policy.denies(*ip))
+            || self
+                .addresses()
+                .iter()
+                .any(|&ip| policy.denies(ip) || FROZEN_DENY.iter().any(|range| range.contains(ip)))
         {
             return Err(NETWORK);
         }

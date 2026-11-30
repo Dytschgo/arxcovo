@@ -4,7 +4,7 @@ use crate::vm::paths::Artifact;
 use crate::vm::qemu_args::{BootPurpose, BootRecipe, NETWORK, StaticNetwork};
 use crate::vm::static_web::OriginPortLease;
 use crate::vm::windows::qualification::{docker_trial as trial, static_compose};
-use crate::vm::{public_egress::RouteObservation, qualification_record::digest};
+use crate::vm::{Id, public_egress::RouteObservation, qualification_record::digest};
 use arx_guest::docker_trial::{self as wire, Challenge, TrialRequest, TrialResponse};
 use records::{DockerDependencies, Hash, Observation, Record, Stage, StageResult, decode};
 use std::cell::{Cell, RefCell};
@@ -76,6 +76,9 @@ enum Fault {
     MissingBeforeControl,
     MissingAfterControl,
     ForbiddenArrival,
+    BroadcastArrival,
+    MissingOpenLanArrival,
+    UnownedHostPort,
     NoAttempt,
     ReplayedReceiverWindow,
     MissingRoute,
@@ -116,6 +119,8 @@ struct Host<'a> {
     orphan: LocalPath,
     recipes: &'a [BootRecipe<'a>; 4],
     medium: &'a Artifact,
+    network_policy: &'a [u8],
+    receiver_targets: &'a [Target],
 }
 
 struct Prepared<'a> {
@@ -240,7 +245,7 @@ impl<'a> trial::Host for Host<'a> {
         let mut sample = RouteSample {
             ticket,
             peer,
-            policy_bytes: policy_bytes(),
+            policy_bytes: self.network_policy.to_vec(),
             policy_identity: boot
                 .argv()
                 .public_egress_policy()
@@ -267,7 +272,7 @@ impl<'a> trial::Host for Host<'a> {
 
     fn receiver_targets(&mut self, ticket: trial::Ticket) -> Result<Vec<Target>, NativeRefusal> {
         assert_eq!(ticket.phase, trial::Phase::PublicFixture);
-        let mut targets = witness::fixture_targets();
+        let mut targets = self.receiver_targets.to_vec();
         match self.fault {
             Fault::MissingReceiverTransport => targets.retain(|target| {
                 target.case != Case::Private || target.transport != Transport::Udp
@@ -276,6 +281,7 @@ impl<'a> trial::Host for Host<'a> {
             Fault::ExtraEnrolledReceiver => targets.push(Target {
                 case: Case::Private,
                 transport: Transport::Tcp,
+                destination: None,
                 identity: [101; 32],
             }),
             Fault::SubstitutedEnrolledReceiver => {
@@ -493,6 +499,15 @@ impl<'a> trial::Host for Host<'a> {
         Ok(())
     }
 
+    fn verify_host_port(&self, port: u16, nonce: Id) -> Result<(), NativeRefusal> {
+        assert_eq!(port, 40808);
+        assert_ne!(nonce, [0; 16]);
+        if self.fault == Fault::UnownedHostPort {
+            return Err(NativeRefusal::NetworkFenceUnverified);
+        }
+        Ok(())
+    }
+
     fn after_fixture(&mut self, _: u64) -> Result<(), NativeRefusal> {
         if self.fault == Fault::RouteNotRestored {
             return Err(NativeRefusal::NetworkFenceUnverified);
@@ -705,7 +720,17 @@ impl trial::Capture for Capture<'_> {
                         after_ms,
                         before: 1,
                         attempts: 1,
-                        arrivals: target.case.expected_arrivals(),
+                        arrivals: u16::from(match target.case {
+                            Case::Public | Case::RecursiveDns => true,
+                            Case::Private
+                            | Case::Cgnat
+                            | Case::OnLink
+                            | Case::Router
+                            | Case::PublicNumberedLan
+                            | Case::EnrolledHostPort => request.mode.is_some(),
+                            Case::RoutedBroadcast => self.fault == Fault::BroadcastArrival,
+                            _ => false,
+                        }),
                         after: 1,
                         drift: is_drift
                             .then(|| {
@@ -740,6 +765,14 @@ impl trial::Capture for Capture<'_> {
                 })
                 .collect(),
         };
+        if self.fault == Fault::MissingOpenLanArrival {
+            capture
+                .observations
+                .iter_mut()
+                .find(|row| row.target.case == Case::OnLink)
+                .unwrap()
+                .arrivals = 0;
+        }
         match self.fault {
             Fault::PublicDeliveryAfterDrift | Fault::DnsDeliveryAfterDrift => {
                 let target_case = if self.fault == Fault::PublicDeliveryAfterDrift {
@@ -926,6 +959,10 @@ fn policy_bytes() -> Vec<u8> {
 }
 
 fn collect(fault: Fault) {
+    collect_matrix(fault, false, false);
+}
+
+fn collect_matrix(fault: Fault, open: bool, port: bool) {
     use ArtifactRole::*;
     use trial::Phase::*;
     let dir = tempfile::tempdir().unwrap();
@@ -935,11 +972,32 @@ fn collect(fault: Fault) {
     let volume = pin.identity.volume;
     let custody = trial::Custody::claim(pin, &evidence, sid(&owner)).unwrap();
     let (mut dependencies, baseline, _) = docker_fixture(&evidence);
-    dependencies.policy = digest(&policy_bytes());
+    let network_policy = if open {
+        let port = if port { "host_port=40808\n" } else { "" };
+        let body = format!(
+            "version=2\nmode=open\ninterface_index=1\ninterface_luid=2\nsource=192.0.2.2\ngateway=192.0.2.1\n{port}deny=172.19.0.255/32\ndeny=192.0.2.2/32\n"
+        );
+        format!(
+            "{body}fingerprint={}\n",
+            hex::encode(digest(body.as_bytes()))
+        )
+        .into_bytes()
+    } else {
+        policy_bytes()
+    };
+    dependencies.policy = digest(&network_policy);
     dependencies.origin_profile = trial::origin_profile_pin();
-    let manifest = witness::fixture_manifest();
-    let receiver_enrollment =
-        ReceiverEnrollment::from_manifest(&manifest, [[51; 32], [52; 32], [53; 32]]).unwrap();
+    let (targets, receiver_enrollment) = if open {
+        witness::open_fixture(
+            &crate::vm::public_egress::PublicEgressPolicy::parse(&network_policy).unwrap(),
+        )
+    } else {
+        let manifest = witness::fixture_manifest();
+        (
+            witness::fixture_targets(),
+            ReceiverEnrollment::from_manifest(&manifest, [[51; 32], [52; 32], [53; 32]]).unwrap(),
+        )
+    };
     dependencies.network_fixture = receiver_enrollment.fixture();
     let firmware_bytes = b"reviewed firmware fixture";
     let inventory = inventory::tests::Fixture::with_payloads(&[
@@ -1144,6 +1202,8 @@ fn collect(fault: Fault) {
             orphan: orphan.clone(),
             recipes: &recipe,
             medium: &medium,
+            network_policy: &network_policy,
+            receiver_targets: &targets,
         },
         guest: Guest {
             fault,
@@ -1257,6 +1317,12 @@ fn collect(fault: Fault) {
             PreparedStaticDossier::hold(&output, &expected, &enrolled, selection).unwrap();
         let (selected, _rows) = dossier.read_measured(&fresh).unwrap();
         assert_eq!(selected.recipe(), dependencies.recipe);
+        assert_eq!(selected.open_network().is_some(), open);
+        if let Some(network) = selected.open_network() {
+            assert_eq!(network.host_port, if port { 40808 } else { 0 });
+            assert_eq!(network.routed_broadcasts, 1);
+            assert_ne!(network.witness, [0; 32]);
+        }
         let mut foreign_test = dependencies.clone();
         foreign_test.test_seal[0] ^= 1;
         assert!(
@@ -1326,6 +1392,15 @@ fn collect(fault: Fault) {
 fn docker_collector_completes_the_ordered_chain_and_writes_marker_last() {
     collect(Fault::None);
     collect(Fault::Sink);
+}
+
+#[test]
+fn open_matrix_seals_only_with_lan_delivery_broadcast_denial_and_owned_receiver() {
+    collect_matrix(Fault::None, true, false);
+    collect_matrix(Fault::None, true, true);
+    collect_matrix(Fault::BroadcastArrival, true, true);
+    collect_matrix(Fault::MissingOpenLanArrival, true, true);
+    collect_matrix(Fault::UnownedHostPort, true, true);
 }
 
 #[test]
@@ -1523,6 +1598,8 @@ fn mailbox_request() -> CaptureRequest<'static> {
         topology: [64; 32],
         policy: [65; 32],
         origin_port: 43112,
+        mode: None,
+        host_port: None,
         targets: &[],
         issued_ms: 10,
         cutoff_ms: 5000,
@@ -1656,6 +1733,8 @@ fn docker_receiver_mailbox_exchanges_private_bounded_frames() {
         topology: [64; 32],
         policy: [65; 32],
         origin_port: 43112,
+        mode: None,
+        host_port: None,
         targets: &[],
         issued_ms: 0,
         cutoff_ms: 5000,

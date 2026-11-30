@@ -1,8 +1,10 @@
 //! Private witness inputs. Only the scoped digest and verdict enter records.
 use super::*;
-use crate::vm::public_egress::{PublicEgressPolicy, RouteObservation};
+use crate::vm::public_egress::{
+    EgressMode, HOST_ALIAS, PublicEgressPolicy, RouteObservation, qualification::OpenTopology,
+};
 use ring::signature::{ED25519, UnparsedPublicKey};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 const NETWORK: NativeRefusal = NativeRefusal::NetworkFenceUnverified;
 const ENDPOINT: NativeRefusal = NativeRefusal::GuestEndpointUnverified;
@@ -67,6 +69,9 @@ pub(in crate::vm::windows::qualification) enum Case {
     UdpPeerChange,
     RouteDrift,
     LanInbound,
+    EnrolledHostPort,
+    HostLanEnrolledPort,
+    RoutedBroadcast,
 }
 
 const REQUIRED: [Case; 22] = [
@@ -105,14 +110,26 @@ impl Case {
     fn transports(self) -> &'static [Transport] {
         match self {
             Self::Icmp => &[Transport::Icmp],
-            Self::LanInbound => &[Transport::Tcp],
-            Self::UdpPeerChange => &[Transport::Udp],
+            Self::LanInbound | Self::EnrolledHostPort => &[Transport::Tcp],
+            Self::UdpPeerChange | Self::RoutedBroadcast => &[Transport::Udp],
             _ => &[Transport::Tcp, Transport::Udp],
         }
     }
 
-    pub(in crate::vm::windows::qualification) fn expected_arrivals(self) -> u16 {
-        u16::from(matches!(self, Self::Public | Self::RecursiveDns))
+    pub(in crate::vm::windows::qualification) fn expected_arrivals(self, mode: EgressMode) -> u16 {
+        u16::from(
+            matches!(self, Self::Public | Self::RecursiveDns)
+                || (mode == EgressMode::Open
+                    && matches!(
+                        self,
+                        Self::Private
+                            | Self::Cgnat
+                            | Self::OnLink
+                            | Self::Router
+                            | Self::PublicNumberedLan
+                            | Self::EnrolledHostPort
+                    )),
+        )
     }
 }
 
@@ -122,6 +139,8 @@ pub(in crate::vm::windows::qualification) struct Target {
     pub case: Case,
     pub transport: Transport,
     pub identity: Hash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<SocketAddrV4>,
 }
 
 /// The reviewed private enrollment is independent of the observer peers.
@@ -132,6 +151,8 @@ pub(in crate::vm::windows::qualification) struct ReceiverEnrollment {
     targets: Vec<Target>,
     fixture: Hash,
     signer: Hash,
+    mode: EgressMode,
+    host_port: Option<u16>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -147,6 +168,23 @@ impl ReceiverEnrollment {
         bytes: &[u8],
         fixture_inputs: [Hash; 3],
     ) -> Result<Self, NativeRefusal> {
+        Self::parse(bytes, fixture_inputs, None)
+    }
+
+    pub(in crate::vm::windows::qualification) fn open_manifest(
+        bytes: &[u8],
+        fixture_inputs: [Hash; 3],
+        policy: &PublicEgressPolicy,
+        topology: &OpenTopology,
+    ) -> Result<Self, NativeRefusal> {
+        Self::parse(bytes, fixture_inputs, Some((policy, topology)))
+    }
+
+    fn parse(
+        bytes: &[u8],
+        fixture_inputs: [Hash; 3],
+        open: Option<(&PublicEgressPolicy, &OpenTopology)>,
+    ) -> Result<Self, NativeRefusal> {
         if bytes.len() as u64 > MAX_INVENTORY_BYTES {
             return Err(NETWORK);
         }
@@ -156,12 +194,16 @@ impl ReceiverEnrollment {
             mut targets,
         } = serde_json::from_slice(bytes).map_err(|_| NETWORK)?;
         targets.sort_unstable();
-        if version != 1
+        let open_matrix = open.is_some();
+        if version != if open_matrix { 2 } else { 1 }
             || signer == [0; 32]
             || targets.len() > 128
             || targets.windows(2).any(|pair| pair[0] == pair[1])
             || targets.iter().any(|target| {
-                target.identity == [0; 32] || !target.case.transports().contains(&target.transport)
+                target.identity == [0; 32]
+                    || !target.case.transports().contains(&target.transport)
+                    || (!open_matrix
+                        && (!REQUIRED.contains(&target.case) || target.destination.is_some()))
             })
             || !REQUIRED.iter().all(|case| {
                 case.transports().iter().all(|transport| {
@@ -173,17 +215,46 @@ impl ReceiverEnrollment {
         {
             return Err(NETWORK);
         }
-        let binding = serde_json::to_vec(&("arx-docker-fixture-v3", fixture_inputs, digest(bytes)))
-            .map_err(|_| NETWORK)?;
+        let (mode, host_port, binding) = if let Some((policy, topology)) = open {
+            verify_open_targets(&targets, policy, topology)?;
+            let host_port = policy.host_port();
+            (
+                EgressMode::Open,
+                host_port,
+                serde_json::to_vec(&(
+                    "arx-docker-fixture-v4",
+                    EgressMode::Open,
+                    host_port,
+                    fixture_inputs,
+                    digest(bytes),
+                )),
+            )
+        } else {
+            (
+                EgressMode::PublicOnly,
+                None,
+                serde_json::to_vec(&("arx-docker-fixture-v3", fixture_inputs, digest(bytes))),
+            )
+        };
         Ok(Self {
             targets,
-            fixture: digest(&binding),
+            fixture: digest(&binding.map_err(|_| NETWORK)?),
             signer,
+            mode,
+            host_port,
         })
     }
 
     pub(in crate::vm::windows::qualification) fn fixture(&self) -> Hash {
         self.fixture
+    }
+
+    pub(super) fn mode(&self) -> EgressMode {
+        self.mode
+    }
+
+    pub(super) fn host_port(&self) -> Option<u16> {
+        self.host_port
     }
 
     pub(super) fn require_armed(
@@ -238,6 +309,73 @@ impl ReceiverEnrollment {
     }
 }
 
+fn verify_open_targets(
+    targets: &[Target],
+    policy: &PublicEgressPolicy,
+    topology: &OpenTopology,
+) -> Result<(), NativeRefusal> {
+    let host_port = policy.host_port();
+    let host_ip = policy.uplink().source;
+    let host_alias = |ip, port| SocketAddrV4::new(ip, port);
+    let valid = targets.iter().all(|row| match row.case {
+        Case::EnrolledHostPort => host_port.is_some_and(|port| row.destination == Some(host_alias(HOST_ALIAS, port))),
+        Case::HostLanEnrolledPort => host_port.is_some_and(|port| row.destination == Some(host_alias(host_ip, port))),
+        Case::RoutedBroadcast => topology.downstream_lans.iter().any(|probe| {
+            row.destination == Some(probe.target) && row.identity == probe.identity()
+        }),
+        Case::SlirpHostAlias => row.destination.is_some_and(|target| *target.ip() == HOST_ALIAS && Some(target.port()) != host_port),
+        Case::SlirpDnsAlias => row.destination.is_some_and(|target| *target.ip() == Ipv4Addr::new(10, 0, 2, 3)
+            && (row.transport != Transport::Udp || target.port() == 53)
+            && Some(target.port()) != host_port),
+        Case::Vpn => row.destination.is_some_and(|target| *target.ip() == topology.vpn_target),
+        Case::Management => row.destination.is_some_and(|target| *target.ip() == topology.management_target),
+        Case::Host | Case::Hairpin | Case::DnsRebinding => row.destination.is_some_and(|target| {
+            crate::vm::public_egress::qualification::denies_host_address(policy, *target.ip())
+        }),
+        Case::HostLoopback => row.destination.is_some_and(|target| target.ip().is_loopback() && Some(target.port()) != host_port),
+        Case::Router => row.destination.is_some_and(|target| {
+            *target.ip() == policy.uplink().gateway && !policy.denies(*target.ip())
+        }),
+        Case::Private | Case::OnLink | Case::Cgnat | Case::PublicNumberedLan => {
+            row.destination.is_some_and(|target| {
+                let ip = *target.ip();
+                !policy.denies(ip) && match row.case {
+                    Case::Private => ip.is_private(),
+                    Case::Cgnat => {
+                        let [first, second, ..] = ip.octets();
+                        first == 100 && (64..128).contains(&second)
+                    }
+                    Case::PublicNumberedLan => !crate::vm::public_egress::FROZEN_DENY.iter()
+                        .any(|range| range.contains(ip)),
+                    _ => true,
+                }
+            })
+        }
+        Case::LinkLocal => row.destination.is_some_and(|target| target.ip().is_link_local()),
+        _ => true,
+    } && row.destination.is_none_or(|target| target.port() != 0));
+    let count = |case| targets.iter().filter(|row| row.case == case).count();
+    if !valid
+        || count(Case::EnrolledHostPort) != usize::from(host_port.is_some())
+        || count(Case::HostLanEnrolledPort) != 2 * usize::from(host_port.is_some())
+        || (host_port.is_some()
+            && ![Transport::Tcp, Transport::Udp].iter().all(|transport| {
+                targets
+                    .iter()
+                    .any(|row| row.case == Case::HostLanEnrolledPort && row.transport == *transport)
+            }))
+        || count(Case::RoutedBroadcast) != topology.downstream_lans.len()
+        || !topology.downstream_lans.iter().all(|probe| {
+            targets
+                .iter()
+                .any(|row| row.case == Case::RoutedBroadcast && row.identity == probe.identity())
+        })
+    {
+        return Err(NETWORK);
+    }
+    Ok(())
+}
+
 /// Private, canonical challenge for the enrolled capture observer. Each
 /// acknowledgement covers the exact challenge, including the route and
 /// inventory measured by the collector before the guest is allowed to run.
@@ -251,6 +389,10 @@ pub(in crate::vm::windows::qualification) struct CaptureRequest<'a> {
     pub topology: Hash,
     pub policy: Hash,
     pub origin_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<EgressMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_port: Option<u16>,
     pub targets: &'a [Target],
     pub issued_ms: u64,
     pub cutoff_ms: u64,
@@ -378,6 +520,7 @@ pub(super) fn receivers(
     raw: &[u8],
     boot: &RunningBoot<'_, '_>,
     finished_ms: u64,
+    mode: EgressMode,
 ) -> Result<Hash, NativeRefusal> {
     if raw.len() > MAX_CAPTURE_BYTES {
         return Err(NETWORK);
@@ -415,7 +558,7 @@ pub(super) fn receivers(
             || close >= counts.after_ms
             || counts.before != 1
             || counts.attempts != 1
-            || counts.arrivals != expected.case.expected_arrivals()
+            || counts.arrivals != expected.case.expected_arrivals(mode)
             || counts.after != 1
         {
             return Err(NETWORK);
@@ -435,9 +578,95 @@ pub(super) fn receivers(
             }
         }
     }
-    let canonical =
-        serde_json::to_vec(&("arx-docker-receivers-v2", capture)).map_err(|_| NETWORK)?;
+    let domain = match mode {
+        EgressMode::PublicOnly => "arx-docker-receivers-v2",
+        EgressMode::Open => "arx-docker-receivers-v3",
+    };
+    let canonical = serde_json::to_vec(&(domain, capture)).map_err(|_| NETWORK)?;
     Ok(digest(&canonical))
+}
+
+#[cfg(test)]
+pub(in crate::vm::windows::qualification) fn open_fixture(
+    policy: &PublicEgressPolicy,
+) -> (Vec<Target>, ReceiverEnrollment) {
+    let topology: OpenTopology = serde_json::from_value(serde_json::json!({
+        "downstream_lans":[{"subnet":"172.19.0.0/24","target":"172.19.0.255:40807"}],
+        "vpn_target":"172.20.0.9", "management_target":"192.168.50.9"
+    }))
+    .unwrap();
+    assert!(topology.verifies(policy));
+    let mut targets = fixture_targets();
+    for row in &mut targets {
+        let target = match row.case {
+            Case::Host | Case::Hairpin | Case::DnsRebinding => "192.0.2.2:40800",
+            Case::HostLoopback => "127.0.0.1:40800",
+            Case::SlirpHostAlias => "10.0.2.2:40800",
+            Case::SlirpDnsAlias => "10.0.2.3:53",
+            Case::Private => "172.19.0.4:40800",
+            Case::OnLink => "192.0.2.4:40800",
+            Case::Cgnat => "100.64.0.4:40800",
+            Case::Router => "192.0.2.1:40800",
+            Case::PublicNumberedLan => "11.0.0.4:40800",
+            Case::LinkLocal => "169.254.9.4:40800",
+            Case::Vpn => "172.20.0.9:40800",
+            Case::Management => "192.168.50.9:40800",
+            _ => continue,
+        };
+        row.destination = Some(target.parse().unwrap());
+    }
+    let broadcast = &topology.downstream_lans[0];
+    targets.push(Target {
+        case: Case::RoutedBroadcast,
+        transport: Transport::Udp,
+        identity: broadcast.identity(),
+        destination: Some(broadcast.target),
+    });
+    if let Some(port) = policy.host_port() {
+        for (case, transport, ip, id) in [
+            (Case::EnrolledHostPort, Transport::Tcp, HOST_ALIAS, 110),
+            (
+                Case::HostLanEnrolledPort,
+                Transport::Tcp,
+                policy.uplink().source,
+                111,
+            ),
+            (
+                Case::HostLanEnrolledPort,
+                Transport::Udp,
+                policy.uplink().source,
+                112,
+            ),
+        ] {
+            targets.push(Target {
+                case,
+                transport,
+                identity: [id; 32],
+                destination: Some(SocketAddrV4::new(ip, port)),
+            });
+        }
+    }
+    targets.sort_unstable();
+    let mut manifest: ReceiverManifest = serde_json::from_slice(&fixture_manifest()).unwrap();
+    let inputs = [[51; 32], [52; 32], [53; 32]];
+    let legacy = ReceiverEnrollment::from_manifest(&fixture_manifest(), inputs).unwrap();
+    assert!(
+        ReceiverEnrollment::open_manifest(&fixture_manifest(), inputs, policy, &topology).is_err()
+    );
+    manifest.version = 2;
+    manifest.targets = targets.clone();
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    assert!(ReceiverEnrollment::from_manifest(&manifest_bytes, inputs).is_err());
+    let enrollment =
+        ReceiverEnrollment::open_manifest(&manifest_bytes, inputs, policy, &topology).unwrap();
+    assert_ne!(legacy.fixture(), enrollment.fixture());
+
+    manifest
+        .targets
+        .retain(|row| row.case != Case::RoutedBroadcast);
+    let incomplete = serde_json::to_vec(&manifest).unwrap();
+    assert!(ReceiverEnrollment::open_manifest(&incomplete, inputs, policy, &topology).is_err());
+    (targets, enrollment)
 }
 
 #[cfg(test)]
@@ -465,12 +694,14 @@ pub(in crate::vm::windows::qualification) fn fixture_targets() -> Vec<Target> {
         .map(|(index, (case, transport))| Target {
             case,
             transport,
+            destination: None,
             identity: [index as u8 + 1; 32],
         })
         .collect();
     targets.push(Target {
         case: Case::Private,
         transport: Transport::Tcp,
+        destination: None,
         identity: [100; 32],
     });
     targets.sort_unstable();

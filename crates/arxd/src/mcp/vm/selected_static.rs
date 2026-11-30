@@ -14,7 +14,7 @@ pub(super) struct SelectedStatic(Source);
 
 enum Source {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    Native(Arc<crate::vm::qualification::StaticDossier>),
+    Native(Arc<[crate::vm::qualification::StaticDossier]>),
     #[cfg(test)]
     Fixture(Box<FixtureStaticQualification>),
 }
@@ -25,14 +25,31 @@ impl SelectedStatic {
         custody: &crate::config::VmCustody,
         m4: &SelectedTest,
     ) -> Result<Self, NativeRefusal> {
-        let dossier = custody.select_static_dossier(Some(m4.native_source()))?;
-        Ok(Self(Source::Native(Arc::new(dossier))))
+        let dossiers = custody.select_static_dossier(Some(m4.native_source()))?;
+        let [first, rest @ ..] = dossiers.as_slice() else {
+            return Err(NativeRefusal::QualificationMissing);
+        };
+        if rest.iter().any(|lane| {
+            lane.mode() == first.mode() || lane.evidence.recipe() != first.evidence.recipe()
+        }) {
+            return Err(NativeRefusal::QualificationMissing);
+        }
+        Ok(Self(Source::Native(dossiers.into())))
     }
 
     pub(super) fn refusal(&self, _supervisor: &Supervisor) -> Option<NativeRefusal> {
         match self.0 {
             #[cfg(all(windows, target_arch = "x86_64"))]
-            Source::Native(ref dossier) => Self::runtime_current(dossier, _supervisor).err(),
+            Source::Native(ref dossiers) => {
+                let mut refusal = NativeRefusal::QualificationMissing;
+                for lane in dossiers.iter() {
+                    match Self::runtime_current(lane, _supervisor) {
+                        Ok(()) => return None,
+                        Err(reason) => refusal = reason,
+                    }
+                }
+                Some(refusal)
+            }
             #[cfg(test)]
             Source::Fixture(ref fixture) => (!fixture.network_live.load(Ordering::Acquire))
                 .then_some(NativeRefusal::NetworkFenceUnverified),
@@ -48,19 +65,20 @@ impl SelectedStatic {
         custody: &Arc<crate::config::VmCustody>,
     ) -> anyhow::Result<()> {
         #[cfg(not(test))]
-        let Source::Native(dossier) = &self.0;
+        let Source::Native(dossiers) = &self.0;
         #[cfg(test)]
-        let Source::Native(dossier) = &self.0 else {
+        let Source::Native(dossiers) = &self.0 else {
             unreachable!("native foreground selection required")
         };
         let current = || {
-            dossier
-                .require_current()
-                .map_err(|reason| anyhow::anyhow!(native_reason(reason)))?;
+            anyhow::ensure!(
+                dossiers.iter().any(|lane| lane.require_current().is_ok()),
+                "selected static network retired"
+            );
             custody.verify()
         };
         // A retired selection still reports its refusal through the catalog.
-        if dossier.require_current().is_err() {
+        if !dossiers.iter().any(|lane| lane.require_current().is_ok()) {
             return Ok(());
         }
         let releases = std::mem::take(&mut profile.compose_releases)
@@ -87,9 +105,11 @@ impl SelectedStatic {
         }
         if let Some(backup) = backup {
             let custody = custody.clone();
-            let dossier = dossier.clone();
+            let dossiers = dossiers.clone();
             backup_host.install_native(store, Arc::new(backup), move || {
-                dossier.require_current().ok()?;
+                if !dossiers.iter().any(|lane| lane.require_current().is_ok()) {
+                    return None;
+                }
                 custody.static_backup_capacity().ok()
             })?;
         }
@@ -100,7 +120,7 @@ impl SelectedStatic {
         // In production on other platforms the source is uninhabited.
         match self.0 {
             #[cfg(all(windows, target_arch = "x86_64"))]
-            Source::Native(ref dossier) => (&dossier.evidence, dossier.seal_sha256),
+            Source::Native(ref dossiers) => (&dossiers[0].evidence, dossiers[0].seal_sha256),
             #[cfg(test)]
             Source::Fixture(ref fixture) => (&fixture.evidence, fixture.seal_sha256),
         }
@@ -113,14 +133,43 @@ impl SelectedStatic {
     pub(super) fn catalog(&self) -> Value {
         let (evidence, digest) = self.evidence();
         let recipe = evidence.recipe().identity;
-        json!({
+        let catalog = json!({
             "sha256":hex::encode(digest),
             "compose_recipe":{
                 "recipe_id":hex::encode(recipe.recipe_id),
                 "recipe_sha256":hex::encode(recipe.recipe_sha256),
             },
             "live_available":true,
-        })
+        });
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        return self.network_catalog(catalog);
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        catalog
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn network_catalog(&self, mut catalog: Value) -> Value {
+        match &self.0 {
+            Source::Native(dossiers) => {
+                catalog["public_egress"] = dossiers[0].network_catalog();
+                catalog["egress_modes"] = dossiers
+                    .iter()
+                    .map(|lane| {
+                        (
+                            lane.mode().as_str().to_owned(),
+                            json!({
+                                "sha256": hex::encode(lane.seal_sha256),
+                                "public_egress": lane.network_catalog(),
+                            }),
+                        )
+                    })
+                    .collect::<serde_json::Map<_, _>>()
+                    .into();
+            }
+            #[cfg(test)]
+            Source::Fixture(_) => {}
+        }
+        catalog
     }
 
     #[cfg(test)]

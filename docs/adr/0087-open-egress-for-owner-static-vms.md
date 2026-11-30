@@ -122,6 +122,38 @@ PRs 2a and 2b can be built in parallel after PR 1. PR 3 and PR 4 can run in para
 
 **PR 2a layout (deviation).** The v2 backend ships as a separate full patch, `tools/qemu/arxcovo-public-egress-v2.patch`. It is not an edit of `arxcovo-public-egress.patch`. The new build is `11.1.3-arx-egress-3` and its receipt is `tools/qemu/public-egress-v2-receipt.json`. This keeps the E1a patch, its receipt and its pin byte-identical and rebuildable for v1 policies. The build script `tools/qemu/build-public-egress-v2.ps1` is checked in, and the receipt binds its hash. Its receipts carry no build root, job count or random test seed, so two clean builds reproduce them byte-for-byte. The open-mode interface check reads the Windows best route with no source address: under the strong host model a lookup from the enrolled source considers only the uplink's routes. Open-mode health also requires that unconstrained default route on the enrolled uplink and gateway.
 
+### PR 2b (as built)
+
+Open qualification uses the v2 receiver inventory, the v4 fixture binding and
+a separate open IPv4 seal row. The reviewed v2 network receipt names
+the mode, the enrolled host port (or null), the signed receiver witness and
+the exact directed broadcast observations. Public-only keeps the original
+inventory, fixture binding, signed messages, seal row and reviewed receipt.
+
+The open profile declares the complete downstream LAN inventory for the
+enrolled uplink, including LANs reached through the default gateway. Windows
+cannot enumerate the router's downstream subnets from its local route table.
+The held route watch checks every explicit routed uplink subnet against the
+inventory. Each declared directed broadcast requires an exact policy /32
+deny and a signed UDP zero-arrival observation with working receiver controls.
+The topology fingerprint includes the pinned inventory. The qualifier refuses
+an uncovered route, an unproved broadcast, or a change in the observed
+Windows topology. It does not discover routing changes behind the gateway.
+The reviewed inventory applies only to the enrolled routing domain.
+
+A policy with a host port must deliver a tagged TCP connection to a
+qualification-owned exclusive IPv4 loopback listener. The same port on the
+host uplink address requires zero arrivals. Open policies without a host port
+are qualified separately and omit those port-specific cases. Production still
+refuses the port-bearing policy with the PR 4 gate.
+
+Foreground can hold an additional, independently pinned Docker selection in
+`static_compose.additional_selection`. Both selections use the same guest
+recipe and TEST baseline, and the held policies must enforce distinct modes.
+The VM's bound mode determines its policy, binary and route watch. Static
+acceptance binds the selected mode's catalog evidence to the reviewed receipt.
+Live guest boots, egress and route drift are **unverified on real hardware**.
+
 ## Consequences
 
 - Owner static VMs bound to `open` fail closed until PRs 2a and 2b merge. `public_only` VMs keep booting on the qualified v1 policy. The TEST qualification path, stock pins and E1a pins are untouched.

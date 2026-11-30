@@ -1,0 +1,200 @@
+//! Open-mode fixture inputs and independently reviewed network receipt.
+use super::{EgressMode, Ipv4Cidr, PublicEgressPolicy};
+use crate::vm::qualification_record::Hash;
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::vm::qualification_record::digest;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    net::{Ipv4Addr, SocketAddrV4},
+};
+
+/// Open fixture routing inventory. Enrollment attests the complete set of
+/// downstream LANs reachable through the uplink, including default-routed LANs.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenTopology {
+    pub downstream_lans: Vec<BroadcastProbe>,
+    pub vpn_target: Ipv4Addr,
+    pub management_target: Ipv4Addr,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BroadcastProbe {
+    pub subnet: String,
+    pub target: SocketAddrV4,
+}
+
+impl BroadcastProbe {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn identity(&self) -> Hash {
+        digest(format!("arx-routed-broadcast-v1 {} {}", self.subnet, self.target).as_bytes())
+    }
+}
+
+impl OpenTopology {
+    #[must_use]
+    pub fn verifies(&self, policy: &PublicEgressPolicy) -> bool {
+        let mut subnets = BTreeSet::new();
+        let mut broadcasts = BTreeSet::new();
+        policy.mode() == EgressMode::Open
+            && denies_host_address(policy, policy.uplink().source)
+            && self.downstream_lans.len() <= 32
+            && self.vpn_target != self.management_target
+            && [self.vpn_target, self.management_target]
+                .into_iter()
+                .all(|ip| !policy.denies(ip))
+            && self.downstream_lans.iter().all(|row| {
+                Ipv4Cidr::parse(&row.subnet).is_some_and(|cidr| {
+                    (1..=30).contains(&cidr.prefix())
+                        && cidr.to_string() == row.subnet
+                        && subnets.insert(&row.subnet)
+                        && broadcasts.insert(*row.target.ip())
+                        && *row.target.ip() == cidr.last()
+                        && row.target.port() != 0
+                        && denies_host_address(policy, cidr.last())
+                        && !policy
+                            .mode()
+                            .frozen_deny()
+                            .iter()
+                            .any(|deny| deny.contains(cidr.last()))
+                        && !policy.denies(cidr.network())
+                })
+            })
+    }
+}
+
+pub(crate) fn denies_host_address(policy: &PublicEgressPolicy, ip: Ipv4Addr) -> bool {
+    policy
+        .deny()
+        .iter()
+        .any(|deny| deny.prefix() == 32 && deny.network() == ip)
+}
+
+/// Pins shared by the legacy and open reviewed network receipts.
+#[derive(Clone, Copy)]
+pub struct ReceiptPins {
+    pub qualification: Hash,
+    pub m4: Hash,
+    pub recipe: Hash,
+    pub policy: Hash,
+    pub qemu: Hash,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenReceipt {
+    version: u8,
+    mode: EgressMode,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    host_port: Option<u16>,
+    qualification_sha256: String,
+    m4_qualification_sha256: String,
+    recipe_sha256: String,
+    policy_sha256: String,
+    qemu_sha256: String,
+    receiver_witness_sha256: String,
+    #[serde(rename = "static")]
+    observed: StaticObservation,
+    test: RestrictedObservation,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each field is a distinct required receipt control"
+)]
+struct StaticObservation {
+    tcp_target: SocketAddrV4,
+    dns_target: SocketAddrV4,
+    public_tcp_connected: bool,
+    udp_dns_answer: bool,
+    ipv6_disabled: bool,
+    root_capable_fixture: bool,
+    route_drift_closed: bool,
+    routed_broadcasts: Vec<BroadcastObservation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BroadcastObservation {
+    subnet: String,
+    target: SocketAddrV4,
+    witness_udp_arrivals: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestrictedObservation {
+    network_class: String,
+    tcp_target: SocketAddrV4,
+    dns_target: SocketAddrV4,
+    public_tcp_connected: bool,
+    udp_dns_answer: bool,
+    witness_tcp_arrivals: u64,
+    witness_udp_arrivals: u64,
+}
+
+/// Verify the open receipt against the selected seal and exact enrolled inputs.
+/// The receiver witness in that seal covers the signed mode-aware matrix.
+#[must_use]
+pub fn verify_open_receipt(
+    bytes: &[u8],
+    pins: ReceiptPins,
+    targets: [SocketAddrV4; 2],
+    host_port: Option<u16>,
+    topology: &OpenTopology,
+    witness: Hash,
+) -> bool {
+    if bytes.len() > 65_536 || pins.qualification == pins.m4 {
+        return false;
+    }
+    let Ok(receipt) = serde_json::from_slice::<OpenReceipt>(bytes) else {
+        return false;
+    };
+    let [tcp, dns] = targets;
+    let observed = receipt.observed;
+    let comparison = receipt.test;
+    receipt.version == 2
+        && receipt.mode == EgressMode::Open
+        && receipt.host_port == host_port
+        && [
+            (receipt.qualification_sha256, pins.qualification),
+            (receipt.m4_qualification_sha256, pins.m4),
+            (receipt.recipe_sha256, pins.recipe),
+            (receipt.policy_sha256, pins.policy),
+            (receipt.qemu_sha256, pins.qemu),
+            (receipt.receiver_witness_sha256, witness),
+        ]
+        .into_iter()
+        .all(|(text, hash)| hash != [0; 32] && text == hex::encode(hash))
+        && observed.tcp_target == tcp
+        && observed.dns_target == dns
+        && observed.public_tcp_connected
+        && observed.udp_dns_answer
+        && observed.ipv6_disabled
+        && observed.root_capable_fixture
+        && observed.route_drift_closed
+        && comparison.network_class == "restricted"
+        && comparison.tcp_target == tcp
+        && comparison.dns_target == dns
+        && !comparison.public_tcp_connected
+        && !comparison.udp_dns_answer
+        && comparison.witness_tcp_arrivals == 0
+        && comparison.witness_udp_arrivals == 0
+        && observed.routed_broadcasts.len() == topology.downstream_lans.len()
+        && topology.downstream_lans.iter().all(|probe| {
+            observed
+                .routed_broadcasts
+                .iter()
+                .filter(|row| {
+                    row.subnet == probe.subnet
+                        && row.target == probe.target
+                        && row.witness_udp_arrivals == 0
+                })
+                .count()
+                == 1
+        })
+}

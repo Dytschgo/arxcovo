@@ -186,6 +186,7 @@ pub(super) struct HostInputs<'a> {
     pub cwd: LocalPath,
     pub targets: [std::net::Ipv4Addr; 2],
     pub receivers: &'a ReceiverEnrollment,
+    pub host_port: Option<super::host_port::Receiver>,
     pub watch: static_compose::route_watch::RouteWatch,
     pub topology: Hash,
     pub anchor: BootAnchor,
@@ -998,14 +999,21 @@ impl<'a> Host for PhaseHost<'a> {
             .check_running(|| self.env.live(cutoff, false), false)
     }
 
+    fn verify_host_port(&self, port: u16, nonce: Id) -> Result<(), NativeRefusal> {
+        self.env
+            .host_port
+            .as_ref()
+            .ok_or(NETWORK)?
+            .verify(port, nonce)
+    }
+
     fn after_fixture(&mut self, cutoff: u64) -> Result<(), NativeRefusal> {
         if self.active.is_some() || self.env.watch.require_current().is_ok() {
             return Err(NETWORK);
         }
         self.env.live(cutoff, false)?;
         // The sole handoff follows verified signed drift and fixture release.
-        self.env.watch =
-            static_compose::route_watch::RouteWatch::arm(&self.env.inputs.parsed_policy)?;
+        self.env.watch = self.env.inputs.arm_route_watch()?;
         self.env.sample_route()?;
         Ok(())
     }

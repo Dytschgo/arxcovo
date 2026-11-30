@@ -141,6 +141,14 @@ pub struct DockerFresh<'a> {
 pub struct VerifiedDockerEvidence {
     seal: Seal,
     recipe: DockerRecipe,
+    open_network: Option<OpenNetworkEvidence>,
+}
+
+#[derive(Clone, Copy)]
+pub struct OpenNetworkEvidence {
+    pub witness: Hash,
+    pub host_port: u16,
+    pub routed_broadcasts: u16,
 }
 
 impl VerifiedDockerEvidence {
@@ -150,6 +158,10 @@ impl VerifiedDockerEvidence {
 
     pub fn recipe(&self) -> DockerRecipe {
         self.recipe
+    }
+
+    pub fn open_network(&self) -> Option<OpenNetworkEvidence> {
+        self.open_network
     }
 
     /// The seal is unread by adapters that only call [`Self::recipe`].
@@ -179,6 +191,7 @@ impl VerifiedDockerEvidence {
                 manifest: Vec::new(),
             },
             recipe,
+            open_network: None,
         }
     }
 }
@@ -238,6 +251,7 @@ pub fn read_native_docker<R: Read>(
     Ok(VerifiedDockerEvidence {
         seal,
         recipe: dependencies.recipe,
+        open_network: rows.docker.open_network,
     })
 }
 
@@ -248,6 +262,7 @@ pub(super) struct Rows {
     distribution: Option<[Hash; 4]>,
     recipe: Option<DockerRecipe>,
     network: Option<(Hash, Hash)>,
+    open_network: Option<OpenNetworkEvidence>,
     endpoint: Option<(RecipeIdentity, u32)>,
 }
 
@@ -294,6 +309,20 @@ impl Rows {
             }) if class == Class::Docker => {
                 self.network = Some((*policy, *topology));
             }
+            StageResult::Passed(O::DockerOpenIpv4 {
+                policy,
+                topology,
+                receiver_witness,
+                host_port,
+                routed_broadcasts,
+            }) if class == Class::Docker => {
+                self.network = Some((*policy, *topology));
+                self.open_network = Some(OpenNetworkEvidence {
+                    witness: *receiver_witness,
+                    host_port: *host_port,
+                    routed_broadcasts: *routed_broadcasts,
+                });
+            }
             StageResult::Passed(O::DockerInstalledEndpoint {
                 recipe,
                 compose_protocol,
@@ -307,6 +336,7 @@ impl Rows {
                 | O::DockerDistribution { .. }
                 | O::DockerRecipeVerified { .. }
                 | O::DockerPublicIpv4 { .. }
+                | O::DockerOpenIpv4 { .. }
                 | O::DockerInstalledEndpoint { .. }
                 | O::Distribution { .. },
             ) => {
