@@ -155,16 +155,25 @@ impl RouteWatch {
         policy: &PublicEgressPolicy,
         public_targets: &[Ipv4Addr],
     ) -> Result<(RouteObservation, Hash), NativeRefusal> {
+        self.sample(policy, public_targets, |bytes| digest(&bytes))
+    }
+
+    pub(super) fn sample<T>(
+        &self,
+        policy: &PublicEgressPolicy,
+        public_targets: &[Ipv4Addr],
+        project: impl FnOnce(Vec<u8>) -> T,
+    ) -> Result<(RouteObservation, T), NativeRefusal> {
         let observed = sample_while_current(&self.context.changed, || {
             if policy != &self.context.policy {
                 return Err(NETWORK);
             }
-            let (route, fingerprint, interfaces) =
+            let (route, bytes, interfaces) =
                 topology(policy, public_targets, self.context.open.as_ref())?;
             if self.context.interfaces.get_or_init(|| interfaces.clone()) != &interfaces {
                 return Err(NETWORK);
             }
-            Ok((route, fingerprint))
+            Ok((route, project(bytes)))
         });
         if observed.is_err() {
             self.context.retire();
@@ -375,7 +384,7 @@ fn topology(
     policy: &PublicEgressPolicy,
     public_targets: &[Ipv4Addr],
     open: Option<&OpenTopology>,
-) -> Result<(RouteObservation, Hash, BTreeSet<Interface>), NativeRefusal> {
+) -> Result<(RouteObservation, Vec<u8>, BTreeSet<Interface>), NativeRefusal> {
     if public_targets.is_empty()
         || public_targets.len() > MAX_TARGETS
         || public_targets.iter().any(|&ip| policy.denies(ip))
@@ -518,12 +527,18 @@ fn topology(
         interface_projection,
         link_projection,
     );
-    let hash = match open {
-        Some(open) => projection("arx-docker-ipv4-topology-v3", (rows, open)),
-        None => projection("arx-docker-ipv4-topology-v2", rows),
+    Ok((route, topology_bytes(rows, open)?, relevant))
+}
+
+fn topology_bytes(
+    rows: impl Serialize,
+    open: Option<&OpenTopology>,
+) -> Result<Vec<u8>, NativeRefusal> {
+    match open {
+        Some(open) => serde_json::to_vec(&("arx-docker-ipv4-topology-v3", (rows, open))),
+        None => serde_json::to_vec(&("arx-docker-ipv4-topology-v2", rows)),
     }
-    .map_err(|_| NETWORK)?;
-    Ok((route, hash, relevant))
+    .map_err(|_| NETWORK)
 }
 
 fn address_is_fenced(policy: &PublicEgressPolicy, ip: Ipv4Addr, prefix: u8) -> bool {
@@ -634,6 +649,45 @@ mod tests {
         }))
         .unwrap();
         (policy, open)
+    }
+
+    #[test]
+    fn topology_pin_bytes_match_the_qualification_fingerprint() {
+        let (_, open) = open_fixture();
+        let rows = (
+            [(
+                7_u32,
+                8_u64,
+                Ipv4Addr::new(10, 8, 0, 4),
+                24_u8,
+                IpDadStatePreferred,
+                false,
+            )],
+            [(
+                7_u32,
+                8_u64,
+                Ipv4Addr::UNSPECIFIED,
+                0_u8,
+                Ipv4Addr::new(10, 8, 0, 1),
+                10_u32,
+                false,
+            )],
+            [(7_u32, 8_u64, 5_u32, true, false, false, false)],
+            [(7_u32, 8_u64, IfOperStatusUp, 1_i32, 1_i32)],
+        );
+        for (inventory, expected) in [
+            (
+                None,
+                projection("arx-docker-ipv4-topology-v2", rows).unwrap(),
+            ),
+            (
+                Some(&open),
+                projection("arx-docker-ipv4-topology-v3", (rows, &open)).unwrap(),
+            ),
+        ] {
+            let bytes = topology_bytes(rows, inventory).unwrap();
+            assert_eq!(digest(&bytes), expected);
+        }
     }
 
     #[test]

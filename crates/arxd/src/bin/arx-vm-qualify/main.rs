@@ -43,10 +43,23 @@ fn main() -> std::process::ExitCode {
         eprintln!("ERR_G3_STORE_INIT");
         return ExitCode::FAILURE;
     }
+    if let Some((policy, profile, output)) = parse_topology_args(&args) {
+        return match arxd::vm::qualification::measure_topology(policy, profile, output) {
+            Ok(pin) => {
+                println!("sha256={}\nsize={}", hex::encode(pin.sha256), pin.size);
+                ExitCode::SUCCESS
+            }
+            Err(reason) => {
+                eprintln!("{reason:?}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let Some((enrollment, evidence, mode)) = parse_args(&args) else {
-        eprintln!(
-            "usage: arx-vm-qualify [--paused-trial | --full-test | --full-docker] ENROLLMENT_JSON EMPTY_EVIDENCE_DIRECTORY"
-        );
+        eprintln!(concat!(
+            "usage: arx-vm-qualify [--paused-trial | --full-test | --full-docker] ENROLLMENT_JSON EMPTY_EVIDENCE_DIRECTORY\n",
+            "       arx-vm-qualify --measure-topology POLICY_FILE FIXTURE_NETWORK_PROFILE_JSON NEW_D_DRIVE_FILE"
+        ));
         eprintln!("{}", failure_line(&frame::RunError::Input));
         return ExitCode::FAILURE;
     };
@@ -66,6 +79,21 @@ fn main() -> std::process::ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn parse_topology_args(args: &[std::ffi::OsString]) -> Option<(&str, &str, &str)> {
+    let [flag, policy, profile, output] = args else {
+        return None;
+    };
+    if flag != "--measure-topology" {
+        return None;
+    }
+    let paths = (policy.to_str()?, profile.to_str()?, output.to_str()?);
+    [paths.0, paths.1, paths.2]
+        .into_iter()
+        .all(|path| !path.is_empty() && !path.starts_with("--"))
+        .then_some(paths)
 }
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
@@ -139,6 +167,20 @@ fn qualification_cli_requires_the_exact_opt_in_and_both_paths() {
             .collect::<Vec<_>>();
         assert_eq!(parse_args(&args), expected);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn topology_cli_requires_a_policy_profile_and_output() {
+    let args = ["--measure-topology", "policy", "profile", "output"].map(std::ffi::OsString::from);
+    assert_eq!(
+        parse_topology_args(&args),
+        Some(("policy", "profile", "output"))
+    );
+    assert!(parse_topology_args(&args[..3]).is_none());
+    assert!(parse_args(&args[..3]).is_none());
+    let extra = [args.as_slice(), &[std::ffi::OsString::from("extra")]].concat();
+    assert!(parse_topology_args(&extra).is_none());
 }
 
 /// The console line for a failed run: the typed outcome, path-free, and the

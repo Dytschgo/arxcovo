@@ -8,6 +8,9 @@
 pub(super) mod enrollment;
 pub(super) mod reviewed_network;
 pub(super) mod route_watch;
+mod topology_pin;
+
+pub use topology_pin::measure_topology;
 
 use super::*;
 use crate::vm::{
