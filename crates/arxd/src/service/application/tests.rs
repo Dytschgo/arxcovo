@@ -800,6 +800,7 @@ async fn production_refuses_normal_user_before_fixed_config_access() {
     if native::require_service_identity().is_err() {
         assert!(matches!(
             Native {
+                #[cfg(windows)]
                 session_changes: Arc::default()
             }
             .load(),

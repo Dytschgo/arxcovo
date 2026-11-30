@@ -1320,7 +1320,7 @@ fn configure_parses_dashboard_and_owner_flags_with_strict_profile_selection() {
         "--dashboard-listen",
         "[::1]:47613",
         "--owner-vm-config",
-        r"D:mrxd.json",
+        r"D:\vm\arxd.json",
     ];
     let Some(Command::Configure(config)) = parse(&argv(&args)).ok() else {
         panic!("owner configure command");
@@ -1342,7 +1342,7 @@ fn configure_parses_dashboard_and_owner_flags_with_strict_profile_selection() {
         assert!(parse(&argv(&bad)).is_err());
     }
     let mut dedicated = configure();
-    dedicated.extend(argv(&["--owner-vm-config", r"D:mrxd.json"]));
+    dedicated.extend(argv(&["--owner-vm-config", r"D:\vm\arxd.json"]));
     assert!(parse(&dedicated).is_err());
     assert!(matches!(
         parse(&argv(&["service", "dashboard-password"])),

@@ -1298,7 +1298,7 @@ fn owner_config_atomic_writer_rechecks_the_token_on_updates() {
         environment: &[],
         agents: &agents,
         dashboard: Some("127.0.0.1:47613".parse().unwrap()),
-        vm_config: Some(r"D:mrxd.json"),
+        vm_config: Some(r"D:\vm\arxd.json"),
     };
     assert!(matches!(
         store.write_owner_config(&request, &NoSam, &Caller(other)),
@@ -1312,10 +1312,7 @@ fn owner_config_atomic_writer_rechecks_the_token_on_updates() {
     let parsed = ServiceConfig::parse(&initial, &store.layout, &NoSam).unwrap();
     assert_eq!(parsed.owner_vm_config(), request.vm_config);
     assert_eq!(parsed.dashboard_listen(), request.dashboard);
-    request.vm_config = Some(
-        r"D:m
-ext.json",
-    );
+    request.vm_config = Some(r"D:\vm\next.json");
     assert!(matches!(
         store.write_owner_config(&request, &NoSam, &Caller(other)),
         Err(OpenError::Layout(Error::Identity)),
