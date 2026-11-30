@@ -274,6 +274,10 @@ test('Rust retains every native, Python and package validation with exact comman
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/g3-stage/test-g3-stage.ps1 -ScratchRoot $env:RUNNER_TEMP`,
+    `name: Test click-only G3 launchers without elevation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/g3-stage/test-g3-launch.ps1 -ScratchRoot $env:RUNNER_TEMP`,
     `name: Pin Windows cluster quarantine scope
         run: python -I -m unittest discover -s tools/ci -p 'test_windows_cluster_quarantine.py'`,
     `name: Pin hosted guest PowerShell quarantine scope

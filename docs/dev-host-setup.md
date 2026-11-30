@@ -592,8 +592,8 @@ Keep the following commands in the private owner elevation batch.
 | Enable WHPX only if the checked prerequisite is missing (**UAC**) | `dism.exe /Online /Enable-Feature /FeatureName:HypervisorPlatform /All /NoRestart`. Finish any required reboot before G3 staging. |
 | Provision a fresh protected stock copy if needed (**UAC**) | From Medium, run the [pinned bundle launch](#stage-protected-g3-bundles) with `stock`. The owner clicks Yes. |
 | Provision the protected v2 patched bundle (**UAC**) | From Medium, run the same [pinned bundle launch](#stage-protected-g3-bundles) with `v2`. The owner clicks Yes. |
-| Create the three G3 volumes, open the temporary DNS window and restore DNS (**UAC**) | Paste the hash-pinned `Owner` command emitted by [G3 `Prepare`](g3-staging-run-sheet.md#execution-and-recovery) in one elevated PowerShell 7 console. |
-| Recover DNS after losing that console (**UAC**, conditional) | After Medium `Recover`, paste `Restore` from `D:\ArxcovoData\g3\<attempt>\private\commands.json` in an elevated owner console. |
+| Create the three G3 volumes, open the temporary DNS window and restore DNS (**UAC**) | From Medium, start the [click-only Owner launch](g3-staging-run-sheet.md#click-only-owner-and-restore) with the exact line from `Prepare`. The owner clicks Yes once. |
+| Recover DNS after losing that console (**UAC**, conditional) | After Medium `Status` and `Recover`, start the [click-only Restore launch](g3-staging-run-sheet.md#click-only-owner-and-restore) from Medium. The owner clicks Yes once. |
 | Inspect the controlled router and apply/reverse the isolated drift | Record the exact commands for the router in the [private G3 preparation](g3-staging-run-sheet.md#before-pr-4-open-qualification-and-vm-creation). For a Windows route change, add the apply and restore blocks below to the owner batch (**UAC**, conditional). |
 
 ### Stage protected G3 bundles
