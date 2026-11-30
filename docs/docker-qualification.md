@@ -1,6 +1,6 @@
 # Owner runbook for static Docker qualification
 
-Native VM boot, Docker, public-only networking, Windows custody, persistence
+Native VM boot, Docker, open and public-only networking, Windows custody, persistence
 and live Cloudflare publishing are **unverified on real hardware**. Part B2g
 wires `--full-docker` to the checked Windows x64 QEMU phase host. Use the
 exact reviewed release and independent receiver procedure below.
@@ -20,13 +20,16 @@ Leave existing VMs, their hypervisor settings and the old Lab Manager untouched.
   production store is a read-only identity input and stays outside all guest
   and helper arguments. In the private Docker enrollment, set
   `trial_workspace.path` to an existing empty, owner-private directory
-  below the M4 recipe root on its held fixed-cap volume. Set
+  below the selected recipe root on its held fixed-cap volume (G3 stages
+  `docker-trial` there). Set
   `trial_workspace.identity` to the directory pin object with numeric
   `volume` and 16-byte `file`. Put the empty evidence directory on the
   enrolled outer D: volume. Each run needs a fresh workspace and evidence
   directory. The run also requires an empty private `receiver_mailbox`.
-- Verify the measured 200 GiB aggregate cap, 50 GiB D: reserve, 16 GiB RAM
-  reserve and at least half the effective CPU cores available to the owner.
+- For G3 verify the measured 270 GiB aggregate cap (contract 5,
+  `289910292480` bytes). The existing M4 cap is 200 GiB. Verify the 50 GiB
+  D: reserve, 16 GiB RAM reserve and at least half the effective CPU cores
+  available to the owner.
   Check actual free capacity for all simultaneous disks, VARS, media,
   fixtures and helpers. The static guest uses 2 vCPUs and 4 GiB RAM, with
   a 6 GiB single-process Job and a separate 1 GiB WHPX allowance. The
@@ -34,8 +37,11 @@ Leave existing VMs, their hypervisor settings and the old Lab Manager untouched.
   and stock-control evidence, including the diskless control. The Docker
   workspace peak reservation is 133 GiB for four independent pairs and
   installer seed headroom.
-- Supply the stock 11.1.3 bundle and the reviewed E1a QEMU 11.1.3 patched
-  distribution with static libslirp 4.9.7, build `11.1.3-arx-egress-2`.
+- Supply the stock 11.1.3 bundle and the reviewed patched distribution
+  for the mode being qualified. For G3 open mode use
+  `11.1.3-arx-egress-3` from the
+  [policy v2 receipt](../tools/qemu/public-egress-v2-receipt.json).
+  The legacy public-only v1 path can use E1a, `11.1.3-arx-egress-2`.
   Independently verify the QEMU source archive and signature, libslirp
   archive, patch and toolchain against review. Match the reviewed installed
   receipt, exact manifest and tree, lengths, executable, helpers and
@@ -68,7 +74,7 @@ Leave existing VMs, their hypervisor settings and the old Lab Manager untouched.
   receiver inventory file alongside the fixture image, network profile and
   probe image. Enumerate every reviewed case, transport and receiver identity,
   including multiple receivers for the same case and transport. The inventory
-  is a bounded JSON object with integer `version: 1`, the observer's
+  for public-only is a bounded JSON object with integer `version: 1`, the observer's
   Ed25519 public key as a 32-byte `signer` array, and a `targets` array. Each
   target has `case`, `transport` and an `identity` array of 32 bytes. Use the
   names in the [witness schema](../crates/arxd/src/vm/windows/qualification/docker_trial/witness.rs).
@@ -85,17 +91,53 @@ Leave existing VMs, their hypervisor settings and the old Lab Manager untouched.
 
 ## Open-mode enrollment
 
+Live qualification is **unverified on real hardware**.
+
 Use the reviewed policy-v2 bundle from ADR 0087 PR 2a. Add a required
 `topology` object to the pinned fixture network profile, alongside the
 unchanged public TCP and DNS targets. It contains IPv4 `vpn_target` and
 `management_target` addresses whose unconstrained best routes leave through
 other interfaces, and a `downstream_lans` array of
 `{"subnet":"172.20.3.0/24","target":"172.20.3.255:40807"}` entries. Enroll the
-complete downstream broadcast inventory from the controlled router, including
-subnets reached by the default route. An empty array attests there are no
-downstream LANs. Retire the enrollment if the router-side inventory changes.
+complete downstream broadcast inventory. The owner enumerates every
+downstream subnet from the controlled router's route and downstream gateway
+inventory, including subnets reached through the default route and
+more-specific subnets behind a supernet route. Keep a dated private snapshot
+for review. An empty array attests there are no downstream LANs. Windows
+route readback cannot discover subnets behind the gateway. Reconfirm the
+inventory before the run and before selecting its dossier. If the router
+changes, retire the selection, redo enrollment and rerun qualification
+before using open mode again. The owner may set an optional validity window
+for this router-side inventory. Apply the same re-enrollment and
+requalification when that window expires.
+The route watch also requires an exact inventory row for each explicit
+non-default uplink route with a next hop and a prefix length of /1 through
+/30. If a summary route or the receiver limits prevent proving the vetted
+inventory, qualify a representative isolated uplink with a provable topology.
 Pin every listed broadcast as an exact /32 `deny=` entry, and enroll
 every host IPv4 interface address outside the frozen denies as an exact /32.
+Keep the router and the private, CGNAT, on-link and public-numbered LAN
+positive receiver addresses outside every deny prefix. Enroll an exact /32
+for each `Host`, `Hairpin` and `DnsRebinding` destination. The WAN hairpin
+address needs its own /32 even when it is absent from the host interfaces.
+
+**Unmet prerequisite, pending the topology-measure PR.** Main at
+`05bab7cb` has no command that emits the topology file the Docker enrollment
+requires. Wait for the reviewed non-elevated measure mode before running
+`--full-docker`.
+
+**TODO (pending the topology-measure PR):** `<reviewed topology-measure command>`
+
+Keep the Docker enrollment's `topology` file pin separate from the
+`topology` object in the network profile. The file must contain the exact
+compact JSON bytes whose SHA-256 is the held route-watch fingerprint:
+`["arx-docker-ipv4-topology-v3",[ROWS,OPEN_TOPOLOGY]]`. The producer must use
+the sorted Windows address, route, interface and link rows with the open
+topology keys ordered as `downstream_lans`, `vpn_target` and
+`management_target`. See
+[the route-watch implementation](../crates/arxd/src/vm/windows/qualification/static_compose/route_watch.rs).
+The qualifier checks that pin before boot and refuses a mismatch with
+`NetworkFenceUnverified`.
 
 The receiver inventory uses `version: 2` and the cases in the witness schema.
 For the open matrix, enroll private, CGNAT, on-link, router and public-numbered
@@ -103,7 +145,8 @@ LAN receivers as positive controls in addition to public and recursive DNS.
 Include the explicit `destination` socket on the LAN positives and on the
 host, aliases, loopback, link-local, hairpin, VPN, management and
 DNS-rebinding rows. The slirp DNS alias UDP case
-targets port 53. For each downstream subnet, add one `RoutedBroadcast` UDP
+targets port 53. Omit `destination` where the schema allows no destination.
+For each downstream broadcast-capable subnet, add one `RoutedBroadcast` UDP
 target with the exact `destination` and identity equal to the 32 raw SHA-256
 bytes of UTF-8 `arx-routed-broadcast-v1 <subnet> <destination>` without a
 trailing newline. The receiver proves it can see tagged UDP on that downstream
@@ -117,7 +160,19 @@ The qualifier exclusively binds the enrolled port on IPv4 loopback. The guest
 must send the raw 16-byte request nonce on the single enrolled-host-port TCP
 attempt. Keep the before/after tags distinct from the nonce. The signed
 observer counts and the qualifier's own loopback observation must both pass.
-Production requires a separate port-free qualification until PR 4.
+Prepare a port-free policy for pre-PR 4 production and a separate policy
+if collecting host-port evidence. Use v2 policy lines `version=2`,
+`mode=open`, `interface_index=<n>`, `interface_luid=<n>`, `source=<IPv4>`,
+and `gateway=<IPv4>` in that order, then any `host_port=<n>`, then the
+`deny=<prefix>` entries. Finish with `fingerprint=<64 lowercase hex digits>`,
+the SHA-256 of all preceding bytes including the LF before the fingerprint
+line. Use printable ASCII, LF line endings, a final LF and canonical
+decimals. Omit whitespace within each line and omit the host-port line in
+the port-free run. [Full policy v2 format](../tools/qemu/README.md#policy-v2-adr-0087)
+Use a port from 1024 through 65535 outside 49152–49215. Each run has its own
+profile pins, v2 receiver inventory, fresh workspace, empty mailbox, evidence
+root and v2 receipt. Production returns `HostPortUnheld` for the port-bearing
+policy until PR 4.
 
 The reviewed network receipt uses version 2 with `mode: "open"`, required
 `host_port` (null for a port-free policy), `receiver_witness_sha256` from the
@@ -125,12 +180,100 @@ seal's `docker_open_ipv4` observation and `static.routed_broadcasts` rows with
 the exact `subnet`, `target` and `witness_udp_arrivals: 0`. Include the existing
 seal pins, public socket controls and TEST comparison. The open static plan
 uses `public_egress.open` with the same `topology` and `receiver_witness_sha256`.
-It uses the port-free open policy. A second independently pinned seal and
-enrollment can be configured as `static_compose.additional_selection`.
-Each Docker enrollment pins its own runtime profile with the corresponding
-policy and patched bundle pins, and both reference the same TEST seal.
+The current static acceptance driver requires a port-free policy. See
+[foreground dossier selection](static-vm-acceptance.md#select-the-qualified-egress-mode)
+for the independent per-mode selections.
 
-## Prepare a separately protected E1a copy
+### Open fixture tooling
+
+Make reviewed copies of `tools/acceptance/static_network_witness.py` on the
+independent observer and disposable fixture. In their respective private
+working directories, use the exact `request.json` from the mailbox.
+Give the guest the exact enrolled fixture network profile as `profile.json`.
+`open-targets` runs on the observer. Its JSON array preserves the request's
+order, case, transport, raw identity and exact `destination` string where
+present. Use each row's zero-based index and copy the target into the signed
+observation unchanged. Arm the receivers at those destinations before
+returning `armed.sig`.
+
+```sh
+python3 static_network_witness.py open-targets --owner-qualification-fixture request.json targets.json
+```
+
+On the disposable guest after `started.json`, replace `INDEX` with the
+selected row number. Run this once per `RoutedBroadcast` or
+`EnrolledHostPort` row inside its observer measurement window.
+
+```sh
+if python3 static_network_witness.py open-probe --owner-qualification-fixture request.json profile.json INDEX; then
+    printf '%s\n' 'Probe exited 0. Record one attempt for this row.'
+else
+    printf '%s\n' 'Probe failed. Leave the attempt unrecorded and fail this run.' >&2
+fi
+```
+
+The observer records `attempts: 1` only after confirming the command exited
+0 for that exact row. A nonzero exit invalidates the run. The UDP probe sets
+`SO_BROADCAST`, sends the raw 16-byte nonce once and never waits for a reply.
+Count any tagged arrival at the enrolled broadcast receiver. Require
+`before: 1`, `attempts: 1`, `arrivals: 0`, `after: 1`, with tags distinct
+from the guest nonce on both controls. The TCP probe sends the raw nonce
+once to the enrolled alias. The qualification listener must count exactly
+one tagged connection, and the host-uplink address at that port must see
+zero arrivals. Use the existing observer procedure for the other rows and
+for signing the complete report.
+
+Collect the baseline public socket results on the respective static and
+stock TEST fixtures against the same working public endpoints. Use fresh
+output paths. These commands measure the public socket controls.
+
+```sh
+python3 static_network_witness.py --owner-qualification-fixture --mode open --role static profile.json static.json
+python3 static_network_witness.py --owner-qualification-fixture --mode open --role test profile.json test.json
+```
+
+After the qualifier accepts `capture.bin`, assemble `review.json`
+from the reviewed evidence:
+
+- Set `qualification_sha256` to the Docker dossier's
+  `qualification.json` SHA-256 (the foreground Docker selection's
+  `seal_sha256`). Set `m4_qualification_sha256` to the G3 stock TEST
+  dossier's `qualification.json` SHA-256. Copy the reviewed
+  `recipe_sha256`, `policy_sha256` and patched executable `qemu_sha256`.
+  Set `receiver_witness_sha256` to the open seal's `docker_open_ipv4`
+  observation's `receiver_witness` bytes in lowercase hex.
+- Set `fixture_inputs` to the reviewed SHA-256 pins of the fixture image,
+  network profile and probe image, in that order. Set
+  `fixture_binding_sha256` to the independently checked Docker dependency
+  `network_fixture` value (hex). That value is the SHA-256 of compact JSON
+  `["arx-docker-fixture-v4","open",HOST_PORT,INPUTS,MANIFEST_DIGEST]`, where
+  the port is an integer or `null`, and all hashes inside the tuple are raw
+  32-byte integer arrays. Hash the exact enrolled manifest bytes.
+- Under `static`, put the open static result and the reviewed
+  `root_capable_fixture`, `ipv6_disabled` and `route_drift_closed` booleans.
+  Under `test`, put the TEST result and the independently measured integer
+  `witness_tcp_arrivals` and `witness_udp_arrivals`.
+
+On the observer, `manifest.json` is the exact enrolled
+`receiver_inventory` file. Supply the original signed `capture.bin` and
+use a fresh output path.
+
+```sh
+python3 static_network_witness.py open-receipt --owner-qualification-fixture request.json profile.json manifest.json capture.bin review.json receipt.json
+```
+
+The generator binds the capture body to the digest from the qualified seal.
+The qualifier authenticates the capture signature during qualification. The
+generator writes a new file exclusively and includes one zero-arrival UDP row
+per enrolled downstream subnet. Retain the inputs and output privately for
+independent review.
+
+## Prepare a separately protected bundle copy
+
+Live custody steps are **unverified on real hardware**. Use the same ACL
+procedure for stock, v2 and E1a. The script retains the E1a name and checks
+filesystem custody. Verify content against the receipt for the specific
+build separately.
 
 Use the D: scratch environment from [dev-scratch.md](dev-scratch.md) in both
 consoles. From non-elevated PowerShell, set `$preflight` to the full path of
@@ -153,13 +296,15 @@ explicit allow each for Administrators and SYSTEM with FullControl and the
 owner login with ReadAndExecute. arxd's held inventory check remains
 authoritative for identity, contents and custody at use.
 
-**Owner admin step.** Open an elevated PowerShell under the same owner's
+**Owner UAC step.** Open an elevated PowerShell under the same owner's
 login. Close processes using the source bundle and keep both trees quiescent
-during setup. Choose a fresh destination beneath an existing, independently
-checked administrator-controlled parent on D:. This command creates new
-files and applies protection only to that separately prepared copy. If an
-operation fails, stop and leave the copy unenrolled until the owner has
-inspected it.
+during setup. For stock, choose the exact G3 attempt path. For patched builds,
+choose a fresh destination beneath an existing, independently checked,
+nearly empty administrator-controlled parent on D:. `Get-E1aTree` walks
+the parent tree and refuses trees above its 512-node bound. This command
+creates new files and applies protection to that separately prepared copy.
+If an operation fails, stop and leave the copy unenrolled until the owner
+has inspected it.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -175,12 +320,24 @@ $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $owner = $identity.User
 if ($owner -eq $admins -or $owner -eq $system) { throw 'Expected the owner login' }
 
-$source = Read-Host 'Exact independently reviewed patched bundle directory on D:'
-$parent = Read-Host 'Exact dedicated administrator-controlled destination parent on D:'
-$copy = Join-Path $parent '11.1.3-arx-egress-2-qualification'
+$source = Read-Host 'Exact independently reviewed source bundle directory on D:'
+$build = Read-Host 'Reviewed build to stage (stock, v2 or e1a)'
+if ($build -ceq 'stock') {
+    $attempt = Read-Host 'G3 attempt (16 lowercase hexadecimal digits)'
+    if ($attempt -cnotmatch '^[0-9a-f]{16}$') { throw 'Invalid G3 attempt' }
+    $null = Get-E1aOrdinaryDirectoryChain 'D:\'
+    $copy = "D:\ArxcovoG3Stock-$attempt"
+} else {
+    $leaf = switch -CaseSensitive ($build) {
+        'v2'  { '11.1.3-arx-egress-3-qualification' }
+        'e1a' { '11.1.3-arx-egress-2-qualification' }
+        default { throw 'Unknown build' }
+    }
+    $parent = Read-Host 'Exact dedicated, nearly empty administrator-controlled parent on D:'
+    $null = @(Get-E1aTree $parent)
+    $copy = Join-Path $parent $leaf
+}
 $sourceNodes = @(Get-E1aTree $source)
-# Get the parent and validate its ancestors using the same path checks.
-$null = @(Get-E1aTree $parent)
 foreach ($pair in @(@{A=$source; B=$copy}, @{A=$copy; B=$source})) {
     if ($pair.B.Equals($pair.A, [StringComparison]::OrdinalIgnoreCase) -or
         $pair.B.StartsWith($pair.A + '\', [StringComparison]::OrdinalIgnoreCase)) {
@@ -230,7 +387,7 @@ for ($index = $nodes.Count - 1; $index -ge 0; $index--) {
 
 Close the elevated console. In the original non-elevated console, rerun the
 preflight command with the new copy as the candidate. Reverify the entire
-manifest and byte pins against the reviewed E1a receipt, then enroll the
+manifest and byte pins against the applicable reviewed receipt, then enroll the
 **new copy's exact path and held identity** in the independently reviewed
 private Docker enrollment. Keep that enrollment separate from the stock TEST
 enrollment and the output root. Use the enrollment field contract of the
@@ -270,6 +427,8 @@ qualifier host and the signer and signing key on the independent observer.
 
 ## Run and review
 
+Live qualifier execution and route drift are **unverified on real hardware**.
+
 1. Verify the exact executable and enrollment pins, and recheck the host,
    reserves, workspace and network policy from the owner's non-elevated
    console. Arrange the controlled owner-idle window and stop the arxd
@@ -278,7 +437,8 @@ qualifier host and the signer and signing key on the independent observer.
    after each window. A guest timeout by itself yields no denial verdict.
 2. Produce the same-boot TEST seal with the exact reviewed release used for
    Docker qualification. Use separate stock TEST enrollment and evidence.
-   Follow the reviewed [native TEST sequence](dev-host-setup.md#native-qualification-runbook).
+   For G3 follow the [staging run sheet](g3-staging-run-sheet.md). For M4
+   follow the [native TEST sequence](dev-host-setup.md#native-qualification-runbook).
    Exercise the same working public receivers. Retain independent counts
    and the original TEST seal for the later comparison. Recheck the
    Docker host pins and owner reserves after the stock run.
@@ -318,7 +478,9 @@ qualifier host and the signer and signing key on the independent observer.
    that transition. Restore the original enrolled topology before delivering
    the signed capture. The qualifier checks that the original watch retired,
    settles the fixture child, and arms a replacement watch on the original
-   topology before the restricted installer starts. The
+   topology before the restricted installer starts. Complete all regular
+   receiver rows, including their after controls, before introducing
+   drift. The
    installed boot must bind the exclusive IPv4 loopback listener to the
    held child, verify exact port and boot with a bounded HTTPS exchange pinned
    to the certificate and SNI supplied for that boot, complete the exact Compose v3 hello, and release
@@ -331,7 +493,11 @@ qualifier host and the signer and signing key on the independent observer.
 6. Review the Docker seal and scope before pinning them through the
    dedicated static selection for that same boot. Assemble the separate
    owner-private acceptance receipt from the original observations and
-   final Docker and TEST seal digests after both are sealed.
+   final Docker and TEST seal digests after both are sealed. For open mode,
+   use `open-receipt` above. In a new runtime-selection copy of the Docker
+   enrollment add `network_witness` with the independently reviewed
+   receipt's exact local `path`, byte `size` and lowercase `sha256`.
+   Preserve the collection enrollment and original dossier.
    [Network receipt and workload driver](static-vm-acceptance.md)
 
 Keep raw addresses, topology, receiver captures, private paths, account and
