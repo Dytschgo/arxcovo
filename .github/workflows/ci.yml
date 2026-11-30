@@ -74,6 +74,22 @@ jobs:
           python3 tools/ci/observe_dns.py
       - name: Check static acceptance observers with fake transports
         run: python -I -B -m unittest discover -s tools/acceptance -p 'test_static_witness.py'
+      - name: Locate OpenSSL for the Windows G3 observer tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $gitExecPath = git --exec-path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $gitRoot = Split-Path (Split-Path (Split-Path $gitExecPath))
+          $openssl = (Get-Item -LiteralPath (Join-Path $gitRoot 'usr/bin/openssl.exe') -ErrorAction Stop).FullName
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ARX_OBSERVER_OPENSSL=$openssl"
+      - name: Test the G3 observer receiver and mailbox relay
+        if: runner.os != 'macOS'
+        shell: pwsh
+        run: |
+          if ($IsLinux) { $env:ARX_OBSERVER_SOCKET_TEST = '1' }
+          python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test the M2 acceptance relay with synthetic clients
         if: runner.os == 'Windows'
         run: python -I -B -m unittest discover -s tools/acceptance/m2 -v
