@@ -817,7 +817,7 @@ fn production_opens_a_host_port_only_through_the_held_registry_check() {
             production_policy(mode, &policy, None),
             Err(EgressRefusal::HostPortUnheld)
         );
-        let held = Custody(Ok(()), Default::default());
+        let held = Custody(Ok(()), std::cell::RefCell::default());
         assert_eq!(production_policy(mode, &policy, Some(&held)), Ok(()));
         assert_eq!(*held.1.borrow(), [port]);
         for refusal in [
@@ -826,7 +826,7 @@ fn production_opens_a_host_port_only_through_the_held_registry_check() {
             EgressRefusal::HostPortLost,
             EgressRefusal::HostPortMismatch,
         ] {
-            let failed = Custody(Err(refusal), Default::default());
+            let failed = Custody(Err(refusal), std::cell::RefCell::default());
             assert_eq!(
                 production_policy(mode, &policy, Some(&failed)),
                 Err(refusal)
@@ -837,7 +837,7 @@ fn production_opens_a_host_port_only_through_the_held_registry_check() {
             EgressMode::Open => EgressMode::PublicOnly,
             EgressMode::PublicOnly => EgressMode::Open,
         };
-        let unused = Custody(Ok(()), Default::default());
+        let unused = Custody(Ok(()), std::cell::RefCell::default());
         assert_eq!(
             production_policy(other, &policy, Some(&unused)),
             Err(EgressRefusal::ModeUnqualified)
@@ -845,7 +845,10 @@ fn production_opens_a_host_port_only_through_the_held_registry_check() {
         assert!(unused.1.borrow().is_empty());
     }
     let open = PublicEgressPolicy::parse(fixtures::open_policy_text().as_bytes()).unwrap();
-    let refusing = Custody(Err(EgressRefusal::HostPortLost), Default::default());
+    let refusing = Custody(
+        Err(EgressRefusal::HostPortLost),
+        std::cell::RefCell::default(),
+    );
     assert_eq!(
         production_policy(EgressMode::Open, &open, Some(&refusing)),
         Ok(())

@@ -28,7 +28,7 @@ use std::{convert::Infallible, io, sync::Arc, time::Duration};
 /// Concurrent connections; further connections are closed on accept.
 pub(super) const CONNECTIONS: usize = 16;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const CONNECTION_TIMEOUT: Duration = Duration::from_mins(30);
 /// hyper's smallest read buffer, which also bounds the request head.
 pub(super) const MAX_HEAD: usize = 8 * 1024;
 const MAX_HEADERS: usize = 32;

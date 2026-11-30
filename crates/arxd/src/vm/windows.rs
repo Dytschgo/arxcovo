@@ -4204,6 +4204,9 @@ fn assert_admission_closed() {
 }
 
 #[cfg(test)]
+pub(super) use tests::fixture_junction;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4730,7 +4733,7 @@ mod tests {
     }
 
     /// Unprivileged directory junction made with FSCTL_SET_REPARSE_POINT.
-    fn fixture_junction(path: &str, target: &str) {
+    pub(in crate::vm) fn fixture_junction(path: &str, target: &str) {
         std::fs::create_dir(path).unwrap();
         set_junction(path, target, GENERIC_WRITE).unwrap();
     }

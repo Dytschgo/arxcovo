@@ -403,12 +403,9 @@ impl Serving {
     }
 
     async fn serve(self, port: u16, bound: &Bound) {
-        let listener = match exclusive_listener(port) {
-            Ok(listener) => listener,
-            Err(_) => {
-                let _ = bound.send(Err(EgressRefusal::HostPortForeign));
-                return;
-            }
+        let Ok(listener) = exclusive_listener(port) else {
+            let _ = bound.send(Err(EgressRefusal::HostPortForeign));
+            return;
         };
         let held = listener
             .local_addr()
@@ -429,14 +426,13 @@ impl Serving {
             tokio::select! {
                 biased;
                 () = self.stop.cancelled() => break,
-                _ = watch.tick() => match self.table.listeners() {
-                    Ok(rows) => {
+                _ = watch.tick() => {
+                    if let Ok(rows) = self.table.listeners() {
                         unreadable = 0;
                         if exclusive_owner(&rows, local.port(), std::process::id()).is_err() {
                             break;
                         }
-                    }
-                    Err(_) => {
+                    } else {
                         unreadable += 1;
                         if unreadable >= TABLE_RETRIES {
                             break;

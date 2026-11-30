@@ -1,6 +1,9 @@
-use super::store::{Limits, MANIFEST_MEDIA, StoreRefusal, repository_name};
+#[cfg(all(windows, target_arch = "x86_64"))]
+use super::store::repository_name;
+use super::store::{Limits, MANIFEST_MEDIA, StoreRefusal};
 use super::*;
 use std::{
+    fmt::Write as _,
     fs,
     io::{Read, Write},
     net::TcpStream,
@@ -442,7 +445,7 @@ fn wait_lost(registry: &HostRegistry) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn endpoint_serves_exactly_a_pull_by_digest() {
     let source = layout();
-    let fixture = scripted(&source, Duration::from_secs(60));
+    let fixture = scripted(&source, Duration::from_mins(1));
     let registry = &fixture.registry;
     let base = format!("http://127.0.0.1:{}", registry.port());
     let client = reqwest::Client::new();
@@ -535,7 +538,7 @@ async fn endpoint_refuses_every_push_and_write() {
         table.port,
         HeldImages::hold(store.path()).unwrap(),
         table.clone(),
-        Duration::from_secs(60),
+        Duration::from_mins(1),
     )
     .unwrap();
     let base = format!("http://127.0.0.1:{}", registry.port());
@@ -600,7 +603,7 @@ async fn endpoint_refuses_every_push_and_write() {
 #[test]
 fn endpoint_bounds_heads_and_connections() {
     let source = layout();
-    let fixture = scripted(&source, Duration::from_secs(60));
+    let fixture = scripted(&source, Duration::from_mins(1));
     let registry = &fixture.registry;
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, registry.port()));
     let host = format!("Host: 127.0.0.1:{}\r\n", registry.port());
@@ -623,10 +626,11 @@ fn endpoint_bounds_heads_and_connections() {
     );
     let refused = exchange(oversize.as_bytes());
     assert!(!refused.starts_with("HTTP/1.1 200"), "{refused}");
-    let many = (0..40).fold(format!("GET /v2/ HTTP/1.1\r\n{host}"), |mut head, i| {
-        head.push_str(&format!("X-{i}: 1\r\n"));
-        head
-    }) + "Connection: close\r\n\r\n";
+    let mut many = format!("GET /v2/ HTTP/1.1\r\n{host}");
+    for i in 0..40 {
+        write!(many, "X-{i}: 1\r\n").unwrap();
+    }
+    many.push_str("Connection: close\r\n\r\n");
     let refused = exchange(many.as_bytes());
     assert!(!refused.starts_with("HTTP/1.1 200"), "{refused}");
 
@@ -779,7 +783,7 @@ fn registry_check_fails_closed_and_loss_is_permanent() {
         );
     }
     // Dropping a live registry ends it.
-    let live = scripted(&source, Duration::from_secs(60));
+    let live = scripted(&source, Duration::from_mins(1));
     let lost = live.registry.lost();
     assert!(!lost.is_cancelled());
     drop(live);
@@ -896,13 +900,13 @@ fn raw(port: u16, request: &str) -> String {
 #[test]
 fn endpoint_answers_only_its_literal_authorities() {
     let source = layout();
-    let fixture = scripted(&source, Duration::from_secs(60));
+    let fixture = scripted(&source, Duration::from_mins(1));
     let port = fixture.registry.port();
     let manifest = format!("/v2/calm-life/manifests/{}", source.manifest);
     let request = |target: &str, hosts: &[String]| {
         let mut head = format!("GET {target} HTTP/1.1\r\n");
         for host in hosts {
-            head.push_str(&format!("Host: {host}\r\n"));
+            write!(head, "Host: {host}\r\n").unwrap();
         }
         head + "Connection: close\r\n\r\n"
     };
@@ -988,7 +992,7 @@ fn lost_registry_keeps_its_port_bound_until_every_lease_ends() {
         std::thread::sleep(Duration::from_millis(50));
     }
     // Without leases, the registry's own end releases the port.
-    let fixture = scripted(&source, Duration::from_secs(60));
+    let fixture = scripted(&source, Duration::from_mins(1));
     let port = fixture.registry.port();
     drop(fixture);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1045,13 +1049,13 @@ fn hold_enforces_the_shared_store_limits() {
 /// Creates an NTFS junction, which needs no privilege.
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn junction(link: &Path, target: &Path) {
-    let output = std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    let link = link.to_str().unwrap().replace('/', "\\");
+    let target = target.to_str().unwrap().replace('/', "\\");
+    crate::vm::windows::fixture_junction(&link, &target);
+    assert_eq!(
+        fs::canonicalize(&link).unwrap(),
+        fs::canonicalize(&target).unwrap()
+    );
 }
 
 /// Review finding 2: import never writes through a junction, whether it is
@@ -1066,6 +1070,16 @@ fn import_never_writes_through_a_link_or_junction() {
     };
     let store = tempfile::tempdir().unwrap();
     junction(&store.path().join("blobs"), outside.path());
+    {
+        // Exercise the handle check directly because inventory preflight
+        // also refuses this path before the import reaches its write step.
+        let root = crate::vm::public_egress::custody::directory(store.path()).unwrap();
+        assert_eq!(
+            super::import::store_directory(&root, "blobs").err(),
+            Some(StoreRefusal::Custody),
+            "the import destination handle must refuse the junction"
+        );
+    }
     assert_eq!(
         import_layout(store.path(), source.dir.path(), "calm", source.manifest),
         Err(StoreRefusal::Custody)
@@ -1108,6 +1122,15 @@ fn import_checks_the_shared_limits_before_writing() {
         manifest
     });
     let store = tempfile::tempdir().unwrap();
+    let import = |repository, image: &Layout, limits| {
+        import_with(
+            store.path(),
+            image.dir.path(),
+            repository,
+            image.manifest,
+            limits,
+        )
+    };
     let total = (first.manifest_bytes.len() + first.config.1.len() + first.layer.1.len()) as u64;
     let added = second.manifest_bytes.len() as u64;
     let limits = Limits {
@@ -1117,14 +1140,7 @@ fn import_checks_the_shared_limits_before_writing() {
         store_bytes: total,
         store_files: 4,
     };
-    import_with(
-        store.path(),
-        first.dir.path(),
-        "calm",
-        first.manifest,
-        limits,
-    )
-    .unwrap();
+    import("calm", &first, limits).unwrap();
     assert_eq!(
         HeldImages::hold_with(store.path(), limits)
             .unwrap()
@@ -1171,13 +1187,7 @@ fn import_checks_the_shared_limits_before_writing() {
         ),
     ] {
         assert_eq!(
-            import_with(
-                store.path(),
-                image.dir.path(),
-                repository,
-                image.manifest,
-                tight
-            ),
+            import(repository, image, tight),
             Err(StoreRefusal::Bounds),
             "{label}"
         );
@@ -1186,27 +1196,11 @@ fn import_checks_the_shared_limits_before_writing() {
     // A concurrent import is refused while another holds the lock.
     let root = crate::vm::public_egress::custody::directory(store.path()).unwrap();
     let lock = crate::vm::windows::qualification::open_exclusive(&root, "import.lock").unwrap();
-    assert_eq!(
-        import_with(
-            store.path(),
-            second.dir.path(),
-            "calm",
-            second.manifest,
-            roomy
-        ),
-        Err(StoreRefusal::Busy)
-    );
+    assert_eq!(import("calm", &second, roomy), Err(StoreRefusal::Busy));
     drop((lock, root));
     assert_eq!(tree(store.path()), before);
     // Within its limits the import succeeds, and the store still holds.
-    import_with(
-        store.path(),
-        second.dir.path(),
-        "calm",
-        second.manifest,
-        roomy,
-    )
-    .unwrap();
+    import("calm", &second, roomy).unwrap();
     assert_eq!(
         HeldImages::hold_with(store.path(), roomy).unwrap().images(),
         2
@@ -1230,13 +1224,13 @@ fn an_unconfirmed_stop_retains_the_registry_port() {
         }
     };
     for disposition in [StopDisposition::CleanRelease, StopDisposition::DirtyRelease] {
-        let fixture = scripted(&source, Duration::from_secs(60));
+        let fixture = scripted(&source, Duration::from_mins(1));
         let port = fixture.registry.port();
         fixture.registry.lease(port).unwrap().settle(disposition);
         drop(fixture);
         released(port);
     }
-    let fixture = scripted(&source, Duration::from_secs(60));
+    let fixture = scripted(&source, Duration::from_mins(1));
     let port = fixture.registry.port();
     fixture
         .registry
@@ -1246,7 +1240,7 @@ fn an_unconfirmed_stop_retains_the_registry_port() {
     drop(fixture);
     std::thread::sleep(Duration::from_millis(300));
     assert!(bound(port), "an unconfirmed stop released the port");
-    let fixture = scripted(&source, Duration::from_secs(60));
+    let fixture = scripted(&source, Duration::from_mins(1));
     let port = fixture.registry.port();
     drop(fixture.registry.lease(port).unwrap());
     drop(fixture);

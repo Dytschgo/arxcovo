@@ -155,7 +155,7 @@ fn not_reparse(file: File, directory: bool) -> Result<File, StoreRefusal> {
 }
 
 /// Opens, or creates when absent, one real store directory under `parent`.
-fn store_directory(parent: &File, name: &str) -> Result<File, StoreRefusal> {
+pub(super) fn store_directory(parent: &File, name: &str) -> Result<File, StoreRefusal> {
     not_reparse(hold_or_create_publish_directory(parent, name)?, true)
 }
 

@@ -49,12 +49,14 @@ impl SelectedStatic {
     /// Without a configured store, or when the store or the exclusive bind
     /// is refused, no registry is held and every host-port boot is refused
     /// (`HostPortUnheld`). Lanes without a host port are unaffected.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     fn hold_registry(
         custody: &crate::config::VmCustody,
         dossiers: &mut [crate::vm::qualification::StaticDossier],
     ) {
         use crate::vm::host_registry::{HeldImages, HostRegistry};
-        let Some(port) = dossiers.iter().find_map(|lane| lane.host_port()) else {
+        use crate::vm::qualification::StaticDossier;
+        let Some(port) = dossiers.iter().find_map(StaticDossier::host_port) else {
             return;
         };
         let Ok(Some(store)) = custody.static_registry_store() else {

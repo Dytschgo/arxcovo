@@ -1221,8 +1221,8 @@ impl StaticMachine<'_> {
             boot: StaticBoot {
                 core,
                 qmp,
-                pid,
                 port,
+                pid,
                 registry,
             },
             pipe,

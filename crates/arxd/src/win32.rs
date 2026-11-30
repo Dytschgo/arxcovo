@@ -333,8 +333,9 @@ pub(crate) fn tcp_listener_table(family: u32, row_words: usize) -> io::Result<Ve
     let refused = || io::Error::new(io::ErrorKind::InvalidData, "listener table unavailable");
     let mut bytes = 0;
     // Call once for the size and refuse table churn, oversize or short reads.
-    let sizing =
-        unsafe { GetExtendedTcpTable(null_mut(), &mut bytes, 0, family, OWNER_PID_LISTENER, 0) };
+    let sizing = unsafe {
+        GetExtendedTcpTable(null_mut(), &raw mut bytes, 0, family, OWNER_PID_LISTENER, 0)
+    };
     if sizing != ERROR_INSUFFICIENT_BUFFER || !(4..=1024 * 1024).contains(&bytes) {
         return Err(refused());
     }
@@ -343,7 +344,7 @@ pub(crate) fn tcp_listener_table(family: u32, row_words: usize) -> io::Result<Ve
     let result = unsafe {
         GetExtendedTcpTable(
             data.as_mut_ptr().cast(),
-            &mut bytes,
+            &raw mut bytes,
             0,
             family,
             OWNER_PID_LISTENER,
