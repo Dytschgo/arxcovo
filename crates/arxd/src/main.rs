@@ -12,6 +12,9 @@ fn main() {
     {
         std::process::exit(arxd::vm::backup_verify_restore_cli(&args[1..]));
     }
+    if args.first().is_some_and(|arg| arg == "registry-import") {
+        std::process::exit(arxd::vm::registry_import_cli(&args[1..]));
+    }
     if args.first().is_some_and(|arg| arg == "owner-worker") {
         std::process::exit(arxd::service::owner_worker_entry(&args));
     }

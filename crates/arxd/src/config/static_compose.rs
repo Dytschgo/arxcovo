@@ -20,6 +20,10 @@ pub(super) struct StaticComposeProfile {
     pub(super) backup: Option<StaticComposeBackup>,
     #[serde(default, deserialize_with = "present")]
     pub(super) private_routes: Option<crate::vm::compose::PrivateRoutes>,
+    /// ADR 0087 PR 4a: the host registry's held content store, an enrolled
+    /// owner-private root like the backup root.
+    #[serde(default, deserialize_with = "present")]
+    registry: Option<StaticComposeRegistry>,
     /// ADR 0087: each owner static VM's egress, by VM ID. Unlisted Compose
     /// VMs are open and unlisted Web VMs keep the restricted network.
     #[serde(default)]
@@ -34,6 +38,13 @@ struct StaticComposeSelection {
     expected_dossier_root: ExpectedVmStore,
     seal_sha256: String,
     scope: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StaticComposeRegistry {
+    root: String,
+    expected_root: ExpectedVmStore,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +95,14 @@ impl StaticComposeProfile {
             backup.expected_root.identity()?;
             crate::vm::compose_backup::validate_targets(&backup.targets)?;
         }
+        if let Some(registry) = &self.registry {
+            let root = path(&registry.root)?;
+            anyhow::ensure!(
+                paths.iter().all(|other| !root.overlaps(other)),
+                "static Compose path overlap"
+            );
+            registry.expected_root.identity()?;
+        }
         Ok(())
     }
 }
@@ -91,6 +110,7 @@ impl StaticComposeProfile {
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) struct StaticComposeCustody {
     pub(super) backup: Option<ComposeRoot>,
+    pub(super) registry: Option<ComposeRoot>,
     dossiers: Vec<ComposeRoot>,
     pub(super) qualifications: Vec<crate::vm::qualification::PreparedStaticDossier>,
 }
@@ -122,6 +142,11 @@ impl StaticComposeCustody {
                 .as_ref()
                 .map(|backup| hold(&backup.root, &backup.expected_root))
                 .transpose()?;
+            let registry = profile
+                .registry
+                .as_ref()
+                .map(|registry| hold(&registry.root, &registry.expected_root))
+                .transpose()?;
             let dossiers = profile
                 .selections()
                 .map(|selected| hold(&selected.dossier, &selected.expected_dossier_root))
@@ -131,6 +156,7 @@ impl StaticComposeCustody {
                 secret
                     .into_iter()
                     .chain(&backup)
+                    .chain(&registry)
                     .chain(&dossiers)
                     .map(|root| (root.configured.as_path(), &root.pin)),
             );
@@ -170,6 +196,7 @@ impl StaticComposeCustody {
             }
             Ok(Self {
                 backup,
+                registry,
                 dossiers,
                 qualifications,
             })
@@ -178,7 +205,12 @@ impl StaticComposeCustody {
     }
 
     pub(super) fn verify(&self) -> Result<()> {
-        for root in self.backup.iter().chain(&self.dossiers) {
+        for root in self
+            .backup
+            .iter()
+            .chain(&self.registry)
+            .chain(&self.dossiers)
+        {
             root.pin.verify_static_root(&root.configured)?;
         }
         for qualification in &self.qualifications {
@@ -241,5 +273,24 @@ fn second_mode_requires_distinct_pinned_dossier_and_enrollment() {
     assert!(!valid(profile.clone()));
     profile["additional_selection"] = entry("open");
     profile["additional_selection"]["enrollment"] = serde_json::json!("D:/qual/public/extra.json");
+    assert!(!valid(profile.clone()));
+    // ADR 0087 PR 4a: the registry store is an enrolled root of its own.
+    profile["additional_selection"] = entry("open");
+    let registry = |root: &str| {
+        serde_json::json!({
+            "root": root,
+            "expected_root": entry("store")["expected_dossier_root"].clone(),
+        })
+    };
+    profile["registry"] = registry("D:/registry");
+    assert!(valid(profile.clone()));
+    for refused in ["D:/", "D:/qual/open/store", "relative"] {
+        profile["registry"] = registry(refused);
+        assert!(!valid(profile.clone()), "{refused}");
+    }
+    profile["registry"] = serde_json::Value::Null;
+    assert!(!valid(profile.clone()));
+    profile["registry"] = registry("D:/registry");
+    profile["registry"]["extra"] = serde_json::json!(true);
     assert!(!valid(profile));
 }

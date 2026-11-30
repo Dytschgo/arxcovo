@@ -405,6 +405,7 @@ fn admission_binds_the_held_objects_to_the_exact_plan_inputs() {
         route: Some(&route),
         executable: Some(&executable),
         bound: Some(EgressMode::PublicOnly),
+        registry: None,
     };
     assert_eq!(
         admit_against(&plan, evidence, &reviewed).map(QualifiedEgressBinary::pin),
@@ -703,6 +704,7 @@ fn admission_binds_the_vm_mode_the_build_version_and_the_host_port_gate() {
             route: Some(&route),
             executable: Some(&executable),
             bound,
+            registry: None,
         };
         let (checked, reviewed) = fixtures::admit_static_web(evidence, build);
         assert_eq!(checked.map(QualifiedEgressBinary::pin), expected, "{label}");
@@ -764,14 +766,14 @@ fn each_static_vm_binds_its_own_egress_selection() {
         Ok(Policy(mode)) => mode,
         other => panic!("{other:?}"),
     };
-    assert_eq!(production_policy(bound(locked_vm), &v1), Ok(()));
+    assert_eq!(production_policy(bound(locked_vm), &v1, None), Ok(()));
     assert_eq!(
-        production_policy(bound(open_vm), &v1),
+        production_policy(bound(open_vm), &v1, None),
         Err(EgressRefusal::ModeUnqualified)
     );
-    assert_eq!(production_policy(bound(open_vm), &open), Ok(()));
+    assert_eq!(production_policy(bound(open_vm), &open, None), Ok(()));
     assert_eq!(
-        production_policy(bound(locked_vm), &open),
+        production_policy(bound(locked_vm), &open, None),
         Err(EgressRefusal::ModeUnqualified)
     );
 
@@ -787,21 +789,71 @@ fn each_static_vm_binds_its_own_egress_selection() {
     );
 }
 
-/// ADR 0087 production gate: host-port access stays closed until arxd
-/// verifies and holds the registry listener (PR 4), in either mode.
+/// A scripted registry check: the refusal it returns for every port, and
+/// the ports it was asked about.
+struct Custody(Result<(), EgressRefusal>, std::cell::RefCell<Vec<u16>>);
+
+impl HostPortCustody for Custody {
+    fn verify(&self, port: u16) -> Result<(), EgressRefusal> {
+        self.1.borrow_mut().push(port);
+        self.0
+    }
+}
+
+/// ADR 0087 production gate (PR 4a): a host-port policy boots, in either
+/// mode, only while the held registry passes its listener-ownership check
+/// on exactly the policy's port. Without a registry, and on every failed
+/// check, it stays closed with the registry's own refusal. A policy without
+/// a host port never consults the registry.
 #[test]
-fn production_refuses_every_host_port_policy_until_the_listener_is_held() {
+fn production_opens_a_host_port_only_through_the_held_registry_check() {
     for (body, mode) in [
         (fixtures::open_port_policy_text(), EgressMode::Open),
         (fixtures::locked_policy_text(), EgressMode::PublicOnly),
     ] {
         let policy = PublicEgressPolicy::parse(body.as_bytes()).unwrap();
-        assert!(policy.host_port().is_some());
+        let port = policy.host_port().unwrap();
         assert_eq!(
-            production_policy(mode, &policy),
+            production_policy(mode, &policy, None),
             Err(EgressRefusal::HostPortUnheld)
         );
+        let held = Custody(Ok(()), std::cell::RefCell::default());
+        assert_eq!(production_policy(mode, &policy, Some(&held)), Ok(()));
+        assert_eq!(*held.1.borrow(), [port]);
+        for refusal in [
+            EgressRefusal::HostPortUnheld,
+            EgressRefusal::HostPortForeign,
+            EgressRefusal::HostPortLost,
+            EgressRefusal::HostPortMismatch,
+        ] {
+            let failed = Custody(Err(refusal), std::cell::RefCell::default());
+            assert_eq!(
+                production_policy(mode, &policy, Some(&failed)),
+                Err(refusal)
+            );
+        }
+        // The mode binding is checked before the registry.
+        let other = match mode {
+            EgressMode::Open => EgressMode::PublicOnly,
+            EgressMode::PublicOnly => EgressMode::Open,
+        };
+        let unused = Custody(Ok(()), std::cell::RefCell::default());
+        assert_eq!(
+            production_policy(other, &policy, Some(&unused)),
+            Err(EgressRefusal::ModeUnqualified)
+        );
+        assert!(unused.1.borrow().is_empty());
     }
+    let open = PublicEgressPolicy::parse(fixtures::open_policy_text().as_bytes()).unwrap();
+    let refusing = Custody(
+        Err(EgressRefusal::HostPortLost),
+        std::cell::RefCell::default(),
+    );
+    assert_eq!(
+        production_policy(EgressMode::Open, &open, Some(&refusing)),
+        Ok(())
+    );
+    assert!(refusing.1.borrow().is_empty());
 }
 
 /// ADR 0087 PR 3: release validation follows the held policy's host port and
@@ -834,14 +886,14 @@ fn guest_registry_pull_leaves_public_only_and_restricted_unchanged() {
 
     let v1 = PublicEgressPolicy::parse(fixtures::policy_text().as_bytes()).unwrap();
     assert_eq!((v1.mode(), v1.host_port()), (EgressMode::PublicOnly, None));
-    assert_eq!(production_policy(EgressMode::PublicOnly, &v1), Ok(()));
+    assert_eq!(production_policy(EgressMode::PublicOnly, &v1, None), Ok(()));
     // A restricted Web VM holds no policy, so it enrolls no host port either.
     for held in [v1.host_port(), None] {
         assert_eq!(admit(&alias, held), Err(RegistryRefusal::HostPort));
         assert_eq!(admit(&public, held), Ok(()));
     }
     // An enrolled port admits the image, but production still refuses the
-    // policy in both modes until PR 4 holds the listener.
+    // policy in both modes without a held registry.
     for (body, mode) in [
         (fixtures::open_port_policy_text(), EgressMode::Open),
         (fixtures::locked_policy_text(), EgressMode::PublicOnly),
@@ -849,7 +901,7 @@ fn guest_registry_pull_leaves_public_only_and_restricted_unchanged() {
         let policy = PublicEgressPolicy::parse(body.as_bytes()).unwrap();
         assert_eq!(admit(&alias, policy.host_port()), Ok(()));
         assert_eq!(
-            production_policy(mode, &policy),
+            production_policy(mode, &policy, None),
             Err(EgressRefusal::HostPortUnheld)
         );
     }
