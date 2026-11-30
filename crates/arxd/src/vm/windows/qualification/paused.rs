@@ -483,7 +483,7 @@ struct Live {
     active_cpus: u32,
     effective_cpus: u32,
     available_ram_bytes: u64,
-    ram_policy: ram_policy::TestRamPolicy,
+    ram_policy: ram_policy::RamPolicy,
     /// Verified actual WHPX capability, independent of the QMP exchange.
     whpx: bool,
     limits: Limits,

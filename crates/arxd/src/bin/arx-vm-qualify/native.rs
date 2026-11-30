@@ -866,8 +866,8 @@ impl DiagnosticSink for BaselineSink<'_> {
 }
 
 pub(crate) fn run(enrollment: &str, evidence: &str, mode: Mode) -> Result<Outcome, RunError> {
-    if mode == Mode::Docker {
-        return qualification::qualify_docker(enrollment, evidence).map(|complete| {
+    if let Mode::Docker(pin) = mode {
+        return qualification::qualify_docker(enrollment, evidence, pin).map(|complete| {
             if complete {
                 Outcome::Complete
             } else {
@@ -892,7 +892,7 @@ pub(crate) fn run(enrollment: &str, evidence: &str, mode: Mode) -> Result<Outcom
         Mode::Baseline => qualification::preflight(enrollment, evidence),
         Mode::Paused => qualification::preflight_paused(enrollment, evidence),
         Mode::Test(pin) => qualification::preflight_full_test(enrollment, evidence, pin),
-        Mode::Docker => unreachable!("Docker uses its own qualifier"),
+        Mode::Docker(_) => unreachable!("Docker uses its own qualifier"),
     }
     .map_err(RunError::Native)?;
     let cancel = Shutdown::default();

@@ -1,0 +1,15 @@
+{
+  "cases": [
+    {"name":"before start","valid_from":1796083200,"valid_until":1796688000,"now":1796083199,"well_formed":true,"accept":false},
+    {"name":"at start","valid_from":1796083200,"valid_until":1796688000,"now":1796083200,"well_formed":true,"accept":true},
+    {"name":"inside next day","valid_from":1796083200,"valid_until":1796688000,"now":1796169600,"well_formed":true,"accept":true},
+    {"name":"last second","valid_from":1796083200,"valid_until":1796688000,"now":1796687999,"well_formed":true,"accept":true},
+    {"name":"at expiry","valid_from":1796083200,"valid_until":1796688000,"now":1796688000,"well_formed":true,"accept":false},
+    {"name":"after expiry","valid_from":1796083200,"valid_until":1796688000,"now":1796688001,"well_formed":true,"accept":false},
+    {"name":"over seven days","valid_from":1796083200,"valid_until":1796688001,"now":1796169600,"well_formed":false,"accept":false},
+    {"name":"empty window","valid_from":1796083200,"valid_until":1796083200,"now":1796083200,"well_formed":false,"accept":false},
+    {"name":"inverted window","valid_from":1796083200,"valid_until":1796083199,"now":1796083200,"well_formed":false,"accept":false},
+    {"name":"invalid clock epoch","valid_from":0,"valid_until":604800,"now":1,"well_formed":false,"accept":false},
+    {"name":"timestamp beyond year 9999","valid_from":253402300798,"valid_until":253402300800,"now":253402300799,"well_formed":false,"accept":false}
+  ]
+}

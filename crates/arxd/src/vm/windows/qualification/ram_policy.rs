@@ -1,33 +1,57 @@
 use super::{
     AggregateBackingCap, CollectMode, ExecutionProfile, FileIdentity, GIB, NativeRefusal,
-    RAM_RESERVE, ReleaseEnrollment, ReleaseImage, WitnessEnrollment, host_resources,
+    RAM_RESERVE, ReleaseEnrollment, ReleaseImage, WitnessEnrollment, boot, host_resources,
     hypervisor_present, launch, measured_host_memory, test,
 };
-use crate::vm::qualification_record::digest;
-use serde::{Deserialize, Serialize};
+use crate::vm::qualification_record::{Hash, MAX_VALIDITY, digest};
+use serde::{Deserialize, Serialize, de};
 
-const DECISION_DATE: &str = "2026-11-30";
-const DECISION_REASON: &str = "owner-approved-16-gib-reserve";
-const DEFAULT_TEST_FLOOR: u64 = RAM_RESERVE + 7 * GIB;
+const WAIVER_REASON: &str = "owner-approved-16-gib-reserve";
+const DEFAULT_FLOOR: u64 = RAM_RESERVE + 7 * GIB;
 const FREE_COMMIT_FLOOR: u64 = 10 * GIB;
+// Common range for UTC Unix seconds in Rust and PowerShell's DateTimeOffset.
+const MAX_UTC: u64 = 253_402_300_799;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum TestRamPolicy {
-    #[default]
-    Standard,
-    OwnerWaiver,
-}
+pub(super) struct RamPolicy(Option<OwnerWaiver>);
 
-impl TestRamPolicy {
+impl RamPolicy {
+    pub(super) fn is_waived(self) -> bool {
+        self.0.is_some()
+    }
+
     pub(super) fn apply_waiver(self, default: u64) -> u64 {
-        match self {
-            Self::Standard => default,
-            Self::OwnerWaiver => RAM_RESERVE,
+        if self.is_waived() {
+            RAM_RESERVE
+        } else {
+            default
         }
     }
 
+    pub(super) fn validate_current(self, now: u64) -> Result<(), NativeRefusal> {
+        if let Some(waiver) = self.0
+            && !(waiver.valid_from..waiver.valid_until).contains(&now)
+        {
+            return Err(NativeRefusal::QualificationMissing);
+        }
+        Ok(())
+    }
+
+    pub(super) fn for_collection(
+        waiver: Option<OwnerWaiver>,
+        pinned: bool,
+        now: u64,
+    ) -> Result<Self, NativeRefusal> {
+        let policy = Self(waiver);
+        if policy.is_waived() && !pinned {
+            return Err(NativeRefusal::QualificationMissing);
+        }
+        policy.validate_current(now)?;
+        Ok(policy)
+    }
+
     fn check_ram(self, cpus: u32, free_ram: u64) -> Result<(), NativeRefusal> {
-        if cpus < 2 || free_ram < self.apply_waiver(DEFAULT_TEST_FLOOR) {
+        if cpus < 2 || free_ram < self.apply_waiver(DEFAULT_FLOOR) {
             return Err(NativeRefusal::ReservesUnverified);
         }
         Ok(())
@@ -38,10 +62,12 @@ impl TestRamPolicy {
         cpus: u32,
         free_ram: u64,
         free_commit: u64,
+        now: u64,
     ) -> Result<(), NativeRefusal> {
+        self.validate_current(now)?;
         self.check_ram(cpus, free_ram)?;
         // A direct pinned invocation also honors the wrapper's admission commit floor.
-        if self == Self::OwnerWaiver && free_commit < FREE_COMMIT_FLOOR {
+        if self.is_waived() && free_commit < FREE_COMMIT_FLOOR {
             return Err(NativeRefusal::ReservesUnverified);
         }
         Ok(())
@@ -51,12 +77,18 @@ impl TestRamPolicy {
         let reason = NativeRefusal::ReservesUnverified;
         let (cpus, memory) = measured_host_memory().map_err(|_| reason)?;
         // Windows reports the smaller of system-wide and process commit headroom.
-        self.check_preflight(cpus, memory.ullAvailPhys, memory.ullAvailPageFile)?;
+        self.check_preflight(
+            cpus,
+            memory.ullAvailPhys,
+            memory.ullAvailPageFile,
+            boot::now().utc,
+        )?;
         Ok((cpus, memory.ullAvailPhys))
     }
 
     pub(super) fn check_live(self) -> Result<(), NativeRefusal> {
         let (cpus, ram) = host_resources()?;
+        self.validate_current(boot::now().utc)?;
         self.check_ram(cpus, ram)?;
         hypervisor_present()?
             .then_some(())
@@ -65,43 +97,88 @@ impl TestRamPolicy {
 
     pub(super) fn claim_json(self) -> Result<Vec<u8>, serde_json::Error> {
         #[derive(Serialize)]
+        struct WaiverReceipt {
+            reason: &'static str,
+            free_ram_floor_bytes: u64,
+            #[serde(flatten)]
+            window: OwnerWaiver,
+        }
+
+        #[derive(Serialize)]
         struct Receipt {
             claim: &'static str,
             free_ram_floor_bytes: u64,
-            owner_waiver: Option<OwnerWaiver>,
+            owner_waiver: Option<WaiverReceipt>,
         }
 
         serde_json::to_vec(&Receipt {
             claim: "arx-vm-qualify",
-            free_ram_floor_bytes: self.apply_waiver(DEFAULT_TEST_FLOOR),
-            owner_waiver: (self == Self::OwnerWaiver).then(|| OwnerWaiver {
-                date: DECISION_DATE.to_owned(),
-                reason: DECISION_REASON.to_owned(),
+            free_ram_floor_bytes: self.apply_waiver(DEFAULT_FLOOR),
+            owner_waiver: self.0.map(|window| WaiverReceipt {
+                reason: WAIVER_REASON,
                 free_ram_floor_bytes: RAM_RESERVE,
+                window,
             }),
         })
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct OwnerWaiver {
-    date: String,
-    reason: String,
-    free_ram_floor_bytes: u64,
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub(super) struct OwnerWaiver {
+    valid_from: u64,
+    valid_until: u64,
 }
 
-fn read_waiver<'de, D: serde::Deserializer<'de>>(
+pub(super) fn read_waiver<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<OwnerWaiver>, D::Error> {
-    let waiver = OwnerWaiver::deserialize(deserializer)?;
-    if waiver.date != DECISION_DATE
-        || waiver.reason != DECISION_REASON
-        || waiver.free_ram_floor_bytes != RAM_RESERVE
-    {
-        return Err(serde::de::Error::custom("invalid owner RAM waiver"));
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawWaiver {
+        reason: String,
+        free_ram_floor_bytes: u64,
+        valid_from: u64,
+        valid_until: u64,
     }
-    Ok(Some(waiver))
+
+    struct Object;
+    impl<'de> de::Visitor<'de> for Object {
+        type Value = RawWaiver;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an owner RAM waiver object")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<RawWaiver, M::Error> {
+            RawWaiver::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    let RawWaiver {
+        reason,
+        free_ram_floor_bytes,
+        valid_from,
+        valid_until,
+    } = deserializer.deserialize_map(Object)?;
+    if reason != WAIVER_REASON
+        || free_ram_floor_bytes != RAM_RESERVE
+        || valid_from == 0
+        || valid_until <= valid_from
+        || valid_until > MAX_UTC
+        || valid_until - valid_from > MAX_VALIDITY
+    {
+        return Err(de::Error::custom("invalid owner RAM waiver"));
+    }
+    Ok(Some(OwnerWaiver {
+        valid_from,
+        valid_until,
+    }))
+}
+
+pub(super) fn verify_pin(bytes: &[u8], pin: Option<Hash>) -> Result<(), NativeRefusal> {
+    if pin.is_some_and(|pin| digest(bytes) != pin) {
+        return Err(NativeRefusal::QualificationMissing);
+    }
+    Ok(())
 }
 
 /// Parse the same held bytes matched to the wrapper's enrollment pin. Review
@@ -110,18 +187,20 @@ pub(super) fn read_enrollment(
     bytes: &[u8],
     full_test: bool,
     mode: CollectMode<'_>,
-) -> Result<(Enrollment, TestRamPolicy), NativeRefusal> {
+    now: u64,
+) -> Result<(Enrollment, RamPolicy), NativeRefusal> {
     let reason = NativeRefusal::QualificationMissing;
-    if let CollectMode::Qualifier(Some(pin)) = mode
-        && (!full_test || digest(bytes) != pin)
-    {
-        return Err(reason);
-    }
+    let pin = match mode {
+        CollectMode::Qualifier(pin) if full_test || pin.is_none() => pin,
+        CollectMode::Qualifier(_) => return Err(reason),
+        _ => None,
+    };
+    verify_pin(bytes, pin)?;
     let enrollment: Enrollment = serde_json::from_slice(bytes).map_err(|_| reason)?;
-    let policy = match (enrollment.owner_waiver.is_some(), mode) {
-        (true, CollectMode::Qualifier(Some(_))) => TestRamPolicy::OwnerWaiver,
-        (true, CollectMode::Qualifier(None)) => return Err(reason),
-        _ => TestRamPolicy::Standard,
+    let policy = if mode.is_qualifier() {
+        RamPolicy::for_collection(enrollment.owner_waiver, pin.is_some(), now)?
+    } else {
+        RamPolicy::default()
     };
     Ok((enrollment, policy))
 }
@@ -170,4 +249,4 @@ impl VolumePin {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

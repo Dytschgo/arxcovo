@@ -8,6 +8,8 @@ $G3Floor = 50GB
 $G3OwnerRamReserve = 16GB
 $G3DefaultFreeRamFloor = 24GB
 $G3OwnerWaiverReason = 'owner-approved-16-gib-reserve'
+$G3WaiverMaxSeconds = 7 * 24 * 60 * 60
+$G3WaiverMaxUtc = 253402300799L
 $G3EvidenceNamePattern = '\Afull-test-[0-9]{8}-[0-9]{6}Z-[0-9a-f]{8}\z'
 
 function Get-G3Sha256([byte[]]$Bytes) {
@@ -61,6 +63,29 @@ function Get-G3Root([string]$Attempt) {
     'D:\ArxcovoData\g3\' + $Attempt
 }
 
+function Assert-G3WaiverShape($Waiver) {
+    Assert-G3Keys $Waiver @('reason','free_ram_floor_bytes','valid_from','valid_until')
+    if ($Waiver.reason -isnot [string] -or $Waiver.reason -cne $G3OwnerWaiverReason -or
+        $Waiver.free_ram_floor_bytes -isnot [long] -or $Waiver.free_ram_floor_bytes -ne $G3OwnerRamReserve -or
+        $Waiver.valid_from -isnot [long] -or $Waiver.valid_until -isnot [long] -or
+        $Waiver.valid_from -le 0 -or $Waiver.valid_until -le $Waiver.valid_from -or
+        $Waiver.valid_until -gt $G3WaiverMaxUtc -or
+        ($Waiver.valid_until - $Waiver.valid_from) -gt $G3WaiverMaxSeconds) {
+        throw 'ERR_G3_OWNER_WAIVER'
+    }
+}
+
+function Get-G3UtcSeconds { [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+
+function Assert-G3WaiverCurrent($Waiver) {
+    if ($null -ne $Waiver) {
+        $now = Get-G3UtcSeconds
+        if ($now -lt $Waiver.valid_from -or $now -ge $Waiver.valid_until) {
+            throw 'ERR_G3_OWNER_WAIVER_WINDOW'
+        }
+    }
+}
+
 function ConvertTo-G3Layout([byte[]]$Bytes, [string]$Attempt, [string]$Hash) {
     if ((Get-G3Sha256 $Bytes) -cne $Hash) { throw 'ERR_G3_LAYOUT_HASH' }
     $j = ConvertFrom-G3Json $Bytes
@@ -78,16 +103,8 @@ function ConvertTo-G3Layout([byte[]]$Bytes, [string]$Attempt, [string]$Hash) {
     $ownerWaiver = $null
     $freeRamFloor = $G3DefaultFreeRamFloor
     if ($hasOwnerWaiver) {
-        $waiver = $j.owner_waiver
-        Assert-G3Keys $waiver @('date','reason','free_ram_floor_bytes')
-        $date = [DateOnly]::MinValue
-        if ($waiver.date -isnot [string] -or -not [DateOnly]::TryParseExact($waiver.date,'yyyy-MM-dd',
-                [Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$date) -or
-            $waiver.reason -isnot [string] -or $waiver.reason -cne $G3OwnerWaiverReason -or
-            $waiver.free_ram_floor_bytes -isnot [long] -or $waiver.free_ram_floor_bytes -ne $G3OwnerRamReserve) {
-            throw 'ERR_G3_OWNER_WAIVER'
-        }
-        $ownerWaiver = $waiver
+        Assert-G3WaiverShape $j.owner_waiver
+        $ownerWaiver = $j.owner_waiver
         $freeRamFloor = $G3OwnerRamReserve
     }
     $adapter = [guid]::Empty
@@ -160,6 +177,7 @@ function Get-G3Reserves($Layout, [long]$ExternalBytes = $Layout.ExternalBytes, [
 }
 
 function Assert-G3Reserves($Sample, $Layout, [long]$ExternalBytes = $Layout.ExternalBytes) {
+    Assert-G3WaiverCurrent $Layout.OwnerWaiver
     if ($Sample.c_free_bytes -le 20000000000L -or $Sample.d_free_bytes -lt ($G3Floor + $ExternalBytes) -or
         $Sample.free_ram_bytes -lt $Layout.FreeRamFloorBytes -or $Sample.free_commit_bytes -lt 10GB -or
         $Sample.logical_cpus -lt 4 -or $Sample.owner_cpu_reserve -lt [Math]::Ceiling($Sample.logical_cpus / 2.0)) {

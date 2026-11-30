@@ -441,7 +441,7 @@ struct Held {
     _capacity: Option<(OwnedHandle, capacity::HeldDevice)>,
     paused: bool,
     full_test: bool,
-    test_ram_policy: ram_policy::TestRamPolicy,
+    test_ram_policy: ram_policy::RamPolicy,
 }
 
 impl Baseline {
@@ -837,6 +837,7 @@ pub fn preflight_paused(enrollment: &str, evidence: &str) -> Result<Baseline, Na
 pub fn qualify_docker(
     enrollment: &str,
     evidence: &str,
+    pin: Option<[u8; 32]>,
 ) -> Result<bool, crate::vm::qualification_record::RunError> {
     require_unimpersonated().map_err(|_| NativeRefusal::IdentityUnverified)?;
     std::thread::scope(|scope| {
@@ -854,7 +855,7 @@ pub fn qualify_docker(
                     let _ = tokio::signal::ctrl_c().await;
                     signal.cancel();
                 });
-                docker_trial::qualify(enrollment, evidence, &runtime, &cancel)
+                docker_trial::qualify(enrollment, evidence, pin, &runtime, &cancel)
                     .map(|outcome| outcome == docker_trial::Outcome::Complete)
             })
             .map_err(|_| NativeRefusal::JobUnverified)?
@@ -950,7 +951,7 @@ fn collect_preflight<E>(
         PSID,
         &[&str],
         crate::vm::qualification_record::BootAnchor,
-        Option<ram_policy::TestRamPolicy>,
+        Option<ram_policy::RamPolicy>,
     ) -> Result<E, NativeRefusal>,
 ) -> Result<(Preflight, Instant, Held, E), NativeRefusal> {
     let origin_boot_ms = boot::uptime();
@@ -966,7 +967,8 @@ fn collect_preflight<E>(
     }
     let bytes = read_bounded(&source.leaf, MAX_ENROLLMENT_BYTES)
         .map_err(|_| NativeRefusal::QualificationMissing)?;
-    let (enrollment, test_ram_policy) = ram_policy::read_enrollment(&bytes, full_test, mode)?;
+    let (enrollment, test_ram_policy) =
+        ram_policy::read_enrollment(&bytes, full_test, mode, boot::now().utc)?;
     let aggregate_backing_cap_bytes = enrollment.aggregate_backing_cap_bytes;
     if !full_test && !aggregate_backing_cap_bytes.is_default() {
         return Err(NativeRefusal::QualificationMissing);

@@ -229,6 +229,7 @@ pub(super) struct EvidenceDir {
     scope: [u8; 32],
     run: [u8; 16],
     boot: records::BootAnchor,
+    ram_policy: ram_policy::RamPolicy,
     aggregate_backing_cap_bytes: AggregateBackingCap,
     closed: Cell<bool>,
 }
@@ -502,6 +503,13 @@ impl EvidenceDir {
         };
         let mut check = |refresh| {
             let fresh = check(&seal, refresh)?;
+            let now = match &fresh {
+                Publication::Test(sample) => sample.now.utc,
+                Publication::Docker(sample) => sample.now.utc,
+            };
+            self.ram_policy
+                .validate_current(now)
+                .map_err(|_| SinkError::Invalid)?;
             if cancel.is_cancelled() {
                 return Err(SinkError::Invalid);
             }

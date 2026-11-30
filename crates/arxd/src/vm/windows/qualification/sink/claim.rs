@@ -1,9 +1,10 @@
 use super::{
-    AggregateBackingCap, CLAIM, CLAIM_BYTES, Cell, EvidenceDir, NativeRefusal, PSID, PathPin,
+    AggregateBackingCap, CLAIM, CLAIM_BYTES, Cell, EvidenceDir, NativeRefusal, PSID, PathPin, boot,
     clear_debris, empty, held_private, ram_policy, records,
 };
 
 impl EvidenceDir {
+    #[cfg(test)]
     pub(in crate::vm::windows::qualification) fn claim(
         pin: PathPin,
         owner: PSID,
@@ -22,7 +23,7 @@ impl EvidenceDir {
         owner: PSID,
         private_values: &[&str],
         boot: records::BootAnchor,
-        policy: Option<ram_policy::TestRamPolicy>,
+        policy: Option<ram_policy::RamPolicy>,
     ) -> Result<Self, NativeRefusal> {
         let reason = NativeRefusal::PathCustodyUnverified;
         if !pin.mutable || !held_private(&pin.leaf, owner) {
@@ -52,13 +53,16 @@ impl EvidenceDir {
             scope,
             run,
             boot,
+            ram_policy: policy.unwrap_or_default(),
             aggregate_backing_cap_bytes: AggregateBackingCap::M4,
             closed: Cell::new(false),
         };
-        let receipt = policy
-            .map(ram_policy::TestRamPolicy::claim_json)
-            .transpose()
-            .map_err(|_| reason)?;
+        let receipt = if let Some(policy) = policy {
+            policy.validate_current(boot::now().utc)?;
+            Some(policy.claim_json().map_err(|_| reason)?)
+        } else {
+            None
+        };
         dir.commit(CLAIM, receipt.as_deref().unwrap_or(CLAIM_BYTES))
             .map_err(|_| reason)?;
         Ok(dir)

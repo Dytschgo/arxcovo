@@ -805,6 +805,11 @@ function Get-LaunchGateSample {
 }
 
 function Write-G3RamPreflight($Layout, [double]$FreeRamGiB, [double]$TotalRamGiB, [double]$FreeCommitGiB) {
+    try { Assert-G3WaiverCurrent $Layout.OwnerWaiver }
+    catch {
+        Add-Fail 'The pinned owner RAM waiver is outside its UTC validity window (code=ERR_G3_OWNER_WAIVER_WINDOW).'
+        return
+    }
     $launchFloorGiB = $Layout.FreeRamFloorBytes / 1GB
     # Keep the one-GiB preflight warning band without falling below the owner reserve.
     $preflightFloorGiB = [Math]::Max(($G3OwnerRamReserve / 1GB), ($launchFloorGiB - 1.0))
