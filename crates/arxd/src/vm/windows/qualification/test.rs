@@ -237,7 +237,7 @@ impl Scope {
         }
         let host = match mode {
             CollectMode::Foreground(store) => read_guarded_host(store, &database, &lock)?,
-            CollectMode::Qualifier | CollectMode::QualifierReview => {
+            CollectMode::Qualifier(_) | CollectMode::QualifierReview => {
                 read_store_host(&production.root, &database)?
             }
         };

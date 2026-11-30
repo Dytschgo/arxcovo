@@ -33,7 +33,7 @@ impl ForegroundQualification {
             false,
             true,
             CollectMode::Foreground(&store),
-            |pin, owner, _, _| ReadDossier::open(pin, owner),
+            |pin, owner, _, _, _| ReadDossier::open(pin, owner),
         )?;
         if observations.aggregate_backing_cap_bytes != aggregate_backing_cap_bytes {
             return Err(NativeRefusal::DiskCeilingUnverified);
@@ -190,7 +190,7 @@ fn measure_fresh<'a>(
     match mode {
         CollectMode::Foreground(store) => scope.validate_foreground(store)?,
         CollectMode::QualifierReview => scope.validate_stopped()?,
-        CollectMode::Qualifier => return Err(Indeterminate(reason)),
+        CollectMode::Qualifier(_) => return Err(Indeterminate(reason)),
     }
     for volume in &held.volumes {
         capacity::check_still_bound(&capacity::MountManager, volume)
@@ -255,7 +255,7 @@ impl QualifierTestInputs {
             false,
             true,
             mode,
-            |pin, owner, _, _| ReadDossier::open(pin, owner),
+            |pin, owner, _, _, _| ReadDossier::open(pin, owner),
         )?;
         if observations.aggregate_backing_cap_bytes != selected.aggregate_backing_cap_bytes {
             return Err(NativeRefusal::DiskCeilingUnverified);

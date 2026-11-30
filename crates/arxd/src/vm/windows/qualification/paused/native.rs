@@ -418,17 +418,7 @@ fn verify_capacity_denials(
             .inner_caller_free_bytes
             .min(live.limits.inner_total_free_bytes),
         outstanding_outer_bytes: outer_free.saturating_sub(OUTER_FLOOR),
-        ..Live {
-            captured: live.captured,
-            idle: live.idle,
-            active_cpus: live.active_cpus,
-            effective_cpus: live.effective_cpus,
-            available_ram_bytes: live.available_ram_bytes,
-            whpx: live.whpx,
-            limits: live.limits,
-            outstanding_inner_bytes: 0,
-            outstanding_outer_bytes: 0,
-        }
+        ..*live
     };
     if overlapping.check_disk(base_inner, base_outer) != Err(reason) {
         return Err(reason);
@@ -1734,6 +1724,7 @@ impl<'a> Host for Windows<'a> {
             .capture(&held.token, activity::View::Admission)?;
         let reserve = |failure| Failure::reserve(step, failure);
         let (active_cpus, available_ram_bytes) = measured_host_resources().map_err(reserve)?;
+        let ram_policy = held.test_ram_policy;
         let effective_cpus = cpu_scope().map_err(reserve)?;
         let whpx = hypervisor_present()?;
         let limits = self.live_limits()?;
@@ -1743,6 +1734,7 @@ impl<'a> Host for Windows<'a> {
             active_cpus,
             effective_cpus,
             available_ram_bytes,
+            ram_policy,
             whpx,
             limits,
             // A single exclusive filesystem claim serializes all runs on
@@ -1784,7 +1776,12 @@ impl<'a> Host for Windows<'a> {
                     live.effective_cpus = 1;
                 }
                 ControlledFault::RamReserve => {
-                    live.available_ram_bytes = RAM_RESERVE;
+                    live.available_ram_bytes =
+                        if ram_policy == ram_policy::TestRamPolicy::OwnerWaiver {
+                            RAM_RESERVE - 1
+                        } else {
+                            RAM_RESERVE
+                        };
                 }
                 ControlledFault::DiskReserve => {
                     live.limits.inner_caller_free_bytes = 0;
@@ -2661,6 +2658,7 @@ mod tests {
             active_cpus: 8,
             effective_cpus: 8,
             available_ram_bytes: 32 * GIB,
+            ram_policy: ram_policy::TestRamPolicy::default(),
             whpx: true,
             limits: Limits {
                 inner_caller_free_bytes: 70 * GIB,

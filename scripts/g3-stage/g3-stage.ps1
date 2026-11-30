@@ -127,6 +127,7 @@ function New-G3Enrollment($Plan,$Measured,$Inputs) {
         backing_file = $trial.backing; backing_identity = $trial.backing_identity
         storage = [ordered]@{}
     }
+    if ($null -ne $Plan['OwnerWaiver']) { $enrollment.owner_waiver = $Plan['OwnerWaiver'] }
     foreach ($key in $Inputs.Keys) { $enrollment[$key] = $Inputs[$key] }
     foreach ($role in @('recipe','production')) {
         $observed = $Measured[$role]

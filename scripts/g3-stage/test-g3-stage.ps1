@@ -201,6 +201,15 @@ $enroll = "$($layout.Root)\private\test-enrollment.json"
 $testRoot = "$($layout.Root)\test"
 $evidence = "$testRoot\full-test-20261129-151500Z-01234567"
 $exact = [pscustomobject]@{ ExecutablePath = $qual; CommandLine = '"' + $qual + '" --full-test ' + $enroll + ' ' + $evidence }
+$pin = 'ab' * 32
+$waivedMode = Get-G3TestMode @{ OwnerWaiver = @{} } $pin
+Check ((Get-G3TestMode @{} $pin) -ceq '--full-test') 'unwaived TEST uses the legacy arguments'
+Check ($waivedMode -ceq "--full-test=$pin") 'waived TEST forwards the reviewed enrollment digest'
+Refuses { Get-G3TestMode @{ OwnerWaiver = @{} } '16' } 'ERR_G3_DIGEST' 'waived TEST requires a digest'
+$pinned = [pscustomobject]@{ ExecutablePath = $qual; CommandLine = $exact.CommandLine.Replace(' --full-test ', " $waivedMode ") }
+$malformedPin = [pscustomobject]@{ ExecutablePath = $qual; CommandLine = $pinned.CommandLine.Replace($pin, '16') }
+Check ((Get-G3ProcessStatus @($pinned) $qual $enroll $testRoot) -ceq 'Active') 'status recognizes a digest-pinned TEST'
+Check ((Get-G3ProcessStatus @($malformedPin) $qual $enroll $testRoot) -ceq 'Inconclusive') 'status rejects a malformed pin without inferring absence'
 $other = [pscustomobject]@{ ExecutablePath = $qual; CommandLine = $exact.CommandLine.Replace($Attempt, '0123456789abcdef') }
 $extra = [pscustomobject]@{ ExecutablePath = $qual; CommandLine = $exact.CommandLine + ' extra' }
 $unreadable = [pscustomobject]@{ ExecutablePath = $null; CommandLine = $null }
@@ -352,6 +361,8 @@ catch { Check ($_.Exception.InnerException.NativeErrorCode -eq 183) 'native dire
     }
     $EvidenceRoot = Join-Path $fixture 'test'
     $EnrollmentPath = $enroll
+    $EnrollmentSha256 = $pin
+    $Layout = @{ OwnerWaiver = @{} }
     New-G3Directory $EvidenceRoot
     # Hosted scratch can be on C:. Replace the D: root walk with a held, isolated fixture
     # parent. Directory creation, ACL verification and the collision use the real NT API.

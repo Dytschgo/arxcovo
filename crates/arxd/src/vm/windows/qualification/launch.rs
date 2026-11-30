@@ -358,10 +358,7 @@ fn recipe_live(baseline: &Baseline, peak: u64, allocated: u64) -> Result<Instant
     {
         return Err(reason);
     }
-    let (cpus, ram) = host_resources()?;
-    if cpus < 2 || ram < RAM_RESERVE + 7 * GIB || !hypervisor_present()? {
-        return Err(NativeRefusal::ReservesUnverified);
-    }
+    held.test_ram_policy.check_live()?;
     Ok(captured)
 }
 
