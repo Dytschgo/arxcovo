@@ -5,12 +5,14 @@ import errno
 import hashlib
 import io
 import json
+import os
 from pathlib import Path, PurePosixPath
 import stat
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import time
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -1557,3 +1559,46 @@ class LiveCampaign(unittest.TestCase):
         operations.recover.assert_not_called()
         res.stop_live.assert_not_called()
         res.cleanup.assert_called_once()
+
+
+class MarkerPublication(unittest.TestCase):
+    def assert_exclusive_publication(self, payload, relative=None):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            final = root / "marker" if relative is None else root / "a" / "probe" / relative
+            final.parent.mkdir(parents=True, exist_ok=True)
+            staging = final.with_name(final.name + ".staging")
+            seen = False
+
+            def seam():
+                nonlocal seen
+                seen = True
+                self.assertFalse(final.exists())
+                self.assertTrue(stat.S_ISREG(staging.lstat().st_mode))
+                self.assertEqual(staging.read_bytes(), payload)
+
+            fixture.publish_exclusive(final, payload, before_publish=seam)
+            self.assertTrue(seen)
+            self.assertEqual(final.read_bytes(), payload)
+            self.assertFalse(staging.exists())
+            self.assertTrue(stat.S_ISREG(final.lstat().st_mode))
+            if hasattr(os, "fchmod"):
+                self.assertEqual(stat.S_IMODE(final.lstat().st_mode), 0o644)
+            if relative is not None:
+                resource = isolation.Resources.__new__(isolation.Resources)
+                resource.root = root
+                resource.event("a", relative, payload, time.monotonic() + 5)
+
+            kept = b"kept-marker\n"
+            final.write_bytes(kept)
+            with self.assertRaises(FileExistsError):
+                fixture.publish_exclusive(final, payload)
+            self.assertEqual(final.read_bytes(), kept)
+            self.assertFalse(staging.exists())
+            self.assertEqual(list(final.parent.iterdir()), [final])
+
+    def test_probe_receipt_is_absent_until_create_only_publication(self):
+        self.assert_exclusive_publication(b"r2-init-v1\n", "boot0")
+
+    def test_live_build_ack_is_absent_until_create_only_publication(self):
+        self.assert_exclusive_publication(b"412\n")

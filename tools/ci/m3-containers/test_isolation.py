@@ -635,6 +635,16 @@ class Bootstrap(unittest.TestCase):
         self.assertIn('CHECK(memcmp(text, populated, sizeof(populated) - 1) == 0 && attempt < 50, '
                       '"kill-target-empty");\n        CHECK(usleep(10000) == 0, "kill-target-empty");', settle)
 
+    def test_report_closes_staging_before_noreplace_publication(self):
+        source = (Path(__file__).parent / "bootstrap.c").read_text(encoding="ascii")
+        body = source.split("static void report(const char *path, const char *value)\n{", 1)[1]
+        body = body.split("\n}", 1)[0]
+        self.assertNotRegex(body, r"\bopen\s*\(\s*path\s*,")
+        self.assertIn('"%s.staging"', body)
+        self.assertLess(body.index("close(fd)"), body.index("renameat2("))
+        self.assertIn("renameat2(AT_FDCWD, staging, AT_FDCWD, path, RENAME_NOREPLACE)", body)
+        self.assertLess(body.index("renameat2("), body.index("unlink(staging)"))
+
     def test_only_tcp_listeners_enable_address_reuse_before_bind(self):
         source = (Path(__file__).parent / "bootstrap.c").read_text(encoding="ascii")
         listener = source.split("static int listen_case(")[1].split("\n}")[0]

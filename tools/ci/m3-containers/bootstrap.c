@@ -617,12 +617,42 @@ static void wait_path(const char *path, const char *timeout_category)
     refuse(timeout_category);
 }
 
+/* Readers of path see no name until the closed staging file is published. */
 static void report(const char *path, const char *value)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    size_t size = strlen(value);
-    CHECK(fd >= 0 && fchmod(fd, 0644) == 0 && write(fd, value, size) == (ssize_t)size
-          && close(fd) == 0, "report");
+    char staging[192];
+    int length = snprintf(staging, sizeof(staging), "%s.staging", path);
+    CHECK(length > 0 && (size_t)length < sizeof(staging), "report");
+    int fd = open(staging, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0)
+        refuse("report");
+    size_t size = strlen(value), done = 0;
+    int error = 0;
+    while (done < size) {
+        ssize_t count = write(fd, value + done, size - done);
+        if (count < 0) {
+            if (errno == EINTR)
+                continue;
+            error = errno;
+            break;
+        }
+        if (count == 0) {
+            error = EIO;
+            break;
+        }
+        done += (size_t)count;
+    }
+    if (error == 0 && fchmod(fd, 0644) != 0)
+        error = errno;
+    if (close(fd) != 0 && error == 0)
+        error = errno;
+    if (error == 0 && renameat2(AT_FDCWD, staging, AT_FDCWD, path, RENAME_NOREPLACE) == 0)
+        return;
+    if (error == 0)
+        error = errno;
+    unlink(staging);
+    errno = error;
+    refuse("report");
 }
 
 static volatile sig_atomic_t stopping;
