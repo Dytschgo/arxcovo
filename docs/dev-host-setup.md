@@ -590,11 +590,125 @@ Keep the following commands in the private owner elevation batch.
 | Owner step | Exact command to use |
 | --- | --- |
 | Enable WHPX only if the checked prerequisite is missing (**UAC**) | `dism.exe /Online /Enable-Feature /FeatureName:HypervisorPlatform /All /NoRestart`. Finish any required reboot before G3 staging. |
-| Provision a fresh protected stock copy if needed (**UAC**) | Run the [copy and ACL PowerShell block](docker-qualification.md#prepare-a-separately-protected-bundle-copy) with `stock`, the reviewed stock source and the G3 attempt ID. |
-| Provision the protected v2 patched bundle (**UAC**) | Run the same [copy and ACL block](docker-qualification.md#prepare-a-separately-protected-bundle-copy) with `v2` and the independently reviewed v2 source. Close the elevated console before preflight. |
+| Provision a fresh protected stock copy if needed (**UAC**) | From Medium, run the [pinned bundle launch](#stage-protected-g3-bundles) with `stock`. The owner clicks Yes. |
+| Provision the protected v2 patched bundle (**UAC**) | From Medium, run the same [pinned bundle launch](#stage-protected-g3-bundles) with `v2`. The owner clicks Yes. |
 | Create the three G3 volumes, open the temporary DNS window and restore DNS (**UAC**) | Paste the hash-pinned `Owner` command emitted by [G3 `Prepare`](g3-staging-run-sheet.md#execution-and-recovery) in one elevated PowerShell 7 console. |
 | Recover DNS after losing that console (**UAC**, conditional) | After Medium `Recover`, paste `Restore` from `D:\ArxcovoData\g3\<attempt>\private\commands.json` in an elevated owner console. |
 | Inspect the controlled router and apply/reverse the isolated drift | Record the exact commands for the router in the [private G3 preparation](g3-staging-run-sheet.md#before-pr-4-open-qualification-and-vm-creation). For a Windows route change, add the apply and restore blocks below to the owner batch (**UAC**, conditional). |
+
+### Stage protected G3 bundles
+
+In the original owner Medium PowerShell 7.4+ console, use the reviewed checkout
+and the private `D:\Temp\arx-g3-<attempt>` directory used for G3 Prepare.
+Check that it and its ancestors are ordinary directories and keep it
+owner-private. Place the reviewed `layout.json` there first. Its pinned bytes
+bind the attempt and enrolled owner SID. Prepare the two input files in that
+directory as UTF-8 without BOM, each at most 16 KiB. The four keys are case
+sensitive and both nulls below are JSON nulls.
+
+| File | `source` | `build` | `attempt` | `parent` |
+| --- | --- | --- | --- | --- |
+| `bundle-stock.json` | Exact reviewed stock QEMU 11.1.3 directory on D: | `stock` | The 16-character lowercase hexadecimal G3 layout ID | `null` |
+| `bundle-v2.json` | Exact reviewed QEMU 11.1.3-arx-egress-3 directory on D: | `v2` | `null` | `D:\ArxcovoG3V2-<attempt>`, created by the v2 launch |
+
+At Medium, set `$attemptRoot` to the checked private directory, `$attempt` to
+its layout ID and `$stockSource` and `$v2Source` to the exact independently
+reviewed directories. Create the two files with fresh names.
+
+```powershell
+$bundleInputs = @{
+    'bundle-stock.json' = [ordered]@{ source = $stockSource; build = 'stock'; attempt = $attempt; parent = $null }
+    'bundle-v2.json' = [ordered]@{ source = $v2Source; build = 'v2'; attempt = $null; parent = "D:\ArxcovoG3V2-$attempt" }
+}
+foreach ($name in $bundleInputs.Keys) {
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json $bundleInputs[$name] -Compress))
+    $file = [IO.File]::Open((Join-Path $attemptRoot $name), 'CreateNew', 'Write', 'None')
+    try { $file.Write($bytes) } finally { $file.Dispose() }
+}
+```
+
+Keep the source trees quiescent, check their exact manifests and applicable
+release receipts, and independently review the input files and launch.
+Record lowercase SHA-256 pins for each bundle input and the layout, and
+for the exact reviewed checkout bytes of `stage-protected-bundle.ps1`,
+`g3-common.ps1`, `storage-native.ps1` and
+`tools/qemu/e1a-bundle-preflight.ps1`. Review
+`scripts/g3-stage/launch-protected-bundle.ps1` and the absolute PowerShell
+executable path before running the command. Use the machine-wide PowerShell
+installation under Program Files. The launcher checks that ordinary
+installation files and directories, including dependencies, are writable
+only by Administrators, SYSTEM or TrustedInstaller. Keep the paths, pins,
+receipt contents and the generated invocation local.
+
+Use the independently reviewed values for the variables below. In each
+`-Inspect` run, the Medium child emits the held source inventory and its
+SHA-256 as local JSON. Compare that inventory with the applicable reviewed
+release receipt and record its approved digest as `$stockManifestSha256` or
+`$v2ManifestSha256`. Use those reviewed digests for `ManifestSha256`.
+Once each launch has been reviewed, the agent runs it at Medium and the
+owner clicks Yes once.
+
+```powershell
+$bundleLaunch = @{
+    PowerShellExe   = $reviewedPwshExe
+    Attempt         = $attempt
+    Build           = 'stock'
+    InputSha256     = $stockInputSha256
+    LayoutSha256    = $layoutSha256
+    EntrySha256     = $bundleEntrySha256
+    CommonSha256    = $g3CommonSha256
+    NativeSha256    = $g3NativeSha256
+    PreflightSha256 = $bundlePreflightSha256
+}
+.\scripts\g3-stage\launch-protected-bundle.ps1 @bundleLaunch -Inspect
+# After independent review of the stock source inventory:
+$bundleLaunch.ManifestSha256 = $stockManifestSha256
+.\scripts\g3-stage\launch-protected-bundle.ps1 @bundleLaunch
+.\scripts\g3-stage\launch-protected-bundle.ps1 @bundleLaunch -Verify
+
+$bundleLaunch.Build = 'v2'
+$bundleLaunch.InputSha256 = $v2InputSha256
+$bundleLaunch.Remove('ManifestSha256')
+.\scripts\g3-stage\launch-protected-bundle.ps1 @bundleLaunch -Inspect
+# After independent review of the v2 source inventory:
+$bundleLaunch.ManifestSha256 = $v2ManifestSha256
+.\scripts\g3-stage\launch-protected-bundle.ps1 @bundleLaunch
+.\scripts\g3-stage\launch-protected-bundle.ps1 @bundleLaunch -Verify
+```
+
+The launcher starts PowerShell in the verified installation directory with
+`RunAs`, `-NoProfile`, `-NonInteractive` and `-ExecutionPolicy Restricted`.
+It refuses runtime-loader environment overrides before launch. The child
+disables module autoload before it reads the pins, replaces the ambient module
+and executable search paths and imports only the Utility and Management
+binary modules by absolute path from the verified installation. It checks the
+elevated split token and enrolled SID before staging.
+It holds the source files against writers and verifies the reviewed source
+inventory digest before creating any destination.
+It stages stock at `D:\ArxcovoG3Stock-<attempt>` and v2 at
+`D:\ArxcovoG3V2-<attempt>\11.1.3-arx-egress-3-qualification`.
+The same v2 UAC click creates its fresh parent with the final ACL. An
+existing parent refuses staging. The D: root must prevent other trustees
+from changing root custody or deleting either protected child. The v2
+parent and each bundle node have Administrators ownership and a protected
+DACL with three explicit, non-inheritable allows. Administrators and SYSTEM
+have FullControl. The enrolled owner at Medium has ReadAndExecute.
+`-Verify` checks the v2 parent's actual ACL along with the bundle and receipt.
+
+Require a zero child exit and a passing `-Verify` run, then compare the
+manifest in the adjacent `<destination>.receipt.json` against the
+independently reviewed bundle inventory. The receipt is published after
+the byte and ACL checks pass. If a copy stops partway, leave it unenrolled
+for owner inspection. Reconcile it before a fresh attempt and preserve the
+existing copy and receipt paths until then. Use native held inventory as
+the final authority when enrolling either exact destination.
+
+The UAC launch, actual elevated ACL writes and Medium readback are
+**unverified on real hardware**. The owner session must confirm that Yes
+is the only elevated interaction and that the original Medium token can
+verify the protected bytes, ACLs and receipt. The
+[manual copy and ACL block](docker-qualification.md#prepare-a-separately-protected-bundle-copy)
+remains an owner-console fallback, including for explicitly reviewed E1a work.
 
 ### Conditional Windows route drift (UAC)
 

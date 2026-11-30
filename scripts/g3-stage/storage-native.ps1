@@ -171,7 +171,9 @@ public static class ArxG3StorageNative
     public const uint MOVEFILE_REPLACE_EXISTING = 0x00000001u;
     public const uint MOVEFILE_WRITE_THROUGH = 0x00000008u;
 
+    public const uint TOKEN_DUPLICATE = 0x0002u;
     public const uint TOKEN_QUERY = 0x0008u;
+    const int SecurityIdentification = 1;
     public const int  TokenUser = 1;
     public const int  TokenElevationType = 18;
     public const int  TokenLinkedToken = 19;
@@ -382,6 +384,9 @@ public static class ArxG3StorageNative
 
     [DllImport("advapi32.dll", SetLastError = true)]
     static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool DuplicateToken(IntPtr ExistingTokenHandle, int ImpersonationLevel, out IntPtr DuplicateTokenHandle);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     static extern bool GetTokenInformation(
@@ -956,17 +961,26 @@ public static class ArxG3StorageNative
         }
     }
 
-    // Returns the linked non-elevated (medium) owner token of this full-elevation process. No fallback:
-    // throws if the process is not a full-elevation split token or the linked token fails validation.
     public static void AssertCurrentMediumOwner(string expectedOwnerSid)
     {
         IntPtr token;
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, out token))
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, out token))
             throw new Win32Exception(Marshal.GetLastWin32Error());
-        try { ValidateMediumOwnerToken(token, expectedOwnerSid); }
+        try
+        {
+            // CheckTokenMembership needs an impersonation token. Probe an
+            // identification-level copy without impersonating the identity.
+            IntPtr identity;
+            if (!DuplicateToken(token, SecurityIdentification, out identity))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "DuplicateToken failed");
+            try { ValidateMediumOwnerToken(identity, expectedOwnerSid); }
+            finally { CloseHandle(identity); }
+        }
         finally { CloseHandle(token); }
     }
 
+    // Returns the linked non-elevated (medium) owner token of this full-elevation process. No fallback:
+    // throws if the process is not a full-elevation split token or the linked token fails validation.
     public static IntPtr OpenLinkedMediumOwnerToken(string expectedOwnerSid)
     {
         IntPtr procToken = IntPtr.Zero;
