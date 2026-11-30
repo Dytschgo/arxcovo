@@ -13,7 +13,10 @@ use std::{
 };
 use tokio::io::{DuplexStream, ReadBuf};
 
+mod audit;
 mod execution;
+mod vm;
+mod worker_vm;
 
 // Synthetic SIDs only.
 pub(crate) const OWNER: &str = "S-1-12-1-1111111111-2222222222-3333333333-4000000000";

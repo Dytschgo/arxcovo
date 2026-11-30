@@ -64,6 +64,16 @@ pub(super) async fn route(state: &Dashboard, uri: &Uri) -> Result<Response, ApiE
                 .0,
         );
     }
+    if collection == "vms"
+        && state.vm_catalog.is_none()
+        && let Some(owner) = state
+            .activity
+            .owner_execution
+            .as_ref()
+            .filter(|owner| owner.vm_configured())
+    {
+        return owner_vms(state, owner, target).await;
+    }
     let state = state.clone();
     let collection = collection.to_owned();
     let target = target.map(str::to_owned);
@@ -665,6 +675,57 @@ fn activity(store: &Activity, host_id: &str, query: ActivityQuery) -> Result<Res
         }));
     }
     json_response(json!({"entries": entries, "nextBeforeId": before}))
+}
+
+/// ADR 0086 PR 5: the service profile reads its VM views through the
+/// verified worker, which alone opens the owner's VM state. Rows are inert
+/// data (identifiers, states and sizes). A disarmed, absent or revoked worker
+/// answers 503 with its specific reason; inventory and activity stay served.
+async fn owner_vms(
+    state: &Dashboard,
+    owner: &crate::service::owner_worker::OwnerExecution,
+    target: Option<&str>,
+) -> Result<Response, ApiError> {
+    use crate::service::owner_worker::{Failure, VmOperation, vm::VmOutput};
+    let exact = target
+        .map(|id| {
+            let mut decoded = [0; 16];
+            hex::decode_to_slice(id, &mut decoded).map_err(|_| ApiError::NOT_FOUND)?;
+            if hex::encode(decoded) != id {
+                return Err(ApiError::NOT_FOUND);
+            }
+            Ok(id.to_owned())
+        })
+        .transpose()?;
+    let activity = state.activity.clone();
+    let host_id = tokio::task::spawn_blocking(move || activity.host_id())
+        .await
+        .map_err(|_| ApiError::UNAVAILABLE)?
+        .map_err(|_| ApiError::UNAVAILABLE)?;
+    let rows = match owner.vm(VmOperation::Catalog { vm: exact }).await {
+        Ok(VmOutput::Catalog { vms, .. }) => vms,
+        Ok(VmOutput::Tool { .. }) => return Err(ApiError::UNAVAILABLE),
+        Err(error) => {
+            let code = match error.failure {
+                Failure::Worker(reason) => reason.as_str(),
+                Failure::Executor(reason) => reason.as_str(),
+            };
+            return Err(ApiError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                code,
+                "Owner VM views are unavailable.",
+            ));
+        }
+    };
+    let mut vms = rows
+        .into_iter()
+        .map(|row| vm(row.into_dashboard().ok_or(ApiError::UNAVAILABLE)?, &host_id))
+        .collect::<Result<Vec<_>, _>>()?;
+    if target.is_some() {
+        json_response(vms.pop().ok_or(ApiError::NOT_FOUND)?)
+    } else {
+        json_response(json!({"vms": vms}))
+    }
 }
 
 fn vm(row: DashboardVm, host_id: &str) -> Result<Value, ApiError> {

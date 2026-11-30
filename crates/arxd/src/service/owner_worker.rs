@@ -32,9 +32,12 @@ use tokio::{
 mod dispatch;
 mod protocol;
 mod surface;
+pub(crate) mod vm;
+mod vm_host;
 pub(crate) use dispatch::{Client, Lease};
 pub(crate) use protocol::{Operation, Settings, metadata};
 pub(crate) use surface::{Failure, OwnerExecution};
+pub(crate) use vm::VmOperation;
 
 #[cfg(windows)]
 pub(crate) mod native;
@@ -429,11 +432,38 @@ where
         .map_err(|_| Refusal::Protocol)
 }
 
+/// Each VM teardown stage's bound when the worker stops. The service closes
+/// the Job 2 seconds after it asks for shutdown; the next launch's startup
+/// sweep recovers anything a Job close interrupted.
+const VM_DRAIN_STAGE: Duration = Duration::from_millis(300);
+
 /// The worker's side after it verified the server PID.
 pub(crate) async fn worker_session(
     io: &mut (impl AsyncRead + AsyncWrite + Unpin),
     nonce: &Nonce,
     idle: Duration,
+) -> Result<(), Refusal> {
+    worker_session_with(io, nonce, idle, protocol::Runner::default()).await
+}
+
+/// [`worker_session`] with an injected runner. The VM host, if one opened,
+/// drains before the worker answers shutdown or returns.
+async fn worker_session_with(
+    io: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    nonce: &Nonce,
+    idle: Duration,
+    mut runner: protocol::Runner,
+) -> Result<(), Refusal> {
+    let result = serve_worker(io, nonce, idle, &mut runner).await;
+    runner.drain(VM_DRAIN_STAGE).await;
+    result
+}
+
+async fn serve_worker(
+    io: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    nonce: &Nonce,
+    idle: Duration,
+    runner: &mut protocol::Runner,
 ) -> Result<(), Refusal> {
     write_frame(
         io,
@@ -447,7 +477,6 @@ pub(crate) async fn worker_session(
         Ok(Ok(ToWorker::HelloOk)) => {}
         _ => return Err(Refusal::Protocol),
     }
-    let mut runner = protocol::Runner::default();
     let mut last_seq = 0;
     loop {
         let reply =
@@ -459,7 +488,10 @@ pub(crate) async fn worker_session(
                     last_seq = seq;
                     ToService::Pong { seq }
                 }
-                Ok(Ok(ToWorker::Shutdown)) => ToService::ShutdownOk,
+                Ok(Ok(ToWorker::Shutdown)) => {
+                    runner.drain(VM_DRAIN_STAGE).await;
+                    ToService::ShutdownOk
+                }
                 Ok(Ok(ToWorker::Execute {
                     seq,
                     settings,
@@ -486,7 +518,14 @@ pub(crate) async fn worker_session(
                 }
             };
         let done = reply == ToService::ShutdownOk;
-        write_bounded(io, &reply, protocol::REPLY_FRAME)
+        let bound = match &reply {
+            ToService::Executed {
+                result: Ok(protocol::Output::Vm(_)),
+                ..
+            } => vm::VM_REPLY_FRAME,
+            _ => protocol::REPLY_FRAME,
+        };
+        write_bounded(io, &reply, bound)
             .await
             .map_err(|_| Refusal::Protocol)?;
         if done {
@@ -934,9 +973,11 @@ impl<P: Platform> Broker<P> {
             operation,
             mut reply,
             cancel,
+            dispatched,
         } = call;
         let result = {
-            let exchange = dispatch::exchange(&mut worker.pipe, seq, settings, operation);
+            let exchange =
+                dispatch::exchange(&mut worker.pipe, seq, settings, operation, &dispatched);
             tokio::pin!(exchange);
             // Sample the session during a long request, not only once the
             // worker replies. Never ping into an execution exchange.

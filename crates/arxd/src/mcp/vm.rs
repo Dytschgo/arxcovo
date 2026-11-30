@@ -1,4 +1,5 @@
 //! Foreground-only VM tools. This module is selected after local authentication.
+mod forwarded;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native_run;
 mod owned_worker;
@@ -20,6 +21,7 @@ use crate::{
         *,
     },
 };
+pub(crate) use forwarded::{call_forwarded, forwarded_tool, forwarded_tools, refusal_map};
 use ring::hmac;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,

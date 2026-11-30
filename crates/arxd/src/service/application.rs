@@ -311,6 +311,7 @@ impl<H: Hooks> Application for ServiceApplication<H> {
                     memory_bytes: usize::try_from(memory_bytes).unwrap_or(0),
                     pids,
                 },
+                vm_config: config.owner_vm_config().map(Into::into),
             }));
         } else {
             activity.dedicated = Some(

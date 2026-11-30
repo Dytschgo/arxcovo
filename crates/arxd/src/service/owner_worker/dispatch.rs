@@ -2,7 +2,10 @@
 //! Revoking the launch closes the rendezvous before process cleanup.
 use super::{Refusal, ToService, ToWorker, WorkerState, protocol};
 use crate::service::Shutdown;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::{oneshot, watch};
 
 #[derive(Clone)]
@@ -107,12 +110,21 @@ impl Drop for Authority {
 
 type Reply = Result<Result<protocol::Output, crate::store::Reason>, Refusal>;
 
-pub(super) struct Pending(oneshot::Receiver<Reply>);
+pub(super) struct Pending {
+    reply: oneshot::Receiver<Reply>,
+    dispatched: Arc<AtomicBool>,
+}
 impl Pending {
-    pub(super) async fn result(self, lease: &Lease) -> Reply {
-        let result = self.0.await;
+    pub(super) async fn result(&mut self, lease: &Lease) -> Reply {
+        let result = (&mut self.reply).await;
         lease.check()?;
         result.unwrap_or(Err(Refusal::WorkerExited))
+    }
+    /// Whether the broker began writing this request to the worker. A request
+    /// that may have reached the worker is audited as dispatched, never as
+    /// refused, whatever revokes it afterwards.
+    pub(super) fn dispatched(&self) -> bool {
+        self.dispatched.load(Ordering::SeqCst)
     }
 }
 
@@ -121,6 +133,7 @@ pub(super) struct Call {
     pub(super) operation: protocol::Operation,
     pub(super) reply: oneshot::Sender<Reply>,
     pub(super) cancel: Shutdown,
+    pub(super) dispatched: Arc<AtomicBool>,
 }
 
 impl Lease {
@@ -130,17 +143,15 @@ impl Lease {
         slot.idle.take();
     }
 
+    /// The lease's revocation state under its slot lock. A terminal success
+    /// is decided here: a revocation recorded before this sample refuses the
+    /// result, and one recorded after it is ordered after a result the worker
+    /// already returned and the broker already validated. The audit commit
+    /// that follows runs off this lock, so revocation never waits on `SQLite`.
     pub(crate) fn check(&self) -> Result<(), Refusal> {
-        self.complete(|| ())
-    }
-
-    /// Linearize the terminal audit commit against a concurrent revocation.
-    /// The callback does no IPC and never tries to take the launch lock.
-    pub(super) fn complete<T>(&self, commit: impl FnOnce() -> T) -> Result<T, Refusal> {
-        let slot = self.0.slot.lock().expect("owner slot");
-        match slot.revoked {
+        match self.0.slot.lock().expect("owner slot").revoked {
             Some(reason) => Err(reason),
-            None => Ok(commit()),
+            None => Ok(()),
         }
     }
 
@@ -160,6 +171,7 @@ impl Lease {
             return Err(Refusal::Cancelled);
         }
         let (reply, result) = oneshot::channel();
+        let dispatched = Arc::new(AtomicBool::new(false));
         {
             let mut slot = self.0.slot.lock().expect("owner slot");
             if let Some(reason) = slot.revoked {
@@ -171,10 +183,14 @@ impl Lease {
                 operation,
                 reply,
                 cancel,
+                dispatched: dispatched.clone(),
             })
             .map_err(|_| Refusal::WorkerExited)?;
         }
-        Ok(Pending(result))
+        Ok(Pending {
+            reply: result,
+            dispatched,
+        })
     }
 
     #[cfg(test)]
@@ -193,18 +209,22 @@ pub(super) async fn exchange(
     seq: u64,
     settings: protocol::Settings,
     operation: protocol::Operation,
+    dispatched: &AtomicBool,
 ) -> Reply {
     let deadline = operation.deadline();
+    let bound = operation.reply_bound();
     let request = ToWorker::Execute {
         seq,
         settings,
         operation,
     };
     tokio::time::timeout(deadline, async {
+        // From the first byte on, the worker may receive and run the request.
+        dispatched.store(true, Ordering::SeqCst);
         super::write_bounded(pipe, &request, protocol::REQUEST_FRAME)
             .await
             .map_err(|_| Refusal::WorkerExited)?;
-        let response = super::read_bounded::<ToService>(pipe, protocol::REPLY_FRAME)
+        let response = super::read_bounded::<ToService>(pipe, bound)
             .await
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::InvalidData => Refusal::Protocol,

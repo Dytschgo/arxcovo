@@ -1,6 +1,9 @@
 //! Execution messages are data. The only paths in the protocol travel from
 //! the trusted service configuration to the worker.
-use super::Refusal;
+use super::{
+    Refusal,
+    vm::{Opener, VmBackend, VmOperation, VmOutput},
+};
 use crate::{
     development::{self, Cancellation, Execution, Limits, Request, ResultData, WindowsSettings},
     store::{IdentityMode, Metadata, Outcome, Reason, StopReason},
@@ -19,6 +22,9 @@ pub(crate) struct Settings {
     pub(crate) workspace: PathBuf,
     pub(crate) environment: BTreeMap<String, String>,
     pub(crate) limits: Limits,
+    /// ADR 0086 PR 5: the owner's foreground VM configuration, from the
+    /// protected service config. Only the worker opens it, as the owner.
+    pub(crate) vm_config: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,21 +32,36 @@ pub(crate) struct Settings {
 pub(crate) enum Operation {
     Run(Request),
     Discover,
+    /// ADR 0086 PR 5: a forwarded VM tool or the dashboard VM catalog.
+    Vm(VmOperation),
 }
 impl Operation {
     pub(super) fn request(&self) -> Option<&Request> {
         match self {
             Self::Run(request) => Some(request),
-            Self::Discover => None,
+            Self::Discover | Self::Vm(_) => None,
         }
     }
     pub(super) fn valid(&self) -> bool {
-        self.request().is_none_or(Request::validate)
+        match self {
+            Self::Vm(operation) => operation.valid(),
+            _ => self.request().is_none_or(Request::validate),
+        }
     }
     pub(super) fn deadline(&self) -> Duration {
+        if let Self::Vm(operation) = self {
+            return operation.deadline();
+        }
         // Discovery probes each fixed tool for at most five seconds. Allow
         // time for capture, process cleanup and pipe transfer.
         Duration::from_secs(self.request().map_or(60, |run| run.timeout_s) + 30)
+    }
+    /// The reply bound for this operation, checked before allocation.
+    pub(super) fn reply_bound(&self) -> usize {
+        match self {
+            Self::Vm(_) => super::vm::VM_REPLY_FRAME,
+            _ => REPLY_FRAME,
+        }
     }
 }
 
@@ -49,6 +70,7 @@ impl Operation {
 pub(crate) enum Output {
     Command(Command),
     Discovery(Discovery),
+    Vm(VmOutput),
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,9 +141,18 @@ impl Output {
                     && (r.outcome == DiscoveryOutcome::Failed
                         || r.tools.iter().all(|tool| tool.found.is_some()))
             }
+            (Self::Vm(output), Operation::Vm(operation)) => output.validate(operation).is_ok(),
             _ => false,
         };
         valid.then_some(()).ok_or(Refusal::Protocol)
+    }
+
+    /// A validated VM reply; `None` for an execution reply.
+    pub(crate) fn into_vm(self) -> Option<VmOutput> {
+        match self {
+            Self::Vm(output) => Some(output),
+            _ => None,
+        }
     }
 
     pub(crate) fn into_result(self, request: Option<&Request>) -> (Value, Outcome, Metadata) {
@@ -153,6 +184,13 @@ impl Output {
                 };
                 (json!(r), outcome, metadata(None, None, None))
             }
+            // VM replies never become execution rows: the VM controller keeps
+            // their audit in the owner's VM state.
+            Self::Vm(_) => (
+                Value::Null,
+                Outcome::Failed,
+                metadata(None, None, Some(Reason::InvalidArguments)),
+            ),
         }
     }
 }
@@ -167,9 +205,27 @@ pub(crate) fn metadata(
     metadata
 }
 
-#[derive(Default)]
-pub(super) struct Runner(Option<(Settings, Arc<Execution>)>);
+/// The worker's executor and VM host for one launch. Both bind to the first
+/// settings the launch receives; different settings later refuse.
+pub(super) struct Runner {
+    execution: Option<(Settings, Arc<Execution>)>,
+    vm: Option<(PathBuf, Arc<dyn VmBackend>)>,
+    opener: Opener,
+}
+impl Default for Runner {
+    fn default() -> Self {
+        Self::with_opener(super::vm_host::VmHost::opener())
+    }
+}
 impl Runner {
+    pub(super) fn with_opener(opener: Opener) -> Self {
+        Self {
+            execution: None,
+            vm: None,
+            opener,
+        }
+    }
+
     pub(super) async fn execute(
         &mut self,
         settings: Settings,
@@ -179,7 +235,10 @@ impl Runner {
         if !operation.valid() {
             return Err(Reason::InvalidArguments);
         }
-        let (bound, execution) = if let Some(bound) = &self.0 {
+        if let Operation::Vm(operation) = operation {
+            return self.vm(settings, operation, cancel).await;
+        }
+        let (bound, execution) = if let Some(bound) = &self.execution {
             bound
         } else {
             let execution = Execution::from_windows(WindowsSettings {
@@ -190,7 +249,7 @@ impl Runner {
                 limits: settings.limits.clone(),
             })
             .map_err(|_| Reason::PreflightFailed)?;
-            self.0.insert((settings.clone(), execution))
+            self.execution.insert((settings.clone(), execution))
         };
         if *bound != settings {
             return Err(Reason::InvalidArguments);
@@ -204,10 +263,75 @@ impl Runner {
             match operation {
                 Operation::Run(_) => serde_json::from_value(value).map(Output::Command),
                 Operation::Discover => serde_json::from_value(value).map(Output::Discovery),
+                Operation::Vm(_) => return Err(Reason::InvalidArguments),
             }
             .map_err(|_| Reason::ExecutionFailed)
         })
         .await
         .map_err(|_| Reason::ExecutionFailed)?
+    }
+
+    /// One VM request under the owner token. The VM host opens lazily from
+    /// the configured owner VM config of this launch and stays bound to it.
+    /// Every reply is bounded here, so an oversized one is a typed failure
+    /// rather than a frame the service refuses.
+    async fn vm(
+        &mut self,
+        settings: Settings,
+        operation: VmOperation,
+        cancel: Cancellation,
+    ) -> Result<Output, Reason> {
+        let config = settings.vm_config.ok_or(Reason::PreflightFailed)?;
+        let backend = match &self.vm {
+            Some((bound, backend)) if *bound == config => backend.clone(),
+            Some(_) => return Err(Reason::InvalidArguments),
+            None => {
+                let opener = self.opener.clone();
+                let path = config.clone();
+                let backend = tokio::task::spawn_blocking(move || opener(&path))
+                    .await
+                    .map_err(|_| Reason::PreflightFailed)?
+                    .map_err(|_| Reason::PreflightFailed)?;
+                backend.clone().start();
+                self.vm = Some((config, backend.clone()));
+                backend
+            }
+        };
+        let output = tokio::task::spawn_blocking(move || match operation {
+            VmOperation::Tool {
+                principal,
+                name,
+                arguments,
+            } => {
+                let (ok, value) =
+                    backend.tool(&principal, &name, arguments, &|| cancel.is_cancelled());
+                Ok(VmOutput::Tool { ok, value })
+            }
+            VmOperation::Catalog { vm } => {
+                let vm = vm
+                    .map(|id| {
+                        let mut bytes = [0; 16];
+                        hex::decode_to_slice(id, &mut bytes).map(|()| bytes)
+                    })
+                    .transpose()
+                    .map_err(|_| Reason::InvalidArguments)?;
+                let (vms, truncated) = backend.catalog(vm).map_err(|_| Reason::Unavailable)?;
+                Ok(VmOutput::Catalog { vms, truncated })
+            }
+        })
+        .await
+        .map_err(|_| Reason::ExecutionFailed)??;
+        // Frame overhead (sequence, envelope) stays far below 1 KiB.
+        let fits = serde_json::to_vec(&output)
+            .is_ok_and(|body| body.len() + 1024 <= super::vm::VM_REPLY_FRAME);
+        fits.then_some(Output::Vm(output))
+            .ok_or(Reason::ExecutionFailed)
+    }
+
+    /// Drain the VM host, if one opened, within `bound`.
+    pub(super) async fn drain(&mut self, bound: Duration) {
+        if let Some((_, backend)) = self.vm.take() {
+            backend.drain(bound).await;
+        }
     }
 }
