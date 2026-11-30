@@ -1,0 +1,834 @@
+use super::store::{MANIFEST_MEDIA, StoreRefusal, repository_name};
+use super::*;
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpStream,
+    path::Path,
+    sync::Mutex,
+};
+
+const LAYER_MEDIA: &str = "application/vnd.oci.image.layer.v1.tar";
+
+/// One OCI image layout on disk: a config, one layer larger than a stream
+/// chunk, and the manifest naming both.
+struct Layout {
+    dir: tempfile::TempDir,
+    manifest: Digest,
+    manifest_bytes: Vec<u8>,
+    config: (Digest, Vec<u8>),
+    layer: (Digest, Vec<u8>),
+}
+
+fn descriptor(media: &str, bytes: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "mediaType": media,
+        "digest": Digest::of(bytes).to_string(),
+        "size": bytes.len(),
+    })
+}
+
+fn write_blob(dir: &Path, bytes: &[u8]) -> Digest {
+    let digest = Digest::of(bytes);
+    fs::write(dir.join("blobs/sha256").join(digest.hex()), bytes).unwrap();
+    digest
+}
+
+fn layout_with(manifest: impl FnOnce(serde_json::Value) -> serde_json::Value) -> Layout {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("blobs/sha256")).unwrap();
+    fs::write(
+        dir.path().join("oci-layout"),
+        br#"{"imageLayoutVersion":"1.0.0"}"#,
+    )
+    .unwrap();
+    let config = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();
+    let layer: Vec<u8> = (0..200_000_u32)
+        .map(|i| u8::try_from(i * 31 % 251).unwrap())
+        .collect();
+    let config_digest = write_blob(dir.path(), &config);
+    let layer_digest = write_blob(dir.path(), &layer);
+    let manifest_bytes = serde_json::to_vec(&manifest(serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": MANIFEST_MEDIA,
+        "config": descriptor("application/vnd.oci.image.config.v1+json", &config),
+        "layers": [descriptor(LAYER_MEDIA, &layer)],
+    })))
+    .unwrap();
+    let manifest = write_blob(dir.path(), &manifest_bytes);
+    fs::write(
+        dir.path().join("index.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [descriptor(MANIFEST_MEDIA, &manifest_bytes)],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    Layout {
+        dir,
+        manifest,
+        manifest_bytes,
+        config: (config_digest, config),
+        layer: (layer_digest, layer),
+    }
+}
+
+fn layout() -> Layout {
+    layout_with(|manifest| manifest)
+}
+
+/// Every file under `root` with its bytes, sorted by path.
+fn tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let name = path.strip_prefix(root).unwrap().display().to_string();
+                files.push((name, fs::read(path).unwrap()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn import_by_digest_round_trips_through_the_held_store() {
+    let source = layout();
+    let store = tempfile::tempdir().unwrap();
+    let imported = import_layout(
+        store.path(),
+        source.dir.path(),
+        "calm-life",
+        source.manifest,
+    )
+    .unwrap();
+    assert_eq!(imported.repository, "calm-life");
+    assert_eq!(imported.manifest, source.manifest);
+    assert_eq!(
+        imported.bytes,
+        (source.manifest_bytes.len() + source.config.1.len() + source.layer.1.len()) as u64
+    );
+    let first = tree(store.path());
+    // Importing again is idempotent and adds nothing.
+    import_layout(
+        store.path(),
+        source.dir.path(),
+        "calm-life",
+        source.manifest,
+    )
+    .unwrap();
+    assert_eq!(tree(store.path()), first);
+    assert!(first.iter().all(|(name, _)| !name.contains(".import-")));
+
+    let held = HeldImages::hold(store.path()).unwrap();
+    assert_eq!(held.images(), 1);
+    assert_eq!(
+        held.manifest("calm-life", source.manifest).as_deref(),
+        Some(source.manifest_bytes.as_slice())
+    );
+    for (digest, bytes) in [&source.config, &source.layer] {
+        let blob = held.blob_for("calm-life", *digest).unwrap();
+        assert_eq!(blob.size(), bytes.len() as u64);
+        assert_eq!(blob.read_at(0, bytes.len()).unwrap(), *bytes);
+        assert!(blob.read_at(1, bytes.len()).is_err());
+    }
+    // Content is scoped to its repository and to the blobs its manifests
+    // name: the manifest is not a blob, and another name sees nothing.
+    assert!(held.blob_for("calm-life", source.manifest).is_none());
+    assert!(held.blob_for("other", source.layer.0).is_none());
+    assert!(held.manifest("other", source.manifest).is_none());
+    assert_eq!(
+        HeldImages::hold(tempfile::tempdir().unwrap().path())
+            .unwrap()
+            .images(),
+        0
+    );
+}
+
+#[test]
+fn import_refuses_names_layouts_and_manifests_outside_the_contract() {
+    let source = layout();
+    let store = tempfile::tempdir().unwrap();
+    for name in [
+        "",
+        "Calm",
+        "calm/life",
+        "../x",
+        "-calm",
+        "calm-",
+        "a..b",
+        "a".repeat(65).as_str(),
+    ] {
+        assert!(!repository_name(name), "{name}");
+        assert_eq!(
+            import_layout(store.path(), source.dir.path(), name, source.manifest),
+            Err(StoreRefusal::Repository)
+        );
+    }
+    assert!(repository_name("calm-life.v2_x"));
+    // A digest the index does not list.
+    assert_eq!(
+        import_layout(store.path(), source.dir.path(), "calm", source.layer.0),
+        Err(StoreRefusal::Layout)
+    );
+    let refused = |manifest: fn(serde_json::Value) -> serde_json::Value, expected| {
+        let source = layout_with(manifest);
+        let store = tempfile::tempdir().unwrap();
+        assert_eq!(
+            import_layout(store.path(), source.dir.path(), "calm", source.manifest),
+            Err(expected)
+        );
+        assert!(
+            tree(store.path())
+                .iter()
+                .all(|(name, _)| !name.contains("repositories"))
+        );
+    };
+    refused(
+        |mut m| {
+            m["layers"][0]["urls"] = serde_json::json!(["https://example.test/layer"]);
+            m
+        },
+        StoreRefusal::Manifest,
+    );
+    refused(
+        |mut m| {
+            m["mediaType"] = "application/vnd.oci.image.index.v1+json".into();
+            m
+        },
+        StoreRefusal::Manifest,
+    );
+    refused(
+        |mut m| {
+            m["layers"][0]["mediaType"] =
+                "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip".into();
+            m
+        },
+        StoreRefusal::Manifest,
+    );
+    refused(
+        |mut m| {
+            m["layers"][0]["size"] = (5_u64 << 30).into();
+            m
+        },
+        StoreRefusal::Bounds,
+    );
+    refused(
+        |mut m| {
+            m["config"]["digest"] = format!("sha256:{}", "AB".repeat(32)).into();
+            m
+        },
+        StoreRefusal::Manifest,
+    );
+    // A layer whose bytes no longer match its descriptor is not enrolled.
+    let tampered = layout();
+    let mut bytes = tampered.layer.1.clone();
+    bytes[7] ^= 1;
+    fs::write(
+        tampered
+            .dir
+            .path()
+            .join("blobs/sha256")
+            .join(tampered.layer.0.hex()),
+        bytes,
+    )
+    .unwrap();
+    let store = tempfile::tempdir().unwrap();
+    assert_eq!(
+        import_layout(store.path(), tampered.dir.path(), "calm", tampered.manifest),
+        Err(StoreRefusal::Digest)
+    );
+    assert!(HeldImages::hold(store.path()).unwrap().images() == 0);
+    // A missing layout marker.
+    let unmarked = layout();
+    fs::remove_file(unmarked.dir.path().join("oci-layout")).unwrap();
+    assert_eq!(
+        import_layout(store.path(), unmarked.dir.path(), "calm", unmarked.manifest),
+        Err(StoreRefusal::Custody)
+    );
+}
+
+#[test]
+fn import_never_replaces_a_store_file_and_hold_refuses_tampering() {
+    let source = layout();
+    let store = tempfile::tempdir().unwrap();
+    // A wrong file already published under a digest name stays untouched.
+    let blobs = store.path().join("blobs/sha256");
+    fs::create_dir_all(&blobs).unwrap();
+    fs::write(blobs.join(source.layer.0.hex()), b"not the layer").unwrap();
+    assert_eq!(
+        import_layout(store.path(), source.dir.path(), "calm", source.manifest),
+        Err(StoreRefusal::Digest)
+    );
+    assert_eq!(
+        fs::read(blobs.join(source.layer.0.hex())).unwrap(),
+        b"not the layer"
+    );
+
+    let store = tempfile::tempdir().unwrap();
+    import_layout(store.path(), source.dir.path(), "calm", source.manifest).unwrap();
+    let layer = store.path().join("blobs/sha256").join(source.layer.0.hex());
+    let mut bytes = fs::read(&layer).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&layer, &bytes).unwrap();
+    assert_eq!(
+        HeldImages::hold(store.path()).err(),
+        Some(StoreRefusal::Digest)
+    );
+    fs::remove_file(&layer).unwrap();
+    assert_eq!(
+        HeldImages::hold(store.path()).err(),
+        Some(StoreRefusal::Custody)
+    );
+    // A marker that is not an empty file named by a digest.
+    let store = tempfile::tempdir().unwrap();
+    import_layout(store.path(), source.dir.path(), "calm", source.manifest).unwrap();
+    fs::write(store.path().join("repositories/calm/nonsense"), b"").unwrap();
+    assert_eq!(
+        HeldImages::hold(store.path()).err(),
+        Some(StoreRefusal::Custody)
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Own,
+    Missing,
+    Foreign,
+    Wildcard,
+    Unreadable,
+}
+
+/// A scripted listener table around one port.
+struct Table {
+    port: u16,
+    mode: Mutex<Mode>,
+}
+
+impl Table {
+    fn set(&self, mode: Mode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+}
+
+impl ListenerTable for Table {
+    fn listeners(&self) -> io::Result<Vec<ListenerRow>> {
+        let row = |ip: Ipv4Addr, pid| ListenerRow {
+            address: SocketAddr::from((ip, self.port)),
+            pid,
+        };
+        let me = std::process::id();
+        let other = ListenerRow {
+            address: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+            pid: 4,
+        };
+        Ok(match *self.mode.lock().unwrap() {
+            Mode::Own => vec![other, row(Ipv4Addr::LOCALHOST, me)],
+            Mode::Missing => vec![other],
+            Mode::Foreign => vec![row(Ipv4Addr::LOCALHOST, me + 1)],
+            Mode::Wildcard => vec![row(Ipv4Addr::LOCALHOST, me), row(Ipv4Addr::UNSPECIFIED, 4)],
+            Mode::Unreadable => return Err(io::ErrorKind::InvalidData.into()),
+        })
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn held(source: &Layout) -> (tempfile::TempDir, HeldImages) {
+    let store = tempfile::tempdir().unwrap();
+    import_layout(
+        store.path(),
+        source.dir.path(),
+        "calm-life",
+        source.manifest,
+    )
+    .unwrap();
+    let images = HeldImages::hold(store.path()).unwrap();
+    (store, images)
+}
+
+/// A registry over a scripted table. Fields drop in order, so the held
+/// handles close before the store directory is removed.
+struct Scripted {
+    registry: HostRegistry,
+    table: Arc<Table>,
+    _store: tempfile::TempDir,
+}
+
+fn scripted(source: &Layout, watch: Duration) -> Scripted {
+    let table = Arc::new(Table {
+        port: free_port(),
+        mode: Mutex::new(Mode::Own),
+    });
+    let (store, images) = held(source);
+    let registry = HostRegistry::bind_with(table.port, images, table.clone(), watch).unwrap();
+    Scripted {
+        registry,
+        table,
+        _store: store,
+    }
+}
+
+fn wait_lost(registry: &HostRegistry) {
+    let lost = registry.lost();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !lost.is_cancelled() {
+        assert!(std::time::Instant::now() < deadline, "registry not lost");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The Docker pull-by-digest conversation, end to end over loopback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endpoint_serves_exactly_a_pull_by_digest() {
+    let source = layout();
+    let fixture = scripted(&source, Duration::from_secs(60));
+    let registry = &fixture.registry;
+    let base = format!("http://127.0.0.1:{}", registry.port());
+    let client = reqwest::Client::new();
+    let version = |response: &reqwest::Response| {
+        response.headers()["docker-distribution-api-version"].clone()
+    };
+
+    let response = client.get(format!("{base}/v2/")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(version(&response), "registry/2.0");
+    assert_eq!(response.text().await.unwrap(), "{}");
+
+    let manifest = format!("{base}/v2/calm-life/manifests/{}", source.manifest);
+    let head = client.head(&manifest).send().await.unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["content-type"], MANIFEST_MEDIA);
+    assert_eq!(
+        head.headers()["docker-content-digest"],
+        source.manifest.to_string()
+    );
+    assert_eq!(
+        head.headers()["content-length"],
+        source.manifest_bytes.len().to_string()
+    );
+    assert!(head.bytes().await.unwrap().is_empty());
+    let got = client
+        .get(&manifest)
+        .header("accept", MANIFEST_MEDIA)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(got.status(), 200);
+    assert_eq!(got.bytes().await.unwrap(), source.manifest_bytes);
+
+    for (digest, bytes) in [&source.config, &source.layer] {
+        let url = format!("{base}/v2/calm-life/blobs/{digest}");
+        let head = client.head(&url).send().await.unwrap();
+        assert_eq!(head.status(), 200);
+        assert_eq!(head.headers()["content-length"], bytes.len().to_string());
+        assert_eq!(head.headers()["docker-content-digest"], digest.to_string());
+        let body = client
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(Digest::of(&body), *digest);
+    }
+
+    // Tags, the catalog, tag lists, other names, cross-repository blobs,
+    // non-canonical digests and unknown endpoints are not found.
+    for path in [
+        "/v2/calm-life/manifests/latest".to_owned(),
+        "/v2/_catalog".to_owned(),
+        "/v2/calm-life/tags/list".to_owned(),
+        format!("/v2/other/manifests/{}", source.manifest),
+        format!("/v2/other/blobs/{}", source.layer.0),
+        format!("/v2/calm-life/blobs/{}", source.manifest),
+        format!(
+            "/v2/calm-life/manifests/sha256:{}",
+            source.manifest.hex().to_uppercase()
+        ),
+        format!("/v2/library/calm-life/manifests/{}", source.manifest),
+        format!("/v2/calm-life/blobs/sha256:{}", "00".repeat(32)),
+        "/v2".to_owned(),
+        "/".to_owned(),
+    ] {
+        let response = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), 404, "{path}");
+        assert_eq!(version(&response), "registry/2.0");
+    }
+    drop(fixture);
+}
+
+/// Every write is refused before any body is read, and the store is never
+/// written: there is no push, upload, mount, delete or tag endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endpoint_refuses_every_push_and_write() {
+    let source = layout();
+    let store = tempfile::tempdir().unwrap();
+    import_layout(
+        store.path(),
+        source.dir.path(),
+        "calm-life",
+        source.manifest,
+    )
+    .unwrap();
+    let before = tree(store.path());
+    let table = Arc::new(Table {
+        port: free_port(),
+        mode: Mutex::new(Mode::Own),
+    });
+    let registry = HostRegistry::bind_with(
+        table.port,
+        HeldImages::hold(store.path()).unwrap(),
+        table.clone(),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let base = format!("http://127.0.0.1:{}", registry.port());
+    let client = reqwest::Client::new();
+    let manifest = format!("/v2/calm-life/manifests/{}", source.manifest);
+    let blob = format!("/v2/calm-life/blobs/{}", source.layer.0);
+    let writes = [
+        (reqwest::Method::PUT, manifest.clone()),
+        (
+            reqwest::Method::PUT,
+            "/v2/calm-life/manifests/latest".to_owned(),
+        ),
+        (reqwest::Method::DELETE, manifest.clone()),
+        (reqwest::Method::DELETE, blob.clone()),
+        (
+            reqwest::Method::POST,
+            "/v2/calm-life/blobs/uploads/".to_owned(),
+        ),
+        (
+            reqwest::Method::POST,
+            format!(
+                "/v2/calm-life/blobs/uploads/?mount={}&from=x",
+                source.layer.0
+            ),
+        ),
+        (
+            reqwest::Method::PATCH,
+            "/v2/calm-life/blobs/uploads/1".to_owned(),
+        ),
+        (
+            reqwest::Method::PUT,
+            format!("/v2/calm-life/blobs/uploads/1?digest={}", source.layer.0),
+        ),
+        (reqwest::Method::OPTIONS, "/v2/".to_owned()),
+    ];
+    for (method, path) in writes {
+        let response = client
+            .request(method.clone(), format!("{base}{path}"))
+            .body(source.manifest_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 405, "{method} {path}");
+        assert_eq!(response.headers()["allow"], "GET, HEAD");
+        assert_eq!(response.headers()["connection"], "close");
+    }
+    // A read that carries a body or a query is refused too.
+    let with_body = client
+        .get(format!("{base}{manifest}"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(with_body.status(), 400);
+    let with_query = client.get(format!("{base}/v2/?n=1")).send().await.unwrap();
+    assert_eq!(with_query.status(), 400);
+    drop(registry);
+    assert_eq!(tree(store.path()), before);
+}
+
+/// Request heads and concurrent connections are bounded.
+#[test]
+fn endpoint_bounds_heads_and_connections() {
+    let source = layout();
+    let fixture = scripted(&source, Duration::from_secs(60));
+    let registry = &fixture.registry;
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, registry.port()));
+    let exchange = |request: &[u8]| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let _ = stream.write_all(request);
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response);
+        String::from_utf8_lossy(&response).into_owned()
+    };
+    let ok = exchange(b"GET /v2/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    let oversize = format!(
+        "GET /v2/ HTTP/1.1\r\nHost: x\r\nX-Pad: {}\r\nConnection: close\r\n\r\n",
+        "a".repeat(http::MAX_HEAD + 1)
+    );
+    let refused = exchange(oversize.as_bytes());
+    assert!(!refused.starts_with("HTTP/1.1 200"), "{refused}");
+    let many = (0..40).fold(String::from("GET /v2/ HTTP/1.1\r\n"), |mut head, i| {
+        head.push_str(&format!("X-{i}: 1\r\n"));
+        head
+    }) + "Connection: close\r\n\r\n";
+    let refused = exchange(many.as_bytes());
+    assert!(!refused.starts_with("HTTP/1.1 200"), "{refused}");
+
+    // Idle connections occupy every slot; one more is closed unanswered.
+    let idle: Vec<_> = (0..http::CONNECTIONS)
+        .map(|_| TcpStream::connect(address).unwrap())
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut extra = TcpStream::connect(address).unwrap();
+    extra
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let _ = extra.write_all(b"GET /v2/ HTTP/1.1\r\nHost: x\r\n\r\n");
+    let mut byte = [0; 1];
+    assert!(matches!(extra.read(&mut byte), Ok(0) | Err(_)));
+    drop(idle);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let again = exchange(b"GET /v2/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        if again.starts_with("HTTP/1.1 200") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "slots not released");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(fixture);
+}
+
+#[test]
+fn listener_tables_decode_both_families() {
+    let ipv4 = [
+        2,
+        u32::from_ne_bytes([127, 0, 0, 1]),
+        u32::from(5000_u16.to_be()),
+        0,
+        0,
+        41,
+    ];
+    let mut ipv6 = [0_u32; 14];
+    ipv6[3] = u32::from_ne_bytes([0, 0, 0, 1]);
+    ipv6[5] = u32::from(5000_u16.to_be());
+    ipv6[13] = 42;
+    assert_eq!(
+        table_rows(&ipv4, &ipv6),
+        [
+            ListenerRow {
+                address: "127.0.0.1:5000".parse().unwrap(),
+                pid: 41
+            },
+            ListenerRow {
+                address: "[::1]:5000".parse().unwrap(),
+                pid: 42
+            },
+        ]
+    );
+    assert!(table_rows(&ipv4[..5], &ipv6[..13]).is_empty());
+}
+
+#[test]
+fn ownership_requires_the_one_listener_to_be_our_exclusive_loopback_socket() {
+    let row = |address: &str, pid| ListenerRow {
+        address: address.parse().unwrap(),
+        pid,
+    };
+    let unrelated = row("0.0.0.0:445", 4);
+    let held = row("127.0.0.1:5000", 9);
+    assert_eq!(exclusive_owner(&[unrelated, held], 5000, 9), Ok(()));
+    assert_eq!(
+        exclusive_owner(&[unrelated], 5000, 9),
+        Err(EgressRefusal::HostPortLost)
+    );
+    for foreign in [
+        vec![row("127.0.0.1:5000", 10)],
+        vec![row("0.0.0.0:5000", 9)],
+        vec![row("127.0.0.2:5000", 9)],
+        vec![held, row("0.0.0.0:5000", 10)],
+        vec![held, row("[::]:5000", 10)],
+        vec![held, row("[::1]:5000", 9)],
+        vec![row("[::1]:5000", 9)],
+    ] {
+        assert_eq!(
+            exclusive_owner(&foreign, 5000, 9),
+            Err(EgressRefusal::HostPortForeign),
+            "{foreign:?}"
+        );
+    }
+}
+
+/// The registry's own check: held passes; not held, foreign, mismatched,
+/// unreadable and lost fail closed, and a watchdog failure is permanent.
+#[test]
+fn registry_check_fails_closed_and_loss_is_permanent() {
+    let source = layout();
+    let fixture = scripted(&source, Duration::from_millis(50));
+    let (registry, table) = (&fixture.registry, &fixture.table);
+    let port = registry.port();
+    assert_eq!(registry.verify(port), Ok(()));
+    assert_eq!(
+        registry.verify(port + 1),
+        Err(EgressRefusal::HostPortMismatch)
+    );
+    table.set(Mode::Unreadable);
+    assert_eq!(registry.verify(port), Err(EgressRefusal::HostPortUnheld));
+    table.set(Mode::Own);
+    assert_eq!(registry.verify(port), Ok(()));
+    assert!(!registry.lost().is_cancelled());
+
+    // A foreign listener appearing mid-life: the watchdog marks the
+    // registry lost and closes the listener, and it never recovers.
+    table.set(Mode::Wildcard);
+    wait_lost(&registry);
+    table.set(Mode::Own);
+    assert_eq!(registry.verify(port), Err(EgressRefusal::HostPortLost));
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let served = TcpStream::connect_timeout(&address, Duration::from_secs(3)).and_then(|mut s| {
+        s.set_read_timeout(Some(Duration::from_secs(3)))?;
+        s.write_all(b"GET /v2/ HTTP/1.1\r\nHost: x\r\n\r\n")?;
+        let mut byte = [0; 1];
+        s.read(&mut byte)
+    });
+    assert!(
+        !matches!(served, Ok(n) if n > 0),
+        "lost registry still served"
+    );
+
+    for mode in [Mode::Missing, Mode::Foreign, Mode::Unreadable] {
+        let fixture = scripted(&source, Duration::from_millis(50));
+        fixture.table.set(mode);
+        wait_lost(&fixture.registry);
+        assert_eq!(
+            fixture.registry.verify(fixture.registry.port()),
+            Err(EgressRefusal::HostPortLost)
+        );
+    }
+    // Binding refuses a table that does not show the new listener as ours.
+    let table = Arc::new(Table {
+        port: free_port(),
+        mode: Mutex::new(Mode::Foreign),
+    });
+    let (_store, images) = held(&source);
+    assert_eq!(
+        HostRegistry::bind_with(table.port, images, table.clone(), WATCH).err(),
+        Some(EgressRefusal::HostPortForeign)
+    );
+    // Only an enrollable port can be bound in production.
+    for port in [80, 49152, 49215] {
+        assert_eq!(
+            HostRegistry::bind(port, HeldImages::default()).err(),
+            Some(EgressRefusal::HostPortMismatch)
+        );
+    }
+    // Dropping a live registry ends it.
+    let live = scripted(&source, Duration::from_secs(60));
+    let lost = live.registry.lost();
+    assert!(!lost.is_cancelled());
+    drop(live);
+    assert!(lost.is_cancelled());
+    drop(fixture);
+}
+
+/// An enrollable loopback port that is free right now.
+#[cfg(windows)]
+fn enrollable_port() -> u16 {
+    loop {
+        let port = free_port();
+        if host_port_enrollable(port) {
+            return port;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn policy_with_port(port: u16) -> crate::vm::public_egress::PublicEgressPolicy {
+    let body = format!(
+        "version=2\nmode=open\ninterface_index=7\ninterface_luid=8\n\
+         source=10.8.0.4\ngateway=10.8.0.1\nhost_port={port}\ndeny=10.8.0.4/32\n"
+    );
+    let text = format!(
+        "{body}fingerprint={}\n",
+        hex::encode(crate::vm::qualification_record::digest(body.as_bytes()))
+    );
+    crate::vm::public_egress::PublicEgressPolicy::parse(text.as_bytes()).unwrap()
+}
+
+/// Native: the registry's bind is exclusive and its check reads the real
+/// listener tables. The production gate opens for exactly its port while
+/// it is held, and a pre-existing foreign listener refuses the bind.
+#[cfg(windows)]
+#[test]
+fn native_exclusive_bind_opens_the_production_gate_only_while_held() {
+    use crate::vm::public_egress::{EgressMode, production_policy};
+    let source = layout();
+    let port = enrollable_port();
+    let (_store, images) = held(&source);
+    let registry = HostRegistry::bind(port, images).unwrap();
+    assert_eq!(registry.verify(port), Ok(()));
+    let policy = policy_with_port(port);
+    assert_eq!(
+        production_policy(EgressMode::Open, &policy, Some(&registry)),
+        Ok(())
+    );
+    assert_eq!(
+        production_policy(EgressMode::Open, &policy, None),
+        Err(EgressRefusal::HostPortUnheld)
+    );
+    let elsewhere = policy_with_port(if port == 60_000 { 60_001 } else { 60_000 });
+    assert_eq!(
+        production_policy(EgressMode::Open, &elsewhere, Some(&registry)),
+        Err(EgressRefusal::HostPortMismatch)
+    );
+    // No other socket can share the port, wildcard or not.
+    assert!(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+    assert!(std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_err());
+    assert_eq!(
+        HostRegistry::bind(port, HeldImages::default()).err(),
+        Some(EgressRefusal::HostPortForeign)
+    );
+    assert_eq!(registry.verify(port), Ok(()));
+    drop(registry);
+
+    // A listener that already holds the port is foreign to the registry,
+    // whether the registry's bind fails or the table shows two listeners.
+    let squatter = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
+    assert_eq!(
+        HostRegistry::bind(port, HeldImages::default()).err(),
+        Some(EgressRefusal::HostPortForeign)
+    );
+    drop(squatter);
+}
+
+/// A host-port boot's origin retires when its registry is lost, like a
+/// route change; a boot without a registry ignores registry signals.
+#[tokio::test]
+async fn registry_loss_retires_the_boot_origin() {
+    use crate::vm::runtime::publication::Retirement;
+    let route = Shutdown::default();
+    let registry = Shutdown::default();
+    let retired = Retirement::on_route(route.clone()).with_registry(Some(registry.clone()));
+    let unrelated = Retirement::on_route(route.clone()).with_registry(None);
+    assert!(!retired.is_retired());
+    registry.cancel();
+    assert!(retired.is_retired());
+    tokio::time::timeout(Duration::from_secs(5), retired.cancelled())
+        .await
+        .unwrap();
+    assert!(!unrelated.is_retired());
+    route.cancel();
+    assert!(unrelated.is_retired());
+}

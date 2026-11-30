@@ -1,6 +1,6 @@
 # ADR 0087: Open egress for owner static VMs and host-registry image delivery
 
-Status: Accepted (owner decision, 2026-11-29, relayed through delegated oversight). Implementation in progress: PR 1 of the sequence below.
+Status: Accepted (owner decision, 2026-11-29, relayed through delegated oversight). Implementation in progress: PRs 1, 2a, 2b, 3 and 4a are built; see the "as built" notes.
 
 ## Owner decision
 
@@ -173,10 +173,103 @@ Live guest boots, egress and route drift are **unverified on real hardware**.
 - **Network.** "Other private registries stay refused" means refused by this release-check guard. The guard is not enforced against the pull destination: in `open` mode a public-looking name may resolve to a LAN registry, as the ruling above allows. This is a name check only and grants no network access. Production still refuses every host-port policy (`HostPortUnheld`) until PR 4. Any name that resolves to a host-denied address is still refused by the egress fence. Releases are enrolled at daemon start against the policy held then. A stored release that names an older port fails closed at the fence.
 - Guest Docker pulling over this path is **unverified on real hardware**.
 
+### PR 4a (as built)
+
+PR 4 is split. PR 4a is the host registry and the production gate. PR 4b is
+the deterministic Calm Life assembler.
+
+- **Where the registry lives.** The registry runs inside the arxd process
+  that hosts the VM supervisor, under the owner's login. That is the
+  foreground `arxd --config` daemon, or in the ADR 0086 owner-session profile
+  the owner worker's VM host. The LocalSystem service never holds it. When
+  the static selection opens and a held policy enrolls a host port, the
+  selection holds one registry on that port. It serves on its own thread and
+  runtime until the selection is dropped, so it outlives every boot on it.
+  In the worker this is one loopback listener. It amends ADR 0086's "the
+  worker holds no listener" for this one socket. The worker's kill-on-close
+  Job ends it with the worker's VMs.
+- **Endpoint.** `vm/host_registry/http.rs` binds `127.0.0.1:<port>` with
+  `SO_EXCLUSIVEADDRUSE` set before bind. It serves only `GET /v2/` and
+  `HEAD`/`GET` of `/v2/<name>/manifests/sha256:<hex>` and
+  `/v2/<name>/blobs/sha256:<hex>`. A name is one lowercase path component. A
+  blob is served only under a repository whose held manifest names it. Tags,
+  the catalog, tag lists and uploads are not found (404). Every other method
+  gets 405 with `Allow: GET, HEAD` before any body is read. A read with a body
+  or a query gets 400. Both close the connection. Bounds:
+  - an 8 KiB request head with at most 32 headers and a 10-second head
+    timeout;
+  - 16 concurrent connections, with any further connection closed on
+    accept;
+  - a 30-minute connection lifetime;
+  - blobs streamed in 64 KiB positional reads from the held handles.
+- **Content store.** `vm/host_registry/store.rs` holds an add-only
+  `blobs/sha256/<hex>` tree and empty `repositories/<name>/<manifest hex>`
+  markers. `arxd registry-import --store DIR --layout DIR --repository NAME
+  --manifest sha256:HEX` imports one image from an OCI image layout by
+  manifest digest. The layout's index must list that digest as an OCI image
+  manifest. Accepted images:
+  - have an OCI config and 1–128 plain OCI tar, gzip or zstd layers;
+  - name no foreign `urls`;
+  - stay within 4 MiB per manifest, 4 GiB per blob and 16 GiB per image.
+
+  Each blob is verified while it is copied to a hidden temporary file. The
+  file is hard-linked to its digest name, which never replaces an existing
+  file. An existing blob must already hold the right bytes. The manifest and
+  then the marker are written last. No delete path exists. At hold time,
+  every enrolled manifest and blob is opened read-only without write or
+  delete sharing and verified through that handle. Images imported later are
+  served only after the next hold.
+- **Configuration.** `static_compose.registry` names the store as
+  `{root, expected_root}`, an enrolled root like the backup root. It is held,
+  disjoint from the other static roots and re-verified with them. No
+  registry is held without it.
+- **Ownership check (the production gate).** `production_policy` now takes
+  the registry as an optional `HostPortCustody`. Only `HostRegistry`
+  implements it, so a qualification receiver can never satisfy it. A
+  host-port policy, in either mode, passes only when all of these hold:
+  - the registry's serving loop is alive;
+  - the policy's port equals the registry's port;
+  - the IPv4 and IPv6 `GetExtendedTcpTable` listener tables show exactly
+    one listener on the port: `127.0.0.1:<port>`, owned by this process.
+
+  Every other case fails closed with a typed refusal:
+  - no registry, or an unreadable table: `HostPortUnheld`;
+  - a wildcard, another loopback address, an IPv6 or dual-stack listener, or
+    another PID on the port: `HostPortForeign`;
+  - a loss: `HostPortLost`;
+  - a different port: `HostPortMismatch`.
+
+  The PR 1 unconditional `HostPortUnheld` refusal is gone. This check is the
+  only way the host port opens in production. Other platforms have no
+  listener table, so the check never passes there.
+- **Lifetime.** A watchdog reruns the check every 2 seconds. A failed check,
+  three consecutive unreadable tables, or a fatal accept error ends the loop
+  and closes the listener. It also marks the registry lost for good. The
+  loss signal joins the boot's origin retirement beside the route watch, and
+  the static run's 1-second currency check. A lost registry therefore
+  retires every host-port boot on it, the same way route drift does.
+- **Tests.** Unprivileged native and portable tests cover:
+  - the import round trip, idempotence, refused names, layouts and
+    manifests, no replacement of a wrong store file, and tamper refusal at
+    hold;
+  - the pull-by-digest conversation over loopback, including HEAD headers,
+    streamed blobs, and 404 for tags, the catalog, other names and
+    cross-repository blobs;
+  - 405 for every write with the store byte-identical afterwards, and 400
+    for bodies and queries;
+  - head, header-count and connection bounds;
+  - listener-table decoding;
+  - the ownership check: held, not held, foreign, wildcard, IPv6, mismatch,
+    unreadable, lost mid-life, permanent loss and the closed listener;
+  - on Windows, the exclusive bind against the real tables, a refused
+    squatter, and the production gate opening only for the held port.
+- An actual guest pull through slirp to the host registry is **unverified on
+  real hardware**.
+
 ## Consequences
 
 - Owner static VMs bound to `open` fail closed until PRs 2a and 2b merge. `public_only` VMs keep booting on the qualified v1 policy. The TEST qualification path, stock pins and E1a pins are untouched.
 - An unlisted Compose VM binds `open`. While the dossier holds only the v1 (`public_only`) policy, a Compose VM must be listed as `public_only` in `static_compose.egress` to boot. No static VM exists on this PC yet. The fresh G3 pack is generated after this ADR.
 - Web VMs keep the restricted network and refuse an explicit `open` or `public_only` selection.
-- Host-port access stays closed in production until PR 4's listener-ownership check.
+- Host-port access in production opens only through PR 4a's listener-ownership check of a held registry.
 - The patched backend, open egress, the host-port path and the registry are **unverified on real hardware** until they are exercised in the G3 session and recorded in PROGRESS.

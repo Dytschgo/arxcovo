@@ -395,9 +395,17 @@ pub enum EgressRefusal {
     RecipeEgress,
     /// The per-VM selection list names a VM twice.
     SelectionMalformed,
-    /// A production boot of a policy that enrolls a host port, before arxd
-    /// can verify and hold the registry listener on it (ADR 0087 PR 4).
+    /// A production boot of a policy that enrolls a host port without a
+    /// verified arxd registry listener on it (ADR 0087 PR 4): no registry is
+    /// held, or its listener table cannot be read.
     HostPortUnheld,
+    /// Another listener shares the enrolled port, or the one listener there
+    /// is not arxd's own exclusive `127.0.0.1:<port>` socket.
+    HostPortForeign,
+    /// The held registry stopped serving, or its listener is gone.
+    HostPortLost,
+    /// The held registry listens on a port other than the policy's.
+    HostPortMismatch,
     RouteUnknown,
     RouteMismatch,
     BinaryMissing,
@@ -997,26 +1005,42 @@ pub fn public_only_qualification(
     Ok(())
 }
 
+/// Custody of the host registry listener (ADR 0087 PR 4). Only arxd's own
+/// registry implements it (`vm::host_registry::HostRegistry`).
+pub trait HostPortCustody {
+    /// `Ok` only while this process's registry serves and exclusively owns
+    /// the single TCP listener on `port`, `127.0.0.1:<port>`.
+    ///
+    /// # Errors
+    ///
+    /// The typed host-port refusal.
+    fn verify(&self, port: u16) -> Result<(), EgressRefusal>;
+}
+
 /// The production gate of one VM's boot (ADR 0087). The held, qualified
-/// policy must enforce exactly the mode bound to the VM, and a production
-/// boot never admits an enrolled host port until arxd verifies and holds the
-/// registry listener on `127.0.0.1:<port>`. That ownership check lands in
-/// PR 4; until then every host-port policy is refused here. Qualification
-/// may exercise the port earlier only with its own receiver.
+/// policy must enforce exactly the mode bound to the VM. A policy that
+/// enrolls a host port boots only while arxd's held registry passes its
+/// listener-ownership check on exactly that port. This replaces the PR 1
+/// `HostPortUnheld` refusal and is the only way the host port opens in
+/// production. A qualification receiver is never a [`HostPortCustody`].
 ///
 /// # Errors
 ///
 /// [`EgressRefusal::ModeUnqualified`] when the policy enforces another mode,
-/// and [`EgressRefusal::HostPortUnheld`] for any enrolled host port.
+/// [`EgressRefusal::HostPortUnheld`] for an enrolled host port without a
+/// held registry, and the registry's own refusal when its check fails.
 pub fn production_policy(
     bound: EgressMode,
     policy: &PublicEgressPolicy,
+    registry: Option<&dyn HostPortCustody>,
 ) -> Result<(), EgressRefusal> {
     if policy.mode() != bound {
         return Err(EgressRefusal::ModeUnqualified);
     }
-    if policy.host_port().is_some() {
-        return Err(EgressRefusal::HostPortUnheld);
+    if let Some(port) = policy.host_port() {
+        registry
+            .ok_or(EgressRefusal::HostPortUnheld)?
+            .verify(port)?;
     }
     Ok(())
 }
@@ -1036,6 +1060,8 @@ pub struct EgressEvidence<'a> {
     /// The mode bound to this VM by its own selection
     /// ([`EgressSelection::bind`]), never a host-wide default.
     pub bound: Option<EgressMode>,
+    /// arxd's held host registry. Required only by a host-port policy.
+    pub registry: Option<&'a dyn HostPortCustody>,
 }
 
 /// Admission of a sealed public-egress plan. Success is a portable check
@@ -1087,6 +1113,7 @@ fn admit_against(
     production_policy(
         evidence.bound.ok_or(EgressRefusal::Unenrolled)?,
         policy.policy(),
+        evidence.registry,
     )?;
     let executable = evidence.executable.ok_or(EgressRefusal::BinaryMissing)?;
     executable.verify()?;
@@ -1354,12 +1381,12 @@ impl HeldExecutable {
     }
 }
 
-mod custody {
+pub(super) mod custody {
     use super::FileIdentity;
     use anyhow::{Result, ensure};
     use std::{fs, path::Path};
 
-    pub(super) fn check_leaf(path: &Path) -> Result<()> {
+    pub(in crate::vm) fn check_leaf(path: &Path) -> Result<()> {
         crate::config::checked_path(path)?;
         ensure!(
             fs::symlink_metadata(path)?.is_file(),
@@ -1368,7 +1395,7 @@ mod custody {
         Ok(())
     }
 
-    pub(super) fn read_only(path: &Path) -> Result<fs::File> {
+    pub(in crate::vm) fn read_only(path: &Path) -> Result<fs::File> {
         let mut options = fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]

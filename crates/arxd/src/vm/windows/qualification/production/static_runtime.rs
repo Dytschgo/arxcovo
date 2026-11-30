@@ -1174,7 +1174,8 @@ impl StaticMachine<'_> {
                     ca_receipt,
                     retired: crate::vm::runtime::publication::Retirement::on_route(
                         self.dossier.retirement(),
-                    ),
+                    )
+                    .with_registry(compose.then(|| self.dossier.registry_lost()).flatten()),
                 };
                 Ok((pid, origin, wire_boot))
             },

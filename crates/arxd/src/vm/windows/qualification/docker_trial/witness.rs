@@ -801,48 +801,5 @@ pub(in crate::vm::windows) fn listener(
 }
 
 fn listener_table(family: u32, row_words: usize) -> Result<Vec<u32>, NativeRefusal> {
-    const OWNER_PID_LISTENER: i32 = 3;
-    let mut bytes = 0;
-    // Call once for the size and refuse table churn, oversize or short reads.
-    let sizing =
-        unsafe { GetExtendedTcpTable(null_mut(), &mut bytes, 0, family, OWNER_PID_LISTENER, 0) };
-    if sizing != ERROR_INSUFFICIENT_BUFFER || !(4..=1024 * 1024).contains(&bytes) {
-        return Err(ENDPOINT);
-    }
-    let capacity = bytes as usize;
-    let mut data = vec![0u32; capacity.div_ceil(4)];
-    let result = unsafe {
-        GetExtendedTcpTable(
-            data.as_mut_ptr().cast(),
-            &mut bytes,
-            0,
-            family,
-            OWNER_PID_LISTENER,
-            0,
-        )
-    };
-    let words = (data[0] as usize).checked_mul(row_words).ok_or(ENDPOINT)?;
-    let needed = words
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or(ENDPOINT)?;
-    if result != 0 || bytes as usize > capacity || needed > bytes as usize {
-        return Err(ENDPOINT);
-    }
-    data.truncate(words + 1);
-    data.remove(0);
-    Ok(data)
-}
-
-// Win32_NetworkManagement_IpHelper is outside the manifest fence.
-#[link(name = "iphlpapi")]
-unsafe extern "system" {
-    fn GetExtendedTcpTable(
-        table: *mut std::ffi::c_void,
-        size: *mut u32,
-        order: windows_sys::core::BOOL,
-        family: u32,
-        class: i32,
-        reserved: u32,
-    ) -> u32;
+    crate::win32::tcp_listener_table(family, row_words).map_err(|_| ENDPOINT)
 }

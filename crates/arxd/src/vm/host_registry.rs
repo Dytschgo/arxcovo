@@ -1,0 +1,396 @@
+//! The host image registry (ADR 0087 PR 4a).
+//!
+//! A read-only OCI distribution endpoint bound exclusively to
+//! `127.0.0.1:<enrolled port>` (`SO_EXCLUSIVEADDRUSE` on Windows), serving a
+//! held content store ([`store`]). A guest reaches it only as
+//! `10.0.2.2:<port>`, which the patched slirp translates to that loopback
+//! listener.
+//!
+//! The registry runs inside the arxd process that hosts the VM supervisor:
+//! the foreground daemon, or the ADR 0086 owner worker's VM host, under the
+//! owner's login in both cases. It serves on its own thread and runtime, so
+//! it outlives every VM boot on that supervisor and ends only when the
+//! supervisor drops it.
+//!
+//! [`HostRegistry`] is the only [`HostPortCustody`]. Its check passes only
+//! while the serving loop is alive and the host's TCP listener tables show
+//! exactly one listener on the port, `127.0.0.1:<port>`, owned by this
+//! process. A watchdog reruns that check while serving. Any failure marks
+//! the registry lost for good, closes the listener and cancels [`lost`],
+//! which retires every VM boot that relies on the port.
+//!
+//! [`lost`]: HostRegistry::lost
+
+mod http;
+pub(crate) mod store;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use store::{Digest, HeldImages, import_layout};
+
+use super::public_egress::{EgressRefusal, HostPortCustody, host_port_enrollable};
+use crate::service::Shutdown;
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+
+/// `arxd registry-import --store DIR --layout DIR --repository NAME
+/// --manifest sha256:HEX`: adds one image from an OCI image layout to the
+/// held content store by manifest digest. It only adds content, prints the
+/// imported image as one JSON line and never starts a registry.
+pub fn registry_import_cli(args: &[std::ffi::OsString]) -> i32 {
+    let parsed = match args {
+        [
+            store_flag,
+            store,
+            layout_flag,
+            layout,
+            repository_flag,
+            repository,
+            manifest_flag,
+            manifest,
+        ] if store_flag == "--store"
+            && layout_flag == "--layout"
+            && repository_flag == "--repository"
+            && manifest_flag == "--manifest" =>
+        {
+            repository
+                .to_str()
+                .zip(manifest.to_str().and_then(Digest::parse))
+                .map(|(repository, manifest)| (store, layout, repository, manifest))
+        }
+        _ => None,
+    };
+    let Some((store, layout, repository, manifest)) = parsed else {
+        eprintln!(
+            "usage: arxd registry-import --store DIR --layout DIR --repository NAME --manifest sha256:HEX"
+        );
+        return 2;
+    };
+    match import_layout(
+        std::path::Path::new(store),
+        std::path::Path::new(layout),
+        repository,
+        manifest,
+    ) {
+        Ok(image) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "repository": image.repository,
+                    "manifest": image.manifest.to_string(),
+                    "bytes": image.bytes,
+                })
+            );
+            0
+        }
+        Err(refusal) => {
+            eprintln!("arxd: registry import refused: {refusal:?}");
+            1
+        }
+    }
+}
+
+/// How often the serving loop reruns the ownership check.
+const WATCH: Duration = Duration::from_secs(2);
+/// Consecutive unreadable listener tables tolerated by the watchdog.
+const TABLE_RETRIES: u32 = 3;
+
+/// One TCP listener of the host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ListenerRow {
+    pub(crate) address: SocketAddr,
+    pub(crate) pid: u32,
+}
+
+/// The host's IPv4 and IPv6 TCP listener tables.
+pub(crate) trait ListenerTable: Send + Sync + 'static {
+    /// # Errors
+    ///
+    /// The tables cannot be read consistently.
+    fn listeners(&self) -> io::Result<Vec<ListenerRow>>;
+}
+
+/// The native tables (`GetExtendedTcpTable`). Other platforms have none, so
+/// the ownership check, and with it the production host port, never passes
+/// there.
+pub(crate) struct NativeListeners;
+
+impl ListenerTable for NativeListeners {
+    #[cfg(windows)]
+    fn listeners(&self) -> io::Result<Vec<ListenerRow>> {
+        // Listener churn between the sizing call and the read is refused by
+        // the table helper; retry a few snapshots before reporting it.
+        let mut last = None;
+        for _ in 0..4 {
+            match crate::win32::tcp_listener_table(2, 6)
+                .and_then(|ipv4| Ok((ipv4, crate::win32::tcp_listener_table(23, 14)?)))
+            {
+                Ok((ipv4, ipv6)) => return Ok(table_rows(&ipv4, &ipv6)),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.unwrap_or_else(|| io::ErrorKind::Other.into()))
+    }
+
+    #[cfg(not(windows))]
+    fn listeners(&self) -> io::Result<Vec<ListenerRow>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Decodes listener rows: `MIB_TCPROW_OWNER_PID` (6 words: state, address,
+/// port, remote address, remote port, PID) and `MIB_TCP6ROW_OWNER_PID`
+/// (14 words: address ×4, scope, port, remote ×4, scope, port, state, PID).
+/// Addresses are in network byte order and ports in the low 16 bits, big
+/// endian.
+pub(crate) fn table_rows(ipv4: &[u32], ipv6: &[u32]) -> Vec<ListenerRow> {
+    // The low 16 bits hold the port in network order; Windows is little
+    // endian, so those are the word's first two bytes in memory.
+    let port = |word: u32| {
+        let [high, low, ..] = word.to_ne_bytes();
+        u16::from_be_bytes([high, low])
+    };
+    let v4 = ipv4.chunks_exact(6).map(|row| ListenerRow {
+        address: SocketAddr::from((Ipv4Addr::from(row[1].to_ne_bytes()), port(row[2]))),
+        pid: row[5],
+    });
+    let v6 = ipv6.chunks_exact(14).map(|row| {
+        let mut octets = [0; 16];
+        for (chunk, word) in octets.chunks_exact_mut(4).zip(&row[..4]) {
+            chunk.copy_from_slice(&word.to_ne_bytes());
+        }
+        ListenerRow {
+            address: SocketAddr::from((Ipv6Addr::from(octets), port(row[5]))),
+            pid: row[13],
+        }
+    });
+    v4.chain(v6).collect()
+}
+
+/// ADR 0087 PR 4: exactly one TCP listener on `port` across both families,
+/// and it is `127.0.0.1:<port>` owned by `pid`. A wildcard, another loopback
+/// address, an IPv6 or dual-stack listener, or another process on the port
+/// is foreign; no listener at all is lost.
+pub(crate) fn exclusive_owner(
+    rows: &[ListenerRow],
+    port: u16,
+    pid: u32,
+) -> Result<(), EgressRefusal> {
+    let mut on_port = rows.iter().filter(|row| row.address.port() == port);
+    let only = on_port.next().ok_or(EgressRefusal::HostPortLost)?;
+    if on_port.next().is_some()
+        || only.address != SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+        || only.pid != pid
+    {
+        return Err(EgressRefusal::HostPortForeign);
+    }
+    Ok(())
+}
+
+/// The held registry: an exclusive loopback listener served on its own
+/// thread for as long as this value lives.
+pub(crate) struct HostRegistry {
+    port: u16,
+    lost: Shutdown,
+    stop: Shutdown,
+    table: Arc<dyn ListenerTable>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HostRegistry {
+    /// Binds `127.0.0.1:<port>` exclusively, serves `images` read-only and
+    /// returns only after the ownership check passes. `port` must be an
+    /// enrollable host port.
+    pub(crate) fn bind(port: u16, images: HeldImages) -> Result<Self, EgressRefusal> {
+        if !host_port_enrollable(port) {
+            return Err(EgressRefusal::HostPortMismatch);
+        }
+        Self::bind_with(port, images, Arc::new(NativeListeners), WATCH)
+    }
+
+    fn bind_with(
+        port: u16,
+        images: HeldImages,
+        table: Arc<dyn ListenerTable>,
+        watch: Duration,
+    ) -> Result<Self, EgressRefusal> {
+        let lost = Shutdown::default();
+        let stop = Shutdown::default();
+        let (bound_tx, bound_rx) = std::sync::mpsc::sync_channel(1);
+        let serving = Serving {
+            images: Arc::new(images),
+            table: table.clone(),
+            lost: lost.clone(),
+            stop: stop.clone(),
+            watch,
+        };
+        let thread = std::thread::Builder::new()
+            .name("arx-host-registry".into())
+            .spawn(move || serving.run(port, &bound_tx))
+            .map_err(|_| EgressRefusal::HostPortUnheld)?;
+        let mut registry = Self {
+            port,
+            lost,
+            stop,
+            table,
+            thread: Some(thread),
+        };
+        registry.port = bound_rx
+            .recv()
+            .map_err(|_| EgressRefusal::HostPortUnheld)??;
+        registry.verify(registry.port)?;
+        Ok(registry)
+    }
+
+    /// The bound loopback port.
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Cancelled, for good, when the registry stops serving or fails its
+    /// ownership check.
+    pub(crate) fn lost(&self) -> Shutdown {
+        self.lost.clone()
+    }
+}
+
+impl HostPortCustody for HostRegistry {
+    fn verify(&self, port: u16) -> Result<(), EgressRefusal> {
+        if self.lost.is_cancelled() {
+            return Err(EgressRefusal::HostPortLost);
+        }
+        if port != self.port {
+            return Err(EgressRefusal::HostPortMismatch);
+        }
+        let rows = self
+            .table
+            .listeners()
+            .map_err(|_| EgressRefusal::HostPortUnheld)?;
+        exclusive_owner(&rows, port, std::process::id())?;
+        // A loss observed during the table read wins over its result.
+        if self.lost.is_cancelled() {
+            return Err(EgressRefusal::HostPortLost);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HostRegistry {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Serving {
+    images: Arc<HeldImages>,
+    table: Arc<dyn ListenerTable>,
+    lost: Shutdown,
+    stop: Shutdown,
+    watch: Duration,
+}
+
+type Bound = std::sync::mpsc::SyncSender<Result<u16, EgressRefusal>>;
+
+impl Serving {
+    fn run(self, port: u16, bound: &Bound) {
+        let lost = self.lost.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(4)
+            .build();
+        match runtime {
+            Ok(runtime) => runtime.block_on(self.serve(port, bound)),
+            Err(_) => {
+                let _ = bound.send(Err(EgressRefusal::HostPortUnheld));
+            }
+        }
+        // Whatever ended the loop, the listener is closed now.
+        lost.cancel();
+    }
+
+    async fn serve(self, port: u16, bound: &Bound) {
+        let listener = match exclusive_listener(port) {
+            Ok(listener) => listener,
+            Err(_) => {
+                let _ = bound.send(Err(EgressRefusal::HostPortForeign));
+                return;
+            }
+        };
+        let Ok(local) = listener.local_addr() else {
+            let _ = bound.send(Err(EgressRefusal::HostPortUnheld));
+            return;
+        };
+        if bound.send(Ok(local.port())).is_err() {
+            return;
+        }
+        let mut watch = tokio::time::interval(self.watch);
+        watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut unreadable = 0;
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                () = self.stop.cancelled() => break,
+                _ = watch.tick() => match self.table.listeners() {
+                    Ok(rows) => {
+                        unreadable = 0;
+                        if exclusive_owner(&rows, local.port(), std::process::id()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        unreadable += 1;
+                        if unreadable >= TABLE_RETRIES {
+                            break;
+                        }
+                    }
+                },
+                _ = tasks.join_next(), if !tasks.is_empty() => {}
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, peer)) => {
+                        if peer.ip().is_loopback() && tasks.len() < http::CONNECTIONS {
+                            tasks.spawn(http::connection(stream, self.images.clone()));
+                        }
+                    }
+                    Err(error) if transient(&error) => {}
+                    Err(_) => break,
+                },
+            }
+        }
+        // Mark the loss before the listener closes, so no check can pass
+        // against a closed socket.
+        self.lost.cancel();
+        drop(listener);
+        tasks.shutdown().await;
+    }
+}
+
+fn transient(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+    )
+}
+
+/// `127.0.0.1:<port>`, with `SO_EXCLUSIVEADDRUSE` set before bind on
+/// Windows, so no later socket, wildcard or not, can share the port.
+fn exclusive_listener(port: u16) -> io::Result<tokio::net::TcpListener> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    #[cfg(windows)]
+    crate::win32::socket_option(
+        &socket,
+        windows_sys::Win32::Networking::WinSock::SO_EXCLUSIVEADDRUSE,
+        1,
+    )?;
+    socket.bind((Ipv4Addr::LOCALHOST, port).into())?;
+    socket.listen(64)
+}

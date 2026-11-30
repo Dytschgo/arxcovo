@@ -183,6 +183,7 @@ impl PreparedStaticDossier {
             ],
             fixture: held.fixture,
             recipe,
+            registry: None,
         };
         m4.fresh()?;
         selected.require_current()?;
@@ -219,6 +220,9 @@ pub(crate) struct StaticDossier {
     inputs: [PathPin; 4],
     fixture: [PathPin; 3],
     pub(super) recipe: ComposeInstallerInputs,
+    /// arxd's held host registry, attached only to a lane whose policy
+    /// enrolls a host port (ADR 0087 PR 4a).
+    registry: Option<Arc<crate::vm::host_registry::HostRegistry>>,
 }
 
 impl StaticDossier {
@@ -230,7 +234,8 @@ impl StaticDossier {
         serde_json::json!({
             "manifest": crate::vm::public_egress::EGRESS_MANIFEST,
             "mode": self.mode(),
-            "production_eligible": self.policy.host_port().is_none(),
+            "production_eligible": self.admits(self.mode()).is_ok(),
+            "host_registry_port": self.registry.as_ref().map(|registry| registry.port()),
             "qemu_sha256": hex::encode(self.dependencies.executable),
             "receipt_sha256": hex::encode(self.dependencies.receipt),
             "policy_sha256": hex::encode(self.dependencies.policy),
@@ -253,7 +258,7 @@ impl StaticDossier {
     }
 
     /// The held, qualified policy file for the VM's bound mode (ADR 0087).
-    /// A host-port policy is refused until registry listener custody is available.
+    /// A host-port policy requires the held registry's ownership check.
     pub(super) fn policy_for(
         &self,
         mode: crate::vm::public_egress::EgressMode,
@@ -267,18 +272,37 @@ impl StaticDossier {
         &self,
         mode: crate::vm::public_egress::EgressMode,
     ) -> Result<(), NativeRefusal> {
+        let registry = self
+            .registry
+            .as_deref()
+            .map(|registry| registry as &dyn crate::vm::public_egress::HostPortCustody);
         Ok(crate::vm::public_egress::production_policy(
             mode,
             &self.policy,
+            registry,
         )?)
     }
 
     /// The host port the held policy enrolls (ADR 0087). Release
-    /// validation narrows a `10.0.2.2` image to exactly this port. Every
-    /// production boot still refuses such a policy until PR 4 holds the
-    /// registry listener.
+    /// validation narrows a `10.0.2.2` image to exactly this port. A
+    /// production boot of such a policy requires the held registry.
     pub(crate) fn host_port(&self) -> Option<u16> {
         self.policy.host_port()
+    }
+
+    /// Attach arxd's held host registry to a lane whose policy enrolls a
+    /// host port. The registry's own check still compares the port.
+    pub(crate) fn hold_registry(&mut self, registry: Arc<crate::vm::host_registry::HostRegistry>) {
+        if self.policy.host_port().is_some() {
+            self.registry = Some(registry);
+        }
+    }
+
+    /// The loss signal of the registry a host-port boot on this lane relies
+    /// on. A lane without a host port relies on none.
+    pub(crate) fn registry_lost(&self) -> Option<Shutdown> {
+        self.policy.host_port()?;
+        self.registry.as_ref().map(|registry| registry.lost())
     }
 
     pub(super) fn public_dns(&self) -> std::net::Ipv4Addr {
