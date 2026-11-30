@@ -160,6 +160,7 @@ impl VerifiedDockerEvidence {
         self.recipe
     }
 
+    #[must_use]
     pub fn open_network(&self) -> Option<OpenNetworkEvidence> {
         self.open_network
     }

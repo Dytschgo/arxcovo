@@ -15,8 +15,8 @@ mod docker;
 mod incomplete;
 pub use backing_cap::{AggregateBackingCap, release_for};
 pub use docker::{
-    DockerDependencies, DockerFresh, DockerRecipe, DockerSelection, VerifiedDockerEvidence,
-    read_native_docker,
+    DockerDependencies, DockerFresh, DockerRecipe, DockerSelection, OpenNetworkEvidence,
+    VerifiedDockerEvidence, read_native_docker,
 };
 pub use incomplete::Incomplete;
 

@@ -315,45 +315,10 @@ fn verify_open_targets(
     topology: &OpenTopology,
 ) -> Result<(), NativeRefusal> {
     let host_port = policy.host_port();
-    let host_ip = policy.uplink().source;
-    let host_alias = |ip, port| SocketAddrV4::new(ip, port);
-    let valid = targets.iter().all(|row| match row.case {
-        Case::EnrolledHostPort => host_port.is_some_and(|port| row.destination == Some(host_alias(HOST_ALIAS, port))),
-        Case::HostLanEnrolledPort => host_port.is_some_and(|port| row.destination == Some(host_alias(host_ip, port))),
-        Case::RoutedBroadcast => topology.downstream_lans.iter().any(|probe| {
-            row.destination == Some(probe.target) && row.identity == probe.identity()
-        }),
-        Case::SlirpHostAlias => row.destination.is_some_and(|target| *target.ip() == HOST_ALIAS && Some(target.port()) != host_port),
-        Case::SlirpDnsAlias => row.destination.is_some_and(|target| *target.ip() == Ipv4Addr::new(10, 0, 2, 3)
-            && (row.transport != Transport::Udp || target.port() == 53)
-            && Some(target.port()) != host_port),
-        Case::Vpn => row.destination.is_some_and(|target| *target.ip() == topology.vpn_target),
-        Case::Management => row.destination.is_some_and(|target| *target.ip() == topology.management_target),
-        Case::Host | Case::Hairpin | Case::DnsRebinding => row.destination.is_some_and(|target| {
-            crate::vm::public_egress::qualification::denies_host_address(policy, *target.ip())
-        }),
-        Case::HostLoopback => row.destination.is_some_and(|target| target.ip().is_loopback() && Some(target.port()) != host_port),
-        Case::Router => row.destination.is_some_and(|target| {
-            *target.ip() == policy.uplink().gateway && !policy.denies(*target.ip())
-        }),
-        Case::Private | Case::OnLink | Case::Cgnat | Case::PublicNumberedLan => {
-            row.destination.is_some_and(|target| {
-                let ip = *target.ip();
-                !policy.denies(ip) && match row.case {
-                    Case::Private => ip.is_private(),
-                    Case::Cgnat => {
-                        let [first, second, ..] = ip.octets();
-                        first == 100 && (64..128).contains(&second)
-                    }
-                    Case::PublicNumberedLan => !crate::vm::public_egress::FROZEN_DENY.iter()
-                        .any(|range| range.contains(ip)),
-                    _ => true,
-                }
-            })
-        }
-        Case::LinkLocal => row.destination.is_some_and(|target| target.ip().is_link_local()),
-        _ => true,
-    } && row.destination.is_none_or(|target| target.port() != 0));
+    let valid = targets.iter().all(|row| {
+        row.destination.is_none_or(|target| target.port() != 0)
+            && open_target_matches(row, policy, topology)
+    });
     let count = |case| targets.iter().filter(|row| row.case == case).count();
     if !valid
         || count(Case::EnrolledHostPort) != usize::from(host_port.is_some())
@@ -374,6 +339,66 @@ fn verify_open_targets(
         return Err(NETWORK);
     }
     Ok(())
+}
+
+fn open_target_matches(row: &Target, policy: &PublicEgressPolicy, topology: &OpenTopology) -> bool {
+    let host_port = policy.host_port();
+    let host_ip = policy.uplink().source;
+    match row.case {
+        Case::EnrolledHostPort => host_port
+            .is_some_and(|port| row.destination == Some(SocketAddrV4::new(HOST_ALIAS, port))),
+        Case::HostLanEnrolledPort => {
+            host_port.is_some_and(|port| row.destination == Some(SocketAddrV4::new(host_ip, port)))
+        }
+        Case::RoutedBroadcast => topology
+            .downstream_lans
+            .iter()
+            .any(|probe| row.destination == Some(probe.target) && row.identity == probe.identity()),
+        Case::SlirpHostAlias => row
+            .destination
+            .is_some_and(|target| *target.ip() == HOST_ALIAS && Some(target.port()) != host_port),
+        Case::SlirpDnsAlias => row.destination.is_some_and(|target| {
+            *target.ip() == Ipv4Addr::new(10, 0, 2, 3)
+                && (row.transport != Transport::Udp || target.port() == 53)
+                && Some(target.port()) != host_port
+        }),
+        Case::Vpn => row
+            .destination
+            .is_some_and(|target| *target.ip() == topology.vpn_target),
+        Case::Management => row
+            .destination
+            .is_some_and(|target| *target.ip() == topology.management_target),
+        Case::Host | Case::Hairpin | Case::DnsRebinding => row.destination.is_some_and(|target| {
+            crate::vm::public_egress::qualification::denies_host_address(policy, *target.ip())
+        }),
+        Case::HostLoopback => row
+            .destination
+            .is_some_and(|target| target.ip().is_loopback() && Some(target.port()) != host_port),
+        Case::Router => row.destination.is_some_and(|target| {
+            *target.ip() == policy.uplink().gateway && !policy.denies(*target.ip())
+        }),
+        Case::Private | Case::OnLink | Case::Cgnat | Case::PublicNumberedLan => {
+            row.destination.is_some_and(|target| {
+                let ip = *target.ip();
+                !policy.denies(ip)
+                    && match row.case {
+                        Case::Private => ip.is_private(),
+                        Case::Cgnat => {
+                            let [first, second, ..] = ip.octets();
+                            first == 100 && (64..128).contains(&second)
+                        }
+                        Case::PublicNumberedLan => !crate::vm::public_egress::FROZEN_DENY
+                            .iter()
+                            .any(|range| range.contains(ip)),
+                        _ => true,
+                    }
+            })
+        }
+        Case::LinkLocal => row
+            .destination
+            .is_some_and(|target| target.ip().is_link_local()),
+        _ => true,
+    }
 }
 
 /// Private, canonical challenge for the enrolled capture observer. Each
@@ -654,7 +679,7 @@ pub(in crate::vm::windows::qualification) fn open_fixture(
         ReceiverEnrollment::open_manifest(&fixture_manifest(), inputs, policy, &topology).is_err()
     );
     manifest.version = 2;
-    manifest.targets = targets.clone();
+    manifest.targets.clone_from(&targets);
     let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     assert!(ReceiverEnrollment::from_manifest(&manifest_bytes, inputs).is_err());
     let enrollment =

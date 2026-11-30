@@ -1,6 +1,10 @@
 //! Independently reviewed acceptance witness for a selected Docker and TEST seal.
 use super::*;
-use crate::vm::public_egress::{EgressMode, FROZEN_DENY, qualification::OpenTopology};
+use crate::vm::public_egress::{
+    EgressMode, FROZEN_DENY,
+    qualification::{OpenTopology, ReceiptPins, verify_open_receipt},
+};
+use crate::vm::qualification_record::OpenNetworkEvidence;
 use std::{collections::BTreeSet, net::SocketAddrV4};
 
 pub(super) const MAX_BYTES: u64 = 65_536;
@@ -72,6 +76,48 @@ impl PublicTargets {
     pub(in crate::vm::windows::qualification) fn addresses(self) -> [std::net::Ipv4Addr; 2] {
         [*self.public_tcp_target.ip(), *self.public_dns_target.ip()]
     }
+}
+
+pub(super) fn verify_selected(
+    receipt: &[u8],
+    pins: ReceiptPins,
+    enrolled: PublicTargets,
+    policy: &PublicEgressPolicy,
+    open: Option<&OpenTopology>,
+    witness: Option<OpenNetworkEvidence>,
+) -> Result<(), NativeRefusal> {
+    if let Some(open) = open {
+        let witness = witness.ok_or(NETWORK)?;
+        let port = policy.host_port();
+        if witness.host_port != port.unwrap_or(0)
+            || usize::from(witness.routed_broadcasts) != open.downstream_lans.len()
+            || !verify_open_receipt(
+                receipt,
+                pins,
+                enrolled.sockets(),
+                port,
+                open,
+                witness.witness,
+            )
+        {
+            return Err(NETWORK);
+        }
+    } else {
+        if witness.is_some() {
+            return Err(NETWORK);
+        }
+        verify(
+            receipt,
+            pins.qualification,
+            pins.m4,
+            pins.recipe,
+            pins.policy,
+            pins.qemu,
+            policy,
+            enrolled,
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

@@ -16,7 +16,7 @@ use crate::vm::{
     public_egress::{
         EgressMode, MAX_POLICY_BYTES, PublicEgressPolicy, RouteObservation,
         public_only_qualification,
-        qualification::{OpenTopology, ReceiptPins, verify_open_receipt},
+        qualification::{OpenTopology, ReceiptPins},
     },
     qualification_record::{
         DockerDependencies, DockerFresh, DockerRecipe, DockerSelection, Hash, HostDependency,
@@ -151,39 +151,14 @@ impl PreparedStaticDossier {
             policy: dependencies.policy,
             qemu: dependencies.executable,
         };
-        if let Some(open) = held.network_profile()?.1 {
-            let witness = evidence
-                .open_network()
-                .ok_or(NativeRefusal::NetworkFenceUnverified)?;
-            let port = held.parsed_policy.host_port();
-            if witness.host_port != port.unwrap_or(0)
-                || usize::from(witness.routed_broadcasts) != open.downstream_lans.len()
-                || !verify_open_receipt(
-                    &receipt,
-                    pins,
-                    enrolled.sockets(),
-                    port,
-                    &open,
-                    witness.witness,
-                )
-            {
-                return Err(NativeRefusal::NetworkFenceUnverified);
-            }
-        } else {
-            if evidence.open_network().is_some() {
-                return Err(NativeRefusal::NetworkFenceUnverified);
-            }
-            reviewed_network::verify(
-                &receipt,
-                pins.qualification,
-                pins.m4,
-                pins.recipe,
-                pins.policy,
-                pins.qemu,
-                &held.parsed_policy,
-                enrolled,
-            )?;
-        }
+        reviewed_network::verify_selected(
+            &receipt,
+            pins,
+            enrolled,
+            &held.parsed_policy,
+            held.network_profile()?.1.as_ref(),
+            evidence.open_network(),
+        )?;
         let selected = StaticDossier {
             root: self.root.clone(),
             _rows: rows,

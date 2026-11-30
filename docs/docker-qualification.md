@@ -127,6 +127,8 @@ seal pins, public socket controls and TEST comparison. The open static plan
 uses `public_egress.open` with the same `topology` and `receiver_witness_sha256`.
 It uses the port-free open policy. A second independently pinned seal and
 enrollment can be configured as `static_compose.additional_selection`.
+Each Docker enrollment pins its own runtime profile with the corresponding
+policy and patched bundle pins, and both reference the same TEST seal.
 
 ## Prepare a separately protected E1a copy
 

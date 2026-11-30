@@ -552,7 +552,8 @@ fn verify_route_row(
         address.is_unspecified()
             && (open.is_some() || next_hop.is_unspecified() || policy.denies(next_hop))
     } else if let Some(open) = open {
-        let network = Ipv4Cidr::parse(&format!("{address}/{prefix}")).ok_or(NETWORK)?;
+        let network = format!("{address}/{prefix}");
+        Ipv4Cidr::parse(&network).ok_or(NETWORK)?;
         let uplink = policy.uplink();
         // On-link broadcast is fenced by the backend's interface prefixes.
         // Off-uplink traffic is fenced by the unconstrained best-route lookup.
@@ -562,7 +563,7 @@ fn verify_route_row(
             || open
                 .downstream_lans
                 .iter()
-                .any(|probe| probe.subnet == network.to_string())
+                .any(|probe| probe.subnet == network)
     } else {
         deny_covers_prefix(policy, address, prefix)
             && (next_hop.is_unspecified() || policy.denies(next_hop))
@@ -617,8 +618,7 @@ mod tests {
         PublicEgressPolicy::parse(bytes.as_bytes()).unwrap()
     }
 
-    #[test]
-    fn open_topology_requires_host_addresses_and_routed_broadcast_inventory() {
+    fn open_fixture() -> (PublicEgressPolicy, OpenTopology) {
         let body = "version=2\nmode=open\ninterface_index=7\ninterface_luid=8\nsource=10.8.0.4\ngateway=10.8.0.1\ndeny=10.8.0.4/32\ndeny=172.20.3.255/32\n";
         let policy = PublicEgressPolicy::parse(
             format!(
@@ -633,6 +633,12 @@ mod tests {
             "vpn_target":"10.10.5.9", "management_target":"192.168.50.9"
         }))
         .unwrap();
+        (policy, open)
+    }
+
+    #[test]
+    fn open_topology_requires_host_addresses_and_routed_broadcast_inventory() {
+        let (policy, open) = open_fixture();
         let uplink = policy.uplink();
         assert!(open.verifies(&policy));
         assert!(address_is_fenced(&policy, uplink.source, 24));
@@ -689,7 +695,12 @@ mod tests {
             ),
             Ok(())
         );
+    }
 
+    #[test]
+    fn open_best_routes_require_the_unconstrained_uplink_and_off_uplink_controls() {
+        let (policy, open) = open_fixture();
+        let uplink = policy.uplink();
         let default = RouteObservation {
             interface_index: 7,
             interface_luid: 8,
@@ -724,7 +735,11 @@ mod tests {
             verify_open_routes(&policy, &open, default, &targets, |_| Ok(default)),
             Err(NETWORK)
         );
-        let mut wrong_broadcast = open.clone();
+    }
+
+    #[test]
+    fn downstream_broadcast_probe_must_name_the_enrolled_denied_address() {
+        let (policy, mut wrong_broadcast) = open_fixture();
         wrong_broadcast.downstream_lans[0]
             .target
             .set_ip(Ipv4Addr::new(172, 20, 3, 254));
