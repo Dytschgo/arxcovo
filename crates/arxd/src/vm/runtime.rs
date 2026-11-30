@@ -986,6 +986,9 @@ pub(crate) mod publication {
     pub(crate) struct Retirement {
         token: Shutdown,
         route: Option<Shutdown>,
+        /// The loss of the host registry a host-port boot relies on
+        /// (ADR 0087 PR 4a). It retires the origin like a route change.
+        registry: Option<Shutdown>,
         fence: Arc<std::sync::Mutex<()>>,
     }
 
@@ -998,13 +1001,24 @@ pub(crate) mod publication {
             }
         }
 
+        #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+        pub(crate) fn with_registry(mut self, registry: Option<Shutdown>) -> Self {
+            self.registry = registry;
+            self
+        }
+
         pub(crate) fn retire(&self) {
             let _fence = self.fence();
             self.token.cancel();
         }
 
         pub(crate) fn is_retired(&self) -> bool {
-            self.token.is_cancelled() || self.route.as_ref().is_some_and(Shutdown::is_cancelled)
+            self.token.is_cancelled()
+                || self
+                    .route
+                    .iter()
+                    .chain(&self.registry)
+                    .any(Shutdown::is_cancelled)
         }
 
         pub(crate) fn token(&self) -> &Shutdown {
@@ -1012,9 +1026,19 @@ pub(crate) mod publication {
         }
 
         async fn route_cancelled(&self) {
-            match &self.route {
-                Some(route) => route.cancelled().await,
-                None => std::future::pending().await,
+            let watched = |signal: &Option<Shutdown>| {
+                let signal = signal.clone();
+                async move {
+                    match signal {
+                        Some(signal) => signal.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                () = watched(&self.route) => {}
+                () = watched(&self.registry) => {}
             }
         }
 

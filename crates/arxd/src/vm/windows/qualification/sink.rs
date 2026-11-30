@@ -766,6 +766,38 @@ pub(super) fn create_hidden(dir: &File, name: &str) -> io::Result<File> {
     )
 }
 
+/// ADR 0087 PR 4a store writes: one new hidden staging entry under the held
+/// directory, with no sharing and the delete access its rename or disposal
+/// needs.
+pub(crate) fn create_staging(dir: &File, name: &str) -> io::Result<File> {
+    create_hidden(dir, name)
+}
+
+/// Dispose of a staging entry through the handle that created it.
+pub(crate) fn discard_staging(file: &File) -> io::Result<()> {
+    discard(file)
+}
+
+/// Dispose of an abandoned staging entry of the held directory, opened
+/// without following a reparse point and with no sharing.
+pub(crate) fn discard_abandoned(dir: &File, name: &str) -> io::Result<()> {
+    let file = open_child(dir, name, FILE_GENERIC_READ | DELETE, 0, FILE_OPEN)?;
+    discard(&file)
+}
+
+/// Open or create one regular, non-reparse entry under the held directory
+/// with no sharing: a second opener is refused until this handle closes,
+/// including when its process ends.
+pub(crate) fn open_exclusive(dir: &File, name: &str) -> io::Result<File> {
+    open_child(
+        dir,
+        name,
+        FILE_GENERIC_WRITE,
+        FILE_ATTRIBUTE_HIDDEN,
+        windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_IF,
+    )
+}
+
 /// Create the private charge journal with an exclusive writer. Read-only
 /// observers can check the flushed intent while the writer holds the leaf.
 pub(super) fn create_trial_journal(dir: &File, name: &str) -> io::Result<File> {

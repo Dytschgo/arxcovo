@@ -264,6 +264,23 @@ pub(crate) fn hold_publish_directory(parent: &File, name: &str) -> io::Result<Fi
     open_relative(parent, name, Node::Directory, true, false)
 }
 
+/// Opens, or creates when absent, one directory under a held parent as a
+/// publish destination. No reparse point is followed (ADR 0087 PR 4a store).
+pub(crate) fn hold_or_create_publish_directory(parent: &File, name: &str) -> io::Result<File> {
+    match open_relative(parent, name, Node::Directory, true, false) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            open_relative(parent, name, Node::Directory, true, true)
+        }
+        opened => opened,
+    }
+}
+
+/// Opens one regular file under a held parent read-only, denying write and
+/// delete sharing, without following a reparse point.
+pub(crate) fn hold_child_file(parent: &File, name: &str) -> io::Result<File> {
+    open_relative(parent, name, Node::File, false, false)
+}
+
 pub(crate) fn read_private_child(parent: &File, name: &str, volume: u64) -> io::Result<File> {
     let file = open_relative(parent, name, Node::File, false, false)?;
     if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
@@ -4159,6 +4176,9 @@ fn assert_admission_closed() {
 }
 
 #[cfg(test)]
+pub(super) use tests::fixture_junction;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4685,7 +4705,7 @@ mod tests {
     }
 
     /// Unprivileged directory junction made with FSCTL_SET_REPARSE_POINT.
-    pub(super) fn fixture_junction(path: &str, target: &str) {
+    pub(in crate::vm) fn fixture_junction(path: &str, target: &str) {
         std::fs::create_dir(path).unwrap();
         set_junction(path, target, GENERIC_WRITE).unwrap();
     }

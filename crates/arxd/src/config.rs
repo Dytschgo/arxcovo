@@ -1106,6 +1106,21 @@ impl VmCustody {
         Ok(Some(directory))
     }
 
+    /// The configured host registry store root (ADR 0087 PR 4a), after the
+    /// held static roots re-verify.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn static_registry_store(&self) -> Result<Option<PathBuf>> {
+        let Some(root) = self
+            .static_inputs
+            .as_ref()
+            .and_then(|inputs| inputs.registry.as_ref())
+        else {
+            return Ok(None);
+        };
+        self.verify()?;
+        Ok(Some(root.configured.clone()))
+    }
+
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn static_backup_capacity(&self) -> Result<crate::vm::Capacity> {
         self.verify()?;

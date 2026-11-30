@@ -10,9 +10,9 @@
 //! the VM's egress policy (ADR 0087, "Pull destinations in open mode").
 //! Digest pinning fixes image identity whatever the source.
 //!
-//! This check grants no network access. Every production boot still refuses
-//! a host-port policy (`HostPortUnheld`) until PR 4 holds the registry
-//! listener. A name that resolves to a host-denied address at pull time is
+//! This check grants no network access. A production boot of a host-port
+//! policy still requires arxd's held registry to pass its listener-ownership
+//! check (`vm::host_registry`, ADR 0087 PR 4a). A name that resolves to a host-denied address at pull time is
 //! refused by the egress fence, which admits only `10.0.2.2:<enrolled port>`
 //! on the host. Only `10.0.2.2/32` and Docker's built-in loopback ranges may
 //! use plain HTTP, and loopback names are refused here.

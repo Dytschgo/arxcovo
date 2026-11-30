@@ -8,6 +8,16 @@ pub use compose_backup::backup_retire_cli;
 #[doc(hidden)]
 pub use compose_backup::backup_verify_restore_cli;
 pub(crate) mod compose_secrets;
+#[cfg_attr(
+    not(all(windows, target_arch = "x86_64")),
+    allow(
+        dead_code,
+        reason = "the production host port opens only on the Windows VM host"
+    )
+)]
+pub(crate) mod host_registry;
+#[doc(hidden)]
+pub use host_registry::registry_import_cli;
 pub mod console;
 mod controller;
 pub mod guest;
