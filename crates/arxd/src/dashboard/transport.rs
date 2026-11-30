@@ -65,6 +65,13 @@ impl Listener {
                 Ok::<_, anyhow::Error>(TlsAcceptor::from(Arc::new(config)))
             })
             .transpose()?;
+        #[cfg(windows)]
+        let socket = if literal {
+            exclusive_socket(config.listen)?
+        } else {
+            TcpListener::bind(config.listen).await?
+        };
+        #[cfg(not(windows))]
         let socket = TcpListener::bind(config.listen).await?;
         let address = socket.local_addr()?;
         let authority = match &config.tls {
@@ -274,4 +281,33 @@ fn ipv6_url_form(address: &std::net::Ipv6Addr) -> String {
         index += 1;
     }
     output
+}
+
+#[cfg(windows)]
+fn exclusive_socket(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    use tokio::net::TcpSocket;
+    use windows_sys::Win32::Networking::WinSock::SO_EXCLUSIVEADDRUSE;
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    crate::win32::socket_option(&socket, SO_EXCLUSIVEADDRUSE, 1)?;
+    socket.bind(addr)?;
+    socket.listen(128)
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn literal_listener_refuses_same_user_reuse_bind() {
+    let listener = exclusive_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+    let competing = tokio::net::TcpSocket::new_v4().unwrap();
+    crate::win32::socket_option(
+        &competing,
+        windows_sys::Win32::Networking::WinSock::SO_REUSEADDR,
+        1,
+    )
+    .unwrap();
+    let error = competing.bind(listener.local_addr().unwrap()).unwrap_err();
+    assert!(matches!(error.raw_os_error(), Some(10013 | 10048)));
 }

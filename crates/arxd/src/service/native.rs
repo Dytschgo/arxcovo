@@ -152,10 +152,14 @@ pub fn observe_dashboard(layout: &Layout) -> Result<ObservedDashboard, Error> {
             false,
         )?,
     ];
-    let files = read_tree(&dist, os::PLATFORM, |path, directory| {
-        os::open(path, directory, !directory, true)
-    })?;
+    let files = dashboard_files(&dist)?;
     Ok(ObservedDashboard { pins, files })
+}
+
+pub(super) fn dashboard_files(dist: &Path) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    read_tree(dist, os::PLATFORM, |path, directory| {
+        os::open(path, directory, !directory, true)
+    })
 }
 
 /// Walks `root` with `open`, requiring the binary-integrity policy on every

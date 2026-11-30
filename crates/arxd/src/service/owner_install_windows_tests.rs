@@ -187,7 +187,7 @@ impl Fixture {
                 command: vec![],
                 actions: vec![(1, 5000), (1, 30000), (0, 0)],
             },
-            Config2::NonCrash(0),
+            Config2::NonCrash(1),
         ];
         WindowsScm::new(&layout, f, FakeClock).unwrap()
     }
@@ -247,7 +247,7 @@ fn i1_fresh_and_order() {
     let handle = existing(&lock, READ, FILE_SHARE_READ).unwrap().unwrap();
     f.policy.check(&handle, false).unwrap();
     assert_eq!(handle.metadata().unwrap().len(), 0);
-    assert_eq!(std::fs::read_dir(f.state()).unwrap().count(), 3);
+    assert_eq!(std::fs::read_dir(f.state()).unwrap().count(), 4);
     assert_eq!(
         std::fs::read_dir(f.temp.path().join("Arxcovo/config"))
             .unwrap()
@@ -261,10 +261,14 @@ fn i1_fresh_and_order() {
         f.policy.check(&file, false).unwrap();
         assert_eq!(file.metadata().unwrap().len(), 0);
     }
+    let dashboard = existing(&f.state().join("dashboard"), READ, FILE_SHARE_READ)
+        .unwrap()
+        .unwrap();
+    f.policy.check(&dashboard, true).unwrap();
     let log = f.log.borrow();
     assert_eq!(&log[..2], ["observe", "restore"]);
     assert_eq!(
-        &log[2..9],
+        &log[2..10],
         [
             "create:Arxcovo",
             "create:config",
@@ -272,11 +276,12 @@ fn i1_fresh_and_order() {
             "create:state",
             "create:activity.lock",
             "create:activity.sqlite3",
-            "create:activity.sqlite3-journal"
+            "create:activity.sqlite3-journal",
+            "create:dashboard"
         ]
     );
-    assert_eq!(log[9], "register");
-    assert_eq!(log.len(), 10);
+    assert_eq!(log[10], "register");
+    assert_eq!(log.len(), 11);
     assert_eq!(
         std::fs::read_dir(f.temp.path().join("Arxcovo"))
             .unwrap()
@@ -328,7 +333,7 @@ fn i2_observe_and_binary_refuse_before_mutation() {
 }
 #[test]
 fn i3_crash_prefixes_and_register_retry() {
-    for n in 1..=7 {
+    for n in 1..=8 {
         let f = Fixture::new();
         HOOK.with(|h| h.borrow_mut().1 = Some(n));
         assert!(matches!(f.run(), Err(OpenError::Store(Failure::Io))));
@@ -725,6 +730,7 @@ fn i3_lock_and_pins_cover_state_creation_through_registration() {
                 "activity.lock",
                 "activity.sqlite3",
                 "activity.sqlite3-journal",
+                "dashboard",
                 "register",
             ]
             .contains(&name)
@@ -760,6 +766,7 @@ fn i3_lock_and_pins_cover_state_creation_through_registration() {
             "activity.lock",
             "activity.sqlite3",
             "activity.sqlite3-journal",
+            "dashboard",
             "register",
             "register"
         ]
@@ -857,4 +864,28 @@ fn i5_unsafe_owner_lock_and_wal_directory_tokens() {
         );
         assert!(MEMBERS.iter().all(|n| !f.state().join(n).exists()));
     }
+}
+
+#[test]
+fn installed_dashboard_requires_a_verified_complete_snapshot() {
+    let parent = tempfile::tempdir().unwrap();
+    let dist = parent.path().join("dashboard");
+    assert!(verify_installed_dashboard(&dist, |_| panic!("absent optional dashboard")).is_ok());
+    std::fs::create_dir(&dist).unwrap();
+    assert_eq!(
+        verify_installed_dashboard(&dist, |_| Ok(Vec::new())),
+        Err(Error::Layout)
+    );
+    assert_eq!(
+        verify_installed_dashboard(&dist, |_| Err(Error::Permissions)),
+        Err(Error::Permissions)
+    );
+    verify_installed_dashboard(&dist, |path| {
+        assert_eq!(path, dist);
+        Ok(vec![(
+            "/index.html".to_owned(),
+            b"<!doctype html>".to_vec(),
+        )])
+    })
+    .unwrap();
 }

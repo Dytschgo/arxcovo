@@ -1152,3 +1152,35 @@ async fn a_release_that_stays_unconfirmed_stops_launching() {
     );
     assert_eq!(fake.alive(), 1);
 }
+
+#[tokio::test]
+async fn session_change_prompts_live_rechecks_with_and_without_a_worker() {
+    let fake = Fake::owner_in(2);
+    let mut timing = fast();
+    timing.heartbeat = Duration::from_secs(60);
+    let (broker, mut state) = Broker::new(fake.clone(), OWNER.into(), timing);
+    let hints = Arc::new(tokio::sync::Notify::new());
+    let supervisor = Supervisor::spawn_with_session_changes(broker, state.clone(), hints.clone());
+    let ready = |s: &WorkerState| matches!(s, WorkerState::Ready { .. });
+    let first = state_becomes(&mut state, ready).await;
+    let sessions = std::mem::take(&mut fake.sessions.lock().unwrap().0);
+    hints.notify_one();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state.wait_for(|s| *s == WorkerState::Absent(Refusal::OwnerSessionAbsent)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // The hint carries no state. Restoring the live session is what makes the
+    // next check eligible to launch, well ahead of the one-minute poll.
+    assert!(matches!(first, WorkerState::Ready { launch: 1, .. }));
+    fake.sessions.lock().unwrap().0 = sessions;
+    hints.notify_one();
+    assert!(matches!(
+        state_becomes(&mut state, ready).await,
+        WorkerState::Ready { launch: 2, .. }
+    ));
+    assert_eq!(fake.alive(), 1);
+    assert_eq!(supervisor.drain(Duration::from_secs(2)).await, Drain::Clean);
+}

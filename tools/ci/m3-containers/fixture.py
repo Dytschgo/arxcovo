@@ -88,6 +88,37 @@ def bounded_read(path, limit):
     return data
 
 
+def publish_exclusive(path, payload, mode=0o644, *, before_publish=None):
+    """Close a same-directory staging file, then expose it under path.
+
+    The final name is a create-only link, so an existing marker stays unchanged.
+    before_publish runs after the staging file is closed and before that link.
+    """
+    path = Path(path)
+    staging = path.with_name(path.name + ".staging")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(staging, flags, mode)
+    try:
+        view = memoryview(payload)
+        while view:
+            count = os.write(fd, view)
+            if count <= 0:
+                raise OSError("incomplete marker write")
+            view = view[count:]
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+        os.close(fd)
+        fd = None
+        if before_publish is not None:
+            before_publish()
+        os.link(staging, path)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        staging.unlink(missing_ok=True)
+
+
 def check_host_profiles(profiles, *, image_category="pins-schema", variant_category="pins-schema"):
     require(isinstance(profiles, list) and len(profiles) >= 1, image_category)
     seen_images = set()

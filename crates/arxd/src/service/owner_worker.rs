@@ -981,10 +981,18 @@ impl<P: Platform> Broker<P> {
 
     /// Heartbeat and session tracking for one verified worker until the
     /// service stops it or the launch is lost.
+    async fn recheck(tick: &mut tokio::time::Interval, session_changes: &tokio::sync::Notify) {
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = session_changes.notified() => {}
+        }
+    }
+
     async fn watch(
         &self,
         worker: &mut Verified<P>,
         stop: &Shutdown,
+        session_changes: &tokio::sync::Notify,
         authority: &dispatch::Authority,
     ) -> Watched {
         let mut seq = 0;
@@ -1015,7 +1023,7 @@ impl<P: Platform> Broker<P> {
                     authority.revoke(reason);
                     return Watched::Lost(reason);
                 }
-                _ = tick.tick() => {
+                () = Self::recheck(&mut tick, session_changes) => {
                     authority.withdraw();
                     offer.try_recv().ok()
                 }
@@ -1029,7 +1037,14 @@ impl<P: Platform> Broker<P> {
             }
             if let Some(call) = call {
                 if let Err(reason) = self
-                    .execute(worker, seq, call, stop, &mut tick, authority)
+                    .execute(
+                        worker,
+                        seq,
+                        call,
+                        stop,
+                        (&mut tick, session_changes),
+                        authority,
+                    )
                     .await
                 {
                     return Watched::Lost(reason);
@@ -1054,7 +1069,7 @@ impl<P: Platform> Broker<P> {
         seq: u64,
         call: dispatch::Call,
         stop: &Shutdown,
-        tick: &mut tokio::time::Interval,
+        (tick, session_changes): (&mut tokio::time::Interval, &tokio::sync::Notify),
         authority: &dispatch::Authority,
     ) -> Result<(), Refusal> {
         let dispatch::Call {
@@ -1082,7 +1097,7 @@ impl<P: Platform> Broker<P> {
                     () = stop.cancelled() => break Err(Refusal::OwnerSessionAbsent),
                     () = cancel.cancelled() => break Err(Refusal::Cancelled),
                     () = reply.closed() => break Err(Refusal::Cancelled),
-                    _ = tick.tick() => {
+                    () = Self::recheck(tick, session_changes) => {
                         if let Err(reason) = self.check_live(&worker.generation) {
                             break Err(reason);
                         }
@@ -1151,7 +1166,7 @@ impl<P: Platform> Broker<P> {
     /// No worker starts while a previous one's exit is unconfirmed; if the
     /// release stays unconfirmed past its bound, the supervisor stops
     /// launching and reports `custody_unconfirmed` until the service stops.
-    pub(crate) async fn supervise(mut self, stop: Shutdown) {
+    async fn supervise(mut self, stop: Shutdown, session_changes: Arc<tokio::sync::Notify>) {
         let mut backoff = self.timing.backoff_min;
         while !stop.is_cancelled() {
             if self.custody.held() > 0 {
@@ -1170,12 +1185,16 @@ impl<P: Platform> Broker<P> {
                 () = stop.cancelled() => break,
                 attempt = self.launch() => attempt,
             };
+            let absent = matches!(attempt, Err(Refusal::OwnerSessionAbsent));
             let delay = match attempt {
                 Ok(mut worker) => {
                     backoff = self.timing.backoff_min;
                     self.vm.reset();
                     let authority = dispatch::Authority::new(self.armed);
-                    let reason = match self.watch(&mut worker, &stop, &authority).await {
+                    let reason = match self
+                        .watch(&mut worker, &stop, &session_changes, &authority)
+                        .await
+                    {
                         Watched::Lost(reason) => reason,
                         Watched::Stopped { outstanding } => {
                             authority.revoke(Refusal::OwnerSessionAbsent);
@@ -1212,7 +1231,8 @@ impl<P: Platform> Broker<P> {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
-                () = tokio::time::sleep(delay) => {}
+                () = tokio::time::sleep(delay) => {},
+                () = session_changes.notified(), if absent => {},
             }
         }
         self.publish(WorkerState::Absent(Refusal::OwnerSessionAbsent));
@@ -1334,14 +1354,24 @@ pub(crate) struct Supervisor {
     state: watch::Receiver<WorkerState>,
 }
 impl Supervisor {
+    #[cfg(test)]
     pub(crate) fn spawn<P: Platform>(
         broker: Broker<P>,
         state: watch::Receiver<WorkerState>,
     ) -> Self {
+        Self::spawn_with_session_changes(broker, state, Arc::default())
+    }
+
+    #[cfg(any(test, windows))]
+    pub(crate) fn spawn_with_session_changes<P: Platform>(
+        broker: Broker<P>,
+        state: watch::Receiver<WorkerState>,
+        session_changes: Arc<tokio::sync::Notify>,
+    ) -> Self {
         let stop = Shutdown::default();
         let custody = broker.custody.clone();
         let vm = broker.vm.clone();
-        let task = tokio::spawn(broker.supervise(stop.clone()));
+        let task = tokio::spawn(broker.supervise(stop.clone(), session_changes));
         Self {
             stop,
             task,
