@@ -594,7 +594,48 @@ Keep the following commands in the private owner elevation batch.
 | Provision the protected v2 patched bundle (**UAC**) | Run the same [copy and ACL block](docker-qualification.md#prepare-a-separately-protected-bundle-copy) with `v2` and the independently reviewed v2 source. Close the elevated console before preflight. |
 | Create the three G3 volumes, open the temporary DNS window and restore DNS (**UAC**) | Paste the hash-pinned `Owner` command emitted by [G3 `Prepare`](g3-staging-run-sheet.md#execution-and-recovery) in one elevated PowerShell 7 console. |
 | Recover DNS after losing that console (**UAC**, conditional) | After Medium `Recover`, paste `Restore` from `D:\ArxcovoData\g3\<attempt>\private\commands.json` in an elevated owner console. |
-| Inspect the controlled router and apply/reverse the isolated drift | Use the router's administration interface with the exact commands recorded in the [private G3 preparation](g3-staging-run-sheet.md#before-pr-4-open-qualification-and-vm-creation). If the selected procedure requires a Windows route change, add its exact apply/restore commands to the owner UAC batch. |
+| Inspect the controlled router and apply/reverse the isolated drift | Record the exact commands for the router in the [private G3 preparation](g3-staging-run-sheet.md#before-pr-4-open-qualification-and-vm-creation). For a Windows route change, add the apply and restore blocks below to the owner batch (**UAC**, conditional). |
+
+### Conditional Windows route drift (UAC)
+
+This step is **unverified on real hardware**. For an isolated open-mode
+drift test, use a temporary IPv4 /32 route for the dedicated drift
+receiver. Confirm that both tagged TCP and UDP flows use the enrolled
+uplink before the change. Use the reviewed next hop on an isolated
+secondary interface so Windows selects a route off the enrolled uplink
+for that receiver. Keep the interface, next hop and receiver local to
+the private plan. Run this only in the controlled observer window. The
+observer must see the route change, watch retirement and the actual flow
+closures and refusals required by the Docker trial.
+
+Fill in the exact reviewed values below. In the elevated owner console,
+read the baseline and add only the previously absent receiver route to
+`ActiveStore`.
+
+```powershell
+$driftReceiver = '<dedicated drift receiver IPv4>'
+$driftInterface = [uint32]'<isolated secondary interface index>'
+$driftNextHop = '<reviewed secondary-interface IPv4 next hop>'
+$driftPrefix = "$driftReceiver/32"
+Find-NetRoute -RemoteIPAddress $driftReceiver -ErrorAction Stop
+$existing = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |
+    Where-Object DestinationPrefix -EQ $driftPrefix)
+if ($existing.Count -ne 0) { throw 'A route for this exact prefix already exists' }
+$driftRoute = New-NetRoute -AddressFamily IPv4 -DestinationPrefix $driftPrefix `
+    -InterfaceIndex $driftInterface -NextHop $driftNextHop -PolicyStore ActiveStore -ErrorAction Stop
+Find-NetRoute -RemoteIPAddress $driftReceiver -ErrorAction Stop
+```
+
+In the same elevated console, restore immediately after the observer
+finishes the drift measurements, or on failure. Remove only the route
+returned by the create command and verify that the original route is
+selected again before sending the signed capture.
+
+```powershell
+if ($null -eq $driftRoute) { throw 'No exact created route is held for restoration' }
+Remove-NetRoute -InputObject $driftRoute -Confirm:$false -ErrorAction Stop
+Find-NetRoute -RemoteIPAddress $driftReceiver -ErrorAction Stop
+```
 
 ## Static VM public-egress build
 

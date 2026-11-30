@@ -60,7 +60,9 @@ omits `host_port`. A second open dossier with a host port belongs in
 qualification evidence outside the foreground config until PR 4.
 
 Run the pinned daemon in the owner's non-elevated console. Set `$daemon`
-and `$bootstrapConfig` to the reviewed, absolute paths.
+and `$bootstrapConfig` to the reviewed, absolute paths. Omit
+`test_vms.compose_releases` from the bootstrap config. The Calm Life
+release names a host port that the port-free bootstrap policy cannot admit.
 
 ```powershell
 & $daemon --config $bootstrapConfig

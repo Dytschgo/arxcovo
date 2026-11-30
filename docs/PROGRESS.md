@@ -68,11 +68,10 @@
   - **Uninstall:** run `D:\Temp\arx-ratchet-review-g2a4\agent-invoke.ps1 -G2AAction Rollback`. Its fallback is `Stop-ScheduledTask -TaskPath '\' -TaskName 'ArxcovoInterimDashboard'` followed by `Unregister-ScheduledTask -TaskPath '\' -TaskName 'ArxcovoInterimDashboard' -Confirm:$false`. Then run `Purge` with the v3.3 rollback receipt; it deletes only `D:\ArxcovoData\interim-dashboard-g2a`.
 - **G2 real service:** PRs 1–2 of 7 are merged. PR 3 (worker launcher and verified IPC) is building. Logged-off paths stay **unverified on real hardware**.
 - **G3:**
-  - **Merged:** the gap work (contract-5 cap, staging pack, restore verifier with the Calm Life check) and egress PRs 1 (#453), 2a (#457), 2b (#469), 3 (#468) and 2c (#471, `05bab7cb`, open fixture tooling).
+  - **Merged:** the gap work (contract-5 cap, staging pack, restore verifier with the Calm Life check) and egress PR 1.
   - **Owner decision (ADR 0087):** owner static VMs get open networking by default. Lockdown is opt-in per VM. The host stays denied except one enrolled registry port.
   - **Image route:** Calm Life arrives from a read-only local registry, pulled by digest.
-  - **PR 5 (Sol 6.2 high, docs):** [G3 owner runbook](g3-staging-run-sheet.md) covers the port-free open qualification and VM creation, plus the separate host-port fixture. The owner session and its live evidence remain **unverified on real hardware**.
-  - **Workload blocker:** PR 4 (host registry and image assembler) is in progress. Production refuses host-port policies with `HostPortUnheld` until PR 4, so Calm Life pull, workload acceptance, backup and offline restore are pending.
+  - **Before the in-person qualification session:** egress PRs 2a (new patched network build; building now), 2b (qualification for open mode), 3 (guest registry pull) and 5 (docs) must merge. PR 4 (host registry and image assembler) is needed for workload acceptance.
   - **Calm Life source:** a read-only owner project. Bundle and drafts are in `D:\Temp\arx-g3-calmlife\`.
 - **G4:** 8 of 17 Phase 1 metrics are measured. The mutation score is now measured for scope `vm-policy`.
 

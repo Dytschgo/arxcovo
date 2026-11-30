@@ -186,8 +186,8 @@ Guest delivery and broadcast denial are **unverified on real hardware**.
 
 ## Consequences
 
-- Owner static VMs bound to `open` fail closed until PRs 2a and 2b merge. `public_only` VMs keep booting on the qualified v1 policy. The TEST qualification path, stock pins and E1a pins are untouched.
-- An unlisted Compose VM binds `open`. While the dossier holds only the v1 (`public_only`) policy, a Compose VM must be listed as `public_only` in `static_compose.egress` to boot. No static VM exists on this PC yet. The fresh G3 pack is generated after this ADR.
+- Owner static VMs bound to `open` require a held open qualification on the reviewed v2 backend. `public_only` VMs can still boot with a qualified v1 policy. TEST qualification still uses the stock build.
+- An unlisted Compose VM binds `open`. To use a held `public_only` qualification, explicitly select that mode for the VM in `static_compose.egress`. The G3 pack stages the owner's first static VM.
 - Web VMs keep the restricted network and refuse an explicit `open` or `public_only` selection.
 - Host-port access stays closed in production until PR 4's listener-ownership check.
 - The patched backend, open egress, the host-port path and the registry are **unverified on real hardware** until they are exercised in the G3 session and recorded in PROGRESS.

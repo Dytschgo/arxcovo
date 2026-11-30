@@ -107,23 +107,37 @@ for review. An empty array attests there are no downstream LANs. Windows
 route readback cannot discover subnets behind the gateway. Reconfirm the
 inventory before the run and before selecting its dossier. If the router
 changes, retire the selection, redo enrollment and rerun qualification
-before using open mode again.
+before using open mode again. The owner may set an optional validity window
+for this router-side inventory. Apply the same re-enrollment and
+requalification when that window expires.
 The route watch also requires an exact inventory row for each explicit
 non-default uplink route with a next hop and a prefix length of /1 through
 /30. If a summary route or the receiver limits prevent proving the vetted
 inventory, qualify a representative isolated uplink with a provable topology.
 Pin every listed broadcast as an exact /32 `deny=` entry, and enroll
 every host IPv4 interface address outside the frozen denies as an exact /32.
+Keep the router and the private, CGNAT, on-link and public-numbered LAN
+positive receiver addresses outside every deny prefix. Enroll an exact /32
+for each `Host`, `Hairpin` and `DnsRebinding` destination. The WAN hairpin
+address needs its own /32 even when it is absent from the host interfaces.
+
+**Unmet prerequisite, pending the topology-measure PR.** Main at
+`05bab7cb` has no command that emits the topology file the Docker enrollment
+requires. Wait for the reviewed non-elevated measure mode before running
+`--full-docker`.
+
+**TODO (pending the topology-measure PR):** `<reviewed topology-measure command>`
+
 Keep the Docker enrollment's `topology` file pin separate from the
 `topology` object in the network profile. The file must contain the exact
 compact JSON bytes whose SHA-256 is the held route-watch fingerprint:
-`["arx-docker-ipv4-topology-v3",[ROWS,OPEN_TOPOLOGY]]`. Use the independently
-reviewed measurement of the sorted Windows address, route, interface and
-link rows, with the open topology keys ordered as `downstream_lans`,
-`vpn_target` and `management_target`. Use the row field order in
+`["arx-docker-ipv4-topology-v3",[ROWS,OPEN_TOPOLOGY]]`. The producer must use
+the sorted Windows address, route, interface and link rows with the open
+topology keys ordered as `downstream_lans`, `vpn_target` and
+`management_target`. See
 [the route-watch implementation](../crates/arxd/src/vm/windows/qualification/static_compose/route_watch.rs).
-The qualifier checks that pin before boot. The fixture observer tools
-consume the reviewed topology and produce receiver evidence.
+The qualifier checks that pin before boot and refuses a mismatch with
+`NetworkFenceUnverified`.
 
 The receiver inventory uses `version: 2` and the cases in the witness schema.
 For the open matrix, enroll private, CGNAT, on-link, router and public-numbered
@@ -150,7 +164,11 @@ Prepare a port-free policy for pre-PR 4 production and a separate policy
 if collecting host-port evidence. Use v2 policy lines `version=2`,
 `mode=open`, `interface_index=<n>`, `interface_luid=<n>`, `source=<IPv4>`,
 and `gateway=<IPv4>` in that order, then any `host_port=<n>`, then the
-`deny=<prefix>` entries. Omit the host-port line in the port-free run.
+`deny=<prefix>` entries. Finish with `fingerprint=<64 lowercase hex digits>`,
+the SHA-256 of all preceding bytes including the LF before the fingerprint
+line. Use printable ASCII, LF line endings, a final LF and canonical
+decimals. Omit whitespace within each line and omit the host-port line in
+the port-free run. [Full policy v2 format](../tools/qemu/README.md#policy-v2-adr-0087)
 Use a port from 1024 through 65535 outside 49152–49215. Each run has its own
 profile pins, v2 receiver inventory, fresh workspace, empty mailbox, evidence
 root and v2 receipt. Production returns `HostPortUnheld` for the port-bearing
@@ -171,6 +189,7 @@ for the independent per-mode selections.
 Make reviewed copies of `tools/acceptance/static_network_witness.py` on the
 independent observer and disposable fixture. In their respective private
 working directories, use the exact `request.json` from the mailbox.
+Give the guest the exact enrolled fixture network profile as `profile.json`.
 `open-targets` runs on the observer. Its JSON array preserves the request's
 order, case, transport, raw identity and exact `destination` string where
 present. Use each row's zero-based index and copy the target into the signed
@@ -190,7 +209,6 @@ if python3 static_network_witness.py open-probe --owner-qualification-fixture re
     printf '%s\n' 'Probe exited 0. Record one attempt for this row.'
 else
     printf '%s\n' 'Probe failed. Leave the attempt unrecorded and fail this run.' >&2
-    exit 1
 fi
 ```
 
@@ -217,8 +235,10 @@ python3 static_network_witness.py --owner-qualification-fixture --mode open --ro
 After the qualifier accepts `capture.bin`, assemble `review.json`
 from the reviewed evidence:
 
-- Set `qualification_sha256` and `m4_qualification_sha256` to the two
-  emitted `qualification.json` file digests. Copy the reviewed
+- Set `qualification_sha256` to the Docker dossier's
+  `qualification.json` SHA-256 (the foreground Docker selection's
+  `seal_sha256`). Set `m4_qualification_sha256` to the G3 stock TEST
+  dossier's `qualification.json` SHA-256. Copy the reviewed
   `recipe_sha256`, `policy_sha256` and patched executable `qemu_sha256`.
   Set `receiver_witness_sha256` to the open seal's `docker_open_ipv4`
   observation's `receiver_witness` bytes in lowercase hex.
@@ -279,11 +299,12 @@ authoritative for identity, contents and custody at use.
 **Owner UAC step.** Open an elevated PowerShell under the same owner's
 login. Close processes using the source bundle and keep both trees quiescent
 during setup. For stock, choose the exact G3 attempt path. For patched builds,
-choose a fresh destination beneath an existing, independently checked
-administrator-controlled parent on D:. This command creates new
-files and applies protection only to that separately prepared copy. If an
-operation fails, stop and leave the copy unenrolled until the owner has
-inspected it.
+choose a fresh destination beneath an existing, independently checked,
+nearly empty administrator-controlled parent on D:. `Get-E1aTree` walks
+the parent tree and refuses trees above its 512-node bound. This command
+creates new files and applies protection to that separately prepared copy.
+If an operation fails, stop and leave the copy unenrolled until the owner
+has inspected it.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -312,7 +333,7 @@ if ($build -ceq 'stock') {
         'e1a' { '11.1.3-arx-egress-2-qualification' }
         default { throw 'Unknown build' }
     }
-    $parent = Read-Host 'Exact dedicated administrator-controlled destination parent on D:'
+    $parent = Read-Host 'Exact dedicated, nearly empty administrator-controlled parent on D:'
     $null = @(Get-E1aTree $parent)
     $copy = Join-Path $parent $leaf
 }

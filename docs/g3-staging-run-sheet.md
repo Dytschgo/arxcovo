@@ -1,13 +1,20 @@
 # G3 isolated qualification staging run sheet
 
 All live steps are **unverified on real hardware**. This pack stages one
-new G3 attempt and runs the stock TEST qualification. Follow it with the
-open Docker dossier and VM creation. Calm Life workload acceptance,
-including backup and offline restore, requires PR 4. Use the exact reviewed
-pack and one pinned release on one Windows boot and owner logon for each
-qualification chain.
+new G3 attempt and runs the stock TEST qualification. The open Docker
+dossier and VM creation are pending the topology-measure PR. Calm Life
+workload acceptance, including backup and offline restore, requires PR 4.
+Use the exact reviewed pack and one pinned release on one Windows boot and
+owner logon for each qualification chain.
 
 ## Before the owner session
+
+**Unmet prerequisite, pending the topology-measure PR.** The reviewed
+release for the open Docker run needs a non-elevated measure mode to
+produce the [required topology pin file](docker-qualification.md#open-mode-enrollment).
+Complete that measurement before starting Docker qualification.
+
+**TODO (pending the topology-measure PR):** `<reviewed topology-measure command>`
 
 The agent uses PowerShell 7.4 or later in the owner's Medium-integrity session. Confirm WHPX capability, the console witness account, the existing Ethernet adapter's GUID and endpoint readiness using the [Windows host runbook](dev-host-setup.md#native-qualification-runbook). Arrange the console witness ahead of time. Stock QEMU must already have a separately reviewed administrator-controlled copy at the fresh `D:\ArxcovoG3Stock-<attempt>` path. Follow the [G3 elevation commands](dev-host-setup.md#g3-host-preparation-and-elevation) for any missing host prerequisite or protected bundle.
 
@@ -70,9 +77,11 @@ The helper checks port the M4 owner's extent, allocation, held-path and Medium-t
 ## Before PR 4: open qualification and VM creation
 
 Open egress, route drift, host-port fixture delivery and VM creation are
-**unverified on real hardware**. Use the port-free open dossier for
-production bootstrap. The separate qualification-owned host-port trial
-can run in this session if its inputs and fresh workspace are ready.
+**unverified on real hardware**. This part of the session is pending the
+topology-measure PR. Once the prerequisite is met, use the port-free open
+dossier for production bootstrap. The separate qualification-owned
+host-port trial can run in this session if its inputs and fresh workspace
+are ready.
 
 Proceed on the same boot and owner logon after step 7 and independent TEST seal review. First prove TEST reselection passes against the restored resolver state with the pinned release. If it fails, resolve the DNS revalidation issue before collecting Docker. TEST and Docker both require **contract 5**, an explicit `aggregate_backing_cap_bytes: 289910292480` in the selected `test_qualification` runtime profile, matching release images, native zero exit and reviewed marker-last seals. [Backing-cap contract](adr/0085-g3-qualification-backing-cap.md)
 
@@ -88,10 +97,12 @@ Proceed on the same boot and owner logon after step 7 and independent TEST seal 
    default-route networks and more-specific subnets behind supernets.
    Approve the exact local router readback, drift and reversal commands
    for that device before starting. Router administration uses the router's
-   own admin access. If the planned drift also needs an elevated Windows
-   change, include its exact apply and restore commands in the private
-   owner UAC batch before running the trial. Redo enrollment and
-   qualification whenever the router changes.
+   own admin access. The drift must change the effective uplink route as
+   observed by Windows and retire the qualifier's original watch. A
+   router-side change invisible to Windows cannot supply this evidence.
+   For conditional Windows elevation, use the
+   [route-drift command template](dev-host-setup.md#conditional-windows-route-drift-uac).
+   Redo enrollment and qualification whenever the router changes.
 2. Follow the [protected patched-bundle commands](docker-qualification.md#prepare-a-separately-protected-bundle-copy)
    (**owner UAC** for the copy and ACL block), then the
    [open enrollment](docker-qualification.md#open-mode-enrollment).
@@ -101,8 +112,10 @@ Proceed on the same boot and owner logon after step 7 and independent TEST seal 
    at Medium with the port-free enrollment and a fresh evidence root. Run
    the [observer and guest commands](docker-qualification.md#open-fixture-tooling)
    in the signed mailbox protocol. Require zero qualifier exit and a
-   reviewed, settled seal. Generate and pin the v2 receipt. If collecting
-   host-port evidence, repeat with that policy and its own pins and roots.
+   reviewed, settled seal. Generate and pin the v2 receipt. Before a
+   second Docker run for host-port evidence, confirm the first workspace
+   has settled and re-measure at least 133 GiB free on the recipe volume.
+   Then repeat with the host-port policy and its own pins and fresh roots.
 4. Start the non-elevated foreground with the
    [port-free dossier and MCP bootstrap calls](static-vm-acceptance.md#select-the-qualified-egress-mode).
    Create the stopped `arx-main-web` VM. Keep publishing off.
