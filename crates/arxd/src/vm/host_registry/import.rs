@@ -80,6 +80,10 @@ pub(super) fn import_layout(
     }
     discard_abandoned_staging(store, root, limits)?;
     Plan::read(store, limits)?.admit(repository, &image, limits)?;
+    // The Calm Life epoch invariant holds at publication, under the lock.
+    if repository == super::assemble::REPOSITORY {
+        super::assemble::admit_import(store, &image.manifest_bytes)?;
+    }
     let blobs = store_directory(&store_directory(root, "blobs")?, "sha256")?;
     let mut bytes = 0;
     for (digest, size) in &image.contents {

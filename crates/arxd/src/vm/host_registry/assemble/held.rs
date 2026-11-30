@@ -5,17 +5,21 @@
 //! renamed, replaced or redirected while the assembler runs. Children are
 //! opened relative to their held parent with `OBJ_DONT_REPARSE`, so a
 //! symlink or junction is never followed, and every held handle is checked
-//! not to be a reparse point itself. A held directory's entries are listed
-//! through its path only after that path reopens to the held directory's
-//! own identity, as the PR 4a store reads do. Files the assembler creates
-//! are created only under new names, held with delete access and no
-//! sharing, and disposed of only through those handles. Directories are
-//! never deleted.
+//! not to be a reparse point itself. Every file read must be its file's
+//! only name, so a hard link cannot alias a file outside the held tree. A
+//! held directory's entries are listed through its path only after that
+//! path reopens to the held directory's own identity, as the PR 4a store
+//! reads do. New directories are created with a single create-only open and
+//! held from creation. Files the assembler creates are created only under
+//! new names, held with delete access and no sharing, and disposed of only
+//! through those handles. Directories are never deleted.
 //!
 //! Other platforms use a portable path backend with the same interface. It
-//! exists so the determinism tests run on every CI platform; the commands
-//! refuse there ([`AssembleRefusal::Unsupported`]), as `registry-import`
-//! does.
+//! holds no directories, so it cannot pin the output against a rename, but
+//! it removes a created file only while its path still names that same
+//! file. It exists so the determinism tests run on every CI platform; the
+//! commands refuse there ([`AssembleRefusal::Unsupported`]), as
+//! `registry-import` does.
 
 use super::AssembleRefusal;
 use std::{
@@ -32,6 +36,14 @@ pub(super) enum Kind {
     /// A link, reparse point or special file: never opened.
     Other,
 }
+
+/// The identity of one held directory.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) type Identity = crate::vm::paths::FileIdentity;
+#[cfg(unix)]
+pub(super) type Identity = (u64, u64);
+#[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+pub(super) type Identity = PathBuf;
 
 fn not_found(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
@@ -101,8 +113,31 @@ impl Drop for Created {
             #[cfg(all(windows, target_arch = "x86_64"))]
             let _ = crate::vm::windows::qualification::discard_staging(&self.file);
             #[cfg(not(all(windows, target_arch = "x86_64")))]
-            let _ = fs::remove_file(&self.path);
+            if self.still_named() {
+                let _ = fs::remove_file(&self.path);
+            }
         }
+    }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+impl Created {
+    /// Whether the recorded path still names exactly the file this run
+    /// created, so a foreign file that took the name is never removed.
+    /// Without a file identity to compare, nothing is removed.
+    fn still_named(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match (self.file.metadata(), fs::symlink_metadata(&self.path)) {
+                (Ok(created), Ok(named)) => {
+                    named.is_file() && created.dev() == named.dev() && created.ino() == named.ino()
+                }
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        false
     }
 }
 
@@ -111,7 +146,7 @@ impl Drop for Created {
 #[cfg(all(windows, target_arch = "x86_64"))]
 struct Node {
     handle: File,
-    _parent: Option<std::sync::Arc<Node>>,
+    parent: Option<std::sync::Arc<Node>>,
 }
 
 /// One held directory.
@@ -130,7 +165,7 @@ impl HeldDir {
         for handle in chain {
             node = Some(std::sync::Arc::new(Node {
                 handle,
-                _parent: node,
+                parent: node,
             }));
         }
         Ok(Self {
@@ -147,7 +182,7 @@ impl HeldDir {
         Self {
             node: std::sync::Arc::new(Node {
                 handle,
-                _parent: Some(self.node.clone()),
+                parent: Some(self.node.clone()),
             }),
             path: self.path.join(name),
         }
@@ -162,11 +197,16 @@ impl HeldDir {
         }
     }
 
-    /// An existing regular child file, held read-only without write or
-    /// delete sharing, or `None`.
+    /// An existing regular child file that is its file's only name, held
+    /// read-only without write or delete sharing, or `None`.
     pub(super) fn file(&self, name: &str) -> Result<Option<File>, AssembleRefusal> {
         match crate::vm::windows::hold_child_file(self.handle(), name) {
-            Ok(file) => checked(file, false).map(Some),
+            Ok(file) => {
+                let file = checked(file, false)?;
+                crate::vm::windows::offline_read::assembler_custody::sole_name(&file)
+                    .map_err(|_| AssembleRefusal::Path)?;
+                Ok(Some(file))
+            }
             Err(error) if not_found(&error) => Ok(None),
             Err(_) => Err(AssembleRefusal::Path),
         }
@@ -175,32 +215,45 @@ impl HeldDir {
     /// The path must name exactly this held directory before it is listed.
     fn verify_path(&self) -> Result<(), AssembleRefusal> {
         use super::super::super::public_egress::custody;
-        let held = custody::directory_identity(self.handle()).map_err(|_| AssembleRefusal::Path)?;
         let named = custody::directory(&self.path)
             .and_then(|named| custody::directory_identity(&named))
             .map_err(|_| AssembleRefusal::Path)?;
-        if held == named {
+        if self.identity()? == named {
             Ok(())
         } else {
             Err(AssembleRefusal::Path)
         }
     }
 
-    /// Creates the new, empty child directory `name`, held as a publish
-    /// destination. An existing name is refused.
+    /// This directory's identity.
+    pub(super) fn identity(&self) -> Result<Identity, AssembleRefusal> {
+        super::super::super::public_egress::custody::directory_identity(self.handle())
+            .map_err(|_| AssembleRefusal::Path)
+    }
+
+    /// The identities of this directory and every held ancestor.
+    pub(super) fn chain(&self) -> Result<Vec<Identity>, AssembleRefusal> {
+        use super::super::super::public_egress::custody;
+        let mut identities = Vec::new();
+        let mut node = Some(&self.node);
+        while let Some(current) = node {
+            identities.push(
+                custody::directory_identity(&current.handle).map_err(|_| AssembleRefusal::Path)?,
+            );
+            node = current.parent.as_ref();
+        }
+        Ok(identities)
+    }
+
+    /// Creates the new child directory `name` with one create-only open and
+    /// holds it from creation. An existing name is refused.
     pub(super) fn create_child(&self, name: &str) -> Result<Self, AssembleRefusal> {
-        use crate::vm::windows::{hold_or_create_publish_directory, hold_publish_directory};
-        match hold_publish_directory(self.handle(), name) {
-            Err(error) if not_found(&error) => {}
-            _ => return Err(AssembleRefusal::Output),
-        }
-        let handle = hold_or_create_publish_directory(self.handle(), name)
-            .map_err(|_| AssembleRefusal::Output)?;
-        let child = self.adopt(checked(handle, true)?, name);
-        match child.entries(1) {
-            Ok(entries) if entries.is_empty() => Ok(child),
-            _ => Err(AssembleRefusal::Output),
-        }
+        let handle = crate::vm::windows::offline_read::assembler_custody::create_new_directory(
+            self.handle(),
+            name,
+        )
+        .map_err(|_| AssembleRefusal::Output)?;
+        Ok(self.adopt(checked(handle, true)?, name))
     }
 
     /// Creates the new file `name`. An existing name is refused.
@@ -249,12 +302,43 @@ impl HeldDir {
         }
         let file = super::super::super::public_egress::custody::read_only(&path)
             .map_err(|_| AssembleRefusal::Path)?;
-        checked(file, false).map(Some)
+        let file = checked(file, false)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if file.metadata()?.nlink() != 1 {
+                return Err(AssembleRefusal::Path);
+            }
+        }
+        Ok(Some(file))
     }
 
-    #[allow(clippy::unnecessary_wraps, reason = "the held backend can refuse")]
+    #[allow(
+        clippy::unnecessary_wraps,
+        clippy::unused_self,
+        reason = "the held backend checks and can refuse"
+    )]
     fn verify_path(&self) -> Result<(), AssembleRefusal> {
         Ok(())
+    }
+
+    fn identity_of(path: &Path) -> Result<Identity, AssembleRefusal> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = fs::symlink_metadata(path)?;
+            Ok((metadata.dev(), metadata.ino()))
+        }
+        #[cfg(not(unix))]
+        Ok(fs::canonicalize(path)?)
+    }
+
+    pub(super) fn identity(&self) -> Result<Identity, AssembleRefusal> {
+        Self::identity_of(&self.path)
+    }
+
+    pub(super) fn chain(&self) -> Result<Vec<Identity>, AssembleRefusal> {
+        self.path.ancestors().map(Self::identity_of).collect()
     }
 
     pub(super) fn create_child(&self, name: &str) -> Result<Self, AssembleRefusal> {
@@ -308,5 +392,11 @@ impl HeldDir {
         }
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(entries)
+    }
+
+    /// Whether this directory is `other` or lies inside it.
+    pub(super) fn within(&self, other: &Self) -> Result<bool, AssembleRefusal> {
+        let other = other.identity()?;
+        Ok(self.chain()?.contains(&other))
     }
 }

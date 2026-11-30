@@ -861,11 +861,15 @@ fn reads_never_leave_the_held_inputs() {
 /// one added to its own output directory during the run, and never deletes
 /// a directory. On the Windows VM host the output cannot be renamed or
 /// replaced while the assembly writes it.
+const FOREIGN: &[u8] = b"not the assembler's\n";
+const REPLACEMENT: &[u8] = b"foreign replacement\n";
+
 #[test]
 fn refusals_discard_only_what_they_created() {
     let fixture = Fixture::new();
     let out = fixture.out("out");
-    let mut renamed = Vec::new();
+    let replaced = format!("blobs/sha256/{}", fixture.base.layer.hex());
+    let mut held = Vec::new();
     let refused = assemble_with(
         &Inputs {
             context_inventory: Digest::of(b"another build"),
@@ -875,31 +879,36 @@ fn refusals_discard_only_what_they_created() {
         Caps::STORE,
         &mut |stage, out| {
             if stage == Stage::Written {
-                put(out, "blobs/sha256/owner.bin", b"not the assembler's\n");
-                put(out, "owner.txt", b"not the assembler's\n");
-                renamed.push(fs::rename(out, out.with_extension("moved")).is_ok());
+                put(out, "blobs/sha256/owner.bin", FOREIGN);
+                put(out, "owner.txt", FOREIGN);
+                // A file the assembler created is taken over by a foreign
+                // file of the same name. The held backend refuses that.
+                let ours = out.join(&replaced);
+                let taken = fs::remove_file(&ours).is_ok();
+                if taken {
+                    fs::write(&ours, REPLACEMENT).unwrap();
+                }
+                held.push(!taken);
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                held.push(fs::rename(out, out.with_extension("moved")).is_err());
             }
         },
     );
     assert_eq!(refused, Err(AssembleRefusal::ContextPin));
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    assert_eq!(renamed, [false], "the held output was renamed");
-    // The portable test backend holds no handles, so its output can move.
-    let out = if renamed == [true] {
-        out.with_extension("moved")
+    let mut expected = vec![
+        ("blobs/sha256/owner.bin".to_owned(), FOREIGN.to_vec()),
+        ("owner.txt".to_owned(), FOREIGN.to_vec()),
+    ];
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        assert_eq!(held, [true, true], "a held output file or directory moved");
     } else {
-        out
-    };
-    assert_eq!(
-        tree(&out),
-        [
-            (
-                "blobs/sha256/owner.bin".to_owned(),
-                b"not the assembler's\n".to_vec()
-            ),
-            ("owner.txt".to_owned(), b"not the assembler's\n".to_vec()),
-        ]
-    );
+        // The portable test backend holds nothing, so the name was taken;
+        // the foreign replacement survives cleanup.
+        assert_eq!(held, [false]);
+        expected.push((replaced.clone(), REPLACEMENT.to_vec()));
+        expected.sort();
+    }
+    assert_eq!(tree(&out), expected);
     assert!(out.join("blobs/sha256").is_dir());
 
     // An existing output, or one that is not empty, is never reused.
@@ -1314,4 +1323,464 @@ fn the_command_line_assembles_with_explicit_pins() {
     }
     args.truncate(13);
     assert_eq!(calm_life_image_cli(&args), 2);
+}
+
+/// One raw tar header with any type, name, link and magic, and its
+/// checksum.
+fn raw_header(name: &str, kind: u8, size: u64, link: &str, magic: [u8; 8]) -> [u8; 512] {
+    let mut block = [0_u8; 512];
+    block[..name.len()].copy_from_slice(name.as_bytes());
+    block[100..108].copy_from_slice(b"0000644\0");
+    block[108..116].copy_from_slice(b"0000000\0");
+    block[116..124].copy_from_slice(b"0000000\0");
+    block[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+    block[136..148].copy_from_slice(b"00000000001\0");
+    block[156] = kind;
+    block[157..157 + link.len()].copy_from_slice(link.as_bytes());
+    block[257..265].copy_from_slice(&magic);
+    block[148..156].fill(b' ');
+    let sum: u64 = block.iter().map(|byte| u64::from(*byte)).sum();
+    block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    block
+}
+
+const USTAR: [u8; 8] = *b"ustar\x0000";
+const GNU: [u8; 8] = *b"ustar  \0";
+
+/// One tar entry with its data padded to a block.
+fn entry(header: &[u8; 512], data: &[u8]) -> Vec<u8> {
+    let mut bytes = header.to_vec();
+    bytes.extend_from_slice(data);
+    bytes.resize(512 + data.len().next_multiple_of(512), 0);
+    bytes
+}
+
+/// A PAX extended record setting the next entry's `path`.
+fn pax_path(path: &str) -> Vec<u8> {
+    let body = format!(" path={path}\n");
+    let mut length = body.len() + 1;
+    while format!("{length}{body}").len() != length {
+        length += 1;
+    }
+    let record = format!("{length}{body}");
+    entry(
+        &raw_header("PaxHeaders/x", b'x', record.len() as u64, "", USTAR),
+        record.as_bytes(),
+    )
+}
+
+/// A label, an archive's entries and its end.
+type Case = (&'static str, Vec<Vec<u8>>, Vec<u8>);
+
+fn checked_tar(parts: &[Vec<u8>], end: &[u8]) -> Result<(), AssembleRefusal> {
+    let mut check = tar_check::TarCheck::new();
+    for part in parts {
+        check.write_all(part).unwrap();
+    }
+    check.write_all(end).unwrap();
+    check.finish()
+}
+
+/// Re-review blocker 4: a base layer's uncompressed bytes must be a tar
+/// archive Docker can apply, whatever its digests say.
+#[test]
+fn base_layers_must_be_well_formed_tar_archives() {
+    let long = format!("usr/lib/{}/libnode.so", "x".repeat(120));
+    let valid = vec![
+        entry(&raw_header("./", b'5', 0, "", USTAR), b""),
+        entry(&raw_header("usr/", b'5', 0, "", USTAR), b""),
+        entry(&raw_header("usr/bin/node", b'0', 5, "", USTAR), b"node\n"),
+        pax_path(&long),
+        entry(&raw_header("ignored", b'0', 3, "", USTAR), b"so\n"),
+        entry(
+            &raw_header("././@LongLink", b'L', 13, "", GNU),
+            b"usr/bin/npm2\0",
+        ),
+        entry(&raw_header("ignored", b'0', 0, "", GNU), b""),
+        entry(
+            &raw_header("usr/bin/npm", b'2', 0, "/usr/lib/npm/cli.js", USTAR),
+            b"",
+        ),
+        entry(
+            &raw_header("usr/bin/nodejs", b'1', 0, "usr/bin/node", USTAR),
+            b"",
+        ),
+        entry(&raw_header("dev/null", b'3', 0, "", USTAR), b""),
+        entry(&raw_header("run/fifo", b'6', 0, "", USTAR), b""),
+        entry(&raw_header("etc/.wh.motd", b'0', 0, "", USTAR), b""),
+    ];
+    let end = [0_u8; 512 * 4];
+    assert_eq!(checked_tar(&valid, &end), Ok(()));
+
+    let mut bad_checksum = raw_header("etc/hosts", b'0', 0, "", USTAR);
+    bad_checksum[0] = b'E';
+    let cases: Vec<Case> = vec![
+        ("not a tar", vec![vec![b'A'; 1024]], end.to_vec()),
+        (
+            "bad checksum",
+            vec![entry(&bad_checksum, b"")],
+            end.to_vec(),
+        ),
+        (
+            "no magic",
+            vec![entry(&raw_header("etc/hosts", b'0', 0, "", [0; 8]), b"")],
+            end.to_vec(),
+        ),
+        (
+            "parent component",
+            vec![entry(&raw_header("../etc/passwd", b'0', 0, "", USTAR), b"")],
+            end.to_vec(),
+        ),
+        (
+            "absolute name",
+            vec![entry(&raw_header("/etc/passwd", b'0', 0, "", USTAR), b"")],
+            end.to_vec(),
+        ),
+        (
+            "hard link escaping the root",
+            vec![entry(
+                &raw_header("etc/shadow", b'1', 0, "../shadow", USTAR),
+                b"",
+            )],
+            end.to_vec(),
+        ),
+        (
+            "sparse entry",
+            vec![entry(&raw_header("var/sparse", b'S', 0, "", USTAR), b"")],
+            end.to_vec(),
+        ),
+        (
+            "data on a symlink",
+            vec![entry(
+                &raw_header("usr/bin/npm", b'2', 4, "npm2", USTAR),
+                b"data",
+            )],
+            end.to_vec(),
+        ),
+        (
+            "truncated data",
+            vec![raw_header("usr/bin/node", b'0', 4096, "", USTAR).to_vec()],
+            Vec::new(),
+        ),
+        ("one end block", valid.clone(), vec![0; 512]),
+        ("no end marker", valid.clone(), Vec::new()),
+        (
+            "trailing garbage",
+            valid.clone(),
+            [&end[..], b"garbage"].concat(),
+        ),
+        ("dangling PAX record", vec![pax_path("usr/a")], end.to_vec()),
+    ];
+    for (label, parts, end) in cases {
+        assert_eq!(
+            checked_tar(&parts, &end),
+            Err(AssembleRefusal::BaseImage),
+            "{label}"
+        );
+    }
+}
+
+/// Re-review blocker 4, end to end: digests and `DiffID`s that match bytes
+/// which are no tar archive are refused before any output file remains.
+#[test]
+fn matching_digests_over_malformed_tar_are_refused() {
+    let garbage = vec![b'A'; 2048];
+    for (bytes, media) in [
+        (garbage.clone(), LAYER_MEDIA[0]),
+        (gzip(&garbage), LAYER_MEDIA[1]),
+    ] {
+        let fixture = Fixture::with(base_from(
+            &BaseLayerFixture {
+                bytes,
+                media,
+                diff_id: Digest::of(&garbage),
+            },
+            |_| {},
+            |_| {},
+        ));
+        let out = fixture.out("garbage");
+        assert_eq!(
+            assemble(&fixture.inputs(), &out),
+            Err(AssembleRefusal::BaseImage),
+            "{media}"
+        );
+        assert!(no_files(&out));
+    }
+}
+
+/// Re-review blocker 3: a hard link would let a held name alias a file
+/// outside the held tree, so every context, base and store input must be
+/// its file's only name.
+#[test]
+fn hard_linked_inputs_are_refused() {
+    let fixture = Fixture::new();
+    let outside = fixture_dir();
+    put(outside.path(), "secret.js", b"outside the context\n");
+
+    let context = fixture_dir();
+    copy_tree(fixture.context.path(), context.path());
+    fs::hard_link(
+        outside.path().join("secret.js"),
+        context.path().join("dist/alias.js"),
+    )
+    .unwrap();
+    assert_eq!(
+        inventory(context.path(), fixture.store.path()),
+        Err(AssembleRefusal::Path)
+    );
+
+    let base_layer = fixture
+        .base
+        .dir
+        .path()
+        .join("blobs/sha256")
+        .join(fixture.base.layer.hex());
+    let alias = outside.path().join("layer-alias");
+    fs::hard_link(&base_layer, &alias).unwrap();
+    let out = fixture.out("base-link");
+    assert_eq!(
+        assemble(&fixture.inputs(), &out),
+        Err(AssembleRefusal::Path)
+    );
+    assert!(!out.exists());
+    fs::remove_file(&alias).unwrap();
+
+    let image = assemble(&fixture.inputs(), &fixture.out("first")).unwrap();
+    record(fixture.store.path(), &fixture.out("first"), image.manifest);
+    let manifest = fixture
+        .store
+        .path()
+        .join("blobs/sha256")
+        .join(image.manifest.hex());
+    fs::hard_link(&manifest, outside.path().join("manifest-alias")).unwrap();
+    assert_eq!(
+        inventory(fixture.context.path(), fixture.store.path()),
+        Err(AssembleRefusal::Store)
+    );
+}
+
+/// Re-review blocker 2: two creators racing for one output name never both
+/// win. The output is created with one create-only open and held from
+/// creation, never adopted.
+#[test]
+fn competing_creators_never_share_an_output() {
+    let parent = fixture_dir();
+    for round in 0..64 {
+        let name = format!("out-{round}");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let winners: Vec<bool> = (0..2)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let parent = parent.path().to_path_buf();
+                let name = name.clone();
+                std::thread::spawn(move || {
+                    let held = held::HeldDir::open(&parent).unwrap();
+                    barrier.wait();
+                    held.create_child(&name).is_ok()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert_eq!(
+            winners.iter().filter(|won| **won).count(),
+            1,
+            "round {round}"
+        );
+    }
+    // An existing directory, empty or not, is never adopted.
+    fs::create_dir(parent.path().join("empty")).unwrap();
+    let held = held::HeldDir::open(parent.path()).unwrap();
+    assert!(held.create_child("empty").is_err());
+}
+
+/// Re-review blocker 5: two prepared layouts with different inventories
+/// cannot both publish one epoch. The import checks the history under its
+/// lock, immediately before it writes.
+#[test]
+fn imports_never_publish_one_epoch_twice() {
+    let fixture = Fixture::new();
+    let changed = fixture_dir();
+    copy_tree(fixture.context.path(), changed.path());
+    put(
+        changed.path(),
+        "dist/sw.js",
+        b"const CACHE = 'calm-life-2';\n",
+    );
+    // Both are assembled against the same empty store with the same epoch.
+    let first = assemble(&fixture.inputs(), &fixture.out("first")).unwrap();
+    let second = assemble(&fixture.inputs_for(changed.path()), &fixture.out("second")).unwrap();
+    let manifest =
+        |name: &str, image: &Assembled| blob(&fixture.out(name), &image.manifest.to_string());
+    let store = fixture.store.path();
+
+    assert_eq!(admit_import(store, &manifest("first", &first)), Ok(()));
+    record(store, &fixture.out("first"), first.manifest);
+    assert_eq!(
+        admit_import(store, &manifest("second", &second)),
+        Err(StoreRefusal::History)
+    );
+    // Re-importing the enrolled image stays idempotent.
+    assert_eq!(admit_import(store, &manifest("first", &first)), Ok(()));
+    // A manifest without a recorded inventory is refused under calm-life.
+    let foreign = br#"{"schemaVersion":2}"#;
+    assert_eq!(admit_import(store, foreign), Err(StoreRefusal::History));
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let registry = fixture_dir();
+        let import = |name: &str, image: &Assembled| {
+            super::super::import_layout(
+                registry.path(),
+                &fixture.out(name),
+                REPOSITORY,
+                image.manifest,
+            )
+        };
+        assert!(import("first", &first).is_ok());
+        assert_eq!(import("second", &second), Err(StoreRefusal::History));
+        assert!(import("first", &first).is_ok());
+    }
+}
+
+/// Re-review blocker 6: the history fails closed. It survives the loss of
+/// the membership tree, refuses non-empty markers, markers without a Calm
+/// Life manifest, malformed manifests that claim a record and inconsistent
+/// histories, and only an empty store is a first build.
+#[test]
+fn missing_or_corrupt_history_fails_closed() {
+    let fixture = Fixture::new();
+    let store = fixture.store.path();
+    let image = assemble(&fixture.inputs(), &fixture.out("first")).unwrap();
+    record(store, &fixture.out("first"), image.manifest);
+    let changed = fixture_dir();
+    copy_tree(fixture.context.path(), changed.path());
+    put(
+        changed.path(),
+        "dist/sw.js",
+        b"const CACHE = 'calm-life-2';\n",
+    );
+    let stale = Inputs {
+        epoch: EPOCH,
+        ..fixture.inputs_for(changed.path())
+    };
+
+    // Losing the membership tree does not reset the epoch floor.
+    fs::remove_dir_all(store.join("repositories")).unwrap();
+    assert_eq!(
+        assemble(&stale, &fixture.out("stale")),
+        Err(AssembleRefusal::Epoch)
+    );
+    assert!(inventory(changed.path(), store).unwrap().epoch > EPOCH);
+
+    let marker = store.join(format!(
+        "repositories/{REPOSITORY}/{}",
+        image.manifest.hex()
+    ));
+    put(
+        store,
+        &format!("repositories/{REPOSITORY}/{}", image.manifest.hex()),
+        b"x",
+    );
+    assert_eq!(
+        inventory(fixture.context.path(), store),
+        Err(AssembleRefusal::Store),
+        "non-empty marker"
+    );
+    fs::write(&marker, b"").unwrap();
+    assert!(inventory(fixture.context.path(), store).is_ok());
+
+    // A marker whose manifest records no Calm Life build.
+    let other = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}"#;
+    let other_digest = Digest::of(other);
+    put(
+        store,
+        &format!("blobs/sha256/{}", other_digest.hex()),
+        other,
+    );
+    put(
+        store,
+        &format!("repositories/{REPOSITORY}/{}", other_digest.hex()),
+        b"",
+    );
+    assert_eq!(
+        inventory(fixture.context.path(), store),
+        Err(AssembleRefusal::Store),
+        "foreign marker"
+    );
+    fs::remove_file(store.join(format!("repositories/{REPOSITORY}/{}", other_digest.hex())))
+        .unwrap();
+
+    // A blob that claims a record but is no valid OCI image manifest.
+    let claim = serde_json::to_vec(&json!({
+        "mediaType": MANIFEST_MEDIA,
+        "annotations": {
+            INVENTORY_ANNOTATION: Digest::of(b"x").to_string(),
+            CREATED_ANNOTATION: CREATED,
+        },
+    }))
+    .unwrap();
+    let claim_path = store.join(format!("blobs/sha256/{}", Digest::of(&claim).hex()));
+    fs::write(&claim_path, &claim).unwrap();
+    assert_eq!(
+        inventory(fixture.context.path(), store),
+        Err(AssembleRefusal::Store),
+        "malformed claim"
+    );
+    fs::remove_file(&claim_path).unwrap();
+
+    // Two inventories recorded at one epoch are an inconsistent history.
+    let vanished = fixture_dir().path().to_path_buf();
+    let second = assemble(
+        &Inputs {
+            store: vanished,
+            ..fixture.inputs_for(changed.path())
+        },
+        &fixture.out("conflict"),
+    );
+    assert_eq!(second, Err(AssembleRefusal::Store), "a store that vanished");
+    let empty = fixture_dir();
+    let conflicting = assemble(
+        &Inputs {
+            store: empty.path().to_path_buf(),
+            ..fixture.inputs_for(changed.path())
+        },
+        &fixture.out("conflict"),
+    )
+    .unwrap();
+    record(store, &fixture.out("conflict"), conflicting.manifest);
+    assert_eq!(
+        inventory(fixture.context.path(), store),
+        Err(AssembleRefusal::Store),
+        "conflicting epochs"
+    );
+}
+
+/// Re-review blocker 7: the output may not lie inside the registry store,
+/// the context or the base, so it can never invalidate the store.
+#[test]
+fn the_output_never_lies_inside_an_input() {
+    let fixture = Fixture::new();
+    let image = assemble(&fixture.inputs(), &fixture.out("first")).unwrap();
+    record(fixture.store.path(), &fixture.out("first"), image.manifest);
+    let before = tree(fixture.store.path());
+    let membership = fixture.store.path().join("repositories").join(REPOSITORY);
+    for out in [
+        membership.join("layout"),
+        fixture.store.path().join("layout"),
+        fixture.store.path().join("blobs/sha256/layout"),
+        fixture.context.path().join("dist/layout"),
+        fixture.base.dir.path().join("blobs/layout"),
+    ] {
+        assert_eq!(
+            assemble(&fixture.inputs(), &out),
+            Err(AssembleRefusal::Output),
+            "{}",
+            out.display()
+        );
+        assert!(!out.exists(), "{}", out.display());
+    }
+    assert_eq!(tree(fixture.store.path()), before);
+    assert!(inventory(fixture.context.path(), fixture.store.path()).is_ok());
 }

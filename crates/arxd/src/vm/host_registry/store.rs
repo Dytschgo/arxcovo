@@ -90,6 +90,10 @@ pub(crate) enum StoreRefusal {
     Bounds,
     /// Another import holds the store's import lock.
     Busy,
+    /// A `calm-life` manifest whose epoch does not follow the store's Calm
+    /// Life history, or a history that is unreadable or inconsistent
+    /// (ADR 0087 PR 4b).
+    History,
     /// Import writes only on the Windows VM host.
     #[cfg_attr(
         all(windows, target_arch = "x86_64"),

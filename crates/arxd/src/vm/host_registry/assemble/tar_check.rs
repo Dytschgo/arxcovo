@@ -1,0 +1,369 @@
+//! A bounded structural check of a base layer's uncompressed tar stream
+//! (ADR 0087 PR 4b).
+//!
+//! Matching digests prove which bytes a layer holds, not that Docker can
+//! apply them. The check accepts the POSIX ustar and GNU tar headers that
+//! layer writers emit, with PAX (`x`, `g`) and GNU long-name (`L`, `K`)
+//! records, and requires:
+//!
+//! - a valid header checksum, magic and octal size on every header;
+//! - entry types Docker applies: regular files, hard and symbolic links,
+//!   character and block devices, directories and FIFOs;
+//! - no data on links, devices, directories or FIFOs;
+//! - relative names without a `..` component, and hard-link targets of the
+//!   same form. Symbolic-link targets may point anywhere, as Docker
+//!   resolves them inside the root;
+//! - the end-of-archive marker of two zero blocks, followed only by zero
+//!   bytes.
+//!
+//! OCI whiteout names are valid here: base layers are copied unchanged.
+
+use super::AssembleRefusal;
+use std::io::{self, Write};
+
+const BLOCK: usize = 512;
+/// At most this many bytes in one PAX or GNU long-name record.
+const MAX_RECORD: u64 = 1 << 20;
+/// At most this many headers in one layer.
+const MAX_ENTRIES: u64 = 4_000_000;
+
+/// What the next bytes of the stream are.
+enum State {
+    /// A header block.
+    Header,
+    /// Entry data and its padding. `record` collects an extension record.
+    Data {
+        remaining: u64,
+        padding: u64,
+        record: Option<(u8, Vec<u8>)>,
+    },
+    /// After the first zero block: only zero bytes may follow.
+    End { zero_blocks: u64 },
+}
+
+/// A streaming tar checker. Feed it the uncompressed layer with
+/// [`Write`], then call [`TarCheck::finish`].
+pub(super) struct TarCheck {
+    state: State,
+    block: [u8; BLOCK],
+    filled: usize,
+    entries: u64,
+    /// The next entry's name, size and link target from PAX or GNU records.
+    path: Option<String>,
+    size: Option<u64>,
+    link: Option<String>,
+    failed: bool,
+}
+
+impl TarCheck {
+    pub(super) fn new() -> Self {
+        Self {
+            state: State::Header,
+            block: [0; BLOCK],
+            filled: 0,
+            entries: 0,
+            path: None,
+            size: None,
+            link: None,
+            failed: false,
+        }
+    }
+
+    /// The stream ended: it must have ended at a complete archive.
+    pub(super) fn finish(self) -> Result<(), AssembleRefusal> {
+        match self.state {
+            State::End { zero_blocks } if !self.failed && zero_blocks >= 2 && self.filled == 0 => {
+                Ok(())
+            }
+            _ => Err(AssembleRefusal::BaseImage),
+        }
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) -> Result<(), ()> {
+        while !bytes.is_empty() {
+            match &mut self.state {
+                State::Data {
+                    remaining,
+                    padding,
+                    record,
+                } if *remaining > 0 || *padding > 0 => {
+                    let wanted = usize::try_from((*remaining + *padding).min(bytes.len() as u64))
+                        .map_err(|_| ())?;
+                    let (chunk, rest) = bytes.split_at(wanted);
+                    let data =
+                        usize::try_from((*remaining).min(chunk.len() as u64)).map_err(|_| ())?;
+                    if let Some((_, buffer)) = record {
+                        buffer.extend_from_slice(&chunk[..data]);
+                    }
+                    if chunk[data..].iter().any(|byte| *byte != 0) {
+                        return Err(());
+                    }
+                    *remaining -= data as u64;
+                    *padding -= (chunk.len() - data) as u64;
+                    bytes = rest;
+                }
+                State::Data { record, .. } => {
+                    if let Some((kind, buffer)) = record.take() {
+                        self.extension(kind, &buffer)?;
+                    }
+                    self.state = State::Header;
+                }
+                State::Header | State::End { .. } => {
+                    let take = (BLOCK - self.filled).min(bytes.len());
+                    self.block[self.filled..self.filled + take].copy_from_slice(&bytes[..take]);
+                    self.filled += take;
+                    bytes = &bytes[take..];
+                    if self.filled == BLOCK {
+                        self.filled = 0;
+                        self.block()?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One complete block in the header or end state.
+    fn block(&mut self) -> Result<(), ()> {
+        let zero = self.block.iter().all(|byte| *byte == 0);
+        match &mut self.state {
+            State::End { zero_blocks } => {
+                if !zero {
+                    return Err(());
+                }
+                *zero_blocks += 1;
+                Ok(())
+            }
+            State::Header if zero => {
+                if self.path.is_some() || self.size.is_some() || self.link.is_some() {
+                    return Err(());
+                }
+                self.state = State::End { zero_blocks: 1 };
+                Ok(())
+            }
+            State::Header => self.header(),
+            State::Data { .. } => Err(()),
+        }
+    }
+
+    fn header(&mut self) -> Result<(), ()> {
+        let block = self.block;
+        self.entries += 1;
+        if self.entries > MAX_ENTRIES || !checksum(&block) {
+            return Err(());
+        }
+        let gnu = &block[257..265] == b"ustar  \0";
+        if !gnu && &block[257..265] != b"ustar\x0000" {
+            return Err(());
+        }
+        let size = octal(&block[124..136]).ok_or(())?;
+        let kind = block[156];
+        if matches!(kind, b'x' | b'g' | b'L' | b'K') {
+            if size > MAX_RECORD {
+                return Err(());
+            }
+            self.state = State::Data {
+                remaining: size,
+                padding: padding(size),
+                record: Some((kind, Vec::new())),
+            };
+            return Ok(());
+        }
+        let size = self.size.take().unwrap_or(size);
+        let name = if let Some(path) = self.path.take() {
+            path
+        } else {
+            let name = text(&block[..100])?;
+            let prefix = if gnu {
+                String::new()
+            } else {
+                text(&block[345..500])?
+            };
+            if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+        let link = match self.link.take() {
+            Some(link) => link,
+            None => text(&block[157..257])?,
+        };
+        let directory = kind == b'5';
+        if !safe_path(&name, directory) {
+            return Err(());
+        }
+        match kind {
+            b'0' | 0 | b'7' => {}
+            b'1' if size == 0 && safe_path(&link, false) => {}
+            b'2' if size == 0 && !link.is_empty() && !link.contains('\0') => {}
+            b'3' | b'4' | b'5' | b'6' if size == 0 => {}
+            _ => return Err(()),
+        }
+        self.state = State::Data {
+            remaining: size,
+            padding: padding(size),
+            record: None,
+        };
+        Ok(())
+    }
+
+    /// Applies one PAX or GNU long-name record to the next entry.
+    fn extension(&mut self, kind: u8, record: &[u8]) -> Result<(), ()> {
+        match kind {
+            b'L' | b'K' => {
+                let end = record
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(record.len());
+                let value = std::str::from_utf8(&record[..end])
+                    .map_err(|_| ())?
+                    .to_owned();
+                if record[end..].iter().any(|byte| *byte != 0) || value.is_empty() {
+                    return Err(());
+                }
+                let slot = if kind == b'L' {
+                    &mut self.path
+                } else {
+                    &mut self.link
+                };
+                if slot.replace(value).is_some() {
+                    return Err(());
+                }
+            }
+            _ => {
+                for (key, value) in pax_records(record)? {
+                    if kind == b'g' {
+                        // Global records name no single entry.
+                        if matches!(key, "path" | "linkpath" | "size") {
+                            return Err(());
+                        }
+                        continue;
+                    }
+                    match key {
+                        "path" => self.path = Some(value.to_owned()),
+                        "linkpath" => self.link = Some(value.to_owned()),
+                        "size" => {
+                            let digits =
+                                !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+                            self.size = Some(if digits {
+                                value.parse().map_err(|_| ())?
+                            } else {
+                                return Err(());
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Write for TarCheck {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if !self.failed && self.feed(bytes).is_err() {
+            self.failed = true;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn padding(size: u64) -> u64 {
+    (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64
+}
+
+/// The header checksum, in its unsigned or historical signed form.
+fn checksum(block: &[u8; BLOCK]) -> bool {
+    let Some(stored) = octal(&block[148..156]) else {
+        return false;
+    };
+    let mut unsigned = 0_u64;
+    let mut signed = 0_i64;
+    for (index, byte) in block.iter().enumerate() {
+        let byte = if (148..156).contains(&index) {
+            b' '
+        } else {
+            *byte
+        };
+        unsigned += u64::from(byte);
+        signed += i64::from(byte.cast_signed());
+    }
+    stored == unsigned || i64::try_from(stored).is_ok_and(|stored| stored == signed)
+}
+
+/// An octal number field: optional leading spaces, octal digits, then only
+/// NULs or spaces. Base-256 and other forms are refused.
+fn octal(field: &[u8]) -> Option<u64> {
+    let start = field.iter().position(|byte| *byte != b' ')?;
+    let digits = field[start..]
+        .iter()
+        .take_while(|byte| (b'0'..=b'7').contains(*byte))
+        .count();
+    let rest = &field[start + digits..];
+    if rest.iter().any(|byte| *byte != 0 && *byte != b' ') {
+        return None;
+    }
+    if digits == 0 {
+        return Some(0);
+    }
+    u64::from_str_radix(std::str::from_utf8(&field[start..start + digits]).ok()?, 8).ok()
+}
+
+/// A NUL-terminated UTF-8 header string.
+fn text(field: &[u8]) -> Result<String, ()> {
+    let end = field
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(field.len());
+    Ok(std::str::from_utf8(&field[..end])
+        .map_err(|_| ())?
+        .to_owned())
+}
+
+/// A relative name with no `..` component. Only a directory may name the
+/// root itself (`./`).
+fn safe_path(name: &str, directory: bool) -> bool {
+    if name.is_empty() || name.starts_with('/') || name.contains('\0') {
+        return false;
+    }
+    let mut parts = name
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".");
+    let mut any = false;
+    for part in parts.by_ref() {
+        if part == ".." {
+            return false;
+        }
+        any = true;
+    }
+    any || directory
+}
+
+/// The `<length> <key>=<value>\n` records of a PAX extended header.
+fn pax_records(mut record: &[u8]) -> Result<Vec<(&str, &str)>, ()> {
+    let mut records = Vec::new();
+    while !record.is_empty() {
+        let space = record.iter().position(|byte| *byte == b' ').ok_or(())?;
+        let length: usize = std::str::from_utf8(&record[..space])
+            .map_err(|_| ())?
+            .parse()
+            .map_err(|_| ())?;
+        if length <= space + 1 || length > record.len() || record[length - 1] != b'\n' {
+            return Err(());
+        }
+        let entry = std::str::from_utf8(&record[space + 1..length - 1]).map_err(|_| ())?;
+        let (key, value) = entry.split_once('=').ok_or(())?;
+        if key.is_empty() {
+            return Err(());
+        }
+        records.push((key, value));
+        record = &record[length..];
+    }
+    Ok(records)
+}

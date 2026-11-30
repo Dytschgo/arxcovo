@@ -44,14 +44,15 @@
 //! exists.
 
 mod held;
+mod tar_check;
 
 use super::super::{
     compose_registry,
     public_egress::{HOST_ALIAS, host_port_enrollable},
 };
 use super::store::{
-    self, CONFIG_MEDIA, Digest, LAYER_MEDIA, Limits, MANIFEST_MEDIA, MAX_BLOB, MAX_IMAGE,
-    MAX_LAYERS, MAX_LAYOUT_FILE, MAX_MANIFEST, StoreRefusal,
+    self, CONFIG_MEDIA, Digest, Inventory, LAYER_MEDIA, Limits, MANIFEST_MEDIA, MAX_BLOB,
+    MAX_IMAGE, MAX_LAYERS, MAX_LAYOUT_FILE, MAX_MANIFEST, StoreRefusal,
 };
 use held::{Created, HeldDir, Kind};
 use serde::Deserialize;
@@ -145,7 +146,8 @@ pub(crate) enum AssembleRefusal {
     Argument,
     /// The epoch does not follow the store's Calm Life history.
     Epoch,
-    /// The registry store's Calm Life history is unreadable or malformed.
+    /// The registry store's Calm Life history is unreadable, malformed or
+    /// inconsistent.
     Store,
     /// The output directory exists or cannot be created.
     Output,
@@ -168,6 +170,7 @@ impl From<StoreRefusal> for AssembleRefusal {
             StoreRefusal::Bounds => Self::Bounds,
             StoreRefusal::Manifest | StoreRefusal::Layout => Self::BaseImage,
             StoreRefusal::Custody | StoreRefusal::Repository => Self::Path,
+            StoreRefusal::History => Self::Epoch,
             StoreRefusal::Busy | StoreRefusal::Unsupported => Self::Io,
         }
     }
@@ -439,7 +442,8 @@ pub(super) fn assemble_with(
         return Err(AssembleRefusal::Argument);
     }
     let created = created_text(inputs.epoch)?;
-    History::read(&inputs.store)?.admit(inputs.context_inventory, inputs.epoch)?;
+    let history = History::read(&inputs.store)?;
+    history.admit(inputs.context_inventory, inputs.epoch)?;
     let base = Base::read(&inputs.base, inputs.base_manifest)?;
     let context = Context::scan(&inputs.context, caps)?;
     probe(Stage::Scanned, &inputs.context);
@@ -477,7 +481,7 @@ pub(super) fn assemble_with(
         return Err(AssembleRefusal::Bounds);
     }
 
-    let mut output = Output::create(out)?;
+    let mut output = Output::create(out, &[&history.root, &base.root, &context.dirs[0]])?;
     for (layer, diff_id) in base.layers.iter().zip(&base.diff_ids) {
         let created = output.blobs.create_file(&layer.digest.hex())?;
         base.copy_layer(layer, *diff_id, created.file())?;
@@ -553,63 +557,118 @@ fn read_held(mut file: File, limit: u64, size: Option<u64>) -> Result<Vec<u8>, A
 // Store history
 // ---------------------------------------------------------------------------
 
-/// The Calm Life images already in the registry store: each one's recorded
-/// context inventory, when it has one, and its epoch.
-#[derive(Debug, Default)]
+/// One Calm Life image in the store: its manifest, the context inventory
+/// it records and its epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Record {
+    manifest: Digest,
+    inventory: Digest,
+    epoch: u64,
+}
+
+/// The Calm Life history of the registry store.
+///
+/// It is derived from every Calm Life manifest in the store's add-only blob
+/// tree, not only from the `calm-life` markers, so losing the membership
+/// tree cannot reset it. Every marker must be an empty, digest-named file
+/// whose manifest is one of those records, as the registry's hold requires.
+/// The history must be consistent: one epoch per inventory and one
+/// inventory per epoch. A store with no Calm Life manifest is the first
+/// build. Anything unreadable, malformed or inconsistent refuses (`Store`).
 pub(super) struct History {
-    images: Vec<(Option<Digest>, u64)>,
+    records: Vec<Record>,
+    /// The store root, held while the history is used.
+    root: HeldDir,
 }
 
 impl History {
-    /// Reads the store's `calm-life` manifests through held directories.
+    /// Reads the store's Calm Life history through held directories.
     pub(super) fn read(store: &Path) -> Result<Self, AssembleRefusal> {
         let refused = |_| AssembleRefusal::Store;
         let root = HeldDir::open(store).map_err(refused)?;
-        let mut history = Self::default();
-        let Some(images) = root
-            .child("repositories")
-            .and_then(|repositories| match repositories {
-                Some(repositories) => repositories.child(REPOSITORY),
-                None => Ok(None),
-            })
-            .map_err(refused)?
-        else {
-            return Ok(history);
+        let blobs = match root.child("blobs").map_err(refused)? {
+            Some(blobs) => blobs.child("sha256").map_err(refused)?,
+            None => None,
         };
-        let blobs = root
-            .child("blobs")
-            .and_then(|blobs| blobs.map_or(Ok(None), |blobs| blobs.child("sha256")))
-            .map_err(refused)?;
-        for (name, kind) in images.entries(Limits::STORE.images).map_err(refused)? {
-            let manifest = Digest::from_hex(&name)
-                .filter(|_| kind == Kind::File)
-                .ok_or(AssembleRefusal::Store)?;
-            let file = blobs
-                .as_ref()
-                .ok_or(AssembleRefusal::Store)?
-                .file(&manifest.hex())
-                .map_err(refused)?
-                .ok_or(AssembleRefusal::Store)?;
-            let bytes = read_held(file, MAX_MANIFEST, None).map_err(refused)?;
-            if Digest::of(&bytes) != manifest {
-                return Err(AssembleRefusal::Store);
+        let mut records = BTreeMap::new();
+        if let Some(blobs) = &blobs {
+            let limit = Limits::STORE.store_files.saturating_add(1);
+            for (name, kind) in blobs.entries(limit).map_err(refused)? {
+                if Inventory::staging(&name) {
+                    continue;
+                }
+                let digest = Digest::from_hex(&name)
+                    .filter(|_| kind == Kind::File)
+                    .ok_or(AssembleRefusal::Store)?;
+                let file = blobs
+                    .file(&name)
+                    .map_err(refused)?
+                    .ok_or(AssembleRefusal::Store)?;
+                if file.metadata()?.len() > MAX_MANIFEST {
+                    continue;
+                }
+                let bytes = read_held(file, MAX_MANIFEST, None).map_err(refused)?;
+                if Digest::of(&bytes) != digest {
+                    return Err(AssembleRefusal::Store);
+                }
+                if let Some(record) = Self::record(digest, &bytes)? {
+                    records.insert(digest, record);
+                }
             }
-            history.images.push(Self::recorded(&bytes)?);
         }
+        let images = match root.child("repositories").map_err(refused)? {
+            Some(repositories) => repositories.child(REPOSITORY).map_err(refused)?,
+            None => None,
+        };
+        if let Some(images) = images {
+            for (name, kind) in images.entries(Limits::STORE.images).map_err(refused)? {
+                let manifest = Digest::from_hex(&name)
+                    .filter(|_| kind == Kind::File)
+                    .ok_or(AssembleRefusal::Store)?;
+                let marker = images
+                    .file(&name)
+                    .map_err(refused)?
+                    .ok_or(AssembleRefusal::Store)?;
+                if marker.metadata()?.len() != 0 || !records.contains_key(&manifest) {
+                    return Err(AssembleRefusal::Store);
+                }
+            }
+        }
+        let history = Self {
+            records: records.into_values().collect(),
+            root,
+        };
+        history.consistent()?;
         Ok(history)
     }
 
-    /// The inventory and epoch a manifest records.
-    fn recorded(manifest: &[u8]) -> Result<(Option<Digest>, u64), AssembleRefusal> {
+    /// The record of a Calm Life manifest, or `None` for any other blob. A
+    /// blob that records a context inventory must be a valid OCI image
+    /// manifest with a readable epoch.
+    fn record(digest: Digest, bytes: &[u8]) -> Result<Option<Record>, AssembleRefusal> {
         #[derive(Deserialize)]
-        struct Annotated {
+        #[serde(rename_all = "camelCase")]
+        struct Probe {
             #[serde(default)]
-            annotations: BTreeMap<String, String>,
+            media_type: Option<String>,
+            #[serde(default)]
+            annotations: Option<BTreeMap<String, String>>,
         }
-        let annotated: Annotated =
-            serde_json::from_slice(manifest).map_err(|_| AssembleRefusal::Store)?;
-        let epoch = annotated
-            .annotations
+        let Ok(Probe {
+            media_type,
+            annotations: Some(annotations),
+        }) = serde_json::from_slice::<Probe>(bytes)
+        else {
+            return Ok(None);
+        };
+        let Some(inventory) = annotations.get(INVENTORY_ANNOTATION) else {
+            return Ok(None);
+        };
+        if media_type.as_deref() != Some(MANIFEST_MEDIA) || store::manifest_blobs(bytes).is_err() {
+            return Err(AssembleRefusal::Store);
+        }
+        let inventory = Digest::parse(inventory).ok_or(AssembleRefusal::Store)?;
+        let epoch = annotations
             .get(CREATED_ANNOTATION)
             .and_then(|text| {
                 time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
@@ -617,26 +676,38 @@ impl History {
             })
             .and_then(|time| u64::try_from(time.unix_timestamp()).ok())
             .ok_or(AssembleRefusal::Store)?;
-        let inventory = match annotated.annotations.get(INVENTORY_ANNOTATION) {
-            None => None,
-            Some(text) => Some(Digest::parse(text).ok_or(AssembleRefusal::Store)?),
-        };
-        Ok((inventory, epoch))
+        Ok(Some(Record {
+            manifest: digest,
+            inventory,
+            epoch,
+        }))
+    }
+
+    /// One epoch per inventory and one inventory per epoch.
+    fn consistent(&self) -> Result<(), AssembleRefusal> {
+        for (index, one) in self.records.iter().enumerate() {
+            for other in &self.records[index + 1..] {
+                if (one.inventory == other.inventory) != (one.epoch == other.epoch) {
+                    return Err(AssembleRefusal::Store);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn newest(&self) -> u64 {
-        self.images
+        self.records
             .iter()
-            .map(|(_, epoch)| *epoch)
+            .map(|record| record.epoch)
             .max()
             .unwrap_or(0)
     }
 
     fn recorded_epoch(&self, inventory: Digest) -> Option<u64> {
-        self.images
+        self.records
             .iter()
-            .find(|(recorded, _)| *recorded == Some(inventory))
-            .map(|(_, epoch)| *epoch)
+            .find(|record| record.inventory == inventory)
+            .map(|record| record.epoch)
     }
 
     /// The epoch a build with `inventory` must use.
@@ -645,15 +716,11 @@ impl History {
             .unwrap_or_else(|| newest_mtime.max(self.newest().saturating_add(1)))
     }
 
-    /// A build already imported keeps its recorded epoch; a new build's
-    /// epoch must be later than every imported one.
+    /// A build already in the store keeps its recorded epoch; a new build's
+    /// epoch must be later than every recorded one.
     pub(super) fn admit(&self, inventory: Digest, epoch: u64) -> Result<(), AssembleRefusal> {
         let valid = match self.recorded_epoch(inventory) {
-            Some(recorded) => self
-                .images
-                .iter()
-                .filter(|(other, _)| *other == Some(inventory))
-                .all(|(_, other)| *other == epoch && recorded == epoch),
+            Some(recorded) => recorded == epoch,
             None => epoch > self.newest(),
         };
         if valid {
@@ -662,6 +729,40 @@ impl History {
             Err(AssembleRefusal::Epoch)
         }
     }
+
+    /// Admits a manifest about to be enrolled under `calm-life`: it must
+    /// record an inventory and an epoch that follow the history, unless the
+    /// store already holds this very manifest.
+    #[cfg_attr(
+        not(all(windows, target_arch = "x86_64")),
+        allow(
+            dead_code,
+            reason = "only registry-import, on the Windows VM host, enrolls images"
+        )
+    )]
+    fn admit_manifest(&self, bytes: &[u8]) -> Result<(), AssembleRefusal> {
+        let record = Self::record(Digest::of(bytes), bytes)?.ok_or(AssembleRefusal::Epoch)?;
+        if self.records.contains(&record) {
+            return Ok(());
+        }
+        self.admit(record.inventory, record.epoch)
+    }
+}
+
+/// The import's check of the Calm Life epoch invariant. `registry-import`
+/// runs it under the store's import lock, immediately before it writes, so
+/// two prepared layouts can never both publish the same epoch.
+#[cfg_attr(
+    not(all(windows, target_arch = "x86_64")),
+    allow(
+        dead_code,
+        reason = "only registry-import, on the Windows VM host, enrolls images"
+    )
+)]
+pub(super) fn admit_import(store: &Path, manifest: &[u8]) -> Result<(), StoreRefusal> {
+    History::read(store)
+        .and_then(|history| history.admit_manifest(manifest))
+        .map_err(|_| StoreRefusal::History)
 }
 
 // ---------------------------------------------------------------------------
@@ -675,6 +776,8 @@ struct BaseLayer {
 }
 
 struct Base {
+    /// The base directory, held while the base is used.
+    root: HeldDir,
     blobs: HeldDir,
     config: Map<String, Value>,
     diff_ids: Vec<Digest>,
@@ -769,6 +872,7 @@ impl Base {
         }
         let (config, diff_ids) = base_config(&config, layers.len())?;
         Ok(Self {
+            root,
             blobs,
             config,
             diff_ids,
@@ -799,6 +903,7 @@ impl Base {
         // The whole compressed stream is always copied and hashed, so a
         // layer that does not match its descriptor is a digest refusal even
         // when it also fails to decode.
+        let mut tar = tar_check::TarCheck::new();
         let decoded = if layer.media == LAYER_MEDIA[0] {
             Ok(None)
         } else {
@@ -815,6 +920,7 @@ impl Base {
                             break Err(AssembleRefusal::Bounds);
                         }
                         hasher.update(&buffer[..read]);
+                        tar.write_all(&buffer[..read])?;
                     }
                     Err(_) => break Err(AssembleRefusal::BaseImage),
                 }
@@ -822,8 +928,14 @@ impl Base {
             drop(decoder);
             stream
         };
-        // Bytes after the stream belong to no stream.
-        let trailing = io::copy(&mut tee, &mut io::sink()).map_err(|_| AssembleRefusal::Digest)?;
+        // Bytes after the stream belong to no stream. A plain layer is all
+        // stream, and its bytes are the tar archive.
+        let trailing = if layer.media == LAYER_MEDIA[0] {
+            io::copy(&mut tee, &mut tar)
+        } else {
+            io::copy(&mut tee, &mut io::sink())
+        }
+        .map_err(|_| AssembleRefusal::Digest)?;
         if tee.overrun {
             return Err(AssembleRefusal::Digest);
         }
@@ -841,6 +953,7 @@ impl Base {
         if uncompressed.is_some() && trailing != 0 {
             return Err(AssembleRefusal::BaseImage);
         }
+        tar.finish()?;
         if uncompressed.unwrap_or(digest) != diff_id {
             return Err(AssembleRefusal::Digest);
         }
@@ -1437,7 +1550,9 @@ struct Output {
 }
 
 impl Output {
-    fn create(out: &Path) -> Result<Self, AssembleRefusal> {
+    /// Creates the new output under its held parent. The output may not lie
+    /// inside any of `inputs`: the registry store, the base or the context.
+    fn create(out: &Path, inputs: &[&HeldDir]) -> Result<Self, AssembleRefusal> {
         let parent = out
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -1447,7 +1562,13 @@ impl Output {
             .and_then(|name| name.to_str())
             .filter(|name| safe_name(name) && !name.ends_with(['.', ' ']))
             .ok_or(AssembleRefusal::Output)?;
-        let root = HeldDir::open(parent)?.create_child(name)?;
+        let parent = HeldDir::open(parent)?;
+        for input in inputs {
+            if parent.within(input)? {
+                return Err(AssembleRefusal::Output);
+            }
+        }
+        let root = parent.create_child(name)?;
         let blobs_parent = root.create_child("blobs")?;
         let blobs = blobs_parent.create_child("sha256")?;
         Ok(Self {
