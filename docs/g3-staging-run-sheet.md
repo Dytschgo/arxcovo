@@ -36,30 +36,97 @@ The TEST inputs object has exactly `release`, `network`, `windows_setup_vars`, `
 | Step | Who | Action and expected output | Rollback or recovery |
 |---|---|---|---|
 | 1 | Agent, Medium | Run `Prepare` from the reviewed checkout with the private plan pins. It exclusively creates `D:\ArxcovoData\g3\<attempt>` and its protected, disjoint leaves. It copies the scripts and input manifest and prints one hash-pinned owner command. Then copy the pinned release binaries and input assets as described below. `private\commands.json` holds the other exact commands. | A reused name, ACL drift, reparse point or hash mismatch refuses. Preserve any partial attempt and investigate locally before allocating under a fresh ID. |
-| 2 | Owner, elevated | Open one clean elevated PowerShell 7 session as the same owner and paste the single emitted command. It checks namespaces and free letters, creates only the three new fixed backings, verifies physical extents and allocation, formats the matching new partitions, and checks the linked Medium token's access. `G3_VOLUMES_READY` follows atomic publication of the private volume receipt. Keep this session running. | A cap overrun before attach attempts rollback of only the newly created, unattached file by its exact identity. Other partial outputs stay out of enrollment. Leave existing volumes, VMs and settings alone. Have the owner reconcile only the exact new objects using the private allocation/identity evidence. |
+| 2 | Agent launches, owner clicks **Yes** on UAC once | The agent runs `g3-launch.ps1 -Action Owner` with the line printed by `Prepare` (see [Click-only owner elevation](#click-only-owner-elevation)). The owner only approves the UAC prompt and types nothing. The elevated command checks namespaces and free letters, creates only the three new fixed backings, verifies physical extents and allocation, formats the matching new partitions, and checks the linked Medium token's access. `G3_VOLUMES_READY` follows atomic publication of the private volume receipt and appears in the launch marker log. Leave the elevated window open. | A cap overrun before attach attempts rollback of only the newly created, unattached file by its exact identity. Other partial outputs stay out of enrollment. Leave existing volumes, VMs and settings alone. Have the owner reconcile only the exact new objects using the private allocation/identity evidence. |
 | 3 | Agent, Medium | Run the generated `Stage` command. It rechecks the volume receipt and actual allocation, creates the isolated paused and Docker recipe directories, and uses the release qualifier's `--init-g3-store` to run its own store migrations and close the ledger. Require protected DB and lock, no sidecars, exact release/enrollment pins, green read-only preflight and `G3_AGENT_READY`. Retain the redacted receipt. | A failure consumes the staging claim. Preserve the partial store and volume receipt for reconciliation. The owner command's ready wait times out after 30 minutes, before DNS entry. |
-| 4 | Owner, same elevated session | The same command consumes the ready record, checks reserves and process absence, and opens the **Ethernet IPv4** DNS window. Require `G3_DNS_ENTERED` with the 180-minute expiry and the generated `dns-open.json`. The fresh `ArxcovoG3Dns-<attempt>` SYSTEM task binds the verified helper, exact receipt and expiry, with a boot trigger and five-minute repetition after expiry. | The helper saves the original DHCP or static IPv4 configuration before mutation. It verifies the recovery task before changing DNS and rolls back on an entry error. The private admin/SYSTEM receipt remains available if rollback is uncertain. |
+| 4 | Same elevated session, no owner action | The same command consumes the ready record, checks reserves and process absence, and opens the **Ethernet IPv4** DNS window. Require `G3_DNS_ENTERED` with the 180-minute expiry and the generated `dns-open.json`. The fresh `ArxcovoG3Dns-<attempt>` SYSTEM task binds the verified helper, exact receipt and expiry, with a boot trigger and five-minute repetition after expiry. | The helper saves the original DHCP or static IPv4 configuration before mutation. It verifies the recovery task before changing DNS and rolls back on an entry error. The private admin/SYSTEM receipt remains available if rollback is uncertain. |
 | 5 | Agent, Medium. Owner at the console | Run the generated `Test` command from the interactive owner console. Require a readable, enabled, matching watchdog and at least 150 minutes remaining at admission and before resume. The wrapper claims the exact new TEST evidence directory, rehashes the held qualifier, matches its suspended NT image and resumes it in its own console process group. Follow all six witness prompts, including lock, witness switch and return, then the full idle interval. Accept only a zero exit with `STEP4_WRAPPER_PASS` before the monotonic cutoff and a kernel exit time at or before expiry minus five minutes. | On cancellation, refusal, timeout or a lost wrapper, the evidence remains ineligible. Physical Ctrl+C only interrupts the wrapper once the qualifier resumes. Ctrl+Break can reach the qualifier. The wrapper only attempts to end a never-resumed suspended child. Avoid terminating any resumed process. |
 | 6 | Agent, Medium | If necessary run `Status`. It matches the exact image path and argument vector for this enrollment and evidence directory. `Active` includes a matching suspended child. `Inconclusive` means absence is unproven. If the wrapper stopped before it wrote the return marker, run `Recover` after the exact process is absent. `Recover` records a consumed attempt without a PASS. | Wait for the exact process or let the watchdog restore DNS at expiry. For a confirmed never-resumed child whose exit the wrapper could not confirm, inspect its exact image and evidence command privately. Leave unrelated QEMU and VM processes alone. |
-| 7 | Owner, same elevated session | The first command restores after the end marker and a second exact absence check under the run lock. Require `G3_DNS_SETTLED` and `private\dns-restored.json`. After watchdog restoration the same helper verifies the durable baseline against the live resolver state, with the active backup and task settled. | If the console was lost, use `Recover` at Medium first, then the generated `Restore` command with the same owner and pins. If restoration is unclear, stop before Docker and reconcile the exact watchdog and resolver baseline. A failed TEST needs a fresh attempt after existing charges and allocations are resolved. |
+| 7 | Same elevated session, no owner action | The first command restores after the end marker and a second exact absence check under the run lock. Require `G3_DNS_SETTLED` and `private\dns-restored.json`. After watchdog restoration the same helper verifies the durable baseline against the live resolver state, with the active backup and task settled. | If the agent's watch reports `ERR_G3_LAUNCH_LOST`, run `Status` and `Recover` at Medium first, then `g3-launch.ps1 -Action Restore` (one owner UAC click). It launches the generated `Restore` command with the same owner and pins. If restoration is unclear, stop before Docker and reconcile the exact watchdog and resolver baseline. A failed TEST needs a fresh attempt after existing charges and allocations are resolved. |
 
 After `Prepare`, the agent copies each pinned binary, media file and driver from the private inventory into its declared path under `release` or `inputs`, before the owner starts step 2. Create any required subdirectories under `inputs` and copy into fresh paths. For the release executables, use `New-G3File` from the reviewed G3 helpers to create each destination with its final ACL, then stream the source bytes into it and close it. In particular, `Hold-G3Qualifier` requires the owner's SID and an explicitly protected DACL on `release\arx-vm-qualify.exe`. Verify every destination length and SHA-256 against the private pins.
 
-**Owner UAC steps (2, 4 and 7).** In one elevated PowerShell 7 session
-under the owner login, paste the exact hash-pinned `Owner` command printed
-by `Prepare`. This one command provisions the VHDXs, opens the temporary DNS
-window once staging is ready and restores DNS after TEST. For recovery
-after losing that console, run the generated `Recover` command at Medium
-and paste the exact `Restore` command from
-`D:\ArxcovoData\g3\<attempt>\private\commands.json` in an elevated owner
-console. Its entrypoint and layout hashes are already embedded.
-Launch clean Medium consoles for the agent commands using the other
-generated lines from that file. Inside `Test`, the pinned qualifier
-receives `--full-test`, the absolute enrollment path and the absolute path
-to a freshly created `test\full-test-<yyyyMMdd-HHmmssZ>-<8 hex digits>` directory.
+### Click-only owner elevation
+
+Steps 2, 4 and 7 run in one elevated process that the agent starts and
+the owner approves with a single UAC click. The owner never types into an
+admin window. TEST stays at Medium in the owner's console with its
+witness prompts unchanged. Live use is **unverified on real hardware**.
+
+[`g3-launch.ps1`](../scripts/g3-stage/g3-launch.ps1) runs at Medium and
+refuses an elevated token. It reads the private `layout.json`, checks it
+against `-LayoutSha256`, hash-checks the attempt's copy of `g3-stage.ps1`
+against the layout pin, and regenerates the `Owner` line with that file's
+own generator. A line that differs by one byte refuses with
+`ERR_G3_LAUNCH_COMMAND`. `Restore` must also equal the stored
+`commands.json` entry. The launcher then starts the trusted
+`pwsh.exe` under `C:\Program Files\PowerShell\` with `-Verb RunAs`,
+`-NoLogo -NoProfile -NonInteractive` and a fixed `-EncodedCommand`. The
+encoded wrapper embeds the exact generated line as a quoted literal and
+runs it unchanged, preserving its pins, token checks, markers and DNS
+watchdog. Because the session is non-interactive, any prompt fails
+instead of waiting. The wrapper refuses a UAC approval more than 10
+minutes late (`ERR_G3_LAUNCH_STALE`).
+
+The wrapper writes `D:\ArxcovoData\g3\<attempt>\scratch\launch\<launch>.markers`
+with exclusive create. It records its own process ID and start time
+first, then only `G3_*` lines from the command (`G3_VOLUMES_READY`,
+`G3_DNS_ENTERED expiry=…`, `G3_DNS_RESTORE_<status>`, `G3_DNS_SETTLED`),
+then `G3_LAUNCH_EXIT OK` or the `ERR_` code. Progress text with private
+paths stays in the elevated window. The `Owner` command keeps itself
+alive between markers. It waits up to 30 minutes for `G3_AGENT_READY`
+and up to 190 minutes for the TEST end marker, with no console input.
+`Watch` returns when the marker appears. It fails with the logged
+`ERR_` code if the session exits without it, `ERR_G3_LAUNCH_LOST` if that
+exact process (same ID and start time) is gone without an exit line, and
+`ERR_G3_LAUNCH_TIMEOUT` otherwise. An unreadable process state counts as
+still running.
+
+The agent runs these lines in its Medium console, after `Prepare` and the
+release and input copies:
+
+```powershell
+$owner = .\scripts\g3-stage\g3-stage.ps1 -Action Prepare -Attempt $attempt -LayoutSha256 $layoutSha256 -SourceLayout $sourceLayout -SourceTestInputs $sourceTestInputs
+# Copy and verify the release binaries and inputs here.
+.\scripts\g3-stage\g3-launch.ps1 -Action Owner -Attempt $attempt -LayoutSha256 $layoutSha256 -ExpectedCommand $owner
+# Prints G3_LAUNCH_PENDING launch=<id> before the UAC prompt, then G3_LAUNCH_STARTED launch=<id>.
+$launch = '<id printed above>'
+$watch = @{ Attempt = $attempt; LayoutSha256 = $layoutSha256; Launch = $launch }
+.\scripts\g3-stage\g3-launch.ps1 -Action Watch @watch -Marker G3_VOLUMES_READY -TimeoutSeconds 7200
+# Step 3: run the generated Stage command and require G3_AGENT_READY.
+.\scripts\g3-stage\g3-launch.ps1 -Action Watch @watch -Marker G3_DNS_ENTERED -TimeoutSeconds 2100
+# Step 5: run the generated Test command at the owner console.
+.\scripts\g3-stage\g3-launch.ps1 -Action Watch @watch -Marker G3_DNS_SETTLED -TimeoutSeconds 12000
+.\scripts\g3-stage\g3-launch.ps1 -Action Watch @watch -Marker G3_LAUNCH_EXIT -TimeoutSeconds 120
+```
+
+A denied or dismissed UAC prompt returns `ERR_G3_UAC_DENIED` and leaves
+no elevated process. `ERR_G3_LAUNCH_FAILED` and `ERR_G3_LAUNCH_NO_START`
+also mean nothing ran the command. Retry `-Action Owner` only after
+checking that `private\owner.claim` is absent. If it exists, the attempt
+is consumed. If a watch reports `ERR_G3_LAUNCH_LOST` after
+`G3_DNS_ENTERED`, recover with one more click:
+
+```powershell
+# Run the generated Status and Recover commands from private\commands.json first.
+.\scripts\g3-stage\g3-launch.ps1 -Action Restore -Attempt $attempt -LayoutSha256 $layoutSha256
+$watch.Launch = '<id printed by the Restore launch>'
+.\scripts\g3-stage\g3-launch.ps1 -Action Watch @watch -Marker G3_DNS_SETTLED -TimeoutSeconds 1800
+```
+
+`Restore` refuses while any earlier Owner or Restore launch still runs
+or its absence is unproven (`ERR_G3_LAUNCH_ACTIVE`,
+`ERR_G3_LAUNCH_INCONCLUSIVE`), before `Recover` has written
+`test-ended.json` (`ERR_G3_RECOVER_FIRST`), and unless the generated
+`Status` reports `Absent` at Medium (`ERR_G3_TEST_EXIT_UNCONFIRMED`).
+
+Launch the agent's other commands (`Stage`, `Test`, `Status`, `Recover`)
+in clean Medium consoles from `private\commands.json`. Inside `Test`, the
+pinned qualifier receives `--full-test`, the absolute enrollment path and
+the absolute path to a freshly created
+`test\full-test-<yyyyMMdd-HHmmssZ>-<8 hex digits>` directory.
 
 - If the owner command stops before DNS entry starts, there is no DNS change to restore. If it stops during entry and the outcome is unclear, check the exact watchdog and private backup receipt. The helper can have written the backup before printing `G3_DNS_ENTERED`.
-- If TEST is still unclaimed at the recorded expiry minus 150 minutes, the admission window has closed. Run `Status` and, once it reports `Absent`, run `Recover` so the elevated owner session can restore early. If that session was lost, use its generated `Restore` command after recovery.
+- If TEST is still unclaimed at the recorded expiry minus 150 minutes, the admission window has closed. Run `Status` and, once it reports `Absent`, run `Recover` so the elevated owner session can restore early. If that session was lost, use the click-only `Restore` launch after recovery.
 - A reboot during steps 2–7 detaches the VHDXs. The watchdog's boot trigger covers DNS recovery if the window was opened. Treat the attempt as consumed. Confirm the resolver baseline, then have the owner reconcile the exact new backings and receipts before allocating a fresh attempt.
 
 ```powershell
@@ -92,8 +159,8 @@ Proceed on the same boot and owner logon after step 7 and independent TEST seal 
    own admin access. The drift must change the effective uplink route as
    observed by Windows and retire the qualifier's original watch. A
    router-side change invisible to Windows cannot supply this evidence.
-   For conditional Windows elevation, use the
-   [route-drift command template](dev-host-setup.md#conditional-windows-route-drift-uac).
+   For conditional Windows elevation, use the click-only
+   [route-drift launch](dev-host-setup.md#conditional-windows-route-drift-uac).
    Redo enrollment and qualification whenever the router changes.
 2. Follow the [protected patched-bundle commands](docker-qualification.md#prepare-a-separately-protected-bundle-copy)
    (**owner UAC** for the copy and ACL block), then the

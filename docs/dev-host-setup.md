@@ -592,9 +592,9 @@ Keep the following commands in the private owner elevation batch.
 | Enable WHPX only if the checked prerequisite is missing (**UAC**) | `dism.exe /Online /Enable-Feature /FeatureName:HypervisorPlatform /All /NoRestart`. Finish any required reboot before G3 staging. |
 | Provision a fresh protected stock copy if needed (**UAC**) | Run the [copy and ACL PowerShell block](docker-qualification.md#prepare-a-separately-protected-bundle-copy) with `stock`, the reviewed stock source and the G3 attempt ID. |
 | Provision the protected v2 patched bundle (**UAC**) | Run the same [copy and ACL block](docker-qualification.md#prepare-a-separately-protected-bundle-copy) with `v2` and the independently reviewed v2 source. Close the elevated console before preflight. |
-| Create the three G3 volumes, open the temporary DNS window and restore DNS (**UAC**) | Paste the hash-pinned `Owner` command emitted by [G3 `Prepare`](g3-staging-run-sheet.md#execution-and-recovery) in one elevated PowerShell 7 console. |
-| Recover DNS after losing that console (**UAC**, conditional) | After Medium `Recover`, paste `Restore` from `D:\ArxcovoData\g3\<attempt>\private\commands.json` in an elevated owner console. |
-| Inspect the controlled router and apply/reverse the isolated drift | Record the exact commands for the router in the [private G3 preparation](g3-staging-run-sheet.md#before-pr-4-open-qualification-and-vm-creation). For a Windows route change, add the apply and restore blocks below to the owner batch (**UAC**, conditional). |
+| Create the three G3 volumes, open the temporary DNS window and restore DNS (**one UAC click**) | The agent launches the hash-pinned `Owner` line emitted by [G3 `Prepare`](g3-staging-run-sheet.md#click-only-owner-elevation) with `g3-launch.ps1 -Action Owner`. The owner approves UAC and types nothing. |
+| Recover DNS after losing that console (**one UAC click**, conditional) | After Medium `Recover`, the agent runs `g3-launch.ps1 -Action Restore`, which launches the `Restore` line from `D:\ArxcovoData\g3\<attempt>\private\commands.json`. |
+| Inspect the controlled router and apply/reverse the isolated drift | Record the exact commands for the router in the [private G3 preparation](g3-staging-run-sheet.md#before-pr-4-open-qualification-and-vm-creation). For a Windows route change, the agent launches the [route-drift script](#conditional-windows-route-drift-uac) (**one UAC click**, conditional, plus one for lost-console recovery). |
 
 ### Conditional Windows route drift (UAC)
 
@@ -608,54 +608,101 @@ the private plan. Run this only in the controlled observer window. The
 observer must see the route change, watch retirement and the actual flow
 closures and refusals required by the Docker trial.
 
-Fill in the exact reviewed values below. In the elevated owner console,
-read the baseline and add only the previously absent receiver route to
-`ActiveStore`.
+The agent starts each elevated step with
+[`g3-launch.ps1`](../scripts/g3-stage/g3-launch.ps1) at Medium. The owner
+clicks **Yes** on one UAC prompt and types nothing. The elevated process
+runs the reviewed, non-interactive
+[`g3-route-drift.ps1`](../scripts/g3-stage/g3-route-drift.ps1) after a
+held-byte SHA-256 check against `-RouteScriptSha256`. The route plan is
+embedded in the launch and rechecked against `-RoutePlanSha256`.
+
+Write the private plan as strict UTF-8 JSON in
+`D:\Temp\arx-g3-<attempt>\route-drift.json`. It is a closed object with
+exactly these members. Read the baseline at Medium with
+`Find-NetRoute -RemoteIPAddress <receiver>` and copy the selected route's
+interface index and next hop.
+
+| Member | Value |
+|---|---|
+| `version`, `attempt` | `1` and the G3 attempt ID |
+| `receiver_ipv4` | Canonical IPv4 of the dedicated drift receiver. The route prefix is this address `/32` |
+| `drift_interface_index`, `drift_next_hop_ipv4` | Isolated secondary interface index and its reviewed non-zero next hop |
+| `baseline_interface_index`, `baseline_next_hop_ipv4` | The enrolled uplink route Windows selects for the receiver now. The interfaces must differ |
+| `observe_seconds` | Longest drift observation, 30–480 seconds |
+
+`Apply` refuses unless Windows currently selects exactly the baseline
+interface and next hop (`ERR_G3_ROUTE_BASELINE`) and no route for the
+exact prefix exists in `ActiveStore` or `PersistentStore`
+(`ERR_G3_ROUTE_EXISTS`). It adds one `ActiveStore` route with the exact
+prefix, interface and next hop. It reads back one matching prefix row
+and confirms Windows selects it (`ERR_G3_ROUTE_READBACK`), and only then
+logs `G3_ROUTE_APPLIED`. It waits for the agent's `observed` or `abort`
+signal or the deadline. Every exit, including apply and readback
+failures, then removes only that route while it is still the sole exact
+match. A row that no longer matches the plan is left in place for owner
+reconciliation (`ERR_G3_ROUTE_RESTORE_DRIFT`). The script requires that
+no prefix route remains and that the baseline is selected again before
+it logs `G3_ROUTE_RESTORED`. A missing signal restores at the deadline
+and reports `ERR_G3_ROUTE_OBSERVE_TIMEOUT`.
+
+Timing follows the [mailbox protocol](docker-qualification.md#exchange-receiver-evidence).
+The launcher reads the mailbox's `started.json` and derives the capture
+deadline as the earlier of the file's creation plus 900 seconds and the
+trial cutoff on the qualifier's `GetTickCount64` clock, less 30 seconds.
+It refuses before UAC unless 120 seconds for the click, `observe_seconds`,
+60 seconds to restore and a 120-second publication margin all fit. The
+elevated script refuses an approval after the 120-second click window
+(`ERR_G3_ROUTE_LAUNCH_STALE`). It restores no later than the deadline
+less 180 seconds, so the observer can publish `capture.bin` after
+`G3_ROUTE_RESTORED`.
+
+The ordering in the observer window is:
+
+1. Complete the regular receiver rows and their after controls.
+2. Establish the tagged TCP and UDP flows with observed deliveries.
+3. At the observer's call, the agent runs `RouteApply` and the owner
+   clicks **Yes**.
+4. After `G3_ROUTE_APPLIED`, the observer records the route change, watch
+   retirement, both flow closures and the refused tagged traffic.
+5. The agent signals `observed` (or `abort`) and waits for
+   `G3_ROUTE_RESTORED`.
+6. Only then does the observer publish the signed `capture.bin`.
 
 ```powershell
-$driftReceiver = '<dedicated drift receiver IPv4>'
-$driftInterface = [uint32]'<isolated secondary interface index>'
-$driftNextHop = '<reviewed secondary-interface IPv4 next hop>'
-$driftPrefix = "$driftReceiver/32"
-Find-NetRoute -RemoteIPAddress $driftReceiver -ErrorAction Stop
-$existing = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |
-    Where-Object DestinationPrefix -EQ $driftPrefix)
-if ($existing.Count -ne 0) { throw 'A route for this exact prefix already exists' }
-$driftRoute = New-NetRoute -AddressFamily IPv4 -DestinationPrefix $driftPrefix `
-    -InterfaceIndex $driftInterface -NextHop $driftNextHop -PolicyStore ActiveStore -ErrorAction Stop
-Find-NetRoute -RemoteIPAddress $driftReceiver -ErrorAction Stop
+$routePlan = "D:\Temp\arx-g3-$attempt\route-drift.json"
+$routePlanSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $routePlan).Hash.ToLowerInvariant()
+$routeScriptSha256 = '<reviewed g3-route-drift.ps1 SHA-256>'
+$route = @{ Attempt = $attempt; LayoutSha256 = $layoutSha256; RoutePlan = $routePlan
+    RoutePlanSha256 = $routePlanSha256; RouteScriptSha256 = $routeScriptSha256 }
+.\scripts\g3-stage\g3-launch.ps1 -Action RouteApply @route -StartedJson "$mailbox\started.json"
+$launch = '<id printed by RouteApply>'
+$watch = @{ Attempt = $attempt; LayoutSha256 = $layoutSha256; Launch = $launch }
+.\scripts\g3-stage\g3-launch.ps1 -Action Watch @watch -Marker G3_ROUTE_APPLIED -TimeoutSeconds 180
+# The observer records the drift evidence.
+.\scripts\g3-stage\g3-launch.ps1 -Action Signal @watch -Signal observed
+.\scripts\g3-stage\g3-launch.ps1 -Action Watch @watch -Marker G3_ROUTE_RESTORED -TimeoutSeconds 600
+.\scripts\g3-stage\g3-launch.ps1 -Action Watch @watch -Marker G3_LAUNCH_EXIT -TimeoutSeconds 60
 ```
 
-In the same elevated console, restore immediately after the observer
-finishes the drift measurements, or on failure. Remove only the route
-returned by the create command and verify that the original route is
-selected again before sending the signed capture.
+If the watch reports `ERR_G3_LAUNCH_LOST` before `G3_ROUTE_RESTORED`,
+recover with one more click. `RouteRecover` refuses unless the named
+apply launch used the same plan digest, started, has no restored marker
+and its exact process is absent. The elevated recovery removes the one
+route matching the exact prefix, interface and next hop and confirms the
+baseline. Any other route for the prefix refuses
+(`ERR_G3_ROUTE_RECOVER_AMBIGUOUS`). If the route is already gone, for
+example after a reboot, it logs `G3_ROUTE_ABSENT` after the baseline check.
 
 ```powershell
-if ($null -eq $driftRoute) { throw 'No exact created route is held for restoration' }
-Remove-NetRoute -InputObject $driftRoute -Confirm:$false -ErrorAction Stop
-Find-NetRoute -RemoteIPAddress $driftReceiver -ErrorAction Stop
+.\scripts\g3-stage\g3-launch.ps1 -Action RouteRecover @route -Launch $launch
+$watch.Launch = '<id printed by RouteRecover>'
+.\scripts\g3-stage\g3-launch.ps1 -Action Watch @watch -Marker G3_LAUNCH_EXIT -TimeoutSeconds 300
 ```
 
-If that console is lost, open a new elevated owner PowerShell (**UAC**).
-Use the exact receiver, interface index and next hop from the private
-drift plan to remove only the route the test added. Verify that the
-original route is selected before sending the signed capture.
-
-```powershell
-$driftReceiver = '<dedicated drift receiver IPv4>'
-$driftInterface = [uint32]'<isolated secondary interface index>'
-$driftNextHop = '<reviewed secondary-interface IPv4 next hop>'
-$driftPrefix = "$driftReceiver/32"
-$matchedRoutes = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -DestinationPrefix $driftPrefix `
-    -InterfaceIndex $driftInterface -NextHop $driftNextHop -ErrorAction Stop)
-if ($matchedRoutes.Count -ne 1) { throw 'Expected one exact drift route' }
-Remove-NetRoute -InputObject $matchedRoutes[0] -Confirm:$false -ErrorAction Stop
-Find-NetRoute -RemoteIPAddress $driftReceiver -ErrorAction Stop
-```
-
-A reboot also clears the temporary `ActiveStore` route. Follow the staging
-run sheet's same-boot requirements before further qualification.
+Verify that the original route is selected before the observer sends the
+signed capture. A reboot also clears the temporary `ActiveStore` route.
+Follow the staging run sheet's same-boot requirements before further
+qualification.
 
 ## Static VM public-egress build
 
