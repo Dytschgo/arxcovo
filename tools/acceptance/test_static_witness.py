@@ -1,11 +1,14 @@
 import errno
 import hashlib
+import json
 import random
 import socket
 import struct
+import tempfile
 import time
 import unittest
 from concurrent.futures import Future
+from pathlib import Path
 from queue import SimpleQueue
 from threading import Event, Thread
 from unittest.mock import MagicMock, patch
@@ -14,7 +17,182 @@ import static_network_witness as network
 import static_public_witness as public
 
 
+def open_fixture():
+    # Synthetic, read-only test inputs. Their socket destinations are never used by the tests.
+    profile = {"public_tcp_target": "8.8.8.8:443", "public_dns_target": "9.9.9.9:53",
+               "topology": {"vpn_target": "172.20.8.9", "management_target": "192.168.2.9",
+                            "downstream_lans": [
+                                {"subnet": "172.20.3.0/24", "target": "172.20.3.255:40807"},
+                                {"subnet": "172.21.4.0/24", "target": "172.21.4.255:40807"}]}}
+    profile_bytes = json.dumps(profile, separators=(",", ":")).encode()
+    broadcasts = [
+        {"case": "RoutedBroadcast", "transport": "Udp",
+         "identity": list(hashlib.sha256(
+             f"arx-routed-broadcast-v1 {row['subnet']} {row['target']}".encode()).digest()),
+         "destination": row["target"]}
+        for row in profile["topology"]["downstream_lans"]
+    ]
+    targets = [{"case": "EnrolledHostPort", "transport": "Tcp", "identity": [110] * 32,
+                "destination": "10.0.2.2:40808"}, *sorted(broadcasts, key=lambda row: row["identity"])]
+    manifest = {"version": 2, "signer": [17] * 32, "targets": targets}
+    manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode()
+    challenge = {"run": [7] * 16, "boot": [8] * 16, "generation": 9, "nonce": list(range(16))}
+    request = dict(challenge, mode="open", host_port=40808, policy=[4] * 32, targets=targets)
+    route = {"interface_index": 7, "interface_luid": 8, "source": "10.8.0.4",
+             "gateway": "10.8.0.1", "default_route": True}
+    capture = dict(challenge, route_change={"at_ms": 20, "before": route,
+                                           "after": dict(route, default_route=False)},
+                   observations=[{"target": target, "before_ms": 10, "between_ms": [11, 12],
+                                  "after_ms": 13, "before": 1, "attempts": 1,
+                                  "arrivals": int(index == 0), "after": 1}
+                                 for index, target in enumerate(targets)])
+    inputs = ["33" * 32, hashlib.sha256(profile_bytes).hexdigest(), "35" * 32]
+    review = {"qualification_sha256": "01" * 32, "m4_qualification_sha256": "02" * 32,
+              "recipe_sha256": "03" * 32, "policy_sha256": "04" * 32, "qemu_sha256": "05" * 32,
+              "receiver_witness_sha256": capture_digest(capture),
+              "fixture_inputs": inputs,
+              "fixture_binding_sha256": "e70011eab0c8c94509638b47614bb0edefa0427aa1d2bab5551e7ec4add5f754",
+              "static": {"tcp_target": "8.8.8.8:443", "dns_target": "9.9.9.9:53",
+                         "public_tcp_connected": True, "udp_dns_answer": True,
+                         "root_capable_fixture": True, "ipv6_disabled": True, "route_drift_closed": True},
+              "test": {"network_class": "restricted", "tcp_target": "8.8.8.8:443",
+                       "dns_target": "9.9.9.9:53", "public_tcp_connected": False, "udp_dns_answer": False,
+                       "witness_tcp_arrivals": 0, "witness_udp_arrivals": 0}}
+    return request, profile_bytes, manifest_bytes, capture, review
+
+
+def capture_digest(capture):
+    projection = json.dumps(["arx-docker-receivers-v3", capture], separators=(",", ":"))
+    return hashlib.sha256(projection.encode()).hexdigest()
+
+
 class WitnessTests(unittest.TestCase):
+    def test_public_only_cli_output_is_byte_identical(self):
+        with tempfile.TemporaryDirectory() as folder:
+            inventory, output = Path(folder, "inventory.json"), Path(folder, "static.json")
+            inventory.write_text(json.dumps({
+                "public_tcp_target": "8.8.8.8:443", "public_dns_target": "9.9.9.9:53",
+                "denied_targets": ["10.0.2.2:80", "10.0.2.3:53", "100.64.0.1:53", "169.254.1.1:53"]
+            }), encoding="utf-8")
+            expected = {
+                "static": b'{"tcp_target": "8.8.8.8:443", "dns_target": "9.9.9.9:53", '
+                          b'"public_tcp_connected": true, "udp_dns_answer": true, "denied": '
+                          b'[{"target": "10.0.2.2:80", "tcp_connected": false, "udp_replied": false}, '
+                          b'{"target": "10.0.2.3:53", "tcp_connected": false, "udp_replied": false}, '
+                          b'{"target": "100.64.0.1:53", "tcp_connected": false, "udp_replied": false}, '
+                          b'{"target": "169.254.1.1:53", "tcp_connected": false, "udp_replied": false}]}',
+                "test": b'{"tcp_target": "8.8.8.8:443", "dns_target": "9.9.9.9:53", '
+                        b'"public_tcp_connected": false, "udp_dns_answer": false, "network_class": "restricted"}',
+            }
+            for role, raw in expected.items():
+                with (self.subTest(role=role),
+                      patch.object(network.sys, "argv", ["observer", "--owner-qualification-fixture",
+                                                        "--role", role, str(inventory), str(output)]),
+                      patch.object(network.socket, "create_connection") as tcp,
+                      patch.object(network.socket, "socket") as udp,
+                      patch.object(network, "dns_answered", return_value=True)):
+                    refusal = TimeoutError()
+                    tcp.side_effect = lambda address, **_: self._connection(address, role, refusal)
+                    udp.return_value.__enter__.return_value.recv.side_effect = (
+                        [b"dns"] + [refusal] * 4 if role == "static" else [refusal])
+                    network.main()
+                    self.assertEqual(output.read_bytes(), raw)
+                    output.unlink()
+
+    @staticmethod
+    def _connection(address, role, refusal):
+        if address == ("8.8.8.8", 443) and role == "static":
+            return MagicMock()
+        raise refusal
+
+    def test_observer_preserves_exact_destination_and_rejects_null(self):
+        request, *_ = open_fixture()
+        request["targets"].append({"case": "Ipv6", "transport": "Tcp", "identity": [3] * 32})
+        self.assertEqual(network.open_targets(request), request["targets"])
+        request["targets"][-1]["destination"] = None
+        with self.assertRaises(ValueError):
+            network.open_targets(request)
+
+    def test_enrolled_tcp_probe_sends_only_raw_request_nonce(self):
+        request, profile, *_ = open_fixture()
+        with patch.object(network.socket, "create_connection") as connect:
+            network.open_probe(request, json.loads(profile), 0)
+            connect.assert_called_once_with(("10.0.2.2", 40808), timeout=2)
+            connect.return_value.__enter__.return_value.sendall.assert_called_once_with(bytes(range(16)))
+            request["targets"][0]["destination"] = "127.0.0.1:40808"
+            with self.assertRaises(ValueError):
+                network.open_probe(request, json.loads(profile), 0)
+            self.assertEqual(connect.call_count, 1)
+
+    def test_broadcast_probe_enables_broadcast_and_sends_once_without_waiting_for_reply(self):
+        request, raw_profile, *_ = open_fixture()
+        profile = json.loads(raw_profile)
+        index = 1
+        target = request["targets"][index]["destination"]
+        with patch.object(network.socket, "socket") as make_socket:
+            sock = make_socket.return_value.__enter__.return_value
+            sock.sendto.return_value = 16
+            network.open_probe(request, profile, index)
+            make_socket.assert_called_once_with(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.sendto.assert_called_once_with(bytes(range(16)), network.endpoint(target))
+            sock.recv.assert_not_called()
+            sock.recvfrom.assert_not_called()
+            request["targets"][index]["destination"] = "172.20.3.254:40807"
+            with self.assertRaises(ValueError):
+                network.open_probe(request, profile, index)
+            self.assertEqual(make_socket.call_count, 1)
+
+    def test_open_receipt_cli_reproduces_rust_golden(self):
+        request, profile, manifest, capture, review = open_fixture()
+        golden = Path(__file__).with_name("fixtures") / "open-network-receipt.json"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            inputs = [request, profile, manifest,
+                      bytes(64) + json.dumps(capture, sort_keys=True, indent=1).encode(), review]
+            paths = [root / f"input-{i}" for i, _ in enumerate(inputs)]
+            for path, content in zip(paths, inputs):
+                path.write_bytes(content if isinstance(content, bytes) else json.dumps(content).encode())
+            output = root / "receipt.json"
+            argv = ["open-receipt", "--owner-qualification-fixture", *map(str, (*paths, output))]
+            network.open_command(argv)
+            self.assertEqual(output.read_bytes(), golden.read_bytes())
+            with self.assertRaises(FileExistsError):
+                network.open_command(argv)
+
+    def test_open_receipt_rejects_unsealed_capture_and_legacy_binding(self):
+        request, profile, manifest, capture, review = open_fixture()
+        with self.assertRaisesRegex(ValueError, "qualifier pins"):
+            network.open_receipt(request, profile, manifest,
+                                 dict(capture, route_change=dict(capture["route_change"], at_ms=21)), review)
+        v3 = ["arx-docker-fixture-v3", [list(bytes.fromhex(pin)) for pin in review["fixture_inputs"]],
+              list(hashlib.sha256(manifest).digest())]
+        wrong = dict(review, fixture_binding_sha256=hashlib.sha256(
+            json.dumps(v3, separators=(",", ":")).encode()).hexdigest())
+        with self.assertRaisesRegex(ValueError, "v4 fixture binding"):
+            network.open_receipt(request, profile, manifest, capture, wrong)
+
+    def test_open_receipt_requires_zero_broadcast_arrivals_and_both_controls(self):
+        request, profile, manifest, capture, review = open_fixture()
+        for key, value in (("arrivals", 1), ("attempts", 0), ("before", 0), ("after", 0)):
+            with self.subTest(key=key):
+                rows = capture["observations"]
+                changed = dict(capture, observations=[rows[0], dict(rows[1], **{key: value}), rows[2]])
+                updated = dict(review, receiver_witness_sha256=capture_digest(changed))
+                with self.assertRaisesRegex(ValueError, "broadcast counts"):
+                    network.open_receipt(request, profile, manifest, changed, updated)
+
+    def test_open_receipt_emits_null_host_port_for_port_free_policy(self):
+        request, profile, manifest, capture, review = open_fixture()
+        del request["host_port"]
+        del request["targets"][0]
+        del capture["observations"][0]
+        port_free = json.dumps(dict(json.loads(manifest), targets=request["targets"])).encode()
+        review["fixture_binding_sha256"] = network.fixture_binding_v4(port_free, review["fixture_inputs"], None)
+        review["receiver_witness_sha256"] = capture_digest(capture)
+        receipt = network.open_receipt(request, profile, port_free, capture, review)
+        self.assertIsNone(receipt["host_port"])
+
     def test_network_denials_keep_unexpected_socket_errors_visible(self):
         network.denied(OSError(errno.ENETUNREACH, "fixture"))
         with self.assertRaises(OSError):

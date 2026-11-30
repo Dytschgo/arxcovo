@@ -162,6 +162,17 @@ The VM's bound mode determines its policy, binary and route watch. Static
 acceptance binds the selected mode's catalog evidence to the reviewed receipt.
 Live guest boots, egress and route drift are **unverified on real hardware**.
 
+**PR 2c (as built, tooling).**
+
+The owner-side observer reads the open challenge's exact destinations. The
+fixture guest sends one broadcast-enabled UDP datagram per enrolled downstream
+subnet and writes the raw request nonce on the enrolled TCP connection. The
+receipt tool checks the v4 fixture binding and the qualified receiver digest,
+then emits the closed v2 receipt format. Broadcast arrival counts come from
+the independent capture. The Python and Rust tests share a generated receipt.
+Guest delivery and broadcast denial are **unverified on real hardware**.
+[Fixture tooling and receipt inputs](../docker-qualification.md#open-fixture-tooling)
+
 **PR 3 (as built).**
 
 - **Recipe.** The Compose install writes `/etc/docker/daemon.json` as exactly `{"insecure-registries":["10.0.2.2/32"]}` plus a final LF, root-owned and mode 0644. The bytes are `arx_guest::docker_trial::DAEMON_JSON`, re-exported as `ubuntu_compose::DAEMON_JSON`. The guest's typed detached responder, which feeds `DockerTrialHealth` for both the Windows qualifier and the static template build, is the authority. It opens `/` as a held anchor with `O_DIRECTORY | O_NOFOLLOW`. It then opens `etc`, `docker` and `daemon.json` with `openat` relative to the previous held descriptor, without following links, so nothing is re-resolved by path. The anchor, `etc` and `docker` must each be a directory owned by UID 0 with no group or other write bit. On the held leaf descriptor it requires a regular file owned 0:0, mode exactly 0644 and exactly those 40 bytes. Its result is folded into `recipe_layout`, so the wire protocol is unchanged. Both live health paths, the Compose qualification and the static template build, use this typed responder. The shell assertion is retained in the recipe's detached script, and the receipt pins its bytes. In the current tree, no live path executes that script. The recipe ID stays `ubuntu-noble-amd64-compose-v1`. The recipe digest changes because the receipt hashes the install script and the detached check. Every enrolled Compose qualification and its signed-input review must be regenerated against the new digest. The synthetic installer fixture's `compose_closure` and review pins move with it.
