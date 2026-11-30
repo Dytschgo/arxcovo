@@ -103,7 +103,7 @@ Refuses { Get-G3LaunchContext $fx $Attempt $LayoutSha256 } 'ERR_G3_SCRIPT_HASH' 
 
 # The same verified runtime and exact absolute module paths are used for
 # both the launcher preflight and the actual Medium child process.
-Assert-G3ElevationHost ([Environment]::ProcessPath)
+Assert-G3ElevationHost ([IO.Path]::Combine($PSHOME, 'pwsh.exe'))
 $modules = Get-G3OwnerModulePaths
 Assert-G3OwnerModuleCustody $modules
 Check $true 'actual PowerShell dependency trees and Windows modules pass custody readback'
@@ -115,7 +115,7 @@ foreach ($var in 'DOTNET_HOST_TRACE','COREHOST_TRACEFILE','CORECLR_PROFILER','CO
     $old = [Environment]::GetEnvironmentVariable($var)
     try {
         [Environment]::SetEnvironmentVariable($var,'fixture')
-        Refuses { Assert-G3ElevationHost ([Environment]::ProcessPath) } 'ERR_BUNDLE_STARTUP_ENV' "$var refuses before any child starts"
+        Refuses { Assert-G3ElevationHost ([IO.Path]::Combine($PSHOME, 'pwsh.exe')) } 'ERR_BUNDLE_STARTUP_ENV' "$var refuses before any child starts"
     } finally { [Environment]::SetEnvironmentVariable($var,$old) }
 }
 
@@ -154,7 +154,7 @@ function Complete-Fixture($Fixture) {
 
 function Start-Fixture($Pins) {
     $args = New-BundleChildArguments $g3OwnerBootstrap $Pins -Policy RemoteSigned
-    Start-FixtureProcess ([Environment]::ProcessPath) $args $fx
+    Start-FixtureProcess ([IO.Path]::Combine($PSHOME, 'pwsh.exe')) $args $fx
 }
 
 $probe = "$fx\probe.ps1"

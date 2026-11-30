@@ -274,7 +274,7 @@ try {
         return
     }
 
-    Assert-G3ElevationHost ([Environment]::ProcessPath)
+    Assert-G3ElevationHost ([IO.Path]::Combine($PSHOME, 'pwsh.exe'))
     $modules = Get-G3OwnerModulePaths
     Assert-G3OwnerModuleCustody $modules
     $command = if ($Action -ceq 'Owner') {
