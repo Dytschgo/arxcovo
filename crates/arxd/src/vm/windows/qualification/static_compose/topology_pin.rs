@@ -1,6 +1,24 @@
 //! Read-only native measurement and exclusive publication of an enrollment pin.
 
-use super::*;
+use super::{reviewed_network, route_watch};
+use crate::{
+    vm::{
+        paths::{ArtifactPin, LocalPath},
+        public_egress::{MAX_POLICY_BYTES, PublicEgressPolicy},
+        qualification_record::digest,
+        runtime::NativeRefusal,
+        windows::{
+            PathPin,
+            qualification::{
+                MAX_ENROLLMENT_BYTES, local, read_bounded, require_held_private, sink,
+            },
+            require_unimpersonated,
+        },
+    },
+    win32::{current_process_token, token_data},
+};
+use std::io;
+use windows_sys::Win32::Security::{TOKEN_QUERY, TokenElevation};
 
 const PATH: NativeRefusal = NativeRefusal::PathCustodyUnverified;
 
