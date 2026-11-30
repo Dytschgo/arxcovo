@@ -1,5 +1,59 @@
 # Arxcovo progress
 
+## Ratchet batch 6 (2026-11-30, coordinator Claude Opus 5.5 / high)
+
+*Snapshot as of main `368bf122` (after #484). Main CI is green on that commit.*
+
+**Merged since batch 5 (`fcb7c6cb`).**
+- **G3 egress (ADR 0087):**
+  - #474 (`b632ab16`, PR 4a: held host registry and the listener-ownership gate);
+  - #477 (`9642dd1d`, protected bundle staging launched by a UAC click, with no elevated `Read-Host`);
+  - #482 (`f7e490bf`, off-host observer receivers and the signed capture report);
+  - #483 (`15f439ed`, Owner and Restore launched by a protected UAC click);
+  - #484 (`368bf122`, route-drift lease and capture-timing binding, ADR 0089).
+- **RAM waiver:**
+  - #479 (`bc0ee1f5`, PowerShell launch gate);
+  - #481 (`f4e71cde`, native TEST qualifier);
+  - #485 (`8168569f`, Docker qualifier and the 7-day validity window).
+  - The waiver has a 16 GiB free-RAM floor and is hash-pinned in the layout. It needs at least 10 GiB of free commit.
+- **Docs:** #476 (`1f35ab93`, batch 5) and #480 (`537684a4`, ADR 0088: agent sudo on the homelab through one-use secret cards).
+- **Lane B:** #486 (`dbd829ea`). It pauses the clock in the I1 cancel-rendezvous test, which fixed a test-only main flake.
+- **Closed unmerged:** #478 (click-only launchers). Its final review failed and the PR was parked. Oversight approved splitting the work, which then landed as #483 and #484.
+
+**Gates.**
+- **G3:** everything through creating a stopped `arx-main-web` is on main, except the Docker open seal.
+  - **Seal profile.** The owner chooses between two Docker seal profiles:
+    - **Full open matrix:** needs a VPS (internet-side IPv4), router capture and one tooling PR.
+    - **Open-minimal profile:** drops only the positive `Cgnat`, `Router` and `PublicNumberedLan` rows and keeps every denial and its controls.
+  - **Minimal-profile drafts.** Oversight approved building the minimal profile as three draft PRs. They stay unmerged until the owner approves the ADR 0087 amendment, and they are closed if he chooses the full profile:
+    - #488: the ADR 0087 amendment and runbooks;
+    - #490: the native qualifier, binding and foreground readback;
+    - #489: the observer adapters, PC/Mac import, the v3 receipt and the rehearsal.
+  - **Draft review state.** The independent Opus review passed #488 and #490 (`712edb22`); a delta review of their follow-up push is in progress. #489 failed its first review (`6495a6d0`) and is in re-review after fix round 2 of 3. #490's native verifier accepts #489's signed rehearsal report.
+- **Calm Life workload (PR 4b, #487): parked.**
+  - **First builder (Opus):** used all 3 attempts. The final review failed (`c843c25e`).
+  - **Second builder (Sol, scoped by oversight):** closed the epoch history scoped to `calm-life`, the PR 4b reservation with its add-only re-import, and the fixed-header tar numeric fields. The NUL-terminated octal gap was ruled P3 because it fails closed (review `69186ad6`).
+  - **Scoped confirmation (`08f00417`):** blocked on a separate gap where the check is too lax. PAX `uid`/`gid`/`mtime` overrides are not validated, and PAX and GNU long names share one slot while Go gives the GNU name precedence.
+  - **Next:** the owner is asked to accept "stopped VM first, Calm Life in a later session". The stopped VM and the seal work do not depend on #487.
+- **G2:** complete through PR6 (ADR 0086). PR7 is the owner-present smoke. The owner still decides whether static VMs stop at logoff: A, accept it, or B, use a separate host later.
+
+**G3 readiness checklist** (updates batch 5; plan `D:/Temp/arx-g3-ready/plan.md`; session list `D:/Temp/arx-g3-ready/SESSION-READY.md`).
+- [x] Non-interactive protected bundle staging (#477).
+- [x] Click-only launchers for the Owner command, Restore/recovery and route-drift apply/restore (#483, #484).
+- [ ] Observer: the receiver runtime is merged (#482). The observer's Ed25519 key is generated on the Linux homelab host during its setup, and it never leaves that host.
+- [ ] Owner decision on the seal profile, then the seal tooling. Minimal is #488–#490 plus the ADR amendment; full is a VPS, a router and one PR.
+- [ ] Calm Life: #474 is merged; PR 4b (#487) is parked.
+- [ ] One pinned release build from main after the seal tooling merges, staged and hashed. The seal work changes `arx-vm-qualify`, so an earlier build would have to be redone.
+- [x] Router downstream inventory: `192.168.1.0/24` only (owner, 2026-11-30).
+- [ ] Owner, physically present: about 20 minutes for the TEST console witness. TEST, the Docker seal and VM creation run in one Windows boot and owner logon.
+- [ ] Owner, remote: about 4 UAC clicks. The total is about 40 owner minutes through the stopped VM, 30 of them on site.
+- [ ] RAM: with the pinned waiver, at least 16 GiB free RAM (book at 18) and 10 GiB free commit (book at 12). A read-only check at 22:45 CET measured 20.67 GiB free RAM and 22.00 GiB free commit.
+- [x] WHPX enabled, Ethernet uplink up, C: free space.
+
+**Process.**
+- **Merging during macOS outages.** Main was red only because hosted macOS jobs were cancelled ("not acquired by Runner … capacity constraints macOS arm64"). #484 merged anyway, because its head already contained main and passed every job, macOS UI included. The next main run was fully green.
+- **Builder tallies.** #487 first builder (Opus): 3 of 3 used. #487 second builder (Sol): 2 of 3 used. #489 builder (Opus): 2 of 3 used. The #488/#490 builder (Sol) has no counted failures.
+
 ## Ratchet batch 5 (2026-11-30, coordinator Claude Opus 5.5 / high)
 
 *Snapshot as of main `fcb7c6cb` (after #475).*
