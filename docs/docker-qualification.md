@@ -121,23 +121,26 @@ positive receiver addresses outside every deny prefix. Enroll an exact /32
 for each `Host`, `Hairpin` and `DnsRebinding` destination. The WAN hairpin
 address needs its own /32 even when it is absent from the host interfaces.
 
-**Unmet prerequisite, pending the topology-measure PR.** Main at
-`05bab7cb` has no command that emits the topology file the Docker enrollment
-requires. Wait for the reviewed non-elevated measure mode before running
-`--full-docker`.
+After stock TEST and DNS restoration, measure the topology from the
+non-elevated owner shell. The qualifier refuses elevated or impersonated
+tokens. Set `$qualifier` to the verified release's `arx-vm-qualify.exe` and
+`$policy` and `$fixtureNetworkProfile` to the exact files for this Docker
+enrollment. Set `$topologyOut` to a fresh file path in an existing
+owner-private directory on D:. Put it below the drive root and use an
+absolute path without `..`, the `\\?\` prefix or any junction parent.
 
-**TODO (pending the topology-measure PR):** `<reviewed topology-measure command>`
+```powershell
+& $qualifier --measure-topology $policy $fixtureNetworkProfile $topologyOut
+```
 
-Keep the Docker enrollment's `topology` file pin separate from the
-`topology` object in the network profile. The file must contain the exact
-compact JSON bytes whose SHA-256 is the held route-watch fingerprint:
-`["arx-docker-ipv4-topology-v3",[ROWS,OPEN_TOPOLOGY]]`. The producer must use
-the sorted Windows address, route, interface and link rows with the open
-topology keys ordered as `downstream_lans`, `vpn_target` and
-`management_target`. See
-[the route-watch implementation](../crates/arxd/src/vm/windows/qualification/static_compose/route_watch.rs).
-The qualifier checks that pin before boot and refuses a mismatch with
-`NetworkFenceUnverified`.
+On zero exit, the qualifier prints `sha256=` and `size=` for the emitted
+file. In the private Docker enrollment's `topology` file pin, set `path`
+to `$topologyOut`, `size` to the printed byte count as an integer and
+`sha256` to the printed lowercase hex digest. Keep the file bytes intact.
+The fixture network profile's own `topology` object still contains the
+reviewed inventory. During `--full-docker`, the qualifier re-measures the
+live topology before boot, compares it with the enrolled file and refuses
+a mismatch with `NetworkFenceUnverified`.
 
 The receiver inventory uses `version: 2` and the cases in the witness schema.
 For the open matrix, enroll private, CGNAT, on-link, router and public-numbered
@@ -437,7 +440,10 @@ Live qualifier execution and route drift are **unverified on real hardware**.
    after each window. A guest timeout by itself yields no denial verdict.
 2. Produce the same-boot TEST seal with the exact reviewed release used for
    Docker qualification. Use separate stock TEST enrollment and evidence.
-   For G3 follow the [staging run sheet](g3-staging-run-sheet.md). For M4
+   For G3, both runs use the release that includes `--measure-topology`.
+   If the stock TEST seal came from an older build, rerun TEST on the
+   current boot with that release before running Docker. For G3 follow the
+   [staging run sheet](g3-staging-run-sheet.md). For M4
    follow the [native TEST sequence](dev-host-setup.md#native-qualification-runbook).
    Exercise the same working public receivers. Retain independent counts
    and the original TEST seal for the later comparison. Recheck the

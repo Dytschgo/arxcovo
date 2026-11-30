@@ -1,20 +1,14 @@
 # G3 isolated qualification staging run sheet
 
-All live steps are **unverified on real hardware**. This pack stages one
-new G3 attempt and runs the stock TEST qualification. The open Docker
-dossier and VM creation are pending the topology-measure PR. Calm Life
-workload acceptance, including backup and offline restore, requires PR 4.
-Use the exact reviewed pack and one pinned release on one Windows boot and
-owner logon for each qualification chain.
+All live steps are **unverified on real hardware**. Use this run sheet to
+stage one new G3 attempt, run stock TEST and open Docker qualification,
+and create the stopped VM. Calm Life workload acceptance, including backup
+and offline restore, requires PR 4. From step 1, use the exact reviewed pack and one
+pinned release that includes `--measure-topology` on one Windows boot and
+owner logon. A stock TEST seal from an older build is ineligible for the
+Docker run. Rerun stock TEST with the pinned release on the current boot.
 
 ## Before the owner session
-
-**Unmet prerequisite, pending the topology-measure PR.** The reviewed
-release for the open Docker run needs a non-elevated measure mode to
-produce the [required topology pin file](docker-qualification.md#open-mode-enrollment).
-Complete that measurement before starting Docker qualification.
-
-**TODO (pending the topology-measure PR):** `<reviewed topology-measure command>`
 
 The agent uses PowerShell 7.4 or later in the owner's Medium-integrity session. Confirm WHPX capability, the console witness account, the existing Ethernet adapter's GUID and endpoint readiness using the [Windows host runbook](dev-host-setup.md#native-qualification-runbook). Arrange the console witness ahead of time. Stock QEMU must already have a separately reviewed administrator-controlled copy at the fresh `D:\ArxcovoG3Stock-<attempt>` path. Follow the [G3 elevation commands](dev-host-setup.md#g3-host-preparation-and-elevation) for any missing host prerequisite or protected bundle.
 
@@ -77,11 +71,9 @@ The helper checks port the M4 owner's extent, allocation, held-path and Medium-t
 ## Before PR 4: open qualification and VM creation
 
 Open egress, route drift, host-port fixture delivery and VM creation are
-**unverified on real hardware**. This part of the session is pending the
-topology-measure PR. Once the prerequisite is met, use the port-free open
-dossier for production bootstrap. The separate qualification-owned
-host-port trial can run in this session if its inputs and fresh workspace
-are ready.
+**unverified on real hardware**. Use the port-free open dossier for
+production bootstrap. The separate qualification-owned host-port trial
+can run in this session if its inputs and fresh workspace are ready.
 
 Proceed on the same boot and owner logon after step 7 and independent TEST seal review. First prove TEST reselection passes against the restored resolver state with the pinned release. If it fails, resolve the DNS revalidation issue before collecting Docker. TEST and Docker both require **contract 5**, an explicit `aggregate_backing_cap_bytes: 289910292480` in the selected `test_qualification` runtime profile, matching release images, native zero exit and reviewed marker-last seals. [Backing-cap contract](adr/0085-g3-qualification-backing-cap.md)
 
@@ -90,7 +82,7 @@ Proceed on the same boot and owner logon after step 7 and independent TEST seal 
 | Release and TEST selection | Pin the TEST enrollment, exact dossier root, seal digest, scope, release daemon/qualifier and live store identity. Capture the TEST wrapper result, native marker, resource and witness outcomes, process release and restored DNS proof. Seal selection requires the same boot and current owner token. |
 | QEMU, policy and host inputs | Independently review the protected `11.1.3-arx-egress-3` copy. Check stock and patched receipts, exact manifests, executable and helper lengths/digests and byte-identical initial firmware roles. Bind the runtime policy, topology, fixture network profile and canonical origin profile. |
 | Docker fixture and observer | Pin the reviewed standalone qcow2, root-capable fixture and benign digest-pinned container, probe, exact receiver inventory and signer public key. Keep the signer private off host. Hold the empty mailbox on D: and `docker-trial` under the recipe root, separate from the D: evidence and production ledger. Record valid signed arm/capture files, matching request bytes, positive TCP/UDP/DNS controls, zero forbidden arrivals, IPv6/ICMP refusal and closure of established flows after controlled drift. |
-| Compose dependency closure | Pin the ARXCOMPOSE medium, closure review, Docker and Ubuntu keyrings and signed metadata, web package metadata, installed base inventory, Docker fingerprint and exact package versions, byte lengths and digests. Re-measure the recipe volume's 133 GiB free floor and D: external-write reserve. |
+| Compose dependency closure | Pin the ARXCOMPOSE medium, closure review, Docker and Ubuntu keyrings and signed metadata, web package metadata, installed base inventory, Docker fingerprint and exact package versions, byte lengths and digests. Re-measure the recipe volume's 133 GiB free floor and D: external-write reserve. If the recipe volume is short, stop, preserve all data, and ask the coordinator. |
 | Docker dossier and foreground selection | Use the same release and production store, contract 5, and a new empty D: evidence directory. Require stopped foreground store and the independently observed native Docker run, cleanup and passed seal. Independently review the separate static versus restricted TEST comparison, bind both seal digests, policy, recipe and patched QEMU, and pin the comparison in a fresh runtime enrollment. Keep the collection enrollment and dossier in original custody. |
 
 1. The owner enumerates the downstream LANs on the controlled router, including
@@ -108,14 +100,32 @@ Proceed on the same boot and owner logon after step 7 and independent TEST seal 
    [open enrollment](docker-qualification.md#open-mode-enrollment).
    Use the post-PR 3 Compose recipe digest and its regenerated signed
    closure review. Recheck same-boot TEST selection after DNS restoration.
+   Measure the topology from the non-elevated owner shell using the
+   verified `$qualifier` from the pinned release. Elevated and impersonated
+   tokens are refused. Use the exact enrolled `$policy` and
+   `$fixtureNetworkProfile` files and a fresh absolute `$topologyOut` path
+   in an existing owner-private directory below the D: drive root. Use no
+   `..`, `\\?\` prefix or junction parent.
+
+   ```powershell
+   & $qualifier --measure-topology $policy $fixtureNetworkProfile $topologyOut
+   ```
+
+   On zero exit, copy the printed `sha256=` digest and `size=` byte count to
+   `topology.sha256` and `topology.size` in the private Docker enrollment.
+   Set `topology.path` to `$topologyOut`. Full Docker qualification
+   re-measures the live topology and compares it with that file.
 3. Run the [hash-checked `--full-docker` command](docker-qualification.md#run-and-review)
    at Medium with the port-free enrollment and a fresh evidence root. Run
    the [observer and guest commands](docker-qualification.md#open-fixture-tooling)
    in the signed mailbox protocol. Require zero qualifier exit and a
    reviewed, settled seal. Generate and pin the v2 receipt. Before a
    second Docker run for host-port evidence, confirm the first workspace
-   has settled and re-measure at least 133 GiB free on the recipe volume.
-   Then repeat with the host-port policy and its own pins and fresh roots.
+   has settled and recheck the 133 GiB free-space floor on the recipe
+   volume. If space is short, stop and ask the coordinator. Keep all
+   evidence, workspaces and other files in place. Once the floor is met,
+   repeat the topology measurement and Docker run with the host-port
+   policy and its own pins and fresh roots.
 4. Start the non-elevated foreground with the
    [port-free dossier and MCP bootstrap calls](static-vm-acceptance.md#select-the-qualified-egress-mode).
    Create the stopped `arx-main-web` VM. Keep publishing off.
