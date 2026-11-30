@@ -576,11 +576,37 @@ Linux-specific A7/A11 sudo/NNP and A12 need a qualifying Linux host and remain
 hardware-pending. Existing Lab Manager paths/state and agent-windows-test stay
 untouched. No admin or native acceptance action has been performed here.
 
+## G3 host preparation and elevation
+
+The G3 staging, protected bundle custody, open-mode qualification and
+installed VM path are **unverified on real hardware**. Use the
+[G3 staging run sheet](g3-staging-run-sheet.md) for the isolated 270 GiB
+contract-5 layout on D:. Preserve the 50 GiB D: and 16 GiB RAM reserves
+and half the effective CPU for the owner. Use the owner's Medium console
+for TEST, Docker qualification, foreground VM work and workload acceptance.
+
+Keep the following commands in the private owner elevation batch.
+
+| Owner step | Exact command to use |
+| --- | --- |
+| Enable WHPX only if the checked prerequisite is missing (**UAC**) | `dism.exe /Online /Enable-Feature /FeatureName:HypervisorPlatform /All /NoRestart`. Finish any required reboot before G3 staging. |
+| Provision a fresh protected stock copy if needed (**UAC**) | Run the [copy and ACL PowerShell block](docker-qualification.md#prepare-a-separately-protected-bundle-copy) with `stock`, the reviewed stock source and the G3 attempt ID. |
+| Provision the protected v2 patched bundle (**UAC**) | Run the same [copy and ACL block](docker-qualification.md#prepare-a-separately-protected-bundle-copy) with `v2` and the independently reviewed v2 source. Close the elevated console before preflight. |
+| Create the three G3 volumes, open the temporary DNS window and restore DNS (**UAC**) | Paste the hash-pinned `Owner` command emitted by [G3 `Prepare`](g3-staging-run-sheet.md#execution-and-recovery) in one elevated PowerShell 7 console. |
+| Recover DNS after losing that console (**UAC**, conditional) | After Medium `Recover`, paste `Restore` from `D:\ArxcovoData\g3\<attempt>\private\commands.json` in an elevated owner console. |
+| Inspect the controlled router and apply/reverse the isolated drift | Use the router's administration interface with the exact commands recorded in the [private G3 preparation](g3-staging-run-sheet.md#before-pr-4-open-qualification-and-vm-creation). If the selected procedure requires a Windows route change, add its exact apply/restore commands to the owner UAC batch. |
+
 ## Static VM public-egress build
 
-Use the [owner Docker qualification runbook](docker-qualification.md) for the separately protected E1a copy, preflight and Docker dossier.
+Use the [owner Docker qualification runbook](docker-qualification.md) for
+the protected bundle preflight and the per-mode Docker dossier. G3 open
+mode uses `11.1.3-arx-egress-3` and the
+[policy v2 receipt pin](../tools/qemu/public-egress-v2-receipt.json).
+The stock TEST bundle remains separate. Before PR 4, use a port-free open
+policy for production. A host-port policy can qualify with a disposable
+listener but production returns `HostPortUnheld`.
 
-ADR 0064 uses the separate Windows x64 build at
+The legacy public-only path in ADR 0064 uses the separate Windows x64 build at
 `D:\ArxcovoData\qemu\11.1.3-arx-egress-2`. Its executable contains the
 patched libslirp. Verify its receipt and full payload manifest against the
 checked-in pin before using it for owner qualification. The paused WHPX

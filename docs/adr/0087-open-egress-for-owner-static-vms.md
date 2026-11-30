@@ -1,6 +1,6 @@
 # ADR 0087: Open egress for owner static VMs and host-registry image delivery
 
-Status: Accepted (owner decision, 2026-11-29, relayed through delegated oversight). Implementation in progress: PR 1 of the sequence below.
+Status: Accepted (owner decision, 2026-11-29, relayed through delegated oversight). PRs 1 (#453), 2a (#457), 2b (#469), 2c (#471) and 3 (#468) are merged. PR 4 (host registry) is in progress. PR 5 supplies the [G3 owner runbook](../g3-staging-run-sheet.md). Live acceptance remains **unverified on real hardware**.
 
 ## Owner decision
 
@@ -57,7 +57,7 @@ The Web recipe runs on the stock build with the restricted user network (`restri
 - v1 artifacts stay byte-for-byte valid. A v1 artifact is always `public_only` with no host port.
 - v2 adds `mode=open|public_only` after the version line and an optional `host_port=<n>` line after the gateway.
 
-**Binding to a held policy.** A Compose VM boots only against a held, qualified policy that enforces exactly its bound mode (`ModeUnqualified` otherwise). It never falls back to another mode. Today the dossier holds one qualified policy, so only VMs whose mode matches that policy can boot. The others fail closed, and their selections stay unchanged. PR 2b lets the dossier hold one qualified policy per mode, so `open` and `public_only` VMs can run side by side.
+**Binding to a held policy.** A Compose VM boots only against a held, qualified policy that enforces exactly its bound mode (`ModeUnqualified` otherwise). Foreground can hold one qualified dossier per mode, so `open` and `public_only` VMs can run side by side.
 
 **Reviewed builds.** Each reviewed patched build declares the highest policy version it implements. The E1a build (#292) implements v1 only. Admission and qualification therefore refuse every v2 policy, open or not, with a typed `PolicyUnsupported`. That holds until a reviewed v2 backend is pinned. **Owner static VMs cannot boot open before PR 2a.** In the meantime they fail closed and never fall back to public-only.
 
