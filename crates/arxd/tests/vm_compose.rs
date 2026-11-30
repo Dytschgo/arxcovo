@@ -1,7 +1,7 @@
 use arxd::vm::{
     AssetPin, UbuntuRecipe,
     paths::ArtifactPin,
-    ubuntu_compose::{Closure, OfflineVerifier, PackagePin, UbuntuComposeRecipe},
+    ubuntu_compose::{Closure, DAEMON_JSON, OfflineVerifier, PackagePin, UbuntuComposeRecipe},
     ubuntu_web::{IsoPoolManifest, IsoPoolVerifier, PROFILE_PIN, PoolPackage, UbuntuWebRecipe},
 };
 use sha2::{Digest, Sha256};
@@ -33,6 +33,21 @@ fn artifact(bytes: &[u8]) -> ArtifactPin {
         size: pin.length,
         sha256: pin.sha256,
     }
+}
+
+/// ADR 0087 PR 3: the guest daemon config gains exactly one key, which
+/// marks only slirp's host alias as a plain-HTTP registry.
+#[test]
+fn compose_daemon_json_is_exactly_the_host_alias_allowance() {
+    assert_eq!(
+        DAEMON_JSON.as_bytes(),
+        b"{\"insecure-registries\":[\"10.0.2.2/32\"]}\n"
+    );
+    let value: serde_json::Value = serde_json::from_str(DAEMON_JSON).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"insecure-registries": ["10.0.2.2/32"]})
+    );
 }
 
 #[test]
@@ -145,6 +160,17 @@ fn compose_offline_closure_attests_order_medium_and_install_profiles() {
         "systemctl --root=\"$target\" mask docker.service docker.socket containerd.service nginx.service"
     ));
     assert!(has("$target/var/lib/arx-compose/backup-staging"));
+    // ADR 0087 PR 3: the install writes the exact daemon.json bytes, and
+    // detached health requires them, root-owned 0644.
+    let daemon = DAEMON_JSON.trim_end();
+    assert!(has(format!(
+        "printf '%s\\n' '{daemon}' > \"$target/etc/docker/daemon.json\""
+    )
+    .as_str()));
+    assert!(detached.contains(&format!(
+        "test \"$(stat -c '%U:%G:%a' /etc/docker/daemon.json)\" = root:root:644\n\
+         printf '%s\\n' '{daemon}' | cmp -s - /etc/docker/daemon.json\n"
+    )));
     assert!(!has("arxcovo-test"));
     assert!(!has("60-arxcovo-test.yaml"));
     let test_seed = base.render_test_seed([1; 16], guest).unwrap();

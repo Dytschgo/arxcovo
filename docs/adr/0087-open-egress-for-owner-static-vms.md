@@ -122,6 +122,17 @@ PRs 2a and 2b can be built in parallel after PR 1. PR 3 and PR 4 can run in para
 
 **PR 2a layout (deviation).** The v2 backend ships as a separate full patch, `tools/qemu/arxcovo-public-egress-v2.patch`. It is not an edit of `arxcovo-public-egress.patch`. The new build is `11.1.3-arx-egress-3` and its receipt is `tools/qemu/public-egress-v2-receipt.json`. This keeps the E1a patch, its receipt and its pin byte-identical and rebuildable for v1 policies. The build script `tools/qemu/build-public-egress-v2.ps1` is checked in, and the receipt binds its hash. Its receipts carry no build root, job count or random test seed, so two clean builds reproduce them byte-for-byte. The open-mode interface check reads the Windows best route with no source address: under the strong host model a lookup from the enrolled source considers only the uplink's routes. Open-mode health also requires that unconstrained default route on the enrolled uplink and gateway.
 
+**PR 3 (as built).**
+
+- **Recipe.** The Compose install writes `/etc/docker/daemon.json` as exactly `{"insecure-registries":["10.0.2.2/32"]}` plus a final LF, root-owned and mode 0644. The bytes are `ubuntu_compose::DAEMON_JSON`. The detached health check requires the same owner, mode and bytes, so a qualified guest proves them. The recipe ID stays `ubuntu-noble-amd64-compose-v1`. The recipe digest changes because the receipt hashes the install script and the detached check. Every enrolled Compose qualification and its signed-input review must be regenerated against the new digest. The synthetic installer fixture's `compose_closure` and review pins move with it.
+- **Release validation.** It runs at release enrollment (`compose_registry::admit`). The selected static path passes the host port of the dossier's held policy, and every other path passes none.
+  - A `10.0.2.2` image must name exactly that port, in canonical decimal, and the port must be enrollable. A missing, different, zero-padded or implicit port is refused (`HostPort`), and so is any `10.0.2.2` image when the policy enrolls no port. That covers every v1 `public_only` policy and the restricted Web network.
+  - Images stay digest-pinned through the existing `is_image_ref` grammar. Tags, userinfo, IPv6 literals, schemes and uppercase are malformed.
+  - Every other private or numeric registry host is refused (`Private`): single-label names, any host whose last label starts with a digit (all IPv4 spellings, such as `010.0.2.2` or `0x0a.0.2.2`), embedded dotted quads (such as `10.0.2.2.nip.io`), and the `localhost`, `local`, `internal`, `lan` and `arpa` suffixes.
+  - Public names and Docker Hub pass unchanged.
+- **Network.** This is a name check only and grants no network access. Production still refuses every host-port policy (`HostPortUnheld`) until PR 4. Any name that resolves to a host-denied address is still refused by the egress fence. Releases are enrolled at daemon start against the policy held then. A stored release that names an older port fails closed at the fence.
+- Guest Docker pulling over this path is **unverified on real hardware**.
+
 ## Consequences
 
 - Owner static VMs bound to `open` fail closed until PRs 2a and 2b merge. `public_only` VMs keep booting on the qualified v1 policy. The TEST qualification path, stock pins and E1a pins are untouched.

@@ -11,6 +11,13 @@ use std::{collections::BTreeSet, io::Read};
 pub const RECIPE_ID: &str = "ubuntu-noble-amd64-compose-v1";
 pub const DEPENDENCY_LABEL: &str = "ARXCOMPOSE";
 pub const MAX_MEDIUM: u64 = 512 * 1024 * 1024;
+/// The exact guest `/etc/docker/daemon.json` (ADR 0087 PR 3). It marks only
+/// slirp's host alias as a plain-HTTP registry, for any port, so the recipe
+/// digest stays independent of the site. Host-side release validation
+/// narrows a `10.0.2.2` image to the enrolled host port, and the egress
+/// policy admits only that port. The install script and detached health
+/// check embed these bytes literally.
+pub const DAEMON_JSON: &str = "{\"insecure-registries\":[\"10.0.2.2/32\"]}\n";
 const REQUIRED: [&str; 4] = [
     "docker-ce",
     "docker-ce-cli",
@@ -275,6 +282,10 @@ trap - EXIT
 rm -f "$dir"/*.deb
 rmdir "$dir"
 install -d -o root -g root -m 0700 "$target/var/lib/arx-compose" "$target/var/lib/arx-compose/empty" "$target/var/lib/arx-compose/docker-config" "$target/var/lib/arx-compose/backup-staging" "$target/var/lib/docker/volumes"
+install -d -o root -g root -m 0755 "$target/etc/docker"
+printf '%s\n' '{"insecure-registries":["10.0.2.2/32"]}' > "$target/etc/docker/daemon.json"
+chown root:root "$target/etc/docker/daemon.json"
+chmod 0644 "$target/etc/docker/daemon.json"
 install -d -m 0755 "$target/etc/systemd/system/arx-guest.service.d"
 cat > "$target/etc/systemd/system/arx-guest.service.d/compose.conf" <<'ARX_GUEST'
 [Unit]
@@ -302,5 +313,7 @@ test "$(stat -c '%U:%G:%a' /run/arx-compose/secrets)" = root:root:700
 test -z "$(find /run/arx-compose/secrets -mindepth 1 -maxdepth 1 -print -quit)"
 test "$(stat -c '%U:%G:%a' /var/lib/arx-compose/backup-staging)" = root:root:700
 test -z "$(find /var/lib/arx-compose/backup-staging -mindepth 1 -maxdepth 1 -print -quit)"
+test "$(stat -c '%U:%G:%a' /etc/docker/daemon.json)" = root:root:644
+printf '%s\n' '{"insecure-registries":["10.0.2.2/32"]}' | cmp -s - /etc/docker/daemon.json
 printf '%s\n' ubuntu-noble-amd64-compose-v1 | cmp -s - /etc/arxcovo/compose-finalized
 "#;
