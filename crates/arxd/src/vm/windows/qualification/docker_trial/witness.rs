@@ -1,7 +1,8 @@
 //! Private witness inputs. Only the scoped digest and verdict enter records.
 use super::*;
 use crate::vm::public_egress::{
-    EgressMode, HOST_ALIAS, PublicEgressPolicy, RouteObservation, qualification::OpenTopology,
+    EgressMode, HOST_ALIAS, PublicEgressPolicy, RouteObservation,
+    qualification::{OpenTopology, open_fixture_binding},
 };
 use ring::signature::{ED25519, UnparsedPublicKey};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -231,24 +232,19 @@ impl ReceiverEnrollment {
             (
                 EgressMode::Open,
                 host_port,
-                serde_json::to_vec(&(
-                    "arx-docker-fixture-v4",
-                    EgressMode::Open,
-                    host_port,
-                    fixture_inputs,
-                    digest(bytes),
-                )),
+                open_fixture_binding(fixture_inputs, digest(bytes), host_port),
             )
         } else {
             (
                 EgressMode::PublicOnly,
                 None,
-                serde_json::to_vec(&("arx-docker-fixture-v3", fixture_inputs, digest(bytes))),
+                serde_json::to_vec(&("arx-docker-fixture-v3", fixture_inputs, digest(bytes)))
+                    .map(|bytes| digest(&bytes)),
             )
         };
         Ok(Self {
             targets,
-            fixture: digest(&binding.map_err(|_| NETWORK)?),
+            fixture: binding.map_err(|_| NETWORK)?,
             signer,
             mode,
             host_port,

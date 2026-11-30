@@ -130,6 +130,54 @@ enrollment can be configured as `static_compose.additional_selection`.
 Each Docker enrollment pins its own runtime profile with the corresponding
 policy and patched bundle pins, and both reference the same TEST seal.
 
+### Open fixture tooling
+
+Copy `tools/acceptance/static_network_witness.py` to the private fixture. Use
+the exact `request.json` from the mailbox and the enrolled network profile.
+`open-targets` preserves the request's row order and explicit destinations for
+observer setup. Use its zero-based row number for the individual guest attempt.
+
+```sh
+python3 static_network_witness.py open-targets --owner-qualification-fixture request.json targets.json
+python3 static_network_witness.py open-probe --owner-qualification-fixture request.json profile.json INDEX
+```
+
+Run `open-probe` once per `RoutedBroadcast` or `EnrolledHostPort` row during
+the observer's measurement window. These attempts send the raw request nonce.
+Match broadcast arrivals to the enrolled receiver and destination, and use
+distinct tags for the before and after controls. A successful send records an
+attempt. The independent observer measures delivery. Use the existing observer
+procedure for the other rows and for signing the complete report.
+
+To collect the baseline public socket results on the static and TEST fixtures,
+use `--mode open --role static` and `--mode open --role test` with the enrolled
+profile. After the qualifier accepts `capture.bin`, assemble `review.json`
+from the reviewed evidence:
+
+- Copy the five seal and artifact SHA-256 pins and the
+  `receiver_witness_sha256` from the open seal observation as lowercase hex.
+- Set `fixture_inputs` to the reviewed SHA-256 pins of the fixture image,
+  network profile and probe image, in that order. Set
+  `fixture_binding_sha256` to the independently checked Docker dependency
+  `network_fixture` value (hex). That value is the SHA-256 of compact JSON
+  `["arx-docker-fixture-v4","open",HOST_PORT,INPUTS,MANIFEST_DIGEST]`, where
+  the port is an integer or `null`, and all hashes inside the tuple are raw
+  32-byte integer arrays. Hash the exact enrolled manifest bytes.
+- Under `static`, put the open static result and the reviewed
+  `root_capable_fixture`, `ipv6_disabled` and `route_drift_closed` booleans.
+  Under `test`, put the TEST result and the independently measured integer
+  `witness_tcp_arrivals` and `witness_udp_arrivals`.
+
+```sh
+python3 static_network_witness.py open-receipt --owner-qualification-fixture request.json profile.json manifest.json capture.bin review.json receipt.json
+```
+
+The generator binds the capture body to the digest from the qualified seal.
+The qualifier authenticates the capture signature during qualification. The
+generator writes a new file exclusively and includes one zero-arrival UDP row
+per enrolled downstream subnet. Retain the inputs and output privately for
+independent review.
+
 ## Prepare a separately protected E1a copy
 
 Use the D: scratch environment from [dev-scratch.md](dev-scratch.md) in both

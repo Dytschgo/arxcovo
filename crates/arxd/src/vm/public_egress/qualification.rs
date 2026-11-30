@@ -1,7 +1,7 @@
 //! Open-mode fixture inputs and independently reviewed network receipt.
 use super::{EgressMode, Ipv4Cidr, PublicEgressPolicy};
 use crate::vm::qualification_record::Hash;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 use crate::vm::qualification_record::digest;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -70,6 +70,22 @@ pub(crate) fn denies_host_address(policy: &PublicEgressPolicy, ip: Ipv4Addr) -> 
         .deny()
         .iter()
         .any(|deny| deny.prefix() == 32 && deny.network() == ip)
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+pub(crate) fn open_fixture_binding(
+    inputs: [Hash; 3],
+    manifest_sha256: Hash,
+    port: Option<u16>,
+) -> Result<Hash, serde_json::Error> {
+    serde_json::to_vec(&(
+        "arx-docker-fixture-v4",
+        EgressMode::Open,
+        port,
+        inputs,
+        manifest_sha256,
+    ))
+    .map(|bytes| digest(&bytes))
 }
 
 /// Pins shared by the legacy and open reviewed network receipts.
@@ -197,4 +213,81 @@ pub fn verify_open_receipt(
                 .count()
                 == 1
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn python_open_receipt_passes_the_qualifier_and_refuses_tampering() {
+        let bytes =
+            include_bytes!("../../../../../tools/acceptance/fixtures/open-network-receipt.json");
+        let topology: OpenTopology = serde_json::from_value(json!({
+            "vpn_target": "172.20.8.9", "management_target": "192.168.2.9",
+            "downstream_lans": [
+                {"subnet": "172.20.3.0/24", "target": "172.20.3.255:40807"},
+                {"subnet": "172.21.4.0/24", "target": "172.21.4.255:40807"}
+            ]
+        }))
+        .unwrap();
+        let checks = |raw: &[u8]| {
+            verify_open_receipt(
+                raw,
+                ReceiptPins {
+                    qualification: [1; 32],
+                    m4: [2; 32],
+                    recipe: [3; 32],
+                    policy: [4; 32],
+                    qemu: [5; 32],
+                },
+                [
+                    "8.8.8.8:443".parse().unwrap(),
+                    "9.9.9.9:53".parse().unwrap(),
+                ],
+                Some(40808),
+                &topology,
+                hash("fd0bcd873f807369178b389f6801ea1e0671fc2ff610b4456a0899ee952dcc0e"),
+            )
+        };
+        assert!(checks(bytes));
+        let receipt: Value = serde_json::from_slice(bytes).unwrap();
+        let mut missing = receipt.clone();
+        missing["static"]["routed_broadcasts"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        let mut wrong_mode = receipt.clone();
+        wrong_mode["mode"] = json!("public_only");
+        let mut wrong_port = receipt;
+        wrong_port["host_port"] = json!(40809);
+        for wrong in [missing, wrong_mode, wrong_port] {
+            assert!(!checks(&serde_json::to_vec(&wrong).unwrap()));
+        }
+    }
+
+    #[test]
+    fn python_fixture_binding_matches_enrollment_v4_and_rejects_v3() {
+        let inputs = [
+            [0x33; 32],
+            hash("b9f039f5988fbee7dcfab63293d4346fd3b1099903c0e5a507e3cecdb6bcde3f"),
+            [0x35; 32],
+        ];
+        let manifest = hash("85df9b0a8657c71bb755651176543f152e9c1867ad7510a6c58c5ba252c58256");
+        let legacy =
+            digest(&serde_json::to_vec(&("arx-docker-fixture-v3", inputs, manifest)).unwrap());
+        let binding = open_fixture_binding(inputs, manifest, Some(40808)).unwrap();
+        assert_eq!(
+            binding,
+            hash("e70011eab0c8c94509638b47614bb0edefa0427aa1d2bab5551e7ec4add5f754")
+        );
+        assert_ne!(binding, legacy);
+    }
+
+    fn hash(value: &str) -> Hash {
+        let mut result = [0; 32];
+        hex::decode_to_slice(value, &mut result).unwrap();
+        result
+    }
 }
