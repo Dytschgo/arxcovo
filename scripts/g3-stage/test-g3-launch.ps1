@@ -493,3 +493,5 @@ foreach ($doc in @('g3-staging-run-sheet.md','dev-host-setup.md')) {
 Check $true 'run sheet and host setup PowerShell blocks parse'
 
 Write-Host "$count deterministic G3 launch checks passed"
+# Child pwsh runs above exit non-zero on purpose. Any failed check throws before this line.
+exit 0
