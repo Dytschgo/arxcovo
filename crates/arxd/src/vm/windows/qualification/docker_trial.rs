@@ -53,6 +53,7 @@ impl From<NativeRefusal> for RunError {
 pub(super) fn qualify(
     enrollment: &str,
     evidence: &str,
+    pin: Option<Hash>,
     runtime: &tokio::runtime::Runtime,
     cancel: &Shutdown,
 ) -> Result<Outcome, RunError> {
@@ -66,7 +67,8 @@ pub(super) fn qualify(
     let bytes = read_bounded(&source.leaf, MAX_ENROLLMENT_BYTES)
         .map_err(|_| NativeRefusal::QualificationMissing)?;
     require_enrollment(&bytes)?;
-    let enrollment = static_compose::enrollment::Enrollment::parse(&bytes)?;
+    let (enrollment, ram_policy) =
+        static_compose::enrollment::Enrollment::parse_for_collection(&bytes, pin, boot::now().utc)?;
     let profile = enrollment.runtime_profile.file();
     let profile = static_compose::hold_file(profile.path, profile.pin, MAX_ENROLLMENT_BYTES)?;
     if profile.path.overlaps(&evidence) || !sink::held_private(&profile.leaf, user_sid(&user)) {
@@ -148,7 +150,7 @@ pub(super) fn qualify(
         .transpose()?;
     let assets = native::Assets::hold(&inputs, &stock)?;
     let cwd = m4.held.trial.path.join("paused-cwd").map_err(|_| REFUSED)?;
-    native::preclaim(&m4, &root, &cwd, &inputs, user_sid(&user))?;
+    native::preclaim(&m4, &root, &cwd, &inputs, user_sid(&user), ram_policy)?;
     inventory::binding(&source)?;
     watch.require_current()?;
     if cancel.is_cancelled() || boot::uptime().saturating_sub(origin_ms) >= MAX_TRIAL_MS {
@@ -164,8 +166,13 @@ pub(super) fn qualify(
         inputs.stock.root.path.as_str(),
         inputs.patched.bundle.root.path.as_str(),
     ];
-    let evidence =
-        sink::EvidenceDir::claim(evidence_pin, user_sid(&user), &private_values, anchor)?;
+    let evidence = sink::EvidenceDir::claim_with_ram_policy(
+        evidence_pin,
+        user_sid(&user),
+        &private_values,
+        anchor,
+        Some(ram_policy),
+    )?;
     let custody = Custody::claim(root, &evidence, user_sid(&user))?;
     let journal = custody.journal.try_clone().map_err(|_| REFUSED)?;
     let host = native::PhaseHost::new(native::HostInputs {
@@ -174,6 +181,7 @@ pub(super) fn qualify(
         inputs: &inputs,
         assets: &assets,
         root: &execution_root,
+        ram_policy,
         journal: &journal,
         scope: custody.scope,
         cwd,

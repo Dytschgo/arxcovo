@@ -26,7 +26,7 @@ fn live() -> Live {
         active_cpus: 8,
         effective_cpus: 8,
         available_ram_bytes: 32 * GIB,
-        ram_policy: ram_policy::TestRamPolicy::default(),
+        ram_policy: ram_policy::RamPolicy::default(),
         whpx: true,
         limits: Limits {
             inner_caller_free_bytes: 70 * GIB,

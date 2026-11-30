@@ -6,6 +6,8 @@ use crate::vm::template::{ubuntu_compose::PackagePin, ubuntu_web::PoolPackage};
 #[serde(deny_unknown_fields)]
 pub(in crate::vm::windows::qualification) struct Enrollment {
     pub(super) class: crate::vm::qualification_record::Class,
+    #[serde(default, deserialize_with = "ram_policy::read_waiver")]
+    owner_waiver: Option<ram_policy::OwnerWaiver>,
     pub(super) release: ReleaseEnrollment,
     pub(in crate::vm::windows::qualification) runtime_profile: Input,
     pub(super) policy: String,
@@ -44,6 +46,18 @@ pub(in crate::vm::windows::qualification) struct Input {
 }
 
 impl Enrollment {
+    pub(in crate::vm::windows::qualification) fn parse_for_collection(
+        bytes: &[u8],
+        pin: Option<Hash>,
+        now: u64,
+    ) -> Result<(Self, ram_policy::RamPolicy), NativeRefusal> {
+        ram_policy::verify_pin(bytes, pin)?;
+        let enrollment = Self::parse(bytes)?;
+        let policy =
+            ram_policy::RamPolicy::for_collection(enrollment.owner_waiver, pin.is_some(), now)?;
+        Ok((enrollment, policy))
+    }
+
     pub(in crate::vm::windows::qualification) fn parse(
         bytes: &[u8],
     ) -> Result<Self, NativeRefusal> {
