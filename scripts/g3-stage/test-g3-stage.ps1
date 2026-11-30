@@ -39,7 +39,8 @@ $entry = ScriptAst 'g3-stage.ps1'
 $runner = ScriptAst 'run-test.ps1'
 $dns = ScriptAst 'dns-window.ps1'
 $owner = ScriptAst 'new-volumes.ps1'
-foreach ($name in @('Get-LaunchAdmission','Invoke-LaunchGate','Invoke-QualifierWithDeadline','Stop-SuspendedChild')) {
+foreach ($name in @('Get-LaunchAdmission','Get-LaunchGateSample','Write-G3RamPreflight','Invoke-LaunchGate',
+    'Invoke-QualifierWithDeadline','Stop-SuspendedChild')) {
     . (Select-Function $runner $name)
 }
 foreach ($name in @('Invoke-DnsWindowRestore','Wait-DnsRestored','Parse-RegistryIpv4ServerList','Test-StringArrayEqual','Test-ValidIpv4Address',
@@ -63,8 +64,8 @@ class FakeG3OwnerToken {
 # block and all later provisioning statements are excluded, and native token calls are stubbed.
 & {
     function Test-G3Elevated { $true }
-    function Get-G3Reserves([long]$ExternalBytes) {
-        if ($ExternalBytes -ne 272GB) { throw 'wrong fixture reserve' }
+    function Get-G3Reserves($Layout, [long]$ExternalBytes) {
+        if ($Layout.FreeRamFloorBytes -ne 16GB -or $ExternalBytes -ne 272GB) { throw 'wrong fixture reserve' }
     }
     $statements = $owner.EndBlock.Statements
     $ownerTry = $statements[-1]
@@ -74,10 +75,10 @@ class FakeG3OwnerToken {
     if ($probe.Count -ne 2) { throw 'Fixture token probe is missing or changed' }
     $body = ($statements[0..($statements.Count - 2)].Extent.Text -join "`n") + "`n" +
         (($probe.Extent.Text -join "`n").Replace('[ArxG3StorageNative]', '[FakeG3OwnerToken]'))
-    $fixtureLayout = @{ Root = [IO.Path]::GetFullPath($ScratchRoot); ExternalBytes = 2GB
+    $fixtureLayout = @{ Root = [IO.Path]::GetFullPath($ScratchRoot); ExternalBytes = 2GB; FreeRamFloorBytes = 16GB
         OwnerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
     & ([scriptblock]::Create("param(`$Layout)`n$body")) -Layout $fixtureLayout
-    Check $true 'owner preamble passes mocked elevation and probes the linked token with the layout owner SID'
+    Check $true 'owner preamble uses the layout reserve and probes the linked token with the layout owner SID'
 }
 
 $Attempt = 'fedcba9876543210'
@@ -130,15 +131,70 @@ $sample = @{
     free_commit_bytes = 10GB; logical_cpus = 5; owner_cpu_reserve = 3
     owner_ram_reserve_bytes = 16GB; owner_sid = $plan.owner_sid; login = 'fixture_login'
 }
-Assert-G3Reserves $sample 2GB
+Assert-G3Reserves $sample $layout
 $sample.owner_cpu_reserve = 2
-Refuses { Assert-G3Reserves $sample 2GB } 'ERR_G3_RESERVES' 'odd CPU half reserve rounds up'
+Refuses { Assert-G3Reserves $sample $layout } 'ERR_G3_RESERVES' 'odd CPU half reserve rounds up'
 $sample.owner_cpu_reserve = 3
 $sample.d_free_bytes--
-Refuses { Assert-G3Reserves $sample 2GB } 'ERR_G3_RESERVES' 'D free floor includes expected external writes'
+Refuses { Assert-G3Reserves $sample $layout } 'ERR_G3_RESERVES' 'D free floor includes expected external writes'
 $sample.d_free_bytes++
 $receipt = New-G3Receipt $layout $sample @(1GB,134GB,134GB) ('d' * 64) | ConvertTo-Json -Depth 8
 Check ($receipt -notmatch 'S-1-|fixture_login|192\.0\.2|[A-Z]:\\' -and $receipt -match '"qualification_contract": 5') 'receipt redacts all private keys and paths'
+$defaultReceipt = $receipt | ConvertFrom-Json -AsHashtable
+Check ($defaultReceipt.free_ram_floor_bytes -eq 24GB -and $null -eq $defaultReceipt.owner_waiver) 'default receipt records the 24 GiB floor'
+
+$sample.free_ram_bytes = 18GB
+Refuses { Assert-G3Reserves $sample $layout } 'ERR_G3_RESERVES' 'default 24 GiB floor refuses 18 GiB free'
+$plan.owner_waiver = @{
+    date = '2026-11-30'; reason = 'owner-approved-16-gib-reserve'; free_ram_floor_bytes = 16GB
+}
+Refuses { ConvertTo-G3Layout (LayoutBytes) $Attempt (Get-G3Sha256 $encoded) } 'ERR_G3_LAYOUT_HASH' 'waiver cannot be added without updating the layout pin'
+$waivedLayout = ParseLayout
+Assert-G3Reserves $sample $waivedLayout
+Check ($waivedLayout.FreeRamFloorBytes -eq 16GB) 'pinned 16 GiB floor accepts 18 GiB free'
+$sample.free_ram_bytes = [long](15.9GB)
+Refuses { Assert-G3Reserves $sample $waivedLayout } 'ERR_G3_RESERVES' 'waiver refuses 15.9 GiB free'
+$plan.owner_waiver.free_ram_floor_bytes = 16GB - 1L
+Refuses { ParseLayout } 'ERR_G3_OWNER_WAIVER' 'waiver requesting even one byte below 16 GiB is malformed'
+$plan.owner_waiver.free_ram_floor_bytes = 16GB
+$plan.owner_waiver.date = '2026-02-30'
+Refuses { ParseLayout } 'ERR_G3_OWNER_WAIVER' 'waiver requires a valid calendar date'
+$plan.owner_waiver.date = '2026-11-30'
+$plan.owner_waiver.reason = 'fixture_login'
+Refuses { ParseLayout } 'ERR_G3_OWNER_WAIVER' 'waiver receipt cannot carry arbitrary private text'
+$plan.Remove('owner_waiver')
+$sample.free_ram_bytes = 18GB
+$sample.free_commit_bytes = 10GB - 1L
+Refuses { Assert-G3Reserves $sample $waivedLayout } 'ERR_G3_RESERVES' 'waiver still refuses below 10 GiB of free commit'
+$sample.free_commit_bytes = 10GB
+$waivedReceipt = New-G3Receipt $waivedLayout $sample @(1GB,134GB,134GB) ('d' * 64) |
+    ConvertTo-Json -Depth 8 | ConvertFrom-Json -AsHashtable
+Check ($waivedReceipt.free_ram_floor_bytes -eq 16GB -and $waivedReceipt.owner_waiver.free_ram_floor_bytes -eq 16GB -and
+    $waivedReceipt.owner_waiver.date -ceq '2026-11-30' -and
+    $waivedReceipt.owner_waiver.reason -ceq 'owner-approved-16-gib-reserve') 'receipt records the applied floor and owner waiver'
+
+& {
+    function Get-G3Reserves($Layout, [switch]$MeasureOnly) {
+        if (-not $MeasureOnly) { throw 'expected measurement-only sample' }
+        $sample
+    }
+    Check (-not (Get-LaunchGateSample).Ok) 'TEST launch refuses 18 GiB without a waiver'
+    $Layout = $waivedLayout
+    Check (Get-LaunchGateSample).Ok 'TEST launch accepts 18 GiB with a pinned waiver'
+    $sample.free_commit_bytes = 10GB - 1L
+    Check (-not (Get-LaunchGateSample).Ok) 'TEST launch still refuses insufficient commit with a waiver'
+    $sample.free_commit_bytes = 10GB
+}
+& {
+    function Add-Fail([string]$Message) { "failure: $Message" }
+    function Add-Warn([string]$Message) { "warning: $Message" }
+    function Add-Pass([string]$Message) { "pass: $Message" }
+    Check ((Write-G3RamPreflight $layout 18 32 10) -like 'failure:*') 'default TEST preflight refuses 18 GiB'
+    Check (@(Write-G3RamPreflight $layout 23 32 10)[1] -like 'warning:*') 'default TEST preflight warns at 23 GiB'
+    Check (@(Write-G3RamPreflight $waivedLayout 18 32 10).Count -eq 1 -and
+        (Write-G3RamPreflight $waivedLayout 18 32 10) -like 'pass:*') 'waived TEST preflight clears the 23 GiB warning'
+    Check ((Write-G3RamPreflight $waivedLayout 15.9 32 10) -like 'failure:*') 'waived TEST preflight refuses below 16 GiB'
+}
 
 $qual = "$($layout.Root)\release\arx-vm-qualify.exe"
 $enroll = "$($layout.Root)\private\test-enrollment.json"
