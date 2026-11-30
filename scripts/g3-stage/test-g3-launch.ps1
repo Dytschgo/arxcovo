@@ -103,7 +103,9 @@ Refuses { Get-G3LaunchContext $fx $Attempt $LayoutSha256 } 'ERR_G3_SCRIPT_HASH' 
 
 # The same verified runtime and exact absolute module paths are used for
 # both the launcher preflight and the actual Medium child process.
-Assert-G3ElevationHost ([IO.Path]::Combine($PSHOME, 'pwsh.exe'))
+Assert-BundlePowerShellInstall $PSHOME
+$medium = -not (Test-G3LaunchElevated)
+if ($medium) { Assert-G3ElevationHost ([IO.Path]::Combine($PSHOME, 'pwsh.exe')) }
 $modules = Get-G3OwnerModulePaths
 Assert-G3OwnerModuleCustody $modules
 Check $true 'actual PowerShell dependency trees and Windows modules pass custody readback'
@@ -112,11 +114,18 @@ $fakeTree = "$fx\writable-modules"
 $null = [IO.Directory]::CreateDirectory($fakeTree)
 Refuses { Assert-G3ElevationTree $fakeTree } 'ERR_BUNDLE_PWSH_ACL' 'a Medium-owned module tree refuses'
 foreach ($var in 'DOTNET_HOST_TRACE','COREHOST_TRACEFILE','CORECLR_PROFILER','COR_ENABLE_PROFILING','COMPlus_Example','DEVPATH','APPDOMAIN_MANAGER_ASM') {
-    $old = [Environment]::GetEnvironmentVariable($var)
-    try {
-        [Environment]::SetEnvironmentVariable($var,'fixture')
-        Refuses { Assert-G3ElevationHost ([IO.Path]::Combine($PSHOME, 'pwsh.exe')) } 'ERR_BUNDLE_STARTUP_ENV' "$var refuses before any child starts"
-    } finally { [Environment]::SetEnvironmentVariable($var,$old) }
+    $case = "$var refuses before any child starts"
+    if ($medium) {
+        $old = [Environment]::GetEnvironmentVariable($var)
+        try {
+            [Environment]::SetEnvironmentVariable($var,'fixture')
+            Refuses { Assert-G3ElevationHost ([IO.Path]::Combine($PSHOME, 'pwsh.exe')) } 'ERR_BUNDLE_STARTUP_ENV' $case
+        } finally { [Environment]::SetEnvironmentVariable($var,$old) }
+    } else {
+        # Hosted runners can start with their own .NET settings. Isolate
+        # each case so an ambient override cannot make the assertion pass.
+        Refuses { Assert-BundleStartupVariables @{ $var = 'fixture' } } 'ERR_BUNDLE_STARTUP_ENV' $case
+    }
 }
 
 $moduleRoot = "$fx\usermods"
@@ -137,6 +146,14 @@ function Start-FixtureProcess([string]$File,[string[]]$Arguments,[string]$Direct
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
     foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
+    # The harmless child represents a launch that passed the startup gate.
+    foreach ($key in @($start.Environment.Keys)) {
+        try { Assert-BundleStartupVariables @{ $key = $start.Environment[$key] } }
+        catch {
+            if ($_.Exception.Message -cne 'ERR_BUNDLE_STARTUP_ENV') { throw }
+            $null = $start.Environment.Remove($key)
+        }
+    }
     foreach ($key in $poison.Keys) { $start.Environment[$key] = $poison[$key] }
     $process = [Diagnostics.Process]::Start($start)
     @{ Process = $process; Out = $process.StandardOutput.ReadToEndAsync(); Err = $process.StandardError.ReadToEndAsync() }
@@ -189,7 +206,7 @@ Check ($result.Code -eq 1 -and $result.Err.Contains('ERR_BUNDLE_SCRIPT_HASH')) '
 # Run the real production entry at Medium and verify its token fence.
 $realPins = New-G3LaunchPins $ctx 'Owner' $ownerLine ('1' * 32) ([Environment]::TickCount64 + 60000) $modules
 Check ($realPins.command -ceq $ownerLine -and $realPins.entryHash -ceq $sessionHash) 'production pins select the real checked session entry and exact Owner line'
-if (-not (Test-G3LaunchElevated)) {
+if ($medium) {
     $result = Complete-Fixture (Start-Fixture $realPins)
     Check ($result.Code -eq 1 -and $result.Err.Contains('ERR_G3_TOKEN_ELEVATION')) 'production entry cannot create authoritative evidence at Medium'
 }
