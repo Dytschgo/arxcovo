@@ -6,7 +6,8 @@
 //! layer writers emit, with PAX (`x`, `g`) and GNU long-name (`L`, `K`)
 //! records, and requires:
 //!
-//! - a valid header checksum, magic and octal size on every header;
+//! - a valid header checksum and magic, plus octal or base-256 numeric
+//!   fields (mode, uid, gid, size, mtime and both device numbers);
 //! - entry types Docker applies: regular files, hard and symbolic links,
 //!   character and block devices, directories and FIFOs;
 //! - no data on links, devices, directories or FIFOs;
@@ -156,7 +157,12 @@ impl TarCheck {
         if !gnu && &block[257..265] != b"ustar\x0000" {
             return Err(());
         }
-        let size = octal(&block[124..136]).ok_or(())?;
+        for field in [100..108, 108..116, 116..124, 136..148, 329..337, 337..345] {
+            numeric(&block[field]).ok_or(())?;
+        }
+        let size = numeric(&block[124..136])
+            .and_then(|size| u64::try_from(size).ok())
+            .ok_or(())?;
         let kind = block[156];
         if matches!(kind, b'x' | b'g' | b'L' | b'K') {
             if size > MAX_RECORD {
@@ -313,6 +319,30 @@ fn octal(field: &[u8]) -> Option<u64> {
         return Some(0);
     }
     u64::from_str_radix(std::str::from_utf8(&field[start..start + digits]).ok()?, 8).ok()
+}
+
+/// A tar header number as read by Go's archive/tar. The binary flag is
+/// followed by a signed big-endian value. The widest field is 12 bytes,
+/// so an i128 can hold it before checking the reader's i64 range.
+fn numeric(field: &[u8]) -> Option<i64> {
+    let (&first, rest) = field.split_first()?;
+    if first & 0x80 == 0 {
+        let field = std::str::from_utf8(field).ok()?.trim_matches([' ', '\0']);
+        if !field.bytes().all(|byte| matches!(byte, b'0'..=b'7')) {
+            return None;
+        }
+        return if field.is_empty() {
+            Some(0)
+        } else {
+            i64::from_str_radix(field, 8).ok()
+        };
+    }
+
+    let signed_prefix = i128::from(first & 0x3f) - i128::from(first & 0x40);
+    let value = rest.iter().fold(signed_prefix, |value, byte| {
+        (value << 8) | i128::from(*byte)
+    });
+    i64::try_from(value).ok()
 }
 
 /// A NUL-terminated UTF-8 header string.

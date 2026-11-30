@@ -430,7 +430,8 @@ has the exact commands.
   - The uncompressed bytes must be a well-formed tar archive (`BaseImage`).
     The check accepts the ustar and GNU headers layer writers emit, with
     PAX and GNU long-name records. It requires:
-    - valid checksums, magic and octal sizes;
+    - valid checksums and magic, with octal or base-256 mode, UID, GID,
+      size, mtime and device numbers;
     - only regular files, hard and symbolic links, devices, directories
       and FIFOs, with no data on the non-regular types;
     - relative names and hard-link targets without a `..` component;
@@ -453,28 +454,32 @@ has the exact commands.
 - **Epoch history.** Calm Life's static server builds `ETag` and
   `Last-Modified` from file size and mtime, so each build needs its own
   epoch.
-  - **Source.** The store's Calm Life history comes from every Calm Life
-    manifest (a valid OCI image manifest that records a context inventory)
-    in its add-only blob tree. It does not rely only on the `calm-life`
-    markers, so losing the membership tree cannot reset it.
-  - **Validity.** Every marker must be an empty, digest-named file whose
-    manifest is one of those records, as the registry's hold requires.
-    The history must be consistent: one epoch per inventory and one
-    inventory per epoch. Anything missing, unreadable, malformed or
-    inconsistent refuses (`Store`), including a missing store root. A store
-    with no Calm Life manifest at all is the first build.
-  - **Rules.** A build the store already holds must keep its recorded
-    epoch, so a rebuild reproduces its digest. A new build's epoch must be
-    later than every recorded one (`Epoch`). `inventory` reports the
-    required epoch: the recorded one, or the later of the build's newest
-    mtime and one past the newest recorded epoch.
-  - **At import.** `registry-import` enforces the same rules for the
-    `calm-life` repository under its import lock, immediately before it
-    writes (`History`). Two layouts prepared against the same history
-    therefore cannot both publish one epoch. A `calm-life` image that
-    records no inventory is refused, and re-importing an enrolled image
-    stays idempotent. The repository name is reserved for assembler
-    output, so the #474 registry tests now use `fixture-app`.
+  - **Source.** Calm Life history comes from manifests named by markers
+    in the store's `calm-life` repository. An absent or empty membership
+    directory has no history. Other repositories and unreferenced blobs
+    do not contribute any records.
+  - **Validity.** Every marker must be an empty, digest-named file.
+    Its manifest must match the digest and have a valid OCI manifest
+    shape. The history must record one epoch per inventory and one
+    inventory per epoch. A missing store root, an unreadable or malformed
+    record, or inconsistent history refuses (`Store`).
+  - **Rules.** An enrolled build must keep its recorded epoch, so a
+    rebuild reproduces its digest. A new build's epoch must be later than
+    every recorded one (`Epoch`). `inventory` reports the recorded epoch,
+    or the later of the build's newest mtime and one past the newest
+    recorded epoch.
+  - **At import.** `registry-import` enforces those rules for `calm-life`
+    under the import lock before staging maintenance or publication
+    (`History`). Two layouts with different inventories cannot publish
+    the same epoch. Enrolled images can be re-imported idempotently.
+  - **Reservation.** PR 4b reserves `calm-life` for assembler output. No
+    live store existed before PR 4b. If a pre-4b store has a valid
+    `calm-life` manifest without the inventory annotation, inventory,
+    assembly and imports for that name refuse with
+    `CalmLifeInventoryMissing`. A retained OCI layout can be imported
+    under an ordinary name such as `legacy-app`. This adds a repository
+    marker and preserves the existing marker and blobs. Use a separate
+    fresh store for Calm Life assembly in that case.
 - **Determinism.** The output is a function of those pins alone:
   - layer entries are sorted by path components, parents first;
   - every entry has fixed modes, numeric owners, empty user and group

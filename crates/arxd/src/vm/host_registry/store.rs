@@ -94,6 +94,9 @@ pub(crate) enum StoreRefusal {
     /// Life history, or a history that is unreadable or inconsistent
     /// (ADR 0087 PR 4b).
     History,
+    /// A valid OCI manifest under the reserved `calm-life` name lacks
+    /// the PR 4b inventory annotation.
+    CalmLifeInventoryMissing,
     /// Import writes only on the Windows VM host.
     #[cfg_attr(
         all(windows, target_arch = "x86_64"),
@@ -464,6 +467,7 @@ pub(super) struct Inventory {
 }
 
 /// The staging-file name prefix of an import.
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) const STAGING: &str = ".import-";
 
 impl Inventory {
@@ -489,6 +493,7 @@ impl Inventory {
 
     /// Whether `name` is an import staging file: the prefix and 32
     /// lowercase hex digits.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(super) fn staging(name: &str) -> bool {
         name.strip_prefix(STAGING).is_some_and(|nonce| {
             nonce.len() == 32

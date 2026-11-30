@@ -51,8 +51,8 @@ use super::super::{
     public_egress::{HOST_ALIAS, host_port_enrollable},
 };
 use super::store::{
-    self, CONFIG_MEDIA, Digest, Inventory, LAYER_MEDIA, Limits, MANIFEST_MEDIA, MAX_BLOB,
-    MAX_IMAGE, MAX_LAYERS, MAX_LAYOUT_FILE, MAX_MANIFEST, StoreRefusal,
+    self, CONFIG_MEDIA, Digest, LAYER_MEDIA, Limits, MANIFEST_MEDIA, MAX_BLOB, MAX_IMAGE,
+    MAX_LAYERS, MAX_LAYOUT_FILE, MAX_MANIFEST, StoreRefusal,
 };
 use held::{Created, HeldDir, Kind};
 use serde::Deserialize;
@@ -149,6 +149,8 @@ pub(crate) enum AssembleRefusal {
     /// The registry store's Calm Life history is unreadable, malformed or
     /// inconsistent.
     Store,
+    /// An OCI image marked under calm-life lacks the PR 4b inventory.
+    CalmLifeInventoryMissing,
     /// The output directory exists or cannot be created.
     Output,
     /// The commands run only on the Windows VM host.
@@ -171,6 +173,7 @@ impl From<StoreRefusal> for AssembleRefusal {
             StoreRefusal::Manifest | StoreRefusal::Layout => Self::BaseImage,
             StoreRefusal::Custody | StoreRefusal::Repository => Self::Path,
             StoreRefusal::History => Self::Epoch,
+            StoreRefusal::CalmLifeInventoryMissing => Self::CalmLifeInventoryMissing,
             StoreRefusal::Busy | StoreRefusal::Unsupported => Self::Io,
         }
     }
@@ -557,24 +560,16 @@ fn read_held(mut file: File, limit: u64, size: Option<u64>) -> Result<Vec<u8>, A
 // Store history
 // ---------------------------------------------------------------------------
 
-/// One Calm Life image in the store: its manifest, the context inventory
-/// it records and its epoch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The context inventory and epoch recorded by a Calm Life manifest.
 struct Record {
-    manifest: Digest,
     inventory: Digest,
     epoch: u64,
 }
 
-/// The Calm Life history of the registry store.
-///
-/// It is derived from every Calm Life manifest in the store's add-only blob
-/// tree, not only from the `calm-life` markers, so losing the membership
-/// tree cannot reset it. Every marker must be an empty, digest-named file
-/// whose manifest is one of those records, as the registry's hold requires.
-/// The history must be consistent: one epoch per inventory and one
-/// inventory per epoch. A store with no Calm Life manifest is the first
-/// build. Anything unreadable, malformed or inconsistent refuses (`Store`).
+/// The Calm Life history is derived only from the manifests enrolled under
+/// `calm-life`. Other repositories and unreferenced blobs have no bearing
+/// on it. The history must record one epoch per inventory and one inventory
+/// per epoch.
 pub(super) struct History {
     records: Vec<Record>,
     /// The store root, held while the history is used.
@@ -586,85 +581,70 @@ impl History {
     pub(super) fn read(store: &Path) -> Result<Self, AssembleRefusal> {
         let refused = |_| AssembleRefusal::Store;
         let root = HeldDir::open(store).map_err(refused)?;
-        let blobs = match root.child("blobs").map_err(refused)? {
-            Some(blobs) => blobs.child("sha256").map_err(refused)?,
-            None => None,
-        };
-        let mut records = BTreeMap::new();
-        if let Some(blobs) = &blobs {
-            let limit = Limits::STORE.store_files.saturating_add(1);
-            for (name, kind) in blobs.entries(limit).map_err(refused)? {
-                if Inventory::staging(&name) {
-                    continue;
-                }
-                let digest = Digest::from_hex(&name)
-                    .filter(|_| kind == Kind::File)
-                    .ok_or(AssembleRefusal::Store)?;
-                let file = blobs
-                    .file(&name)
-                    .map_err(refused)?
-                    .ok_or(AssembleRefusal::Store)?;
-                if file.metadata()?.len() > MAX_MANIFEST {
-                    continue;
-                }
-                let bytes = read_held(file, MAX_MANIFEST, None).map_err(refused)?;
-                if Digest::of(&bytes) != digest {
-                    return Err(AssembleRefusal::Store);
-                }
-                if let Some(record) = Self::record(digest, &bytes)? {
-                    records.insert(digest, record);
-                }
-            }
-        }
-        let images = match root.child("repositories").map_err(refused)? {
-            Some(repositories) => repositories.child(REPOSITORY).map_err(refused)?,
-            None => None,
-        };
-        if let Some(images) = images {
-            for (name, kind) in images.entries(Limits::STORE.images).map_err(refused)? {
-                let manifest = Digest::from_hex(&name)
-                    .filter(|_| kind == Kind::File)
-                    .ok_or(AssembleRefusal::Store)?;
-                let marker = images
-                    .file(&name)
-                    .map_err(refused)?
-                    .ok_or(AssembleRefusal::Store)?;
-                if marker.metadata()?.len() != 0 || !records.contains_key(&manifest) {
-                    return Err(AssembleRefusal::Store);
-                }
-            }
-        }
-        let history = Self {
-            records: records.into_values().collect(),
+        let mut history = Self {
+            records: Vec::new(),
             root,
         };
+        let Some(repositories) = history.root.child("repositories").map_err(refused)? else {
+            return Ok(history);
+        };
+        let Some(images) = repositories.child(REPOSITORY).map_err(refused)? else {
+            return Ok(history);
+        };
+        let entries = images.entries(Limits::STORE.images).map_err(refused)?;
+        if entries.is_empty() {
+            return Ok(history);
+        }
+        let blobs = history
+            .root
+            .child("blobs")
+            .map_err(refused)?
+            .ok_or(AssembleRefusal::Store)?;
+        let blobs = blobs
+            .child("sha256")
+            .map_err(refused)?
+            .ok_or(AssembleRefusal::Store)?;
+        for (name, kind) in entries {
+            let digest = Digest::from_hex(&name)
+                .filter(|_| kind == Kind::File)
+                .ok_or(AssembleRefusal::Store)?;
+            let marker = images
+                .file(&name)
+                .map_err(refused)?
+                .ok_or(AssembleRefusal::Store)?;
+            if marker.metadata().map_err(|_| AssembleRefusal::Store)?.len() != 0 {
+                return Err(AssembleRefusal::Store);
+            }
+            let file = blobs
+                .file(&name)
+                .map_err(refused)?
+                .ok_or(AssembleRefusal::Store)?;
+            let bytes = read_held(file, MAX_MANIFEST, None).map_err(refused)?;
+            if Digest::of(&bytes) != digest {
+                return Err(AssembleRefusal::Store);
+            }
+            history.records.push(Self::record(&bytes)?);
+        }
         history.consistent()?;
         Ok(history)
     }
 
-    /// The record of a Calm Life manifest, or `None` for any other blob. A
-    /// blob that records a context inventory must be a valid OCI image
-    /// manifest with a readable epoch.
-    fn record(digest: Digest, bytes: &[u8]) -> Result<Option<Record>, AssembleRefusal> {
+    fn record(bytes: &[u8]) -> Result<Record, AssembleRefusal> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Probe {
-            #[serde(default)]
             media_type: Option<String>,
-            #[serde(default)]
             annotations: Option<BTreeMap<String, String>>,
         }
-        let Ok(Probe {
-            media_type,
-            annotations: Some(annotations),
-        }) = serde_json::from_slice::<Probe>(bytes)
-        else {
-            return Ok(None);
-        };
-        let Some(inventory) = annotations.get(INVENTORY_ANNOTATION) else {
-            return Ok(None);
-        };
-        if media_type.as_deref() != Some(MANIFEST_MEDIA) || store::manifest_blobs(bytes).is_err() {
+        store::manifest_blobs(bytes).map_err(|_| AssembleRefusal::Store)?;
+        let probe: Probe = serde_json::from_slice(bytes).map_err(|_| AssembleRefusal::Store)?;
+        let annotations = probe
+            .annotations
+            .ok_or(AssembleRefusal::CalmLifeInventoryMissing)?;
+        let inventory = annotations
+            .get(INVENTORY_ANNOTATION)
+            .ok_or(AssembleRefusal::CalmLifeInventoryMissing)?;
+        if probe.media_type.as_deref() != Some(MANIFEST_MEDIA) {
             return Err(AssembleRefusal::Store);
         }
         let inventory = Digest::parse(inventory).ok_or(AssembleRefusal::Store)?;
@@ -676,11 +656,7 @@ impl History {
             })
             .and_then(|time| u64::try_from(time.unix_timestamp()).ok())
             .ok_or(AssembleRefusal::Store)?;
-        Ok(Some(Record {
-            manifest: digest,
-            inventory,
-            epoch,
-        }))
+        Ok(Record { inventory, epoch })
     }
 
     /// One epoch per inventory and one inventory per epoch.
@@ -729,31 +705,12 @@ impl History {
             Err(AssembleRefusal::Epoch)
         }
     }
-
-    /// Admits a manifest about to be enrolled under `calm-life`: it must
-    /// record an inventory and an epoch that follow the history, unless the
-    /// store already holds this very manifest.
-    #[cfg_attr(
-        not(all(windows, target_arch = "x86_64")),
-        allow(
-            dead_code,
-            reason = "only registry-import, on the Windows VM host, enrolls images"
-        )
-    )]
-    fn admit_manifest(&self, bytes: &[u8]) -> Result<(), AssembleRefusal> {
-        let record = Self::record(Digest::of(bytes), bytes)?.ok_or(AssembleRefusal::Epoch)?;
-        if self.records.contains(&record) {
-            return Ok(());
-        }
-        self.admit(record.inventory, record.epoch)
-    }
 }
 
 /// The import's check of the Calm Life epoch invariant. `registry-import`
-/// runs it under the store's import lock, immediately before it writes, so
-/// two prepared layouts can never both publish the same epoch.
+/// checks it under the import lock before writing.
 #[cfg_attr(
-    not(all(windows, target_arch = "x86_64")),
+    not(any(test, all(windows, target_arch = "x86_64"))),
     allow(
         dead_code,
         reason = "only registry-import, on the Windows VM host, enrolls images"
@@ -761,8 +718,14 @@ impl History {
 )]
 pub(super) fn admit_import(store: &Path, manifest: &[u8]) -> Result<(), StoreRefusal> {
     History::read(store)
-        .and_then(|history| history.admit_manifest(manifest))
-        .map_err(|_| StoreRefusal::History)
+        .and_then(|history| {
+            let record = History::record(manifest)?;
+            history.admit(record.inventory, record.epoch)
+        })
+        .map_err(|refusal| match refusal {
+            AssembleRefusal::CalmLifeInventoryMissing => StoreRefusal::CalmLifeInventoryMissing,
+            _ => StoreRefusal::History,
+        })
 }
 
 // ---------------------------------------------------------------------------

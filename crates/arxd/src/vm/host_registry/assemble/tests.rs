@@ -1,3 +1,6 @@
+mod history;
+mod tar_numeric;
+
 use super::super::{HeldImages, HostRegistry, ListenerRow, ListenerTable};
 use super::*;
 use std::{fs, net::Ipv4Addr, sync::Arc, time::Duration};
@@ -1338,10 +1341,14 @@ fn raw_header(name: &str, kind: u8, size: u64, link: &str, magic: [u8; 8]) -> [u
     block[156] = kind;
     block[157..157 + link.len()].copy_from_slice(link.as_bytes());
     block[257..265].copy_from_slice(&magic);
+    set_tar_checksum(&mut block);
+    block
+}
+
+fn set_tar_checksum(block: &mut [u8; 512]) {
     block[148..156].fill(b' ');
     let sum: u64 = block.iter().map(|byte| u64::from(*byte)).sum();
     block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    block
 }
 
 const USTAR: [u8; 8] = *b"ustar\x0000";
@@ -1593,168 +1600,6 @@ fn competing_creators_never_share_an_output() {
     fs::create_dir(parent.path().join("empty")).unwrap();
     let held = held::HeldDir::open(parent.path()).unwrap();
     assert!(held.create_child("empty").is_err());
-}
-
-/// Re-review blocker 5: two prepared layouts with different inventories
-/// cannot both publish one epoch. The import checks the history under its
-/// lock, immediately before it writes.
-#[test]
-fn imports_never_publish_one_epoch_twice() {
-    let fixture = Fixture::new();
-    let changed = fixture_dir();
-    copy_tree(fixture.context.path(), changed.path());
-    put(
-        changed.path(),
-        "dist/sw.js",
-        b"const CACHE = 'calm-life-2';\n",
-    );
-    // Both are assembled against the same empty store with the same epoch.
-    let first = assemble(&fixture.inputs(), &fixture.out("first")).unwrap();
-    let second = assemble(&fixture.inputs_for(changed.path()), &fixture.out("second")).unwrap();
-    let manifest =
-        |name: &str, image: &Assembled| blob(&fixture.out(name), &image.manifest.to_string());
-    let store = fixture.store.path();
-
-    assert_eq!(admit_import(store, &manifest("first", &first)), Ok(()));
-    record(store, &fixture.out("first"), first.manifest);
-    assert_eq!(
-        admit_import(store, &manifest("second", &second)),
-        Err(StoreRefusal::History)
-    );
-    // Re-importing the enrolled image stays idempotent.
-    assert_eq!(admit_import(store, &manifest("first", &first)), Ok(()));
-    // A manifest without a recorded inventory is refused under calm-life.
-    let foreign = br#"{"schemaVersion":2}"#;
-    assert_eq!(admit_import(store, foreign), Err(StoreRefusal::History));
-
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    {
-        let registry = fixture_dir();
-        let import = |name: &str, image: &Assembled| {
-            super::super::import_layout(
-                registry.path(),
-                &fixture.out(name),
-                REPOSITORY,
-                image.manifest,
-            )
-        };
-        assert!(import("first", &first).is_ok());
-        assert_eq!(import("second", &second), Err(StoreRefusal::History));
-        assert!(import("first", &first).is_ok());
-    }
-}
-
-/// Re-review blocker 6: the history fails closed. It survives the loss of
-/// the membership tree, refuses non-empty markers, markers without a Calm
-/// Life manifest, malformed manifests that claim a record and inconsistent
-/// histories, and only an empty store is a first build.
-#[test]
-fn missing_or_corrupt_history_fails_closed() {
-    let fixture = Fixture::new();
-    let store = fixture.store.path();
-    let image = assemble(&fixture.inputs(), &fixture.out("first")).unwrap();
-    record(store, &fixture.out("first"), image.manifest);
-    let changed = fixture_dir();
-    copy_tree(fixture.context.path(), changed.path());
-    put(
-        changed.path(),
-        "dist/sw.js",
-        b"const CACHE = 'calm-life-2';\n",
-    );
-    let stale = Inputs {
-        epoch: EPOCH,
-        ..fixture.inputs_for(changed.path())
-    };
-
-    // Losing the membership tree does not reset the epoch floor.
-    fs::remove_dir_all(store.join("repositories")).unwrap();
-    assert_eq!(
-        assemble(&stale, &fixture.out("stale")),
-        Err(AssembleRefusal::Epoch)
-    );
-    assert!(inventory(changed.path(), store).unwrap().epoch > EPOCH);
-
-    let marker = store.join(format!(
-        "repositories/{REPOSITORY}/{}",
-        image.manifest.hex()
-    ));
-    put(
-        store,
-        &format!("repositories/{REPOSITORY}/{}", image.manifest.hex()),
-        b"x",
-    );
-    assert_eq!(
-        inventory(fixture.context.path(), store),
-        Err(AssembleRefusal::Store),
-        "non-empty marker"
-    );
-    fs::write(&marker, b"").unwrap();
-    assert!(inventory(fixture.context.path(), store).is_ok());
-
-    // A marker whose manifest records no Calm Life build.
-    let other = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}"#;
-    let other_digest = Digest::of(other);
-    put(
-        store,
-        &format!("blobs/sha256/{}", other_digest.hex()),
-        other,
-    );
-    put(
-        store,
-        &format!("repositories/{REPOSITORY}/{}", other_digest.hex()),
-        b"",
-    );
-    assert_eq!(
-        inventory(fixture.context.path(), store),
-        Err(AssembleRefusal::Store),
-        "foreign marker"
-    );
-    fs::remove_file(store.join(format!("repositories/{REPOSITORY}/{}", other_digest.hex())))
-        .unwrap();
-
-    // A blob that claims a record but is no valid OCI image manifest.
-    let claim = serde_json::to_vec(&json!({
-        "mediaType": MANIFEST_MEDIA,
-        "annotations": {
-            INVENTORY_ANNOTATION: Digest::of(b"x").to_string(),
-            CREATED_ANNOTATION: CREATED,
-        },
-    }))
-    .unwrap();
-    let claim_path = store.join(format!("blobs/sha256/{}", Digest::of(&claim).hex()));
-    fs::write(&claim_path, &claim).unwrap();
-    assert_eq!(
-        inventory(fixture.context.path(), store),
-        Err(AssembleRefusal::Store),
-        "malformed claim"
-    );
-    fs::remove_file(&claim_path).unwrap();
-
-    // Two inventories recorded at one epoch are an inconsistent history.
-    let vanished = fixture_dir().path().to_path_buf();
-    let second = assemble(
-        &Inputs {
-            store: vanished,
-            ..fixture.inputs_for(changed.path())
-        },
-        &fixture.out("conflict"),
-    );
-    assert_eq!(second, Err(AssembleRefusal::Store), "a store that vanished");
-    let empty = fixture_dir();
-    let conflicting = assemble(
-        &Inputs {
-            store: empty.path().to_path_buf(),
-            ..fixture.inputs_for(changed.path())
-        },
-        &fixture.out("conflict"),
-    )
-    .unwrap();
-    record(store, &fixture.out("conflict"), conflicting.manifest);
-    assert_eq!(
-        inventory(fixture.context.path(), store),
-        Err(AssembleRefusal::Store),
-        "conflicting epochs"
-    );
 }
 
 /// Re-review blocker 7: the output may not lie inside the registry store,
