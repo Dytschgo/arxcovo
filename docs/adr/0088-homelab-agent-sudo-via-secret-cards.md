@@ -1,0 +1,38 @@
+# ADR 0088: Agent sudo on the owner's homelab through one-use secret cards
+
+Status: Accepted. The owner decided on 2026-11-30: given the two options in `sudo-paths.md`, he replied "a". Oversight relayed the reply.
+
+## Context
+
+The owner's homelab arrived on 2026-11-30: one Linux host and a Mac mini. It will serve as the G3 off-host observer and as extra nodes for multi-host (M3) testing. AGENTS.md allows agents to perform admin steps only on the owner's Windows PC, and only for the scoped WHPX/QEMU/D: prerequisites. Setting up the homelab needs root on both new machines for six steps:
+
+| Step | Host | Purpose |
+| --- | --- | --- |
+| L1 | Linux | Build packages and the no-sudo `arxobs` observer account |
+| L2 | Linux | Build account, `arxd` service, and the install/uninstall evidence cycle |
+| L3 | Linux | Cluster founder setup |
+| L4 | Linux | Recover-founder configuration and the M3 "founder offline" window |
+| M1 | Mac | Command Line Tools |
+| M2 | Mac | Build user, `launchd` service, and the evidence cycle |
+
+The full plan, with both options, is in the coordinator's private homelab packet (`D:\Temp\arx-homelab\sudo-paths.md`, scripts in `sudo-blocks\`). It is not in the repository.
+
+## Decision
+
+Agents run these six root steps themselves through one-use T3 secret cards (Path A):
+
+- **One card per step, six in total, each expiring after 15 minutes.** A card opens only when its step is ready and the owner is available. The coordinator tells oversight before opening any card.
+- **The password is used once.** It goes only to the stdin of one `sudo -S` invocation over SSH. It is never stored, logged, echoed, or passed as an argument.
+- **Every script is hash-pinned.** Each step's SHA-256 is checked on the host before `sudo` starts it.
+- **No standing access.** After every step the agent runs `sudo -k` and confirms that `sudo -n true` fails. `/etc/sudoers.d` is compared before and after. No sudoers entry and no sudo-capable account is created, and new service accounts are verified to have no sudo.
+- **Every step is audited.** An audit log on D: records time, host, step, script hash, exit code, and the sudo-cleared check. Full output goes to owner-only logs. On the hosts, the owner can read sudo's own log with `journalctl _COMM=sudo` (Linux) or `log show` filtered to `sudo` (macOS).
+- **Agents don't retry on their own.** A failed step stops, and its evidence is reported.
+- **Out of scope:** the steps never touch the observer's private key, never change networking, and never create persistent grants.
+
+Ordering: nothing runs before the owner finishes the on-site machine setup. That means the Ubuntu Server USB install, Mac Remote Login, DHCP reservations, and the SSH key lines for agent access. Cluster mint and join stay in the owner's own terminals, so join envelopes pass only from terminal to terminal and never through agent output.
+
+## Consequences
+
+- This extends the AGENTS.md admin-step exception to the homelab hosts. It covers exactly these six hash-pinned steps, under the card rules above. Any further root step on the homelab needs a new owner decision.
+- The owner spends about 6 minutes on cards across 4 sittings, all remote, instead of about 29 minutes running the steps himself.
+- The scripts have not yet run on the real machines. Until they do, their behaviour on the Linux host and the Mac is **unverified on real hardware**.
