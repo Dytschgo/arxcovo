@@ -1112,30 +1112,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn topology_pin_commit_refuses_overwrite_and_cleans_its_staging_file() {
-        let scratch = tempfile::tempdir().unwrap();
-        let (_, path) = private_dir(scratch.path(), "pins");
-        let pin = PathPin::open(&path, true, false).unwrap();
-        let output = path.join("topology.json").unwrap();
-        let publish = |bytes: &[u8]| {
-            commit_new(
-                &pin.leaf,
-                ".topology.partial",
-                "topology.json",
-                bytes,
-                || Ok(()),
-            )
-        };
-        publish(b"original topology").unwrap();
-        assert!(publish(b"different topology").is_err());
-        assert_eq!(
-            std::fs::read(output.as_str()).unwrap(),
-            b"original topology"
-        );
-        assert_eq!(names(&path), ["topology.json"]);
-    }
-
-    #[test]
     fn a_refusal_at_the_last_rename_never_exposes_the_marker() {
         let scratch = tempfile::tempdir().unwrap();
         let (data, path) = private_dir(scratch.path(), "evidence");

@@ -153,7 +153,7 @@ The reviewed inventory applies only to the enrolled routing domain.
 `arx-vm-qualify --measure-topology POLICY_FILE FIXTURE_NETWORK_PROFILE_JSON NEW_D_DRIVE_FILE`
 with the exact policy and fixture network profile that Docker qualification
 will use. The profile supplies the owner-reviewed downstream LAN inventory.
-Use a fresh output filename in a private directory on D:. The qualifier tool
+Use a fresh output filename in a private subdirectory on D:. The qualifier tool
 atomically publishes the canonical bytes and prints their SHA-256 and byte
 count for the enrollment's `topology` pin. Docker qualification compares
 that pin with a fresh measurement.

@@ -82,10 +82,9 @@ fn output_path(raw: &str) -> Result<LocalPath, NativeRefusal> {
 }
 
 fn output_parent(output: &LocalPath) -> Result<(PathPin, &str), NativeRefusal> {
-    let raw = output.as_str();
-    let (parent, name) = raw.rsplit_once('\\').ok_or(PATH)?;
-    let parent = if parent.len() == 2 { &raw[..3] } else { parent };
-    Ok((PathPin::open(&local(parent)?, true, false)?, name))
+    let (parent, name) = output.as_str().rsplit_once('\\').ok_or(PATH)?;
+    // The kernel opens the rename destination directory for write.
+    Ok((PathPin::open(&local(parent)?, true, true)?, name))
 }
 
 fn read_input(raw: &str, max: u64) -> Result<Vec<u8>, NativeRefusal> {
@@ -110,6 +109,31 @@ fn topology_pin_refuses_non_d_and_unsafe_output_spellings() {
         output_path("d:/pins/topology.json").unwrap().as_str(),
         r"d:\pins\topology.json"
     );
+    let volume_root_output = output_path(r"D:\topology.json").unwrap();
+    assert!(matches!(output_parent(&volume_root_output), Err(PATH)));
+}
+
+#[cfg(test)]
+#[test]
+fn topology_pin_publishes_and_refuses_overwrite_through_the_held_parent() {
+    use crate::vm::windows::tests::fixture_root;
+
+    let (scratch, root) = fixture_root();
+    let output = local(&format!(r"{root}\topology.json")).unwrap();
+    let (dir, name) = output_parent(&output).unwrap();
+    let stage = ".topology.partial";
+    let publish = |bytes: &[u8]| sink::commit_new(&dir.leaf, stage, name, bytes, || Ok(()));
+
+    publish(b"original topology").unwrap();
+    assert_eq!(
+        publish(b"different topology").unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        std::fs::read(output.as_str()).unwrap(),
+        b"original topology"
+    );
+    assert!(!scratch.path().join(stage).exists());
 }
 
 #[cfg(test)]
