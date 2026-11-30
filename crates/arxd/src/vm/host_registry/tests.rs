@@ -824,6 +824,15 @@ fn native_exclusive_bind_opens_the_production_gate_only_while_held() {
     use crate::vm::public_egress::{EgressMode, production_policy};
     let source = layout();
     let port = enrollable_port();
+
+    // The registry refuses to start while a wildcard listener holds the port.
+    let wildcard = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
+    assert_eq!(
+        HostRegistry::bind(port, HeldImages::default()).err(),
+        Some(EgressRefusal::HostPortForeign)
+    );
+    drop(wildcard);
+
     let (_store, images) = held(&source);
     let registry = HostRegistry::bind(port, images).unwrap();
     assert_eq!(registry.verify(port), Ok(()));
@@ -841,24 +850,18 @@ fn native_exclusive_bind_opens_the_production_gate_only_while_held() {
         production_policy(EgressMode::Open, &elsewhere, Some(&registry)),
         Err(EgressRefusal::HostPortMismatch)
     );
-    // No other socket can share the port, wildcard or not.
+    // The registry owns the specific loopback address and port.
     assert!(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
-    assert!(std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_err());
     assert_eq!(
         HostRegistry::bind(port, HeldImages::default()).err(),
         Some(EgressRefusal::HostPortForeign)
     );
     assert_eq!(registry.verify(port), Ok(()));
-    drop(registry);
 
-    // A listener that already holds the port is foreign to the registry,
-    // whether the registry's bind fails or the table shows two listeners.
-    let squatter = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
-    assert_eq!(
-        HostRegistry::bind(port, HeldImages::default()).err(),
-        Some(EgressRefusal::HostPortForeign)
-    );
-    drop(squatter);
+    // A later wildcard bind covers the other interfaces. Check it last
+    // because the watchdog can permanently mark the registry lost.
+    let _wildcard = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
+    assert_eq!(registry.verify(port), Err(EgressRefusal::HostPortForeign));
 }
 
 /// A host-port boot's origin retires when its registry is lost, like a

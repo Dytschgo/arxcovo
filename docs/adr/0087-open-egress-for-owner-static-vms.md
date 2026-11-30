@@ -208,8 +208,11 @@ the deterministic Calm Life assembler.
   In the worker this is one loopback listener. It amends ADR 0086's "the
   worker holds no listener" for this one socket. The worker's kill-on-close
   Job ends it with the worker's VMs.
-- **Endpoint.** `vm/host_registry/http.rs` binds `127.0.0.1:<port>` with
-  `SO_EXCLUSIVEADDRUSE` set before bind. It serves only `GET /v2/` and
+- **Endpoint.** `vm/host_registry.rs` sets `SO_EXCLUSIVEADDRUSE` before
+  binding `127.0.0.1:<port>`, keeping that address and port exclusive to arxd.
+  Windows allows a later wildcard socket on the same port to cover the other
+  interfaces. See [Microsoft's bind tables](https://learn.microsoft.com/en-us/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse#enhanced-socket-security).
+  The handler in `vm/host_registry/http.rs` serves only `GET /v2/` and
   `HEAD`/`GET` of `/v2/<name>/manifests/sha256:<hex>` and
   `/v2/<name>/blobs/sha256:<hex>`. A name is one lowercase path component. A
   blob is served only under a repository whose held manifest names it. Tags,
@@ -310,10 +313,13 @@ the deterministic Calm Life assembler.
   The PR 1 unconditional `HostPortUnheld` refusal is gone. This check is the
   only way the host port opens in production. Other platforms have no
   listener table, so the check never passes there.
-- **Lifetime.** A watchdog reruns the check every 2 seconds. A failed check,
-  three consecutive unreadable tables, or a fatal accept error ends serving
-  and marks the registry lost for good. The loss signal joins the boot's
-  origin retirement beside the route watch, and the static run's 1-second
+- **Lifetime.** The ownership check reports `HostPortForeign` for a foreign
+  listener when the registry binds and before each boot lease. A failed
+  exclusive bind also returns `HostPortForeign`. A watchdog reruns the same
+  check every 2 seconds. A failed check, three consecutive unreadable
+  tables, or a fatal accept error ends serving and marks the registry lost
+  for good. The loss signal joins the boot's origin retirement beside the
+  route watch, and the static run's 1-second
   currency check. A lost registry therefore retires every host-port boot on
   it, the same way route drift does.
 - **Port release order.** A lost registry never releases its port while a
@@ -363,8 +369,9 @@ the deterministic Calm Life assembler.
   - listener-table decoding;
   - the ownership check: held, not held, foreign, wildcard, IPv6, mismatch,
     unreadable, lost mid-life, permanent loss and the closed listener;
-  - on Windows, the exclusive bind against the real tables, a refused
-    squatter, and the production gate opening only for the held port.
+  - on Windows, the exclusive loopback bind against the real tables, refusal
+    when a wildcard listener binds first, and `HostPortForeign` from the
+    ownership gate when a wildcard listener binds after arxd.
 - An actual guest pull through slirp to the host registry is **unverified on
   real hardware**.
 

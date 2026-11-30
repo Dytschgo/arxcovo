@@ -330,8 +330,8 @@ struct HeldPort {
     _socket: std::net::TcpListener,
 }
 
-/// Keeps the registry's exclusive socket bound, so the port cannot be
-/// rebound while the boot holding this lease may reach it.
+/// Keeps `127.0.0.1:<port>` exclusive to arxd while the boot holding this
+/// lease may reach it.
 pub(crate) struct RegistryLease {
     held: Option<Arc<HeldPort>>,
 }
@@ -500,8 +500,9 @@ fn transient(error: &io::Error) -> bool {
     )
 }
 
-/// `127.0.0.1:<port>`, with `SO_EXCLUSIVEADDRUSE` set before bind on
-/// Windows, so no later socket, wildcard or not, can share the port.
+/// On Windows, `SO_EXCLUSIVEADDRUSE` reserves `127.0.0.1:<port>`
+/// for arxd. A later wildcard bind can cover other interfaces on the same
+/// port. The listener-table check classifies that listener as foreign.
 fn exclusive_listener(port: u16) -> io::Result<tokio::net::TcpListener> {
     let socket = tokio::net::TcpSocket::new_v4()?;
     #[cfg(windows)]
