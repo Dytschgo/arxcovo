@@ -12,6 +12,8 @@ use std::{
 };
 
 const NOW: u64 = 1_000_000;
+/// Fixed exclusive name beside `release`. Publication is a create-only hard link.
+const RELEASE_STAGING: &str = "release.staging";
 const MODES: [&str; 8] = [
     "hold",
     "create-founder",
@@ -23,7 +25,7 @@ const MODES: [&str; 8] = [
     "restart-learner",
 ];
 
-fn bounded(path: &str, max: usize) -> Vec<u8> {
+fn bounded(path: impl AsRef<Path>, max: usize) -> Vec<u8> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -334,14 +336,8 @@ fn hosted_custody_probe() {
     }
     identity(mode == "deny-build");
     if mode == "release" {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open("/control/release")
-            .unwrap()
-            .write_all(b"1")
-            .unwrap();
+        // Empty closure: the shipping probe does not pause between close and publication.
+        publish_release_marker(Path::new("/control"), || {}).unwrap();
     } else if mode == "deny-build" {
         let pid: i32 = field("ARX_CUSTODY_TARGET_PID").unwrap().parse().unwrap();
         assert!((2..=4194304).contains(&pid));
@@ -498,4 +494,86 @@ fn hosted_custody_probe() {
         }
     }
     println!("ARX_PASS selected=1 passed=1");
+}
+
+/// Write and close the one-byte mode-0600 marker, then publish that inode.
+///
+/// `before_publish` runs after the staging file is closed and before `hard_link`.
+/// The link fails when `release` already exists, and that file is left unchanged.
+fn publish_release_marker(control: &Path, before_publish: impl FnOnce()) -> std::io::Result<()> {
+    let staging = control.join(RELEASE_STAGING);
+    let marker = control.join("release");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staging)?;
+    file.write_all(b"1")?;
+    drop(file);
+    before_publish();
+    fs::hard_link(&staging, &marker)?;
+    fs::remove_file(staging)?;
+    Ok(())
+}
+
+struct ControlDir(std::path::PathBuf);
+
+impl ControlDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "arx-custody-release-{label}-{}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for ControlDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn release_marker_stays_absent_until_the_staged_byte_is_linked() {
+    let control = ControlDir::new("publish");
+    let marker = control.0.join("release");
+    let staging = control.0.join(RELEASE_STAGING);
+    let mut saw_seam = false;
+    publish_release_marker(&control.0, || {
+        saw_seam = true;
+        // The old sequence fails this assertion. It created `/control/release`
+        // exclusively and wrote `b"1"` in a later syscall, so a seam between
+        // those calls saw the final name present and `bounded` returned empty.
+        assert!(!marker.exists(), "final name visible before publication");
+        assert_eq!(bounded(&staging, 1), b"1");
+        assert_eq!(fs::metadata(&staging).unwrap().mode() & 0o777, 0o600);
+    })
+    .unwrap();
+    assert!(saw_seam);
+    assert_eq!(bounded(&marker, 1), b"1");
+    assert!(!staging.exists());
+    assert_eq!(fs::metadata(&marker).unwrap().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn preexisting_release_marker_is_refused_unchanged() {
+    let control = ControlDir::new("preexisting");
+    let marker = control.0.join("release");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&marker)
+        .unwrap();
+    file.write_all(b"0").unwrap();
+    drop(file);
+    let error = publish_release_marker(&control.0, || {}).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(bounded(&marker, 1), b"0");
+    assert_eq!(fs::metadata(&marker).unwrap().mode() & 0o777, 0o600);
 }
