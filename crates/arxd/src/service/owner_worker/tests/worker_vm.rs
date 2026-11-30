@@ -4,7 +4,7 @@ use super::vm::vm_settings;
 use super::*;
 use crate::service::owner_worker::{
     protocol::{Output, REQUEST_FRAME, Runner},
-    vm::{CatalogVm, VM_REPLY_FRAME, VmBackend, VmOperation, VmOutput},
+    vm::{CatalogVm, Teardown, VM_REPLY_FRAME, VmBackend, VmOperation, VmOutput},
 };
 use crate::store::Reason;
 use serde_json::{Map, Value, json};
@@ -14,6 +14,8 @@ struct Backend {
     opened: AtomicU32,
     fail_opens: AtomicU32,
     drained: AtomicBool,
+    /// The teardown the next drain reports.
+    teardown: Mutex<Option<Teardown>>,
     started: AtomicBool,
     /// Size of the string field in each tool reply.
     reply_bytes: AtomicU32,
@@ -46,8 +48,11 @@ impl VmBackend for Shared {
     fn drain(
         self: Arc<Self>,
         _: Duration,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-        Box::pin(async move { self.0.drained.store(true, Ordering::SeqCst) })
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Teardown> + Send>> {
+        Box::pin(async move {
+            self.0.drained.store(true, Ordering::SeqCst);
+            self.0.teardown.lock().unwrap().unwrap_or(Teardown::Clean)
+        })
     }
 }
 fn runner(backend: &Arc<Backend>) -> Runner {
@@ -171,9 +176,51 @@ async fn the_vm_host_opens_lazily_once_per_launch_and_stays_bound_to_its_config(
         read_bounded::<ToService>(&mut service.io, VM_REPLY_FRAME)
             .await
             .unwrap(),
-        ToService::ShutdownOk
+        ToService::ShutdownOk {
+            vm: Teardown::Clean
+        }
     );
     assert!(backend.drained.load(Ordering::SeqCst));
+    assert_eq!(service.worker.await.unwrap(), Ok(()));
+}
+
+/// Review finding (PR 5): the shutdown reply carries the VM host's actual
+/// teardown, never an unconditional acknowledgement; a launch that never
+/// opened a VM host tears down clean.
+#[tokio::test]
+async fn the_shutdown_reply_carries_the_vm_teardown_outcome() {
+    for teardown in [Teardown::Clean, Teardown::Forced, Teardown::Unconfirmed] {
+        let backend = Arc::new(Backend::default());
+        *backend.teardown.lock().unwrap() = Some(teardown);
+        let mut service = Service::start(&backend).await;
+        assert!(service.send(vm_settings(), list()).await.is_ok());
+        write_frame(&mut service.io, &ToWorker::Shutdown)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_bounded::<ToService>(&mut service.io, VM_REPLY_FRAME)
+                .await
+                .unwrap(),
+            ToService::ShutdownOk { vm: teardown }
+        );
+        assert_eq!(service.worker.await.unwrap(), Ok(()));
+    }
+    // No VM host opened: nothing to tear down, and the backend is untouched.
+    let backend = Arc::new(Backend::default());
+    *backend.teardown.lock().unwrap() = Some(Teardown::Forced);
+    let mut service = Service::start(&backend).await;
+    write_frame(&mut service.io, &ToWorker::Shutdown)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_bounded::<ToService>(&mut service.io, VM_REPLY_FRAME)
+            .await
+            .unwrap(),
+        ToService::ShutdownOk {
+            vm: Teardown::Clean
+        }
+    );
+    assert!(!backend.drained.load(Ordering::SeqCst));
     assert_eq!(service.worker.await.unwrap(), Ok(()));
 }
 

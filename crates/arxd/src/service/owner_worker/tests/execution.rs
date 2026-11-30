@@ -16,6 +16,18 @@ pub(super) enum Response {
     Sized(usize),
 }
 
+/// How the scripted peer answers shutdown.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum ShutdownReply {
+    /// `shutdown_ok` with a clean VM teardown.
+    #[default]
+    Clean,
+    /// `shutdown_ok` with this VM teardown.
+    Report(super::super::vm::Teardown),
+    /// No reply: the worker is lost; only the service's Job close ends it.
+    Silent,
+}
+
 #[derive(Default)]
 pub(super) struct PeerControl {
     pub(super) started: Notify,
@@ -26,6 +38,7 @@ pub(super) struct PeerControl {
     pub(super) operations: Mutex<Vec<Operation>>,
     /// The `Ok` payload of the next VM reply, as wire JSON.
     pub(super) vm_reply: Mutex<Option<serde_json::Value>>,
+    pub(super) shutdown: Mutex<ShutdownReply>,
 }
 impl PeerControl {
     pub(super) async fn run(&self, pipe: &mut DuplexStream, nonce: &Nonce) -> Result<(), Refusal> {
@@ -43,7 +56,19 @@ impl PeerControl {
         loop {
             match read_bounded(pipe, protocol::REQUEST_FRAME).await? {
                 ToWorker::Ping { seq } => write_frame(pipe, &ToService::Pong { seq }).await?,
-                ToWorker::Shutdown => return write_frame(pipe, &ToService::ShutdownOk).await,
+                ToWorker::Shutdown => {
+                    let reply = *self.shutdown.lock().unwrap();
+                    let vm = match reply {
+                        ShutdownReply::Clean => super::super::vm::Teardown::Clean,
+                        ShutdownReply::Report(teardown) => teardown,
+                        ShutdownReply::Silent => {
+                            let mut byte = [0];
+                            while pipe.read(&mut byte).await? > 0 {}
+                            return Ok(());
+                        }
+                    };
+                    return write_frame(pipe, &ToService::ShutdownOk { vm }).await;
+                }
                 ToWorker::Execute {
                     seq,
                     settings: offered,

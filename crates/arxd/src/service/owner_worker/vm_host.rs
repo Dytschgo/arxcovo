@@ -5,12 +5,12 @@
 //! reaper, and a read-only catalog connection. Current-user DPAPI (Compose
 //! secrets and publication credentials) happens only below this supervisor,
 //! so only in the worker. The service never reaches this module.
-use super::vm::{CatalogVm, VmBackend, catalog_page};
+use super::vm::{CatalogVm, Teardown, VmBackend, catalog_page};
 use crate::{
     config::{ForegroundConfig, VmForeground},
     mcp::vm::{Connection, Supervisor},
     service::Shutdown,
-    vm::DashboardCatalog,
+    vm::{DashboardCatalog, runtime::publication::Drained},
 };
 use serde_json::{Map, Value};
 use std::{
@@ -127,38 +127,113 @@ impl VmBackend for VmHost {
 
     fn drain(
         self: Arc<Self>,
-        bound: Duration,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        budget: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Teardown> + Send>> {
         Box::pin(async move {
-            // The foreground teardown order: fence, stop and join the reaper,
-            // the close barrier, the workers, then recovery, each bounded.
-            // As in the foreground, recovery runs only after quiescence: an
-            // unjoined reaper or an unresolved stage leaves recovery to the
-            // next launch's startup sweep.
-            self.supervisor.fence();
             let reaper = self
                 .reaper
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
-            let joined = match reaper {
-                Some((stop, task)) => {
-                    stop.cancel();
-                    tokio::time::timeout(bound, task).await.is_ok()
-                }
-                None => true,
-            };
-            self.connections
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-            if joined
-                && self.supervisor.close_within(bound).await.is_ok()
-                && self.supervisor.drain_workers(bound).await.is_ok()
-            {
-                let _ = self.supervisor.recover(bound).await;
-            }
+            let host = self.clone();
+            teardown(self.supervisor.clone(), reaper, budget, move || {
+                host.connections
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear();
+            })
+            .await
         })
+    }
+}
+
+/// The supervisor stages of the worker's VM teardown. [`Supervisor`] is the
+/// production implementation; tests model live runs behind the same stages.
+pub(crate) trait Stages: Send + Sync + 'static {
+    /// Fence admission, seal publication and signal shutdown. Every live
+    /// static (and TEST) run observes it, retires its local ingress and runs
+    /// its own checked stop: QMP powerdown, a bounded wait for the process,
+    /// then Job termination only if the guest did not stop.
+    fn fence_runs(&self);
+    /// The close barrier, within `bound`.
+    fn close_admission(
+        self: Arc<Self>,
+        bound: Duration,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Join every worker, including each live run's checked stop and its
+    /// release evidence, within `bound`.
+    fn join_runs(
+        self: Arc<Self>,
+        bound: Duration,
+    ) -> impl Future<Output = anyhow::Result<Drained>> + Send;
+    /// Final recovery: custody of every released pair confirmed.
+    fn recover_custody(
+        self: Arc<Self>,
+        bound: Duration,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Whether a live run's checked stop needed force.
+    fn forced_release(&self) -> bool;
+}
+
+impl Stages for Supervisor {
+    fn fence_runs(&self) {
+        self.fence();
+    }
+    async fn close_admission(self: Arc<Self>, bound: Duration) -> anyhow::Result<()> {
+        self.close_within(bound).await
+    }
+    async fn join_runs(self: Arc<Self>, bound: Duration) -> anyhow::Result<Drained> {
+        self.drain_workers(bound).await
+    }
+    async fn recover_custody(self: Arc<Self>, bound: Duration) -> anyhow::Result<()> {
+        self.recover(bound).await
+    }
+    fn forced_release(&self) -> bool {
+        Supervisor::forced_release(self)
+    }
+}
+
+/// The worker's coordinated VM teardown under one `budget`: the foreground
+/// teardown order (fence, stop and join the reaper, the close barrier, the
+/// workers, then recovery), every stage bounded by what remains.
+///
+/// Only a fully confirmed teardown is `Clean`. A reaper that does not join
+/// (timeout, panic or abort), a close barrier, worker, stop or publication
+/// that does not settle, or a failed recovery is `Unconfirmed`; as in the
+/// foreground, recovery runs only after quiescence, so an unresolved stage
+/// leaves it to the next launch's startup sweep. A forced checked stop with
+/// every stage settled is `Forced`. The caller never reads either as joined.
+pub(crate) async fn teardown<S: Stages>(
+    stages: Arc<S>,
+    reaper: Option<(Shutdown, tokio::task::JoinHandle<()>)>,
+    budget: Duration,
+    after_reaper: impl FnOnce() + Send,
+) -> Teardown {
+    let deadline = tokio::time::Instant::now() + budget;
+    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    stages.fence_runs();
+    let joined = match reaper {
+        Some((stop, task)) => {
+            stop.cancel();
+            matches!(tokio::time::timeout_at(deadline, task).await, Ok(Ok(())))
+        }
+        None => true,
+    };
+    after_reaper();
+    if !joined || stages.clone().close_admission(left()).await.is_err() {
+        return Teardown::Unconfirmed;
+    }
+    let Ok(settlement) = stages.clone().join_runs(left()).await else {
+        return Teardown::Unconfirmed;
+    };
+    let recovered = stages.clone().recover_custody(left()).await.is_ok();
+    if !recovered || settlement != Drained::Clean {
+        return Teardown::Unconfirmed;
+    }
+    if stages.forced_release() {
+        Teardown::Forced
+    } else {
+        Teardown::Clean
     }
 }
 

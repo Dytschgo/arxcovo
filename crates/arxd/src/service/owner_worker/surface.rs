@@ -15,6 +15,26 @@ pub(crate) struct OwnerExecution {
     settings: Settings,
     admitting: Mutex<Option<watch::Sender<()>>>,
     drained: watch::Receiver<()>,
+    /// Stalls the next start insert, to witness cancellation during it.
+    #[cfg(test)]
+    start_hold: Mutex<Option<StartHold>>,
+}
+
+/// One owner execution's caller-visible result. `outcome` is the terminal
+/// outcome committed to the request's audit row before this is released.
+#[derive(Debug)]
+pub(crate) struct Called {
+    pub(crate) id: i64,
+    pub(crate) outcome: Outcome,
+    pub(crate) result: Result<Value, Failure>,
+}
+
+/// Test-only: signals `entered` inside the blocking start insert, then
+/// waits for `release` before the insert runs.
+#[cfg(test)]
+pub(crate) struct StartHold {
+    pub(crate) entered: tokio::sync::oneshot::Sender<()>,
+    pub(crate) release: std::sync::mpsc::Receiver<()>,
 }
 
 #[derive(Debug)]
@@ -52,6 +72,39 @@ fn dispatched_metadata(request: Option<&crate::development::Request>, reason: Re
     metadata
 }
 
+/// The terminal outcome, audit metadata and caller result of one execution.
+fn terminal(
+    result: Result<super::protocol::Output, Failure>,
+    dispatched: bool,
+    request: Option<&crate::development::Request>,
+) -> (Outcome, Metadata, Result<Value, Failure>) {
+    match result {
+        Ok(output) => {
+            let (value, outcome, metadata) = output.into_result(request);
+            (outcome, metadata, Ok(value))
+        }
+        // Dispatched work may have run: never audit it as refused.
+        Err(Failure::Worker(reason)) if dispatched => (
+            Outcome::Failed,
+            dispatched_metadata(request, reason),
+            Err(Failure::Worker(reason)),
+        ),
+        Err(failure) => {
+            let reason = match failure {
+                Failure::Worker(Refusal::Busy) => Reason::Busy,
+                Failure::Worker(Refusal::Cancelled) => Reason::Shutdown,
+                Failure::Worker(_) => Reason::Unavailable,
+                Failure::Executor(reason) => reason,
+            };
+            (
+                Outcome::Refused,
+                metadata(request, None, Some(reason)),
+                Err(failure),
+            )
+        }
+    }
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, Reason> {
@@ -69,7 +122,14 @@ impl OwnerExecution {
             settings,
             admitting: Mutex::new(Some(admitting)),
             drained,
+            #[cfg(test)]
+            start_hold: Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_next_start(&self, hold: StartHold) {
+        *self.start_hold.lock().expect("start hold") = Some(hold);
     }
 
     pub(crate) fn attach(&self, client: Client) {
@@ -128,33 +188,44 @@ impl OwnerExecution {
             .ok_or(Reason::Shutdown)
     }
 
+    /// One owner execution with its audit row. A single detached task owns
+    /// the admission, the start insert, the submission and the terminal
+    /// commit from before the start insert on. The caller's future holds
+    /// only the cancellation guard: dropping it (an MCP cancellation) cancels
+    /// the request but can neither strand a `started` row nor release the
+    /// admission drain waits on while an audit write is still running. A
+    /// cancellation before submission refuses it before any frame is sent.
     pub(crate) async fn call(
         &self,
         activity: Arc<Activity>,
         principal: &str,
         tool: &str,
         operation: Option<Operation>,
-    ) -> Result<(i64, Result<Value, Failure>), Reason> {
+    ) -> Result<Called, Reason> {
         let admitted = self.admit()?;
         let lease = self.client().and_then(Client::capability);
-        let row = {
-            let (activity, principal, tool) =
-                (activity.clone(), principal.to_owned(), tool.to_owned());
-            blocking(move || activity.start_execution(&principal, &tool, IdentityMode::CurrentUser))
-                .await?
-        };
         let settings = self.settings.clone();
         let cancel = Shutdown::default();
         let _guard = CancelOnDrop(cancel.clone());
-        let request = operation.as_ref().and_then(Operation::request).cloned();
-        let pending = operation.map(|operation| {
-            let lease = lease?;
-            let pending = lease.submit(settings, operation, cancel)?;
-            Ok::<_, Refusal>((lease, pending))
-        });
+        let (principal, tool) = (principal.to_owned(), tool.to_owned());
+        #[cfg(test)]
+        let hold = self.start_hold.lock().expect("start hold").take();
         let task = tokio::spawn(async move {
             let _admitted = admitted;
-            let Some(pending) = pending else {
+            let row = {
+                let activity = activity.clone();
+                blocking(move || {
+                    #[cfg(test)]
+                    if let Some(StartHold { entered, release }) = hold {
+                        let _ = entered.send(());
+                        let _ = release.recv();
+                    }
+                    activity.start_execution(&principal, &tool, IdentityMode::CurrentUser)
+                })
+                .await?
+            };
+            let request = operation.as_ref().and_then(Operation::request).cloned();
+            let Some(operation) = operation else {
                 blocking(move || {
                     activity.finish_typed(
                         row,
@@ -163,8 +234,19 @@ impl OwnerExecution {
                     )
                 })
                 .await?;
-                return Ok((row, Err(Failure::Executor(Reason::InvalidArguments))));
+                return Ok(Called {
+                    id: row,
+                    outcome: Outcome::Rejected,
+                    result: Err(Failure::Executor(Reason::InvalidArguments)),
+                });
             };
+            // Submission samples the caller's cancellation: a caller that
+            // stopped waiting during the start insert is refused here, before
+            // the broker can take the call or write a frame.
+            let pending = lease.and_then(|lease| {
+                let pending = lease.submit(settings, operation, cancel)?;
+                Ok::<_, Refusal>((lease, pending))
+            });
             let (result, dispatched) = match pending {
                 Ok((lease, mut pending)) => {
                     let result = pending
@@ -180,34 +262,14 @@ impl OwnerExecution {
                 }
                 Err(reason) => (Err(Failure::Worker(reason)), false),
             };
-            let (outcome, metadata, response) = match result {
-                Ok(output) => {
-                    let (value, outcome, metadata) = output.into_result(request.as_ref());
-                    (outcome, metadata, Ok(value))
-                }
-                // Dispatched work may have run: never audit it as refused.
-                Err(Failure::Worker(reason)) if dispatched => (
-                    Outcome::Failed,
-                    dispatched_metadata(request.as_ref(), reason),
-                    Err(Failure::Worker(reason)),
-                ),
-                Err(failure) => {
-                    let reason = match failure {
-                        Failure::Worker(Refusal::Busy) => Reason::Busy,
-                        Failure::Worker(Refusal::Cancelled) => Reason::Shutdown,
-                        Failure::Worker(_) => Reason::Unavailable,
-                        Failure::Executor(reason) => reason,
-                    };
-                    (
-                        Outcome::Refused,
-                        metadata(request.as_ref(), None, Some(reason)),
-                        Err(failure),
-                    )
-                }
-            };
+            let (outcome, metadata, response) = terminal(result, dispatched, request.as_ref());
             // Released only after the terminal row commits.
             blocking(move || activity.finish_typed(row, outcome, &metadata)).await?;
-            Ok((row, response))
+            Ok(Called {
+                id: row,
+                outcome,
+                result: response,
+            })
         });
         task.await.map_err(|_| Reason::ExecutionFailed)?
     }

@@ -210,7 +210,11 @@ pub(crate) enum ToService {
     Pong {
         seq: u64,
     },
-    ShutdownOk,
+    /// The worker's answer to shutdown, after its VM teardown: never an
+    /// unconditional acknowledgement while it may host VMs (ADR 0086 PR 5).
+    ShutdownOk {
+        vm: vm::Teardown,
+    },
     Executed {
         seq: u64,
         result: Result<protocol::Output, crate::store::Reason>,
@@ -432,10 +436,26 @@ where
         .map_err(|_| Refusal::Protocol)
 }
 
-/// Each VM teardown stage's bound when the worker stops. The service closes
-/// the Job 2 seconds after it asks for shutdown; the next launch's startup
-/// sweep recovers anything a Job close interrupted.
-const VM_DRAIN_STAGE: Duration = Duration::from_millis(300);
+/// The worker's whole VM teardown budget when the service asks it to stop:
+/// retire ingress, request the checked stop of every live run, join the runs
+/// and confirm release and recovery. The budget nests inside the service's
+/// stop: the Host bounds the whole drain at 10 s; the application gives the
+/// owner worker [`OWNER_WORKER_DRAIN`] plus at most [`RELEASE_AFTER_ABORT`]
+/// (8 s); the broker waits [`Timing::shutdown`] (5 s) for the shutdown reply;
+/// the worker spends at most this on VMs and replies within the rest. A
+/// checked stop itself allows a guest 30 s to power down, so a guest that
+/// outlasts this budget is reported `forced` or `unconfirmed`, never clean:
+/// the service then fails the drain and the stop audit, terminates the Job
+/// and leaves retained media to the next launch's startup sweep.
+const VM_TEARDOWN: Duration = Duration::from_secs(4);
+
+/// The application's cooperative bound for the owner worker supervisor's
+/// drain (ADR 0086 PR 5). See [`VM_TEARDOWN`] for the nesting.
+pub(crate) const OWNER_WORKER_DRAIN: Duration = Duration::from_secs(6);
+
+/// After an abort, how long a drain waits for the dropped supervisor task
+/// to release its worker's Job.
+const RELEASE_AFTER_ABORT: Duration = Duration::from_secs(2);
 
 /// The worker's side after it verified the server PID.
 pub(crate) async fn worker_session(
@@ -455,7 +475,9 @@ async fn worker_session_with(
     mut runner: protocol::Runner,
 ) -> Result<(), Refusal> {
     let result = serve_worker(io, nonce, idle, &mut runner).await;
-    runner.drain(VM_DRAIN_STAGE).await;
+    // A lost pipe or a refused frame ends the launch with no service left to
+    // report to; the service's Job termination bounds whatever remains.
+    let _ = runner.drain(VM_TEARDOWN).await;
     result
 }
 
@@ -488,10 +510,9 @@ async fn serve_worker(
                     last_seq = seq;
                     ToService::Pong { seq }
                 }
-                Ok(Ok(ToWorker::Shutdown)) => {
-                    runner.drain(VM_DRAIN_STAGE).await;
-                    ToService::ShutdownOk
-                }
+                Ok(Ok(ToWorker::Shutdown)) => ToService::ShutdownOk {
+                    vm: runner.drain(VM_TEARDOWN).await,
+                },
                 Ok(Ok(ToWorker::Execute {
                     seq,
                     settings,
@@ -517,7 +538,7 @@ async fn serve_worker(
                     return Err(Refusal::Protocol);
                 }
             };
-        let done = reply == ToService::ShutdownOk;
+        let done = matches!(reply, ToService::ShutdownOk { .. });
         let bound = match &reply {
             ToService::Executed {
                 result: Ok(protocol::Output::Vm(_)),
@@ -662,7 +683,7 @@ impl Default for Timing {
             hello: Duration::from_secs(5),
             heartbeat: Duration::from_secs(5),
             reply: Duration::from_secs(5),
-            shutdown: Duration::from_secs(2),
+            shutdown: Duration::from_secs(5),
             backoff_min: Duration::from_secs(1),
             backoff_max: Duration::from_mins(1),
             release: Duration::from_secs(10),
@@ -703,6 +724,7 @@ pub(crate) struct Broker<P: Platform> {
     launches: u64,
     state: watch::Sender<WorkerState>,
     custody: Arc<Custody>,
+    vm: Arc<VmEvidence>,
     // No production input can arm dispatch. PR 7 must prove the actual
     // LocalSystem launch before a reviewed change can arm it.
     armed: bool,
@@ -722,6 +744,7 @@ impl<P: Platform> Broker<P> {
                 launches: 0,
                 state,
                 custody: Arc::default(),
+                vm: Arc::default(),
                 armed: false,
             },
             receiver,
@@ -872,18 +895,20 @@ impl<P: Platform> Broker<P> {
         }
     }
 
-    /// Ask the worker to exit within the bound; the Job closes either way.
-    pub(crate) async fn shutdown(&self, mut worker: Verified<P>) -> bool {
+    /// Ask the worker to tear down and exit within the bound; the Job closes
+    /// either way. `Some` is the worker's reported VM teardown; `None` means
+    /// no shutdown reply arrived in time.
+    pub(crate) async fn shutdown(&self, mut worker: Verified<P>) -> Option<vm::Teardown> {
         let exchange = async {
             write_frame(&mut worker.pipe, &ToWorker::Shutdown).await?;
             read_frame::<ToService>(&mut worker.pipe).await
         };
-        let clean = matches!(
-            tokio::time::timeout(self.timing.shutdown, exchange).await,
-            Ok(Ok(ToService::ShutdownOk))
-        );
+        let teardown = match tokio::time::timeout(self.timing.shutdown, exchange).await {
+            Ok(Ok(ToService::ShutdownOk { vm })) => Some(vm),
+            _ => None,
+        };
         drop(worker);
-        clean
+        teardown
     }
 
     fn publish(&self, state: WorkerState) {
@@ -975,6 +1000,11 @@ impl<P: Platform> Broker<P> {
             cancel,
             dispatched,
         } = call;
+        if matches!(operation, protocol::Operation::Vm(_)) {
+            // From here on the worker may host VMs until it reports a clean
+            // teardown.
+            self.vm.hosted();
+        }
         let result = {
             let exchange =
                 dispatch::exchange(&mut worker.pipe, seq, settings, operation, &dispatched);
@@ -1059,16 +1089,26 @@ impl<P: Platform> Broker<P> {
             let delay = match attempt {
                 Ok(mut worker) => {
                     backoff = self.timing.backoff_min;
+                    self.vm.reset();
                     let authority = dispatch::Authority::new(self.armed);
                     let Some(reason) = self.watch(&mut worker, &stop, &authority).await else {
                         authority.revoke(Refusal::OwnerSessionAbsent);
                         self.publish(WorkerState::Absent(Refusal::OwnerSessionAbsent));
-                        self.shutdown(worker).await;
+                        let teardown = self.shutdown(worker).await;
+                        self.vm.reported(teardown);
                         break;
                     };
                     authority.revoke(reason);
                     self.publish(WorkerState::Absent(reason));
                     drop(worker);
+                    if !stop.is_cancelled() {
+                        // An abrupt loss while running: Job termination ended
+                        // this launch's VMs and the next launch's startup
+                        // sweep recovers them; it is not this stop's drain.
+                        // A stop that cut in-flight VM work keeps its
+                        // evidence and is never a clean drain.
+                        self.vm.reset();
+                    }
                     self.timing.backoff_min
                 }
                 Err(Refusal::OwnerSessionAbsent) => {
@@ -1092,15 +1132,70 @@ impl<P: Platform> Broker<P> {
     }
 }
 
+/// The VM teardown evidence of the current launch, shared by the broker and
+/// the supervisor handle so that an aborted supervisor still reports it.
+#[derive(Default)]
+pub(crate) struct VmEvidence(std::sync::atomic::AtomicU8);
+impl VmEvidence {
+    /// No VM work reached the worker, or it reported a clean teardown.
+    const CONFIRMED: u8 = 0;
+    /// VM work may have reached the worker; no clean teardown reported yet.
+    const HOSTED: u8 = 1;
+    /// The worker reported a forced or unconfirmed teardown, or never
+    /// answered shutdown after hosting VM work.
+    const UNCONFIRMED: u8 = 2;
+
+    /// A new launch, or a launch that ended by an abrupt loss before any stop.
+    fn reset(&self) {
+        self.0.store(Self::CONFIRMED, Ordering::SeqCst);
+    }
+    fn hosted(&self) {
+        let _ = self.0.compare_exchange(
+            Self::CONFIRMED,
+            Self::HOSTED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+    fn reported(&self, teardown: Option<vm::Teardown>) {
+        match teardown {
+            Some(vm::Teardown::Clean) => self.0.store(Self::CONFIRMED, Ordering::SeqCst),
+            Some(vm::Teardown::Forced | vm::Teardown::Unconfirmed) => {
+                self.0.store(Self::UNCONFIRMED, Ordering::SeqCst);
+            }
+            // No reply: an execution-only launch keeps PR 3's semantics; a
+            // launch that hosted VMs cannot confirm their teardown.
+            None => {
+                let _ = self.0.compare_exchange(
+                    Self::HOSTED,
+                    Self::UNCONFIRMED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+        }
+    }
+    fn confirmed(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == Self::CONFIRMED
+    }
+}
+
 /// How a supervisor drain ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Drain {
-    /// The supervisor stopped within the bound and every worker's exit is
-    /// confirmed.
+    /// The supervisor stopped within the bound, every worker's exit is
+    /// confirmed and no hosted VM teardown is unconfirmed.
     Clean,
     /// The supervisor was aborted after the bound; dropping it released every
-    /// worker and each exit is confirmed.
+    /// worker and each exit is confirmed. No VM work reached the worker.
     Forced,
+    /// Every worker's exit is confirmed, but the worker's VM teardown is not:
+    /// it reported a forced or unconfirmed teardown, or it hosted VM work and
+    /// the stop ended it without a clean report (no shutdown reply, an
+    /// in-flight VM request cut by the stop, or an abort). Job termination
+    /// ended any remaining VM process; the drain and the stop audit fail
+    /// (ADR 0086 PR 5).
+    VmUnconfirmed,
     /// A worker's exit could not be confirmed: custody is not released.
     Unconfirmed,
 }
@@ -1110,6 +1205,7 @@ pub(crate) struct Supervisor {
     stop: Shutdown,
     task: tokio::task::JoinHandle<()>,
     custody: Arc<Custody>,
+    vm: Arc<VmEvidence>,
     // PR 4 binds owner capabilities to this verified worker state.
     #[cfg_attr(not(test), allow(dead_code))]
     state: watch::Receiver<WorkerState>,
@@ -1121,11 +1217,13 @@ impl Supervisor {
     ) -> Self {
         let stop = Shutdown::default();
         let custody = broker.custody.clone();
+        let vm = broker.vm.clone();
         let task = tokio::spawn(broker.supervise(stop.clone()));
         Self {
             stop,
             task,
             custody,
+            vm,
             state,
         }
     }
@@ -1148,8 +1246,9 @@ impl Supervisor {
         }
     }
     /// Send shutdown and wait within `bound`. Past it, abort the task and
-    /// wait up to `bound` again for the drop to release every worker. Clean or
-    /// forced only once every launched worker's exit is confirmed.
+    /// wait up to `bound` (at most [`RELEASE_AFTER_ABORT`]) again for the drop
+    /// to release every worker. Clean or forced only once every launched
+    /// worker's exit and any hosted VM teardown are confirmed.
     pub(crate) async fn drain(mut self, bound: Duration) -> Drain {
         self.stop();
         let cooperative = tokio::time::timeout(bound, &mut self.task).await.is_ok();
@@ -1157,13 +1256,17 @@ impl Supervisor {
             // Aborting drops the task's worker, which releases its Job. The
             // drop runs on the runtime; await it rather than assume it.
             self.task.abort();
-            if tokio::time::timeout(bound, &mut self.task).await.is_err() {
+            if tokio::time::timeout(bound.min(RELEASE_AFTER_ABORT), &mut self.task)
+                .await
+                .is_err()
+            {
                 return Drain::Unconfirmed;
             }
         }
-        match (self.custody.held(), cooperative) {
-            (0, true) => Drain::Clean,
-            (0, false) => Drain::Forced,
+        match (self.custody.held(), cooperative, self.vm.confirmed()) {
+            (0, true, true) => Drain::Clean,
+            (0, false, true) => Drain::Forced,
+            (0, _, false) => Drain::VmUnconfirmed,
             _ => Drain::Unconfirmed,
         }
     }

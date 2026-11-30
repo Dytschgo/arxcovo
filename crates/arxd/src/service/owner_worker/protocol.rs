@@ -328,10 +328,12 @@ impl Runner {
             .ok_or(Reason::ExecutionFailed)
     }
 
-    /// Drain the VM host, if one opened, within `bound`.
-    pub(super) async fn drain(&mut self, bound: Duration) {
-        if let Some((_, backend)) = self.vm.take() {
-            backend.drain(bound).await;
+    /// Drain the VM host, if one opened, within `budget`. A launch that
+    /// never opened one hosts no VM and tears down clean.
+    pub(super) async fn drain(&mut self, budget: Duration) -> super::vm::Teardown {
+        match self.vm.take() {
+            Some((_, backend)) => backend.drain(budget).await,
+            None => super::vm::Teardown::Clean,
         }
     }
 }

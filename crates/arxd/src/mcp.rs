@@ -134,6 +134,29 @@ impl ServerHandler for DelegatedInventory {
     }
 }
 
+/// The MCP error of a failed owner execution. The caller sees the terminal
+/// outcome of the request's durable audit row: `failed` once the request may
+/// have reached the worker, `refused` only when it never did (ADR 0086 PR 5).
+pub(crate) fn owner_execution_error(
+    id: i64,
+    outcome: crate::store::Outcome,
+    failure: &crate::service::owner_worker::Failure,
+) -> ErrorData {
+    use crate::service::owner_worker::Failure;
+    let reason = match *failure {
+        Failure::Executor(crate::store::Reason::InvalidArguments) => {
+            return ErrorData::invalid_params("invalid execution arguments", None);
+        }
+        Failure::Executor(reason) => reason.as_str(),
+        Failure::Worker(reason) => reason.as_str(),
+    };
+    ErrorData::internal_error(
+        reason,
+        Some(json!({"activity_id":id,"outcome":outcome.as_str(),
+            "execution_mode":"current_user","execution_reason":reason})),
+    )
+}
+
 fn unavailable() -> ErrorData {
     ErrorData::internal_error("activity unavailable", None)
 }
@@ -336,8 +359,7 @@ impl ServerHandler for Inventory {
         if let Some(owner) = &self.activity.owner_execution
             && matches!(label, "run_command" | "discover_tools")
         {
-            use crate::service::owner_worker::{Failure, Operation};
-            use crate::store::Reason;
+            use crate::service::owner_worker::Operation;
             let args = request.arguments.unwrap_or_default();
             let operation = if self.principal.is_none() {
                 None
@@ -351,19 +373,18 @@ impl ServerHandler for Inventory {
                     .filter(crate::development::Request::validate)
                     .map(Operation::Run)
             };
+            // Dropping `work` on cancellation cancels the request; its owner
+            // task still commits the audit row (ADR 0086 PR 5).
             let work = owner.call(self.activity.clone(), &principal.0, label, operation);
-            let (id, result) = tokio::select! {
+            let called = tokio::select! {
                 result = work => result,
                 () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
             }
             .map_err(|reason| ErrorData::internal_error(reason.as_str(), None))?;
-            let value = result.map_err(|failure| match failure {
-                Failure::Worker(reason) => ErrorData::internal_error(reason.as_str(),
-                    Some(json!({"activity_id":id,"outcome":"refused","execution_mode":"current_user","execution_reason":reason.as_str()}))),
-                Failure::Executor(Reason::InvalidArguments) => ErrorData::invalid_params("invalid execution arguments", None),
-                Failure::Executor(reason) => ErrorData::internal_error(reason.as_str(),
-                    Some(json!({"activity_id":id,"outcome":"refused","execution_mode":"current_user","execution_reason":reason.as_str()}))),
-            })?;
+            let (id, outcome) = (called.id, called.outcome);
+            let value = called
+                .result
+                .map_err(|failure| owner_execution_error(id, outcome, &failure))?;
             if let Some(observation) = observation {
                 self.activity.cache_discovery(observation, &value);
             }

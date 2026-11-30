@@ -377,9 +377,10 @@ async fn e2e(platform: SameSession, owner: &str) -> Result<(), Refusal> {
     let (mut broker, _) = Broker::new(Arc::new(platform), owner.into(), timing);
     let mut worker = broker.launch().await?;
     broker.ping(&mut worker, 1).await?;
-    assert!(
+    assert_eq!(
         broker.shutdown(worker).await,
-        "the worker acknowledged shutdown"
+        Some(super::super::vm::Teardown::Clean),
+        "the worker acknowledged shutdown with no VM hosted"
     );
     Ok(())
 }

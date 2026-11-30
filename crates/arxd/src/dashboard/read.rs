@@ -702,8 +702,8 @@ async fn owner_vms(
         .await
         .map_err(|_| ApiError::UNAVAILABLE)?
         .map_err(|_| ApiError::UNAVAILABLE)?;
-    let rows = match owner.vm(VmOperation::Catalog { vm: exact }).await {
-        Ok(VmOutput::Catalog { vms, .. }) => vms,
+    let (rows, truncated) = match owner.vm(VmOperation::Catalog { vm: exact }).await {
+        Ok(VmOutput::Catalog { vms, truncated }) => (vms, truncated),
         Ok(VmOutput::Tool { .. }) => return Err(ApiError::UNAVAILABLE),
         Err(error) => {
             let code = match error.failure {
@@ -717,14 +717,33 @@ async fn owner_vms(
             ));
         }
     };
+    json_response(owner_vm_body(rows, truncated, target.is_some(), &host_id)?)
+}
+
+/// The HTTP body of one worker catalog page. The page's `truncated` bit is
+/// carried unchanged, on the collection and on an exact VM: `true` means
+/// rows past [`CATALOG_VMS`] or restore points past [`CATALOG_SNAPSHOTS`]
+/// were cut. There is no continuation cursor, so a truncated page is never
+/// presented as the complete catalog.
+///
+/// [`CATALOG_VMS`]: crate::service::owner_worker::vm::CATALOG_VMS
+/// [`CATALOG_SNAPSHOTS`]: crate::service::owner_worker::vm::CATALOG_SNAPSHOTS
+fn owner_vm_body(
+    rows: Vec<crate::service::owner_worker::vm::CatalogVm>,
+    truncated: bool,
+    exact: bool,
+    host_id: &str,
+) -> Result<Value, ApiError> {
     let mut vms = rows
         .into_iter()
-        .map(|row| vm(row.into_dashboard().ok_or(ApiError::UNAVAILABLE)?, &host_id))
+        .map(|row| vm(row.into_dashboard().ok_or(ApiError::UNAVAILABLE)?, host_id))
         .collect::<Result<Vec<_>, _>>()?;
-    if target.is_some() {
-        json_response(vms.pop().ok_or(ApiError::NOT_FOUND)?)
+    if exact {
+        let mut vm = vms.pop().ok_or(ApiError::NOT_FOUND)?;
+        vm["truncated"] = json!(truncated);
+        Ok(vm)
     } else {
-        json_response(json!({"vms": vms}))
+        Ok(json!({"vms": vms, "truncated": truncated}))
     }
 }
 
@@ -938,5 +957,39 @@ mod tests {
     fn empty_cpu_list_is_not_a_sample() {
         assert_eq!(accepted_cpu_sample(false, 0.0), None);
         assert_eq!(accepted_cpu_sample(true, 12.5), Some(12.5));
+    }
+
+    /// Review note (PR 5): the worker's `truncated` bit reaches the HTTP
+    /// body on the collection and on an exact VM, never dropped.
+    #[test]
+    fn owner_vm_pages_carry_the_worker_truncation_bit() {
+        let row = |id: &str| {
+            serde_json::from_value::<crate::service::owner_worker::vm::CatalogVm>(json!({
+                "id": id, "template": "0f".repeat(16), "guest": "ubuntu_x86_64",
+                "state": "running", "expires_at_ms": 1_700_000_000_000_i64, "cpus": 2,
+                "memory": 2_147_483_648_u64, "disk": 42, "snapshots": []
+            }))
+            .unwrap()
+        };
+        let host = "ab".repeat(16);
+        for truncated in [false, true] {
+            let page = owner_vm_body(vec![row(&"01".repeat(16))], truncated, false, &host)
+                .unwrap_or_else(|_| panic!("collection"));
+            assert_eq!(page["truncated"], truncated);
+            assert_eq!(page["vms"].as_array().unwrap().len(), 1);
+            assert_eq!(page["vms"][0]["id"], "01".repeat(16));
+            let exact = owner_vm_body(vec![row(&"02".repeat(16))], truncated, true, &host)
+                .unwrap_or_else(|_| panic!("exact"));
+            assert_eq!(exact["truncated"], truncated);
+            assert_eq!(exact["id"], "02".repeat(16));
+        }
+        assert!(
+            owner_vm_body(Vec::new(), false, true, &host).is_err(),
+            "no exact row"
+        );
+        assert_eq!(
+            owner_vm_body(Vec::new(), true, false, &host).unwrap_or_else(|_| panic!("empty")),
+            json!({"vms": [], "truncated": true})
+        );
     }
 }

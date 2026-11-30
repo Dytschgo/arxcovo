@@ -482,7 +482,8 @@ async fn run_static(
         Err(_) => {
             origin.retired.retire();
             return boot
-                .stop(async |_| {
+                .stop(async |disposition| {
+                    note_forced(supervisor, None, disposition);
                     controller
                         .finish(worker, Completion::CleanupUnconfirmed)
                         .map(|_| ())
@@ -528,9 +529,26 @@ async fn run_static(
         } else {
             StopDisposition::ChargedQuarantine
         };
+        note_forced(supervisor, stop.as_ref(), disposition);
         settle_static_stop(controller, vm, stop.as_ref(), disposition)
     })
     .await
+}
+
+/// ADR 0086 PR 5: a stop the supervisor's shutdown requested (no explicit
+/// stop operation) that ended without a clean guest shutdown and release is a
+/// forced VM teardown, which the worker drain reports instead of a clean one.
+fn note_forced(
+    supervisor: &Supervisor,
+    stop: Option<&PendingOperation>,
+    disposition: StopDisposition,
+) {
+    if stop.is_none()
+        && supervisor.cancel.is_cancelled()
+        && disposition != StopDisposition::CleanRelease
+    {
+        supervisor.note_forced_release();
+    }
 }
 
 fn settle_static_stop(

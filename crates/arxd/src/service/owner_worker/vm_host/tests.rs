@@ -125,8 +125,12 @@ async fn the_worker_vm_host_serves_owner_tools_and_keeps_the_static_vm_fence() {
     // The dashboard view lists TEST VMs only, from the read-only catalog.
     let (rows, truncated) = host.catalog(None).unwrap();
     assert!(rows.is_empty() && !truncated);
-    // Drain fences VM admission: later calls refuse.
-    host.clone().drain(Duration::from_secs(2)).await;
+    // Drain fences VM admission: later calls refuse. With no live run, the
+    // real stages settle and recovery confirms custody: a clean teardown.
+    assert_eq!(
+        host.clone().drain(Duration::from_secs(4)).await,
+        Teardown::Clean
+    );
     let (ok, value) = call(&host, "fixture", "vm_catalog", &json!({}));
     assert!(!ok && value["reason"] == "shutdown", "{value}");
     drop(host);
@@ -189,4 +193,246 @@ fn only_an_owner_private_vm_profile_opens() {
     assert!(VmHost::open(&inventory.config).is_err());
     // A missing file refuses.
     assert!(VmHost::open(&inventory.state.join("absent.json")).is_err());
+}
+
+/// A running-VM fixture behind the drain stages. Each live run models the
+/// production static run's shutdown path: on the fence it retires its local
+/// ingress, requests a QMP powerdown and waits for the guest within its
+/// powerdown bound; a guest that stops releases its process and media
+/// cleanly, and one that ignores the powerdown is ended by Job termination,
+/// which leaves its media retained for recovery and marks the release forced.
+mod running {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Guest {
+        /// Shuts down this long after the powerdown request.
+        Stops(Duration),
+        /// Ignores the powerdown; Job termination follows its bound.
+        Ignores,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Runs {
+        pub(super) events: Mutex<Vec<String>>,
+        pub(super) media_released: Mutex<Vec<&'static str>>,
+        pub(super) media_retained: Mutex<Vec<&'static str>>,
+        forced: AtomicBool,
+        stop: Shutdown,
+        tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+        pub(super) recovery_fails: AtomicBool,
+    }
+
+    impl Runs {
+        fn event(&self, event: impl Into<String>) {
+            self.events.lock().unwrap().push(event.into());
+        }
+        pub(super) fn position(&self, event: &str) -> usize {
+            let events = self.events.lock().unwrap();
+            events
+                .iter()
+                .position(|e| e == event)
+                .unwrap_or_else(|| panic!("{event} missing from {events:?}"))
+        }
+        pub(super) fn saw(&self, event: &str) -> bool {
+            self.events.lock().unwrap().iter().any(|e| e == event)
+        }
+
+        /// Boot one live run whose powerdown bound is `powerdown`.
+        pub(super) fn boot(self: &Arc<Self>, vm: &'static str, guest: Guest, powerdown: Duration) {
+            let runs = self.clone();
+            let task = tokio::spawn(async move {
+                runs.stop.cancelled().await;
+                runs.event(format!("{vm}:ingress_retired"));
+                runs.event(format!("{vm}:powerdown"));
+                let stopped = match guest {
+                    Guest::Stops(after) if after <= powerdown => {
+                        tokio::time::sleep(after).await;
+                        true
+                    }
+                    _ => {
+                        tokio::time::sleep(powerdown).await;
+                        false
+                    }
+                };
+                if stopped {
+                    runs.event(format!("{vm}:released"));
+                    runs.media_released.lock().unwrap().push(vm);
+                } else {
+                    runs.event(format!("{vm}:job_terminated"));
+                    runs.media_retained.lock().unwrap().push(vm);
+                    runs.forced.store(true, Ordering::SeqCst);
+                }
+            });
+            self.tasks.lock().unwrap().push(task);
+        }
+    }
+
+    impl Stages for Runs {
+        fn fence_runs(&self) {
+            self.event("fence");
+            self.stop.cancel();
+        }
+        async fn close_admission(self: Arc<Self>, _: Duration) -> anyhow::Result<()> {
+            self.event("close");
+            Ok(())
+        }
+        async fn join_runs(self: Arc<Self>, bound: Duration) -> anyhow::Result<Drained> {
+            let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+            tokio::time::timeout(bound, async {
+                for task in tasks {
+                    task.await?;
+                }
+                Ok::<_, tokio::task::JoinError>(())
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("run stop unconfirmed"))??;
+            self.event("joined");
+            Ok(Drained::Clean)
+        }
+        async fn recover_custody(self: Arc<Self>, _: Duration) -> anyhow::Result<()> {
+            self.event("recover");
+            anyhow::ensure!(
+                !self.recovery_fails.load(Ordering::SeqCst),
+                "recovery failed"
+            );
+            Ok(())
+        }
+        fn forced_release(&self) -> bool {
+            self.forced.load(Ordering::SeqCst)
+        }
+    }
+}
+
+use running::{Guest, Runs};
+
+fn reaper(runs: &Arc<Runs>) -> (Shutdown, tokio::task::JoinHandle<()>) {
+    let stop = Shutdown::default();
+    let watched = stop.clone();
+    let runs = runs.clone();
+    let task = tokio::spawn(async move {
+        watched.cancelled().await;
+        runs.events.lock().unwrap().push("reaper_joined".into());
+    });
+    (stop, task)
+}
+
+const POWERDOWN: Duration = Duration::from_secs(30);
+
+#[tokio::test]
+async fn a_clean_checked_stop_of_every_live_run_is_a_clean_teardown() {
+    let runs = Arc::new(Runs::default());
+    runs.boot("web", Guest::Stops(Duration::from_millis(20)), POWERDOWN);
+    runs.boot(
+        "compose",
+        Guest::Stops(Duration::from_millis(60)),
+        POWERDOWN,
+    );
+    let cleared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let marked = cleared.clone();
+    let teardown = teardown(
+        runs.clone(),
+        Some(reaper(&runs)),
+        Duration::from_secs(4),
+        move || marked.store(true, std::sync::atomic::Ordering::SeqCst),
+    )
+    .await;
+    assert_eq!(teardown, Teardown::Clean);
+    assert!(cleared.load(std::sync::atomic::Ordering::SeqCst));
+    // Ingress retires before each powerdown; every release is confirmed
+    // before the runs join, and recovery follows quiescence.
+    for vm in ["web", "compose"] {
+        assert!(runs.position("fence") < runs.position(&format!("{vm}:ingress_retired")));
+        assert!(
+            runs.position(&format!("{vm}:ingress_retired"))
+                < runs.position(&format!("{vm}:powerdown"))
+        );
+        assert!(runs.position(&format!("{vm}:released")) < runs.position("joined"));
+    }
+    assert!(runs.position("reaper_joined") < runs.position("close"));
+    assert!(runs.position("joined") < runs.position("recover"));
+    let mut released = runs.media_released.lock().unwrap().clone();
+    released.sort_unstable();
+    assert_eq!(released, ["compose", "web"]);
+    assert!(runs.media_retained.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_guest_that_ignores_powerdown_is_never_a_clean_teardown() {
+    // Its checked stop outlasts the teardown budget: unconfirmed, and its
+    // media is not released (the service's Job close ends the process and
+    // the next launch's startup sweep recovers the retained media).
+    let runs = Arc::new(Runs::default());
+    runs.boot("web", Guest::Stops(Duration::from_millis(10)), POWERDOWN);
+    runs.boot("stuck", Guest::Ignores, POWERDOWN);
+    let teardown_result = teardown(runs.clone(), None, Duration::from_millis(300), || {}).await;
+    assert_eq!(teardown_result, Teardown::Unconfirmed);
+    assert!(runs.saw("stuck:powerdown"));
+    assert!(
+        !runs.saw("joined") && !runs.saw("recover"),
+        "recovery needs quiescence"
+    );
+    assert_eq!(runs.media_released.lock().unwrap().as_slice(), ["web"]);
+    assert!(
+        runs.media_retained.lock().unwrap().is_empty(),
+        "never released"
+    );
+
+    // Within the budget, the run's own bound ends the guest by Job
+    // termination: every stage settles, the teardown is forced and the
+    // media is retained for recovery rather than released.
+    let runs = Arc::new(Runs::default());
+    runs.boot("stuck", Guest::Ignores, Duration::from_millis(50));
+    let teardown_result = teardown(runs.clone(), None, Duration::from_secs(4), || {}).await;
+    assert_eq!(teardown_result, Teardown::Forced);
+    assert!(runs.position("stuck:job_terminated") < runs.position("joined"));
+    assert_eq!(runs.media_retained.lock().unwrap().as_slice(), ["stuck"]);
+    assert!(runs.media_released.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reaper_join_errors_and_recovery_failures_are_unconfirmed() {
+    // A panicked reaper is a join error, never joined.
+    let runs = Arc::new(Runs::default());
+    runs.boot("web", Guest::Stops(Duration::from_millis(10)), POWERDOWN);
+    let panicked = tokio::spawn(async { panic!("reaper failed") });
+    let result = teardown(
+        runs.clone(),
+        Some((Shutdown::default(), panicked)),
+        Duration::from_secs(4),
+        || {},
+    )
+    .await;
+    assert_eq!(result, Teardown::Unconfirmed);
+    assert!(!runs.saw("close") && !runs.saw("recover"));
+
+    // A reaper that never stops times out: unconfirmed, no recovery.
+    let runs = Arc::new(Runs::default());
+    let hung = tokio::spawn(std::future::pending::<()>());
+    let result = teardown(
+        runs.clone(),
+        Some((Shutdown::default(), hung)),
+        Duration::from_millis(200),
+        || {},
+    )
+    .await;
+    assert_eq!(result, Teardown::Unconfirmed);
+    assert!(!runs.saw("recover"));
+
+    // Every run stopped cleanly but recovery failed: unconfirmed.
+    let runs = Arc::new(Runs::default());
+    runs.boot("web", Guest::Stops(Duration::from_millis(10)), POWERDOWN);
+    runs.recovery_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = teardown(
+        runs.clone(),
+        Some(reaper(&runs)),
+        Duration::from_secs(4),
+        || {},
+    )
+    .await;
+    assert_eq!(result, Teardown::Unconfirmed);
+    assert!(runs.saw("recover"));
+    assert_eq!(runs.media_released.lock().unwrap().as_slice(), ["web"]);
 }

@@ -6,8 +6,8 @@ use super::execution::{began, command, setup};
 use super::vm::vm_settings;
 use super::*;
 use crate::{
-    service::owner_worker::surface::{Failure, OwnerExecution},
-    store::Activity,
+    service::owner_worker::surface::{Called, Failure, OwnerExecution, StartHold},
+    store::{Activity, Outcome},
 };
 
 const PRINCIPAL: &str = "fixture-agent";
@@ -50,8 +50,7 @@ fn bench(supervisor: &Supervisor) -> Bench {
         owner,
     }
 }
-type Called = Result<(i64, Result<serde_json::Value, Failure>), crate::store::Reason>;
-fn spawn_call(bench: &Bench) -> tokio::task::JoinHandle<Called> {
+fn spawn_call(bench: &Bench) -> tokio::task::JoinHandle<Result<Called, crate::store::Reason>> {
     let (owner, activity) = (bench.owner.clone(), bench.activity.clone());
     tokio::spawn(async move {
         owner
@@ -76,21 +75,32 @@ async fn dispatched_then_revoked_commands_are_audited_failed_never_refused() {
             "exit" => fake.children.lock().unwrap()[0].store(false, Ordering::SeqCst),
             _ => fake.token_mut(2, |facts| facts.authentication += 1),
         }
-        let (id, result) = tokio::time::timeout(Duration::from_secs(2), call)
+        let Called {
+            id,
+            outcome,
+            result,
+        } = tokio::time::timeout(Duration::from_secs(2), call)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(
-            matches!(result, Err(Failure::Worker(r)) if r == reason),
-            "{trigger}"
-        );
+        let Err(failure @ Failure::Worker(refusal)) = result else {
+            panic!("{trigger}: expected a worker refusal");
+        };
+        assert_eq!(refusal, reason, "{trigger}");
         // The command may have run: failed, with the stop reason.
         assert_eq!(
             row(bench.dir.path(), id),
             expect("failed", Some("unavailable"), Some("failed")),
             "{trigger}"
         );
+        // The MCP caller sees the durable row's outcome, never `refused`.
+        assert_eq!(outcome, Outcome::Failed, "{trigger}");
+        let error = crate::mcp::owner_execution_error(id, outcome, &failure);
+        let data = error.data.unwrap();
+        assert_eq!(data["outcome"], "failed", "{trigger}");
+        assert_eq!(data["activity_id"], id, "{trigger}");
+        assert_eq!(data["execution_reason"], reason.as_str(), "{trigger}");
         assert_eq!(supervisor.drain(Duration::from_secs(1)).await, Drain::Clean);
     }
 }
@@ -133,15 +143,24 @@ async fn undispatched_refusals_stay_refused_and_success_commits_before_release()
     // Disarmed: nothing is dispatched, so the row is refused.
     let (_, disarmed, _) = setup(false).await;
     let bench_disarmed = bench(&disarmed);
-    let (id, result) = spawn_call(&bench_disarmed).await.unwrap().unwrap();
-    assert!(matches!(
+    let Called {
+        id,
+        outcome,
         result,
-        Err(Failure::Worker(Refusal::DispatchUnverified))
-    ));
+    } = spawn_call(&bench_disarmed).await.unwrap().unwrap();
+    let Err(failure @ Failure::Worker(Refusal::DispatchUnverified)) = result else {
+        panic!("expected the disarmed refusal");
+    };
     assert_eq!(
         row(bench_disarmed.dir.path(), id),
         expect("refused", Some("unavailable"), None)
     );
+    // Never dispatched: the caller and the row agree on `refused`.
+    assert_eq!(outcome, Outcome::Refused);
+    let data = crate::mcp::owner_execution_error(id, outcome, &failure)
+        .data
+        .unwrap();
+    assert_eq!(data["outcome"], "refused");
     assert_eq!(disarmed.drain(Duration::from_secs(1)).await, Drain::Clean);
 
     // Armed and answered: the released result follows its committed row.
@@ -150,11 +169,70 @@ async fn undispatched_refusals_stay_refused_and_success_commits_before_release()
     let call = spawn_call(&bench);
     began(&fake).await;
     fake.exchange.permit.notify_one();
-    let (id, result) = call.await.unwrap().unwrap();
+    let Called {
+        id,
+        outcome,
+        result,
+    } = call.await.unwrap().unwrap();
     assert_eq!(result.unwrap()["stdout"], "owner output");
+    assert_eq!(outcome, Outcome::Succeeded);
     assert_eq!(
         row(bench.dir.path(), id),
         expect("succeeded", None, Some("exited"))
     );
+    assert_eq!(supervisor.drain(Duration::from_secs(1)).await, Drain::Clean);
+}
+
+fn last_row(dir: &std::path::Path) -> Option<i64> {
+    let db = rusqlite::Connection::open(dir.join("activity.sqlite3")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.query_row(
+        "SELECT max(id) FROM activity WHERE tool='run_command'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Review finding (PR 5): the MCP cancel arm drops the caller's future while
+/// the start insert is still running. The insert, the refusal and the
+/// terminal commit stay with one owner task; nothing is sent, and drain waits
+/// for that audit writer.
+#[tokio::test]
+async fn a_cancel_during_the_start_insert_terminalizes_the_row_before_drain_returns() {
+    let (fake, supervisor, _) = setup(true).await;
+    let bench = bench(&supervisor);
+    let (entered, inserting) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    bench.owner.hold_next_start(StartHold {
+        entered,
+        release: released,
+    });
+    let call = spawn_call(&bench);
+    inserting.await.unwrap();
+    // The caller stops waiting during the insert: its future is dropped.
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert_eq!(last_row(bench.dir.path()), None, "insert still held");
+    let owner = bench.owner.clone();
+    let mut drain = tokio::spawn(async move { owner.drain().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !drain.is_finished(),
+        "drain waits for the audit writer that owns the admission"
+    );
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), &mut drain)
+        .await
+        .expect("drain completes once the audit writer finishes")
+        .unwrap();
+    // Drain returned only after the terminal commit: refused (never sent),
+    // with the cancellation's shutdown reason; never left `started`.
+    let id = last_row(bench.dir.path()).expect("the insert committed");
+    assert_eq!(
+        row(bench.dir.path(), id),
+        expect("refused", Some("shutdown"), None)
+    );
+    assert_eq!(fake.exchange.received.load(Ordering::SeqCst), 0, "no frame");
     assert_eq!(supervisor.drain(Duration::from_secs(1)).await, Drain::Clean);
 }

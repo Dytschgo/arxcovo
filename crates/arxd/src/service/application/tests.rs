@@ -1189,6 +1189,55 @@ async fn owner_worker_unconfirmed_release_fails_the_drain_and_stop_audit() {
     assert_eq!(outcome, "failed");
 }
 
+/// ADR 0086 PR 5: a worker that reports its VM teardown forced or
+/// unconfirmed fails the drain, the exit code and the stop audit even though
+/// its own exit is confirmed: a normal stop that may have cut a running guest
+/// is never audited clean.
+#[tokio::test]
+async fn owner_worker_vm_teardown_not_clean_fails_the_drain_and_stop_audit() {
+    use crate::service::owner_worker::{tests::execution::ShutdownReply, vm::Teardown};
+    for teardown in [Teardown::Forced, Teardown::Unconfirmed] {
+        let dir = private_temp();
+        let mut hooks = injected(dir.path(), None);
+        let fake = crate::service::owner_worker::tests::Fake::owner_in(2);
+        fake.answer_shutdown(ShutdownReply::Report(teardown));
+        hooks.owner = Some(fake.clone());
+        let events = hooks.events.clone();
+        let mut app = ServiceApplication::new(hooks);
+        let request = Shutdown::default();
+        let stop = request.clone();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let mut reporter = Ordered {
+            events,
+            ready: ready.clone(),
+        };
+        let worker = fake.clone();
+        let client = async move {
+            ready.notified().await;
+            while worker.alive() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            stop.cancel();
+        };
+        let (code, ()) = tokio::time::timeout(std::time::Duration::from_mins(1), async {
+            tokio::join!(Host::run(&mut app, request, &mut reporter), client)
+        })
+        .await
+        .unwrap();
+        assert_eq!(code, ExitCode::Store, "{teardown:?}: never a clean stop");
+        assert_eq!(fake.alive(), 0, "{teardown:?}: the worker's Job closed");
+        let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
+        let outcome: String = db
+            .query_row(
+                "SELECT outcome FROM activity WHERE tool='service_stop'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, "failed", "{teardown:?}");
+    }
+}
+
 /// ADR 0086 PR 3: a launch that fails after the worker process was created
 /// (outside its Job, or not resumable) stops cleanly only once that process's
 /// exit is confirmed; otherwise the exit code and the stop audit fail.

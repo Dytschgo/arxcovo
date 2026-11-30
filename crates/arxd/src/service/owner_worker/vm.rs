@@ -26,6 +26,28 @@ const MAX_DEPTH: usize = 16;
 const TOOL_DEADLINE_S: u64 = 180;
 const CATALOG_DEADLINE_S: u64 = 30;
 
+/// How the worker's VM teardown ended, reported in its shutdown reply.
+/// Ordered by severity: a combined outcome is the worst of its parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Teardown {
+    /// Admission and ingress retired, every live run's checked stop shut
+    /// its guest down and released its process and media, every stage
+    /// joined and recovery confirmed custody, all within the budget.
+    Clean,
+    /// Every stage finished, but a live run's checked stop needed force:
+    /// its guest ignored or outlasted the powerdown, so the run's Job was
+    /// terminated. In-flight guest writes may be lost; media custody follows
+    /// the run's stop disposition and recovery and is never reported clean.
+    Forced,
+    /// A stage timed out or failed: the reaper did not join, the close
+    /// barrier or a worker or stop did not finish, the publication did not
+    /// settle, or recovery failed. VM release is unconfirmed; the service's
+    /// Job termination ends any remaining process and the next launch's
+    /// startup sweep reconciles retained media.
+    Unconfirmed,
+}
+
 /// One VM request. `Tool` carries the authenticated MCP principal, a name
 /// from [`forwarded`] and its JSON arguments; the worker's VM inventory
 /// applies its own strict argument schema. `Catalog` is the dashboard's
@@ -319,11 +341,12 @@ pub(crate) trait VmBackend: Send + Sync + 'static {
     fn start(self: std::sync::Arc<Self>) {}
     /// The read-only dashboard catalog, bounded to [`CATALOG_VMS`] rows.
     fn catalog(&self, vm: Option<[u8; 16]>) -> anyhow::Result<(Vec<CatalogVm>, bool)>;
-    /// Fence admission, then drain VM work within `bound`.
+    /// Retire admission and ingress, request a checked stop of every live
+    /// run and confirm VM process and media release, all within `budget`.
     fn drain(
         self: std::sync::Arc<Self>,
-        bound: std::time::Duration,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+        budget: std::time::Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Teardown> + Send>>;
 }
 
 /// Opens the backend for the launch's bound VM config, off the runtime.

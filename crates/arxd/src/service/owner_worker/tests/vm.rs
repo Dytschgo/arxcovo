@@ -220,7 +220,19 @@ async fn every_revocation_trigger_refuses_in_flight_vm_work_and_discards_late_re
         // The request was on the pipe: the caller learns it was dispatched.
         assert_eq!(refused(result), (reason, true), "{trigger}");
         assert_eq!(lease.check(), Err(reason), "{trigger}");
-        assert_eq!(supervisor.drain(Duration::from_secs(1)).await, Drain::Clean);
+        // A runtime loss ended the launch by Job termination before any
+        // stop. A stop or abort that cut the in-flight VM request without
+        // the shutdown handshake can never be a clean drain.
+        let expected = if matches!(trigger, "stop_restart" | "abort") {
+            Drain::VmUnconfirmed
+        } else {
+            Drain::Clean
+        };
+        assert_eq!(
+            supervisor.drain(Duration::from_secs(1)).await,
+            expected,
+            "{trigger}"
+        );
         assert_eq!(fake.alive(), 0, "{trigger}");
         // A new launch has a new lease; the old one stays revoked and the
         // new worker receives nothing queued from the old generation.
@@ -464,4 +476,67 @@ fn the_service_surfaces_never_reach_vm_state_or_dpapi() {
     }
     let host = include_str!("../vm_host.rs");
     assert!(host.contains("ForegroundConfig::load") && host.contains("Supervisor::open"));
+}
+
+/// Review finding (PR 5): the service never treats a stop as clean while the
+/// worker may host VMs and has not confirmed a clean teardown. A forced or
+/// unconfirmed report, or no reply at all after VM work (an abrupt loss), is
+/// `VmUnconfirmed`; the Job still releases the worker either way.
+#[tokio::test]
+async fn hosted_vm_teardown_must_be_reported_clean_for_a_clean_drain() {
+    use super::super::vm::Teardown;
+    use super::execution::ShutdownReply;
+    for (reply, expected) in [
+        (ShutdownReply::Clean, Drain::Clean),
+        (
+            ShutdownReply::Report(Teardown::Forced),
+            Drain::VmUnconfirmed,
+        ),
+        (
+            ShutdownReply::Report(Teardown::Unconfirmed),
+            Drain::VmUnconfirmed,
+        ),
+        // Abrupt loss: no answer. The Job termination fallback releases it.
+        (ShutdownReply::Silent, Drain::VmUnconfirmed),
+    ] {
+        let (fake, supervisor, _) = setup(true).await;
+        *fake.exchange.shutdown.lock().unwrap() = reply;
+        let owner = surface(&supervisor);
+        *fake.exchange.vm_reply.lock().unwrap() = Some(catalog_reply(&[]));
+        let request = spawn_vm(&owner, catalog(None));
+        began(&fake).await;
+        fake.exchange.permit.notify_one();
+        assert!(request.await.unwrap().is_ok(), "{reply:?}");
+        assert_eq!(
+            supervisor.drain(Duration::from_secs(2)).await,
+            expected,
+            "{reply:?}"
+        );
+        assert_eq!(fake.alive(), 0, "{reply:?}: the Job released the worker");
+    }
+}
+
+/// An execution-only launch hosts no VM: PR 3's semantics stand, and only a
+/// teardown the worker itself reports forced or unconfirmed fails the drain.
+#[tokio::test]
+async fn a_launch_without_vm_work_keeps_the_confirmed_release_semantics() {
+    use super::super::vm::Teardown;
+    use super::execution::ShutdownReply;
+    for (reply, expected) in [
+        (ShutdownReply::Silent, Drain::Clean),
+        (
+            ShutdownReply::Report(Teardown::Forced),
+            Drain::VmUnconfirmed,
+        ),
+    ] {
+        let (fake, supervisor, _) = setup(true).await;
+        *fake.exchange.shutdown.lock().unwrap() = reply;
+        assert_eq!(
+            supervisor.drain(Duration::from_secs(2)).await,
+            expected,
+            "{reply:?}"
+        );
+        assert_eq!(fake.alive(), 0, "{reply:?}");
+        assert_eq!(fake.exchange.received.load(Ordering::SeqCst), 0);
+    }
 }

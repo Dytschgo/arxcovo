@@ -14,7 +14,7 @@ use std::{
 use tokio::io::{DuplexStream, ReadBuf};
 
 mod audit;
-mod execution;
+pub(crate) mod execution;
 mod vm;
 mod worker_vm;
 
@@ -213,6 +213,12 @@ impl Fake {
             .iter()
             .filter(|c| c.load(Ordering::SeqCst))
             .count()
+    }
+    /// The worker answers shutdown as scripted, serving as the scripted
+    /// execution peer (ADR 0086 PR 5).
+    pub(crate) fn answer_shutdown(&self, reply: execution::ShutdownReply) {
+        *self.peer.lock().unwrap() = Peer::Executing;
+        *self.exchange.shutdown.lock().unwrap() = reply;
     }
     fn token_mut(&self, session: u32, edit: impl FnOnce(&mut TokenFacts)) {
         edit(self.tokens.lock().unwrap().get_mut(&session).unwrap());
@@ -560,7 +566,11 @@ async fn verified_worker_answers_ping_and_drains_on_shutdown() {
     broker.ping(&mut worker, 1).await.unwrap();
     broker.ping(&mut worker, 2).await.unwrap();
     assert_eq!(fake.alive(), 1);
-    assert!(broker.shutdown(worker).await, "shutdown acknowledged");
+    assert_eq!(
+        broker.shutdown(worker).await,
+        Some(super::vm::Teardown::Clean),
+        "shutdown acknowledged: no VM hosted"
+    );
     assert_eq!(fake.alive(), 0, "the Job is closed after shutdown");
     let result = fake.worker_results.lock().unwrap().pop().unwrap();
     assert_eq!(result.await.unwrap(), Ok(()), "the worker exited cleanly");
