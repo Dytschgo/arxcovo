@@ -14,7 +14,7 @@
 - **RAM waiver:**
   - #479 (`bc0ee1f5`, PowerShell launch gate);
   - #481 (`f4e71cde`, native TEST qualifier);
-  - #485 (`8168569f`, Docker qualifier and the 7-day validity window).
+  - #485 (`8168569f`, Docker qualifier and a validity window of at most 7 days).
   - The waiver has a 16 GiB free-RAM floor and is hash-pinned in the layout. It needs at least 10 GiB of free commit.
 - **Docs:** #476 (`1f35ab93`, batch 5) and #480 (`537684a4`, ADR 0088: agent sudo on the homelab through one-use secret cards).
 - **Lane B:** #486 (`dbd829ea`). It pauses the clock in the I1 cancel-rendezvous test, which fixed a test-only main flake.
@@ -29,7 +29,7 @@
     - #488: the ADR 0087 amendment and runbooks;
     - #490: the native qualifier, binding and foreground readback;
     - #489: the observer adapters, PC/Mac import, the v3 receipt and the rehearsal.
-  - **Draft review state.** The independent Opus review passed #488 and #490 (`712edb22`); a delta review of their follow-up push is in progress. #489 failed its first review (`6495a6d0`) and is in re-review after fix round 2 of 3. #490's native verifier accepts #489's signed rehearsal report.
+  - **Draft review state.** The independent Opus review passed #488 and #490 (`712edb22`); a delta review of their follow-up push is in progress. #489 failed its first review (`6495a6d0`) and its round-2 re-review (`b7970ea8`: Windows key-directory custody, truncating capture writes, a hosted Linux test-helper mode). Its builder is on the final fix, attempt 3 of 3. #490's native verifier accepts #489's signed rehearsal report.
 - **Calm Life workload (PR 4b, #487): parked.**
   - **First builder (Opus):** used all 3 attempts. The final review failed (`c843c25e`).
   - **Second builder (Sol, scoped by oversight):** closed the epoch history scoped to `calm-life`, the PR 4b reservation with its add-only re-import, and the fixed-header tar numeric fields. The NUL-terminated octal gap was ruled P3 because it fails closed (review `69186ad6`).
@@ -51,8 +51,8 @@
 - [x] WHPX enabled, Ethernet uplink up, C: free space.
 
 **Process.**
-- **Merging during macOS outages.** Main was red only because hosted macOS jobs were cancelled ("not acquired by Runner … capacity constraints macOS arm64"). #484 merged anyway, because its head already contained main and passed every job, macOS UI included. The next main run was fully green.
-- **Builder tallies.** #487 first builder (Opus): 3 of 3 used. #487 second builder (Sol): 2 of 3 used. #489 builder (Opus): 2 of 3 used. The #488/#490 builder (Sol) has no counted failures.
+- **Merging during macOS outages.** Main was red only because hosted macOS jobs were cancelled ("not acquired by Runner … capacity constraints macOS arm64"). #484 merged anyway, because its head already contained main and passed all required checks and every Rust and UI job, macOS UI included (only the advisory `ci-time-budget` was red). The next main run, `46517748642` on `368bf122`, was fully green.
+- **Builder tallies.** #487 first builder (Opus): 3 of 3 used. #487 second builder (Sol): 2 of 3 used. #489 builder (Opus): on its final attempt, 3 of 3. The #488/#490 builder (Sol) has no counted failures.
 
 ## Ratchet batch 5 (2026-11-30, coordinator Claude Opus 5.5 / high)
 
