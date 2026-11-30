@@ -71,7 +71,11 @@ impl Shutdown {
         self.0.send_replace(true);
     }
     pub fn is_cancelled(&self) -> bool {
-        *self.0.borrow()
+        *self.cancel_state()
+    }
+    /// Keep cancellation stable through a synchronous dispatch decision.
+    pub(crate) fn cancel_state(&self) -> watch::Ref<'_, bool> {
+        self.0.borrow()
     }
     /// A receiver for listeners that take a `watch` stop signal.
     pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {

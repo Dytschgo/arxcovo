@@ -32,6 +32,8 @@ pub(crate) enum ShutdownReply {
     /// An uncorrelated `Pong` (no heartbeat outstanding), then a clean
     /// `shutdown_ok`: a ping reply is never the shutdown reply.
     StrayPongFirst,
+    MissingPong,
+    AckBeforePong,
 }
 
 #[derive(Default)]
@@ -60,13 +62,27 @@ impl PeerControl {
         if self.hold_pong.swap(false, Ordering::SeqCst) {
             self.pinged.notify_one();
             self.pong_permit.notified().await;
+            let reply = *self.shutdown.lock().unwrap();
+            match reply {
+                ShutdownReply::MissingPong => return Ok(()),
+                ShutdownReply::AckBeforePong => {
+                    let ack = ToService::ShutdownOk {
+                        vm: super::super::vm::Teardown::Clean,
+                    };
+                    let mut frames = encode_frame(&ack, MAX_FRAME)?;
+                    frames.extend(encode_frame(&ToService::Pong { seq }, MAX_FRAME)?);
+                    return pipe.write_all(&frames).await;
+                }
+                _ => {}
+            }
         }
         write_frame(pipe, &ToService::Pong { seq }).await
     }
     async fn answer_shutdown(&self, pipe: &mut DuplexStream) -> io::Result<()> {
         let reply = *self.shutdown.lock().unwrap();
         let vm = match reply {
-            ShutdownReply::Clean => super::super::vm::Teardown::Clean,
+            ShutdownReply::Clean | ShutdownReply::MissingPong => super::super::vm::Teardown::Clean,
+            ShutdownReply::AckBeforePong => return Ok(()),
             ShutdownReply::Report(teardown) => teardown,
             ShutdownReply::StrayPongFirst => {
                 write_frame(pipe, &ToService::Pong { seq: u64::MAX }).await?;

@@ -274,6 +274,52 @@ pub enum StopDisposition {
     ChargedQuarantine,
 }
 
+/// Records a checked release when its owning worker leaves. Host custody
+/// recovered later cannot erase a forced or unproven guest shutdown.
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+pub(crate) struct DrainRelease<'a> {
+    stop: &'a crate::service::Shutdown,
+    forced: &'a std::sync::atomic::AtomicBool,
+    pending: std::cell::Cell<bool>,
+    dirty: std::cell::Cell<bool>,
+}
+
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+impl<'a> DrainRelease<'a> {
+    pub(crate) fn new(
+        stop: &'a crate::service::Shutdown,
+        forced: &'a std::sync::atomic::AtomicBool,
+    ) -> Self {
+        Self {
+            stop,
+            forced,
+            pending: std::cell::Cell::default(),
+            dirty: std::cell::Cell::default(),
+        }
+    }
+
+    /// Until the worker supplies a disposition, release is unproven.
+    pub(crate) fn launched(&self) {
+        self.pending.set(true);
+    }
+
+    pub(crate) fn checked(&self, disposition: StopDisposition) {
+        self.pending.set(false);
+        if disposition != StopDisposition::CleanRelease {
+            self.dirty.set(true);
+        }
+    }
+}
+
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+impl Drop for DrainRelease<'_> {
+    fn drop(&mut self) {
+        if (self.pending.get() || self.dirty.get()) && self.stop.is_cancelled() {
+            self.forced.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InstallerRecipe {
     Ubuntu,

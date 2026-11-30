@@ -377,22 +377,15 @@ impl ServerHandler for Inventory {
                     .filter(crate::development::Request::validate)
                     .map(Operation::Run)
             };
-            // A request already cancelled never reaches admission: no row,
-            // no frame. The call also samples the context itself before
-            // admission and before submission, and the select below polls
-            // cancellation first; dropping `work` later still cancels the
-            // request while its owner task commits the audit row (ADR 0086
-            // PR 5).
             if context.ct.is_cancelled() {
                 return Err(ErrorData::internal_error("cancelled", None));
             }
-            let request_ct = context.ct.clone();
             let work = owner.call(
                 self.activity.clone(),
                 &principal.0,
                 label,
                 operation,
-                move || request_ct.is_cancelled(),
+                context.ct.clone(),
             );
             let called = tokio::select! {
                 biased;

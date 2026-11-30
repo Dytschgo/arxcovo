@@ -248,6 +248,11 @@ async fn write_bounded<T: Serialize>(
     value: &T,
     max: usize,
 ) -> io::Result<()> {
+    io.write_all(&encode_frame(value, max)?).await?;
+    io.flush().await
+}
+
+fn encode_frame<T: Serialize>(value: &T, max: usize) -> io::Result<Vec<u8>> {
     let body = serde_json::to_vec(value)?;
     if body.is_empty() || body.len() > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame bounds"));
@@ -255,8 +260,7 @@ async fn write_bounded<T: Serialize>(
     let length = u32::try_from(body.len()).map_err(io::Error::other)?;
     let mut frame = length.to_le_bytes().to_vec();
     frame.extend_from_slice(&body);
-    io.write_all(&frame).await?;
-    io.flush().await
+    Ok(frame)
 }
 pub(crate) async fn read_frame<T: DeserializeOwned>(
     io: &mut (impl AsyncRead + Unpin),
@@ -956,21 +960,18 @@ impl<P: Platform> Broker<P> {
     ) -> Option<vm::Teardown> {
         let exchange = async {
             write_frame(&mut worker.pipe, &ToWorker::Shutdown).await?;
-            let mut outstanding = outstanding;
-            loop {
-                match read_frame::<ToService>(&mut worker.pipe).await? {
-                    ToService::ShutdownOk { vm } => return Ok::<_, io::Error>(Some(vm)),
-                    ToService::Pong { seq } if outstanding == Some(seq) => outstanding = None,
-                    _ => return Ok(None),
-                }
-            }
+            read_shutdown_ack(&mut worker.pipe, outstanding).await
         };
         let teardown = tokio::time::timeout(self.timing.shutdown, exchange)
             .await
             .ok()
             .and_then(Result::ok)
             .flatten();
-        drop(worker);
+        // Native release waits for the process. Keep that wait off the
+        // async runtime so the supervisor and Host deadlines can still fire.
+        tokio::task::spawn_blocking(move || drop(worker))
+            .await
+            .ok()?;
         teardown
     }
 
@@ -1063,14 +1064,15 @@ impl<P: Platform> Broker<P> {
             cancel,
             dispatched,
         } = call;
-        if matches!(operation, protocol::Operation::Vm(_)) {
-            // From here on the worker may host VMs until it reports a clean
-            // teardown.
-            self.vm.hosted();
-        }
+        let is_vm = matches!(operation, protocol::Operation::Vm(_));
         let result = {
-            let exchange =
-                dispatch::exchange(&mut worker.pipe, seq, settings, operation, &dispatched);
+            let exchange = dispatch::exchange(&mut worker.pipe, seq, settings, operation, || {
+                authority.lease.commit_to_send(&cancel, stop, &dispatched)?;
+                if is_vm {
+                    self.vm.hosted();
+                }
+                Ok(())
+            });
             tokio::pin!(exchange);
             // Sample the session during a long request, not only once the
             // worker replies. Never ping into an execution exchange.
@@ -1092,13 +1094,32 @@ impl<P: Platform> Broker<P> {
                 }
             }
         };
-        let result = result.and_then(|reply| self.check_worker(worker).map(|()| reply));
-        if let Err(reason) = result {
+        let result = result.and_then(|reply| {
+            self.check_worker(worker)?;
+            if cancel.is_cancelled() {
+                return Err(Refusal::Cancelled);
+            }
+            if stop.is_cancelled() {
+                return Err(Refusal::OwnerSessionAbsent);
+            }
+            Ok(reply)
+        });
+        // Before commit the pipe is still aligned. The request can be
+        // refused without losing this launch, and a service stop can still
+        // run the ordered shutdown exchange.
+        let untouched = !dispatched.load(Ordering::SeqCst)
+            && matches!(
+                result,
+                Err(Refusal::Cancelled | Refusal::OwnerSessionAbsent)
+            );
+        let status = result.as_ref().map(|_| ()).map_err(|reason| *reason);
+        if let Err(reason) = status
+            && !untouched
+        {
             authority.revoke(reason);
         }
-        let status = result.as_ref().map(|_| ()).map_err(|reason| *reason);
         let _ = reply.send(result);
-        status
+        if untouched { Ok(()) } else { status }
     }
 
     /// Retry every unconfirmed release until custody is empty (`Some(true)`),
@@ -1195,6 +1216,23 @@ impl<P: Platform> Broker<P> {
             }
         }
         self.publish(WorkerState::Absent(Refusal::OwnerSessionAbsent));
+    }
+}
+
+/// If a heartbeat is outstanding, only its matching Pong advances the
+/// reader to the acknowledgement state. Each state consumes one whole frame.
+async fn read_shutdown_ack(
+    pipe: &mut (impl AsyncRead + Unpin),
+    outstanding: Option<u64>,
+) -> io::Result<Option<vm::Teardown>> {
+    if let Some(seq) = outstanding
+        && !matches!(read_frame(pipe).await?, ToService::Pong { seq: echo } if echo == seq)
+    {
+        return Ok(None);
+    }
+    match read_frame(pipe).await? {
+        ToService::ShutdownOk { vm } => Ok(Some(vm)),
+        _ => Ok(None),
     }
 }
 

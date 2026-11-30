@@ -3,7 +3,7 @@
 use super::*;
 use crate::mcp::vm::tests::{UTC, request};
 use crate::vm::qualification::{FixtureQualification, StartPair};
-use crate::vm::runtime::ScriptAuthority;
+use crate::vm::runtime::{ScriptAuthority, StopDisposition};
 use crate::vm::test_issuer::tests::{config, profile};
 use arx_guest::protocol::ScriptStatus;
 use std::sync::atomic::AtomicI64;
@@ -131,11 +131,11 @@ impl native_run::LiveLaunch for GuestPeer<'_> {
         Ok((ScriptStatus::Exited, Some(0)))
     }
 
-    async fn stop(&mut self) -> Option<()> {
+    async fn stop(&mut self) -> (StopDisposition, Option<()>) {
         while self.source.hold_stop.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        Some(())
+        (StopDisposition::CleanRelease, Some(()))
     }
 }
 

@@ -657,13 +657,10 @@ impl Supervisor {
         self.publisher.seal(&self.cancel);
     }
 
-    /// Record a live run released at shutdown without a clean checked stop.
-    #[cfg_attr(
-        not(all(windows, target_arch = "x86_64")),
-        allow(dead_code, reason = "static runs are native-only")
-    )]
-    pub(crate) fn note_forced_release(&self) {
-        self.forced_release.store(true, Ordering::SeqCst);
+    /// Track every native launch and its checked release until settlement.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn track_release(&self) -> runtime::DrainRelease<'_> {
+        runtime::DrainRelease::new(&self.cancel, &self.forced_release)
     }
 
     /// Whether any live run's shutdown-time checked stop was forced: the

@@ -64,6 +64,7 @@ impl SelectedStatic {
             m4: m4.native_source(),
             dossier,
             cancel: &supervisor.cancel,
+            release: supervisor.track_release(),
         }
         .require_current()
     }
@@ -90,6 +91,7 @@ impl SelectedStatic {
             m4: m4.native_source(),
             dossier,
             cancel: &supervisor.cancel,
+            release: supervisor.track_release(),
         };
         gate.test_workers_open(supervisor)?;
         let Mutation { key, id, work } = request;
@@ -387,6 +389,7 @@ fn installed(supervisor: &Supervisor) -> anyhow::Result<StaticMachine<'_>> {
         m4,
         dossier,
         cancel: &supervisor.cancel,
+        release: supervisor.track_release(),
     })
 }
 
@@ -486,16 +489,21 @@ async fn run_static(
                     let settled = controller
                         .finish(worker, Completion::CleanupUnconfirmed)
                         .map(|_| ());
-                    note_drain_release(supervisor, disposition);
+                    machine.release.checked(disposition);
                     settled
                 })
                 .await;
         }
     };
-    anyhow::ensure!(
-        run.origin.set(origin.clone()).is_ok(),
-        "duplicate static boot"
-    );
+    if run.origin.set(origin.clone()).is_err() {
+        origin.retired.retire();
+        return boot
+            .stop(async |disposition| {
+                machine.release.checked(disposition);
+                anyhow::bail!("duplicate static boot")
+            })
+            .await;
+    }
     let stop = loop {
         tokio::select! {
             biased;
@@ -530,39 +538,22 @@ async fn run_static(
         } else {
             StopDisposition::ChargedQuarantine
         };
-        settle_run(supervisor, controller, vm, stop.as_ref(), disposition)
+        settle_run(&machine.release, controller, vm, stop.as_ref(), disposition)
     })
     .await
 }
 
-/// Settle one static run's release, then record its drain evidence.
+/// Settle one static run's checked release with the drain evidence still owned
+/// by the same worker.
 fn settle_run(
-    supervisor: &Supervisor,
+    release: &crate::vm::runtime::DrainRelease<'_>,
     controller: &Controller,
     vm: Id,
     stop: Option<&PendingOperation>,
     disposition: StopDisposition,
 ) -> anyhow::Result<()> {
-    let settled = settle_static_stop(controller, vm, stop, disposition);
-    note_drain_release(supervisor, disposition);
-    settled
-}
-
-/// ADR 0086 PR 5: the drain evidence of one static run's release. A run
-/// that settles while the supervisor's shutdown is under way overlaps the
-/// worker's drain, whoever asked for its stop: the drain's own fence, or an
-/// explicit stop operation queued or running when the fence came. Unless its
-/// guest shut down and released cleanly it is a forced VM teardown, which
-/// the drain reports instead of a clean one, even though the explicit stop's
-/// own receipt records it and recovery may later confirm custody: neither
-/// proves the guest's in-flight writes completed. It is sampled after the
-/// settlement, so a stop that began before the fence and settles after it
-/// counts, and nothing resets the latch. A run that settled entirely before
-/// the fence is that stop's own evidence, not the drain's.
-fn note_drain_release(supervisor: &Supervisor, disposition: StopDisposition) {
-    if supervisor.cancel.is_cancelled() && disposition != StopDisposition::CleanRelease {
-        supervisor.note_forced_release();
-    }
+    release.checked(disposition);
+    settle_static_stop(controller, vm, stop, disposition)
 }
 
 fn settle_static_stop(

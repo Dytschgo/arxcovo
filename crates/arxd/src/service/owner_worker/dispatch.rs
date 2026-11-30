@@ -6,7 +6,30 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::sync::{oneshot, watch};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{oneshot, watch},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Default)]
+pub(super) struct Cancellation {
+    pub(super) request: CancellationToken,
+    pub(super) dropped: Shutdown,
+}
+
+impl Cancellation {
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.dropped.is_cancelled() || self.request.is_cancelled()
+    }
+
+    pub(super) async fn cancelled(&self) {
+        tokio::select! {
+            () = self.request.cancelled() => {}
+            () = self.dropped.cancelled() => {}
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Client {
@@ -52,6 +75,8 @@ struct Launch {
 struct Slot {
     revoked: Option<Refusal>,
     idle: Option<oneshot::Sender<Call>>,
+    #[cfg(test)]
+    before_commit: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl PartialEq for Lease {
@@ -132,7 +157,7 @@ pub(super) struct Call {
     pub(super) settings: protocol::Settings,
     pub(super) operation: protocol::Operation,
     pub(super) reply: oneshot::Sender<Reply>,
-    pub(super) cancel: Shutdown,
+    pub(super) cancel: Cancellation,
     pub(super) dispatched: Arc<AtomicBool>,
 }
 
@@ -159,16 +184,16 @@ impl Lease {
         &self,
         settings: protocol::Settings,
         operation: protocol::Operation,
-        cancel: Shutdown,
+        cancel: Cancellation,
     ) -> Result<Pending, Refusal> {
+        if cancel.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
         if !self.0.armed {
             return Err(Refusal::DispatchUnverified);
         }
         if !operation.valid() {
             return Err(Refusal::Protocol);
-        }
-        if cancel.is_cancelled() {
-            return Err(Refusal::Cancelled);
         }
         let (reply, result) = oneshot::channel();
         let dispatched = Arc::new(AtomicBool::new(false));
@@ -193,6 +218,44 @@ impl Lease {
         })
     }
 
+    /// The send decision linearizes at the request-token sample. Keep the
+    /// lease, supervisor stop and drop-cancellation state stable through that
+    /// sample and publication of the dispatch bit. No lock spans I/O.
+    pub(super) fn commit_to_send(
+        &self,
+        cancel: &Cancellation,
+        stop: &Shutdown,
+        dispatched: &AtomicBool,
+    ) -> Result<(), Refusal> {
+        let slot = self.0.slot.lock().expect("owner slot");
+        #[cfg(test)]
+        let slot = {
+            let mut slot = slot;
+            if let Some(hook) = slot.before_commit.take() {
+                hook();
+            }
+            slot
+        };
+        let stopping = stop.cancel_state();
+        let dropped = cancel.dropped.cancel_state();
+        if *dropped || cancel.request.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        if let Some(reason) = slot.revoked {
+            return Err(reason);
+        }
+        if *stopping {
+            return Err(Refusal::OwnerSessionAbsent);
+        }
+        dispatched.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn before_commit(&self, hook: impl FnOnce() + Send + 'static) {
+        self.0.slot.lock().expect("owner slot").before_commit = Some(Box::new(hook));
+    }
+
     #[cfg(test)]
     pub(crate) async fn execute(
         &self,
@@ -200,7 +263,16 @@ impl Lease {
         operation: protocol::Operation,
         cancel: Shutdown,
     ) -> Reply {
-        self.submit(settings, operation, cancel)?.result(self).await
+        self.submit(
+            settings,
+            operation,
+            Cancellation {
+                dropped: cancel,
+                ..Cancellation::default()
+            },
+        )?
+        .result(self)
+        .await
     }
 }
 
@@ -209,7 +281,7 @@ pub(super) async fn exchange(
     seq: u64,
     settings: protocol::Settings,
     operation: protocol::Operation,
-    dispatched: &AtomicBool,
+    commit: impl FnOnce() -> Result<(), Refusal>,
 ) -> Reply {
     let deadline = operation.deadline();
     let bound = operation.reply_bound();
@@ -219,11 +291,13 @@ pub(super) async fn exchange(
         operation,
     };
     tokio::time::timeout(deadline, async {
-        // From the first byte on, the worker may receive and run the request.
-        dispatched.store(true, Ordering::SeqCst);
-        super::write_bounded(pipe, &request, protocol::REQUEST_FRAME)
+        let frame = super::encode_frame(&request, protocol::REQUEST_FRAME)
+            .map_err(|_| Refusal::Protocol)?;
+        commit()?;
+        pipe.write_all(&frame)
             .await
             .map_err(|_| Refusal::WorkerExited)?;
+        pipe.flush().await.map_err(|_| Refusal::WorkerExited)?;
         let response = super::read_bounded::<ToService>(pipe, bound)
             .await
             .map_err(|error| match error.kind() {

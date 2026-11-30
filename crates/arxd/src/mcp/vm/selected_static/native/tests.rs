@@ -265,8 +265,10 @@ fn a_dirty_stop_settling_during_the_drain_is_forced_whoever_asked_for_it() -> an
         if fenced {
             supervisor.fence();
         }
+        let release = supervisor.track_release();
+        release.launched();
         settle_run(
-            &supervisor,
+            &release,
             &controller,
             vm,
             stop.as_ref().map(|(worker, _)| worker),
@@ -277,7 +279,51 @@ fn a_dirty_stop_settling_during_the_drain_is_forced_whoever_asked_for_it() -> an
             let settled = controller.operation_status("alice", receipt)?.unwrap();
             assert_ne!(settled.state, Status::Pending, "{case}");
         }
+        drop(release);
         assert_eq!(supervisor.forced_release(), forced, "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_static_start_release_stays_forced_after_recovery_of_the_same_media() -> anyhow::Result<()>
+{
+    for disposition in [
+        StopDisposition::DirtyRelease,
+        StopDisposition::ChargedQuarantine,
+    ] {
+        let (_dir, controller, vm, origin) = fixture()?;
+        let host = crate::service::application::tests::private_temp();
+        let supervisor = Supervisor::new(
+            host.path(),
+            VmPolicy::default(),
+            ForegroundClock { utc: None },
+            None,
+            NativeRefusal::Disabled,
+            None,
+        )?;
+        let (start, _) = admit(&controller, vm, 1, Operation::Start)?;
+        let release = supervisor.track_release();
+        release.launched();
+        // Model either prelaunch or origin provisioning failing after the
+        // guest launched. The machine records the checked stop before the
+        // owner settles its failed start. A drain may arrive in between.
+        release.checked(disposition);
+        supervisor.fence();
+        controller.finish(&start, Completion::CleanupUnconfirmed)?;
+        drop(release);
+        assert_eq!(state(&controller, vm)?, Some(StaticState::Recovering));
+        let before = media(&controller, origin.generation)?;
+        controller.native_store().transact(|db| {
+            let [claim] = static_vm::recovery_claims(db)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("expected one recovery claim"))?;
+            assert!(static_vm::settle_recovery(db, claim, true, NOW)?);
+            Ok(())
+        })?;
+        assert_eq!(state(&controller, vm)?, Some(StaticState::Stopped));
+        assert_eq!(media(&controller, origin.generation)?, before);
+        assert!(supervisor.forced_release());
     }
     Ok(())
 }

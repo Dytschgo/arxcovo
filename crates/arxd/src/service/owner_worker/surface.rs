@@ -1,3 +1,4 @@
+use super::dispatch::Cancellation;
 use super::{Client, Operation, Refusal, Settings, metadata, vm::VmOperation, vm::VmOutput};
 use crate::{
     service::Shutdown,
@@ -6,6 +7,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 /// Owner-profile authority published to the service's read and execution
 /// surfaces. The MCP pipe remains the only service route for execution; VM
@@ -205,31 +207,26 @@ impl OwnerExecution {
     /// only the cancellation guard: dropping it (an MCP cancellation) cancels
     /// the request but can neither strand a `started` row nor release the
     /// admission drain waits on while an audit write is still running. A
-    /// cancellation before submission refuses it before any frame is sent.
-    ///
-    /// `cancelled` samples the caller's own cancellation (the MCP request
-    /// context), not only the drop of this future: the select that races this
-    /// call against cancellation may poll it first even when the request is
-    /// already cancelled. A request already cancelled is terminal here, before
-    /// admission: no row, no admission and no frame (`Err(Shutdown)`). A
-    /// cancellation observed after the start insert and before submission
-    /// refuses the row and sends nothing.
+    /// cancellation before the broker commits to the write sends no frame.
     pub(crate) async fn call(
         &self,
         activity: Arc<Activity>,
         principal: &str,
         tool: &str,
         operation: Option<Operation>,
-        cancelled: impl Fn() -> bool + Send + 'static,
+        request_cancel: CancellationToken,
     ) -> Result<Called, Reason> {
-        if cancelled() {
+        if request_cancel.is_cancelled() {
             return Err(Reason::Shutdown);
         }
         let admitted = self.admit()?;
         let lease = self.client().and_then(Client::capability);
         let settings = self.settings.clone();
-        let cancel = Shutdown::default();
-        let _guard = CancelOnDrop(cancel.clone());
+        let cancel = Cancellation {
+            request: request_cancel,
+            dropped: Shutdown::default(),
+        };
+        let _guard = CancelOnDrop(cancel.dropped.clone());
         let (principal, tool) = (principal.to_owned(), tool.to_owned());
         #[cfg(test)]
         let hold = self.start_hold.lock().expect("start hold").take();
@@ -248,7 +245,16 @@ impl OwnerExecution {
                 .await?
             };
             let request = operation.as_ref().and_then(Operation::request).cloned();
-            let Some(operation) = operation else {
+            // Once admitted, cancellation takes precedence over argument
+            // rejection, which takes precedence over lease availability.
+            let pending = if cancel.is_cancelled() {
+                Err(Refusal::Cancelled)
+            } else if let Some(operation) = operation {
+                lease.and_then(|lease| {
+                    let pending = lease.submit(settings, operation, cancel)?;
+                    Ok((lease, pending))
+                })
+            } else {
                 blocking(move || {
                     activity.finish_typed(
                         row,
@@ -263,16 +269,6 @@ impl OwnerExecution {
                     result: Err(Failure::Executor(Reason::InvalidArguments)),
                 });
             };
-            // Submission samples the caller's cancellation: a caller that
-            // cancelled or stopped waiting during the start insert is refused
-            // here, before the broker can take the call or write a frame.
-            if cancelled() {
-                cancel.cancel();
-            }
-            let pending = lease.and_then(|lease| {
-                let pending = lease.submit(settings, operation, cancel)?;
-                Ok::<_, Refusal>((lease, pending))
-            });
             let (result, dispatched) = match pending {
                 Ok((lease, mut pending)) => {
                     let result = pending
@@ -320,14 +316,15 @@ impl OwnerExecution {
         // A caller that stops waiting does not cancel a VM request: the task
         // below owns it to completion and discards a late reply, so a client
         // disconnect never revokes the launch that hosts the owner's VMs.
-        let cancel = Shutdown::default();
-        let guard = CancelOnDrop(cancel.clone());
         let mut pending = lease
-            .submit(self.settings.clone(), Operation::Vm(operation), cancel)
+            .submit(
+                self.settings.clone(),
+                Operation::Vm(operation),
+                Cancellation::default(),
+            )
             .map_err(|reason| refused(Failure::Worker(reason)))?;
         let task = tokio::spawn(async move {
             let _admitted = admitted;
-            let _guard = guard;
             let result = pending
                 .result(&lease)
                 .await

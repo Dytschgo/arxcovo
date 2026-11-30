@@ -240,6 +240,19 @@ mod running {
         }
 
         /// Boot one live run whose powerdown bound is `powerdown`.
+        pub(super) fn fail_start(self: &Arc<Self>) {
+            let runs = self.clone();
+            let task = tokio::spawn(async move {
+                use crate::vm::runtime::{DrainRelease, StopDisposition};
+                let release = DrainRelease::new(&runs.stop, &runs.forced);
+                release.launched();
+                runs.stop.cancelled().await;
+                release.checked(StopDisposition::DirtyRelease);
+                runs.event("failed_start_released");
+            });
+            self.tasks.lock().unwrap().push(task);
+        }
+
         pub(super) fn boot(self: &Arc<Self>, vm: &'static str, guest: Guest, powerdown: Duration) {
             let runs = self.clone();
             let task = tokio::spawn(async move {
@@ -307,26 +320,27 @@ mod running {
 
 use running::{Guest, Runs};
 
-fn reaper(runs: &Arc<Runs>) -> (Shutdown, tokio::task::JoinHandle<()>) {
+fn reaper(runs: &Arc<Runs>) -> super::Reaper {
     let stop = Shutdown::default();
     let watched = stop.clone();
     let runs = runs.clone();
     let task = tokio::spawn(async move {
         watched.cancelled().await;
         runs.events.lock().unwrap().push("reaper_joined".into());
+        Ok(())
     });
     (stop, task)
 }
 
 const POWERDOWN: Duration = Duration::from_secs(30);
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_clean_checked_stop_of_every_live_run_is_a_clean_teardown() {
     let runs = Arc::new(Runs::default());
     runs.boot("web", Guest::Stops(Duration::from_millis(20)), POWERDOWN);
     runs.boot(
         "compose",
-        Guest::Stops(Duration::from_millis(60)),
+        Guest::Stops(Duration::from_millis(600)),
         POWERDOWN,
     );
     let cleared = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -334,7 +348,7 @@ async fn a_clean_checked_stop_of_every_live_run_is_a_clean_teardown() {
     let teardown = teardown(
         runs.clone(),
         Some(reaper(&runs)),
-        Duration::from_secs(4),
+        super::super::VM_TEARDOWN,
         move || marked.store(true, std::sync::atomic::Ordering::SeqCst),
     )
     .await;
@@ -409,7 +423,7 @@ async fn reaper_join_errors_and_recovery_failures_are_unconfirmed() {
 
     // A reaper that never stops times out: unconfirmed, no recovery.
     let runs = Arc::new(Runs::default());
-    let hung = tokio::spawn(std::future::pending::<()>());
+    let hung = tokio::spawn(std::future::pending::<anyhow::Result<()>>());
     let result = teardown(
         runs.clone(),
         Some((Shutdown::default(), hung)),
@@ -419,6 +433,22 @@ async fn reaper_join_errors_and_recovery_failures_are_unconfirmed() {
     .await;
     assert_eq!(result, Teardown::Unconfirmed);
     assert!(!runs.saw("recover"));
+
+    // A reaper reporting lost custody is also a failed stage even when the
+    // task itself joined successfully.
+    let runs = Arc::new(Runs::default());
+    let failed = tokio::spawn(async { anyhow::bail!("VM root custody lost") });
+    assert_eq!(
+        teardown(
+            runs.clone(),
+            Some((Shutdown::default(), failed)),
+            Duration::from_secs(4),
+            || {}
+        )
+        .await,
+        Teardown::Unconfirmed
+    );
+    assert!(!runs.saw("close") && !runs.saw("recover"));
 
     // Every run stopped cleanly but recovery failed: unconfirmed.
     let runs = Arc::new(Runs::default());
@@ -435,4 +465,15 @@ async fn reaper_join_errors_and_recovery_failures_are_unconfirmed() {
     assert_eq!(result, Teardown::Unconfirmed);
     assert!(runs.saw("recover"));
     assert_eq!(runs.media_released.lock().unwrap().as_slice(), ["web"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_start_with_confirmed_custody_recovery_stays_forced() {
+    let runs = Arc::new(Runs::default());
+    runs.fail_start();
+    assert_eq!(
+        teardown(runs.clone(), None, super::super::VM_TEARDOWN, || {}).await,
+        Teardown::Forced
+    );
+    assert!(runs.position("failed_start_released") < runs.position("recover"));
 }

@@ -9,7 +9,7 @@ use crate::vm::{
     BuildRequest, BuildSlots, Clock, FailureReason, PendingOperation, VmController,
     paths::{Artifact, ArtifactPin},
     qemu_args::{BootPurpose, BootRecipe, SerialName, StaticNetwork},
-    runtime::{InstallerBudget, InstallerPhase, InstallerRecipe},
+    runtime::{DrainRelease, InstallerBudget, InstallerPhase, InstallerRecipe},
     static_web::OriginPortLease,
 };
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -59,6 +59,7 @@ pub(crate) struct StaticMachine<'a> {
     pub m4: &'a ForegroundQualification,
     pub dossier: &'a StaticDossier,
     pub cancel: &'a Shutdown,
+    pub release: DrainRelease<'a>,
 }
 
 type Pair = (PairSlots, [ArtifactEvidence; 2]);
@@ -121,7 +122,13 @@ impl StaticMachine<'_> {
             || self.check(deadline).map(|_| ()),
             true,
         )
-        .map_err(|failure| failure.reason)?;
+        .map_err(|failure| {
+            if !matches!(failure.creation, LaunchCreation::NeverCreated) {
+                self.release.launched();
+            }
+            failure.reason
+        })?;
+        self.release.launched();
         Ok((core, io))
     }
 
@@ -451,6 +458,7 @@ impl StaticMachine<'_> {
                 || true,
             )
             .await;
+        self.release.checked(released);
         output?;
         if released != StopDisposition::CleanRelease {
             return Err(JOB);
@@ -614,9 +622,13 @@ impl StaticMachine<'_> {
             })
             .await;
         match result {
-            Ok(BootOutcome::InstallerReleased(..)) => Ok(()),
+            Ok(BootOutcome::InstallerReleased(..)) => {
+                self.release.checked(StopDisposition::CleanRelease);
+                Ok(())
+            }
             _ => {
-                let _ = core.stop(None, &Shutdown::default(), || true).await;
+                let disposition = core.stop(None, &Shutdown::default(), || true).await;
+                self.release.checked(disposition);
                 Err(NativeRefusal::InstallerPhaseMismatch)
             }
         }
@@ -689,7 +701,8 @@ impl StaticMachine<'_> {
         {
             Ok(channels) => channels,
             Err(reason) => {
-                let _ = core.stop(None, &Shutdown::default(), || true).await;
+                let disposition = core.stop(None, &Shutdown::default(), || true).await;
+                self.release.checked(disposition);
                 return Err(reason);
             }
         };
@@ -720,6 +733,7 @@ impl StaticMachine<'_> {
         )
         .await;
         let released = core.stop(Some(qmp), &Shutdown::default(), || true).await;
+        self.release.checked(released);
         health?;
         if released != StopDisposition::CleanRelease {
             return Err(JOB);
@@ -1108,7 +1122,8 @@ impl StaticMachine<'_> {
         {
             Ok(channels) => channels,
             Err(reason) => {
-                let _ = core.stop(None, &Shutdown::default(), || true).await;
+                let disposition = core.stop(None, &Shutdown::default(), || true).await;
+                self.release.checked(disposition);
                 return Err(reason);
             }
         };
@@ -1172,7 +1187,8 @@ impl StaticMachine<'_> {
         let (pid, origin, wire_boot) = match provisioned {
             Ok(provisioned) => provisioned,
             Err(reason) => {
-                let _ = core.stop(Some(qmp), &Shutdown::default(), || true).await;
+                let disposition = core.stop(Some(qmp), &Shutdown::default(), || true).await;
+                self.release.checked(disposition);
                 return Err(reason);
             }
         };

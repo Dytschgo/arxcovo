@@ -30,8 +30,10 @@ pub(crate) struct VmHost {
     /// One VM connection per principal for the worker's life, as one MCP
     /// connection holds in the foreground: TEST work it owns stays owned.
     connections: Mutex<HashMap<String, Connection>>,
-    reaper: Mutex<Option<(Shutdown, tokio::task::JoinHandle<()>)>>,
+    reaper: Mutex<Option<Reaper>>,
 }
+
+type Reaper = (Shutdown, tokio::task::JoinHandle<anyhow::Result<()>>);
 
 impl VmHost {
     /// The same open sequence as the foreground VM profile: load and pin,
@@ -107,11 +109,12 @@ impl VmBackend for VmHost {
         let supervisor = self.supervisor.clone();
         let reaper_stop = stop.clone();
         let task = tokio::spawn(async move {
-            tokio::select! {
-                _ = supervisor.run_reaper(&reaper_stop) => {}
-                () = supervisor.wait_for_root_loss() => {}
-            }
+            let result = tokio::select! {
+                result = supervisor.run_reaper(&reaper_stop) => result,
+                () = supervisor.wait_for_root_loss() => Err(anyhow::anyhow!("VM root custody lost")),
+            };
             supervisor.fence();
+            result
         });
         *self.reaper.lock().unwrap_or_else(PoisonError::into_inner) = Some((stop, task));
     }
@@ -205,7 +208,7 @@ impl Stages for Supervisor {
 /// every stage settled is `Forced`. The caller never reads either as joined.
 pub(crate) async fn teardown<S: Stages>(
     stages: Arc<S>,
-    reaper: Option<(Shutdown, tokio::task::JoinHandle<()>)>,
+    reaper: Option<Reaper>,
     budget: Duration,
     after_reaper: impl FnOnce() + Send,
 ) -> Teardown {
@@ -215,7 +218,10 @@ pub(crate) async fn teardown<S: Stages>(
     let joined = match reaper {
         Some((stop, task)) => {
             stop.cancel();
-            matches!(tokio::time::timeout_at(deadline, task).await, Ok(Ok(())))
+            matches!(
+                tokio::time::timeout_at(deadline, task).await,
+                Ok(Ok(Ok(())))
+            )
         }
         None => true,
     };

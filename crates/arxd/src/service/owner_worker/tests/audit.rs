@@ -10,6 +10,8 @@ use crate::{
     store::{Activity, Outcome},
 };
 
+use tokio_util::sync::CancellationToken;
+
 const PRINCIPAL: &str = "fixture-agent";
 
 /// `(outcome, reason, stop_reason, identity_mode)` of one activity row.
@@ -54,9 +56,13 @@ fn spawn_call(bench: &Bench) -> tokio::task::JoinHandle<Result<Called, crate::st
     let (owner, activity) = (bench.owner.clone(), bench.activity.clone());
     tokio::spawn(async move {
         owner
-            .call(activity, PRINCIPAL, "run_command", Some(command()), || {
-                false
-            })
+            .call(
+                activity,
+                PRINCIPAL,
+                "run_command",
+                Some(command()),
+                CancellationToken::new(),
+            )
             .await
     })
 }
@@ -114,9 +120,13 @@ async fn a_cancelled_dispatched_command_is_audited_failed_cancelled() {
     let (owner, activity) = (bench.owner.clone(), bench.activity.clone());
     // The caller stops waiting once the worker has the request: dropping the
     // call cancels it, which revokes the launch (ADR 0086 PR 4 behaviour).
-    let work = owner.call(activity, PRINCIPAL, "run_command", Some(command()), || {
-        false
-    });
+    let work = owner.call(
+        activity,
+        PRINCIPAL,
+        "run_command",
+        Some(command()),
+        CancellationToken::new(),
+    );
     tokio::select! {
         _ = work => panic!("the command never completes in this test"),
         () = began(&fake) => {}
@@ -249,8 +259,16 @@ async fn an_already_cancelled_request_never_reaches_admission() {
     let (fake, supervisor, _) = setup(true).await;
     let bench = bench(&supervisor);
     let (owner, activity) = (bench.owner.clone(), bench.activity.clone());
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
     let refused = owner
-        .call(activity, PRINCIPAL, "run_command", Some(command()), || true)
+        .call(
+            activity,
+            PRINCIPAL,
+            "run_command",
+            Some(command()),
+            cancelled,
+        )
         .await;
     assert_eq!(refused.unwrap_err(), crate::store::Reason::Shutdown);
     assert_eq!(last_row(bench.dir.path()), None, "no audit row");
@@ -277,7 +295,7 @@ async fn a_cancellation_during_the_start_insert_refuses_before_submission() {
         entered,
         release: released,
     });
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled = CancellationToken::new();
     let call = {
         let (owner, activity) = (bench.owner.clone(), bench.activity.clone());
         let cancelled = cancelled.clone();
@@ -288,13 +306,13 @@ async fn a_cancellation_during_the_start_insert_refuses_before_submission() {
                     PRINCIPAL,
                     "run_command",
                     Some(command()),
-                    move || cancelled.load(Ordering::SeqCst),
+                    cancelled,
                 )
                 .await
         })
     };
     inserting.await.unwrap();
-    cancelled.store(true, Ordering::SeqCst);
+    cancelled.cancel();
     release.send(()).unwrap();
     let Called {
         id,
@@ -356,4 +374,121 @@ async fn a_typed_failure_after_dispatch_is_failed_in_the_row_and_the_reply() {
         assert_eq!(data["execution_reason"], reason.as_str(), "{reason:?}");
         assert_eq!(supervisor.drain(Duration::from_secs(1)).await, Drain::Clean);
     }
+}
+
+#[tokio::test]
+async fn request_cancel_after_rendezvous_prevents_commit_without_polling_the_waiter() {
+    let (fake, supervisor, _) = setup(true).await;
+    let bench = bench(&supervisor);
+    let token = CancellationToken::new();
+    let signal = token.clone();
+    // The broker has taken the slot and polled the select's cancellation arm.
+    // Signal from inside that same poll: the current-thread runtime cannot
+    // poll or drop the MCP waiter in between this hook and the send decision.
+    supervisor
+        .client()
+        .capability()
+        .unwrap()
+        .before_commit(move || signal.cancel());
+    let Called {
+        id,
+        outcome,
+        result,
+    } = tokio::time::timeout(
+        Duration::from_secs(2),
+        bench.owner.call(
+            bench.activity,
+            PRINCIPAL,
+            "run_command",
+            Some(command()),
+            token,
+        ),
+    )
+    .await
+    .expect("the broker refused without waiting for a worker reply")
+    .unwrap();
+    assert!(matches!(result, Err(Failure::Worker(Refusal::Cancelled))));
+    assert_eq!(outcome, Outcome::Refused);
+    assert_eq!(
+        row(bench.dir.path(), id),
+        expect("refused", Some("shutdown"), None)
+    );
+    assert_eq!(fake.exchange.received.load(Ordering::SeqCst), 0);
+    assert!(
+        supervisor.client().capability().is_ok(),
+        "the pipe is untouched"
+    );
+    assert_eq!(supervisor.drain(Duration::from_secs(1)).await, Drain::Clean);
+}
+
+#[tokio::test]
+async fn cancellation_precedes_argument_validation_and_lease_availability_after_admission() {
+    use crate::store::Reason;
+    let (_, supervisor, _) = setup(false).await;
+    for unavailable in [Refusal::OwnerSessionAbsent, Refusal::DispatchUnverified] {
+        let bench = if unavailable == Refusal::OwnerSessionAbsent {
+            let dir = crate::service::application::tests::private_temp();
+            let activity = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
+            Bench {
+                dir,
+                owner: Arc::new(OwnerExecution::new(vm_settings())),
+                activity,
+            }
+        } else {
+            bench(&supervisor)
+        };
+        for (cancel, valid) in [(true, true), (true, false), (false, false), (false, true)] {
+            let (entered, inserting) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            bench.owner.hold_next_start(StartHold {
+                entered,
+                release: released,
+            });
+            let token = CancellationToken::new();
+            let call = {
+                let (owner, activity, token) =
+                    (bench.owner.clone(), bench.activity.clone(), token.clone());
+                tokio::spawn(async move {
+                    owner
+                        .call(
+                            activity,
+                            PRINCIPAL,
+                            "run_command",
+                            valid.then(command),
+                            token,
+                        )
+                        .await
+                })
+            };
+            inserting.await.unwrap();
+            if cancel {
+                token.cancel();
+            }
+            release.send(()).unwrap();
+            let Called {
+                id,
+                outcome,
+                result,
+            } = call.await.unwrap().unwrap();
+            let expected = if cancel {
+                assert!(matches!(result, Err(Failure::Worker(Refusal::Cancelled))));
+                (Outcome::Refused, "refused", Reason::Shutdown)
+            } else if valid {
+                assert!(matches!(result, Err(Failure::Worker(reason)) if reason == unavailable));
+                (Outcome::Refused, "refused", Reason::Unavailable)
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Failure::Executor(Reason::InvalidArguments))
+                ));
+                (Outcome::Rejected, "rejected", Reason::InvalidArguments)
+            };
+            assert_eq!(outcome, expected.0);
+            assert_eq!(
+                row(bench.dir.path(), id),
+                expect(expected.1, Some(expected.2.as_str()), None)
+            );
+        }
+    }
+    assert_eq!(supervisor.drain(Duration::from_secs(1)).await, Drain::Clean);
 }

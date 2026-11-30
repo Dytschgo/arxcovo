@@ -1,4 +1,5 @@
 use super::*;
+use crate::vm::runtime::StopDisposition;
 use crate::{
     store::vm::{
         self as store,
@@ -1204,10 +1205,16 @@ impl LiveLaunch for FixtureLaunch {
         Err(NativeRefusal::GuestEndpointUnverified)
     }
 
-    async fn stop(&mut self) -> Option<Observed> {
+    async fn stop(&mut self) -> (StopDisposition, Option<Observed>) {
         self.teardown.mark_entered();
         self.teardown.wait_release().await;
-        self.proof.take()
+        let proof = self.proof.take();
+        let disposition = match &proof {
+            Some(proof) if proof.clean => StopDisposition::CleanRelease,
+            Some(_) => StopDisposition::DirtyRelease,
+            None => StopDisposition::ChargedQuarantine,
+        };
+        (disposition, proof)
     }
 }
 
@@ -1296,7 +1303,7 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
                 native::recovery::record_job(db, scope, target.epoch, fixture_origin(scope))
             })?;
             let mut launch = launch;
-            launch.proof = Some(Observed { target, scope, slots, pins, clean: true });
+            launch.proof = Some(Observed { target, scope, slots, pins, clean: false });
             let revoked = AtomicBool::new(false);
             let authorize = FixtureAuthorizer {
                 controller: &supervisor.controller,
@@ -1367,6 +1374,7 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
     assert!(lost.get("native_boot_witness").is_none());
     assert!(!finished.load(Ordering::SeqCst));
     assert_eq!(unresolved_epoch(&h, vm), Some((scope.generation, epoch)));
+    supervisor.fence();
     teardown.release();
 
     // The real release commits on the owner's proof, and the slot is freed.
@@ -1375,6 +1383,7 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
         supervisor.native_runs.with_entry(vm, |owner| owner.is_none()).unwrap_or(false)
     }).await;
     assert_eq!(unresolved_epoch(&h, vm), None);
+    assert!(supervisor.forced_release(), "the TEST release overlapped drain");
     assert_eq!(
         supervisor.controller.active_release_epoch(vm, false).unwrap(),
         Some((scope.generation, epoch))
@@ -1748,10 +1757,16 @@ impl LiveLaunch for ScriptLaunch {
             .map_err(|_| NativeRefusal::GuestEndpointUnverified)
     }
 
-    async fn stop(&mut self) -> Option<Observed> {
+    async fn stop(&mut self) -> (StopDisposition, Option<Observed>) {
         self.teardown.mark_entered();
         self.teardown.wait_release().await;
-        self.proof.take()
+        let proof = self.proof.take();
+        let disposition = if proof.is_some() {
+            StopDisposition::CleanRelease
+        } else {
+            StopDisposition::ChargedQuarantine
+        };
+        (disposition, proof)
     }
 }
 

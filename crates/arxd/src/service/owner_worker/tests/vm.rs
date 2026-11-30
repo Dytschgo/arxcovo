@@ -263,7 +263,7 @@ async fn a_reply_that_arrives_after_revocation_is_discarded_by_the_lease() {
         .submit(
             vm_settings(),
             Operation::Vm(catalog(None)),
-            Shutdown::default(),
+            dispatch::Cancellation::default(),
         )
         .unwrap();
     // One rendezvous: a second request is refused, never queued.
@@ -271,7 +271,7 @@ async fn a_reply_that_arrives_after_revocation_is_discarded_by_the_lease() {
         lease.submit(
             vm_settings(),
             Operation::Vm(catalog(None)),
-            Shutdown::default()
+            dispatch::Cancellation::default()
         ),
         Err(Refusal::Busy)
     ));
@@ -289,7 +289,7 @@ async fn a_reply_that_arrives_after_revocation_is_discarded_by_the_lease() {
         lease.submit(
             vm_settings(),
             Operation::Vm(catalog(None)),
-            Shutdown::default()
+            dispatch::Cancellation::default()
         ),
         Err(Refusal::StaleGeneration)
     ));
@@ -591,4 +591,87 @@ async fn an_uncorrelated_pong_is_no_shutdown_acknowledgement() {
         Drain::VmUnconfirmed
     );
     assert_eq!(fake.alive(), 0);
+}
+
+#[tokio::test]
+async fn a_hosted_launch_rejects_an_ack_with_a_missing_or_reordered_pong() {
+    use super::execution::ShutdownReply;
+    for mode in [ShutdownReply::MissingPong, ShutdownReply::AckBeforePong] {
+        let (fake, supervisor, mut state) = hosted_launch().await;
+        *fake.exchange.shutdown.lock().unwrap() = mode;
+        fake.exchange.hold_pong.store(true, Ordering::SeqCst);
+        timeout(Duration::from_secs(2), fake.exchange.pinged.notified())
+            .await
+            .expect("heartbeat is outstanding");
+        let drain = tokio::spawn(supervisor.drain(Duration::from_secs(2)));
+        state_becomes(&mut state, |s| matches!(s, WorkerState::Absent(_))).await;
+        fake.exchange.pong_permit.notify_one();
+        assert_eq!(drain.await.unwrap(), Drain::VmUnconfirmed, "{mode:?}");
+        assert_eq!(fake.alive(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_reader_requires_a_complete_frame_for_each_transition() {
+    use super::super::vm::Teardown;
+    let pong = ToService::Pong { seq: 7 };
+    let wrong = ToService::Pong { seq: 6 };
+    let ack = ToService::ShutdownOk {
+        vm: Teardown::Clean,
+    };
+    let unrelated = ToService::Hello {
+        nonce: String::new(),
+    };
+
+    for (outstanding, frames, expected) in [
+        (None, vec![&ack], Some(Teardown::Clean)),
+        (None, vec![&pong, &ack], None),
+        (None, vec![&unrelated, &ack], None),
+        (Some(7), vec![&pong, &ack], Some(Teardown::Clean)),
+        (Some(7), vec![&ack], None),
+        (Some(7), vec![&ack, &pong], None),
+        (Some(7), vec![&wrong, &ack], None),
+        (Some(7), vec![&unrelated, &ack], None),
+        (Some(7), vec![&pong, &pong, &ack], None),
+        (Some(7), vec![&pong, &unrelated, &ack], None),
+    ] {
+        let (mut peer, mut broker) = tokio::io::duplex(1024);
+        for frame in &frames {
+            write_frame(&mut peer, *frame).await.unwrap();
+        }
+        assert_eq!(
+            read_shutdown_ack(&mut broker, outstanding).await.unwrap(),
+            expected,
+            "{outstanding:?} {frames:?}"
+        );
+    }
+
+    // EOF, timeout and partial framing are terminal in either reader state.
+    for outstanding in [None, Some(7)] {
+        let frame = if outstanding.is_some() { &pong } else { &ack };
+        let encoded = encode_frame(frame, MAX_FRAME).unwrap();
+        for bytes in [&[][..], &encoded[..1], &encoded[..encoded.len() - 1]] {
+            let (mut peer, mut broker) = tokio::io::duplex(1024);
+            peer.write_all(bytes).await.unwrap();
+            assert!(
+                timeout(
+                    Duration::from_secs(5),
+                    read_shutdown_ack(&mut broker, outstanding)
+                )
+                .await
+                .is_err()
+            );
+            drop(peer);
+            let (mut peer, mut broker) = tokio::io::duplex(1024);
+            peer.write_all(bytes).await.unwrap();
+            drop(peer);
+            assert_eq!(
+                read_shutdown_ack(&mut broker, outstanding)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+    }
 }
