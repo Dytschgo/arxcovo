@@ -1,5 +1,79 @@
 # Arxcovo progress
 
+## Ratchet batch 3 (2026-11-30, coordinator Claude Opus 5.5 / high)
+
+*Snapshot as of main `726b6be9` (after #459).*
+
+**Merged since batch 2 (`1ace2f73`).**
+- **G2 service:** #458 (`40b7febf`, owner worker launcher and verified per-launch IPC, ADR 0086 PR 3) and #459 (`726b6be9`, owner execution routed through the verified worker, ADR 0086 PR 4).
+- **Docs:** #456 (`fa8fcd2f`, docs batch 2).
+
+**Gates.**
+- **G2 real service:** PRs 1–4 of 7 are merged, and PR 5 (VM, qualification and DPAPI through the worker) is building.
+  - #458 needed four review rounds. The first builder used all three fix attempts; the last review failed only because the kill-on-close test was masked by an explicit terminate. With oversight approval a fresh builder rewrote that test, which now fails with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` removed (the reviewer reproduced this), and the delta review passed.
+  - #459 binds each owner request to one verified worker generation, refuses in-flight work on any revocation, never queues and never falls back to SYSTEM. Production dispatch stays **disarmed** (`owner_dispatch_unverified`) until the installed session-0 to owner-session launch is proven on real hardware in PR 7. Dashboard execution answers `owner_dashboard_isolation_unverified` until dashboard session isolation is proven.
+  - Installed SCM, cross-session launch, UAC and Entra tokens and logged-off behaviour remain **unverified on real hardware**.
+- **G3:** egress PR 2a (#457) is paused on host memory, not code. The route-check and deterministic-receipt fixes are done locally, and the two reproducibility builds wait for the owner's 16 GiB RAM reserve to have headroom (available memory was 16.6 GB of 61.6 GB before any Arxcovo build). Its attempt counter stays at 1 of 3.
+
+**Flake sweep.**
+- Run 46298081115 on `7a885eb8` (after #455): A10 20/20, C13 20/20, C16 19/20. The one C16 failure (iteration 15) is the known setup `probe-receipt` signature from #445. #455 is confirmed.
+- The earlier sweep workflows also concluded `success` while A10 was failing, because the sweep reports samples instead of failing the job. Read the per-probe lines, not the job conclusion.
+
+**Corrections to batch 2.**
+- #449 added Calm Life checks to a file that has 23 `offline_restore` tests (5 of them Calm Life), not 22.
+- The C16 wording for run 46266773544 above now matches #451.
+
+**Process.**
+- The D: drop on 2026-11-29 came from the owner's Runtrace project, not Arxcovo; the owner is cleaning it up.
+- `__pycache__/` from the ratchet collectors is now ignored.
+
+## Ratchet batch 2 (2026-11-29, coordinator Claude Opus 5.5 / high)
+
+*Snapshot as of main `1ace2f73` (after #454). Merges after that commit go in the next batch.*
+
+**Merged since batch 1 (`7bb523bd`).**
+- **Lane fixes:** #442 (`9c8ded9a`, A10 and C16 added to the nightly sweep), #443 (`b4b09d1d`, VM template lifecycle split, files over 2,000 lines 32 → 31), #435 (`8e6d9a3a`, console password Ctrl+C fix: inherited ignore-Ctrl+C, flush before echo, #422 deadlock), #444 (`3ea5bf8f`, the known-issue gate compares entry sets), #445 (`fffa8959`, C16 setup sub-step timing and probe-exit fast-fail), #451 (`ecc30cfd`, sweep iteration isolation), #455 (`7a885eb8`, A10 drain evidence scoped per qualification).
+- **Mutation testing (Lane E):** #437 (`5cb6907c`, mutation baseline 86.96 % for scope `vm-policy`), #452 (`09226885`, boundary tests, `vm-policy` 100 %).
+- **G3:** #447 (`bb6f80fc`, explicit 270 GiB contract-5 cap), #450 (`1c6ff3e3`, staging pack and G3 run sheet), #449 (`46a4fd40`, Calm Life restore check), #453 (`459b7f4f`, ADR 0087 and per-VM egress policy).
+- **G2 service:** #448 (`eed09c2f`, SCM service hosts the loopback dashboard, ADR 0086), #454 (`1ace2f73`, owner-session config profile).
+- **Docs:** #446 (`e75e2d65`, ADR 0084 owner gate decisions), #441 (`fa278c3c`, docs batch 1).
+
+**Gates.**
+- **G2 interim is closed** (ADR 0084 option A).
+  - An agent ran packet v3.3 non-elevated. The dashboard password came in once through the owner's private secret card. The one-use file was deleted, and the deletion was verified.
+  - The first live Start refused with `G2A_TASK_DACL` and rolled back cleanly. v3.3 then ran PreflightRetained, Start (inventory before and after) and Smoke, and all passed.
+  - Only `\ArxcovoInterimDashboard` was added. Services and VM processes are unchanged, and LabManager and the VMs were not touched.
+  - The task SD gives owner, SYSTEM and Administrators full control and the owner read access. The dashboard is at `http://localhost:47613`.
+  - **Uninstall:** run `D:\Temp\arx-ratchet-review-g2a4\agent-invoke.ps1 -G2AAction Rollback`. Its fallback is `Stop-ScheduledTask -TaskPath '\' -TaskName 'ArxcovoInterimDashboard'` followed by `Unregister-ScheduledTask -TaskPath '\' -TaskName 'ArxcovoInterimDashboard' -Confirm:$false`. Then run `Purge` with the v3.3 rollback receipt; it deletes only `D:\ArxcovoData\interim-dashboard-g2a`.
+- **G2 real service:** PRs 1–2 of 7 are merged. PR 3 (worker launcher and verified IPC) is building. Logged-off paths stay **unverified on real hardware**.
+- **G3:**
+  - **Merged:** the gap work (contract-5 cap, staging pack, restore verifier with the Calm Life check) and egress PR 1.
+  - **Owner decision (ADR 0087):** owner static VMs get open networking by default. Lockdown is opt-in per VM. The host stays denied except one enrolled registry port.
+  - **Image route:** Calm Life arrives from a read-only local registry, pulled by digest.
+  - **Before the in-person qualification session:** egress PRs 2a (new patched network build; building now), 2b (qualification for open mode), 3 (guest registry pull) and 5 (docs) must merge. PR 4 (host registry and image assembler) is needed for workload acceptance.
+  - **Calm Life source:** a read-only owner project. Bundle and drafts are in `D:\Temp\arx-g3-calmlife\`.
+- **G4:** 8 of 17 Phase 1 metrics are measured. The mutation score is now measured for scope `vm-policy`.
+
+**Probation.**
+- **#428 Windows cache:** 5 of 10 qualifying samples at the last reading (wall p50 795 s, p90 1029 s, compile p50 287 s). Compile is below the pre-cache median on every full-cache run. The slow walls come from Windows test execution. The guard stays as pre-registered.
+- **#439 macOS cache:** the window opened at its merge. Its first push restores a cold cache and does not count.
+
+**Flake sweep.**
+- Run 46266773544 exposed cross-iteration contamination (A10 role collisions; C16 failed with a hosted `OSError`, which a local run reproduced as a fixed-port `TIME_WAIT` bind failure).
+- After #451, run 46289071718 gave C13 20/20 and C16 20/20. A10 failed every repeat because drain confirmations from earlier runs piled up in the journal; #455 fixes that.
+- Run 46298081115 verifies #455.
+
+**Incident (coordinator, 2026-11-29).**
+- A disk cleanup script written through a shell heredoc mangled a path filter, so its exclusions did not apply.
+- It deleted the Cargo build caches `target-release` and `target-acceptance` inside the frozen `D:\Temp\arx-m4-stage`, the active builders' targets, and the G2 interim packet's build cache.
+- The run sheet hash (`98f7d0ea…`) and the pinned binaries in `D:\ArxcovoData\qualify\bin` (arxd `234cfa3f…`) are intact, and the Step 4 launcher does not use the deleted folders, so Steps 3–5 are unaffected.
+- This breaks ADR 0079's "arx-m4-stage/* stays on disk" for those two caches; a rebuild or deterministic re-run of the M4 helpers would recompile from scratch. The incident was reported to oversight.
+- Cleanups now use a dry-run listing and a fail-closed allowlist, from script files only.
+
+**Process.**
+- Experiment lines come from PR descriptions and are appended in coordinator batches (rows for #439–#455 added here).
+- Strict up-to-date merging with ~15-minute CI serialises merges. Each update reuses the review only when the patch-id is identical, and code conflicts get a delta review.
+
 ## Ratchet (2026-11-29, coordinator Claude Opus 5.5 / high)
 
 *Snapshot as of main `7bb523bd` (after #439). Merges after that commit are recorded in the next batch, not here.*

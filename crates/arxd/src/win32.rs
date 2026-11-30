@@ -1,0 +1,231 @@
+//! Small Win32 helpers shared by the VM launcher, the tunnel connector, the
+//! local endpoint and the ADR 0086 owner-worker launcher. Each helper owns its
+//! handles from the moment they exist and states the invariant it relies on.
+#![cfg(windows)]
+use std::{
+    io,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    ptr::{null, null_mut},
+};
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use windows_sys::Win32::{
+    Foundation::{HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Security::{
+        Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, GetTokenInformation,
+        SECURITY_ATTRIBUTES, TOKEN_ACCESS_MASK, TOKEN_INFORMATION_CLASS,
+    },
+    System::{
+        JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        },
+        Threading::{
+            DeleteProcThreadAttributeList, GetCurrentProcess, InitializeProcThreadAttributeList,
+            LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, UpdateProcThreadAttribute,
+            WaitForSingleObject,
+        },
+    },
+};
+
+pub(crate) fn process_signaled(handle: &OwnedHandle, millis: u32) -> io::Result<bool> {
+    // SAFETY: the owned process handle is retained throughout the wait.
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), millis) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+pub(crate) fn succeeded(ok: windows_sys::core::BOOL) -> io::Result<()> {
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Takes a fresh, uniquely owned Win32 handle.
+pub(crate) unsafe fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        Err(io::Error::last_os_error())
+    } else {
+        // The caller transfers ownership of the valid handle.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+}
+
+/// One token information class in a `usize`-aligned, bounded buffer.
+pub(crate) fn token_data(
+    token: &OwnedHandle,
+    class: TOKEN_INFORMATION_CLASS,
+) -> io::Result<Vec<usize>> {
+    let mut size = 0;
+    // The first query supplies the needed allocation size.
+    unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &mut size) };
+    if size == 0 || size > 65_536 {
+        return Err(io::Error::other("unavailable token information"));
+    }
+    let mut result = vec![0; (size as usize).div_ceil(size_of::<usize>())];
+    // The aligned allocation remains alive while its interior SID views are used.
+    succeeded(unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            result.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        )
+    })?;
+    Ok(result)
+}
+
+pub(crate) fn process_token(process: HANDLE, access: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
+    let mut token = null_mut();
+    // Request only the access needed at the current trust boundary.
+    succeeded(unsafe { OpenProcessToken(process, access, &mut token) })?;
+    // OpenProcessToken transferred a new handle.
+    unsafe { owned(token) }
+}
+
+/// The current process's primary token with exactly `access`.
+pub(crate) fn current_process_token(access: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
+    // The current-process pseudo-handle is always valid and needs no close.
+    process_token(unsafe { GetCurrentProcess() }, access)
+}
+
+/// An unnamed, non-inheritable Job that kills every member when its last
+/// handle closes.
+pub(crate) fn kill_on_close_job() -> io::Result<OwnedHandle> {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let size = u32::try_from(size_of_val(&limits)).map_err(io::Error::other)?;
+    // The new handle is owned at once, and the limit structure of this class
+    // outlives the call that reads it.
+    unsafe {
+        let job = owned(CreateJobObjectW(null(), null()))?;
+        succeeded(SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size,
+        ))?;
+        Ok(job)
+    }
+}
+
+/// Create a named-pipe server instance with an explicit SDDL descriptor and
+/// non-inheritable attributes.
+pub(crate) fn pipe_server(
+    name: &str,
+    sddl: &str,
+    options: &ServerOptions,
+) -> io::Result<NamedPipeServer> {
+    let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+    let length = u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?;
+    // The converted descriptor stays allocated through the pipe creation and
+    // is freed exactly once after it; the attributes outlive the call.
+    unsafe {
+        let mut descriptor = null_mut();
+        succeeded(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            null_mut(),
+        ))?;
+        let mut attributes = SECURITY_ATTRIBUTES {
+            nLength: length,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let created =
+            options.create_with_security_attributes_raw(name, (&raw mut attributes).cast());
+        LocalFree(descriptor);
+        created
+    }
+}
+
+/// Owns a proc-thread attribute list and every value it references. Values
+/// are copied into boxed slices whose heap addresses never move. `Drop`
+/// destroys the list in its body, and Rust drops the fields, including the
+/// values, only afterwards. Every exit path, including creation errors,
+/// therefore keeps each value live through `DeleteProcThreadAttributeList`.
+pub(crate) struct Attributes {
+    storage: Vec<usize>,
+    values: Vec<Box<[usize]>>,
+}
+
+impl Attributes {
+    pub(crate) fn new(count: u32) -> io::Result<Self> {
+        let mut bytes = 0;
+        // The first call obtains the required size.
+        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes) };
+        if bytes == 0 || bytes > 65_536 {
+            return Err(io::Error::other("invalid attribute list size"));
+        }
+        let mut storage = vec![0; bytes.div_ceil(size_of::<usize>())];
+        // The heap allocation is aligned and lives until DeleteProcThreadAttributeList.
+        succeeded(unsafe {
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut bytes)
+        })?;
+        Ok(Self {
+            storage,
+            values: Vec::with_capacity(count as usize),
+        })
+    }
+
+    pub(crate) fn pointer(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.storage.as_mut_ptr().cast()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn values(&self) -> &[Box<[usize]>] {
+        &self.values
+    }
+
+    pub(crate) fn insert(&mut self, attribute: usize, handles: &[HANDLE]) -> io::Result<()> {
+        let words: Vec<_> = handles.iter().map(|handle| *handle as usize).collect();
+        self.insert_words(attribute, &words, size_of_val(handles))
+    }
+
+    /// Adds one attribute whose value is `words`, copied and retained by this
+    /// guard until the list is destroyed. `size` must be the byte length
+    /// `attribute` documents for its value; a zero size or one beyond `words`
+    /// is refused. Any handle in `words` must stay open until the process
+    /// creation that uses this list has returned.
+    pub(crate) fn insert_words(
+        &mut self,
+        attribute: usize,
+        words: &[usize],
+        size: usize,
+    ) -> io::Result<()> {
+        if size == 0 || size > size_of_val(words) {
+            return Err(io::Error::other("attribute value size"));
+        }
+        // Retain the copy before the list can reference it, so even a failed
+        // update leaves no dangling value.
+        self.values.push(words.into());
+        let value = self.values.last().expect("value retained above");
+        let address = value.as_ptr();
+        // The boxed value lives in this guard until after list destruction.
+        succeeded(unsafe {
+            UpdateProcThreadAttribute(
+                self.pointer(),
+                0,
+                attribute,
+                address.cast(),
+                size,
+                null_mut(),
+                null_mut(),
+            )
+        })
+    }
+}
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // Created by InitializeProcThreadAttributeList in this allocation.
+        // `self.values` is dropped only after this body returns.
+        unsafe { DeleteProcThreadAttributeList(self.pointer()) };
+    }
+}

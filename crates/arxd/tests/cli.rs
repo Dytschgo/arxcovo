@@ -55,3 +55,43 @@ async fn stdio_setup_reports_argument_errors_before_loading_client_config() {
     }
     assert!(!missing.exists(), "setup errors must not create a config");
 }
+
+/// ADR 0086 PR 3: the owner worker refuses anything but its two fixed startup
+/// arguments, and with them it refuses a pipe it cannot attribute.
+#[test]
+fn owner_worker_requires_exact_arguments_and_a_live_pipe() {
+    let pipe = r"\\.\pipe\arxcovo-owner-00000000000000000000000000000000";
+    let nonce = "0".repeat(64);
+    let usage = "arxd: usage: arxd owner-worker --pipe NAME --nonce HEX\n";
+    for args in [
+        vec!["owner-worker"],
+        vec!["owner-worker", "--pipe", pipe],
+        vec!["owner-worker", "--nonce", &nonce, "--pipe", pipe],
+        vec![
+            "owner-worker",
+            "--pipe",
+            r"\\.\pipe\arxcovo-arxd",
+            "--nonce",
+            &nonce,
+        ],
+        vec!["owner-worker", "--pipe", pipe, "--nonce", "short"],
+        vec!["owner-worker", "--pipe", pipe, "--nonce", &nonce, "extra"],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_arxd"))
+            .args(&args)
+            .output()
+            .expect("binary starts");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), usage);
+    }
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_arxd"))
+        .args(["owner-worker", "--pipe", pipe, "--nonce", &nonce])
+        .output()
+        .expect("binary starts");
+    assert!(output.stdout.is_empty());
+    // Windows: no such pipe (4). Elsewhere the worker is unsupported (2).
+    assert_eq!(
+        output.status.code(),
+        Some(if cfg!(windows) { 4 } else { 2 })
+    );
+}

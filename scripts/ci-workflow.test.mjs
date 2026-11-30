@@ -435,6 +435,9 @@ test('Rust retains every native, Python and package validation with exact comman
             selector = 'cluster::consensus::bound_start::runtime::c16_probe::c16_distinct_reconnect_anchor_only'
           }
           $receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $proofRoot 'c16-anchor-receipt.json') -Encoding ascii -NoNewline`,
+    `name: Pure m3-containers harness guards (no provisioning)
+        if: runner.os == 'Linux'
+        run: python -I -m unittest discover -s tools/ci/m3-containers -p 'test_*.py'`,
     `name: Hosted C16 live three-container acceptance
         if: runner.os == 'Linux'
         timeout-minutes: 5

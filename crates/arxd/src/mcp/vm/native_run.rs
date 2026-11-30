@@ -15,7 +15,7 @@ use crate::{
             ProductionWorkspace, ReleasedGeneration, StartCreation, StartPair, StartRefusal,
             WorkspaceBinding,
         },
-        runtime::ScriptAuthority,
+        runtime::{ScriptAuthority, StopDisposition},
         test_issuer::{
             CONTENTION_BUDGET, Installation, NativeTarget, SelectedSource, TestIssuer,
             retry_contended_async,
@@ -641,9 +641,9 @@ pub(super) trait LiveLaunch {
         refresh: impl FnMut() -> Result<Instant, NativeRefusal>,
     ) -> Result<(ScriptStatus, Option<u32>), NativeRefusal>;
 
-    /// One bounded teardown attempt that keeps every handle. `None` leaves
-    /// the same launch for the next retry.
-    async fn stop(&mut self) -> Option<Self::Proof>;
+    /// One bounded teardown attempt that keeps every handle. A missing proof
+    /// leaves the same launch for the next retry.
+    async fn stop(&mut self) -> (StopDisposition, Option<Self::Proof>);
 }
 
 impl<'a> LiveLaunch for NativeLaunch<'a> {
@@ -688,8 +688,8 @@ impl<'a> LiveLaunch for NativeLaunch<'a> {
         .await
     }
 
-    async fn stop(&mut self) -> Option<Self::Proof> {
-        self.stop_generation(&Shutdown::default(), || true).await.1
+    async fn stop(&mut self) -> (StopDisposition, Option<Self::Proof>) {
+        self.stop_generation(&Shutdown::default(), || true).await
     }
 }
 
@@ -1036,6 +1036,8 @@ impl Run {
         revoked: impl Fn() -> bool,
         settle: impl AsyncFnOnce(L::Proof),
     ) {
+        let release = supervisor.track_release();
+        release.launched();
         let refresh = || self.observe_run(supervisor, false, &revoked);
         if launch
             .boot(&self.cancel, worker.deadline(), refresh)
@@ -1090,8 +1092,18 @@ impl Run {
                 }
             }
         }
-        self.settle_live(supervisor, async || launch.stop().await, settle)
-            .await;
+        self.settle_live(
+            supervisor,
+            async || {
+                let (disposition, proof) = launch.stop().await;
+                if proof.is_some() {
+                    release.checked(disposition);
+                }
+                proof
+            },
+            settle,
+        )
+        .await;
     }
 
     /// One admitted script on the owned channel, authorized at dispatch.
@@ -1289,6 +1301,12 @@ impl Run {
         mut acquire: impl FnMut(WorkspaceBinding) -> Result<ProductionWorkspace, NativeRefusal>,
     ) {
         self.withdraw();
+        let release = supervisor.track_release();
+        if !matches!(refusal.creation(), StartCreation::NeverCreated) {
+            // There is no checked guest shutdown on this creation unwind.
+            // A later release proof establishes only host custody.
+            release.launched();
+        }
         loop {
             match refusal.creation() {
                 // An unconfirmed creation only terminates its Job here.

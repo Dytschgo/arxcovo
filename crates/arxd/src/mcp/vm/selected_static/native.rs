@@ -64,6 +64,7 @@ impl SelectedStatic {
             m4: m4.native_source(),
             dossier,
             cancel: &supervisor.cancel,
+            release: supervisor.track_release(),
         }
         .require_current()
     }
@@ -90,6 +91,7 @@ impl SelectedStatic {
             m4: m4.native_source(),
             dossier,
             cancel: &supervisor.cancel,
+            release: supervisor.track_release(),
         };
         gate.test_workers_open(supervisor)?;
         let Mutation { key, id, work } = request;
@@ -387,6 +389,7 @@ fn installed(supervisor: &Supervisor) -> anyhow::Result<StaticMachine<'_>> {
         m4,
         dossier,
         cancel: &supervisor.cancel,
+        release: supervisor.track_release(),
     })
 }
 
@@ -482,18 +485,25 @@ async fn run_static(
         Err(_) => {
             origin.retired.retire();
             return boot
-                .stop(async |_| {
-                    controller
+                .stop(async |disposition| {
+                    let settled = controller
                         .finish(worker, Completion::CleanupUnconfirmed)
-                        .map(|_| ())
+                        .map(|_| ());
+                    machine.release.checked(disposition);
+                    settled
                 })
                 .await;
         }
     };
-    anyhow::ensure!(
-        run.origin.set(origin.clone()).is_ok(),
-        "duplicate static boot"
-    );
+    if run.origin.set(origin.clone()).is_err() {
+        origin.retired.retire();
+        return boot
+            .stop(async |disposition| {
+                machine.release.checked(disposition);
+                anyhow::bail!("duplicate static boot")
+            })
+            .await;
+    }
     let stop = loop {
         tokio::select! {
             biased;
@@ -528,9 +538,22 @@ async fn run_static(
         } else {
             StopDisposition::ChargedQuarantine
         };
-        settle_static_stop(controller, vm, stop.as_ref(), disposition)
+        settle_run(&machine.release, controller, vm, stop.as_ref(), disposition)
     })
     .await
+}
+
+/// Settle one static run's checked release with the drain evidence still owned
+/// by the same worker.
+fn settle_run(
+    release: &crate::vm::runtime::DrainRelease<'_>,
+    controller: &Controller,
+    vm: Id,
+    stop: Option<&PendingOperation>,
+    disposition: StopDisposition,
+) -> anyhow::Result<()> {
+    release.checked(disposition);
+    settle_static_stop(controller, vm, stop, disposition)
 }
 
 fn settle_static_stop(

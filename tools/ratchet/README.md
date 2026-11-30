@@ -83,7 +83,12 @@ red time.
 - **Flakes.** `collect_flakes.py` reads a nightly `flake-sweep.json`
   artifact. The sweep schedules 20 iterations each of Hosted C13, A10 and
   C16. The `flake_count` value counts probes with at least one valid failure
-  and one valid pass. A quarantined C13 run with confirmed teardown counts
+  and one valid pass, excluding deterministic repeat failures. When iteration
+  1 passes and every later iteration fails with the same signature after
+  confirmed cleanup, the artifact reports `repeat_failure` for the probe and
+  includes it in `repeat_failure_count`. The reader also applies this rule to
+  historical schema /3 artifacts, which recorded cleanup dispositions.
+  A quarantined C13 run with confirmed teardown counts
   as a pass. Refusals are diagnostic. An iteration without confirmed launcher
   cleanup is contaminated, and the sweep records all later iterations of
   that probe as unmeasured without launching them. The metric is unmeasured

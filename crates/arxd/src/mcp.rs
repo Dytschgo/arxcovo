@@ -134,6 +134,33 @@ impl ServerHandler for DelegatedInventory {
     }
 }
 
+/// The MCP error of a failed owner execution. The caller sees the terminal
+/// outcome of the request's durable audit row: `failed` once the request may
+/// have reached the worker, `refused` only when it never did (ADR 0086 PR 5).
+pub(crate) fn owner_execution_error(
+    id: i64,
+    outcome: crate::store::Outcome,
+    failure: &crate::service::owner_worker::Failure,
+) -> ErrorData {
+    use crate::service::owner_worker::Failure;
+    let reason = match *failure {
+        // The service's own argument rejection; once the request may have
+        // reached the worker the reply reports the `failed` row instead.
+        Failure::Executor(crate::store::Reason::InvalidArguments)
+            if outcome != crate::store::Outcome::Failed =>
+        {
+            return ErrorData::invalid_params("invalid execution arguments", None);
+        }
+        Failure::Executor(reason) => reason.as_str(),
+        Failure::Worker(reason) => reason.as_str(),
+    };
+    ErrorData::internal_error(
+        reason,
+        Some(json!({"activity_id":id,"outcome":outcome.as_str(),
+            "execution_mode":"current_user","execution_reason":reason})),
+    )
+}
+
 fn unavailable() -> ErrorData {
     ErrorData::internal_error("activity unavailable", None)
 }
@@ -143,6 +170,59 @@ fn completed(admission: &mut Option<crate::development::Admission>) {
         admission.completed();
     }
 }
+/// ADR 0086 PR 5: one forwarded VM tool through the verified worker. The
+/// service authenticates the caller and relays the worker's VM result as data;
+/// it never opens VM state. Refusals carry the worker's specific reason.
+async fn owner_vm(
+    owner: &crate::service::owner_worker::OwnerExecution,
+    principal: Option<&Principal>,
+    request: CallToolRequestParams,
+    context: RequestContext<RoleServer>,
+) -> Result<CallToolResponse, ErrorData> {
+    use crate::service::owner_worker::{Failure, VmOperation, vm::VmOutput};
+    // Service authority requires an immutable local connection principal.
+    let Some(principal) = principal else {
+        return Err(ErrorData::invalid_params("invalid VM arguments", None));
+    };
+    let operation = VmOperation::Tool {
+        principal: principal.0.clone(),
+        name: request.name.to_string(),
+        arguments: request.arguments.unwrap_or_default(),
+    };
+    if !operation.valid() {
+        return Err(ErrorData::invalid_params("invalid VM arguments", None));
+    }
+    let work = owner.vm(operation);
+    let result = tokio::select! {
+        result = work => result,
+        () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+    };
+    match result {
+        Ok(VmOutput::Tool { ok, mut value }) => {
+            value.insert("ok".into(), serde_json::Value::Bool(ok));
+            let mut result = CallToolResult::structured(serde_json::Value::Object(value));
+            result.content.clear();
+            result.is_error = Some(!ok);
+            Ok(result.into())
+        }
+        Ok(VmOutput::Catalog { .. }) => Err(ErrorData::internal_error("protocol", None)),
+        Err(error) => {
+            let reason = match error.failure {
+                Failure::Executor(crate::store::Reason::InvalidArguments) => {
+                    return Err(ErrorData::invalid_params("invalid VM arguments", None));
+                }
+                Failure::Worker(reason) => reason.as_str(),
+                Failure::Executor(reason) => reason.as_str(),
+            };
+            Err(ErrorData::internal_error(
+                reason,
+                Some(json!({"outcome":"refused","execution_mode":"current_user",
+                    "execution_reason":reason,"dispatched":error.dispatched})),
+            ))
+        }
+    }
+}
+
 impl ServerHandler for Inventory {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
@@ -194,6 +274,16 @@ impl ServerHandler for Inventory {
         if self.principal.is_some() && crate::vault::for_activity(&self.activity).is_some() {
             crate::vault::mcp::extend_activity_schema(&mut result.tools[1]);
             result.tools.extend(crate::vault::mcp::tools());
+        }
+        // ADR 0086 PR 5: the owner profile forwards the VM tools to its worker.
+        if self.principal.is_some()
+            && self
+                .activity
+                .owner_execution
+                .as_ref()
+                .is_some_and(crate::service::owner_worker::OwnerExecution::vm_configured)
+        {
+            result.tools.extend(crate::mcp::vm::forwarded_tools());
         }
         Ok(result)
     }
@@ -251,8 +341,16 @@ impl ServerHandler for Inventory {
             )
             .into());
         }
+        if let Some(owner) = &self.activity.owner_execution
+            && owner.vm_configured()
+            && crate::service::owner_worker::vm::forwarded(request.name.as_ref())
+        {
+            return owner_vm(owner, self.principal.as_ref(), request, context).await;
+        }
         let observation = if label == "discover_tools"
-            && (self.activity.dedicated.is_some() || self.execution.is_some())
+            && (self.activity.dedicated.is_some()
+                || self.activity.owner_execution.is_some()
+                || self.execution.is_some())
         {
             Some(
                 self.activity
@@ -262,6 +360,48 @@ impl ServerHandler for Inventory {
         } else {
             None
         };
+        if let Some(owner) = &self.activity.owner_execution
+            && matches!(label, "run_command" | "discover_tools")
+        {
+            use crate::service::owner_worker::Operation;
+            let args = request.arguments.unwrap_or_default();
+            let operation = if self.principal.is_none() {
+                None
+            } else if label == "discover_tools" {
+                args.is_empty().then_some(Operation::Discover)
+            } else if args.values().any(serde_json::Value::is_null) {
+                None
+            } else {
+                serde_json::from_value::<crate::development::Request>(args.into())
+                    .ok()
+                    .filter(crate::development::Request::validate)
+                    .map(Operation::Run)
+            };
+            if context.ct.is_cancelled() {
+                return Err(ErrorData::internal_error("cancelled", None));
+            }
+            let work = owner.call(
+                self.activity.clone(),
+                &principal.0,
+                label,
+                operation,
+                context.ct.clone(),
+            );
+            let called = tokio::select! {
+                biased;
+                () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+                result = work => result,
+            }
+            .map_err(|reason| ErrorData::internal_error(reason.as_str(), None))?;
+            let (id, outcome) = (called.id, called.outcome);
+            let value = called
+                .result
+                .map_err(|failure| owner_execution_error(id, outcome, &failure))?;
+            if let Some(observation) = observation {
+                self.activity.cache_discovery(observation, &value);
+            }
+            return Ok(CallToolResult::success(vec![ContentBlock::text(value.to_string())]).into());
+        }
         let dedicated_row =
             self.activity.dedicated.is_some() && matches!(label, "run_command" | "discover_tools");
         let id = if dedicated_row {
@@ -451,9 +591,10 @@ impl ServerHandler for Inventory {
         let mut value = json!({"hosts":[{"host_id":host_id,"os":std::env::consts::OS,"arch":sysinfo::System::cpu_arch(),"logical_cpus":system.cpus().len(),"ram_bytes":system.total_memory(),"disk_total_bytes":disks.iter().fold(0u64, |sum,d| sum.saturating_add(d.total_space())),"disk_available_bytes":disks.iter().fold(0u64, |sum,d| sum.saturating_add(d.available_space())),"execution_available":false,"execution_unavailable_reason":"dedicated account backend not implemented","tool_discovery":"unavailable until dedicated account backend exists"}]});
         let execution = self
             .activity
-            .dedicated
+            .owner_execution
             .as_ref()
-            .map(|e| e.capability())
+            .map(crate::service::owner_worker::OwnerExecution::capability)
+            .or_else(|| self.activity.dedicated.as_ref().map(|e| e.capability()))
             .or_else(|| self.execution.as_ref().map(|e| e.capability()))
             .unwrap_or_else(|| json!({"available":false,"reason":"not_configured"}));
         value["hosts"][0]["execution_available"] = execution["available"].clone();
@@ -464,7 +605,13 @@ impl ServerHandler for Inventory {
             value["hosts"][0]["tools"] = json!([]);
             value["hosts"][0]["tools_observed_at"] = serde_json::Value::Null;
         }
-        value["hosts"][0]["tool_discovery"] = json!(if self.activity.dedicated.is_some() {
+        value["hosts"][0]["tool_discovery"] = json!(if self.activity.owner_execution.is_some() {
+            if value["hosts"][0]["execution_available"] == true {
+                "discover_tools"
+            } else {
+                "unavailable"
+            }
+        } else if self.activity.dedicated.is_some() {
             "unavailable"
         } else if self
             .execution

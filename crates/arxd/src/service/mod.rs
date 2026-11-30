@@ -71,7 +71,11 @@ impl Shutdown {
         self.0.send_replace(true);
     }
     pub fn is_cancelled(&self) -> bool {
-        *self.0.borrow()
+        *self.cancel_state()
+    }
+    /// Keep cancellation stable through a synchronous dispatch decision.
+    pub(crate) fn cancel_state(&self) -> watch::Ref<'_, bool> {
+        self.0.borrow()
     }
     /// A receiver for listeners that take a `watch` stop signal.
     pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
@@ -251,6 +255,7 @@ mod tests;
 pub(crate) mod owner_scm;
 #[cfg(windows)]
 mod owner_scm_windows;
+pub(crate) mod owner_worker;
 
 #[cfg(windows)]
 pub mod owner_install_windows;
@@ -273,6 +278,13 @@ pub(crate) mod cluster_build;
 #[doc(hidden)]
 pub fn cluster_broker_entry(args: &[std::ffi::OsString]) -> Option<i32> {
     cluster_build_executor::entry(args)
+}
+
+/// ADR 0086 PR 3: `arxd owner-worker --pipe NAME --nonce HEX`, started only by
+/// the service in the owner's session. It answers hello, ping and shutdown.
+#[must_use]
+pub fn owner_worker_entry(args: &[std::ffi::OsString]) -> i32 {
+    owner_worker::worker_main(args)
 }
 
 pub fn cluster_entry(args: &[std::ffi::OsString]) -> Option<i32> {

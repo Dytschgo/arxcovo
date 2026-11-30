@@ -43,6 +43,7 @@ impl FakeScm {
             values: expected(&r),
             snapshot: Snapshot {
                 state: STOPPED,
+                pid: 0,
                 win32_exit: 0,
                 specific_exit: 0,
             },

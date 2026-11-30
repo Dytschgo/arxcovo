@@ -442,16 +442,20 @@ pub fn configure_plan(
     config.revalidate(l, resolver)?;
     if let Some(old) = previous {
         old.revalidate(l, resolver)?;
-        if old.build_identity() != config.build_identity() {
+        // Changing the build pin, or the profile, requires uninstall.
+        if old.build().map(|b| b.identity) != config.build().map(|b| b.identity) {
             return Err(Error::Identity);
         }
     }
+    // Only the dedicated profile is configured here (ADR 0086 PR 6 adds the
+    // owner profile's own surface).
+    let build = config.build().ok_or(Error::Identity)?;
     let mut operations = guards(l);
     let granted = l.platform() == Platform::Windows
         && batch.is_some_and(|b| !b.present() || b.recorded_grant());
     if l.platform() == Platform::Windows && batch.is_some_and(|b| !b.present()) {
         operations.push(Operation::BatchRight {
-            sid: config.build_identity().into(),
+            sid: build.identity.into(),
             add: true,
         });
     }

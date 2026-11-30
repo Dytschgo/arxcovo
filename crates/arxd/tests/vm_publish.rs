@@ -7,6 +7,11 @@ use arxd::service;
 #[allow(dead_code)]
 #[path = "../src/security.rs"]
 mod security;
+// The publication source shares these Win32 helpers with the crate.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[allow(dead_code)]
+#[path = "../src/win32.rs"]
+mod win32;
 #[path = "../src/vm"]
 mod vm {
     #[cfg(all(windows, target_arch = "x86_64"))]

@@ -68,6 +68,7 @@ pub struct Activity {
     discovery_ticket: std::sync::atomic::AtomicU64,
     db: Mutex<Connection>,
     pub(crate) dedicated: Option<std::sync::Arc<crate::service::executor::Execution>>,
+    pub(crate) owner_execution: Option<crate::service::owner_worker::OwnerExecution>,
     service_reason: Mutex<Option<ExecutionUnavailable>>,
     _lock: std::fs::File,
     _service_pins: Vec<crate::service::native::Observed>,
@@ -225,6 +226,7 @@ impl Activity {
             discovery_ticket: std::sync::atomic::AtomicU64::new(0),
             db: Mutex::new(db),
             dedicated: service.then(crate::service::executor::Execution::unavailable),
+            owner_execution: None,
             service_reason: Mutex::new(
                 service.then_some(ExecutionUnavailable::MechanismUnavailable),
             ),

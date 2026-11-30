@@ -33,6 +33,7 @@ zeroize = "=1.9.1"
 sysinfo = "=0.37.2"
 tokio = { version = "=1.48.0", features = ["macros", "rt-multi-thread", "net", "signal", "time", "io-util", "io-std", "sync"] }
 tokio-tungstenite = "=0.28.0"
+tokio-util = { version = "=0.7.19", features = ["io"] }
 # rmcp logs complete tool requests and results at DEBUG. Cap tracing and
 # its log fallback even when a host enables a more permissive subscriber.
 tracing = { version = "=0.1.44", features = ["max_level_info", "release_max_level_info"] }
@@ -52,7 +53,6 @@ rmcp = { version = "=3.9.0", features = ["client", "transport-streamable-http-cl
 reqwest = { version = "=0.13.4", default-features = false, features = ["json", "stream"] }
 tempfile = "=3.23.0"
 rand = "=0.9.2"
-tokio-util = { version = "=0.7.19", features = ["io"] }
 
 [target.'cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))'.dev-dependencies]
 cc = "=1.11.1"

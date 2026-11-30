@@ -834,12 +834,11 @@ impl Pin {
             super::config::Rights::Standard => Rights::Standard,
             super::config::Rights::Admin => Rights::Admin,
         };
-        Self::new(
-            platform,
-            config.build_identity().into(),
-            config.build_gid(),
-            rights,
-        )
+        // ADR 0086: the owner profile has no build account to pin. Owner
+        // execution waits for a verified owner worker and never falls back
+        // to the service identity.
+        let build = config.build().ok_or(Unavailable::OwnerSessionAbsent)?;
+        Self::new(platform, build.identity.into(), build.gid, rights)
     }
     #[cfg(test)]
     pub(crate) fn for_test(

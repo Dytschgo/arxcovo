@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 
 if sys.platform == "linux":
     import fcntl
@@ -203,12 +204,12 @@ def role(name, uid, *, report=False):
     require(all(facts.values()), "role-changed")
 
 
-def start_argv(root):
+def start_argv(root, *, journal_identifier=None):
     return [
         "/usr/bin/systemd-run", f"--unit={UNIT_NAME}", f"--description={root.name}",
         "--service-type=exec",
         "--property=User=root", "--property=Group=root",
-        f"--property=SyslogIdentifier={root.name}",
+        f"--property=SyslogIdentifier={journal_identifier or root.name}",
         "--property=Delegate=memory pids", "--property=DelegateSubgroup=supervisor",
         "--property=NoNewPrivileges=yes", "--property=ProtectHome=yes",
         "--property=PrivateTmp=yes",
@@ -261,12 +262,12 @@ def properties(deadline):
     return result
 
 
-def journal(root, deadline):
+def journal(identifier, deadline):
     # The program emits fixed category records only. Do not relay systemd
     # metadata, paths, subprocess output or arbitrary parser diagnostics.
     result = command([
         "/usr/bin/journalctl", "--quiet", "--no-pager", "--output=cat",
-        "--lines=24", f"_SYSTEMD_UNIT={UNIT_NAME}", f"SYSLOG_IDENTIFIER={root.name}",
+        "--lines=24", f"_SYSTEMD_UNIT={UNIT_NAME}", f"SYSLOG_IDENTIFIER={identifier}",
         f"--grep={BROKER_RECORD}",
     ], deadline, "journal")
     return [line for line in result.splitlines()[-24:] if re.fullmatch(BROKER_RECORD, line)]
@@ -637,9 +638,9 @@ def fixture_metadata(root):
              mode=f"{stat.S_IMODE(metadata.st_mode):04o}", **facts)
 
 
-def start(root, deadline):
+def start(root, deadline, *, journal_identifier=None):
     require(properties(deadline)["LoadState"] == "not-found" and not UNIT.exists(), "unit-collision")
-    command(start_argv(root), deadline, "unit-start")
+    command(start_argv(root, journal_identifier=journal_identifier), deadline, "unit-start")
 
 
 def stop(root, deadline, close_requested):
@@ -654,8 +655,8 @@ def stop(root, deadline, close_requested):
     require(not UNIT.exists() and not os.path.lexists(root / "control/executor.sock"), "unit-residue")
 
 
-def verify_drain(root, deadline, expected_drain, *, report=False):
-    messages = journal(root, deadline)
+def verify_drain(identifier, deadline, expected_drain, *, report=False):
+    messages = journal(identifier, deadline)
     confirmed = messages.count("ARX_EXEC_DRAIN confirmed") == expected_drain
     if report or not confirmed:
         emit("broker-records", records=messages)
@@ -741,9 +742,12 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
             role(name, uid, report=True)
         stage_tree(root, stage, copy, deadline, mode)
         fixture_metadata(root)
+        # The fixture path is reused in the sweep, and its old journal records
+        # outlive teardown. Both broker starts share only this run's identifier.
+        journal_identifier = f"arx-a10-{uuid.uuid4().hex}"
         phase = "preflight-setup"
         state = True
-        start(root, deadline)
+        start(root, deadline, journal_identifier=journal_identifier)
         wait_ready(root, deadline)
         stop_expected = 1
         phase = "preflight-identity"
@@ -761,14 +765,14 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
         phase = "preflight-drain"
         stop(root, deadline, close_requested)
         state = False
-        verify_drain(root, deadline, stop_expected)
+        verify_drain(journal_identifier, deadline, stop_expected)
         close_requested.clear()
         emit("preflight", setup="ready", drain="confirmed", identity_probes=identity_probes,
              daemon_identity_probes=daemon_probe_attempts, runner_dispatches=0, consensus_invocations=0)
         if mode == "build":
             phase = "build-setup"
             state = True
-            start(root, deadline)
+            start(root, deadline, journal_identifier=journal_identifier)
             pid = wait_ready(root, deadline)
             stop_expected = 2
             phase = "single-build"
@@ -783,7 +787,7 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
             if state:
                 stop(root, end, close_requested)
                 try:
-                    verify_drain(root, end, stop_expected, report=first is not None)
+                    verify_drain(journal_identifier, end, stop_expected, report=first is not None)
                 except (Refusal, OSError, subprocess.SubprocessError, UnicodeError, ValueError) as error:
                     # A stopped unit can be reclaimed even if its graceful drain
                     # was not proved. The missing evidence still fails the probe.

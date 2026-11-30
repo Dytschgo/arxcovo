@@ -4,7 +4,7 @@
 
 use super::health::{AdmittedProbe, HealthRun, HealthSession, run_health};
 use super::*;
-use crate::vm::runtime::InstallerFailureReason;
+use crate::vm::runtime::{DrainRelease, InstallerFailureReason};
 use crate::vm::test_issuer::{Intent, NativeTarget, SelectedSource, TestIssuer};
 use crate::vm::windows::qualification::recipe::BootReservation;
 
@@ -13,6 +13,7 @@ struct CheckedHealth<'s, 'a> {
     launch: NativeLaunch<'a>,
     cancel: &'s Shutdown,
     fresh: &'s dyn Fn(Instant) -> Result<Instant, Q>,
+    release: &'s DrainRelease<'s>,
     binding: WorkspaceBinding,
     pair: PairSlots,
 }
@@ -33,7 +34,8 @@ impl<'a> HealthSession for CheckedHealth<'_, 'a> {
         {
             Ok(()) => Ok(()),
             Err(reason) => {
-                let _ = self.launch.stop_generation(self.cancel, || true).await;
+                let (disposition, _) = self.launch.stop_generation(self.cancel, || true).await;
+                self.release.checked(disposition);
                 Err(reason)
             }
         }
@@ -51,13 +53,16 @@ impl<'a> HealthSession for CheckedHealth<'_, 'a> {
             .exchange_script(script, timeout_s, by, self.cancel, move || fresh(by))
             .await;
         if result.is_err() {
-            let _ = self.launch.stop_generation(self.cancel, || true).await;
+            let (disposition, _) = self.launch.stop_generation(self.cancel, || true).await;
+            self.release.checked(disposition);
         }
         result
     }
 
     async fn stop(self) -> Option<ReleasedGeneration<'a>> {
-        self.launch.stop(self.cancel, || true).await.1
+        let (disposition, proof) = self.launch.stop(self.cancel, || true).await;
+        self.release.checked(disposition);
+        proof
     }
 }
 
@@ -81,6 +86,7 @@ struct Checked<'a, S, C> {
     cancel: &'a Shutdown,
     cancelled: &'a dyn Fn() -> bool,
     limits: BuildRequest<'a>,
+    release: &'a DrainRelease<'a>,
 }
 
 /// Refreshes the selection epoch for post-release and pre-seal checks, riding
@@ -256,9 +262,13 @@ impl<S: SelectedSource, C: Clock> Effects for Checked<'_, S, C> {
             || fresh(ready_by),
         );
         let mut launch = match launch {
-            Ok(launch) => launch,
+            Ok(launch) => {
+                self.release.launched();
+                launch
+            }
             Err(mut refusal) => {
                 if refusal.creation() != StartCreation::NeverCreated {
+                    self.release.launched();
                     let _ = refusal
                         .settle_created(tokio::time::Instant::now() + Duration::from_secs(2))
                         .await;
@@ -277,12 +287,17 @@ impl<S: SelectedSource, C: Clock> Effects for Checked<'_, S, C> {
                 Ok(InstallerSettlement::Released {
                     generation,
                     finalization,
-                }) => (generation, finalization.map(Finalized::Native)),
+                }) => {
+                    self.release.checked(StopDisposition::CleanRelease);
+                    (generation, finalization.map(Finalized::Native))
+                }
                 Ok(InstallerSettlement::Failed { failure, .. }) => {
+                    self.release.checked(failure.recovery);
                     return Err(installer_refusal(failure.reason));
                 }
                 Err(reason) => {
-                    let _ = launch.stop(cancel, || true).await;
+                    let (disposition, _) = launch.stop(cancel, || true).await;
+                    self.release.checked(disposition);
                     return Err(reason);
                 }
             },
@@ -295,6 +310,7 @@ impl<S: SelectedSource, C: Clock> Effects for Checked<'_, S, C> {
                     fresh: &fresh,
                     binding: workspace.binding(),
                     pair: pair.slots,
+                    release: self.release,
                 };
                 let run = HealthRun {
                     recipe,
@@ -334,7 +350,7 @@ impl ForegroundQualification {
         slots: BuildSlots,
         request: BuildRequest<'_>,
         guards: &GenerationGuards,
-        cancel: &Shutdown,
+        (cancel, release): (&Shutdown, &DrainRelease<'_>),
     ) -> anyhow::Result<Status> {
         let ledger = LedgerCheckpoints {
             store: controller.native_store(),
@@ -381,6 +397,7 @@ impl ForegroundQualification {
             cancel,
             cancelled: &cancelled,
             limits: request,
+            release,
         };
         let build = Build {
             controller,
