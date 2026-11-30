@@ -32,9 +32,12 @@ use tokio::{
 mod dispatch;
 mod protocol;
 mod surface;
+pub(crate) mod vm;
+mod vm_host;
 pub(crate) use dispatch::{Client, Lease};
 pub(crate) use protocol::{Operation, Settings, metadata};
 pub(crate) use surface::{Failure, OwnerExecution};
+pub(crate) use vm::VmOperation;
 
 #[cfg(windows)]
 pub(crate) mod native;
@@ -207,7 +210,11 @@ pub(crate) enum ToService {
     Pong {
         seq: u64,
     },
-    ShutdownOk,
+    /// The worker's answer to shutdown, after its VM teardown: never an
+    /// unconditional acknowledgement while it may host VMs (ADR 0086 PR 5).
+    ShutdownOk {
+        vm: vm::Teardown,
+    },
     Executed {
         seq: u64,
         result: Result<protocol::Output, crate::store::Reason>,
@@ -241,6 +248,11 @@ async fn write_bounded<T: Serialize>(
     value: &T,
     max: usize,
 ) -> io::Result<()> {
+    io.write_all(&encode_frame(value, max)?).await?;
+    io.flush().await
+}
+
+fn encode_frame<T: Serialize>(value: &T, max: usize) -> io::Result<Vec<u8>> {
     let body = serde_json::to_vec(value)?;
     if body.is_empty() || body.len() > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame bounds"));
@@ -248,8 +260,7 @@ async fn write_bounded<T: Serialize>(
     let length = u32::try_from(body.len()).map_err(io::Error::other)?;
     let mut frame = length.to_le_bytes().to_vec();
     frame.extend_from_slice(&body);
-    io.write_all(&frame).await?;
-    io.flush().await
+    Ok(frame)
 }
 pub(crate) async fn read_frame<T: DeserializeOwned>(
     io: &mut (impl AsyncRead + Unpin),
@@ -262,6 +273,23 @@ async fn read_bounded<T: DeserializeOwned>(
 ) -> io::Result<T> {
     let mut length = [0; 4];
     io.read_exact(&mut length).await?;
+    read_body(io, length, max).await
+}
+/// [`read_bounded`] once the frame's first byte was already read.
+async fn read_after<T: DeserializeOwned>(
+    io: &mut (impl AsyncRead + Unpin),
+    first: u8,
+    max: usize,
+) -> io::Result<T> {
+    let mut length = [first, 0, 0, 0];
+    io.read_exact(&mut length[1..]).await?;
+    read_body(io, length, max).await
+}
+async fn read_body<T: DeserializeOwned>(
+    io: &mut (impl AsyncRead + Unpin),
+    length: [u8; 4],
+    max: usize,
+) -> io::Result<T> {
     let length = u32::from_le_bytes(length) as usize;
     if length == 0 || length > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame bounds"));
@@ -429,11 +457,56 @@ where
         .map_err(|_| Refusal::Protocol)
 }
 
+/// The worker's whole VM teardown budget when the service asks it to stop:
+/// retire ingress, request the checked stop of every live run, join the runs
+/// and confirm release and recovery. The budget nests inside the service's
+/// stop: the Host bounds the whole drain at 10 s; the application gives the
+/// owner worker [`OWNER_WORKER_DRAIN`] plus at most [`RELEASE_AFTER_ABORT`]
+/// (8 s); the broker waits [`Timing::shutdown`] (5 s) for the shutdown reply;
+/// the worker spends at most this on VMs and replies within the rest. A
+/// checked stop itself allows a guest 30 s to power down, so a guest that
+/// outlasts this budget is reported `forced` or `unconfirmed`, never clean:
+/// the service then fails the drain and the stop audit, terminates the Job
+/// and leaves retained media to the next launch's startup sweep.
+const VM_TEARDOWN: Duration = Duration::from_secs(4);
+
+/// The application's cooperative bound for the owner worker supervisor's
+/// drain (ADR 0086 PR 5). See [`VM_TEARDOWN`] for the nesting.
+pub(crate) const OWNER_WORKER_DRAIN: Duration = Duration::from_secs(6);
+
+/// After an abort, how long a drain waits for the dropped supervisor task
+/// to release its worker's Job.
+const RELEASE_AFTER_ABORT: Duration = Duration::from_secs(2);
+
 /// The worker's side after it verified the server PID.
 pub(crate) async fn worker_session(
     io: &mut (impl AsyncRead + AsyncWrite + Unpin),
     nonce: &Nonce,
     idle: Duration,
+) -> Result<(), Refusal> {
+    worker_session_with(io, nonce, idle, protocol::Runner::default()).await
+}
+
+/// [`worker_session`] with an injected runner. The VM host, if one opened,
+/// drains before the worker answers shutdown or returns.
+async fn worker_session_with(
+    io: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    nonce: &Nonce,
+    idle: Duration,
+    mut runner: protocol::Runner,
+) -> Result<(), Refusal> {
+    let result = serve_worker(io, nonce, idle, &mut runner).await;
+    // A lost pipe or a refused frame ends the launch with no service left to
+    // report to; the service's Job termination bounds whatever remains.
+    let _ = runner.drain(VM_TEARDOWN).await;
+    result
+}
+
+async fn serve_worker(
+    io: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    nonce: &Nonce,
+    idle: Duration,
+    runner: &mut protocol::Runner,
 ) -> Result<(), Refusal> {
     write_frame(
         io,
@@ -447,7 +520,6 @@ pub(crate) async fn worker_session(
         Ok(Ok(ToWorker::HelloOk)) => {}
         _ => return Err(Refusal::Protocol),
     }
-    let mut runner = protocol::Runner::default();
     let mut last_seq = 0;
     loop {
         let reply =
@@ -459,7 +531,9 @@ pub(crate) async fn worker_session(
                     last_seq = seq;
                     ToService::Pong { seq }
                 }
-                Ok(Ok(ToWorker::Shutdown)) => ToService::ShutdownOk,
+                Ok(Ok(ToWorker::Shutdown)) => ToService::ShutdownOk {
+                    vm: runner.drain(VM_TEARDOWN).await,
+                },
                 Ok(Ok(ToWorker::Execute {
                     seq,
                     settings,
@@ -485,8 +559,15 @@ pub(crate) async fn worker_session(
                     return Err(Refusal::Protocol);
                 }
             };
-        let done = reply == ToService::ShutdownOk;
-        write_bounded(io, &reply, protocol::REPLY_FRAME)
+        let done = matches!(reply, ToService::ShutdownOk { .. });
+        let bound = match &reply {
+            ToService::Executed {
+                result: Ok(protocol::Output::Vm(_)),
+                ..
+            } => vm::VM_REPLY_FRAME,
+            _ => protocol::REPLY_FRAME,
+        };
+        write_bounded(io, &reply, bound)
             .await
             .map_err(|_| Refusal::Protocol)?;
         if done {
@@ -623,7 +704,7 @@ impl Default for Timing {
             hello: Duration::from_secs(5),
             heartbeat: Duration::from_secs(5),
             reply: Duration::from_secs(5),
-            shutdown: Duration::from_secs(2),
+            shutdown: Duration::from_secs(5),
             backoff_min: Duration::from_secs(1),
             backoff_max: Duration::from_mins(1),
             release: Duration::from_secs(10),
@@ -664,6 +745,7 @@ pub(crate) struct Broker<P: Platform> {
     launches: u64,
     state: watch::Sender<WorkerState>,
     custody: Arc<Custody>,
+    vm: Arc<VmEvidence>,
     // No production input can arm dispatch. PR 7 must prove the actual
     // LocalSystem launch before a reviewed change can arm it.
     armed: bool,
@@ -683,6 +765,7 @@ impl<P: Platform> Broker<P> {
                 launches: 0,
                 state,
                 custody: Arc::default(),
+                vm: Arc::default(),
                 armed: false,
             },
             receiver,
@@ -822,43 +905,88 @@ impl<P: Platform> Broker<P> {
         self.check_live(&worker.generation)
     }
 
-    pub(crate) async fn ping(&self, worker: &mut Verified<P>, seq: u64) -> Result<(), Refusal> {
-        let exchange = async {
-            write_frame(&mut worker.pipe, &ToWorker::Ping { seq }).await?;
-            read_frame::<ToService>(&mut worker.pipe).await
+    /// One heartbeat within [`Timing::reply`]. A stop is observed at once
+    /// while the reply is awaited, without corrupting the pipe the shutdown
+    /// exchange then uses: the `Ping` write is never cut (a partial frame
+    /// would run into the `Shutdown` frame), and the stop races only a
+    /// one-byte read, which consumes nothing when the stop wins. The `Pong`
+    /// then stays whole on the pipe, and the shutdown exchange settles it by
+    /// its sequence ([`Heartbeat::Stopped`]).
+    pub(crate) async fn ping(
+        &self,
+        worker: &mut Verified<P>,
+        seq: u64,
+        stop: &Shutdown,
+    ) -> Result<Heartbeat, Refusal> {
+        if stop.is_cancelled() {
+            return Ok(Heartbeat::Stopped { outstanding: None });
+        }
+        let deadline = tokio::time::Instant::now() + self.timing.reply;
+        let frame = ToWorker::Ping { seq };
+        let ping = write_frame(&mut worker.pipe, &frame);
+        if !matches!(tokio::time::timeout_at(deadline, ping).await, Ok(Ok(()))) {
+            return Err(Refusal::WorkerExited);
+        }
+        let mut first = [0];
+        let read = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Ok(Heartbeat::Stopped { outstanding: Some(seq) }),
+            read = tokio::time::timeout_at(deadline, worker.pipe.read(&mut first)) => read,
         };
-        match tokio::time::timeout(self.timing.reply, exchange).await {
-            Ok(Ok(ToService::Pong { seq: echoed })) if echoed == seq => Ok(()),
+        if !matches!(read, Ok(Ok(1))) {
+            return Err(Refusal::WorkerExited);
+        }
+        let answer = read_after::<ToService>(&mut worker.pipe, first[0], MAX_FRAME);
+        match tokio::time::timeout_at(deadline, answer).await {
+            Ok(Ok(ToService::Pong { seq: echoed })) if echoed == seq => Ok(Heartbeat::Answered),
             _ => Err(Refusal::WorkerExited),
         }
     }
 
-    /// Ask the worker to exit within the bound; the Job closes either way.
-    pub(crate) async fn shutdown(&self, mut worker: Verified<P>) -> bool {
+    /// Ask the worker to tear down and exit within the bound; the Job closes
+    /// either way. `Some` is the worker's reported VM teardown; `None` means
+    /// no shutdown reply arrived in time.
+    ///
+    /// `outstanding` is the sequence of a heartbeat the stop cut after its
+    /// `Ping` was written. The worker answers frames in order, so that `Pong`
+    /// precedes the shutdown reply: it is consumed once, by kind and exact
+    /// sequence, within the same shutdown bound, and is never the shutdown
+    /// reply nor its end. Any other frame before `ShutdownOk` (a second or
+    /// mismatched `Pong`, or an execution reply) is no acknowledgement.
+    pub(crate) async fn shutdown(
+        &self,
+        mut worker: Verified<P>,
+        outstanding: Option<u64>,
+    ) -> Option<vm::Teardown> {
         let exchange = async {
             write_frame(&mut worker.pipe, &ToWorker::Shutdown).await?;
-            read_frame::<ToService>(&mut worker.pipe).await
+            read_shutdown_ack(&mut worker.pipe, outstanding).await
         };
-        let clean = matches!(
-            tokio::time::timeout(self.timing.shutdown, exchange).await,
-            Ok(Ok(ToService::ShutdownOk))
-        );
-        drop(worker);
-        clean
+        let teardown = tokio::time::timeout(self.timing.shutdown, exchange)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        // Native release waits for the process. Keep that wait off the
+        // async runtime so the supervisor and Host deadlines can still fire.
+        tokio::task::spawn_blocking(move || drop(worker))
+            .await
+            .ok()?;
+        teardown
     }
 
     fn publish(&self, state: WorkerState) {
         self.state.send_replace(state);
     }
 
-    /// Heartbeat and session tracking for one verified worker. `None` means
-    /// the service is stopping.
+    /// Heartbeat and session tracking for one verified worker until the
+    /// service stops it or the launch is lost.
     async fn watch(
         &self,
         worker: &mut Verified<P>,
         stop: &Shutdown,
         authority: &dispatch::Authority,
-    ) -> Option<Refusal> {
+    ) -> Watched {
         let mut seq = 0;
         let mut tick = tokio::time::interval_at(
             tokio::time::Instant::now() + self.timing.heartbeat,
@@ -880,12 +1008,12 @@ impl<P: Platform> Broker<P> {
                 biased;
                 () = stop.cancelled() => {
                     authority.revoke(Refusal::OwnerSessionAbsent);
-                    return None;
+                    return Watched::Stopped { outstanding: None };
                 }
                 read = worker.pipe.read(&mut unexpected) => {
                     let reason = if matches!(read, Ok(1)) { Refusal::Protocol } else { Refusal::WorkerExited };
                     authority.revoke(reason);
-                    return Some(reason);
+                    return Watched::Lost(reason);
                 }
                 _ = tick.tick() => {
                     authority.withdraw();
@@ -897,25 +1025,25 @@ impl<P: Platform> Broker<P> {
             seq += 1;
             if let Err(reason) = self.check_worker(worker) {
                 authority.revoke(reason);
-                return Some(reason);
+                return Watched::Lost(reason);
             }
             if let Some(call) = call {
                 if let Err(reason) = self
                     .execute(worker, seq, call, stop, &mut tick, authority)
                     .await
                 {
-                    return Some(reason);
+                    return Watched::Lost(reason);
                 }
                 continue;
             }
-            // A stop during an in-flight ping is observed at once.
-            let pinged = tokio::select! {
-                biased;
-                () = stop.cancelled() => return None,
-                pinged = self.ping(worker, seq) => pinged,
-            };
-            if let Err(reason) = pinged {
-                return Some(reason);
+            // A stop during an in-flight ping is observed at once; a `Pong`
+            // still on the wire is settled by the shutdown exchange.
+            match self.ping(worker, seq, stop).await {
+                Ok(Heartbeat::Answered) => {}
+                Ok(Heartbeat::Stopped { outstanding }) => {
+                    return Watched::Stopped { outstanding };
+                }
+                Err(reason) => return Watched::Lost(reason),
             }
         }
     }
@@ -934,9 +1062,17 @@ impl<P: Platform> Broker<P> {
             operation,
             mut reply,
             cancel,
+            dispatched,
         } = call;
+        let is_vm = matches!(operation, protocol::Operation::Vm(_));
         let result = {
-            let exchange = dispatch::exchange(&mut worker.pipe, seq, settings, operation);
+            let exchange = dispatch::exchange(&mut worker.pipe, seq, settings, operation, || {
+                authority.lease.commit_to_send(&cancel, stop, &dispatched)?;
+                if is_vm {
+                    self.vm.hosted();
+                }
+                Ok(())
+            });
             tokio::pin!(exchange);
             // Sample the session during a long request, not only once the
             // worker replies. Never ping into an execution exchange.
@@ -958,13 +1094,32 @@ impl<P: Platform> Broker<P> {
                 }
             }
         };
-        let result = result.and_then(|reply| self.check_worker(worker).map(|()| reply));
-        if let Err(reason) = result {
+        let result = result.and_then(|reply| {
+            self.check_worker(worker)?;
+            if cancel.is_cancelled() {
+                return Err(Refusal::Cancelled);
+            }
+            if stop.is_cancelled() {
+                return Err(Refusal::OwnerSessionAbsent);
+            }
+            Ok(reply)
+        });
+        // Before commit the pipe is still aligned. The request can be
+        // refused without losing this launch, and a service stop can still
+        // run the ordered shutdown exchange.
+        let untouched = !dispatched.load(Ordering::SeqCst)
+            && matches!(
+                result,
+                Err(Refusal::Cancelled | Refusal::OwnerSessionAbsent)
+            );
+        let status = result.as_ref().map(|_| ()).map_err(|reason| *reason);
+        if let Err(reason) = status
+            && !untouched
+        {
             authority.revoke(reason);
         }
-        let status = result.as_ref().map(|_| ()).map_err(|reason| *reason);
         let _ = reply.send(result);
-        status
+        if untouched { Ok(()) } else { status }
     }
 
     /// Retry every unconfirmed release until custody is empty (`Some(true)`),
@@ -1018,16 +1173,29 @@ impl<P: Platform> Broker<P> {
             let delay = match attempt {
                 Ok(mut worker) => {
                     backoff = self.timing.backoff_min;
+                    self.vm.reset();
                     let authority = dispatch::Authority::new(self.armed);
-                    let Some(reason) = self.watch(&mut worker, &stop, &authority).await else {
-                        authority.revoke(Refusal::OwnerSessionAbsent);
-                        self.publish(WorkerState::Absent(Refusal::OwnerSessionAbsent));
-                        self.shutdown(worker).await;
-                        break;
+                    let reason = match self.watch(&mut worker, &stop, &authority).await {
+                        Watched::Lost(reason) => reason,
+                        Watched::Stopped { outstanding } => {
+                            authority.revoke(Refusal::OwnerSessionAbsent);
+                            self.publish(WorkerState::Absent(Refusal::OwnerSessionAbsent));
+                            let teardown = self.shutdown(worker, outstanding).await;
+                            self.vm.reported(teardown);
+                            break;
+                        }
                     };
                     authority.revoke(reason);
                     self.publish(WorkerState::Absent(reason));
                     drop(worker);
+                    if !stop.is_cancelled() {
+                        // An abrupt loss while running: Job termination ended
+                        // this launch's VMs and the next launch's startup
+                        // sweep recovers them; it is not this stop's drain.
+                        // A stop that cut in-flight VM work keeps its
+                        // evidence and is never a clean drain.
+                        self.vm.reset();
+                    }
                     self.timing.backoff_min
                 }
                 Err(Refusal::OwnerSessionAbsent) => {
@@ -1051,15 +1219,106 @@ impl<P: Platform> Broker<P> {
     }
 }
 
+/// If a heartbeat is outstanding, only its matching Pong advances the
+/// reader to the acknowledgement state. Each state consumes one whole frame.
+async fn read_shutdown_ack(
+    pipe: &mut (impl AsyncRead + Unpin),
+    outstanding: Option<u64>,
+) -> io::Result<Option<vm::Teardown>> {
+    if let Some(seq) = outstanding
+        && !matches!(read_frame(pipe).await?, ToService::Pong { seq: echo } if echo == seq)
+    {
+        return Ok(None);
+    }
+    match read_frame(pipe).await? {
+        ToService::ShutdownOk { vm } => Ok(Some(vm)),
+        _ => Ok(None),
+    }
+}
+
+/// How one heartbeat ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Heartbeat {
+    /// The worker echoed this sequence.
+    Answered,
+    /// The service is stopping. `outstanding` is the sequence of a `Ping`
+    /// already written whose `Pong` was not read: it is still on the wire
+    /// and arrives before the shutdown reply.
+    Stopped { outstanding: Option<u64> },
+}
+
+/// How [`Broker::watch`] ended for one verified worker.
+enum Watched {
+    /// The service is stopping; see [`Heartbeat::Stopped`].
+    Stopped { outstanding: Option<u64> },
+    /// The launch was lost or refused.
+    Lost(Refusal),
+}
+
+/// The VM teardown evidence of the current launch, shared by the broker and
+/// the supervisor handle so that an aborted supervisor still reports it.
+#[derive(Default)]
+pub(crate) struct VmEvidence(std::sync::atomic::AtomicU8);
+impl VmEvidence {
+    /// No VM work reached the worker, or it reported a clean teardown.
+    const CONFIRMED: u8 = 0;
+    /// VM work may have reached the worker; no clean teardown reported yet.
+    const HOSTED: u8 = 1;
+    /// The worker reported a forced or unconfirmed teardown, or never
+    /// answered shutdown after hosting VM work.
+    const UNCONFIRMED: u8 = 2;
+
+    /// A new launch, or a launch that ended by an abrupt loss before any stop.
+    fn reset(&self) {
+        self.0.store(Self::CONFIRMED, Ordering::SeqCst);
+    }
+    fn hosted(&self) {
+        let _ = self.0.compare_exchange(
+            Self::CONFIRMED,
+            Self::HOSTED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+    fn reported(&self, teardown: Option<vm::Teardown>) {
+        match teardown {
+            Some(vm::Teardown::Clean) => self.0.store(Self::CONFIRMED, Ordering::SeqCst),
+            Some(vm::Teardown::Forced | vm::Teardown::Unconfirmed) => {
+                self.0.store(Self::UNCONFIRMED, Ordering::SeqCst);
+            }
+            // No reply: an execution-only launch keeps PR 3's semantics; a
+            // launch that hosted VMs cannot confirm their teardown.
+            None => {
+                let _ = self.0.compare_exchange(
+                    Self::HOSTED,
+                    Self::UNCONFIRMED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+        }
+    }
+    fn confirmed(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == Self::CONFIRMED
+    }
+}
+
 /// How a supervisor drain ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Drain {
-    /// The supervisor stopped within the bound and every worker's exit is
-    /// confirmed.
+    /// The supervisor stopped within the bound, every worker's exit is
+    /// confirmed and no hosted VM teardown is unconfirmed.
     Clean,
     /// The supervisor was aborted after the bound; dropping it released every
-    /// worker and each exit is confirmed.
+    /// worker and each exit is confirmed. No VM work reached the worker.
     Forced,
+    /// Every worker's exit is confirmed, but the worker's VM teardown is not:
+    /// it reported a forced or unconfirmed teardown, or it hosted VM work and
+    /// the stop ended it without a clean report (no shutdown reply, an
+    /// in-flight VM request cut by the stop, or an abort). Job termination
+    /// ended any remaining VM process; the drain and the stop audit fail
+    /// (ADR 0086 PR 5).
+    VmUnconfirmed,
     /// A worker's exit could not be confirmed: custody is not released.
     Unconfirmed,
 }
@@ -1069,6 +1328,7 @@ pub(crate) struct Supervisor {
     stop: Shutdown,
     task: tokio::task::JoinHandle<()>,
     custody: Arc<Custody>,
+    vm: Arc<VmEvidence>,
     // PR 4 binds owner capabilities to this verified worker state.
     #[cfg_attr(not(test), allow(dead_code))]
     state: watch::Receiver<WorkerState>,
@@ -1080,11 +1340,13 @@ impl Supervisor {
     ) -> Self {
         let stop = Shutdown::default();
         let custody = broker.custody.clone();
+        let vm = broker.vm.clone();
         let task = tokio::spawn(broker.supervise(stop.clone()));
         Self {
             stop,
             task,
             custody,
+            vm,
             state,
         }
     }
@@ -1107,8 +1369,9 @@ impl Supervisor {
         }
     }
     /// Send shutdown and wait within `bound`. Past it, abort the task and
-    /// wait up to `bound` again for the drop to release every worker. Clean or
-    /// forced only once every launched worker's exit is confirmed.
+    /// wait up to `bound` (at most [`RELEASE_AFTER_ABORT`]) again for the drop
+    /// to release every worker. Clean or forced only once every launched
+    /// worker's exit and any hosted VM teardown are confirmed.
     pub(crate) async fn drain(mut self, bound: Duration) -> Drain {
         self.stop();
         let cooperative = tokio::time::timeout(bound, &mut self.task).await.is_ok();
@@ -1116,13 +1379,17 @@ impl Supervisor {
             // Aborting drops the task's worker, which releases its Job. The
             // drop runs on the runtime; await it rather than assume it.
             self.task.abort();
-            if tokio::time::timeout(bound, &mut self.task).await.is_err() {
+            if tokio::time::timeout(bound.min(RELEASE_AFTER_ABORT), &mut self.task)
+                .await
+                .is_err()
+            {
                 return Drain::Unconfirmed;
             }
         }
-        match (self.custody.held(), cooperative) {
-            (0, true) => Drain::Clean,
-            (0, false) => Drain::Forced,
+        match (self.custody.held(), cooperative, self.vm.confirmed()) {
+            (0, true, true) => Drain::Clean,
+            (0, false, true) => Drain::Forced,
+            (0, _, false) => Drain::VmUnconfirmed,
             _ => Drain::Unconfirmed,
         }
     }

@@ -5,8 +5,8 @@
 //! tests run the same launcher with the current process's own token in its
 //! own session instead.
 use super::super::{
-    Broker, Child, PIPE_PREFIX, Platform, Refusal, Session, Timing, ToService, check_session_token,
-    read_frame, write_frame,
+    Broker, Child, Heartbeat, PIPE_PREFIX, Platform, Refusal, Session, Shutdown, Timing, ToService,
+    check_session_token, read_frame, write_frame,
 };
 use super::*;
 use std::sync::{Arc, Mutex};
@@ -376,10 +376,14 @@ async fn e2e(platform: SameSession, owner: &str) -> Result<(), Refusal> {
     };
     let (mut broker, _) = Broker::new(Arc::new(platform), owner.into(), timing);
     let mut worker = broker.launch().await?;
-    broker.ping(&mut worker, 1).await?;
-    assert!(
-        broker.shutdown(worker).await,
-        "the worker acknowledged shutdown"
+    assert_eq!(
+        broker.ping(&mut worker, 1, &Shutdown::default()).await?,
+        Heartbeat::Answered
+    );
+    assert_eq!(
+        broker.shutdown(worker, None).await,
+        Some(super::super::vm::Teardown::Clean),
+        "the worker acknowledged shutdown with no VM hosted"
     );
     Ok(())
 }
@@ -428,12 +432,59 @@ async fn same_session_launch_verifies_the_worker_and_each_refusal() {
 }
 
 const ACTIVE_COMMAND: &str = "service::owner_worker::native::tests::active_command_child";
+const ACTIVE_GRANDCHILD: &str = "service::owner_worker::native::tests::active_command_grandchild";
 
+/// The active command: it starts a grandchild in its own process tree, then
+/// publishes both PIDs, newline-terminated, and waits.
 #[test]
 #[ignore = "child command of the same-session owner dispatch test"]
 fn active_command_child() {
-    std::fs::write("owner-command-started", b"started").unwrap();
+    let mut grandchild = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", ACTIVE_GRANDCHILD, "--ignored"])
+        .spawn()
+        .unwrap();
+    let pids = format!("{} {}\n", std::process::id(), grandchild.id());
+    std::fs::write("owner-command-started", pids).unwrap();
     std::thread::sleep(Duration::from_secs(30));
+    let _ = grandchild.wait();
+}
+
+#[test]
+#[ignore = "grandchild of the same-session owner dispatch test"]
+fn active_command_grandchild() {
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+/// Each PID's process start time, sampled while the process is alive, so a
+/// reused PID is never mistaken for the original process.
+fn started(pids: &[u32]) -> Vec<(sysinfo::Pid, u64)> {
+    let pids: Vec<sysinfo::Pid> = pids
+        .iter()
+        .map(|&pid| sysinfo::Pid::from_u32(pid))
+        .collect();
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&pids), true);
+    pids.into_iter()
+        .map(|pid| {
+            (
+                pid,
+                system
+                    .process(pid)
+                    .expect("live command process")
+                    .start_time(),
+            )
+        })
+        .collect()
+}
+fn any_alive(processes: &[(sysinfo::Pid, u64)]) -> bool {
+    let pids: Vec<sysinfo::Pid> = processes.iter().map(|(pid, _)| *pid).collect();
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&pids), true);
+    processes.iter().any(|(pid, start)| {
+        system
+            .process(*pid)
+            .is_some_and(|process| process.start_time() == *start)
+    })
 }
 
 #[tokio::test]
@@ -456,6 +507,7 @@ async fn same_session_worker_exit_revokes_an_active_native_command() {
         workspace: options.workspace,
         environment: options.environment,
         limits: options.limits,
+        vm_config: None,
     };
     let mut native = harness(None, std::process::id());
     if let Command::Harness(harness) = &mut native.command {
@@ -508,17 +560,8 @@ async fn same_session_worker_exit_revokes_an_active_native_command() {
             .execute(settings, active, Shutdown::default())
             .await
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !marker.is_file() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(
-        !request.is_finished(),
-        "the native child was active before stop"
-    );
+    let mut request = request;
+    let tree = command_tree(&marker, &mut request).await;
     std::fs::write(exit_gate, b"exit").unwrap();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), request)
@@ -529,4 +572,41 @@ async fn same_session_worker_exit_revokes_an_active_native_command() {
     );
     assert_eq!(lease.check(), Err(Refusal::WorkerExited));
     assert_eq!(supervisor.drain(Duration::from_secs(3)).await, Drain::Clean);
+    // The running command's own process tree ended with the worker's Job.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while any_alive(&tree) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the active command's processes outlived the revoked worker"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait for the active command to publish its own and its grandchild's PIDs
+/// while it still runs, and sample both start times while they are live.
+async fn command_tree<T: std::fmt::Debug>(
+    marker: &std::path::Path,
+    request: &mut tokio::task::JoinHandle<T>,
+) -> Vec<(sysinfo::Pid, u64)> {
+    tokio::select! {
+        () = async {
+            while !std::fs::read_to_string(marker).is_ok_and(|text| text.ends_with('\n')) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } => {}
+        ended = &mut *request => panic!("the active command ended early: {ended:?}"),
+        () = tokio::time::sleep(Duration::from_secs(10)) => panic!("the active command never started"),
+    }
+    assert!(
+        !request.is_finished(),
+        "the native child was active before stop"
+    );
+    let pids: Vec<u32> = std::fs::read_to_string(marker)
+        .unwrap()
+        .split_whitespace()
+        .map(|pid| pid.parse().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 2, "the command and its grandchild");
+    started(&pids)
 }

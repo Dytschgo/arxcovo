@@ -13,7 +13,10 @@ use std::{
 };
 use tokio::io::{DuplexStream, ReadBuf};
 
-mod execution;
+mod audit;
+pub(crate) mod execution;
+mod vm;
+mod worker_vm;
 
 // Synthetic SIDs only.
 pub(crate) const OWNER: &str = "S-1-12-1-1111111111-2222222222-3333333333-4000000000";
@@ -210,6 +213,12 @@ impl Fake {
             .iter()
             .filter(|c| c.load(Ordering::SeqCst))
             .count()
+    }
+    /// The worker answers shutdown as scripted, serving as the scripted
+    /// execution peer (ADR 0086 PR 5).
+    pub(crate) fn answer_shutdown(&self, reply: execution::ShutdownReply) {
+        *self.peer.lock().unwrap() = Peer::Executing;
+        *self.exchange.shutdown.lock().unwrap() = reply;
     }
     fn token_mut(&self, session: u32, edit: impl FnOnce(&mut TokenFacts)) {
         edit(self.tokens.lock().unwrap().get_mut(&session).unwrap());
@@ -554,10 +563,19 @@ async fn verified_worker_answers_ping_and_drains_on_shutdown() {
     assert_eq!(session, 2, "launched with that session's token");
     assert_eq!(&args[..2], ["owner-worker", "--pipe"]);
     assert_eq!(worker.pid(), 4000);
-    broker.ping(&mut worker, 1).await.unwrap();
-    broker.ping(&mut worker, 2).await.unwrap();
+    let running = Shutdown::default();
+    for seq in [1, 2] {
+        assert_eq!(
+            broker.ping(&mut worker, seq, &running).await,
+            Ok(Heartbeat::Answered)
+        );
+    }
     assert_eq!(fake.alive(), 1);
-    assert!(broker.shutdown(worker).await, "shutdown acknowledged");
+    assert_eq!(
+        broker.shutdown(worker, None).await,
+        Some(super::vm::Teardown::Clean),
+        "shutdown acknowledged: no VM hosted"
+    );
     assert_eq!(fake.alive(), 0, "the Job is closed after shutdown");
     let result = fake.worker_results.lock().unwrap().pop().unwrap();
     assert_eq!(result.await.unwrap(), Ok(()), "the worker exited cleanly");

@@ -89,6 +89,11 @@ pub(super) struct ServiceLaunch {
 #[serde(deny_unknown_fields)]
 struct Owner {
     identity: String,
+    /// ADR 0086 PR 5: the owner's foreground VM config, opened only by the
+    /// worker as the owner. The service checks its form and never opens it.
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vm_config: Option<String>,
 }
 
 /// ADR 0086: the dashboard-capable Windows service profile. Only the loopback
@@ -335,6 +340,7 @@ impl ServiceConfig {
             client: Client { identity: client },
             build_account: None,
             owner: Some(Owner {
+                vm_config: None,
                 identity: r.owner.into(),
             }),
             rights: Rights::Standard,
@@ -549,6 +555,10 @@ impl ServiceConfig {
                     return Err(Error::Config);
                 }
                 if !owner_sid_valid(&owner.identity)
+                    || owner
+                        .vm_config
+                        .as_deref()
+                        .is_some_and(|p| !owner_vm_config_valid(p))
                     || !identity_valid(&w.client.identity, self.platform)
                     || service_identity(&w.client.identity, self.platform)
                 {
@@ -660,6 +670,11 @@ impl ServiceConfig {
     pub fn owner_identity(&self) -> Option<&str> {
         self.wire.owner.as_ref().map(|o| o.identity.as_str())
     }
+    /// ADR 0086 PR 5: the owner VM config path, for the worker only.
+    #[must_use]
+    pub fn owner_vm_config(&self) -> Option<&str> {
+        self.wire.owner.as_ref()?.vm_config.as_deref()
+    }
     pub fn workspace(&self) -> &str {
         &self.wire.workspace
     }
@@ -723,6 +738,23 @@ pub(crate) fn owner_sid_valid(s: &str) -> bool {
         ["S", "1", "12", "1", _, _, _, _] => true,
         _ => false,
     }
+}
+/// ADR 0086 PR 5: an owner VM config is a plain absolute drive path, checked
+/// by form only. The service never opens it; the worker loads it as the owner
+/// with the foreground loader's ownership, privacy and reparse checks.
+pub(crate) fn owner_vm_config_valid(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.len() <= 1024
+        && bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && &bytes[1..3] == b":\\"
+        && path[3..].split('\\').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && !part.ends_with(['.', ' '])
+                && part
+                    .chars()
+                    .all(|c| !c.is_control() && !"/:*?\"<>|".contains(c))
+        })
 }
 /// Strict static facts for new owner input, checked before any observation.
 /// `Child::spawn` and the worker still vet the file, layout and accounts.
@@ -1178,88 +1210,8 @@ mod revision_tests {
 }
 
 #[cfg(test)]
-mod inventory_tests {
-    use super::*;
-    struct Observe(std::sync::Mutex<Vec<String>>);
-    impl Resolver for Observe {
-        fn account(&self, value: &str) -> Result<Account, Error> {
-            self.0.lock().unwrap().push(value.into());
-            if value == "builder" {
-                return Err(Error::Identity);
-            }
-            Ok(Account {
-                identity: value.into(),
-                gid: Some(1001),
-                kind: AccountKind::User,
-                administrative: false,
-            })
-        }
-        fn revision(&self, _: &str) -> Result<Option<String>, Error> {
-            panic!("no startup incarnation lookup")
-        }
-        fn workspace_safe(&self, _: &str) -> Result<bool, Error> {
-            panic!("no startup workspace lookup")
-        }
-    }
-    #[test]
-    fn missing_build_account_is_dynamic_and_macos_admin_refuses_before_observation() {
-        let r = Observe(Default::default());
-        let layout = Layout::for_test(Platform::Linux);
-        let bytes = serde_json::to_vec(&tests::fixture()).unwrap();
-        let config = ServiceConfig::parse_inventory(&bytes, &layout, &r).unwrap();
-        assert_eq!(*r.0.lock().unwrap(), ["1001"]);
-        assert_eq!(
-            config.execution_preflight(&layout, &r),
-            Err(ExecutionUnavailable::PreflightFailed)
-        );
-        let changed = tests::FakeResolver {
-            changed: true,
-            ..Default::default()
-        };
-        let mismatched = ServiceConfig::parse_inventory(&bytes, &layout, &changed).unwrap();
-        assert_eq!(
-            mismatched.execution_preflight(&layout, &changed),
-            Err(ExecutionUnavailable::AccountIdentityChanged)
-        );
-        r.0.lock().unwrap().clear();
-        let mut v = tests::fixture();
-        v["rights"] = "admin".into();
-        assert!(matches!(
-            ServiceConfig::parse_inventory(
-                &serde_json::to_vec(&v).unwrap(),
-                &Layout::for_test(Platform::Macos),
-                &r
-            ),
-            Err(Error::Rights)
-        ));
-        assert!(r.0.lock().unwrap().is_empty());
-    }
-    #[test]
-    fn inventory_schema_still_refuses_http_development_and_bad_static_values() {
-        let r = tests::FakeResolver::default();
-        let layout = Layout::for_test(Platform::Linux);
-        for key in [
-            "listen",
-            "development_execution",
-            "config",
-            "state_dir",
-            "local",
-        ] {
-            let mut v = tests::fixture();
-            v[key] = serde_json::json!({});
-            assert!(
-                ServiceConfig::parse_inventory(&serde_json::to_vec(&v).unwrap(), &layout, &r)
-                    .is_err()
-            );
-        }
-        let mut v = tests::fixture();
-        v["agents"][0]["token_sha256"] = "invalid".into();
-        assert!(
-            ServiceConfig::parse_inventory(&serde_json::to_vec(&v).unwrap(), &layout, &r).is_err()
-        );
-    }
-}
-
+#[path = "config_inventory_tests.rs"]
+mod inventory_tests;
 #[cfg(test)]
 mod service_boundary_tests {
     use super::*;

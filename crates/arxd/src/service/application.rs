@@ -4,7 +4,7 @@ use super::{
     config::ServiceConfig,
     layout::{Error, Layout},
     native,
-    owner_worker::{Drain, OwnerExecution, Settings, Supervisor},
+    owner_worker::{Drain, OWNER_WORKER_DRAIN, OwnerExecution, Settings, Supervisor},
     preflight::ExecutionUnavailable,
 };
 use crate::{
@@ -182,8 +182,9 @@ pub(crate) struct ServiceApplication<H = Native> {
     dashboard_stop: Shutdown,
     /// ADR 0086 PR 3: the owner-worker supervisor, from `serve` until drain.
     owner_worker: Option<Supervisor>,
-    /// A worker's exit was not confirmed at drain: stop is audited as failed.
-    owner_custody_unconfirmed: bool,
+    /// A worker's exit or its hosted VM teardown was not confirmed at drain:
+    /// stop is audited as failed.
+    owner_drain_unconfirmed: bool,
     #[cfg(target_os = "linux")]
     cluster: Option<super::cluster_runtime::Child>,
     #[cfg(test)]
@@ -225,7 +226,7 @@ impl<H: Hooks> ServiceApplication<H> {
             dashboard_serving: None,
             dashboard_stop: Shutdown::default(),
             owner_worker: None,
-            owner_custody_unconfirmed: false,
+            owner_drain_unconfirmed: false,
             #[cfg(target_os = "linux")]
             cluster: None,
             #[cfg(test)]
@@ -311,6 +312,7 @@ impl<H: Hooks> Application for ServiceApplication<H> {
                     memory_bytes: usize::try_from(memory_bytes).unwrap_or(0),
                     pids,
                 },
+                vm_config: config.owner_vm_config().map(Into::into),
             }));
         } else {
             activity.dedicated = Some(
@@ -558,12 +560,15 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         self.dashboard_serving.take();
         // Send shutdown and wait within the bound; past it, abort and confirm
         // that each worker's Job closed and its process exited. An
-        // unconfirmed release fails the drain and the stop audit.
-        if let Some(worker) = self.owner_worker.take()
-            && worker.drain(std::time::Duration::from_secs(3)).await == Drain::Unconfirmed
-        {
-            self.owner_custody_unconfirmed = true;
-            if result.is_ok() {
+        // unconfirmed release, or a hosted VM teardown the worker did not
+        // confirm clean (ADR 0086 PR 5), fails the drain and the stop audit.
+        if let Some(worker) = self.owner_worker.take() {
+            let unconfirmed = match worker.drain(OWNER_WORKER_DRAIN).await {
+                Drain::Clean | Drain::Forced => false,
+                Drain::VmUnconfirmed | Drain::Unconfirmed => true,
+            };
+            self.owner_drain_unconfirmed |= unconfirmed;
+            if unconfirmed && result.is_ok() {
                 result = Err(ExitCode::Store);
             }
         }
@@ -615,8 +620,9 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         Ok(())
     }
     async fn service_stop(&mut self) -> Result<(), ExitCode> {
-        // An unconfirmed worker release is never audited as a clean stop.
-        let outcome = if self.owner_custody_unconfirmed {
+        // An unconfirmed worker release or VM teardown is never audited as
+        // a clean stop.
+        let outcome = if self.owner_drain_unconfirmed {
             "failed"
         } else {
             "succeeded"

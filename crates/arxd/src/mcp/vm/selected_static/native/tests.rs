@@ -228,3 +228,102 @@ fn stop_outcomes_and_lost_run_preserve_committed_media() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Review finding (PR 5, round 2): an explicit stop queued or running when
+/// the worker's drain fences, whose guest then releases dirtily, is drain
+/// evidence. Its own receipt settles and records the dirty release, and
+/// recovery may later confirm custody, yet the drain reports a forced
+/// teardown rather than a clean one. A run that settled before the fence is
+/// that stop's own evidence.
+#[test]
+fn a_dirty_stop_settling_during_the_drain_is_forced_whoever_asked_for_it() -> anyhow::Result<()> {
+    for (explicit, fenced, disposition, forced) in [
+        (true, true, StopDisposition::DirtyRelease, true),
+        (true, true, StopDisposition::ChargedQuarantine, true),
+        (true, true, StopDisposition::CleanRelease, false),
+        (false, true, StopDisposition::DirtyRelease, true),
+        (true, false, StopDisposition::DirtyRelease, false),
+    ] {
+        let case = format!("explicit={explicit} fenced={fenced} {disposition:?}");
+        let (_dir, controller, vm, origin) = fixture()?;
+        let host = crate::service::application::tests::private_temp();
+        let supervisor = Supervisor::new(
+            host.path(),
+            VmPolicy::default(),
+            ForegroundClock { utc: None },
+            None,
+            NativeRefusal::Disabled,
+            None,
+        )?;
+        let (start, _) = admit(&controller, vm, 1, Operation::Start)?;
+        controller.finish_static_web_start(&start, vm, &origin, || true)?;
+        let stop = if explicit {
+            Some(admit(&controller, vm, 2, Operation::Stop)?)
+        } else {
+            None
+        };
+        if fenced {
+            supervisor.fence();
+        }
+        let release = supervisor.track_release();
+        release.launched();
+        settle_run(
+            &release,
+            &controller,
+            vm,
+            stop.as_ref().map(|(worker, _)| worker),
+            disposition,
+        )?;
+        if let Some((_, receipt)) = stop {
+            // The explicit stop's own receipt settles either way.
+            let settled = controller.operation_status("alice", receipt)?.unwrap();
+            assert_ne!(settled.state, Status::Pending, "{case}");
+        }
+        drop(release);
+        assert_eq!(supervisor.forced_release(), forced, "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_static_start_release_stays_forced_after_recovery_of_the_same_media() -> anyhow::Result<()>
+{
+    for disposition in [
+        StopDisposition::DirtyRelease,
+        StopDisposition::ChargedQuarantine,
+    ] {
+        let (_dir, controller, vm, origin) = fixture()?;
+        let host = crate::service::application::tests::private_temp();
+        let supervisor = Supervisor::new(
+            host.path(),
+            VmPolicy::default(),
+            ForegroundClock { utc: None },
+            None,
+            NativeRefusal::Disabled,
+            None,
+        )?;
+        let (start, _) = admit(&controller, vm, 1, Operation::Start)?;
+        let release = supervisor.track_release();
+        release.launched();
+        // Model either prelaunch or origin provisioning failing after the
+        // guest launched. The machine records the checked stop before the
+        // owner settles its failed start. A drain may arrive in between.
+        release.checked(disposition);
+        supervisor.fence();
+        controller.finish(&start, Completion::CleanupUnconfirmed)?;
+        drop(release);
+        assert_eq!(state(&controller, vm)?, Some(StaticState::Recovering));
+        let before = media(&controller, origin.generation)?;
+        controller.native_store().transact(|db| {
+            let [claim] = static_vm::recovery_claims(db)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("expected one recovery claim"))?;
+            assert!(static_vm::settle_recovery(db, claim, true, NOW)?);
+            Ok(())
+        })?;
+        assert_eq!(state(&controller, vm)?, Some(StaticState::Stopped));
+        assert_eq!(media(&controller, origin.generation)?, before);
+        assert!(supervisor.forced_release());
+    }
+    Ok(())
+}

@@ -4,7 +4,7 @@ use serde_json::json;
 use tokio::{sync::Notify, time::timeout};
 
 #[derive(Clone, Copy, Default)]
-enum Response {
+pub(super) enum Response {
     #[default]
     Success,
     Disconnect,
@@ -12,18 +12,89 @@ enum Response {
     UnknownField,
     Oversize,
     ExcessOutput,
+    /// A reply of exactly this many bytes, within or past the bound in use.
+    Sized(usize),
+    /// The worker's typed failure after it took the request, for example a
+    /// cleanup it could not confirm after the command ran.
+    Typed(Reason),
+}
+
+/// How the scripted peer answers shutdown.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum ShutdownReply {
+    /// `shutdown_ok` with a clean VM teardown.
+    #[default]
+    Clean,
+    /// `shutdown_ok` with this VM teardown.
+    Report(super::super::vm::Teardown),
+    /// No reply: the worker is lost; only the service's Job close ends it.
+    Silent,
+    /// An uncorrelated `Pong` (no heartbeat outstanding), then a clean
+    /// `shutdown_ok`: a ping reply is never the shutdown reply.
+    StrayPongFirst,
+    MissingPong,
+    AckBeforePong,
 }
 
 #[derive(Default)]
 pub(super) struct PeerControl {
-    started: Notify,
-    permit: Notify,
-    received: AtomicU32,
-    response: Mutex<Response>,
+    pub(super) started: Notify,
+    pub(super) permit: Notify,
+    pub(super) received: AtomicU32,
+    pub(super) response: Mutex<Response>,
+    /// Every operation the peer received, in order.
+    pub(super) operations: Mutex<Vec<Operation>>,
+    /// The `Ok` payload of the next VM reply, as wire JSON.
+    pub(super) vm_reply: Mutex<Option<serde_json::Value>>,
+    pub(super) shutdown: Mutex<ShutdownReply>,
+    /// Holds the next `Pong` until `pong_permit`; `pinged` signals that the
+    /// held `Ping` arrived.
+    pub(super) hold_pong: AtomicBool,
+    pub(super) pinged: Notify,
+    pub(super) pong_permit: Notify,
 }
 impl PeerControl {
     pub(super) async fn run(&self, pipe: &mut DuplexStream, nonce: &Nonce) -> Result<(), Refusal> {
         self.serve(pipe, nonce).await.map_err(|_| Refusal::Protocol)
+    }
+    /// Answer one heartbeat, held until `pong_permit` when `hold_pong` is set.
+    async fn pong(&self, pipe: &mut DuplexStream, seq: u64) -> io::Result<()> {
+        if self.hold_pong.swap(false, Ordering::SeqCst) {
+            self.pinged.notify_one();
+            self.pong_permit.notified().await;
+            let reply = *self.shutdown.lock().unwrap();
+            match reply {
+                ShutdownReply::MissingPong => return Ok(()),
+                ShutdownReply::AckBeforePong => {
+                    let ack = ToService::ShutdownOk {
+                        vm: super::super::vm::Teardown::Clean,
+                    };
+                    let mut frames = encode_frame(&ack, MAX_FRAME)?;
+                    frames.extend(encode_frame(&ToService::Pong { seq }, MAX_FRAME)?);
+                    return pipe.write_all(&frames).await;
+                }
+                _ => {}
+            }
+        }
+        write_frame(pipe, &ToService::Pong { seq }).await
+    }
+    async fn answer_shutdown(&self, pipe: &mut DuplexStream) -> io::Result<()> {
+        let reply = *self.shutdown.lock().unwrap();
+        let vm = match reply {
+            ShutdownReply::Clean | ShutdownReply::MissingPong => super::super::vm::Teardown::Clean,
+            ShutdownReply::AckBeforePong => return Ok(()),
+            ShutdownReply::Report(teardown) => teardown,
+            ShutdownReply::StrayPongFirst => {
+                write_frame(pipe, &ToService::Pong { seq: u64::MAX }).await?;
+                super::super::vm::Teardown::Clean
+            }
+            ShutdownReply::Silent => {
+                let mut byte = [0];
+                while pipe.read(&mut byte).await? > 0 {}
+                return Ok(());
+            }
+        };
+        write_frame(pipe, &ToService::ShutdownOk { vm }).await
     }
     async fn serve(&self, pipe: &mut DuplexStream, nonce: &Nonce) -> io::Result<()> {
         write_frame(
@@ -36,15 +107,17 @@ impl PeerControl {
         assert_eq!(read_frame::<ToWorker>(pipe).await?, ToWorker::HelloOk);
         loop {
             match read_bounded(pipe, protocol::REQUEST_FRAME).await? {
-                ToWorker::Ping { seq } => write_frame(pipe, &ToService::Pong { seq }).await?,
-                ToWorker::Shutdown => return write_frame(pipe, &ToService::ShutdownOk).await,
+                ToWorker::Ping { seq } => self.pong(pipe, seq).await?,
+                ToWorker::Shutdown => return self.answer_shutdown(pipe).await,
                 ToWorker::Execute {
                     seq,
                     settings: offered,
                     operation,
                 } => {
-                    assert_eq!(offered, settings());
-                    assert_eq!(operation, command());
+                    assert_eq!(offered.workspace, settings().workspace);
+                    let vm = matches!(operation, Operation::Vm(_));
+                    assert!(vm || operation == command());
+                    self.operations.lock().unwrap().push(operation);
                     self.received.fetch_add(1, Ordering::SeqCst);
                     self.started.notify_one();
                     let mut byte = [0];
@@ -56,10 +129,37 @@ impl PeerControl {
                     if matches!(response, Response::Disconnect) {
                         return Ok(());
                     }
+                    let bound = if vm {
+                        super::super::vm::VM_REPLY_FRAME
+                    } else {
+                        protocol::REPLY_FRAME
+                    };
                     if matches!(response, Response::Oversize) {
-                        let length = u32::try_from(protocol::REPLY_FRAME + 1).unwrap();
+                        let length = u32::try_from(bound + 1).unwrap();
                         pipe.write_all(&length.to_le_bytes()).await?;
                         return Ok(());
+                    }
+                    if let Response::Sized(size) = response {
+                        sized_reply(pipe, seq, size).await?;
+                        continue;
+                    }
+                    if let Response::Typed(reason) = response {
+                        let reply = json!({"executed":{"seq":seq,"result":{"Err":reason}}});
+                        write_bounded(pipe, &reply, protocol::REPLY_FRAME).await?;
+                        continue;
+                    }
+                    if vm {
+                        let mut ok = self.vm_reply.lock().unwrap().clone().unwrap();
+                        if matches!(response, Response::UnknownField) {
+                            ok["vm"]["handle"] = json!(42);
+                        }
+                        let echoed = match response {
+                            Response::WrongSequence => seq + 1,
+                            _ => seq,
+                        };
+                        let reply = json!({"executed":{"seq":echoed,"result":{"Ok":ok}}});
+                        write_bounded(pipe, &reply, bound).await?;
+                        continue;
                     }
                     let mut reply = json!({"executed":{"seq":seq,"result":{"Ok":{"command":{
                         "execution_mode":"current_user",
@@ -88,6 +188,18 @@ impl PeerControl {
     }
 }
 
+/// An execution reply padded to exactly `size` bytes of JSON.
+async fn sized_reply(pipe: &mut DuplexStream, seq: u64, size: usize) -> io::Result<()> {
+    let mut reply = json!({"executed":{"seq":seq,"result":{"Err":"unavailable"}},"pad":""});
+    let base = serde_json::to_vec(&reply).unwrap().len();
+    reply["pad"] = json!("a".repeat(size - base));
+    let body = serde_json::to_vec(&reply).unwrap();
+    assert_eq!(body.len(), size);
+    pipe.write_all(&u32::try_from(size).unwrap().to_le_bytes())
+        .await?;
+    pipe.write_all(&body).await
+}
+
 pub(in crate::service) fn settings() -> Settings {
     Settings {
         workspace: "fixture-workspace".into(),
@@ -96,9 +208,10 @@ pub(in crate::service) fn settings() -> Settings {
             memory_bytes: 512 * 1024 * 1024,
             pids: 16,
         },
+        vm_config: None,
     }
 }
-fn command() -> Operation {
+pub(super) fn command() -> Operation {
     Operation::Run(Request {
         tool: "cargo".into(),
         args: vec!["--version".into()],
@@ -108,7 +221,7 @@ fn command() -> Operation {
     })
 }
 
-async fn setup(armed: bool) -> (Arc<Fake>, Supervisor, watch::Receiver<WorkerState>) {
+pub(super) async fn setup(armed: bool) -> (Arc<Fake>, Supervisor, watch::Receiver<WorkerState>) {
     let fake = Fake::owner_in(2);
     *fake.peer.lock().unwrap() = Peer::Executing;
     let (mut broker, mut state) = Broker::new(fake.clone(), OWNER.into(), fast());
@@ -130,7 +243,7 @@ fn start(
     })
 }
 
-async fn began(fake: &Fake) {
+pub(super) async fn began(fake: &Fake) {
     timeout(Duration::from_secs(2), fake.exchange.started.notified())
         .await
         .unwrap();

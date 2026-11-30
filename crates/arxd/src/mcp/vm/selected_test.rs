@@ -338,6 +338,7 @@ impl SelectedTest {
                         ));
                         return settled(ctl, &principal, reference.id, result.map(|_| ()));
                     }
+                    let release = supervisor.track_release();
                     let result = runtime.block_on(selected.native_source().build_test_golden(
                         ctl,
                         selected,
@@ -345,7 +346,7 @@ impl SelectedTest {
                         slots,
                         request,
                         &supervisor.test_generations,
-                        &supervisor.cancel,
+                        (&supervisor.cancel, &release),
                     ));
                     settled(ctl, &principal, reference.id, result.map(|_| ()))
                 });

@@ -79,6 +79,8 @@ struct Injected {
     /// ADR 0086 PR 3: a scripted owner session for the worker supervisor.
     owner: Option<Arc<crate::service::owner_worker::tests::Fake>>,
     owner_profile: bool,
+    /// ADR 0086 PR 5: name an owner VM config the service must never open.
+    owner_vm: bool,
 }
 /// ADR 0086 profile inputs: a loopback address, a UI tree and private state.
 struct DashboardFixture {
@@ -116,6 +118,10 @@ impl Hooks for Injected {
             let owner = crate::service::owner_worker::tests::OWNER;
             v.as_object_mut().unwrap().remove("build_account");
             v["owner"] = serde_json::json!({"identity":owner});
+            if self.owner_vm {
+                // Deliberately absent: the service never opens this path.
+                v["owner"]["vm_config"] = r"C:\absent\owner-vm.json".into();
+            }
             v["client"]["identity"] = owner.into();
             v["granted_batch_right"] = false.into();
         }
@@ -204,6 +210,7 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
         dashboard: None,
         owner: None,
         owner_profile: false,
+        owner_vm: false,
     }
 }
 /// Records readiness in the same ordered log as the hooks.
@@ -283,6 +290,7 @@ async fn signed_in_owner_terminal_is_unavailable(
     listen: std::net::SocketAddr,
     activity: &std::path::Path,
     reason: &str,
+    vm_reason: Option<&str>,
 ) {
     let host_header = authority(listen);
     let origin = format!("http://{host_header}");
@@ -315,8 +323,19 @@ async fn signed_in_owner_terminal_is_unavailable(
         )
     };
     let vms = read("/api/v1/vms").await;
-    assert!(vms.starts_with("HTTP/1.1 200"), "portable read view serves");
-    assert_eq!(json_body(&vms)["vms"], serde_json::json!([]));
+    match vm_reason {
+        None => {
+            assert!(vms.starts_with("HTTP/1.1 200"), "portable read view serves");
+            assert_eq!(json_body(&vms)["vms"], serde_json::json!([]));
+        }
+        // ADR 0086 PR 5: VM views come only through the verified worker.
+        Some(code) => {
+            assert!(vms.starts_with("HTTP/1.1 503"), "{vms}");
+            assert_eq!(json_body(&vms)["error"]["code"], code);
+            let one = read(&format!("/api/v1/vms/{}", "ab".repeat(16))).await;
+            assert_eq!(json_body(&one)["error"]["code"], code);
+        }
+    }
     let host: String = {
         let db = rusqlite::Connection::open(activity).unwrap();
         db.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
@@ -396,7 +415,7 @@ async fn dashboard_profile_is_ready_only_with_both_endpoints_and_drains_on_stop(
             response
         };
         assert!(foreign.starts_with("HTTP/1.1 403"), "authority is enforced");
-        signed_in_owner_terminal_is_unavailable(listen, &activity_db, "unavailable").await;
+        signed_in_owner_terminal_is_unavailable(listen, &activity_db, "unavailable", None).await;
         stop.cancel();
     };
     let (code, ()) = tokio::time::timeout(std::time::Duration::from_mins(1), async {
@@ -420,6 +439,19 @@ async fn dashboard_profile_is_ready_only_with_both_endpoints_and_drains_on_stop(
 
 #[tokio::test]
 async fn owner_profile_preserves_read_views_and_audits_specific_execution_refusals() {
+    owner_profile_case(false).await;
+}
+
+/// ADR 0086 PR 5: with an owner VM config the service lists the forwarded VM
+/// tools and serves VM views only through the worker. A disarmed or absent
+/// worker refuses both surfaces with its specific reason, while inventory and
+/// activity stay served. No VM refusal adds a service activity row.
+#[tokio::test]
+async fn owner_profile_forwards_vm_tools_and_views_with_specific_refusals() {
+    owner_profile_case(true).await;
+}
+
+async fn owner_profile_case(vm: bool) {
     use crate::service::owner_worker::tests::Fake;
     use rmcp::{ServiceExt, model::CallToolRequestParams, transport::async_rw::AsyncRwTransport};
     use serde_json::{Value, json};
@@ -431,7 +463,7 @@ async fn owner_profile_preserves_read_views_and_audits_specific_execution_refusa
     hooks.dashboard = Some(dashboard_fixture(dir.path(), listen, true));
     let fake = Fake::owner_in(2);
     hooks.owner = Some(fake.clone());
-    hooks.owner_profile = true;
+    (hooks.owner_profile, hooks.owner_vm) = (true, vm);
     let endpoint = hooks.endpoint.clone();
     let mut app = ServiceApplication::new(hooks);
     let request = Shutdown::default();
@@ -454,6 +486,7 @@ async fn owner_profile_preserves_read_views_and_audits_specific_execution_refusa
         assert_eq!(&ack, b"OK\n");
         let (r, w) = tokio::io::split(stream);
         let peer = ().serve(AsyncRwTransport::new_client(r, w)).await.unwrap();
+        assert_vm_listing(&peer, vm).await;
         for (reason, dashboard_reason) in [
             (
                 "owner_dispatch_unverified",
@@ -501,7 +534,10 @@ async fn owner_profile_preserves_read_views_and_audits_specific_execution_refusa
                     .text
                     .contains("current_user")
             );
-            signed_in_owner_terminal_is_unavailable(listen, &db_path, dashboard_reason).await;
+            let vm_reason = vm.then_some(reason);
+            assert_vm_tools_refused(&peer, vm_reason).await;
+            signed_in_owner_terminal_is_unavailable(listen, &db_path, dashboard_reason, vm_reason)
+                .await;
             fake.sessions.lock().unwrap().0.clear();
         }
         peer.cancel().await.unwrap();
@@ -515,6 +551,69 @@ async fn owner_profile_preserves_read_views_and_audits_specific_execution_refusa
     assert_eq!(result, ExitCode::Clean);
     assert_owner_refusal_rows(&db_path);
     assert_eq!(fake.alive(), 0);
+}
+
+/// ADR 0086 PR 5: the forwarded VM tools are listed only with an owner VM
+/// config, beside the service's own inventory tools, and no listed route
+/// deletes a static VM or a backup.
+async fn assert_vm_listing(peer: &rmcp::service::RunningService<rmcp::RoleClient, ()>, vm: bool) {
+    let listing = peer.list_tools(None).await.unwrap().tools;
+    let offered = |name: &str| listing.iter().any(|entry| entry.name == name);
+    assert_eq!(offered("vm_catalog"), vm);
+    assert_eq!(offered("static_vm_create"), vm);
+    assert!(offered("list_hosts") && offered("list_activity"));
+    assert!(!offered("static_vm_delete") && !offered("compose_backup_delete"));
+}
+
+/// ADR 0086 PR 5: forwarded VM tools refuse with the worker's reason; bad
+/// arguments and unforwarded names refuse before any worker request.
+async fn assert_vm_tools_refused(
+    peer: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    reason: Option<&str>,
+) {
+    use rmcp::model::CallToolRequestParams;
+    use serde_json::json;
+    let Some(reason) = reason else { return };
+    for (tool, args) in [
+        ("vm_catalog", json!({})),
+        ("static_vm_list", json!({})),
+        (
+            "vm_snapshot_delete",
+            json!({"vm_id":"ab".repeat(16),
+            "snapshot_id":"cd".repeat(16),"request_id":"ef".repeat(16)}),
+        ),
+    ] {
+        let error = peer
+            .call_tool(
+                CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(reason), "{tool}: {error}");
+    }
+    // Out-of-bound arguments are invalid before any worker state.
+    let mut deep = json!(1);
+    for _ in 0..20 {
+        deep = json!([deep]);
+    }
+    let error = peer
+        .call_tool(
+            CallToolRequestParams::new("vm_list")
+                .with_arguments(json!({ "cursor": deep }).as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("invalid VM arguments"), "{error}");
+    for tool in ["static_vm_delete", "compose_backup_delete"] {
+        let error = peer
+            .call_tool(CallToolRequestParams::new(tool))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown tool"), "{tool}: {error}");
+    }
 }
 
 fn assert_owner_refusal_rows(db_path: &std::path::Path) {
@@ -1088,6 +1187,55 @@ async fn owner_worker_unconfirmed_release_fails_the_drain_and_stop_audit() {
         )
         .unwrap();
     assert_eq!(outcome, "failed");
+}
+
+/// ADR 0086 PR 5: a worker that reports its VM teardown forced or
+/// unconfirmed fails the drain, the exit code and the stop audit even though
+/// its own exit is confirmed: a normal stop that may have cut a running guest
+/// is never audited clean.
+#[tokio::test]
+async fn owner_worker_vm_teardown_not_clean_fails_the_drain_and_stop_audit() {
+    use crate::service::owner_worker::{tests::execution::ShutdownReply, vm::Teardown};
+    for teardown in [Teardown::Forced, Teardown::Unconfirmed] {
+        let dir = private_temp();
+        let mut hooks = injected(dir.path(), None);
+        let fake = crate::service::owner_worker::tests::Fake::owner_in(2);
+        fake.answer_shutdown(ShutdownReply::Report(teardown));
+        hooks.owner = Some(fake.clone());
+        let events = hooks.events.clone();
+        let mut app = ServiceApplication::new(hooks);
+        let request = Shutdown::default();
+        let stop = request.clone();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let mut reporter = Ordered {
+            events,
+            ready: ready.clone(),
+        };
+        let worker = fake.clone();
+        let client = async move {
+            ready.notified().await;
+            while worker.alive() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            stop.cancel();
+        };
+        let (code, ()) = tokio::time::timeout(std::time::Duration::from_mins(1), async {
+            tokio::join!(Host::run(&mut app, request, &mut reporter), client)
+        })
+        .await
+        .unwrap();
+        assert_eq!(code, ExitCode::Store, "{teardown:?}: never a clean stop");
+        assert_eq!(fake.alive(), 0, "{teardown:?}: the worker's Job closed");
+        let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
+        let outcome: String = db
+            .query_row(
+                "SELECT outcome FROM activity WHERE tool='service_stop'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, "failed", "{teardown:?}");
+    }
 }
 
 /// ADR 0086 PR 3: a launch that fails after the worker process was created

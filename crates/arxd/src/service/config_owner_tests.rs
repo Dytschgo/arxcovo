@@ -453,3 +453,75 @@ fn owner_request_uses_the_real_current_token_without_sam() {
         Some(Error::Identity)
     );
 }
+/// ADR 0086 PR 5: the owner may name a foreground VM config for the worker.
+/// The service checks only its form, never opens it, and round-trips it.
+#[test]
+fn owner_vm_config_is_a_checked_form_only_path_for_the_worker() {
+    let r = NoSam::default();
+    let layout = Layout::for_test(Platform::Windows);
+    for path in [
+        r"D:\ArxcovoData\owner-vm.json",
+        r"C:\Users\owner\arx\vm config.json",
+    ] {
+        let mut v = owner_fixture(ENTRA_OWNER);
+        v["owner"]["vm_config"] = path.into();
+        let bytes = serde_json::to_vec(&v).unwrap();
+        for config in [
+            ServiceConfig::parse(&bytes, &layout, &r).unwrap(),
+            ServiceConfig::parse_inventory(&bytes, &layout, &r).unwrap(),
+        ] {
+            assert_eq!(config.owner_vm_config(), Some(path));
+            let out: serde_json::Value =
+                serde_json::from_slice(&config.serialized(false).unwrap()).unwrap();
+            assert_eq!(out, v);
+        }
+    }
+    // Absent: no key is written, and no VM config reaches the worker.
+    let plain = ServiceConfig::parse(
+        &serde_json::to_vec(&owner_fixture(ENTRA_OWNER)).unwrap(),
+        &layout,
+        &r,
+    )
+    .unwrap();
+    assert_eq!(plain.owner_vm_config(), None);
+    let out: serde_json::Value = serde_json::from_slice(&plain.serialized(false).unwrap()).unwrap();
+    assert!(out["owner"].get("vm_config").is_none());
+    let identity = [Err(Error::Identity), Err(Error::Identity)];
+    for bad in [
+        "",
+        "owner-vm.json",
+        r"C:owner-vm.json",
+        r"\\server\share\vm.json",
+        r"\\?\C:\vm.json",
+        r"\\.\pipe\vm",
+        r"C:\arx\..\vm.json",
+        r"C:\arx\.\vm.json",
+        r"C:\arx\\vm.json",
+        r"C:\arx\vm.json\",
+        "C:/arx/vm.json",
+        r"C:\arx\vm.json:stream",
+        "C:\\arx\\vm\u{0}.json",
+        r"C:\arx\vm.json.",
+    ] {
+        let mut v = owner_fixture(ENTRA_OWNER);
+        v["owner"]["vm_config"] = bad.into();
+        assert_eq!(on(Platform::Windows, &v, &r), identity, "{bad:?}");
+    }
+    let mut long = owner_fixture(ENTRA_OWNER);
+    long["owner"]["vm_config"] = format!(r"C:\{}", "a".repeat(1022)).into();
+    assert_eq!(on(Platform::Windows, &long, &r), identity);
+    let config = [Err(Error::Config), Err(Error::Config)];
+    for bad in [serde_json::Value::Null, 7.into(), serde_json::json!([])] {
+        let mut v = owner_fixture(ENTRA_OWNER);
+        v["owner"]["vm_config"] = bad;
+        assert_eq!(on(Platform::Windows, &v, &r), config);
+    }
+    // The dedicated profile has no owner object to carry one.
+    let mut dedicated = windows_fixture();
+    dedicated["vm_config"] = r"C:\arx\vm.json".into();
+    assert_eq!(
+        on(Platform::Windows, &dedicated, &FakeResolver::default()),
+        config
+    );
+    assert_eq!(r.lookups.get(), 0);
+}

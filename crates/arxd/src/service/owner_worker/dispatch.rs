@@ -2,8 +2,34 @@
 //! Revoking the launch closes the rendezvous before process cleanup.
 use super::{Refusal, ToService, ToWorker, WorkerState, protocol};
 use crate::service::Shutdown;
-use std::sync::{Arc, Mutex};
-use tokio::sync::{oneshot, watch};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{oneshot, watch},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Default)]
+pub(super) struct Cancellation {
+    pub(super) request: CancellationToken,
+    pub(super) dropped: Shutdown,
+}
+
+impl Cancellation {
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.dropped.is_cancelled() || self.request.is_cancelled()
+    }
+
+    pub(super) async fn cancelled(&self) {
+        tokio::select! {
+            () = self.request.cancelled() => {}
+            () = self.dropped.cancelled() => {}
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Client {
@@ -49,6 +75,8 @@ struct Launch {
 struct Slot {
     revoked: Option<Refusal>,
     idle: Option<oneshot::Sender<Call>>,
+    #[cfg(test)]
+    before_commit: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl PartialEq for Lease {
@@ -107,12 +135,21 @@ impl Drop for Authority {
 
 type Reply = Result<Result<protocol::Output, crate::store::Reason>, Refusal>;
 
-pub(super) struct Pending(oneshot::Receiver<Reply>);
+pub(super) struct Pending {
+    reply: oneshot::Receiver<Reply>,
+    dispatched: Arc<AtomicBool>,
+}
 impl Pending {
-    pub(super) async fn result(self, lease: &Lease) -> Reply {
-        let result = self.0.await;
+    pub(super) async fn result(&mut self, lease: &Lease) -> Reply {
+        let result = (&mut self.reply).await;
         lease.check()?;
         result.unwrap_or(Err(Refusal::WorkerExited))
+    }
+    /// Whether the broker began writing this request to the worker. A request
+    /// that may have reached the worker is audited as dispatched, never as
+    /// refused, whatever revokes it afterwards.
+    pub(super) fn dispatched(&self) -> bool {
+        self.dispatched.load(Ordering::SeqCst)
     }
 }
 
@@ -120,7 +157,8 @@ pub(super) struct Call {
     pub(super) settings: protocol::Settings,
     pub(super) operation: protocol::Operation,
     pub(super) reply: oneshot::Sender<Reply>,
-    pub(super) cancel: Shutdown,
+    pub(super) cancel: Cancellation,
+    pub(super) dispatched: Arc<AtomicBool>,
 }
 
 impl Lease {
@@ -130,17 +168,15 @@ impl Lease {
         slot.idle.take();
     }
 
+    /// The lease's revocation state under its slot lock. A terminal success
+    /// is decided here: a revocation recorded before this sample refuses the
+    /// result, and one recorded after it is ordered after a result the worker
+    /// already returned and the broker already validated. The audit commit
+    /// that follows runs off this lock, so revocation never waits on `SQLite`.
     pub(crate) fn check(&self) -> Result<(), Refusal> {
-        self.complete(|| ())
-    }
-
-    /// Linearize the terminal audit commit against a concurrent revocation.
-    /// The callback does no IPC and never tries to take the launch lock.
-    pub(super) fn complete<T>(&self, commit: impl FnOnce() -> T) -> Result<T, Refusal> {
-        let slot = self.0.slot.lock().expect("owner slot");
-        match slot.revoked {
+        match self.0.slot.lock().expect("owner slot").revoked {
             Some(reason) => Err(reason),
-            None => Ok(commit()),
+            None => Ok(()),
         }
     }
 
@@ -148,18 +184,19 @@ impl Lease {
         &self,
         settings: protocol::Settings,
         operation: protocol::Operation,
-        cancel: Shutdown,
+        cancel: Cancellation,
     ) -> Result<Pending, Refusal> {
+        if cancel.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
         if !self.0.armed {
             return Err(Refusal::DispatchUnverified);
         }
         if !operation.valid() {
             return Err(Refusal::Protocol);
         }
-        if cancel.is_cancelled() {
-            return Err(Refusal::Cancelled);
-        }
         let (reply, result) = oneshot::channel();
+        let dispatched = Arc::new(AtomicBool::new(false));
         {
             let mut slot = self.0.slot.lock().expect("owner slot");
             if let Some(reason) = slot.revoked {
@@ -171,10 +208,52 @@ impl Lease {
                 operation,
                 reply,
                 cancel,
+                dispatched: dispatched.clone(),
             })
             .map_err(|_| Refusal::WorkerExited)?;
         }
-        Ok(Pending(result))
+        Ok(Pending {
+            reply: result,
+            dispatched,
+        })
+    }
+
+    /// The send decision linearizes at the request-token sample. Keep the
+    /// lease, supervisor stop and drop-cancellation state stable through that
+    /// sample and publication of the dispatch bit. No lock spans I/O.
+    pub(super) fn commit_to_send(
+        &self,
+        cancel: &Cancellation,
+        stop: &Shutdown,
+        dispatched: &AtomicBool,
+    ) -> Result<(), Refusal> {
+        let slot = self.0.slot.lock().expect("owner slot");
+        #[cfg(test)]
+        let slot = {
+            let mut slot = slot;
+            if let Some(hook) = slot.before_commit.take() {
+                hook();
+            }
+            slot
+        };
+        let stopping = stop.cancel_state();
+        let dropped = cancel.dropped.cancel_state();
+        if *dropped || cancel.request.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        if let Some(reason) = slot.revoked {
+            return Err(reason);
+        }
+        if *stopping {
+            return Err(Refusal::OwnerSessionAbsent);
+        }
+        dispatched.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn before_commit(&self, hook: impl FnOnce() + Send + 'static) {
+        self.0.slot.lock().expect("owner slot").before_commit = Some(Box::new(hook));
     }
 
     #[cfg(test)]
@@ -184,7 +263,16 @@ impl Lease {
         operation: protocol::Operation,
         cancel: Shutdown,
     ) -> Reply {
-        self.submit(settings, operation, cancel)?.result(self).await
+        self.submit(
+            settings,
+            operation,
+            Cancellation {
+                dropped: cancel,
+                ..Cancellation::default()
+            },
+        )?
+        .result(self)
+        .await
     }
 }
 
@@ -193,18 +281,24 @@ pub(super) async fn exchange(
     seq: u64,
     settings: protocol::Settings,
     operation: protocol::Operation,
+    commit: impl FnOnce() -> Result<(), Refusal>,
 ) -> Reply {
     let deadline = operation.deadline();
+    let bound = operation.reply_bound();
     let request = ToWorker::Execute {
         seq,
         settings,
         operation,
     };
     tokio::time::timeout(deadline, async {
-        super::write_bounded(pipe, &request, protocol::REQUEST_FRAME)
+        let frame = super::encode_frame(&request, protocol::REQUEST_FRAME)
+            .map_err(|_| Refusal::Protocol)?;
+        commit()?;
+        pipe.write_all(&frame)
             .await
             .map_err(|_| Refusal::WorkerExited)?;
-        let response = super::read_bounded::<ToService>(pipe, protocol::REPLY_FRAME)
+        pipe.flush().await.map_err(|_| Refusal::WorkerExited)?;
+        let response = super::read_bounded::<ToService>(pipe, bound)
             .await
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::InvalidData => Refusal::Protocol,

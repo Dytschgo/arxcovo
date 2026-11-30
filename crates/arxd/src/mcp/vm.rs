@@ -1,4 +1,5 @@
 //! Foreground-only VM tools. This module is selected after local authentication.
+mod forwarded;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native_run;
 mod owned_worker;
@@ -20,6 +21,7 @@ use crate::{
         *,
     },
 };
+pub(crate) use forwarded::{call_forwarded, forwarded_tool, forwarded_tools, refusal_map};
 use ring::hmac;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -322,6 +324,10 @@ pub(crate) struct Supervisor {
     gate: Mutex<Gate>,
     /// Lock-free foreground admission fence, sampled inside the gate.
     fenced: AtomicBool,
+    /// ADR 0086 PR 5: set when a live static run's shutdown-time checked
+    /// stop ended without a clean guest shutdown and release. A drain that
+    /// saw one is a forced VM teardown, never a clean one.
+    forced_release: AtomicBool,
     cancel: Shutdown,
     cursor_key: hmac::Key,
     host_id: Id,
@@ -548,6 +554,7 @@ impl Supervisor {
             #[cfg(all(windows, target_arch = "x86_64"))]
             native_scripts: Default::default(),
             fenced: AtomicBool::new(false),
+            forced_release: AtomicBool::new(false),
             cancel: Shutdown::default(),
             cursor_key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
             host_id,
@@ -648,6 +655,20 @@ impl Supervisor {
         // activation registers, no revocation records a stop obligation and
         // no first DNS transport write passes. It then signals cancellation.
         self.publisher.seal(&self.cancel);
+    }
+
+    /// Track every native launch and its checked release until settlement.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn track_release(&self) -> runtime::DrainRelease<'_> {
+        runtime::DrainRelease::new(&self.cancel, &self.forced_release)
+    }
+
+    /// Whether any live run's shutdown-time checked stop was forced: the
+    /// guest ignored or outlasted its powerdown, or its release needed Job
+    /// termination or quarantine. Media custody then follows the run's stop
+    /// disposition and recovery, never a clean release.
+    pub(crate) fn forced_release(&self) -> bool {
+        self.forced_release.load(Ordering::SeqCst)
     }
 
     /// The close barrier: fence, then close foreground admission, then
