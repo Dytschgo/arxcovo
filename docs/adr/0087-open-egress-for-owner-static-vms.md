@@ -375,6 +375,19 @@ the deterministic Calm Life assembler.
 - An actual guest pull through slirp to the host registry is **unverified on
   real hardware**.
 
+### G3 TEST RAM waiver (as built)
+
+The owner approved a 16 GiB physical RAM floor for G3 TEST on 2026-11-30.
+The reviewed layout supplies one waiver to the PowerShell gate and to the
+generated TEST enrollment. The native qualifier verifies the propagated
+enrollment digest and accepts the exact dated decision and 16 GiB floor.
+The default native floor is 23 GiB. Native preflight, paused and network
+admission, recipe launch, and completion publication enforce the selected
+floor. Waived TEST still requires 10 GiB of free commit, and the existing
+CPU and disk checks still apply. The native `claim.json` records the floor
+and waiver. The waiver applies to the stock TEST run. Live qualification
+is **unverified on real hardware**.
+
 ## Consequences
 
 - Owner static VMs bound to `open` require a held open qualification on the reviewed v2 backend. `public_only` VMs can still boot with a qualified v1 policy. TEST qualification still uses the stock build.

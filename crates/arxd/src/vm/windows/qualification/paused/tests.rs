@@ -1,3 +1,5 @@
+mod ram_waiver;
+
 use super::*;
 use std::{
     cell::{Cell, RefCell},
@@ -24,6 +26,7 @@ fn live() -> Live {
         active_cpus: 8,
         effective_cpus: 8,
         available_ram_bytes: 32 * GIB,
+        ram_policy: ram_policy::TestRamPolicy::default(),
         whpx: true,
         limits: Limits {
             inner_caller_free_bytes: 70 * GIB,
@@ -2020,22 +2023,9 @@ fn reserve_check_reports_future_samples_and_overflow() {
 }
 
 #[test]
-fn reserve_apis_distinguish_unavailable_and_measured_zero() {
+fn cpu_scope_distinguishes_unavailable_and_measured_zero() {
     use native::check_cpu_scope;
 
-    assert_eq!(
-        check_host_resources(16, || None),
-        Err(ReserveCheck::MemoryStatusUnavailable)
-    );
-    assert_eq!(
-        check_host_resources(16, || Some(0)),
-        Err(ReserveCheck::AvailableRamSourceZero)
-    );
-    assert_eq!(check_host_resources(16, || Some(1)), Ok((16, 1)));
-    assert_eq!(
-        check_host_resources(0, || panic!("CPU count failed before memory could be read")),
-        Err(ReserveCheck::ActiveCpusUnavailable)
-    );
     assert_eq!(
         check_cpu_scope(|| None, || 1, || Some(0xffff)),
         Err(ReserveCheck::JobMembershipUnavailable)

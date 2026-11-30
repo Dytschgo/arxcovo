@@ -55,8 +55,10 @@ use windows_sys::Win32::{
 };
 
 mod desktop;
+mod host_memory;
 pub(super) mod offline_read;
 pub mod qualification;
+use host_memory::{measured_host_memory, measured_host_resources};
 use qualification::WorkspaceCustody;
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
@@ -1264,36 +1266,6 @@ fn prove_serial_peer(
 
 fn host_resources() -> Result<(u32, u64), NativeRefusal> {
     measured_host_resources().map_err(|_| NativeRefusal::ReservesUnverified)
-}
-
-fn measured_host_resources() -> Result<(u32, u64), crate::vm::qualification_record::ReserveCheck> {
-    let mut memory = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // Processor count spans groups; effective Job scope still needs qualification.
-    let cpus = unsafe { GetActiveProcessorCount(u16::MAX) };
-    check_host_resources(cpus, || {
-        (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some(memory.ullAvailPhys)
-    })
-}
-
-fn check_host_resources(
-    cpus: u32,
-    memory: impl FnOnce() -> Option<u64>,
-) -> Result<(u32, u64), crate::vm::qualification_record::ReserveCheck> {
-    use crate::vm::qualification_record::ReserveCheck;
-
-    if cpus == 0 {
-        return Err(ReserveCheck::ActiveCpusUnavailable);
-    }
-    let available_bytes = memory().ok_or(ReserveCheck::MemoryStatusUnavailable)?;
-    // The source gate also refuses a successful zero before checking the
-    // launch envelope. Preserve that order under its own source label.
-    if available_bytes == 0 {
-        return Err(ReserveCheck::AvailableRamSourceZero);
-    }
-    Ok((cpus, available_bytes))
 }
 
 fn disk_free(root: &LocalPath) -> Result<(u64, u64), NativeRefusal> {

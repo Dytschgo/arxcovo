@@ -32,6 +32,7 @@ pub(crate) use production::{
 };
 #[cfg(test)]
 pub(crate) use production::{FixtureQualification, consume_checked};
+mod ram_policy;
 mod recipe;
 #[allow(unused_imports, reason = "consumed by the 7c foreground issuer")]
 pub(crate) use recipe::{
@@ -58,7 +59,10 @@ pub use schema::{RECORD_COLLECTOR, RECORD_CONTRACT};
 pub use sink::{DiagnosticFile, Entry, SinkError};
 
 use super::*;
-use crate::vm::qualification_record::{AggregateBackingCap, DISK_CEILING, OUTER_FLOOR};
+use crate::vm::qualification_record::{
+    AggregateBackingCap, DISK_CEILING, OUTER_FLOOR, RAM_RESERVE,
+};
+use ram_policy::VolumePin;
 use serde::{Deserialize, Serialize};
 use std::{io::Read, time::Instant};
 use windows_sys::{
@@ -70,7 +74,6 @@ use windows_sys::{
 };
 
 const GIB: u64 = 1 << 30;
-const RAM_RESERVE: u64 = 16 * GIB;
 const JOB_MEMORY_BYTES: usize = 2 * (1 << 30);
 const JOB_CPU_RATE: u32 = 2500;
 const MAX_ENROLLMENT_BYTES: u64 = 16_384;
@@ -145,35 +148,6 @@ pub(crate) fn backup_capacity(
         free_bytes: backup.caller,
         managed_bytes,
     })
-}
-
-/// Raw local enrollment. It never leaves this module: no field is copied
-/// into an observation, error or output.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Enrollment {
-    owner_sid: String,
-    /// Early diagnostic enrollments predate explicit mode and release pins.
-    execution_profile: Option<ExecutionProfile>,
-    release: Option<ReleaseEnrollment>,
-    storage: Option<test::StorageEnrollment>,
-    #[serde(default)]
-    aggregate_backing_cap_bytes: AggregateBackingCap,
-    network: Option<test::NetworkEnrollment>,
-    windows_setup_vars: Option<ReleaseImage>,
-    windows_recipe: Option<launch::WindowsEnrollment>,
-    ubuntu_guest: Option<ReleaseImage>,
-    /// Enrolled witness account for the full TEST console-switch prompt loop.
-    witness_session: Option<WitnessEnrollment>,
-    stock_bundle: String,
-    trial_root: String,
-    trial_volume: VolumePin,
-    /// The mount manager's `\\?\Volume{GUID}\` name of the trial volume.
-    trial_volume_guid: String,
-    trial_identity: VolumePin,
-    outer_root: String,
-    backing_file: String,
-    backing_identity: VolumePin,
 }
 
 #[derive(Deserialize)]
@@ -264,19 +238,6 @@ fn hold_release(
         .map_err(|_| reason)?,
     );
     Ok((key, [daemon_pin, qualifier_pin]))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct VolumePin {
-    volume: u64,
-    file: [u8; 16],
-}
-
-impl VolumePin {
-    fn matches(&self, id: FileIdentity) -> bool {
-        self.volume == id.volume && self.file == id.file
-    }
 }
 
 /// A result with monotonic milliseconds from `Baseline::origin`.
@@ -482,6 +443,7 @@ struct Held {
     _capacity: Option<(OwnedHandle, capacity::HeldDevice)>,
     paused: bool,
     full_test: bool,
+    test_ram_policy: ram_policy::TestRamPolicy,
 }
 
 impl Baseline {
@@ -551,11 +513,10 @@ impl Baseline {
                         return Err(SinkError::Invalid);
                     }
                 }
-                let (cpus, available) = host_resources().map_err(|_| SinkError::Invalid)?;
-                if cpus < 2
-                    || available < RAM_RESERVE + 7 * GIB
-                    || !hypervisor_present().map_err(|_| SinkError::Invalid)?
-                    || !matches!(&dependencies.host, Measured::Measured(host)
+                held.test_ram_policy
+                    .check_live()
+                    .map_err(|_| SinkError::Invalid)?;
+                if !matches!(&dependencies.host, Measured::Measured(host)
                     if Ok(host.windows_build) == platform()
                     && Ok(host.windows_revision) == windows_revision()
                     && Ok(host.machine) == machine_guid())
@@ -850,6 +811,7 @@ pub fn preflight(enrollment_file: &str, evidence_dir: &str) -> Result<Baseline, 
         evidence_dir,
         false,
         false,
+        None,
     )
 }
 
@@ -861,7 +823,14 @@ fn require_paused(paused: bool) -> Result<(), NativeRefusal> {
 
 /// Preflight for the explicit paused-trial entry point in the owner runner.
 pub fn preflight_paused(enrollment: &str, evidence: &str) -> Result<Baseline, NativeRefusal> {
-    preflight_with(&capacity::MountManager, enrollment, evidence, true, false)
+    preflight_with(
+        &capacity::MountManager,
+        enrollment,
+        evidence,
+        true,
+        false,
+        None,
+    )
 }
 
 /// Run the explicit owner-local Docker qualifier. Only a complete sealed
@@ -896,15 +865,31 @@ pub fn qualify_docker(
     })
 }
 
-pub fn preflight_full_test(enrollment: &str, evidence: &str) -> Result<Baseline, NativeRefusal> {
-    preflight_with(&capacity::MountManager, enrollment, evidence, false, true)
+/// Collect native TEST preflight, verifying the held enrollment when pinned.
+///
+/// # Errors
+///
+/// Returns a refusal if the enrollment, its pin, or host custody is invalid.
+pub fn preflight_full_test(
+    enrollment: &str,
+    evidence: &str,
+    pin: Option<[u8; 32]>,
+) -> Result<Baseline, NativeRefusal> {
+    preflight_with(
+        &capacity::MountManager,
+        enrollment,
+        evidence,
+        false,
+        true,
+        pin,
+    )
 }
 
 #[derive(Clone, Copy)]
 enum CollectMode<'a> {
     /// Standalone qualifier claiming a fresh writable evidence directory and
     /// reading the stopped production store without a daemon lock.
-    Qualifier,
+    Qualifier(Option<[u8; 32]>),
     /// Qualifier holds a stopped store and reads an existing TEST dossier.
     QualifierReview,
     /// Daemon foreground reader borrowing its already-locked `VmStore` and
@@ -918,7 +903,7 @@ impl CollectMode<'_> {
     }
 
     fn is_qualifier(self) -> bool {
-        matches!(self, Self::Qualifier)
+        matches!(self, Self::Qualifier(_))
     }
 }
 
@@ -931,6 +916,7 @@ fn preflight_with(
     evidence_dir: &str,
     paused: bool,
     full_test: bool,
+    enrollment_pin: Option<[u8; 32]>,
 ) -> Result<Baseline, NativeRefusal> {
     let (observations, origin, _held, mut evidence) = collect_preflight(
         names,
@@ -938,8 +924,8 @@ fn preflight_with(
         evidence_dir,
         paused,
         full_test,
-        CollectMode::Qualifier,
-        sink::EvidenceDir::claim,
+        CollectMode::Qualifier(enrollment_pin),
+        sink::EvidenceDir::claim_with_ram_policy,
     )?;
     evidence.set_aggregate_backing_cap(observations.aggregate_backing_cap_bytes);
     Ok(Baseline {
@@ -966,6 +952,7 @@ fn collect_preflight<E>(
         PSID,
         &[&str],
         crate::vm::qualification_record::BootAnchor,
+        Option<ram_policy::TestRamPolicy>,
     ) -> Result<E, NativeRefusal>,
 ) -> Result<(Preflight, Instant, Held, E), NativeRefusal> {
     let origin_boot_ms = boot::uptime();
@@ -981,8 +968,7 @@ fn collect_preflight<E>(
     }
     let bytes = read_bounded(&source.leaf, MAX_ENROLLMENT_BYTES)
         .map_err(|_| NativeRefusal::QualificationMissing)?;
-    let enrollment: Enrollment =
-        serde_json::from_slice(&bytes).map_err(|_| NativeRefusal::QualificationMissing)?;
+    let (enrollment, test_ram_policy) = ram_policy::read_enrollment(&bytes, full_test, mode)?;
     let aggregate_backing_cap_bytes = enrollment.aggregate_backing_cap_bytes;
     if !full_test && !aggregate_backing_cap_bytes.is_default() {
         return Err(NativeRefusal::QualificationMissing);
@@ -1139,7 +1125,13 @@ fn collect_preflight<E>(
     }
     // Claim once identity and every input root are held and checked. A
     // concurrent runner loses here, before any observation is taken.
-    let evidence = open_evidence(evidence_pin, user_sid, &private_values, boot)?;
+    let evidence = open_evidence(
+        evidence_pin,
+        user_sid,
+        &private_values,
+        boot,
+        (full_test && mode.is_qualifier()).then_some(test_ram_policy),
+    )?;
 
     let inputs = Observation {
         started_ms: 0,
@@ -1206,7 +1198,11 @@ fn collect_preflight<E>(
     let activity_collector = activity::Collector::default();
     let activity = take(origin, || {
         let console_idle = activity_collector.baseline(&token, mode.is_qualifier())?;
-        let (active_cpus, available_ram_bytes) = host_resources()?;
+        let (active_cpus, available_ram_bytes) = if full_test && mode.is_qualifier() {
+            test_ram_policy.check_preflight_host()?
+        } else {
+            host_resources()?
+        };
         Ok(Activity {
             console_idle,
             active_cpus,
@@ -1259,6 +1255,7 @@ fn collect_preflight<E>(
             _capacity: capacity_handles,
             paused,
             full_test,
+            test_ram_policy,
         },
         evidence,
     ))
