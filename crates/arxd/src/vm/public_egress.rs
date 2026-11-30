@@ -887,15 +887,15 @@ pub const E1A_EGRESS_BUILD: ReviewedEgressBuild = ReviewedEgressBuild {
 pub const MODES_EGRESS_BUILD: ReviewedEgressBuild = ReviewedEgressBuild {
     qemu: ArtifactPin {
         size: 28_672_071,
-        sha256: hex32("ee7dac5369dcc7bff46aa2aac192f5e1ce74685dc9b6f41d1bf9224fb60201b9"),
+        sha256: hex32("8d0dd48b9cbdc85776b593732ff3e5dcf1126ed6aca46b4fb87d0ca5a8050e9f"),
     },
     receipt: ArtifactPin {
-        size: 3_411,
-        sha256: hex32("6b448f2b2ebe2b4f5cddc5340c7edcc4d57cd686290a76f1e724ef281400a573"),
+        size: 3_597,
+        sha256: hex32("80a24b234c1795469e7d1210b26b89883c0de11b1275e4e25329b4395d6b6860"),
     },
     manifest: ArtifactPin {
         size: 11_917,
-        sha256: hex32("b9cf7b0b2c1aac58fd011becaac53467ea0f7128427b0c0387dc098351d1b446"),
+        sha256: hex32("f182a6c207f4a01f31e5b31adfb9999092d5c9100c9385c1945ac5b70c300034"),
     },
     payload_count: 136,
     qemu_img: ArtifactPin {

@@ -163,6 +163,14 @@ fn shipped_v2_receipt_binds_the_modes_build_pins() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../tools/qemu/extract-source.py"
     ));
+    const E1A_RECEIPT: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/public-egress-receipt.json"
+    ));
+    const E1A_PATCH: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/arxcovo-public-egress.patch"
+    ));
     let receipt: serde_json::Value = serde_json::from_slice(RECEIPT).unwrap();
     let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
     let pin = |record: &serde_json::Value| ArtifactPin {
@@ -189,15 +197,19 @@ fn shipped_v2_receipt_binds_the_modes_build_pins() {
     assert_eq!(named("receipt_sha256", "receipt_size"), build.receipt);
     assert_eq!(named("manifest_sha256", "manifest_size"), build.manifest);
     assert_eq!(receipt["payload_file_count"], build.payload_count);
+    // The pinned receipt reproduces across build roots: no root, job count
+    // or random harness seed.
+    assert!(receipt["configure"].get("jobs").is_none());
+    assert!(
+        receipt["configure"]["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|argument| argument == "--extra-cflags=-ffile-prefix-map=<root>=/arx")
+    );
+    assert!(!String::from_utf8_lossy(RECEIPT).contains("D:/Temp"));
+    assert_eq!(receipt["test_seed"], "R02S00000000000000000000000000000000");
     // The E1a receipt and patch are unchanged by PR 2a.
-    const E1A_RECEIPT: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tools/qemu/public-egress-receipt.json"
-    ));
-    const E1A_PATCH: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tools/qemu/arxcovo-public-egress.patch"
-    ));
     let e1a: serde_json::Value = serde_json::from_slice(E1A_RECEIPT).unwrap();
     assert_eq!(e1a["patch_sha256"], sha(E1A_PATCH));
     assert_eq!(
