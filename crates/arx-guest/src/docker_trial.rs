@@ -15,6 +15,10 @@ pub const ENDPOINT: &str = "endpoint-v2";
 pub const MAX_ORIGIN_CERT: usize = 4096;
 pub const ORIGIN_HEALTH_PATH: &str = "/arx-health";
 pub const ORIGIN_PROFILE: &[u8] = b"arx-docker-trial-origin-v2\n";
+/// The exact Compose recipe `/etc/docker/daemon.json` (ADR 0087 PR 3): only
+/// slirp's host alias may use plain HTTP. The recipe installs these bytes
+/// root-owned 0644, and the detached responder requires exactly that.
+pub const DAEMON_JSON: &str = "{\"insecure-registries\":[\"10.0.2.2/32\"]}\n";
 pub const PACKAGES: [&str; 4] = [
     "containerd.io",
     "docker-ce",
@@ -131,6 +135,8 @@ impl Message for TrialResponse {
 
 /// Pre-service observations from the finalized offline recipe.
 pub struct Health {
+    /// Root execution, the finalized marker, an empty backup staging root
+    /// and the exact [`DAEMON_JSON`] on a held, no-follow descriptor.
     pub recipe_layout: bool,
     pub media_and_residue_absent: bool,
     pub units_masked: bool,

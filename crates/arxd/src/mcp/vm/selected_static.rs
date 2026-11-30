@@ -3,6 +3,10 @@
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::selected_test::SelectedTest;
 use super::*;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+use crate::vm::public_egress::{
+    BoundEgress, EgressMode, EgressRefusal, EgressSelection, RecipeNetwork,
+};
 use crate::vm::qualification_record::{Hash, RecipeIdentity, VerifiedDockerEvidence};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -63,6 +67,7 @@ impl SelectedStatic {
         &self,
         store: &crate::store::vm::VmStore,
         backup_host: &mut compose_backup::BackupHost,
+        egress: &EgressSelection,
         profile: &mut TestVms,
         custody: &Arc<crate::config::VmCustody>,
     ) -> anyhow::Result<()> {
@@ -72,21 +77,32 @@ impl SelectedStatic {
         let Source::Native(dossiers) = &self.0 else {
             unreachable!("native foreground selection required")
         };
-        let current = || {
-            anyhow::ensure!(
-                dossiers.iter().any(|lane| lane.require_current().is_ok()),
-                "selected static network retired"
-            );
-            custody.verify()
-        };
         // A retired selection still reports its refusal through the catalog.
-        if !dossiers.iter().any(|lane| lane.require_current().is_ok()) {
+        let any_current = || dossiers.iter().any(|lane| lane.require_current().is_ok());
+        if !any_current() {
             return Ok(());
         }
-        let releases = std::mem::take(&mut profile.compose_releases)
-            .into_iter()
-            .map(compose::ReleaseInput::enroll)
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut release_modes = std::collections::HashSet::new();
+        let mut releases = Vec::new();
+        for release in std::mem::take(&mut profile.compose_releases) {
+            let policies = dossiers.iter().map(|lane| (lane.mode(), lane.host_port()));
+            let (enrolled, mode) = enroll_release(release, egress, policies)?;
+            release_modes.insert(mode);
+            releases.push(enrolled);
+        }
+        let current = || {
+            if release_modes.is_empty() {
+                anyhow::ensure!(any_current(), "selected static network retired");
+            }
+            for lane in dossiers
+                .iter()
+                .filter(|lane| release_modes.contains(&lane.mode()))
+            {
+                lane.require_current()
+                    .map_err(|reason| anyhow::anyhow!(native_reason(reason)))?;
+            }
+            custody.verify()
+        };
         let targets = profile.take_static_backup_targets();
         anyhow::ensure!(
             releases.iter().all(|release| release.secrets.is_empty()) || custody.has_compose_root(),
@@ -202,6 +218,26 @@ impl SelectedStatic {
     }
 }
 
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn enroll_release(
+    release: compose::ReleaseInput,
+    egress: &EgressSelection,
+    policies: impl IntoIterator<Item = (EgressMode, Option<u16>)>,
+) -> anyhow::Result<(compose::Enrollment, EgressMode)> {
+    let refuse = |reason| anyhow::anyhow!("static Compose egress refused: {reason:?}");
+    let BoundEgress::Policy(mode) = egress
+        .bind(release.vm_id()?, RecipeNetwork::Policy)
+        .map_err(refuse)?
+    else {
+        return Err(refuse(EgressRefusal::RecipeEgress));
+    };
+    let (_, host_port) = policies
+        .into_iter()
+        .find(|(candidate, _)| *candidate == mode)
+        .ok_or_else(|| refuse(EgressRefusal::ModeUnqualified))?;
+    Ok((release.enroll_for(host_port)?, mode))
+}
+
 #[cfg(test)]
 pub(super) struct FixtureStaticQualification {
     network_live: AtomicBool,
@@ -226,4 +262,73 @@ impl FixtureStaticQualification {
             }),
         })))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn selected_release_uses_the_vm_modes_qualified_registry_port() {
+    use crate::vm::public_egress::{PublicEgressPolicy, production_policy};
+    use crate::vm::qualification_record::digest;
+
+    let bound: EgressSelection = serde_json::from_value(json!([
+        {"vm_id": "22".repeat(16), "mode": "public_only"}
+    ]))
+    .unwrap();
+    let policy = |body: &str| {
+        PublicEgressPolicy::parse(
+            format!(
+                "{body}fingerprint={}\n",
+                hex::encode(digest(body.as_bytes()))
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    };
+    let open = policy(concat!(
+        "version=2\nmode=open\ninterface_index=7\ninterface_luid=8\n",
+        "source=10.8.0.4\ngateway=10.8.0.1\nhost_port=5000\ndeny=10.8.0.4/32\n",
+    ));
+    let public_only = policy(concat!(
+        "version=1\ninterface_index=7\ninterface_luid=8\n",
+        "source=10.8.0.4\ngateway=10.8.0.1\ndeny=10.8.0.4/32\n",
+    ));
+    let policies = [&public_only, &open].map(|policy| (policy.mode(), policy.host_port()));
+    let release = |vm: &str, registry: &str| {
+        serde_json::from_value(json!({
+            "vm_id": vm.repeat(16), "release_id": "33".repeat(16),
+            "manifest": {
+                "schema": arx_guest::compose::MANIFEST_SCHEMA,
+                "project_id": "fixture", "volumes": [], "secrets": [],
+                "services": [{
+                    "name": "api",
+                    "image": format!("{registry}/app@sha256:{}", "ab".repeat(32)),
+                    "platform": arx_guest::compose::PLATFORM,
+                    "uid": 10001, "gid": 10001, "read_only_rootfs": true,
+                    "environment": [], "mounts": [], "secrets": [],
+                    "limits": {"cpu_millis": 500, "memory_mib": 512, "pids": 32}
+                }]
+            }
+        }))
+        .unwrap()
+    };
+
+    let (opened, mode) = enroll_release(release("11", "10.0.2.2:5000"), &bound, policies).unwrap();
+    assert_eq!(opened.target.vm, [0x11; 16]);
+    assert_eq!(mode, EgressMode::Open);
+    assert!(matches!(
+        enroll_release(release("22", "10.0.2.2:5000"), &bound, policies),
+        Err(error) if error.to_string().contains("HostPort")
+    ));
+    assert!(matches!(
+        enroll_release(release("11", "10.0.2.2:5001"), &bound, policies),
+        Err(error) if error.to_string().contains("HostPort")
+    ));
+    assert!(matches!(
+        enroll_release(release("11", "10.0.2.2:5000"), &bound, [policies[0]]),
+        Err(error) if error.to_string().contains("ModeUnqualified")
+    ));
+    assert_eq!(
+        production_policy(mode, &open),
+        Err(EgressRefusal::HostPortUnheld)
+    );
 }

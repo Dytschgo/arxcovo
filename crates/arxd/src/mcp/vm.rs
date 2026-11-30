@@ -487,20 +487,20 @@ impl Supervisor {
             let selected = Err(NativeRefusal::UnsupportedPlatform);
             custody.verify()?;
             state.install_static_selection(selected)?;
-            #[cfg(all(windows, target_arch = "x86_64"))]
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            state.static_egress = profile.take_static_egress();
             if let Some(Ok(selection)) = &state.selected_static {
                 selection.enroll_runtime(
                     state.controller.compose_store(),
                     &mut state.compose_backup,
+                    &state.static_egress,
                     &mut profile,
                     &custody,
                 )?;
             }
-        }
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        {
             state.static_private_routes = profile.take_static_private_routes();
-            state.static_egress = profile.take_static_egress();
         }
         state.custody = Some(custody);
         let gate = state

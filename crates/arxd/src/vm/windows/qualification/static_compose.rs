@@ -273,6 +273,14 @@ impl StaticDossier {
         )?)
     }
 
+    /// The host port the held policy enrolls (ADR 0087). Release
+    /// validation narrows a `10.0.2.2` image to exactly this port. Every
+    /// production boot still refuses such a policy until PR 4 holds the
+    /// registry listener.
+    pub(crate) fn host_port(&self) -> Option<u16> {
+        self.policy.host_port()
+    }
+
     pub(super) fn public_dns(&self) -> std::net::Ipv4Addr {
         self.public_targets[1]
     }

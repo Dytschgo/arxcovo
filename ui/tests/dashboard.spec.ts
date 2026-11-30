@@ -528,8 +528,13 @@ for (const motion of ['no-preference', 'reduce'] as const) {
     await expect(input).toBeDisabled();
     await expect(page.getByRole('button', { name: 'Run' })).toBeDisabled();
     await audit('terminal, disabled input and Run button');
+    // Leave and wait until the terminal is gone, so the return mounts a fresh one. Two hash changes
+    // handled in a single React render keep the same <input>, injected `disabled` included.
     await page.goto('/#/hosts');
+    await expect(page.getByRole('list', { name: 'Hosts' })).toBeVisible();
+    await expect(input).toHaveCount(0);
     await page.goto('/#/terminal/atlas');
+    await expect(page.getByText('Terminal status: ready')).toBeAttached();
     await expect(input).toBeEnabled();
     await input.fill('git --version');
     await input.press('Enter');

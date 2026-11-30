@@ -131,9 +131,27 @@ pub(crate) struct Enrollment {
 }
 
 impl ReleaseInput {
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    pub(crate) fn vm_id(&self) -> Result<Id> {
+        opaque_id(&self.vm_id)
+    }
+
+    /// Enroll a release for a VM whose policy enrolls no host port, so a
+    /// `10.0.2.2` image reference is refused.
     pub(crate) fn enroll(self) -> Result<Enrollment> {
+        self.enroll_for(None)
+    }
+
+    /// Enroll a release for a VM whose held egress policy enrolls
+    /// `host_port` (ADR 0087). Each image must pass the registry check.
+    pub(crate) fn enroll_for(self, host_port: Option<u16>) -> Result<Enrollment> {
         let project = Project::validate(self.manifest)
             .map_err(|_| anyhow::anyhow!("invalid Compose manifest"))?;
+        for image in project.images() {
+            super::compose_registry::admit(image, host_port).map_err(|refusal| {
+                anyhow::anyhow!("Compose image registry refused: {refusal:?}")
+            })?;
+        }
         let vm = opaque_id(&self.vm_id)?;
         let id = opaque_id(&self.release_id)?;
         let bytes = serde_json::to_vec(project.manifest())?;
