@@ -17,6 +17,9 @@ use trial::witness::{
     RouteChange, RouteSample, Target, Transport,
 };
 
+#[path = "observer_roundtrip.rs"]
+mod observer_roundtrip;
+
 const PACKAGES: Hash = [31; 32];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -962,6 +965,18 @@ fn collect(fault: Fault) {
     collect_matrix(fault, false, false);
 }
 
+fn open_policy_bytes(port: bool) -> Vec<u8> {
+    let port = if port { "host_port=40808\n" } else { "" };
+    let body = format!(
+        "version=2\nmode=open\ninterface_index=1\ninterface_luid=2\nsource=192.0.2.2\ngateway=192.0.2.1\n{port}deny=172.19.0.255/32\ndeny=192.0.2.2/32\n"
+    );
+    format!(
+        "{body}fingerprint={}\n",
+        hex::encode(digest(body.as_bytes()))
+    )
+    .into_bytes()
+}
+
 fn collect_matrix(fault: Fault, open: bool, port: bool) {
     use ArtifactRole::*;
     use trial::Phase::*;
@@ -973,15 +988,7 @@ fn collect_matrix(fault: Fault, open: bool, port: bool) {
     let custody = trial::Custody::claim(pin, &evidence, sid(&owner)).unwrap();
     let (mut dependencies, baseline, _) = docker_fixture(&evidence);
     let network_policy = if open {
-        let port = if port { "host_port=40808\n" } else { "" };
-        let body = format!(
-            "version=2\nmode=open\ninterface_index=1\ninterface_luid=2\nsource=192.0.2.2\ngateway=192.0.2.1\n{port}deny=172.19.0.255/32\ndeny=192.0.2.2/32\n"
-        );
-        format!(
-            "{body}fingerprint={}\n",
-            hex::encode(digest(body.as_bytes()))
-        )
-        .into_bytes()
+        open_policy_bytes(port)
     } else {
         policy_bytes()
     };
