@@ -35,7 +35,7 @@
 - [x] Router downstream inventory. The owner answered on 2026-11-30 that there are no other networks, so the inventory is `192.168.1.0/24` only.
 - [ ] Owner, physically present: about 20 minutes for TEST step 5's six console-witness prompts, including 10 consecutive idle minutes. These cannot move to clicks or a secret card.
 - [ ] Owner, remote: click Yes on the batched UAC launches. The total budget is about 39–40 owner minutes, 30 of them on site.
-- [ ] RAM: at least 24 GiB free RAM and 10 GiB free commit at Stage and TEST launch (book at 26 / 12). The Android emulator was shut down at the owner's request, which brought free RAM to about 18.3 GB. Plan section F lists further apps to close.
+- [ ] RAM: at least 24 GiB free RAM and 10 GiB free commit at Stage and TEST launch (book at 26 / 12). At the owner's request, oversight shut down the Android emulator, which brought free RAM to about 18.3 GB. Plan section F lists further apps to close.
 - [x] WHPX enabled, Ethernet uplink up, C: free space. These were checked at preflight.
 
 **Process.**
