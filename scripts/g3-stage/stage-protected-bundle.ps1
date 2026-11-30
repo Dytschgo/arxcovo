@@ -1,0 +1,273 @@
+#Requires -Version 7.4
+param($Pins)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+function Assert-BundlePath([string]$Path, [string]$Drive = 'D:') {
+    if (-not $Path.StartsWith($Drive + '\', [StringComparison]::Ordinal) -or
+        $Path -cnotmatch '\A[A-Z]:\\[A-Za-z0-9 _.-]+(?:\\[A-Za-z0-9 _.-]+)*\z' -or
+        $Path -cne [IO.Path]::GetFullPath($Path)) { throw 'ERR_BUNDLE_PATH' }
+    foreach ($part in $Path.Substring(3).Split('\')) {
+        if ($part.EndsWith('.') -or $part.EndsWith(' ') -or
+            $part -match '\A(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]) *(?:\.|\z)') { throw 'ERR_BUNDLE_PATH' }
+    }
+}
+
+function Test-BundleWithin([string]$Path, [string]$Parent) {
+    $Path.Equals($Parent, [StringComparison]::OrdinalIgnoreCase) -or
+        $Path.StartsWith($Parent + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
+function ConvertTo-BundlePlan([byte[]]$Bytes, [string]$Hash, [string]$Build, [string]$Attempt) {
+    if ((Get-G3Sha256 $Bytes) -cne $Hash) { throw 'ERR_BUNDLE_INPUT_HASH' }
+    # ConvertFrom-Json can unwrap a single-element array on the pipeline.
+    if ([Text.Encoding]::UTF8.GetString($Bytes) -cnotmatch '\A[ \t\r\n]*\{') { throw 'ERR_BUNDLE_SCHEMA' }
+    try {
+        $inputData = ConvertFrom-G3Json $Bytes
+        Assert-G3Keys $inputData @('source','build','attempt','parent')
+    } catch { throw 'ERR_BUNDLE_SCHEMA' }
+    if ($inputData.source -isnot [string] -or $inputData.build -isnot [string] -or
+        $inputData.build -cne $Build -or $Build -cnotin @('stock', 'v2')) { throw 'ERR_BUNDLE_SCHEMA' }
+    Assert-BundlePath $inputData.source
+    if ($Build -ceq 'stock') {
+        if ($inputData.attempt -isnot [string] -or $inputData.attempt -cne $Attempt -or
+            $Attempt -cnotmatch '\A[0-9a-f]{16}\z' -or $null -ne $inputData.parent) { throw 'ERR_BUNDLE_SCHEMA' }
+        $parent = 'D:\'
+        $copy = "D:\ArxcovoG3Stock-$Attempt"
+        $scope = $copy
+    } else {
+        if ($null -ne $inputData.attempt -or $inputData.parent -isnot [string]) { throw 'ERR_BUNDLE_SCHEMA' }
+        $parent = $inputData.parent
+        Assert-BundlePath $parent
+        $copy = Join-Path $parent '11.1.3-arx-egress-3-qualification'
+        $scope = $parent
+    }
+    if ((Test-BundleWithin $inputData.source $scope) -or (Test-BundleWithin $scope $inputData.source)) {
+        throw 'ERR_BUNDLE_OVERLAP'
+    }
+    @{ Source = $inputData.source; Parent = $parent; Copy = $copy; Receipt = "$copy.receipt.json" }
+}
+
+function Assert-BundleOwner([string]$Enrolled, [Security.Principal.SecurityIdentifier]$Actual) {
+    if ($Enrolled -cne $Actual.Value) { throw 'ERR_BUNDLE_OWNER' }
+}
+
+function Hold-BundleNode([string]$Path, [string]$Volume, [bool]$Directory, $Handles) {
+    # Open the leaf itself. Its ancestors are already held against replacement.
+    try {
+        $handle = if ($Directory) { [ArxG3StorageNative]::OpenHeldDirGuard($Path) }
+            else { [ArxG3StorageNative]::OpenHeldReadLockHandle($Path) }
+        $Handles.Add($handle)
+        $facts = [ArxG3StorageNative]::QueryHeldFileFacts($handle)
+        Assert-G3Facts $facts ($Volume + $Path.Substring(3)) -Directory:$Directory
+    } catch { throw 'ERR_BUNDLE_CUSTODY' }
+    @{ Handle = $handle; Facts = $facts }
+}
+
+function Hold-BundleDirectory([string]$Path, [string]$Volume, $Handles) {
+    $cursor = [IO.Path]::GetPathRoot($Path)
+    $node = Hold-BundleNode $cursor $Volume $true $Handles
+    if ($Path -ceq $cursor) { return $node }
+    foreach ($part in $Path.Substring(3).Split('\')) {
+        $cursor = Join-Path $cursor $part
+        $node = Hold-BundleNode $cursor $Volume $true $Handles
+    }
+    $node
+}
+
+function Read-BundlePinnedFile([string]$Path, [string]$Volume, [int]$Limit, $Handles, $VerifyOwner = $null) {
+    Assert-BundlePath $Path $Path.Substring(0,2)
+    $null = Hold-BundleDirectory ([IO.Path]::GetDirectoryName($Path)) $Volume $Handles
+    $node = Hold-BundleNode $Path $Volume $false $Handles
+    if ($null -ne $VerifyOwner -and @(Get-E1aAclViolation (Get-BundleDescriptor $node) $VerifyOwner).Count) {
+        throw 'ERR_BUNDLE_POST_ACL'
+    }
+    if ($node.Facts.EndOfFile -lt 2 -or $node.Facts.EndOfFile -gt $Limit) { throw 'ERR_BUNDLE_INPUT_SIZE' }
+    ,([ArxG3StorageNative]::ReadExactFromStart($node.Handle, [int]$node.Facts.EndOfFile))
+}
+
+function Get-BundleDescriptor($Node) {
+    [Security.AccessControl.RawSecurityDescriptor]::new(
+        [ArxG3StorageNative]::QueryHeldSecurityDescriptor($Node.Handle), 0)
+}
+
+function Assert-BundleAdminParent([Security.AccessControl.RawSecurityDescriptor]$Descriptor, [switch]$StockRoot) {
+    $trusted = @('S-1-5-32-544','S-1-5-18')
+    if ($Descriptor.Owner.Value -notin $trusted -or $null -eq $Descriptor.DiscretionaryAcl -or
+        (-not $StockRoot -and -not ($Descriptor.ControlFlags -band 'DiscretionaryAclProtected'))) {
+        throw 'ERR_BUNDLE_PARENT_ACL'
+    }
+    # A drive root can let others create unrelated children. It still must
+    # prevent deletion of the protected copy and changes to the root's ACL.
+    $blocked = if ($StockRoot) { 0x500C0040 } else { -bnot 0x1200A9 }
+    foreach ($ace in $Descriptor.DiscretionaryAcl) {
+        if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
+            $ace.AceType -notin @('AccessAllowed','AccessDenied')) { throw 'ERR_BUNDLE_PARENT_ACL' }
+        if ($StockRoot -and ($ace.AceFlags -band 'InheritOnly')) { continue }
+        if ($ace.AceType -eq 'AccessAllowed' -and $ace.SecurityIdentifier.Value -notin $trusted -and
+            ($ace.AccessMask -band $blocked)) { throw 'ERR_BUNDLE_PARENT_ACL' }
+    }
+}
+
+function New-BundleAcl([bool]$Directory, [Security.Principal.SecurityIdentifier]$Owner) {
+    $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $acl = if ($Directory) { [Security.AccessControl.DirectorySecurity]::new() }
+        else { [Security.AccessControl.FileSecurity]::new() }
+    $acl.SetOwner($admins)
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @($admins, $system, $Owner)) {
+        $rights = if ($sid -eq $Owner) { 'ReadAndExecute' } else { 'FullControl' }
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, $rights, 'Allow'))
+    }
+    $acl
+}
+
+function Get-BundleTree([string]$Root, [string]$Volume, $Handles, $VerifyOwner = $null) {
+    $null = Hold-BundleDirectory ([IO.Path]::GetDirectoryName($Root)) $Volume $Handles
+    $queue = [Collections.Generic.List[IO.FileSystemInfo]]::new()
+    $queue.Add([IO.DirectoryInfo]::new($Root))
+    $entries = [Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $queue.Count; $i++) {
+        $item = $queue[$i]
+        Assert-BundlePath $item.FullName $Root.Substring(0,2)
+        $directory = $item -is [IO.DirectoryInfo]
+        $held = Hold-BundleNode $item.FullName $Volume $directory $Handles
+        if ($null -ne $VerifyOwner -and @(Get-E1aAclViolation (Get-BundleDescriptor $held) $VerifyOwner).Count) {
+            throw 'ERR_BUNDLE_POST_ACL'
+        }
+        $relative = [IO.Path]::GetRelativePath($Root, $item.FullName)
+        if ($directory) {
+            $entries.Add($relative, [ordered]@{ path = $relative; kind = 'directory' })
+            foreach ($child in $item.EnumerateFileSystemInfos()) {
+                if ($queue.Count -ge 512) { throw 'ERR_BUNDLE_NODE_LIMIT' }
+                $queue.Add($child)
+            }
+        } else {
+            $file = [IO.File]::Open($item.FullName, 'Open', 'Read', 'Read')
+            try {
+                $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($file)).ToLowerInvariant()
+                $entries.Add($relative, [ordered]@{ path = $relative; kind = 'file'; size = $file.Length; sha256 = $hash })
+            } finally { $file.Dispose() }
+        }
+    }
+    ,$entries
+}
+
+function Assert-BundleAbsent([string]$Path) {
+    if (-not [ArxG3StorageNative]::IsConfirmedAbsentLeaf($Path)) { throw 'ERR_BUNDLE_COLLISION' }
+}
+
+function New-BundleDirectory([string]$Path, $Acl) {
+    [ArxG3StorageNative]::CreateFreshDirectory($Path, $Acl.GetSecurityDescriptorBinaryForm())
+}
+
+function New-BundleFile([string]$Path, $Acl) {
+    [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($Path), [IO.FileMode]::CreateNew,
+        [Security.AccessControl.FileSystemRights]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $Acl)
+}
+
+function Copy-BundleFile([string]$Source, [string]$Destination, $Acl) {
+    $inputFile = [IO.File]::Open($Source, 'Open', 'Read', 'Read')
+    try {
+        $outputFile = New-BundleFile $Destination $Acl
+        try { $inputFile.CopyTo($outputFile); $outputFile.Flush($true) } finally { $outputFile.Dispose() }
+    } finally { $inputFile.Dispose() }
+}
+
+function Copy-BundleTree($Plan, $Manifest, $DirectoryAcl, $FileAcl) {
+    New-BundleDirectory $Plan.Copy $DirectoryAcl
+    foreach ($entry in $Manifest.Values) {
+        if ($entry.path -ceq '.') { continue }
+        $dest = Join-Path $Plan.Copy $entry.path
+        if ($entry.kind -ceq 'directory') { New-BundleDirectory $dest $DirectoryAcl }
+        else { Copy-BundleFile (Join-Path $Plan.Source $entry.path) $dest $FileAcl }
+    }
+}
+
+function Get-BundleReceiptBytes($Manifest, $ReceiptData) {
+    $ReceiptData.manifest = @($Manifest.Values)
+    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $ReceiptData -Depth 6 -Compress) + [char]10)
+    if ($bytes.Length -gt 1MB) { throw 'ERR_BUNDLE_RECEIPT_SIZE' }
+    ,$bytes
+}
+
+function Confirm-BundleCopy($Plan, [byte[]]$Expected, [string]$Volume, $Handles, $Owner, $ReceiptData) {
+    $actual = Get-BundleTree $Plan.Copy $Volume $Handles $Owner
+    $actualBytes = Get-BundleReceiptBytes $actual $ReceiptData
+    if ((Get-G3Sha256 $Expected) -cne (Get-G3Sha256 $actualBytes)) {
+        throw 'ERR_BUNDLE_POST_BYTES'
+    }
+}
+
+function Write-BundleReceipt([string]$Path, [byte[]]$Bytes, $Acl) {
+    $pending = "$Path.$([guid]::NewGuid().ToString('N')).pending"
+    $file = New-BundleFile $pending $Acl
+    try { $file.Write($Bytes); $file.Flush($true) } finally { $file.Dispose() }
+    [ArxG3StorageNative]::AtomicMove($pending, $Path, $false)
+}
+
+function Confirm-BundleReceipt([string]$Path, [byte[]]$Expected, [string]$Volume, $Handles, $Owner) {
+    $actual = Read-BundlePinnedFile $Path $Volume 1MB $Handles $Owner
+    if ((Get-G3Sha256 $Expected) -cne (Get-G3Sha256 $actual)) { throw 'ERR_BUNDLE_RECEIPT' }
+}
+
+function Invoke-BundleCopy($Plan, $Manifest, [string]$Volume, $Handles, $Owner, $ReceiptData) {
+    Assert-BundleAbsent $Plan.Copy
+    Assert-BundleAbsent $Plan.Receipt
+    $dirAcl = New-BundleAcl $true $Owner
+    $fileAcl = New-BundleAcl $false $Owner
+    $bytes = Get-BundleReceiptBytes $Manifest $ReceiptData
+    Copy-BundleTree $Plan $Manifest $dirAcl $fileAcl
+    Confirm-BundleCopy $Plan $bytes $Volume $Handles $Owner $ReceiptData
+    Write-BundleReceipt $Plan.Receipt $bytes $fileAcl
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+$scriptDir = [IO.Path]::GetDirectoryName($Pins.entry)
+$common = Read-BundleScript (Join-Path $scriptDir 'g3-common.ps1') $Pins.commonHash
+$native = Read-BundleScript (Join-Path $scriptDir 'storage-native.ps1') $Pins.nativeHash
+$preflight = [IO.Path]::GetFullPath((Join-Path $scriptDir '..\..\tools\qemu\e1a-bundle-preflight.ps1'))
+$preflightScript = Read-BundleScript $preflight $Pins.preflightHash
+. $common
+. $native
+. $preflightScript
+
+$handles = [Collections.Generic.List[IDisposable]]::new()
+try {
+    $volume = [ArxG3StorageNative]::ResolveFixedDriveGuid('D:\')
+    $inputRoot = "D:\Temp\arx-g3-$($Pins.attempt)"
+    $layoutBytes = Read-BundlePinnedFile "$inputRoot\layout.json" $volume 16384 $handles
+    try { $layout = ConvertTo-G3Layout $layoutBytes $Pins.attempt $Pins.layoutHash }
+    catch { throw 'ERR_BUNDLE_LAYOUT' }
+    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    Assert-BundleOwner $layout.OwnerSid $owner
+    if ($Pins.verify) { [ArxG3StorageNative]::AssertCurrentMediumOwner($owner.Value) }
+    else {
+        if (-not (Test-G3Elevated)) { throw 'ERR_BUNDLE_TOKEN' }
+        $linked = [ArxG3StorageNative]::OpenLinkedMediumOwnerToken($owner.Value)
+        [ArxG3StorageNative]::CloseToken($linked)
+    }
+    $bytes = Read-BundlePinnedFile "$inputRoot\bundle-$($Pins.build).json" $volume 16384 $handles
+    $plan = ConvertTo-BundlePlan $bytes $Pins.inputHash $Pins.build $Pins.attempt
+    $parent = Hold-BundleDirectory $plan.Parent $volume $handles
+    Assert-BundleAdminParent (Get-BundleDescriptor $parent) -StockRoot:($Pins.build -ceq 'stock')
+    if ($Pins.build -ceq 'v2' -and -not $Pins.verify) {
+        Assert-BundleAbsent $plan.Copy
+        Assert-BundleAbsent $plan.Receipt
+        # Keep the reviewed parent preflight's existing traversal bound.
+        try { $null = @(Get-E1aTree $plan.Parent) }
+        catch { throw 'ERR_BUNDLE_PARENT_TREE' }
+    }
+    $manifest = Get-BundleTree $plan.Source $volume $handles
+    $receipt = [ordered]@{
+        version = 1; build = $Pins.build; attempt = $Pins.attempt; input_sha256 = $Pins.inputHash
+        layout_sha256 = $Pins.layoutHash; destination = $plan.Copy; manifest = $null
+    }
+    if ($Pins.verify) {
+        $expected = Get-BundleReceiptBytes $manifest $receipt
+        Confirm-BundleCopy $plan $expected $volume $handles $owner $receipt
+        Confirm-BundleReceipt $plan.Receipt $expected $volume $handles $owner
+    } else { Invoke-BundleCopy $plan $manifest $volume $handles $owner $receipt }
+} finally { Close-G3Handles $handles }
