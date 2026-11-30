@@ -55,6 +55,31 @@ impl PeerControl {
     pub(super) async fn run(&self, pipe: &mut DuplexStream, nonce: &Nonce) -> Result<(), Refusal> {
         self.serve(pipe, nonce).await.map_err(|_| Refusal::Protocol)
     }
+    /// Answer one heartbeat, held until `pong_permit` when `hold_pong` is set.
+    async fn pong(&self, pipe: &mut DuplexStream, seq: u64) -> io::Result<()> {
+        if self.hold_pong.swap(false, Ordering::SeqCst) {
+            self.pinged.notify_one();
+            self.pong_permit.notified().await;
+        }
+        write_frame(pipe, &ToService::Pong { seq }).await
+    }
+    async fn answer_shutdown(&self, pipe: &mut DuplexStream) -> io::Result<()> {
+        let reply = *self.shutdown.lock().unwrap();
+        let vm = match reply {
+            ShutdownReply::Clean => super::super::vm::Teardown::Clean,
+            ShutdownReply::Report(teardown) => teardown,
+            ShutdownReply::StrayPongFirst => {
+                write_frame(pipe, &ToService::Pong { seq: u64::MAX }).await?;
+                super::super::vm::Teardown::Clean
+            }
+            ShutdownReply::Silent => {
+                let mut byte = [0];
+                while pipe.read(&mut byte).await? > 0 {}
+                return Ok(());
+            }
+        };
+        write_frame(pipe, &ToService::ShutdownOk { vm }).await
+    }
     async fn serve(&self, pipe: &mut DuplexStream, nonce: &Nonce) -> io::Result<()> {
         write_frame(
             pipe,
@@ -66,30 +91,8 @@ impl PeerControl {
         assert_eq!(read_frame::<ToWorker>(pipe).await?, ToWorker::HelloOk);
         loop {
             match read_bounded(pipe, protocol::REQUEST_FRAME).await? {
-                ToWorker::Ping { seq } => {
-                    if self.hold_pong.swap(false, Ordering::SeqCst) {
-                        self.pinged.notify_one();
-                        self.pong_permit.notified().await;
-                    }
-                    write_frame(pipe, &ToService::Pong { seq }).await?;
-                }
-                ToWorker::Shutdown => {
-                    let reply = *self.shutdown.lock().unwrap();
-                    let vm = match reply {
-                        ShutdownReply::Clean => super::super::vm::Teardown::Clean,
-                        ShutdownReply::Report(teardown) => teardown,
-                        ShutdownReply::StrayPongFirst => {
-                            write_frame(pipe, &ToService::Pong { seq: u64::MAX }).await?;
-                            super::super::vm::Teardown::Clean
-                        }
-                        ShutdownReply::Silent => {
-                            let mut byte = [0];
-                            while pipe.read(&mut byte).await? > 0 {}
-                            return Ok(());
-                        }
-                    };
-                    return write_frame(pipe, &ToService::ShutdownOk { vm }).await;
-                }
+                ToWorker::Ping { seq } => self.pong(pipe, seq).await?,
+                ToWorker::Shutdown => return self.answer_shutdown(pipe).await,
                 ToWorker::Execute {
                     seq,
                     settings: offered,

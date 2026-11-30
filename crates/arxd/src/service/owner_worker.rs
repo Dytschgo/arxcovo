@@ -932,8 +932,8 @@ impl<P: Platform> Broker<P> {
         if !matches!(read, Ok(Ok(1))) {
             return Err(Refusal::WorkerExited);
         }
-        let pong = read_after::<ToService>(&mut worker.pipe, first[0], MAX_FRAME);
-        match tokio::time::timeout_at(deadline, pong).await {
+        let answer = read_after::<ToService>(&mut worker.pipe, first[0], MAX_FRAME);
+        match tokio::time::timeout_at(deadline, answer).await {
             Ok(Ok(ToService::Pong { seq: echoed })) if echoed == seq => Ok(Heartbeat::Answered),
             _ => Err(Refusal::WorkerExited),
         }

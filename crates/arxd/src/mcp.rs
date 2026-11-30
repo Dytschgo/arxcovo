@@ -386,13 +386,13 @@ impl ServerHandler for Inventory {
             if context.ct.is_cancelled() {
                 return Err(ErrorData::internal_error("cancelled", None));
             }
-            let caller = context.ct.clone();
+            let request_ct = context.ct.clone();
             let work = owner.call(
                 self.activity.clone(),
                 &principal.0,
                 label,
                 operation,
-                move || caller.is_cancelled(),
+                move || request_ct.is_cancelled(),
             );
             let called = tokio::select! {
                 biased;
