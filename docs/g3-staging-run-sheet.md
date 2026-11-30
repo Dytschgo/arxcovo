@@ -1,14 +1,26 @@
 # G3 isolated qualification staging run sheet
 
-**Unverified on real hardware.** This pack stages one new G3 qualification attempt and runs the stock TEST qualification. The Docker dossier, workload, backup and offline restore remain separate acceptance steps. Use the exact reviewed pack and one pinned release on one Windows boot and owner logon.
+All live steps are **unverified on real hardware**. This pack stages one
+new G3 attempt and runs the stock TEST qualification. The open Docker
+dossier and VM creation are pending the topology-measure PR. Calm Life
+workload acceptance, including backup and offline restore, requires PR 4.
+Use the exact reviewed pack and one pinned release on one Windows boot and
+owner logon for each qualification chain.
 
 ## Before the owner session
 
-The agent uses PowerShell 7.4 or later in the owner's Medium-integrity session. Confirm WHPX capability, the console witness account, the existing Ethernet adapter's GUID and endpoint readiness using the [Windows host runbook](dev-host-setup.md#native-qualification-runbook). Arrange the console witness ahead of time. Stock QEMU must already have a separately reviewed administrator-controlled copy at the fresh `D:\ArxcovoG3Stock-<attempt>` path. Use the reviewed stock distribution and custody from the host runbook. Any prerequisite installation or protected bundle provisioning follows its separate owner authorization.
+**Unmet prerequisite, pending the topology-measure PR.** The reviewed
+release for the open Docker run needs a non-elevated measure mode to
+produce the [required topology pin file](docker-qualification.md#open-mode-enrollment).
+Complete that measurement before starting Docker qualification.
+
+**TODO (pending the topology-measure PR):** `<reviewed topology-measure command>`
+
+The agent uses PowerShell 7.4 or later in the owner's Medium-integrity session. Confirm WHPX capability, the console witness account, the existing Ethernet adapter's GUID and endpoint readiness using the [Windows host runbook](dev-host-setup.md#native-qualification-runbook). Arrange the console witness ahead of time. Stock QEMU must already have a separately reviewed administrator-controlled copy at the fresh `D:\ArxcovoG3Stock-<attempt>` path. Follow the [G3 elevation commands](dev-host-setup.md#g3-host-preparation-and-elevation) for any missing host prerequisite or protected bundle.
 
 Build `arxd.exe`, `arx-vm-qualify.exe` and the Windows x64 and Ubuntu amd64 guest agents from one clean reviewed main commit containing this pack and [ADR 0085](adr/0085-g3-qualification-backing-cap.md). Use the repo toolchain, `Cargo.lock` and locked release builds. The Ubuntu artifact must be compatible with the Ubuntu 24.04.3 guest and include the static origin TLS handshake. Record toolchain, target, build command, length and SHA-256 for each binary and its recipe inputs. Keep source, build, media, observer and scratch provenance with the private inventory. Set `TMP`, `TEMP`, `CARGO_TARGET_DIR`, `CARGO_HOME` and observer scratch under the attempt's D: scratch root, including for readback. Confirm the effective paths and C: free space before compiling. [Scratch setup](dev-scratch.md)
 
-Choose a random 16-character lowercase hex attempt ID and three unused E:–Z: letters. The pack derives the only provisioning targets from those inputs. It assigns fixed 1 / 134 / 134 GiB VHDXs to trial, recipe and production. Their actual combined allocation must fit 289,910,292,480 bytes. Reserve 50 GiB of caller-available D: space plus the separately measured outstanding external writes, including E1a, Docker evidence, backup and restore. Account for frozen and other co-resident data through the actual D: free-space reading. The launch gate requires 24 GiB of free RAM, including the 16 GiB owner reserve, at least 10 GiB of free commit, more than 20 GB on C: and at least half of effective logical CPUs reserved for the owner.
+Choose a random 16-character lowercase hex attempt ID and three unused E:–Z: letters. The pack derives the only provisioning targets from those inputs. It assigns fixed 1 / 134 / 134 GiB VHDXs to trial, recipe and production. Their actual combined allocation must fit the approved 270 GiB cap (289,910,292,480 bytes). Reserve 50 GiB of caller-available D: space plus the separately measured outstanding external writes, including the policy-v2 QEMU copy, Docker evidence, backup and restore. Account for frozen and other co-resident data through the actual D: free-space reading. The launch gate requires 24 GiB of free RAM, including the 16 GiB owner reserve, at least 10 GiB of free commit, more than 20 GB on C: and at least half of effective logical CPUs reserved for the owner.
 
 Keep the private source plan and source TEST inputs in the new owner-private `D:\Temp\arx-g3-<attempt>` directory. Use strict UTF-8 JSON. Review the exact bytes and record the two digests privately.
 
@@ -39,7 +51,18 @@ The TEST inputs object has exactly `release`, `network`, `windows_setup_vars`, `
 
 After `Prepare`, the agent copies each pinned binary, media file and driver from the private inventory into its declared path under `release` or `inputs`, before the owner starts step 2. Create any required subdirectories under `inputs` and copy into fresh paths. For the release executables, use `New-G3File` from the reviewed G3 helpers to create each destination with its final ACL, then stream the source bytes into it and close it. In particular, `Hold-G3Qualifier` requires the owner's SID and an explicitly protected DACL on `release\arx-vm-qualify.exe`. Verify every destination length and SHA-256 against the private pins.
 
-The owner pastes the one line printed by `Prepare`. Its shape is `& { ... verify held entrypoint SHA-256 ...; & ([scriptblock]::Create(...)) -Action Owner -Attempt <attempt> -LayoutSha256 <layout-sha256> }`. The full generated line includes the exact path and both digests. Launch clean Medium consoles for the agent commands, with the exact bytes from the reviewed sheet. Inside `Test`, the pinned qualifier receives `--full-test`, the absolute enrollment path and the absolute path to a freshly created `test\full-test-<yyyyMMdd-HHmmssZ>-<8 hex digits>` directory.
+**Owner UAC steps (2, 4 and 7).** In one elevated PowerShell 7 session
+under the owner login, paste the exact hash-pinned `Owner` command printed
+by `Prepare`. This one command provisions the VHDXs, opens the temporary DNS
+window once staging is ready and restores DNS after TEST. For recovery
+after losing that console, run the generated `Recover` command at Medium
+and paste the exact `Restore` command from
+`D:\ArxcovoData\g3\<attempt>\private\commands.json` in an elevated owner
+console. Its entrypoint and layout hashes are already embedded.
+Launch clean Medium consoles for the agent commands using the other
+generated lines from that file. Inside `Test`, the pinned qualifier
+receives `--full-test`, the absolute enrollment path and the absolute path
+to a freshly created `test\full-test-<yyyyMMdd-HHmmssZ>-<8 hex digits>` directory.
 
 - If the owner command stops before DNS entry starts, there is no DNS change to restore. If it stops during entry and the outcome is unclear, check the exact watchdog and private backup receipt. The helper can have written the backup before printing `G3_DNS_ENTERED`.
 - If TEST is still unclaimed at the recorded expiry minus 150 minutes, the admission window has closed. Run `Status` and, once it reports `Absent`, run `Recover` so the elevated owner session can restore early. If that session was lost, use its generated `Restore` command after recovery.
@@ -51,17 +74,68 @@ The owner pastes the one line printed by `Prepare`. Its shape is `& { ... verify
 
 The helper checks port the M4 owner's extent, allocation, held-path and Medium-token checks. The TEST and DNS ports use the reviewed Option B1 and M4 watchdog baselines recorded under “Re-check 9” in the [progress log](PROGRESS.md). This G3 port requires its own independent review before hardware use. Its targets derive only from the new namespace. The frozen M4 sheet, existing VMs, their hypervisor settings, Lab Manager, the G2 dashboard and SharedAccess/ICS are outside the run.
 
-## Docker input and evidence checklist
+## Before PR 4: open qualification and VM creation
+
+Open egress, route drift, host-port fixture delivery and VM creation are
+**unverified on real hardware**. This part of the session is pending the
+topology-measure PR. Once the prerequisite is met, use the port-free open
+dossier for production bootstrap. The separate qualification-owned
+host-port trial can run in this session if its inputs and fresh workspace
+are ready.
 
 Proceed on the same boot and owner logon after step 7 and independent TEST seal review. First prove TEST reselection passes against the restored resolver state with the pinned release. If it fails, resolve the DNS revalidation issue before collecting Docker. TEST and Docker both require **contract 5**, an explicit `aggregate_backing_cap_bytes: 289910292480` in the selected `test_qualification` runtime profile, matching release images, native zero exit and reviewed marker-last seals. [Backing-cap contract](adr/0085-g3-qualification-backing-cap.md)
 
 | Review item | Pin and observe |
 |---|---|
 | Release and TEST selection | Pin the TEST enrollment, exact dossier root, seal digest, scope, release daemon/qualifier and live store identity. Capture the TEST wrapper result, native marker, resource and witness outcomes, process release and restored DNS proof. Seal selection requires the same boot and current owner token. |
-| QEMU, policy and host inputs | Independently review an owner-protected E1a copy under a new administrator-controlled root after DNS restore. Check the stock and patched receipts, exact manifests, executable and helper lengths/digests, and byte-identical initial firmware roles. Bind runtime policy, topology, fixture network profile, canonical origin profile and the exact collected proof. |
+| QEMU, policy and host inputs | Independently review the protected `11.1.3-arx-egress-3` copy. Check stock and patched receipts, exact manifests, executable and helper lengths/digests and byte-identical initial firmware roles. Bind the runtime policy, topology, fixture network profile and canonical origin profile. |
 | Docker fixture and observer | Pin the reviewed standalone qcow2, root-capable fixture and benign digest-pinned container, probe, exact receiver inventory and signer public key. Keep the signer private off host. Hold the empty mailbox on D: and `docker-trial` under the recipe root, separate from the D: evidence and production ledger. Record valid signed arm/capture files, matching request bytes, positive TCP/UDP/DNS controls, zero forbidden arrivals, IPv6/ICMP refusal and closure of established flows after controlled drift. |
 | Compose dependency closure | Pin the ARXCOMPOSE medium, closure review, Docker and Ubuntu keyrings and signed metadata, web package metadata, installed base inventory, Docker fingerprint and exact package versions, byte lengths and digests. Re-measure the recipe volume's 133 GiB free floor and D: external-write reserve. |
 | Docker dossier and foreground selection | Use the same release and production store, contract 5, and a new empty D: evidence directory. Require stopped foreground store and the independently observed native Docker run, cleanup and passed seal. Independently review the separate static versus restricted TEST comparison, bind both seal digests, policy, recipe and patched QEMU, and pin the comparison in a fresh runtime enrollment. Keep the collection enrollment and dossier in original custody. |
-| G3 workload acceptance | Use the separately reviewed Calm Life profile. For the direct origin TLS probe send exactly one `CF-Connecting-IP` header, use the enrolled HTTP Host and receipt SNI, and check the pinned CA and marker with no redirect or proxy. Record the healthy service, default-unpublished status, settled on-demand backup and separate verified offline restore. Keep source files, destination and main VM disjoint. |
 
-Use the exact field, package and receiver protocols in the [Docker qualification runbook](docker-qualification.md) and the [static VM acceptance runbook](static-vm-acceptance.md).
+1. The owner enumerates the downstream LANs on the controlled router, including
+   default-route networks and more-specific subnets behind supernets.
+   Approve the exact local router readback, drift and reversal commands
+   for that device before starting. Router administration uses the router's
+   own admin access. The drift must change the effective uplink route as
+   observed by Windows and retire the qualifier's original watch. A
+   router-side change invisible to Windows cannot supply this evidence.
+   For conditional Windows elevation, use the
+   [route-drift command template](dev-host-setup.md#conditional-windows-route-drift-uac).
+   Redo enrollment and qualification whenever the router changes.
+2. Follow the [protected patched-bundle commands](docker-qualification.md#prepare-a-separately-protected-bundle-copy)
+   (**owner UAC** for the copy and ACL block), then the
+   [open enrollment](docker-qualification.md#open-mode-enrollment).
+   Use the post-PR 3 Compose recipe digest and its regenerated signed
+   closure review. Recheck same-boot TEST selection after DNS restoration.
+3. Run the [hash-checked `--full-docker` command](docker-qualification.md#run-and-review)
+   at Medium with the port-free enrollment and a fresh evidence root. Run
+   the [observer and guest commands](docker-qualification.md#open-fixture-tooling)
+   in the signed mailbox protocol. Require zero qualifier exit and a
+   reviewed, settled seal. Generate and pin the v2 receipt. Before a
+   second Docker run for host-port evidence, confirm the first workspace
+   has settled and re-measure at least 133 GiB free on the recipe volume.
+   Then repeat with the host-port policy and its own pins and fresh roots.
+4. Start the non-elevated foreground with the
+   [port-free dossier and MCP bootstrap calls](static-vm-acceptance.md#select-the-qualified-egress-mode).
+   Create the stopped `arx-main-web` VM. Keep publishing off.
+
+## After PR 4: Calm Life workload acceptance
+
+The registry pull, live workload, backup and offline restore are
+**unverified on real hardware**. Before PR 4, production refuses any
+host-port policy with `HostPortUnheld`, including one that passed the
+fixture trial.
+
+Use the reviewed PR 4 release and registry setup commands. Check the
+complete TEST and host-port Docker qualification chain against that
+release and its current boot and logon. Rerun qualification when the
+earlier release pins or boot differ. Enroll the host-port dossier for
+`open` and use the [Calm Life release draft](static-vm-acceptance.md#g3-calm-life-release-draft).
+
+For the direct origin TLS probe send exactly one `CF-Connecting-IP`
+header, use the enrolled HTTP Host and receipt SNI, and check the pinned
+CA and marker with no proxy or redirect. Record the healthy service,
+default-unpublished status, settled on-demand backup and separate
+[verified offline restore](static-vm-acceptance.md#verify-one-settled-backup-offline-for-g3).
+Keep source files, destination and main VM disjoint.

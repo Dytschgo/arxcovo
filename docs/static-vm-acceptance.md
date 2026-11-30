@@ -12,7 +12,7 @@ Every configured root must exist, have an owner-private ACL with inheritance dis
 
 - The state root requires `test_vms.expected_store`. If `test_vms.compose_secret_root` is set, supply `test_vms.expected_compose_secret_root`.
 - `test_vms.static_compose.selection` requires the Docker-class `enrollment`, `dossier`, `expected_dossier_root`, `seal_sha256` and `scope`. Keep the private enrollment file outside the held roots. The TEST dossier has its own selection and grant. Foreground Docker verification uses that qualification's held Ubuntu inputs and storage scope and binds the separate network comparison to its seal. Each file input in the Docker enrollment carries an exact local `path`, `size` and lowercase `sha256`, including `network_witness`. The witness file is private and outside the dossier and production roots. The daemon verifies the witness against both selected seals, the recipe, the policy and the patched executable before using its public targets to sample routes.
-- The pinned Docker `runtime_profile` must select the same M4 TEST seal as foreground. The pinned `fixture_network_profile` is a JSON object containing exactly `public_tcp_target` and `public_dns_target` as IPv4 socket addresses. The latter uses port 53. The independently reviewed comparison must match both addresses and ports. The receiver enrollment includes TCP and UDP for the Windows loopback case (`HostLoopback`) in addition to the host interface and translated aliases.
+- The pinned Docker `runtime_profile` must select the same TEST seal as foreground. The pinned `fixture_network_profile` contains `public_tcp_target` and `public_dns_target` as IPv4 socket addresses, with DNS on port 53. Open mode also requires `topology`. The independently reviewed comparison must match both sockets. The receiver enrollment includes TCP and UDP for the Windows loopback case (`HostLoopback`) in addition to the host interface and translated aliases.
 - Optional `test_vms.static_compose.backup` requires an existing D: `root`, its `expected_root` pin and bounded `targets`. Each target has `vm_id`, `project_id`, `volume`, `database` and `max_bytes`. With a verified selection, startup commits releases and backup targets in one transaction for VMs of the selected sealed recipe. Releases with secret references require the held DPAPI root. The backup path samples capacity from held volume handles at admission and rechecks it before guest work and host staging.
 - Optional `private_routes` carries the enrolled `vm_id`, `zone` and sorted `routes`. Use the same fixed hostname, project, service and slot fields as the publication block. The verified origin's serial session installs these bindings before the start settles, including on the first boot before project deployment. The guest reserves each enrolled project slot and checks the service and HTTP port at deployment. Private installation needs no Cloudflare credentials or public setting. If private and public bindings are both configured for the VM, their union must fit one valid routing table in the configured zone.
 
@@ -39,6 +39,99 @@ The installed guest must include the static origin handshake. Qualify the M4 and
 
 Part B2i installs the enrolled private routes with publishing off, activates and cleans up Cloudflare on explicit opt-in for the same verified boot, and opens static admission and catalog availability only with live route monitoring and the remaining qualification checks. Only an explicit publish call for a new verified boot can reactivate public ingress after a stop or restart. A retired watch closes ingress and leaves unfinished owned DNS cleanup in the ledger for reconciliation. See [ADR 0078](adr/0078-watched-static-routing-and-publication.md). Native VM boot, Docker, public-only networking, Windows custody, persistence and live Cloudflare publishing remain **unverified on real hardware**.
 
+## Select the qualified egress mode
+
+Live dossier readback, installed boot and VM creation are **unverified on real hardware**.
+Use a distinct collection and reviewed `network_witness` for each mode.
+Point `test_vms.static_compose.selection` at the Docker enrollment with
+that witness pin, and supply the dossier path, `expected_dossier_root`,
+`seal_sha256` and `scope`. The optional
+`test_vms.static_compose.additional_selection` has the same fields and
+holds a separately pinned dossier for the other mode. The two enrollments
+and two dossier paths must be disjoint, with the same Compose recipe and
+TEST baseline. Each enrollment pins its own runtime profile and policy.
+
+An unlisted Compose VM binds `open` at installed start. To select
+`public_only`, add `{"vm_id":"<32 lowercase hex>","mode":"public_only"}` to
+`test_vms.static_compose.egress`. A missing matching policy is refused
+with `ModeUnqualified`. Stock Web and TEST use their restricted network.
+For G3 bootstrap select the production-eligible open dossier whose policy
+omits `host_port`. A second open dossier with a host port belongs in
+qualification evidence outside the foreground config until PR 4.
+
+Run the pinned daemon in the owner's non-elevated console. Set `$daemon`
+and `$bootstrapConfig` to the reviewed, absolute paths. Omit
+`test_vms.compose_releases` from the bootstrap config. The Calm Life
+release names a host port that the port-free bootstrap policy cannot admit.
+
+```powershell
+& $daemon --config $bootstrapConfig
+```
+
+In a separate authenticated local MCP client, make these tool calls with
+the shown arguments. Before building, require
+`capability.selected_static_qualification.egress_modes.open` in
+`vm_catalog` with the reviewed seal hash and open `public_egress`
+evidence, including `production_eligible: true`.
+
+| Tool | Arguments |
+| --- | --- |
+| `vm_catalog` | `{}` |
+| `vm_template_build` | `{"recipe_id":"<catalog Compose recipe ID>","request_id":"<fresh key>"}` |
+| `vm_operation` | `{"operation_id":"<returned operation ID>"}` |
+| `static_vm_create` | `{"template_id":"<sealed template ID>","name":"arx-main-web","request_id":"<fresh key>"}` |
+| `vm_operation` | `{"operation_id":"<returned operation ID>"}` |
+| `static_vm_get` | `{"vm_id":"<returned VM ID>"}` |
+
+Build only if the checked template is absent. After each mutation poll its
+operation to `succeeded` before proceeding. A fresh request key is 16
+lowercase hex digits of current Unix milliseconds followed by 16 random
+lowercase hex digits. Reuse the key only for a retry of the same request.
+Verify the new VM is stopped and matches the pinned recipe. Record its ID
+privately and drain the bootstrap daemon.
+
+## G3 Calm Life release draft
+
+Calm Life is the first workload on `arx-main-web`. Its registry pull,
+deployment, backup and restore are **unverified on real hardware** and
+require PR 4. Until it merges, production refuses host-port policies
+(`HostPortUnheld`). After it merges, use the reviewed PR 4 release,
+registry setup and a current, separately qualified host-port open dossier.
+Arxcovo must verify exclusive ownership of the IPv4 loopback listener at
+`127.0.0.1:<enrolled port>` and hold it for the VM's lifetime.
+
+In the Calm Life service entry under the enrolled
+`test_vms.compose_releases` manifest, use this draft `image` value.
+
+```json
+{"image":"10.0.2.2:<enrolled port>/calm-life@sha256:<manifest digest>"}
+```
+
+Substitute the policy's canonical decimal port and the 64 lowercase hex
+digits of the imported OCI manifest digest. The release enrolls against
+the same VM ID and matching held policy at daemon startup. Use the
+reviewed PR 4 command and configuration contract for registry import and
+startup. With the reviewed config at `$workloadConfig`, run
+`& $daemon --config $workloadConfig` in the non-elevated owner console.
+Use the authenticated MCP client with the same VM and enrolled project.
+
+| Tool | Arguments |
+| --- | --- |
+| `vm_start` | `{"vm_id":"<VM ID>","request_id":"<fresh key>"}` |
+| `compose_deploy` | `{"vm_id":"<VM ID>","project_id":"calm-life","release_id":"<release ID>","request_id":"<fresh key>"}` |
+| `publish_status` | `{"vm_id":"<VM ID>"}` |
+| `compose_backup` | `{"vm_id":"<VM ID>","project_id":"calm-life","request_id":"<fresh key>"}` |
+
+Wait for each operation to settle before proceeding. The guest pulls
+and verifies the digest at deploy. Verify the private HTTPS marker and
+default-unpublished status, then seed the synthetic event, settle the
+backup and perform the [offline restore drill](#verify-one-settled-backup-offline-for-g3).
+
+The ignored journey below is for a dedicated acceptance VM. At main
+`05bab7cb` its open-policy verifier requires a port-free policy and a v2
+receipt with `host_port: null`. Use the G3 workload procedure with the
+reviewed PR 4 release for the registry-backed path.
+
 ## Enroll a dedicated acceptance VM
 
 1. Complete M4 host setup, independently review the M4 and patched public-egress qualification receipts, and qualify the digest-pinned Calm Life release. Prepare a new isolated state directory on D: and enroll its volume and directory identities using the M4 procedure. Never select an existing owner workload for this journey.
@@ -48,6 +141,17 @@ Part B2i installs the enrolled private routes with publishing off, activates and
 5. Capture the secret directory's identity independently using the same procedure as for the store. Put those identities in the private plan as `store` and `secret_root`. Omit `expected_store` and `expected_compose_secret_root` from the source profiles for both the local and public stages. The client's `pinned_config` step inserts only the store and Compose secret pins into a private launch copy. Keep `static_compose.selection.expected_dossier_root` and, when backup is configured, `static_compose.backup.expected_root` in the source profiles. The client checks and holds all configured roots before launch. The daemon verifies the same pins before opening the store. For the default-off run also omit both `allow_agent_public_sites` and `publication` from `test_vms`. Supply existing disjoint owner-private evidence, backup and restore directories. Keep credential files private, local and outside those roots. Plan and config paths must be on D: without reparse points.
 
 ## Qualify static egress and TEST isolation
+
+For G3 open mode, follow the [open fixture and receipt procedure](docker-qualification.md#open-fixture-tooling)
+and the full signed receiver matrix. In the plan below use the pinned
+v2 build, policy and receipt digests, set `public_egress.denied_targets`
+to `[]` and add `public_egress.open` with the pinned `topology` object
+and the receipt's `receiver_witness_sha256`. Pin the v2 comparison as
+`network_receipt` and `network_receipt_sha256`. The driver compares the
+plan to the selected open catalog row. These live paths are
+**unverified on real hardware**.
+
+For `public_only`, use the following v1 procedure and plan.
 
 Use the independently supervised, disposable network qualification fixture described in Design §2 of ADR 0064. The Compose guest disables agent scripts. Perform these observations using the owner's fixture console or offline-provisioned qualification payload. Keep the deployed Compose image and the agent interface intact. If a qualified fixture entry point or capture is unavailable, stop here.
 
