@@ -1,5 +1,6 @@
 //! Callable ADR0012 adapter. No CLI, SCM, installation or dispatch wiring.
 pub(super) use super::owner_transactions::Failure;
+pub(super) mod dashboard;
 use super::{
     config::{MAX_CONFIG_BYTES, ServiceConfig},
     layout::{self, Error, Layout, Platform, Policy},
@@ -13,16 +14,13 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    os::windows::{
-        ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle},
-    },
+    os::windows::{ffi::OsStrExt, io::AsRawHandle},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Security::{Authentication::Identity::*, Authorization::*, *},
+    Security::{Authentication::Identity::*, *},
     Storage::FileSystem::*,
     System::Threading::*,
 };
@@ -37,33 +35,10 @@ fn wide(s: &str) -> Vec<u16> {
 fn digest(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }
-pub(super) struct Local(*mut core::ffi::c_void);
-impl Local {
-    pub(super) fn as_ptr(&self) -> *mut core::ffi::c_void {
-        self.0
-    }
-}
-impl Drop for Local {
-    fn drop(&mut self) {
-        unsafe {
-            LocalFree(self.0);
-        }
-    }
-}
+pub(super) use crate::win32::LocalSecurity as Local;
+
 pub(super) fn descriptor(text: &str) -> Result<Local, Failure> {
-    let mut sd = null_mut();
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide(text).as_ptr(),
-            1,
-            &mut sd,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(Failure::Io);
-    }
-    Ok(Local(sd))
+    Local::parse(text).map_err(|_| Failure::Io)
 }
 /// Fixed tokens only, including native session preconditions.
 #[derive(Debug)]
@@ -153,31 +128,15 @@ fn raw_open(
     create: u32,
     sd: Option<&Local>,
 ) -> Result<File, Failure> {
-    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.map_or(null_mut(), |s| s.0),
-        bInheritHandle: 0,
-    };
-    let h = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            access,
-            share,
-            if sd.is_some() { &sa } else { null() },
-            create,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            null_mut(),
-        )
-    };
-    if h == INVALID_HANDLE_VALUE {
-        return Err(match unsafe { GetLastError() } {
-            ERROR_SHARING_VIOLATION => Failure::Busy,
-            _ => Failure::Io,
-        });
-    }
-    Ok(unsafe { File::from_raw_handle(h) })
+    crate::win32::open_file(path, access, share, create, sd).map_err(open_failure)
 }
+fn open_failure(error: std::io::Error) -> Failure {
+    match error.raw_os_error().and_then(|n| u32::try_from(n).ok()) {
+        Some(ERROR_SHARING_VIOLATION) => Failure::Busy,
+        _ => Failure::Io,
+    }
+}
+
 pub(super) fn structural(f: &File, directory: bool) -> Result<(), Failure> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0
@@ -220,15 +179,10 @@ fn read(f: &mut File, cap: usize, policy: &ProtectionPolicy) -> Result<Vec<u8>, 
 }
 fn optional(path: &Path, access: u32, share: u32) -> Result<Option<File>, Failure> {
     // Capture absence from the same CreateFile call; never use exists()/metadata.
-    match raw_open(path, access, share, OPEN_EXISTING, None) {
+    match crate::win32::open_file(path, access, share, OPEN_EXISTING, None) {
         Ok(f) => Ok(Some(f)),
-        Err(e) => {
-            if unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND {
-                Ok(None)
-            } else {
-                Err(e)
-            }
-        }
+        Err(e) if e.raw_os_error() == i32::try_from(ERROR_FILE_NOT_FOUND).ok() => Ok(None),
+        Err(e) => Err(open_failure(e)),
     }
 }
 fn discard(f: &File) -> Result<(), Failure> {
@@ -348,11 +302,14 @@ pub struct WindowsOwnerSession {
 /// Constructible only as part of a validated owner session.
 struct WindowsOwnerStore {
     staged: Option<Staged>,
-    root: PathBuf,
+    files: ProtectedFiles,
     layout: Layout,
-    policy: ProtectionPolicy,
     _pins: Vec<File>,
     _lock: File,
+}
+struct ProtectedFiles {
+    root: PathBuf,
+    policy: ProtectionPolicy,
 }
 struct Staged {
     file: File,
@@ -428,6 +385,15 @@ impl WindowsOwnerSession {
     pub fn configure(&mut self, req: &Configure) -> Result<(), Failure> {
         owner_transactions::configure(req, &mut self.store, &mut self.right)
     }
+    #[cfg(not(test))]
+    pub(super) fn configure_owner(
+        &mut self,
+        request: &super::config::OwnerConfigureRequest<'_>,
+        resolver: &impl super::config::Resolver,
+        tokens: &impl super::config::OwnerTokens,
+    ) -> Result<(), OpenError> {
+        self.store.write_owner_config(request, resolver, tokens)
+    }
     pub fn uninstall(guard: OwnerGuard, proof: Deregistered) -> Result<RightReport, OpenError> {
         let OwnerGuard { layout, mut pins } = guard;
         let policy = ProtectionPolicy::production();
@@ -484,31 +450,55 @@ impl WindowsOwnerStore {
         if lock.metadata().map_err(|_| Failure::Io)?.len() != 0 {
             return Err(Failure::RecoveryRequired);
         }
-        let mut s = Self {
+        let s = Self {
             staged: None,
-            root,
+            files: ProtectedFiles { root, policy },
             layout,
-            policy,
             _pins: pins,
             _lock: lock,
         };
-        s.cleanup("owner-record.json.staging")?;
-        s.cleanup("arxd.json.staging")?;
+        s.files.cleanup("owner-record.json.staging")?;
+        s.files.cleanup("arxd.json.staging")?;
         Ok(s)
     }
     /// Exact protected bytes only; parsing the config mirror grants no authority.
     pub fn read_config(&mut self) -> Result<Option<Vec<u8>>, Failure> {
         let Some(mut file) = optional(
-            &self.root.join("arxd.json"),
+            &self.files.root.join("arxd.json"),
             GENERIC_READ | READ_CONTROL,
             FILE_SHARE_READ | FILE_SHARE_DELETE,
         )?
         else {
             return Ok(None);
         };
-        read(&mut file, MAX_CONFIG_BYTES, &self.policy).map(Some)
+        read(&mut file, MAX_CONFIG_BYTES, &self.files.policy).map(Some)
     }
-    fn cleanup(&mut self, name: &str) -> Result<(), Failure> {
+    fn write_owner_config(
+        &mut self,
+        request: &super::config::OwnerConfigureRequest<'_>,
+        resolver: &impl super::config::Resolver,
+        tokens: &impl super::config::OwnerTokens,
+    ) -> Result<(), OpenError> {
+        let config = ServiceConfig::from_owner_request(request, &self.layout, resolver, tokens)?;
+        let previous = self.read_config()?;
+        if let Some(bytes) = &previous {
+            let old = ServiceConfig::parse(bytes, &self.layout, resolver)?;
+            if old.owner_identity() != config.owner_identity() {
+                return Err(Error::Identity.into());
+            }
+        }
+        let bytes = config.serialized(false)?;
+        let staged = self.files.stage(
+            "arxd.json",
+            &bytes,
+            previous.as_deref().map(digest),
+            MAX_CONFIG_BYTES,
+        )?;
+        Ok(self.files.publish(staged)?)
+    }
+}
+impl ProtectedFiles {
+    fn cleanup(&self, name: &str) -> Result<(), Failure> {
         if let Some(f) = optional(
             &self.root.join(name),
             READ_CONTROL | FILE_READ_DATA | DELETE,
@@ -684,14 +674,14 @@ fn rename_info(target: &Path, flags: u32) -> (Vec<usize>, usize) {
 impl OwnerStore for WindowsOwnerStore {
     fn record(&mut self) -> Result<Option<(OwnerRecord, [u8; 32])>, Failure> {
         let Some(mut f) = optional(
-            &self.root.join("owner-record.json"),
+            &self.files.root.join("owner-record.json"),
             GENERIC_READ | READ_CONTROL,
             FILE_SHARE_READ | FILE_SHARE_DELETE,
         )?
         else {
             return Ok(None);
         };
-        let b = read(&mut f, 512, &self.policy)?;
+        let b = read(&mut f, 512, &self.files.policy)?;
         Ok(Some((OwnerRecord::decode(&b)?, digest(&b))))
     }
     fn replace_record(
@@ -701,8 +691,8 @@ impl OwnerStore for WindowsOwnerStore {
     ) -> Result<[u8; 32], Failure> {
         let b = next.encode()?;
         OwnerRecord::decode(&b)?;
-        let staged = self.stage("owner-record.json", &b, expected, 512)?;
-        self.publish(staged)?;
+        let staged = self.files.stage("owner-record.json", &b, expected, 512)?;
+        self.files.publish(staged)?;
         Ok(digest(&b))
     }
     fn stage_config(&mut self, bytes: &[u8], expected: Option<[u8; 32]>) -> Result<(), Failure> {
@@ -716,12 +706,15 @@ impl OwnerStore for WindowsOwnerStore {
         // metadata. Service startup does not call this path.
         ServiceConfig::parse(bytes, &self.layout, &native::NativeResolver)
             .map_err(|_| Failure::InvalidPlan)?;
-        self.staged = Some(self.stage("arxd.json", bytes, expected, MAX_CONFIG_BYTES)?);
+        self.staged = Some(
+            self.files
+                .stage("arxd.json", bytes, expected, MAX_CONFIG_BYTES)?,
+        );
         Ok(())
     }
     fn publish_config(&mut self) -> Result<(), Failure> {
         let s = self.staged.take().ok_or(Failure::InvalidPlan)?;
-        self.publish(s)
+        self.files.publish(s)
     }
 }
 
@@ -822,12 +815,8 @@ fn sid(value: &str) -> Result<Local, Failure> {
     let record = serde_json::json!({"version":1,"sid":value,"state":"none"});
     OwnerRecord::decode(&serde_json::to_vec(&record).map_err(|_| Failure::InvalidPlan)?)
         .map_err(|_| Failure::InvalidPlan)?;
-    let mut s = null_mut();
-    if unsafe { ConvertStringSidToSidW(wide(value).as_ptr(), &mut s) } == 0 {
-        return Err(Failure::InvalidPlan);
-    }
-    let s = Local(s);
-    if unsafe { IsValidSid(s.0) } == 0 {
+    let s = Local::sid(value).map_err(|_| Failure::InvalidPlan)?;
+    if unsafe { IsValidSid(s.as_ptr()) } == 0 {
         return Err(Failure::InvalidPlan);
     }
     Ok(s)
@@ -886,7 +875,7 @@ impl BatchRight for WindowsBatchRight {
         let p = policy(false)?;
         let mut names = null_mut();
         let mut count = 0;
-        let status = unsafe { LsaEnumerateAccountRights(p.0, s.0, &mut names, &mut count) };
+        let status = unsafe { LsaEnumerateAccountRights(p.0, s.as_ptr(), &mut names, &mut count) };
         let _memory = LsaMemory(names.cast());
         unsafe { observed(status, names, count) }
     }
@@ -908,9 +897,9 @@ fn mutate(value: &str, add: bool) -> Result<(), Failure> {
     };
     let status = unsafe {
         if add {
-            LsaAddAccountRights(p.0, s.0, &right, 1)
+            LsaAddAccountRights(p.0, s.as_ptr(), &right, 1)
         } else {
-            LsaRemoveAccountRights(p.0, s.0, false, &right, 1)
+            LsaRemoveAccountRights(p.0, s.as_ptr(), false, &right, 1)
         }
     };
     mutation_status(status)

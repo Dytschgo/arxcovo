@@ -182,6 +182,9 @@ fn marker_configure() -> Vec<OsString> {
 }
 fn marker_args() -> ConfigureArgs {
     ConfigureArgs {
+        owner: None,
+        owner_vm_config: None,
+        dashboard_listen: None,
         build: "marker-build".into(),
         client: "marker-client".into(),
         rights: Rights::Admin,
@@ -1298,5 +1301,60 @@ fn flag_free_configure_replaces_a_legacy_stored_launch() {
             |_| panic!("no mutation"),
         ),
         Err(Error::Config)
+    );
+}
+
+#[test]
+fn configure_parses_dashboard_and_owner_flags_with_strict_profile_selection() {
+    let args = [
+        "service",
+        "configure",
+        "--owner-sid",
+        "S-1-12-1-1-2-3-4",
+        "--client-account",
+        "S-1-12-1-1-2-3-4",
+        "--rights",
+        "standard",
+        "--workspace",
+        r"D:\work",
+        "--dashboard-listen",
+        "[::1]:47613",
+        "--owner-vm-config",
+        r"D:mrxd.json",
+    ];
+    let Some(Command::Configure(config)) = parse(&argv(&args)).ok() else {
+        panic!("owner configure command");
+    };
+    assert_eq!(config.owner.as_deref(), Some(args[3]));
+    assert_eq!(config.dashboard_listen, Some(args[11].parse().unwrap()));
+    assert_eq!(config.owner_vm_config.as_deref(), Some(args[13]));
+    for pair in [
+        ["--build-account", "builder"],
+        ["--owner-sid", args[3]],
+        ["--dashboard-listen", args[11]],
+        ["--owner-vm-config", args[13]],
+    ] {
+        assert!(parse(&argv(&[args.as_slice(), &pair].concat())).is_err());
+    }
+    for (index, invalid) in [(7, "admin"), (11, "localhost:47613")] {
+        let mut bad = args;
+        bad[index] = invalid;
+        assert!(parse(&argv(&bad)).is_err());
+    }
+    let mut dedicated = configure();
+    dedicated.extend(argv(&["--owner-vm-config", r"D:mrxd.json"]));
+    assert!(parse(&dedicated).is_err());
+    assert!(matches!(
+        parse(&argv(&["service", "dashboard-password"])),
+        Ok(Command::DashboardPassword)
+    ));
+    assert!(
+        parse(&argv(&[
+            "service",
+            "dashboard-password",
+            "--password",
+            "dummy"
+        ]))
+        .is_err()
     );
 }

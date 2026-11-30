@@ -65,7 +65,7 @@ pub(super) fn registration(l: &Layout) -> Registration {
         preshutdown_ms: 30000,
         restart_delays_ms: [5000, 30000],
         reset_seconds: 86400,
-        restart_non_crash: false,
+        restart_non_crash: true,
     }
 }
 /// Adapter must refuse wrong existing owner/mode, unsafe ancestors and reparse
@@ -833,7 +833,7 @@ mod tests {
         let reg = registration(&Layout::for_test(Platform::Windows));
         assert_eq!(reg.args, ["service", "run"]);
         assert_eq!(reg.account, "LocalSystem");
-        assert!(!reg.restart_non_crash);
+        assert!(reg.restart_non_crash);
     }
     #[test]
     fn configure_serializes_and_does_not_overwrite_without_expected_bytes() {

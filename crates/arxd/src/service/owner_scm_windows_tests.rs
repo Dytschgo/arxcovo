@@ -183,3 +183,8 @@ fn access_masks_are_operation_scoped() {
     assert_eq!(SERVICE_SID_TYPE_UNRESTRICTED, 1);
     assert_eq!(SERVICE_ERROR_NORMAL, 1);
 }
+
+#[test]
+fn worker_open_requests_only_query_status() {
+    assert_eq!(rights(Access::WorkerStatus), SERVICE_QUERY_STATUS);
+}

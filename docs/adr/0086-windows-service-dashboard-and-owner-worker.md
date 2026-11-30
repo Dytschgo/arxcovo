@@ -92,7 +92,7 @@ Each PR covers one concern with meaningful tests. None installs or starts a serv
 3. **Worker launcher and verified IPC.** Adds session tracking, the token checks, a suspended `CreateProcessAsUserW` without handle inheritance, the Job attached before resume, the per-launch named pipe with its DACL, the server-side PID, session, token, generation and nonce checks, the worker-side server PID check, and `arxd owner-worker` with only hello, ping and shutdown. Adds heartbeat, restart backoff and drain. Forwards no execution yet.
 4. **Owner execution through the worker.** Add dispatch from MCP to the ADR 0029 executor in the worker. Production dispatch remains disarmed until the installed-service proof below has passed. Dashboard command streams also require the session isolation proof below. Both surfaces return the worker's published refusal when it is absent.
 5. **VM, qualification and DPAPI through the worker.** Adds the VM catalog views and VM MCP tools, which use the worker's loaded profile for current-user DPAPI.
-6. **Install and provisioning surfaces.** Adds `service configure` flags for the dashboard and owner profile, installs the UI tree with integrity ACLs, creates `state\dashboard`, adds an elevated `arxd service dashboard-password`, SCM failure actions and session-change acceptance, and updates docs/service-install.md. Until this lands, owner configure writes no `dashboard` object. The profile can be set only by an administrator editing the protected config.
+6. **Install and provisioning surfaces.** Adds `service configure` flags for the dashboard and owner profile, installs the UI tree with integrity ACLs, creates `state\dashboard`, adds an elevated `arxd service dashboard-password`, SCM failure actions and session-change acceptance, and updates docs/service-install.md.
 7. **G2 acceptance runbook and logged-on smoke on this PC** (owner present). Covers boot, readiness, sign-out and sign-in, restart, clean stop, and IPC and token refusal. Logged-off paths stay **unverified on real hardware**.
 
 ### PR 2 config shape (as built)
@@ -212,6 +212,45 @@ Each PR covers one concern with meaningful tests. None installs or starts a serv
 | Recovery after quiescence | Exact workspace and writer exclusions for the retained generation | A failed check yields Unconfirmed. Successful recovery cannot clear the latch. Covered by `reaper_join_errors_and_recovery_failures_are_unconfirmed` and `a_failed_start_with_confirmed_custody_recovery_stays_forced`. |
 | Abrupt worker loss or a stop cutting in-flight VM work | Service custody and per-launch hosted evidence, with no authoritative clean acknowledgement | The service reports VmUnconfirmed or Unconfirmed during drain. An earlier, distinct runtime loss leaves startup recovery to the next launch. Tested by `hosted_vm_teardown_must_be_reported_clean_for_a_clean_drain` and `every_revocation_trigger_refuses_in_flight_vm_work_and_discards_late_replies`. |
 
+### PR 6 (as built)
+
+- Windows configure accepts `--dashboard-listen` for either profile.
+  `--owner-sid` selects the standard owner-session profile in place of a
+  build account. `--owner-vm-config` is optional and valid only with
+  `--owner-sid`. Owner configure verifies the live caller TokenUser at
+  every write and requires an existing owner pin to match on updates.
+  It writes under the existing owner lock with the protected atomic
+  writer, grants no batch right, and never opens the VM config.
+- Install accepts an optional owner-staged, integrity-protected
+  `dashboard.staging` beside the binary. It checks every object with the
+  runtime snapshot reader, promotes the tree to the fixed `dashboard`
+  path, and verifies the final tree. If only the installed tree exists,
+  install also checks every object. Install creates `state\dashboard`
+  under the existing private-directory policy.
+- `service dashboard-password` requires the elevated owner and pinned
+  executable. It uses the shared prompt and Argon2id record format.
+  Both the exclusive lock and staged record get the explicit
+  SYSTEM/Administrators-only descriptor at creation. Provisioning
+  flushes and atomically publishes the record. The runtime opens and
+  checks the same files and holds the lock while serving. The Windows
+  service socket sets `SO_EXCLUSIVEADDRUSE` before bind.
+- SCM keeps restart delays of 5 and 30 seconds, followed by no action.
+  It enables recovery on reported failures in the fixed SCM registration
+  used by both Windows profiles, superseding the crash-only flag in ADR
+  0009. This allows recovery after endpoint exit code 6 and also gives
+  other reported failures the same two-attempt limit. Windows applies the
+  flag after a restart. It accepts session-change controls while RUNNING and
+  coalesces them as supervisor hints. The live session, token and
+  generation checks and heartbeat still apply. The worker opens the SCM
+  service with only `SERVICE_QUERY_STATUS`.
+- The [PR 7 owner-present runbook](../service-install.md#pr-7-owner-present-checks)
+  covers installed ACL and access readback, verified credential loading,
+  exclusive bind from a second account, SCM status from the Medium
+  worker, session notifications and failure actions in effect. These
+  paths are **unverified on real hardware**. Both arming gates and the
+  pending static-VM logoff decision carry forward.
+
+
 ## Requirements for later PRs
 
 These come from the independent review of PR 1 (#448) and bind the PRs they name.
@@ -219,21 +258,21 @@ These come from the independent review of PR 1 (#448) and bind the PRs they name
 - **PRs 2–3 (owner profile, worker launch).** Keep SAM validation scoped to the dedicated-account profile. Verify the exact configured user SID, a Medium non-elevated token, the session ID and the logon generation (`AuthenticationId`) against the retained child. Check profile availability explicitly. Start the pinned executable with controlled startup arguments, attach the kill-on-close Job before the child runs, and pass no SYSTEM authority or handle. Use the one-use launch nonce alongside the kernel peer identity above, never instead of it. Reject the wrong peer, a stale generation, replay, an unverified worker and an unavailable owner session. Exercise a real cross-session launch and each of these refusals before adding request dispatch.
 - **PRs 4–5 (owner execution, VM/DPAPI).** Bind owner capabilities to a verified worker generation and revoke them across logoff, session change, worker exit and service restart. Queue no owner work and never fall back to SYSTEM. Keep worker responses bounded, schema-checked and inert to the supervisor. Exercise worker absence during active work, and UI and MCP refusal after a worker disconnect, while inventory and activity stay available. Use the worker's verified profile for VM and current-user DPAPI operations.
 - **Before owner execution is reachable from the dashboard, or a deployment to mutually untrusted local accounts.** Resolve cookie scope and the remaining local impersonation risk. The session cookie is host-only, but browsers do not isolate cookies by port, so a local listener on another port of the same loopback address can receive it. Prove that a process on another port cannot obtain a session usable for owner operations. For example, require the per-session CSRF secret, which only the dashboard origin holds, on every owner operation and stream mint, or bind sessions to a secret that is never sent as a cookie. Document local login throttling as a shared availability limit.
-- **PR 6 (install and provisioning).** Implement service-specific password provisioning. The foreground writer creates files owned by its caller, and its lock refuses a SYSTEM-owned root when an elevated owner runs it. Provision an atomic SYSTEM-owned record and lock with explicit trusted ACLs. Verify that the runtime can open them, and that a Medium token can neither read nor replace them. Install the UI tree so that every object passes the per-object integrity check. Bind the dashboard socket with `SO_EXCLUSIVEADDRUSE`, and verify on the installed service that another account cannot bind the same address and port.
+- **PR 7 (installed provisioning proof).** Verify that SYSTEM opens the separately provisioned credential and lock, that a Medium token cannot read or replace either file, and that the installed tree passes per-object snapshot checks. Exercise the exclusive socket bind against a second account.
 - **PR 7 (owner-present smoke).** Verify process and endpoint ownership before using credentials. Record every logged-off path that remains **unverified on real hardware**.
 
 The independent review of PR 2 (#454) adds these.
 
 - **PR 3.** Verify the exact configured `TokenUser` and the worker generation before launch, so a group-shaped owner SID that passed the parser is refused there. Test group-shaped owner SIDs, stale sessions and generations, the wrong peer, replay, restart and an absent owner.
 - **PRs 4–5.** Revoke the owner capability on worker disconnect, logoff and service restart. Return the specific `owner_session_absent` refusal to dashboard callers as well as MCP, instead of the generic HTTP 503 `unavailable`. Attribute owner execution correctly in audit records; refused attempts are still labelled `dedicated_account` today. Prove dashboard session isolation, as required above, before enabling owner execution from the dashboard.
-- **PRs 6–7.** Keep the configure-time live caller-token check on every owner write, and keep the config protected. Verify SYSTEM-owned credential and install ACLs and the exclusive socket bind. Attribute the SCM process and the literal endpoint before entering credentials, then run the logged-on smoke. Installed SCM, cross-session launch and logged-off behaviour remain **unverified on real hardware**.
+- **PR 7.** Verify configure-time live caller-token refusal on owner writes, the protected config, SYSTEM-owned credential and install ACLs, and the exclusive bind. Attribute the SCM process and the literal endpoint before entering credentials. Installed SCM, cross-session launch and logged-off behaviour remain **unverified on real hardware**.
 
 The independent security review of PR 3 (#458) adds these. PR 3 itself fixed launch freshness, creation-time Job custody, custody from process creation, the one-worker fence across unconfirmed exits and the confirmed stop.
 
 - **Before request dispatch.** Prove the real LocalSystem session-0 to interactive-session launch on the authorized logged-on setup, including the intended owner token and profile and the SCM PID lookup. Demonstrate logon-SID-only pipe access with distinct service and client identities, the wrong peer, session and logon, stale-generation refusal, replay refusal, a live retained process, and Job cleanup across stop and restart. Preserve group-shaped SID refusal and verify the actual UAC and Entra token. Establish restrictions through a fail-closed observation (`IsTokenRestricted` also returns zero on failure) and validate the AppContainer property on the bound primary token or another documented source, keeping the peer at identification level.
 - **PRs 4–5.** Bind every owner capability, request, execution and current-user DPAPI operation to the live verified worker generation. Revoke across disconnect, logoff, session change, worker exit and service restart. Refuse queued or absent-owner work without a SYSTEM fallback, return the specific refusal to MCP and the dashboard, keep read-only inventory and activity, attribute owner work correctly in audit, validate bounded worker responses as inert data, and exercise loss of the worker during active work.
 - **Before dashboard execution or deployment to mutually untrusted local accounts.** Prove dashboard session isolation: another port on the literal loopback address must not obtain or replay a usable owner session, including through an endpoint that returns a CSRF secret. Document the shared sign-in throttle as an availability limit.
-- **PR 6.** Add SCM session-change handling and failure actions. Verify installed credential, lock and UI ACLs, endpoint custody and the exclusive socket bind against a second account, and that the worker can query the installed service's status with its standard token.
+- **PR 7.** Verify SCM session-change handling and failure actions in effect, installed credential, lock and UI ACLs, endpoint custody and the exclusive socket bind against a second account, and that the worker can query the installed service's status with its standard token.
 - **PR 7.** In the owner-present smoke, exercise boot, readiness, sign-out and sign-in, restart, clean stop and the IPC and token refusals.
 
 The independent review of PR 4 (#459) set dispatch-arming prerequisites. PR 5 met these:
@@ -248,7 +287,7 @@ PR 5 itself carries these forward:
 - **The reviewed change that arms production dispatch.** Keep every "Before request dispatch" proof above, and the dashboard isolation proof, as hard preconditions. Arming stays a code change with its own independent review, and it arms execution and VM requests together. Replace whole-launch revocation on a caller cancel or disconnect with operation-only cancellation for execution. Now that the owner's VMs live in the worker, a `run_command` cancel would otherwise end them. Prove on the installed service that the worker's VM host opens the configured owner VM config, that it performs current-user DPAPI with the owner's loaded profile, and that a revocation during a VM operation leaves state the next startup sweep recovers.
 - **Before the dashboard can change any VM.** Prove dashboard session isolation as required above. Until then the dashboard offers only the read-only VM views.
 - **A service-side VM audit, if wanted.** VM refusals at the service, such as when the worker is absent, leave no durable row today. Recording them needs a reviewed migration of the service activity store's tool vocabulary.
-- **PR 6.** Add the `vm_config` configure flag, with the configure-time live caller-token check. Keep the path's form check, and never open it in the service.
+- **PR 7.** Verify that the installed configure surface retains the live caller-token check when setting `vm_config`, and that the service leaves the configured path unopened.
 - **Pending owner decision.** Static VMs in this profile stop at owner logoff, because the worker's Job ends them. The PR 5 review raised this as a design conflict with the hosting ADRs, for the owner to decide before VM hosting is armed. The owner can accept session-bound uptime or approve an architecture that keeps the main static VM serving across logoff. Running them without an owner session would need an execution identity this ADR does not provide. Any change goes through docs/ROADMAP.md and a new ADR.
 
 ## Consequences

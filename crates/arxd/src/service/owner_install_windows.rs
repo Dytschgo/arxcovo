@@ -11,9 +11,8 @@ use super::{
 use std::{
     fs::File,
     io::Read,
-    os::windows::{ffi::OsStrExt, io::FromRawHandle},
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    ptr::null_mut,
 };
 use windows_sys::Win32::{Foundation::*, Security::SECURITY_ATTRIBUTES, Storage::FileSystem::*};
 
@@ -118,6 +117,11 @@ fn install_with<C: ScmCalls, K: Clock>(
         Observation::Foreign => return Err(Error::Foreign.into()),
         Observation::Ours { active: true, .. } => return Err(Error::Active.into()),
     }
+    let dashboard = match &ns {
+        Namespace::Production(guard) => Some(guard.layout().dashboard_dist()),
+        #[cfg(test)]
+        Namespace::Fixture { .. } => None,
+    };
     let (parent, pins) = ns.pin()?;
     let mut held = Held {
         members: vec![],
@@ -184,7 +188,49 @@ fn install_with<C: ScmCalls, K: Clock>(
         held.members.push(f);
     }
     sidefiles(&state)?;
+    held.pins.push(directory(
+        &state.join("dashboard"),
+        policy,
+        FILE_SHARE_READ,
+    )?);
+    if let Some(dist) = dashboard {
+        install_dashboard_tree(&dist, native::dashboard_files)?;
+    }
     scm.register()?;
+    Ok(())
+}
+
+/// Publish an optional owner-staged package already protected by the binary
+/// integrity policy. Both names are under the pinned installation directory.
+fn install_dashboard_tree(
+    dist: &Path,
+    snapshot: impl Fn(&Path) -> Result<Vec<(String, Vec<u8>)>, Error>,
+) -> Result<(), Error> {
+    fn present(path: &Path) -> Result<bool, Error> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(Error::Layout),
+        }
+    }
+    let stage = dist.with_extension("staging");
+    let staged = present(&stage)?;
+    let installed = present(dist)?;
+    if staged && installed {
+        return Err(Error::Layout);
+    }
+    let path = if staged {
+        &stage
+    } else if installed {
+        dist
+    } else {
+        return Ok(());
+    };
+    crate::dashboard::Assets::from_verified(snapshot(path)?).map_err(|_| Error::Layout)?;
+    if staged {
+        std::fs::rename(&stage, dist).map_err(|_| Error::Layout)?;
+        crate::dashboard::Assets::from_verified(snapshot(dist)?).map_err(|_| Error::Layout)?;
+    }
     Ok(())
 }
 
@@ -207,33 +253,17 @@ fn open(
     if disposition == OPEN_EXISTING && access & !READ_ONLY != 0 {
         return Err(Failure::RecoveryRequired);
     }
-    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.map_or(null_mut(), |s| s.as_ptr()),
-        bInheritHandle: 0,
-    };
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            access,
-            share,
-            if sd.is_some() { &sa } else { std::ptr::null() },
-            disposition,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return match unsafe { GetLastError() } {
-            ERROR_FILE_NOT_FOUND if disposition == OPEN_EXISTING => Ok(None),
-            ERROR_FILE_EXISTS if disposition == CREATE_NEW => Err(Failure::Conflict),
-            ERROR_SHARING_VIOLATION => Err(Failure::Busy),
+    match crate::win32::open_file(path, access, share, disposition, sd) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) => match error.raw_os_error().and_then(|n| u32::try_from(n).ok()) {
+            Some(ERROR_FILE_NOT_FOUND) if disposition == OPEN_EXISTING => Ok(None),
+            Some(ERROR_FILE_EXISTS) if disposition == CREATE_NEW => Err(Failure::Conflict),
+            Some(ERROR_SHARING_VIOLATION) => Err(Failure::Busy),
             _ => Err(Failure::Io),
-        };
+        },
     }
-    Ok(Some(unsafe { File::from_raw_handle(handle) }))
 }
+
 fn create(path: &Path, policy: &ProtectionPolicy, share: u32) -> Result<File, Failure> {
     let sd = descriptor(&policy.creation_descriptor())?;
     let f = open(

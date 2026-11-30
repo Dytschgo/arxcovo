@@ -3,16 +3,23 @@
 //! handles from the moment they exist and states the invariant it relies on.
 #![cfg(windows)]
 use std::{
+    fs::File,
     io,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::Path,
     ptr::{null, null_mut},
 };
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
     Foundation::{HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Security::{
-        Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, GetTokenInformation,
-        SECURITY_ATTRIBUTES, TOKEN_ACCESS_MASK, TOKEN_INFORMATION_CLASS,
+        Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+        },
+        GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_ACCESS_MASK, TOKEN_INFORMATION_CLASS,
     },
     System::{
         JobObjects::{
@@ -114,6 +121,80 @@ pub(crate) fn kill_on_close_job() -> io::Result<OwnedHandle> {
     }
 }
 
+pub(crate) struct LocalSecurity(*mut core::ffi::c_void);
+
+impl LocalSecurity {
+    pub(crate) fn parse(sddl: &str) -> io::Result<Self> {
+        let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = null_mut();
+        // The NUL-terminated string and out pointer are live for the call.
+        succeeded(unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                null_mut(),
+            )
+        })?;
+        Ok(Self(descriptor))
+    }
+
+    pub(crate) fn sid(text: &str) -> io::Result<Self> {
+        let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        let mut sid = null_mut();
+        // The NUL-terminated input and the out pointer live through conversion.
+        succeeded(unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) })?;
+        Ok(Self(sid))
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.0
+    }
+
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+impl Drop for LocalSecurity {
+    fn drop(&mut self) {
+        // The conversion allocated this descriptor with LocalAlloc.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// Open one filesystem object without traversing a leaf reparse point.
+/// Callers enforce any required ancestor and handle-based protection checks.
+pub(crate) fn open_file(
+    path: &Path,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    descriptor: Option<&LocalSecurity>,
+) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let attributes = descriptor.map(LocalSecurity::attributes);
+    // The string, descriptor and optional attributes live through the call.
+    // A successful call transfers a fresh handle.
+    unsafe {
+        owned(CreateFileW(
+            name.as_ptr(),
+            access,
+            share,
+            attributes.as_ref().map_or(null(), std::ptr::from_ref),
+            disposition,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        ))
+        .map(File::from)
+    }
+}
+
 /// Create a named-pipe server instance with an explicit SDDL descriptor and
 /// non-inheritable attributes.
 pub(crate) fn pipe_server(
@@ -121,28 +202,36 @@ pub(crate) fn pipe_server(
     sddl: &str,
     options: &ServerOptions,
 ) -> io::Result<NamedPipeServer> {
-    let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
-    let length = u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?;
-    // The converted descriptor stays allocated through the pipe creation and
-    // is freed exactly once after it; the attributes outlive the call.
+    let descriptor = LocalSecurity::parse(sddl)?;
+    let mut attributes = descriptor.attributes();
+    // The descriptor and attributes remain live through pipe creation.
+    unsafe { options.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) }
+}
+
+/// Set a WinSock integer option before a Tokio TCP socket is bound.
+pub(crate) fn socket_option(
+    socket: &tokio::net::TcpSocket,
+    option: i32,
+    value: i32,
+) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, setsockopt,
+    };
+    // The socket is borrowed and the i32 matches the WinSock option payload.
     unsafe {
-        let mut descriptor = null_mut();
-        succeeded(ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            1,
-            &mut descriptor,
-            null_mut(),
-        ))?;
-        let mut attributes = SECURITY_ATTRIBUTES {
-            nLength: length,
-            lpSecurityDescriptor: descriptor,
-            bInheritHandle: 0,
-        };
-        let created =
-            options.create_with_security_attributes_raw(name, (&raw mut attributes).cast());
-        LocalFree(descriptor);
-        created
+        if setsockopt(
+            socket.as_raw_socket() as usize,
+            SOL_SOCKET,
+            option,
+            (&raw const value).cast(),
+            size_of_val(&value) as i32,
+        ) == SOCKET_ERROR
+        {
+            return Err(io::Error::from_raw_os_error(WSAGetLastError()));
+        }
     }
+    Ok(())
 }
 
 /// Owns a proc-thread attribute list and every value it references. Values

@@ -1,4 +1,5 @@
 use super::*;
+use windows_sys::Win32::Security::Authorization::*;
 static FIXTURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // A directory rename opens its target parent for write. Concurrent native
 // fixtures pin the shared temporary directory without write sharing (ancestor
@@ -41,11 +42,11 @@ fn prepare(dir: &Path) -> ProtectionPolicy {
         let (mut owner, mut acl) = (null_mut(), null_mut());
         let (mut present, mut defaulted) = (0, 0);
         assert_ne!(
-            GetSecurityDescriptorOwner(sd.0, &mut owner, &mut defaulted),
+            GetSecurityDescriptorOwner(sd.as_ptr(), &mut owner, &mut defaulted),
             0
         );
         assert_ne!(
-            GetSecurityDescriptorDacl(sd.0, &mut present, &mut acl, &mut defaulted),
+            GetSecurityDescriptorDacl(sd.as_ptr(), &mut present, &mut acl, &mut defaulted),
             0
         );
         let mut path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -101,10 +102,11 @@ fn record() -> OwnerRecord {
 fn n1_create_new_and_existing_refusal() {
     let (d, s) = open_fixture();
     let staged = s
+        .files
         .stage("owner-record.json", b"original", None, 512)
         .unwrap();
     let id = identity(&staged.file).unwrap();
-    s.publish(staged).unwrap();
+    s.files.publish(staged).unwrap();
     let f = raw_open(
         &d.path().join("owner-record.json"),
         GENERIC_READ,
@@ -120,7 +122,7 @@ fn n1_create_new_and_existing_refusal() {
         b"original"
     );
     assert!(matches!(
-        s.stage("owner-record.json", b"other", None, 512),
+        s.files.stage("owner-record.json", b"other", None, 512),
         Err(Failure::Conflict)
     ));
     assert!(!d.path().join("owner-record.json.staging").exists());
@@ -128,13 +130,15 @@ fn n1_create_new_and_existing_refusal() {
 #[test]
 fn n2_exact_hash_replace_and_conflict_cleanup() {
     let (d, s) = open_fixture();
-    s.publish(
-        s.stage("arxd.json", b"first", None, MAX_CONFIG_BYTES)
-            .unwrap(),
-    )
-    .unwrap();
+    s.files
+        .publish(
+            s.files
+                .stage("arxd.json", b"first", None, MAX_CONFIG_BYTES)
+                .unwrap(),
+        )
+        .unwrap();
     assert!(matches!(
-        s.stage(
+        s.files.stage(
             "arxd.json",
             b"second",
             Some(digest(b"wrong")),
@@ -144,16 +148,18 @@ fn n2_exact_hash_replace_and_conflict_cleanup() {
     ));
     assert_eq!(std::fs::read(d.path().join("arxd.json")).unwrap(), b"first");
     assert!(!d.path().join("arxd.json.staging").exists());
-    s.publish(
-        s.stage(
-            "arxd.json",
-            b"second",
-            Some(digest(b"first")),
-            MAX_CONFIG_BYTES,
+    s.files
+        .publish(
+            s.files
+                .stage(
+                    "arxd.json",
+                    b"second",
+                    Some(digest(b"first")),
+                    MAX_CONFIG_BYTES,
+                )
+                .unwrap(),
         )
-        .unwrap(),
-    )
-    .unwrap();
+        .unwrap();
     assert_eq!(
         std::fs::read(d.path().join("arxd.json")).unwrap(),
         b"second"
@@ -211,12 +217,13 @@ fn publish_is_exact_for_every_target_length_residue() {
         };
         let target = d.path().join("arxd.json");
         residues.push(target.as_os_str().encode_wide().count() % 4);
-        let staged = s.stage("arxd.json", b"first", None, 100).unwrap();
-        s.publish(staged).unwrap();
+        let staged = s.files.stage("arxd.json", b"first", None, 100).unwrap();
+        s.files.publish(staged).unwrap();
         let staged = s
+            .files
             .stage("arxd.json", b"second", Some(digest(b"first")), 100)
             .unwrap();
-        s.publish(staged).unwrap();
+        s.files.publish(staged).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"second");
         assert!(!d.path().join("arxd.json.staging").exists());
         let mut names: Vec<_> = std::fs::read_dir(d.path())
@@ -233,16 +240,18 @@ fn publish_is_exact_for_every_target_length_residue() {
 fn same_bytes_target_swap_conflicts_before_publication() {
     for name in ["owner-record.json", "arxd.json"] {
         let (d, s) = open_fixture();
-        s.publish(s.stage(name, b"first", None, 100).unwrap())
+        s.files
+            .publish(s.files.stage(name, b"first", None, 100).unwrap())
             .unwrap();
         let staged = s
+            .files
             .stage(name, b"second", Some(digest(b"first")), 100)
             .unwrap();
         let old_id = identity(staged.old.as_ref().unwrap()).unwrap();
         let target = d.path().join(name);
         let saved = d.path().join("previous");
         std::fs::rename(&target, &saved).unwrap();
-        let sd = descriptor(&s.policy.creation_descriptor()).unwrap();
+        let sd = descriptor(&s.files.policy.creation_descriptor()).unwrap();
         let mut replacement = raw_open(
             &target,
             GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
@@ -253,25 +262,30 @@ fn same_bytes_target_swap_conflicts_before_publication() {
         .unwrap();
         replacement.write_all(b"first").unwrap();
         replacement.sync_all().unwrap();
-        s.policy.check(&replacement, false).unwrap();
+        s.files.policy.check(&replacement, false).unwrap();
         let replacement_id = identity(&replacement).unwrap();
         assert_ne!(old_id, replacement_id);
         drop(replacement);
 
-        assert!(matches!(s.publish(staged), Err(Failure::Conflict)));
+        assert!(matches!(s.files.publish(staged), Err(Failure::Conflict)));
         assert_eq!(std::fs::read(&target).unwrap(), b"first");
         assert_eq!(std::fs::read(&saved).unwrap(), b"first");
         assert!(!d.path().join(format!("{name}.staging")).exists());
-        let current = s.target(&target, Some(digest(b"first")), 100).unwrap();
+        let current = s
+            .files
+            .target(&target, Some(digest(b"first")), 100)
+            .unwrap();
         assert_eq!(identity(current.as_ref().unwrap()).unwrap(), replacement_id);
         drop(current);
         // A new transaction against the replacement is valid; only the stale
         // transaction must refuse, even though its content hash still matches.
-        s.publish(
-            s.stage(name, b"second", Some(digest(b"first")), 100)
-                .unwrap(),
-        )
-        .unwrap();
+        s.files
+            .publish(
+                s.files
+                    .stage(name, b"second", Some(digest(b"first")), 100)
+                    .unwrap(),
+            )
+            .unwrap();
         assert_eq!(std::fs::read(target).unwrap(), b"second");
     }
 }
@@ -279,19 +293,22 @@ fn same_bytes_target_swap_conflicts_before_publication() {
 fn n3_hardlinked_target_and_staging_refuse() {
     let (d, s) = open_fixture();
     let target = d.path().join("arxd.json");
-    s.publish(s.stage("arxd.json", b"first", None, 100).unwrap())
+    s.files
+        .publish(s.files.stage("arxd.json", b"first", None, 100).unwrap())
         .unwrap();
     std::fs::hard_link(&target, d.path().join("alias")).unwrap();
     assert!(
-        s.stage("arxd.json", b"other", Some(digest(b"first")), 100)
+        s.files
+            .stage("arxd.json", b"other", Some(digest(b"first")), 100)
             .is_err()
     );
     std::fs::remove_file(d.path().join("alias")).unwrap();
     let staged = s
+        .files
         .stage("arxd.json", b"other", Some(digest(b"first")), 100)
         .unwrap();
     std::fs::hard_link(d.path().join("arxd.json.staging"), d.path().join("alias")).unwrap();
-    assert!(s.publish(staged).is_err());
+    assert!(s.files.publish(staged).is_err());
     assert_eq!(std::fs::read(target).unwrap(), b"first");
 }
 #[test]
@@ -350,7 +367,8 @@ fn n4_parent_pin_allows_publication_blocks_parent_rename() {
         )
         .is_err()
     );
-    s.publish(s.stage("arxd.json", b"first", None, 100).unwrap())
+    s.files
+        .publish(s.files.stage("arxd.json", b"first", None, 100).unwrap())
         .unwrap();
     drop(s);
     std::fs::rename(d.path(), &moved).unwrap();
@@ -369,7 +387,7 @@ fn n5_lock_excludes_second_session_until_drop() {
 #[test]
 fn n6_cleanup_checks_policy_keeps_foreign_ace() {
     let (d, s) = open_fixture();
-    let staged = s.stage("arxd.json", b"first", None, 100).unwrap();
+    let staged = s.files.stage("arxd.json", b"first", None, 100).unwrap();
     drop(staged);
     drop(s);
     let p = || ProtectionPolicy {
@@ -400,24 +418,28 @@ fn n6_cleanup_checks_policy_keeps_foreign_ace() {
 fn n7_caps_and_same_handle_record_hash() {
     let (d, mut s) = open_fixture();
     assert!(
-        s.stage("owner-record.json", &[b' '; 513], None, 512)
+        s.files
+            .stage("owner-record.json", &[b' '; 513], None, 512)
             .is_err()
     );
     assert!(
-        s.stage(
-            "arxd.json",
-            &vec![0; MAX_CONFIG_BYTES + 1],
-            None,
-            MAX_CONFIG_BYTES
-        )
-        .is_err()
+        s.files
+            .stage(
+                "arxd.json",
+                &vec![0; MAX_CONFIG_BYTES + 1],
+                None,
+                MAX_CONFIG_BYTES
+            )
+            .is_err()
     );
     assert!(s.read_config().unwrap().is_none());
-    s.publish(
-        s.stage("arxd.json", b"exact bytes", None, MAX_CONFIG_BYTES)
-            .unwrap(),
-    )
-    .unwrap();
+    s.files
+        .publish(
+            s.files
+                .stage("arxd.json", b"exact bytes", None, MAX_CONFIG_BYTES)
+                .unwrap(),
+        )
+        .unwrap();
     assert!(s.read_config().unwrap().unwrap() == b"exact bytes");
     std::fs::write(d.path().join("arxd.json"), vec![0; MAX_CONFIG_BYTES + 1]).unwrap();
     assert!(matches!(s.read_config(), Err(Failure::RecoveryRequired)));
@@ -429,7 +451,8 @@ fn n7_caps_and_same_handle_record_hash() {
 #[test]
 fn n8_foreign_writer_refuses_without_change() {
     let (d, s) = open_fixture();
-    s.publish(s.stage("arxd.json", b"first", None, 100).unwrap())
+    s.files
+        .publish(s.files.stage("arxd.json", b"first", None, 100).unwrap())
         .unwrap();
     let writer = raw_open(
         &d.path().join("arxd.json"),
@@ -440,22 +463,25 @@ fn n8_foreign_writer_refuses_without_change() {
     )
     .unwrap();
     assert!(
-        s.stage("arxd.json", b"other", Some(digest(b"first")), 100)
+        s.files
+            .stage("arxd.json", b"other", Some(digest(b"first")), 100)
             .is_err()
     );
     assert_eq!(std::fs::read(d.path().join("arxd.json")).unwrap(), b"first");
     drop(writer);
-    s.publish(
-        s.stage("arxd.json", b"other", Some(digest(b"first")), 100)
-            .unwrap(),
-    )
-    .unwrap();
+    s.files
+        .publish(
+            s.files
+                .stage("arxd.json", b"other", Some(digest(b"first")), 100)
+                .unwrap(),
+        )
+        .unwrap();
 }
 #[test]
 fn n9_exact_system_descriptor_and_default_owner() {
     use layout::{Ace, Protection};
     let sd = descriptor(PRIVATE_DESCRIPTOR).unwrap();
-    let p = native::windows_descriptor_protection(sd.0).unwrap();
+    let p = native::windows_descriptor_protection(sd.as_ptr()).unwrap();
     match p {
         Protection::Windows {
             owner,
@@ -480,7 +506,7 @@ fn n9_exact_system_descriptor_and_default_owner() {
         "O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;WD)",
     ] {
         let sd = descriptor(text).unwrap();
-        let p = native::windows_descriptor_protection(sd.0).unwrap();
+        let p = native::windows_descriptor_protection(sd.as_ptr()).unwrap();
         assert!(
             layout::check_protection(Platform::Windows, Policy::PrivateFile, true, &p).is_err()
         );
@@ -489,7 +515,7 @@ fn n9_exact_system_descriptor_and_default_owner() {
     let mut owner = null_mut();
     let mut defaulted = 0;
     assert_ne!(
-        unsafe { GetSecurityDescriptorOwner(sd.0, &mut owner, &mut defaulted) },
+        unsafe { GetSecurityDescriptorOwner(sd.as_ptr(), &mut owner, &mut defaulted) },
         0
     );
     assert_eq!(defaulted, 0);
@@ -540,8 +566,8 @@ fn n10_synthetic_lsa_only() {
 #[test]
 fn create_new_race_and_staged_source_substitution_refuse() {
     let (d, s) = open_fixture();
-    let staged = s.stage("arxd.json", b"ours", None, 100).unwrap();
-    let sd = descriptor(&s.policy.creation_descriptor()).unwrap();
+    let staged = s.files.stage("arxd.json", b"ours", None, 100).unwrap();
+    let sd = descriptor(&s.files.policy.creation_descriptor()).unwrap();
     let mut other = raw_open(
         &d.path().join("arxd.json"),
         GENERIC_WRITE,
@@ -552,13 +578,14 @@ fn create_new_race_and_staged_source_substitution_refuse() {
     .unwrap();
     other.write_all(b"foreign").unwrap();
     drop(other);
-    assert_eq!(s.publish(staged), Err(Failure::Conflict));
+    assert_eq!(s.files.publish(staged), Err(Failure::Conflict));
     assert_eq!(
         std::fs::read(d.path().join("arxd.json")).unwrap(),
         b"foreign"
     );
     assert!(!d.path().join("arxd.json.staging").exists());
     let staged = s
+        .files
         .stage("arxd.json", b"ours", Some(digest(b"foreign")), 100)
         .unwrap();
     std::fs::rename(
@@ -576,7 +603,7 @@ fn create_new_race_and_staged_source_substitution_refuse() {
     .unwrap();
     impostor.write_all(b"ours").unwrap();
     drop(impostor);
-    assert_eq!(s.publish(staged), Err(Failure::Conflict));
+    assert_eq!(s.files.publish(staged), Err(Failure::Conflict));
     assert_eq!(
         std::fs::read(d.path().join("arxd.json")).unwrap(),
         b"foreign"
@@ -1082,9 +1109,10 @@ fn overlapping_private_chains_allow_publication_and_pin_directories() {
         record().encode().unwrap()
     );
     let staged = store
+        .files
         .stage("arxd.json", b"fixed-config-bytes", None, 100)
         .unwrap();
-    store.publish(staged).unwrap();
+    store.files.publish(staged).unwrap();
     assert!(std::fs::read(config.join("arxd.json")).unwrap() == b"fixed-config-bytes");
     let moved = fixture.path().join("moved-config");
     assert!(std::fs::rename(&config, &moved).is_err());
@@ -1138,7 +1166,10 @@ fn s1_installer_source_fences() {
     assert!(sequence(install, "ns.binary_check(policy)?") < sequence(install, "scm.observe()?"));
     assert!(sequence(install, "scm.observe()?") < sequence(install, "enable()?"));
     assert!(
-        sequence(install, "sidefiles(&state)?; scm.register()?") > sequence(install, "enable()?")
+        sequence(
+            install,
+            "install_dashboard_tree(&dist, native::dashboard_files)?"
+        ) < sequence(install, "scm.register()?")
     );
     let tests = code_tokens(include_str!("owner_install_windows_tests.rs"));
     for forbidden in ["acquire", "system", "NativeScm", "enable_restore"] {
@@ -1157,7 +1188,7 @@ pub(in crate::service) fn unprotect_install_fixture(temp: &tempfile::TempDir) {
     let sd = descriptor(&format!("O:{who}D:(A;;FA;;;{who})")).unwrap();
     let (mut acl, mut present, mut defaulted) = (null_mut(), 0, 0);
     assert_ne!(
-        unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut acl, &mut defaulted) },
+        unsafe { GetSecurityDescriptorDacl(sd.as_ptr(), &mut present, &mut acl, &mut defaulted) },
         0
     );
     assert_eq!(
@@ -1182,7 +1213,11 @@ fn s1_owner_authority_cannot_be_forged_by_sibling_modules() {
     let at = sequence(&tokens, "pub struct OwnerGuard {") + 4;
     let fields = &tokens[at..balanced(&tokens, at - 1, "{", "}")];
     assert_eq!(fields, code_tokens("layout: Layout, pins: Vec<File>,"));
-    sequence(&tokens, "pub(super) struct Local(*mut core::ffi::c_void);");
+    let shared = code_tokens(include_str!("../win32.rs"));
+    sequence(
+        &shared,
+        "pub(crate) struct LocalSecurity(*mut core::ffi::c_void);",
+    );
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let defining = root.join("service/owner_windows.rs");
     let mut pending = vec![root];
@@ -1229,4 +1264,77 @@ fn configure_session_fake_can_refuse_without_native_calls() {
         Refusal.observe_batch("synthetic"),
         Err(Failure::Busy)
     ));
+}
+
+#[test]
+fn owner_config_atomic_writer_rechecks_the_token_on_updates() {
+    use super::super::{
+        config::{Account, OwnerConfigureRequest, OwnerTokens, Resolver},
+        layout::Error,
+    };
+    struct NoSam;
+    impl Resolver for NoSam {
+        fn account(&self, _: &str) -> Result<Account, Error> {
+            panic!("owner and client share the TokenUser SID")
+        }
+        fn workspace_safe(&self, _: &str) -> Result<bool, Error> {
+            Ok(true)
+        }
+    }
+    struct Caller<'a>(&'a str);
+    impl OwnerTokens for Caller<'_> {
+        fn caller(&self) -> Result<String, Error> {
+            Ok(self.0.to_owned())
+        }
+    }
+    let (_fixture, mut store) = open_fixture();
+    let owner = "S-1-12-1-1-2-3-4";
+    let other = "S-1-12-1-5-6-7-8";
+    let agents = [("fixture".to_owned(), "a".repeat(64))];
+    let mut request = OwnerConfigureRequest {
+        owner,
+        client_account: owner,
+        workspace: r"D:\work",
+        environment: &[],
+        agents: &agents,
+        dashboard: Some("127.0.0.1:47613".parse().unwrap()),
+        vm_config: Some(r"D:mrxd.json"),
+    };
+    assert!(matches!(
+        store.write_owner_config(&request, &NoSam, &Caller(other)),
+        Err(OpenError::Layout(Error::Identity)),
+    ));
+    assert!(store.read_config().unwrap().is_none());
+    store
+        .write_owner_config(&request, &NoSam, &Caller(owner))
+        .unwrap();
+    let initial = store.read_config().unwrap().unwrap();
+    let parsed = ServiceConfig::parse(&initial, &store.layout, &NoSam).unwrap();
+    assert_eq!(parsed.owner_vm_config(), request.vm_config);
+    assert_eq!(parsed.dashboard_listen(), request.dashboard);
+    request.vm_config = Some(
+        r"D:m
+ext.json",
+    );
+    assert!(matches!(
+        store.write_owner_config(&request, &NoSam, &Caller(other)),
+        Err(OpenError::Layout(Error::Identity)),
+    ));
+    assert_eq!(
+        store.read_config().unwrap().as_deref(),
+        Some(initial.as_slice())
+    );
+    store
+        .write_owner_config(&request, &NoSam, &Caller(owner))
+        .unwrap();
+    let updated = store.read_config().unwrap().unwrap();
+    let parsed = ServiceConfig::parse(&updated, &store.layout, &NoSam).unwrap();
+    assert_eq!(parsed.owner_vm_config(), request.vm_config);
+    request.owner = other;
+    request.client_account = other;
+    assert!(matches!(
+        store.write_owner_config(&request, &NoSam, &Caller(other)),
+        Err(OpenError::Layout(Error::Identity)),
+    ));
+    assert_eq!(store.read_config().unwrap(), Some(updated));
 }

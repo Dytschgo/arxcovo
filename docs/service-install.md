@@ -177,6 +177,167 @@ token into chat, an issue, a command line or a log.
    owner and refuses unsafe config protection (exit code 4). The owner record
    is checked by owner operations; service startup does not read that record.
 
+### Windows service dashboard and owner-session profile (ADR 0086)
+
+These steps prepare the authorized PR 7 test installation. They are
+**unverified on real hardware**. Use the reviewed executable at the fixed
+Program Files path and complete the Windows binary placement above.
+
+1. As administrator, stage the reviewed dashboard distribution beside
+   arxd.exe. Use a fresh dashboard.staging directory and a reviewed local
+   package containing only ordinary files and directories.
+
+   ```powershell
+   $install = 'C:\Program Files\Arxcovo'
+   $stage = Join-Path $install 'dashboard.staging'
+   $dist = 'D:\path\to\reviewed\dashboard\dist'
+   New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
+   icacls.exe $stage /inheritancelevel:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+   if ($LASTEXITCODE) { throw 'Dashboard staging ACL failed' }
+   Copy-Item -Path "$dist\*" -Destination $stage -Recurse -ErrorAction Stop
+   icacls.exe "$stage\*" /reset /T
+   if ($LASTEXITCODE) { throw 'Dashboard descendant ACL failed' }
+   icacls.exe $stage /setowner '*S-1-5-32-544' /T
+   if ($LASTEXITCODE) { throw 'Dashboard staging ownership failed' }
+   & "$install\arxd.exe" service install
+   if ($LASTEXITCODE) { throw 'Service install failed' }
+   ```
+
+   Install verifies and publishes the staged tree as dashboard. It also
+   creates the private ProgramData state\dashboard directory and registers
+   SCM in demand-start mode. Without a stage, install verifies an existing
+   dashboard tree if present. An install with neither tree can serve MCP
+   alone. For a UI update, stop the service and move the old tree out of
+   the installation directory before staging the replacement. Install
+   refuses if both trees exist.
+
+2. In the owner's normal session, create the private client config as
+   described above. Get the owner's SID locally with whoami.exe /user.
+   Open the elevated shell as the same user. For the owner as MCP client,
+   supply that SID to both flags. A different MCP client must still be a
+   local SAM user. Run both commands with the fixed absolute arxd.exe path.
+
+   ```text
+   arxd service configure --owner-sid OWNER_SID --client-account OWNER_SID --rights standard --workspace WORKSPACE --env PATH=TOOL_PATH --agent PRINCIPAL=HASH --dashboard-listen 127.0.0.1:47613 --owner-vm-config OWNER_VM_CONFIG
+   arxd service dashboard-password
+   ```
+
+   The dashboard and VM flags are optional. --dashboard-listen takes a
+   literal loopback address and nonzero port. It also works with
+   --build-account on Windows. --owner-vm-config takes the absolute drive
+   path of the owner's foreground VM config. The service checks its form.
+   Only the worker opens it. Changing an existing owner or switching
+   profiles requires an owner migration of the retained config after
+   uninstall and resolution of any batch-right provenance.
+
+   Enter the password at the hidden prompt. The runtime holds the credential
+   lock while serving, so stop it before rotation. Restart clears sessions.
+   Sign-in attempts share one throttle. Another local user can temporarily
+   consume the sign-in budget.
+
+#### PR 7 owner-present checks
+
+These checks are **unverified on real hardware**. Keep only the reviewed
+source and binary hash, OS, time and sanitized pass/fail results. Keep
+private identity, configuration and credential data local.
+
+1. **Installed ACLs and caller token.** Before start and after password
+   rotation, read back ownership and DACLs with elevated Get-Acl on
+   config\arxd.json, state\dashboard, dashboard-owner.lock and
+   dashboard-owner.phc under the ProgramData install root. Require SYSTEM
+   owner and a protected DACL. Require exactly SYSTEM and Administrators
+   Full Control on the lock and record. For each UI object require a
+   trusted owner, no untrusted write/delete/control grant and no reparse
+   point. Check each UI file has one hard link with fsutil hardlink list.
+   Match its relative name and hash to the reviewed distribution. Repeat
+   configure with a different valid-shaped owner SID and require
+   service-identity and an identical hash of the protected config.
+
+   Stop the service to rule out a sharing violation. Use Windows
+   PowerShell 5.1 from the owner's unelevated Medium session. For each
+   credential file, attempt the existing-file open below with ReadData,
+   WriteData and Delete. Require Access Denied each time. Also attempt to
+   create a new file inside the dashboard directory and require Access
+   Denied, which rules out creation of a replacement. An unexpected open
+   or creation fails the check.
+
+   ```powershell
+   $state = Join-Path $env:ProgramData 'Arxcovo\state\dashboard'
+   foreach ($name in 'dashboard-owner.lock','dashboard-owner.phc') {
+       $path = Join-Path $state $name
+       foreach ($right in 'ReadData','WriteData','Delete') {
+           try {
+               [IO.FileStream]::new(
+                   $path, [IO.FileMode]::Open,
+                   [Security.AccessControl.FileSystemRights]$right,
+                   [IO.FileShare]::ReadWrite, 4096, [IO.FileOptions]::None
+               ).Dispose()
+               throw 'Unexpected credential access'
+           } catch [UnauthorizedAccessException] {}
+       }
+   }
+   try {
+       [IO.File]::Open((Join-Path $state '.access-probe'), 'CreateNew', 'Write').Dispose()
+       throw 'Unexpected credential directory access'
+   } catch [UnauthorizedAccessException] {}
+   ```
+
+2. **Endpoint and worker identity.** Start with the pinned executable. Run
+   sc.exe queryex arxd in the unelevated owner session and match its
+   RUNNING PID to Get-NetTCPConnection for the exact configured listener.
+   Verify the PID's executable and SYSTEM identity in the elevated shell.
+   Require the worker to complete its handshake in the intended active
+   session with a Medium token and the loaded owner profile. A successful
+   handshake demonstrates that its own SCM status-only query returned the
+   same PID as the kernel's pipe-server query. In a second standard
+   account, set ReuseAddress before attempting to bind the literal address
+   and port. Require WinSock error 10013 or 10048 and dispose the probe.
+
+   ```powershell
+   $address = [Net.IPAddress]::Parse('127.0.0.1') # use the configured literal
+   $endpoint = [Net.IPEndPoint]::new($address,47613) # use the configured port
+   $probe = [Net.Sockets.Socket]::new($address.AddressFamily,'Stream','Tcp')
+   try {
+       $probe.SetSocketOption('Socket','ReuseAddress',$true)
+       $probe.Bind($endpoint)
+       throw 'Unexpected competing bind'
+   } catch [Net.Sockets.SocketException] {
+       if ($_.Exception.NativeErrorCode -notin 10013,10048) { throw }
+   } finally {
+       $probe.Dispose()
+   }
+   ```
+
+   Enter credentials only at the attributed literal origin. Successful
+   readiness and sign-in establish that SYSTEM read and verified the
+   provisioned record and acquired the lock. Rotate the password under
+   stop, restart, and check that the previous session and password fail.
+   Confirm sign-out, sign-in, inventory and activity. Require
+   owner_dispatch_unverified for dispatch with a verified worker and
+   owner_dashboard_isolation_unverified for dashboard owner operations.
+   The separate isolation proof must check replay from another port on the
+   same loopback address, including endpoints that return the CSRF secret.
+
+3. **Readiness, session changes and recovery.** Read sc.exe qfailure arxd
+   and sc.exe qfailureflag arxd. Require restarts after 5 and 30 seconds,
+   no third action, a one-day reset and the non-crash flag enabled. The
+   flag takes effect after a Windows restart. Verify delayed automatic
+   boot and readiness of both listeners before RUNNING. Then stop the
+   disposable test installation cleanly, bind the literal dashboard socket
+   with an exclusive probe and start through SCM. Hold the probe through
+   two restart attempts. Require service-specific endpoint code 6, no
+   RUNNING report, the two scheduled restarts and no third restart. Release
+   the probe, restart successfully, then verify a clean stop queues no
+   recovery action. [Microsoft's failure-action flag contract](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_failure_actions_flag)
+
+   At a session transition, compare worker generations. Require prompt
+   rechecking and release of the old worker's Job. Exercise the reviewed
+   wrong-peer, wrong-session, wrong-logon, stale-generation and replay
+   probes. Keep dispatch disarmed. Record any logged-off path left
+   unverified. Static VM uptime across logoff remains a pending owner
+   decision in ADR 0086.
+
+
 ## Linux (systemd 254 or newer)
 
 1. **(admin)** Create the account with no extra groups and a home outside

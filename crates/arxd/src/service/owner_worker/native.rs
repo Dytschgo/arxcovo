@@ -50,7 +50,6 @@ use windows_sys::Win32::{
             WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW,
             WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
         },
-        Services::SERVICE_RUNNING,
         SystemServices::SE_GROUP_ENABLED,
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
@@ -582,13 +581,8 @@ pub(crate) fn open_client(path: &str) -> io::Result<NamedPipeClient> {
 
 /// The SCM-reported PID of the `arxd` service, only while it is RUNNING.
 pub(crate) fn service_pid() -> Option<u32> {
-    use super::super::owner_scm::{Access, ScmCalls};
-    let mut scm = super::super::owner_scm_windows::NativeScm::new();
-    if !scm.open(Access::Status).ok()? {
-        return None;
-    }
-    let status = scm.state().ok()?;
-    (status.state == SERVICE_RUNNING && status.pid != 0).then_some(status.pid)
+    use super::super::{owner_scm::running_worker_service_pid, owner_scm_windows::NativeScm};
+    running_worker_service_pid(&mut NativeScm::new())
 }
 
 /// The worker: open the pipe, require the server PID to be `expected()`, then

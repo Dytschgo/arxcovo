@@ -369,7 +369,7 @@ fn installed_exact_set_and_failure_policy() {
         Config2::Delayed(0),
         Config2::Sid(0),
         Config2::Preshutdown(1),
-        Config2::NonCrash(1),
+        Config2::NonCrash(0),
     ];
     let r = registration(&Layout::for_test(Platform::Windows));
     let mut p = r
@@ -797,4 +797,28 @@ fn cli_start_preflight_precedes_all_scm_calls() {
     let mut direct = engine(true, STOPPED);
     direct.start().unwrap();
     assert_eq!(scm.test_calls().calls, direct.test_calls().calls);
+}
+
+#[test]
+fn worker_pid_uses_only_status_and_requires_a_running_nonzero_pid() {
+    for (present, state, pid, fault, expected) in [
+        (true, RUNNING, 42, None, Some(42)),
+        (true, RUNNING, 0, None, None),
+        (true, START_PENDING, 42, None, None),
+        (true, STOPPED, 42, None, None),
+        (false, RUNNING, 42, None, None),
+        (true, RUNNING, 42, Some(1), None),
+        (true, RUNNING, 42, Some(2), None),
+    ] {
+        let mut engine = engine(present, state);
+        engine.calls.snapshot.pid = pid;
+        engine.calls.malformed = fault;
+        assert_eq!(running_worker_service_pid(&mut engine.calls), expected);
+        assert_eq!(engine.calls.calls[0], "open:WorkerStatus");
+        assert_eq!(
+            engine.calls.calls.get(1).map(String::as_str),
+            (present && fault != Some(1)).then_some("state")
+        );
+        assert!(engine.calls.calls.len() <= 2);
+    }
 }

@@ -3,7 +3,7 @@ use super::{ExitCode, Reporter, Shutdown, State};
 use std::{
     ptr,
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU32, Ordering},
     },
 };
@@ -17,6 +17,7 @@ static CONTEXT: OnceLock<Context> = OnceLock::new();
 static EXIT: AtomicU32 = AtomicU32::new(7);
 struct Context {
     request: Shutdown,
+    session_changes: Arc<tokio::sync::Notify>,
     status: Mutex<Status>,
 }
 struct Status {
@@ -51,7 +52,7 @@ impl Status {
                 State::Stopped => SERVICE_STOPPED,
             },
             dwControlsAccepted: if self.state == State::Running {
-                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
             } else {
                 0
             },
@@ -91,11 +92,13 @@ impl Reporter for &Context {
 enum Control {
     Stop,
     Interrogate,
+    SessionChange,
     Unsupported,
 }
 fn control(code: u32) -> Control {
     match code {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_PRESHUTDOWN => Control::Stop,
+        SERVICE_CONTROL_SESSIONCHANGE => Control::SessionChange,
         SERVICE_CONTROL_INTERROGATE => Control::Interrogate,
         _ => Control::Unsupported,
     }
@@ -126,6 +129,7 @@ unsafe extern "system" fn handler(
                 return ERROR_INVALID_HANDLE;
             }
         }
+        Control::SessionChange => context.session_changes.notify_one(),
         Control::Unsupported => return ERROR_CALL_NOT_IMPLEMENTED,
     }
     NO_ERROR
@@ -133,6 +137,7 @@ unsafe extern "system" fn handler(
 unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     let context = CONTEXT.get_or_init(|| Context {
         request: Shutdown::default(),
+        session_changes: Arc::default(),
         status: Mutex::new(Status {
             handle: 0,
             state: State::Starting,
@@ -160,7 +165,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
             .build()
             .map_err(|_| ExitCode::Layout)?;
         let code = runtime.block_on(run_application(
-            &mut super::application::ServiceApplication::native(),
+            &mut super::application::ServiceApplication::native(context.session_changes.clone()),
         ));
         runtime.shutdown_timeout(std::time::Duration::from_secs(1));
         if code == ExitCode::Clean {
@@ -264,6 +269,10 @@ mod tests {
         assert_eq!(control(SERVICE_CONTROL_STOP), Control::Stop);
         assert_eq!(control(SERVICE_CONTROL_PRESHUTDOWN), Control::Stop);
         assert_eq!(control(SERVICE_CONTROL_INTERROGATE), Control::Interrogate);
+        assert_eq!(
+            control(SERVICE_CONTROL_SESSIONCHANGE),
+            Control::SessionChange
+        );
         assert_eq!(control(SERVICE_CONTROL_PAUSE), Control::Unsupported);
         let mut status = Status {
             handle: 0,
@@ -278,7 +287,7 @@ mod tests {
         status.update(State::Running, ExitCode::Clean);
         assert_eq!(
             status.native().dwControlsAccepted,
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
         );
         assert_eq!(status.native().dwCheckPoint, 0);
         status.update(State::Stopping, ExitCode::Clean);

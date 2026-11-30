@@ -15,6 +15,9 @@ use std::{ffi::OsString, io::Write};
 pub(super) struct ConfigureArgs {
     build: String,
     client: String,
+    owner: Option<String>,
+    owner_vm_config: Option<String>,
+    dashboard_listen: Option<std::net::SocketAddr>,
     rights: Rights,
     workspace: String,
     environment: Vec<(String, String)>,
@@ -44,6 +47,7 @@ pub(super) struct ClientArgs {
 }
 enum Command {
     Install,
+    DashboardPassword,
     Configure(ConfigureArgs),
     Start,
     Stop,
@@ -66,6 +70,7 @@ fn parse(args: &[OsString]) -> Result<Command, Usage> {
         .collect::<Result<Vec<_>, _>>()?;
     match a.as_slice() {
         ["service", "install"] => return Ok(Command::Install),
+        ["service", "dashboard-password"] => return Ok(Command::DashboardPassword),
         ["service", "start"] => return Ok(Command::Start),
         ["service", "stop"] => return Ok(Command::Stop),
         ["service", "status"] => return Ok(Command::Status),
@@ -84,6 +89,7 @@ fn parse(args: &[OsString]) -> Result<Command, Usage> {
     }
     let (mut build, mut account, mut rights, mut workspace, mut principal, mut out) =
         (None, None, None, None, None, None);
+    let (mut owner, mut owner_vm_config, mut dashboard_listen) = (None, None, None);
     let (mut cluster_config, mut cluster_intent) = (None, None);
     let (mut environment, mut agents) = (Vec::new(), Vec::new());
     for pair in a[2..].chunks_exact(2) {
@@ -95,6 +101,9 @@ fn parse(args: &[OsString]) -> Result<Command, Usage> {
             (true, "--principal") => &mut principal,
             (true, "--out") => &mut out,
             (false, "--build-account") => &mut build,
+            (false, "--owner-sid") => &mut owner,
+            (false, "--owner-vm-config") => &mut owner_vm_config,
+            (false, "--dashboard-listen") => &mut dashboard_listen,
             (false, "--client-account") => &mut account,
             (false, "--rights") => &mut rights,
             (false, "--workspace") => &mut workspace,
@@ -128,14 +137,25 @@ fn parse(args: &[OsString]) -> Result<Command, Usage> {
             out: out.ok_or(Usage)?,
         }));
     }
+    if build.is_some() == owner.is_some()
+        || (owner_vm_config.is_some() && owner.is_none())
+        || (owner.is_some() && cluster_config.is_some())
+    {
+        return Err(Usage);
+    }
     Ok(Command::Configure(ConfigureArgs {
-        build: build.ok_or(Usage)?,
+        build: build.unwrap_or_default(),
+        owner_vm_config,
+        dashboard_listen: dashboard_listen
+            .map(|value| value.parse().map_err(|_| Usage))
+            .transpose()?,
         client: account.ok_or(Usage)?,
         rights: match rights.as_deref() {
             Some("standard") => Rights::Standard,
-            Some("admin") => Rights::Admin,
+            Some("admin") if owner.is_none() => Rights::Admin,
             _ => return Err(Usage),
         },
+        owner,
         workspace: workspace.ok_or(Usage)?,
         environment,
         agents,
@@ -292,6 +312,9 @@ fn error(e: CliError) -> (&'static str, i32) {
 pub(super) trait OwnerOps {
     fn install(&mut self) -> Result<(), CliError>;
     fn configure(&mut self, args: &ConfigureArgs) -> Result<(), CliError>;
+    fn dashboard_password(&mut self) -> Result<(), CliError> {
+        Err(Error::Config.into())
+    }
     fn start(&mut self) -> Result<(), CliError>;
     fn stop(&mut self) -> Result<(), CliError>;
     fn status(&mut self) -> Result<&'static str, CliError>;
@@ -312,6 +335,7 @@ fn dispatch(
 ) -> i32 {
     let result = match cmd {
         Command::Install => ops.install(),
+        Command::DashboardPassword => ops.dashboard_password(),
         Command::Configure(a) => ops.configure(&a),
         Command::Start => ops.start(),
         Command::Stop => ops.stop(),
@@ -421,6 +445,9 @@ fn unix_configure(
     cluster: impl FnOnce(&ServiceConfig) -> Result<(), Error>,
     execute: impl FnOnce(&Plan) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    if args.owner.is_some() || args.owner_vm_config.is_some() || args.dashboard_listen.is_some() {
+        return Err(Error::Config);
+    }
     let new = ServiceConfig::from_request(&args.request(), l, res)?;
     // Linux vets a requested cluster file and layout before any mutation.
     cluster(&new)?;
@@ -456,9 +483,33 @@ impl OwnerOps for NativeOps {
             admin: true,
             running_binary: &exe,
         };
-        let new = ServiceConfig::from_request(&a.request(), &l, &super::native::NativeResolver)?;
+        let resolver = super::native::NativeResolver;
+        if let Some(owner) = &a.owner {
+            let mut session = super::owner_windows::WindowsOwnerSession::open(guard)?;
+            return Ok(session.configure_owner(
+                &super::config::OwnerConfigureRequest {
+                    owner,
+                    client_account: &a.client,
+                    workspace: &a.workspace,
+                    environment: &a.environment,
+                    agents: &a.agents,
+                    dashboard: a.dashboard_listen,
+                    vm_config: a.owner_vm_config.as_deref(),
+                },
+                &resolver,
+                &super::native::NativeOwnerTokens,
+            )?);
+        }
+        let mut new = ServiceConfig::from_request(&a.request(), &l, &resolver)?;
+        if let Some(listen) = a.dashboard_listen {
+            new = new.with_dashboard(listen)?;
+        }
         let mut session = super::owner_windows::WindowsOwnerSession::open(guard)?;
-        windows_configure(&mut session, &l, &ctx, &new, &super::native::NativeResolver)
+        windows_configure(&mut session, &l, &ctx, &new, &resolver)
+    }
+    fn dashboard_password(&mut self) -> Result<(), CliError> {
+        let guard = super::owner_windows::OwnerGuard::acquire()?;
+        Ok(super::owner_windows::dashboard::provision(guard)?)
     }
     fn start(&mut self) -> Result<(), CliError> {
         let guard = super::owner_windows::OwnerGuard::acquire()?;

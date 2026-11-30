@@ -798,7 +798,13 @@ async fn dashboard_answers_only_the_literal_socket_it_holds() {
 async fn production_refuses_normal_user_before_fixed_config_access() {
     // No native account lookup, service manager or owner mutation is performed.
     if native::require_service_identity().is_err() {
-        assert!(matches!(Native.load(), Err(ExitCode::Permissions)));
+        assert!(matches!(
+            Native {
+                session_changes: Arc::default()
+            }
+            .load(),
+            Err(ExitCode::Permissions)
+        ));
     }
 }
 #[tokio::test]
