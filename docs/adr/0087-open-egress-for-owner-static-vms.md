@@ -214,7 +214,8 @@ the deterministic Calm Life assembler.
     guest's Docker sends for the enrolled `10.0.2.2:<port>/…@sha256:…`
     reference through slirp. The second is for a local client. Anything
     else gets 421 and the connection closes: a missing, duplicate,
-    name-based, port-less or other-port `Host`, or an absolute-form target.
+    name-based, port-less or other-port `Host`, or an absolute-form or
+    asterisk-form target.
 
   Bounds:
   - an 8 KiB request head with at most 32 headers and a 10-second head
@@ -237,30 +238,42 @@ the deterministic Calm Life assembler.
   other platforms refuse it.
   - **Handle-bound writes.** Every directory from the drive root to the
     store is opened relative to its held parent with `OBJ_DONT_REPARSE`, and
-    so is every store directory written to. A symlink or junction anywhere
-    on that path is therefore refused, never followed. Each held directory
+    so is every store directory written to. A reparse point that is itself
+    the opened name is opened as itself, so every held handle is also
+    checked not to be one. A symlink or junction anywhere on that path is
+    therefore refused, never followed. Each held directory
     denies delete sharing, so none can be renamed or replaced during the
     import.
   - **Publishing.** New content goes to a hidden staging file. It is created
     through the held `blobs/sha256` handle, with no sharing, and its bytes
     are verified while they are written. That same file is then renamed to
     its digest name without replacement. Markers are staged the same way, in
-    `blobs/sha256`, so no staging file is ever left among the markers. An
+    `blobs/sha256`, so no staging file is ever left among the markers.
+    Published files keep the staging file's hidden attribute. An
     existing blob must already hold the right bytes. The import disposes
     only of staging files it created. The manifest and then the marker are
     written last. No delete path exists.
-  - **Shared limits.** Import and hold share one set of limits:
+  - **Shared limits.** Import and hold check the same limits:
     - 16 repositories and 64 images;
     - a 32 GiB startup hashing budget of unique referenced bytes;
     - 64 GiB and 4,096 files under `blobs/sha256`, counting staging files
       left by an interrupted import.
 
-    The import checks every limit before it writes anything, so a successful
-    import never makes the next hold refuse the store.
+    The import checks every limit before it writes anything, with room for
+    the one staging file it writes at a time. A successful import therefore
+    never makes the next hold refuse the store. A refused import leaves at
+    most the empty `import.lock`.
   - **Serialization and recovery.** Imports are serialized by an exclusive
     `import.lock` handle in the store root, which the OS releases when its
-    process ends. A concurrent import is refused as busy. Re-running an
-    interrupted import completes it, and every published blob is kept.
+    process ends. A concurrent import is refused as busy. Under the lock, any
+    staging file left by an interrupted import is necessarily abandoned. It
+    is disposed of through the held `blobs/sha256` handle before the limits
+    are checked, so an exact retry of an interrupted import completes even
+    at the file limit. Every published blob is kept.
+  - **Path reads.** The plan and inventory are read through the store's
+    path. Each component of that path is held and refused if it is not
+    canonical (a trailing dot or space), and the root reopened by path must
+    have the held root's file identity.
 
   At hold time, every enrolled manifest and blob is opened read-only without
   write or delete sharing and verified through that handle. Images imported
@@ -296,15 +309,19 @@ the deterministic Calm Life assembler.
   it, the same way route drift does.
 - **Port release order.** A lost registry never releases its port while a
   guest may still reach it.
-  - Each host-port boot takes a registry lease before QEMU launches, and
-    admission refuses the lease unless the ownership check passes.
-  - The boot holds the lease until after its checked stop. The lease is the
-    last field of the boot, so it is released only after the core and its
-    kill-on-close Job.
+  - Each host-port boot takes a registry lease immediately before QEMU
+    launches. Admission refuses the lease unless the ownership check passes.
   - A lease is a duplicate handle of the exclusive socket, so the socket
     stays bound while the registry or any lease lives.
+  - A lease is released only by a checked stop that confirmed the QEMU exit
+    and an empty Job (`CleanRelease` or `DirtyRelease`). Every other end
+    retains the socket until arxd exits. That covers a `ChargedQuarantine`
+    stop, a failed launch, a cancelled boot future and an unwind. This is
+    the ADR 0086 PR 3 custody rule: never release on an unconfirmed exit. A
+    later registry on that port then fails closed until arxd restarts.
   - After a loss, the serving thread keeps the socket in a refusing state:
-    it accepts and closes every connection without reading.
+    it accepts and closes every connection without reading. The loss signal
+    is raised however that thread ends, including an unwind.
 
   An abrupt end of the arxd process closes the socket and the boots' Job
   handles in the same process rundown. That ordering is **unverified on real
@@ -317,7 +334,13 @@ the deterministic Calm Life assembler.
   - imports refused through a junction at a store directory, a repository
     and an ancestor, each leaving the junction's target untouched;
   - each shared limit refused before any write with the store unchanged, a
-    busy lock, and the hold enforcing the same limits;
+    busy lock, and the hold enforcing the same limits, including the blob
+    inventory;
+  - an import interrupted at the file limit that the next hold still holds
+    and an exact retry completes, and a refused import on a fresh store that
+    writes only the lock;
+  - a port retained after a `ChargedQuarantine` settlement and after a lease
+    dropped without a checked stop, and released after a confirmed one;
   - both accepted authorities, and refusal of rebinding names, other
     spellings, duplicate or missing `Host`, and absolute-form targets;
   - the port staying bound after a serving-loop failure and after the

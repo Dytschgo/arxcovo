@@ -254,10 +254,13 @@ Each PR covers one concern with meaningful tests. None installs or starts a serv
 
 The owner worker's VM host may hold exactly one listener: the ADR 0087 host
 image registry on `127.0.0.1:<enrolled port>`, bound with
-`SO_EXCLUSIVEADDRUSE`. It exists only while a static selection with a
-host-port policy is open in that worker. It serves read-only content from
-the enrolled store and nothing else. It ends with the worker's Job. The
-service itself still binds only the MCP pipe and the dashboard socket.
+`SO_EXCLUSIVEADDRUSE`. It is bound while a static selection with a
+host-port policy is open in that worker. Each host-port boot's lease also
+keeps it bound until that boot's checked stop confirms the QEMU exit, and
+an unconfirmed exit keeps it bound until the worker exits. It serves
+read-only content from the enrolled store and nothing else. It ends with
+the worker's Job. The service itself still binds only the MCP pipe and the
+dashboard socket.
 
 ## Requirements for later PRs
 

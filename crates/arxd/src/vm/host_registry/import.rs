@@ -3,7 +3,9 @@
 //! Every directory from the drive root to the store, and every store
 //! directory written to, is opened relative to its held parent with
 //! `OBJ_DONT_REPARSE`, so a symlink or junction anywhere on the way is
-//! refused and never followed. Each held directory denies delete sharing,
+//! never followed. A reparse point that is itself the opened name is opened
+//! as itself, so every held handle is also checked not to be one, and is
+//! refused if it is. Each held directory denies delete sharing,
 //! so none can be renamed or replaced while the import runs. New content is
 //! written to a hidden staging file created through the held `blobs/sha256`
 //! handle with no sharing. Its bytes are verified while they are written,
@@ -11,25 +13,34 @@
 //! The import disposes only of staging files it created itself.
 //!
 //! Imports are serialized by an exclusive `import.lock` handle in the store
-//! root, which the OS releases when its process ends. The shared [`Limits`]
-//! are checked under that lock, before anything is written: the enrolled
-//! counts and the startup hashing budget the next hold will need, and the
-//! store's total file bytes and count, including staging files left by an
-//! interrupted import. Re-running the same import completes an interrupted
-//! one: published blobs are verified and kept, and the marker is written
-//! last.
+//! root, which the OS releases when its process ends. Under that lock, any
+//! staging file left by an interrupted import is necessarily abandoned, so
+//! it is disposed of first. The shared [`Limits`] are then checked, before
+//! anything else is written: the enrolled counts, the startup hashing
+//! budget, and the blob directory's file count and bytes, with room for the
+//! one staging file the import writes at a time. The hold checks the same
+//! limits. Re-running an interrupted import completes it: published blobs
+//! are verified and kept, and the marker is written last. A refused import
+//! leaves at most the empty `import.lock`.
+//!
+//! The plan and inventory reads use the store's path. Every component of
+//! that path is held, canonical and free of reparse points, and the store
+//! root reopened by path must be the held root, so the path names exactly
+//! the held objects while the import runs.
 
 use super::super::public_egress::custody;
 use super::store::{
-    Digest, ImportedImage, Limits, Plan, SourceImage, StoreRefusal, bounded_entries, copy_verified,
-    held_file, repository_name,
+    Digest, ImportedImage, Inventory, Limits, Plan, STAGING, SourceImage, StoreRefusal,
+    bounded_entries, copy_verified, held_file, repository_name,
 };
 use crate::vm::windows::{
     hold_child_file, hold_or_create_publish_directory, hold_publish_directory,
-    qualification::{create_staging, discard_staging, open_exclusive, rename_within},
+    qualification::{
+        create_staging, discard_abandoned, discard_staging, open_exclusive, rename_within,
+    },
 };
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, Read},
     path::{Component, Path, Prefix},
 };
@@ -58,14 +69,18 @@ pub(super) fn import_layout(
             StoreRefusal::Custody
         }
     })?;
-    // Every component of `store` is now held and free of reparse points,
-    // so its path names exactly the held objects while the chain lives.
+    // Every component of `store` is now held, canonical and free of reparse
+    // points; the path must also reopen to the held root itself.
+    let held = custody::directory_identity(root).map_err(|_| StoreRefusal::Custody)?;
+    let named = custody::directory(store)
+        .and_then(|named| custody::directory_identity(&named))
+        .map_err(|_| StoreRefusal::Custody)?;
+    if held != named {
+        return Err(StoreRefusal::Custody);
+    }
+    discard_abandoned_staging(store, root, limits)?;
     Plan::read(store, limits)?.admit(repository, &image, limits)?;
-    let blobs = hold_or_create_publish_directory(
-        &hold_or_create_publish_directory(root, "blobs")?,
-        "sha256",
-    )?;
-    capacity(store, &image, limits)?;
+    let blobs = store_directory(&store_directory(root, "blobs")?, "sha256")?;
     let mut bytes = 0;
     for (digest, size) in &image.contents {
         let source = held_file(&image.blobs.join(digest.hex()))?;
@@ -82,8 +97,8 @@ pub(super) fn import_layout(
         image.manifest_bytes.as_slice(),
     )?;
     bytes += image.manifest_bytes.len() as u64;
-    let repositories = hold_or_create_publish_directory(root, "repositories")?;
-    let images = hold_or_create_publish_directory(&repositories, repository)?;
+    let repositories = store_directory(root, "repositories")?;
+    let images = store_directory(&repositories, repository)?;
     put_marker(&blobs, &images, manifest)?;
     Ok(ImportedImage {
         repository: repository.to_owned(),
@@ -113,8 +128,14 @@ fn walk(store: &Path) -> Result<Vec<File>, StoreRefusal> {
             return Err(StoreRefusal::Custody);
         };
         let name = name.to_str().ok_or(StoreRefusal::Custody)?;
+        // Win32 path parsing drops a trailing dot or space and NT does not,
+        // so such a name could reopen as another object.
+        if name.ends_with(['.', ' ']) {
+            return Err(StoreRefusal::Custody);
+        }
         let parent = chain.last().ok_or(StoreRefusal::Custody)?;
-        chain.push(hold_publish_directory(parent, name).map_err(|_| StoreRefusal::Custody)?);
+        let next = hold_publish_directory(parent, name).map_err(|_| StoreRefusal::Custody)?;
+        chain.push(not_reparse(next, true)?);
     }
     if chain.len() < 2 {
         return Err(StoreRefusal::Custody);
@@ -122,31 +143,63 @@ fn walk(store: &Path) -> Result<Vec<File>, StoreRefusal> {
     Ok(chain)
 }
 
-/// The store's total file bytes and count after this import stay within
-/// `limits`, counting every file under `blobs/sha256`, referenced or not.
-fn capacity(store: &Path, image: &SourceImage, limits: Limits) -> Result<(), StoreRefusal> {
-    let blobs = store.join("blobs").join("sha256");
-    let names = bounded_entries(&blobs, limits.store_files)?;
-    let mut bytes = 0_u64;
-    for name in &names {
-        let metadata = fs::symlink_metadata(blobs.join(name))?;
-        if !metadata.is_file() {
-            return Err(StoreRefusal::Custody);
-        }
-        bytes += metadata.len();
+/// A held handle that is not itself a reparse point, of the expected kind.
+fn not_reparse(file: File, directory: bool) -> Result<File, StoreRefusal> {
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE_POINT: u32 = 0x400;
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & REPARSE_POINT != 0 || metadata.is_dir() != directory {
+        return Err(StoreRefusal::Custody);
     }
-    let mut files = names.len();
-    for (digest, size) in image.all_blobs() {
-        if !names.contains(&digest.hex()) {
-            files += 1;
-            bytes += size;
-        }
+    Ok(file)
+}
+
+/// Opens, or creates when absent, one real store directory under `parent`.
+fn store_directory(parent: &File, name: &str) -> Result<File, StoreRefusal> {
+    not_reparse(hold_or_create_publish_directory(parent, name)?, true)
+}
+
+/// The regular, non-reparse file `name` under `dir`, if it exists.
+fn existing_file(dir: &File, name: &str) -> Result<Option<File>, StoreRefusal> {
+    match hold_child_file(dir, name) {
+        Ok(file) => not_reparse(file, false).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
-    // One staging file exists while each new file is written.
-    if files + 1 > limits.store_files || bytes > limits.store_bytes {
-        return Err(StoreRefusal::Bounds);
+}
+
+/// Disposes of every staging file an interrupted import left in an existing
+/// `blobs/sha256`, through its held handle. Called only under the import
+/// lock, when no other import can own one. Creates nothing.
+fn discard_abandoned_staging(
+    store: &Path,
+    root: &File,
+    limits: Limits,
+) -> Result<(), StoreRefusal> {
+    let Some(blobs) = existing_directory(root, "blobs")? else {
+        return Ok(());
+    };
+    let Some(sha256) = existing_directory(&blobs, "sha256")? else {
+        return Ok(());
+    };
+    let path = store.join("blobs").join("sha256");
+    // Bounded by the hold's file limit plus the one staging slot.
+    for name in bounded_entries(&path, limits.store_files.saturating_add(1))? {
+        if Inventory::staging(&name) {
+            discard_abandoned(&sha256, &name)?;
+        }
     }
     Ok(())
+}
+
+/// One existing, real directory under `parent`, held as a publish
+/// destination; `None` when absent.
+fn existing_directory(parent: &File, name: &str) -> Result<Option<File>, StoreRefusal> {
+    match hold_publish_directory(parent, name) {
+        Ok(directory) => not_reparse(directory, true).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The bytes of a held file are exactly `digest`'s.
@@ -160,7 +213,7 @@ fn verify_held(file: &File, digest: Digest, size: u64) -> Result<(), StoreRefusa
 fn staging_name() -> Result<String, StoreRefusal> {
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| StoreRefusal::Custody)?;
-    Ok(format!(".import-{}", hex::encode(nonce)))
+    Ok(format!("{STAGING}{}", hex::encode(nonce)))
 }
 
 enum Published {
@@ -179,7 +232,7 @@ fn publish(
     match rename_within(staging, dir, name) {
         Ok(()) => Ok(Published::Renamed),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            existing(&hold_child_file(dir, name)?)?;
+            existing(&existing_file(dir, name)?.ok_or(StoreRefusal::Custody)?)?;
             Ok(Published::Existing)
         }
         Err(error) => Err(error.into()),
@@ -208,10 +261,8 @@ fn put_blob(
     source: impl Read,
 ) -> Result<(), StoreRefusal> {
     let name = digest.hex();
-    match hold_child_file(blobs, &name) {
-        Ok(existing) => return verify_held(&existing, digest, size),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    if let Some(existing) = existing_file(blobs, &name)? {
+        return verify_held(&existing, digest, size);
     }
     staged(blobs, |staging| {
         copy_verified(source, staging, digest, size)?;
@@ -233,10 +284,8 @@ fn put_marker(blobs: &File, images: &File, manifest: Digest) -> Result<(), Store
             Err(StoreRefusal::Custody)
         }
     };
-    match hold_child_file(images, &name) {
-        Ok(existing) => return empty(&existing),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    if let Some(existing) = existing_file(images, &name)? {
+        return empty(&existing);
     }
     staged(blobs, |staging| {
         staging.sync_all()?;

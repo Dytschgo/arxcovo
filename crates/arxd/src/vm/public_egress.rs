@@ -1548,7 +1548,7 @@ pub(super) mod custody {
     }
 
     #[cfg(windows)]
-    pub(super) fn directory_identity(directory: &fs::File) -> Result<FileIdentity> {
+    pub(in crate::vm) fn directory_identity(directory: &fs::File) -> Result<FileIdentity> {
         use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,

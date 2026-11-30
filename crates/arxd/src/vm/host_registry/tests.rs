@@ -323,7 +323,14 @@ fn hold_refuses_tampered_or_malformed_stores() {
     let layer = store.path().join("blobs/sha256").join(source.layer.0.hex());
     let mut bytes = fs::read(&layer).unwrap();
     bytes[0] ^= 1;
-    fs::write(&layer, &bytes).unwrap();
+    // Overwrite in place: an imported file keeps the staging file's hidden
+    // attribute, which a truncating create refuses on Windows.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&layer)
+        .unwrap()
+        .write_all(&bytes)
+        .unwrap();
     assert_eq!(
         HeldImages::hold(store.path()).err(),
         Some(StoreRefusal::Digest)
@@ -973,8 +980,8 @@ fn lost_registry_keeps_its_port_bound_until_every_lease_ends() {
     drop(fixture);
     std::thread::sleep(Duration::from_millis(200));
     assert!(rebind().is_err(), "the port outlived no lease");
-    // Only the last lease releases the port.
-    drop(lease);
+    // Only the last lease, settled by a confirmed stop, releases the port.
+    lease.settle(crate::vm::runtime::StopDisposition::CleanRelease);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while rebind().is_err() {
         assert!(std::time::Instant::now() < deadline, "port never released");
@@ -1018,6 +1025,15 @@ fn hold_enforces_the_shared_store_limits() {
             repositories: 0,
             ..exact
         },
+        // The blob inventory limits import checks apply at startup too.
+        Limits {
+            store_files: 2,
+            ..exact
+        },
+        Limits {
+            store_bytes: total - 1,
+            ..exact
+        },
     ] {
         assert_eq!(
             HeldImages::hold_with(store.path(), tight).err(),
@@ -1057,6 +1073,7 @@ fn import_never_writes_through_a_link_or_junction() {
     untouched("blobs junction");
 
     let store = tempfile::tempdir().unwrap();
+    fs::create_dir_all(store.path().join("blobs/sha256")).unwrap();
     fs::create_dir(store.path().join("repositories")).unwrap();
     junction(&store.path().join("repositories/calm"), outside.path());
     assert_eq!(
@@ -1193,5 +1210,140 @@ fn import_checks_the_shared_limits_before_writing() {
     assert_eq!(
         HeldImages::hold_with(store.path(), roomy).unwrap().images(),
         2
+    );
+}
+
+/// Re-review finding 1: a boot's lease releases the registry port only when
+/// its checked stop confirmed the QEMU exit. An unconfirmed stop, and a lease
+/// dropped without any checked stop (a cancelled boot or an unwind), retain
+/// the port after the registry itself ends.
+#[test]
+fn an_unconfirmed_stop_retains_the_registry_port() {
+    use crate::vm::runtime::StopDisposition;
+    let source = layout();
+    let bound = |port: u16| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err();
+    let released = |port: u16| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while bound(port) {
+            assert!(std::time::Instant::now() < deadline, "port never released");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    for disposition in [StopDisposition::CleanRelease, StopDisposition::DirtyRelease] {
+        let fixture = scripted(&source, Duration::from_secs(60));
+        let port = fixture.registry.port();
+        fixture.registry.lease(port).unwrap().settle(disposition);
+        drop(fixture);
+        released(port);
+    }
+    let fixture = scripted(&source, Duration::from_secs(60));
+    let port = fixture.registry.port();
+    fixture
+        .registry
+        .lease(port)
+        .unwrap()
+        .settle(StopDisposition::ChargedQuarantine);
+    drop(fixture);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(bound(port), "an unconfirmed stop released the port");
+    let fixture = scripted(&source, Duration::from_secs(60));
+    let port = fixture.registry.port();
+    drop(fixture.registry.lease(port).unwrap());
+    drop(fixture);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(bound(port), "a dropped lease released the port");
+}
+
+/// Re-review finding 2: an import interrupted at the store's file limit,
+/// here while its marker was staged, leaves an abandoned staging file. The
+/// next hold still holds the store, and an exact retry disposes of the
+/// abandoned file under the import lock and succeeds.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn an_interrupted_import_at_the_file_limit_completes_on_retry() {
+    use super::import::import_layout as import_with;
+    let source = layout();
+    let store = tempfile::tempdir().unwrap();
+    let total = (source.manifest_bytes.len() + source.config.1.len() + source.layer.1.len()) as u64;
+    // Three blobs plus the one staging slot fill the store.
+    let limits = Limits {
+        held_bytes: total,
+        store_bytes: total + 64,
+        store_files: 4,
+        ..Limits::STORE
+    };
+    import_with(
+        store.path(),
+        source.dir.path(),
+        "calm",
+        source.manifest,
+        limits,
+    )
+    .unwrap();
+    // Interrupted after every blob was published, while the marker was
+    // staged: no marker, one abandoned staging file.
+    fs::remove_dir_all(store.path().join("repositories")).unwrap();
+    let abandoned = store
+        .path()
+        .join("blobs/sha256")
+        .join(format!(".import-{}", "0f".repeat(16)));
+    fs::write(&abandoned, b"").unwrap();
+    assert_eq!(
+        HeldImages::hold_with(store.path(), limits)
+            .unwrap()
+            .images(),
+        0
+    );
+    import_with(
+        store.path(),
+        source.dir.path(),
+        "calm",
+        source.manifest,
+        limits,
+    )
+    .unwrap();
+    assert!(!abandoned.exists());
+    assert_eq!(
+        HeldImages::hold_with(store.path(), limits)
+            .unwrap()
+            .images(),
+        1
+    );
+    // A partial staging copy left mid-blob is disposed of the same way.
+    let partial = store
+        .path()
+        .join("blobs/sha256")
+        .join(format!(".import-{}", "a1".repeat(16)));
+    fs::write(&partial, &source.layer.1[..64]).unwrap();
+    import_with(
+        store.path(),
+        source.dir.path(),
+        "calm",
+        source.manifest,
+        limits,
+    )
+    .unwrap();
+    assert!(!partial.exists());
+    // A refused import on a fresh store writes nothing but the lock.
+    let fresh = tempfile::tempdir().unwrap();
+    assert_eq!(
+        import_with(
+            fresh.path(),
+            source.dir.path(),
+            "calm",
+            source.manifest,
+            Limits {
+                store_files: 3,
+                ..limits
+            },
+        ),
+        Err(StoreRefusal::Bounds)
+    );
+    assert_eq!(
+        tree(fresh.path())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        ["import.lock"]
     );
 }

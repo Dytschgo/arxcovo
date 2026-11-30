@@ -950,9 +950,10 @@ pub(crate) struct StaticBoot<'a> {
     qmp: PipeQmp,
     port: u16,
     pid: u32,
-    /// Declared last, so it is released only after the core and its Job:
-    /// the host registry port outlives the guest that may reach it.
-    _registry: Option<crate::vm::host_registry::RegistryLease>,
+    /// The host registry lease of a host-port boot (ADR 0087 PR 4a). Only
+    /// the checked stop below settles it; dropped any other way it retains
+    /// the port, because the QEMU exit was never confirmed.
+    registry: Option<crate::vm::host_registry::RegistryLease>,
 }
 
 impl StaticBoot<'_> {
@@ -970,6 +971,11 @@ impl StaticBoot<'_> {
             .core
             .stop_held(Some(self.qmp), &Shutdown::default(), || true)
             .await;
+        // Released only when the stop confirmed the QEMU exit and an empty
+        // Job; an unconfirmed stop retains the registry port.
+        if let Some(lease) = self.registry.take() {
+            lease.settle(disposition);
+        }
         settle(disposition).await
     }
 }
@@ -1079,13 +1085,10 @@ impl StaticMachine<'_> {
         let port = lease.port();
         let compose = recipe == StaticRecipe::Compose;
         // The VM's own bound egress (ADR 0087), never a dossier-wide mode.
-        let (policy_file, registry) = match egress {
-            BoundEgress::Policy(mode) if compose => (
-                Some(self.dossier.policy_for(mode)?),
-                // Taken before launch and declared before the core, so every
-                // exit drops the core and its Job first (ADR 0087 PR 4a).
-                self.dossier.registry_lease(mode)?,
-            ),
+        let (policy_file, leased_mode) = match egress {
+            BoundEgress::Policy(mode) if compose => {
+                (Some(self.dossier.policy_for(mode)?), Some(mode))
+            }
             BoundEgress::Restricted if !compose => (None, None),
             BoundEgress::Policy(_) | BoundEgress::Restricted => return Err(QUALIFICATION),
         };
@@ -1123,6 +1126,13 @@ impl StaticMachine<'_> {
         if let Some(file) = policy_file {
             pins.push(duplicate(file)?);
         }
+        // ADR 0087 PR 4a: the registry lease is taken immediately before
+        // launch and is settled only by a checked stop. A failed launch or
+        // an unconfirmed stop drops it unsettled, which retains the port.
+        let registry = leased_mode
+            .map(|mode| self.dossier.registry_lease(mode))
+            .transpose()?
+            .flatten();
         let (mut core, io) = self.launch(workspace, plan, pins, None, deadline)?;
         let (mut qmp, mut pipe) = match self
             .prelaunch(&mut core, io, &serial, Some(&lease), guards, deadline)
@@ -1131,6 +1141,9 @@ impl StaticMachine<'_> {
             Ok(channels) => channels,
             Err(reason) => {
                 let disposition = core.stop(None, &Shutdown::default(), || true).await;
+                if let Some(registry) = registry {
+                    registry.settle(disposition);
+                }
                 self.release.checked(disposition);
                 return Err(reason);
             }
@@ -1197,6 +1210,9 @@ impl StaticMachine<'_> {
             Ok(provisioned) => provisioned,
             Err(reason) => {
                 let disposition = core.stop(Some(qmp), &Shutdown::default(), || true).await;
+                if let Some(registry) = registry {
+                    registry.settle(disposition);
+                }
                 self.release.checked(disposition);
                 return Err(reason);
             }
@@ -1207,7 +1223,7 @@ impl StaticMachine<'_> {
                 qmp,
                 pid,
                 port,
-                _registry: registry,
+                registry,
             },
             pipe,
             origin,

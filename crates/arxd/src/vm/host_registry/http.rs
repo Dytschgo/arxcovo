@@ -145,6 +145,7 @@ impl Authorities {
         let host = hosts.next();
         uri.scheme().is_none()
             && uri.authority().is_none()
+            && uri.path().starts_with('/')
             && hosts.next().is_none()
             && host.is_some_and(|host| {
                 self.0

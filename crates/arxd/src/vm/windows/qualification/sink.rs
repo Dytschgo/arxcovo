@@ -803,6 +803,13 @@ pub(crate) fn discard_staging(file: &File) -> io::Result<()> {
     discard(file)
 }
 
+/// Dispose of an abandoned staging entry of the held directory, opened
+/// without following a reparse point and with no sharing.
+pub(crate) fn discard_abandoned(dir: &File, name: &str) -> io::Result<()> {
+    let file = open_child(dir, name, FILE_GENERIC_READ | DELETE, 0, FILE_OPEN)?;
+    discard(&file)
+}
+
 /// Open or create one regular, non-reparse entry under the held directory
 /// with no sharing: a second opener is refused until this handle closes,
 /// including when its process ends.

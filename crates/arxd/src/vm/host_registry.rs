@@ -21,15 +21,19 @@
 //!
 //! **Port release order.** Losing the registry never releases the port
 //! while a guest may still reach it. Each host-port boot takes a
-//! [`RegistryLease`] before QEMU launches and holds it until after its
-//! checked stop has closed the boot's kill-on-close Job. A lease is a
+//! [`RegistryLease`] immediately before QEMU launches. A lease is a
 //! duplicate handle of the exclusive socket, so the socket stays bound
-//! while any lease or the registry lives. After a loss the serving thread
-//! keeps the socket in a refusing state: it accepts and closes every
-//! connection without reading. The port is released only when the registry
-//! and every lease are gone. An abrupt end of the arxd process itself closes
-//! the socket and the boots' Job handles in the same process rundown; that
-//! ordering is **unverified on real hardware**.
+//! while any lease or the registry lives. A lease is released only through
+//! [`RegistryLease::settle`] with a checked stop that confirmed the QEMU
+//! process exited and its Job is empty. Any other end, including an
+//! unconfirmed stop, a failed launch, a cancelled boot future or an unwind,
+//! retains the socket until this process exits (the custody rule of ADR
+//! 0086 PR 3: never release on an unconfirmed exit). A new registry on that
+//! port then fails closed until arxd restarts. After a loss the serving
+//! thread keeps the socket in a refusing state: it accepts and closes every
+//! connection without reading. An abrupt end of the arxd process itself
+//! closes the socket and the boots' Job handles in the same process rundown;
+//! that ordering is **unverified on real hardware**.
 //!
 //! [`lost`]: HostRegistry::lost
 
@@ -269,12 +273,12 @@ impl HostRegistry {
     }
 
     /// A lease for one host-port boot about to launch against `port`. It is
-    /// refused unless the ownership check passes now. Hold it until after
-    /// the boot's checked stop has closed its Job.
+    /// refused unless the ownership check passes now. Settle it with the
+    /// boot's checked stop; dropped any other way, it retains the port.
     pub(crate) fn lease(&self, port: u16) -> Result<RegistryLease, EgressRefusal> {
         self.verify(port)?;
         Ok(RegistryLease {
-            _held: self.held.clone(),
+            held: Some(self.held.clone()),
         })
     }
 
@@ -329,7 +333,47 @@ struct HeldPort {
 /// Keeps the registry's exclusive socket bound, so the port cannot be
 /// rebound while the boot holding this lease may reach it.
 pub(crate) struct RegistryLease {
-    _held: Arc<HeldPort>,
+    held: Option<Arc<HeldPort>>,
+}
+
+/// Sockets of leases that ended without a confirmed QEMU exit. They stay
+/// bound until this process exits.
+static RETAINED: std::sync::Mutex<Vec<Arc<HeldPort>>> = std::sync::Mutex::new(Vec::new());
+
+impl RegistryLease {
+    /// Ends the lease with its boot's checked stop. Only a release that
+    /// confirmed the QEMU exit and an empty Job (`CleanRelease` or
+    /// `DirtyRelease`) lets the socket go; `ChargedQuarantine` retains it.
+    pub(crate) fn settle(mut self, disposition: crate::vm::runtime::StopDisposition) {
+        use crate::vm::runtime::StopDisposition;
+        if matches!(
+            disposition,
+            StopDisposition::CleanRelease | StopDisposition::DirtyRelease
+        ) {
+            self.held = None;
+        }
+    }
+}
+
+impl Drop for RegistryLease {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            let mut retained = RETAINED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            retained.push(held);
+        }
+    }
+}
+
+/// Marks the registry lost when the serving thread ends for any reason,
+/// including an unwind.
+struct LostOnExit(Shutdown);
+
+impl Drop for LostOnExit {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 struct Serving {
@@ -344,7 +388,7 @@ type Bound = std::sync::mpsc::SyncSender<Result<(u16, Arc<HeldPort>), EgressRefu
 
 impl Serving {
     fn run(self, port: u16, bound: &Bound) {
-        let lost = self.lost.clone();
+        let _lost = LostOnExit(self.lost.clone());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(4)
@@ -355,8 +399,7 @@ impl Serving {
                 let _ = bound.send(Err(EgressRefusal::HostPortUnheld));
             }
         }
-        // Whatever ended the loop, the registry no longer serves.
-        lost.cancel();
+        // `_lost` marks the registry lost however the thread ends.
     }
 
     async fn serve(self, port: u16, bound: &Bound) {

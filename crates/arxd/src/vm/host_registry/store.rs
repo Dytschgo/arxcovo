@@ -326,15 +326,6 @@ struct LayoutIndex {
     manifests: Vec<Descriptor>,
 }
 
-/// One imported image.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ImportedImage {
-    pub(crate) repository: String,
-    pub(crate) manifest: Digest,
-    /// Manifest, config and layer bytes.
-    pub(crate) bytes: u64,
-}
-
 /// One image read from an OCI image layout and validated, before anything
 /// is written.
 pub(super) struct SourceImage {
@@ -449,21 +440,76 @@ pub(super) struct Plan {
     repositories: std::collections::BTreeSet<String>,
     images: std::collections::BTreeSet<(String, Digest)>,
     referenced: HashMap<Digest, u64>,
+    /// Every file under `blobs/sha256`, referenced or not.
+    pub(super) inventory: Inventory,
+}
+
+/// The files under `blobs/sha256`: their names and total bytes.
+#[derive(Clone, Default)]
+pub(super) struct Inventory {
+    pub(super) names: HashSet<String>,
+    pub(super) bytes: u64,
+}
+
+/// The staging-file name prefix of an import.
+pub(super) const STAGING: &str = ".import-";
+
+impl Inventory {
+    /// Reads `blobs` within the store's file-count and byte limits.
+    fn read(blobs: &Path, limits: Limits) -> Result<Self, StoreRefusal> {
+        let mut inventory = Self::default();
+        for name in bounded_entries(blobs, limits.store_files)? {
+            let metadata = fs::symlink_metadata(blobs.join(&name))?;
+            if !metadata.is_file() {
+                return Err(StoreRefusal::Custody);
+            }
+            inventory.bytes = inventory
+                .bytes
+                .checked_add(metadata.len())
+                .ok_or(StoreRefusal::Bounds)?;
+            inventory.names.insert(name);
+        }
+        if inventory.bytes > limits.store_bytes {
+            return Err(StoreRefusal::Bounds);
+        }
+        Ok(inventory)
+    }
+
+    /// Whether `name` is an import staging file: the prefix and 32
+    /// lowercase hex digits.
+    pub(super) fn staging(name: &str) -> bool {
+        name.strip_prefix(STAGING).is_some_and(|nonce| {
+            nonce.len() == 32
+                && nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
+}
+
+/// `path` if it exists, as a real directory.
+fn present_directory(path: &Path) -> Result<bool, StoreRefusal> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        _ => real_directory(path).map(|()| true),
+    }
 }
 
 impl Plan {
-    /// Reads the enrolled images of `store` within `limits`.
+    /// Reads the enrolled images of `store` and its blob inventory within
+    /// `limits`. Hold and import share this check.
     pub(super) fn read(store: &Path, limits: Limits) -> Result<Self, StoreRefusal> {
         real_directory(store)?;
         let mut plan = Self::default();
-        let repositories = store.join("repositories");
-        match fs::symlink_metadata(&repositories) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(plan),
-            _ => real_directory(&repositories)?,
-        }
         let blobs = store.join("blobs").join("sha256");
-        real_directory(&store.join("blobs"))?;
-        real_directory(&blobs)?;
+        if present_directory(&store.join("blobs"))? && present_directory(&blobs)? {
+            plan.inventory = Inventory::read(&blobs, limits)?;
+        }
+        let repositories = store.join("repositories");
+        if !present_directory(&repositories)? {
+            plan.check(limits)?;
+            return Ok(plan);
+        }
         for repository in bounded_entries(&repositories, limits.repositories)? {
             if !repository_name(&repository) {
                 return Err(StoreRefusal::Repository);
@@ -510,6 +556,8 @@ impl Plan {
         if self.repositories.len() > limits.repositories
             || self.images.len() > limits.images
             || self.held_bytes() > limits.held_bytes
+            || self.inventory.names.len() > limits.store_files
+            || self.inventory.bytes > limits.store_bytes
         {
             return Err(StoreRefusal::Bounds);
         }
@@ -517,7 +565,8 @@ impl Plan {
     }
 
     /// The plan after enrolling `image` under `repository`, refused unless
-    /// it stays within `limits`.
+    /// it stays within `limits` with room for the one staging file an
+    /// import writes at a time.
     pub(super) fn admit(
         &self,
         repository: &str,
@@ -529,8 +578,18 @@ impl Plan {
         next.images.insert((repository.to_owned(), image.manifest));
         for (digest, size) in image.all_blobs() {
             next.refer(digest, size)?;
+            if next.inventory.names.insert(digest.hex()) {
+                next.inventory.bytes = next
+                    .inventory
+                    .bytes
+                    .checked_add(size)
+                    .ok_or(StoreRefusal::Bounds)?;
+            }
         }
         next.check(limits)?;
+        if next.inventory.names.len() >= limits.store_files {
+            return Err(StoreRefusal::Bounds);
+        }
         Ok(next)
     }
 }
