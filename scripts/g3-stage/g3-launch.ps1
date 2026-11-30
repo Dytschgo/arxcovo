@@ -2,12 +2,19 @@
 # Start the exact Prepare-generated G3 command with one UAC click.
 [CmdletBinding(PositionalBinding = $false)]
 param(
-    [ValidateSet('Owner','Restore','Watch')][string]$Action,
+    [ValidateSet('Owner','Restore','Watch','Signal','RouteApply','RouteRecover')][string]$Action,
     [ValidatePattern('\A[0-9a-f]{16}\z')][string]$Attempt,
     [ValidatePattern('\A[0-9a-f]{64}\z')][string]$LayoutSha256,
     [string]$ExpectedCommand,
     [string]$Launch,
     [string]$Marker,
+    [ValidateSet('observed','abort')][string]$Signal,
+    [string]$RoutePlan,
+    [ValidatePattern('\A[0-9a-f]{64}\z')][string]$RoutePlanSha256,
+    [ValidatePattern('\A[0-9a-f]{64}\z')][string]$RouteScriptSha256,
+    [string]$Mailbox,
+    [ValidatePattern('\A[0-9a-f]{64}\z')][string]$CaptureRequestSha256,
+    [ValidatePattern('\A[0-9a-f]{64}\z')][string]$CaptureStartedSha256,
     [ValidateRange(1,14400)][int]$TimeoutSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
@@ -210,7 +217,7 @@ $g3OwnerBootstrap = {
 }
 
 function New-G3LaunchPins($Context,[string]$Mode,[string]$Command,[string]$Nonce,[long]$NotAfter,[string[]]$Modules) {
-    Assert-G3LaunchCommandText $Command
+    if ($Mode -cin @('Owner','Restore')) { Assert-G3LaunchCommandText $Command }
     $entry = [IO.Path]::Combine($PSScriptRoot, 'g3-launch-session.ps1')
     @{
         entry = $entry
@@ -258,6 +265,24 @@ function Start-G3Launch($Ops,$Context,[hashtable]$Pins,[string]$EvidenceDir) {
     } finally { $child.Dispose() }
 }
 
+
+function Get-G3RouteSignalsDir([string]$Root) {
+    [IO.Path]::Combine($Root, 'scratch\launch')
+}
+
+function Write-G3RouteSignal($Context,[string]$EvidenceDir,[string]$Id,[string]$Signal) {
+    if ($Id -cnotmatch '\A[0-9a-f]{32}\z' -or $Signal -cnotin @('observed','abort')) { throw 'ERR_G3_ROUTE_SIGNAL' }
+    $rows = Read-G3LaunchMarkers "$EvidenceDir\$Id.markers" $Id $Context.Attempt $Context.LayoutSha256 $Context.OwnerSid
+    if ($rows.Count -eq 0 -or $rows[0].Action -cne 'RouteApply' -or
+        $rows.Token -cnotcontains 'G3_ROUTE_APPLIED' -or $rows.Token -ccontains 'G3_LAUNCH_EXIT') { throw 'ERR_G3_ROUTE_SIGNAL' }
+    $dir = Get-G3RouteSignalsDir $Context.Root
+    Assert-G3NoReparseChain $dir
+    $file = [IO.FileStream]::new("$dir\$Id.$Signal",'CreateNew','Write','None')
+    try { $file.WriteByte(10); $file.Flush($true) }
+    finally { $file.Dispose() }
+    "G3_ROUTE_SIGNAL $Signal"
+}
+
 if (-not $Action) { return }
 try {
     if (-not $Attempt -or -not $LayoutSha256) { throw 'ERR_G3_LAUNCH_INPUT' }
@@ -266,17 +291,65 @@ try {
     $context = Get-G3LaunchContext $root $Attempt $LayoutSha256
     if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $context.OwnerSid) { throw 'ERR_G3_OWNER_TOKEN' }
     $ops = New-G3LaunchHostOps
+    $evidenceDir = Get-G3LaunchEvidenceDir $Attempt
     if ($Action -ceq 'Watch') {
         $begin = [Environment]::TickCount64
         $deadline = $begin + $TimeoutSeconds * 1000L
-        $state = Wait-G3LaunchMarker $ops (Get-G3LaunchEvidenceDir $Attempt) $Launch $context $Marker $deadline ($begin + 60000L)
+        $state = Wait-G3LaunchMarker $ops $evidenceDir $Launch $context $Marker $deadline ($begin + 60000L)
         if ($state.Detail) { "$Marker $($state.Detail)" } else { $Marker }
+        return
+    }
+
+    if ($Action -ceq 'Signal') {
+        Write-G3RouteSignal $context $evidenceDir $Launch $Signal
         return
     }
 
     Assert-G3ElevationHost ([IO.Path]::Combine($PSHOME, 'pwsh.exe'))
     $modules = Get-G3OwnerModulePaths
     Assert-G3OwnerModuleCustody $modules
+    $nonce = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLowerInvariant()
+    if ($Action -cin @('RouteApply','RouteRecover')) {
+        $scriptPath = [IO.Path]::Combine($PSScriptRoot, 'g3-route-drift.ps1')
+        $scriptBytes = Read-G3LaunchBytes $scriptPath 262144
+        if ((Get-G3LaunchSha256 $scriptBytes) -cne $RouteScriptSha256) { throw 'ERR_G3_ROUTE_SCRIPT_HASH' }
+        . ([scriptblock]::Create([Text.UTF8Encoding]::new($false,$true).GetString($scriptBytes)))
+        Initialize-G3RouteClock
+        $boot = [ArxG3RouteClock]::BootId()
+        if (-not [IO.Path]::IsPathFullyQualified($RoutePlan)) { throw 'ERR_G3_ROUTE_PLAN' }
+        $planPath = [IO.Path]::GetFullPath($RoutePlan)
+        if (-not $planPath.StartsWith("D:\Temp\arx-g3-$Attempt\",[StringComparison]::OrdinalIgnoreCase)) { throw 'ERR_G3_ROUTE_PLAN' }
+        $planBytes = Read-G3LaunchBytes $planPath 4096
+        $plan = ConvertFrom-G3RoutePlan $planBytes $RoutePlanSha256
+        if ($plan.Attempt -cne $Attempt) { throw 'ERR_G3_ROUTE_PLAN' }
+        $signalDir = Get-G3RouteSignalsDir $root
+        $route = @{
+            script = $scriptPath; scriptHash = $RouteScriptSha256; boot = $boot
+            plan = [Convert]::ToBase64String($planBytes); planHash = $RoutePlanSha256
+            signals = $signalDir
+        }
+        $now = [ArxG3RouteClock]::GetTickCount64()
+        if ($Action -ceq 'RouteApply') {
+            $deadline = Read-G3RouteDeadline $Mailbox $CaptureRequestSha256 $CaptureStartedSha256 $now
+            $notAfter = Get-G3RouteWindow $now $deadline $plan.ObserveSeconds
+            $route.mailbox = $Mailbox
+            $route.requestHash = $CaptureRequestSha256
+            $route.startedHash = $CaptureStartedSha256
+            Assert-G3NoReparseChain "$root\scratch"
+            $null = [IO.Directory]::CreateDirectory($signalDir)
+            Assert-G3NoReparseChain $signalDir
+        } else {
+            if ($Launch -cnotmatch '\A[0-9a-f]{32}\z') { throw 'ERR_G3_ROUTE_ATTRIBUTION' }
+            $route.apply = $Launch
+            $notAfter = $now + $G3RouteUacMs
+        }
+        $ops.Tick = { [ArxG3RouteClock]::GetTickCount64() }
+        $pins = New-G3LaunchPins $context $Action '' $nonce $notAfter $modules
+        $pins.route = $route
+        Start-G3Launch $ops $context $pins $evidenceDir
+        return
+    }
+
     $command = if ($Action -ceq 'Owner') {
         Resolve-G3OwnerCommand $context $ExpectedCommand
     } else {
@@ -288,9 +361,8 @@ try {
         if ($out.Count -ne 1 -or $out[0] -cne 'Absent') { throw 'ERR_G3_TEST_EXIT_UNCONFIRMED' }
         $resolved.Restore
     }
-    $nonce = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLowerInvariant()
     $pins = New-G3LaunchPins $context $Action $command $nonce ([Environment]::TickCount64 + 600000L) $modules
-    Start-G3Launch $ops $context $pins (Get-G3LaunchEvidenceDir $Attempt)
+    Start-G3Launch $ops $context $pins $evidenceDir
 } catch {
     $code = [regex]::Match($_.Exception.Message,'\bERR_[A-Z0-9_]+\b')
     if ($code.Success) { throw $code.Value }

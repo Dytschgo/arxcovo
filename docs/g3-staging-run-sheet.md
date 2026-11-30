@@ -155,6 +155,16 @@ available if recovery cannot prove the original Owner has exited.
 .\scripts\g3-stage\g3-launch.ps1 -Action Restore -Attempt $attempt -LayoutSha256 $layoutSha256
 ```
 
+### Conditional Windows route drift
+
+Use the [click-only Windows route lease](dev-host-setup.md#conditional-windows-route-drift-uac)
+during the controlled open-mode capture. Pin the plan, request and exact
+timing record at Medium. After the observer signals success, wait for
+Windows to expire the route and the Apply process to report
+`G3_ROUTE_RESTORED` and a successful `G3_LAUNCH_EXIT` before publishing
+the signed capture. An aborted, expired capture or lost Apply console
+requires a fresh capture window.
+
 ## Before PR 4: open qualification and VM creation
 
 Open egress, route drift, host-port fixture delivery and VM creation are
