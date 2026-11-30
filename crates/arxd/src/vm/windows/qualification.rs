@@ -40,7 +40,7 @@ pub(crate) use recipe::{
 };
 mod schema;
 mod sink;
-pub(crate) use sink::rename_within;
+pub(crate) use sink::{create_staging, discard_staging, open_exclusive, rename_within};
 mod static_compose;
 pub(crate) use static_compose::{PreparedStaticDossier, StaticDossier};
 mod test;

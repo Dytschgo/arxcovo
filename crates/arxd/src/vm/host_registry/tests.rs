@@ -1,4 +1,4 @@
-use super::store::{MANIFEST_MEDIA, StoreRefusal, repository_name};
+use super::store::{Limits, MANIFEST_MEDIA, StoreRefusal, repository_name};
 use super::*;
 use std::{
     fs,
@@ -97,6 +97,41 @@ fn tree(root: &Path) -> Vec<(String, Vec<u8>)> {
     files
 }
 
+/// Enrolls `source` under `repository`: through the real import on the
+/// Windows VM host, and elsewhere by writing the same store tree.
+fn stage(store: &Path, source: &Layout, repository: &str) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    import_layout(store, source.dir.path(), repository, source.manifest).unwrap();
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let blobs = store.join("blobs/sha256");
+        fs::create_dir_all(&blobs).unwrap();
+        for (digest, bytes) in [
+            (source.manifest, &source.manifest_bytes),
+            (source.config.0, &source.config.1),
+            (source.layer.0, &source.layer.1),
+        ] {
+            fs::write(blobs.join(digest.hex()), bytes).unwrap();
+        }
+        let images = store.join("repositories").join(repository);
+        fs::create_dir_all(&images).unwrap();
+        fs::write(images.join(source.manifest.hex()), b"").unwrap();
+    }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+#[test]
+fn import_writes_only_on_the_windows_vm_host() {
+    let source = layout();
+    let store = tempfile::tempdir().unwrap();
+    assert_eq!(
+        import_layout(store.path(), source.dir.path(), "calm", source.manifest),
+        Err(StoreRefusal::Unsupported)
+    );
+    assert!(tree(store.path()).is_empty());
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
 fn import_by_digest_round_trips_through_the_held_store() {
     let source = layout();
@@ -151,6 +186,7 @@ fn import_by_digest_round_trips_through_the_held_store() {
     );
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
 fn import_refuses_names_layouts_and_manifests_outside_the_contract() {
     let source = layout();
@@ -244,7 +280,7 @@ fn import_refuses_names_layouts_and_manifests_outside_the_contract() {
         import_layout(store.path(), tampered.dir.path(), "calm", tampered.manifest),
         Err(StoreRefusal::Digest)
     );
-    assert!(HeldImages::hold(store.path()).unwrap().images() == 0);
+    assert_eq!(HeldImages::hold(store.path()).unwrap().images(), 0);
     // A missing layout marker.
     let unmarked = layout();
     fs::remove_file(unmarked.dir.path().join("oci-layout")).unwrap();
@@ -254,8 +290,9 @@ fn import_refuses_names_layouts_and_manifests_outside_the_contract() {
     );
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
-fn import_never_replaces_a_store_file_and_hold_refuses_tampering() {
+fn import_never_replaces_a_store_file() {
     let source = layout();
     let store = tempfile::tempdir().unwrap();
     // A wrong file already published under a digest name stays untouched.
@@ -270,9 +307,19 @@ fn import_never_replaces_a_store_file_and_hold_refuses_tampering() {
         fs::read(blobs.join(source.layer.0.hex())).unwrap(),
         b"not the layer"
     );
+    // The refused import left no staging file behind.
+    assert!(
+        tree(store.path())
+            .iter()
+            .all(|(name, _)| !name.contains(".import-"))
+    );
+}
 
+#[test]
+fn hold_refuses_tampered_or_malformed_stores() {
+    let source = layout();
     let store = tempfile::tempdir().unwrap();
-    import_layout(store.path(), source.dir.path(), "calm", source.manifest).unwrap();
+    stage(store.path(), &source, "calm");
     let layer = store.path().join("blobs/sha256").join(source.layer.0.hex());
     let mut bytes = fs::read(&layer).unwrap();
     bytes[0] ^= 1;
@@ -288,7 +335,7 @@ fn import_never_replaces_a_store_file_and_hold_refuses_tampering() {
     );
     // A marker that is not an empty file named by a digest.
     let store = tempfile::tempdir().unwrap();
-    import_layout(store.path(), source.dir.path(), "calm", source.manifest).unwrap();
+    stage(store.path(), &source, "calm");
     fs::write(store.path().join("repositories/calm/nonsense"), b"").unwrap();
     assert_eq!(
         HeldImages::hold(store.path()).err(),
@@ -348,13 +395,7 @@ fn free_port() -> u16 {
 
 fn held(source: &Layout) -> (tempfile::TempDir, HeldImages) {
     let store = tempfile::tempdir().unwrap();
-    import_layout(
-        store.path(),
-        source.dir.path(),
-        "calm-life",
-        source.manifest,
-    )
-    .unwrap();
+    stage(store.path(), source, "calm-life");
     let images = HeldImages::hold(store.path()).unwrap();
     (store, images)
 }
@@ -477,13 +518,7 @@ async fn endpoint_serves_exactly_a_pull_by_digest() {
 async fn endpoint_refuses_every_push_and_write() {
     let source = layout();
     let store = tempfile::tempdir().unwrap();
-    import_layout(
-        store.path(),
-        source.dir.path(),
-        "calm-life",
-        source.manifest,
-    )
-    .unwrap();
+    stage(store.path(), &source, "calm-life");
     let before = tree(store.path());
     let table = Arc::new(Table {
         port: free_port(),
@@ -561,6 +596,7 @@ fn endpoint_bounds_heads_and_connections() {
     let fixture = scripted(&source, Duration::from_secs(60));
     let registry = &fixture.registry;
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, registry.port()));
+    let host = format!("Host: 127.0.0.1:{}\r\n", registry.port());
     let exchange = |request: &[u8]| {
         let mut stream = TcpStream::connect(address).unwrap();
         stream
@@ -571,15 +607,16 @@ fn endpoint_bounds_heads_and_connections() {
         let _ = stream.read_to_end(&mut response);
         String::from_utf8_lossy(&response).into_owned()
     };
-    let ok = exchange(b"GET /v2/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let get = format!("GET /v2/ HTTP/1.1\r\n{host}Connection: close\r\n\r\n");
+    let ok = exchange(get.as_bytes());
     assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
     let oversize = format!(
-        "GET /v2/ HTTP/1.1\r\nHost: x\r\nX-Pad: {}\r\nConnection: close\r\n\r\n",
+        "GET /v2/ HTTP/1.1\r\n{host}X-Pad: {}\r\nConnection: close\r\n\r\n",
         "a".repeat(http::MAX_HEAD + 1)
     );
     let refused = exchange(oversize.as_bytes());
     assert!(!refused.starts_with("HTTP/1.1 200"), "{refused}");
-    let many = (0..40).fold(String::from("GET /v2/ HTTP/1.1\r\n"), |mut head, i| {
+    let many = (0..40).fold(format!("GET /v2/ HTTP/1.1\r\n{host}"), |mut head, i| {
         head.push_str(&format!("X-{i}: 1\r\n"));
         head
     }) + "Connection: close\r\n\r\n";
@@ -595,13 +632,13 @@ fn endpoint_bounds_heads_and_connections() {
     extra
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let _ = extra.write_all(b"GET /v2/ HTTP/1.1\r\nHost: x\r\n\r\n");
+    let _ = extra.write_all(get.as_bytes());
     let mut byte = [0; 1];
     assert!(matches!(extra.read(&mut byte), Ok(0) | Err(_)));
     drop(idle);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let again = exchange(b"GET /v2/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let again = exchange(get.as_bytes());
         if again.starts_with("HTTP/1.1 200") {
             break;
         }
@@ -693,13 +730,13 @@ fn registry_check_fails_closed_and_loss_is_permanent() {
     // A foreign listener appearing mid-life: the watchdog marks the
     // registry lost and closes the listener, and it never recovers.
     table.set(Mode::Wildcard);
-    wait_lost(&registry);
+    wait_lost(registry);
     table.set(Mode::Own);
     assert_eq!(registry.verify(port), Err(EgressRefusal::HostPortLost));
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let served = TcpStream::connect_timeout(&address, Duration::from_secs(3)).and_then(|mut s| {
         s.set_read_timeout(Some(Duration::from_secs(3)))?;
-        s.write_all(b"GET /v2/ HTTP/1.1\r\nHost: x\r\n\r\n")?;
+        s.write_all(format!("GET /v2/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())?;
         let mut byte = [0; 1];
         s.read(&mut byte)
     });
@@ -831,4 +868,330 @@ async fn registry_loss_retires_the_boot_origin() {
     assert!(!unrelated.is_retired());
     route.cancel();
     assert!(unrelated.is_retired());
+}
+
+/// One raw HTTP/1.1 exchange with the registry on `port`.
+fn raw(port: u16, request: &str) -> String {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let _ = stream.write_all(request.as_bytes());
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+/// Review finding 4: the endpoint answers only `10.0.2.2:<port>`, which a
+/// guest's Docker sends through slirp, and `127.0.0.1:<port>`. DNS
+/// rebinding names, other spellings, a missing or duplicate Host and an
+/// absolute-form target are refused without content.
+#[test]
+fn endpoint_answers_only_its_literal_authorities() {
+    let source = layout();
+    let fixture = scripted(&source, Duration::from_secs(60));
+    let port = fixture.registry.port();
+    let manifest = format!("/v2/calm-life/manifests/{}", source.manifest);
+    let request = |target: &str, hosts: &[String]| {
+        let mut head = format!("GET {target} HTTP/1.1\r\n");
+        for host in hosts {
+            head.push_str(&format!("Host: {host}\r\n"));
+        }
+        head + "Connection: close\r\n\r\n"
+    };
+    for host in [format!("10.0.2.2:{port}"), format!("127.0.0.1:{port}")] {
+        let response = raw(port, &request(&manifest, std::slice::from_ref(&host)));
+        assert!(response.starts_with("HTTP/1.1 200"), "{host}: {response}");
+    }
+    let refused = |response: String, label: &str| {
+        assert!(response.starts_with("HTTP/1.1 4"), "{label}: {response}");
+        assert!(!response.contains("schemaVersion"), "{label}: {response}");
+    };
+    let other = port.wrapping_add(1);
+    for hosts in [
+        vec![],
+        vec![format!("localhost:{port}")],
+        vec![format!("rebind.example.test:{port}")],
+        vec![format!("127.0.0.1.nip.io:{port}")],
+        vec!["127.0.0.1".to_owned()],
+        vec!["10.0.2.2".to_owned()],
+        vec![format!("127.0.0.1:{other}")],
+        vec![format!("127.000.0.1:{port}")],
+        vec![format!("10.0.2.2:0{port}")],
+        vec![format!("[::1]:{port}")],
+        vec![format!("10.0.2.2:{port}"), format!("10.0.2.2:{port}")],
+        vec![
+            format!("127.0.0.1:{port}"),
+            format!("rebind.example.test:{port}"),
+        ],
+    ] {
+        refused(
+            raw(port, &request(&manifest, &hosts)),
+            &format!("{hosts:?}"),
+        );
+    }
+    for target in [
+        format!("http://rebind.example.test:{port}{manifest}"),
+        format!("http://10.0.2.2:{port}{manifest}"),
+    ] {
+        refused(
+            raw(port, &request(&target, &[format!("10.0.2.2:{port}")])),
+            &target,
+        );
+    }
+    let without_host = raw(port, &format!("GET {manifest} HTTP/1.0\r\n\r\n"));
+    assert!(!without_host.contains(" 200 "), "{without_host}");
+    drop(fixture);
+}
+
+/// Review finding 1: a lost registry never releases its port while a boot
+/// may still reach it. The socket stays bound in a refusing state after the
+/// serving loop fails, and after the registry itself ends, until the last
+/// boot lease is released.
+#[test]
+fn lost_registry_keeps_its_port_bound_until_every_lease_ends() {
+    let source = layout();
+    let fixture = scripted(&source, Duration::from_millis(50));
+    let port = fixture.registry.port();
+    let lease = fixture.registry.lease(port).unwrap();
+    assert_eq!(
+        fixture.registry.lease(port.wrapping_add(1)).err(),
+        Some(EgressRefusal::HostPortMismatch)
+    );
+    let rebind = || std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+    assert!(rebind().is_err());
+    // The serving loop fails: the watchdog sees another listener.
+    fixture.table.set(Mode::Foreign);
+    wait_lost(&fixture.registry);
+    assert_eq!(
+        fixture.registry.lease(port).err(),
+        Some(EgressRefusal::HostPortLost)
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(rebind().is_err(), "a lost registry released its port");
+    // The registry ends while the boot still holds its lease.
+    drop(fixture);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(rebind().is_err(), "the port outlived no lease");
+    // Only the last lease releases the port.
+    drop(lease);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while rebind().is_err() {
+        assert!(std::time::Instant::now() < deadline, "port never released");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Without leases, the registry's own end releases the port.
+    let fixture = scripted(&source, Duration::from_secs(60));
+    let port = fixture.registry.port();
+    drop(fixture);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
+        assert!(std::time::Instant::now() < deadline, "port never released");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Review finding 3: the hold enforces the same limits import checks.
+#[test]
+fn hold_enforces_the_shared_store_limits() {
+    let source = layout();
+    let store = tempfile::tempdir().unwrap();
+    stage(store.path(), &source, "calm");
+    let total = (source.manifest_bytes.len() + source.config.1.len() + source.layer.1.len()) as u64;
+    let exact = Limits {
+        repositories: 1,
+        images: 1,
+        held_bytes: total,
+        ..Limits::STORE
+    };
+    assert_eq!(
+        HeldImages::hold_with(store.path(), exact).unwrap().images(),
+        1
+    );
+    for tight in [
+        Limits {
+            held_bytes: total - 1,
+            ..exact
+        },
+        Limits { images: 0, ..exact },
+        Limits {
+            repositories: 0,
+            ..exact
+        },
+    ] {
+        assert_eq!(
+            HeldImages::hold_with(store.path(), tight).err(),
+            Some(StoreRefusal::Bounds)
+        );
+    }
+}
+
+/// Creates an NTFS junction, which needs no privilege.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn junction(link: &Path, target: &Path) {
+    let output = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// Review finding 2: import never writes through a junction, whether it is
+/// a store directory, a repository directory or an ancestor of the store.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn import_never_writes_through_a_link_or_junction() {
+    let source = layout();
+    let outside = tempfile::tempdir().unwrap();
+    let untouched = |label: &str| {
+        assert!(tree(outside.path()).is_empty(), "{label} wrote outside");
+    };
+    let store = tempfile::tempdir().unwrap();
+    junction(&store.path().join("blobs"), outside.path());
+    assert_eq!(
+        import_layout(store.path(), source.dir.path(), "calm", source.manifest),
+        Err(StoreRefusal::Custody)
+    );
+    untouched("blobs junction");
+
+    let store = tempfile::tempdir().unwrap();
+    fs::create_dir(store.path().join("repositories")).unwrap();
+    junction(&store.path().join("repositories/calm"), outside.path());
+    assert_eq!(
+        import_layout(store.path(), source.dir.path(), "calm", source.manifest),
+        Err(StoreRefusal::Custody)
+    );
+    untouched("repository junction");
+
+    let base = tempfile::tempdir().unwrap();
+    junction(&base.path().join("via"), outside.path());
+    let through = base.path().join("via");
+    assert_eq!(
+        import_layout(&through, source.dir.path(), "calm", source.manifest),
+        Err(StoreRefusal::Custody)
+    );
+    untouched("ancestor junction");
+    assert!(tree(&through).is_empty());
+}
+
+/// Review finding 3: import refuses, before writing anything, an image that
+/// would exceed the enrolled counts, the startup hashing budget or the
+/// store's capacity, so a successful import never makes the store
+/// unholdable. Imports are serialized by the store's lock.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn import_checks_the_shared_limits_before_writing() {
+    use super::import::import_layout as import_with;
+    let first = layout();
+    // Same config and layer, a distinct manifest.
+    let second = layout_with(|mut manifest| {
+        manifest["annotations"] = serde_json::json!({"revision": "2"});
+        manifest
+    });
+    let store = tempfile::tempdir().unwrap();
+    let total = (first.manifest_bytes.len() + first.config.1.len() + first.layer.1.len()) as u64;
+    let added = second.manifest_bytes.len() as u64;
+    let limits = Limits {
+        repositories: 1,
+        images: 1,
+        held_bytes: total,
+        store_bytes: total,
+        store_files: 4,
+    };
+    import_with(
+        store.path(),
+        first.dir.path(),
+        "calm",
+        first.manifest,
+        limits,
+    )
+    .unwrap();
+    assert_eq!(
+        HeldImages::hold_with(store.path(), limits)
+            .unwrap()
+            .images(),
+        1
+    );
+    let before = tree(store.path());
+    let roomy = Limits {
+        repositories: 4,
+        images: 4,
+        held_bytes: total + added,
+        store_bytes: total + added,
+        store_files: 5,
+    };
+    for (label, repository, image, tight) in [
+        ("repositories", "other", &first, limits),
+        ("images", "calm", &second, Limits { images: 1, ..roomy }),
+        (
+            "startup budget",
+            "calm",
+            &second,
+            Limits {
+                held_bytes: total + added - 1,
+                ..roomy
+            },
+        ),
+        (
+            "store bytes",
+            "calm",
+            &second,
+            Limits {
+                store_bytes: total + added - 1,
+                ..roomy
+            },
+        ),
+        (
+            "store files",
+            "calm",
+            &second,
+            Limits {
+                store_files: 4,
+                ..roomy
+            },
+        ),
+    ] {
+        assert_eq!(
+            import_with(
+                store.path(),
+                image.dir.path(),
+                repository,
+                image.manifest,
+                tight
+            ),
+            Err(StoreRefusal::Bounds),
+            "{label}"
+        );
+        assert_eq!(tree(store.path()), before, "{label} wrote");
+    }
+    // A concurrent import is refused while another holds the lock.
+    let root = crate::vm::public_egress::custody::directory(store.path()).unwrap();
+    let lock = crate::vm::windows::qualification::open_exclusive(&root, "import.lock").unwrap();
+    assert_eq!(
+        import_with(
+            store.path(),
+            second.dir.path(),
+            "calm",
+            second.manifest,
+            roomy
+        ),
+        Err(StoreRefusal::Busy)
+    );
+    drop((lock, root));
+    assert_eq!(tree(store.path()), before);
+    // Within its limits the import succeeds, and the store still holds.
+    import_with(
+        store.path(),
+        second.dir.path(),
+        "calm",
+        second.manifest,
+        roomy,
+    )
+    .unwrap();
+    assert_eq!(
+        HeldImages::hold_with(store.path(), roomy).unwrap().images(),
+        2
+    );
 }

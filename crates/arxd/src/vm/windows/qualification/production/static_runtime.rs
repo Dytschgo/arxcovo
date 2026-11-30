@@ -950,6 +950,9 @@ pub(crate) struct StaticBoot<'a> {
     qmp: PipeQmp,
     port: u16,
     pid: u32,
+    /// Declared last, so it is released only after the core and its Job:
+    /// the host registry port outlives the guest that may reach it.
+    _registry: Option<crate::vm::host_registry::RegistryLease>,
 }
 
 impl StaticBoot<'_> {
@@ -1076,9 +1079,14 @@ impl StaticMachine<'_> {
         let port = lease.port();
         let compose = recipe == StaticRecipe::Compose;
         // The VM's own bound egress (ADR 0087), never a dossier-wide mode.
-        let policy_file = match egress {
-            BoundEgress::Policy(mode) if compose => Some(self.dossier.policy_for(mode)?),
-            BoundEgress::Restricted if !compose => None,
+        let (policy_file, registry) = match egress {
+            BoundEgress::Policy(mode) if compose => (
+                Some(self.dossier.policy_for(mode)?),
+                // Taken before launch and declared before the core, so every
+                // exit drops the core and its Job first (ADR 0087 PR 4a).
+                self.dossier.registry_lease(mode)?,
+            ),
+            BoundEgress::Restricted if !compose => (None, None),
             BoundEgress::Policy(_) | BoundEgress::Restricted => return Err(QUALIFICATION),
         };
         let loader = self.loader(compose, deadline)?;
@@ -1199,6 +1207,7 @@ impl StaticMachine<'_> {
                 qmp,
                 pid,
                 port,
+                _registry: registry,
             },
             pipe,
             origin,

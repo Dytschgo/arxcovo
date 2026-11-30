@@ -1418,7 +1418,7 @@ pub(super) mod custody {
         Ok(options.open(path)?)
     }
 
-    pub(super) fn directory(path: &Path) -> Result<fs::File> {
+    pub(in crate::vm) fn directory(path: &Path) -> Result<fs::File> {
         let mut options = fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]

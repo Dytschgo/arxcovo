@@ -16,12 +16,26 @@
 //! while the serving loop is alive and the host's TCP listener tables show
 //! exactly one listener on the port, `127.0.0.1:<port>`, owned by this
 //! process. A watchdog reruns that check while serving. Any failure marks
-//! the registry lost for good, closes the listener and cancels [`lost`],
-//! which retires every VM boot that relies on the port.
+//! the registry lost for good and cancels [`lost`], which retires every VM
+//! boot that relies on the port.
+//!
+//! **Port release order.** Losing the registry never releases the port
+//! while a guest may still reach it. Each host-port boot takes a
+//! [`RegistryLease`] before QEMU launches and holds it until after its
+//! checked stop has closed the boot's kill-on-close Job. A lease is a
+//! duplicate handle of the exclusive socket, so the socket stays bound
+//! while any lease or the registry lives. After a loss the serving thread
+//! keeps the socket in a refusing state: it accepts and closes every
+//! connection without reading. The port is released only when the registry
+//! and every lease are gone. An abrupt end of the arxd process itself closes
+//! the socket and the boots' Job handles in the same process rundown; that
+//! ordering is **unverified on real hardware**.
 //!
 //! [`lost`]: HostRegistry::lost
 
 mod http;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod import;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
@@ -127,7 +141,7 @@ impl ListenerTable for NativeListeners {
         let mut last = None;
         for _ in 0..4 {
             match crate::win32::tcp_listener_table(2, 6)
-                .and_then(|ipv4| Ok((ipv4, crate::win32::tcp_listener_table(23, 14)?)))
+                .and_then(|ipv4| crate::win32::tcp_listener_table(23, 14).map(|ipv6| (ipv4, ipv6)))
             {
                 Ok((ipv4, ipv6)) => return Ok(table_rows(&ipv4, &ipv6)),
                 Err(error) => last = Some(error),
@@ -195,6 +209,7 @@ pub(crate) fn exclusive_owner(
 /// thread for as long as this value lives.
 pub(crate) struct HostRegistry {
     port: u16,
+    held: Arc<HeldPort>,
     lost: Shutdown,
     stop: Shutdown,
     table: Arc<dyn ListenerTable>,
@@ -232,18 +247,35 @@ impl HostRegistry {
             .name("arx-host-registry".into())
             .spawn(move || serving.run(port, &bound_tx))
             .map_err(|_| EgressRefusal::HostPortUnheld)?;
-        let mut registry = Self {
+        let bound = bound_rx.recv().map_err(|_| EgressRefusal::HostPortUnheld);
+        let (port, held) = match bound.and_then(|bound| bound) {
+            Ok(bound) => bound,
+            Err(refusal) => {
+                stop.cancel();
+                let _ = thread.join();
+                return Err(refusal);
+            }
+        };
+        let registry = Self {
             port,
+            held,
             lost,
             stop,
             table,
             thread: Some(thread),
         };
-        registry.port = bound_rx
-            .recv()
-            .map_err(|_| EgressRefusal::HostPortUnheld)??;
-        registry.verify(registry.port)?;
+        registry.verify(port)?;
         Ok(registry)
+    }
+
+    /// A lease for one host-port boot about to launch against `port`. It is
+    /// refused unless the ownership check passes now. Hold it until after
+    /// the boot's checked stop has closed its Job.
+    pub(crate) fn lease(&self, port: u16) -> Result<RegistryLease, EgressRefusal> {
+        self.verify(port)?;
+        Ok(RegistryLease {
+            _held: self.held.clone(),
+        })
     }
 
     /// The bound loopback port.
@@ -288,6 +320,18 @@ impl Drop for HostRegistry {
     }
 }
 
+/// A duplicate handle of the registry's exclusive socket. The socket stays
+/// bound while any handle lives.
+struct HeldPort {
+    _socket: std::net::TcpListener,
+}
+
+/// Keeps the registry's exclusive socket bound, so the port cannot be
+/// rebound while the boot holding this lease may reach it.
+pub(crate) struct RegistryLease {
+    _held: Arc<HeldPort>,
+}
+
 struct Serving {
     images: Arc<HeldImages>,
     table: Arc<dyn ListenerTable>,
@@ -296,7 +340,7 @@ struct Serving {
     watch: Duration,
 }
 
-type Bound = std::sync::mpsc::SyncSender<Result<u16, EgressRefusal>>;
+type Bound = std::sync::mpsc::SyncSender<Result<(u16, Arc<HeldPort>), EgressRefusal>>;
 
 impl Serving {
     fn run(self, port: u16, bound: &Bound) {
@@ -311,7 +355,7 @@ impl Serving {
                 let _ = bound.send(Err(EgressRefusal::HostPortUnheld));
             }
         }
-        // Whatever ended the loop, the listener is closed now.
+        // Whatever ended the loop, the registry no longer serves.
         lost.cancel();
     }
 
@@ -323,13 +367,17 @@ impl Serving {
                 return;
             }
         };
-        let Ok(local) = listener.local_addr() else {
+        let held = listener
+            .local_addr()
+            .and_then(|local| held_port(&listener).map(|held| (local, held)));
+        let Ok((local, held)) = held else {
             let _ = bound.send(Err(EgressRefusal::HostPortUnheld));
             return;
         };
-        if bound.send(Ok(local.port())).is_err() {
+        if bound.send(Ok((local.port(), held))).is_err() {
             return;
         }
+        let authorities = Arc::new(http::Authorities::new(local.port()));
         let mut watch = tokio::time::interval(self.watch);
         watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut unreadable = 0;
@@ -356,7 +404,11 @@ impl Serving {
                 accepted = listener.accept() => match accepted {
                     Ok((stream, peer)) => {
                         if peer.ip().is_loopback() && tasks.len() < http::CONNECTIONS {
-                            tasks.spawn(http::connection(stream, self.images.clone()));
+                            tasks.spawn(http::connection(
+                                stream,
+                                self.images.clone(),
+                                authorities.clone(),
+                            ));
                         }
                     }
                     Err(error) if transient(&error) => {}
@@ -364,12 +416,40 @@ impl Serving {
                 },
             }
         }
-        // Mark the loss before the listener closes, so no check can pass
-        // against a closed socket.
+        // Mark the loss first, so no check or lease can pass, then end every
+        // open connection.
         self.lost.cancel();
-        drop(listener);
         tasks.shutdown().await;
+        // Refusing state: the socket stays bound and every connection is
+        // closed unread until the registry is dropped. Leases keep it bound
+        // beyond that.
+        loop {
+            tokio::select! {
+                biased;
+                () = self.stop.cancelled() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => drop(stream),
+                    Err(error) if transient(&error) => {}
+                    Err(_) => break,
+                },
+            }
+        }
     }
+}
+
+/// A duplicate handle of the bound listening socket.
+fn held_port(listener: &tokio::net::TcpListener) -> io::Result<Arc<HeldPort>> {
+    #[cfg(windows)]
+    let socket = {
+        use std::os::windows::io::AsSocket;
+        std::net::TcpListener::from(listener.as_socket().try_clone_to_owned()?)
+    };
+    #[cfg(unix)]
+    let socket = {
+        use std::os::fd::AsFd;
+        std::net::TcpListener::from(listener.as_fd().try_clone_to_owned()?)
+    };
+    Ok(Arc::new(HeldPort { _socket: socket }))
 }
 
 fn transient(error: &io::Error) -> bool {

@@ -7,6 +7,15 @@
 //! than `GET` and `HEAD` is refused with 405 before any body is read, and a
 //! request that carries a body or a query is refused with 400. Both close
 //! the connection. Nothing the endpoint does writes anywhere.
+//!
+//! The endpoint answers only to its own literal authorities, so DNS
+//! rebinding cannot turn a browser on this PC into a reader: the request
+//! must be origin-form with exactly one `Host` header equal to
+//! `10.0.2.2:<port>`, which a guest's Docker sends for the enrolled
+//! `10.0.2.2:<port>/<name>@sha256:…` reference through slirp, or
+//! `127.0.0.1:<port>` for a local client. Anything else, including a
+//! missing, duplicate, name-based, port-less or absolute-form authority, is
+//! refused with 421 and the connection closes.
 
 use super::store::{Digest, HeldBlob, HeldImages, MANIFEST_MEDIA, repository_name};
 use axum::body::{Body, Bytes};
@@ -42,23 +51,24 @@ pub(super) fn route(path: &str) -> Route<'_> {
     if path == "/v2/" {
         return Route::Base;
     }
-    let parsed = (|| {
-        let rest = path
-            .strip_prefix("/v2/")
-            .filter(|_| path.len() <= MAX_PATH)?;
-        let (name, rest) = rest.split_once('/')?;
-        let (kind, reference) = rest.split_once('/')?;
-        let digest = Digest::parse(reference)?;
-        if !repository_name(name) {
-            return None;
-        }
-        match kind {
-            "manifests" => Some(Route::Manifest(name, digest)),
-            "blobs" => Some(Route::Blob(name, digest)),
-            _ => None,
-        }
-    })();
-    parsed.unwrap_or(Route::NotFound)
+    digest_route(path).unwrap_or(Route::NotFound)
+}
+
+fn digest_route(path: &str) -> Option<Route<'_>> {
+    let rest = path
+        .strip_prefix("/v2/")
+        .filter(|_| path.len() <= MAX_PATH)?;
+    let (name, rest) = rest.split_once('/')?;
+    let (kind, reference) = rest.split_once('/')?;
+    let digest = Digest::parse(reference)?;
+    if !repository_name(name) {
+        return None;
+    }
+    match kind {
+        "manifests" => Some(Route::Manifest(name, digest)),
+        "blobs" => Some(Route::Blob(name, digest)),
+        _ => None,
+    }
 }
 
 fn has_body(headers: &HeaderMap) -> bool {
@@ -92,10 +102,10 @@ fn found(media: &'static str, length: u64, digest: Option<Digest>, body: Body) -
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(media));
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-    if let Some(digest) = digest {
-        if let Ok(value) = HeaderValue::from_str(&digest.to_string()) {
-            headers.insert("docker-content-digest", value);
-        }
+    if let Some(digest) = digest
+        && let Ok(value) = HeaderValue::from_str(&digest.to_string())
+    {
+        headers.insert("docker-content-digest", value);
     }
     response
 }
@@ -119,9 +129,42 @@ fn blob_body(blob: Arc<HeldBlob>) -> Body {
     Body::from_stream(chunks)
 }
 
+/// The literal authorities of the endpoint bound to `port`.
+pub(super) struct Authorities([String; 2]);
+
+impl Authorities {
+    pub(super) fn new(port: u16) -> Self {
+        Self([format!("10.0.2.2:{port}"), format!("127.0.0.1:{port}")])
+    }
+
+    /// Origin-form, and exactly one `Host` equal to one literal, byte for
+    /// byte.
+    fn admit<B>(&self, request: &Request<B>) -> bool {
+        let uri = request.uri();
+        let mut hosts = request.headers().get_all(header::HOST).iter();
+        let host = hosts.next();
+        uri.scheme().is_none()
+            && uri.authority().is_none()
+            && hosts.next().is_none()
+            && host.is_some_and(|host| {
+                self.0
+                    .iter()
+                    .any(|literal| host.as_bytes() == literal.as_bytes())
+            })
+    }
+}
+
 /// The one response of the read-only endpoint to `request`.
-pub(super) fn respond<B>(images: &HeldImages, request: &Request<B>) -> Response<Body> {
-    let mut response = respond_inner(images, request);
+pub(super) fn respond<B>(
+    images: &HeldImages,
+    authorities: &Authorities,
+    request: &Request<B>,
+) -> Response<Body> {
+    let mut response = if authorities.admit(request) {
+        respond_inner(images, request)
+    } else {
+        error(StatusCode::MISDIRECTED_REQUEST, "DENIED", true)
+    };
     response.headers_mut().insert(
         "docker-distribution-api-version",
         HeaderValue::from_static(API_VERSION),
@@ -163,7 +206,11 @@ fn respond_inner<B>(images: &HeldImages, request: &Request<B>) -> Response<Body>
 }
 
 /// Serves one accepted connection with bounded heads and lifetime.
-pub(super) async fn connection(stream: tokio::net::TcpStream, images: Arc<HeldImages>) {
+pub(super) async fn connection(
+    stream: tokio::net::TcpStream,
+    images: Arc<HeldImages>,
+    authorities: Arc<Authorities>,
+) {
     use hyper_util::rt::{TokioIo, TokioTimer};
     let mut http = hyper::server::conn::http1::Builder::new();
     http.timer(TokioTimer::new())
@@ -171,7 +218,7 @@ pub(super) async fn connection(stream: tokio::net::TcpStream, images: Arc<HeldIm
         .max_headers(MAX_HEADERS)
         .max_buf_size(MAX_HEAD);
     let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
-        let response = respond(&images, &request);
+        let response = respond(&images, &authorities, &request);
         async move { Ok::<_, Infallible>(response) }
     });
     let _ = tokio::time::timeout(

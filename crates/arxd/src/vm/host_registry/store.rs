@@ -8,9 +8,11 @@
 //! ```
 //!
 //! [`import_layout`] adds one image from an OCI image layout by manifest
-//! digest. It never replaces or removes a file, so an existing blob must
-//! already hold exactly its digest's bytes. There is no delete path: the
-//! store has backup-class custody and agents cannot delete it.
+//! digest. It never replaces or removes a published file, so an existing
+//! blob must already hold exactly its digest's bytes. There is no delete
+//! path: the store has backup-class custody and agents cannot delete it.
+//! Import and hold share one set of [`Limits`]; import checks them before it
+//! writes anything, so a successful import never makes the store unholdable.
 //!
 //! [`HeldImages::hold`] opens every enrolled manifest and every blob it names
 //! through a read-only handle that denies write and delete sharing, and
@@ -44,9 +46,32 @@ const MAX_BLOB: u64 = 4 << 30;
 const MAX_IMAGE: u64 = 16 << 30;
 const MAX_LAYERS: usize = 128;
 const MAX_INDEX_ENTRIES: usize = 64;
-const MAX_REPOSITORIES: usize = 16;
-const MAX_IMAGES: usize = 64;
 const MAX_NAME: usize = 64;
+
+/// The store's shared bounds. Import enforces them before it writes and the
+/// hold enforces the same ones, so an import never bricks the store.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    pub(crate) repositories: usize,
+    pub(crate) images: usize,
+    /// Unique manifest, config and layer bytes that every hold hashes at
+    /// startup: the startup work budget.
+    pub(crate) held_bytes: u64,
+    /// Every file under `blobs/sha256`, referenced or not, including the
+    /// staging files of interrupted imports.
+    pub(crate) store_bytes: u64,
+    pub(crate) store_files: usize,
+}
+
+impl Limits {
+    pub(crate) const STORE: Self = Self {
+        repositories: 16,
+        images: 64,
+        held_bytes: 32 << 30,
+        store_bytes: 64 << 30,
+        store_files: 4096,
+    };
+}
 
 /// A typed refusal of an import or a hold. Nothing partial is ever served.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,8 +86,16 @@ pub(crate) enum StoreRefusal {
     Manifest,
     /// A blob's bytes do not match its digest or descriptor size.
     Digest,
-    /// A size or count bound was exceeded.
+    /// A size, count, startup-work or store-capacity bound was exceeded.
     Bounds,
+    /// Another import holds the store's import lock.
+    Busy,
+    /// Import writes only on the Windows VM host.
+    #[cfg_attr(
+        all(windows, target_arch = "x86_64"),
+        allow(dead_code, reason = "constructed only off the Windows VM host")
+    )]
+    Unsupported,
     /// A path is a link or reparse point, not a regular file or directory,
     /// or the filesystem refused an operation.
     Custody,
@@ -75,7 +108,7 @@ impl From<io::Error> for StoreRefusal {
 }
 
 /// A `sha256` content digest.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Digest([u8; 32]);
 
 impl Digest {
@@ -84,7 +117,7 @@ impl Digest {
         Self::from_hex(text.strip_prefix("sha256:")?)
     }
 
-    fn from_hex(hex_text: &str) -> Option<Self> {
+    pub(super) fn from_hex(hex_text: &str) -> Option<Self> {
         let mut bytes = [0; 32];
         (hex_text.len() == 64
             && hex_text
@@ -155,7 +188,7 @@ struct Manifest {
 }
 
 /// The validated blob set of one image manifest: config first, then layers.
-fn manifest_blobs(bytes: &[u8]) -> Result<Vec<(Digest, u64)>, StoreRefusal> {
+pub(super) fn manifest_blobs(bytes: &[u8]) -> Result<Vec<(Digest, u64)>, StoreRefusal> {
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(|_| StoreRefusal::Manifest)?;
     if manifest.schema_version != 2
         || manifest
@@ -192,7 +225,7 @@ fn manifest_blobs(bytes: &[u8]) -> Result<Vec<(Digest, u64)>, StoreRefusal> {
 
 /// Opens a regular file without following links and refuses anything else.
 /// On Windows the handle denies write and delete sharing.
-fn held_file(path: &Path) -> Result<File, StoreRefusal> {
+pub(super) fn held_file(path: &Path) -> Result<File, StoreRefusal> {
     custody::check_leaf(path).map_err(|_| StoreRefusal::Custody)?;
     let file = custody::read_only(path).map_err(|_| StoreRefusal::Custody)?;
     let metadata = file.metadata()?;
@@ -211,7 +244,7 @@ fn held_file(path: &Path) -> Result<File, StoreRefusal> {
 
 /// A directory that exists as a real directory, never a link or reparse
 /// point.
-fn real_directory(path: &Path) -> Result<(), StoreRefusal> {
+pub(super) fn real_directory(path: &Path) -> Result<(), StoreRefusal> {
     let metadata = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {
@@ -224,19 +257,6 @@ fn real_directory(path: &Path) -> Result<(), StoreRefusal> {
         return Err(StoreRefusal::Custody);
     }
     Ok(())
-}
-
-/// Creates `parent/name` if absent; either way it must be a real directory.
-fn child_directory(parent: &Path, name: &str) -> Result<std::path::PathBuf, StoreRefusal> {
-    real_directory(parent)?;
-    let path = parent.join(name);
-    match fs::create_dir(&path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
-    real_directory(&path)?;
-    Ok(path)
 }
 
 /// Reads at most `limit` bytes of a held file and requires exactly `size`
@@ -256,7 +276,7 @@ fn read_bounded(path: &Path, limit: u64, size: Option<u64>) -> Result<Vec<u8>, S
 
 /// Streams exactly `size` bytes of `source` into `sink` and checks their
 /// digest. A longer or shorter source is refused.
-fn copy_verified(
+pub(super) fn copy_verified(
     mut source: impl Read,
     mut sink: impl Write,
     digest: Digest,
@@ -293,46 +313,6 @@ fn verify_existing(path: &Path, digest: Digest, size: u64) -> Result<File, Store
     Ok(file)
 }
 
-/// Adds one blob to the store without ever replacing a file: the verified
-/// bytes go to a new hidden temporary file, which is hard-linked to its
-/// digest name (refused if that name already exists) and then removed.
-fn put_blob(
-    blobs: &Path,
-    digest: Digest,
-    size: u64,
-    source: impl Read,
-) -> Result<(), StoreRefusal> {
-    let target = blobs.join(digest.hex());
-    match fs::symlink_metadata(&target) {
-        Ok(_) => return verify_existing(&target, digest, size).map(drop),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let mut nonce = [0_u8; 16];
-    getrandom::fill(&mut nonce).map_err(|_| StoreRefusal::Custody)?;
-    let temporary = blobs.join(format!(".import-{}", hex::encode(nonce)));
-    let written = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        copy_verified(source, &mut file, digest, size)?;
-        file.sync_all()?;
-        drop(file);
-        match fs::hard_link(&temporary, &target) {
-            Ok(()) => Ok(()),
-            // A concurrent import published the same name first.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                verify_existing(&target, digest, size).map(drop)
-            }
-            Err(error) => Err(error.into()),
-        }
-    })();
-    let _ = fs::remove_file(&temporary);
-    written?;
-    verify_existing(&target, digest, size).map(drop)
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LayoutMarker {
@@ -355,99 +335,204 @@ pub(crate) struct ImportedImage {
     pub(crate) bytes: u64,
 }
 
+/// One image read from an OCI image layout and validated, before anything
+/// is written.
+pub(super) struct SourceImage {
+    /// The layout's `blobs/sha256` directory.
+    pub(super) blobs: std::path::PathBuf,
+    pub(super) manifest: Digest,
+    pub(super) manifest_bytes: Vec<u8>,
+    /// Config first, then layers.
+    pub(super) contents: Vec<(Digest, u64)>,
+}
+
+impl SourceImage {
+    /// The layout's `index.json` must list `manifest` as an OCI image
+    /// manifest, and the manifest must pass [`manifest_blobs`].
+    pub(super) fn read(layout: &Path, manifest: Digest) -> Result<Self, StoreRefusal> {
+        real_directory(layout)?;
+        let marker: LayoutMarker = serde_json::from_slice(&read_bounded(
+            &layout.join("oci-layout"),
+            MAX_LAYOUT_FILE,
+            None,
+        )?)
+        .map_err(|_| StoreRefusal::Layout)?;
+        let index: LayoutIndex = serde_json::from_slice(&read_bounded(
+            &layout.join("index.json"),
+            MAX_LAYOUT_FILE,
+            None,
+        )?)
+        .map_err(|_| StoreRefusal::Layout)?;
+        if marker.image_layout_version != "1.0.0"
+            || index.schema_version != 2
+            || index.manifests.len() > MAX_INDEX_ENTRIES
+        {
+            return Err(StoreRefusal::Layout);
+        }
+        let listed = index
+            .manifests
+            .iter()
+            .find(|descriptor| Digest::parse(&descriptor.digest) == Some(manifest))
+            .ok_or(StoreRefusal::Layout)?;
+        if listed.media_type != MANIFEST_MEDIA || listed.urls.is_some() {
+            return Err(StoreRefusal::Layout);
+        }
+        if listed.size == 0 || listed.size > MAX_MANIFEST {
+            return Err(StoreRefusal::Bounds);
+        }
+        let blobs = layout.join("blobs").join("sha256");
+        real_directory(&layout.join("blobs"))?;
+        real_directory(&blobs)?;
+        let manifest_bytes =
+            read_bounded(&blobs.join(manifest.hex()), MAX_MANIFEST, Some(listed.size))?;
+        if Digest::of(&manifest_bytes) != manifest {
+            return Err(StoreRefusal::Digest);
+        }
+        let contents = manifest_blobs(&manifest_bytes)?;
+        Ok(Self {
+            blobs,
+            manifest,
+            manifest_bytes,
+            contents,
+        })
+    }
+
+    /// Every blob this image adds: its contents, then the manifest.
+    pub(super) fn all_blobs(&self) -> impl Iterator<Item = (Digest, u64)> + '_ {
+        self.contents.iter().copied().chain(std::iter::once((
+            self.manifest,
+            self.manifest_bytes.len() as u64,
+        )))
+    }
+}
+
+/// One imported image.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ImportedImage {
+    pub(crate) repository: String,
+    pub(crate) manifest: Digest,
+    /// Manifest, config and layer bytes.
+    pub(crate) bytes: u64,
+}
+
 /// Imports one image from the OCI image layout at `layout` into the content
-/// store at `store` by manifest digest. The layout's `index.json` must list
-/// `manifest` as an OCI image manifest. Every blob is verified while it is
-/// copied. Existing store files are verified, never replaced. The manifest
-/// blob and then the repository marker are written last, so a failed import
-/// leaves no enrolled image.
+/// store at `store` by manifest digest, within [`Limits::STORE`]. Every
+/// write goes through held, non-reparse directory handles from the drive
+/// root down (`host_registry::import`). Other platforms refuse with
+/// [`StoreRefusal::Unsupported`].
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn import_layout(
     store: &Path,
     layout: &Path,
     repository: &str,
     manifest: Digest,
 ) -> Result<ImportedImage, StoreRefusal> {
-    if !repository_name(repository) {
-        return Err(StoreRefusal::Repository);
-    }
-    real_directory(store)?;
-    real_directory(layout)?;
-    let marker: LayoutMarker = serde_json::from_slice(&read_bounded(
-        &layout.join("oci-layout"),
-        MAX_LAYOUT_FILE,
-        None,
-    )?)
-    .map_err(|_| StoreRefusal::Layout)?;
-    let index: LayoutIndex = serde_json::from_slice(&read_bounded(
-        &layout.join("index.json"),
-        MAX_LAYOUT_FILE,
-        None,
-    )?)
-    .map_err(|_| StoreRefusal::Layout)?;
-    if marker.image_layout_version != "1.0.0"
-        || index.schema_version != 2
-        || index.manifests.len() > MAX_INDEX_ENTRIES
-    {
-        return Err(StoreRefusal::Layout);
-    }
-    let listed = index
-        .manifests
-        .iter()
-        .find(|descriptor| Digest::parse(&descriptor.digest) == Some(manifest))
-        .ok_or(StoreRefusal::Layout)?;
-    if listed.media_type != MANIFEST_MEDIA || listed.urls.is_some() {
-        return Err(StoreRefusal::Layout);
-    }
-    if listed.size == 0 || listed.size > MAX_MANIFEST {
-        return Err(StoreRefusal::Bounds);
-    }
-    let source = layout.join("blobs").join("sha256");
-    real_directory(&layout.join("blobs"))?;
-    real_directory(&source)?;
-    let manifest_bytes = read_bounded(
-        &source.join(manifest.hex()),
-        MAX_MANIFEST,
-        Some(listed.size),
-    )?;
-    if Digest::of(&manifest_bytes) != manifest {
-        return Err(StoreRefusal::Digest);
-    }
-    let blobs = manifest_blobs(&manifest_bytes)?;
-    let target = child_directory(&child_directory(store, "blobs")?, "sha256")?;
-    let mut bytes = manifest_bytes.len() as u64;
-    for (digest, size) in &blobs {
-        let file = held_file(&source.join(digest.hex()))?;
-        if file.metadata()?.len() != *size {
-            return Err(StoreRefusal::Digest);
+    super::import::import_layout(store, layout, repository, manifest, Limits::STORE)
+}
+
+/// Import writes only on the Windows VM host.
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub(crate) fn import_layout(
+    _store: &Path,
+    _layout: &Path,
+    _repository: &str,
+    _manifest: Digest,
+) -> Result<ImportedImage, StoreRefusal> {
+    Err(StoreRefusal::Unsupported)
+}
+
+/// The enrolled images of a store as the hold sees them: every marker and
+/// manifest is read and verified, and config and layer blobs are sized but
+/// not hashed.
+#[derive(Clone, Default)]
+pub(super) struct Plan {
+    repositories: std::collections::BTreeSet<String>,
+    images: std::collections::BTreeSet<(String, Digest)>,
+    referenced: HashMap<Digest, u64>,
+}
+
+impl Plan {
+    /// Reads the enrolled images of `store` within `limits`.
+    pub(super) fn read(store: &Path, limits: Limits) -> Result<Self, StoreRefusal> {
+        real_directory(store)?;
+        let mut plan = Self::default();
+        let repositories = store.join("repositories");
+        match fs::symlink_metadata(&repositories) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(plan),
+            _ => real_directory(&repositories)?,
         }
-        put_blob(&target, *digest, *size, file)?;
-        bytes += size;
+        let blobs = store.join("blobs").join("sha256");
+        real_directory(&store.join("blobs"))?;
+        real_directory(&blobs)?;
+        for repository in bounded_entries(&repositories, limits.repositories)? {
+            if !repository_name(&repository) {
+                return Err(StoreRefusal::Repository);
+            }
+            let directory = repositories.join(&repository);
+            real_directory(&directory)?;
+            for name in bounded_entries(&directory, limits.images)? {
+                let manifest = Digest::from_hex(&name).ok_or(StoreRefusal::Custody)?;
+                if held_file(&directory.join(&name))?.metadata()?.len() != 0 {
+                    return Err(StoreRefusal::Custody);
+                }
+                let bytes = read_bounded(&blobs.join(manifest.hex()), MAX_MANIFEST, None)?;
+                if Digest::of(&bytes) != manifest {
+                    return Err(StoreRefusal::Digest);
+                }
+                plan.refer(manifest, bytes.len() as u64)?;
+                for (digest, size) in manifest_blobs(&bytes)? {
+                    if held_file(&blobs.join(digest.hex()))?.metadata()?.len() != size {
+                        return Err(StoreRefusal::Digest);
+                    }
+                    plan.refer(digest, size)?;
+                }
+                plan.images.insert((repository.clone(), manifest));
+            }
+            plan.repositories.insert(repository);
+        }
+        plan.check(limits)?;
+        Ok(plan)
     }
-    put_blob(
-        &target,
-        manifest,
-        manifest_bytes.len() as u64,
-        manifest_bytes.as_slice(),
-    )?;
-    let images = child_directory(&child_directory(store, "repositories")?, repository)?;
-    let entry = images.join(manifest.hex());
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&entry)
-    {
-        Ok(file) => file.sync_all()?,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
+
+    fn refer(&mut self, digest: Digest, size: u64) -> Result<(), StoreRefusal> {
+        match self.referenced.insert(digest, size) {
+            Some(previous) if previous != size => Err(StoreRefusal::Digest),
+            _ => Ok(()),
+        }
     }
-    if held_file(&entry)?.metadata()?.len() != 0 {
-        return Err(StoreRefusal::Custody);
+
+    /// The unique bytes a hold hashes.
+    pub(super) fn held_bytes(&self) -> u64 {
+        self.referenced.values().sum()
     }
-    Ok(ImportedImage {
-        repository: repository.to_owned(),
-        manifest,
-        bytes,
-    })
+
+    fn check(&self, limits: Limits) -> Result<(), StoreRefusal> {
+        if self.repositories.len() > limits.repositories
+            || self.images.len() > limits.images
+            || self.held_bytes() > limits.held_bytes
+        {
+            return Err(StoreRefusal::Bounds);
+        }
+        Ok(())
+    }
+
+    /// The plan after enrolling `image` under `repository`, refused unless
+    /// it stays within `limits`.
+    pub(super) fn admit(
+        &self,
+        repository: &str,
+        image: &SourceImage,
+        limits: Limits,
+    ) -> Result<Self, StoreRefusal> {
+        let mut next = self.clone();
+        next.repositories.insert(repository.to_owned());
+        next.images.insert((repository.to_owned(), image.manifest));
+        for (digest, size) in image.all_blobs() {
+            next.refer(digest, size)?;
+        }
+        next.check(limits)?;
+        Ok(next)
+    }
 }
 
 /// One blob held through a read-only handle whose bytes were verified.
@@ -509,47 +594,37 @@ pub(crate) struct HeldImages {
 }
 
 impl HeldImages {
-    /// Holds every image enrolled under `store/repositories`. Each manifest
-    /// and every blob it names is opened read-only and verified through the
-    /// held handle. Any refusal refuses the whole hold.
+    /// Holds every image enrolled under `store/repositories` within
+    /// [`Limits::STORE`]. Each manifest and every blob it names is opened
+    /// read-only and verified through the held handle. Any refusal refuses
+    /// the whole hold.
     pub(crate) fn hold(store: &Path) -> Result<Self, StoreRefusal> {
-        real_directory(store)?;
+        Self::hold_with(store, Limits::STORE)
+    }
+
+    pub(super) fn hold_with(store: &Path, limits: Limits) -> Result<Self, StoreRefusal> {
+        let plan = Plan::read(store, limits)?;
         let blobs_dir = store.join("blobs").join("sha256");
-        let repositories_dir = store.join("repositories");
         let mut held = Self::default();
-        match fs::symlink_metadata(&repositories_dir) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(held),
-            _ => real_directory(&repositories_dir)?,
+        for repository in &plan.repositories {
+            held.repositories
+                .insert(repository.clone(), Repository::default());
         }
-        real_directory(&store.join("blobs"))?;
-        real_directory(&blobs_dir)?;
-        let mut images = 0;
-        for repository in bounded_entries(&repositories_dir, MAX_REPOSITORIES)? {
-            if !repository_name(&repository) {
-                return Err(StoreRefusal::Repository);
+        for (repository, manifest) in &plan.images {
+            let manifest_blob = held.blob(&blobs_dir, *manifest, None, MAX_MANIFEST)?;
+            let size = usize::try_from(manifest_blob.size).map_err(|_| StoreRefusal::Bounds)?;
+            let bytes: Arc<[u8]> = manifest_blob.read_at(0, size)?.into();
+            let mut contents = HashSet::new();
+            for (digest, size) in manifest_blobs(&bytes)? {
+                held.blob(&blobs_dir, digest, Some(size), MAX_BLOB)?;
+                contents.insert(digest);
             }
-            let directory = repositories_dir.join(&repository);
-            real_directory(&directory)?;
-            let mut entry = Repository::default();
-            for name in bounded_entries(&directory, MAX_IMAGES)? {
-                images += 1;
-                if images > MAX_IMAGES {
-                    return Err(StoreRefusal::Bounds);
-                }
-                let manifest = Digest::from_hex(&name).ok_or(StoreRefusal::Custody)?;
-                if held_file(&directory.join(&name))?.metadata()?.len() != 0 {
-                    return Err(StoreRefusal::Custody);
-                }
-                let manifest_blob = held.blob(&blobs_dir, manifest, None, MAX_MANIFEST)?;
-                let size = usize::try_from(manifest_blob.size).map_err(|_| StoreRefusal::Bounds)?;
-                let bytes: Arc<[u8]> = manifest_blob.read_at(0, size)?.into();
-                for (digest, size) in manifest_blobs(&bytes)? {
-                    held.blob(&blobs_dir, digest, Some(size), MAX_BLOB)?;
-                    entry.blobs.insert(digest);
-                }
-                entry.manifests.insert(manifest, bytes);
-            }
-            held.repositories.insert(repository, entry);
+            let entry = held
+                .repositories
+                .get_mut(repository)
+                .ok_or(StoreRefusal::Custody)?;
+            entry.blobs.extend(contents);
+            entry.manifests.insert(*manifest, bytes);
         }
         Ok(held)
     }
@@ -613,7 +688,7 @@ impl HeldImages {
 }
 
 /// The UTF-8 entry names of a directory, at most `limit`, sorted.
-fn bounded_entries(directory: &Path, limit: usize) -> Result<Vec<String>, StoreRefusal> {
+pub(super) fn bounded_entries(directory: &Path, limit: usize) -> Result<Vec<String>, StoreRefusal> {
     let mut names = Vec::new();
     for entry in fs::read_dir(directory)? {
         let name = entry?

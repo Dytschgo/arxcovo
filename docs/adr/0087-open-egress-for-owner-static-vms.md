@@ -206,7 +206,17 @@ the deterministic Calm Life assembler.
   blob is served only under a repository whose held manifest names it. Tags,
   the catalog, tag lists and uploads are not found (404). Every other method
   gets 405 with `Allow: GET, HEAD` before any body is read. A read with a body
-  or a query gets 400. Both close the connection. Bounds:
+  or a query gets 400. Both close the connection.
+  - **Authority.** The endpoint answers only its own literal authorities, so
+    DNS rebinding cannot turn a local browser into a reader. A request must
+    be origin-form with exactly one `Host` header that equals, byte for byte,
+    either `10.0.2.2:<port>` or `127.0.0.1:<port>`. The first is what the
+    guest's Docker sends for the enrolled `10.0.2.2:<port>/…@sha256:…`
+    reference through slirp. The second is for a local client. Anything
+    else gets 421 and the connection closes: a missing, duplicate,
+    name-based, port-less or other-port `Host`, or an absolute-form target.
+
+  Bounds:
   - an 8 KiB request head with at most 32 headers and a 10-second head
     timeout;
   - 16 concurrent connections, with any further connection closed on
@@ -223,13 +233,38 @@ the deterministic Calm Life assembler.
   - name no foreign `urls`;
   - stay within 4 MiB per manifest, 4 GiB per blob and 16 GiB per image.
 
-  Each blob is verified while it is copied to a hidden temporary file. The
-  file is hard-linked to its digest name, which never replaces an existing
-  file. An existing blob must already hold the right bytes. The manifest and
-  then the marker are written last. No delete path exists. At hold time,
-  every enrolled manifest and blob is opened read-only without write or
-  delete sharing and verified through that handle. Images imported later are
-  served only after the next hold.
+  Import writes only on the Windows VM host (`vm/host_registry/import.rs`);
+  other platforms refuse it.
+  - **Handle-bound writes.** Every directory from the drive root to the
+    store is opened relative to its held parent with `OBJ_DONT_REPARSE`, and
+    so is every store directory written to. A symlink or junction anywhere
+    on that path is therefore refused, never followed. Each held directory
+    denies delete sharing, so none can be renamed or replaced during the
+    import.
+  - **Publishing.** New content goes to a hidden staging file. It is created
+    through the held `blobs/sha256` handle, with no sharing, and its bytes
+    are verified while they are written. That same file is then renamed to
+    its digest name without replacement. Markers are staged the same way, in
+    `blobs/sha256`, so no staging file is ever left among the markers. An
+    existing blob must already hold the right bytes. The import disposes
+    only of staging files it created. The manifest and then the marker are
+    written last. No delete path exists.
+  - **Shared limits.** Import and hold share one set of limits:
+    - 16 repositories and 64 images;
+    - a 32 GiB startup hashing budget of unique referenced bytes;
+    - 64 GiB and 4,096 files under `blobs/sha256`, counting staging files
+      left by an interrupted import.
+
+    The import checks every limit before it writes anything, so a successful
+    import never makes the next hold refuse the store.
+  - **Serialization and recovery.** Imports are serialized by an exclusive
+    `import.lock` handle in the store root, which the OS releases when its
+    process ends. A concurrent import is refused as busy. Re-running an
+    interrupted import completes it, and every published blob is kept.
+
+  At hold time, every enrolled manifest and blob is opened read-only without
+  write or delete sharing and verified through that handle. Images imported
+  later are served only after the next hold.
 - **Configuration.** `static_compose.registry` names the store as
   `{root, expected_root}`, an enrolled root like the backup root. It is held,
   disjoint from the other static roots and re-verified with them. No
@@ -254,15 +289,39 @@ the deterministic Calm Life assembler.
   only way the host port opens in production. Other platforms have no
   listener table, so the check never passes there.
 - **Lifetime.** A watchdog reruns the check every 2 seconds. A failed check,
-  three consecutive unreadable tables, or a fatal accept error ends the loop
-  and closes the listener. It also marks the registry lost for good. The
-  loss signal joins the boot's origin retirement beside the route watch, and
-  the static run's 1-second currency check. A lost registry therefore
-  retires every host-port boot on it, the same way route drift does.
+  three consecutive unreadable tables, or a fatal accept error ends serving
+  and marks the registry lost for good. The loss signal joins the boot's
+  origin retirement beside the route watch, and the static run's 1-second
+  currency check. A lost registry therefore retires every host-port boot on
+  it, the same way route drift does.
+- **Port release order.** A lost registry never releases its port while a
+  guest may still reach it.
+  - Each host-port boot takes a registry lease before QEMU launches, and
+    admission refuses the lease unless the ownership check passes.
+  - The boot holds the lease until after its checked stop. The lease is the
+    last field of the boot, so it is released only after the core and its
+    kill-on-close Job.
+  - A lease is a duplicate handle of the exclusive socket, so the socket
+    stays bound while the registry or any lease lives.
+  - After a loss, the serving thread keeps the socket in a refusing state:
+    it accepts and closes every connection without reading.
+
+  An abrupt end of the arxd process closes the socket and the boots' Job
+  handles in the same process rundown. That ordering is **unverified on real
+  hardware**. Docker's digest check still rejects any content a foreign
+  listener could serve in that window.
 - **Tests.** Unprivileged native and portable tests cover:
   - the import round trip, idempotence, refused names, layouts and
     manifests, no replacement of a wrong store file, and tamper refusal at
     hold;
+  - imports refused through a junction at a store directory, a repository
+    and an ancestor, each leaving the junction's target untouched;
+  - each shared limit refused before any write with the store unchanged, a
+    busy lock, and the hold enforcing the same limits;
+  - both accepted authorities, and refusal of rebinding names, other
+    spellings, duplicate or missing `Host`, and absolute-form targets;
+  - the port staying bound after a serving-loop failure and after the
+    registry ends, until the last lease is released;
   - the pull-by-digest conversation over loopback, including HEAD headers,
     streamed blobs, and 404 for tags, the catalog, other names and
     cross-repository blobs;

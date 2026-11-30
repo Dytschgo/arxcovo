@@ -298,6 +298,26 @@ impl StaticDossier {
         }
     }
 
+    /// The lease a boot bound to `mode` holds from before its launch until
+    /// after its checked stop, so the registry's port is never released
+    /// while that guest may reach it (ADR 0087 PR 4a). A policy without a
+    /// host port needs none. A host-port policy without a held registry, or
+    /// whose registry fails its check, is refused.
+    pub(crate) fn registry_lease(
+        &self,
+        mode: EgressMode,
+    ) -> Result<Option<crate::vm::host_registry::RegistryLease>, NativeRefusal> {
+        self.admits(mode)?;
+        let Some(port) = self.policy.host_port() else {
+            return Ok(None);
+        };
+        let registry = self
+            .registry
+            .as_ref()
+            .ok_or(crate::vm::public_egress::EgressRefusal::HostPortUnheld)?;
+        Ok(Some(registry.lease(port)?))
+    }
+
     /// The loss signal of the registry a host-port boot on this lane relies
     /// on. A lane without a host port relies on none.
     pub(crate) fn registry_lost(&self) -> Option<Shutdown> {
