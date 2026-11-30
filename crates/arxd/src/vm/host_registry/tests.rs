@@ -13,6 +13,12 @@ use std::{
 
 const LAYER_MEDIA: &str = "application/vnd.oci.image.layer.v1.tar";
 
+/// Creates a fixture under a resolved temporary root. On macOS the
+/// temporary root can run through /var, a symlink the custody walk refuses.
+fn fixture_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
 /// One OCI image layout on disk: a config, one layer larger than a stream
 /// chunk, and the manifest naming both.
 struct Layout {
@@ -38,7 +44,7 @@ fn write_blob(dir: &Path, bytes: &[u8]) -> Digest {
 }
 
 fn layout_with(manifest: impl FnOnce(serde_json::Value) -> serde_json::Value) -> Layout {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_dir();
     fs::create_dir_all(dir.path().join("blobs/sha256")).unwrap();
     fs::write(
         dir.path().join("oci-layout"),
@@ -100,14 +106,16 @@ fn tree(root: &Path) -> Vec<(String, Vec<u8>)> {
     files
 }
 
-/// Enrolls `source` under `repository`: through the real import on the
-/// Windows VM host, and elsewhere by writing the same store tree.
-fn stage(store: &Path, source: &Layout, repository: &str) {
+/// Creates a store with `source` enrolled under `repository`. Uses the real
+/// import on the Windows VM host and writes the same tree elsewhere.
+fn staged_store(source: &Layout, repository: &str) -> tempfile::TempDir {
+    let store = fixture_dir();
+
     #[cfg(all(windows, target_arch = "x86_64"))]
-    import_layout(store, source.dir.path(), repository, source.manifest).unwrap();
+    import_layout(store.path(), source.dir.path(), repository, source.manifest).unwrap();
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     {
-        let blobs = store.join("blobs/sha256");
+        let blobs = store.path().join("blobs/sha256");
         fs::create_dir_all(&blobs).unwrap();
         for (digest, bytes) in [
             (source.manifest, &source.manifest_bytes),
@@ -116,17 +124,18 @@ fn stage(store: &Path, source: &Layout, repository: &str) {
         ] {
             fs::write(blobs.join(digest.hex()), bytes).unwrap();
         }
-        let images = store.join("repositories").join(repository);
+        let images = store.path().join("repositories").join(repository);
         fs::create_dir_all(&images).unwrap();
         fs::write(images.join(source.manifest.hex()), b"").unwrap();
     }
+    store
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 #[test]
 fn import_writes_only_on_the_windows_vm_host() {
     let source = layout();
-    let store = tempfile::tempdir().unwrap();
+    let store = fixture_dir();
     assert_eq!(
         import_layout(store.path(), source.dir.path(), "calm", source.manifest),
         Err(StoreRefusal::Unsupported)
@@ -138,7 +147,7 @@ fn import_writes_only_on_the_windows_vm_host() {
 #[test]
 fn import_by_digest_round_trips_through_the_held_store() {
     let source = layout();
-    let store = tempfile::tempdir().unwrap();
+    let store = fixture_dir();
     let imported = import_layout(
         store.path(),
         source.dir.path(),
@@ -181,19 +190,14 @@ fn import_by_digest_round_trips_through_the_held_store() {
     assert!(held.blob_for("calm-life", source.manifest).is_none());
     assert!(held.blob_for("other", source.layer.0).is_none());
     assert!(held.manifest("other", source.manifest).is_none());
-    assert_eq!(
-        HeldImages::hold(tempfile::tempdir().unwrap().path())
-            .unwrap()
-            .images(),
-        0
-    );
+    assert_eq!(HeldImages::hold(fixture_dir().path()).unwrap().images(), 0);
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
 fn import_refuses_names_layouts_and_manifests_outside_the_contract() {
     let source = layout();
-    let store = tempfile::tempdir().unwrap();
+    let store = fixture_dir();
     for name in [
         "",
         "Calm",
@@ -218,7 +222,7 @@ fn import_refuses_names_layouts_and_manifests_outside_the_contract() {
     );
     let refused = |manifest: fn(serde_json::Value) -> serde_json::Value, expected| {
         let source = layout_with(manifest);
-        let store = tempfile::tempdir().unwrap();
+        let store = fixture_dir();
         assert_eq!(
             import_layout(store.path(), source.dir.path(), "calm", source.manifest),
             Err(expected)
@@ -278,7 +282,7 @@ fn import_refuses_names_layouts_and_manifests_outside_the_contract() {
         bytes,
     )
     .unwrap();
-    let store = tempfile::tempdir().unwrap();
+    let store = fixture_dir();
     assert_eq!(
         import_layout(store.path(), tampered.dir.path(), "calm", tampered.manifest),
         Err(StoreRefusal::Digest)
@@ -297,7 +301,7 @@ fn import_refuses_names_layouts_and_manifests_outside_the_contract() {
 #[test]
 fn import_never_replaces_a_store_file() {
     let source = layout();
-    let store = tempfile::tempdir().unwrap();
+    let store = fixture_dir();
     // A wrong file already published under a digest name stays untouched.
     let blobs = store.path().join("blobs/sha256");
     fs::create_dir_all(&blobs).unwrap();
@@ -321,8 +325,7 @@ fn import_never_replaces_a_store_file() {
 #[test]
 fn hold_refuses_tampered_or_malformed_stores() {
     let source = layout();
-    let store = tempfile::tempdir().unwrap();
-    stage(store.path(), &source, "calm");
+    let store = staged_store(&source, "calm");
     let layer = store.path().join("blobs/sha256").join(source.layer.0.hex());
     let mut bytes = fs::read(&layer).unwrap();
     bytes[0] ^= 1;
@@ -344,8 +347,7 @@ fn hold_refuses_tampered_or_malformed_stores() {
         Some(StoreRefusal::Custody)
     );
     // A marker that is not an empty file named by a digest.
-    let store = tempfile::tempdir().unwrap();
-    stage(store.path(), &source, "calm");
+    let store = staged_store(&source, "calm");
     fs::write(store.path().join("repositories/calm/nonsense"), b"").unwrap();
     assert_eq!(
         HeldImages::hold(store.path()).err(),
@@ -404,8 +406,7 @@ fn free_port() -> u16 {
 }
 
 fn held(source: &Layout) -> (tempfile::TempDir, HeldImages) {
-    let store = tempfile::tempdir().unwrap();
-    stage(store.path(), source, "calm-life");
+    let store = staged_store(source, "calm-life");
     let images = HeldImages::hold(store.path()).unwrap();
     (store, images)
 }
@@ -527,8 +528,7 @@ async fn endpoint_serves_exactly_a_pull_by_digest() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn endpoint_refuses_every_push_and_write() {
     let source = layout();
-    let store = tempfile::tempdir().unwrap();
-    stage(store.path(), &source, "calm-life");
+    let store = staged_store(&source, "calm-life");
     let before = tree(store.path());
     let table = Arc::new(Table {
         port: free_port(),
@@ -861,7 +861,14 @@ fn native_exclusive_bind_opens_the_production_gate_only_while_held() {
     // A later wildcard bind covers the other interfaces. Check it last
     // because the watchdog can permanently mark the registry lost.
     let _wildcard = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
-    assert_eq!(registry.verify(port), Err(EgressRefusal::HostPortForeign));
+    let result = registry.verify(port);
+    assert!(
+        matches!(
+            result,
+            Err(EgressRefusal::HostPortForeign | EgressRefusal::HostPortLost)
+        ),
+        "wildcard listener must refuse registry custody, got {result:?}"
+    );
 }
 
 /// A host-port boot's origin retires when its registry is lost, like a
@@ -1009,8 +1016,7 @@ fn lost_registry_keeps_its_port_bound_until_every_lease_ends() {
 #[test]
 fn hold_enforces_the_shared_store_limits() {
     let source = layout();
-    let store = tempfile::tempdir().unwrap();
-    stage(store.path(), &source, "calm");
+    let store = staged_store(&source, "calm");
     let total = (source.manifest_bytes.len() + source.config.1.len() + source.layer.1.len()) as u64;
     let exact = Limits {
         repositories: 1,
@@ -1054,10 +1060,12 @@ fn hold_enforces_the_shared_store_limits() {
 fn junction(link: &Path, target: &Path) {
     let link = link.to_str().unwrap().replace('/', "\\");
     let target = target.to_str().unwrap().replace('/', "\\");
-    crate::vm::windows::fixture_junction(&link, &target);
+    // The junction helper supplies the NT path prefix for its target.
+    let target = target.strip_prefix(r"\\?\").unwrap_or(&target);
+    crate::vm::windows::fixture_junction(&link, target);
     assert_eq!(
         fs::canonicalize(&link).unwrap(),
-        fs::canonicalize(&target).unwrap()
+        fs::canonicalize(target).unwrap()
     );
 }
 
@@ -1067,11 +1075,11 @@ fn junction(link: &Path, target: &Path) {
 #[test]
 fn import_never_writes_through_a_link_or_junction() {
     let source = layout();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = fixture_dir();
     let untouched = |label: &str| {
         assert!(tree(outside.path()).is_empty(), "{label} wrote outside");
     };
-    let store = tempfile::tempdir().unwrap();
+    let store = fixture_dir();
     junction(&store.path().join("blobs"), outside.path());
     {
         // Exercise the handle check directly because inventory preflight
@@ -1089,7 +1097,7 @@ fn import_never_writes_through_a_link_or_junction() {
     );
     untouched("blobs junction");
 
-    let store = tempfile::tempdir().unwrap();
+    let store = fixture_dir();
     fs::create_dir_all(store.path().join("blobs/sha256")).unwrap();
     fs::create_dir(store.path().join("repositories")).unwrap();
     junction(&store.path().join("repositories/calm"), outside.path());
@@ -1099,7 +1107,7 @@ fn import_never_writes_through_a_link_or_junction() {
     );
     untouched("repository junction");
 
-    let base = tempfile::tempdir().unwrap();
+    let base = fixture_dir();
     junction(&base.path().join("via"), outside.path());
     let through = base.path().join("via");
     assert_eq!(
@@ -1124,7 +1132,7 @@ fn import_checks_the_shared_limits_before_writing() {
         manifest["annotations"] = serde_json::json!({"revision": "2"});
         manifest
     });
-    let store = tempfile::tempdir().unwrap();
+    let store = fixture_dir();
     let import = |repository, image: &Layout, limits| {
         import_with(
             store.path(),
@@ -1260,7 +1268,7 @@ fn an_unconfirmed_stop_retains_the_registry_port() {
 fn an_interrupted_import_at_the_file_limit_completes_on_retry() {
     use super::import::import_layout as import_with;
     let source = layout();
-    let store = tempfile::tempdir().unwrap();
+    let store = fixture_dir();
     let total = (source.manifest_bytes.len() + source.config.1.len() + source.layer.1.len()) as u64;
     // Three blobs plus the one staging slot fill the store.
     let limits = Limits {
@@ -1322,7 +1330,7 @@ fn an_interrupted_import_at_the_file_limit_completes_on_retry() {
     .unwrap();
     assert!(!partial.exists());
     // A refused import on a fresh store writes nothing but the lock.
-    let fresh = tempfile::tempdir().unwrap();
+    let fresh = fixture_dir();
     assert_eq!(
         import_with(
             fresh.path(),
