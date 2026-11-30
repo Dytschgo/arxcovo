@@ -15,6 +15,83 @@ param(
     [switch]$Verify
 )
 
+function Assert-BundleLaunchAcl([Security.AccessControl.RawSecurityDescriptor]$Descriptor, [switch]$VolumeRoot) {
+    # SYSTEM, Administrators and Windows servicing (TrustedInstaller).
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    if ($Descriptor.Owner.Value -notin $trusted -or $null -eq $Descriptor.DiscretionaryAcl) {
+        throw 'ERR_BUNDLE_PWSH_ACL'
+    }
+    # On the volume root, creating an unrelated sibling does not let a
+    # trustee replace the secured installation's ancestor.
+    $allowed = if ($VolumeRoot) { 0x1200AF } else { 0x1200A9 }
+    foreach ($ace in $Descriptor.DiscretionaryAcl) {
+        if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
+            $ace.AceType -notin @('AccessAllowed', 'AccessDenied')) { throw 'ERR_BUNDLE_PWSH_ACL' }
+        if ($ace.AceType -eq 'AccessAllowed' -and -not ($ace.AceFlags -band 'InheritOnly') -and
+            $ace.SecurityIdentifier.Value -notin $trusted -and ($ace.AccessMask -band (-bnot $allowed))) {
+            throw 'ERR_BUNDLE_PWSH_ACL'
+        }
+    }
+}
+
+function Assert-BundleLaunchNode([IO.FileSystemInfo]$Item, [switch]$VolumeRoot) {
+    if (-not $Item.Exists -or ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'ERR_BUNDLE_PWSH_PATH'
+    }
+    $acl = [IO.FileSystemAclExtensions]::GetAccessControl($Item)
+    $sd = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    Assert-BundleLaunchAcl $sd -VolumeRoot:$VolumeRoot
+}
+
+function Assert-BundlePowerShellInstall([string]$Install) {
+    $drive = [IO.Path]::GetPathRoot($Install)
+    $programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+    if ($drive -cnotmatch '\A[A-Z]:\\\z' -or $Install -cne [IO.Path]::GetFullPath($Install) -or
+        [IO.DriveInfo]::new($drive).DriveType -ne 'Fixed' -or
+        -not $programFiles -or -not $Install.StartsWith($programFiles + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'ERR_BUNDLE_PWSH_PATH'
+    }
+    $cursor = $drive
+    Assert-BundleLaunchNode ([IO.DirectoryInfo]::new($cursor)) -VolumeRoot
+    foreach ($part in $Install.Substring(3).Split('\')) {
+        $cursor = [IO.Path]::Combine($cursor, $part)
+        Assert-BundleLaunchNode ([IO.DirectoryInfo]::new($cursor))
+    }
+    # Check dependencies as well as the executable and its directory. A
+    # non-admin-writable directory may still hold a writable assembly.
+    $queue = [Collections.Generic.List[IO.FileSystemInfo]]::new()
+    $queue.Add([IO.DirectoryInfo]::new($Install))
+    for ($i = 0; $i -lt $queue.Count; $i++) {
+        $node = $queue[$i]
+        Assert-BundleLaunchNode $node
+        if ($node -is [IO.DirectoryInfo]) {
+            foreach ($child in $node.EnumerateFileSystemInfos()) {
+                if ($queue.Count -ge 4096) { throw 'ERR_BUNDLE_PWSH_LIMIT' }
+                $queue.Add($child)
+            }
+        }
+    }
+    if (-not [IO.File]::Exists([IO.Path]::Combine($Install, 'pwsh.exe'))) { throw 'ERR_BUNDLE_PWSH_PATH' }
+}
+
+function Assert-BundleStartupVariables($Environment, [switch]$Persisted) {
+    foreach ($key in $Environment.Keys) {
+        # These runtime knobs can affect code loading before the bootstrap.
+        if ($Environment[$key] -and ($key -match '\A(?:(?:DOTNET|CORECLR|COR|COMPLUS)_|DEVPATH\z|APPDOMAIN_MANAGER_)' -or
+            ($Persisted -and $key -eq '__COMPAT_LAYER'))) {
+            throw 'ERR_BUNDLE_STARTUP_ENV'
+        }
+    }
+}
+
+function New-BundleChildArguments([scriptblock]$Bootstrap, [hashtable]$Pins) {
+    $json = [Text.Json.JsonSerializer]::SerializeToUtf8Bytes($Pins, [hashtable], [Text.Json.JsonSerializerOptions]$null)
+    $data = [Convert]::ToBase64String($json)
+    $command = "& {$Bootstrap} '$data'"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Restricted', '-EncodedCommand', $encoded)
+}
+
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or
     [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')) {
@@ -33,12 +110,22 @@ if (-not $Inspect -and $ManifestSha256 -cnotmatch '\A[0-9a-f]{64}\z') {
 foreach ($sha in @($InputSha256, $LayoutSha256, $EntrySha256, $CommonSha256, $NativeSha256, $PreflightSha256)) {
     if ($sha -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Expected a reviewed lowercase SHA-256 pin' }
 }
+Assert-BundlePowerShellInstall $PSHOME
+foreach ($scope in @('Process', 'User', 'Machine')) {
+    Assert-BundleStartupVariables ([Environment]::GetEnvironmentVariables($scope)) -Persisted:($scope -ne 'Process')
+}
 
 # This code is carried into the child inline. No script from the checkout runs
 # in the child until its size, ordinary path and exact held bytes are checked.
 $bootstrap = {
-    param($Pins)
+    param([string]$Data)
     $ErrorActionPreference = 'Stop'
+    # No command discovery through user paths, including during JSON decode.
+    $global:PSModuleAutoLoadingPreference = 'None'
+    $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
+    $env:PSModuleAnalysisCachePath = 'NUL'
+    $env:Path = $PSHOME + ';' + [Environment]::SystemDirectory
+    [IO.Directory]::SetCurrentDirectory($PSHOME)
     Set-StrictMode -Version Latest
     function Assert-BundleBootstrapPath([string]$Path) {
         if ($Path -cnotmatch '\A[A-Z]:\\[^:]+\z' -or $Path -cne [IO.Path]::GetFullPath($Path) -or
@@ -72,7 +159,13 @@ $bootstrap = {
             [scriptblock]::Create([Text.UTF8Encoding]::new($false, $true).GetString($bytes))
         } finally { $file.Dispose() }
     }
-    try { & (Read-BundleScript $Pins.entry $Pins.entryHash) $Pins }
+    try {
+        Import-Module -Name ([IO.Path]::Combine($PSHOME, 'Microsoft.PowerShell.Commands.Utility.dll'))
+        Import-Module -Name ([IO.Path]::Combine($PSHOME, 'Microsoft.PowerShell.Commands.Management.dll'))
+        Set-Location -LiteralPath $PSHOME
+        $pins = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Data)) | ConvertFrom-Json -AsHashtable
+        & (Read-BundleScript $pins.entry $pins.entryHash) $pins
+    }
     catch {
         # The private paths and command line stay on the host.
         $message = $_.Exception.Message
@@ -83,7 +176,7 @@ $bootstrap = {
 }
 
 $pins = @{
-    entry = Join-Path $PSScriptRoot 'stage-protected-bundle.ps1'
+    entry = [IO.Path]::Combine($PSScriptRoot, 'stage-protected-bundle.ps1')
     entryHash = $EntrySha256
     commonHash = $CommonSha256
     nativeHash = $NativeSha256
@@ -95,24 +188,23 @@ $pins = @{
     manifestHash = $ManifestSha256
     mode = if ($Inspect) { 'Inspect' } elseif ($Verify) { 'Verify' } else { 'Stage' }
 }
-$data = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($pins | ConvertTo-Json -Compress)))
-$command = "& {$bootstrap} ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$data')) | ConvertFrom-Json -AsHashtable)"
-$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-$childArguments = @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
+$childArguments = New-BundleChildArguments $bootstrap $pins
 if ($Inspect -or $Verify) {
     & $PowerShellExe @childArguments
     if ($LASTEXITCODE -ne 0) { throw "Protected bundle $($pins.mode) exited $LASTEXITCODE" }
-    if ($Verify) { Write-Output 'Protected bundle bytes, ACLs and receipt verified at Medium' }
+    if ($Verify) { 'Protected bundle bytes, ACLs and receipt verified at Medium' }
 } else {
     $launch = @{
         FilePath = $PowerShellExe
         ArgumentList = $childArguments
-        WorkingDirectory = [Environment]::SystemDirectory
+        WorkingDirectory = $PSHOME
         Verb = 'RunAs'
         PassThru = $true
         Wait = $true
     }
-    $child = Start-Process @launch
+    $management = Microsoft.PowerShell.Core\Import-Module -PassThru -Name (
+        [IO.Path]::Combine($PSHOME, 'Microsoft.PowerShell.Commands.Management.dll'))
+    $child = & ($management.ExportedCmdlets['Start-Process']) @launch
     if ($child.ExitCode -ne 0) { throw "Protected bundle staging exited $($child.ExitCode). Inspect the local session." }
-    Write-Output 'Protected bundle staged. Run the same command with -Verify at Medium.'
+    'Protected bundle staged. Run the same command with -Verify at Medium.'
 }

@@ -28,9 +28,9 @@ function Read-Plan([string]$Json, [string]$Build = 'stock') {
 }
 
 $stock = '{"source":"D:\\reviewed\\QEMU stock","build":"stock","attempt":"0123456789abcdef","parent":null}'
-$v2 = '{"source":"D:\\reviewed\\QEMU v2","build":"v2","attempt":null,"parent":"D:\\Dedicated parent"}'
+$v2 = '{"source":"D:\\reviewed\\QEMU v2","build":"v2","attempt":null,"parent":"D:\\ArxcovoG3V2-0123456789abcdef"}'
 Check ((Read-Plan $stock).Copy -ceq 'D:\ArxcovoG3Stock-0123456789abcdef') 'stock path derives from the reviewed attempt'
-Check ((Read-Plan $v2 'v2').Copy -ceq 'D:\Dedicated parent\11.1.3-arx-egress-3-qualification') 'v2 path uses the fixed leaf'
+Check ((Read-Plan $v2 'v2').Copy -ceq 'D:\ArxcovoG3V2-0123456789abcdef\11.1.3-arx-egress-3-qualification') 'v2 path uses the attempt-scoped parent and fixed leaf'
 Refuses { Read-Plan ($stock.Replace('0123456789abcdef','0123456789abcdee')) } 'ERR_BUNDLE_SCHEMA' 'stock attempt mismatch'
 Refuses { Read-Plan $v2 'stock' } 'ERR_BUNDLE_SCHEMA' 'input cannot override the selected build'
 Refuses { Read-Plan ($v2.Replace('"attempt":null','"attempt":"0123456789abcdef"')) 'v2' } 'ERR_BUNDLE_SCHEMA' 'v2 requires a null attempt'
@@ -39,7 +39,8 @@ Refuses { Read-Plan ($stock.Replace('"parent":null','"parent":null,"parent":null
 Refuses { Read-Plan ($stock.Replace('"parent":null','"parent":null,"destination":"extra"')) } 'ERR_BUNDLE_SCHEMA' 'extra key'
 Refuses { Read-Plan ($stock.Replace(',"parent":null','')) } 'ERR_BUNDLE_SCHEMA' 'missing key'
 Refuses { Read-Plan "[$stock]" } 'ERR_BUNDLE_SCHEMA' 'top-level array is not a bundle object'
-Refuses { Read-Plan ($v2.Replace('D:\\Dedicated parent','D:\\reviewed')) 'v2' } 'ERR_BUNDLE_OVERLAP' 'v2 source cannot be inside the parent'
+Refuses { Read-Plan ($v2.Replace('ArxcovoG3V2-0123456789abcdef','Other-parent')) 'v2' } 'ERR_BUNDLE_PARENT_SCOPE' 'v2 cannot select another parent'
+Refuses { Read-Plan ($v2.Replace('D:\\reviewed\\QEMU v2','D:\\ArxcovoG3V2-0123456789abcdef\\child')) 'v2' } 'ERR_BUNDLE_OVERLAP' 'v2 source cannot be inside the parent'
 Refuses { Read-Plan ($stock.Replace('D:\\reviewed\\QEMU stock','D:\\ArxcovoG3Stock-0123456789abcdef\\child')) } 'ERR_BUNDLE_OVERLAP' 'stock source cannot be inside the destination'
 foreach ($bad in @('C:\foo','D:\QEMU\..\foo','D:\foo.','D:\foo ', 'D:\COM1 .txt','D:\foo:alternate','D:\<source>','\\host\share')) {
     Refuses { Assert-BundlePath $bad } 'ERR_BUNDLE_PATH' "unsafe path $bad"
@@ -70,19 +71,14 @@ Refuses {
 $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
 Assert-BundleOwner $owner.Value $owner
 Refuses { Assert-BundleOwner 'S-1-5-18' $owner } 'ERR_BUNDLE_OWNER' 'wrong enrolled SID'
-$adminParent = [Security.AccessControl.RawSecurityDescriptor]::new("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x1200A9;;;$owner)")
-Assert-BundleAdminParent $adminParent
 $driveRoot = [Security.AccessControl.RawSecurityDescriptor]::new('O:BAD:(A;;FA;;;BA)(A;;0x4;;;AU)')
-Assert-BundleAdminParent $driveRoot -StockRoot
+Assert-BundleDriveRootAcl $driveRoot
 Refuses {
-    Assert-BundleAdminParent ([Security.AccessControl.RawSecurityDescriptor]::new('O:BAD:(A;;FA;;;BA)(A;;0x40;;;AU)')) -StockRoot
-} 'ERR_BUNDLE_PARENT_ACL' 'stock root cannot grant delete-child to other trustees'
+    Assert-BundleDriveRootAcl ([Security.AccessControl.RawSecurityDescriptor]::new('O:BAD:(A;;FA;;;BA)(A;;0x40;;;AU)'))
+} 'ERR_BUNDLE_PARENT_ACL' 'bundle drive root cannot grant delete-child to other trustees'
 Refuses {
-    Assert-BundleAdminParent ([Security.AccessControl.RawSecurityDescriptor]::new("O:BAD:P(A;;FA;;;BA)(A;;FW;;;$owner)"))
-} 'ERR_BUNDLE_PARENT_ACL' 'owner writable parent refuses'
-Refuses {
-    Assert-BundleAdminParent ([Security.AccessControl.RawSecurityDescriptor]::new("O:$($owner.Value)D:P(A;;FA;;;BA)"))
-} 'ERR_BUNDLE_PARENT_ACL' 'non-admin parent owner refuses'
+    Assert-BundleDriveRootAcl ([Security.AccessControl.RawSecurityDescriptor]::new("O:$($owner.Value)D:P(A;;FA;;;BA)"))
+} 'ERR_BUNDLE_PARENT_ACL' 'non-admin drive root owner refuses'
 foreach ($dir in @($true, $false)) {
     $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new((New-BundleAcl $dir $owner).GetSecurityDescriptorBinaryForm(), 0)
     Check (@(Get-E1aAclViolation $descriptor $owner).Count -eq 0) "exact reviewed DACL and owner, directory=$dir"
@@ -101,6 +97,65 @@ $reader = $bootstrap.Ast.Find({ param($n) $n -is [Management.Automation.Language
 $pathCheck = $bootstrap.Ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
     $n.Name -ceq 'Assert-BundleBootstrapPath' }, $true)
 . ([scriptblock]::Create($pathCheck.Extent.Text + [char]10 + $reader.Extent.Text))
+foreach ($name in @('Assert-BundleLaunchAcl', 'Assert-BundleLaunchNode', 'Assert-BundlePowerShellInstall',
+        'Assert-BundleStartupVariables', 'New-BundleChildArguments')) {
+    $definition = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+Assert-BundleLaunchAcl ([Security.AccessControl.RawSecurityDescriptor]::new('O:SYD:(A;;FA;;;BA)(A;;FRFX;;;BU)'))
+Check $true 'admin-owned PowerShell install can allow user read and execute'
+Assert-BundleLaunchAcl $driveRoot -VolumeRoot
+Refuses { Assert-BundleLaunchAcl $driveRoot } 'ERR_BUNDLE_PWSH_ACL' 'same writable ACL is refused inside the install'
+Refuses {
+    Assert-BundleLaunchAcl ([Security.AccessControl.RawSecurityDescriptor]::new("O:$($owner.Value)D:(A;;FRFX;;;BU)"))
+} 'ERR_BUNDLE_PWSH_ACL' 'user-owned PowerShell install is refused'
+Refuses {
+    Assert-BundleLaunchAcl ([Security.AccessControl.RawSecurityDescriptor]::new('O:SYD:(A;;FA;;;BA)(A;;0x40;;;AU)')) -VolumeRoot
+} 'ERR_BUNDLE_PWSH_ACL' 'install ancestor cannot allow untrusted delete-child'
+foreach ($variable in @('DOTNET_STARTUP_HOOKS', 'DOTNET_ADDITIONAL_DEPS', 'CORECLR_PROFILER_PATH', 'COMPlus_Example')) {
+    Refuses { Assert-BundleStartupVariables @{ $variable = 'fixture' } } 'ERR_BUNDLE_STARTUP_ENV' "runtime loader override $variable refused"
+}
+Refuses { Assert-BundleStartupVariables @{ __COMPAT_LAYER = 'fixture' } -Persisted } 'ERR_BUNDLE_STARTUP_ENV' 'persisted compatibility override refused'
+
+function Test-BundleBootstrap([string]$Root, [string]$Entry) {
+    $moduleRoot = Join-Path $Root 'modules'
+    $canary = Join-Path $moduleRoot 'G3BundleCanary'
+    $null = [IO.Directory]::CreateDirectory($canary)
+    [IO.File]::WriteAllText((Join-Path $canary 'G3BundleCanary.psm1'), 'function Get-G3BundleCanary { "loaded" }')
+    [IO.File]::WriteAllText($Entry, @'
+param($Pins)
+$blocked = $false
+try { $null = Get-G3BundleCanary }
+catch [Management.Automation.CommandNotFoundException] { $blocked = $true }
+@{
+    blocked = $blocked; build = $Pins.build; cwd = [IO.Directory]::GetCurrentDirectory()
+    modulePath = $env:PSModulePath; path = $env:Path; executionPolicy = $env:PSExecutionPolicyPreference
+} | ConvertTo-Json -Compress
+'@)
+    $hash = (Get-FileHash -LiteralPath $Entry).Hash.ToLowerInvariant()
+    $arguments = New-BundleChildArguments $bootstrap @{ entry = $Entry; entryHash = $hash; build = 'stock' }
+    Check ($arguments[0] -ceq '-NoProfile' -and $arguments[1] -ceq '-NonInteractive') 'child is launched without profiles or prompts'
+    $start = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($PSHOME, 'pwsh.exe'))
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.WorkingDirectory = $Root
+    $start.Environment['PSModulePath'] = $moduleRoot
+    $start.Environment['Path'] = $Root
+    $start.Environment['PSExecutionPolicyPreference'] = 'Bypass'
+    foreach ($argument in $arguments) { $start.ArgumentList.Add($argument) }
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        $result = $child.StandardOutput.ReadToEnd()
+        $child.WaitForExit()
+        Check ($child.ExitCode -eq 0) 'bootstrap runs pinned entry in a non-elevated child'
+    } finally { $child.Dispose() }
+    $state = $result | ConvertFrom-Json -AsHashtable
+    Check ($state.build -ceq 'stock' -and $state.blocked -and
+        $state.modulePath -ceq [IO.Path]::Combine($PSHOME, 'Modules')) 'user module and module autoload are excluded'
+    Check ($state.path -ceq "$PSHOME;$([Environment]::SystemDirectory)" -and $state.cwd -ceq $PSHOME) 'child resets working directory and executable search path'
+    Check ($state.executionPolicy -ceq 'Restricted') 'inherited execution policy preference cannot opt into script files'
+}
 
 function Write-FixtureJson([string]$Path, $Value) {
     $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $Value -Depth 5 -Compress))
@@ -142,6 +197,16 @@ function Test-BundleEntryFlow([string]$Root, [string]$Source) {
     $pins.mode = 'Inspect'
     $pins.inputHash = '0' * 64
     Refuses { Invoke-BundleStage $pins $Root } 'ERR_BUNDLE_INPUT_HASH' 'main flow refuses a changed input pin'
+    $v2Parent = "D:\ArxcovoG3V2-$attempt"
+    Assert-BundleAbsent $v2Parent
+    $pins.build = 'v2'
+    $pins.inputHash = Write-FixtureJson (Join-Path $Root 'bundle-v2.json') @{
+        source = $Source; build = 'v2'; attempt = $null; parent = $v2Parent
+    }
+    $v2Inventory = Invoke-BundleStage $pins $Root | ConvertFrom-Json -AsHashtable
+    Check ($v2Inventory.sha256 -ceq $inventory.sha256 -and [ArxG3StorageNative]::IsConfirmedAbsentLeaf($v2Parent)) 'Medium v2 Inspect works without a pre-created parent'
+    $pins.mode = 'Verify'
+    Refuses { Invoke-BundleStage $pins $Root } 'ERR_BUNDLE_CUSTODY' 'v2 Verify requires the protected parent'
     $pins.layoutHash = '0' * 64
     Refuses { Invoke-BundleStage $pins $Root } 'ERR_BUNDLE_LAYOUT' 'main flow refuses a changed layout pin'
     $layout.owner_sid = 'S-1-5-21-42-431-157-1111'
@@ -158,9 +223,9 @@ $rejectCopiedAcl = $false
 New-G3Directory $root
 try {
     $entry = Join-Path $root 'fixture.ps1'
-    [IO.File]::WriteAllText($entry, 'param($Pins) $Pins.build')
+    Test-BundleBootstrap $root $entry
+    Refuses { Assert-BundlePowerShellInstall $root } 'ERR_BUNDLE_PWSH_PATH' 'launcher rejects a user-scope installation'
     $hash = (Get-FileHash -LiteralPath $entry).Hash.ToLowerInvariant()
-    Check ((& $bootstrap @{ entry = $entry; entryHash = $hash; build = 'stock' }) -ceq 'stock') 'bootstrap executes only matching entry bytes'
     Refuses { Read-BundleScript $entry ('0' * 64) } 'ERR_BUNDLE_SCRIPT_HASH' 'changed script or helper digest'
     [IO.File]::WriteAllBytes($entry, [byte[]]::new(262145))
     Refuses { Read-BundleScript $entry $hash } 'ERR_BUNDLE_SCRIPT_SIZE' 'entry byte limit'
@@ -205,6 +270,7 @@ try {
         [Security.AccessControl.RawSecurityDescriptor]::new((New-BundleAcl $true $owner).GetSecurityDescriptorBinaryForm(), 0)
     }
     $null = New-Item -ItemType Junction -Path $junction -Target $source
+    Refuses { Assert-BundleLaunchNode ([IO.DirectoryInfo]::new($junction)) } 'ERR_BUNDLE_PWSH_PATH' 'launch rejects a junction'
     Refuses { Get-BundleTree $junction $volume $held } 'ERR_BUNDLE_CUSTODY' 'reparse source'
     Refuses { Get-BundleTree "$junction\sub" $volume $held } 'ERR_BUNDLE_CUSTODY' 'reparse ancestor'
 
@@ -234,6 +300,18 @@ try {
     Refuses {
         Confirm-BundleCopy $plan $expected $volume $held $owner ([ordered]@{version = 1; manifest = $null})
     } 'ERR_BUNDLE_POST_BYTES' 'post-copy digest drift refuses even with equal length'
+
+    $v2Parent = Join-Path $root 'v2-parent'
+    $v2Copy = Join-Path $v2Parent '11.1.3-arx-egress-3-qualification'
+    $v2Plan = @{ Source = $source; Parent = $v2Parent; Copy = $v2Copy; Receipt = "$v2Copy.receipt.json" }
+    Invoke-BundleCopy $v2Plan $manifest $volume $held $owner ([ordered]@{version = 1; manifest = $null}) -CreateV2Parent
+    Check ([IO.Directory]::Exists($v2Parent) -and [IO.File]::Exists($v2Plan.Receipt)) 'staging creates a fresh v2 parent and seals the copy'
+    Refuses {
+        Invoke-BundleCopy $v2Plan $manifest $volume $held $owner ([ordered]@{version = 1; manifest = $null}) -CreateV2Parent
+    } 'ERR_BUNDLE_COLLISION' 'staging refuses a pre-existing v2 parent'
+    $rejectCopiedAcl = $true
+    Refuses { Confirm-BundleV2Parent $v2Parent $volume $held $owner } 'ERR_BUNDLE_PARENT_ACL' 'readback rejects v2 parent ACL drift'
+    $rejectCopiedAcl = $false
 
     $interrupted = Join-Path $root 'interrupted'
     [IO.File]::WriteAllText((Join-Path $source 'interrupted.bin'), 'fixture copy failure')

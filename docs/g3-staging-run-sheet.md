@@ -96,7 +96,9 @@ Proceed on the same boot and owner logon after step 7 and independent TEST seal 
    [route-drift command template](dev-host-setup.md#conditional-windows-route-drift-uac).
    Redo enrollment and qualification whenever the router changes.
 2. Follow the [pinned v2 bundle launch](dev-host-setup.md#stage-protected-g3-bundles)
-   (**owner UAC** for the RunAs click). Verify the copy and receipt at Medium, then follow the
+   (**owner UAC** for the RunAs click). The launch creates the protected
+   `D:\ArxcovoG3V2-<attempt>` parent and its bundle in the same step.
+   Verify the parent ACL, copy and receipt at Medium, then follow the
    [open enrollment](docker-qualification.md#open-mode-enrollment).
    Use the post-PR 3 Compose recipe digest and its regenerated signed
    closure review. Recheck same-boot TEST selection after DNS restoration.

@@ -609,16 +609,16 @@ sensitive and both nulls below are JSON nulls.
 | File | `source` | `build` | `attempt` | `parent` |
 | --- | --- | --- | --- | --- |
 | `bundle-stock.json` | Exact reviewed stock QEMU 11.1.3 directory on D: | `stock` | The 16-character lowercase hexadecimal G3 layout ID | `null` |
-| `bundle-v2.json` | Exact reviewed QEMU 11.1.3-arx-egress-3 directory on D: | `v2` | `null` | Exact existing, dedicated, nearly empty administrator-controlled directory on D: |
+| `bundle-v2.json` | Exact reviewed QEMU 11.1.3-arx-egress-3 directory on D: | `v2` | `null` | `D:\ArxcovoG3V2-<attempt>`, created by the v2 launch |
 
 At Medium, set `$attemptRoot` to the checked private directory, `$attempt` to
-its layout ID and `$stockSource`, `$v2Source` and `$v2Parent` to the exact
-independently reviewed directories. Create the two files with fresh names.
+its layout ID and `$stockSource` and `$v2Source` to the exact independently
+reviewed directories. Create the two files with fresh names.
 
 ```powershell
 $bundleInputs = @{
     'bundle-stock.json' = [ordered]@{ source = $stockSource; build = 'stock'; attempt = $attempt; parent = $null }
-    'bundle-v2.json' = [ordered]@{ source = $v2Source; build = 'v2'; attempt = $null; parent = $v2Parent }
+    'bundle-v2.json' = [ordered]@{ source = $v2Source; build = 'v2'; attempt = $null; parent = "D:\ArxcovoG3V2-$attempt" }
 }
 foreach ($name in $bundleInputs.Keys) {
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json $bundleInputs[$name] -Compress))
@@ -633,8 +633,11 @@ Record lowercase SHA-256 pins for each bundle input and the layout, and
 for the exact reviewed checkout bytes of `stage-protected-bundle.ps1`,
 `g3-common.ps1`, `storage-native.ps1` and
 `tools/qemu/e1a-bundle-preflight.ps1`. Review
-`scripts/g3-stage/launch-protected-bundle.ps1` and the absolute trusted
-PowerShell executable path before running the command. Keep the paths, pins,
+`scripts/g3-stage/launch-protected-bundle.ps1` and the absolute PowerShell
+executable path before running the command. Use the machine-wide PowerShell
+installation under Program Files. The launcher checks that ordinary
+installation files and directories, including dependencies, are writable
+only by Administrators, SYSTEM or TrustedInstaller. Keep the paths, pins,
 receipt contents and the generated invocation local.
 
 Use the independently reviewed values for the variables below. In each
@@ -673,17 +676,24 @@ $bundleLaunch.ManifestSha256 = $v2ManifestSha256
 .\scripts\g3-stage\launch-protected-bundle.ps1 @bundleLaunch -Verify
 ```
 
-The launcher starts the pinned entrypoint with `RunAs`, `-NoProfile` and
-`-NonInteractive`. The child checks the elevated split token and enrolled SID.
+The launcher starts PowerShell in the verified installation directory with
+`RunAs`, `-NoProfile`, `-NonInteractive` and `-ExecutionPolicy Restricted`.
+It refuses runtime-loader environment overrides before launch. The child
+disables module autoload before it reads the pins, replaces the ambient module
+and executable search paths and imports only the Utility and Management
+binary modules by absolute path from the verified installation. It checks the
+elevated split token and enrolled SID before staging.
 It holds the source files against writers and verifies the reviewed source
 inventory digest before creating any destination.
 It stages stock at `D:\ArxcovoG3Stock-<attempt>` and v2 at
-`<parent>\11.1.3-arx-egress-3-qualification`. The v2 parent must have a
-protected DACL and Administrators or SYSTEM ownership, with at most
-read/execute access for other trustees. The D: root must prevent those
-trustees from changing root custody or deleting the protected child.
-Every new bundle node has Administrators ownership, a protected DACL
-and the original three explicit, non-inheritable allow rules.
+`D:\ArxcovoG3V2-<attempt>\11.1.3-arx-egress-3-qualification`.
+The same v2 UAC click creates its fresh parent with the final ACL. An
+existing parent refuses staging. The D: root must prevent other trustees
+from changing root custody or deleting either protected child. The v2
+parent and each bundle node have Administrators ownership and a protected
+DACL with three explicit, non-inheritable allows. Administrators and SYSTEM
+have FullControl. The enrolled owner at Medium has ReadAndExecute.
+`-Verify` checks the v2 parent's actual ACL along with the bundle and receipt.
 
 Require a zero child exit and a passing `-Verify` run, then compare the
 manifest in the adjacent `<destination>.receipt.json` against the

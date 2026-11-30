@@ -31,6 +31,7 @@ function Test-BundleWithin([string]$Path, [string]$Parent) {
 
 function ConvertTo-BundlePlan([byte[]]$Bytes, [string]$Hash, [string]$Build, [string]$Attempt) {
     if ((Get-G3Sha256 $Bytes) -cne $Hash) { throw 'ERR_BUNDLE_INPUT_HASH' }
+    if ($Attempt -cnotmatch '\A[0-9a-f]{16}\z') { throw 'ERR_BUNDLE_SCHEMA' }
     # ConvertFrom-Json can unwrap a single-element array on the pipeline.
     if ([Text.Encoding]::UTF8.GetString($Bytes) -cnotmatch '\A[ \t\r\n]*\{') { throw 'ERR_BUNDLE_SCHEMA' }
     try {
@@ -42,14 +43,14 @@ function ConvertTo-BundlePlan([byte[]]$Bytes, [string]$Hash, [string]$Build, [st
     Assert-BundlePath $inputData.source
     if ($Build -ceq 'stock') {
         if ($inputData.attempt -isnot [string] -or $inputData.attempt -cne $Attempt -or
-            $Attempt -cnotmatch '\A[0-9a-f]{16}\z' -or $null -ne $inputData.parent) { throw 'ERR_BUNDLE_SCHEMA' }
+            $null -ne $inputData.parent) { throw 'ERR_BUNDLE_SCHEMA' }
         $parent = 'D:\'
         $copy = "D:\ArxcovoG3Stock-$Attempt"
         $scope = $copy
     } else {
         if ($null -ne $inputData.attempt -or $inputData.parent -isnot [string]) { throw 'ERR_BUNDLE_SCHEMA' }
-        $parent = $inputData.parent
-        Assert-BundlePath $parent
+        $parent = "D:\ArxcovoG3V2-$Attempt"
+        if ($inputData.parent -cne $parent) { throw 'ERR_BUNDLE_PARENT_SCOPE' }
         $copy = Join-Path $parent '11.1.3-arx-egress-3-qualification'
         $scope = $parent
     }
@@ -102,22 +103,26 @@ function Get-BundleDescriptor($Node) {
         [ArxG3StorageNative]::QueryHeldSecurityDescriptor($Node.Handle), 0)
 }
 
-function Assert-BundleAdminParent([Security.AccessControl.RawSecurityDescriptor]$Descriptor, [switch]$StockRoot) {
+function Assert-BundleDriveRootAcl([Security.AccessControl.RawSecurityDescriptor]$Descriptor) {
     $trusted = @('S-1-5-32-544','S-1-5-18')
-    if ($Descriptor.Owner.Value -notin $trusted -or $null -eq $Descriptor.DiscretionaryAcl -or
-        (-not $StockRoot -and -not ($Descriptor.ControlFlags -band 'DiscretionaryAclProtected'))) {
+    if ($Descriptor.Owner.Value -notin $trusted -or $null -eq $Descriptor.DiscretionaryAcl) {
         throw 'ERR_BUNDLE_PARENT_ACL'
     }
     # A drive root can let others create unrelated children. It still must
     # prevent deletion of the protected copy and changes to the root's ACL.
-    $blocked = if ($StockRoot) { 0x500C0040 } else { -bnot 0x1200A9 }
+    $blocked = 0x500C0040
     foreach ($ace in $Descriptor.DiscretionaryAcl) {
         if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
             $ace.AceType -notin @('AccessAllowed','AccessDenied')) { throw 'ERR_BUNDLE_PARENT_ACL' }
-        if ($StockRoot -and ($ace.AceFlags -band 'InheritOnly')) { continue }
+        if ($ace.AceFlags -band 'InheritOnly') { continue }
         if ($ace.AceType -eq 'AccessAllowed' -and $ace.SecurityIdentifier.Value -notin $trusted -and
             ($ace.AccessMask -band $blocked)) { throw 'ERR_BUNDLE_PARENT_ACL' }
     }
+}
+
+function Confirm-BundleV2Parent([string]$Path, [string]$Volume, $Handles, $Owner) {
+    $parent = Hold-BundleDirectory $Path $Volume $Handles
+    if (@(Get-E1aAclViolation (Get-BundleDescriptor $parent) $Owner).Count) { throw 'ERR_BUNDLE_PARENT_ACL' }
 }
 
 function New-BundleAcl([bool]$Directory, [Security.Principal.SecurityIdentifier]$Owner) {
@@ -224,12 +229,17 @@ function Confirm-BundleReceipt([string]$Path, [byte[]]$Expected, [string]$Volume
     if ((Get-G3Sha256 $Expected) -cne (Get-G3Sha256 $actual)) { throw 'ERR_BUNDLE_RECEIPT' }
 }
 
-function Invoke-BundleCopy($Plan, $Manifest, [string]$Volume, $Handles, $Owner, $ReceiptData) {
-    Assert-BundleAbsent $Plan.Copy
-    Assert-BundleAbsent $Plan.Receipt
+function Invoke-BundleCopy($Plan, $Manifest, [string]$Volume, $Handles, $Owner, $ReceiptData, [switch]$CreateV2Parent) {
     $dirAcl = New-BundleAcl $true $Owner
     $fileAcl = New-BundleAcl $false $Owner
     $bytes = Get-BundleReceiptBytes $Manifest $ReceiptData
+    if ($CreateV2Parent) {
+        Assert-BundleAbsent $Plan.Parent
+        New-BundleDirectory $Plan.Parent $dirAcl
+        Confirm-BundleV2Parent $Plan.Parent $Volume $Handles $Owner
+    }
+    Assert-BundleAbsent $Plan.Copy
+    Assert-BundleAbsent $Plan.Receipt
     Copy-BundleTree $Plan $Manifest $dirAcl $fileAcl
     Confirm-BundleCopy $Plan $bytes $Volume $Handles $Owner $ReceiptData
     Write-BundleReceipt $Plan.Receipt $bytes $fileAcl
@@ -253,14 +263,11 @@ function Invoke-BundleStage($Pins, [string]$InputRoot) {
 
         $bytes = Read-BundlePinnedFile "$InputRoot\bundle-$($Pins.build).json" $volume 16384 $handles
         $plan = ConvertTo-BundlePlan $bytes $Pins.inputHash $Pins.build $Pins.attempt
-        $parent = Hold-BundleDirectory $plan.Parent $volume $handles
-        Assert-BundleAdminParent (Get-BundleDescriptor $parent) -StockRoot:($Pins.build -ceq 'stock')
-        if ($Pins.build -ceq 'v2' -and $Pins.mode -ceq 'Stage') {
-            Assert-BundleAbsent $plan.Copy
-            Assert-BundleAbsent $plan.Receipt
-            # Keep the reviewed parent preflight's existing traversal bound.
-            try { $null = @(Get-E1aTree $plan.Parent) }
-            catch { throw 'ERR_BUNDLE_PARENT_TREE' }
+        $drive = Hold-BundleDirectory 'D:\' $volume $handles
+        Assert-BundleDriveRootAcl (Get-BundleDescriptor $drive)
+        $v2 = $Pins.build -ceq 'v2'
+        if ($v2 -and $Pins.mode -cne 'Verify') {
+            Assert-BundleAbsent $plan.Parent
         }
         $manifest = Get-BundleTree $plan.Source $volume $handles
         $manifestJson = ConvertTo-Json -InputObject @($manifest.Values) -Depth 4 -Compress
@@ -279,10 +286,11 @@ function Invoke-BundleStage($Pins, [string]$InputRoot) {
             destination = $plan.Copy; manifest = $null
         }
         if ($Pins.mode -ceq 'Verify') {
+            if ($v2) { Confirm-BundleV2Parent $plan.Parent $volume $handles $owner }
             $expected = Get-BundleReceiptBytes $manifest $receipt
             Confirm-BundleCopy $plan $expected $volume $handles $owner $receipt
             Confirm-BundleReceipt $plan.Receipt $expected $volume $handles $owner
-        } else { Invoke-BundleCopy $plan $manifest $volume $handles $owner $receipt }
+        } else { Invoke-BundleCopy $plan $manifest $volume $handles $owner $receipt -CreateV2Parent:$v2 }
     } finally { Close-G3Handles $handles }
 }
 
