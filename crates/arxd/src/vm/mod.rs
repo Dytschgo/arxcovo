@@ -1,6 +1,7 @@
 //! VM admission and confined runtime components. Native issuance is closed.
 pub(crate) mod compose;
 pub(crate) mod compose_backup;
+pub(crate) mod compose_registry;
 #[doc(hidden)]
 pub use compose_backup::backup_retire_cli;
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]

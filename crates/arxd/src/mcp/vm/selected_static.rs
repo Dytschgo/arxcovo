@@ -63,9 +63,11 @@ impl SelectedStatic {
         if dossier.require_current().is_err() {
             return Ok(());
         }
+        // A `10.0.2.2` image must name the held policy's host port (ADR 0087).
+        let host_port = dossier.host_port();
         let releases = std::mem::take(&mut profile.compose_releases)
             .into_iter()
-            .map(compose::ReleaseInput::enroll)
+            .map(|release| release.enroll_for(host_port))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let targets = profile.take_static_backup_targets();
         anyhow::ensure!(

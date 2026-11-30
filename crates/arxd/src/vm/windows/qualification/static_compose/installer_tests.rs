@@ -96,12 +96,14 @@ fn with_fixture(test: impl FnOnce(Fixture<'_>)) {
         LocalPath::parse(path.to_str().unwrap()).unwrap()
     };
     // This synthetic enrollment is pinned independently of the bytes read by the adapter.
+    // `compose_closure` is this fixture's Compose recipe digest. It moves with the
+    // install script and detached health, here for the ADR 0087 PR 3 daemon.json.
     let hash = |s: &str| -> Hash { hex::decode(s).unwrap().try_into().unwrap() };
     let ubuntu_key = b"ubuntu key";
     let review = SignedInputReview {
         contract: 1,
         web_pool: hash("8c6e6b2f8591b25e0c25b5baf777c298c8fd26e0050f6a70713c2f2b8fb3b785"),
-        compose_closure: hash("85d2cc79ba41731f47070ca02acbe610fcb2f0ad5ff9a4c0a539d40b693d232f"),
+        compose_closure: hash("617f52202f848715031f04100ccafb9e085eba23d7d9fa6353ed8f9baff44bbd"),
         ubuntu_keyring_sha256: digest(ubuntu_key),
         ubuntu_keyring_size: ubuntu_key.len() as u64,
     };
@@ -110,8 +112,8 @@ fn with_fixture(test: impl FnOnce(Fixture<'_>)) {
         receipt: EnrolledFile {
             path: &write("review", &review_bytes),
             pin: ArtifactPin {
-                size: 439,
-                sha256: hash("5db13e27c60e6ff616a9a685d31dcefad60fd6946b43168dec4fa709c8c5d1b0"),
+                size: 434,
+                sha256: hash("51f856e522a0b136c1f71724131b216ae8545eea0921567f30bf6246b7f550d4"),
             },
         },
         docker_keyring: &write("docker-keyring", b"key"),

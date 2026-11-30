@@ -53,7 +53,10 @@ fn health() -> io::Result<Health> {
     let swaps = bounded_read(File::open("/proc/swaps")?, 4096)?;
     let mountinfo = bounded_read(File::open("/proc/self/mountinfo")?, 128 << 10)?;
     Ok(Health {
-        recipe_layout: effective_uid() == ROOT_UID && compose_finalized()? && backups_empty,
+        recipe_layout: effective_uid() == ROOT_UID
+            && compose_finalized()?
+            && backups_empty
+            && daemon_config(),
         media_and_residue_absent: absent("/dev/disk/by-label/ARXCOMPOSE")?
             && absent("/var/lib/arxcovo/compose-install")?
             && absent("/run/arx-compose-install")?
@@ -75,6 +78,69 @@ fn health() -> io::Result<Health> {
             && is_tmpfs(secrets.as_fd())?
             && docker_trial::secret_mount_matches(&mountinfo),
     })
+}
+
+/// ADR 0087 PR 3: the recipe's Docker daemon configuration, exactly, from
+/// the held `/` anchor.
+fn daemon_config() -> bool {
+    open_anchor(Path::new("/")).is_ok_and(|root| daemon_config_from(root.as_fd(), (ROOT_UID, 0)))
+}
+
+/// Open a directory anchor without following a final symlink.
+fn open_anchor(path: &Path) -> io::Result<OwnedFd> {
+    Ok(OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?
+        .into())
+}
+
+/// The held root, then `etc` and `docker` opened relative to the previous held
+/// descriptor without following links. Each must be a directory owned by
+/// exactly `uid` with no group or other write bit. The leaf is then checked by
+/// [`exact_daemon_config`]. Nothing is re-resolved by path, and any error
+/// refuses.
+fn daemon_config_from(root: BorrowedFd<'_>, owner: (u32, u32)) -> bool {
+    config_walk(root, owner).unwrap_or(false)
+}
+
+fn config_walk(root: BorrowedFd<'_>, owner: (u32, u32)) -> io::Result<bool> {
+    if !owned_dir(root, owner.0)? {
+        return Ok(false);
+    }
+    let etc = open_at(root, "etc", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    if !owned_dir(etc.as_fd(), owner.0)? {
+        return Ok(false);
+    }
+    let docker = open_at(etc.as_fd(), "docker", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    if !owned_dir(docker.as_fd(), owner.0)? {
+        return Ok(false);
+    }
+    exact_daemon_config(docker.as_fd(), owner)
+}
+
+fn owned_dir(dir: BorrowedFd<'_>, uid: u32) -> io::Result<bool> {
+    let meta = File::from(dir.try_clone_to_owned()?).metadata()?;
+    Ok(meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0)
+}
+
+/// A regular file owned by exactly `uid:gid`, mode exactly 0644, holding
+/// exactly [`docker_trial::DAEMON_JSON`], read from the held descriptor.
+fn exact_daemon_config(dir: BorrowedFd<'_>, (uid, gid): (u32, u32)) -> io::Result<bool> {
+    let expected = docker_trial::DAEMON_JSON;
+    let file = File::from(open_at(
+        dir,
+        "daemon.json",
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
+        0,
+    )?);
+    let meta = file.metadata()?;
+    Ok(meta.is_file()
+        && meta.uid() == uid
+        && meta.gid() == gid
+        && meta.mode() & 0o7777 == 0o644
+        && meta.len() == expected.len() as u64
+        && bounded_read(file, expected.len() as u64)? == expected)
 }
 
 fn call(program: &'static str, args: &[&str]) -> RunResult {
@@ -314,4 +380,151 @@ fn upstream(version: &str) -> &str {
     version
         .split_once('-')
         .map_or(version, |(version, _)| version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    /// A scratch tree standing in for the guest root: `<root>/etc/docker`.
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("arx-daemon-config-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::DirBuilder::new().mode(0o755).create(&path).unwrap();
+            let root = fs::canonicalize(&path).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            for dir in ["etc", "etc/docker"] {
+                fs::DirBuilder::new()
+                    .mode(0o755)
+                    .create(root.join(dir))
+                    .unwrap();
+                fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            Self(root)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("etc/docker/daemon.json")
+        }
+
+        fn chmod(&self, relative: &str, mode: u32) {
+            let path = if relative.is_empty() {
+                self.0.clone()
+            } else {
+                self.0.join(relative)
+            };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write(path: &Path, bytes: &[u8], mode: u32) {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// ADR 0087 PR 3: the responder's own predicate, from the held anchor
+    /// through `etc` and `docker` to the leaf, admits only the exact file.
+    #[test]
+    fn daemon_config_requires_the_exact_file_owner_mode_and_bytes() {
+        let tree = Tree::new("leaf");
+        let file = tree.file();
+        let expected = docker_trial::DAEMON_JSON.as_bytes();
+        assert_eq!(expected.len(), 40);
+        write(&file, expected, 0o644);
+        let meta = fs::metadata(&file).unwrap();
+        let owner = (meta.uid(), meta.gid());
+        let root = open_anchor(&tree.0).unwrap();
+        let check = |owner| daemon_config_from(root.as_fd(), owner);
+        assert!(check(owner), "exact file");
+
+        assert!(!check((owner.0.wrapping_add(1), owner.1)), "other owner");
+        assert!(!check((owner.0, owner.1.wrapping_add(1))), "other group");
+        for mode in [0o600, 0o640, 0o664, 0o666, 0o755, 0o4644] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!check(owner), "mode {mode:o}");
+        }
+        for bytes in [
+            &b"{\"insecure-registries\":[\"10.0.2.3/32\"]}\n"[..],
+            b"{\"insecure-registries\":[\"10.0.2.2/32\"]}",
+            b"{\"insecure-registries\":[\"10.0.2.2/32\"]}\n\n",
+            b"{\"insecure-registries\":[\"0.0.0.0/0\"]}\n",
+            b"{}\n",
+            b"",
+        ] {
+            write(&file, bytes, 0o644);
+            assert!(!check(owner), "bytes {:?}", String::from_utf8_lossy(bytes));
+        }
+
+        // A link to an exact file is refused rather than followed.
+        let target = tree.0.join("etc/docker/target.json");
+        write(&target, expected, 0o644);
+        fs::remove_file(&file).unwrap();
+        symlink(&target, &file).unwrap();
+        assert!(!check(owner), "symlink");
+        fs::remove_file(&file).unwrap();
+        assert!(!check(owner), "missing");
+        fs::DirBuilder::new().mode(0o755).create(&file).unwrap();
+        assert!(!check(owner), "directory");
+        fs::remove_dir(&file).unwrap();
+
+        write(&file, expected, 0o644);
+        assert!(check(owner), "restored");
+    }
+
+    /// The anchor and every directory on the way are checked on held
+    /// descriptors: owner, group/other write and links.
+    #[test]
+    fn daemon_config_refuses_an_unsafe_anchor_or_directory() {
+        let tree = Tree::new("anchor");
+        write(&tree.file(), docker_trial::DAEMON_JSON.as_bytes(), 0o644);
+        let meta = fs::metadata(tree.file()).unwrap();
+        let owner = (meta.uid(), meta.gid());
+        let root = open_anchor(&tree.0).unwrap();
+        let check = || daemon_config_from(root.as_fd(), owner);
+        assert!(check(), "safe tree");
+
+        // A root not owned by the required UID (0 in production).
+        assert!(owned_dir(root.as_fd(), owner.0).unwrap());
+        assert!(!owned_dir(root.as_fd(), owner.0.wrapping_add(1)).unwrap());
+        assert!(!daemon_config_from(
+            root.as_fd(),
+            (owner.0.wrapping_add(1), owner.1)
+        ));
+
+        for (relative, label) in [("", "root"), ("etc", "etc"), ("etc/docker", "docker")] {
+            for mode in [0o775, 0o757, 0o777, 0o1777] {
+                tree.chmod(relative, mode);
+                assert!(!check(), "{label} mode {mode:o}");
+            }
+            tree.chmod(relative, 0o755);
+            assert!(check(), "{label} restored");
+        }
+
+        // A symlinked anchor is refused at open; a symlinked component is
+        // refused at the descriptor-relative open.
+        let link = tree.0.with_extension("link");
+        let _ = fs::remove_file(&link);
+        symlink(&tree.0, &link).unwrap();
+        assert!(open_anchor(&link).is_err(), "anchor symlink");
+        fs::remove_file(&link).unwrap();
+        fs::rename(tree.0.join("etc"), tree.0.join("etc-real")).unwrap();
+        symlink("etc-real", tree.0.join("etc")).unwrap();
+        assert!(!check(), "etc symlink");
+        fs::remove_file(tree.0.join("etc")).unwrap();
+        fs::rename(tree.0.join("etc-real"), tree.0.join("etc")).unwrap();
+        assert!(open_anchor(&tree.file()).is_err(), "a file is no anchor");
+        assert!(check(), "restored");
+    }
 }

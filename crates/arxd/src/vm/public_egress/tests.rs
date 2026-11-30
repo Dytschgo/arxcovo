@@ -804,6 +804,57 @@ fn production_refuses_every_host_port_policy_until_the_listener_is_held() {
     }
 }
 
+/// ADR 0087 PR 3: release validation follows the held policy's host port and
+/// grants no network. The `public_only` and restricted bindings and their
+/// production gates are unchanged. A v1 policy and the restricted Web network
+/// enroll no host port, so a host-alias image is refused there.
+#[test]
+fn guest_registry_pull_leaves_public_only_and_restricted_unchanged() {
+    use crate::vm::compose_registry::{RegistryRefusal, admit};
+    let digest = "ab".repeat(32);
+    let alias = format!("10.0.2.2:5000/calm-life@sha256:{digest}");
+    let public = format!("registry.example.test/calm/web@sha256:{digest}");
+    let selection: EgressSelection = serde_json::from_value(serde_json::json!([
+        {"vm_id": "bb".repeat(16), "mode": "public_only"},
+        {"vm_id": "cc".repeat(16), "mode": "restricted"},
+    ]))
+    .unwrap();
+    assert_eq!(
+        selection.bind([0xbb; 16], RecipeNetwork::Policy),
+        Ok(BoundEgress::Policy(EgressMode::PublicOnly))
+    );
+    assert_eq!(
+        selection.bind([0xcc; 16], RecipeNetwork::Restricted),
+        Ok(BoundEgress::Restricted)
+    );
+    assert_eq!(
+        selection.bind([0xbb; 16], RecipeNetwork::Restricted),
+        Err(EgressRefusal::RecipeEgress)
+    );
+
+    let v1 = PublicEgressPolicy::parse(fixtures::policy_text().as_bytes()).unwrap();
+    assert_eq!((v1.mode(), v1.host_port()), (EgressMode::PublicOnly, None));
+    assert_eq!(production_policy(EgressMode::PublicOnly, &v1), Ok(()));
+    // A restricted Web VM holds no policy, so it enrolls no host port either.
+    for held in [v1.host_port(), None] {
+        assert_eq!(admit(&alias, held), Err(RegistryRefusal::HostPort));
+        assert_eq!(admit(&public, held), Ok(()));
+    }
+    // An enrolled port admits the image, but production still refuses the
+    // policy in both modes until PR 4 holds the listener.
+    for (body, mode) in [
+        (fixtures::open_port_policy_text(), EgressMode::Open),
+        (fixtures::locked_policy_text(), EgressMode::PublicOnly),
+    ] {
+        let policy = PublicEgressPolicy::parse(body.as_bytes()).unwrap();
+        assert_eq!(admit(&alias, policy.host_port()), Ok(()));
+        assert_eq!(
+            production_policy(mode, &policy),
+            Err(EgressRefusal::HostPortUnheld)
+        );
+    }
+}
+
 #[test]
 fn only_a_v2_build_supports_a_v2_policy() {
     let v1 = PublicEgressPolicy::parse(fixtures::policy_text().as_bytes()).unwrap();
