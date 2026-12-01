@@ -83,9 +83,11 @@ red time.
     line.
 
   The digest is authoritative. No syntax is guessed, so comments, macros or
-  escapes cannot widen an exclusion. Any change in or above a pinned item,
-  in this PR or later, therefore fails `check_inactive` until the pins are
-  re-reviewed.
+  escapes cannot widen an exclusion. Any change inside a pinned item, and any edit above it that shifts its
+  line numbers, therefore fails `check_inactive` until the pins are
+  re-reviewed. Limit: the pins cover only the pinned items, so a same-line-count
+  edit outside them (e.g. an attribute on the enclosing module) is not
+  detected; a whole-file pin is a planned follow-up.
 
   **Re-pinning exclusions** (in the same PR as the source edit):
   1. Run `python -B tools/ratchet/collect_mutants.py pins --scope public-egress`.

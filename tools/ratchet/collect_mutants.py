@@ -121,7 +121,8 @@ def check_item(source, item):
     item starts with one reviewed inactive gate, its braces open on the next
     line and close only on its last line, every excluded line lies strictly
     inside, and no quote or comment delimiter sits between the gate and an
-    excluded line, so no context outside the pinned bytes can detach the gate.
+    excluded line. Context outside the pinned bytes (e.g. an enclosing macro or
+    module attribute) is not covered; see the README limit note.
     """
     first, last = item["lines"]
     if item_digest(source, item["lines"]) != item["sha256"]:
