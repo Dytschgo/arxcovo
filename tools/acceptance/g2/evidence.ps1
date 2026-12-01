@@ -136,6 +136,74 @@ function Read-G2Record([string]$Path) {
     } finally { $file.Dispose() }
 }
 
+function Assert-G2BatchLogAcl([byte[]]$Descriptor, [string]$OwnerSid) {
+    $sd = [Security.AccessControl.RawSecurityDescriptor]::new($Descriptor, 0)
+    # Exact file grants, matching the G3 launch-marker convention.
+    $expected = @{ 'S-1-5-18' = 0x1F01FF; 'S-1-5-32-544' = 0x1F01FF; $OwnerSid = 0x120089 }
+    if ($sd.Owner.Value -cne 'S-1-5-32-544' -or $null -eq $sd.DiscretionaryAcl -or
+        -not ($sd.ControlFlags -band 'DiscretionaryAclProtected') -or $sd.DiscretionaryAcl.Count -ne $expected.Count) {
+        throw 'G2_OWNER_LOG_ACL'
+    }
+    foreach ($ace in $sd.DiscretionaryAcl) {
+        if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.AceType -ne 'AccessAllowed' -or
+            $ace.AceFlags -ne 'None' -or $expected[$ace.SecurityIdentifier.Value] -ne $ace.AccessMask) {
+            throw 'G2_OWNER_LOG_ACL'
+        }
+        $expected.Remove($ace.SecurityIdentifier.Value)
+    }
+}
+
+function ConvertFrom-G2BatchLog([string]$Text, [string]$Run, [string]$Batch, [string]$BatchPin,
+    [string]$Binary, [string]$Manifest) {
+    $lines = $Text.Split("`n")
+    if ($lines.Count -lt 3 -or $lines[-1] -cne '' -or
+        $lines[0] -cne "G2_OWNER_BATCH_START 1 $Run $Batch $BatchPin $Binary $Manifest" -or
+        $lines[-2] -cnotmatch '\AG2_OWNER_BATCH_EXIT (0 OK|1 ERR_BUNDLE_[A-Z0-9_]+)\z') {
+        throw 'G2_OWNER_LOG_FORMAT'
+    }
+    $exitCode = [int]$lines[-2].Split(' ')[1]
+    $errorCode = $lines[-2].Split(' ')[2]
+    $markers = @(if ($lines.Count -gt 3) { $lines[1..($lines.Count - 3)] })
+    $pattern = '\AG2_(?:WAIT (?:initial-denial|initial-complete|pre-rotation-session|rotation-denial|rotation-complete|clean-stop|restored)|' +
+        'CONFIGURE_TOKEN_REFUSED|PROVISIONING_VERIFIED|SUPERVISOR_ATTRIBUTED|VM_FIXTURE_VERIFIED|OWNER_BATCH_COMPLETE|' +
+        'RECOVERY_SAMPLE win32=[0-9]{1,10} service=[0-9]{1,10}|ROTATE_RESTORE_VERIFIED|' +
+        'ROTATE_(?:INTERRUPTED|RESTORE_FAILED) ERR_BUNDLE_[A-Z0-9_]+|' +
+        'NATIVE_EXIT (?:arxd-(?:install|configure|configure-refusal|dashboard-password|start|stop|collision-start)|' +
+        'sc-(?:qc|qfailure|qfailureflag)|icacls|fsutil-hardlink) -?[0-9]{1,10})\z'
+    if (@($markers | Where-Object { $_ -cnotmatch $pattern }).Count) { throw 'G2_OWNER_LOG_FORMAT' }
+    $completions = @($markers | Where-Object { $_ -ceq 'G2_OWNER_BATCH_COMPLETE' })
+    if ($exitCode -eq 0) {
+        $waits = ($markers | Where-Object { $_ -clike 'G2_WAIT *' }) -join ','
+        $expectedWaits = if ($Batch -ceq 'install') { 'G2_WAIT initial-denial,G2_WAIT initial-complete' }
+            else { 'G2_WAIT pre-rotation-session,G2_WAIT rotation-denial,G2_WAIT rotation-complete,G2_WAIT clean-stop,G2_WAIT restored' }
+        if ($completions.Count -ne 1 -or $markers[-1] -cne 'G2_OWNER_BATCH_COMPLETE' -or $waits -cne $expectedWaits -or
+            @($markers | Where-Object { $_ -cmatch '^G2_ROTATE_(INTERRUPTED|RESTORE_FAILED) ' }).Count) {
+            throw 'G2_OWNER_LOG_FORMAT'
+        }
+    } elseif ($completions.Count) { throw 'G2_OWNER_LOG_FORMAT' }
+    [ordered]@{ exit_code = $exitCode; error = $errorCode; markers = $markers }
+}
+
+function Read-G2BatchLog([string]$Directory, [string]$Run, [string]$Batch, [string]$BatchPin,
+    [string]$Binary, [string]$Manifest, [string]$OwnerSid) {
+    $path = Join-Path $Directory "owner-$Batch.log"
+    try {
+        Assert-G2OrdinaryPath $path
+        $file = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+    } catch [IO.FileNotFoundException] { throw 'G2_OWNER_LOG_MISSING' }
+    try {
+        # Use the same handle to validate custody and read the bounded contents.
+        Assert-G2OrdinaryPath $path
+        Assert-G2BatchLogAcl ([IO.FileSystemAclExtensions]::GetAccessControl($file).GetSecurityDescriptorBinaryForm()) $OwnerSid
+        if ($file.Length -lt 2 -or $file.Length -gt 8192) { throw 'G2_OWNER_LOG_FORMAT' }
+        $bytes = [byte[]]::new($file.Length)
+        $file.ReadExactly($bytes)
+        $logText = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+        ConvertFrom-G2BatchLog $logText $Run $Batch $BatchPin $Binary $Manifest
+    } catch [Text.DecoderFallbackException] { throw 'G2_OWNER_LOG_FORMAT' }
+    finally { $file.Dispose() }
+}
+
 function New-G2Bundle([string]$Directory, [string]$Source, [string]$Binary, [string]$UiManifest, [int]$Port) {
     $phases = @{}
     $missing = [Collections.Generic.List[string]]::new()

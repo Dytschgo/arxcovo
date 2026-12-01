@@ -24,21 +24,76 @@ function Confirm-G2Hash([string]$Path, [string]$Hash, [long]$Limit) {
         (Get-FileHash -LiteralPath $Path).Hash.ToLowerInvariant() -cne $Hash) { throw 'ERR_BUNDLE_G2_HASH' }
 }
 
+function Open-G2PinnedVmFixture([string]$Path, [string]$Hash) {
+    if ($Hash -cnotmatch '\A[0-9a-f]{64}\z') { throw 'ERR_BUNDLE_G2_VM_FIXTURE_PIN' }
+    Assert-BundleBootstrapPath $Path
+    $file = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
+    try {
+        Assert-BundleBootstrapPath $Path
+        if ($file.Length -lt 2 -or $file.Length -gt 64KB -or
+            (Get-FileHash -InputStream $file).Hash.ToLowerInvariant() -cne $Hash) {
+            throw 'ERR_BUNDLE_G2_VM_FIXTURE_PIN'
+        }
+        $file
+    } catch { $file.Dispose(); throw }
+}
+
+function New-G2BatchLogAcl([string]$OwnerSid) {
+    $security = [Security.AccessControl.FileSecurity]::new()
+    $security.SetSecurityDescriptorSddlForm("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;${OwnerSid})")
+    $security
+}
+
+function Open-G2BatchLog([string]$Path, [string]$OwnerSid) {
+    # Set the trusted owner and protected DACL at creation, as for G3 markers.
+    # The mutable parent can affect availability but cannot grant file writes.
+    [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($Path), 'CreateNew',
+        'Read,Write', 'None', 4096, 'None', (New-G2BatchLogAcl $OwnerSid))
+}
+
+function Write-G2BatchLine([string]$Line) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes("$Line`n")
+    if ($batchLog.Position + $bytes.Length -gt 8192) { throw 'ERR_BUNDLE_G2_LOG_LIMIT' }
+    $batchLog.Write($bytes)
+    $batchLog.Flush($true)
+}
+
+function Write-G2Marker([string]$Line) {
+    Write-G2BatchLine $Line
+    Write-Host $Line
+}
+
+function Get-G2BatchErrorCode($ErrorRecord) {
+    $code = $ErrorRecord.Exception.Message
+    if ($code -cmatch '\AERR_BUNDLE_[A-Z0-9_]+\z') { $code } else { 'ERR_BUNDLE_G2_OPERATION' }
+}
+
 function Invoke-G2Cli([string[]]$Arguments) {
     & $arxd @Arguments
-    if ($LASTEXITCODE -ne 0) { throw 'ERR_BUNDLE_G2_CLI' }
+    $status = $LASTEXITCODE
+    Write-G2BatchLine "G2_NATIVE_EXIT arxd-$($Arguments[1]) $status"
+    if ($status -ne 0) { throw 'ERR_BUNDLE_G2_CLI' }
+}
+
+function Invoke-G2Sc([string]$Query) {
+    & $sc $Query arxd
+    $status = $LASTEXITCODE
+    Write-G2BatchLine "G2_NATIVE_EXIT sc-$Query $status"
+    if ($status -ne 0) { throw 'ERR_BUNDLE_G2_SCM_QUERY' }
 }
 
 function Set-G2Acl([string[]]$Arguments) {
     $null = & $icacls @Arguments
-    if ($LASTEXITCODE -ne 0) { throw 'ERR_BUNDLE_G2_INSTALL_ACL' }
+    $status = $LASTEXITCODE
+    Write-G2BatchLine "G2_NATIVE_EXIT icacls $status"
+    if ($status -ne 0) { throw 'ERR_BUNDLE_G2_INSTALL_ACL' }
 }
 
-function Wait-G2Signal([string]$Name) {
+function Wait-G2Signal([string]$Name, [timespan]$Timeout = [timespan]::FromMinutes(3)) {
     $signal = Join-Path $run "$Name.ready"
-    'G2_WAIT ' + $Name
+    Write-G2Marker "G2_WAIT $Name"
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    while ($timer.Elapsed.TotalSeconds -lt 180) {
+    while ($timer.Elapsed -lt $Timeout) {
         if ([IO.File]::Exists($signal)) {
             Assert-BundleBootstrapPath $signal
             if ([IO.FileInfo]::new($signal).Length -ne 0) { throw 'ERR_BUNDLE_G2_SIGNAL' }
@@ -89,7 +144,11 @@ function Assert-G2Dashboard([string]$Directory) {
             if (-not $manifest.Contains($name)) { throw 'ERR_BUNDLE_G2_UI_MANIFEST' }
             Confirm-G2Hash $path $manifest[$name] 8MB
             $links = @(& $fsutil hardlink list $path)
-            if ($LASTEXITCODE -ne 0 -or $links.Count -ne 1) { throw 'ERR_BUNDLE_G2_UI_LINK' }
+            $status = $LASTEXITCODE
+            if ($status -ne 0 -or $links.Count -ne 1) {
+                Write-G2BatchLine "G2_NATIVE_EXIT fsutil-hardlink $status"
+                throw 'ERR_BUNDLE_G2_UI_LINK'
+            }
             $files++
         }
     }
@@ -103,7 +162,7 @@ function Confirm-G2Provisioning {
         Assert-G2PrivateAcl (Join-Path $credentialDir $name) -CredentialFile
     }
     Assert-G2Dashboard $dashboard
-    'G2_PROVISIONING_VERIFIED'
+    Write-G2Marker 'G2_PROVISIONING_VERIFIED'
 }
 
 function Get-G2Service {
@@ -123,7 +182,51 @@ function Confirm-G2Supervisor {
         $listeners.Count -ne 1 -or $listeners[0].OwningProcess -ne $service.ProcessId) {
         throw 'ERR_BUNDLE_G2_ATTRIBUTION'
     }
-    'G2_SUPERVISOR_ATTRIBUTED'
+    Write-G2Marker 'G2_SUPERVISOR_ATTRIBUTED'
+}
+
+function Assert-G2Stopped {
+    $service = Get-G2Service
+    if (-not $service -or $service.State -ne 'Stopped' -or $service.ProcessId -ne 0 -or
+        $service.ExitCode -ne 0 -or $service.ServiceSpecificExitCode -ne 0) {
+        throw 'ERR_BUNDLE_G2_STOP_VERIFICATION'
+    }
+}
+
+function Invoke-G2RotateStopped([scriptblock]$WhileStopped, [switch]$Recovery) {
+    $recoveryAttempted = $false
+    try {
+        Invoke-G2Cli @('service','stop')
+        Assert-G2Stopped
+        & $WhileStopped
+        Assert-G2Stopped
+        if ($Recovery) {
+            $recoveryAttempted = $true
+            Invoke-G2Recovery
+        }
+    } catch {
+        Write-G2Marker "G2_ROTATE_INTERRUPTED $(Get-G2BatchErrorCode $_)"
+        throw
+    } finally {
+        $resetError = $null
+        if ($recoveryAttempted) {
+            # Clear delayed start again before the controlled restore.
+            try { Invoke-G2Cli @('service','stop') }
+            catch { $resetError = $_ }
+        }
+        try {
+            Invoke-G2Cli @('service','start')
+            Confirm-G2Supervisor
+            Write-G2Marker 'G2_ROTATE_RESTORE_VERIFIED'
+        } catch {
+            Write-G2Marker "G2_ROTATE_RESTORE_FAILED $(Get-G2BatchErrorCode $_)"
+            throw 'ERR_BUNDLE_G2_RESTORE'
+        }
+        if ($resetError) {
+            Write-G2Marker "G2_ROTATE_INTERRUPTED $(Get-G2BatchErrorCode $resetError)"
+            throw $resetError
+        }
+    }
 }
 
 function Invoke-G2Recovery {
@@ -134,11 +237,13 @@ function Invoke-G2Recovery {
         $socket.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 47613))
         $socket.Listen(1)
         $null = & $arxd service start 2>&1
-        if ($LASTEXITCODE -eq 0) { throw 'ERR_BUNDLE_G2_COLLISION_STARTED' }
+        $status = $LASTEXITCODE
+        Write-G2BatchLine "G2_NATIVE_EXIT arxd-collision-start $status"
+        if ($status -eq 0) { throw 'ERR_BUNDLE_G2_COLLISION_STARTED' }
         for ($sample = 0; $sample -lt 24; $sample++) {
             $status = Get-G2Service
             if (-not $status -or $status.State -eq 'Running') { throw 'ERR_BUNDLE_G2_COLLISION_RUNNING' }
-            'G2_RECOVERY_SAMPLE win32={0} service={1}' -f $status.ExitCode, $status.ServiceSpecificExitCode
+            Write-G2Marker ('G2_RECOVERY_SAMPLE win32={0} service={1}' -f $status.ExitCode, $status.ServiceSpecificExitCode)
             Start-Sleep -Seconds 2
         }
     } finally { $socket.Dispose() }
@@ -167,30 +272,32 @@ $fsutil = Join-Path ([Environment]::SystemDirectory) 'fsutil.exe'
 $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 if ($sid -cne $Pins.sid -or $Pins.run -cnotmatch '\A[0-9a-f]{12}\z') { throw 'ERR_BUNDLE_G2_CALLER' }
-Assert-BundleBootstrapPath (Join-Path $run 'Preflight.json')
-$manifestPath = Join-Path $release 'dashboard-manifest.json'
-Assert-BundleBootstrapPath $manifestPath
-$manifestFile = [IO.File]::Open($manifestPath, 'Open', 'Read', 'Read')
-try {
-    if ($manifestFile.Length -gt 65536) { throw 'ERR_BUNDLE_G2_UI_MANIFEST' }
-    $bytes = [byte[]]::new($manifestFile.Length)
-    $manifestFile.ReadExactly($bytes)
-    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $Pins.manifest) {
+function Read-G2DashboardManifest {
+    $manifestPath = Join-Path $release 'dashboard-manifest.json'
+    Assert-BundleBootstrapPath $manifestPath
+    $manifestFile = [IO.File]::Open($manifestPath, 'Open', 'Read', 'Read')
+    try {
+        if ($manifestFile.Length -gt 65536) { throw 'ERR_BUNDLE_G2_UI_MANIFEST' }
+        $bytes = [byte[]]::new($manifestFile.Length)
+        $manifestFile.ReadExactly($bytes)
+        if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $Pins.manifest) {
+            throw 'ERR_BUNDLE_G2_UI_MANIFEST'
+        }
+    } finally { $manifestFile.Dispose() }
+    $value = [Text.UTF8Encoding]::new($false, $true).GetString($bytes) | ConvertFrom-Json -AsHashtable
+    if ($value -isnot [System.Collections.IDictionary] -or $value.Count -notin (1..256)) {
         throw 'ERR_BUNDLE_G2_UI_MANIFEST'
     }
-} finally { $manifestFile.Dispose() }
-$manifest = [Text.UTF8Encoding]::new($false, $true).GetString($bytes) | ConvertFrom-Json -AsHashtable
-if ($manifest -isnot [System.Collections.IDictionary] -or $manifest.Count -notin (1..256)) {
-    throw 'ERR_BUNDLE_G2_UI_MANIFEST'
-}
-foreach ($name in $manifest.Keys) {
-    if ($name -cnotmatch '\A[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*){0,8}\z' -or
-        $manifest[$name] -isnot [string] -or $manifest[$name] -cnotmatch '\A[0-9a-f]{64}\z') {
-        throw 'ERR_BUNDLE_G2_UI_MANIFEST'
+    foreach ($name in $value.Keys) {
+        if ($name -cnotmatch '\A[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*){0,8}\z' -or
+            $value[$name] -isnot [string] -or $value[$name] -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'ERR_BUNDLE_G2_UI_MANIFEST'
+        }
     }
+    $value
 }
 
-if ($Action -eq 'Install') {
+function Invoke-G2Install {
     if ((Get-G2Service) -or (Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $configRoot)) {
         throw 'ERR_BUNDLE_G2_EXISTING_INSTALL'
     }
@@ -219,52 +326,69 @@ if ($Action -eq 'Install') {
     $configure = @('service','configure','--owner-sid',$sid,'--client-account',$sid,'--rights','standard',
         '--workspace',$Pins.workspace,'--env',('PATH=' + $Pins.tool_path),'--agent',$Pins.registration,
         '--dashboard-listen','127.0.0.1:47613')
-    if ($Pins.vm_fixture) {
-        $fixture = Join-Path $release 'vm-fixture.json'
-        Assert-BundleBootstrapPath $fixture
-        $configure += @('--owner-vm-config', $fixture)
+    if ($fixtureFile) {
+        $configure += @('--owner-vm-config', $fixtureFile.Name)
     }
     Invoke-G2Cli $configure
     $before = (Get-FileHash -LiteralPath $config).Hash
     $configure[3] = 'S-1-12-1-1555555555-1666666666-1777777777-1888888888'
     $refusal = @(& $arxd @configure 2>&1)
-    if ($LASTEXITCODE -ne 3 -or "$refusal" -cne 'arxd: service-identity' -or
+    $status = $LASTEXITCODE
+    Write-G2BatchLine "G2_NATIVE_EXIT arxd-configure-refusal $status"
+    if ($status -ne 3 -or "$refusal" -cne 'arxd: service-identity' -or
         (Get-FileHash -LiteralPath $config).Hash -cne $before) { throw 'ERR_BUNDLE_G2_TOKEN_REFUSAL' }
-    'G2_CONFIGURE_TOKEN_REFUSED'
-    & $sc qc arxd
-    if ($LASTEXITCODE) { throw 'ERR_BUNDLE_G2_SCM_QUERY' }
+    Write-G2Marker 'G2_CONFIGURE_TOKEN_REFUSED'
+    Invoke-G2Sc qc
     Invoke-G2Cli @('service','dashboard-password')
     Confirm-G2Provisioning
     Wait-G2Signal 'initial-denial'
     Invoke-G2Cli @('service','start')
     Confirm-G2Supervisor
     Wait-G2Signal 'initial-complete'
-} else {
+}
+
+function Invoke-G2Rotate {
     Confirm-G2Supervisor
     foreach ($query in 'qfailure', 'qfailureflag') {
-        & $sc $query arxd
-        if ($LASTEXITCODE) { throw 'ERR_BUNDLE_G2_SCM_QUERY' }
+        Invoke-G2Sc $query
     }
     Wait-G2Signal 'pre-rotation-session'
-    Invoke-G2Cli @('service','stop')
-    Invoke-G2Cli @('service','dashboard-password')
-    Confirm-G2Provisioning
-    Wait-G2Signal 'rotation-denial'
-    Invoke-G2Cli @('service','start')
-    Confirm-G2Supervisor
-    Wait-G2Signal 'rotation-complete'
-    Invoke-G2Cli @('service','stop')
-    Wait-G2Signal 'clean-stop'
-    if ($Pins.recovery) {
-        try { Invoke-G2Recovery } finally {
-            # Clear delayed start again before the controlled restore.
-            Invoke-G2Cli @('service','stop')
-            Invoke-G2Cli @('service','start')
-        }
-    } else {
-        Invoke-G2Cli @('service','start')
+    Invoke-G2RotateStopped {
+        Invoke-G2Cli @('service','dashboard-password')
+        Confirm-G2Provisioning
+        Wait-G2Signal 'rotation-denial'
     }
-    Confirm-G2Supervisor
+    Wait-G2Signal 'rotation-complete'
+    Invoke-G2RotateStopped { Wait-G2Signal 'clean-stop' } -Recovery:$Pins.recovery
     Wait-G2Signal 'restored'
 }
-'G2_OWNER_BATCH_COMPLETE'
+
+Assert-BundleBootstrapPath (Join-Path $run 'Preflight.json')
+$batchName = $Action.ToLowerInvariant()
+$logPath = Join-Path $run "owner-$batchName.log"
+$batchLog = Open-G2BatchLog $logPath $sid
+try {
+    Assert-BundleBootstrapPath $logPath
+    Write-G2BatchLine "G2_OWNER_BATCH_START 1 $($Pins.run) $batchName $($Pins.sha256) $($Pins.binary) $($Pins.manifest)"
+    try {
+        $manifest = Read-G2DashboardManifest
+        if ($Action -eq 'Install') {
+            $fixtureFile = $null
+            try {
+                if ($Pins.vm_fixture_sha256) {
+                    $fixtureFile = Open-G2PinnedVmFixture (Join-Path $release 'vm-fixture.json') $Pins.vm_fixture_sha256
+                    Write-G2Marker 'G2_VM_FIXTURE_VERIFIED'
+                }
+                Invoke-G2Install
+            } finally { if ($fixtureFile) { $fixtureFile.Dispose() } }
+        } else {
+            Invoke-G2Rotate
+        }
+        Write-G2Marker 'G2_OWNER_BATCH_COMPLETE'
+    } catch {
+        $code = Get-G2BatchErrorCode $_
+        Write-G2BatchLine "G2_OWNER_BATCH_EXIT 1 $code"
+        throw $code
+    }
+    Write-G2BatchLine 'G2_OWNER_BATCH_EXIT 0 OK'
+} finally { $batchLog.Dispose() }
