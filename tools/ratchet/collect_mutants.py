@@ -2,17 +2,12 @@
 
 import argparse
 from decimal import ROUND_HALF_EVEN, Decimal
+import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
-
-try:
-    from collect_static import BLOCK_DELIMITER, RUST_TOKEN
-except ModuleNotFoundError:  # `python -I` leaves the script directory off sys.path.
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from collect_static import BLOCK_DELIMITER, RUST_TOKEN
 
 ROOT = Path(__file__).resolve().parents[2]
 CARGO_MUTANTS_VERSION = "27.1.0"
@@ -36,13 +31,27 @@ SCOPES = {
         "package": "arxd",
         "files": ["crates/arxd/src/vm/public_egress.rs"],
         "tests": ["vm_public_egress", "vm_public_egress_policy"],
-        # Source lines (1-based) inside items or blocks compiled only for
-        # another platform than the sweep's x86_64 Windows target. Their
-        # mutants would build unchanged and count as missed. cargo-mutants
-        # names repeat across platform variants of one function, so the
-        # exclusion is by line, and `check_inactive` refuses a sweep unless
-        # every listed line still lies in such a gated block.
-        "inactive_lines": [1404, 1427, 1459, 1536, 1541, 1582],
+        # Mutants on these lines sit in items compiled only for another
+        # platform than the sweep's x86_64 Windows target, so they would
+        # build unchanged and count as missed. cargo-mutants names repeat
+        # across platform variants of one function, so the exclusion is by
+        # line. Each item pins the reviewed bytes from its cfg attribute
+        # through its closing brace; `check_inactive` refuses a sweep when
+        # any pinned byte or line moves (README: re-pinning exclusions).
+        "inactive_items": [
+            {"lines": [1401, 1405], "excludes": [1404],
+             "sha256": "45733e58c6d2a957131548dd47c3e3c6c6575450ed6bd1cc0305ac09bd2a45a0"},
+            {"lines": [1424, 1428], "excludes": [1427],
+             "sha256": "6d4e0c8a920f6cc8e99e6504b588c3d2f89c1373d07146dc710f0b39a22437ef"},
+            {"lines": [1457, 1468], "excludes": [1459],
+             "sha256": "9e02ce722f12ca744e21fa8f6d7d0d34acdb660e7faa410542f2c5dc01aac8ef"},
+            {"lines": [1534, 1537], "excludes": [1536],
+             "sha256": "94d28bd4c8f0ce1d770d1a8a276e644993942c27929249600c30bae734271d42"},
+            {"lines": [1539, 1548], "excludes": [1541],
+             "sha256": "816a9a16306ef3d6e8b7d06bc8a1940015d5c684f9451c48b2a6770ebfaa22fb"},
+            {"lines": [1580, 1592], "excludes": [1582],
+             "sha256": "0e4415f6a5e75490fd4eba8e3ab67cb94780a13bb4f0bb4a08098b0de2d96d87"},
+        ],
         "covers": "Static VM egress fence: policy grammar and fingerprint, frozen "
                   "deny tables, CIDR fencing, per-flow matcher, route and uplink "
                   "checks, per-VM mode binding, binary qualification, admission, "
@@ -50,18 +59,11 @@ SCOPES = {
         "shards": 12,
     },
 }
-# The cfg the sweep platform (x86_64-pc-windows-msvc) compiles with. Any other
-# name or key, such as `test`, `feature` or `debug_assertions`, is unknown, so
-# a predicate that depends on it is never treated as inactive.
-SWEEP_CFG_NAMES = {"windows": True, "unix": False}
-SWEEP_CFG_VALUES = {
-    "target_arch": "x86_64",
-    "target_os": "windows",
-    "target_family": "windows",
-    "target_env": "msvc",
-    "target_vendor": "pc",
-    "target_pointer_width": "64",
-    "target_endian": "little",
+# Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
+INACTIVE_GATES = {
+    "#[cfg(unix)]",
+    "#[cfg(not(windows))]",
+    '#[cfg(all(windows, not(target_arch = "x86_64")))]',
 }
 # cargo-mutants exit codes that still produce a complete measurement:
 # all caught, some missed, some timed out. Baseline and usage failures do not.
@@ -90,177 +92,93 @@ def scope_spec(scope):
 def scope_filters(spec):
     """The mutated files and the inactive-line exclusion; the sweep and the listing share them."""
     argv = [arg for path in spec["files"] for arg in ("--file", path)]
-    if spec.get("inactive_lines"):
+    if inactive_lines(spec):
         (path,) = spec["files"]
-        lines = "|".join(str(line) for line in spec["inactive_lines"])
+        lines = "|".join(str(line) for line in inactive_lines(spec))
         # cargo-mutants matches --exclude-re against the `--list` name `PATH:LINE:COL: ...`.
         argv += ["--exclude-re", f"^{re.escape(path)}:({lines}):"]
     return argv
 
 
-def rust_tokens(text):
-    """Significant Rust tokens as (is_literal, text, offset).
+def inactive_lines(spec):
+    """Every excluded line of a scope, in order."""
+    return sorted(line for item in spec.get("inactive_items", ()) for line in item["excludes"])
 
-    Comments and whitespace are dropped and every string, raw string and char
-    literal is one opaque token, so nothing inside them reads as syntax.
+
+def item_digest(source, lines):
+    """SHA-256 of the exact bytes of 1-based lines `first..=last`, each with its LF."""
+    first, last = lines
+    rows = source.split(b"\n")
+    if not 1 <= first <= last < len(rows):
+        raise ValueError(f"Lines {first}-{last} are outside the file")
+    return hashlib.sha256(b"".join(row + b"\n" for row in rows[first - 1:last])).hexdigest()
+
+
+def check_item(source, item):
+    """One pinned item: its bytes are the reviewed bytes and its shape gates its excluded lines.
+
+    The digest is authoritative. The shape check keeps a re-pin honest: the
+    item starts with one reviewed inactive gate, its braces open on the next
+    line and close only on its last line, every excluded line lies strictly
+    inside, and no quote or comment delimiter sits between the gate and an
+    excluded line, so no context outside the pinned bytes can detach the gate.
     """
-    offset = 0
-    while offset < len(text):
-        token = RUST_TOKEN.match(text, offset)
-        start, offset = offset, token.end()
-        if token["raw"]:
-            terminator = '"' + token["hashes"]
-            end = text.find(terminator, offset)
-            if end < 0:
-                raise ValueError("Unterminated Rust raw string")
-            offset = end + len(terminator)
-            yield True, text[start:offset], start
-        elif token["block"]:
-            depth = 1
-            for delimiter in BLOCK_DELIMITER.finditer(text, offset):
-                depth += 1 if delimiter[0] == "/*" else -1
-                if not depth:
-                    offset = delimiter.end()
-                    break
-            else:
-                raise ValueError("Unterminated Rust block comment")
-        elif not (token["line"] or token["space"]):
-            yield bool(token["quoted"] or token["char"]), token[0], start
-
-
-def cfg_value(tokens):
-    """Kleene value of a cfg predicate on the sweep platform: True, False or None (unknown)."""
-    def predicate(index):
-        literal, name, _ = tokens[index]
-        if literal:
-            raise ValueError("cfg predicate name expected")
-        following = tokens[index + 1][1] if index + 1 < len(tokens) else None
-        if name in ("all", "any", "not") and following == "(":
-            values, index = [], index + 2
-            while tokens[index][1] != ")":
-                value, index = predicate(index)
-                values.append(value)
-                if tokens[index][1] == ",":
-                    index += 1
-                elif tokens[index][1] != ")":
-                    raise ValueError("cfg list separator expected")
-            index += 1
-            if name == "not":
-                if len(values) != 1:
-                    raise ValueError("cfg not() takes one predicate")
-                return (None if values[0] is None else not values[0]), index
-            if name == "all":
-                return (False if False in values else None if None in values else True), index
-            return (True if True in values else None if None in values else False), index
-        if following == "=":
-            literal, value, _ = tokens[index + 2]
-            if not literal or not value.startswith('"'):
-                raise ValueError("cfg value must be a string")
-            expected = SWEEP_CFG_VALUES.get(name)
-            return (None if expected is None else value == f'"{expected}"'), index + 3
-        return SWEEP_CFG_NAMES.get(name), index + 1
-
-    try:
-        value, end = predicate(0)
-    except (IndexError, ValueError):
-        return None
-    return value if end == len(tokens) else None
-
-
-def cfg_blocks(source):
-    """Every brace block as (open offset, close offset, cfg predicates applying to it).
-
-    Outer `#[cfg(..)]` attributes apply to the next `{` at their own bracket
-    depth unless a `;` or `,` there, or the close of their parentheses, ends
-    the item first; an inner `#![cfg(..)]` applies to its enclosing block, or
-    at file level to the whole file (the first entry). Unbalanced delimiters
-    and unterminated comments, literals or attributes refuse.
-    """
-    tokens = list(rust_tokens(source))
-    blocks, stack, pending, depth, module = [], [], [], 0, []
-    index = 0
-    while index < len(tokens):
-        literal, value, offset = tokens[index]
-        if not literal and value == "#":
-            inner = index + 1 < len(tokens) and tokens[index + 1][1] == "!"
-            start = index + (2 if inner else 1)
-            if start < len(tokens) and tokens[start][1] == "[":
-                level, end = 0, start
-                while True:
-                    if end >= len(tokens):
-                        raise ValueError("Unterminated Rust attribute")
-                    if not tokens[end][0] and tokens[end][1] in "([":
-                        level += 1
-                    elif not tokens[end][0] and tokens[end][1] in ")]":
-                        level -= 1
-                        if not level:
-                            break
-                    end += 1
-                body = tokens[start + 1:end]
-                if body and body[0][1] == "cfg":
-                    if len(body) < 3 or body[1][1] != "(" or body[-1][1] != ")":
-                        raise ValueError("Malformed cfg attribute")
-                    gate = body[2:-1]
-                    if inner:
-                        (stack[-1][1] if stack else module).append(gate)
-                    else:
-                        pending.append((depth, gate))
-                index = end + 1
-                continue
-        if not literal:
-            if value in "([":
-                depth += 1
-            elif value in ")]":
-                # An attribute inside parentheses (a parameter or field) ends with them.
-                depth -= 1
-                pending = [(level, gate) for level, gate in pending if level <= depth]
-            elif value in ";,":
-                pending = [(level, gate) for level, gate in pending if level < depth]
-            elif value == "{":
-                stack.append((offset, [gate for level, gate in pending if level == depth], depth))
-                pending = []
-            elif value == "}":
-                if not stack:
-                    raise ValueError("Unbalanced Rust braces")
-                opened, gates, level = stack.pop()
-                if level != depth:
-                    raise ValueError("Unbalanced Rust delimiters")
-                blocks.append((opened, offset, gates))
-                pending = []
-        index += 1
-    if stack or depth:
-        raise ValueError("Unbalanced Rust delimiters")
-    # A file-level `#![cfg(..)]` gates the whole module: a block around the file.
-    return [(-1, len(source), module), *blocks]
-
-
-def inactive_gate(source, line):
-    """The cfg predicate that excludes 1-based `line` from the sweep build, or None.
-
-    The whole line must lie inside a brace block one of whose cfg predicates
-    is definitely false on the sweep platform. Unknown or true predicates,
-    and lines outside any such block, give None.
-    """
-    lines = source.split("\n")
-    if not 1 <= line <= len(lines):
-        return None
-    start = sum(len(text) + 1 for text in lines[:line - 1])
-    end = start + len(lines[line - 1])
-    for opened, closed, gates in cfg_blocks(source):
-        if opened < start and end <= closed:
-            for gate in gates:
-                if cfg_value(gate) is False:
-                    return "".join(token for _, token, _ in gate)
-    return None
+    first, last = item["lines"]
+    if item_digest(source, item["lines"]) != item["sha256"]:
+        raise ValueError(f"Lines {first}-{last} differ from their reviewed bytes")
+    rows = source.split(b"\n")[first - 1:last]
+    text = [row.decode("utf-8") for row in rows]
+    if text[0].strip() not in INACTIVE_GATES:
+        raise ValueError(f"Line {first} is not a reviewed inactive gate")
+    depth = 0
+    for offset, row in enumerate(text[1:], start=1):
+        depth += row.count("{") - row.count("}")
+        if offset == 1 and not row.rstrip().endswith("{"):
+            raise ValueError(f"Line {first + 1} does not open the gated item")
+        if depth <= 0 and offset != len(text) - 1:
+            raise ValueError(f"The gated item at line {first} closes before line {last}")
+    if depth != 0 or text[-1].strip() != "}":
+        raise ValueError(f"The gated item at line {first} does not close on line {last}")
+    for line in item["excludes"]:
+        if not first + 1 < line < last:
+            raise ValueError(f"Line {line} is not inside the gated item at lines {first}-{last}")
+        between = "".join(text[1:line - first])
+        if any(mark in between for mark in ('"', "'", "/*", "*/", "//")):
+            raise ValueError(f"A literal or comment separates line {line} from its gate")
 
 
 def check_inactive(spec, root=ROOT):
-    """Refuse an exclusion line that is not provably compiled out of the sweep build."""
-    for line in spec.get("inactive_lines", ()):
-        (path,) = spec["files"]
-        source = (Path(root) / path).read_text(encoding="utf-8")
-        if inactive_gate(source, line) is None:
-            raise ValueError(f"{path}:{line} is not in an inactive-platform block; update the scope")
+    """Refuse a sweep unless every excluded line sits in its pinned, reviewed gated item."""
+    items = spec.get("inactive_items", ())
+    if not items:
+        return
+    (path,) = spec["files"]
+    source = (Path(root) / path).read_bytes()
+    for item in items:
+        try:
+            check_item(source, item)
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ValueError(f"{path}: {error}; re-review exclusions") from None
+
+
+def pin_report(spec, root=ROOT):
+    """Each pinned item's recorded lines, current digest and state, for a human re-pin."""
+    items = spec.get("inactive_items", ())
+    if not items:
+        return []
+    (path,) = spec["files"]
+    source = (Path(root) / path).read_bytes()
+    report = []
+    for item in items:
+        first, last = item["lines"]
+        digest = item_digest(source, item["lines"])
+        try:
+            check_item(source, item)
+            state = "pinned"
+        except (ValueError, UnicodeDecodeError) as error:
+            state = f"REFUSED: {error}"
+        report.append(f"{path}:{first}-{last} excludes {item['excludes']} sha256 {digest} {state}")
+    return report
 
 
 def matrix(scope, root=ROOT):
@@ -580,7 +498,13 @@ def main():
                        help="a shard label and its outcomes.json; repeat for every shard (0/1 if unsharded)")
     plan = commands.add_parser("matrix", help="print the workflow matrices as GitHub output lines")
     plan.add_argument("--scope", required=True, choices=["all", *sorted(SCOPES)])
+    pins = commands.add_parser("pins", help="print each pinned exclusion item's current digest for re-review")
+    pins.add_argument("--scope", required=True, choices=sorted(SCOPES))
     args = parser.parse_args()
+    if args.action == "pins":
+        for line in pin_report(scope_spec(args.scope)):
+            print(line)
+        return 0
     if args.action == "matrix":
         for name, value in matrix(args.scope).items():
             print(f"{name}={json.dumps(value, separators=(',', ':'))}")

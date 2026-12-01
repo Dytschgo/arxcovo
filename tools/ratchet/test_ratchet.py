@@ -12,8 +12,8 @@ from unittest.mock import patch
 from collect_ci import attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption
 from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
 from collect_mutants import (
-    CARGO_MUTANTS_VERSION, SCOPES, canonical_command, check_inactive, inactive_gate, list_argv, matrix,
-    mutants_argv, read_summary, score_percent, shard_slice, summarize,
+    CARGO_MUTANTS_VERSION, ROOT, SCOPES, canonical_command, check_inactive, check_item, inactive_lines,
+    item_digest, list_argv, matrix, mutants_argv, pin_report, read_summary, score_percent, shard_slice, summarize,
 )
 import ratchet
 from ratchet import GUARDED, compare, excluded, fitness, load_snapshot, main, metric, mutation_metric
@@ -598,123 +598,109 @@ class MutationTests(unittest.TestCase):
             with self.subTest(kept=name):
                 self.assertFalse(pattern.search(name))
 
-    def test_inactive_lines_must_lie_in_blocks_gated_to_another_platform(self):
-        source = "\n".join([
-            "fn shared() {",                                  # 1
-            "    let a = 1 | 2;",                             # 2
-            "}",                                              # 3
-            "/// Docs.",                                      # 4
-            "#[cfg(unix)]",                                   # 5
-            "fn unix() -> u32 {",                             # 6
-            "    7 // a } in a comment",                      # 7
-            "}",                                              # 8
-            "fn options() {",                                 # 9
-            "    #[cfg(unix)]",                               # 10
-            "    {",                                          # 11
-            "        flags(A | B);",                          # 12
-            "    }",                                          # 13
-            "    #[cfg(windows)]",                            # 14
-            "    {",                                          # 15
-            "        flags(C | D);",                          # 16
-            "    }",                                          # 17
-            "}",                                              # 18
-            '#[cfg(all(windows, not(target_arch = "x86_64")))]',  # 19
-            "fn other_arch() {",                              # 20
-            "    bail();",                                    # 21
-            "}",                                              # 22
-        ])
-        for line, gate in ((7, "unix"), (12, "unix"), (21, 'all(windows,not(target_arch="x86_64"))')):
-            with self.subTest(line=line):
-                self.assertEqual(inactive_gate(source, line), gate)
-        for line in (1, 2, 16, 18, 0, 99):
-            with self.subTest(line=line):
-                self.assertIsNone(inactive_gate(source, line))
-        with tempfile.TemporaryDirectory() as root:
-            target = Path(root, "src.rs")
-            target.write_text(source, encoding="utf-8")
-            check_inactive({"files": ["src.rs"], "inactive_lines": [7, 12, 21]}, root)
-            # A line that drifted onto active code refuses the sweep.
-            with self.assertRaisesRegex(ValueError, "src.rs:16 is not in an inactive-platform block"):
-                check_inactive({"files": ["src.rs"], "inactive_lines": [7, 16]}, root)
+    def test_the_reviewed_source_keeps_every_exclusion_pinned(self):
+        spec = SCOPES["public-egress"]
+        check_inactive(spec)
+        self.assertEqual(inactive_lines(spec), [1404, 1427, 1459, 1536, 1541, 1582])
+        report = pin_report(spec)
+        self.assertEqual(len(report), 6)
+        self.assertTrue(all(line.endswith(" pinned") for line in report), report)
+        self.assertEqual(pin_report(SCOPES["vm-policy"]), [])
+        check_inactive(SCOPES["vm-policy"])
 
-    def test_gate_syntax_inside_comments_and_literals_never_excludes_active_code(self):
-        # Review of #500: a block comment spelling a cfg(unix) block above an
-        # active Windows line once made the guard exclude its mutants.
-        commented = "\n".join([
-            "pub fn shared(lhs: bool, rhs: bool) -> bool {",  # 1
-            "    /* Example syntax for a platform-only block:",  # 2
-            "    #[cfg(unix)]",                               # 3
-            "    {",                                          # 4
-            "    */",                                         # 5
-            "    lhs || rhs",                                 # 6
-            "}",                                              # 7
-        ])
-        quoted = "\n".join([
-            "fn shared() -> bool {",                          # 1
-            '    let text = "#[cfg(unix)] {";',               # 2
-            "    let raw = r#\"#[cfg(unix)]\" { \"#;",        # 3
-            "    let brace = '{';",                           # 4
-            "    a || b",                                     # 5
-            "}",                                              # 6
-            "// #[cfg(unix)]",                                # 7
-            "fn other() {",                                   # 8
-            "    c || d",                                     # 9
-            "}",                                              # 10
-        ])
-        for source, lines in ((commented, (6,)), (quoted, (5, 9))):
-            for line in lines:
-                with self.subTest(source=source.split("\n")[0], line=line):
-                    self.assertIsNone(inactive_gate(source, line))
-        # A gate on a match arm or a parameter ends with that arm or parameter.
-        scoped = "\n".join([
-            "fn f(#[cfg(unix)] a: u8) {",                     # 1
-            "    match x {",                                  # 2
-            "        #[cfg(unix)]",                           # 3
-            "        A => 1,",                                # 4
-            "        B => {",                                 # 5
-            "            active();",                          # 6
-            "        }",                                      # 7
-            "    }",                                          # 8
-            "}",                                              # 9
-        ])
-        for line in (2, 6):
-            with self.subTest(scoped=line):
-                self.assertIsNone(inactive_gate(scoped, line))
-        for broken in ("fn f() { /* open", 'fn f() { "open', "fn f() { g(", "fn f() }", "#[cfg(unix) fn f() {}",
-                       "#[cfg(all(unix)]\nfn f() {}"):
-            with self.subTest(broken=broken), self.assertRaises(ValueError):
-                inactive_gate(broken, 1)
+    def test_reviewer_fixtures_and_any_byte_change_in_a_pinned_item_refuse(self):
+        spec = SCOPES["public-egress"]
+        (path,) = spec["files"]
+        reviewed = (ROOT / path).read_bytes()
+        rows = reviewed.split(b"\n")
 
-    def test_nested_cfg_predicates_exclude_only_when_definitely_false_on_windows_x86_64(self):
-        cases = {
-            "unix": "unix",
-            "not(windows)": "not(windows)",
-            'all(windows, not(target_arch = "x86_64"))': 'all(windows,not(target_arch="x86_64"))',
-            'any(unix, all(windows, target_arch = "aarch64"))': 'any(unix,all(windows,target_arch="aarch64"))',
-            'all(unix, feature = "x")': 'all(unix,feature="x")',
-            'not(any(windows, target_os = "macos"))': 'not(any(windows,target_os="macos"))',
-            # Active, or unknown on the sweep platform: never excluded.
-            "windows": None,
-            'all(windows, target_arch = "x86_64")': None,
-            "any(unix, windows)": None,
-            'not(target_os = "linux")': None,
-            'any(unix, feature = "x")': None,
-            'all(windows, feature = "x")': None,
-            "not(test)": None,
-            "test": None,
-            "not(unix, windows)": None,
-            "unix windows": None,
+        def replaced(first, last, lines):
+            return b"\n".join([*rows[:first - 1], *(line.encode() for line in lines), *rows[last:]])
+
+        def edited(line, old, new):
+            changed = list(rows)
+            self.assertIn(old, changed[line - 1])
+            changed[line - 1] = changed[line - 1].replace(old, new, 1)
+            return b"\n".join(changed)
+
+        refused = {
+            # Review 3 of #500: an inner attribute inside a macro token tree.
+            "macro inner attribute": replaced(1401, 1405, [
+                "macro_rules! ignore { ($($tokens:tt)*) => {} }",
+                "ignore!(#![cfg(unix)]);",
+                "pub fn shared(lhs: bool, rhs: bool) -> bool {",
+                "    lhs || rhs",
+                "}",
+            ]),
+            # Review 3 of #500: rustc decodes the escape to `windows`.
+            "escaped cfg value": replaced(1401, 1405, [
+                "",
+                '#[cfg(target_os = "win\\u{64}ows")]',
+                "pub fn shared(lhs: bool, rhs: bool) -> bool {",
+                "    lhs || rhs",
+                "}",
+            ]),
+            # Review 2 of #500: gate syntax spelled inside a block comment.
+            "block comment": replaced(1401, 1405, [
+                "/* #[cfg(unix)]",
+                "{ */",
+                "{",
+                "    lhs || rhs",
+                "}",
+            ]),
+            "one byte in an excluded line": edited(1404, b"O_NONBLOCK", b"O_NONBLOCX"),
+            "one byte in a gate": edited(1457, b"cfg(unix)", b"cfg(unis)"),
+            "one byte in a closing brace line": edited(1592, b"}", b"} "),
+            "a line inserted above": b"\n".join([*rows[:1300], b"", *rows[1300:]]),
+            "CRLF line endings": reviewed.replace(b"\n", b"\r\n"),
+            "truncated": b"\n".join(rows[:1500]),
         }
-        for predicate, gate in cases.items():
-            source = f"#[cfg({predicate})]\nfn f() {{\n    body();\n}}"
-            with self.subTest(predicate=predicate):
-                self.assertEqual(inactive_gate(source, 3), gate)
-        # Two gates on one item: one false gate compiles it out.
-        self.assertEqual(inactive_gate("#[cfg(windows)]\n#[cfg(unix)]\nfn f() {\n    x();\n}", 4), "unix")
-        # A file-level or inner gate covers its whole scope.
-        self.assertEqual(inactive_gate("#![cfg(unix)]\nfn f() {\n    x();\n}", 3), "unix")
-        self.assertEqual(inactive_gate("fn f() {\n    #![cfg(unix)]\n    x();\n}", 3), "unix")
-        self.assertIsNone(inactive_gate("#![cfg(windows)]\nfn f() {\n    x();\n}", 3))
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root, path)
+            target.parent.mkdir(parents=True)
+            target.write_bytes(reviewed)
+            check_inactive(spec, root)
+            self.assertEqual(len(matrix("public-egress", root)["shards"]["include"]), 12)
+            for label, source in refused.items():
+                target.write_bytes(source)
+                with self.subTest(label):
+                    with self.assertRaisesRegex(ValueError, "re-review exclusions"):
+                        check_inactive(spec, root)
+                    with self.assertRaisesRegex(ValueError, "re-review exclusions"):
+                        matrix("public-egress", root)
+
+    def test_pinned_item_shape_keeps_a_re_pin_honest(self):
+        def item(lines, excludes, rows):
+            source = "\n".join(rows).encode() + b"\n"
+            return source, {"lines": lines, "excludes": excludes, "sha256": item_digest(source, lines)}
+
+        valid = [
+            "fn shared() {}",                                     # 1
+            "#[cfg(unix)]",                                       # 2
+            "fn unix() -> u32 {",                                 # 3
+            "    let a = 1 | 2;",                                 # 4
+            "    if a > 0 { a } else { 0 }",                      # 5
+            "}",                                                  # 6
+        ]
+        source, good = item([2, 6], [4, 5], valid)
+        check_item(source, good)
+        bad_digest = dict(good, sha256="0" * 64)
+        with self.assertRaisesRegex(ValueError, "differ from their reviewed bytes"):
+            check_item(source, bad_digest)
+        cases = {
+            "not a reviewed inactive gate": (valid[:1] + ["#[cfg(windows)]"] + valid[2:], [2, 6], [4]),
+            "does not open the gated item": (valid[:2] + ["fn unix() -> u32", "{", "    1", "}"], [2, 6], [4]),
+            "closes before line": (valid[:3] + ["}", "fn active() {", "}"], [2, 6], [5]),
+            "is not inside the gated item": (valid, [2, 6], [3]),
+            "separates line 5 from its gate": (valid[:3] + ['    let s = "x";', "    s.len()", "}"], [2, 6], [5]),
+            "separates line 5 from its gate ": (valid[:3] + ["    // note", "    1", "}"], [2, 6], [5]),
+        }
+        for message, (rows, lines, excludes) in cases.items():
+            source, pinned = item(lines, excludes, rows)
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message.strip()):
+                check_item(source, pinned)
+        with self.assertRaisesRegex(ValueError, "outside the file"):
+            item_digest(b"one\n", [1, 5])
 
     @patch("collect_mutants.check_inactive")
     def test_workflow_matrix_has_one_job_per_shard_of_each_selected_scope(self, checked):

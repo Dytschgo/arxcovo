@@ -62,20 +62,45 @@ red time.
   fencing, the per-flow matcher, route and uplink checks, per-VM mode
   binding, binary qualification, admission, and the Windows and shared
   policy and executable custody), judged by `cargo test -p arxd --test
-  vm_public_egress --test vm_public_egress_policy`. Its `inactive_lines`
-  exclude, from both the sweep and the listing, only mutants on source lines
-  compiled for another platform than the x86_64 Windows sweep (`cfg(unix)`,
-  `cfg(not(windows))` or non-x86_64 Windows); those would build unchanged and
-  count as missed. cargo-mutants names the Unix and Windows variants of one
-  function alike, so the exclusion is by line. `run` and the workflow's
-  `matrix` refuse to sweep unless every listed line lies wholly inside a
-  brace block whose `cfg` is definitely false on x86_64 Windows. The check
-  tokenizes Rust with `collect_static`'s `RUST_TOKEN`, so comments and
-  string literals never read as syntax, and evaluates `all`, `any` and `not`
-  in three-valued logic: an unknown name or key such as `feature` or `test`
-  never counts as false. Unbalanced or unterminated source refuses. An edit
-  that moves the lines therefore forces a scope update. The
-  score is
+  vm_public_egress --test vm_public_egress_policy`. Its `inactive_items`
+  exclude, from both the sweep and the listing, only mutants on lines inside
+  items compiled for another platform than the x86_64 Windows sweep
+  (`cfg(unix)`, `cfg(not(windows))` or non-x86_64 Windows). Those mutants
+  would build unchanged and count as missed. cargo-mutants names the Unix and
+  Windows variants of one function alike, so the exclusion is by line.
+
+  The exclusions are **pinned, not inferred**. Each item records its line
+  range, from its `#[cfg(..)]` attribute through its closing brace, the
+  excluded lines inside it, and the SHA-256 of those exact LF-terminated
+  bytes as a human reviewed them. `run`, the workflow's `matrix` and the
+  ratchet unit tests call `check_inactive`. It refuses with "re-review
+  exclusions" when any pinned byte or line has moved. It also refuses when a
+  pin's shape cannot gate its lines:
+  - the first line must be a reviewed inactive gate;
+  - the braces must open on the next line and close only on the last;
+  - every excluded line must lie strictly inside;
+  - no quote or comment delimiter may sit between the gate and an excluded
+    line.
+
+  The digest is authoritative. No syntax is guessed, so comments, macros or
+  escapes cannot widen an exclusion. Any change in or above a pinned item,
+  in this PR or later, therefore fails `check_inactive` until the pins are
+  re-reviewed.
+
+  **Re-pinning exclusions** (in the same PR as the source edit):
+  1. Run `python -B tools/ratchet/collect_mutants.py pins --scope public-egress`.
+     It lists each item's recorded lines, current digest and whether it is
+     still pinned.
+  2. In the edited source, read each gated item again. Confirm that its
+     attribute still compiles it out of x86_64 Windows and that the lines to
+     exclude are the ones cargo-mutants lists inside it
+     (`cargo mutants --list --file <file>`).
+  3. Update `lines` and `excludes` in `SCOPES`, run `pins` again, and copy
+     the new digests into `sha256`.
+  4. Changed lines change the scope's command, so the next sweep is a fresh
+     reviewed baseline.
+
+  The score is
   `caught / (caught + missed)` in percent, rounded to hundredths. Timeouts
   and unviable mutants are counted but excluded. The row's `details` name the
   scope, files, tests, platform, tool version and command, so the value is
