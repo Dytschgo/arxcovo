@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "scripts/contention.rs"]
+mod contention;
+
 // ---- 7c 14: scripts on the owned channel, cancelled by stop ----
 
 /// Script bytes that must never reach the ledger, a receipt or a read.
@@ -348,8 +351,8 @@ async fn script_run(h: &Harness, client: &Client, number: u64) -> ScriptRun {
                             native::release::commit(db, &proof, receipt,
                                 || supervisor.controller.native_clock()).map(|_| ())
                         })
-                    }).await;
-                }));
+                    }).await
+                }))?;
             worker_finished.store(true, Ordering::SeqCst);
             Ok(())
         },

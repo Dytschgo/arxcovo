@@ -321,3 +321,31 @@ impl native_run::ScriptAuthorizer for FixtureAuthorizer<'_> {
         issuer.authorize(worker, target, script, timeout_s, cancel)
     }
 }
+
+/// Holds the actual store connection on a worker until the test releases it.
+/// Dropping the sender also unblocks the worker if an assertion panics.
+struct LedgerRead {
+    release: std::sync::mpsc::Sender<()>,
+    done: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl LedgerRead {
+    async fn hold(supervisor: Arc<Supervisor>) -> Self {
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let done = tokio::task::spawn_blocking(move || {
+            supervisor.controller.native_store().read_only(|_| {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10))?;
+                Ok(())
+            })
+        });
+        tokio::time::timeout(Duration::from_secs(5), ready).await.unwrap().unwrap();
+        Self { release, done }
+    }
+
+    async fn release(self) {
+        self.release.send(()).unwrap();
+        self.done.await.unwrap().unwrap();
+    }
+}
