@@ -7,7 +7,7 @@
 Oversight resumed the Phase 1 lanes at 06:10 under low-RAM rules: at most 3 builders and 2 reviewers. G3 and G2 PR 7 are waiting on the owner (approval of #493, hardware answers and homelab setup).
 
 **Merged since batch 7 (`544652de`).**
-- **Lane D (code health):** three test-only splits, with every test name and body preserved:
+- **Lane D (code health):** three test-only splits, with every test leaf name and body preserved:
   - #496 (`49aa3dff`): arx-guest Compose tests;
   - #498 (`35fc15cf`): native-run tests;
   - #499 (`33170404`): executor tests.
@@ -20,10 +20,10 @@ Oversight resumed the Phase 1 lanes at 06:10 under low-RAM rules: at most 3 buil
   - Windows and shared custody code stay in scope. Only 12 mutants on platform-gated lines are excluded, and the reviewed source bytes are pinned so the exclusion fails closed.
   - The Opus builder used 3 of 3 attempts. Reviews `2c6a8ba9`, `571c943d` and `29c62c72` failed; final review `c2900824` passed. The coordinator corrected two documentation overclaims.
 - **Lane C (CI speed and stability):**
-  - #495 (`4073b1e9`) reverted the #428 Windows Rust cache. Its probation wall p50 was 749 s against a 706 s threshold.
+  - #495 (`4073b1e9`) reverted the #428 Windows Rust cache. The cache's probation wall p50 was 749 s against a 706 s threshold.
   - Without the cache, the Windows rust job hit the 20-minute timeout on main `2dbe9f4c`, and main went red. #501 (`e9bd59e9`) restored the cache; it is a coordinator `git revert`, reviewed in `a1403928`. The probation rule had missed the job's own timeout.
   - #502 (`d0f4d0af`) set a per-OS timeout with Windows at 30 minutes. Oversight called that too loose. #503 (`30c7c3a6`) tightened it to 25 minutes.
-  - The evidence: even with a full cache hit, the Windows job is bimodal. The fast mode runs 9.9–12.8 min with a test step of 6.6–8.9 min. The slow mode runs 18.3–18.6 min with a test step of 13.6–14.0 min. Uncached runs take 19.3 min.
+  - The evidence: even with a full cache hit, the Windows job is bimodal. The fast mode runs 9.9–12.8 min with a test step of 6.6–8.9 min. The slow mode runs 18.3–18.6 min with a test step of 13.6–14.0 min. One uncached run took 19.3 min.
   - #504 (`8da95450`) scores Windows rust job wall time p50/p90 on the scoreboard. It is not yet guarded. The Luna builder used 3 of 3 attempts; a fresh Grok builder fixed the last finding (`runner_id` 0), reviewed in `cf44d48d`.
 
 **Gates.** Unchanged since batch 7.
