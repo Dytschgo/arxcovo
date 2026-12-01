@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -15,9 +16,10 @@ from collect_ci import (
 from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
 from collect_mutants import (
     CARGO_MUTANTS_VERSION, ROOT, SCOPES, canonical_command, check_inactive, check_item, file_digest,
-    inactive_lines, item_digest, judge, list_argv, matrix, mutants_argv, phase_argv, pin_report, read_summary,
-    score_percent, shard_slice, summarize,
+    MUTANT_LIST, baseline_tests, inactive_lines, item_digest, judge, list_argv, matrix, mutants_argv, phase_argv,
+    pin_report, read_summary, score_percent, shard_slice, summarize,
 )
+import collect_mutants
 import ratchet
 from ratchet import GUARDED, compare, excluded, fitness, load_snapshot, main, metric, mutation_metric, snapshot
 
@@ -719,6 +721,30 @@ LIB_SCOPE = {"package": "arxd", "files": [SECURITY], "tests": [], "lib_tests": "
              "covers": "fixture", "shards": 3}
 
 
+SECURITY_TESTS = ("security::tests::dpapi_scope_accepts_only_user_scope_version_one_blobs",
+                  "security::tests::windows::private_admits_only_the_current_user_system_and_administrators")
+
+
+def lib_log(*passed, ignored=(), running=None, reported=None, test_filter="security::tests::"):
+    """A cargo-mutants 27.1.0 baseline.log of `cargo test --lib <filter>`, shaped like a real one."""
+    cases = [f"test {name} ... ok" for name in passed] + [f"test {name} ... ignored" for name in ignored]
+    total = len(cases) if running is None else running
+    lines = [
+        "", "*** baseline", "",
+        "*** cargo test --no-run --verbose --package=arxd@0.1.0 --locked --lib",
+        "   Compiling arxd v0.1.0 (D:\\a\\arxcovo\\arxcovo)",
+        "    Finished `test` profile [unoptimized] target(s) in 412.10s",
+        "", "*** result: Success", "",
+        f"*** cargo test --verbose --package=arxd@0.1.0 --locked --lib {test_filter}",
+        "    Finished `test` profile [unoptimized] target(s) in 0.42s",
+        f"     Running `D:\\a\\target\\debug\\deps\\arxd-0123456789abcdef.exe {test_filter}`",
+        "", f"running {total} test{'' if total == 1 else 's'}", *cases, "",
+        f"test result: ok. {len(passed) if reported is None else reported} passed; 0 failed; {len(ignored)} ignored; 0 measured; 2055 filtered out; "
+        "finished in 0.01s", "", "", "*** result: Success",
+    ]
+    return "\n".join(lines).encode()
+
+
 def lib_outcomes(*rows, file=SECURITY):
     """outcomes.json whose phases ran `cargo test -p arxd --lib` and filtered the Test phase."""
     document = outcomes(*rows, file=file)
@@ -1270,15 +1296,17 @@ class MutationTests(unittest.TestCase):
         def sweep():
             return lib_outcomes((labels[0], "CaughtMutant"), (labels[1], "MissedMutant"), (labels[2], "Unviable"))
 
-        summary = summarize("lib-scope", [("0/1", sweep())], [listed], commit=COMMIT, platform=PLATFORM)
+        summary = summarize("lib-scope", [("0/1", sweep())], [listed], commit=COMMIT, platform=PLATFORM,
+                            baseline_logs=[lib_log(*SECURITY_TESTS)])
         self.assertEqual((summary["tests"], summary["lib_tests"]), ([], "security::tests::"))
-        self.assertEqual(list(summary)[list(summary).index("tests") + 1], "lib_tests")
+        self.assertEqual(list(summary)[list(summary).index("tests") + 1:][:2], ["lib_tests", "lib_tests_passed"])
+        self.assertEqual(summary["lib_tests_passed"], 2)
         self.assertEqual((summary["caught"], summary["missed"], summary["unviable"], summary["score_percent"]),
                          (1, 1, 1, 50.0))
         self.assertEqual(read_summary(summary), summary)
         row = mutation_metric(summary)
-        self.assertEqual((row["details"]["lib_tests"], row["details"]["command"]),
-                         ("security::tests::", canonical_command("lib-scope")))
+        self.assertEqual((row["details"]["lib_tests"], row["details"]["lib_tests_passed"], row["details"]["command"]),
+                         ("security::tests::", 2, canonical_command("lib-scope")))
         for key, value in {"lib_tests": "security::", "tests": ["security"]}.items():
             with self.subTest(changed=key), self.assertRaisesRegex(ValueError, f"{key} differs"):
                 read_summary({**summary, key: value})
@@ -1301,14 +1329,145 @@ class MutationTests(unittest.TestCase):
                 changed = sweep()
                 edit(changed["outcomes"][outcome]["phase_results"][index]["argv"])
                 with self.subTest(case, outcome=outcome), self.assertRaisesRegex(ValueError, "package and test"):
-                    summarize("lib-scope", [("0/1", changed)], [listed], commit=COMMIT, platform=PLATFORM)
+                    summarize("lib-scope", [("0/1", changed)], [listed], commit=COMMIT, platform=PLATFORM,
+                              baseline_logs=[lib_log(*SECURITY_TESTS)])
         # A test-target sweep never stands in for the library judge, nor the reverse.
         with self.assertRaisesRegex(ValueError, "package and test targets"):
             summarize("lib-scope", [("0/1", outcomes((labels[0], "CaughtMutant"), file=SECURITY))], [listed],
-                      commit=COMMIT, platform=PLATFORM)
+                      commit=COMMIT, platform=PLATFORM, baseline_logs=[lib_log(*SECURITY_TESTS)])
         with self.assertRaisesRegex(ValueError, "package and test targets"):
             self.summary(shards=[("0/1", lib_outcomes((LABELS[0], "CaughtMutant"), file=POLICY))],
                          lists=[listing(LABELS[0])])
+
+    @patch.dict(SCOPES, {"lib-scope": LIB_SCOPE})
+    def test_library_baseline_must_run_tests_of_its_module_only(self):
+        self.assertEqual(baseline_tests(LIB_SCOPE, lib_log(*SECURITY_TESTS)), sorted(SECURITY_TESTS))
+        self.assertEqual(baseline_tests(LIB_SCOPE, lib_log(*SECURITY_TESTS).replace(b"\n", b"\r\n")),
+                         sorted(SECURITY_TESTS))
+        # cargo-mutants names cargo by its full path when Cargo set $CARGO, doubling backslashes.
+        full_path = lib_log(*SECURITY_TESTS).replace(
+            b"*** cargo test", rb"*** C:\\Users\\x\\.rustup\\toolchains\\1.95.0\\bin\\cargo.exe test")
+        self.assertEqual(baseline_tests(LIB_SCOPE, full_path), sorted(SECURITY_TESTS))
+        with self.assertRaisesRegex(ValueError, "one Test command"):
+            baseline_tests(LIB_SCOPE, full_path.replace(b"cargo.exe test --verbose", b"rustc.exe test --verbose"))
+        ignored = lib_log(*SECURITY_TESTS, ignored=["security::tests::slow"])
+        self.assertEqual(baseline_tests(LIB_SCOPE, ignored), sorted(SECURITY_TESTS))
+        cases = {
+            # Review of #515: a valid filter that matches nothing passes its baseline.
+            "ran no test under security::tests::": lib_log(),
+            "ran no test under security::tests:: ": lib_log(ignored=["security::tests::slow"]),
+            # libtest matches substrings: a look-alike module is refused, not counted.
+            "outside security::tests::: sibling::my_security::tests::x":
+                lib_log(*SECURITY_TESTS, "sibling::my_security::tests::x"),
+            "outside security::tests::: other::security::tests::y": lib_log("other::security::tests::y"),
+            "disagree with its libtest totals": lib_log(*SECURITY_TESTS, running=3),
+            "disagree with its libtest totals ": lib_log(*SECURITY_TESTS, reported=1),
+            "disagree with its libtest totals  ": lib_log(SECURITY_TESTS[0], SECURITY_TESTS[0]),
+            "exactly one passing library test run": lib_log(*SECURITY_TESTS) + (
+                b"\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"),
+            "exactly one passing library test run ": lib_log(*SECURITY_TESTS).replace(b"0 failed", b"1 failed"),
+            "exactly one passing library test run  ": lib_log(*SECURITY_TESTS).replace(b"test result: ok.", b""),
+            "the scope's one Test command": lib_log(*SECURITY_TESTS, test_filter="security::"),
+            "the scope's one Test command ": lib_log(*SECURITY_TESTS).replace(b" --lib security", b" security"),
+            "the scope's one Test command  ": lib_log(*SECURITY_TESTS).replace(b"*** cargo test --verbose", b"***"),
+            "not UTF-8": lib_log(*SECURITY_TESTS) + b"\xff",
+        }
+        for message, log in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(ValueError, re.escape(message.strip())):
+                baseline_tests(LIB_SCOPE, log)
+        with self.assertRaisesRegex(ValueError, "Only a library-judged scope"):
+            baseline_tests(SCOPES["vm-policy"], lib_log(*SECURITY_TESTS))
+
+    @patch.dict(SCOPES, {"lib-scope": LIB_SCOPE})
+    def test_summary_refuses_a_library_sweep_whose_baseline_ran_nothing(self):
+        labels = ("114:5: replace private -> Result<()> with Ok(())", "135:19: replace != with == in private")
+        listed = listing(*labels, file=SECURITY)
+        # The reviewer's sweep: the baseline passed, and every mutant was "missed".
+        vacuous = lib_outcomes((labels[0], "MissedMutant"), (labels[1], "MissedMutant"))
+
+        def merge(logs, shards=None):
+            return summarize("lib-scope", shards or [("0/1", vacuous)], [listed] * len(shards or [0]),
+                             commit=COMMIT, platform=PLATFORM, baseline_logs=logs)
+
+        self.assertEqual(merge([lib_log(*SECURITY_TESTS)])["missed"], 2)
+        with self.assertRaisesRegex(ValueError, "ran no test under security::tests::"):
+            merge([lib_log()])
+        for logs in (None, [], [lib_log(*SECURITY_TESTS)] * 2):
+            with self.subTest(logs=logs), self.assertRaisesRegex(ValueError, "needs each shard's baseline log"):
+                merge(logs)
+        halves = [("0/2", lib_outcomes((labels[0], "CaughtMutant"))),
+                  ("1/2", lib_outcomes((labels[1], "CaughtMutant")))]
+        self.assertEqual(merge([lib_log(*SECURITY_TESTS)] * 2, halves)["caught"], 2)
+        with self.assertRaisesRegex(ValueError, "ran different library tests"):
+            merge([lib_log(*SECURITY_TESTS), lib_log(SECURITY_TESTS[0])], halves)
+        with self.assertRaisesRegex(ValueError, "ran no test"):
+            merge([lib_log(*SECURITY_TESTS), lib_log()], halves)
+        # A test-target scope takes no baseline logs, so its inputs stay as before.
+        with self.assertRaisesRegex(ValueError, "Only a library-judged scope takes baseline logs"):
+            summarize("vm-policy", self.shards, [self.listed] * 2, commit=COMMIT, platform=PLATFORM,
+                      baseline_logs=[lib_log(*SECURITY_TESTS)] * 2)
+        summary = merge([lib_log(*SECURITY_TESTS)])
+        for value in (0, None, -1, True, "2"):
+            changed = {**summary, "lib_tests_passed": value}
+            if value is None:
+                del changed["lib_tests_passed"]
+            with self.subTest(lib_tests_passed=value), self.assertRaisesRegex(ValueError, "lib_tests_passed"):
+                read_summary(changed)
+        # Review minor of #515: a test-target summary may not carry library fields, even as null.
+        plain = self.summary()
+        for extra in ({"lib_tests": None}, {"lib_tests_passed": 3}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "lib_tests"):
+                read_summary({**plain, **extra})
+
+    @patch.dict(SCOPES, {"lib-scope": LIB_SCOPE})
+    def test_run_fails_the_shard_when_the_library_baseline_ran_nothing(self):
+        listed = listing("114:5: replace private -> Result<()> with Ok(())", file=SECURITY)
+
+        def cargo(log, status=2):
+            def fake(argv, **_):
+                if argv[:3] == ["cargo", "mutants", "--version"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout=b"cargo-mutants 27.1.0\n")
+                if "--list" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(listed).encode())
+                out = Path(argv[argv.index("-o") + 1])
+                (out / "mutants.out/log").mkdir(parents=True, exist_ok=True)
+                if log is not None:
+                    (out / "mutants.out/log/baseline.log").write_bytes(log)
+                return subprocess.CompletedProcess(argv, status)
+            return fake
+
+        with tempfile.TemporaryDirectory() as scratch:
+            for name, (log, message) in {
+                "tests ran": (lib_log(*SECURITY_TESTS), None),
+                "zero tests": (lib_log(), "ran no test under security::tests::"),
+                "look-alike": (lib_log("other::security::tests::y"), "outside security::tests::"),
+                "no log": (None, "baseline.log"),
+            }.items():
+                output = Path(scratch, name)
+                with self.subTest(name), patch("collect_mutants.subprocess.run", side_effect=cargo(log)):
+                    if message is None:
+                        self.assertEqual(collect_mutants.run("lib-scope", output, 1, "0/1"), 0)
+                        self.assertTrue((output / MUTANT_LIST).is_file())
+                    else:
+                        with self.assertRaisesRegex((ValueError, OSError), message):
+                            collect_mutants.run("lib-scope", output, 1, "0/1")
+            # A test-target scope's run reads no baseline log.
+            with patch("collect_mutants.subprocess.run", side_effect=cargo(None)), \
+                    patch.dict(SCOPES, {"plain": {**SCOPES["vm-policy"], "files": [SECURITY]}}):
+                self.assertEqual(collect_mutants.run("plain", Path(scratch, "plain"), 1, "0/1"), 0)
+
+    def test_workflow_hands_library_scopes_their_baseline_logs(self):
+        workflow = (ROOT / ".github/workflows/mutants.yml").read_text(encoding="utf-8")
+        self.assertIn("${{ runner.temp }}/mutants/mutants.out/log/baseline.log", workflow)
+        self.assertIn('collect_mutants.py judge --scope "$SCOPE"', workflow)
+        self.assertIn('args+=(--baseline-log "$dir/mutants.out/log/baseline.log")', workflow)
+        with patch.dict(SCOPES, {"lib-scope": LIB_SCOPE}):
+            for scope, kind in (("vm-policy", "tests"), ("public-egress", "tests"), ("lib-scope", "lib")):
+                output = io.StringIO()
+                with self.subTest(scope), patch("sys.argv", ["collect_mutants.py", "judge", "--scope", scope]), \
+                        redirect_stdout(output):
+                    self.assertEqual(collect_mutants.main(), 0)
+                self.assertEqual(output.getvalue(), f"{kind}\n")
 
     def test_metric_row_is_measured_with_explicit_scope_details(self):
         row = mutation_metric(self.summary())

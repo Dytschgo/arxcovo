@@ -74,10 +74,12 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: mutants-${{ matrix.scope }}-shard-${{ matrix.shard }}
-          # The artifact root is mutants/: scope-mutants.json and mutants.out/outcomes.json.
+          # The artifact root is mutants/: scope-mutants.json, mutants.out/outcomes.json
+          # and the baseline log a library-judged scope's summary checks.
           path: |
             ${{ runner.temp }}/mutants/scope-mutants.json
             ${{ runner.temp }}/mutants/mutants.out/outcomes.json
+            ${{ runner.temp }}/mutants/mutants.out/log/baseline.log
           if-no-files-found: error
           retention-days: 30
 
@@ -110,10 +112,16 @@ jobs:
           set -euo pipefail
           # Name every shard explicitly; the summarizer refuses a missing,
           # repeated or mislabeled shard and any mutant outside the scope.
+          # A library-judged scope also proves from each baseline log that its
+          # filter ran tests, and only tests of its module.
+          judge=$(python3 -I -B tools/ratchet/collect_mutants.py judge --scope "$SCOPE")
           args=()
           for ((k = 0; k < SHARD_COUNT; k++)); do
             dir="$SHARDS/mutants-$SCOPE-shard-$k"
             args+=(--mutants "$dir/scope-mutants.json" --shard "$k/$SHARD_COUNT" "$dir/mutants.out/outcomes.json")
+            if [ "$judge" = lib ]; then
+              args+=(--baseline-log "$dir/mutants.out/log/baseline.log")
+            fi
           done
           python3 -I -B tools/ratchet/collect_mutants.py summarize --scope "$SCOPE" \
             --commit "$GITHUB_SHA" --platform x86_64-pc-windows-msvc "${args[@]}" > "$OUT"

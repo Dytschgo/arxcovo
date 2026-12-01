@@ -96,6 +96,16 @@ PACKAGE_ARG = re.compile(r"--package=([0-9A-Za-z_-]+)(@[0-9A-Za-z.+-]+)?")
 # that module's tests (e.g. `security::tests::`) and not a sibling's.
 LIB_TESTS = re.compile(r"[a-z_][a-z0-9_]*(::[a-z_][a-z0-9_]*)*::")
 MUTANT_LIST = "scope-mutants.json"
+# cargo-mutants 27.1.0 writes the unmutated baseline's cargo output here.
+BASELINE_LOG = Path("mutants.out") / "log" / "baseline.log"
+MAX_LOG_BYTES = 32 * 1024 * 1024
+# Each phase's header: `*** cargo test ...`, or the full cargo path when Cargo
+# set $CARGO (a path with spaces is quoted and so refused).
+CARGO_HEADER = re.compile(r"\*\*\* (?:\S*[\\/])?cargo(?:\.exe)? (test(?: \S+)*)")
+LIBTEST_RUNNING = re.compile(r"running ([0-9]+) tests?")
+LIBTEST_CASE = re.compile(r"test (\S+) \.\.\. (ok|ignored(?:, .*)?)")
+LIBTEST_RESULT = re.compile(r"test result: ok\. ([0-9]+) passed; 0 failed; ([0-9]+) ignored; 0 measured; "
+                            r"[0-9]+ filtered out(?:; finished in .*)?")
 
 
 def scope_spec(scope):
@@ -277,12 +287,55 @@ def canonical_command(scope):
     return " ".join(argv)
 
 
-def bounded_json(path, limit):
+def bounded_bytes(path, limit):
     with Path(path).open("rb") as source:
         data = source.read(limit + 1)
     if len(data) > limit:
         raise ValueError(f"{path} exceeds the {limit} byte read limit")
-    return json.loads(data)
+    return data
+
+
+def bounded_json(path, limit):
+    return json.loads(bounded_bytes(path, limit))
+
+
+def baseline_tests(spec, log):
+    """Names of the library tests a scope's baseline ran and passed, from its cargo-mutants log.
+
+    A library judge whose filter selects nothing still passes its baseline, and
+    every mutant then counts as missed, so the evidence must show tests ran.
+    The log must hold the scope's exact Test command, one libtest run with at
+    least one passing test, and per-test lines that agree with its totals.
+    libtest filters by substring, so every selected name must also start with
+    the module path: a look-alike module elsewhere is refused, not counted.
+    """
+    _, lib_tests = judge(spec)
+    if lib_tests is None:
+        raise ValueError("Only a library-judged scope records baseline tests")
+    try:
+        lines = [line.rstrip() for line in log.decode("utf-8").splitlines()]
+    except UnicodeDecodeError:
+        raise ValueError("Baseline log is not UTF-8") from None
+    commands = [match[1].split() for line in lines if (match := CARGO_HEADER.fullmatch(line))]
+    tests = [command for command in commands if "--no-run" not in command]
+    if len(tests) != 1 or [arg for arg in tests[0] if not arg.startswith("--package")] != phase_argv(spec, "Test"):
+        raise ValueError("Baseline log does not hold the scope's one Test command")
+    running = [match for line in lines if (match := LIBTEST_RUNNING.fullmatch(line))]
+    results = [match for line in lines if (match := LIBTEST_RESULT.fullmatch(line))]
+    if len(running) != 1 or len(results) != 1:
+        raise ValueError("Baseline log must hold exactly one passing library test run")
+    cases = [match for line in lines if (match := LIBTEST_CASE.fullmatch(line))]
+    names = [match[1] for match in cases]
+    passed = sorted(match[1] for match in cases if match[2] == "ok")
+    if (len(set(names)) != len(names) or int(running[0][1]) != len(cases)
+            or int(results[0][1]) != len(passed) or int(results[0][2]) != len(cases) - len(passed)):
+        raise ValueError("Baseline log test lines disagree with its libtest totals")
+    if not passed:
+        raise ValueError(f"Baseline ran no test under {lib_tests}; every mutant would count as missed")
+    stray = sorted(name for name in names if not name.startswith(lib_tests))
+    if stray:
+        raise ValueError(f"Baseline ran a test outside {lib_tests}: {stray[0]}")
+    return passed
 
 
 def count(value, name):
@@ -429,15 +482,28 @@ def shard_slice(names, index, count):
     return names[index * size:(index + 1) * size]
 
 
-def summarize(scope, shards, mutant_lists, *, commit, platform):
+def summarize(scope, shards, mutant_lists, *, commit, platform, baseline_logs=None):
     """Merge the outcomes of every shard of one sweep into a summary document.
 
     `shards` pairs each shard label `K/N` (`0/1` for an unsharded run) with its
     outcomes.json. `mutant_lists` holds the scope's unsharded mutant list as
     recorded by each shard; they must agree. Together the shards must cover
     that list exactly: each shard holds its own slice and every mutant once.
+    A library-judged scope also needs each shard's baseline log, in shard
+    order, and every baseline must have run the same nonempty set of tests.
     """
     spec = scope_spec(scope)
+    _, lib_tests = judge(spec)
+    if lib_tests is None:
+        if baseline_logs:
+            raise ValueError("Only a library-judged scope takes baseline logs")
+        ran = None
+    else:
+        if not baseline_logs or len(baseline_logs) != len(shards):
+            raise ValueError("A library-judged scope needs each shard's baseline log")
+        ran = [baseline_tests(spec, log) for log in baseline_logs]
+        if any(names != ran[0] for names in ran[1:]):
+            raise ValueError("Shard baselines ran different library tests")
     if not SHA.fullmatch(commit):
         raise ValueError("Commit must be a full lowercase SHA-1")
     if not TARGET.fullmatch(platform):
@@ -474,7 +540,7 @@ def summarize(scope, shards, mutant_lists, *, commit, platform):
         "package": spec["package"],
         "files": spec["files"],
         "tests": spec["tests"],
-        **({"lib_tests": spec["lib_tests"]} if "lib_tests" in spec else {}),
+        **({"lib_tests": lib_tests, "lib_tests_passed": len(ran[0])} if ran is not None else {}),
         "commit": commit,
         "platform": platform,
         "cargo_mutants_version": CARGO_MUTANTS_VERSION,
@@ -495,8 +561,13 @@ def read_summary(document):
     for key in ("package", "files", "tests"):
         if document.get(key) != spec[key]:
             raise ValueError(f"Mutation summary {key} differs from its scope definition")
-    if document.get("lib_tests") != spec.get("lib_tests"):
+    if ("lib_tests" in document) != ("lib_tests" in spec) or document.get("lib_tests") != spec.get("lib_tests"):
         raise ValueError("Mutation summary lib_tests differs from its scope definition")
+    if "lib_tests" in spec:
+        if count(document.get("lib_tests_passed"), "lib_tests_passed") < 1:
+            raise ValueError("Mutation summary lib_tests_passed must show its baseline ran tests")
+    elif "lib_tests_passed" in document:
+        raise ValueError("Mutation summary lib_tests_passed belongs only to a library judge")
     if document.get("cargo_mutants_version") != CARGO_MUTANTS_VERSION:
         raise ValueError(f"Expected a cargo-mutants {CARGO_MUTANTS_VERSION} summary")
     if document.get("command") != canonical_command(document["scope"]):
@@ -533,6 +604,9 @@ def run(scope, output, jobs, shard):
     status = subprocess.run(mutants_argv(scope, output, jobs=jobs, shard=shard), cwd=ROOT).returncode
     if status not in MEASURED_EXITS:
         raise ValueError(f"cargo-mutants exited {status} without a complete measurement")
+    if judge(scope_spec(scope))[1] is not None:
+        # Fail the shard now when the library judge ran nothing or strayed.
+        baseline_tests(scope_spec(scope), bounded_bytes(Path(output) / BASELINE_LOG, MAX_LOG_BYTES))
     return 0
 
 
@@ -552,6 +626,10 @@ def main():
                        help=f"a shard's {MUTANT_LIST}; repeat for every shard")
     merge.add_argument("--shard", required=True, action="append", nargs=2, metavar=("K/N", "OUTCOMES"),
                        help="a shard label and its outcomes.json; repeat for every shard (0/1 if unsharded)")
+    merge.add_argument("--baseline-log", action="append", type=Path, default=[],
+                       help="a shard's mutants.out/log/baseline.log, in shard order; library-judged scopes only")
+    kind = commands.add_parser("judge", help="print `lib` for a library-judged scope, else `tests`")
+    kind.add_argument("--scope", required=True, choices=sorted(SCOPES))
     plan = commands.add_parser("matrix", help="print the workflow matrices as GitHub output lines")
     plan.add_argument("--scope", required=True, choices=["all", *sorted(SCOPES)])
     pins = commands.add_parser("pins", help="print the whole-file digest and each pinned exclusion item for re-review")
@@ -567,9 +645,14 @@ def main():
         return 0
     if args.action == "run":
         return run(args.scope, args.output, args.jobs, args.shard)
+    if args.action == "judge":
+        print("tests" if judge(scope_spec(args.scope))[1] is None else "lib")
+        return 0
     shards = [(label, bounded_json(path, MAX_OUTCOMES_BYTES)) for label, path in args.shard]
     lists = [bounded_json(path, MAX_OUTCOMES_BYTES) for path in args.mutants]
-    summary = summarize(args.scope, shards, lists, commit=args.commit, platform=args.platform)
+    logs = [bounded_bytes(path, MAX_LOG_BYTES) for path in args.baseline_log]
+    summary = summarize(args.scope, shards, lists, commit=args.commit, platform=args.platform,
+                        baseline_logs=logs or None)
     print(json.dumps(summary, indent=2))
     return 0
 

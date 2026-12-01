@@ -91,9 +91,25 @@ red time.
   `--cargo-test-arg=<filter>`, which cargo-mutants 27.1.0 adds to the Test
   phase only, so each mutant runs just that module's tests. The summarizer
   accepts only exactly those phases (`cargo test --no-run --lib`, then
-  `cargo test --lib <filter>`), and the summary and the metric row record
-  `lib_tests`. Scopes without `lib_tests` keep their commands and summaries
-  byte for byte. The
+  `cargo test --lib <filter>`).
+
+  A filter that matches no test still passes its baseline, and every mutant
+  would then count as missed, so a library judge must prove from its
+  baseline log (`mutants.out/log/baseline.log`) that its tests ran. The log
+  must hold the scope's one Test command and exactly one libtest run. Its
+  per-test lines must agree with the libtest totals, at least one test must
+  pass, and every selected test name must start with the module path.
+  libtest matches the filter as a substring, so a look-alike module such as
+  `other::security::tests::` is refused, not counted. `run` checks this after
+  the sweep and fails the shard. The workflow uploads each shard's log, and
+  `summarize` requires one log per shard (`--baseline-log`, in shard order)
+  and the same tests in every baseline. The summary and the metric row record
+  `lib_tests` and `lib_tests_passed`, and the reader refuses a library summary
+  whose `lib_tests_passed` is below one. Scopes without `lib_tests` take no
+  baseline log and keep their commands and summaries byte for byte. Their
+  summaries may not carry either field, even as null. The plan job cannot
+  check a filter, because it has no Rust toolchain and the tests may be
+  compiled only for the sweep's Windows target. The
   `public-egress` scope's `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
   items compiled for another platform than the x86_64 Windows sweep
