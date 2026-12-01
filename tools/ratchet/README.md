@@ -21,8 +21,9 @@ red time.
   completed main push attempt-1 Windows Rust jobs with usable start and
   completion timestamps. Include cancelled and timed-out jobs at their elapsed
   wall time; `ci_windows_rust_job_cancels` reports their count in that sample.
-  Exclude only jobs that never started (no runner acquired and zero steps).
-  List observations with missing timestamps in the p50 row details. p50 and
+  Exclude only jobs with no runner and zero steps and no step start time. A
+  runner assignment or started step is evidence that a job started. List
+  observations with missing timestamps in the p50 row details. p50 and
   p90 use nearest rank. These are scoreboard metrics only;
   the current fixed baseline has no rows for them, so they are not guarded yet.
   Add a guard after a baseline exists, either in the next ratchet base
