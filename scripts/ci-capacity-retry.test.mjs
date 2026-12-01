@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { URLSearchParams } from 'node:url';
-import { retryCapacity } from './ci-capacity-retry.mjs';
+import { retryCapacity, runWatcher } from './ci-capacity-retry.mjs';
 
 // Trimmed job and annotation responses from attempt 1 of CI run 46688402630.
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/ci-capacity-cancel.json', import.meta.url), 'utf8'));
@@ -51,47 +51,69 @@ function setup() {
     s.run.pull_requests = [{ number: 123, base: { sha: base } }];
     s.pr = { state: 'open', head: { sha: head }, base: { ref: 'main', repo: { full_name: repository } } };
   };
+  const api = (_operation, path, method = 'GET') => {
+    s.requests.push(`${method} ${path}`);
+    if (method === 'POST') {
+      const job = path.match(/^actions\/jobs\/(\d+)\/rerun$/)?.[1];
+      assert.ok(job, `Unexpected retry endpoint ${path}`);
+      s.retries.push(Number(job));
+      s.onPost?.();
+      return;
+    }
+    assert.equal(method, 'GET');
+    if (path === runPath) return globalThis.structuredClone(s.latest ?? s.run);
+    if (path === branchPath) return { ref: 'refs/heads/main', object: { type: 'commit', sha: s.branchHead } };
+    if (path.startsWith('actions/workflows/ci.yml/runs?')) {
+      const query = new URLSearchParams(path.split('?')[1]);
+      assert.equal(query.get('branch'), s.run.head_branch);
+      assert.equal(query.get('head_sha'), null);
+      assert.equal(query.get('per_page'), '100');
+      const event = query.get('event');
+      assert.ok((s.run.event === 'pull_request' ? ['pull_request'] : ['push', 'workflow_dispatch']).includes(event));
+      s.onList?.();
+      const runs = [s.run, ...s.otherRuns].filter(candidate => candidate.event === event);
+      return { total_count: (event === s.run.event ? s.runCount : undefined) ?? runs.length, workflow_runs: runs };
+    }
+    if (path === `${runPath}/attempts/${s.run.run_attempt}/jobs?per_page=100`) {
+      return { total_count: s.totalCount ?? s.jobs.length, jobs: s.jobs };
+    }
+    const ref = path.match(/^contents\/\.github\/workflows\/ci\.yml\?ref=([0-9a-f]{40})$/)?.[1];
+    if (ref) return { type: 'file', sha: s.blobs.get(ref) };
+    if (path === prPath) return s.pr;
+    const job = path.match(/^check-runs\/(\d+)\/annotations\?per_page=100$/)?.[1];
+    assert.ok(job, `Unexpected authenticated request ${path}`);
+    return s.annotations.get(Number(job)) ?? [];
+  };
   s.retry = (overrides = {}) => retryCapacity({
-    repository, defaultBranch: 'main', workflowBlob, runId: String(id), expectedAttempt: '1',
-    api: (path, method = 'GET') => {
-      s.requests.push(`${method} ${path}`);
-      if (method === 'POST') {
-        const job = path.match(/^actions\/jobs\/(\d+)\/rerun$/)?.[1];
-        assert.ok(job, `Unexpected retry endpoint ${path}`);
-        s.retries.push(Number(job));
-        s.onPost?.();
-        return;
-      }
-      assert.equal(method, 'GET');
-      if (path === runPath) return globalThis.structuredClone(s.latest ?? s.run);
-      if (path === branchPath) return { ref: 'refs/heads/main', object: { type: 'commit', sha: s.branchHead } };
-      if (path.startsWith('actions/workflows/ci.yml/runs?')) {
-        const query = new URLSearchParams(path.split('?')[1]);
-        assert.equal(query.get('branch'), s.run.head_branch);
-        assert.equal(query.get('head_sha'), null);
-        assert.equal(query.get('per_page'), '100');
-        const event = query.get('event');
-        assert.ok((s.run.event === 'pull_request' ? ['pull_request'] : ['push', 'workflow_dispatch']).includes(event));
-        s.onList?.();
-        const runs = [s.run, ...s.otherRuns].filter(candidate => candidate.event === event);
-        return { total_count: (event === s.run.event ? s.runCount : undefined) ?? runs.length, workflow_runs: runs };
-      }
-      if (path === `${runPath}/attempts/${s.run.run_attempt}/jobs?per_page=100`) {
-        return { total_count: s.totalCount ?? s.jobs.length, jobs: s.jobs };
-      }
-      const ref = path.match(/^contents\/\.github\/workflows\/ci\.yml\?ref=([0-9a-f]{40})$/)?.[1];
-      if (ref) return { type: 'file', sha: s.blobs.get(ref) };
-      assert.fail(`Unexpected authenticated request ${path}`);
-    },
-    publicApi: path => {
-      s.requests.push(path);
-      if (path === prPath) return s.pr;
-      const job = path.match(/^check-runs\/(\d+)\/annotations\?per_page=100$/)?.[1];
-      assert.ok(job, `Unexpected public request ${path}`);
-      return s.annotations.get(Number(job)) ?? [];
-    },
+    repository, defaultBranch: 'main', workflowBlob, runId: String(id), expectedAttempt: '1', api,
     ...overrides,
   });
+  s.runWatcher = (intercept = () => undefined) => {
+    const messages = [];
+    const env = {
+      GITHUB_REPOSITORY: repository, DEFAULT_BRANCH: 'main', CI_RUN_ID: String(id),
+      CI_RUN_ATTEMPT: '1', GH_TOKEN: 'synthetic-token',
+    };
+    const exitCode = runWatcher({
+      env, log: message => messages.push(message),
+      spawn(file, args, options) {
+        if (file === 'git') return { status: 0, stdout: `${workflowBlob}\n` };
+        assert.equal(file, 'gh');
+        assert.equal(options.env.GH_TOKEN, env.GH_TOKEN);
+        const [command, include, methodFlag, method, endpoint] = args;
+        assert.deepEqual([command, include, methodFlag], ['api', '--include', '--method']);
+        const prefix = `repos/${repository}/`;
+        assert.ok(endpoint.startsWith(prefix));
+        const path = endpoint.slice(prefix.length);
+        const reply = intercept(path);
+        if (reply) return reply;
+        const body = api(undefined, path, method);
+        return method === 'POST' ? { status: 0, stdout: 'HTTP/2.0 201 Created\r\n\r\n' }
+          : { status: 0, stdout: `HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(body)}` };
+      },
+    });
+    return { exitCode, messages };
+  };
   return s;
 }
 
@@ -161,6 +183,15 @@ test('a regular worker failure or cancellation with steps executed vetoes retry'
   }
 });
 
+test('a PR with a genuine Windows failure needs only run and job metadata', () => {
+  const s = setup();
+  s.openPull();
+  s.jobs.find(job => job.name === 'rust (windows-latest)').conclusion = 'failure';
+  assert.equal(s.retry(), false);
+  assert.deepEqual(s.requests, [`GET ${runPath}`, `GET ${runPath}/attempts/1/jobs?per_page=100`]);
+  assert.deepEqual(s.retries, []);
+});
+
 test('a spare queue advisory, missing jobs or a different verify failure vetoes retry', () => {
   for (const mutate of [
     s => s.annotations.set(7, [fixture.capacityAnnotations[1]]),
@@ -183,8 +214,44 @@ test('a spare queue advisory, missing jobs or a different verify failure vetoes 
 
 test('an annotation lookup error stops before requesting a retry', () => {
   const s = setup();
-  assert.throws(() => s.retry({ publicApi() { throw new Error('API unavailable'); } }), /API unavailable/);
+  const annotations = 'check-runs/7/annotations?per_page=100';
+  assert.deepEqual(s.runWatcher(path => path === annotations ? {
+    status: 1, stdout: 'HTTP/2.0 429 Too Many Requests\n\n{"message":"API rate limit exceeded"}',
+  } : undefined), {
+    exitCode: 0, messages: ['::warning::Capacity retry: check annotations (HTTP 429).'],
+  });
+  assert.equal(s.requests.at(-1), `GET ${runPath}/attempts/1/jobs?per_page=100`);
   assert.deepEqual(s.retries, []);
+});
+
+test('an eligible PR uses authenticated reads even if the anonymous API is rate limited', () => {
+  const s = setup();
+  s.openPull();
+  assert.equal(s.retry({
+    publicApi() { assert.fail('Anonymous API exhausted its quota (HTTP 403)'); },
+  }), true);
+  assert.deepEqual(s.requests.filter(request => request.endsWith(prPath)), [`GET ${prPath}`, `GET ${prPath}`]);
+  assert.ok(s.requests.includes('GET check-runs/7/annotations?per_page=100'));
+
+  assert.deepEqual(s.runWatcher(), {
+    exitCode: 0, messages: ['Requested a retry for hosted macOS capacity cancellations.'],
+  });
+});
+
+test('API warnings contain only the operation and HTTP status', () => {
+  const privateText = '\n::error::untrusted response text';
+  for (const [response, expectedStatus] of [
+    [{ status: 1, stdout: `HTTP/2.0 403 Forbidden\r\nX-Detail: ${privateText}\r\n\r\n${privateText}`, stderr: privateText }, '403'],
+    [{ status: 0, stdout: `HTTP/2.0 200 OK\n\n${privateText}`, stderr: privateText }, '200'],
+    [{ status: null, stdout: '', stderr: privateText, error: new Error(privateText) }, 'unavailable'],
+  ]) {
+    const s = setup();
+    s.openPull();
+    assert.deepEqual(s.runWatcher(path => path === prPath ? response : undefined), {
+      exitCode: 0, messages: [`::warning::Capacity retry: pull request (HTTP ${expectedStatus}).`],
+    });
+    assert.deepEqual(s.retries, []);
+  }
 });
 
 test('stops at attempt three and ignores non-CI, stale and malformed events', () => {
@@ -255,7 +322,7 @@ test('fresh classification retries a copied cancellation at attempt two only wit
     assert.equal(s.retry({ expectedAttempt: '2' }), annotationCopied);
     const secondAttemptRequests = s.requests.slice(secondAttemptRequestStart);
     assert.ok(secondAttemptRequests.includes(`GET ${runPath}/attempts/2/jobs?per_page=100`));
-    assert.ok(secondAttemptRequests.includes(`check-runs/${ui.id}/annotations?per_page=100`));
+    assert.ok(secondAttemptRequests.includes(`GET check-runs/${ui.id}/annotations?per_page=100`));
     const expectedRetries = annotationCopied ? [rustCapacityId, ui.id] : [rustCapacityId];
     assert.deepEqual(s.retries, expectedRetries);
 
@@ -294,7 +361,7 @@ test('a PR head or branch ref that advances after run listing vetoes a retry', (
     };
     assert.equal(s.retry(), false);
     assert.deepEqual(s.retries, []);
-    assert.equal(s.requests.at(-1), s.pr ? prPath : `GET ${branchPath}`);
+    assert.equal(s.requests.at(-1), `GET ${s.pr ? prPath : branchPath}`);
   }
 });
 
