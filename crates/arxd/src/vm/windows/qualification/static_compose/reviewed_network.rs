@@ -25,6 +25,16 @@ struct OpenProfile {
     public_tcp_target: SocketAddrV4,
     public_dns_target: SocketAddrV4,
     topology: OpenTopology,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    fixture: Option<arx_guest::fixture_probe::Plan>,
+}
+
+pub(super) fn fixture_plan(bytes: &[u8]) -> Result<arx_guest::fixture_probe::Plan, NativeRefusal> {
+    serde_json::from_slice::<OpenProfile>(bytes)
+        .map_err(|_| NETWORK)?
+        .fixture
+        .filter(arx_guest::fixture_probe::Plan::valid)
+        .ok_or(NETWORK)
 }
 
 pub(super) fn profile(

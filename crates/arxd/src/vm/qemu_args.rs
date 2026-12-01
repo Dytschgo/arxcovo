@@ -586,6 +586,31 @@ impl BootRecipe<'_> {
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(super) fn open_minimal_fixture_boot(
+        &self,
+        profile: [u8; 32],
+    ) -> Result<CommandPlan<'_>, InvalidPath> {
+        if profile == [0; 32]
+            || !matches!(
+                self.boot,
+                BootPurpose::InstalledStaticWeb(_, StaticNetwork::PublicEgress(_))
+            )
+        {
+            return Err(InvalidPath);
+        }
+        let mut plan = self.plan()?;
+        plan.args.extend([
+            "-fw_cfg".into(),
+            format!(
+                "name=opt/arxcovo/open-minimal-fixture,string={}:{}",
+                arx_guest::fixture_probe::BOOT_MODE,
+                hex::encode(profile),
+            ),
+        ]);
+        Ok(plan)
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(super) fn provision_static(
         &self,
         generation: super::Id,

@@ -1010,6 +1010,21 @@ impl<'a> HeldDockerInputs<'a> {
         Ok(self.network_profile()?.0)
     }
 
+    pub(super) fn fixture_plan(
+        &self,
+    ) -> Result<Option<(Hash, arx_guest::fixture_probe::Plan)>, NativeRefusal> {
+        if self.seal_profile != Some(SealProfile::OpenMinimal) {
+            return Ok(None);
+        }
+        let profile = &self.fixture[1];
+        recheck_file(profile)?;
+        let bytes = held_bytes(profile, MAX_ENROLLMENT_BYTES)?;
+        Ok(Some((
+            digest(&bytes),
+            reviewed_network::fixture_plan(&bytes)?,
+        )))
+    }
+
     fn network_profile(
         &self,
     ) -> Result<(reviewed_network::PublicTargets, Option<OpenTopology>), NativeRefusal> {

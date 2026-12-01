@@ -16,6 +16,13 @@ use arx_guest::docker_trial::{BootMode, Challenge, TrialRequest, TrialResponse};
 use std::io::Write;
 
 pub(super) mod capture_mailbox;
+mod fixture_composite;
+mod fixture_live;
+mod fixture_operands;
+mod fixture_route;
+mod fixture_schedule;
+mod fixture_sequence;
+mod fixture_shutdown;
 mod host_port;
 pub(super) mod native;
 pub(super) mod origin;
@@ -144,6 +151,10 @@ pub(super) fn qualify(
     m4.require_current()?;
     let stock = inputs.stock_boot_inputs()?;
     let receiver_enrollment = inputs.receiver_enrollment()?;
+    let fixture_plan = inputs.fixture_plan()?;
+    if let Some((_, plan)) = &fixture_plan {
+        fixture_operands::operations(receiver_enrollment.targets(), plan)?;
+    }
     let host_port = receiver_enrollment
         .host_port()
         .map(|port| host_port::Receiver::bind(runtime, port))
@@ -187,6 +198,7 @@ pub(super) fn qualify(
         cwd,
         targets,
         receivers: &receiver_enrollment,
+        fixture_plan,
         host_port,
         watch,
         topology: dependencies.topology,
@@ -279,6 +291,19 @@ impl Phase {
             Self::Detached => PlanKind::StaticComposeDetached,
         };
         (plan.kind() == expected).then_some(plan).ok_or(REFUSED)
+    }
+
+    fn fixture_plan<'a>(
+        self,
+        recipe: &'a BootRecipe<'a>,
+        profile: Hash,
+    ) -> Result<CommandPlan<'a>, NativeRefusal> {
+        if self != Self::PublicFixture {
+            return Err(REFUSED);
+        }
+        recipe
+            .open_minimal_fixture_boot(profile)
+            .map_err(|_| REFUSED)
     }
 
     pub(super) fn leaves(self) -> [&'static str; 2] {
@@ -546,6 +571,62 @@ pub(super) trait Host {
     fn verify_host_port(&self, _: u16, _: Id) -> Result<(), NativeRefusal> {
         Err(NativeRefusal::NetworkFenceUnverified)
     }
+    fn fixture_plan(&self) -> Option<(Hash, &arx_guest::fixture_probe::Plan)> {
+        None
+    }
+    fn fixture_before_lease(&mut self, _: PeerId, _: u64) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_prepare_retry(
+        &mut self,
+        _: PeerId,
+        _: arx_guest::fixture_probe::Probe,
+        _: arx_guest::fixture_probe::Attempt,
+    ) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_held_retry(
+        &mut self,
+        _: PeerId,
+        _: &fixture_sequence::Attestation,
+    ) -> Result<fixture_sequence::HeldRetry, NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_refusals(
+        &mut self,
+        _: PeerId,
+        _: &fixture_sequence::ScheduledEvidence,
+        _: u64,
+    ) -> Result<fixture_live::Refusals, NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_route_restored(
+        &mut self,
+        _: PeerId,
+        _: &fixture_live::Refusals,
+        _: Hash,
+        _: &arx_guest::fixture_probe::Plan,
+        _: u64,
+    ) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_resume_for_shutdown(
+        &mut self,
+        _: Ticket,
+        _: PeerId,
+        _: u64,
+    ) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_record_refusals(&mut self, _: Ticket, _: PeerId) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_record_restore(&mut self, _: Ticket, _: PeerId) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_record_report(&mut self, _: Ticket, _: PeerId) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
 }
 
 pub(super) trait Guest<H> {
@@ -556,6 +637,15 @@ pub(super) trait Guest<H> {
         cutoff: u64,
         host: &mut H,
     ) -> Result<Reply, NativeRefusal>;
+    fn fixture_exchange(
+        &mut self,
+        _: Ticket,
+        _: PeerId,
+        _: arx_guest::fixture_probe::Request,
+        _: &mut H,
+    ) -> Result<arx_guest::fixture_probe::Reply, NativeRefusal> {
+        Err(NativeRefusal::GuestEndpointUnverified)
+    }
 }
 
 pub(super) trait Capture {
@@ -570,6 +660,45 @@ pub(super) trait Capture {
         window: std::ops::Range<u64>,
         current: &mut dyn FnMut() -> Result<(), NativeRefusal>,
     ) -> Result<Vec<u8>, NativeRefusal>;
+    fn start_live_fixture(
+        &mut self,
+        _: &CaptureRequest<'_>,
+        _: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn live_step(
+        &mut self,
+        _: u16,
+        _: std::ops::Range<u64>,
+        _: &mut dyn FnMut() -> Result<(), NativeRefusal>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn live_attempt(&mut self, _: u8, _: &[u8]) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn live_lease_ready(&mut self, _: &[u8]) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn live_refusals(&mut self, _: &[u8]) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn live_report(
+        &mut self,
+        _: std::ops::Range<u64>,
+        _: &mut dyn FnMut() -> Result<(), NativeRefusal>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn live_composite(
+        &mut self,
+        _: u8,
+        _: std::ops::Range<u64>,
+        _: &mut dyn FnMut() -> Result<(), NativeRefusal>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
 }
 
 pub(super) struct Run<'a, H, G, C> {
@@ -623,7 +752,10 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         let result = (|| {
             let prepared = prepared.as_ref().map_err(|reason| *reason)?;
             let recipe = prepared.recipe();
-            let plan = phase.plan(&recipe, prepared.dependency_medium())?;
+            let plan = match (phase, self.host.fixture_plan()) {
+                (Phase::PublicFixture, Some((profile, _))) => phase.fixture_plan(&recipe, profile),
+                _ => phase.plan(&recipe, prepared.dependency_medium()),
+            }?;
             self.custody.bind(ticket, prepared.scope(), &plan)?;
             if matches!(phase, Phase::Install | Phase::Detached) {
                 self.stock.require_plan(&plan)?;
@@ -811,7 +943,19 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                 let (receiver_witness, peer) = self.run_boot(
                     Phase::PublicFixture,
                     cutoff,
-                    |host, _, capture, receiver_enrollment, boot| {
+                    |host, guest, capture, receiver_enrollment, boot| {
+                        if let Some((_, plan)) = host.fixture_plan() {
+                            let plan = plan.clone();
+                            return fixture_live::run(
+                                host,
+                                guest,
+                                capture,
+                                receiver_enrollment,
+                                &plan,
+                                &boot,
+                                cutoff,
+                            );
+                        }
                         let request = boot
                             .capture
                             .as_ref()

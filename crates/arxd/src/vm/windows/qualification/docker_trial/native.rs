@@ -185,6 +185,7 @@ pub(super) struct HostInputs<'a> {
     pub cwd: LocalPath,
     pub targets: [std::net::Ipv4Addr; 2],
     pub receivers: &'a ReceiverEnrollment,
+    pub fixture_plan: Option<(Hash, arx_guest::fixture_probe::Plan)>,
     pub host_port: Option<super::host_port::Receiver>,
     pub watch: static_compose::route_watch::RouteWatch,
     pub topology: Hash,
@@ -309,6 +310,8 @@ struct Active<'a> {
     guards: Vec<File>,
     continued: bool,
     installed: bool,
+    fixture_shutdown: Option<fixture_shutdown::ShutdownResume>,
+    fixture_route: Option<witness::ObservedRoute>,
 }
 
 pub(super) struct Media {
@@ -808,6 +811,10 @@ impl<'a> Host for PhaseHost<'a> {
             guards: staged.guards,
             continued: false,
             installed: false,
+            fixture_shutdown: (ticket.phase == Phase::PublicFixture && env.fixture_plan.is_some())
+                .then(|| fixture_shutdown::ShutdownResume::new(ticket, peer, true))
+                .transpose()?,
+            fixture_route: None,
         });
         Ok(peer)
     }
@@ -998,6 +1005,78 @@ impl<'a> Host for PhaseHost<'a> {
             .check_running(|| self.env.live(cutoff, false), false)
     }
 
+    fn fixture_plan(&self) -> Option<(Hash, &arx_guest::fixture_probe::Plan)> {
+        self.env
+            .fixture_plan
+            .as_ref()
+            .map(|(hash, plan)| (*hash, plan))
+    }
+
+    fn fixture_before_lease(&mut self, peer: PeerId, cutoff: u64) -> Result<(), NativeRefusal> {
+        self.fixture_current(peer, cutoff)?;
+        self.env.sample_route()?;
+        let plan = &self.env.fixture_plan.as_ref().ok_or(NETWORK)?.1;
+        let baseline = fixture_route::selected(fixture_route::receiver(plan)?)?;
+        self.env.watch.require_current()?;
+        let active = self.active.as_mut().ok_or(NETWORK)?;
+        if *active.fixture_route.get_or_insert(baseline) != baseline {
+            return Err(NETWORK);
+        }
+        Ok(())
+    }
+
+    fn fixture_record_refusals(
+        &mut self,
+        ticket: Ticket,
+        peer: PeerId,
+    ) -> Result<(), NativeRefusal> {
+        self.fixture_shutdown(ticket, peer)?.recorded_refusals()
+    }
+
+    fn fixture_route_restored(
+        &mut self,
+        peer: PeerId,
+        _: &fixture_live::Refusals,
+        ready: Hash,
+        plan: &arx_guest::fixture_probe::Plan,
+        cutoff: u64,
+    ) -> Result<(), NativeRefusal> {
+        self.fixture_current(peer, cutoff)?;
+        let active = self.active.as_ref().ok_or(NETWORK)?;
+        fixture_route::restored(plan, ready, self.env.anchor, cutoff, || {
+            active
+                .core
+                .check_running(|| self.env.live(cutoff, false), false)
+        })?;
+        let route = fixture_route::selected(fixture_route::receiver(plan)?)?;
+        if active.fixture_route != Some(route) {
+            return Err(NETWORK);
+        }
+        self.fixture_current(peer, cutoff)
+    }
+
+    fn fixture_record_restore(
+        &mut self,
+        ticket: Ticket,
+        peer: PeerId,
+    ) -> Result<(), NativeRefusal> {
+        self.fixture_shutdown(ticket, peer)?.restored_route()
+    }
+
+    fn fixture_record_report(&mut self, ticket: Ticket, peer: PeerId) -> Result<(), NativeRefusal> {
+        self.fixture_shutdown(ticket, peer)?.verified_report()
+    }
+
+    fn fixture_resume_for_shutdown(
+        &mut self,
+        ticket: Ticket,
+        peer: PeerId,
+        cutoff: u64,
+    ) -> Result<(), NativeRefusal> {
+        self.fixture_current(peer, cutoff)?;
+        self.fixture_shutdown(ticket, peer)?.consume(ticket, peer)
+    }
+
     fn verify_host_port(&self, port: u16, nonce: Id) -> Result<(), NativeRefusal> {
         self.env
             .host_port
@@ -1018,24 +1097,36 @@ impl<'a> Host for PhaseHost<'a> {
     }
 
     fn drain(&mut self, ticket: Ticket, cutoff: u64) -> Result<Release, NativeRefusal> {
-        let mut active = self
+        if self
             .active
-            .take()
-            .filter(|active| active.ticket == ticket)
-            .ok_or(JOB)?;
+            .as_ref()
+            .is_none_or(|active| active.ticket != ticket)
+        {
+            return Err(JOB);
+        }
+        let mut active = self.active.take().ok_or(JOB)?;
         let deadline = self.env.by(cutoff);
         let env = &self.env;
         let release = env.runtime.block_on(async {
+            let resume = active
+                .fixture_shutdown
+                .as_ref()
+                .is_some_and(fixture_shutdown::ShutdownResume::authorized);
             let shutdown = if active.installer.is_some() {
                 active.installed
             } else if active.continued {
                 match active.qmp.take() {
-                    Some(qmp) => tokio::time::timeout_at(
-                        deadline - Duration::from_secs(3),
-                        qmp.powerdown(env.cancel),
-                    )
-                    .await
-                    .is_ok_and(|result| result.is_ok()),
+                    Some(qmp) => {
+                        tokio::time::timeout_at(deadline - Duration::from_secs(3), async {
+                            if resume {
+                                qmp.resume_for_fixture_shutdown(env.cancel).await
+                            } else {
+                                qmp.powerdown(env.cancel).await
+                            }
+                        })
+                        .await
+                        .is_ok_and(|result| result.is_ok())
+                    }
                     None => false,
                 }
             } else {
@@ -1116,6 +1207,20 @@ impl<'a> Host for PhaseHost<'a> {
 
 pub(super) struct Serial;
 
+impl PhaseHost<'_> {
+    fn fixture_shutdown(
+        &mut self,
+        ticket: Ticket,
+        peer: PeerId,
+    ) -> Result<&mut fixture_shutdown::ShutdownResume, NativeRefusal> {
+        self.active
+            .as_mut()
+            .filter(|active| active.ticket == ticket && active.peer == peer && active.continued)
+            .and_then(|active| active.fixture_shutdown.as_mut())
+            .ok_or(NETWORK)
+    }
+}
+
 impl Guest<PhaseHost<'_>> for Serial {
     fn exchange(
         &mut self,
@@ -1124,46 +1229,106 @@ impl Guest<PhaseHost<'_>> for Serial {
         cutoff: u64,
         host: &mut PhaseHost<'_>,
     ) -> Result<Reply, NativeRefusal> {
-        let env = &host.env;
-        let active = host
-            .active
-            .as_mut()
-            .filter(|a| a.peer == peer && a.continued)
-            .ok_or(ENDPOINT)?;
-        let pipe = active.pipe.as_mut().ok_or(ENDPOINT)?;
-        let token = &env.m4.held.token;
-        let core = &active.core;
-        let deadline = env
-            .by(cutoff)
-            .min(Deadline::now() + Duration::from_secs(90));
-        let frame = env.runtime.block_on(monitor_running(
-            async {
-                prove_serial_peer(pipe, &core.child, token.account.0, &token.entries())?;
-                pipe.write_all(&frame).await.map_err(|_| ENDPOINT)?;
-                pipe.flush().await.map_err(|_| ENDPOINT)?;
-                let len = pipe.read_u32().await.map_err(|_| ENDPOINT)? as usize;
-                if !(1..=arx_guest::MAX_FRAME).contains(&len) {
-                    return Err(ENDPOINT);
-                }
-                let mut received = vec![0; len + 4];
-                received[..4].copy_from_slice(&(len as u32).to_be_bytes());
-                tokio::time::timeout(
-                    crate::vm::guest::FRAME_BOUND,
-                    pipe.read_exact(&mut received[4..]),
-                )
-                .await
-                .map_err(|_| ENDPOINT)?
-                .map_err(|_| ENDPOINT)?;
-                prove_serial_peer(pipe, &core.child, token.account.0, &token.entries())?;
-                Ok(received)
-            },
-            || core.check_running(|| env.live(cutoff, true), false),
-            env.cancel,
-            deadline,
-            |_| ENDPOINT,
-        ))?;
-        Ok(Reply { peer, frame })
+        serial_exchange(host, peer, frame, cutoff, None)
     }
+
+    fn fixture_exchange(
+        &mut self,
+        ticket: Ticket,
+        peer: PeerId,
+        request: arx_guest::fixture_probe::Request,
+        host: &mut PhaseHost<'_>,
+    ) -> Result<arx_guest::fixture_probe::Reply, NativeRefusal> {
+        use arx_guest::fixture_probe as wire;
+        let wire::Request::FixtureProbe {
+            attempt, budget_ms, ..
+        } = request;
+        host.fixture_shutdown(ticket, peer)?
+            .allow_probe(ticket, peer)?;
+        if ticket.scope.run != attempt.binding.run
+            || peer.boot != attempt.binding.boot
+            || ticket.challenge.generation != attempt.binding.generation
+            || ticket.challenge.nonce != attempt.binding.nonce
+        {
+            return Err(ENDPOINT);
+        }
+        let mut encoded = Vec::new();
+        wire::write_frame(&mut encoded, &request).map_err(|_| ENDPOINT)?;
+        let reply = serial_exchange(
+            host,
+            peer,
+            encoded,
+            attempt.binding.window[1],
+            Some((ticket, budget_ms)),
+        )?;
+        let mut bytes = reply.frame.as_slice();
+        let result = wire::read_frame(&mut bytes)
+            .map_err(|_| ENDPOINT)?
+            .ok_or(ENDPOINT)?;
+        bytes.is_empty().then_some(result).ok_or(ENDPOINT)
+    }
+}
+
+fn serial_exchange(
+    host: &mut PhaseHost<'_>,
+    peer: PeerId,
+    frame: Vec<u8>,
+    cutoff: u64,
+    fixture: Option<(Ticket, u16)>,
+) -> Result<Reply, NativeRefusal> {
+    let env = &host.env;
+    let active = host
+        .active
+        .as_mut()
+        .filter(|a| a.peer == peer && a.continued)
+        .ok_or(ENDPOINT)?;
+    let (max_frame, budget) = if let Some((ticket, budget_ms)) = fixture {
+        active
+            .fixture_shutdown
+            .as_ref()
+            .ok_or(ENDPOINT)?
+            .allow_probe(ticket, peer)?;
+        (
+            arx_guest::fixture_probe::MAX_FRAME - 4,
+            Duration::from_millis(u64::from(budget_ms)),
+        )
+    } else {
+        if !matches!(active.ticket.phase, Phase::Detached | Phase::Endpoint) {
+            return Err(ENDPOINT);
+        }
+        (arx_guest::MAX_FRAME, Duration::from_secs(90))
+    };
+    let pipe = active.pipe.as_mut().ok_or(ENDPOINT)?;
+    let token = &env.m4.held.token;
+    let core = &active.core;
+    let deadline = env.by(cutoff).min(Deadline::now() + budget);
+    let frame = env.runtime.block_on(monitor_running(
+        async {
+            prove_serial_peer(pipe, &core.child, token.account.0, &token.entries())?;
+            pipe.write_all(&frame).await.map_err(|_| ENDPOINT)?;
+            pipe.flush().await.map_err(|_| ENDPOINT)?;
+            let len = pipe.read_u32().await.map_err(|_| ENDPOINT)? as usize;
+            if !(1..=max_frame).contains(&len) {
+                return Err(ENDPOINT);
+            }
+            let mut received = vec![0; len + 4];
+            received[..4].copy_from_slice(&(len as u32).to_be_bytes());
+            tokio::time::timeout(
+                crate::vm::guest::FRAME_BOUND,
+                pipe.read_exact(&mut received[4..]),
+            )
+            .await
+            .map_err(|_| ENDPOINT)?
+            .map_err(|_| ENDPOINT)?;
+            prove_serial_peer(pipe, &core.child, token.account.0, &token.entries())?;
+            Ok(received)
+        },
+        || core.check_running(|| env.live(cutoff, true), false),
+        env.cancel,
+        deadline,
+        |_| ENDPOINT,
+    ))?;
+    Ok(Reply { peer, frame })
 }
 
 #[cfg(test)]

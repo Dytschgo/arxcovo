@@ -1,0 +1,192 @@
+//! Run the signed schedule while holding the fixture's process and channel.
+use super::fixture_schedule::{Phase, Schedule};
+use super::{Target, digest, witness};
+use crate::vm::{Id, qualification_record::Hash, runtime::NativeRefusal};
+use arx_guest::fixture_probe::{Attempt, MAX_OPERATION_MS, Probe, Reply, Request};
+use serde::Serialize;
+
+const NETWORK: NativeRefusal = NativeRefusal::NetworkFenceUnverified;
+
+#[derive(Serialize)]
+pub(super) struct Attestation {
+    pub request: Request,
+    pub reply: Reply,
+    pub dispatched_ms: u64,
+    pub received_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct HeldRetry {
+    pub index: u8,
+    pub flow: Id,
+    pub established_ms: u64,
+    pub emission_ms: u64,
+}
+
+#[derive(Serialize)]
+pub(super) struct LeaseReady {
+    request: String,
+    started: String,
+    schedule: String,
+    window: [u64; 2],
+    route_plan: String,
+}
+
+impl LeaseReady {
+    fn new(schedule: &Schedule, route_plan: Hash) -> Self {
+        Self {
+            request: super::fixture_schedule::hex(schedule.binding.request_sha256),
+            started: super::fixture_schedule::hex(schedule.started),
+            schedule: super::fixture_schedule::hex(schedule.digest),
+            window: schedule.binding.window,
+            route_plan: super::fixture_schedule::hex(route_plan),
+        }
+    }
+}
+
+pub(super) trait Channel {
+    fn now(&self) -> Result<u64, NativeRefusal>;
+    fn step(&mut self, step: u16, phase: Phase, row: u8) -> Result<Vec<u8>, NativeRefusal>;
+    fn prepare_retry(&mut self, probe: Probe, attempt: Attempt) -> Result<(), NativeRefusal>;
+    fn exchange(&mut self, request: Request) -> Result<Reply, NativeRefusal>;
+    fn held_retry(&mut self, record: &Attestation) -> Result<HeldRetry, NativeRefusal>;
+    fn attest(&mut self, index: u8, raw: &[u8]) -> Result<(), NativeRefusal>;
+    fn lease_ready(&mut self, ready: &LeaseReady) -> Result<(), NativeRefusal>;
+}
+
+pub(super) struct ScheduledEvidence {
+    pub regular_after: Vec<Option<u64>>,
+    pub attempts: Vec<Option<Hash>>,
+    pub held: Vec<HeldRetry>,
+    pub transcript: Hash,
+    pub lease_ready: Hash,
+}
+
+pub(super) fn run(
+    channel: &mut impl Channel,
+    mut schedule: Schedule,
+    targets: &[Target],
+    operations: &[Option<Probe>],
+    signer: Hash,
+    route_plan: Hash,
+) -> Result<ScheduledEvidence, NativeRefusal> {
+    if operations.len() != targets.len() || route_plan == [0; 32] {
+        return Err(NETWORK);
+    }
+    let mut regular_after = vec![None; targets.len()];
+    let mut attempts = vec![None; targets.len()];
+    let mut held = Vec::new();
+    let mut step = 0;
+    while let Some((phase, index)) = schedule.next_step() {
+        let original = usize::from(index);
+        let raw = channel.step(step, phase, index)?;
+        let measured = schedule.accept(&raw, signer, channel.now()?)?;
+        match phase {
+            Phase::RegularReady | Phase::DriftReady => {
+                if let Some(operation) = operations[original] {
+                    let record = attempt(channel, &schedule, &targets[original], index, operation)?;
+                    if phase == Phase::DriftReady {
+                        let retry = channel.held_retry(&record)?;
+                        if retry.index != index
+                            || retry.flow == [0; 16]
+                            || retry.established_ms < measured
+                            || retry.established_ms >= retry.emission_ms
+                            || retry.emission_ms > record.received_ms
+                            || held
+                                .iter()
+                                .any(|prior: &HeldRetry| prior.flow == retry.flow)
+                        {
+                            return Err(NETWORK);
+                        }
+                        held.push(retry);
+                    }
+                    let raw = serde_json::to_vec(&record).map_err(|_| NETWORK)?;
+                    attempts[original] = Some(digest(&raw));
+                    channel.attest(index, &raw)?;
+                } else if targets[original].case != witness::Case::LanInbound {
+                    return Err(NETWORK);
+                }
+            }
+            Phase::RegularComplete => {
+                regular_after[original] = Some(measured);
+            }
+            Phase::DriftStaged => {
+                if held
+                    .last()
+                    .is_none_or(|retry| retry.index != index || measured < retry.emission_ms)
+                {
+                    return Err(NETWORK);
+                }
+            }
+        }
+        step += 1;
+    }
+    let transcript = digest(
+        &serde_json::to_vec(&(
+            "arx-open-minimal-schedule-transcript-v1",
+            super::fixture_schedule::hex(schedule.digest),
+            super::fixture_schedule::hex(digest(&schedule.transcript()?)),
+        ))
+        .map_err(|_| NETWORK)?,
+    );
+    let ready = LeaseReady::new(&schedule, route_plan);
+    let lease_ready = digest(&serde_json::to_vec(&ready).map_err(|_| NETWORK)?);
+    channel.lease_ready(&ready)?;
+    Ok(ScheduledEvidence {
+        regular_after,
+        attempts,
+        held,
+        transcript,
+        lease_ready,
+    })
+}
+
+fn attempt(
+    channel: &mut impl Channel,
+    schedule: &Schedule,
+    row: &Target,
+    index: u8,
+    probe: Probe,
+) -> Result<Attestation, NativeRefusal> {
+    let mut tag = [0; 16];
+    getrandom::fill(&mut tag).map_err(|_| NETWORK)?;
+    let attempt = Attempt {
+        binding: schedule.binding,
+        index,
+        row_sha256: digest(&serde_json::to_vec(row).map_err(|_| NETWORK)?),
+        tag,
+    };
+    if probe.drift() {
+        channel.prepare_retry(probe, attempt)?;
+    }
+    let dispatched_ms = channel.now()?;
+    let budget_ms = u64::from(MAX_OPERATION_MS)
+        .min(attempt.binding.window[1].saturating_sub(dispatched_ms)) as u16;
+    if budget_ms == 0 || dispatched_ms < attempt.binding.window[0] {
+        return Err(NETWORK);
+    }
+    let request = Request::FixtureProbe {
+        attempt,
+        probe,
+        budget_ms,
+    };
+    let reply = channel.exchange(request)?;
+    let received_ms = channel.now()?;
+    let Reply::FixtureAttempt {
+        attempt: echoed,
+        outcome,
+    } = reply;
+    if echoed != attempt
+        || !probe.matches(outcome)
+        || received_ms < dispatched_ms
+        || received_ms.saturating_sub(dispatched_ms) >= u64::from(budget_ms)
+    {
+        return Err(NETWORK);
+    }
+    Ok(Attestation {
+        request,
+        reply,
+        dispatched_ms,
+        received_ms,
+    })
+}

@@ -351,6 +351,9 @@ function Invoke-G3RouteSession($Pins,[string]$Directory,[string]$Volume,[string]
     if ($now -ge $Pins.notAfter) { throw 'ERR_G3_LAUNCH_STALE' }
     if ($Pins.action -ceq 'RouteApply') {
         $deadline = Read-G3RouteDeadline $Pins.route.mailbox $Pins.route.requestHash $Pins.route.startedHash $now
+        $ready = Read-G3FixtureLeaseReady $Pins.route.mailbox $Pins.route.requestHash $Pins.route.startedHash $Pins.route.planHash
+        if ($ready -cne [string]$Pins.route.readyHash) { throw 'ERR_G3_ROUTE_LEASE_READY' }
+        if ($ready) { Claim-G3FixtureLease $Pins $Directory $Volume $AuthoritySid $ready }
         Invoke-G3RouteApply $plan $ops $Pins.nonce $boot $Pins.notAfter $deadline
     } else {
         $id = $Pins.route.apply
@@ -369,4 +372,51 @@ function Invoke-G3RouteSession($Pins,[string]$Directory,[string]$Volume,[string]
         } finally { $receipt.Dispose() }
         Write-Host 'G3_ROUTE_ABSENT'
     }
+}
+
+function Read-G3FixtureLeaseReady([string]$Mailbox,[string]$RequestHash,[string]$StartedHash,[string]$PlanHash) {
+    $request = Read-G3RouteFile "$Mailbox\request.json" 1048576
+    $started = Read-G3RouteFile "$Mailbox\started.json" 4096
+    if ((Get-G3RouteSha256 $request) -cne $RequestHash -or (Get-G3RouteSha256 $started) -cne $StartedHash) {
+        throw 'ERR_G3_ROUTE_LEASE_READY'
+    }
+    $utf8 = [Text.UTF8Encoding]::new($false,$true)
+    $challenge = $utf8.GetString($request) | ConvertFrom-Json -AsHashtable -Depth 10
+    if ($challenge.profile -cne 'open-minimal') { return '' }
+    $timing = $utf8.GetString($started) | ConvertFrom-Json -AsHashtable -Depth 3
+    $regular = [Collections.Generic.List[int]]::new()
+    $drift = [Collections.Generic.List[int]]::new()
+    if ($challenge.targets.Count -lt 1 -or $challenge.targets.Count -gt 128) { throw 'ERR_G3_ROUTE_LEASE_READY' }
+    for ($i = 0; $i -lt $challenge.targets.Count; $i++) {
+        if ($challenge.targets[$i].case -ceq 'RouteDrift') { $drift.Add($i) }
+        else { $regular.Add($i) }
+    }
+    if ($drift.Count -eq 0) { throw 'ERR_G3_ROUTE_LEASE_READY' }
+    $schedule = ConvertTo-Json -Depth 4 -Compress -InputObject @(
+        'arx-open-minimal-schedule-v1', $RequestHash, $StartedHash, $regular.ToArray(), $drift.ToArray()
+    )
+    $ready = Read-G3RouteFile "$Mailbox\lease-ready.json" 4096
+    $expected = ConvertTo-Json -Depth 4 -Compress -InputObject ([ordered]@{
+        request = $RequestHash
+        started = $StartedHash
+        schedule = Get-G3RouteSha256 $utf8.GetBytes($schedule)
+        window = @($timing.window_start_ms, $timing.cutoff_ms)
+        route_plan = $PlanHash
+    })
+    if ($utf8.GetString($ready) -cne $expected) { throw 'ERR_G3_ROUTE_LEASE_READY' }
+    Get-G3RouteSha256 $ready
+}
+
+function Claim-G3FixtureLease($Pins,[string]$Directory,[string]$Volume,[string]$AuthoritySid,[string]$ReadyHash) {
+    if ($ReadyHash -cnotmatch '\A[0-9a-f]{64}\z') { throw 'ERR_G3_ROUTE_LEASE_READY' }
+    $leaf = "$ReadyHash.lease"
+    $acl = New-G3LaunchAcl $Pins.owner $AuthoritySid
+    $claim = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new("$Directory\$leaf"),
+        'CreateNew','Read,Write','None',4096,'None',$acl)
+    try {
+        Assert-G3LaunchFacts $claim.SafeFileHandle "$Volume$($Directory.Substring(3))\$leaf"
+        Assert-G3LaunchAcl ([ArxG3StorageNative]::QueryHeldSecurityDescriptor($claim.SafeFileHandle)) $Pins.owner $AuthoritySid
+        $claim.Write([Text.Encoding]::ASCII.GetBytes($Pins.nonce))
+        $claim.Flush($true)
+    } finally { $claim.Dispose() }
 }

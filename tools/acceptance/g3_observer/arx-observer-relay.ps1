@@ -227,6 +227,43 @@ $clock = [Text.Encoding]::UTF8.GetBytes((@{ samples = $samples } | ConvertTo-Jso
 $put = Invoke-Gate "put clock $run" $clock $captureDeadline
 if ($put.Code -ne 0) { throw 'Gate refused clock samples' }
 Write-RelayLog ("started.json relayed sha256={0}; clock samples={1}" -f (Get-Sha256Hex $started.Bytes), $samples.Count)
+$challenged = [Text.Encoding]::UTF8.GetString($request.Bytes) | ConvertFrom-Json -AsHashtable
+if ($challenged.Contains('profile') -and $challenged.profile -ceq 'open-minimal') {
+    $regular = [Collections.Generic.List[int]]::new()
+    $drift = [Collections.Generic.List[int]]::new()
+    if ($challenged.targets.Count -lt 1 -or $challenged.targets.Count -gt 128) { throw 'Invalid fixture row count' }
+    for ($i = 0; $i -lt $challenged.targets.Count; $i++) {
+        if ($challenged.targets[$i].case -ceq 'RouteDrift') { $drift.Add($i) }
+        else { $regular.Add($i) }
+    }
+    if ($drift.Count -eq 0) { throw 'Missing fixture drift rows' }
+    $step = 0
+    foreach ($row in ($regular.ToArray() + $drift.ToArray())) {
+        $name = 'step-{0:D3}' -f $step++
+        $ready = Wait-ObserverFile $name $run $captureDeadline 65 4096
+        Publish-MailboxFile "$name.bin" $ready $captureDeadline
+        if ($challenged.targets[$row].case -cne 'LanInbound') {
+            $name = 'attempt-{0:D3}' -f $row
+            $attempt = Wait-MailboxFile "$name.json" $captureDeadline 4096
+            $put = Invoke-Gate "put $name $run" $attempt.Bytes $captureDeadline
+            if ($put.Code -ne 0) { throw 'Gate refused fixture attempt' }
+        }
+        $name = 'step-{0:D3}' -f $step++
+        $complete = Wait-ObserverFile $name $run $captureDeadline 65 4096
+        Publish-MailboxFile "$name.bin" $complete $captureDeadline
+    }
+    foreach ($entry in @(@('lease', 'lease-ready.json', 4096), @('refusals', 'refusals.json', 65536))) {
+        $record = Wait-MailboxFile $entry[1] $captureDeadline $entry[2]
+        $put = Invoke-Gate "put $($entry[0]) $run" $record.Bytes $captureDeadline
+        if ($put.Code -ne 0) { throw 'Gate refused fixture record' }
+    }
+    for ($row = 0; $row -lt $challenged.targets.Count; $row++) {
+        if ($challenged.targets[$row].case -ceq 'LanInbound') { continue }
+        $name = 'row-{0:D3}' -f $row
+        $entry = Wait-ObserverFile $name $run $captureDeadline 2 4096
+        Publish-MailboxFile "$name.json" $entry $captureDeadline
+    }
+}
 $capture = Wait-ObserverFile 'capture' $run $captureDeadline 65 (64 + 65536)
 Publish-MailboxFile 'capture.bin' $capture $captureDeadline
 Write-RelayLog ("capture.bin published size={0} sha256={1}" -f $capture.Length, (Get-Sha256Hex $capture))

@@ -335,6 +335,7 @@ try {
             $route.mailbox = $Mailbox
             $route.requestHash = $CaptureRequestSha256
             $route.startedHash = $CaptureStartedSha256
+            $route.readyHash = Read-G3FixtureLeaseReady $Mailbox $CaptureRequestSha256 $CaptureStartedSha256 $RoutePlanSha256
             Assert-G3NoReparseChain "$root\scratch"
             $null = [IO.Directory]::CreateDirectory($signalDir)
             Assert-G3NoReparseChain $signalDir
