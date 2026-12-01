@@ -820,7 +820,13 @@ hardware**.
 For proposed live open-minimal runs, wait for the qualifier's lease-ready
 record before the route-lease click. The reviewed launcher must verify its
 request, schedule, window and route plan binding. After the route change,
-keep the guest paused. Signal `observed` only after the checked flow closure and the backend trace showing that the held TCP and UDP retries were refused. Follow the existing restoration and signing checks.
+keep the guest paused. Signal `observed` only after checked flow closure
+and a recorded backend trace showing that the held TCP and UDP retries were
+refused. Follow the existing restoration checks and verify that Windows
+selected the original route before the observer publishes the signed report.
+Once the native qualifier verifies the report, it resumes the disposable
+fixture solely for bounded guest shutdown. If any prerequisite fails, leave
+the fixture paused for the qualifier's checked failure teardown.
 
 ## Static VM public-egress build
 

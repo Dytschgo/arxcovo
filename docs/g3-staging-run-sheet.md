@@ -280,10 +280,15 @@ click for capture and one for the route lease. Complete the before-control,
 attested attempt and after-control sequence for all regular rows before
 the drift group. Keep the original signed row indices in the report. Wait
 for the lease-ready record and require backend refusal evidence after flow
-closure and pause. Require route restoration and the final signed evidence
-before selecting the dossier. Finish at the
-stopped VM, with the separate Calm Life port-bearing run deferred. Plan the
-commissioning estimate of 75 minutes in person, seven UAC clicks and 53
+closure and pause. Keep the fixture paused until the refusal evidence is
+recorded, Windows has restored and selected the original route, and the
+native qualifier has verified the observer's signed report, in that order.
+The qualifier then resumes the disposable fixture solely for bounded guest
+shutdown. Require guest-initiated `SHUTDOWN` and clean release before
+selecting the dossier. A failed prerequisite leaves the guest paused for
+checked failure teardown. Finish at the stopped VM, with the separate Calm
+Life port-bearing run deferred. Plan the commissioning estimate of
+75 minutes in person, seven UAC clicks and 53
 minutes remote, plus unestimated owner review of the amendment and any
 conditional recovery. Live paths are **unverified on real hardware**.
 

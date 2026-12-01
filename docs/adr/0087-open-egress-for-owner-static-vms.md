@@ -364,6 +364,32 @@ is after closure and pause. The existing verifier still requires the same
 flow identity, event ordering, counts and signed row format. Silence, the
 pause alone and a synthetic policy query supply no refusal evidence.
 
+**Resume solely for shutdown.** Keep the disposable open-minimal fixture
+paused through all three checks in order.
+
+1. Record the post-drift refusal evidence from the one-shot backend
+   checkpoint and its trace.
+2. Restore the route under the existing lease rules and verify that Windows
+   has selected the original route.
+3. Receive the observer's signed report and verify it natively, including
+   its binding to the held trace and schedule for this run.
+
+Once these checks pass, the native qualifier may issue one checked QMP
+`cont` to the same held fixture child on its run-bound channel, solely for
+shutdown. Immediately follow it with `system_powerdown` and require the
+existing bounded drain, including guest-initiated `SHUTDOWN` and clean
+custody release, before accepting the fixture result. Keep the existing
+trial and release deadlines. Re-arm the route watch after fixture release
+as before. The evidence window is closed before `cont`. The backend fault
+stays latched, and any guest network activity after resume is ignored for
+evidence or refused under the existing post-window rules. It cannot alter
+the evidence that enters the seal.
+
+If any prerequisite fails, fail the run and keep the fixture paused for
+the existing checked termination and custody release path. A failed resume
+or drain also fails the run and uses that failure teardown. Production
+guests and all other plans are ineligible for this resume path.
+
 A boot-time fixed self-test would keep the wire smaller but cannot reliably
 start individual attempts after their working controls. An operator shell
 or `RunScript` gives the sender general execution authority, including in a
@@ -553,8 +579,8 @@ Sizes include tests and exclude generated artifacts.
 
 | PR | Scope and acceptance evidence | Size |
 | --- | --- | --- |
-| Backend observation | Fixture-only slirp ingress and refusal trace, bounded drift ingress checkpoint and host-side continuation, process custody, reproducible build and shared re-pin. Test TCP and UDP refusal after closure and pause with no host socket operation, SYN retransmission while held, lost or stale trace, cancellation, unchanged enforcement, equal qualification and production digests, and refusal of the fixture flag in other plans. Full `open` and v2 `public_only` qualify against the new pin before use. | L, ~900–1,400 lines |
-| Fixture serial channel | Typed guest probes, checked execution schedule, readiness and completion records, attestation and route-lease readiness binding. Test the drift-first signed indices with later regular rows, tampered or reordered steps, early lease, phase isolation, script refusal and cancellation. Protocol work can begin alongside the backend. Drift integration and PR acceptance depend on the backend checkpoint and trace. | L, ~900–1,300 lines |
+| Backend observation | Fixture-only slirp ingress and refusal trace, bounded drift ingress checkpoint and host-side continuation, process custody, reproducible build and shared re-pin. Test TCP and UDP refusal after closure and pause with no host socket operation, SYN retransmission while held, lost or stale trace, cancellation, unchanged enforcement, equal qualification and production digests, and refusal of the fixture flag in other plans. Exercise shutdown-only resume for the held fixture run after the checkpoint and trace are recorded, with the backend fault still latched and later traffic unable to change the closed evidence. Full `open` and v2 `public_only` qualify against the new pin before use. | L, ~900–1,400 lines |
+| Fixture serial channel | Typed guest probes, checked execution schedule, readiness and completion records, attestation, route-lease readiness binding and shutdown-only resume. Test the drift-first signed indices with later regular rows, tampered or reordered steps, early lease, phase isolation, script refusal and cancellation. Refuse resume before each ordered prerequisite, for a different run or in any other plan. Exercise `cont` followed immediately by `system_powerdown` on the held fixture channel, the bounded drain with guest-initiated `SHUTDOWN`, and failure teardown when a prerequisite or shutdown fails. Protocol work can begin alongside the backend. Drift integration and PR acceptance depend on the backend checkpoint and trace. | L, ~900–1,300 lines |
 | Live instruments and imports | PC capture launcher and receivers, Mac/Linux control and drift producers, composite writer, observer schedule and trace validation, native cross-check and integrated rehearsal. Test substituted or missing records, uncertain timing, refusal before closure, pause without refusal, and an unobserved literal-loopback attempt. Depends on the first two PRs. | L, ~1,000–1,450 lines |
 | Production watch (conditional) | Implement only C-B's selection watch after measurement and owner choice. Test that an eligible add or delete leaves the held selection valid while the backend still pauses, and that checked stop and a fresh start on the same Windows boot reuse the qualification and refuse off-uplink flows. Test recovery fencing, wider prefixes, protected paths, modifications, address and link drift, sampling races and legacy profiles. | M, ~400–650 lines |
 

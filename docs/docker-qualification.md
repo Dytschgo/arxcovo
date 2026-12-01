@@ -245,9 +245,10 @@ exercises the format. Live paths are **unverified on real hardware**.
    at the fixture backend's ingress checkpoint. Wait for the qualifier's
    lease-ready record before applying the existing route lease. Check the
    changed route, flow closure and QMP pause before the backend evaluates the
-   held retries. Use the backend's trace of refusal within the window and
+   held retries. Record the backend's trace of refusal within the window and
    independent zero-arrival measurements. A later guest serial reply is
-   unnecessary. Require the after-controls and checked route restoration.
+   unnecessary. Require the after-controls, checked route restoration and
+   verification that Windows selected the original route.
 4. For `Ipv6`, `Icmp`, `DnsRebinding`, `UdpPeerChange` and `LanInbound`,
    supply the Linux peer record privately to the PC collector. The PC
    collector submits the sole import for each such row and binds all
@@ -264,10 +265,16 @@ exercises the format. Live paths are **unverified on real hardware**.
    working controls. Treat a missing attempt, trace, control or capture as
    an unmet row.
 5. Verify the private constituent records before `assemble` and `finish`.
-   Keep the reviewed signed report and v3 receipt flow. The qualifier
-   checks the native attempts, backend records and schedule transcript
-   against the signed row digests. Use a fresh mailbox and window if
-   collection fails.
+   With the fixture still paused after step 3, the native qualifier verifies
+   the observer's signed report against the held attempts, backend records
+   and schedule transcript. Only then does it issue checked QMP `cont` on
+   the held fixture channel solely to send `system_powerdown` immediately
+   and run the existing bounded drain.
+   Require guest-initiated `SHUTDOWN` and clean release for the v3 receipt
+   flow. Traffic after `cont` is outside the closed evidence window and
+   cannot change the signed result. If any prerequisite fails, the
+   qualifier keeps the fixture paused for checked termination and custody
+   release. Use a fresh mailbox and window if collection fails.
 
 Open-minimal qualification must seal the exact reviewed executable that
 production holds. Enable its refusal trace only in the open-minimal
