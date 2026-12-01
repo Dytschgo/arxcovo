@@ -98,6 +98,7 @@ jobs:
         shell: pwsh
         run: |
           ./tools/acceptance/g2/test-evidence.ps1 -ScratchRoot $env:RUNNER_TEMP
+          ./tools/acceptance/g2/test-owner-batch.ps1
           python -I -B -m unittest discover -s tools/acceptance/g2 -p 'test_mcp_probe.py' -v
       - name: Test paused-trial ACL rollback on a scratch bundle
         if: runner.os == 'Windows'

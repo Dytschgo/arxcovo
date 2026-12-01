@@ -51,7 +51,7 @@ function ConvertTo-G2Observation($Service, $Processes, $Listeners, [int]$Session
         exit_code = if ($Service) { [uint32]$Service.ExitCode }
         service_exit_code = if ($Service) { [uint32]$Service.ServiceSpecificExitCode }
         registered_image_matches = [bool]($Service -and $Service.PathName -ieq ('"{0}" service run' -f $BinaryPath))
-        registered_system = [bool]($Service -and $Service.StartName -in 'LocalSystem', 'NT AUTHORITYSYSTEM')
+        registered_system = [bool]($Service -and $Service.StartName -in 'LocalSystem', 'NT AUTHORITY\SYSTEM')
         service_session_zero = [bool]($serviceProcess -and $serviceProcess.SessionId -eq 0)
         service_instance = Get-G2ProcessFingerprint $serviceProcess
         worker_count = $workers.Count

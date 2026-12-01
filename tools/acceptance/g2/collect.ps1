@@ -15,17 +15,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/evidence.ps1"
 
-function Assert-G2Medium {
-    if (-not $IsWindows) { throw 'G2_WINDOWS_REQUIRED' }
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    try {
-        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-        $groups = & ([IO.Path]::Combine([Environment]::SystemDirectory, 'whoami.exe')) /groups /fo csv /nh
-        if ($LASTEXITCODE -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
-            [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0 -or
-            -not ($groups -match '"S-1-16-8192"')) { throw 'G2_MEDIUM_REQUIRED' }
-    } finally { $identity.Dispose() }
-}
+. "$PSScriptRoot/collect-medium.ps1"
 
 function Get-G2HttpStatus($Client, [string]$Url) {
     try {
@@ -43,7 +33,7 @@ function Get-G2Snapshot([string]$BinaryPath, $Previous) {
         -Filter "LocalAddress = '127.0.0.1' AND LocalPort = $Port AND State = 2" `
         -Property OwningProcess -OperationTimeoutSec 5)
     $os = Get-CimInstance Win32_OperatingSystem -Property LastBootUpTime -OperationTimeoutSec 5
-    $home = $session = 0
+    $homeStatus = $sessionStatus = 0
     if ($service -and $service.State -eq 'Running' -and $listeners.Count -eq 1 -and
         $listeners[0].OwningProcess -eq $service.ProcessId) {
         $handler = [Net.Http.HttpClientHandler]::new()
@@ -51,12 +41,12 @@ function Get-G2Snapshot([string]$BinaryPath, $Previous) {
         $client = [Net.Http.HttpClient]::new($handler)
         try {
             $client.Timeout = [TimeSpan]::FromSeconds(3)
-            $home = Get-G2HttpStatus $client "http://127.0.0.1:$Port/"
-            $session = Get-G2HttpStatus $client "http://127.0.0.1:${Port}/api/v1/session"
+            $homeStatus = Get-G2HttpStatus $client "http://127.0.0.1:$Port/"
+            $sessionStatus = Get-G2HttpStatus $client "http://127.0.0.1:${Port}/api/v1/session"
         } finally { $client.Dispose() }
     }
     ConvertTo-G2Observation $service $processes $listeners ([Diagnostics.Process]::GetCurrentProcess().SessionId) `
-        $home $session $os.LastBootUpTime $BinaryPath $Previous
+        $homeStatus $sessionStatus $os.LastBootUpTime $BinaryPath $Previous
 }
 
 try {

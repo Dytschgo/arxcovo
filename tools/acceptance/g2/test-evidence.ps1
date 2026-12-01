@@ -64,6 +64,58 @@ Assert-G2Test (-not (Get-G2Lifecycle @{ Restarted = $phases.Restarted; Stopped =
 $absent = ConvertTo-G2Observation $null @() @() 9 0 0 $bootTime $path $null
 Assert-G2Test ($absent.state -eq 'Absent' -and -not (Test-G2Serving $absent)) 'missing SCM service'
 Assert-G2Test (($phases | ConvertTo-Json -Depth 6) -notmatch 'PRIVATE_WORKER_NONCE|Program Files|SessionId|ProcessId') 'privacy allowlist'
+
+# Execute the actual capture function with fake CIM and HTTP. Extract the
+# function only, leaving the live collector entry point unreachable.
+& {
+    $errors = $null
+    $tokens = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/collect.ps1", [ref]$tokens, [ref]$errors)
+    Assert-G2Test (-not $errors) 'collector parses'
+    $function = $ast.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-G2Snapshot'
+    }, $false)
+    . ([scriptblock]::Create($function.Extent.Text))
+    $port = 47613
+    $fixtureSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $running = $true
+    function Get-CimInstance($ClassName, $Filter, $OperationTimeoutSec, $Property, $Namespace) {
+        switch ($ClassName) {
+            'Win32_Service' {
+                if ($running) {
+                    [pscustomobject]@{ State = 'Running'; ProcessId = 123; PathName = ('"{0}" service run' -f $path)
+                        StartName = 'NT AUTHORITY\SYSTEM'; ExitCode = 0; ServiceSpecificExitCode = 0 }
+                }
+            }
+            'Win32_Process' {
+                if ($running) {
+                    New-ProcessFixture 123 4 0 $bootTime
+                    New-ProcessFixture 139 123 $fixtureSession $bootTime.AddSeconds(1)
+                }
+            }
+            'MSFT_NetTCPConnection' { if ($running) { [pscustomobject]@{ OwningProcess = 123 } } }
+            'Win32_OperatingSystem' { [pscustomobject]@{ LastBootUpTime = $bootTime } }
+            default { throw 'Unexpected CIM query' }
+        }
+    }
+    $calls = [Collections.Generic.List[string]]::new()
+    function Get-G2HttpStatus($Client, [string]$Url) {
+        $calls.Add($Url)
+        switch ($Url) {
+            'http://127.0.0.1:47613/' { 200 }
+            'http://127.0.0.1:47613/api/v1/session' { 401 }
+            default { throw 'Unexpected HTTP request' }
+        }
+    }
+    $live = Get-G2Snapshot $path $null
+    Assert-G2Test ($live.state -eq 'Running' -and $live.registered_system -and $live.listener_is_scm_process -and
+        $live.home_status -eq 200 -and $live.anonymous_session_status -eq 401 -and $calls.Count -eq 2) 'live snapshot HTTP evidence'
+    $running = $false
+    $idle = Get-G2Snapshot $path $null
+    Assert-G2Test ($idle.state -eq 'Absent' -and $idle.home_status -eq 0 -and
+        $idle.anonymous_session_status -eq 0 -and $calls.Count -eq 2) 'absent service skips HTTP'
+}
+
 $source = 'a' * 40
 $binary = 'b' * 64
 $manifest = 'c' * 64

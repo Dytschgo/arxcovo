@@ -10,7 +10,7 @@ Installed paths and every logged-off path are **unverified on real hardware**.
 
 ## Owner time
 
-Budget **12 minutes in person**, including **1 minute for two UAC clicks**,
+Budget **16 minutes in person**, including **1 minute for two UAC clicks**,
 and **0 minutes of owner remote work**. These are scheduled minutes. Windows
 reboot, dashboard throttling, or a missing prerequisite can lengthen the
 elapsed time. The agent stages all inputs, runs the tests, and handles evidence
@@ -19,9 +19,9 @@ at Medium in advance or between owner steps.
 | In-person minutes | Owner action |
 | --- | --- |
 | 0–4 | First UAC consent (30 seconds), provision the password at the hidden prompt, then sign in, sign out, and sign back in to the attributed dashboard. |
-| 4–7 | Restart Windows and sign back into the same Windows account. |
-| 7–8 | Sign out of Windows and sign back in. |
-| 8–12 | Second UAC consent (30 seconds), rotate the password at the hidden prompt, then check old and new dashboard sign-ins and sign in once after restoration for the audit read. |
+| 4–9 | Restart Windows, sign back into the same account, and allow for delayed automatic start. |
+| 9–10 | Sign out of Windows and sign back in. |
+| 10–16 | Second UAC consent (30 seconds), rotate the password at the hidden prompt, check old and new dashboard sign-ins, then sign in after restoration for the audit. Includes the 40-second clean-stop observation and at least 48 seconds of recovery sampling if selected. |
 
 The agent allocates 15 minutes of remote Medium work after staging, aside
 from any optional test build. Agree the final disposition before the first
@@ -38,8 +38,10 @@ ProgramData tree already exists, stop and return it to the coordinator.
    binary, dashboard distribution manifest, and this runbook. Stage the
    pinned binary and dashboard under
    `D:\Temp\arx-g2-pr7\release\arxd.exe` and
-   `D:\Temp\arx-g2-pr7\release\dashboard`. Verify the reviewed manifest
-   against every file and reject unexpected entries, reparse points or
+   `D:\Temp\arx-g2-pr7\release\dashboard`. Put the reviewed manifest in
+   `D:\Temp\arx-g2-pr7\release\dashboard-manifest.json` as one UTF-8 JSON
+   object mapping slash-separated relative file names to lowercase SHA-256
+   digests. Verify the reviewed manifest against every file and reject unexpected entries, reparse points or
    nonordinary files. Stage any separately reviewed native test executable
    here too. Any local Rust build follows
    [D: scratch](dev-scratch.md), runs
@@ -63,6 +65,19 @@ ProgramData tree already exists, stop and return it to the coordinator.
    $env:CARGO_HOME = "$root\cargo-home"
    $env:ARX_OBSERVER_ROOT = "$root\observer"
    New-Item -ItemType Directory -Force -Path $env:TMP,$env:ARX_OBSERVER_ROOT | Out-Null
+   . .\tools\acceptance\g2\evidence.ps1
+   Assert-G2OrdinaryPath $env:ARX_OBSERVER_ROOT
+   $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+   icacls.exe $env:ARX_OBSERVER_ROOT /inheritance:r /grant:r "*${owner}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+   if ($LASTEXITCODE) { throw 'G2 observer ACL setup failed' }
+   $acl = Get-Acl -LiteralPath $env:ARX_OBSERVER_ROOT
+   $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+   if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 3 -or
+       $owner -notin $rules.IdentityReference.Value -or 'S-1-5-18' -notin $rules.IdentityReference.Value -or
+       'S-1-5-32-544' -notin $rules.IdentityReference.Value -or @($rules | Where-Object {
+           $_.AccessControlType -ne 'Allow' -or $_.FileSystemRights -ne 'FullControl' -or
+           $_.InheritanceFlags -ne 'ContainerInherit, ObjectInherit' -or $_.PropagationFlags -ne 'None'
+       }).Count) { throw 'G2 observer ACL readback failed' }
    $g2 = @{
        RunId = '<12 lowercase hex digits, unique to this run>'
        SourceCommit = '<40 lowercase hex digits>'
@@ -101,79 +116,81 @@ ProgramData tree already exists, stop and return it to the coordinator.
 
 ## Owner-approved elevation batches
 
-The Medium agent prepares each batch ahead of the session. As in the
-[#477/#483/#484 click-only launch path](g3-staging-run-sheet.md#click-only-owner-and-restore),
-the Medium console launches machine-wide PowerShell with UAC, and the
-owner clicks **Yes** in the secure desktop. Reuse the launcher bootstrap
-below for the two reviewed G2 batches. The commands run from the supplied
-in-memory payload, with profiles disabled and no private password in the
-arguments. The owner types only into hidden password prompts and advances
-the marked pause when the Medium agent signals. Retain no transcript.
+The Medium agent launches the checked-in [owner batch](../tools/acceptance/g2/owner-batch.ps1)
+through [launch-owner.ps1](../tools/acceptance/g2/launch-owner.ps1).
+The launcher uses the existing [#477/#483/#484 bootstrap](g3-staging-run-sheet.md#click-only-owner-and-restore)
+with `-NoProfile -NonInteractive`. The elevated bootstrap hashes the
+held script bytes with `Read-BundleScript` and runs the verified bytes
+in memory. The owner clicks **Yes** and types only in the native hidden
+password prompts and the browser or Windows sign-in screens.
+
+Prepare `$workspace` and `$toolPath` locally before UAC. The two calls
+use identical binary, dashboard and batch pins. Restore these same
+variables in the Medium console after reboot and after sign-out.
 
 ```powershell
-. .\scripts\g3-stage\elevation-bootstrap.ps1
-function Open-G2OwnerBatch([scriptblock]$Batch, [hashtable]$Pins) {
-    $pwsh = Join-Path $PSHOME 'pwsh.exe'
-    Assert-G3ElevationHost $pwsh
-    $arguments = @(New-BundleChildArguments $Batch $Pins | Where-Object { $_ -ne '-NonInteractive' })
-    $null = Start-G3RunAs $pwsh $arguments $PSHOME
+$launch = @{
+    RunId = $g2.RunId
+    BatchSha256 = '560e96291ead19ea803884016b40adced8e1e4e890068a0531e7f824e5d9ca04'
+    BinarySha256 = $g2.BinarySha256
+    UiManifestSha256 = $g2.UiManifestSha256
 }
-```
-
-Use the following blocks to assemble the exact batches from the
-[Windows service dashboard install recipe](service-install.md#windows-service-dashboard-and-owner-session-profile-adr-0086).
-Save the two reviewed command sequences as inline scriptblocks `$first`
-and `$second`, each beginning with this preamble. Use the private workspace
-and exact tool PATH checked in preparation. The body is sent in memory
-and is independent of the checkout after UAC.
-
-```powershell
-param($pins)
-$env:TMP = $env:TEMP = 'D:\Temp\arx-g2-pr7\tmp'
-$env:CARGO_TARGET_DIR = 'D:\Temp\arx-g2-pr7\target'
-$env:ARX_OBSERVER_ROOT = 'D:\Temp\arx-g2-pr7\observer'
 $arxd = 'C:\Program Files\Arxcovo\arxd.exe'
-$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-if ($sid -cne $pins.sid) { throw 'ERR_BUNDLE_G2_CALLER' }
-$workspace = $pins.workspace
-$toolPath = $pins.tool_path
-$registration = $pins.registration
-$release = 'D:\Temp\arx-g2-pr7\release\arxd.exe'
-Assert-BundleBootstrapPath $release
-if ((Get-FileHash -LiteralPath $release).Hash.ToLowerInvariant() -cne $pins.binary) {
-    throw 'ERR_BUNDLE_G2_RELEASE'
+$run = Join-Path $env:ARX_OBSERVER_ROOT $g2.RunId
+function Send-G2Signal([string]$Name) {
+    New-Item -ItemType File -Path (Join-Path $run "$Name.ready") | Out-Null
 }
-Import-Module -Name (Join-Path $PSHOME 'Modules\CimCmdlets\CimCmdlets.psd1')
+
+# First UAC click, before reboot.
+& .\tools\acceptance\g2\launch-owner.ps1 -Action Install @launch -Workspace $workspace -ToolPath $toolPath -Registration $registration
+
+# Second UAC click, after Boot and SignedIn are captured.
+& .\tools\acceptance\g2\launch-owner.ps1 -Action Rotate @launch -Recovery
 ```
 
-From Medium, invoke the approved commands as follows. Repeat the installed
-binary hash comparison before the first native command of the second batch.
-Any setup verification failure ends the batch before start.
+`-UseVmFixture` at Install also sets `--owner-vm-config` to
+`D:\Temp\arx-g2-pr7\release\vm-fixture.json` when the coordinator provides
+that isolated reviewed input. Use the same flag in the Medium refusal
+command below. The second batch uses `-Recovery` for the disposable trial.
+Omit it if the coordinator defers that case and record the result as
+Unverified.
 
-```powershell
-$pins = @{
-    sid = $sid; workspace = $workspace; tool_path = $toolPath
-    registration = $registration; binary = $g2.BinarySha256
-}
-Open-G2OwnerBatch -Batch $first -Pins $pins  # at 0 minutes
-# After reboot and Windows sign-out/sign-in, restore the same reviewed values.
-Open-G2OwnerBatch -Batch $second -Pins $pins # at 8 minutes
-```
+Each launch reports `G2_OWNER_BATCH_LAUNCHED`. The elevated console
+reports `G2_WAIT <name>` between fixed operations. After its associated
+check succeeds, the Medium agent creates the named empty signal file.
+The batch accepts no commands or file contents from the observer. A wait
+expires after three minutes. Stop at any failed prerequisite and record
+the result. Never signal through a failed credential or attribution
+check. `G2_OWNER_BATCH_COMPLETE` ends the batch.
+
 
 ### First batch and started smoke
 
-| Step | Who and command | Required evidence |
+| Step | Who and exact command | Required evidence |
 | --- | --- | --- |
-| Install | **Owner-approved batch.** Run the Program Files placement commands in [Windows step 4](service-install.md#windows) beginning with `New-Item` and `icacls`. Use `Copy-Item -LiteralPath 'D:\Temp\arx-g2-pr7\release\arxd.exe' -Destination $arxd`. Verify `(Get-FileHash -LiteralPath $arxd).Hash.ToLowerInvariant()` equals the reviewed pin. Then stage the reviewed dashboard and run `& $arxd service install` using the dashboard staging block. | Fresh protected install. Install succeeds, SCM remains stopped and demand-start. Any unexpected existing directory or foreign registration stops the run. |
-| Configure | **Owner-approved batch.** `& $arxd service configure --owner-sid $sid --client-account $sid --rights standard --workspace $workspace --env "PATH=$toolPath" --agent $registration --dashboard-listen 127.0.0.1:47613`. Omit the VM config in this smoke unless the coordinator supplies an isolated reviewed owner fixture. With that fixture, add `--owner-vm-config $fixture` to the same argument vector. | Exit 0. No VM is started or touched. |
-| Live-token refusal | **Owner-approved batch.** Record `$before = (Get-FileHash -LiteralPath "$env:ProgramData\Arxcovo\config\arxd.json").Hash`. Repeat the preceding configure command with `--owner-sid 'S-1-12-1-1555555555-1666666666-1777777777-1888888888'`; keep the other flags, including the optional fixture, identical. Rerun `Get-FileHash` on the same path. **Agent, Medium.** Run the original configure command without elevation. | Elevated mismatch prints `arxd: service-identity`, exit 3, and config hash is unchanged. Medium caller prints `arxd: service-owner-required`, exit 4. Retain only the two results and hash equality. |
-| Provision and ACLs | **Owner-approved batch.** `& $arxd service dashboard-password`. Owner enters the new test password at the hidden prompt. Run `Get-Acl -LiteralPath $path` on the config, credential directory, lock and record, and for every UI object as in [the installed ACL checks](service-install.md#pr-7-owner-present-checks). Use `fsutil.exe hardlink list $path` on each UI file, and `Get-FileHash -LiteralPath $path` to compare relative names and bytes with the reviewed manifest. | SYSTEM-owned protected config and credential state. The lock and record have only SYSTEM and Administrators Full Control. UI per-object ownership, writes, link count and hashes meet the install recipe. No raw ACL or private data goes in the bundle. |
-| Medium credential refusal | **Agent, Medium 5.1.** While SCM is still stopped, run the `FileStream` and `CreateNew` block in [installed ACLs and caller token](service-install.md#pr-7-owner-present-checks). **Owner-approved batch** pauses on `Read-Host 'Continue after Medium refusals'`. | Each attempted open or creation is access denied. A sharing violation or missing record fails. |
-| Start and attribute | **Owner-approved batch.** `& $arxd service start`; `sc.exe queryex arxd`; `$p = Get-CimInstance Win32_Process -Filter "ProcessId = $scmPid"`; `Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid`. Use the PID from `queryex`, and compare `$p.ExecutablePath` with `$arxd`. **Agent, Medium.** `Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 47613 -State Listen`; `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Started @g2`. | SCM Running; live executable is pinned, in session 0 with SID `S-1-5-18`; exact listener owner PID equals SCM PID. The snapshot shows root 200, anonymous session 401 and one child in the observer's logon session. The PID relationship is corroboration; the MCP capability below proves successful handshake and the worker's SCM query. |
-| Second-account bind | **Agent, in an already available second standard account.** Run the `ReuseAddress` socket block from [endpoint and worker identity](service-install.md#pr-7-owner-present-checks) for `127.0.0.1:47613`. | WinSock 10013 or 10048 and socket disposed. If the second account is unavailable, mark this check Unverified. No new account creation or password transfer is needed. |
+| Install and configure | **Owner-approved Install batch.** Launch the Install command above. The script creates and ACL-protects a fresh install, verifies the dashboard files, and calls `service install` and `service configure`. | Install and configure exit 0. `sc.exe qc arxd` shows demand start. Any pre-existing install or foreign registration stops the batch. |
+| Live-token refusal | **Owner-approved Install batch.** The script repeats configure with a valid-shaped mismatched SID and compares the config hash. **Agent, Medium.** Run the configure refusal command below. | `G2_CONFIGURE_TOKEN_REFUSED` means the elevated mismatch returned exit 3, `arxd: service-identity`, and the protected config hash is unchanged. The Medium command returns exit 4 and `arxd: service-owner-required`. |
+| Provision and ACLs | **Owner-approved Install batch.** The script runs `service dashboard-password`, then reads back config, credential, and per-object dashboard ACLs and hashes. **Owner.** Enter the password at the hidden prompt. | `G2_PROVISIONING_VERIFIED` confirms SYSTEM ownership and protected config and credential state, lock and record grants to SYSTEM and Administrators only, and trusted ACLs, single links and reviewed hashes for the UI. |
+| Medium credential refusal | **Agent, Medium 5.1.** At `G2_WAIT initial-denial`, run the `FileStream` and `CreateNew` block in [installed ACLs and caller token](service-install.md#pr-7-owner-present-checks). Back in the Medium 7.4+ console run `Send-G2Signal 'initial-denial'`. | Each attempt is Access Denied while SCM is stopped. A sharing violation or missing record fails. |
+| Start and attribute | **Owner-approved Install batch.** The signal releases `service start` and supervisor attribution. **Agent, Medium.** After `G2_SUPERVISOR_ATTRIBUTED`, run `sc.exe queryex arxd`, `Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 47613 -State Listen`, and `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Started @g2`. | SCM Running, pinned SYSTEM executable in session 0, literal listener PID matches SCM. Started evidence shows HTTP 200/401 and one worker in the owner session. |
+| Second-account bind | **Agent, in an already available second standard account.** Run the `ReuseAddress` socket block from [endpoint and worker identity](service-install.md#pr-7-owner-present-checks) on `127.0.0.1:47613`. | WinSock 10013 or 10048 and socket disposed. Record Unverified if the second account is unavailable. |
 
-End the first elevated batch before reboot. The Medium agent collects the
-following while the owner is signed in.
+Run the Medium refusal check while the first batch is waiting for
+`initial-denial`. Append the fixture argument here only if Install
+selected it.
+
+```powershell
+$configure = @('service','configure','--owner-sid',$sid,'--client-account',$sid,'--rights','standard',
+    '--workspace',$workspace,'--env',('PATH=' + $toolPath),'--agent',$registration,
+    '--dashboard-listen','127.0.0.1:47613')
+# If Install used -UseVmFixture:
+# $configure += @('--owner-vm-config', "$root\release\vm-fixture.json")
+& $arxd @configure
+$LASTEXITCODE
+```
+
+After the browser and MCP checks below, run `Send-G2Signal 'initial-complete'`
+at Medium. Require `G2_OWNER_BATCH_COMPLETE` before reboot.
 
 - **Agent, Medium.** Run the bounded MCP probe at Started, Boot, SignedIn,
   Restarted and Restored. It uses the existing acceptance relay's transport
@@ -230,10 +247,10 @@ following while the owner is signed in.
 | --- | --- | --- |
 | Boot | **Owner.** In the normal console, `shutdown.exe /r /t 0`, then sign in. **Agent, Medium.** Restore the same `$g2`, wait for the configured delayed-auto start, and run `sc.exe qc arxd`, `sc.exe queryex arxd`, then `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Boot @g2`. | Delayed automatic start and Running after Windows reboot, both endpoints usable, and verified worker via fresh `list_hosts`. The boot fingerprint changes. This post-login snapshot does not prove pre-login readiness or endpoint ordering. |
 | Windows sign-out/in | **Owner.** `shutdown.exe /l` in the normal console, then sign back into the same account. **Agent, Medium.** `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase SignedIn @g2`; repeat MCP `list_hosts`. | Same SCM process, different worker process lifetime, old worker gone, handshake verified again. Capture compares PID plus process creation time. It cannot prove logoff timing or the raw AuthenticationId. Static VMs are session-bound (ADR 0086 option A): the worker Job ends them at owner logoff and `arx-main-web` serves only while the owner is signed in. No VM is part of this test. |
-| SCM recovery policy | **Agent, Medium.** `sc.exe qfailure arxd`; `sc.exe qfailureflag arxd`. If the query is refused at Medium, run those same reads in the owner batch. | Restart after 5 s, then 30 s, no third action, reset period 86400 s, failure-actions flag enabled. The reboot applies the flag. |
-| Restart and rotation | **Owner-approved second batch.** Attribute the post-boot instance as for Started, then `Read-Host 'Continue after owner dashboard sign-in'`. Once the owner has an active browser session, run `& $arxd service stop`; `& $arxd service dashboard-password`; repeat the ACL and stopped Medium credential probes; `& $arxd service start`. **Agent, Medium.** `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Restarted @g2`; repeat endpoint attribution before the owner tries credentials. | Old supervisor and worker lifetimes gone; new instances, endpoint attribution and fresh MCP handshake. In the same browser session left open before SCM restart, `GET /api/v1/session` is 401. Old password returns 401, new password returns 200. Test the old password once to preserve the shared throttle. New session still sees the dashboard and MCP fences. |
-| Clean stop | **Owner-approved second batch.** `& $arxd service stop`; pause for the observation. **Agent, Medium.** `sc.exe queryex arxd`; `sc.exe qc arxd`; `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Stopped @g2`. Repeat `sc.exe queryex arxd` after 40 seconds. | Stopped, demand start, both status codes zero, previous service and worker absent, no TCP listener or queued recovery. MCP bridge can no longer initialize. Confirm the durable stop audit after restoration. |
-| Restore | **Owner-approved second batch.** `& $arxd service start`. **Agent, Medium.** `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Restored @g2`; repeat MCP read and fence checks. | Running with literal listener ownership and one verified worker. Do not re-enable the interim task or alter any other process as part of cleanup. |
+| SCM recovery policy | **Owner-approved Rotate batch.** The script runs `sc.exe qfailure arxd` and `sc.exe qfailureflag arxd`. **Agent, Medium.** Read the fixed service settings in the elevated console locally. | Restart after 5 s, then 30 s, no third action, reset period 86400 s, failure-actions flag enabled. The reboot applies the flag. |
+| Restart and rotation | **Agent, Medium.** At `G2_WAIT pre-rotation-session`, the owner signs in at the attributed origin. Run `Send-G2Signal 'pre-rotation-session'`. The Rotate batch stops SCM and prompts for the new password. At `G2_WAIT rotation-denial`, repeat the stopped 5.1 credential probe, then run `Send-G2Signal 'rotation-denial'`. After `G2_SUPERVISOR_ATTRIBUTED`, run `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Restarted @g2` and repeat the MCP probe. After the owner checks both passwords, run `Send-G2Signal 'rotation-complete'`. | The previous process lifetimes are gone. In the browser session left open before SCM restart, `GET /api/v1/session` returns 401. Old password returns 401, new password returns 200. Try the old password once to preserve the shared throttle. The new session still sees the dashboard and MCP fences. |
+| Clean stop | **Agent, Medium.** At `G2_WAIT clean-stop`, run `sc.exe queryex arxd`, `sc.exe qc arxd`, and `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Stopped @g2`. Repeat `sc.exe queryex arxd` after 40 seconds, then run `Send-G2Signal 'clean-stop'`. | Stopped, demand start, both status codes zero, previous service and worker absent, no TCP listener or queued recovery. MCP bridge can no longer initialize. Confirm the durable stop audit after restoration. |
+| Restore | **Owner-approved Rotate batch.** The script performs the selected recovery probe and restores SCM to Running. **Agent, Medium.** At `G2_WAIT restored`, run `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Restored @g2` and repeat MCP. After the audit read below, run `Send-G2Signal 'restored'`. | Running with literal listener ownership and one verified worker. The batch ends with `G2_OWNER_BATCH_COMPLETE`. |
 
 **Agent, Medium browser.** After the owner signs into the restored and
 attributed endpoint, open `/api/v1/activity?tool=service_stop&limit=10`
@@ -274,34 +291,14 @@ native and fixture evidence for the named check only. Do not connect
 to the deployed worker's private pipe, extract launch arguments, or
 infer installed refusals from fixture results.
 
-**Owner-approved second batch, disposable trial service only.** Between
-clean stop and restoration, the owner may have the reviewed batch exercise
-the scheduled recovery behavior described in
-[readiness, session changes and recovery](service-install.md#pr-7-owner-present-checks).
-Hold an exclusive local bind while SCM tries to start the stopped trial.
-Use the literal endpoint only. This reserves a socket temporarily and leaves
-network configuration alone.
-
-```powershell
-$since = Get-Date
-$sock = [Net.Sockets.Socket]::new('InterNetwork', 'Stream', 'Tcp')
-try {
-    $sock.ExclusiveAddressUse = $true
-    $sock.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 47613))
-    $sock.Listen(1)
-    & $arxd service start
-    # This start is expected to fail. Keep the collision held across recovery.
-    1..24 | ForEach-Object {
-        Start-Sleep -Seconds 2
-        & "$([Environment]::SystemDirectory)\sc.exe" queryex arxd
-    }
-} finally { $sock.Dispose() }
-Get-WinEvent -FilterHashtable @{
-    LogName = 'System'; ProviderName = 'Service Control Manager'
-    Id = 7024, 7031, 7036; StartTime = $since
-} | Where-Object { $_.Properties[0].Value -eq 'arxd' } |
-    Select-Object -First 30 TimeCreated, Id, Message
-```
+**Owner-approved Rotate batch, disposable trial service only.** When the
+Medium launcher runs with `-Recovery`, the `clean-stop` signal releases
+the exclusive loopback-bind probe. The script calls `arxd service start`
+behind the temporary bind and reads `Win32_Service` every two seconds
+for 24 samples. It then disposes the socket, reads bounded SCM events
+(7024, 7031, 7036), and restores the trial service. Review the local
+`G2_RECOVERY_SAMPLE` lines and event timestamps before signalling
+`restored`. Retain only the typed result.
 
 Require endpoint code 6 on failed start, zero Running observations, a 5 s
 and 30 s recovery action and no third restart. Compare the timestamps and
