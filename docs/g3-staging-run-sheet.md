@@ -264,8 +264,9 @@ above apply when foreground has no `seal_profile`. Live paths are
 Pending owner approval of the
 [second ADR 0087 amendment](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-live-evidence-path-proposed-pending-owner-approval),
 book the port-free session only after the fixture, trace and instrument
-changes are reviewed and pinned. Keep the strict watch while measuring
-whether C-B would avoid retirements. Rehearse the signed
+changes are reviewed and pinned. Keep the strict watch while measuring how
+often C-B would permit a manual restart without requalification on the same
+Windows boot. The backend still pauses the running VM under C-B. Rehearse the signed
 mailbox and imports with a throwaway key. Exercise all actual controls and
 confirm coverage in one pre-session owner-approved PC capture window.
 Confirm both off-uplink paths, the isolated drift receiver, and the private

@@ -810,7 +810,9 @@ adapter flap, host readdressing, a different Default Switch address or
 reboot still requires fresh qualification in both proposed retirement
 options. Measure about a week of read-only network change notifications
 before deciding whether to implement C-B. Share only event and retirement
-counts. Confirm that the drift route targets a dedicated receiver,
+counts. Estimate how often a paused VM could be restarted on the same
+Windows boot using its existing qualification. Confirm that the drift route
+targets a dedicated receiver,
 separate from the observer relay, and that the route restores before the
 observer signs. Live capture and topology behavior are **unverified on real
 hardware**.

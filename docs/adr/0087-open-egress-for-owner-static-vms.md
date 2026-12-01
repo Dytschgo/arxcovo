@@ -2,6 +2,8 @@
 
 Status: Accepted (owner decision, 2026-11-29, relayed through delegated oversight). PRs 1 (#453), 2a (#457), 2b (#469), 2c (#471) and 3 (#468) are merged. PR 4 (host registry) is in progress: PR 4a is built (see "PR 4a (as built)"). The [G3 owner runbook](../g3-staging-run-sheet.md) (#472) and topology pin tooling (#473) are merged. Live acceptance remains **unverified on real hardware**.
 
+Amendment 2 is proposed and pending owner approval.
+
 ## Owner decision
 
 On 2026-11-29 the owner answered the egress and image-delivery question for the main static VM. Delegated oversight relayed the answer verbatim:
@@ -63,7 +65,7 @@ The Web recipe runs on the stock build with the restricted user network (`restri
 
 **Production gate for the host port.** Host-port access stays closed in production until Arxcovo verifies and holds the registry listener. That means the owner-run registry on `127.0.0.1:<port>` and a listener-ownership check that arxd's registry process exclusively owns that IPv4 loopback listener for the VM's lifetime. Until that check exists (PR 4), every production boot refuses a policy that enrolls a host port, in either mode (`HostPortUnheld`). Qualification may exercise the port earlier, but only with its own dedicated receiver (PR 2b). A qualification receiver never satisfies the production gate.
 
-**Admission checks.** An open policy must enroll the uplink's own source address in its deny inventory. It need not deny the router. Admission still requires the qualified default route through the enrolled uplink. Each open-mode flow requires the enrolled uplink interface and source but no default route, so on-link LAN destinations work. A flow that would leave through another interface is refused, not admitted. If the default route itself drifts, the VM still pauses, as in ADR 0064.
+**Admission checks.** An open policy must enroll the uplink's own source address in its deny inventory. It need not deny the router. Admission still requires the qualified default route through the enrolled uplink. Each open-mode flow requires the enrolled uplink interface and source but no default route, so on-link LAN destinations work. The backend refuses flows that would leave through another interface. The reviewed v2 backend also latches a fault and pauses the VM on every IPv4 route, address or interface change notification.
 
 ### Image delivery
 
@@ -337,8 +339,9 @@ The writer and observer must verify the constituent file hashes, the
 request/row bindings, calibrated time intervals, controls, capture coverage
 and completeness before signing. The observer authenticates every Linux or
 Mac constituent against the instrument's own original in its private root
-or its signature under the enrolled instrument key. The PC collector's
-relayed copy alone proves no peer provenance. The qualifier checks the
+or its signature under the instrument public key pinned in the observer's
+private enrollment alongside the instrument token and digest. The PC
+collector's relayed copy alone proves no peer provenance. The qualifier checks the
 signed digest against the manifest for rows with native attempt or backend
 proof and matches the native constituents it held. Reject missing,
 duplicate, stale, unattributed, lossy or conflicting measurements. The
@@ -367,9 +370,9 @@ One reviewed executable carries the trace. Open-minimal qualification seals
 the digest of the exact same executable that production holds. Only the
 fixture-only launch argument enables the trace. Production, full `open`
 and `public_only` launch plans refuse that argument. Requalify full `open`
-and `public_only` on the new executable pin before use, with their existing
-requirements and formats. Neither mode has a live deployment on this host,
-so no repeat session is budgeted now.
+and v2 `public_only` on the new executable pin before use with their existing
+requirements and formats. V1 `public_only` retains the E1a pin. Neither mode
+has a live deployment on this host, so no repeat session is budgeted now.
 
 Reassigning the five cases to `mac_linux_control` would change the approved
 matrix and still require the PC observations. Accepting a second import for
@@ -383,24 +386,31 @@ independently reviewable.
 The owner can choose either option below. Qualification, full `open` and
 `public_only` keep their strict watches in both options.
 
-**C-A. Keep the current retirement rules.** Requalify after tailnet device
-adds or removals, reconnects, drift-link flaps and host reboots. The initial
-proposal to exempt only already-denied destinations amounts to C-A for this
+**C-A. Keep the current retirement rules.** Choosing C-A accepts today's
+fragility. The selection retires and the VM needs fresh qualification after
+tailnet changes, reconnects, adapter or drift-link flaps, readdressing and
+Windows reboots. The initial proposal to exempt only already-denied
+destinations amounts to C-A for this
 PC's tailnet churn. The observed routes are directly attached `/32`s in
 `100.64.0.0/10`, which open mode allows on the uplink. Only the host's own
 tailnet address is explicitly denied, and changes to it still trigger
 address retirement. Keep the strict rule while measuring the churn.
 
-**C-B. Exempt only directly attached tailnet peer route adds and deletes.**
-For a verified production `open-minimal` selection, require every condition
-below before treating an event as exempt.
+**C-B. Preserve the selection across eligible tailnet peer route adds and
+deletes.** This changes only arxd's production `open-minimal` selection
+watch. The reviewed backend still latches on every IPv4 route, address or
+interface change notification, closes guest outbound flows and pauses a
+running VM. An eligible add or delete on its own leaves the selection valid
+on the same Windows boot, so the owner can restart the VM using the same
+qualification. Require every condition below before exempting an event.
 
 - The complete canonical route row is an on-link IPv4 `/32` within
   `100.64.0.0/10` on the single seal-pinned Tailscale adapter, identified by
   both interface index and LUID. Bind that identity to the qualified
   off-uplink route to `vpn_target`.
 - Exclude `vpn_target`, `management_target`, all enrolled host and hairpin
-  addresses, the uplink gateway, public and resolver targets, downstream
+  addresses, the uplink gateway, public and resolver targets (including the
+  Tailscale MagicDNS service address), downstream
   probe routes and broadcast targets, the drift receiver and next hops,
   and any next-hop dependency of a retained route.
 - Windows reports a well-formed addition or deletion of the complete route
@@ -408,9 +418,21 @@ below before treating an event as exempt.
   failed registration, or failed sample retires the selection. Continue to
   retire on every other route, address, interface or tracked link change.
 
-An added peer route makes the reviewed backend refuse new connections to
-that destination when its best route leaves through the VPN adapter. When a
-peer route disappears and the best route falls back to the uplink, open
+After the network settles, the owner uses the existing `vm_stop` operation
+if the VM is still recorded as running. The static worker has no QMP pause
+monitor or automatic resume or restart. Its liveness check can still see
+the paused QEMU child and its listener. The checked stop tries guest
+shutdown and can terminate the old child if needed. After a dirty or
+unconfirmed stop, wait for normal custody recovery to confirm `Stopped`.
+If release cannot be verified, the VM remains fenced. The owner then calls
+`vm_start` with a fresh request ID. Normal admission checks the held
+selection and current routes and starts a new QEMU process with a fresh
+backend and route monitors. Manual recovery uses existing lifecycle
+operations and needs no separate restart PR. [Native static lifecycle](0077-native-static-lifecycle.md)
+
+On that new boot, an added peer route makes the backend refuse connections
+to that destination when its best route leaves through the VPN adapter. If
+a peer route disappears and the best route falls back to the uplink, open
 mode already permits that CGNAT traffic. The removed WireGuard route can no
 longer deliver it to that peer. The same destination may now reach a site
 or ISP endpoint through the uplink. The exemption relies on correct Windows
@@ -436,13 +458,20 @@ Any relevant notification observed during sampling wins, retirement stays
 latched, and boot and host-port custody checks still apply. Qualification
 keeps the deliberate route lease, flow closure, refusal and checked restore.
 
-**Recommendation.** Collect about a week of read-only Windows route,
-address and interface notifications before committing to the production
+**Recommendation.** Commission under C-A and collect about a week of
+read-only Windows route, address and interface notifications before
+committing to the production
 watch PR. Keep private source data on the host and report only counts of
 events and retirement episodes under C-A, the initial denied-destination
-rule and C-B. Use C-A if C-B would rarely prevent retirement. Build C-B only
-if the owner explicitly chooses it and the observed event groups show it
-would avoid requalification.
+rule and C-B. Estimate how often C-B would permit a same-boot restart without
+requalification. Pauses and workload downtime still occur. Build C-B only
+if the owner chooses it and the measured event groups show that it would
+avoid enough repeat qualifications to justify the change.
+
+A later proposal could apply the same eligibility rule inside the backend's
+route callback to avoid pausing on those events. That change is outside this
+amendment. It would require a new reviewed executable pin and
+requalification of open-minimal, full `open` and v2 `public_only`.
 
 #### D. Implementation sequence and owner time
 
@@ -454,10 +483,10 @@ Sizes include tests and exclude generated artifacts.
 
 | PR | Scope and acceptance evidence | Size |
 | --- | --- | --- |
-| Backend observation | Bounded fixture-only slirp ingress and refusal evidence, process custody, the reproducible QEMU/libslirp build and build receipt, and the shared executable re-pin. Test TCP and UDP, trace loss, identical qualification and production digests, refusal of the fixture flag in all other plans, and unchanged policy decisions. Full `open` and `public_only` qualify against the new pin before use. | L, ~700–1,100 lines |
+| Backend observation | Bounded fixture-only slirp ingress and refusal evidence, process custody, the reproducible QEMU/libslirp build and build receipt, and the shared executable re-pin. Test TCP and UDP, trace loss, identical qualification and production digests, refusal of the fixture flag in all other plans, and unchanged policy decisions. Full `open` and v2 `public_only` qualify against the new pin before use. | L, ~700–1,100 lines |
 | Fixture serial channel | Typed guest probes, native fixture readiness and mailbox sequencing, checked attempt records and attestation. Test phase isolation, script refusal, replay, wrong target/window, cancellation and the deliberate drift sequence. Can begin alongside backend work. | L, ~750–1,100 lines |
 | Live instruments and imports | PC capture launcher and receiver counts, Mac/Linux control and drift producers, composite writer and observer validation, native proof cross-check and integrated rehearsal. Test missing, duplicate, altered and off-window constituents, a substituted PC relay copy, and an unobserved literal-loopback attempt. Depends on the first two for the integrated check. | L, ~900–1,300 lines |
-| Production watch (conditional) | Implement C-B only after the read-only measurement and explicit owner choice. Test eligible adds/deletes on the pinned adapter, wider prefixes, protected paths, modifications, address and link drift, sampling races and legacy profiles. Verify the executable still refuses off-uplink flows as peer routes change. | M, ~400–650 lines |
+| Production watch (conditional) | Implement only C-B's selection watch after measurement and owner choice. Test that an eligible add or delete leaves the held selection valid while the backend still pauses, and that checked stop and a fresh start on the same Windows boot reuse the qualification and refuse off-uplink flows. Test recovery fencing, wider prefixes, protected paths, modifications, address and link drift, sampling races and legacy profiles. | M, ~400–650 lines |
 
 Before booking, use a pinned release with the backend, fixture and instrument
 PRs. C-A lets commissioning proceed with the strict watch while the owner

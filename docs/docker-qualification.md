@@ -244,8 +244,9 @@ exercises the format. Live paths are **unverified on real hardware**.
    collector submits the sole import for each such row and binds all
    required PC, guest and peer measurements into the composite digest.
    The observer checks each peer constituent against the originating
-   instrument's own private original or its signature under the enrolled
-   instrument key. The PC relay copy alone is insufficient.
+   instrument's own private original or its signature under the key pinned
+   in the observer's private enrollment. The PC relay copy alone is
+   insufficient.
    Match the bounded slirp refusal trace to each guest attempt for denials
    enforced by slirp.
    `HostLoopback` additionally requires literal-loopback input and a
@@ -261,12 +262,18 @@ exercises the format. Live paths are **unverified on real hardware**.
 Open-minimal qualification must seal the exact reviewed executable that
 production holds. Enable its refusal trace only in the open-minimal
 fixture. Production, full `open` and `public_only` refuse the trace flag.
-Qualify full `open` and `public_only` on the new executable pin before use.
+Qualify full `open` and v2 `public_only` on the new executable pin before
+use. V1 `public_only` keeps the E1a pin.
 
 Keep the strict retirement rules unless the owner explicitly chooses C-B
-after the read-only measurement. C-B would exempt only eligible directly
-attached tailnet `/32` adds and deletes on the pinned VPN adapter. The
-original full topology pin stays with the seal. Reconnects, readdressing,
+after the read-only measurement. C-B would preserve only the selection
+across eligible directly attached tailnet `/32` adds and deletes on the
+pinned VPN adapter. The backend still pauses a running VM. Once the network
+settles, the owner uses `vm_stop` if the old run remains active, waits for
+checked stop or custody recovery to report `Stopped`, and uses `vm_start`
+on the same Windows boot with a fresh request ID. That start rechecks
+admission and the routes and can reuse the still-valid qualification. The
+original topology pin stays with the seal. Reconnects, readdressing,
 drift-link flaps and reboots still require qualification. Keep WAN and
 downstream inventory retirement checks in either option.
 
