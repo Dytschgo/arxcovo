@@ -1,5 +1,49 @@
 # Arxcovo progress
 
+## Ratchet batch 8 (2026-12-01, coordinator Claude Opus 5.5 / high)
+
+*Snapshot as of main `3022adb5` (after #500).*
+
+Oversight resumed the Phase 1 lanes at 06:10 under low-RAM rules: at most 3 builders and 2 reviewers. G3 and G2 PR 7 are waiting on the owner (approval of #493, hardware answers and homelab setup).
+
+**Merged since batch 7 (`544652de`).**
+- **Lane D (code health):** three test-only splits, with every test name and body preserved:
+  - #496 (`49aa3dff`): arx-guest Compose tests;
+  - #498 (`35fc15cf`): native-run tests;
+  - #499 (`33170404`): executor tests.
+  The guarded count of Rust files over 2000 lines went from 31 to 28.
+- **Lane B (flakes):**
+  - #497 (`2dbe9f4c`): the nightly sweep repeats the two Windows journey tests, and the A10 `first=endpoint` signature gets its own key.
+  - #505 (`190a767c`): fixes the `App.test.tsx` "Compatible hosts" flake. The cause was a test race: the VM and the host list load independently, and the test read the list synchronously. Before the fix, it failed 28/40 runs with a 2 ms host-list skew; after, 0/40.
+- **Lane E (test strength):** #500 (`3022adb5`) adds the `public-egress` mutation scope.
+  - The score went from 75.63% to 94.54% (225 caught, 13 missed, 60 unviable).
+  - Windows and shared custody code stay in scope. Only 12 mutants on platform-gated lines are excluded, and the reviewed source bytes are pinned so the exclusion fails closed.
+  - The Opus builder used 3 of 3 attempts. Reviews `2c6a8ba9`, `571c943d` and `29c62c72` failed; final review `c2900824` passed. The coordinator corrected two documentation overclaims.
+- **Lane C (CI speed and stability):**
+  - #495 (`4073b1e9`) reverted the #428 Windows Rust cache. Its probation wall p50 was 749 s against a 706 s threshold.
+  - Without the cache, the Windows rust job hit the 20-minute timeout on main `2dbe9f4c`, and main went red. #501 (`e9bd59e9`) restored the cache; it is a coordinator `git revert`, reviewed in `a1403928`. The probation rule had missed the job's own timeout.
+  - #502 (`d0f4d0af`) set a per-OS timeout with Windows at 30 minutes. Oversight called that too loose. #503 (`30c7c3a6`) tightened it to 25 minutes.
+  - The evidence: even with a full cache hit, the Windows job is bimodal. The fast mode runs 9.9–12.8 min with a test step of 6.6–8.9 min. The slow mode runs 18.3–18.6 min with a test step of 13.6–14.0 min. Uncached runs take 19.3 min.
+  - #504 (`8da95450`) scores Windows rust job wall time p50/p90 on the scoreboard. It is not yet guarded. The Luna builder used 3 of 3 attempts; a fresh Grok builder fixed the last finding (`runner_id` 0), reviewed in `cf44d48d`.
+
+**Gates.** Unchanged since batch 7.
+- G3 is waiting on owner approval of ADR 0087 amendment 2 (#493, draft), the hardware decisions and homelab setup.
+- #487 stays parked.
+- G2 PR 7, the owner-present smoke, remains.
+
+**Follow-ups.**
+- **Lane C:** find the root cause of the Windows slow mode (test parallelism on hosted runners, the 2-minute SQLite build check). Add a guard for `ci_windows_rust_job_p90_s` once a baseline exists.
+- **Lane E:** a whole-file pin for the public-egress exclusion (ROADMAP P3).
+
+**Process.**
+- **#490's commit subject:** later squash merges pass the PR title explicitly.
+- **Keep/revert rules:** a Lane C rule must include each job's own timeout, not only whole-run wall time.
+- **Builder tallies:**
+  - #500: Opus, 3 of 3.
+  - #504: Luna, 3 of 3, then Grok, 1 of 3.
+  - #497: Grok, 2 of 3.
+  - #503, #496, #498, #499 and #505: 1 of 3 or fewer.
+
 ## Ratchet batch 7 (2026-12-01, coordinator Claude Opus 5.5 / high)
 
 *Snapshot as of main `f71a8d96` (after #489). Main CI run 46553082050 is green on that commit, and it is the first main run that exercises the native open-minimal round trip.*
