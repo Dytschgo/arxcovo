@@ -98,6 +98,8 @@ def mutation_metric(summary=None):
         "scope", "package", "files", "tests", "platform", "cargo_mutants_version", "command",
         "total", "caught", "missed", "timeout", "unviable",
     )}
+    if "lib_tests" in summary:
+        details["lib_tests"] = summary["lib_tests"]
     details["score"] = "caught / (caught + missed); timeouts and unviable mutants excluded"
     return metric(MUTATION, summary["score_percent"], summary["commit"], details=details)
 

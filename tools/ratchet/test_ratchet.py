@@ -15,8 +15,8 @@ from collect_ci import (
 from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
 from collect_mutants import (
     CARGO_MUTANTS_VERSION, ROOT, SCOPES, canonical_command, check_inactive, check_item, file_digest,
-    inactive_lines, item_digest, list_argv, matrix, mutants_argv, pin_report, read_summary, score_percent,
-    shard_slice, summarize,
+    inactive_lines, item_digest, judge, list_argv, matrix, mutants_argv, phase_argv, pin_report, read_summary,
+    score_percent, shard_slice, summarize,
 )
 import ratchet
 from ratchet import GUARDED, compare, excluded, fitness, load_snapshot, main, metric, mutation_metric, snapshot
@@ -713,6 +713,25 @@ def outcomes(*rows, baseline="Success", file=POLICY, target="vm_policy", **overr
     return document
 
 
+SECURITY = "crates/arxd/src/security.rs"
+# A library-judged scope fixture; the real definitions live in SCOPES.
+LIB_SCOPE = {"package": "arxd", "files": [SECURITY], "tests": [], "lib_tests": "security::tests::",
+             "covers": "fixture", "shards": 3}
+
+
+def lib_outcomes(*rows, file=SECURITY):
+    """outcomes.json whose phases ran `cargo test -p arxd --lib` and filtered the Test phase."""
+    document = outcomes(*rows, file=file)
+    for outcome in document["outcomes"]:
+        for result in outcome["phase_results"]:
+            argv = result["argv"]
+            del argv[argv.index("--test"):]
+            argv.append("--lib")
+            if result["phase"] == "Test":
+                argv.append("security::tests::")
+    return document
+
+
 LABELS = ("3:30: replace * with +", "75:13: replace || with &&", "75:36: replace > with >=",
           "76:44: replace > with >=", "81:9: replace disk -> u64 with 0", "93:39: replace > with >=",
           "96:35: replace > with >=")
@@ -1170,6 +1189,126 @@ class MutationTests(unittest.TestCase):
         }.items():
             with self.subTest(key), self.assertRaises(ValueError):
                 read_summary({**summary, key: value})
+
+    def test_existing_scope_commands_stay_byte_identical(self):
+        # Recorded from main before library judges existed: a summary is read
+        # only against this exact command, so a drift would void every baseline.
+        commands = {
+            "vm-policy": "cargo mutants --no-shuffle --test-package arxd --file crates/arxd/src/vm/policy.rs "
+                         "-o OUT --cargo-arg=--locked --cargo-arg=--test --cargo-arg=vm_policy",
+            "public-egress": "cargo mutants --no-shuffle --test-package arxd --file "
+                             "crates/arxd/src/vm/public_egress.rs --exclude-re "
+                             "^crates/arxd/src/vm/public_egress\\.rs:(1404|1427|1459|1536|1541|1582): -o OUT "
+                             "--cargo-arg=--locked --cargo-arg=--test --cargo-arg=vm_public_egress "
+                             "--cargo-arg=--test --cargo-arg=vm_public_egress_policy",
+            "vm-paths": "cargo mutants --no-shuffle --test-package arxd --file crates/arxd/src/vm/paths.rs "
+                        "-o OUT --cargo-arg=--locked --cargo-arg=--test --cargo-arg=vm_paths "
+                        "--cargo-arg=--test --cargo-arg=vm_runtime",
+        }
+        for scope, command in commands.items():
+            with self.subTest(scope):
+                self.assertEqual(canonical_command(scope), command)
+                self.assertNotIn("lib_tests", SCOPES[scope])
+        self.assertEqual(phase_argv(SCOPES["vm-paths"], "Build"),
+                         ["test", "--no-run", "--verbose", "--locked", "--test", "vm_paths", "--test", "vm_runtime"])
+        self.assertEqual(phase_argv(SCOPES["vm-paths"], "Test"),
+                         ["test", "--verbose", "--locked", "--test", "vm_paths", "--test", "vm_runtime"])
+        # A summary of a test-target scope carries no library judge, and a smuggled one is refused.
+        summary = self.summary()
+        self.assertNotIn("lib_tests", summary)
+        self.assertNotIn("lib_tests", mutation_metric(summary)["details"])
+        with self.assertRaisesRegex(ValueError, "lib_tests differs"):
+            read_summary({**summary, "lib_tests": "policy::tests::"})
+
+    def test_each_scope_is_judged_by_test_targets_or_one_library_filter(self):
+        for name, spec in SCOPES.items():
+            with self.subTest(name):
+                tests, lib_tests = judge(spec)
+                self.assertTrue(bool(tests) != (lib_tests is not None))
+        self.assertEqual(judge({"tests": [], "lib_tests": "security::tests::"}), ([], "security::tests::"))
+        self.assertEqual(judge({"tests": [], "lib_tests": "vm::windows::tests::"}), ([], "vm::windows::tests::"))
+        for spec, message in (
+            ({"tests": []}, "needs test targets or a library test filter"),
+            ({"tests": ["vm_policy"], "lib_tests": "policy::tests::"}, "not both"),
+        ):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, message):
+                judge(spec)
+        # Only one module path: no libtest flag, no second filter, no unanchored tail.
+        for lib_tests in ("security::tests", "--exact", "--include-ignored", "security::tests:: --exact",
+                          "security::tests::x", "Security::tests::", "::", "", "security:::tests::", 5,
+                          ["security::tests::"]):
+            spec = {"tests": [], "lib_tests": lib_tests}
+            with self.subTest(lib_tests=lib_tests), self.assertRaisesRegex(ValueError, "module path ending in ::"):
+                judge(spec)
+            with self.subTest(argv=lib_tests), patch.dict(SCOPES, {"lib-scope": {**LIB_SCOPE, **spec}}), \
+                    self.assertRaisesRegex(ValueError, "module path ending in ::"):
+                mutants_argv("lib-scope", "out")
+
+    @patch.dict(SCOPES, {"lib-scope": LIB_SCOPE})
+    def test_library_judge_builds_only_the_lib_tests_and_filters_the_test_phase(self):
+        argv = mutants_argv("lib-scope", "D:/out", jobs=2, shard="0/3")
+        self.assertEqual(argv[-5:], ["-o", "D:/out", "--cargo-arg=--locked", "--cargo-arg=--lib",
+                                     "--cargo-test-arg=security::tests::"])
+        self.assertNotIn("--", argv)
+        self.assertNotIn("--cargo-arg=--test", argv)
+        self.assertEqual(canonical_command("lib-scope"),
+                         "cargo mutants --no-shuffle --test-package arxd --file crates/arxd/src/security.rs "
+                         "-o OUT --cargo-arg=--locked --cargo-arg=--lib --cargo-test-arg=security::tests::")
+        # Listing runs no tests, so it is the same as for a test-target scope.
+        self.assertEqual(list_argv("lib-scope"), [
+            "cargo", "mutants", "--list", "--json", "--no-shuffle", "--test-package", "arxd",
+            "--file", "crates/arxd/src/security.rs",
+        ])
+        # cargo-mutants appends --cargo-arg to both phases and --cargo-test-arg to Test only.
+        self.assertEqual(phase_argv(LIB_SCOPE, "Build"), ["test", "--no-run", "--verbose", "--locked", "--lib"])
+        self.assertEqual(phase_argv(LIB_SCOPE, "Test"),
+                         ["test", "--verbose", "--locked", "--lib", "security::tests::"])
+        labels = ("114:5: replace private -> Result<()> with Ok(())", "135:19: replace != with == in private",
+                  "192:5: replace user_scope_dpapi -> bool with true")
+        listed = listing(*labels, file=SECURITY)
+
+        def sweep():
+            return lib_outcomes((labels[0], "CaughtMutant"), (labels[1], "MissedMutant"), (labels[2], "Unviable"))
+
+        summary = summarize("lib-scope", [("0/1", sweep())], [listed], commit=COMMIT, platform=PLATFORM)
+        self.assertEqual((summary["tests"], summary["lib_tests"]), ([], "security::tests::"))
+        self.assertEqual(list(summary)[list(summary).index("tests") + 1], "lib_tests")
+        self.assertEqual((summary["caught"], summary["missed"], summary["unviable"], summary["score_percent"]),
+                         (1, 1, 1, 50.0))
+        self.assertEqual(read_summary(summary), summary)
+        row = mutation_metric(summary)
+        self.assertEqual((row["details"]["lib_tests"], row["details"]["command"]),
+                         ("security::tests::", canonical_command("lib-scope")))
+        for key, value in {"lib_tests": "security::", "tests": ["security"]}.items():
+            with self.subTest(changed=key), self.assertRaisesRegex(ValueError, f"{key} differs"):
+                read_summary({**summary, key: value})
+        dropped = dict(summary)
+        del dropped["lib_tests"]
+        with self.assertRaisesRegex(ValueError, "lib_tests differs"):
+            read_summary(dropped)
+        # Each phase must be exactly the library judge: an unfiltered or refiltered
+        # Test, a filtered Build, a missing --lib or an integration target is refused.
+        for case, (index, edit) in {
+            "Test without its filter": (1, lambda argv: argv.pop()),
+            "Test with another filter": (1, lambda argv: argv.__setitem__(-1, "security::")),
+            "Test with a second filter": (1, lambda argv: argv.append("vm::")),
+            "Test without --lib": (1, lambda argv: argv.remove("--lib")),
+            "Build with the filter": (0, lambda argv: argv.append("security::tests::")),
+            "Build without --lib": (0, lambda argv: argv.remove("--lib")),
+            "Build of an integration target": (0, lambda argv: argv.extend(["--test", "vm_policy"])),
+        }.items():
+            for outcome in (0, 1):
+                changed = sweep()
+                edit(changed["outcomes"][outcome]["phase_results"][index]["argv"])
+                with self.subTest(case, outcome=outcome), self.assertRaisesRegex(ValueError, "package and test"):
+                    summarize("lib-scope", [("0/1", changed)], [listed], commit=COMMIT, platform=PLATFORM)
+        # A test-target sweep never stands in for the library judge, nor the reverse.
+        with self.assertRaisesRegex(ValueError, "package and test targets"):
+            summarize("lib-scope", [("0/1", outcomes((labels[0], "CaughtMutant"), file=SECURITY))], [listed],
+                      commit=COMMIT, platform=PLATFORM)
+        with self.assertRaisesRegex(ValueError, "package and test targets"):
+            self.summary(shards=[("0/1", lib_outcomes((LABELS[0], "CaughtMutant"), file=POLICY))],
+                         lists=[listing(LABELS[0])])
 
     def test_metric_row_is_measured_with_explicit_scope_details(self):
         row = mutation_metric(self.summary())

@@ -15,7 +15,9 @@ SUMMARY_SCHEMA = 1
 MAX_OUTCOMES_BYTES = 32 * 1024 * 1024
 MAX_SUMMARY_BYTES = 1024 * 1024
 MAX_SHARDS = 32
-# A scope is a fixed set of mutated files and the test targets that judge them.
+# A scope is a fixed set of mutated files and the tests that judge them:
+# integration test targets (`tests`), or, for code only the package's own unit
+# tests reach, one library test filter (`lib_tests`, with `tests` empty).
 # Changing a scope changes what its score means, so the reader rejects
 # summaries whose recorded scope differs from the definition here.
 SCOPES = {
@@ -90,6 +92,9 @@ SHA = re.compile(r"[0-9a-f]{40}")
 SHARD = re.compile(r"(0|[1-9][0-9]?)/([1-9][0-9]?)")
 TARGET = re.compile(r"[0-9a-z_]+-[0-9a-z_]+-[0-9a-z_]+(-[0-9a-z_]+)?")
 PACKAGE_ARG = re.compile(r"--package=([0-9A-Za-z_-]+)(@[0-9A-Za-z.+-]+)?")
+# A library test filter names one module path and ends in `::`, so it selects
+# that module's tests (e.g. `security::tests::`) and not a sibling's.
+LIB_TESTS = re.compile(r"[a-z_][a-z0-9_]*(::[a-z_][a-z0-9_]*)*::")
 MUTANT_LIST = "scope-mutants.json"
 
 
@@ -98,6 +103,20 @@ def scope_spec(scope):
         return SCOPES[scope]
     except KeyError:
         raise ValueError(f"Unknown mutation scope {scope!r}") from None
+
+
+def judge(spec):
+    """The scope's integration test targets and its library test filter (or None); exactly one judges."""
+    tests, lib_tests = spec["tests"], spec.get("lib_tests")
+    if lib_tests is None:
+        if not tests:
+            raise ValueError("A scope needs test targets or a library test filter")
+        return tests, None
+    if tests:
+        raise ValueError("A scope is judged by test targets or by a library test filter, not both")
+    if type(lib_tests) is not str or not LIB_TESTS.fullmatch(lib_tests):
+        raise ValueError("A library test filter must be a module path ending in ::")
+    return tests, lib_tests
 
 
 def scope_filters(spec):
@@ -231,9 +250,15 @@ def mutants_argv(scope, output, *, jobs=1, shard=None):
         argv += ["--shard", shard]
     # --cargo-arg reaches both the build and test phases; arguments after
     # `--` reach only the test phase, so the build would compile every target.
+    tests, lib_tests = judge(spec)
     argv += ["-o", str(output), "--cargo-arg=--locked"]
-    for target in spec["tests"]:
+    for target in tests:
         argv += ["--cargo-arg=--test", f"--cargo-arg={target}"]
+    if lib_tests is not None:
+        # `--lib` builds and runs only the library's unit-test binary. The
+        # filter is a libtest name filter, so --cargo-test-arg passes it to the
+        # test phase only: the build needs no filter.
+        argv += ["--cargo-arg=--lib", f"--cargo-test-arg={lib_tests}"]
     return argv
 
 
@@ -288,12 +313,16 @@ def read_mutant_list(scope, document):
 
 def phase_argv(spec, phase):
     """The cargo arguments after the package that cargo-mutants runs for a phase of this scope."""
-    tests = [arg for target in spec["tests"] for arg in ("--test", target)]
+    targets, lib_tests = judge(spec)
+    tests = [arg for target in targets for arg in ("--test", target)]
+    # cargo-mutants 27.1.0 appends --cargo-arg values to both phases, then
+    # --cargo-test-arg values to the Test phase only (cargo.rs `cargo_argv`).
+    lib, test_filter = (["--lib"], [lib_tests]) if lib_tests is not None else ([], [])
     match phase:
         case "Build":
-            return ["test", "--no-run", "--verbose", "--locked", *tests]
+            return ["test", "--no-run", "--verbose", "--locked", *tests, *lib]
         case "Test":
-            return ["test", "--verbose", "--locked", *tests]
+            return ["test", "--verbose", "--locked", *tests, *lib, *test_filter]
         case _:
             raise ValueError(f"Unexpected cargo-mutants phase {phase!r}")
 
@@ -445,6 +474,7 @@ def summarize(scope, shards, mutant_lists, *, commit, platform):
         "package": spec["package"],
         "files": spec["files"],
         "tests": spec["tests"],
+        **({"lib_tests": spec["lib_tests"]} if "lib_tests" in spec else {}),
         "commit": commit,
         "platform": platform,
         "cargo_mutants_version": CARGO_MUTANTS_VERSION,
@@ -465,6 +495,8 @@ def read_summary(document):
     for key in ("package", "files", "tests"):
         if document.get(key) != spec[key]:
             raise ValueError(f"Mutation summary {key} differs from its scope definition")
+    if document.get("lib_tests") != spec.get("lib_tests"):
+        raise ValueError("Mutation summary lib_tests differs from its scope definition")
     if document.get("cargo_mutants_version") != CARGO_MUTANTS_VERSION:
         raise ValueError(f"Expected a cargo-mutants {CARGO_MUTANTS_VERSION} summary")
     if document.get("command") != canonical_command(document["scope"]):

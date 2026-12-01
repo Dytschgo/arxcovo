@@ -66,7 +66,7 @@ red time.
   once. Platform-gated code follows the Windows configuration for this
   metric. Project allowances still apply.
 - **Mutation score.** `collect_mutants.py` defines each measured scope: the
-  mutated files and the test targets that judge them. The first scope is
+  mutated files and the tests that judge them. The first scope is
   `vm-policy`: `crates/arxd/src/vm/policy.rs` (the owner-PC resource fence:
   owner idle, CPU and RAM reserve, disk cap, free-space floor and lease
   bounds), judged by `cargo test -p arxd --test vm_policy`. The second is
@@ -80,7 +80,20 @@ red time.
   drive-local path spelling, reserved device names, root containment and
   overlap, artifact role binding and writability, and size-and-SHA-256
   pins), judged by `cargo test -p arxd --test vm_paths --test vm_runtime`.
-  It compiles the same on every platform, so it has no exclusions. The
+  It compiles the same on every platform, so it has no exclusions.
+
+  A scope can instead be judged by its package's own unit tests, for
+  `pub(crate)` code that only `cargo test --lib` reaches. Its `lib_tests`
+  names one module path ending in `::` (for example `security::tests::`), and
+  its `tests` list stays empty; a scope never has both. The sweep passes
+  `--cargo-arg=--lib`, so both the Build and the Test phase compile and run
+  only the library's unit-test binary. It also passes
+  `--cargo-test-arg=<filter>`, which cargo-mutants 27.1.0 adds to the Test
+  phase only, so each mutant runs just that module's tests. The summarizer
+  accepts only exactly those phases (`cargo test --no-run --lib`, then
+  `cargo test --lib <filter>`), and the summary and the metric row record
+  `lib_tests`. Scopes without `lib_tests` keep their commands and summaries
+  byte for byte. The
   `public-egress` scope's `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
   items compiled for another platform than the x86_64 Windows sweep
@@ -139,7 +152,7 @@ red time.
   that list, so the shards together cover each listed mutant once. It also
   refuses any tested mutant outside the scope's package and files, and any
   Build or Test command other than `cargo test` on the scope's package and
-  test targets. A verdict counts only when its recorded phases produce it:
+  test targets or library test filter. A verdict counts only when its recorded phases produce it:
   the baseline and a missed mutant need a successful Build and a passing
   Test, a caught mutant a successful Build and a Test that exited nonzero,
   an unviable mutant only a failed Build, and a timeout a timed-out Build or
