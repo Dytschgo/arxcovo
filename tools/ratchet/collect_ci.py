@@ -103,8 +103,20 @@ def windows_rust_job_observation(run_id):
     return {"run_id": run_id, **jobs[0]}
 
 
+def runner_assigned(row):
+    """A runner id of zero or null means the job never acquired a runner."""
+    return row.get("runner_id") not in (None, 0)
+
+
+def windows_job_started(row):
+    steps = row.get("steps") or []
+    started_step = any(parsed_timestamp(step.get("started_at")) is not None for step in steps)
+    job_start = parsed_timestamp(row.get("started_at"))
+    return (runner_assigned(row) and job_start is not None) or started_step
+
+
 def windows_rust_job_metrics(observations):
-    """Summarize started jobs; only zero-step jobs without a start are excluded."""
+    """Summarize started jobs; zero-step jobs that never acquired a runner are excluded."""
     seconds = []
     cancellations = 0
     missing = []
@@ -115,13 +127,9 @@ def windows_rust_job_metrics(observations):
             missing.append({"run_id": run_id, "reason": row["missing"]})
             continue
         steps = row.get("steps") or []
-        parsed_steps = [parsed_timestamp(step.get("started_at")) for step in steps]
-        started_step = any(value is not None for value in parsed_steps)
         job_start = parsed_timestamp(row.get("started_at"))
-        runner_assigned = row.get("runner_id") is not None
-        started = (runner_assigned and job_start is not None) or started_step
-        if not started:
-            if (runner_assigned and row.get("started_at")) or any(step.get("started_at") for step in steps):
+        if not windows_job_started(row):
+            if (runner_assigned(row) and row.get("started_at")) or any(step.get("started_at") for step in steps):
                 missing.append({"run_id": run_id, "reason": "invalid start timestamp; job excluded as not started"})
             continue
         job_end = parsed_timestamp(row.get("completed_at"))
@@ -141,9 +149,7 @@ def windows_rust_job_metrics(observations):
     details = {
         "sample_run_ids": run_ids,
         "excluded_never_started_count": sum(
-            not row.get("missing")
-            and not ((row.get("runner_id") is not None and parsed_timestamp(row.get("started_at")) is not None)
-                     or any(parsed_timestamp(step.get("started_at")) is not None for step in (row.get("steps") or [])))
+            not row.get("missing") and not windows_job_started(row)
             for row in observations
         ),
         "missing_job_observations": missing,

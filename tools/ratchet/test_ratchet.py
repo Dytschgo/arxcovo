@@ -386,6 +386,60 @@ class ScoreTests(unittest.TestCase):
                       row["details"]["missing_job_observations"])
         self.assertEqual(result["metrics"]["ci_windows_rust_job_cancels"]["status"], "unmeasured")
 
+    def test_zero_runner_id_never_started_job_does_not_displace_windows_sample(self):
+        cutoff = datetime(2026, 11, 29, tzinfo=timezone.utc)
+        start = cutoff - timedelta(minutes=3)
+        end = cutoff - timedelta(minutes=1)
+        old = cutoff - timedelta(days=8)
+
+        def job(**fields):
+            return {
+                "name": "rust (windows-latest)",
+                "conclusion": "success",
+                "runner_id": 42,
+                "started_at": start.isoformat(),
+                "completed_at": end.isoformat(),
+                **fields,
+            }
+
+        def api(endpoint, _projection):
+            if endpoint.endswith("page=1"):
+                return [{
+                    "id": number,
+                    "run_number": number,
+                    "run_attempt": 1,
+                    "head_sha": f"sha-{number}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_started_at": ((old if number == 1 else end) - timedelta(minutes=2)).isoformat(),
+                    "updated_at": (old if number == 1 else end).isoformat(),
+                } for number in range(21, 0, -1)]
+            if not endpoint.endswith("/attempts/1/jobs?per_page=100"):
+                self.fail(endpoint)
+            run_id = int(endpoint.split("/")[1])
+            if run_id == 21:
+                return [job(
+                    conclusion="cancelled",
+                    runner_id=0,
+                    completed_at=(start + timedelta(seconds=1)).isoformat(),
+                    steps=[],
+                )]
+            duration = 1206 if run_id <= 3 else 700
+            historical_end = old if run_id == 1 else end
+            return [job(
+                started_at=(historical_end - timedelta(seconds=duration)).isoformat(),
+                completed_at=historical_end.isoformat(),
+                steps=[],
+            )]
+
+        with patch("collect_ci.gh_json", side_effect=api), patch("ratchet.static_metrics", return_value={}):
+            metrics = snapshot(Path.cwd(), "sha-21", cutoff)["metrics"]
+        sample = metrics["ci_windows_rust_job_p50_s"]["details"]["sample_run_ids"]
+        self.assertEqual(sample, list(range(20, 0, -1)))
+        self.assertNotIn(21, sample)
+        self.assertEqual(metrics["ci_windows_rust_job_p90_s"]["value"], 1206)
+        self.assertEqual(metrics["ci_windows_rust_job_cancels"]["value"], 0)
+
     def test_collect_static_uses_the_requested_checkout_revision(self):
         revision = "a" * 40
         output = io.StringIO()
