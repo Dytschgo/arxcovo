@@ -19,7 +19,6 @@ jobs:
       actions: write
       checks: read
       contents: read
-      pull-requests: read
     steps:
       # For workflow_run, github.sha is the default-branch commit.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

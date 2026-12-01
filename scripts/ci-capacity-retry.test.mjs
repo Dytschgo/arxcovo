@@ -224,33 +224,50 @@ test('an annotation lookup error stops before requesting a retry', () => {
   assert.deepEqual(s.retries, []);
 });
 
-test('an eligible PR uses authenticated reads even if the anonymous API is rate limited', () => {
+test('an eligible PR reads PR state and annotations through gh with the job token', () => {
   const s = setup();
   s.openPull();
-  assert.equal(s.retry({
-    publicApi() { assert.fail('Anonymous API exhausted its quota (HTTP 403)'); },
-  }), true);
-  assert.deepEqual(s.requests.filter(request => request.endsWith(prPath)), [`GET ${prPath}`, `GET ${prPath}`]);
-  assert.ok(s.requests.includes('GET check-runs/7/annotations?per_page=100'));
-
   assert.deepEqual(s.runWatcher(), {
     exitCode: 0, messages: ['Requested a retry for hosted macOS capacity cancellations.'],
   });
+  assert.deepEqual(s.requests.filter(request => request.endsWith(prPath)), [`GET ${prPath}`, `GET ${prPath}`]);
+  assert.ok(s.requests.includes('GET check-runs/7/annotations?per_page=100'));
+  assert.deepEqual(s.retries, [rustCapacityId]);
 });
 
-test('API warnings contain only the operation and HTTP status', () => {
+test('HTTP errors emit only the operation and HTTP status and exit successfully', () => {
   const privateText = '\n::error::untrusted response text';
-  for (const [response, expectedStatus] of [
-    [{ status: 1, stdout: `HTTP/2.0 403 Forbidden\r\nX-Detail: ${privateText}\r\n\r\n${privateText}`, stderr: privateText }, '403'],
-    [{ status: 0, stdout: `HTTP/2.0 200 OK\n\n${privateText}`, stderr: privateText }, '200'],
-    [{ status: null, stdout: '', stderr: privateText, error: new Error(privateText) }, 'unavailable'],
+  const s = setup();
+  s.openPull();
+  assert.deepEqual(s.runWatcher(path => path === prPath ? {
+    status: 1,
+    stdout: `HTTP/2.0 403 Forbidden\r\nX-Detail: ${privateText}\r\n\r\n${privateText}`,
+    stderr: privateText,
+  } : undefined), {
+    exitCode: 0, messages: ['::warning::Capacity retry: pull request (HTTP 403).'],
+  });
+  assert.deepEqual(s.retries, []);
+});
+
+test('missing gh, timeouts, and unusable responses emit a fixed error and fail the watcher', () => {
+  const privateText = '\n::error::untrusted subprocess output';
+  for (const [scenario, response] of [
+    ['missing executable', { status: null, stdout: null, error: Object.assign(new Error(privateText), { code: 'ENOENT' }) }],
+    ['timeout after partial output', {
+      status: null, stdout: 'HTTP/2.0 503 Service Unavailable\n',
+      error: Object.assign(new Error(privateText), { code: 'ETIMEDOUT' }),
+    }],
+    ['non-HTTP error', { status: 1, stdout: privateText }],
+    ['nonzero exit after HTTP success', { status: 1, stdout: 'HTTP/2.0 200 OK\n\n{}' }],
+    ['malformed HTTP status', { status: 0, stdout: 'HTTP/2.0 4000 Invalid\n\n{}' }],
+    ['malformed JSON', { status: 0, stdout: `HTTP/2.0 200 OK\n\n${privateText}` }],
+    ['JSON without a response object', { status: 0, stdout: 'HTTP/2.0 200 OK\n\nnull' }],
   ]) {
     const s = setup();
-    s.openPull();
-    assert.deepEqual(s.runWatcher(path => path === prPath ? response : undefined), {
-      exitCode: 0, messages: [`::warning::Capacity retry: pull request (HTTP ${expectedStatus}).`],
-    });
-    assert.deepEqual(s.retries, []);
+    assert.deepEqual(s.runWatcher(path => path === runPath ? { ...response, stderr: privateText } : undefined), {
+      exitCode: 1, messages: ['::error::Capacity retry: GitHub CLI did not complete a valid API request.'],
+    }, scenario);
+    assert.deepEqual(s.retries, [], scenario);
   }
 });
 

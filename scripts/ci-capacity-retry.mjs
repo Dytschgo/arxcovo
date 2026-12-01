@@ -161,7 +161,8 @@ export function retryCapacity({ repository, defaultBranch, workflowBlob, runId, 
   return true;
 }
 
-class ApiError extends Error {}
+class HttpError extends Error {}
+class GitHubCliError extends Error {}
 
 export function runWatcher({ env = process.env, spawn = spawnSync, log = console.log } = {}) {
   const { CI_RUN_ID, CI_RUN_ATTEMPT, DEFAULT_BRANCH, GITHUB_REPOSITORY, GH_TOKEN } = env;
@@ -178,17 +179,22 @@ export function runWatcher({ env = process.env, spawn = spawnSync, log = console
     const { status, stdout, error } = exec('gh', [
       'api', '--include', '--method', method, `repos/${GITHUB_REPOSITORY}/${path}`,
     ], maxBuffer);
-    const http = stdout?.match(/^HTTP\/[\d.]+ ([1-5]\d{2})(?:[ \r\n]|$)/)?.[1] ?? 'unavailable';
-    const failure = `${operation} (HTTP ${http})`;
-    if (error || status !== 0 || !http.startsWith('2')) throw new ApiError(failure);
+    const http = stdout?.match(/^HTTP\/\d+(?:\.\d+)? ([1-5]\d{2})(?: [^\r\n]*)?\r?\n/)?.[1];
+    if (error || status === null || !http) throw new GitHubCliError();
+    if (/^[45]/.test(http)) throw new HttpError(`${operation} (HTTP ${http})`);
+    if (status !== 0 || !http.startsWith('2')) throw new GitHubCliError();
     if (method === 'POST') return;
 
     const boundary = /\r?\n\r?\n/.exec(stdout);
+    if (!boundary) throw new GitHubCliError();
+    let body;
     try {
-      return JSON.parse(boundary ? stdout.slice(boundary.index + boundary[0].length) : '');
+      body = JSON.parse(stdout.slice(boundary.index + boundary[0].length));
     } catch {
-      throw new ApiError(failure);
+      throw new GitHubCliError();
     }
+    if (body === null || typeof body !== 'object') throw new GitHubCliError();
+    return body;
   };
 
   try {
@@ -206,11 +212,13 @@ export function runWatcher({ env = process.env, spawn = spawnSync, log = console
     return 0;
   } catch (error) {
     // Never print subprocess errors, headers, response bodies or dynamic API paths.
-    if (error instanceof ApiError) {
+    if (error instanceof HttpError) {
       log(`::warning::Capacity retry: ${error.message}.`);
       return 0;
     }
-    log('::error::Capacity retry: unexpected inspection error.');
+    log(error instanceof GitHubCliError
+      ? '::error::Capacity retry: GitHub CLI did not complete a valid API request.'
+      : '::error::Capacity retry: unexpected inspection error.');
     return 1;
   }
 }
