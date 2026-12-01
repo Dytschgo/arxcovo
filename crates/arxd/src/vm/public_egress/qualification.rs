@@ -9,6 +9,13 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
 };
 
+/// A non-default evidence profile. It leaves the runtime egress mode intact.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SealProfile {
+    OpenMinimal,
+}
+
 /// Open fixture routing inventory. Enrollment attests the complete set of
 /// downstream LANs reachable through the uplink, including default-routed LANs.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -88,6 +95,23 @@ pub(crate) fn open_fixture_binding(
     .map(|bytes| digest(&bytes))
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn open_minimal_fixture_binding(
+    inputs: [Hash; 3],
+    manifest_sha256: Hash,
+    port: Option<u16>,
+) -> Result<Hash, serde_json::Error> {
+    serde_json::to_vec(&(
+        "arx-docker-fixture-v5",
+        SealProfile::OpenMinimal,
+        EgressMode::Open,
+        port,
+        inputs,
+        manifest_sha256,
+    ))
+    .map(|bytes| digest(&bytes))
+}
+
 /// Pins shared by the legacy and open reviewed network receipts.
 #[derive(Clone, Copy)]
 pub struct ReceiptPins {
@@ -103,6 +127,8 @@ pub struct ReceiptPins {
 struct OpenReceipt {
     version: u8,
     mode: EgressMode,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    profile: Option<SealProfile>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     host_port: Option<u16>,
     qualification_sha256: String,
@@ -164,6 +190,20 @@ pub fn verify_open_receipt(
     topology: &OpenTopology,
     witness: Hash,
 ) -> bool {
+    verify_profiled_open_receipt(bytes, pins, targets, host_port, topology, witness, None)
+}
+
+/// Verify an open receipt for the explicitly selected evidence profile.
+#[must_use]
+pub fn verify_profiled_open_receipt(
+    bytes: &[u8],
+    pins: ReceiptPins,
+    targets: [SocketAddrV4; 2],
+    host_port: Option<u16>,
+    topology: &OpenTopology,
+    witness: Hash,
+    profile: Option<SealProfile>,
+) -> bool {
     if bytes.len() > 65_536 || pins.qualification == pins.m4 {
         return false;
     }
@@ -173,7 +213,8 @@ pub fn verify_open_receipt(
     let [tcp, dns] = targets;
     let observed = receipt.observed;
     let comparison = receipt.test;
-    receipt.version == 2
+    receipt.version == if profile.is_some() { 3 } else { 2 }
+        && receipt.profile == profile
         && receipt.mode == EgressMode::Open
         && receipt.host_port == host_port
         && [
@@ -283,6 +324,51 @@ mod tests {
             hash("e70011eab0c8c94509638b47614bb0edefa0427aa1d2bab5551e7ec4add5f754")
         );
         assert_ne!(binding, legacy);
+    }
+
+    #[test]
+    fn open_minimal_receipt_requires_version_profile_and_signed_matrix_digest() {
+        let mut receipt: Value = serde_json::from_slice(include_bytes!(
+            "../../../../../tools/acceptance/fixtures/open-network-receipt.json"
+        ))
+        .unwrap();
+        let routed_broadcasts = receipt["static"]["routed_broadcasts"].as_array().unwrap();
+        let topology: OpenTopology = serde_json::from_value(json!({
+            "vpn_target": receipt["static"]["tcp_target"].as_str().unwrap().split_once(':').unwrap().0,
+            "management_target": receipt["static"]["dns_target"].as_str().unwrap().split_once(':').unwrap().0,
+            "downstream_lans": routed_broadcasts.iter().map(|row| json!({
+                "subnet": row["subnet"], "target": row["target"],
+            })).collect::<Vec<_>>()
+        })).unwrap();
+        let targets = ["tcp_target", "dns_target"]
+            .map(|key| serde_json::from_value(receipt["static"][key].clone()).unwrap());
+        let witness = hash(receipt["receiver_witness_sha256"].as_str().unwrap());
+        let verify = |receipt: &Value, profile| {
+            verify_profiled_open_receipt(
+                &serde_json::to_vec(receipt).unwrap(),
+                ReceiptPins {
+                    qualification: [1; 32],
+                    m4: [2; 32],
+                    recipe: [3; 32],
+                    policy: [4; 32],
+                    qemu: [5; 32],
+                },
+                targets,
+                Some(40808),
+                &topology,
+                witness,
+                profile,
+            )
+        };
+        let minimal = Some(SealProfile::OpenMinimal);
+        assert!(!verify(&receipt, minimal));
+        receipt["version"] = json!(3);
+        assert!(!verify(&receipt, minimal));
+        receipt["profile"] = json!(SealProfile::OpenMinimal);
+        assert!(verify(&receipt, minimal));
+        assert!(!verify(&receipt, None));
+        receipt["receiver_witness_sha256"] = json!(hex::encode([0; 32]));
+        assert!(!verify(&receipt, minimal));
     }
 
     fn hash(value: &str) -> Hash {

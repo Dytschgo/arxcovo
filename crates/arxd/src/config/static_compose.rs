@@ -1,4 +1,5 @@
 use super::{ExpectedVmStore, present};
+use crate::vm::public_egress::qualification::SealProfile;
 use anyhow::Result;
 use serde::Deserialize;
 
@@ -38,6 +39,8 @@ struct StaticComposeSelection {
     expected_dossier_root: ExpectedVmStore,
     seal_sha256: String,
     scope: String,
+    #[serde(default, deserialize_with = "present")]
+    seal_profile: Option<SealProfile>,
 }
 
 #[derive(Deserialize)]
@@ -223,7 +226,12 @@ impl StaticComposeCustody {
 }
 
 impl StaticComposeSelection {
-    fn pins(&self) -> Result<crate::vm::qualification_record::DockerSelection> {
+    fn pins(
+        &self,
+    ) -> Result<(
+        crate::vm::qualification_record::DockerSelection,
+        Option<SealProfile>,
+    )> {
         let hash = |text: &str| {
             let mut bytes = [0; 32];
             anyhow::ensure!(
@@ -237,10 +245,11 @@ impl StaticComposeSelection {
             );
             Ok(bytes)
         };
-        Ok(crate::vm::qualification_record::DockerSelection {
+        let pins = crate::vm::qualification_record::DockerSelection {
             seal_sha256: hash(&self.seal_sha256)?,
             scope: hash(&self.scope)?,
-        })
+        };
+        Ok((pins, self.seal_profile))
     }
 }
 
