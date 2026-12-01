@@ -93,6 +93,12 @@ jobs:
       - name: Test the M2 acceptance relay with synthetic clients
         if: runner.os == 'Windows'
         run: python -I -B -m unittest discover -s tools/acceptance/m2 -v
+      - name: Test G2 evidence collection with fixtures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./tools/acceptance/g2/test-evidence.ps1 -ScratchRoot $env:RUNNER_TEMP
+          python -I -B -m unittest discover -s tools/acceptance/g2 -p 'test_mcp_probe.py' -v
       - name: Test paused-trial ACL rollback on a scratch bundle
         if: runner.os == 'Windows'
         shell: pwsh
