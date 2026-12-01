@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,8 +14,8 @@ from collect_ci import (
 )
 from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
 from collect_mutants import (
-    CARGO_MUTANTS_VERSION, SCOPES, canonical_command, list_argv, mutants_argv, read_summary, score_percent,
-    shard_slice, summarize,
+    CARGO_MUTANTS_VERSION, ROOT, SCOPES, canonical_command, check_inactive, check_item, inactive_lines,
+    item_digest, list_argv, matrix, mutants_argv, pin_report, read_summary, score_percent, shard_slice, summarize,
 )
 import ratchet
 from ratchet import GUARDED, compare, excluded, fitness, load_snapshot, main, metric, mutation_metric, snapshot
@@ -751,6 +752,153 @@ class MutationTests(unittest.TestCase):
             mutants_argv("vm-policy", "out", jobs=0)
         with self.assertRaisesRegex(ValueError, "Unknown mutation scope"):
             mutants_argv("whole-core", "out")
+
+    def test_public_egress_scope_excludes_only_its_inactive_platform_lines(self):
+        path = "crates/arxd/src/vm/public_egress.rs"
+        argv = mutants_argv("public-egress", "out", shard="3/12")
+        exclude = argv[argv.index("--exclude-re") + 1]
+        # The sweep and the unsharded listing share the filter, so shard slices line up.
+        self.assertEqual(argv[argv.index("--file"):argv.index("--file") + 4], ["--file", path, "--exclude-re", exclude])
+        self.assertEqual(list_argv("public-egress")[-4:], ["--file", path, "--exclude-re", exclude])
+        self.assertEqual(argv[-5:], ["--cargo-arg=--locked", "--cargo-arg=--test", "--cargo-arg=vm_public_egress",
+                                     "--cargo-arg=--test", "--cargo-arg=vm_public_egress_policy"])
+        self.assertIn(f"--exclude-re {exclude}", canonical_command("public-egress"))
+        self.assertNotIn("--exclude-re", mutants_argv("vm-policy", "out"))
+        # Names as `cargo mutants --list` 27.1.0 prints them: the Unix and the
+        # Windows variant of one function differ only in their line.
+        pattern = re.compile(exclude)
+        for name in (f"{path}:1459:9: replace custody::private -> Result<()> with Ok(())",
+                     f"{path}:1404:70: replace | with & in custody::read_only"):
+            with self.subTest(excluded=name):
+                self.assertTrue(pattern.search(name))
+        for name in (f"{path}:1475:9: replace custody::private -> Result<()> with Ok(())",
+                     f"{path}:1438:45: replace | with & in custody::directory",
+                     f"{path}:14040:9: replace Held::verify -> Result<(), HeldError> with Ok(())",
+                     f"crates/arxd/src/vm/other.rs:1404:9: replace f -> bool with true"):
+            with self.subTest(kept=name):
+                self.assertFalse(pattern.search(name))
+
+    def test_the_reviewed_source_keeps_every_exclusion_pinned(self):
+        spec = SCOPES["public-egress"]
+        check_inactive(spec)
+        self.assertEqual(inactive_lines(spec), [1404, 1427, 1459, 1536, 1541, 1582])
+        report = pin_report(spec)
+        self.assertEqual(len(report), 6)
+        self.assertTrue(all(line.endswith(" pinned") for line in report), report)
+        self.assertEqual(pin_report(SCOPES["vm-policy"]), [])
+        check_inactive(SCOPES["vm-policy"])
+
+    def test_reviewer_fixtures_and_any_byte_change_in_a_pinned_item_refuse(self):
+        spec = SCOPES["public-egress"]
+        (path,) = spec["files"]
+        reviewed = (ROOT / path).read_bytes()
+        rows = reviewed.split(b"\n")
+
+        def replaced(first, last, lines):
+            return b"\n".join([*rows[:first - 1], *(line.encode() for line in lines), *rows[last:]])
+
+        def edited(line, old, new):
+            changed = list(rows)
+            self.assertIn(old, changed[line - 1])
+            changed[line - 1] = changed[line - 1].replace(old, new, 1)
+            return b"\n".join(changed)
+
+        refused = {
+            # Review 3 of #500: an inner attribute inside a macro token tree.
+            "macro inner attribute": replaced(1401, 1405, [
+                "macro_rules! ignore { ($($tokens:tt)*) => {} }",
+                "ignore!(#![cfg(unix)]);",
+                "pub fn shared(lhs: bool, rhs: bool) -> bool {",
+                "    lhs || rhs",
+                "}",
+            ]),
+            # Review 3 of #500: rustc decodes the escape to `windows`.
+            "escaped cfg value": replaced(1401, 1405, [
+                "",
+                '#[cfg(target_os = "win\\u{64}ows")]',
+                "pub fn shared(lhs: bool, rhs: bool) -> bool {",
+                "    lhs || rhs",
+                "}",
+            ]),
+            # Review 2 of #500: gate syntax spelled inside a block comment.
+            "block comment": replaced(1401, 1405, [
+                "/* #[cfg(unix)]",
+                "{ */",
+                "{",
+                "    lhs || rhs",
+                "}",
+            ]),
+            "one byte in an excluded line": edited(1404, b"O_NONBLOCK", b"O_NONBLOCX"),
+            "one byte in a gate": edited(1457, b"cfg(unix)", b"cfg(unis)"),
+            "one byte in a closing brace line": edited(1592, b"}", b"} "),
+            "a line inserted above": b"\n".join([*rows[:1300], b"", *rows[1300:]]),
+            "CRLF line endings": reviewed.replace(b"\n", b"\r\n"),
+            "truncated": b"\n".join(rows[:1500]),
+        }
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root, path)
+            target.parent.mkdir(parents=True)
+            target.write_bytes(reviewed)
+            check_inactive(spec, root)
+            self.assertEqual(len(matrix("public-egress", root)["shards"]["include"]), 12)
+            for label, source in refused.items():
+                target.write_bytes(source)
+                with self.subTest(label):
+                    with self.assertRaisesRegex(ValueError, "re-review exclusions"):
+                        check_inactive(spec, root)
+                    with self.assertRaisesRegex(ValueError, "re-review exclusions"):
+                        matrix("public-egress", root)
+
+    def test_pinned_item_shape_keeps_a_re_pin_honest(self):
+        def item(lines, excludes, rows):
+            source = "\n".join(rows).encode() + b"\n"
+            return source, {"lines": lines, "excludes": excludes, "sha256": item_digest(source, lines)}
+
+        valid = [
+            "fn shared() {}",                                     # 1
+            "#[cfg(unix)]",                                       # 2
+            "fn unix() -> u32 {",                                 # 3
+            "    let a = 1 | 2;",                                 # 4
+            "    if a > 0 { a } else { 0 }",                      # 5
+            "}",                                                  # 6
+        ]
+        source, good = item([2, 6], [4, 5], valid)
+        check_item(source, good)
+        bad_digest = dict(good, sha256="0" * 64)
+        with self.assertRaisesRegex(ValueError, "differ from their reviewed bytes"):
+            check_item(source, bad_digest)
+        cases = {
+            "not a reviewed inactive gate": (valid[:1] + ["#[cfg(windows)]"] + valid[2:], [2, 6], [4]),
+            "does not open the gated item": (valid[:2] + ["fn unix() -> u32", "{", "    1", "}"], [2, 6], [4]),
+            "closes before line": (valid[:3] + ["}", "fn active() {", "}"], [2, 6], [5]),
+            "is not inside the gated item": (valid, [2, 6], [3]),
+            "separates line 5 from its gate": (valid[:3] + ['    let s = "x";', "    s.len()", "}"], [2, 6], [5]),
+            "separates line 5 from its gate ": (valid[:3] + ["    // note", "    1", "}"], [2, 6], [5]),
+        }
+        for message, (rows, lines, excludes) in cases.items():
+            source, pinned = item(lines, excludes, rows)
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message.strip()):
+                check_item(source, pinned)
+        with self.assertRaisesRegex(ValueError, "outside the file"):
+            item_digest(b"one\n", [1, 5])
+
+    @patch("collect_mutants.check_inactive")
+    def test_workflow_matrix_has_one_job_per_shard_of_each_selected_scope(self, checked):
+        plan = matrix("all")
+        self.assertEqual(checked.call_count, len(SCOPES))
+        self.assertEqual([row["scope"] for row in plan["scopes"]["include"]], sorted(SCOPES))
+        self.assertEqual(len(plan["shards"]["include"]), sum(spec["shards"] for spec in SCOPES.values()))
+        single = matrix("public-egress")
+        self.assertEqual(single["scopes"], {"include": [{"scope": "public-egress", "shards": 12}]})
+        self.assertEqual([(row["shard"], row["shards"]) for row in single["shards"]["include"]],
+                         [(index, 12) for index in range(12)])
+        self.assertTrue(all(1 <= spec["shards"] <= 32 for spec in SCOPES.values()))
+        with self.assertRaisesRegex(ValueError, "Unknown mutation scope"):
+            matrix("whole-core")
+        # The dispatch input offers exactly the defined scopes.
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/mutants.yml").read_text(encoding="utf-8")
+        options = re.search(r"options:\n((?:\s+- \S+\n)+)", workflow)[1].split()
+        self.assertEqual(sorted(option for option in options if option != "-"), sorted(["all", *SCOPES]))
 
     def test_shard_slices_match_cargo_mutants_listings(self):
         # Shard sizes `cargo mutants --list --shard K/N` printed for the 47 vm-policy mutants (27.1.0).

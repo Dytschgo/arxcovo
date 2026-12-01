@@ -69,7 +69,53 @@ red time.
   mutated files and the test targets that judge them. The first scope is
   `vm-policy`: `crates/arxd/src/vm/policy.rs` (the owner-PC resource fence:
   owner idle, CPU and RAM reserve, disk cap, free-space floor and lease
-  bounds), judged by `cargo test -p arxd --test vm_policy`. The score is
+  bounds), judged by `cargo test -p arxd --test vm_policy`. The second is
+  `public-egress`: `crates/arxd/src/vm/public_egress.rs` (the static VM
+  egress fence: policy grammar and fingerprint, frozen deny tables, CIDR
+  fencing, the per-flow matcher, route and uplink checks, per-VM mode
+  binding, binary qualification, admission, and the Windows and shared
+  policy and executable custody), judged by `cargo test -p arxd --test
+  vm_public_egress --test vm_public_egress_policy`. Its `inactive_items`
+  exclude, from both the sweep and the listing, only mutants on lines inside
+  items compiled for another platform than the x86_64 Windows sweep
+  (`cfg(unix)`, `cfg(not(windows))` or non-x86_64 Windows). Those mutants
+  would build unchanged and count as missed. cargo-mutants names the Unix and
+  Windows variants of one function alike, so the exclusion is by line.
+
+  The exclusions are **pinned, not inferred**. Each item records its line
+  range, from its `#[cfg(..)]` attribute through its closing brace, the
+  excluded lines inside it, and the SHA-256 of those exact LF-terminated
+  bytes as a human reviewed them. `run`, the workflow's `matrix` and the
+  ratchet unit tests call `check_inactive`. It refuses with "re-review
+  exclusions" when any pinned byte or line has moved. It also refuses when a
+  pin's shape cannot gate its lines:
+  - the first line must be a reviewed inactive gate;
+  - the braces must open on the next line and close only on the last;
+  - every excluded line must lie strictly inside;
+  - no quote or comment delimiter may sit between the gate and an excluded
+    line.
+
+  The digest is authoritative. No syntax is guessed, so comments, macros or
+  escapes cannot widen an exclusion. Any change inside a pinned item, and any edit above it that shifts its
+  line numbers, therefore fails `check_inactive` until the pins are
+  re-reviewed. Limit: the pins cover only the pinned items, so a same-line-count
+  edit outside them (e.g. an attribute on the enclosing module) is not
+  detected; a whole-file pin is a planned follow-up.
+
+  **Re-pinning exclusions** (in the same PR as the source edit):
+  1. Run `python -B tools/ratchet/collect_mutants.py pins --scope public-egress`.
+     It lists each item's recorded lines, current digest and whether it is
+     still pinned.
+  2. In the edited source, read each gated item again. Confirm that its
+     attribute still compiles it out of x86_64 Windows and that the lines to
+     exclude are the ones cargo-mutants lists inside it
+     (`cargo mutants --list --file <file>`).
+  3. Update `lines` and `excludes` in `SCOPES`, run `pins` again, and copy
+     the new digests into `sha256`.
+  4. Changed lines change the scope's command, so the next sweep is a fresh
+     reviewed baseline.
+
+  The score is
   `caught / (caught + missed)` in percent, rounded to hundredths. Timeouts
   and unviable mutants are counted but excluded. The row's `details` name the
   scope, files, tests, platform, tool version and command, so the value is
@@ -91,8 +137,11 @@ red time.
   Test. Any other phase sequence or exit is refused. The reader rejects a summary whose files, tests or command
   differ from the current scope definition, so a changed scope needs a fresh
   reviewed baseline. The scheduled `Mutants` workflow (`.github/workflows/mutants.yml`, weekly and
-  `workflow_dispatch`, not required) runs the same command in six shards on
-  `windows-latest` and uploads `mutation-summary-vm-policy`.
+  `workflow_dispatch` with an optional `scope` input, not required) runs the
+  same command for every scope, in the shard count `SCOPES` gives it (six for
+  `vm-policy`, twelve for `public-egress`), on `windows-latest`, and uploads
+  one `mutation-summary-<scope>` per scope. `collect_mutants.py matrix`
+  turns `SCOPES` into the workflow's shard and summary matrices.
 - **Flakes.** `collect_flakes.py` reads a nightly `flake-sweep.json`
   artifact. The sweep schedules 20 iterations each of Hosted C13, A10 and
   C16. The same workflow's Windows job builds the `arxd` library test once

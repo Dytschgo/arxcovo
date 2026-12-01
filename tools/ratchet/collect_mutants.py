@@ -2,12 +2,12 @@
 
 import argparse
 from decimal import ROUND_HALF_EVEN, Decimal
+import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
-
 
 ROOT = Path(__file__).resolve().parents[2]
 CARGO_MUTANTS_VERSION = "27.1.0"
@@ -25,7 +25,45 @@ SCOPES = {
         "tests": ["vm_policy"],
         "covers": "VM host resource fence: owner idle, CPU and RAM reserve, "
                   "disk cap, free-space floor and lease bounds",
+        "shards": 6,
     },
+    "public-egress": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/vm/public_egress.rs"],
+        "tests": ["vm_public_egress", "vm_public_egress_policy"],
+        # Mutants on these lines sit in items compiled only for another
+        # platform than the sweep's x86_64 Windows target, so they would
+        # build unchanged and count as missed. cargo-mutants names repeat
+        # across platform variants of one function, so the exclusion is by
+        # line. Each item pins the reviewed bytes from its cfg attribute
+        # through its closing brace; `check_inactive` refuses a sweep when
+        # any pinned byte or line moves (README: re-pinning exclusions).
+        "inactive_items": [
+            {"lines": [1401, 1405], "excludes": [1404],
+             "sha256": "45733e58c6d2a957131548dd47c3e3c6c6575450ed6bd1cc0305ac09bd2a45a0"},
+            {"lines": [1424, 1428], "excludes": [1427],
+             "sha256": "6d4e0c8a920f6cc8e99e6504b588c3d2f89c1373d07146dc710f0b39a22437ef"},
+            {"lines": [1457, 1468], "excludes": [1459],
+             "sha256": "9e02ce722f12ca744e21fa8f6d7d0d34acdb660e7faa410542f2c5dc01aac8ef"},
+            {"lines": [1534, 1537], "excludes": [1536],
+             "sha256": "94d28bd4c8f0ce1d770d1a8a276e644993942c27929249600c30bae734271d42"},
+            {"lines": [1539, 1548], "excludes": [1541],
+             "sha256": "816a9a16306ef3d6e8b7d06bc8a1940015d5c684f9451c48b2a6770ebfaa22fb"},
+            {"lines": [1580, 1592], "excludes": [1582],
+             "sha256": "0e4415f6a5e75490fd4eba8e3ab67cb94780a13bb4f0bb4a08098b0de2d96d87"},
+        ],
+        "covers": "Static VM egress fence: policy grammar and fingerprint, frozen "
+                  "deny tables, CIDR fencing, per-flow matcher, route and uplink "
+                  "checks, per-VM mode binding, binary qualification, admission, "
+                  "and Windows and shared policy and executable custody",
+        "shards": 12,
+    },
+}
+# Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
+INACTIVE_GATES = {
+    "#[cfg(unix)]",
+    "#[cfg(not(windows))]",
+    '#[cfg(all(windows, not(target_arch = "x86_64")))]',
 }
 # cargo-mutants exit codes that still produce a complete measurement:
 # all caught, some missed, some timed out. Baseline and usage failures do not.
@@ -51,14 +89,118 @@ def scope_spec(scope):
         raise ValueError(f"Unknown mutation scope {scope!r}") from None
 
 
+def scope_filters(spec):
+    """The mutated files and the inactive-line exclusion; the sweep and the listing share them."""
+    argv = [arg for path in spec["files"] for arg in ("--file", path)]
+    if inactive_lines(spec):
+        (path,) = spec["files"]
+        lines = "|".join(str(line) for line in inactive_lines(spec))
+        # cargo-mutants matches --exclude-re against the `--list` name `PATH:LINE:COL: ...`.
+        argv += ["--exclude-re", f"^{re.escape(path)}:({lines}):"]
+    return argv
+
+
+def inactive_lines(spec):
+    """Every excluded line of a scope, in order."""
+    return sorted(line for item in spec.get("inactive_items", ()) for line in item["excludes"])
+
+
+def item_digest(source, lines):
+    """SHA-256 of the exact bytes of 1-based lines `first..=last`, each with its LF."""
+    first, last = lines
+    rows = source.split(b"\n")
+    if not 1 <= first <= last < len(rows):
+        raise ValueError(f"Lines {first}-{last} are outside the file")
+    return hashlib.sha256(b"".join(row + b"\n" for row in rows[first - 1:last])).hexdigest()
+
+
+def check_item(source, item):
+    """One pinned item: its bytes are the reviewed bytes and its shape gates its excluded lines.
+
+    The digest is authoritative. The shape check keeps a re-pin honest: the
+    item starts with one reviewed inactive gate, its braces open on the next
+    line and close only on its last line, every excluded line lies strictly
+    inside, and no quote or comment delimiter sits between the gate and an
+    excluded line. Context outside the pinned bytes (e.g. an enclosing macro or
+    module attribute) is not covered; see the README limit note.
+    """
+    first, last = item["lines"]
+    if item_digest(source, item["lines"]) != item["sha256"]:
+        raise ValueError(f"Lines {first}-{last} differ from their reviewed bytes")
+    rows = source.split(b"\n")[first - 1:last]
+    text = [row.decode("utf-8") for row in rows]
+    if text[0].strip() not in INACTIVE_GATES:
+        raise ValueError(f"Line {first} is not a reviewed inactive gate")
+    depth = 0
+    for offset, row in enumerate(text[1:], start=1):
+        depth += row.count("{") - row.count("}")
+        if offset == 1 and not row.rstrip().endswith("{"):
+            raise ValueError(f"Line {first + 1} does not open the gated item")
+        if depth <= 0 and offset != len(text) - 1:
+            raise ValueError(f"The gated item at line {first} closes before line {last}")
+    if depth != 0 or text[-1].strip() != "}":
+        raise ValueError(f"The gated item at line {first} does not close on line {last}")
+    for line in item["excludes"]:
+        if not first + 1 < line < last:
+            raise ValueError(f"Line {line} is not inside the gated item at lines {first}-{last}")
+        between = "".join(text[1:line - first])
+        if any(mark in between for mark in ('"', "'", "/*", "*/", "//")):
+            raise ValueError(f"A literal or comment separates line {line} from its gate")
+
+
+def check_inactive(spec, root=ROOT):
+    """Refuse a sweep unless every excluded line sits in its pinned, reviewed gated item."""
+    items = spec.get("inactive_items", ())
+    if not items:
+        return
+    (path,) = spec["files"]
+    source = (Path(root) / path).read_bytes()
+    for item in items:
+        try:
+            check_item(source, item)
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ValueError(f"{path}: {error}; re-review exclusions") from None
+
+
+def pin_report(spec, root=ROOT):
+    """Each pinned item's recorded lines, current digest and state, for a human re-pin."""
+    items = spec.get("inactive_items", ())
+    if not items:
+        return []
+    (path,) = spec["files"]
+    source = (Path(root) / path).read_bytes()
+    report = []
+    for item in items:
+        first, last = item["lines"]
+        digest = item_digest(source, item["lines"])
+        try:
+            check_item(source, item)
+            state = "pinned"
+        except (ValueError, UnicodeDecodeError) as error:
+            state = f"REFUSED: {error}"
+        report.append(f"{path}:{first}-{last} excludes {item['excludes']} sha256 {digest} {state}")
+    return report
+
+
+def matrix(scope, root=ROOT):
+    """Workflow matrices: one job per shard of each selected scope, and one summary per scope."""
+    scopes = sorted(SCOPES) if scope == "all" else [scope]
+    for name in scopes:
+        check_inactive(scope_spec(name), root)
+    return {
+        "shards": {"include": [{"scope": name, "shard": index, "shards": SCOPES[name]["shards"]}
+                               for name in scopes for index in range(SCOPES[name]["shards"])]},
+        "scopes": {"include": [{"scope": name, "shards": SCOPES[name]["shards"]} for name in scopes]},
+    }
+
+
 def mutants_argv(scope, output, *, jobs=1, shard=None):
     """The cargo-mutants command for a scope; the same argv runs locally and in CI."""
     spec = scope_spec(scope)
     if type(jobs) is not int or not 1 <= jobs <= 8:
         raise ValueError("cargo-mutants jobs must be 1 to 8")
     argv = ["cargo", "mutants", "--no-shuffle", "-j", str(jobs), "--test-package", spec["package"]]
-    for path in spec["files"]:
-        argv += ["--file", path]
+    argv += scope_filters(spec)
     if shard is not None:
         match = SHARD.fullmatch(shard)
         if not match or int(match[1]) >= int(match[2]) or int(match[2]) > MAX_SHARDS:
@@ -75,10 +217,8 @@ def mutants_argv(scope, output, *, jobs=1, shard=None):
 def list_argv(scope):
     """List every mutant of a scope, unsharded, so a summary can prove full coverage."""
     spec = scope_spec(scope)
-    argv = ["cargo", "mutants", "--list", "--json", "--no-shuffle", "--test-package", spec["package"]]
-    for path in spec["files"]:
-        argv += ["--file", path]
-    return argv
+    return ["cargo", "mutants", "--list", "--json", "--no-shuffle", "--test-package", spec["package"],
+            *scope_filters(spec)]
 
 
 def canonical_command(scope):
@@ -322,6 +462,7 @@ def read_summary(document):
 
 
 def run(scope, output, jobs, shard):
+    check_inactive(scope_spec(scope))
     version = subprocess.run(["cargo", "mutants", "--version"], cwd=ROOT, capture_output=True,
                              check=True, timeout=60).stdout.decode().split()
     if version[-1:] != [CARGO_MUTANTS_VERSION]:
@@ -356,7 +497,19 @@ def main():
                        help=f"a shard's {MUTANT_LIST}; repeat for every shard")
     merge.add_argument("--shard", required=True, action="append", nargs=2, metavar=("K/N", "OUTCOMES"),
                        help="a shard label and its outcomes.json; repeat for every shard (0/1 if unsharded)")
+    plan = commands.add_parser("matrix", help="print the workflow matrices as GitHub output lines")
+    plan.add_argument("--scope", required=True, choices=["all", *sorted(SCOPES)])
+    pins = commands.add_parser("pins", help="print each pinned exclusion item's current digest for re-review")
+    pins.add_argument("--scope", required=True, choices=sorted(SCOPES))
     args = parser.parse_args()
+    if args.action == "pins":
+        for line in pin_report(scope_spec(args.scope)):
+            print(line)
+        return 0
+    if args.action == "matrix":
+        for name, value in matrix(args.scope).items():
+            print(f"{name}={json.dumps(value, separators=(',', ':'))}")
+        return 0
     if args.action == "run":
         return run(args.scope, args.output, args.jobs, args.shard)
     shards = [(label, bounded_json(path, MAX_OUTCOMES_BYTES)) for label, path in args.shard]
