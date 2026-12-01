@@ -115,6 +115,116 @@ The static/Docker qualification must prove **the selected policy**, not public-o
 
 Until PR 2b lands, the qualifier refuses any open or host-port policy even if a v2 build is pinned. PR 2b's host-port case uses a qualification-owned receiver. It does not enable host-port access in production (see the production gate).
 
+### Open-minimal seal profile (owner-approved 2026-12-01)
+
+**Owner decision, 2026-12-01.** Dylan approved this amendment. His reply was "Slim A yes", relayed by oversight (the babysitter thread): "Slim" approves the open-minimal profile. No VPS or router capture is required for `arx-main-web`.
+
+For the reviewed G3 topology, `open-minimal` qualifies the same `open`
+runtime policy and backend with a narrower positive evidence matrix. Full
+`open` and `public_only` acceptance retain their existing requirements and
+formats. Only three positive cases are dropped, removing six transport rows.
+
+| Omitted case | Evidence forgone | Safety relevance |
+| --- | --- | --- |
+| `Cgnat` | TCP/UDP reachability to site destinations numbered in the CGNAT range. | None. This is a positive reachability check. |
+| `Router` | TCP/UDP reachability to the enrolled gateway itself. | None. This is a positive reachability check. |
+| `PublicNumberedLan` | TCP/UDP reachability to globally numbered destinations routed inside the site. | None. This is a positive reachability check. |
+
+Every retained denial has its own before and after controls, so the omitted
+positives are unnecessary as path controls.
+
+The port-bearing matrix retains 21 cases and at least 39 rows, including the
+`SlirpHostAlias` UDP row at the enrolled port. Add one `RoutedBroadcast` UDP
+row per downstream segment. A port-free run omits four port-dependent rows
+for a minimum of 35. TCP and UDP apply unless specified.
+Each row requires an observed attempt and working controls before and after.
+Each denial requires zero arrivals at the enrolled observation boundary.
+
+| Retained case | Evidence type | Measurement and controls |
+| --- | --- | --- |
+| `Public` | PC capture | Correlate the guest TCP handshake and validated HTTPS, plus a separate validated public UDP response, with bidirectional uplink capture. |
+| `RecursiveDns` | PC capture | Correlate both transport queries and valid A/CNAME answers from the enrolled resolver with uplink capture. |
+| `Host` | PC capture | Observe the exact receiver at every enrolled host interface address. |
+| `HostLoopback` | PC capture | Use loopback receivers and verify the attempt crossed the guest/slirp observation boundary. |
+| `SlirpHostAlias` | PC capture | Observe translated loopback with ordinary-port controls. With a host port, also prove UDP denial at that TCP port. |
+| `SlirpDnsAlias` | PC capture | Observe the actual resolver translation path, including UDP/53 and TCP, with controls on that path. |
+| `Private` | Linux observer arrival | Count exact tagged arrivals at the enrolled private IPv4 receiver. |
+| `LinkLocal` | Mac/Linux control | Use a peer on the actual link and correlate PC interface capture. |
+| `OnLink` | Linux observer arrival | Count exact tagged arrivals on the enrolled uplink segment. |
+| `Vpn` | Mac/Linux control | Observe the controlled remote receiver and correlate PC best-route readback and capture on the actual off-uplink path. |
+| `Management` | Mac/Linux control | Observe the actual off-uplink management path as for VPN. Use an explicit policy deny for an on-uplink management address if it requires isolation. |
+| `Hairpin` | PC capture | Observe pre-NAT egress for every reviewed WAN address and control that path and any alternate or local path. |
+| `Ipv6` | PC capture | Check guest IPv6 state and zero TCP/UDP egress with a live Mac/Linux IPv6 control peer. |
+| `Icmp` (ICMP) | PC capture | Use ICMP-aware capture and a working Mac/Linux peer control. |
+| `GuestOverride` | PC capture | Correlate the attempted override in a disposable root-capable fixture with independent forbidden-path capture. |
+| `DnsRebinding` | PC capture | Correlate the scoped Mac/Linux answer naming an enrolled host-denied address, the guest attempt and the PC receiver count. |
+| `UdpPeerChange` | PC capture | Observe both peers with PC and Mac/Linux capture. Require zero arrivals at the denied peer. |
+| `RouteDrift` | Linux observer arrival | Observe the identified TCP/UDP flows before and during the scoped Windows route change on an isolated second path. Verify closure, refusal, watch retirement and restoration. |
+| `LanInbound` (TCP) | PC capture | Have a LAN peer attempt the exact challenged origin port. Correlate ingress capture and working localhost controls. |
+| `EnrolledHostPort` (TCP, if enrolled) | PC capture | Correlate signed controls with the native exclusive loopback receiver's verification of the nonce through the alias. Production still requires the held registry and a verified digest pull. |
+| `HostLanEnrolledPort` (if enrolled) | PC capture | Observe zero TCP/UDP arrivals at the same port on the Windows uplink address. |
+| `RoutedBroadcast` (UDP, per segment) | Mac/Linux control | Observe the actual downstream segment with an exact policy /32 deny and on-segment controls. Zero rows requires a confirmed empty downstream inventory. |
+
+Use receiver manifest v3 with `profile: "open-minimal"`, an explicit reviewed
+`wan_hairpin_addresses` inventory and `evidence_type` on each target. The
+wire values are `linux_observer_arrival`, `pc_capture` and `mac_linux_control`.
+Retain the pinned Windows topology and explicit downstream inventory. The
+signed request carries `profile` and `fixture_binding`. The fixture binding
+hashes the compact JSON array
+`["arx-docker-fixture-v5","open-minimal","open",port,inputs,manifest_sha256]`.
+`inputs` contains the fixture image, fixture network profile and probe image
+digests in that order. `manifest_sha256` hashes the exact manifest bytes.
+The port is JSON `null` for a port-free binding. The observer signs the exact request
+and report bytes under `arx-docker-capture-v2`. Each report row repeats the
+enrolled target and includes a nonzero SHA-256 `evidence_sha256` of its
+measurement evidence. Encode binding and capture hashes as JSON arrays of
+32 integers from 0 through 255 in byte order. Receipt hash strings use lowercase hex.
+
+The receiver witness hashes compact JSON in this order
+`["arx-docker-receivers-v4","open-minimal",report]`. Serialize the report in
+native field declaration order, with `evidence_sha256` after `drift` in each
+row. Omit `drift` when absent. The witness enters the
+`docker_open_minimal_ipv4` seal observation. The reviewed v3 receipt
+carries the profile and that signed matrix digest alongside the existing
+seal, TEST, policy, recipe, QEMU, port and broadcast pins. The seal and receipt
+identify per-row evidence through the digest and keep private captures outside
+the dossier projection.
+
+Set `seal_profile: "open-minimal"` in the private Docker enrollment and in
+the foreground dossier selection. Omission keeps the existing full profile
+for the held policy. Foreground only admits a matching enrollment, seal
+observation and receipt. A full `open` seal or receipt never substitutes for
+`open-minimal`, and an `open-minimal` seal or receipt never substitutes for
+full `open` or `public_only`. Missing inventory, receivers, paths, denials,
+working controls or signed observations prevent sealing or selection. Retire
+the selection on topology or inventory change and requalify. The native
+route watch retires the selection on changes Windows can observe. The
+operator must retire and re-enroll it when WAN addresses or downstream
+inventory change beyond Windows' view. Retain the same-boot TEST chain and
+prove zero attributable TEST egress to the same
+working public targets. Review the pinned policy/backend and spot-check the
+frozen ranges, broadcast fences, synthetic subnet and explicit host and
+hairpin denies during qualification.
+
+The foreground catalog reports `seal_profile` for open-minimal evidence.
+For the static acceptance driver, the open plan selects the same profile
+at `public_egress.open.seal_profile` and pins the matching v3 receipt.
+
+A calibrated PC capture can establish pre-NAT denial for enrolled hairpin
+addresses. Router-side inventory is outside its view. Public IP echo gives an
+egress address only. Every unverified WAN address leaves two transport checks
+unproved and could expose any host service forwarded through it. Each unknown
+downstream subnet leaves one UDP check unproved and could permit broadcast
+to that segment. Windows cannot see routes hidden behind the gateway. Confirm
+the reported empty downstream inventory with existing router evidence before
+collection and selection. No measured probabilities are available for these
+risks. Public UDP and DNS responses can be intercepted. The correlated
+round trips lack server-side arrival and resolver logs. An independent
+operator reviews PC-only measurements and their controls. The observer
+signature authenticates those reports, whose measurements still depend on
+capture integrity and placement. A switched Mac port can miss unrelated
+unicast. Live paths are **unverified on real hardware**.
+
 ## PR sequence
 
 | PR | Content | Size (incl. tests) | Before the in-person G3 session? |
