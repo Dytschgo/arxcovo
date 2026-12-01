@@ -1206,47 +1206,28 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         }
     });
 
-    assert!(
-        Detached
-            .plan(&recipe[Endpoint as usize], None, None)
-            .is_err()
-    );
-    assert!(
-        Endpoint
-            .plan(&recipe[Detached as usize], None, None)
-            .is_err()
-    );
-    assert!(
-        PublicFixture
-            .plan(&recipe[Install as usize], Some(&medium), None)
-            .is_err()
-    );
-    assert!(Install.plan(&recipe[Install as usize], None, None).is_err());
-    assert!(
-        Detached
-            .plan(&recipe[Detached as usize], Some(&medium), None)
-            .is_err()
-    );
-    // Only the public fixture phase may carry the fixture trace profile.
+    // Plans need their own phase's recipe and medium, and only the public
+    // fixture phase may carry the fixture trace profile.
     let fixture = Some((
         crate::vm::public_egress::EgressMode::Open,
         SealProfile::OpenMinimal,
     ));
-    assert!(
-        Detached
-            .plan(&recipe[Detached as usize], None, fixture)
-            .is_err()
-    );
-    assert!(
-        Endpoint
-            .plan(&recipe[Endpoint as usize], None, fixture)
-            .is_err()
-    );
-    assert!(
-        Install
-            .plan(&recipe[Install as usize], Some(&medium), fixture)
-            .is_err()
-    );
+    for (phase, on, dependency, profile) in [
+        (Detached, Endpoint, None, None),
+        (Endpoint, Detached, None, None),
+        (PublicFixture, Install, Some(&medium), None),
+        (Install, Install, None, None),
+        (Detached, Detached, Some(&medium), None),
+        (Detached, Detached, None, fixture),
+        (Endpoint, Endpoint, None, fixture),
+        (Install, Install, Some(&medium), fixture),
+    ] {
+        assert!(
+            phase
+                .plan(&recipe[on as usize], dependency, profile)
+                .is_err()
+        );
+    }
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

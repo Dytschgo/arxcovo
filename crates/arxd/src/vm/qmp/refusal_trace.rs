@@ -24,7 +24,7 @@ const DIGEST_BYTES: usize = 32;
 const UNBOUND: u32 = u32::MAX;
 /// The backend's fixed cap on drift rows in one armed group.
 pub(in crate::vm) const MAX_DRIFT_HOLDS: usize = 16;
-const MAX_DRIFT_TTL: Duration = Duration::from_secs(600);
+const MAX_DRIFT_TTL: Duration = Duration::from_mins(10);
 /// The guest's own 10.0.2.0/24 user network.
 const GUEST_NETWORK: [u8; 3] = [10, 0, 2];
 
@@ -104,20 +104,21 @@ impl RefusalTrace {
                 TCP_GATE | UDP_GATE => true,
                 _ => !bound,
             };
+            // IPv6 is refused only at ingress; every other site is IPv4.
+            let shape = match record[1] {
+                4 => matches!(
+                    (site, record[2]),
+                    (1 | 6, _) | (TCP_GATE, 6) | (UDP_GATE, 17) | (3 | HELD | HELD_DROP, 6 | 17)
+                ),
+                6 => site == 4,
+                _ => false,
+            };
             if be32(record, 4) as usize != index + 1
                 || at == 0
                 || at < previous
                 || !binding_ok
                 || (bound && schedule.is_none())
-                || !matches!(
-                    (site, record[1], record[2]),
-                    (1 | 6, 4, _)
-                        | (TCP_GATE, 4, 6)
-                        | (3, 4, 6 | 17)
-                        | (4, 6, _)
-                        | (UDP_GATE, 4, 17)
-                        | (HELD | HELD_DROP, 4, 6 | 17)
-                )
+                || !shape
             {
                 return Err(ChannelError::Invalid);
             }
@@ -152,7 +153,10 @@ fn timestamp(record: &[u8]) -> u64 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "the fixture channel PR dispatches the drift group")
+    allow(
+        dead_code,
+        reason = "the fixture channel PR dispatches the drift group"
+    )
 )]
 pub(in crate::vm) enum DriftRetry {
     /// A TCP connection retry: a SYN from this guest source port.
@@ -200,7 +204,7 @@ impl DriftArm {
         let valid = (1..=MAX_DRIFT_HOLDS).contains(&holds.len())
             && ttl_ms >= 1
             && ttl <= MAX_DRIFT_TTL
-            && ttl.subsec_nanos() % 1_000_000 == 0
+            && ttl.subsec_nanos().is_multiple_of(1_000_000)
             && holds.windows(2).all(|pair| pair[0].row < pair[1].row)
             && holds.iter().enumerate().all(|(index, hold)| {
                 hold.row != UNBOUND

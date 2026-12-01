@@ -42,7 +42,7 @@ fn requires_complete_ordered_bounded_refusals_inside_the_window() {
     assert!(RefusalTrace::decode(wire(&[udp], "")).is_err());
     assert!(RefusalTrace::decode(wire(&[tcp, tcp], "")).is_err());
     assert!(RefusalTrace::decode(wire(&[tcp, record(1, 17, 2, 9, None)], "")).is_err());
-    assert!(RefusalTrace::decode(wire(&[tcp; MAX_RECORDS + 1], "")).is_err());
+    assert!(RefusalTrace::decode(wire(&vec![tcp; MAX_RECORDS + 1], "")).is_err());
     let legacy = json!({"version": 1, "records": hex::encode(tcp), "schedule": ""});
     assert!(RefusalTrace::decode(legacy).is_err());
     let short = json!({"version": 2, "records": hex::encode(&tcp[..84]), "schedule": ""});
@@ -117,7 +117,7 @@ fn holds() -> Vec<DriftHold> {
 
 #[test]
 fn drift_arm_carries_only_typed_rows_from_the_enrollment() {
-    let minute = Duration::from_secs(60);
+    let minute = Duration::from_mins(1);
     let arm = DriftArm::new([0xd1; 32], &holds(), minute).unwrap();
     assert_eq!(
         arm.arguments(),
@@ -153,7 +153,7 @@ fn drift_arm_carries_only_typed_rows_from_the_enrollment() {
     assert!(refused(&keep, Duration::ZERO));
     assert!(refused(&keep, Duration::from_micros(1500)));
     assert!(refused(&keep, Duration::from_secs(601)));
-    assert!(!refused(&keep, Duration::from_secs(600)));
+    assert!(!refused(&keep, Duration::from_mins(10)));
     assert!(refused(&|rows| rows.swap(0, 1), minute));
     assert!(refused(&|rows| rows[1].row = 3, minute));
     assert!(refused(&|rows| rows[1].row = UNBOUND, minute));
@@ -182,7 +182,8 @@ fn drift_arm_carries_only_typed_rows_from_the_enrollment() {
         minute
     ));
     let many = |rows: &mut Vec<DriftHold>| {
-        *rows = (0..=MAX_DRIFT_HOLDS as u16)
+        let count = u16::try_from(MAX_DRIFT_HOLDS).unwrap();
+        *rows = (0..=count)
             .map(|index| DriftHold {
                 row: index.into(),
                 flow: index.into(),
@@ -237,7 +238,7 @@ async fn drift_arm_sends_the_validated_rows_and_checks_the_reply() {
         b"{\"return\":{\"held\":1},\"id\":4}\r\n",
     ]
     .concat();
-    let arm = DriftArm::new([0xd1; 32], &holds(), Duration::from_secs(60)).unwrap();
+    let arm = DriftArm::new([0xd1; 32], &holds(), Duration::from_mins(1)).unwrap();
     let mut writes = Vec::new();
     let cancel = Shutdown::default();
     let mut qmp = Qmp::handshake(replies.as_slice(), &mut writes, &cancel)
