@@ -63,7 +63,7 @@ SCOPES = {
     "vm-paths": {
         "package": "arxd",
         "files": ["crates/arxd/src/vm/paths.rs"],
-        "tests": ["vm_runtime"],
+        "tests": ["vm_paths", "vm_runtime"],
         "covers": "VM path fence and artifact custody: drive-local path spelling, "
                   "reserved device names, root containment and overlap, artifact "
                   "role binding and writability, and size-and-SHA-256 pins",
