@@ -10,7 +10,11 @@ import unittest
 from unittest.mock import patch
 
 from collect_flakes import (
+    A10_PREFLIGHT_ENDPOINT,
     DISPOSITION_SCHEMA,
+    JOURNEY_LEDGER,
+    JOURNEY_LEDGER_STATE,
+    JOURNEY_STOP,
     LEGACY_SCHEMA,
     N,
     SCHEMA,
@@ -18,6 +22,10 @@ from collect_flakes import (
     PROBE_NAMES,
     PROBES,
     UNMEASURED_REASON,
+    WINDOWS_OS,
+    WINDOWS_PROBE_NAMES,
+    WINDOWS_PROBES,
+    WINDOWS_SCHEMA,
     flake_count_metric,
     is_flaky,
     is_launcher_refusal,
@@ -26,6 +34,7 @@ from collect_flakes import (
     parse_sweep,
     reduce_rows,
     run_sweep,
+    run_windows_sweep,
     signature_for,
 )
 from ratchet import ROOT
@@ -43,6 +52,40 @@ C13_CLEAN = "C13 teardown fixture=removed roles_removed=8 roles_retained=0 roles
 A10_CLEAN = 'A10 {"event":"result","mode":"build","cleanup":"confirmed"}'
 A10_DRAIN = "A10 first phase=preflight-drain category=broker-drain"
 C16_CLEAN = 'C16 receipt {"mode":"live","cleanup":"confirmed","first":null}'
+A10_ENDPOINT_LOG = "\n".join((
+    'A10 {"category":"endpoint","event":"first","path":"/private/path","phase":"preflight-setup"}',
+    'A10 {"cleanup":"confirmed","event":"result","first":"endpoint","mode":"build"}',
+    "TOKEN=secret",
+))
+A10_BUILD_ENDPOINT_LOG = "\n".join((
+    'A10 {"category":"endpoint","event":"first","phase":"build-setup"}',
+    'A10 {"cleanup":"confirmed","event":"result","first":"endpoint","mode":"build"}',
+))
+LEDGER_LOG = "\n".join((
+    "test mcp::vm::selected_test::journey::closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger ... FAILED",
+    "thread 'tokio-runtime-worker' panicked at crates/arxd/src/mcp/vm/selected_test/journey.rs:202:21:",
+    'assertion `left == right` failed: {"state":"interrupted","cleanup":"cleanup_unconfirmed","path":"D:/secret/TOKEN=nope"}',
+    '  left: "interrupted"',
+    ' right: "succeeded"',
+))
+STOP_LOG = "\n".join((
+    "test mcp::vm::selected_test::journey::closed_admission_withdraws_witness_and_settles_exact_owner_stop ... FAILED",
+    "thread 'tokio-runtime-worker' panicked at crates/arxd/src/mcp/vm/selected_test/journey.rs:855:6:",
+    "closed-admission stop did not settle: Elapsed",
+    "TOKEN=secret",
+))
+LEDGER_OTHER_FAILURE = "\n".join((
+    "thread 'tokio-runtime-worker' panicked at crates/arxd/src/mcp/vm/selected_test/journey.rs:202:21:",
+    'assertion `left == right` failed: {"state":"interrupted","reason":"different_failure"}',
+    '  left: "interrupted"',
+    ' right: "succeeded"',
+    "unrelated teardown: cleanup_unconfirmed",
+))
+STOP_OTHER_MESSAGE = "\n".join((
+    "diagnostic: retry deadline has elapsed",
+    "thread 'tokio-runtime-worker' panicked at crates/arxd/src/mcp/vm/selected_test/journey.rs:855:6:",
+    "closed admission ended for another reason",
+))
 
 
 def pattern(signature):
@@ -71,6 +114,36 @@ def rows_for(outcomes):
 
 def sweep(outcomes):
     return reduce_rows(rows_for(outcomes), head=HEAD, run_id=RUN_ID)
+
+
+def windows_rows(outcomes):
+    rows = []
+    sequences = {name: outcomes.get(name, pattern(None)) for name in WINDOWS_PROBE_NAMES}
+    for iteration in range(1, N + 1):
+        for name in WINDOWS_PROBE_NAMES:
+            signature = sequences[name][iteration - 1]
+            rows.append({
+                "name": name,
+                "iteration": iteration,
+                "exit": 0 if signature is None else 101,
+                "signature": signature,
+                "refusal": is_launcher_refusal(signature),
+            })
+    return rows
+
+
+def windows_sweep(outcomes):
+    return reduce_rows(
+        windows_rows(outcomes), head=HEAD, run_id=RUN_ID, probes=WINDOWS_PROBE_NAMES,
+        schema=WINDOWS_SCHEMA, os_name=WINDOWS_OS,
+    )
+
+
+def journey_binary(root):
+    binary = root / "debug" / "deps" / ("arxd-" + ("ab" * 8) + ".exe")
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"")
+    return binary
 
 
 class FlakeComputationTests(unittest.TestCase):
@@ -337,6 +410,60 @@ class SignatureTests(unittest.TestCase):
                 if refused:
                     self.assertEqual(signature_for(name, 124, output), "timeout")
 
+    def test_preflight_endpoint_is_its_own_key_and_build_setup_is_not(self):
+        record = iteration_record(PROBE_NAMES[1], 1, 1, A10_ENDPOINT_LOG)
+        self.assertEqual(record["signature"], A10_PREFLIGHT_ENDPOINT)
+        self.assertFalse(record["refusal"])
+        stored = json.dumps(record)
+        self.assertNotIn("/private/path", stored)
+        self.assertNotIn("secret", stored)
+        build = signature_for(PROBE_NAMES[1], 1, A10_BUILD_ENDPOINT_LOG)
+        self.assertEqual(build, "A10 first phase=build-setup category=endpoint")
+        self.assertNotEqual(build, A10_PREFLIGHT_ENDPOINT)
+        result_only = 'A10 {"cleanup":"confirmed","event":"result","first":"endpoint","mode":"build"}'
+        self.assertEqual(signature_for(PROBE_NAMES[1], 1, result_only), "exit=1")
+        other = 'A10 {"category":"broker-ready-timeout","event":"first","phase":"preflight-setup"}'
+        self.assertEqual(
+            signature_for(PROBE_NAMES[1], 1, other),
+            "A10 first phase=preflight-setup category=broker-ready-timeout",
+        )
+
+    def test_journey_logs_keep_the_known_keys_and_drop_the_panic_row(self):
+        ledger = iteration_record(WINDOWS_PROBE_NAMES[0], 1, 101, LEDGER_LOG)
+        self.assertEqual(ledger["signature"], JOURNEY_LEDGER)
+        self.assertFalse(ledger["refusal"])
+        stored = json.dumps(ledger)
+        self.assertNotIn("secret", stored)
+        self.assertNotIn("TOKEN", stored)
+        self.assertNotIn("D:/secret", stored)
+        without_cleanup = LEDGER_LOG.replace("cleanup_unconfirmed", "cleanup_confirmed")
+        self.assertEqual(signature_for(WINDOWS_PROBE_NAMES[0], 101, without_cleanup), JOURNEY_LEDGER_STATE)
+        debug_form = LEDGER_LOG.replace('left: "interrupted"', 'left: String("interrupted")').replace(
+            'right: "succeeded"', 'right: String("succeeded")')
+        self.assertEqual(signature_for(WINDOWS_PROBE_NAMES[0], 101, debug_form), JOURNEY_LEDGER)
+        stop = iteration_record(WINDOWS_PROBE_NAMES[1], 2, 101, STOP_LOG)
+        self.assertEqual(stop["signature"], JOURNEY_STOP)
+        self.assertNotIn("secret", json.dumps(stop))
+        self.assertEqual(signature_for(WINDOWS_PROBE_NAMES[1], 101, "TOKEN=secret\n"), "exit=101")
+        self.assertIsNone(signature_for(WINDOWS_PROBE_NAMES[0], 0, LEDGER_LOG))
+
+    def test_journey_evidence_stays_inside_the_panic_message(self):
+        ledger, stop = WINDOWS_PROBE_NAMES
+        self.assertEqual(signature_for(ledger, 101, LEDGER_OTHER_FAILURE), JOURNEY_LEDGER_STATE)
+        self.assertNotIn("cleanup-unconfirmed", signature_for(ledger, 101, LEDGER_OTHER_FAILURE))
+        self.assertEqual(signature_for(ledger, 101, LEDGER_LOG + "\nunrelated teardown: cleanup_confirmed"), JOURNEY_LEDGER)
+        self.assertEqual(signature_for(stop, 101, STOP_OTHER_MESSAGE), "exit=101")
+        self.assertEqual(
+            signature_for(stop, 101, "diagnostic: retry deadline has elapsed\n" + STOP_LOG),
+            JOURNEY_STOP,
+        )
+        later_elapsed = "\n".join((
+            "thread 'tokio-runtime-worker' panicked at crates/arxd/src/mcp/vm/selected_test/journey.rs:855:6:",
+            "closed admission ended for another reason",
+            "diagnostic: retry deadline has elapsed",
+        ))
+        self.assertEqual(signature_for(stop, 101, later_elapsed), "exit=101")
+
     def test_container_logs_reject_malformed_or_free_form_diagnostics(self):
         for name, output in (
             (PROBE_NAMES[1], 'A10 {"event":"first","phase":"launcher","category":"/private/path"}'),
@@ -377,6 +504,77 @@ class SignatureTests(unittest.TestCase):
         self.assertTrue(record["refusal"])
         self.assertEqual(record["signature"], REFUSAL)
         self.assertNotIn("secret", json.dumps(record))
+
+
+class WindowsSweepTests(unittest.TestCase):
+    def test_fail_then_pass_counts_each_journey_key(self):
+        artifact = windows_sweep({
+            WINDOWS_PROBE_NAMES[0]: fail_then_pass(JOURNEY_LEDGER),
+            WINDOWS_PROBE_NAMES[1]: fail_then_pass(JOURNEY_STOP),
+        })
+        self.assertEqual(artifact["schema"], WINDOWS_SCHEMA)
+        self.assertEqual(artifact["os"], WINDOWS_OS)
+        self.assertEqual(artifact["fail_once_pass_once"], 2)
+        self.assertEqual(parse_sweep(artifact), artifact)
+        metric = flake_count_metric(artifact)
+        self.assertEqual(metric["value"], 2)
+        self.assertEqual(metric["details"]["os"], WINDOWS_OS)
+        self.assertEqual(
+            [case["signatures"] for case in metric["details"]["cases"]],
+            [[JOURNEY_LEDGER], [JOURNEY_STOP]],
+        )
+        ubuntu = sweep({})
+        self.assertEqual(ubuntu["os"], "ubuntu-24.04")
+        self.assertEqual(len(ubuntu["cases"]), 3)
+
+    def test_finished_failure_keeps_sampling_and_a_hang_stops_that_test(self):
+        ledger, stop = WINDOWS_PROBE_NAMES
+        calls = []
+
+        def launch(argv, seconds):
+            calls.append((argv[1], seconds))
+            if argv[1].endswith("exact_owner_stop"):
+                return 124, STOP_LOG.encode()
+            if sum(name.endswith("two_golden_ledger") for name, _ in calls) == 1:
+                return 101, LEDGER_LOG.encode()
+            return 0, b"test result: ok. 1 passed"
+
+        with tempfile.TemporaryDirectory() as scratch, redirect_stderr(StringIO()), \
+                patch("collect_flakes.run_bounded", side_effect=launch):
+            artifact = run_windows_sweep(head=HEAD, run_id=RUN_ID, binary=journey_binary(Path(scratch)))
+        self.assertEqual([seconds for _, seconds in calls], [60, 45] + [60] * (N - 1))
+        cases = {case["name"]: case for case in artifact["cases"]}
+        self.assertEqual(cases[ledger]["fail"], 1)
+        self.assertEqual(cases[ledger]["pass"], N - 1)
+        self.assertEqual(cases[ledger]["signatures"], [JOURNEY_LEDGER])
+        self.assertEqual(cases[stop]["contaminated"], 1)
+        self.assertEqual(cases[stop]["unmeasured"], N - 1)
+        self.assertEqual(cases[stop]["iterations"][0]["signature"], JOURNEY_STOP)
+        self.assertEqual(artifact["fail_once_pass_once"], 1)
+        self.assertNotIn("secret", json.dumps(artifact))
+
+    def test_sweep_refuses_a_binary_outside_debug_deps(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / ("arxd-" + ("ab" * 8) + ".exe")
+            binary.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "test binary"):
+                run_windows_sweep(head=HEAD, run_id=RUN_ID, binary=binary)
+
+    def test_cli_writes_the_windows_artifact(self):
+        with tempfile.TemporaryDirectory() as scratch, \
+                patch("collect_flakes.run_bounded", return_value=(0, b"test result: ok")):
+            root = Path(scratch)
+            output = root / "flake-sweep-windows.json"
+            with redirect_stderr(StringIO()), patch.dict(os.environ, {"GITHUB_SHA": HEAD, "GITHUB_RUN_ID": RUN_ID}):
+                status = main([
+                    "sweep-windows", "--binary", os.fspath(journey_binary(root)),
+                    "--output", os.fspath(output),
+                ])
+            self.assertEqual(status, 0)
+            document = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(document["schema"], WINDOWS_SCHEMA)
+        self.assertEqual(document["fail_once_pass_once"], 0)
+        self.assertEqual([case["pass"] for case in document["cases"]], [N, N])
 
 
 class WorkflowCommandTests(unittest.TestCase):
@@ -544,7 +742,29 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(N, 20)
         self.assertEqual(len(PROBES), 3)
         self.assertIn(SWEEP_COMMAND, text)
+        self.assertIn("runs-on: windows-latest", text)
+        self.assertIn("timeout-minutes: 30", text)
+        self.assertIn("actions: read", text)
+        self.assertNotIn("actions: write", text)
+        self.assertIn("libsqlite3-sys-*", text)
+        self.assertIn("\n  sweep-windows:\n", text)
+        self.assertIn(
+            'python -B tools/ratchet/collect_flakes.py sweep-windows --binary "$env:ARX_JOURNEY_TEST"',
+            text,
+        )
+        self.assertIn("cargo test --locked -p arxd --lib --no-run --message-format=json > $messages", text)
+        self.assertIn("flake-sweep-windows.json", text)
+        self.assertEqual(len(WINDOWS_PROBES), 2)
+        self.assertEqual([seconds for _, _, seconds in WINDOWS_PROBES], [60, 45])
+        self.assertEqual(
+            [selector.rsplit("::", 1)[-1] for _, selector, _ in WINDOWS_PROBES],
+            [
+                "closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger",
+                "closed_admission_withdraws_witness_and_settles_exact_owner_stop",
+            ],
+        )
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("sweep-windows", ci)
         for _, argv, _ in PROBES:
             if argv[0] == "env":
                 self.assertIn("ARX_EXEC_QUALIFICATION_MODE: build", ci)
