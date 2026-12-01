@@ -187,6 +187,39 @@ The current static acceptance driver requires a port-free policy. See
 [foreground dossier selection](static-vm-acceptance.md#select-the-qualified-egress-mode)
 for the independent per-mode selections.
 
+### Open-minimal qualification
+
+Use this profile only after owner approval of the
+[ADR 0087 amendment](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-seal-profile-owner-approved-2026-12-01)
+and a complete observer rehearsal. Use the same `mode=open` policy, topology
+measurement, TEST selection, Docker qualifier and host-port procedure.
+Confirm the private WAN address and downstream LAN inventories from router
+evidence. Keep exact policy denies and both transport witnesses for each WAN
+address, plus a UDP denial witness on every downstream segment.
+
+Set `seal_profile: "open-minimal"` in the Docker enrollment. Pin the v3
+receiver inventory with `profile: "open-minimal"` and explicit
+`wan_hairpin_addresses`. Use the ADR's retained cases and evidence types.
+Omit the `Cgnat`, `Router` and `PublicNumberedLan` positives. With an enrolled
+host port, include the extra `SlirpHostAlias` UDP denial at that port along
+with the ordinary-port controls. Bind the row's evidence digest to the
+actual measurement and correlate guest, observer and capture windows.
+Require the independent observer's signed request and report, an
+independent review of PC-only measurements and zero forbidden arrivals
+with working controls. Rehearse the restricted TEST comparison against the
+same public services. Missing evidence blocks the run.
+
+Review the `docker_open_minimal_ipv4` observation and pin the v3 receipt
+with `profile: "open-minimal"` and its `receiver_witness_sha256`. Set
+`seal_profile: "open-minimal"` on the foreground dossier selection. Keep
+the matching enrollment and receipt with the seal. When using the static
+acceptance driver, set `public_egress.open.seal_profile` to `"open-minimal"`
+and check that the catalog shows the same seal profile. Retire the selection on
+topology or inventory change and repeat enrollment and qualification.
+The existing full-open and public-only procedures continue to use their
+current inventories and receipt versions. Live paths are
+**unverified on real hardware**.
+
 ### Open fixture tooling
 
 Make reviewed copies of `tools/acceptance/static_network_witness.py` on the
