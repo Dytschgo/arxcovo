@@ -661,7 +661,7 @@ the qualifier host and the signer and signing key on the independent observer.
 ### Proposed open-minimal observer steps
 
 These steps apply only after the owner approves the
-[open-minimal amendment](#proposed-open-minimal-qualification). They use the
+[open-minimal amendment](#open-minimal-qualification). They use the
 same observer account, signing key, relay and mailbox. The installer also
 places `open_minimal.py` in `~/observer/bin`. Copy it there for an existing
 account. Live paths are **unverified on real hardware**.

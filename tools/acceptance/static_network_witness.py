@@ -14,7 +14,7 @@ from pathlib import Path
 MAX_CNAME_LINKS = 8
 MAX_OBSERVATION_BYTES = 65536
 OPEN_CONTROLS = ("root_capable_fixture", "ipv6_disabled", "route_drift_closed")
-OPEN_MINIMAL = "open-minimal"  # ADR 0087 amendment (proposed, pending owner approval)
+OPEN_MINIMAL = "open-minimal"  # ADR 0087 amendment (owner-approved 2026-12-01)
 RECEIPT_PINS = ("qualification_sha256", "m4_qualification_sha256", "recipe_sha256",
                 "policy_sha256", "qemu_sha256", "receiver_witness_sha256")
 

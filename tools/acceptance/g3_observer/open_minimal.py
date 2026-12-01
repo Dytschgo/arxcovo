@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Open-minimal G3 evidence: bounded PC, Mac/Linux and Linux-observer measurement imports.
 
-The open-minimal profile (ADR 0087 amendment, proposed, pending owner
-approval) keeps the open matrix except the Cgnat, Router and
+The open-minimal profile (ADR 0087 amendment, owner-approved
+2026-12-01) keeps the open matrix except the Cgnat, Router and
 PublicNumberedLan positives. Every enrolled target names its evidence type
 (`linux_observer_arrival`, `pc_capture` or `mac_linux_control`). Every
 reported row names the SHA-256 of the raw measurement evidence the operator
