@@ -320,13 +320,8 @@ mailbox. Keep the trial's existing exception for observing the deliberate
 route lease and its checked restore and re-arm.
 
 **Drift refusal after pause.** Use Decision B's fixture-only backend evidence
-with a fixed, one-shot ingress checkpoint. Before applying the lease, the
-independent receiver logs the drift before-controls and confirms the
-established TCP and UDP flows. The guest then submits each row's real TCP
-connection retry or UDP send through the fixture NIC. For each drift row,
-the backend holds at most one matched,
-bounded attempt before its first outbound policy check or host socket
-operation. Bind it to the checked schedule, row index, original logical flow
+with a fixed, one-shot ingress checkpoint. Before applying the lease, the independent receiver logs each drift row's before-control, then confirms its established TCP and UDP flows. The guest then submits each row's real TCP
+connection retry or UDP send through its virtual NIC. For each drift row, the backend holds at most one matched, bounded attempt before its first outbound policy check or host socket operation. It drops and traces any later segment matching a held tuple without evaluating or forwarding it, and the row still counts one attempt. Bind it to the checked schedule, row index, original logical flow
 ID, enrolled target, transport and retry tag or TCP tuple. Establishment,
 closure and refusal share the row's logical flow ID. The trace distinguishes
 the established socket and the retry on the wire. The fixture checkpoint
@@ -354,8 +349,7 @@ refusal, wrong phase or trace loss fails the attempt. Discard pending
 retries on error, expiry, cancellation or drain. Never resume the guest to
 obtain a serial reply.
 
-Record the refusal time at the policy gate after route change and flow
-closure, within the refusal interval and capture window. Correlate that
+Record the refusal time at the policy gate after route change and flow closure, within the refusal interval and capture window. For a drift row, the counted attempt is that single gate evaluation; the guest's earlier emission time is recorded in the trace and lies before the route change. Correlate that
 event with native readbacks of the exact changed route before and after
 the refusal interval, QMP pause and the independent receiver's zero
 arrivals and working controls. The trace and readbacks must identify the
@@ -559,7 +553,7 @@ Sizes include tests and exclude generated artifacts.
 
 | PR | Scope and acceptance evidence | Size |
 | --- | --- | --- |
-| Backend observation | Fixture-only slirp ingress and refusal trace, bounded drift ingress checkpoint and host-side continuation, process custody, reproducible build and shared re-pin. Test TCP and UDP refusal after closure and pause with no host socket operation, lost or stale trace, cancellation, unchanged enforcement, equal qualification and production digests, and refusal of the fixture flag in other plans. Full `open` and v2 `public_only` qualify against the new pin before use. | L, ~900–1,400 lines |
+| Backend observation | Fixture-only slirp ingress and refusal trace, bounded drift ingress checkpoint and host-side continuation, process custody, reproducible build and shared re-pin. Test TCP and UDP refusal after closure and pause with no host socket operation, SYN retransmission while held, lost or stale trace, cancellation, unchanged enforcement, equal qualification and production digests, and refusal of the fixture flag in other plans. Full `open` and v2 `public_only` qualify against the new pin before use. | L, ~900–1,400 lines |
 | Fixture serial channel | Typed guest probes, checked execution schedule, readiness and completion records, attestation and route-lease readiness binding. Test the drift-first signed indices with later regular rows, tampered or reordered steps, early lease, phase isolation, script refusal and cancellation. Protocol work can begin alongside the backend. Drift integration and PR acceptance depend on the backend checkpoint and trace. | L, ~900–1,300 lines |
 | Live instruments and imports | PC capture launcher and receivers, Mac/Linux control and drift producers, composite writer, observer schedule and trace validation, native cross-check and integrated rehearsal. Test substituted or missing records, uncertain timing, refusal before closure, pause without refusal, and an unobserved literal-loopback attempt. Depends on the first two PRs. | L, ~1,000–1,450 lines |
 | Production watch (conditional) | Implement only C-B's selection watch after measurement and owner choice. Test that an eligible add or delete leaves the held selection valid while the backend still pauses, and that checked stop and a fresh start on the same Windows boot reuse the qualification and refuse off-uplink flows. Test recovery fencing, wider prefixes, protected paths, modifications, address and link drift, sampling races and legacy profiles. | M, ~400–650 lines |

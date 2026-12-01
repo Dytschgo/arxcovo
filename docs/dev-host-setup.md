@@ -820,9 +820,7 @@ hardware**.
 For proposed live open-minimal runs, wait for the qualifier's lease-ready
 record before the route-lease click. The reviewed launcher must verify its
 request, schedule, window and route plan binding. After the route change,
-keep the guest paused. Signal `observed` only after the checked flow
-closure and the backend trace of the held TCP and UDP retries being
-refused. Follow the existing restoration and signing checks.
+keep the guest paused. Signal `observed` only after the checked flow closure and the backend trace showing that the held TCP and UDP retries were refused. Follow the existing restoration and signing checks.
 
 ## Static VM public-egress build
 
