@@ -233,13 +233,22 @@ exercises the format. Live paths are **unverified on real hardware**.
    and management paths. A missing capture path needs a reviewed calibrated
    equivalent on that path. Keep the signed request, clock correlation and
    raw evidence private.
-2. Arm as usual and wait for `started.json`. The independent observer
-   releases each guest row once, after its before-control. The native
-   qualifier dispatches the corresponding typed probe to the held fixture
-   serial peer. Match the attested attempt to the exact request, row and
-   window, then run the after-control. The LAN peer initiates `LanInbound`.
-   Use the existing route lease for `RouteDrift`.
-3. For `Ipv6`, `Icmp`, `DnsRebinding`, `UdpPeerChange` and `LanInbound`,
+2. Arm as usual and wait for `started.json`. Keep the signed request indices
+   for all rows and the report. Derive the separate execution schedule in
+   the ADR. Complete every regular row, including `LanInbound` and any
+   enrolled-port or broadcast row, before the drift group. The observer
+   signs each scheduled readiness and completion with the schedule digest,
+   window, phase, step number and original index. Match guest attempts to
+   the held fixture serial peer and complete each after-control. The LAN
+   peer initiates `LanInbound`.
+3. Establish the drift flows and confirm the TCP and UDP retries are held
+   at the fixture backend's ingress checkpoint. Wait for the qualifier's
+   lease-ready record before applying the existing route lease. Check the
+   changed route, flow closure and QMP pause before the backend evaluates the
+   held retries. Use the backend's trace of refusal within the window and
+   independent zero-arrival measurements. A later guest serial reply is
+   unnecessary. Require the after-controls and checked route restoration.
+4. For `Ipv6`, `Icmp`, `DnsRebinding`, `UdpPeerChange` and `LanInbound`,
    supply the Linux peer record privately to the PC collector. The PC
    collector submits the sole import for each such row and binds all
    required PC, guest and peer measurements into the composite digest.
@@ -254,10 +263,11 @@ exercises the format. Live paths are **unverified on real hardware**.
    transport, together with zero PC loopback receiver arrivals and two
    working controls. Treat a missing attempt, trace, control or capture as
    an unmet row.
-4. Verify the private constituent records before `assemble` and `finish`.
+5. Verify the private constituent records before `assemble` and `finish`.
    Keep the reviewed signed report and v3 receipt flow. The qualifier
-   checks the native attempt and backend records against the signed row
-   digests. Use a fresh mailbox and window if collection fails.
+   checks the native attempts, backend records and schedule transcript
+   against the signed row digests. Use a fresh mailbox and window if
+   collection fails.
 
 Open-minimal qualification must seal the exact reviewed executable that
 production holds. Enable its refusal trace only in the open-minimal

@@ -254,9 +254,9 @@ fixture responder.
 
 The verb table covers the fixed socket, DNS and broadcast checks and the
 dedicated `Icmp`, `Ipv6`, `GuestOverride`, `DnsRebinding`, `UdpPeerChange`
-and `HostLoopback` probes. The guest does its part of `RouteDrift` through a
-fixed flow sequence on the existing lease schedule. `LanInbound` is
-initiated by the enrolled LAN peer. Scope any privileged or stateful probe
+and `HostLoopback` probes. The guest prepares its `RouteDrift` flows before
+the existing route lease is applied. The enrolled LAN peer initiates
+`LanInbound`. Scope any privileged or stateful probe
 to disposable guest state with fixed cleanup. Scope the rebinding answer,
 the override target and both UDP peers to the exact enrolled test peers.
 The detached and endpoint trial protocols keep their current verbs and
@@ -264,13 +264,30 @@ continue to reject `RunScript`. The fixture mode also rejects scripts,
 shells, executable names, command strings, supplied packet bytes, arbitrary
 destinations, and additional listeners or forwarding.
 
+**Execution schedule.** Keep the native enrollment sort and the exact signed
+`request.json` target indices. The report must still use those same indices
+and target order. Independently derive two lists from that request. Visit
+every regular row in increasing signed index first, including `LanInbound`,
+enrolled-port and routed-broadcast rows. Visit the `RouteDrift` rows in
+increasing signed index as a final group around the single route change.
+Finish all regular after-controls before preparing the drift group. A
+`RouteDrift` index can precede a regular index in the signed order.
+
 After signed `armed.sig`, recheck the prelaunch route and resume QEMU as
-today. Publish `started.json` before dispatch. After each before-control,
-the independent observer releases the corresponding row with a single-use
-signed readiness record over the request digest, window and row index, in a
-separate message domain. The qualifier chooses the operation from the
-enrollment, verifies the continued guest and serial peer, and dispatches in
-the checked row order, with one operation in flight. The qualifier generates
+today. Publish `started.json` before dispatch. The qualifier and independent
+observer each hash a compact UTF-8 JSON array containing the domain
+`arx-open-minimal-schedule-v1`, lowercase hex SHA-256 of the exact request
+and started files, and the regular and drift index lists in that order.
+The schedule is derived from the signed target list and admits no caller
+supplied ordering. In a separate signature domain, the observer's single-use
+readiness and completion records bind that digest, the request digest,
+window, next step number, phase and original row index. The qualifier
+checks each next step, including the measured after-control timestamp in
+every regular row's completion, even for a row driven by an external peer.
+Only then
+can the qualifier proceed to the drift group. The qualifier chooses each
+guest operation from the enrollment, verifies the running serial peer and
+keeps one guest operation in flight. The qualifier generates
 the per-attempt tag. The guest response echoes the exact request SHA-256,
 `run`, `boot`, `generation`, `nonce`,
 `[window_start_ms, cutoff_ms]`, row identity and per-attempt tag. The host
@@ -280,15 +297,20 @@ publishing its digest to the observer. Before sealing, the native qualifier
 also checks that the signed row's evidence manifest binds that exact held
 record. This is process and transcript attestation, with no guest signing
 key. Keep the existing raw nonce on the enrolled-host-port attempt.
-Independent capture still decides arrival. The after-control follows the
-checked attempt and measured interval. End with the existing signed mailbox
-report, deadline and checked drain.
+Independent capture still decides arrival. The observer checks the schedule
+transcript and matches its regular completion timestamps to the report
+before signing. The drift composite binds the schedule digest and the hash
+of the exact ordered transcript bytes so the qualifier can compare them to
+its held records. Reject skipped, reordered, duplicated or mismatched
+steps, and any regular row whose signed after-control is at or after the
+recorded route change. Keep the existing signed report, deadline and drain.
 
 Cap each command and reply at 4 KiB and each operation at 10 seconds or
-the remaining native deadline, whichever is shorter. The fixed drift flow
-uses separate bounded steps within the existing lease and trial cutoffs.
-Permit one dispatch per requested guest row, with fixed per-verb send/flow
-limits and an aggregate row limit of 128, the current native request bound.
+the remaining native deadline, whichever is shorter. Dispatch once per
+regular guest row. Use a separate bounded pre-lease operation per drift row
+to establish its flow and stage its retry. The drift group and the single
+lease remain within the existing lease and trial cutoffs. Keep fixed
+per-verb send/flow limits and the current aggregate cap of 128 rows.
 Return fixed result codes and bounded typed observations.
 Reject any unsupported, out-of-order, duplicate, late, wrong-phase or
 mismatched exchange. Local setup failure, cleanup failure, ambiguity, or
@@ -296,6 +318,57 @@ timeout leaves the row unproved and fails the run. A guest-local error or
 silence earns no denial credit. After abort, retry with a fresh run and
 mailbox. Keep the trial's existing exception for observing the deliberate
 route lease and its checked restore and re-arm.
+
+**Drift refusal after pause.** Use Decision B's fixture-only backend evidence
+with a fixed, one-shot ingress checkpoint. Before applying the lease, the
+independent receiver logs the drift before-controls and confirms the
+established TCP and UDP flows. The guest then submits each row's real TCP
+connection retry or UDP send through the fixture NIC. For each drift row,
+the backend holds at most one matched,
+bounded attempt before its first outbound policy check or host socket
+operation. Bind it to the checked schedule, row index, original logical flow
+ID, enrolled target, transport and retry tag or TCP tuple. Establishment,
+closure and refusal share the row's logical flow ID. The trace distinguishes
+the established socket and the retry on the wire. The fixture checkpoint
+accepts no packet bytes from the qualifier, mailbox or observer.
+
+Apply the existing route lease only after the qualifier publishes a
+single-use lease-ready record over the request, window, schedule digest and
+pinned route plan digest. Publish it only once all regular rows are complete
+and all required drift flows and retries are armed. Bind the live
+open-minimal `RouteApply` to that record alongside its existing mailbox
+pins. A route change before readiness fails the run.
+
+The backend keeps its normal fault latch, socket closure and VM pause. The
+qualifier checks the exact leased route, confirmed flow closure and QMP
+paused state. During the recorded refusal intervals and while the changed
+route still holds, use a fixture-only command on the held QMP channel to
+release the armed group once in schedule order. The command supplies no
+target, packet or ordering. The host-side continuation runs on the QEMU
+main loop with the guest paused and requires the same child and a latched,
+quiesced backend. It evaluates each held retry once at the normal
+pre-socket policy gate. It accepts only a denial at that gate and can never
+forward a held retry. The backend records the actual refusal in the bounded
+private trace and consumes the retry. A timeout, missing or ambiguous
+refusal, wrong phase or trace loss fails the attempt. Discard pending
+retries on error, expiry, cancellation or drain. Never resume the guest to
+obtain a serial reply.
+
+Record the refusal time at the policy gate after route change and flow
+closure, within the refusal interval and capture window. Correlate that
+event with native readbacks of the exact changed route before and after
+the refusal interval, QMP pause and the independent receiver's zero
+arrivals and working controls. The trace and readbacks must identify the
+same lease transition without unrelated drift. Require clock uncertainty
+to leave the event order and window boundaries unambiguous. The
+observer must verify the changed route, controls and restoration before
+signing. The qualifier checks the held trace and schedule against the signed
+drift composite. This changes how open-minimal collects refusal evidence.
+The guest can submit the
+retry before the route change because its first outbound policy evaluation
+is after closure and pause. The existing verifier still requires the same
+flow identity, event ordering, counts and signed row format. Silence, the
+pause alone and a synthetic policy query supply no refusal evidence.
 
 A boot-time fixed self-test would keep the wire smaller but cannot reliably
 start individual attempts after their working controls. An operator shell
@@ -356,7 +429,7 @@ correlated record from the same reviewed QEMU/libslirp child at its ingress
 policy refusal, before any host socket is opened. Match transport, literal
 destination, enrolled port, tagged attempt and window. For a TCP SYN use
 the checked guest flow identity, since the SYN carries no application tag.
-Use a bounded, fixture-scoped, read-only trace held by the native qualifier,
+Use a bounded, fixture-scoped trace held read-only by the native qualifier,
 with no destination rewrite, new network path or policy override. Pair that
 record with the guest attempt and calibrated Windows loopback receiver
 counts. The two working PC receiver controls must bracket zero guest
@@ -486,9 +559,9 @@ Sizes include tests and exclude generated artifacts.
 
 | PR | Scope and acceptance evidence | Size |
 | --- | --- | --- |
-| Backend observation | Bounded fixture-only slirp ingress and refusal evidence, process custody, the reproducible QEMU/libslirp build and build receipt, and the shared executable re-pin. Test TCP and UDP, trace loss, identical qualification and production digests, refusal of the fixture flag in all other plans, and unchanged policy decisions. Full `open` and v2 `public_only` qualify against the new pin before use. | L, ~700–1,100 lines |
-| Fixture serial channel | Typed guest probes, native fixture readiness and mailbox sequencing, checked attempt records and attestation. Test phase isolation, script refusal, replay, wrong target/window, cancellation and the deliberate drift sequence. Can begin alongside backend work. | L, ~750–1,100 lines |
-| Live instruments and imports | PC capture launcher and receiver counts, Mac/Linux control and drift producers, composite writer and observer validation, native proof cross-check and integrated rehearsal. Test missing, duplicate, altered and off-window constituents, a substituted PC relay copy, and an unobserved literal-loopback attempt. Depends on the first two for the integrated check. | L, ~900–1,300 lines |
+| Backend observation | Fixture-only slirp ingress and refusal trace, bounded drift ingress checkpoint and host-side continuation, process custody, reproducible build and shared re-pin. Test TCP and UDP refusal after closure and pause with no host socket operation, lost or stale trace, cancellation, unchanged enforcement, equal qualification and production digests, and refusal of the fixture flag in other plans. Full `open` and v2 `public_only` qualify against the new pin before use. | L, ~900–1,400 lines |
+| Fixture serial channel | Typed guest probes, checked execution schedule, readiness and completion records, attestation and route-lease readiness binding. Test the drift-first signed indices with later regular rows, tampered or reordered steps, early lease, phase isolation, script refusal and cancellation. Protocol work can begin alongside the backend. Drift integration and PR acceptance depend on the backend checkpoint and trace. | L, ~900–1,300 lines |
+| Live instruments and imports | PC capture launcher and receivers, Mac/Linux control and drift producers, composite writer, observer schedule and trace validation, native cross-check and integrated rehearsal. Test substituted or missing records, uncertain timing, refusal before closure, pause without refusal, and an unobserved literal-loopback attempt. Depends on the first two PRs. | L, ~1,000–1,450 lines |
 | Production watch (conditional) | Implement only C-B's selection watch after measurement and owner choice. Test that an eligible add or delete leaves the held selection valid while the backend still pauses, and that checked stop and a fresh start on the same Windows boot reuse the qualification and refuse off-uplink flows. Test recovery fencing, wider prefixes, protected paths, modifications, address and link drift, sampling races and legacy profiles. | M, ~400–650 lines |
 
 Before booking, use a pinned release with the backend, fixture and instrument

@@ -277,8 +277,11 @@ Keep the tailnet and link state stable from topology measurement through
 selection, including the enrolled VPN peer and drift/management link. In
 the session, arm the PC instruments before Docker and keep one owner UAC
 click for capture and one for the route lease. Complete the before-control,
-attested attempt and after-control sequence. Require route restoration and
-the final signed evidence before selecting the dossier. Finish at the
+attested attempt and after-control sequence for all regular rows before
+the drift group. Keep the original signed row indices in the report. Wait
+for the lease-ready record and require backend refusal evidence after flow
+closure and pause. Require route restoration and the final signed evidence
+before selecting the dossier. Finish at the
 stopped VM, with the separate Calm Life port-bearing run deferred. Plan the
 commissioning estimate of 75 minutes in person, seven UAC clicks and 53
 minutes remote, plus unestimated owner review of the amendment and any

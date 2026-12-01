@@ -817,6 +817,13 @@ separate from the observer relay, and that the route restores before the
 observer signs. Live capture and topology behavior are **unverified on real
 hardware**.
 
+For proposed live open-minimal runs, wait for the qualifier's lease-ready
+record before the route-lease click. The reviewed launcher must verify its
+request, schedule, window and route plan binding. After the route change,
+keep the guest paused. Signal `observed` only after the checked flow
+closure and the backend trace of the held TCP and UDP retries being
+refused. Follow the existing restoration and signing checks.
+
 ## Static VM public-egress build
 
 Use the [owner Docker qualification runbook](docker-qualification.md) for
