@@ -187,10 +187,10 @@ The current static acceptance driver requires a port-free policy. See
 [foreground dossier selection](static-vm-acceptance.md#select-the-qualified-egress-mode)
 for the independent per-mode selections.
 
-### Proposed open-minimal qualification
+### Open-minimal qualification
 
 Use this profile only after owner approval of the
-[ADR 0087 amendment](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-seal-profile-proposed-pending-owner-approval)
+[ADR 0087 amendment](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-seal-profile-owner-approved-2026-12-01)
 and a complete observer rehearsal. Use the same `mode=open` policy, topology
 measurement, TEST selection, Docker qualifier and host-port procedure.
 Confirm the private WAN address and downstream LAN inventories from router

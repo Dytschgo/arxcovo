@@ -244,10 +244,10 @@ Commission the separate receivers before booking the live Docker window.
    [port-free dossier and MCP bootstrap calls](static-vm-acceptance.md#select-the-qualified-egress-mode).
    Create the stopped `arx-main-web` VM. Keep publishing off.
 
-### Proposed open-minimal staging
+### Open-minimal staging
 
 After owner approval of the ADR 0087 amendment and a complete observer
-rehearsal, apply the [open-minimal procedure](docker-qualification.md#proposed-open-minimal-qualification)
+rehearsal, apply the [open-minimal procedure](docker-qualification.md#open-minimal-qualification)
 to steps 1–4. Confirm the WAN and downstream inventories from router
 evidence and commission every retained receiver, capture path and control
 before booking the session. Keep the same-boot TEST and DNS restoration

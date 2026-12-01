@@ -115,9 +115,11 @@ The static/Docker qualification must prove **the selected policy**, not public-o
 
 Until PR 2b lands, the qualifier refuses any open or host-port policy even if a v2 build is pinned. PR 2b's host-port case uses a qualification-owned receiver. It does not enable host-port access in production (see the production gate).
 
-### Open-minimal seal profile (proposed, pending owner approval)
+### Open-minimal seal profile (owner-approved 2026-12-01)
 
-For the reviewed G3 topology, `open-minimal` would qualify the same `open`
+**Owner decision, 2026-12-01.** Dylan approved this amendment. His reply was "Slim A yes", relayed by oversight (the babysitter thread): "Slim" approves the open-minimal profile. No VPS or router capture is required for `arx-main-web`.
+
+For the reviewed G3 topology, `open-minimal` qualifies the same `open`
 runtime policy and backend with a narrower positive evidence matrix. Full
 `open` and `public_only` acceptance retain their existing requirements and
 formats. Only three positive cases are dropped, removing six transport rows.
