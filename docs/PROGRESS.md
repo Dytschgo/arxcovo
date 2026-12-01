@@ -17,7 +17,7 @@
 - #489 (`f71a8d96`): open-minimal observer imports, the v3 receipt and the synthetic rehearsal.
   - Reviews: `6495a6d0` FAIL, `b7970ea8` FAIL, final attempt `00e57956` FAIL (Opus builder, 3 of 3 used).
   - A fresh Sol builder, approved by oversight, made key custody handle-bound in the rehearsal and the shared `observer_sign.py`, and added the receipt preflight (review `a5013ea3` PASS).
-  - The first combined-tree CI run failed on hosted Windows. The old owner check compared SDDL text, and Windows printed the owner, the built-in Administrator (RID 500), as `LA`. The fix sets and compares the numeric owner SID, and the check is stricter than before (review `4d4ef7ce` PASS).
+  - The first combined-tree CI run failed on hosted Windows. The old owner check compared SDDL text, and Windows rendered the built-in RID-500 owner SID as `LA`. The fix sets and compares the numeric owner SID, and the check is stricter than before (review `4d4ef7ce` PASS).
 
 **Pinned release** (agent-built, no PR), from `f71a8d96ddf4a942922fbe02217a64c2415eb787`, staged read-only under `D:/Temp/arx-g3-release/f71a8d96/`:
 - `arxd.exe` `11136b6b…`;
@@ -29,7 +29,7 @@ The independent provenance review passed (`36a3043f`). It did not rerun a reprod
 
 **Gates.**
 - **G3: the open-minimal live session cannot be booked yet.** The commissioning plan is in `D:/Temp/arx-g3-ready/commissioning.md` (`0855cfe4`).
-  - **Cases:** 19 of the 21 retained cases apply to the port-free run, which needs 35–41 rows.
+  - **Cases:** 19 of the 21 retained cases apply to the port-free run, which needs at least 35 rows, with 41 recommended and two more for each additional reviewed WAN address.
   - **RouteDrift and Management:** these need an isolated second path. The plan is the PC's spare `Ethernet 2` cabled directly to a second NIC on the Linux host. The static IP on the PC side is the owner's UAC click.
   - **Vpn:** the recommendation is the Mac mini on the tailnet.
   - **pktmon:** it needs one owner UAC click per capture window.
@@ -39,14 +39,14 @@ The independent provenance review passed (`36a3043f`). It did not rerun a reprod
 - **ADR 0087 amendment 2, draft #493:** it covers the guest probe verbs, single-owner evidence, HostLoopback slirp evidence, route-watch options and an implementation plan.
   - Reviews: `51744b55` FAIL (same-binary pin, Linux original copy), `2d5d32a4` FAIL (the VM pause contradiction), `d2b82b03` PASS. The coordinator applied the wording nits.
   - It is waiting for owner approval.
-  - **Route-watch choice:** under C-A, any PC route, address or interface change and every reboot means requalification. Under C-B, a single tailnet peer `/32` change keeps the selection valid, but the VM still pauses, and the owner restarts it with `vm_stop` and `vm_start`.
+  - **Route-watch choice:** C-A retains the strict Windows network-change and reboot rules. Under C-B, only an eligible on-link tailnet peer /32 add or delete on the pinned adapter preserves the selection. Protected paths and route modifications still trigger retirement. The VM still pauses. After a checked stop, the owner can start it again on the same Windows boot while the qualification is still valid.
 - **Calm Life (#487):** parked by owner decision.
 - **G2:** the logoff decision is settled as option A. PR 7, the owner-present smoke, remains.
 
 **G3 readiness checklist** (updates batch 6).
 - [x] Seal profile chosen: open-minimal (#488–#490 merged).
 - [x] One pinned release from main (`f71a8d96`), staged, hashed and provenance-reviewed. It will be rebuilt after the amendment-2 implementation PRs change the executable.
-- [ ] ADR 0087 amendment 2 (#493) owner approval, then four implementation PRs and a release rebuild.
+- [ ] ADR 0087 amendment 2 (#493) owner approval, then the backend observation, fixture serial channel and live instruments PRs, followed by a release rebuild. The production-watch PR is conditional on the owner choosing C-B after measurement.
 - [ ] Homelab setup (owner, in person), then observer deploy and rehearsal on the Linux host, plus live control checks.
 - [ ] Hardware: the `Ethernet 2` direct link (a USB NIC on the Linux host if needed), the Mac mini on the tailnet, and a permanent static IP on `Ethernet 2` (owner decisions).
 - [ ] Router evidence, read-only (about 8 minutes, remote).
