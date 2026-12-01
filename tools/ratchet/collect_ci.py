@@ -85,6 +85,101 @@ def nearest_rank(values, percentile):
     return ordered[math.ceil(len(ordered) * percentile) - 1]
 
 
+def parsed_timestamp(value):
+    try:
+        return timestamp(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def windows_rust_job_observation(run_id):
+    """Return the Windows Rust job record, including zero-step starts/cancels."""
+    jobs = gh_json(
+        f"runs/{run_id}/attempts/1/jobs?per_page=100",
+        '[.jobs[] | select(.name == "rust (windows-latest)") | {name,conclusion,runner_id,started_at,completed_at,steps:[.steps[]|{conclusion,started_at}]}]',
+    )
+    if len(jobs) != 1:
+        return {"run_id": run_id, "missing": "Windows Rust job not unique"}
+    return {"run_id": run_id, **jobs[0]}
+
+
+def runner_assigned(row):
+    """A runner id of zero or null means the job never acquired a runner."""
+    return row.get("runner_id") not in (None, 0)
+
+
+def windows_job_started(row):
+    steps = row.get("steps") or []
+    started_step = any(parsed_timestamp(step.get("started_at")) is not None for step in steps)
+    job_start = parsed_timestamp(row.get("started_at"))
+    return (runner_assigned(row) and job_start is not None) or started_step
+
+
+def windows_rust_job_metrics(observations):
+    """Summarize started jobs; zero-step jobs that never acquired a runner are excluded."""
+    seconds = []
+    cancellations = 0
+    missing = []
+    run_ids = []
+    for row in observations:
+        run_id = row["run_id"]
+        if row.get("missing"):
+            missing.append({"run_id": run_id, "reason": row["missing"]})
+            continue
+        steps = row.get("steps") or []
+        job_start = parsed_timestamp(row.get("started_at"))
+        if not windows_job_started(row):
+            if (runner_assigned(row) and row.get("started_at")) or any(step.get("started_at") for step in steps):
+                missing.append({"run_id": run_id, "reason": "invalid start timestamp; job excluded as not started"})
+            continue
+        job_end = parsed_timestamp(row.get("completed_at"))
+        if job_start is None or job_end is None:
+            missing.append({"run_id": run_id, "reason": "started job has no usable timestamps"})
+            continue
+        try:
+            elapsed = (job_end - job_start).total_seconds()
+            if elapsed < 0:
+                raise ValueError("negative duration")
+        except (ValueError, TypeError, OverflowError):
+            missing.append({"run_id": run_id, "reason": "invalid job timestamps or duration"})
+            continue
+        seconds.append(elapsed)
+        run_ids.append(run_id)
+        cancellations += row["conclusion"] in {"cancelled", "timed_out"}
+    details = {
+        "sample_run_ids": run_ids,
+        "excluded_never_started_count": sum(
+            not row.get("missing") and not windows_job_started(row)
+            for row in observations
+        ),
+        "missing_job_observations": missing,
+    }
+    if len(seconds) < SAMPLE_SIZE:
+        return {}, {**details, "reason": "Insufficient started Windows Rust job timing samples"}
+    return {
+        "ci_windows_rust_job_p50_s": nearest_rank(seconds, 0.5),
+        "ci_windows_rust_job_p90_s": nearest_rank(seconds, 0.9),
+        "ci_windows_rust_job_cancels": cancellations,
+    }, details
+
+
+def collect_windows_rust_jobs(rows, as_of):
+    candidates = sorted(
+        (row for row in rows if row["status"] == "completed" and row["run_attempt"] == 1
+         and timestamp(row["updated_at"]) <= as_of),
+        key=lambda row: row["run_number"], reverse=True,
+    )
+    observations = []
+    values, details = windows_rust_job_metrics([])
+    for row in candidates:
+        observation = windows_rust_job_observation(row["id"])
+        observations.append(observation)
+        values, details = windows_rust_job_metrics(observations)
+        if values:
+            break
+    return values, details
+
+
 def ci_metrics(rows, as_of):
     start = as_of - timedelta(days=7)
     completed = []
@@ -169,11 +264,24 @@ def collect_ci(revision, as_of):
                and timestamp(row["updated_at"]) <= as_of for row in rows):
         raise ValueError("Requested main revision has no completed CI attempt as of the cutoff")
     values, run_ids, ignored = ci_metrics(rows, as_of)
+    try:
+        windows_values, windows_details = collect_windows_rust_jobs(rows, as_of)
+    except Exception as error:
+        windows_values = {}
+        windows_details = {"reason": f"Windows Rust job metric collection failed ({type(error).__name__})"}
+    values.update(windows_values)
     cutoff = {"as_of": as_of.isoformat()}
-    return values, {
+    details = {
         "ci_wall_p50_s": {**cutoff, "sample_run_ids": run_ids},
         "ci_wall_p90_s": {**cutoff, "sample_run_ids_from": "ci_wall_p50_s"},
+        "ci_windows_rust_job_p50_s": {**cutoff, **windows_details},
+        "ci_windows_rust_job_p90_s": {**cutoff, "sample_run_ids_from": "ci_windows_rust_job_p50_s"},
+        "ci_windows_rust_job_cancels": {**cutoff, "sample_run_ids_from": "ci_windows_rust_job_p50_s"},
         "main_red_minutes_per_week": {
             **cutoff, "ignored_runner_interruptions": ignored,
         },
     }
+    if "reason" in windows_details:
+        for name in ("ci_windows_rust_job_p50_s", "ci_windows_rust_job_p90_s", "ci_windows_rust_job_cancels"):
+            details[name] = {**cutoff, **windows_details}
+    return values, details

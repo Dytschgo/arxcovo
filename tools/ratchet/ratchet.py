@@ -32,6 +32,9 @@ GUARDED = {
 CI = {
     "ci_wall_p50_s": ("seconds", "lower", 60, "GitHub Actions main push CI"),
     "ci_wall_p90_s": ("seconds", "lower", 120, "GitHub Actions main push CI"),
+    "ci_windows_rust_job_p50_s": ("seconds", "lower", 60, "GitHub Actions rust (windows-latest) job"),
+    "ci_windows_rust_job_p90_s": ("seconds", "lower", 120, "GitHub Actions rust (windows-latest) job"),
+    "ci_windows_rust_job_cancels": ("jobs", "lower", None, "GitHub Actions rust (windows-latest) job sample"),
     "main_red_minutes_per_week": ("minutes/week", "lower", 30, "GitHub Actions main push CI"),
 }
 MUTATION = ("percent", "higher", 0, "cargo mutants")
@@ -100,10 +103,24 @@ def mutation_metric(summary=None):
 
 
 def snapshot(root, revision, as_of, mutation=None):
-    values, ci_details = collect_ci(revision, as_of)
+    ci_reason = None
+    try:
+        values, ci_details = collect_ci(revision, as_of)
+    except ValueError as error:
+        if str(error) not in {
+            "CI history lacks the requested main revision or a completed pre-window run",
+            "Requested main revision has no completed CI attempt as of the cutoff",
+        }:
+            raise
+        values, ci_details = {}, {}
+        ci_reason = str(error)
     rows = static_metrics(root, revision)
-    rows.update({name: metric(CI[name], value, revision, details=ci_details[name])
-                 for name, value in values.items()})
+    for name, spec in CI.items():
+        reason = ci_details.get(name, {}).get("reason", ci_reason)
+        unit, direction, _, source = spec
+        rows[name] = metric((unit, direction, None, source), reason=reason,
+                            details=ci_details.get(name)) if reason else \
+            metric(spec, values[name], revision, details=ci_details[name])
     rows.update({name: metric((unit, direction, None, source), reason=reason)
                  for name, (unit, direction, source, reason) in UNMEASURED.items()})
     rows["mutation_score"] = mutation_metric(mutation)
