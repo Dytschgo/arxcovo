@@ -86,7 +86,7 @@ ProgramData tree already exists, stop and return it to the coordinator.
        SourceCommit = '<40 lowercase hex digits>'
        BinarySha256 = '<64 lowercase hex digits>'
        UiManifestSha256 = '<64 lowercase hex digits>'
-       BatchSha256 = '5fa1bd12dfb57cd831b629069550490d5f2c6d71d2d6797730b61ed932ab9f21'
+       BatchSha256 = '38b31b6dfbfa9ebd95623e26e0b8e158e48e46ddd46698dfa38739be6cdbe30f'
        Port = 47613
    }
    & .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Preflight @g2
@@ -155,10 +155,12 @@ function Send-G2Signal([string]$Name) {
 When using the optional reviewed fixture, append
 `-VmFixtureSha256 $vmFixtureSha256` to the Install launch. Set the variable
 to the reviewed lowercase digest and compare it with `Get-FileHash` on the
-staged input before launch. The elevated batch validates the hash again
-before installing, holds the file open read-only through configuration,
-and sets `--owner-vm-config` to that path. Add that configure flag to the
-Medium refusal command below as well. The second batch uses `-Recovery`
+staged input before launch. Before installing, the elevated batch hashes
+the held input and copies from that same handle. It hashes the protected
+copy through its own handle and configures the worker to open that copy.
+Keep the copy in place for as long as the trial configuration references it.
+Add that configure flag to the Medium refusal command below as well.
+The second batch uses `-Recovery`
 for the disposable trial.
 Omit it if the coordinator defers that case and record the result as
 Unverified.
@@ -170,10 +172,16 @@ The batch accepts no commands or file contents from the observer. A wait
 expires after three minutes. Stop at any failed prerequisite and record
 the result. Never signal through a failed credential or attribution
 check. The batches save fixed markers, native exit statuses and the final
-exit code or error in `owner-install.log` and `owner-rotate.log` under the
-run directory. Administrators own the logs. The Medium owner can read
-them. After each console exits, require the matching collector command
-to report exit 0 before proceeding.
+exit code or error in `owner-install.log` and `owner-rotate.log` in
+`C:\Program Files\Arxcovo-g2-<RunId>`. Install creates this directory and
+Rotate checks it again before writing. Administrators own the protected
+directory and logs. The optional fixture copy belongs to the worker's
+account as required by its loader. Its protected ACL gives the Medium
+owner read access and denies permission to change the ACL. The Medium
+owner can also read the logs.
+After each console exits, require the matching collector command to report
+exit 0 before proceeding. Success requires the full ordered marker sequence
+for the fixture or recovery mode recorded by the batch.
 
 ```powershell
 & .\tools\acceptance\g2\collect.ps1 -Action ReadOwnerBatch -OwnerAction Install @g2
@@ -204,7 +212,7 @@ $configure = @('service','configure','--owner-sid',$sid,'--client-account',$sid,
     '--workspace',$workspace,'--env',('PATH=' + $toolPath),'--agent',$registration,
     '--dashboard-listen','127.0.0.1:47613')
 # If Install used -VmFixtureSha256:
-# $configure += @('--owner-vm-config', "$root\release\vm-fixture.json")
+# $configure += @('--owner-vm-config', "C:\Program Files\Arxcovo-g2-$($g2.RunId)\vm-fixture.json")
 & $arxd @configure
 $LASTEXITCODE
 ```
@@ -270,7 +278,7 @@ at Medium. Read the Install log and require exit 0 before reboot.
 | SCM recovery policy | **Owner-approved Rotate batch.** The script runs `sc.exe qfailure arxd` and `sc.exe qfailureflag arxd`. **Agent, Medium.** Read the fixed service settings in the elevated console locally. | Restart after 5 s, then 30 s, no third action, reset period 86400 s, failure-actions flag enabled. The reboot applies the flag. |
 | Restart and rotation | **Agent, Medium.** At `G2_WAIT pre-rotation-session`, the owner signs in at the attributed origin. Run `Send-G2Signal 'pre-rotation-session'`. The Rotate batch stops SCM and prompts for the new password. At `G2_WAIT rotation-denial`, repeat the stopped 5.1 credential probe, then run `Send-G2Signal 'rotation-denial'`. After `G2_SUPERVISOR_ATTRIBUTED`, run `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Restarted @g2` and repeat the MCP probe. After the owner checks both passwords, run `Send-G2Signal 'rotation-complete'`. | The previous process lifetimes are gone. In the browser session left open before SCM restart, `GET /api/v1/session` returns 401. Old password returns 401, new password returns 200. Try the old password once to preserve the shared throttle. The new session still sees the dashboard and MCP fences. |
 | Clean stop | **Agent, Medium.** At `G2_WAIT clean-stop`, run `sc.exe queryex arxd`, `sc.exe qc arxd`, and `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Stopped @g2`. Repeat `sc.exe queryex arxd` after 40 seconds, then run `Send-G2Signal 'clean-stop'`. | Stopped, demand start, both status codes zero, previous service and worker absent, no TCP listener or queued recovery. MCP bridge can no longer initialize. Confirm the durable stop audit after restoration. |
-| Restore | **Owner-approved Rotate batch.** The script performs the selected recovery probe and restores SCM to Running. **Agent, Medium.** At `G2_WAIT restored`, run `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Restored @g2` and repeat MCP. After the audit read below, run `Send-G2Signal 'restored'`. | Running with literal listener ownership and one verified worker. The batch ends with `G2_OWNER_BATCH_COMPLETE`. |
+| Restore | **Owner-approved Rotate batch.** The script performs the selected recovery probe and restores SCM to Running. **Agent, Medium.** At `G2_WAIT restored`, run `& .\tools\acceptance\g2\collect.ps1 -Action Capture -Phase Restored @g2` and repeat MCP. After the audit read below, run `Send-G2Signal 'restored'`. After the elevated console exits, run `& .\tools\acceptance\g2\collect.ps1 -Action ReadOwnerBatch -OwnerAction Rotate @g2`. | Running with literal listener ownership and one verified worker. The collector reports exit 0. |
 
 **Agent, Medium browser.** After the owner signs into the restored and
 attributed endpoint, open `/api/v1/activity?tool=service_stop&limit=10`

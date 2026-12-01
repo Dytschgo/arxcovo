@@ -153,35 +153,87 @@ function Assert-G2BatchLogAcl([byte[]]$Descriptor, [string]$OwnerSid) {
     }
 }
 
+function Get-G2BatchSuccessPatterns([string]$Batch, [string]$Mode) {
+    if ($Batch -ceq 'install') {
+        if ($Mode -cne 'fixture=none') { 'G2_VM_FIXTURE_VERIFIED' }
+        'G2_NATIVE_EXIT icacls-install-dacl 0'
+        'G2_NATIVE_EXIT icacls-install-owner 0'
+        'G2_NATIVE_EXIT icacls-dashboard-dacl 0'
+        'G2_NATIVE_EXIT icacls-dashboard-owner 0'
+        'G2_NATIVE_EXIT arxd-install 0'
+        'G2_NATIVE_EXIT arxd-configure 0'
+        'G2_NATIVE_EXIT arxd-configure-refusal 3'
+        'G2_CONFIGURE_TOKEN_REFUSED'
+        'G2_NATIVE_EXIT sc-qc 0'
+        'G2_NATIVE_EXIT arxd-dashboard-password 0'
+        'G2_PROVISIONING_VERIFIED'
+        'G2_WAIT initial-denial'
+        'G2_NATIVE_EXIT arxd-start 0'
+        'G2_SUPERVISOR_ATTRIBUTED'
+        'G2_WAIT initial-complete'
+    } else {
+        'G2_SUPERVISOR_ATTRIBUTED'
+        'G2_NATIVE_EXIT sc-qfailure 0'
+        'G2_NATIVE_EXIT sc-qfailureflag 0'
+        'G2_WAIT pre-rotation-session'
+        'G2_NATIVE_EXIT arxd-stop 0'
+        'G2_NATIVE_EXIT arxd-dashboard-password 0'
+        'G2_PROVISIONING_VERIFIED'
+        'G2_WAIT rotation-denial'
+        'G2_NATIVE_EXIT arxd-start 0'
+        'G2_SUPERVISOR_ATTRIBUTED'
+        'G2_ROTATE_RESTORE_VERIFIED'
+        'G2_WAIT rotation-complete'
+        'G2_NATIVE_EXIT arxd-stop 0'
+        'G2_WAIT clean-stop'
+        if ($Mode -ceq 'recovery=1') {
+            'G2_NATIVE_EXIT arxd-collision-start 1'
+            foreach ($sample in 1..24) { "G2_RECOVERY_SAMPLE $sample win32=[0-9]{1,10} service=[0-9]{1,10}" }
+            'G2_NATIVE_EXIT arxd-stop 0'
+        }
+        'G2_NATIVE_EXIT arxd-start 0'
+        'G2_SUPERVISOR_ATTRIBUTED'
+        'G2_ROTATE_RESTORE_VERIFIED'
+        'G2_WAIT restored'
+    }
+    'G2_OWNER_BATCH_COMPLETE'
+}
+
 function ConvertFrom-G2BatchLog([string]$Text, [string]$Run, [string]$Batch, [string]$BatchPin,
     [string]$Binary, [string]$Manifest) {
     $lines = $Text.Split("`n")
-    if ($lines.Count -lt 3 -or $lines[-1] -cne '' -or
-        $lines[0] -cne "G2_OWNER_BATCH_START 1 $Run $Batch $BatchPin $Binary $Manifest" -or
-        $lines[-2] -cnotmatch '\AG2_OWNER_BATCH_EXIT (0 OK|1 ERR_BUNDLE_[A-Z0-9_]+)\z') {
+    $header = "G2_OWNER_BATCH_START 2 $Run $Batch $BatchPin $Binary $Manifest "
+    if ($lines.Count -lt 4 -or $lines[-1] -cne '' -or -not $lines[0].StartsWith($header, [StringComparison]::Ordinal)) {
         throw 'G2_OWNER_LOG_FORMAT'
     }
-    $exitCode = [int]$lines[-2].Split(' ')[1]
-    $errorCode = $lines[-2].Split(' ')[2]
-    $markers = @(if ($lines.Count -gt 3) { $lines[1..($lines.Count - 3)] })
-    $pattern = '\AG2_(?:WAIT (?:initial-denial|initial-complete|pre-rotation-session|rotation-denial|rotation-complete|clean-stop|restored)|' +
-        'CONFIGURE_TOKEN_REFUSED|PROVISIONING_VERIFIED|SUPERVISOR_ATTRIBUTED|VM_FIXTURE_VERIFIED|OWNER_BATCH_COMPLETE|' +
-        'RECOVERY_SAMPLE win32=[0-9]{1,10} service=[0-9]{1,10}|ROTATE_RESTORE_VERIFIED|' +
-        'ROTATE_(?:INTERRUPTED|RESTORE_FAILED) ERR_BUNDLE_[A-Z0-9_]+|' +
-        'NATIVE_EXIT (?:arxd-(?:install|configure|configure-refusal|dashboard-password|start|stop|collision-start)|' +
-        'sc-(?:qc|qfailure|qfailureflag)|icacls|fsutil-hardlink) -?[0-9]{1,10})\z'
-    if (@($markers | Where-Object { $_ -cnotmatch $pattern }).Count) { throw 'G2_OWNER_LOG_FORMAT' }
-    $completions = @($markers | Where-Object { $_ -ceq 'G2_OWNER_BATCH_COMPLETE' })
-    if ($exitCode -eq 0) {
-        $waits = ($markers | Where-Object { $_ -clike 'G2_WAIT *' }) -join ','
-        $expectedWaits = if ($Batch -ceq 'install') { 'G2_WAIT initial-denial,G2_WAIT initial-complete' }
-            else { 'G2_WAIT pre-rotation-session,G2_WAIT rotation-denial,G2_WAIT rotation-complete,G2_WAIT clean-stop,G2_WAIT restored' }
-        if ($completions.Count -ne 1 -or $markers[-1] -cne 'G2_OWNER_BATCH_COMPLETE' -or $waits -cne $expectedWaits -or
-            @($markers | Where-Object { $_ -cmatch '^G2_ROTATE_(INTERRUPTED|RESTORE_FAILED) ' }).Count) {
-            throw 'G2_OWNER_LOG_FORMAT'
+    $mode = $lines[0].Substring($header.Length)
+    if (($Batch -ceq 'install' -and $mode -cnotmatch '\Afixture=(?:none|[0-9a-f]{64})\z') -or
+        ($Batch -ceq 'rotate' -and $mode -cnotmatch '\Arecovery=[01]\z') -or $Batch -cnotin 'install', 'rotate') {
+        throw 'G2_OWNER_LOG_FORMAT'
+    }
+    $markers = @($lines[1..($lines.Count - 3)])
+    if ($markers[-1] -cmatch '\AG2_OWNER_BATCH_FAILED (ERR_BUNDLE_[A-Z0-9_]+)\z') {
+        # Preserve bounded diagnostics for ReadOwnerBatch. This outcome always fails collection.
+        $errorCode = $Matches[1]
+        $diagnostic = '\AG2_(?:WAIT (?:initial-denial|initial-complete|pre-rotation-session|rotation-denial|rotation-complete|clean-stop|restored)|' +
+            'CONFIGURE_TOKEN_REFUSED|PROVISIONING_VERIFIED|SUPERVISOR_ATTRIBUTED|VM_FIXTURE_VERIFIED|ROTATE_RESTORE_VERIFIED|' +
+            'RECOVERY_SAMPLE (?:[1-9]|1[0-9]|2[0-4]) win32=[0-9]{1,10} service=[0-9]{1,10}|' +
+            'ROTATE_(?:INTERRUPTED|RESTORE_FAILED) ERR_BUNDLE_[A-Z0-9_]+|' +
+            'NATIVE_EXIT (?:arxd-(?:install|configure|configure-refusal|dashboard-password|start|stop|collision-start)|' +
+            'sc-(?:qc|qfailure|qfailureflag)|icacls-(?:install|dashboard)-(?:dacl|owner)|fsutil-hardlink) -?[0-9]{1,10})\z'
+        if ($lines[-2] -cne "G2_OWNER_BATCH_EXIT 1 $errorCode") { throw 'G2_OWNER_LOG_FORMAT' }
+        for ($i = 0; $i -lt $markers.Count - 1; $i++) {
+            if ($markers[$i] -cnotmatch $diagnostic) { throw 'G2_OWNER_LOG_FORMAT' }
         }
-    } elseif ($completions.Count) { throw 'G2_OWNER_LOG_FORMAT' }
-    [ordered]@{ exit_code = $exitCode; error = $errorCode; markers = $markers }
+        return [ordered]@{ exit_code = 1; error = $errorCode; mode = $mode; markers = $markers }
+    }
+    $expected = @(Get-G2BatchSuccessPatterns $Batch $mode)
+    if ($markers.Count -ne $expected.Count) { throw 'G2_OWNER_LOG_FORMAT' }
+    for ($i = 0; $i -lt $expected.Count; $i++) {
+        if ($markers[$i] -cnotmatch ('\A' + $expected[$i] + '\z')) { throw 'G2_OWNER_LOG_FORMAT' }
+    }
+    if ($lines[-2] -cne 'G2_OWNER_BATCH_EXIT 0 OK') { throw 'G2_OWNER_LOG_FORMAT' }
+    [ordered]@{ exit_code = 0; error = 'OK'; mode = $mode; markers = $markers }
 }
 
 function Read-G2BatchLog([string]$Directory, [string]$Run, [string]$Batch, [string]$BatchPin,

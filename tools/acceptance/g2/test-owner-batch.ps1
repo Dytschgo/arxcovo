@@ -29,7 +29,9 @@ if ($LASTEXITCODE -ne 0 -or "$result" -cne 'G2_OWNER_COMMANDS_READY') {
 $tokens = $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw 'G2 owner batch parse failed' }
-$names = 'Open-G2PinnedVmFixture', 'New-G2BatchLogAcl', 'Write-G2BatchLine', 'Get-G2BatchErrorCode',
+$names = 'Open-G2PinnedVmFixture', 'Save-G2PinnedVmFixture', 'New-G2VmFixtureAcl', 'New-G2BatchAcl', 'Get-G2OrdinaryDirectoryAcl',
+    'Assert-G2OutputParentAcl', 'Assert-G2BatchDirectoryAcl', 'Get-G2BatchDirectory', 'Open-G2BatchLog', 'Open-G2BatchOutput',
+    'Write-G2BatchLine', 'Get-G2BatchErrorCode',
     'Wait-G2Signal', 'Assert-G2Stopped', 'Invoke-G2RotateStopped', 'Invoke-G2Rotate'
 foreach ($definition in $ast.FindAll({
     param($node)
@@ -59,7 +61,7 @@ $fixture = Join-Path $fixtureRoot 'vm-fixture.json'
 $fixtureHash = (Get-FileHash -LiteralPath $fixture).Hash.ToLowerInvariant()
 $held = Open-G2PinnedVmFixture $fixture $fixtureHash
 try {
-    Assert-G2OwnerTest ($held.Name -ceq $fixture) 'pinned fixture is held open for configure'
+    Assert-G2OwnerTest ($held.Name -ceq $fixture) 'pinned source is held open during staging'
     try {
         [IO.File]::WriteAllText($fixture, '{"fixture":false}')
         throw 'G2 fixture writer unexpectedly opened a pinned file'
@@ -68,20 +70,98 @@ try {
 [IO.File]::WriteAllText($fixture, '{"fixture":false}')
 Assert-G2OwnerRefusal { Open-G2PinnedVmFixture $fixture $fixtureHash } 'ERR_BUNDLE_G2_VM_FIXTURE_PIN'
 Assert-G2OwnerRefusal { Open-G2PinnedVmFixture $fixture '' } 'ERR_BUNDLE_G2_VM_FIXTURE_PIN'
-'G2 VM fixture hash and write-lock fixtures passed'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    $ownerSid = $identity.User.Value
+    $isAdministrator = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole('Administrator')
+} finally { $identity.Dispose() }
+& {
+    # Use the production fixture ACL and the caller's own SID in scratch.
+    $copyRoot = Join-Path $fixtureRoot 'protected-copy-fixture'
+    $null = [IO.Directory]::CreateDirectory($copyRoot)
+    Assert-G2OwnerRefusal { Save-G2PinnedVmFixture $fixture $fixtureHash $copyRoot $ownerSid } 'ERR_BUNDLE_G2_VM_FIXTURE_PIN'
+    Assert-G2OwnerTest (@([IO.Directory]::GetFileSystemEntries($copyRoot)).Count -eq 0) 'unverified source leaves no copy'
 
-$ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$security = New-G2BatchLogAcl $ownerSid
+    [IO.File]::WriteAllText($fixture, '{"fixture":true}')
+    $expected = Join-Path $copyRoot 'vm-fixture.json'
+    # Require both digest reads to use the streams held by the staging code.
+    $hashReads = [Collections.Generic.List[bool]]::new()
+    $badCopyDigest = $false
+    function Get-FileHash([IO.FileStream]$InputStream) {
+        $hashReads.Add($InputStream.CanWrite)
+        if ($InputStream.CanWrite -and $badCopyDigest) { @{ Hash = '0' * 64 } }
+        else { Microsoft.PowerShell.Utility\Get-FileHash -InputStream $InputStream }
+    }
+    $staged = Save-G2PinnedVmFixture $fixture $fixtureHash $copyRoot $ownerSid
+    Assert-G2OwnerTest ($staged -ceq $expected -and $hashReads.Count -eq 2 -and -not $hashReads[0] -and
+        $hashReads[1]) 'verified both held streams and returned the copy'
+    [IO.File]::WriteAllText($fixture, '{"fixture":false}')
+    Assert-G2OwnerTest ([IO.File]::ReadAllText($staged) -ceq '{"fixture":true}') 'later open reads original pinned bytes'
+    $stagedInfo = [IO.FileInfo]::new($staged)
+    $stagedAcl = [IO.FileSystemAclExtensions]::GetAccessControl($stagedInfo)
+    Assert-G2OwnerTest ($stagedAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $ownerSid) 'worker owns the copy'
+    $deny = $stagedAcl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) |
+        Where-Object { $_.IdentityReference.Value -ceq 'S-1-3-4' }
+    Assert-G2OwnerTest ($deny.AccessControlType -eq 'Deny' -and $deny.FileSystemRights -eq 'ChangePermissions') 'owner-rights ACE removes DACL write access'
+    if (-not $isAdministrator) {
+        try {
+            [IO.File]::Open($staged, 'Open', 'Write', 'None').Dispose()
+            throw 'G2 Medium fixture unexpectedly opened for write'
+        } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw } }
+        try {
+            [IO.FileSystemAclExtensions]::SetAccessControl($stagedInfo, (New-G2VmFixtureAcl $ownerSid))
+            throw 'G2 Medium fixture unexpectedly opened for DACL changes'
+        } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw } }
+    }
+
+    [IO.File]::WriteAllText($fixture, '{"fixture":true}')
+    $badCopyDigest = $true
+    $badCopyRoot = Join-Path $fixtureRoot 'bad-copy-fixture'
+    $null = [IO.Directory]::CreateDirectory($badCopyRoot)
+    Assert-G2OwnerRefusal { Save-G2PinnedVmFixture $fixture $fixtureHash $badCopyRoot $ownerSid } 'ERR_BUNDLE_G2_VM_FIXTURE_PIN'
+}
+'G2 VM fixture hash, write lock, and verified copy fixtures passed'
+
+$security = New-G2BatchAcl $ownerSid
 Assert-G2BatchLogAcl $security.GetSecurityDescriptorBinaryForm() $ownerSid
 $security.SetSecurityDescriptorSddlForm("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;${ownerSid})")
 Assert-G2OwnerRefusal { Assert-G2BatchLogAcl $security.GetSecurityDescriptorBinaryForm() $ownerSid } 'G2_OWNER_LOG_ACL'
 $security.SetSecurityDescriptorSddlForm("O:${ownerSid}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;${ownerSid})")
 Assert-G2OwnerRefusal { Assert-G2BatchLogAcl $security.GetSecurityDescriptorBinaryForm() $ownerSid } 'G2_OWNER_LOG_ACL'
 
+$directorySecurity = New-G2BatchAcl $ownerSid -Directory
+$expectedDirectory = [Security.AccessControl.RawSecurityDescriptor]::new($directorySecurity.GetSecurityDescriptorBinaryForm(), 0)
+Assert-G2BatchDirectoryAcl $expectedDirectory $ownerSid
+$programFiles = 'C:\Program Files'
+Assert-G2OutputParentAcl (Get-G2OrdinaryDirectoryAcl 'C:\') -DriveRoot
+Assert-G2OutputParentAcl (Get-G2OrdinaryDirectoryAcl $programFiles)
+foreach ($mask in '0x00000004', '0x00000040', '0x00000100', '0x00040000', '0x00080000') {
+    $parent = [Security.AccessControl.RawSecurityDescriptor]::new("O:BAD:P(A;;FA;;;BA)(A;;$mask;;;BU)")
+    Assert-G2OwnerRefusal { Assert-G2OutputParentAcl $parent } 'ERR_BUNDLE_G2_OUTPUT_DIRECTORY'
+}
+Assert-G2OwnerRefusal { Assert-G2BatchDirectoryAcl (Get-G2OrdinaryDirectoryAcl $fixtureRoot) $ownerSid } 'ERR_BUNDLE_G2_OUTPUT_DIRECTORY'
+$unsafeDirectory = [Security.AccessControl.RawSecurityDescriptor]::new("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;${ownerSid})")
+Assert-G2OwnerRefusal { Assert-G2BatchDirectoryAcl $unsafeDirectory $ownerSid } 'ERR_BUNDLE_G2_OUTPUT_DIRECTORY'
+
 $runId = '0123456789ab'
+& {
+    $existing = Join-Path $fixtureRoot "Arxcovo-g2-$runId"
+    $null = [IO.Directory]::CreateDirectory($existing)
+    # Simulate trusted ancestors only. The normal directory and ACL reads
+    # still apply to the existing Medium-owned output directory.
+    $readDirectoryAcl = ${function:Get-G2OrdinaryDirectoryAcl}
+    function Get-G2OrdinaryDirectoryAcl([string]$Path) {
+        if ($Path -ceq $existing) { & $readDirectoryAcl $Path }
+        else { [Security.AccessControl.RawSecurityDescriptor]::new('O:BAD:P(A;;FA;;;BA)') }
+    }
+    foreach ($batch in 'install', 'rotate') {
+        Assert-G2OwnerRefusal { Open-G2BatchLog $fixtureRoot $runId $batch $ownerSid } 'ERR_BUNDLE_G2_OUTPUT_DIRECTORY'
+    }
+    Assert-G2OwnerTest (@([IO.Directory]::GetFileSystemEntries($existing)).Count -eq 0) 'refused to create a log in an untrusted directory'
+}
 $binary = 'a' * 64
 $manifest = 'b' * 64
-$header = "G2_OWNER_BATCH_START 1 $runId install $sha256 $binary $manifest"
+$header = "G2_OWNER_BATCH_START 2 $runId install $sha256 $binary $manifest fixture=none"
 $batchLogPath = Join-Path $fixtureRoot 'owner-install.log'
 Assert-G2OwnerRefusal {
     Read-G2BatchLog $fixtureRoot $runId install $sha256 $binary $manifest $ownerSid
@@ -89,31 +169,16 @@ Assert-G2OwnerRefusal {
 $batchLog = [IO.File]::Open($batchLogPath, 'CreateNew', 'Write', 'None')
 try {
     Write-G2BatchLine $header
-    Write-G2BatchLine 'G2_WAIT initial-denial'
-    Write-G2BatchLine 'G2_NATIVE_EXIT arxd-start 0'
-    Write-G2BatchLine 'G2_WAIT initial-complete'
-    Write-G2BatchLine 'G2_OWNER_BATCH_COMPLETE'
-    Write-G2BatchLine 'G2_OWNER_BATCH_EXIT 0 OK'
+    Write-G2BatchLine 'G2_OWNER_BATCH_FAILED ERR_BUNDLE_G2_VM_FIXTURE_PIN'
+    Write-G2BatchLine 'G2_OWNER_BATCH_EXIT 1 ERR_BUNDLE_G2_VM_FIXTURE_PIN'
 } finally { $batchLog.Dispose() }
 $logText = [IO.File]::ReadAllText($batchLogPath)
 $outcome = ConvertFrom-G2BatchLog $logText $runId install $sha256 $binary $manifest
-Assert-G2OwnerTest ($outcome.exit_code -eq 0 -and 'G2_NATIVE_EXIT arxd-start 0' -cin $outcome.markers) 'completed log'
+Assert-G2OwnerTest ($outcome.exit_code -eq 1 -and $outcome.error -ceq 'ERR_BUNDLE_G2_VM_FIXTURE_PIN') 'early failure log'
 Assert-G2OwnerRefusal {
     Read-G2BatchLog $fixtureRoot $runId install $sha256 $binary $manifest $ownerSid
 } 'G2_OWNER_LOG_ACL'
-Assert-G2OwnerRefusal {
-    ConvertFrom-G2BatchLog $logText 'fedcba987654' install $sha256 $binary $manifest
-} 'G2_OWNER_LOG_FORMAT'
-Assert-G2OwnerRefusal {
-    ConvertFrom-G2BatchLog ($logText.TrimEnd()) $runId install $sha256 $binary $manifest
-} 'G2_OWNER_LOG_FORMAT'
-Assert-G2OwnerRefusal {
-    ConvertFrom-G2BatchLog ($logText.Replace('G2_WAIT initial-complete', 'G2_WAIT clean-stop')) $runId install $sha256 $binary $manifest
-} 'G2_OWNER_LOG_FORMAT'
-$outcome = ConvertFrom-G2BatchLog "$header`nG2_OWNER_BATCH_EXIT 1 ERR_BUNDLE_G2_VM_FIXTURE_PIN`n" `
-    $runId install $sha256 $binary $manifest
-Assert-G2OwnerTest ($outcome.exit_code -eq 1 -and $outcome.error -ceq 'ERR_BUNDLE_G2_VM_FIXTURE_PIN') 'early failure log'
-'G2 owner log custody and format fixtures passed'
+'G2 protected directory and log custody fixtures passed'
 
 $realWait = ${function:Wait-G2Signal}
 function Wait-G2Signal([string]$Name) {

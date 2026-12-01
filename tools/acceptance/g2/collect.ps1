@@ -54,7 +54,8 @@ function Get-G2Snapshot([string]$BinaryPath, $Previous) {
 function Read-G2OwnerResult([string]$Batch) {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try {
-        Read-G2BatchLog $directory $RunId $Batch $BatchSha256 $BinarySha256 $UiManifestSha256 $identity.User.Value
+        $batchDirectory = Join-Path 'C:\Program Files' "Arxcovo-g2-$RunId"
+        Read-G2BatchLog $batchDirectory $RunId $Batch $BatchSha256 $BinarySha256 $UiManifestSha256 $identity.User.Value
     } finally { $identity.Dispose() }
 }
 
