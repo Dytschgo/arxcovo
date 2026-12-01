@@ -309,7 +309,8 @@ fn docker_dossier_reads_only_its_own_class_and_exact_rows() {
     std::fs::write(enrollment.as_str(), br#"{"class":"docker"}"#).unwrap();
     let pin = PathPin::open(&path, true, false).unwrap();
     let expected = crate::config::fixture_directory_pin(&pin.leaf);
-    let pending = PreparedStaticDossier::hold(&path, &expected, &enrollment, selection).unwrap();
+    let pending =
+        PreparedStaticDossier::hold(&path, &expected, &enrollment, (selection, None)).unwrap();
     assert!(
         pending
             .read_measured(&DockerFresh {

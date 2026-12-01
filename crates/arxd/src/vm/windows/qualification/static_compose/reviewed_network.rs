@@ -2,7 +2,7 @@
 use super::*;
 use crate::vm::public_egress::{
     EgressMode, FROZEN_DENY,
-    qualification::{OpenTopology, ReceiptPins, verify_open_receipt},
+    qualification::{OpenTopology, ReceiptPins, verify_profiled_open_receipt},
 };
 use crate::vm::qualification_record::OpenNetworkEvidence;
 use std::{collections::BTreeSet, net::SocketAddrV4};
@@ -91,13 +91,14 @@ pub(super) fn verify_selected(
         let port = policy.host_port();
         if witness.host_port != port.unwrap_or(0)
             || usize::from(witness.routed_broadcasts) != open.downstream_lans.len()
-            || !verify_open_receipt(
+            || !verify_profiled_open_receipt(
                 receipt,
                 pins,
                 enrolled.sockets(),
                 port,
                 open,
                 witness.witness,
+                witness.seal_profile,
             )
         {
             return Err(NETWORK);

@@ -6,9 +6,9 @@ use crate::vm::{
     paths::Artifact,
     qemu_args::BootRecipe,
     qualification_record::{
-        COLLECTOR, Class, Diagnostic, DockerDependencies, Hash, Instant2, MAX_TRIAL_MS,
-        Observation, Origin, Record, RunError, Stage, StageResult, canonical, clocks_agree, digest,
-        produce_bundle, stages,
+        COLLECTOR, Class, Diagnostic, DockerDependencies, DockerOpenNetworkObservation, Hash,
+        Instant2, MAX_TRIAL_MS, Observation, Origin, Record, RunError, Stage, StageResult,
+        canonical, clocks_agree, digest, produce_bundle, stages,
     },
 };
 use arx_guest::compose::{COMPOSE_PROTOCOL_VERSION, ComposeResponse};
@@ -710,6 +710,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                         == crate::vm::public_egress::EgressMode::Open)
                         .then_some(self.receiver_enrollment.mode()),
                     host_port: self.receiver_enrollment.host_port(),
+                    profile_binding: self.receiver_enrollment.capture_profile(),
                     targets: &targets,
                     issued_ms: self.host.clock().mono_ms,
                     cutoff_ms: cutoff,
@@ -835,19 +836,26 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                 self.host.after_fixture(cutoff)?;
                 *fixture = Some(peer);
                 if self.receiver_enrollment.mode() == crate::vm::public_egress::EgressMode::Open {
-                    return Ok(Observation::DockerOpenIpv4 {
+                    let host_port = self.receiver_enrollment.host_port().unwrap_or(0);
+                    let routed_broadcasts = u16::try_from(
+                        self.receiver_enrollment
+                            .targets()
+                            .iter()
+                            .filter(|row| row.case == witness::Case::RoutedBroadcast)
+                            .count(),
+                    )
+                    .map_err(|_| REFUSED)?;
+                    let network = DockerOpenNetworkObservation {
                         policy: dependencies.policy,
                         topology: dependencies.topology,
                         receiver_witness,
-                        host_port: self.receiver_enrollment.host_port().unwrap_or(0),
-                        routed_broadcasts: u16::try_from(
-                            self.receiver_enrollment
-                                .targets()
-                                .iter()
-                                .filter(|row| row.case == witness::Case::RoutedBroadcast)
-                                .count(),
-                        )
-                        .map_err(|_| REFUSED)?,
+                        host_port,
+                        routed_broadcasts,
+                    };
+                    return Ok(if self.receiver_enrollment.capture_profile().is_some() {
+                        Observation::DockerOpenMinimalIpv4(network)
+                    } else {
+                        Observation::DockerOpenIpv4(network)
                     });
                 }
                 Ok(Observation::DockerPublicIpv4 {

@@ -4,7 +4,11 @@ use crate::vm::paths::Artifact;
 use crate::vm::qemu_args::{BootPurpose, BootRecipe, NETWORK, StaticNetwork};
 use crate::vm::static_web::OriginPortLease;
 use crate::vm::windows::qualification::{docker_trial as trial, static_compose};
-use crate::vm::{Id, public_egress::RouteObservation, qualification_record::digest};
+use crate::vm::{
+    Id,
+    public_egress::{PublicEgressPolicy, RouteObservation, qualification::SealProfile},
+    qualification_record::digest,
+};
 use arx_guest::docker_trial::{self as wire, Challenge, TrialRequest, TrialResponse};
 use records::{DockerDependencies, Hash, Observation, Record, Stage, StageResult, decode};
 use std::cell::{Cell, RefCell};
@@ -17,6 +21,8 @@ use trial::witness::{
     RouteChange, RouteSample, Target, Transport,
 };
 
+#[path = "observer_minimal_roundtrip.rs"]
+mod observer_minimal_roundtrip;
 #[path = "observer_roundtrip.rs"]
 mod observer_roundtrip;
 
@@ -78,6 +84,8 @@ enum Fault {
     FixtureBoundStockRow,
     MissingBeforeControl,
     MissingAfterControl,
+    MissingEvidenceDigest,
+    ZeroEvidenceDigest,
     ForbiddenArrival,
     BroadcastArrival,
     MissingOpenLanArrival,
@@ -286,6 +294,7 @@ impl<'a> trial::Host for Host<'a> {
                 transport: Transport::Tcp,
                 destination: None,
                 identity: [101; 32],
+                evidence_type: None,
             }),
             Fault::SubstitutedEnrolledReceiver => {
                 targets
@@ -718,6 +727,7 @@ impl trial::Capture for Capture<'_> {
                     };
                     Counts {
                         target: target.clone(),
+                        evidence_sha256: target.evidence_type.map(|_| digest(&target.identity)),
                         before_ms,
                         between_ms,
                         after_ms,
@@ -837,6 +847,8 @@ impl trial::Capture for Capture<'_> {
             Fault::WrongReceiverTarget => denied.target.identity[0] ^= 1,
             Fault::MissingBeforeControl => denied.before = 0,
             Fault::MissingAfterControl => denied.after = 0,
+            Fault::MissingEvidenceDigest => denied.evidence_sha256 = None,
+            Fault::ZeroEvidenceDigest => denied.evidence_sha256 = Some([0; 32]),
             Fault::ForbiddenArrival => denied.arrivals = 1,
             Fault::NoAttempt => denied.attempts = 0,
             Fault::ReplayedReceiverWindow => denied.before_ms = window.start - 1,
@@ -978,6 +990,10 @@ fn open_policy_bytes(port: bool) -> Vec<u8> {
 }
 
 fn collect_matrix(fault: Fault, open: bool, port: bool) {
+    collect_profile(fault, open, port, None);
+}
+
+fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealProfile>) {
     use ArtifactRole::*;
     use trial::Phase::*;
     let dir = tempfile::tempdir().unwrap();
@@ -994,7 +1010,20 @@ fn collect_matrix(fault: Fault, open: bool, port: bool) {
     };
     dependencies.policy = digest(&network_policy);
     dependencies.origin_profile = trial::origin_profile_pin();
-    let (targets, receiver_enrollment) = if open {
+    let (targets, receiver_enrollment) = if profile.is_some() {
+        let policy = crate::vm::public_egress::PublicEgressPolicy::parse(&network_policy).unwrap();
+        let (manifest, topology, public) = minimal_fixture(&policy);
+        let enrolled = ReceiverEnrollment::open_minimal_manifest(
+            &serde_json::to_vec(&manifest).unwrap(),
+            [[51; 32], [52; 32], [53; 32]],
+            &policy,
+            &topology,
+            public,
+            &[policy.uplink().source],
+        )
+        .unwrap();
+        (enrolled.targets().to_vec(), enrolled)
+    } else if open {
         witness::open_fixture(
             &crate::vm::public_egress::PublicEgressPolicy::parse(&network_policy).unwrap(),
         )
@@ -1321,7 +1350,8 @@ fn collect_matrix(fault: Fault, open: bool, port: bool) {
         let output_pin = PathPin::open(&output, true, false).unwrap();
         let expected = crate::config::fixture_directory_pin(&output_pin.leaf);
         let dossier =
-            PreparedStaticDossier::hold(&output, &expected, &enrolled, selection).unwrap();
+            PreparedStaticDossier::hold(&output, &expected, &enrolled, (selection, profile))
+                .unwrap();
         let (selected, _rows) = dossier.read_measured(&fresh).unwrap();
         assert_eq!(selected.recipe(), dependencies.recipe);
         assert_eq!(selected.open_network().is_some(), open);
@@ -1329,6 +1359,21 @@ fn collect_matrix(fault: Fault, open: bool, port: bool) {
             assert_eq!(network.host_port, if port { 40808 } else { 0 });
             assert_eq!(network.routed_broadcasts, 1);
             assert_ne!(network.witness, [0; 32]);
+            assert_eq!(network.seal_profile, profile);
+        }
+        if open {
+            let wrong_profile = profile.is_none().then_some(SealProfile::OpenMinimal);
+            let wrong = PreparedStaticDossier::hold(
+                &output,
+                &expected,
+                &enrolled,
+                (selection, wrong_profile),
+            )
+            .unwrap();
+            assert!(matches!(
+                wrong.read_measured(&fresh),
+                Err(NativeRefusal::NetworkFenceUnverified)
+            ));
         }
         let mut foreign_test = dependencies.clone();
         foreign_test.test_seal[0] ^= 1;
@@ -1408,6 +1453,155 @@ fn open_matrix_seals_only_with_lan_delivery_broadcast_denial_and_owned_receiver(
     collect_matrix(Fault::BroadcastArrival, true, true);
     collect_matrix(Fault::MissingOpenLanArrival, true, true);
     collect_matrix(Fault::UnownedHostPort, true, true);
+}
+
+fn minimal_fixture(
+    policy: &PublicEgressPolicy,
+) -> (
+    serde_json::Value,
+    crate::vm::public_egress::qualification::OpenTopology,
+    [std::net::SocketAddrV4; 2],
+) {
+    let (mut targets, _) = witness::open_fixture(policy);
+    let topology = witness::open_fixture_topology();
+    let pinned: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/acceptance/fixtures/open-network-receipt.json",
+    )))
+    .unwrap();
+    let [tcp, dns] = ["tcp_target", "dns_target"]
+        .map(|key| serde_json::from_value(pinned["static"][key].clone()).unwrap());
+    targets.retain_mut(|row| {
+        row.evidence_type = row.case.minimal_evidence();
+        match row.case {
+            Case::Public => row.destination = Some(tcp),
+            Case::RecursiveDns => row.destination = Some(dns),
+            _ => {}
+        }
+        row.evidence_type.is_some()
+    });
+    if let Some(port) = policy.host_port() {
+        let mut udp = targets
+            .iter()
+            .find(|row| row.case == Case::SlirpHostAlias && row.transport == Transport::Udp)
+            .unwrap()
+            .clone();
+        udp.destination.as_mut().unwrap().set_port(port);
+        udp.identity = [113; 32];
+        targets.push(udp);
+    }
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&witness::fixture_manifest()).unwrap();
+    manifest["version"] = serde_json::json!(3);
+    manifest["profile"] = serde_json::json!(SealProfile::OpenMinimal);
+    manifest["wan_hairpin_addresses"] = serde_json::json!([policy.uplink().source]);
+    manifest["targets"] = serde_json::json!(targets);
+    (manifest, topology, [tcp, dns])
+}
+
+#[test]
+fn open_minimal_round_trips_signed_capture_and_refuses_missing_denial_controls() {
+    for fault in [
+        Fault::None,
+        Fault::MissingReceiver,
+        Fault::MissingBeforeControl,
+        Fault::MissingAfterControl,
+        Fault::MissingEvidenceDigest,
+        Fault::ZeroEvidenceDigest,
+        Fault::ForbiddenArrival,
+    ] {
+        collect_profile(fault, true, true, Some(SealProfile::OpenMinimal));
+    }
+}
+
+#[test]
+fn open_minimal_refuses_wrong_profile_and_unset_receiver_path_or_inventory() {
+    let policy = PublicEgressPolicy::parse(&open_policy_bytes(true)).unwrap();
+    let (manifest, topology, public) = minimal_fixture(&policy);
+    let pins = [[51; 32], [52; 32], [53; 32]];
+    let wire = |manifest: &serde_json::Value| serde_json::to_vec(manifest).unwrap();
+    let enroll = |manifest: &serde_json::Value| {
+        ReceiverEnrollment::open_minimal_manifest(
+            &wire(manifest),
+            pins,
+            &policy,
+            &topology,
+            public,
+            &[policy.uplink().source],
+        )
+    };
+    let minimal = enroll(&manifest).unwrap();
+    let (full_targets, full) = witness::open_fixture(&policy);
+    let mut full_manifest: serde_json::Value =
+        serde_json::from_slice(&witness::fixture_manifest()).unwrap();
+    full_manifest["version"] = serde_json::json!(2);
+    full_manifest["targets"] = serde_json::json!(full_targets);
+    assert!(enroll(&full_manifest).is_err());
+    assert!(ReceiverEnrollment::open_manifest(&wire(&manifest), pins, &policy, &topology).is_err());
+    assert!(ReceiverEnrollment::from_manifest(&wire(&manifest), pins).is_err());
+    assert_ne!(minimal.fixture(), full.fixture());
+    let mut extra_case = manifest.clone();
+    let mut cgnat = full_manifest["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["case"] == "Cgnat")
+        .unwrap()
+        .clone();
+    cgnat["evidence_type"] = serde_json::json!("linux_observer_arrival");
+    extra_case["targets"].as_array_mut().unwrap().push(cgnat);
+    assert!(enroll(&extra_case).is_err());
+
+    let mut wrong_wan = manifest.clone();
+    wrong_wan["wan_hairpin_addresses"] = serde_json::json!([topology.vpn_target]);
+    assert!(enroll(&wrong_wan).is_err());
+
+    let hosts = [policy.uplink().source, topology.management_target];
+    assert!(
+        ReceiverEnrollment::open_minimal_manifest(
+            &wire(&manifest),
+            pins,
+            &policy,
+            &topology,
+            public,
+            &hosts,
+        )
+        .is_err(),
+        "each enrolled host address needs TCP and UDP rows"
+    );
+    let mut request = CaptureRequest {
+        mode: Some(crate::vm::public_egress::EgressMode::Open),
+        profile_binding: minimal.capture_profile(),
+        targets: minimal.targets(),
+        ..mailbox_request()
+    };
+    let armed = request.fixture_sign(b"armed", &[], false);
+    minimal.require_armed(&request, &armed).unwrap();
+    assert!(full.require_armed(&request, &armed).is_err());
+    request.profile_binding = None;
+    assert!(
+        minimal
+            .require_armed(&request, &request.fixture_sign(b"armed", &[], false))
+            .is_err()
+    );
+
+    for field in ["signer", "targets", "profile", "wan_hairpin_addresses"] {
+        let mut missing = manifest.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(enroll(&missing).is_err(), "missing {field}");
+    }
+    for case in ["Host", "RoutedBroadcast", "SlirpHostAlias"] {
+        let mut missing = manifest.clone();
+        let rows = missing["targets"].as_array_mut().unwrap();
+        let last = rows.iter().rposition(|row| row["case"] == case).unwrap();
+        rows.remove(last);
+        assert!(enroll(&missing).is_err(), "incomplete {case}");
+    }
+    for field in ["destination", "evidence_type"] {
+        let mut missing = manifest.clone();
+        missing["targets"][0].as_object_mut().unwrap().remove(field);
+        assert!(enroll(&missing).is_err(), "missing {field}");
+    }
 }
 
 #[test]
@@ -1607,6 +1801,7 @@ fn mailbox_request() -> CaptureRequest<'static> {
         origin_port: 43112,
         mode: None,
         host_port: None,
+        profile_binding: None,
         targets: &[],
         issued_ms: 10,
         cutoff_ms: 5000,
@@ -1742,6 +1937,7 @@ fn docker_receiver_mailbox_exchanges_private_bounded_frames() {
         origin_port: 43112,
         mode: None,
         host_port: None,
+        profile_binding: None,
         targets: &[],
         issued_ms: 0,
         cutoff_ms: 5000,

@@ -28,6 +28,7 @@ use windows_sys::Win32::{
 const NETWORK: NativeRefusal = NativeRefusal::NetworkFenceUnverified;
 const MAX_TABLE_ROWS: usize = 4096;
 const MAX_TARGETS: usize = 32;
+const OPEN_TOPOLOGY: &str = "arx-docker-ipv4-topology-v3";
 
 type Interface = (u32, u64);
 
@@ -535,10 +536,43 @@ fn topology_bytes(
     open: Option<&OpenTopology>,
 ) -> Result<Vec<u8>, NativeRefusal> {
     match open {
-        Some(open) => serde_json::to_vec(&("arx-docker-ipv4-topology-v3", (rows, open))),
+        Some(open) => serde_json::to_vec(&(OPEN_TOPOLOGY, (rows, open))),
         None => serde_json::to_vec(&("arx-docker-ipv4-topology-v2", rows)),
     }
     .map_err(|_| NETWORK)
+}
+
+/// Read the interface addresses from the topology pin checked against live readback.
+pub(super) fn enrolled_host_addresses(
+    bytes: &[u8],
+    policy: &PublicEgressPolicy,
+) -> Result<Vec<Ipv4Addr>, NativeRefusal> {
+    use serde::de::IgnoredAny;
+    type Address = (
+        IgnoredAny,
+        IgnoredAny,
+        Ipv4Addr,
+        IgnoredAny,
+        IgnoredAny,
+        IgnoredAny,
+    );
+    type Projections = (Vec<Address>, IgnoredAny, IgnoredAny, IgnoredAny);
+    let (domain, ((addresses, _, _, _), _)): (&str, (Projections, IgnoredAny)) =
+        serde_json::from_slice(bytes).map_err(|_| NETWORK)?;
+    if domain != OPEN_TOPOLOGY || addresses.len() > MAX_TABLE_ROWS {
+        return Err(NETWORK);
+    }
+    Ok(addresses
+        .into_iter()
+        .map(|address| address.2)
+        .filter(|&ip| {
+            !policy
+                .mode()
+                .frozen_deny()
+                .iter()
+                .any(|deny| deny.contains(ip))
+        })
+        .collect())
 }
 
 fn address_is_fenced(policy: &PublicEgressPolicy, ip: Ipv4Addr, prefix: u8) -> bool {
@@ -653,7 +687,7 @@ mod tests {
 
     #[test]
     fn topology_pin_bytes_match_the_qualification_fingerprint() {
-        let (_, open) = open_fixture();
+        let (policy, open) = open_fixture();
         let rows = (
             [(
                 7_u32,
@@ -687,6 +721,14 @@ mod tests {
         ] {
             let bytes = topology_bytes(rows, inventory).unwrap();
             assert_eq!(digest(&bytes), expected);
+            if inventory.is_some() {
+                assert_eq!(
+                    enrolled_host_addresses(&bytes, &policy).unwrap(),
+                    [policy.uplink().source]
+                );
+            } else {
+                assert_eq!(enrolled_host_addresses(&bytes, &policy), Err(NETWORK));
+            }
         }
     }
 
