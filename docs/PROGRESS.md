@@ -1,5 +1,67 @@
 # Arxcovo progress
 
+## Ratchet batch 7 (2026-12-01, coordinator Claude Opus 5.5 / high)
+
+*Snapshot as of main `f71a8d96` (after #489). Main CI run 46553082050 is green on that commit, and it is the first main run that exercises the native open-minimal round trip.*
+
+**Owner decisions, 2026-12-01.** Dylan replied "Slim A yes", relayed by oversight.
+- **Slim:** he approved the ADR 0087 open-minimal amendment.
+- **A:** static VMs are session-bound for v1 (ADR 0086). Option B, a separate owner-token VM host, is a ROADMAP P3.
+- **Yes:** the stopped `arx-main-web` comes first, and Calm Life follows in a later session. #487 stays parked.
+
+**Merged since batch 6 (`368bf122`).**
+- #491 (`7f7ea418`): docs batch 6.
+- #488 (`0261545d`): ADR 0087 open-minimal amendment and runbooks. The approval note was recorded by the coordinator.
+- #490 (`5ec78f6f`): native open-minimal qualifier, binding and foreground readback. Its PR title is "feat(g3): qualify and select open-minimal Docker seals". The squash subject on main came out as `restack: #490 onto main…`, because the restacked branch held a single commit. Later merges pass the PR title explicitly.
+- #492 (`ac6bf1e2`): ADR 0086 option A recorded, plus ROADMAP entries for option B and the macOS `three_node` flake.
+- #489 (`f71a8d96`): open-minimal observer imports, the v3 receipt and the synthetic rehearsal.
+  - Reviews: `6495a6d0` FAIL, `b7970ea8` FAIL, final attempt `00e57956` FAIL (Opus builder, 3 of 3 used).
+  - A fresh Sol builder, approved by oversight, made key custody handle-bound in the rehearsal and the shared `observer_sign.py`, and added the receipt preflight (review `a5013ea3` PASS).
+  - The first combined-tree CI run failed on hosted Windows. The old owner check compared SDDL text, and Windows printed the owner, the built-in Administrator (RID 500), as `LA`. The fix sets and compares the numeric owner SID, and the check is stricter than before (review `4d4ef7ce` PASS).
+
+**Pinned release** (agent-built, no PR), from `f71a8d96ddf4a942922fbe02217a64c2415eb787`, staged read-only under `D:/Temp/arx-g3-release/f71a8d96/`:
+- `arxd.exe` `11136b6b…`;
+- `arx-vm-qualify.exe` `4a9483af…`, with `--measure-topology`, `--full-docker`, open-minimal and the 16 GiB waiver;
+- `arx-guest.exe` `9aa27ee4…`;
+- the Linux guest `280842a0…`, ELF64 x86-64, maximum `GLIBC_2.34`;
+- manifest `50a723d3…`.
+The independent provenance review passed (`36a3043f`). It did not rerun a reproducibility build, because RAM was close to the gate.
+
+**Gates.**
+- **G3: the open-minimal live session cannot be booked yet.** The commissioning plan is in `D:/Temp/arx-g3-ready/commissioning.md` (`0855cfe4`).
+  - **Cases:** 19 of the 21 retained cases apply to the port-free run, which needs 35–41 rows.
+  - **RouteDrift and Management:** these need an isolated second path. The plan is the PC's spare `Ethernet 2` cabled directly to a second NIC on the Linux host. The static IP on the PC side is the owner's UAC click.
+  - **Vpn:** the recommendation is the Mac mini on the tailnet.
+  - **pktmon:** it needs one owner UAC click per capture window.
+- **Live instruments need a design change.** A tooling builder stopped without charging an attempt:
+  - the Docker trial has no guest command channel (`RunScript` is rejected by design);
+  - the evidence ownership in amendment 1 does not fit the Linux-assisted rows.
+- **ADR 0087 amendment 2, draft #493:** it covers the guest probe verbs, single-owner evidence, HostLoopback slirp evidence, route-watch options and an implementation plan.
+  - Reviews: `51744b55` FAIL (same-binary pin, Linux original copy), `2d5d32a4` FAIL (the VM pause contradiction), `d2b82b03` PASS. The coordinator applied the wording nits.
+  - It is waiting for owner approval.
+  - **Route-watch choice:** under C-A, any PC route, address or interface change and every reboot means requalification. Under C-B, a single tailnet peer `/32` change keeps the selection valid, but the VM still pauses, and the owner restarts it with `vm_stop` and `vm_start`.
+- **Calm Life (#487):** parked by owner decision.
+- **G2:** the logoff decision is settled as option A. PR 7, the owner-present smoke, remains.
+
+**G3 readiness checklist** (updates batch 6).
+- [x] Seal profile chosen: open-minimal (#488–#490 merged).
+- [x] One pinned release from main (`f71a8d96`), staged, hashed and provenance-reviewed. It will be rebuilt after the amendment-2 implementation PRs change the executable.
+- [ ] ADR 0087 amendment 2 (#493) owner approval, then four implementation PRs and a release rebuild.
+- [ ] Homelab setup (owner, in person), then observer deploy and rehearsal on the Linux host, plus live control checks.
+- [ ] Hardware: the `Ethernet 2` direct link (a USB NIC on the Linux host if needed), the Mac mini on the tailnet, and a permanent static IP on `Ethernet 2` (owner decisions).
+- [ ] Router evidence, read-only (about 8 minutes, remote).
+- [ ] Owner session: about 135 owner minutes in total across homelab and G3 (75 in person, 7 UAC clicks, 53 remote).
+- [x] RAM: about 20.5 GiB free and 20.7 GiB free commit measured, against a waiver floor of 16 GiB and 10 GiB commit.
+
+**Lanes resumed (oversight, 06:10).**
+- Lane B (Grok 4.7): the Windows journey family and the A10 `first=endpoint` signature in the flake sweep.
+- Lane C (Luna): the #428 Windows cache probation decision.
+- Lane E (Opus): a mutation scope for the egress policy.
+- Lane D (large-file split) is queued.
+
+**Process.**
+- **Builder tallies.** #489: Opus 3 of 3 used, then a fresh Sol builder with 1 of 3 charged. #487: Opus 3 of 3 used, then Sol at 2 of 3; parked. The #493 design author used 2 of 3.
+
 ## Ratchet batch 6 (2026-11-30, coordinator Claude Opus 5.5 / high)
 
 *Snapshot as of main `368bf122` (after #484). Main CI is green on that commit.*
