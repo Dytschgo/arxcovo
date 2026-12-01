@@ -740,7 +740,7 @@ def lib_log(*passed, ignored=(), running=None, reported=None, test_filter="secur
         f"     Running `D:\\a\\target\\debug\\deps\\arxd-0123456789abcdef.exe {test_filter}`",
         "", f"running {total} test{'' if total == 1 else 's'}", *cases, "",
         f"test result: ok. {len(passed) if reported is None else reported} passed; 0 failed; {len(ignored)} ignored; 0 measured; 2055 filtered out; "
-        "finished in 0.01s", "", "", "*** result: Success",
+        "finished in 0.01s", "", "", "*** result: Success", "",
     ]
     return "\n".join(lines).encode()
 
@@ -1380,9 +1380,13 @@ class MutationTests(unittest.TestCase):
         log = lib_log(*SECURITY_TESTS)
         package = b"--package=arxd@0.1.0"
         header = b"*** cargo test --verbose " + package
-        self.assertEqual(baseline_tests(LIB_SCOPE, log.replace(header, b"*** cargo test --verbose --package=arxd")),
-                         sorted(SECURITY_TESTS))
-        for args in (b"--package=other@0.1.0 ", b"", package + b" --package=arxd ", b"--package=arxd@ "):
+        for valid in (b"arxd", b"arxd@0.1.0", b"arxd@1.2.3-rc.1+build", b"arxd@1.2.3+001"):
+            with self.subTest(package=valid):
+                self.assertEqual(baseline_tests(LIB_SCOPE, log.replace(header, b"*** cargo test --verbose --package=" + valid)),
+                                 sorted(SECURITY_TESTS))
+        for args in (b"--package=other@0.1.0 ", b"", package + b" --package=arxd ", b"--package=arxd@ ",
+                     b"--package=arxd@garbage ", b"--package=arxd@1.2 ", b"--package=arxd@01.2.3 ",
+                     b"--package=arxd@1.2.3-rc.01 ", b"--package=arxd@1.2.3-rc..1 ", b"--package=arxd@1.2.3+ "):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, "one Test command"):
                 baseline_tests(LIB_SCOPE, log.replace(header + b" ", b"*** cargo test --verbose " + args))
 
@@ -1393,7 +1397,7 @@ class MutationTests(unittest.TestCase):
 
     def test_library_baseline_counts_only_an_ordered_successful_test_phase(self):
         log = lib_log(*SECURITY_TESTS)
-        exit_marker = b"*** result: Success"
+        exit_marker = b"*** result: Success\n"
         test_header = b"*** cargo test --verbose"
         build, _, test = log.partition(test_header)
         setup, _, run_and_exit = test.partition(b"\nrunning ")
@@ -1410,14 +1414,32 @@ class MutationTests(unittest.TestCase):
             "extra failure after pass": prefix + run + failed + exit_marker,
             "two runs": prefix + run + run + exit_marker,
             "extra passing result": prefix + run + result + exit_marker,
+            "unexpected setup output": prefix + b"\nerror: Test did not run\n" + run + exit_marker,
+            "unexpected output after totals": prefix + run + b"failures:\n" + exit_marker,
+            "wrong executable filter": log.replace(b"security::tests::`", b"sibling::tests::`"),
             "missing exit": prefix + run,
-            "failed exit": prefix + run + b"*** result: Failure(101)",
+            "failed exit": prefix + run + b"*** result: Failure(101)\n",
         }
         for case, bad_log in cases.items():
             with self.subTest(case=case), self.assertRaises(ValueError):
                 baseline_tests(LIB_SCOPE, bad_log)
-        # A genuine Test phase still counts with unrelated output on either side.
-        self.assertEqual(baseline_tests(LIB_SCOPE, run + log + b"\n" + run), sorted(SECURITY_TESTS))
+        # Earlier output is outside the Test phase and does not affect its counts.
+        self.assertEqual(baseline_tests(LIB_SCOPE, run + log), sorted(SECURITY_TESTS))
+
+    def test_library_baseline_requires_exactly_one_newline_terminated_final_exit(self):
+        log = lib_log(*SECURITY_TESTS)
+        cases = {
+            "missing final newline": log[:-1],
+            "appended failure": log + b"\n*** result: Failure(101)\n",
+            "appended success": log + b"\n*** result: Success\n",
+            "trailing blank line": log + b"\n",
+            "trailing stray carriage return": log + b"\r",
+            "trailing text": log + b"error: stopped after reported success\n",
+            "trailing phase": log + log.split(b"*** baseline\n", 1)[1],
+        }
+        for case, bad_log in cases.items():
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                baseline_tests(LIB_SCOPE, bad_log)
 
     @patch.dict(SCOPES, {"lib-scope": LIB_SCOPE})
     def test_summary_refuses_a_library_sweep_whose_baseline_ran_nothing(self):

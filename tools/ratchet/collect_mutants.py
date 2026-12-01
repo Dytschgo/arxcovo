@@ -91,7 +91,15 @@ COUNTS = tuple(OUTCOME_COUNTS.values())
 SHA = re.compile(r"[0-9a-f]{40}")
 SHARD = re.compile(r"(0|[1-9][0-9]?)/([1-9][0-9]?)")
 TARGET = re.compile(r"[0-9a-z_]+-[0-9a-z_]+-[0-9a-z_]+(-[0-9a-z_]+)?")
-PACKAGE_ARG = re.compile(r"--package=([0-9A-Za-z_-]+)(@[0-9A-Za-z.+-]+)?")
+# cargo-mutants emits the full package version when it qualifies the name.
+SEMVER_NUMBER = r"(?:0|[1-9][0-9]*)"
+SEMVER_PRERELEASE_ID = rf"(?:{SEMVER_NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+SEMVER_BUILD_ID = r"[0-9A-Za-z-]+"
+SEMVER = (rf"{SEMVER_NUMBER}(?:\.{SEMVER_NUMBER}){{2}}"
+          rf"(?:-{SEMVER_PRERELEASE_ID}(?:\.{SEMVER_PRERELEASE_ID})*)?"
+          rf"(?:\+{SEMVER_BUILD_ID}(?:\.{SEMVER_BUILD_ID})*)?")
+PACKAGE_NAME = r"[0-9A-Za-z_-]+"
+PACKAGE_ARG = re.compile(rf"--package=({PACKAGE_NAME})(?:@{SEMVER})?")
 CARGO_EXECUTABLE = re.compile(r"(?:.*[\\/])?cargo(?:\.exe)?", re.DOTALL)
 # A library test filter names one module path and ends in `::`, so it selects
 # that module's tests (e.g. `security::tests::`) and not a sibling's.
@@ -104,10 +112,23 @@ MAX_LOG_BYTES = 32 * 1024 * 1024
 # and backslash escapes inside them, including for Windows path separators.
 LOG_ARG = re.compile(r"""(?:\\[tnr \\'"]|[^ \\'"\t\r\n])+""")
 LOG_CONTROL_ESCAPES = {"t": "\t", "n": "\n", "r": "\r"}
-LIBTEST_RUNNING = re.compile(r"running ([0-9]+) tests?")
-LIBTEST_CASE = re.compile(r"test (\S+) \.\.\. (ok|ignored(?:, .*)?)")
+ELAPSED_SECONDS = r"[0-9]+\.[0-9]{2}s"
+LIBTEST_RUNNING = re.compile(r"running [0-9]+ tests?")
+LIBTEST_CASE = re.compile(r"test ([^\s\x00-\x1f\x7f]+) \.\.\. (ok|ignored(?:, [^\x00-\x1f\x7f]+)?)")
 LIBTEST_RESULT = re.compile(r"test result: ok\. ([0-9]+) passed; 0 failed; ([0-9]+) ignored; 0 measured; "
-                            r"[0-9]+ filtered out(?:; finished in .*)?")
+                            rf"[0-9]+ filtered out; finished in {ELAPSED_SECONDS}")
+SUCCESS_MARKER = "*** result: Success"
+
+
+def cargo_status(label, payload):
+    """One Cargo status line, plain or with Cargo's green status label."""
+    label = f"{label:>12}"
+    return re.compile(rf"(?:{label}|\x1b\[1m\x1b\[92m{label}\x1b\[0m) {payload}")
+
+
+CARGO_FRESH = cargo_status("Fresh", rf"{PACKAGE_NAME} v{SEMVER}(?: \([^\x00-\x1f\x7f]+\))?")
+CARGO_FINISHED = cargo_status("Finished", rf"`test` profile \[[a-z+ ]+\] target\(s\) in {ELAPSED_SECONDS}")
+CARGO_RUNNING = cargo_status("Running", rf"`[^`\x00-\x1f\x7f]+ ({LIB_TESTS.pattern})`")
 
 
 def scope_spec(scope):
@@ -323,7 +344,7 @@ def baseline_tests(spec, log):
     if lib_tests is None:
         raise ValueError("Only a library-judged scope records baseline tests")
     try:
-        lines = [line.removesuffix("\r") for line in log.decode("utf-8").split("\n")]
+        lines = log.decode("utf-8").replace("\r\n", "\n").split("\n")
     except UnicodeDecodeError:
         raise ValueError("Baseline log is not UTF-8") from None
     tests = []
@@ -334,22 +355,31 @@ def baseline_tests(spec, log):
                 tests.append((index, argv[1:]))
     if len(tests) != 1 or not matches_phase_args(spec, "Test", tests[0][1]):
         raise ValueError("Baseline log does not hold the scope's one Test command")
-    start = tests[0][0] + 1
-    end = next((i for i in range(start, len(lines)) if lines[i].startswith("*** ")), len(lines))
-    if lines[end:end + 1] != ["*** result: Success"]:
-        raise ValueError("Baseline log Test command has no successful exit marker")
+    # Each hosted 27.1.0 baseline ends with the Test process result. The
+    # last empty element is the line terminator, with no bytes after it.
+    if lines[-2:] != [SUCCESS_MARKER, ""]:
+        raise ValueError("Baseline log must end with the newline-terminated Test success marker")
 
-    # Keep all libtest lines in order, including failure and extra-run markers.
-    run = [line for line in lines[start:end] if line.startswith(("running ", "test "))]
-    running = LIBTEST_RUNNING.fullmatch(run[0]) if run else None
-    result = LIBTEST_RESULT.fullmatch(run[-1]) if run else None
-    cases = [LIBTEST_CASE.fullmatch(line) for line in run[1:-1]]
-    if not running or not result or None in cases:
+    # Test reuses the Build output. Consume only the Cargo status rows that
+    # precede the single libtest run, then validate every line through EOF.
+    phase = lines[tests[0][0] + 1:-2]
+    first_after_fresh = next((i for i, line in enumerate(phase) if not CARGO_FRESH.fullmatch(line)), len(phase))
+    run = phase[first_after_fresh:]
+    if len(run) < 8:
+        raise ValueError("Baseline log must hold exactly one passing library test run")
+    finished, executable, setup_gap, running_line, *case_lines, totals_gap, result_line, libtest_gap, marker_gap = run
+    running_command = CARGO_RUNNING.fullmatch(executable)
+    result = LIBTEST_RESULT.fullmatch(result_line)
+    cases = [LIBTEST_CASE.fullmatch(line) for line in case_lines]
+    if (not CARGO_FINISHED.fullmatch(finished) or not running_command or running_command[1] != lib_tests
+            or not LIBTEST_RUNNING.fullmatch(running_line) or not result or None in cases
+            or any((setup_gap, totals_gap, libtest_gap, marker_gap))):
         raise ValueError("Baseline log must hold exactly one passing library test run")
     names = [match[1] for match in cases]
     passed = sorted(match[1] for match in cases if match[2] == "ok")
-    if (len(set(names)) != len(names) or int(running[1]) != len(cases)
-            or int(result[1]) != len(passed) or int(result[2]) != len(cases) - len(passed)):
+    expected_running = f"running {len(cases)} {'test' if len(cases) == 1 else 'tests'}"
+    if (len(set(names)) != len(names) or running_line != expected_running
+            or result[1] != str(len(passed)) or result[2] != str(len(cases) - len(passed))):
         raise ValueError("Baseline log test lines disagree with its libtest totals")
     if not passed:
         raise ValueError(f"Baseline ran no test under {lib_tests}; every mutant would count as missed")
