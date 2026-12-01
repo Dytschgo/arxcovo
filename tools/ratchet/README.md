@@ -17,11 +17,13 @@ red time.
   is `updated_at − run_started_at` in seconds, the same wall-time fields the
   CI budget tool uses before queue credit. p50 and p90 use nearest rank
   (sort the sample and select rank `ceil(n × percentile)`).
-- **Windows Rust job wall time.** Use the same latest 20 successful first
-  attempts as main push CI wall time. For each sampled run, query its jobs and
-  require exactly one successful `rust (windows-latest)` job. Measure
-  `completed_at − started_at` in seconds. p50 and p90 use nearest rank and
-  retain the sample run IDs on the p50 row. These are scoreboard metrics only;
+- **Windows Rust job wall time.** Independently sample the latest 20
+  completed main push attempt-1 Windows Rust jobs with usable start and
+  completion timestamps. Include cancelled and timed-out jobs at their elapsed
+  wall time; `ci_windows_rust_job_cancels` reports their count in that sample.
+  Exclude only jobs that never started (no runner acquired and zero steps).
+  List observations with missing timestamps in the p50 row details. p50 and
+  p90 use nearest rank. These are scoreboard metrics only;
   the current fixed baseline has no rows for them, so they are not guarded yet.
   Add a guard after a baseline exists, either in the next ratchet base
   measurement or in a follow-up after enough main runs are collected.

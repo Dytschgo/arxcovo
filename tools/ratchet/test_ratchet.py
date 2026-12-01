@@ -8,7 +8,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from collect_ci import attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption, windows_rust_job_seconds
+from collect_ci import (
+    attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption, windows_rust_job_metrics,
+)
 from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
 from collect_mutants import (
     CARGO_MUTANTS_VERSION, SCOPES, canonical_command, list_argv, mutants_argv, read_summary, score_percent,
@@ -217,25 +219,43 @@ class CiTests(unittest.TestCase):
         self.assertEqual(values, {
             "ci_wall_p50_s": 120, "ci_wall_p90_s": 120, "main_red_minutes_per_week": 0,
             "ci_windows_rust_job_p50_s": 120, "ci_windows_rust_job_p90_s": 120,
+            "ci_windows_rust_job_cancels": 0,
         })
         self.assertEqual(details["ci_wall_p50_s"]["sample_run_ids"], list(range(30, 10, -1)))
         self.assertEqual(details["ci_wall_p90_s"]["sample_run_ids_from"], "ci_wall_p50_s")
         self.assertEqual(details["ci_windows_rust_job_p50_s"]["sample_run_ids"], list(range(30, 10, -1)))
         self.assertEqual(details["ci_windows_rust_job_p90_s"]["sample_run_ids_from"], "ci_windows_rust_job_p50_s")
+        self.assertEqual(details["ci_windows_rust_job_cancels"]["sample_run_ids_from"], "ci_windows_rust_job_p50_s")
 
-    def test_windows_rust_job_timing_requires_one_successful_job_and_valid_times(self):
-        valid = [{
-            "name": "rust (windows-latest)", "conclusion": "success",
-            "started_at": "2026-11-29T00:00:00+00:00",
-            "completed_at": "2026-11-29T00:12:00+00:00",
-        }]
-        with patch("collect_ci.gh_json", return_value=valid):
-            self.assertEqual(windows_rust_job_seconds(42), 720)
-        for rows in ([], valid * 2, [{**valid[0], "conclusion": "failure"}],
-                     [{**valid[0], "completed_at": "2026-11-28T23:59:00+00:00"}]):
-            with self.subTest(rows=rows), patch("collect_ci.gh_json", return_value=rows):
-                with self.assertRaises(ValueError):
-                    windows_rust_job_seconds(42)
+    def test_windows_job_p90_includes_timeout_cancels_and_excludes_never_started(self):
+        observations = []
+        for index in range(17):
+            observations.append({
+                "run_id": index, "conclusion": "success", "started_at": "2026-11-29T00:00:00+00:00",
+                "completed_at": "2026-11-29T00:11:40+00:00", "steps": [{"conclusion": "success"}],
+            })
+        for index in range(3):
+            observations.append({
+                "run_id": 17 + index, "conclusion": "cancelled" if index == 0 else "timed_out",
+                "started_at": "2026-11-29T00:00:00+00:00", "completed_at": "2026-11-29T00:20:06+00:00",
+                "steps": [{"conclusion": "cancelled"}],
+            })
+        observations.append({
+            "run_id": 20, "conclusion": "cancelled", "started_at": None, "completed_at": None, "steps": [],
+        })
+        observations.append({
+            "run_id": 21, "conclusion": "cancelled", "started_at": "2026-11-29T00:00:00+00:00",
+            "completed_at": None, "steps": [{"conclusion": "cancelled"}],
+        })
+        values, details = windows_rust_job_metrics(observations)
+        self.assertEqual(values["ci_windows_rust_job_p50_s"], 700)
+        self.assertEqual(values["ci_windows_rust_job_p90_s"], 1206)
+        self.assertEqual(values["ci_windows_rust_job_cancels"], 3)
+        self.assertEqual(details["excluded_never_started_count"], 1)
+        self.assertEqual(details["missing_job_observations"], [
+            {"run_id": 21, "reason": "started job has no usable timestamps"},
+        ])
+        self.assertEqual(details["sample_run_ids"][-3:], [17, 18, 19])
 
     def test_missing_anchor_or_seed_is_rejected(self):
         rows = [self.run_row(n, self.cutoff) for n in range(30, 10, -1)]
@@ -289,7 +309,7 @@ class ScoreTests(unittest.TestCase):
              patch("ratchet.static_metrics", return_value={}):
             result = snapshot(Path.cwd(), "base-sha", datetime(2026, 11, 29, tzinfo=timezone.utc))
         for name in ("ci_wall_p50_s", "ci_wall_p90_s", "ci_windows_rust_job_p50_s",
-                     "ci_windows_rust_job_p90_s", "main_red_minutes_per_week"):
+                     "ci_windows_rust_job_p90_s", "ci_windows_rust_job_cancels", "main_red_minutes_per_week"):
             self.assertEqual(result["metrics"][name]["status"], "unmeasured")
             self.assertEqual(result["metrics"][name]["reason"], reason)
 
