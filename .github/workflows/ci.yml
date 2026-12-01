@@ -128,9 +128,8 @@ jobs:
             Write-Output "$name=$value"
           }
       - name: Verify pinned SQLite binding build
-        if: runner.os != 'Windows'
         shell: pwsh
-        run: &prove-pinned-sqlite |
+        run: |
           $ErrorActionPreference = 'Stop'
           $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
           $metadata = Join-Path $proofRoot 'metadata.json'
@@ -144,14 +143,17 @@ jobs:
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsWindows) {
-            # Clippy checks the same targets and emits the SQLite build-script proof.
-            cargo clippy --workspace --all-targets --locked --message-format=json-render-diagnostics -- -D warnings > $messages
+            # Build once. Nextest forwards Cargo's JSON lines, then appends the binary list.
+            cargo nextest list --workspace --locked --target-dir $env:CARGO_TARGET_DIR --cargo-metadata $metadata --list-type binaries-only --message-format json --cargo-message-format json-render-diagnostics > $messages
           } else {
             cargo check --workspace --all-targets --locked --message-format=json > $messages
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I -B scripts/check-bound-sqlite.py --metadata $metadata --build-messages $messages --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($IsWindows) {
+            Get-Content -LiteralPath $messages -Tail 1 | Set-Content -LiteralPath (Join-Path $proofRoot 'nextest-binaries.json') -Encoding utf8
+          }
           Get-FileHash -Algorithm SHA256 -LiteralPath $metadata,$messages | Format-List
           rustc --version --verbose
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -186,7 +188,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:ARX_TEST_NETWORK_PROBE_PYTHON = $python
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
-          cargo nextest run --workspace --locked
+          if ($IsWindows) {
+            $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+            $metadata = Join-Path $proofRoot 'metadata.json'
+            $binaries = Join-Path $proofRoot 'nextest-binaries.json'
+            # Reuse the proven build so another Cargo invocation cannot change its artifacts.
+            cargo nextest run --cargo-metadata $metadata --binaries-metadata $binaries
+          } else {
+            cargo nextest run --workspace --locked
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsLinux) {
             $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
@@ -333,9 +343,13 @@ jobs:
           cache-workspace-crates: 'false'
           save-if: 'false'
       - *prepare-sqlite-paths
-      - name: Verify pinned SQLite binding build
+      - name: Preflight loader environment and lint Rust
         shell: pwsh
-        run: *prove-pinned-sqlite
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   ui:
     name: ui (${{ matrix.os }})
     strategy:

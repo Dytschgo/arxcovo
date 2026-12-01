@@ -320,9 +320,8 @@ test('Rust retains every native, Python and package validation with exact comman
             Write-Output "$name=$value"
           }`,
     `name: Verify pinned SQLite binding build
-        if: runner.os != 'Windows'
         shell: pwsh
-        run: &prove-pinned-sqlite |
+        run: |
           $ErrorActionPreference = 'Stop'
           $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
           $metadata = Join-Path $proofRoot 'metadata.json'
@@ -336,14 +335,17 @@ test('Rust retains every native, Python and package validation with exact comman
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsWindows) {
-            # Clippy checks the same targets and emits the SQLite build-script proof.
-            cargo clippy --workspace --all-targets --locked --message-format=json-render-diagnostics -- -D warnings > $messages
+            # Build once. Nextest forwards Cargo's JSON lines, then appends the binary list.
+            cargo nextest list --workspace --locked --target-dir $env:CARGO_TARGET_DIR --cargo-metadata $metadata --list-type binaries-only --message-format json --cargo-message-format json-render-diagnostics > $messages
           } else {
             cargo check --workspace --all-targets --locked --message-format=json > $messages
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I -B scripts/check-bound-sqlite.py --metadata $metadata --build-messages $messages --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($IsWindows) {
+            Get-Content -LiteralPath $messages -Tail 1 | Set-Content -LiteralPath (Join-Path $proofRoot 'nextest-binaries.json') -Encoding utf8
+          }
           Get-FileHash -Algorithm SHA256 -LiteralPath $metadata,$messages | Format-List
           rustc --version --verbose
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -378,7 +380,15 @@ test('Rust retains every native, Python and package validation with exact comman
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:ARX_TEST_NETWORK_PROBE_PYTHON = $python
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
-          cargo nextest run --workspace --locked
+          if ($IsWindows) {
+            $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+            $metadata = Join-Path $proofRoot 'metadata.json'
+            $binaries = Join-Path $proofRoot 'nextest-binaries.json'
+            # Reuse the proven build so another Cargo invocation cannot change its artifacts.
+            cargo nextest run --cargo-metadata $metadata --binaries-metadata $binaries
+          } else {
+            cargo nextest run --workspace --locked
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsLinux) {
             $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
@@ -488,7 +498,20 @@ test('Rust retains every native, Python and package validation with exact comman
   assert.equal((workflow.match(/windows_diag_sample/g) ?? []).length, 2);
 });
 
-test('the Windows sibling shares the path setup and proof with the Rust matrix', () => {
+test('the Windows test worker proves SQLite against its own nextest build before running those binaries', () => {
+  const { rust, windows_clippy: clippy } = yaml.load(workflow, { schema: yaml.CORE_SCHEMA }).jobs;
+  const paths = rust.steps.findIndex(step => step.name === 'Prepare pinned SQLite build paths');
+  const proof = rust.steps.findIndex(step => step.run?.includes('--metadata $metadata --build-messages $messages --self-test'));
+  const run = rust.steps.findIndex(step => step.name === 'Preflight loader environment and run workspace tests');
+  assert.ok(paths >= 0 && paths < proof && proof < run);
+  assert.equal(rust.steps[proof].if, undefined);
+  assert.match(rust.steps[paths].run, /@\('TMP','TEMP','CARGO_HOME','CARGO_TARGET_DIR'\)/);
+  assert.match(rust.steps[proof].run, /cargo nextest list --workspace --locked --target-dir \$env:CARGO_TARGET_DIR .* > \$messages/);
+  assert.match(rust.steps[run].run, /cargo nextest run --cargo-metadata \$metadata --binaries-metadata \$binaries/);
+  assert.ok(clippy.steps.every(step => !step.run?.includes('--build-messages')));
+});
+
+test('the Windows sibling shares build paths and runs only Clippy after loader preflight', () => {
   assert.deepEqual(steps('windows_clippy'), [
     checkout,
     rustToolchain,
@@ -503,14 +526,17 @@ test('the Windows sibling shares the path setup and proof with the Rust matrix',
           cache-workspace-crates: 'false'
           save-if: 'false'`,
     '*prepare-sqlite-paths',
-    `name: Verify pinned SQLite binding build
+    `name: Preflight loader environment and lint Rust
         shell: pwsh
-        run: *prove-pinned-sqlite`,
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
   ]);
   const { rust, windows_clippy: clippy } = yaml.load(workflow, { schema: yaml.CORE_SCHEMA }).jobs;
   const paths = rust.steps.find(step => step.name === 'Prepare pinned SQLite build paths');
-  const proof = rust.steps.find(step => step.name === 'Verify pinned SQLite binding build');
-  assert.deepEqual(clippy.steps.slice(-2), [paths, { name: proof.name, shell: proof.shell, run: proof.run }]);
+  assert.deepEqual(clippy.steps.at(-2), paths);
 });
 
 test('UI retains every Node, browser and Electron validation with exact commands, predicates, actions and phase order', () => {
@@ -571,7 +597,7 @@ test('CI disables dev debuginfo for Rust without overriding runtime profile defa
   assert.ok(jobs.rust.includes(`${rustTimeout}\n${rustEnv}    steps:\n`));
   assert.ok(jobs.windows_clippy.includes(`${windowsClippyTimeout}\n${rustEnv}    steps:\n`));
   assert.equal((workflow.match(/^\s*env:/gm) ?? []).length, 3);
-  assert.deepEqual(workflow.match(/\bCARGO_\w+/g), ['CARGO_PROFILE_DEV_DEBUG', 'CARGO_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_PROFILE_DEV_DEBUG']);
+  assert.deepEqual(workflow.match(/\bCARGO_\w+/g), ['CARGO_PROFILE_DEV_DEBUG', 'CARGO_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_PROFILE_DEV_DEBUG']);
   assertNoCargoProfileOverride(cargoPolicyFiles, path => readFileSync(new URL(path, import.meta.url), 'utf8'));
 });
 
