@@ -11,6 +11,8 @@ API = "repos/Dytschgo/arxcovo/actions"
 RUNS = "workflows/ci.yml/runs?branch=main&event=push&per_page=100"
 FIELDS = "{id,run_number,run_attempt,head_sha,status,conclusion,run_started_at,updated_at}"
 SAMPLE_SIZE = 20
+WINDOWS_RUST_JOB = "rust (windows-latest)"
+WINDOWS_VM_TESTS_JOB = "rust VM tests (windows-latest)"
 
 
 def gh_json(endpoint, projection):
@@ -93,14 +95,18 @@ def parsed_timestamp(value):
 
 
 def windows_rust_job_observation(run_id):
-    """Return the Windows Rust job record, including zero-step starts/cancels."""
-    jobs = gh_json(
+    """Return the incumbent and, on split runs, its Windows test companion."""
+    record = gh_json(
         f"runs/{run_id}/attempts/1/jobs?per_page=100",
-        '[.jobs[] | select(.name == "rust (windows-latest)") | {name,conclusion,runner_id,started_at,completed_at,steps:[.steps[]|{conclusion,started_at}]}]',
+        '{total_count,jobs:[.jobs[] | select(.name == '
+        f'{json.dumps(WINDOWS_RUST_JOB)} or .name == {json.dumps(WINDOWS_VM_TESTS_JOB)}) '
+        '| {name,conclusion,runner_id,started_at,completed_at,steps:[.steps[]|{started_at}]}]}',
     )
-    if len(jobs) != 1:
-        return {"run_id": run_id, "missing": "Windows Rust job not unique"}
-    return {"run_id": run_id, **jobs[0]}
+    jobs = {job["name"]: job for job in record["jobs"]}
+    expected = {WINDOWS_RUST_JOB, WINDOWS_VM_TESTS_JOB} if record["total_count"] == 10 else {WINDOWS_RUST_JOB}
+    if set(jobs) != expected or len(jobs) != len(record["jobs"]):
+        return {"run_id": run_id, "missing": "Windows Rust jobs missing or not unique"}
+    return {"run_id": run_id, **jobs[WINDOWS_RUST_JOB], "companion": jobs.get(WINDOWS_VM_TESTS_JOB)}
 
 
 def runner_assigned(row):
@@ -116,42 +122,49 @@ def windows_job_started(row):
 
 
 def windows_rust_job_metrics(observations):
-    """Summarize started jobs; zero-step jobs that never acquired a runner are excluded."""
+    """Summarize complete Windows Rust execution windows, including started cancellations."""
     seconds = []
     cancellations = 0
     missing = []
     run_ids = []
+    excluded = 0
     for row in observations:
         run_id = row["run_id"]
         if row.get("missing"):
             missing.append({"run_id": run_id, "reason": row["missing"]})
             continue
-        steps = row.get("steps") or []
-        job_start = parsed_timestamp(row.get("started_at"))
-        if not windows_job_started(row):
-            if (runner_assigned(row) and row.get("started_at")) or any(step.get("started_at") for step in steps):
+        companion = row.get("companion")
+        workers = [row, companion] if companion else [row]
+        starts = []
+        ends = []
+        unstarted = [job for job in workers if not windows_job_started(job)]
+        if unstarted:
+            excluded += 1
+            if any(
+                (runner_assigned(job) and job.get("started_at"))
+                or any(step.get("started_at") for step in job.get("steps") or [])
+                for job in unstarted
+            ):
                 missing.append({"run_id": run_id, "reason": "invalid start timestamp; job excluded as not started"})
             continue
-        job_end = parsed_timestamp(row.get("completed_at"))
-        if job_start is None or job_end is None:
-            missing.append({"run_id": run_id, "reason": "started job has no usable timestamps"})
-            continue
-        try:
-            elapsed = (job_end - job_start).total_seconds()
-            if elapsed < 0:
-                raise ValueError("negative duration")
-        except (ValueError, TypeError, OverflowError):
-            missing.append({"run_id": run_id, "reason": "invalid job timestamps or duration"})
-            continue
-        seconds.append(elapsed)
-        run_ids.append(run_id)
-        cancellations += row["conclusion"] in {"cancelled", "timed_out"}
+        for job in workers:
+            start = parsed_timestamp(job.get("started_at"))
+            end = parsed_timestamp(job.get("completed_at"))
+            if start is None or end is None:
+                missing.append({"run_id": run_id, "reason": "started job has no usable timestamps"})
+                break
+            if end < start:
+                missing.append({"run_id": run_id, "reason": "invalid job timestamps or duration"})
+                break
+            starts.append(start)
+            ends.append(end)
+        else:
+            seconds.append((max(ends) - min(starts)).total_seconds())
+            run_ids.append(run_id)
+            cancellations += sum(job["conclusion"] in {"cancelled", "timed_out"} for job in workers)
     details = {
         "sample_run_ids": run_ids,
-        "excluded_never_started_count": sum(
-            not row.get("missing") and not windows_job_started(row)
-            for row in observations
-        ),
+        "excluded_never_started_count": excluded,
         "missing_job_observations": missing,
     }
     if len(seconds) < SAMPLE_SIZE:

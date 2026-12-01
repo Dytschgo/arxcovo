@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { RUST_UBUNTU_RUNNER } from './policy.mjs';
+import { RUST_UBUNTU_RUNNER, WINDOWS_VM_TESTS_JOB } from './policy.mjs';
 import yaml from 'js-yaml';
 
 const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
@@ -12,7 +12,7 @@ const playwrightConfig = readFileSync(new URL('../playwright.config.ts', import.
 const jobs = Object.fromEntries([...workflow.split('\njobs:\n')[1].matchAll(/^ {2}(\w+):\n([\s\S]*?)(?=^ {2}\w+:\n|$(?![\s\S]))/gm)].map(([, id, body]) => [id, body]));
 const matrix = '    strategy:\n      fail-fast: false\n      matrix:\n        os: [ubuntu-latest, windows-latest, macos-latest]\n';
 const rustTimeout = "    timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 20 }}";
-const gate = "if ('${{ needs.rust.result }}' -ne 'success' -or '${{ needs.ui.result }}' -ne 'success') { exit 1 }";
+const gate = "if ('${{ needs.rust.result }}' -ne 'success' -or '${{ needs.rust_windows_vm.result }}' -ne 'success' -or '${{ needs.ui.result }}' -ne 'success') { exit 1 }";
 const checkout = 'uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262';
 const steps = id => jobs[id].split('    steps:\n')[1].trimEnd().split(/^ {6}- /m).slice(1).map(step => step.trimEnd());
 const hostedC14Step = `name: Hosted C14 target-authorized delegated build
@@ -47,7 +47,7 @@ function assertHostedC14Quarantine(workflowText) {
   assert.equal(workflowText.split(hostedC14Step).join('').includes('continue-on-error'), false);
   assert.doesNotMatch(workflowText, /^[ \t]*(?:-[ \t]+)?["'][^\n]*["'][ \t]*:/m);
   const parsed = Object.fromEntries([...workflowText.split('\njobs:\n')[1].matchAll(/^ {2}(\w+):\n([\s\S]*?)(?=^ {2}\w+:\n|$(?![\s\S]))/gm)].map(([, id, body]) => [id, body]));
-  const bodies = ['rust', 'ui', 'verify'].flatMap(id => parsed[id].split('    steps:\n')[1].trimEnd().split(/^ {6}- /m).slice(1).map(step => step.trimEnd()));
+  const bodies = ['rust', 'rust_windows_vm', 'ui', 'verify'].flatMap(id => parsed[id].split('    steps:\n')[1].trimEnd().split(/^ {6}- /m).slice(1).map(step => step.trimEnd()));
   const quarantined = bodies.filter(step => step.startsWith('name: Hosted C14 target-authorized delegated build\n'));
   assert.equal(quarantined.length, 1);
   assert.equal(quarantined[0], hostedC14Step);
@@ -94,8 +94,8 @@ function assertParsedHostedC14Quarantine(workflowText) {
 }
 
 test('CI runs unconditional Rust and UI matrices in parallel behind the existing required checks', () => {
-  assert.deepEqual(workflow.split('\n').filter(line => /^\S/.test(line)), ['name: CI', 'on:', 'concurrency:', 'permissions:', 'jobs:']);
-  assert.deepEqual(Object.keys(jobs), ['rust', 'ui', 'verify']);
+  assert.deepEqual(workflow.split('\n').filter(line => /^\S/.test(line)), ['name: CI', 'on:', 'concurrency:', 'permissions:', 'env:', 'jobs:']);
+  assert.deepEqual(Object.keys(jobs), ['rust', 'rust_windows_vm', 'ui', 'verify']);
   for (const id of ['rust', 'ui']) {
     const env = id === 'rust' ? "    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n" : '';
     const runner = id === 'rust'
@@ -105,8 +105,8 @@ test('CI runs unconditional Rust and UI matrices in parallel behind the existing
     assert.equal(jobs[id].split('    steps:\n')[0], `    name: ${id} (\${{ matrix.os }})\n${matrix}    runs-on: ${runner}\n${timeout}\n${env}`);
     assert.doesNotMatch(jobs[id], /^ {4}(?:needs|if|environment|services|concurrency):/m);
   }
-  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, ui]\n    if: \${{ always() }}\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: ${gate}\n`);
-  assert.match(workflow, /^permissions:\n {2}contents: read\njobs:/m);
+  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, rust_windows_vm, ui]\n    if: \${{ always() }}\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: ${gate}\n`);
+  assert.match(workflow, /^permissions:\n {2}contents: read\nenv:/m);
   assertHostedC14Quarantine(workflow);
 });
 
@@ -161,14 +161,20 @@ test('hosted C14 quarantine cannot widen past that single step', () => {
   }
 });
 
-test('required gates accept only both successful matrices, including failed, cancelled, skipped and missing results', () => {
+test('required gates accept only successful Rust, VM tests and UI workers', () => {
   const actualGate = jobs.verify.match(/^ {8}run: (.+)$/m)?.[1];
   assert.equal(actualGate, gate);
   const cases = [];
-  for (const rust of ['success', 'failure', 'cancelled', 'skipped', '']) {
-    for (const ui of ['success', 'failure', 'cancelled', 'skipped', '']) {
-      const command = actualGate.replace('${{ needs.rust.result }}', rust).replace('${{ needs.ui.result }}', ui);
-      cases.push({ rust, ui, command });
+  const outcomes = ['success', 'failure', 'cancelled', 'skipped', ''];
+  for (const rust of outcomes) {
+    for (const vm of outcomes) {
+      for (const ui of outcomes) {
+        const command = actualGate
+          .replace('${{ needs.rust.result }}', rust)
+          .replace('${{ needs.rust_windows_vm.result }}', vm)
+          .replace('${{ needs.ui.result }}', ui);
+        cases.push({ rust, vm, ui, command });
+      }
     }
   }
 
@@ -199,8 +205,8 @@ test('required gates accept only both successful matrices, including failed, can
     assert.equal(result.status, 0, result.stderr);
     const statuses = JSON.parse(result.stdout);
     assert.equal(statuses.length, cases.length);
-    for (const [index, { rust, ui }] of cases.entries()) {
-      assert.equal(statuses[index], rust === 'success' && ui === 'success' ? 0 : 1, `rust=${rust}, ui=${ui}: ${result.stderr}`);
+    for (const [index, { rust, vm, ui }] of cases.entries()) {
+      assert.equal(statuses[index], rust === 'success' && vm === 'success' && ui === 'success' ? 0 : 1, `rust=${rust}, VM=${vm}, ui=${ui}: ${result.stderr}`);
     }
   } finally {
     rmSync(gatePath, { force: true });
@@ -357,6 +363,13 @@ test('Rust retains every native, Python and package validation with exact comman
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p arxd --locked --lib service::native::stock_directory_observations::fixed_system_directory_observations -- --exact --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
+    `name: Verify Windows nextest partition
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-windows-nextest-partition.py`,
     `name: Preflight loader environment and run workspace tests
         shell: pwsh
         run: |
@@ -368,7 +381,11 @@ test('Rust retains every native, Python and package validation with exact comman
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:ARX_TEST_NETWORK_PROBE_PYTHON = $python
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
-          cargo nextest run --workspace --locked
+          if ($IsWindows) {
+            cargo nextest run --workspace --locked -E "!($env:ARX_WINDOWS_VM_TESTS)"
+          } else {
+            cargo nextest run --workspace --locked
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsLinux) {
             $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
@@ -516,8 +533,13 @@ test('CI replaces superseded PR runs and gives only Windows Rust a 25-minute job
   const concurrency = workflow.match(/^concurrency:\n((?:[ \t]+[^\n]*\n)+)/m)?.[1];
   assert.equal(concurrency, "  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n");
   assert.equal((workflow.match(/^\s*concurrency:/gm) ?? []).length, 1);
-  for (const name of ['rust', 'ui', 'verify']) {
-    const timeout = name === 'rust' ? rustTimeout : '    timeout-minutes: 12';
+  for (const name of ['rust', 'rust_windows_vm', 'ui', 'verify']) {
+    const timeout = {
+      rust: rustTimeout,
+      rust_windows_vm: '    timeout-minutes: 25',
+      ui: '    timeout-minutes: 12',
+      verify: '    timeout-minutes: 12',
+    }[name];
     assert.deepEqual(jobs[name].match(/^ {4}timeout-minutes:.*$/gm), [timeout], name);
   }
   assert.deepEqual(workflow.match(/^.*\btimeout-minutes['"]?\s*:.*$/gm), [
@@ -526,6 +548,7 @@ test('CI replaces superseded PR runs and gives only Windows Rust a 25-minute job
     '        timeout-minutes: 2',
     '        timeout-minutes: 2',
     '        timeout-minutes: 5',
+    '    timeout-minutes: 25',
     '    timeout-minutes: 12',
     '    timeout-minutes: 12',
   ]);
@@ -533,8 +556,8 @@ test('CI replaces superseded PR runs and gives only Windows Rust a 25-minute job
 
 test('CI disables dev debuginfo for Rust without overriding runtime profile defaults', () => {
   assert.ok(jobs.rust.includes(`${rustTimeout}\n    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n    steps:\n`));
-  assert.equal((workflow.match(/^\s*env:/gm) ?? []).length, 2);
-  assert.deepEqual(workflow.match(/\bCARGO_\w+/g), ['CARGO_PROFILE_DEV_DEBUG', 'CARGO_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR']);
+  assert.equal((workflow.match(/^\s*env:/gm) ?? []).length, 4);
+  assert.deepEqual(workflow.match(/\bCARGO_\w+/g), ['CARGO_PROFILE_DEV_DEBUG', 'CARGO_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_PROFILE_DEV_DEBUG', 'CARGO_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_HOME', 'CARGO_TARGET_DIR']);
   assertNoCargoProfileOverride(cargoPolicyFiles, path => readFileSync(new URL(path, import.meta.url), 'utf8'));
 });
 
@@ -595,4 +618,44 @@ test('Cargo profile policy skips only a missing optional config and fails closed
       file.path,
     );
   }
+});
+test('Windows VM tests share the pinned setup and restore the original dependency cache', () => {
+  const doc = yaml.load(workflow, { schema: yaml.CORE_SCHEMA });
+  assert.deepEqual(doc.env, {
+    ARX_WINDOWS_VM_TESTS: 'binary_id(=arxd) & (test(/^mcp::vm::/) | test(/^vm::windows::qualification::production::/))',
+  });
+  const rust = doc.jobs.rust;
+  const vm = doc.jobs.rust_windows_vm;
+  assert.deepEqual(Object.keys(vm), ['name', 'runs-on', 'timeout-minutes', 'env', 'steps']);
+  assert.equal(vm.name, WINDOWS_VM_TESTS_JOB);
+  assert.equal(vm['runs-on'], 'windows-latest');
+  assert.deepEqual(vm.env, rust.env);
+  const named = (job, name) => job.steps.find(step => step.name === name);
+  const pinned = prefix => rust.steps.find(step => step.uses?.startsWith(prefix));
+  const cache = named(rust, 'Cache Windows Rust dependencies');
+  const { key, ...cacheOptions } = cache.with;
+  const proof = named(rust, 'Verify pinned SQLite binding build');
+  const probe = named(rust, 'Preflight loader environment and run workspace tests').run.split('if ($IsWindows) {\n')[0];
+  assert.deepEqual(vm.steps, [
+    pinned('actions/checkout@'),
+    pinned('dtolnay/rust-toolchain@'),
+    {
+      ...cache,
+      if: cache.if.replace(/^runner\.os == 'Windows' && \((.*)\)$/, '$1'),
+      with: { ...cacheOptions, 'shared-key': `${key}-rust`, 'save-if': 'false' },
+    },
+    pinned('taiki-e/install-action@'),
+    {
+      name: 'Configure Windows test scratch',
+      shell: 'pwsh',
+      run: proof.run.split('$metadata =')[0],
+    },
+    {
+      name: 'Preflight loader environment and run Windows VM tests',
+      shell: 'pwsh',
+      run: probe.replace(/^\$pythonName = .*\n/m, '').replace('-Name $pythonName', '-Name python')
+        + 'cargo nextest run --workspace --locked -E "$env:ARX_WINDOWS_VM_TESTS"\n'
+        + 'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n',
+    },
+  ]);
 });

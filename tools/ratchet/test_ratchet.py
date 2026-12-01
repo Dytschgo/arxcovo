@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from collect_ci import (
+    WINDOWS_RUST_JOB, WINDOWS_VM_TESTS_JOB, windows_rust_job_observation,
     attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption, windows_rust_job_metrics,
 )
 from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
@@ -201,12 +202,12 @@ class CiTests(unittest.TestCase):
     def test_paging_skips_newer_runs_and_seeds_from_older_page(self):
         def page(endpoint, _projection):
             if endpoint.endswith("/attempts/1/jobs?per_page=100"):
-                return [{
+                return {"total_count": 9, "jobs": [{
                     "name": "rust (windows-latest)", "conclusion": "success", "runner_id": 7,
                     "started_at": (self.cutoff - timedelta(minutes=3)).isoformat(),
                     "completed_at": (self.cutoff - timedelta(minutes=1)).isoformat(),
                     "steps": [{"conclusion": "success", "started_at": (self.cutoff - timedelta(minutes=3)).isoformat()}],
-                }]
+                }]}
             if endpoint.endswith("page=1"):
                 return [self.run_row(n, self.cutoff) for n in range(130, 30, -1)]
             if endpoint.endswith("page=2"):
@@ -270,6 +271,35 @@ class CiTests(unittest.TestCase):
             {"run_id": 23, "reason": "started job has no usable timestamps"},
         ])
         self.assertEqual(details["sample_run_ids"][-3:], [17, 18, 19])
+
+    def test_split_windows_window_includes_staggered_companion_and_its_outcome(self):
+        start = self.cutoff
+        incumbent = {
+            "name": WINDOWS_RUST_JOB, "conclusion": "success", "runner_id": 1,
+            "started_at": start.isoformat(),
+            "completed_at": (start + timedelta(seconds=500)).isoformat(),
+        }
+        companion = {
+            "name": WINDOWS_VM_TESTS_JOB, "conclusion": "timed_out", "runner_id": 2,
+            "started_at": (start + timedelta(seconds=100)).isoformat(),
+            "completed_at": (start + timedelta(seconds=650)).isoformat(),
+        }
+        with patch("collect_ci.gh_json", return_value={"total_count": 10, "jobs": [companion, incumbent]}):
+            observation = windows_rust_job_observation(1)
+        values, details = windows_rust_job_metrics([{**observation, "run_id": i} for i in range(20)])
+        self.assertEqual(values["ci_windows_rust_job_p50_s"], 650)
+        self.assertEqual(values["ci_windows_rust_job_p90_s"], 650)
+        self.assertEqual(values["ci_windows_rust_job_cancels"], 20)
+        self.assertEqual(details["sample_run_ids"], list(range(20)))
+
+        for jobs in ([incumbent], [incumbent, companion, companion]):
+            with patch("collect_ci.gh_json", return_value={"total_count": 10, "jobs": jobs}):
+                self.assertIn("missing", windows_rust_job_observation(1))
+        _, details = windows_rust_job_metrics([
+            {**observation, "companion": {**companion, "runner_id": None}},
+        ])
+        self.assertEqual(details["sample_run_ids"], [])
+        self.assertEqual(details["excluded_never_started_count"], 1)
 
     def test_missing_anchor_or_seed_is_rejected(self):
         rows = [self.run_row(n, self.cutoff) for n in range(30, 10, -1)]
@@ -367,14 +397,14 @@ class ScoreTests(unittest.TestCase):
             if endpoint.endswith("/attempts/1/jobs?per_page=100"):
                 run_id = int(endpoint.split("/")[1])
                 if run_id == 11:
-                    return [{"name": "rust (windows-latest)", "conclusion": "cancelled", "runner_id": 4,
-                             "started_at": "malformed", "completed_at": "malformed", "steps": []}]
+                    return {"total_count": 9, "jobs": [{"name": "rust (windows-latest)", "conclusion": "cancelled", "runner_id": 4,
+                             "started_at": "malformed", "completed_at": "malformed", "steps": []}]}
                 if run_id == 10:
-                    return [{"name": "rust (windows-latest)", "conclusion": "cancelled", "runner_id": None,
-                             "started_at": cutoff.isoformat(), "completed_at": cutoff.isoformat(), "steps": []}]
-                return [{"name": "rust (windows-latest)", "conclusion": "success", "runner_id": 5,
+                    return {"total_count": 9, "jobs": [{"name": "rust (windows-latest)", "conclusion": "cancelled", "runner_id": None,
+                             "started_at": cutoff.isoformat(), "completed_at": cutoff.isoformat(), "steps": []}]}
+                return {"total_count": 9, "jobs": [{"name": "rust (windows-latest)", "conclusion": "success", "runner_id": 5,
                          "started_at": cutoff.isoformat(), "completed_at": (cutoff + timedelta(seconds=700)).isoformat(),
-                         "steps": []}]
+                         "steps": []}]}
             self.fail(f"Unexpected endpoint {endpoint}")
 
         with patch("collect_ci.gh_json", side_effect=api), patch("ratchet.static_metrics", return_value={}):
@@ -419,19 +449,19 @@ class ScoreTests(unittest.TestCase):
                 self.fail(endpoint)
             run_id = int(endpoint.split("/")[1])
             if run_id == 21:
-                return [job(
+                return {"total_count": 9, "jobs": [job(
                     conclusion="cancelled",
                     runner_id=0,
                     completed_at=(start + timedelta(seconds=1)).isoformat(),
                     steps=[],
-                )]
+                )]}
             duration = 1206 if run_id <= 3 else 700
             historical_end = old if run_id == 1 else end
-            return [job(
+            return {"total_count": 9, "jobs": [job(
                 started_at=(historical_end - timedelta(seconds=duration)).isoformat(),
                 completed_at=historical_end.isoformat(),
                 steps=[],
-            )]
+            )]}
 
         with patch("collect_ci.gh_json", side_effect=api), patch("ratchet.static_metrics", return_value={}):
             metrics = snapshot(Path.cwd(), "sha-21", cutoff)["metrics"]

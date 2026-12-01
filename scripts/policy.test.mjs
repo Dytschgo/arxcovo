@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { budget, eligible, duration, queueMeasurement, RUST_UBUNTU_RUNNER } from './policy.mjs';
+import { budget, eligible, duration, queueMeasurement, RUST_UBUNTU_RUNNER, WINDOWS_VM_TESTS_JOB } from './policy.mjs';
 import { actualRuns } from './fixtures/ci-queue-credit-runs.mjs';
 import { historicalSplitFirstAttempt } from './fixtures/ci-split-first-attempt.mjs';
 import { pinnedRustFirstAttempt } from './fixtures/ci-pinned-rust-first-attempt.mjs';
@@ -168,6 +168,40 @@ test('every gate must be created after all six workers complete, even when its s
     data.jobs.jobs[gate].created_at = iso(549);
     assertSplitInvalid(data, `worker ${worker}, early-created gate ${gate}`);
   }
+});
+
+test('the ten-job layout requires a successful Windows companion and waits for it before verify', () => {
+  const data = splitSample(undefined, Array(3).fill([750, 760, 800]));
+  data.jobs.total_count = 10;
+  const companion = {
+    ...data.jobs.jobs[1],
+    id: 10,
+    name: WINDOWS_VM_TESTS_JOB,
+    completed_at: iso(750),
+  };
+  data.jobs.jobs.push(companion);
+  const result = measure(data);
+  assert.equal(result.credit, 'applied');
+  assert.equal(result.longestJobSeconds, 350);
+  assert.equal(result.jobs.length, 10);
+
+  for (const conclusion of ['failure', 'cancelled']) {
+    companion.conclusion = conclusion;
+    assert.equal(measure(data).credit, 'withheld:not-green');
+  }
+  companion.conclusion = 'skipped';
+  assertSplitInvalid(data, 'companion skipped');
+  companion.conclusion = 'success';
+  for (let gate = 6; gate < 9; gate++) {
+    data.jobs.jobs[gate].created_at = iso(749);
+    assertSplitInvalid(data, 'gate created before companion completed');
+    data.jobs.jobs[gate].created_at = iso(750);
+  }
+  companion.labels = ['ubuntu-latest'];
+  assertSplitInvalid(data, 'companion on wrong runner');
+  companion.labels = ['windows-latest'];
+  companion.name = data.jobs.jobs[1].name;
+  assertSplitInvalid(data, 'duplicate incumbent instead of companion');
 });
 
 test('exact-nine rejects counts, partial arrays, duplicate or unknown names, wrong labels and invalid IDs', () => {

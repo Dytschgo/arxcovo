@@ -9,6 +9,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
+env:
+  ARX_WINDOWS_VM_TESTS: 'binary_id(=arxd) & (test(/^mcp::vm::/) | test(/^vm::windows::qualification::production::/))'
 jobs:
   rust:
     name: rust (${{ matrix.os }})
@@ -168,6 +170,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p arxd --locked --lib service::native::stock_directory_observations::fixed_system_directory_observations -- --exact --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify Windows nextest partition
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check-windows-nextest-partition.py
       - name: Preflight loader environment and run workspace tests
         shell: pwsh
         run: |
@@ -179,7 +188,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:ARX_TEST_NETWORK_PROBE_PYTHON = $python
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
-          cargo nextest run --workspace --locked
+          if ($IsWindows) {
+            cargo nextest run --workspace --locked -E "!($env:ARX_WINDOWS_VM_TESTS)"
+          } else {
+            cargo nextest run --workspace --locked
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsLinux) {
             $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
@@ -303,6 +316,59 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: python -I -B -m unittest discover -s tools/ci -p 'test_windows_diag_sample.py' && python -I -B tools/ci/windows_diag_sample.py
+  rust_windows_vm:
+    name: rust VM tests (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+      - name: Cache Windows Rust dependencies
+        if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Match the incumbent rust job's cache prefix and leave it as the only writer.
+          shared-key: windows-deps-v1-${{ hashFiles('Cargo.lock', 'vendor/libsqlite3-sys-0.35.0/**') }}-rust
+          env-vars: ImageOS ImageVersion
+          cache-bin: 'false'
+          cache-workspace-crates: 'false'
+          save-if: 'false'
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Configure Windows test scratch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+          $env:TMP = Join-Path $proofRoot 'tmp'
+          $env:TEMP = $env:TMP
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
+          if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target' }
+          New-Item -ItemType Directory -Force -Path $proofRoot,$env:TMP | Out-Null
+          foreach ($name in @('TMP','TEMP','CARGO_HOME','CARGO_TARGET_DIR')) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value.Contains("`n") -or $value.Contains("`r")) { throw 'Invalid build path' }
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "$name=$value"
+            Write-Output "$name=$value"
+          }
+      - name: Preflight loader environment and run Windows VM tests
+        shell: pwsh
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = @(Get-Command -Name python -CommandType Application -ErrorAction Stop)[0].Source
+          & $python -I -B -c "import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:ARX_TEST_NETWORK_PROBE_PYTHON = $python
+          Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
+          cargo nextest run --workspace --locked -E "$env:ARX_WINDOWS_VM_TESTS"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   ui:
     name: ui (${{ matrix.os }})
     strategy:
@@ -341,7 +407,7 @@ jobs:
         run: npm run test:desktop
   verify:
     name: verify (${{ matrix.os }})
-    needs: [rust, ui]
+    needs: [rust, rust_windows_vm, ui]
     if: ${{ always() }}
     strategy:
       fail-fast: false
@@ -352,4 +418,4 @@ jobs:
     steps:
       - name: Require every Rust and UI worker to succeed
         shell: pwsh
-        run: if ('${{ needs.rust.result }}' -ne 'success' -or '${{ needs.ui.result }}' -ne 'success') { exit 1 }
+        run: if ('${{ needs.rust.result }}' -ne 'success' -or '${{ needs.rust_windows_vm.result }}' -ne 'success' -or '${{ needs.ui.result }}' -ne 'success') { exit 1 }

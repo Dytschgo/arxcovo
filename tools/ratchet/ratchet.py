@@ -32,9 +32,9 @@ GUARDED = {
 CI = {
     "ci_wall_p50_s": ("seconds", "lower", 60, "GitHub Actions main push CI"),
     "ci_wall_p90_s": ("seconds", "lower", 120, "GitHub Actions main push CI"),
-    "ci_windows_rust_job_p50_s": ("seconds", "lower", 60, "GitHub Actions rust (windows-latest) job"),
-    "ci_windows_rust_job_p90_s": ("seconds", "lower", 120, "GitHub Actions rust (windows-latest) job"),
-    "ci_windows_rust_job_cancels": ("jobs", "lower", None, "GitHub Actions rust (windows-latest) job sample"),
+    "ci_windows_rust_job_p50_s": ("seconds", "lower", 60, "GitHub Actions Windows Rust completion window"),
+    "ci_windows_rust_job_p90_s": ("seconds", "lower", 120, "GitHub Actions Windows Rust completion window"),
+    "ci_windows_rust_job_cancels": ("jobs", "lower", None, "GitHub Actions Windows Rust worker sample"),
     "main_red_minutes_per_week": ("minutes/week", "lower", 30, "GitHub Actions main push CI"),
 }
 MUTATION = ("percent", "higher", 0, "cargo mutants")
