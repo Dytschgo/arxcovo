@@ -93,6 +93,40 @@ public static class ArxG3RouteClock {
 '@
 }
 
+# Native request and timing JSON is unambiguous: no object may repeat a key
+# (compared ignoring case), and the request and each target admit only their
+# native fields.
+function Assert-G3UniqueJson([Text.Json.JsonElement]$Element) {
+    if ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($prop in $Element.EnumerateObject()) {
+            if (-not $names.Add($prop.Name)) { throw 'duplicate' }
+            Assert-G3UniqueJson $prop.Value
+        }
+    } elseif ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
+        foreach ($item in $Element.EnumerateArray()) { Assert-G3UniqueJson $item }
+    }
+}
+
+function Assert-G3CaptureRequestShape([Text.Json.JsonElement]$Root) {
+    if ($Root.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'shape' }
+    Assert-G3UniqueJson $Root
+    $fields = @('run','boot','generation','nonce','route','topology','policy','origin_port','mode',
+        'host_port','profile','fixture_binding','targets','issued_ms','cutoff_ms')
+    foreach ($prop in $Root.EnumerateObject()) {
+        if ($prop.Name -cnotin $fields) { throw 'shape' }
+    }
+    $targets = [Text.Json.JsonElement]::new()
+    if (-not $Root.TryGetProperty('targets',[ref]$targets)) { return }
+    if ($targets.ValueKind -ne [Text.Json.JsonValueKind]::Array) { throw 'shape' }
+    foreach ($target in $targets.EnumerateArray()) {
+        if ($target.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'shape' }
+        foreach ($prop in $target.EnumerateObject()) {
+            if ($prop.Name -cnotin @('case','transport','identity','destination','evidence_type')) { throw 'shape' }
+        }
+    }
+}
+
 function Get-G3CaptureDeadlineTick([byte[]]$Started,[byte[]]$Request,[string]$RequestSha256,[string]$StartedSha256,[long]$NowTick) {
     if ($RequestSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
         (Get-G3RouteSha256 $Request) -cne $RequestSha256) { throw 'ERR_G3_ROUTE_CAPTURE_REQUEST' }
@@ -109,10 +143,8 @@ function Get-G3CaptureDeadlineTick([byte[]]$Started,[byte[]]$Request,[string]$Re
             if ($prop.Name -cnotin @('request_sha256','origin_uptime_ms','window_start_ms','cutoff_ms') -or
                 -not $timingKeys.Add($prop.Name)) { throw 'shape' }
         }
-        $captureKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($prop in $capture.RootElement.EnumerateObject()) {
-            if (-not $captureKeys.Add($prop.Name)) { throw 'shape' }
-        }
+        Assert-G3UniqueJson $timing.RootElement
+        Assert-G3CaptureRequestShape $capture.RootElement
         $root = $timing.RootElement
         $digest = [Collections.Generic.List[byte]]::new()
         foreach ($item in $root.GetProperty('request_sha256').EnumerateArray()) { $digest.Add($item.GetByte()) }
@@ -391,6 +423,7 @@ function Read-G3FixtureLeaseReady([string]$Mailbox,[string]$RequestHash,[string]
     try {
         $capture = [Text.Json.JsonDocument]::Parse($utf8.GetString($request))
         $root = $capture.RootElement
+        Assert-G3CaptureRequestShape $root
         $profileValue = [Text.Json.JsonElement]::new()
         if (-not $root.TryGetProperty('profile',[ref]$profileValue)) { return '' }
         if ($profileValue.ValueKind -ne [Text.Json.JsonValueKind]::String -or
@@ -401,6 +434,7 @@ function Read-G3FixtureLeaseReady([string]$Mailbox,[string]$RequestHash,[string]
             $index++
         }
         $timing = [Text.Json.JsonDocument]::Parse($utf8.GetString($started))
+        Assert-G3UniqueJson $timing.RootElement
         $windowStart = $timing.RootElement.GetProperty('window_start_ms').GetUInt64()
         $cutoff = $timing.RootElement.GetProperty('cutoff_ms').GetUInt64()
     } catch { throw 'ERR_G3_ROUTE_LEASE_READY' }

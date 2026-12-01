@@ -1108,29 +1108,29 @@ impl<'a> Host for PhaseHost<'a> {
         let deadline = self.env.by(cutoff);
         let env = &self.env;
         let release = env.runtime.block_on(async {
-            let resume = active
-                .fixture_shutdown
-                .as_ref()
-                .is_some_and(fixture_shutdown::ShutdownResume::authorized);
-            let shutdown = if active.installer.is_some() {
-                active.installed
-            } else if active.continued {
-                match active.qmp.take() {
-                    Some(qmp) => {
-                        tokio::time::timeout_at(deadline - Duration::from_secs(3), async {
-                            if resume {
-                                qmp.resume_for_fixture_shutdown(env.cancel).await
-                            } else {
-                                qmp.powerdown(env.cancel).await
-                            }
-                        })
-                        .await
-                        .is_ok_and(|result| result.is_ok())
-                    }
-                    None => false,
+            use fixture_shutdown::DrainPath;
+            let path = fixture_shutdown::drain_path(
+                active.installer.is_some(),
+                active.continued,
+                active.fixture_shutdown.as_ref(),
+            );
+            let shutdown = match (path, active.qmp.take()) {
+                (DrainPath::Installer, _) => active.installed,
+                (DrainPath::Powerdown, Some(qmp)) => tokio::time::timeout_at(
+                    deadline - Duration::from_secs(3),
+                    qmp.powerdown(env.cancel),
+                )
+                .await
+                .is_ok_and(|result| result.is_ok()),
+                (DrainPath::FixtureResume, Some(qmp)) => tokio::time::timeout_at(
+                    deadline - Duration::from_secs(3),
+                    qmp.resume_for_fixture_shutdown(env.cancel),
+                )
+                .await
+                .is_ok_and(|result| result.is_ok()),
+                (DrainPath::Powerdown | DrainPath::FixtureResume | DrainPath::Uncertain, _) => {
+                    false
                 }
-            } else {
-                false
             };
             drop(active.pipe.take());
             let reap_by = deadline - Duration::from_secs(2);

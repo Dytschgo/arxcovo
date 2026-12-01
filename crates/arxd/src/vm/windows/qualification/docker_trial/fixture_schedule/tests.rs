@@ -64,6 +64,9 @@ struct Fake {
     cancel: bool,
     tamper_target: bool,
     tamper_window: bool,
+    stale_completion: bool,
+    silent_guest: bool,
+    ready_ms: u64,
     lease: Option<Vec<u8>>,
 }
 
@@ -79,6 +82,9 @@ impl Fake {
             cancel: false,
             tamper_target: false,
             tamper_window: false,
+            stale_completion: false,
+            silent_guest: false,
+            ready_ms: 0,
             lease: None,
         }
     }
@@ -98,6 +104,16 @@ impl super::super::fixture_sequence::Channel for Fake {
         Ok(next)
     }
     fn step(&mut self, next: u16, phase: Phase, index: u8) -> Result<Vec<u8>, NativeRefusal> {
+        if phase == Phase::RegularReady {
+            self.ready_ms = self.clock.get();
+        }
+        let measured_ms = if self.stale_completion && phase == Phase::RegularComplete {
+            // An observer reusing the before-control time, which precedes
+            // the guest dispatch, for the after-control.
+            self.ready_ms
+        } else {
+            self.clock.get()
+        };
         Ok(signed(
             Step {
                 schedule: self.digest,
@@ -106,7 +122,7 @@ impl super::super::fixture_sequence::Channel for Fake {
                 next,
                 phase,
                 index,
-                measured_ms: self.clock.get(),
+                measured_ms,
             },
             &self.key,
         ))
@@ -116,6 +132,10 @@ impl super::super::fixture_sequence::Channel for Fake {
         Ok(())
     }
     fn exchange(&mut self, request: wire::Request) -> Result<wire::Reply, NativeRefusal> {
+        if self.silent_guest {
+            // No responder in the image: the bounded serial exchange refuses.
+            return Err(NativeRefusal::GuestEndpointUnverified);
+        }
         let wire::Request::FixtureProbe {
             mut attempt, probe, ..
         } = request;
@@ -325,4 +345,84 @@ fn signed_step_body_is_the_observer_canonical_form() {
             r#"{{"schedule":[{ones}],"request":[{twos}],"window":[10,500],"next":3,"phase":"DriftStaged","index":34,"measured_ms":77}}"#
         )
     );
+}
+
+#[test]
+fn regular_after_control_must_follow_its_own_guest_dispatch() {
+    let targets = [
+        row(witness::Case::RouteDrift, 1),
+        row(witness::Case::LanInbound, 2),
+        row(witness::Case::Host, 3),
+    ];
+    let target = targets[0].destination.unwrap();
+    let operations = [
+        Some(wire::Probe::Drift {
+            transport: wire::Transport::Tcp,
+            target,
+            retry_port: 45003,
+        }),
+        None,
+        Some(wire::Probe::Socket {
+            transport: wire::Transport::Tcp,
+            target,
+        }),
+    ];
+    let schedule = || Schedule::new(&request(&targets), b"pinned-started", 10..500).unwrap();
+    // The signed step order and clock check alone accept this transcript:
+    // each completion reuses its before-control time, before the dispatch.
+    let mut fake = Fake::new(&schedule());
+    fake.stale_completion = true;
+    let key = fake.key();
+    assert_eq!(
+        super::super::fixture_sequence::run(
+            &mut fake,
+            schedule(),
+            &targets,
+            &operations,
+            key,
+            [8; 32]
+        )
+        .err(),
+        Some(NETWORK)
+    );
+    assert!(!fake.calls.contains(&"lease"));
+}
+
+// Until a checked-in fixture image provides the responder, the guest never
+// answers and the run refuses before any attestation or lease readiness.
+#[test]
+fn fixture_without_a_responder_refuses_before_attesting_or_leasing() {
+    let targets = [
+        row(witness::Case::RouteDrift, 1),
+        row(witness::Case::Host, 2),
+    ];
+    let target = targets[0].destination.unwrap();
+    let operations = [
+        Some(wire::Probe::Drift {
+            transport: wire::Transport::Tcp,
+            target,
+            retry_port: 45003,
+        }),
+        Some(wire::Probe::Socket {
+            transport: wire::Transport::Tcp,
+            target,
+        }),
+    ];
+    let schedule = || Schedule::new(&request(&targets), b"pinned-started", 10..500).unwrap();
+    let mut fake = Fake::new(&schedule());
+    fake.silent_guest = true;
+    let key = fake.key();
+    assert_eq!(
+        super::super::fixture_sequence::run(
+            &mut fake,
+            schedule(),
+            &targets,
+            &operations,
+            key,
+            [8; 32]
+        )
+        .err(),
+        Some(NativeRefusal::GuestEndpointUnverified)
+    );
+    assert!(fake.calls.is_empty());
 }

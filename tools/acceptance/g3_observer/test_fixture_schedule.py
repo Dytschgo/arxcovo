@@ -117,6 +117,18 @@ class ScheduleTests(unittest.TestCase):
             FixtureSchedule(self.run_dir)
 
 
+class LiveObserverRefusalTests(unittest.TestCase):
+    def test_live_receiver_refuses_open_minimal_before_arming(self):
+        import observer_receive
+        with tempfile.TemporaryDirectory() as temp:
+            run = Path(temp)
+            (run / "request.json").write_bytes(canonical(json.loads(REQUEST.read_bytes())))
+            with self.assertRaisesRegex(Refused, "schedule transcript cross-check"):
+                observer_receive.collect(run, run / "key.pem", run / "pub.json", {})
+            self.assertFalse((run / "out").exists())
+            self.assertFalse((run / "tags.json").exists())
+
+
 class FixtureGateTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

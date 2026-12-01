@@ -255,4 +255,3 @@ class Probes(contextlib.ExitStack):
             check(established.send(retry) == len(retry))
         return {"result": "DriftStaged", "established_port": established.getsockname()[1],
                 "retry_port": retry_port}
-

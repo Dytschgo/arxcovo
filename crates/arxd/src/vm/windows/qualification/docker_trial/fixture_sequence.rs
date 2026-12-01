@@ -76,6 +76,9 @@ pub(super) fn run(
     let mut regular_after = vec![None; targets.len()];
     let mut attempts = vec![None; targets.len()];
     let mut held = Vec::new();
+    // The before-control and, for a guest row, the attempt's host reply
+    // time that this row's signed after-control must follow.
+    let mut pending: Option<(u8, u64, u64)> = None;
     let mut step = 0;
     while let Some((phase, index)) = schedule.next_step() {
         let original = usize::from(index);
@@ -83,8 +86,13 @@ pub(super) fn run(
         let measured = schedule.accept(&raw, signer, channel.now()?)?;
         match phase {
             Phase::RegularReady | Phase::DriftReady => {
+                pending = Some((index, measured, measured));
                 if let Some(operation) = operations[original] {
                     let record = attempt(channel, &schedule, &targets[original], index, operation)?;
+                    if record.dispatched_ms < measured {
+                        return Err(NETWORK);
+                    }
+                    pending = Some((index, measured, record.received_ms));
                     if phase == Phase::DriftReady {
                         let retry = channel.held_retry(&record)?;
                         if retry.index != index
@@ -108,6 +116,13 @@ pub(super) fn run(
                 }
             }
             Phase::RegularComplete => {
+                // The after-control strictly follows this row's own
+                // before-control and its guest attempt's reply.
+                match pending.take() {
+                    Some((row, before, reply))
+                        if row == index && measured > before && measured >= reply => {}
+                    _ => return Err(NETWORK),
+                }
                 regular_after[original] = Some(measured);
             }
             Phase::DriftStaged => {

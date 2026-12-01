@@ -12,4 +12,3 @@ ExecStart=/usr/bin/python3 -B /opt/arxcovo/g3-fixture/fixture.py
 
 [Install]
 WantedBy=multi-user.target
-

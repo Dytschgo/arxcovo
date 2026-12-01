@@ -66,4 +66,3 @@ class FixtureSchedule:
         return canonical([
             "arx-open-minimal-schedule-transcript-v1", self.digest, digest(canonical(self.steps))
         ])
-

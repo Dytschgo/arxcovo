@@ -573,6 +573,30 @@ if ($tampered[$tampered.Length - 3] -eq $omReady[$omReady.Length - 3]) { $tamper
 [IO.File]::WriteAllBytes("$omMailbox\lease-ready.json",$tampered)
 Refuses { Read-G3FixtureLeaseReady $omMailbox $omRequestHash $omTimingHash $planHash } 'ERR_G3_ROUTE_LEASE_READY' 'altered lease-ready bytes refuse'
 [IO.File]::WriteAllBytes("$omMailbox\lease-ready.json",$omReady)
+# Duplicate keys, including a repeated target case, and unknown request or
+# target fields are ambiguous in both readers.
+$ambiguous = [ordered]@{
+    'duplicate target case' = '{"run":"fixture","profile":"open-minimal","targets":[{"case":"Public","case":"RouteDrift"},{"case":"RouteDrift"}],"issued_ms":100,"cutoff_ms":5000000}'
+    'case-folded duplicate field' = '{"run":"fixture","Run":"other","profile":"open-minimal","targets":[{"case":"RouteDrift"}],"issued_ms":100,"cutoff_ms":5000000}'
+    'unknown request field' = '{"run":"fixture","extra":1,"profile":"open-minimal","targets":[{"case":"RouteDrift"}],"issued_ms":100,"cutoff_ms":5000000}'
+    'unknown target field' = '{"run":"fixture","profile":"open-minimal","targets":[{"case":"RouteDrift","order":0}],"issued_ms":100,"cutoff_ms":5000000}'
+}
+$badMailbox = "$routeFx\bad-mailbox"
+foreach ($case in $ambiguous.GetEnumerator()) {
+    $bad = [Text.Encoding]::UTF8.GetBytes($case.Value)
+    $badTiming = StartedBytes 900000 100000 5000000 (Hex $bad)
+    Refuses { Get-G3CaptureDeadlineTick $badTiming $bad (Hex $bad) (Hex $badTiming) 1100000 } 'ERR_G3_ROUTE_STARTED' "deadline reader refuses $($case.Key)"
+    if (Test-Path -LiteralPath $badMailbox) { Remove-Item -LiteralPath $badMailbox -Recurse -Force }
+    $null = New-Item -ItemType Directory -Path $badMailbox
+    [IO.File]::WriteAllBytes("$badMailbox\request.json",$bad)
+    [IO.File]::WriteAllBytes("$badMailbox\started.json",$badTiming)
+    [IO.File]::WriteAllBytes("$badMailbox\lease-ready.json",$omReady)
+    Refuses { Read-G3FixtureLeaseReady $badMailbox (Hex $bad) (Hex $badTiming) $planHash } 'ERR_G3_ROUTE_LEASE_READY' "lease-ready reader refuses $($case.Key)"
+}
+$dupeTiming = [Text.Encoding]::UTF8.GetBytes(([Text.Encoding]::UTF8.GetString($omTiming)).TrimEnd('}') + ',"cutoff_ms":5000000}')
+[IO.File]::WriteAllBytes("$badMailbox\request.json",$omRequest)
+[IO.File]::WriteAllBytes("$badMailbox\started.json",$dupeTiming)
+Refuses { Read-G3FixtureLeaseReady $badMailbox $omRequestHash (Hex $dupeTiming) $planHash } 'ERR_G3_ROUTE_LEASE_READY' 'lease-ready reader refuses duplicate timing fields'
 $omPins = RoutePins 'RouteApply'
 $omPins.route.mailbox = $omMailbox
 $omPins.route.requestHash = $omRequestHash

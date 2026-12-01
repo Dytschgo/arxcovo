@@ -301,6 +301,11 @@ def read_step(run, sequence):
 def collect(run, key, pub, plan):
     arm_deadline = deadline_from_file(run / "request.json", ARM_SECONDS)
     request_raw, request = load_request(run)
+    # A live open-minimal report may be signed only after the observer checks
+    # the signed schedule transcript and authenticates every peer constituent.
+    # Both arrive with the live-instruments PR; until then refuse before arming.
+    need(request.get("profile") != MINIMAL,
+         "open-minimal live signing needs the schedule transcript cross-check and peer authentication")
     assignments = local_targets(plan, request)
     rows = {index: Row(request["targets"][index]) for index in assignments}
     tags = run_tags(request_raw, assignments)
