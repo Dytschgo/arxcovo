@@ -247,21 +247,26 @@ class CiTests(unittest.TestCase):
             "started_at": "2026-11-29T00:00:00+00:00", "completed_at": "2026-11-29T00:20:06+00:00", "steps": [],
         })
         observations.append({
-            "run_id": 21, "conclusion": "cancelled", "runner_id": 4, "started_at": "2026-11-29T00:00:00+00:00",
+            "run_id": 21, "conclusion": "cancelled", "runner_id": None, "started_at": "2026-11-29T00:00:00+00:00",
+            "completed_at": "2026-11-29T00:20:06+00:00", "steps": [{"started_at": "bad step timestamp"}],
+        })
+        observations.append({
+            "run_id": 22, "conclusion": "cancelled", "runner_id": 4, "started_at": "2026-11-29T00:00:00+00:00",
             "completed_at": None, "steps": [{"conclusion": "cancelled"}],
         })
         observations.append({
-            "run_id": 22, "conclusion": "cancelled", "runner_id": 5,
-            "started_at": "bad timestamp", "completed_at": "also invalid", "steps": [{"started_at": "bad"}],
+            "run_id": 23, "conclusion": "cancelled", "runner_id": 5,
+            "started_at": "2026-11-29T00:00:00+00:00", "completed_at": "bad timestamp", "steps": [{"started_at": "bad"}],
         })
         values, details = windows_rust_job_metrics(observations)
         self.assertEqual(values["ci_windows_rust_job_p50_s"], 700)
         self.assertEqual(values["ci_windows_rust_job_p90_s"], 1206)
         self.assertEqual(values["ci_windows_rust_job_cancels"], 3)
-        self.assertEqual(details["excluded_never_started_count"], 1)
+        self.assertEqual(details["excluded_never_started_count"], 2)
         self.assertEqual(details["missing_job_observations"], [
-            {"run_id": 21, "reason": "started job has no usable timestamps"},
-            {"run_id": 22, "reason": "invalid job timestamps or duration"},
+            {"run_id": 21, "reason": "invalid start timestamp; job excluded as not started"},
+            {"run_id": 22, "reason": "started job has no usable timestamps"},
+            {"run_id": 23, "reason": "started job has no usable timestamps"},
         ])
         self.assertEqual(details["sample_run_ids"][-3:], [17, 18, 19])
 
@@ -340,6 +345,46 @@ class ScoreTests(unittest.TestCase):
         for name in ("ci_windows_rust_job_p50_s", "ci_windows_rust_job_p90_s", "ci_windows_rust_job_cancels"):
             self.assertEqual(result["metrics"][name]["status"], "unmeasured")
             self.assertEqual(result["metrics"][name]["reason"], reason)
+
+    def test_snapshot_keeps_fewer_than_twenty_windows_jobs_unmeasured_with_details(self):
+        cutoff = datetime(2026, 11, 29, tzinfo=timezone.utc)
+
+        def run(number, end):
+            return {
+                "id": number, "run_number": number, "run_attempt": 1, "head_sha": f"sha-{number}",
+                "status": "completed", "conclusion": "success",
+                "run_started_at": (end - timedelta(minutes=2)).isoformat(), "updated_at": end.isoformat(),
+            }
+
+        def api(endpoint, _projection):
+            if endpoint.endswith("page=1"):
+                return [run(number, cutoff) for number in range(130, 30, -1)]
+            if endpoint.endswith("page=2"):
+                return [run(number, cutoff) for number in range(30, 10, -1)] + [
+                    run(10, cutoff - timedelta(days=8)),
+                ]
+            if endpoint.endswith("/attempts/1/jobs?per_page=100"):
+                run_id = int(endpoint.split("/")[1])
+                if run_id == 11:
+                    return [{"name": "rust (windows-latest)", "conclusion": "cancelled", "runner_id": 4,
+                             "started_at": "malformed", "completed_at": "malformed", "steps": []}]
+                if run_id == 10:
+                    return [{"name": "rust (windows-latest)", "conclusion": "cancelled", "runner_id": None,
+                             "started_at": cutoff.isoformat(), "completed_at": cutoff.isoformat(), "steps": []}]
+                return [{"name": "rust (windows-latest)", "conclusion": "success", "runner_id": 5,
+                         "started_at": cutoff.isoformat(), "completed_at": (cutoff + timedelta(seconds=700)).isoformat(),
+                         "steps": []}]
+            self.fail(f"Unexpected endpoint {endpoint}")
+
+        with patch("collect_ci.gh_json", side_effect=api), patch("ratchet.static_metrics", return_value={}):
+            result = snapshot(Path.cwd(), "sha-30", cutoff)
+        row = result["metrics"]["ci_windows_rust_job_p90_s"]
+        self.assertEqual(row["status"], "unmeasured")
+        self.assertEqual(row["reason"], "Insufficient started Windows Rust job timing samples")
+        self.assertEqual(len(row["details"]["sample_run_ids"]), 19)
+        self.assertIn({"run_id": 11, "reason": "invalid start timestamp; job excluded as not started"},
+                      row["details"]["missing_job_observations"])
+        self.assertEqual(result["metrics"]["ci_windows_rust_job_cancels"]["status"], "unmeasured")
 
     def test_collect_static_uses_the_requested_checkout_revision(self):
         revision = "a" * 40

@@ -85,6 +85,13 @@ def nearest_rank(values, percentile):
     return ordered[math.ceil(len(ordered) * percentile) - 1]
 
 
+def parsed_timestamp(value):
+    try:
+        return timestamp(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def windows_rust_job_observation(run_id):
     """Return the Windows Rust job record, including zero-step starts/cancels."""
     jobs = gh_json(
@@ -107,14 +114,22 @@ def windows_rust_job_metrics(observations):
         if row.get("missing"):
             missing.append({"run_id": run_id, "reason": row["missing"]})
             continue
-        started_step = any(step.get("started_at") for step in row.get("steps", []))
-        if row.get("runner_id") is None and not started_step:
+        steps = row.get("steps") or []
+        parsed_steps = [parsed_timestamp(step.get("started_at")) for step in steps]
+        started_step = any(value is not None for value in parsed_steps)
+        job_start = parsed_timestamp(row.get("started_at"))
+        runner_assigned = row.get("runner_id") is not None
+        started = (runner_assigned and job_start is not None) or started_step
+        if not started:
+            if (runner_assigned and row.get("started_at")) or any(step.get("started_at") for step in steps):
+                missing.append({"run_id": run_id, "reason": "invalid start timestamp; job excluded as not started"})
             continue
-        if not row.get("started_at") or not row.get("completed_at"):
+        job_end = parsed_timestamp(row.get("completed_at"))
+        if job_start is None or job_end is None:
             missing.append({"run_id": run_id, "reason": "started job has no usable timestamps"})
             continue
         try:
-            elapsed = (timestamp(row["completed_at"]) - timestamp(row["started_at"])).total_seconds()
+            elapsed = (job_end - job_start).total_seconds()
             if elapsed < 0:
                 raise ValueError("negative duration")
         except (ValueError, TypeError, OverflowError):
@@ -126,8 +141,9 @@ def windows_rust_job_metrics(observations):
     details = {
         "sample_run_ids": run_ids,
         "excluded_never_started_count": sum(
-            not row.get("missing") and row.get("runner_id") is None
-            and not any(step.get("started_at") for step in row.get("steps", []))
+            not row.get("missing")
+            and not ((row.get("runner_id") is not None and parsed_timestamp(row.get("started_at")) is not None)
+                     or any(parsed_timestamp(step.get("started_at")) is not None for step in (row.get("steps") or [])))
             for row in observations
         ),
         "missing_job_observations": missing,
@@ -242,19 +258,24 @@ def collect_ci(revision, as_of):
                and timestamp(row["updated_at"]) <= as_of for row in rows):
         raise ValueError("Requested main revision has no completed CI attempt as of the cutoff")
     values, run_ids, ignored = ci_metrics(rows, as_of)
-    windows_values, windows_details = collect_windows_rust_jobs(rows, as_of)
+    try:
+        windows_values, windows_details = collect_windows_rust_jobs(rows, as_of)
+    except Exception as error:
+        windows_values = {}
+        windows_details = {"reason": f"Windows Rust job metric collection failed ({type(error).__name__})"}
     values.update(windows_values)
     cutoff = {"as_of": as_of.isoformat()}
-    return values, {
+    details = {
         "ci_wall_p50_s": {**cutoff, "sample_run_ids": run_ids},
         "ci_wall_p90_s": {**cutoff, "sample_run_ids_from": "ci_wall_p50_s"},
         "ci_windows_rust_job_p50_s": {**cutoff, **windows_details},
         "ci_windows_rust_job_p90_s": {**cutoff, "sample_run_ids_from": "ci_windows_rust_job_p50_s"},
-        **({name: {**cutoff, **windows_details} for name in (
-            "ci_windows_rust_job_p50_s", "ci_windows_rust_job_p90_s", "ci_windows_rust_job_cancels",
-        )} if "reason" in windows_details else {}),
         "ci_windows_rust_job_cancels": {**cutoff, "sample_run_ids_from": "ci_windows_rust_job_p50_s"},
         "main_red_minutes_per_week": {
             **cutoff, "ignored_runner_interruptions": ignored,
         },
     }
+    if "reason" in windows_details:
+        for name in ("ci_windows_rust_job_p50_s", "ci_windows_rust_job_p90_s", "ci_windows_rust_job_cancels"):
+            details[name] = {**cutoff, **windows_details}
+    return values, details

@@ -118,7 +118,8 @@ def snapshot(root, revision, as_of, mutation=None):
     for name, spec in CI.items():
         reason = ci_details.get(name, {}).get("reason", ci_reason)
         unit, direction, _, source = spec
-        rows[name] = metric((unit, direction, None, source), reason=reason) if reason else \
+        rows[name] = metric((unit, direction, None, source), reason=reason,
+                            details=ci_details.get(name)) if reason else \
             metric(spec, values[name], revision, details=ci_details[name])
     rows.update({name: metric((unit, direction, None, source), reason=reason)
                  for name, (unit, direction, source, reason) in UNMEASURED.items()})
