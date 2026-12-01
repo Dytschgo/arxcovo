@@ -418,14 +418,17 @@ qualification. Require every condition below before exempting an event.
   failed registration, or failed sample retires the selection. Continue to
   retire on every other route, address, interface or tracked link change.
 
+Expect the site to be down while status may still show the VM as running.
 After the network settles, the owner uses the existing `vm_stop` operation
-if the VM is still recorded as running. The static worker has no QMP pause
+if the VM is still recorded as running; on a paused guest this will likely
+report a dirty stop. The static worker has no QMP pause
 monitor or automatic resume or restart. Its liveness check can still see
 the paused QEMU child and its listener. The checked stop tries guest
 shutdown and can terminate the old child if needed. After a dirty or
 unconfirmed stop, wait for normal custody recovery to confirm `Stopped`.
 If release cannot be verified, the VM remains fenced. The owner then calls
-`vm_start` with a fresh request ID. Normal admission checks the held
+`vm_start` with a fresh request ID, which reuses the qualification only
+while it is still inside its 7-day validity window. Normal admission checks the held
 selection and current routes and starts a new QEMU process with a fresh
 backend and route monitors. Manual recovery uses existing lifecycle
 operations and needs no separate restart PR. [Native static lifecycle](0077-native-static-lifecycle.md)
@@ -439,8 +442,8 @@ or ISP endpoint through the uplink. The exemption relies on correct Windows
 route events, the backend's per-flow checks, and the enrolled uplink having
 no alternate path back to the protected VPN. The watch can miss events
 between samples and cannot see routing through equipment beyond the PC.
-A reconnect, restart, adapter change, drift-link flap, readdressing or reboot
-still requires requalification. Keep manual retirement for changes to WAN
+A VPN reconnect or restart, adapter change, drift-link flap, readdressing or
+reboot still requires requalification. Keep manual retirement for changes to WAN
 addresses or downstream inventory outside Windows' view.
 
 For C-B, keep the full topology pin in the seal dependencies. Verify its
