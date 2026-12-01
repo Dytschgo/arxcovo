@@ -186,6 +186,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:ARX_TEST_NETWORK_PROBE_PYTHON = $python
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
+          if ($IsWindows) {
+            ./tools/ci/test-ntfs-test-temp.ps1
+            # Hosted runners can provision D: as ReFS. PathPin requires NTFS.
+            $fixtureTemp = Join-Path $env:LOCALAPPDATA "Temp\arx-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            ./tools/ci/use-ntfs-test-temp.ps1 -Fallback $fixtureTemp
+          }
           cargo nextest run --workspace --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsLinux) {
