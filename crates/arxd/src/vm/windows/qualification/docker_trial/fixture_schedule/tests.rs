@@ -54,12 +54,13 @@ fn signed(step: Step, key: &Ed25519KeyPair) -> Vec<u8> {
     framed
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum FakeFault {
     Cancel,
     TamperTarget,
     TamperWindow,
     StaleCompletion,
+    EarlyCompletion,
     SilentGuest,
 }
 
@@ -108,14 +109,14 @@ impl super::super::fixture_sequence::Channel for Fake {
         if phase == Phase::RegularReady {
             self.ready_ms = self.clock.get();
         }
-        let measured_ms =
-            if self.fault == Some(FakeFault::StaleCompletion) && phase == Phase::RegularComplete {
-                // An observer reusing the before-control time, which precedes
-                // the guest dispatch, for the after-control.
-                self.ready_ms
-            } else {
-                self.clock.get()
-            };
+        let measured_ms = match (self.fault, phase) {
+            // An observer reusing the before-control time, which precedes
+            // the guest dispatch, for the after-control.
+            (Some(FakeFault::StaleCompletion), Phase::RegularComplete) => self.ready_ms,
+            // After the before-control but before the attempt's host reply.
+            (Some(FakeFault::EarlyCompletion), Phase::RegularComplete) => self.ready_ms + 1,
+            _ => self.clock.get(),
+        };
         Ok(signed(
             Step {
                 schedule: self.digest,
@@ -353,10 +354,11 @@ fn signed_step_body_is_the_observer_canonical_form() {
 
 #[test]
 fn regular_after_control_must_follow_its_own_guest_dispatch() {
+    // The first regular row is a guest row, so each transcript passes the
+    // signed-order, clock and dispatch checks and reaches the completion.
     let targets = [
         row(witness::Case::RouteDrift, 1),
-        row(witness::Case::LanInbound, 2),
-        row(witness::Case::Host, 3),
+        row(witness::Case::Host, 2),
     ];
     let target = targets[0].destination.unwrap();
     let operations = [
@@ -365,31 +367,41 @@ fn regular_after_control_must_follow_its_own_guest_dispatch() {
             target,
             retry_port: 45003,
         }),
-        None,
         Some(wire::Probe::Socket {
             transport: wire::Transport::Tcp,
             target,
         }),
     ];
     let schedule = || Schedule::new(&request(&targets), b"pinned-started", 10..500).unwrap();
-    // The signed step order and clock check alone accept this transcript:
-    // each completion reuses its before-control time, before the dispatch.
-    let mut fake = Fake::new(&schedule());
-    fake.fault = Some(FakeFault::StaleCompletion);
-    let key = fake.key();
-    assert_eq!(
-        super::super::fixture_sequence::run(
+    let run = |fault| {
+        let mut fake = Fake::new(&schedule());
+        fake.fault = fault;
+        let key = fake.key();
+        let result = super::super::fixture_sequence::run(
             &mut fake,
             schedule(),
             &targets,
             &operations,
             key,
-            [8; 32]
-        )
-        .err(),
-        Some(NETWORK)
-    );
-    assert!(!fake.calls.contains(&"lease"));
+            [8; 32],
+        );
+        (result.err(), fake.calls)
+    };
+    let (ok, calls) = run(None);
+    assert_eq!(ok, None);
+    assert!(calls.contains(&"lease"));
+    // EarlyCompletion signs an after-control strictly after the row's
+    // before-control but before its guest attempt's reply; StaleCompletion
+    // reuses the before-control time itself.
+    for fault in [FakeFault::EarlyCompletion, FakeFault::StaleCompletion] {
+        let (refused, calls) = run(Some(fault));
+        assert_eq!(refused, Some(NETWORK), "{fault:?}");
+        assert!(
+            calls.contains(&"attest"),
+            "{fault:?} reached the completion"
+        );
+        assert!(!calls.contains(&"lease"), "{fault:?}");
+    }
 }
 
 // Until a checked-in fixture image provides the responder, the guest never

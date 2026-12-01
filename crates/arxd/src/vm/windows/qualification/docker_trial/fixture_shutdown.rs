@@ -16,6 +16,7 @@ pub(super) struct ShutdownResume {
     ticket: Ticket,
     peer: PeerId,
     milestone: Milestone,
+    trial_cutoff: Option<u64>,
 }
 
 impl ShutdownResume {
@@ -27,6 +28,7 @@ impl ShutdownResume {
             ticket,
             peer,
             milestone: Milestone::AwaitRefusals,
+            trial_cutoff: None,
         })
     }
 
@@ -48,11 +50,24 @@ impl ShutdownResume {
         self.advance(Milestone::AwaitReport, Milestone::ShutdownReady)
     }
 
-    pub fn consume(&mut self, ticket: Ticket, peer: PeerId) -> Result<(), NativeRefusal> {
+    /// Consumes the resume for this run's trial, whose cutoff then binds the
+    /// drain's `cont` and powerdown.
+    pub fn consume(
+        &mut self,
+        ticket: Ticket,
+        peer: PeerId,
+        trial_cutoff: u64,
+    ) -> Result<(), NativeRefusal> {
         if self.ticket != ticket || self.peer != peer {
             return Err(REFUSED);
         }
-        self.advance(Milestone::ShutdownReady, Milestone::ShutdownStarted)
+        self.advance(Milestone::ShutdownReady, Milestone::ShutdownStarted)?;
+        self.trial_cutoff = Some(trial_cutoff);
+        Ok(())
+    }
+
+    pub fn trial_cutoff(&self) -> Option<u64> {
+        self.trial_cutoff
     }
 
     pub fn authorized(&self) -> bool {
@@ -87,15 +102,22 @@ pub(super) enum DrainPath {
 /// A fixture boot never takes ordinary powerdown. A responsive guest could
 /// otherwise give a clean release after a failure before the backend paused
 /// it, and clear the charge without the amendment prerequisites.
+/// `trial_open` reports whether the consumed resume's trial cutoff is still
+/// ahead; after it, the fixture is never resumed.
 pub(super) fn drain_path(
     installer: bool,
     continued: bool,
     fixture: Option<&ShutdownResume>,
+    trial_open: impl FnOnce(u64) -> bool,
 ) -> DrainPath {
     match (installer, continued, fixture) {
         (true, _, _) => DrainPath::Installer,
         (false, true, None) => DrainPath::Powerdown,
-        (false, true, Some(guard)) if guard.authorized() => DrainPath::FixtureResume,
+        (false, true, Some(guard))
+            if guard.authorized() && guard.trial_cutoff().is_some_and(trial_open) =>
+        {
+            DrainPath::FixtureResume
+        }
         _ => DrainPath::Uncertain,
     }
 }

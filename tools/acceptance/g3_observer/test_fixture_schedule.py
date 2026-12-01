@@ -177,6 +177,28 @@ class FixtureGateTests(unittest.TestCase):
             self.assertEqual(self.gate(command, b"{}").returncode, 2, command)
 
 
+    def test_malformed_requests_get_a_typed_refusal_not_a_traceback(self):
+        target = {"case": "Host"}
+        for body in (b"[]", b"null", b'"open-minimal"', b"5", b"{",
+                     canonical({"profile": "open-minimal"}),
+                     canonical({"targets": [target]}),
+                     canonical({"profile": "open-minimal", "targets": []}),
+                     canonical({"profile": "open-minimal", "targets": [1]}),
+                     canonical({"profile": "open-minimal", "targets": {"0": target}})):
+            result = self.gate("new")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            run_id = result.stdout.decode().strip()
+            run = self.root / "runs" / run_id
+            publish_noreplace(run / "request.json", body)
+            publish_noreplace(run / "started.json", b"{}")
+            for command in (f"put attempt-000 {run_id}", f"put lease {run_id}", f"get step-000 {run_id}"):
+                refused = self.gate(command, b"{}")
+                self.assertEqual(refused.returncode, 2, (body, command, refused.stderr))
+                self.assertTrue(refused.stderr.startswith(b"observer_gate: refused: "), (body, refused.stderr))
+                self.assertNotIn(b"Traceback", refused.stderr)
+            self.assertFalse((run / "attempt-000.json").exists())
+            self.assertFalse((run / "lease-ready.json").exists())
+
 @unittest.skipUnless(os.name == "nt", "Windows relay")
 class FixtureRelayTests(unittest.TestCase):
     def test_relay_moves_each_step_attempt_and_record_in_schedule_order(self):

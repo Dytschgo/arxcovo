@@ -1074,7 +1074,8 @@ impl<'a> Host for PhaseHost<'a> {
         cutoff: u64,
     ) -> Result<(), NativeRefusal> {
         self.fixture_current(peer, cutoff)?;
-        self.fixture_shutdown(ticket, peer)?.consume(ticket, peer)
+        self.fixture_shutdown(ticket, peer)?
+            .consume(ticket, peer, cutoff)
     }
 
     fn verify_host_port(&self, port: u16, nonce: Id) -> Result<(), NativeRefusal> {
@@ -1109,10 +1110,16 @@ impl<'a> Host for PhaseHost<'a> {
         let env = &self.env;
         let release = env.runtime.block_on(async {
             use fixture_shutdown::DrainPath;
+            let trial = active
+                .fixture_shutdown
+                .as_ref()
+                .and_then(fixture_shutdown::ShutdownResume::trial_cutoff)
+                .map(|cutoff| env.by(cutoff));
             let path = fixture_shutdown::drain_path(
                 active.installer.is_some(),
                 active.continued,
                 active.fixture_shutdown.as_ref(),
+                |cutoff| Deadline::now() < env.by(cutoff),
             );
             let shutdown = match (path, active.qmp.take()) {
                 (DrainPath::Installer, _) => active.installed,
@@ -1122,12 +1129,17 @@ impl<'a> Host for PhaseHost<'a> {
                 )
                 .await
                 .is_ok_and(|result| result.is_ok()),
-                (DrainPath::FixtureResume, Some(qmp)) => tokio::time::timeout_at(
-                    deadline - Duration::from_secs(3),
-                    qmp.resume_for_fixture_shutdown(env.cancel),
-                )
-                .await
-                .is_ok_and(|result| result.is_ok()),
+                // The trial cutoff, not the fresh release budget, bounds the
+                // resume and the powerdown that follows it.
+                (DrainPath::FixtureResume, Some(qmp)) => match trial {
+                    Some(trial) => tokio::time::timeout_at(
+                        trial.min(deadline - Duration::from_secs(3)),
+                        qmp.resume_for_fixture_shutdown(env.cancel, trial),
+                    )
+                    .await
+                    .is_ok_and(|result| result.is_ok()),
+                    None => false,
+                },
                 (DrainPath::Powerdown | DrainPath::FixtureResume | DrainPath::Uncertain, _) => {
                     false
                 }
@@ -1269,6 +1281,34 @@ impl Guest<PhaseHost<'_>> for Serial {
     }
 }
 
+/// One bounded frame round trip on the held serial pipe. The caller proves
+/// the peer before and after and bounds the whole exchange by its deadline.
+async fn exchange_frame<P>(
+    pipe: &mut P,
+    frame: &[u8],
+    max_frame: usize,
+) -> Result<Vec<u8>, NativeRefusal>
+where
+    P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    pipe.write_all(frame).await.map_err(|_| ENDPOINT)?;
+    pipe.flush().await.map_err(|_| ENDPOINT)?;
+    let len = pipe.read_u32().await.map_err(|_| ENDPOINT)? as usize;
+    if !(1..=max_frame).contains(&len) {
+        return Err(ENDPOINT);
+    }
+    let mut received = vec![0; len + 4];
+    received[..4].copy_from_slice(&u32::try_from(len).map_err(|_| ENDPOINT)?.to_be_bytes());
+    tokio::time::timeout(
+        crate::vm::guest::FRAME_BOUND,
+        pipe.read_exact(&mut received[4..]),
+    )
+    .await
+    .map_err(|_| ENDPOINT)?
+    .map_err(|_| ENDPOINT)?;
+    Ok(received)
+}
+
 fn serial_exchange(
     host: &mut PhaseHost<'_>,
     peer: PeerId,
@@ -1305,21 +1345,7 @@ fn serial_exchange(
     let frame = env.runtime.block_on(monitor_running(
         async {
             prove_serial_peer(pipe, &core.child, token.account.0, &token.entries())?;
-            pipe.write_all(frame).await.map_err(|_| ENDPOINT)?;
-            pipe.flush().await.map_err(|_| ENDPOINT)?;
-            let len = pipe.read_u32().await.map_err(|_| ENDPOINT)? as usize;
-            if !(1..=max_frame).contains(&len) {
-                return Err(ENDPOINT);
-            }
-            let mut received = vec![0; len + 4];
-            received[..4].copy_from_slice(&u32::try_from(len).map_err(|_| ENDPOINT)?.to_be_bytes());
-            tokio::time::timeout(
-                crate::vm::guest::FRAME_BOUND,
-                pipe.read_exact(&mut received[4..]),
-            )
-            .await
-            .map_err(|_| ENDPOINT)?
-            .map_err(|_| ENDPOINT)?;
+            let received = exchange_frame(pipe, frame, max_frame).await?;
             prove_serial_peer(pipe, &core.child, token.account.0, &token.entries())?;
             Ok(received)
         },
@@ -1334,6 +1360,53 @@ fn serial_exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A fixture image without a responder: the endpoint reads the probe and
+    // never answers, or starts a frame and stalls. The real frame exchange,
+    // under the same monitor and deadline as `serial_exchange`, refuses with
+    // `GuestEndpointUnverified`. Peer identity proof needs a real QEMU child.
+    #[tokio::test(start_paused = true)]
+    async fn silent_fixture_responder_times_out_as_an_unverified_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let max = arx_guest::fixture_probe::MAX_FRAME - 4;
+        let cancel = Shutdown::default();
+        for partial in [false, true] {
+            let (mut host, mut guest) = tokio::io::duplex(8192);
+            let frame = b"\x00\x00\x00\x02{}".to_vec();
+            let silent = async {
+                let mut request = vec![0; frame.len()];
+                guest.read_exact(&mut request).await.unwrap();
+                if partial {
+                    guest.write_all(&16u32.to_be_bytes()).await.unwrap();
+                    guest.write_all(b"{").await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_mins(2)).await;
+                request
+            };
+            let budget =
+                Duration::from_millis(u64::from(arx_guest::fixture_probe::MAX_OPERATION_MS));
+            let started = Deadline::now();
+            let exchange = async {
+                let result = monitor_running(
+                    exchange_frame(&mut host, &frame, max),
+                    || Ok(()),
+                    &cancel,
+                    started + budget,
+                    |_| ENDPOINT,
+                )
+                .await;
+                (result, Deadline::now())
+            };
+            let ((result, finished), request) = tokio::join!(exchange, silent);
+            assert_eq!(
+                result,
+                Err(NativeRefusal::GuestEndpointUnverified),
+                "partial={partial}"
+            );
+            assert_eq!(request, frame);
+            assert!(finished - started <= budget, "partial={partial}");
+        }
+    }
 
     #[test]
     fn independent_copy_requires_exact_source_length_and_respects_cancellation() {

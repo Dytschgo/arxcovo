@@ -711,47 +711,60 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     /// Consumes the channel. Success is guest evidence only, independent of
     /// process exit, Job-empty, worker joins and artifact release.
     pub async fn powerdown(mut self, cancel: &Shutdown) -> Result<(), ChannelError> {
-        self.powerdown_with(cancel, false).await
+        self.powerdown_with(cancel, None).await
     }
 
     /// The native fixture guard authorizes a consumed channel for shutdown.
+    /// `trial` is the trial cutoff: no `cont` is dispatched at or after it,
+    /// and it also bounds the powerdown that follows.
     #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     pub(super) async fn resume_for_fixture_shutdown(
         mut self,
         cancel: &Shutdown,
+        trial: Instant,
     ) -> Result<(), ChannelError> {
-        self.powerdown_with(cancel, true).await
+        self.powerdown_with(cancel, Some(trial)).await
     }
 
     async fn powerdown_with(
         &mut self,
         cancel: &Shutdown,
-        resume: bool,
+        trial: Option<Instant>,
     ) -> Result<(), ChannelError> {
         let mut stream = self.stream.take().ok_or(ChannelError::Closed)?;
         if !self.started || self.installer.is_some() {
             return Err(ChannelError::Unexpected);
         }
-        bounded(cancel, Instant::now() + POWERDOWN, async {
-            let mut events = Events::default();
-            if resume {
-                let status: Status =
-                    serde_json::from_value(stream.command(Command::Status, &mut events).await?)
-                        .map_err(|_| ChannelError::Invalid)?;
-                if status.running || status.status != RunStatus::Paused || events.guest_shutdown {
-                    return Err(ChannelError::Unexpected);
+        let limit = Instant::now() + POWERDOWN;
+        bounded(
+            cancel,
+            trial.map_or(limit, |trial| trial.min(limit)),
+            async {
+                let mut events = Events::default();
+                if let Some(trial) = trial {
+                    let status: Status =
+                        serde_json::from_value(stream.command(Command::Status, &mut events).await?)
+                            .map_err(|_| ChannelError::Invalid)?;
+                    if status.running || status.status != RunStatus::Paused || events.guest_shutdown
+                    {
+                        return Err(ChannelError::Unexpected);
+                    }
+                    // The guest must never resume after the trial expires.
+                    if Instant::now() >= trial {
+                        return Err(ChannelError::Timeout);
+                    }
+                    empty(stream.command(Command::Continue, &mut events).await?)?;
                 }
-                empty(stream.command(Command::Continue, &mut events).await?)?;
-            }
-            empty(stream.command(Command::Powerdown, &mut events).await?)?;
-            while !events.guest_shutdown {
-                match stream.record().await? {
-                    Record::Event(event) => events.observe(event)?,
-                    _ => return Err(ChannelError::Unexpected),
+                empty(stream.command(Command::Powerdown, &mut events).await?)?;
+                while !events.guest_shutdown {
+                    match stream.record().await? {
+                        Record::Event(event) => events.observe(event)?,
+                        _ => return Err(ChannelError::Unexpected),
+                    }
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
         .await
     }
 }

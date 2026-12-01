@@ -22,16 +22,28 @@ RUN_ID = re.compile(r"[0-9a-f]{32}")
 MAX_RUNS = 256
 
 
+def fixture_targets(run):
+    """Return the open-minimal target count, refusing any other request shape."""
+    try:
+        request = json.loads(read_bounded(run / "request.json", 256 * 1024, "request.json"))
+    except ValueError:
+        raise Refused("request.json is not JSON") from None
+    need(isinstance(request, dict), "request.json must be an object")
+    need(request.get("profile") == "open-minimal", "live fixture profile required")
+    targets = request.get("targets")
+    need(isinstance(targets, list) and 1 <= len(targets) <= 128
+         and all(isinstance(target, dict) for target in targets), "request.targets")
+    return len(targets)
+
+
 def fixture_entry(run, action, kind):
     match = re.fullmatch(r"(step|attempt|row)-([0-9]{3})", kind)
     if kind not in {"lease", "refusals"} and match is None:
         return None
-    request = json.loads(read_bounded(run / "request.json", 256 * 1024, "request.json"))
-    need(request.get("profile") == "open-minimal", "live fixture profile required")
+    limit = fixture_targets(run)
     need(read_bounded(run / "started.json", 4096, "started.json"), "run has not started")
     if match:
         family, row = match.groups()
-        limit = len(request["targets"])
         need(1 <= limit <= 128 and int(row) < limit * (2 if family == "step" else 1), "fixture index")
         if action == "get" and family in {"step", "row"}:
             extension = "bin" if family == "step" else "json"
