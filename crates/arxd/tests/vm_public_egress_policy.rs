@@ -38,7 +38,9 @@ fn route() -> RouteObservation {
 fn seal(head: &str, deny: &[&str]) -> String {
     let mut text = head.to_owned();
     for entry in deny {
-        text.push_str(&format!("deny={entry}\n"));
+        text.push_str("deny=");
+        text.push_str(entry);
+        text.push('\n');
     }
     let digest = hex::encode(Sha256::digest(text.as_bytes()));
     text + &format!("fingerprint={digest}\n")
