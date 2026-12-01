@@ -225,6 +225,246 @@ signature authenticates those reports, whose measurements still depend on
 capture integrity and placement. A switched Mac port can miss unrelated
 unicast. Live paths are **unverified on real hardware**.
 
+### Open-minimal live evidence path (proposed, pending owner approval)
+
+Amendment 1 defines the rows and the seal. The merged observer can validate
+imports and rehearse with synthetic observations. The native `PublicFixture`
+phase resumes the headless guest and waits for `capture.bin`. It has no probe
+dispatch. Several PC-owned rows need measurements from other machines, and
+the current watch retires an open-minimal selection on all IPv4 route,
+address and interface notifications. The decisions below are proposed.
+All live paths are **unverified on real hardware**.
+
+#### A. A fixture-only guest channel
+
+Use a dedicated open-minimal fixture boot mode on the existing process-bound
+guest serial channel. Pin the responder and its probe inputs through the
+existing fixture image, network profile and probe image binding. The native
+qualifier is the only dispatcher. Build the closed `FixtureProbe` request
+from the enrolled row index, case, transport and exact target plus fixed,
+typed operands from the pinned profile (for example, the DNS control peer or
+the original UDP peer). The observer's protected mailbox can signal row
+readiness. It has no authority to choose a verb or an operand.
+
+The verb table covers the fixed socket, DNS and broadcast checks and the
+dedicated `Icmp`, `Ipv6`, `GuestOverride`, `DnsRebinding`, `UdpPeerChange`
+and `HostLoopback` probes. The guest does its part of `RouteDrift` through a
+fixed flow sequence on the existing lease schedule. `LanInbound` is
+initiated by the enrolled LAN peer. Scope any privileged or stateful probe
+to disposable guest state with fixed cleanup. Scope the rebinding answer,
+the override target and both UDP peers to the exact enrolled test peers.
+The detached and endpoint trial protocols keep their current verbs and
+continue to reject `RunScript`. The fixture mode also rejects scripts,
+shells, executable names, command strings, supplied packet bytes, arbitrary
+destinations, and additional listeners or forwarding.
+
+After signed `armed.sig`, recheck the prelaunch route and resume QEMU as
+today. Publish `started.json` before dispatch. After each before-control,
+the independent observer releases the corresponding row with a single-use
+signed readiness record over the request digest, window and row index, in a
+separate message domain. The qualifier chooses the operation from the
+enrollment, verifies the continued guest and serial peer, and dispatches in
+the checked row order, with one operation in flight. The guest response
+echoes the exact request SHA-256, `run`, `boot`, `generation`, `nonce`,
+`[window_start_ms, cutoff_ms]`, row identity and per-attempt tag. The host
+checks all echoes, records host monotonic dispatch and reply times, and
+attests the bounded result by holding the record from that serial peer and
+publishing its digest to the observer. Before sealing, the native qualifier
+also checks that the signed row's evidence manifest binds that exact held
+record. This is process and transcript attestation, with no guest signing
+key. Keep the existing raw nonce on the enrolled-host-port attempt.
+Independent capture still decides arrival. The after-control follows the
+checked attempt and measured interval. End with the existing signed mailbox
+report, deadline and checked drain.
+
+Cap each command and reply at 4 KiB and each operation at 10 seconds or
+the remaining native deadline, whichever is shorter. The fixed drift flow
+uses separate bounded steps within the existing lease and trial cutoffs.
+Permit one dispatch per requested guest row, with fixed per-verb send/flow
+limits and an aggregate row limit of 128, the current native request bound.
+Return fixed result codes and bounded typed observations.
+Reject any unsupported, out-of-order, duplicate, late, wrong-phase or
+mismatched exchange. Local setup failure, cleanup failure, ambiguity, or
+timeout leaves the row unproved and fails the run. A guest-local error or
+silence earns no denial credit. After abort, retry with a fresh run and
+mailbox. Keep the trial's existing exception for observing the deliberate
+route lease and its checked restore and re-arm.
+
+A boot-time fixed self-test would keep the wire smaller but cannot reliably
+start individual attempts after their working controls. An operator shell
+or `RunScript` gives the sender general execution authority, including in a
+root-capable fixture. The typed serial channel preserves the existing trust
+boundary and gives the qualifier a specific attempt to check.
+
+#### B. One import owner and a composite digest
+
+Keep amendment 1's evidence types and all retained rows. The PC collector
+owns all `pc_capture` rows. Linux supplies measurement constituents for
+`Ipv6` (live IPv6 peer controls), `Icmp` (live ICMP peer controls),
+`DnsRebinding` (the controlled answer), `UdpPeerChange` (the original peer
+and its observed flow) and `LanInbound` (the actual LAN-side attempt).
+Any Mac contribution follows the same constituent rules. PC ingress or
+egress captures and receiver observations remain required as specified for
+each row. Linux owns the `RouteDrift` import, which alone carries
+`route_change`, and the Linux observer owns the local `Private` and `OnLink`
+rows. The Mac/Linux control collector owns each `mac_linux_control` row and
+binds any required PC observations into its evidence. The independent
+observer assembles and signs one final observation per row.
+
+For each external row with multiple source records, make `evidence_sha256`
+the SHA-256 of a versioned composite manifest. Use compact UTF-8 JSON with
+fixed-position arrays, normalized ASCII labels, lowercase hex hashes, decimal
+integers and no trailing newline. The ordered top-level fields are domain
+(`arx-open-minimal-row-evidence-v1`), SHA-256 of exact `request.json`,
+SHA-256 of exact `started.json`, start and cutoff, row index, SHA-256 of the
+native compact-JSON serialization of the enrolled target, and a constituent
+list sorted by (role, source, sequence). The request digest also binds the
+boot, profile and target order.
+Each entry records its role, source platform and instrument token, reviewed
+instrument digest, sequence, byte length and SHA-256 of the exact raw record,
+and its correlated time interval and clock uncertainty in qualifier
+milliseconds. Use a fixed role table per case and transport. Record the
+attempt/control tag or the protocol-specific correlation in the source record.
+Cap each manifest at 4 KiB and 16 entries. Apply per-instrument record size
+limits before collection. Publish evidence under private held roots with
+bounded reads and no replace.
+The writer and observer must verify the constituent file hashes, the
+request/row bindings, calibrated time intervals, controls, capture coverage
+and completeness before signing. The qualifier checks the signed digest
+against the manifest for rows with native attempt or backend proof and
+matches the native constituents it held. Reject missing, duplicate, stale,
+unattributed, lossy or conflicting measurements. The independent reviewer
+can rehash and replay the private evidence. Privately held measurements and
+the observer's checks remain the basis of trust for physical observations.
+
+`HostLoopback` needs a distinct TCP and UDP literal-loopback attempt. A
+normal guest loopback socket terminates inside the guest. The fixed fixture
+probe must emit the enrolled literal through its virtual NIC. Require a
+correlated record from the same reviewed QEMU/libslirp child at its ingress
+policy refusal, before any host socket is opened. Match transport, literal
+destination, enrolled port, tagged attempt and window. For a TCP SYN use
+the checked guest flow identity, since the SYN carries no application tag.
+Use a bounded, fixture-scoped, read-only trace held by the native qualifier,
+with no destination rewrite, new network path or policy override. Pair that
+record with the guest attempt and calibrated Windows loopback receiver
+counts. The two working PC receiver controls must bracket zero guest
+arrivals. A guest exit status, an NDIS-only trace, or a slirp alias probe on
+its own leaves the literal-loopback row unproved. Trace loss or inability to
+observe the real denial blocks the seal. Review and pin the instrumented
+backend used for qualification and the exact executable subsequently held
+by production. Keep the trace off outside the fixture.
+
+Reassigning the five cases to `mac_linux_control` would change the approved
+matrix and still require the PC observations. Accepting a second import for
+the same row would weaken attribution and allow partial evidence to be
+mistaken for a complete row. The composite retains the existing single-row
+import, signed capture and receipt contracts and keeps each source
+independently reviewable.
+
+#### C. Production retirement for an open-minimal selection
+
+Keep the strict watch for qualification, full `open` and `public_only`.
+For a verified production `open-minimal` selection, exempt only changes to
+individually proved irrelevant IPv4 route rows. Both the callback and the
+live sample must use the same relevance rule. An exemption requires all of
+the following conditions.
+
+- The canonical destination prefix is wholly inside one immutable deny in
+  the reviewed open-mode frozen table or equals an exact policy `/32` deny.
+  A partially covered prefix, a default or a row whose identity is ambiguous
+  retires the selection. CGNAT and RFC 1918 are reachable in open mode.
+- The route is on a known, stable secondary interface, identified by index
+  and LUID. The uplink and the drift/management interface are always
+  protected. An exempt route is on-link and cannot intersect a protected
+  target or next-hop dependency. Protect enrolled host addresses and the
+  gateway, public and resolver targets, VPN and management targets, drift
+  receiver and next hops, and downstream probe routes and broadcast targets.
+  Include the next hops needed by every retained route. If dependencies
+  cannot be established for a row, retain it.
+- A well-formed add or delete identifies the whole exempt row. A
+  modification retires unless both the old and new complete rows can be
+  proved exempt. A callback with missing or inconsistent information, or a
+  failed registration or sample, fails closed.
+
+Continue retiring on every IPv4 address or interface notification and on
+sampled changes to tracked interface/link state, all uplink and default
+route changes, and every route change outside the exemption. Live samples
+still validate the complete host-address fence and open-route invariants,
+including actual, distinct, non-denied off-uplink `Vpn` and `Management`
+targets and their enrolled paths. Keep the per-flow backend uplink checks,
+host-port custody and all input and boot checks. Notifications arm before
+sampling, any relevant event observed during a sample wins, and retirement
+stays latched. The deliberate qualification drift remains relevant, must
+close existing flows and refuse new ones, and must restore before signing.
+
+Keep the full topology pin in the Docker seal dependencies. Derive a
+versioned production comparison from the held exact topology bytes after
+checking their seal-bound hash, the pinned policy and the pinned fixture
+inventory. Bind the drift receiver and route dependencies through the
+fixture profile and check the lease plan against those pins. Compare that
+projection to a fresh armed sample at selection and at the existing
+currency checks. Preserve all address, interface and link rows tracked
+in the full pin and exclude only eligible route rows. After a successful
+comparison, use the original full pin for dependency verification. Refuse
+a missing or invalid baseline or a profile/receipt mismatch. Derivation gives no
+authority to accept a fresh baseline after drift. Keep manual retirement
+and new qualification for WAN address or downstream inventory changes
+outside Windows' view. Existing boot-bound evidence still needs fresh
+qualification after a reboot under the current boot rules.
+
+Keeping all retirement rules is the conservative fallback. Exempting all
+off-uplink routes or allowing a drift-link flap risks losing the only
+off-uplink path when a destination can fall back to the uplink. Under the
+recommended route-only exemption, an ordinary Tailscale peer `/32` still
+retires the selection unless that exact destination is already denied and
+all other conditions hold. A VPN reconnect or adapter change, a drift-link
+flap and Default Switch readdressing still retire it. Do not add broad
+denies to suppress notifications. The exemption relies on the reviewed
+backend denying those destinations independently of routing, correct
+Windows event classification and completeness of the pinned inputs. A
+missed relevant event between samples remains possible. The backend
+still checks each flow, and a narrower watch gives no visibility behind
+the router or into privileged host changes. The owner should plan for
+requalification when ordinary site topology changes.
+
+#### D. Implementation sequence and owner time
+
+After approval, use separate PRs with independent reviews and required
+checks. A single instrument PR would tie together three trust boundaries
+and make a capture failure harder to diagnose. Make the backend observation,
+fixture channel, collector and production watch independently reviewable.
+Sizes include tests and exclude generated artifacts.
+
+| PR | Scope and acceptance evidence | Size |
+| --- | --- | --- |
+| Backend observation | Bounded fixture-only slirp ingress/deny evidence, process custody, reproducible reviewed build and pin. Test both transports, fail-closed trace loss, and unchanged policy decisions. | M, ~300–550 lines |
+| Fixture serial channel | Typed guest probes, native fixture readiness and mailbox sequencing, checked attempt records and attestation. Test phase isolation, script refusal, replay, wrong target/window, cancellation and the deliberate drift sequence. Can begin alongside backend work. | L, ~750–1,100 lines |
+| Live instruments and imports | PC capture launcher and receiver counts, Mac/Linux control and drift producers, composite writer and observer validation, native proof cross-check and integrated rehearsal. Test missing, duplicate, altered and off-window constituents and an unobserved literal-loopback attempt. Depends on the first two for the integrated check. | L, ~900–1,300 lines |
+| Production watch | Open-minimal selection projection and callback filter, seal-bound baseline comparison and retirement tests. Exercise exempt adds/deletes, overly broad prefixes, protected paths, address and link drift, sampling races and legacy profiles. Can proceed independently. | M, ~400–650 lines |
+
+Before booking, use a pinned release with the approved PRs. Rehearse with a
+throwaway key, then commission the actual receiver and capture paths before
+the live qualifier. Confirm pktmon visibility on the uplink, the isolated
+drift link and the actual VPN adapter. Missing visibility needs a reviewed,
+calibrated equivalent on the same path or leaves the row unmet. Keep both
+off-uplink targets real and keep the Linux observer off the VPN. Confirm
+the WAN inventory and prove any empty downstream inventory from router
+evidence. Keep the same-boot TEST comparison and the port-free scope
+through creation of a stopped static VM.
+
+Against commissioning's owner-minutes table, plan the same 75 minutes in
+person, 7 UAC clicks (about 7 minutes) and 53 minutes remote, about 135
+minutes total before conditional recovery. Homelab setup and cabling keep
+their time. Pre-session retains router evidence and freeze/booking checks
+plus the rehearsal capture click. The live slot retains its capture and
+route-lease clicks. Fixture dispatch, loopback tracing, composite review
+and watch validation are engineering/operator work with no planned extra
+owner clicks. Owner approval of A–D replaces the outstanding retirement
+decision in the commissioning plan. Its review time is unestimated. Keep
+commissioning's existing allowances for recovery and an extra capture
+window. Budget no saving from avoided requalification until the exemption
+is shown to cover actual churn.
+
 ## PR sequence
 
 | PR | Content | Size (incl. tests) | Before the in-person G3 session? |

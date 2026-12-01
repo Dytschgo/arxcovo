@@ -220,6 +220,46 @@ The existing full-open and public-only procedures continue to use their
 current inventories and receipt versions. Live paths are
 **unverified on real hardware**.
 
+### Proposed open-minimal live collection
+
+Use this procedure only after owner approval of the
+[second ADR 0087 amendment](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-live-evidence-path-proposed-pending-owner-approval)
+and a pinned release with the reviewed producers. The synthetic rehearsal
+exercises the format. Live paths are **unverified on real hardware**.
+
+1. Before booking, arm and exercise the actual receivers with both controls.
+   Check capture coverage on the uplink, the isolated drift/management link
+   and the actual VPN adapter. Require controlled, distinct off-uplink VPN
+   and management paths. A missing capture path needs a reviewed calibrated
+   equivalent on that path. Keep the signed request, clock correlation and
+   raw evidence private.
+2. Arm as usual and wait for `started.json`. The independent observer
+   releases each guest row once, after its before-control. The native
+   qualifier dispatches the corresponding typed probe to the held fixture
+   serial peer. Match the attested attempt to the exact request, row and
+   window, then run the after-control. The LAN peer initiates `LanInbound`.
+   Use the existing route lease for `RouteDrift`.
+3. For `Ipv6`, `Icmp`, `DnsRebinding`, `UdpPeerChange` and `LanInbound`,
+   supply the Linux peer record privately to the PC collector. The PC
+   collector submits the sole import for each such row and binds all
+   required PC, guest and peer measurements into the composite digest.
+   `HostLoopback` additionally requires literal-loopback input and a
+   correlated pre-socket refusal from the held slirp backend for each
+   transport, together with zero PC loopback receiver arrivals and two
+   working controls. Treat a missing attempt, trace, control or capture as
+   an unmet row.
+4. Verify the private constituent records before `assemble` and `finish`.
+   Keep the reviewed signed report and v3 receipt flow. The qualifier
+   checks the native attempt and backend records against the signed row
+   digests. Use a fresh mailbox and window if collection fails.
+
+After the proposed production watch ships, keep the original strict
+topology pin with the seal. Foreground derives its comparison from those
+held bytes. Only individually proven denied-destination route changes can
+be ignored. Ordinary tailnet peer changes, reconnects, address or link
+changes and reboot can still require requalification. Keep the WAN and
+downstream inventory retirement checks.
+
 ### Open fixture tooling
 
 Make reviewed copies of `tools/acceptance/static_network_witness.py` on the
@@ -690,10 +730,13 @@ account. Live paths are **unverified on real hardware**.
    - `instrument`: a short lowercase label. Use no host names or addresses.
    - `request_sha256`: the lowercase hex SHA-256 of the exact `request.json`.
    - `window`: `[window_start_ms, cutoff_ms]` from `started.json`.
-   - `rows`: `{"index":N,"observation":{...}}` for every row of that
-     evidence type. Each observation is the native counts row. It repeats
+   - `rows`: `{"index":N,"observation":{...}}` for every row the instrument
+     owns. Each observation is the native counts row. It repeats
      the enrolled target and adds `evidence_sha256`, a 32-byte array with
-     the SHA-256 of the raw measurement file. Keep that file private.
+     the SHA-256 of the raw measurement file. For the
+     [proposed live producers](#proposed-open-minimal-live-collection), use
+     the composite manifest digest on rows with multiple sources. Keep the
+     manifest and raw records private. A peer constituent claims no row.
    - `route_change`: only in the import that carries `RouteDrift`.
 
    Check each import as it arrives.

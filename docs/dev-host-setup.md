@@ -791,6 +791,28 @@ $recovery = @{ Attempt = $attempt; LayoutSha256 = $layoutSha256; Launch = '<reco
 .\scripts\g3-stage\g3-launch.ps1 -Action Watch @recovery -Marker G3_LAUNCH_EXIT
 ```
 
+### Proposed open-minimal capture and link checks
+
+After owner approval of the
+[second ADR 0087 amendment](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-live-evidence-path-proposed-pending-owner-approval)
+and delivery of the reviewed capture launcher, use one owner UAC click for
+the rehearsal capture and one for each live Docker capture window. Keep
+the qualifier and receiver sockets under the Medium owner session. The
+launcher is hash-pinned, filters to enrolled interfaces and traffic, bounds
+size and duration, auto-stops, and writes into private D: custody. Verify
+actual visibility with controls on the uplink, VPN adapter and isolated
+secondary link. Use calibrated PC receiver sockets for loopback and
+self-addressed traffic. The route lease uses its separate existing click.
+
+Keep the isolated link and its management receiver available through
+qualification and while relying on the selection. A drift-link or VPN
+adapter flap, host readdressing, a different Default Switch address or
+reboot still requires fresh qualification under the proposed production
+criteria. Confirm that the drift route targets a dedicated receiver,
+separate from the observer relay, and that the route restores before the
+observer signs. Live capture and topology behavior are **unverified on real
+hardware**.
+
 ## Static VM public-egress build
 
 Use the [owner Docker qualification runbook](docker-qualification.md) for

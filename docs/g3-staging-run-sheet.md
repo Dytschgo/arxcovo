@@ -259,6 +259,29 @@ run and retire it on topology or inventory change. The full-open steps
 above apply when foreground has no `seal_profile`. Live paths are
 **unverified on real hardware**.
 
+#### Proposed live commissioning gate
+
+Pending owner approval of the
+[second ADR 0087 amendment](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-live-evidence-path-proposed-pending-owner-approval),
+book the port-free session only after the fixture, trace, instrument and
+production-watch changes are reviewed and pinned. Rehearse the signed
+mailbox and imports with a throwaway key. Exercise all actual controls and
+confirm coverage in one pre-session owner-approved PC capture window.
+Confirm both off-uplink paths, the isolated drift receiver, and the private
+WAN and downstream inventory from router evidence. An empty downstream
+inventory needs evidence before omitting `RoutedBroadcast` rows.
+
+Keep the tailnet and link state stable from topology measurement through
+selection, including the enrolled VPN peer and drift/management link. In
+the session, arm the PC instruments before Docker and keep one owner UAC
+click for capture and one for the route lease. Complete the before-control,
+attested attempt and after-control sequence. Require route restoration and
+the final signed evidence before selecting the dossier. Finish at the
+stopped VM, with the separate Calm Life port-bearing run deferred. Plan the
+commissioning estimate of 75 minutes in person, seven UAC clicks and 53
+minutes remote, plus unestimated owner review of the amendment and any
+conditional recovery. Live paths are **unverified on real hardware**.
+
 ## After PR 4: Calm Life workload acceptance
 
 The registry pull, live workload, backup and offline restore are
