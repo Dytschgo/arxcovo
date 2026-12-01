@@ -15,8 +15,8 @@ mod docker;
 mod incomplete;
 pub use backing_cap::{AggregateBackingCap, release_for};
 pub use docker::{
-    DockerDependencies, DockerFresh, DockerRecipe, DockerSelection, OpenNetworkEvidence,
-    VerifiedDockerEvidence, read_native_docker,
+    DockerDependencies, DockerFresh, DockerOpenNetworkObservation, DockerRecipe, DockerSelection,
+    OpenNetworkEvidence, VerifiedDockerEvidence, read_native_docker,
 };
 pub use incomplete::Incomplete;
 
@@ -819,14 +819,8 @@ pub enum Observation {
         ipv6_icmp_denied: bool,
         route_drift_denied: bool,
     },
-    DockerOpenIpv4 {
-        policy: Hash,
-        topology: Hash,
-        receiver_witness: Hash,
-        /// Zero means the policy has no enrolled host port.
-        host_port: u16,
-        routed_broadcasts: u16,
-    },
+    DockerOpenIpv4(DockerOpenNetworkObservation),
+    DockerOpenMinimalIpv4(DockerOpenNetworkObservation),
     DockerTestBaseline {
         test_seal: Hash,
     },
@@ -935,21 +929,8 @@ impl Observation {
             }
             (
                 Stage::PublicIpv4Network,
-                O::DockerOpenIpv4 {
-                    policy,
-                    topology,
-                    receiver_witness,
-                    host_port,
-                    routed_broadcasts,
-                },
-            ) => {
-                origin == Origin::Native
-                    && [policy, topology, receiver_witness]
-                        .into_iter()
-                        .all(|hash| *hash != [0; 32])
-                    && (*host_port == 0 || super::public_egress::host_port_enrollable(*host_port))
-                    && *routed_broadcasts <= 32
-            }
+                O::DockerOpenIpv4(network) | O::DockerOpenMinimalIpv4(network),
+            ) => origin == Origin::Native && network.validates(),
             (
                 Stage::InstalledGuestEndpoint,
                 O::DockerInstalledEndpoint {

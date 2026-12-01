@@ -6,6 +6,8 @@ use crate::vm::template::{ubuntu_compose::PackagePin, ubuntu_web::PoolPackage};
 #[serde(deny_unknown_fields)]
 pub(in crate::vm::windows::qualification) struct Enrollment {
     pub(super) class: crate::vm::qualification_record::Class,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    pub(super) seal_profile: Option<SealProfile>,
     #[serde(default, deserialize_with = "ram_policy::read_waiver")]
     owner_waiver: Option<ram_policy::OwnerWaiver>,
     pub(super) release: ReleaseEnrollment,
@@ -65,6 +67,14 @@ impl Enrollment {
         if enrollment.class != crate::vm::qualification_record::Class::Docker {
             return Err(REFUSAL);
         }
+        if enrollment.seal_profile.is_some()
+            && enrollment
+                .receiver_mailbox
+                .as_deref()
+                .is_none_or(str::is_empty)
+        {
+            return Err(NativeRefusal::NetworkFenceUnverified);
+        }
         Ok(enrollment)
     }
 
@@ -77,6 +87,7 @@ impl Enrollment {
     ) -> Result<HeldDockerInputs<'a>, NativeRefusal> {
         HeldDockerInputs::hold(
             &DockerInputEnrollment {
+                seal_profile: self.seal_profile,
                 release: &self.release,
                 runtime_profile: self.runtime_profile.file(),
                 policy: &local(&self.policy)?,

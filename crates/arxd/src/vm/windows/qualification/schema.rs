@@ -217,6 +217,14 @@ const INCOMPLETE: &[(&str, Shape)] = &[
 ];
 
 /// Every observation kind and its fields, in declaration order.
+const DOCKER_OPEN_IPV4: &[(&str, Shape)] = &[
+    ("policy", Shape::Bytes(32)),
+    ("topology", Shape::Bytes(32)),
+    ("receiver_witness", Shape::Bytes(32)),
+    ("host_port", Shape::Uint(U16)),
+    ("routed_broadcasts", Shape::Uint(U16)),
+];
+
 const OBSERVATIONS: &[(&str, &[(&str, Shape)])] = &[
     ("docker_test_baseline", &[("test_seal", Shape::Bytes(32))]),
     (
@@ -258,16 +266,8 @@ const OBSERVATIONS: &[(&str, &[(&str, Shape)])] = &[
             ("route_drift_denied", Shape::Bool),
         ],
     ),
-    (
-        "docker_open_ipv4",
-        &[
-            ("policy", Shape::Bytes(32)),
-            ("topology", Shape::Bytes(32)),
-            ("receiver_witness", Shape::Bytes(32)),
-            ("host_port", Shape::Uint(U16)),
-            ("routed_broadcasts", Shape::Uint(U16)),
-        ],
-    ),
+    ("docker_open_ipv4", DOCKER_OPEN_IPV4),
+    ("docker_open_minimal_ipv4", DOCKER_OPEN_IPV4),
     (
         "docker_installed_endpoint",
         &[
@@ -596,7 +596,11 @@ fn rules(file: DiagnosticFile) -> Rules {
         F::RecipeStaticWeb => records(&["static_web_recipe"], &[]),
         F::NetworkPublicIpv4 => records(
             &["public_ipv4_network"],
-            &["docker_public_ipv4", "docker_open_ipv4"],
+            &[
+                "docker_public_ipv4",
+                "docker_open_ipv4",
+                "docker_open_minimal_ipv4",
+            ],
         ),
         F::RecipeDocker => records(&["docker_recipe"], &["docker_recipe_verified"]),
         F::Cleanup => records(&["cleanup"], &["cleanup"]),

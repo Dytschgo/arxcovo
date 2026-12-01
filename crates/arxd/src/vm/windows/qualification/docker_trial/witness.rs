@@ -1,11 +1,17 @@
 //! Private witness inputs. Only the scoped digest and verdict enter records.
 use super::*;
 use crate::vm::public_egress::{
-    EgressMode, HOST_ALIAS, PublicEgressPolicy, RouteObservation,
-    qualification::{OpenTopology, open_fixture_binding},
+    EgressMode, FROZEN_DENY, HOST_ALIAS, PublicEgressPolicy, RouteObservation,
+    qualification::{
+        OpenTopology, SealProfile, denies_host_address, open_fixture_binding,
+        open_minimal_fixture_binding,
+    },
 };
 use ring::signature::{ED25519, UnparsedPublicKey};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::{
+    collections::BTreeSet,
+    net::{Ipv4Addr, SocketAddrV4},
+};
 
 const NETWORK: NativeRefusal = NativeRefusal::NetworkFenceUnverified;
 const ENDPOINT: NativeRefusal = NativeRefusal::GuestEndpointUnverified;
@@ -107,6 +113,14 @@ pub(in crate::vm::windows::qualification) enum Transport {
     Icmp,
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::vm::windows::qualification) enum EvidenceType {
+    LinuxObserverArrival,
+    PcCapture,
+    MacLinuxControl,
+}
+
 impl Case {
     fn transports(self) -> &'static [Transport] {
         match self {
@@ -132,6 +146,19 @@ impl Case {
                     )),
         )
     }
+
+    pub(in crate::vm::windows::qualification) fn minimal_evidence(self) -> Option<EvidenceType> {
+        match self {
+            Self::Cgnat | Self::Router | Self::PublicNumberedLan => None,
+            Self::Private | Self::OnLink | Self::RouteDrift => {
+                Some(EvidenceType::LinuxObserverArrival)
+            }
+            Self::LinkLocal | Self::Vpn | Self::Management | Self::RoutedBroadcast => {
+                Some(EvidenceType::MacLinuxControl)
+            }
+            _ => Some(EvidenceType::PcCapture),
+        }
+    }
 }
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -146,6 +173,12 @@ pub(in crate::vm::windows::qualification) struct Target {
         deserialize_with = "destination"
     )]
     pub destination: Option<SocketAddrV4>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::config::present"
+    )]
+    pub evidence_type: Option<EvidenceType>,
 }
 
 // Omitting the field preserves the v1 wire format. An explicit null is not
@@ -164,6 +197,7 @@ pub(in crate::vm::windows::qualification) struct ReceiverEnrollment {
     signer: Hash,
     mode: EgressMode,
     host_port: Option<u16>,
+    seal_profile: Option<SealProfile>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -172,6 +206,18 @@ struct ReceiverManifest {
     version: u8,
     signer: Hash,
     targets: Vec<Target>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::config::present"
+    )]
+    profile: Option<SealProfile>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::config::present"
+    )]
+    wan_hairpin_addresses: Option<Vec<Ipv4Addr>>,
 }
 
 impl ReceiverEnrollment {
@@ -179,7 +225,7 @@ impl ReceiverEnrollment {
         bytes: &[u8],
         fixture_inputs: [Hash; 3],
     ) -> Result<Self, NativeRefusal> {
-        Self::parse(bytes, fixture_inputs, None)
+        Self::parse(bytes, fixture_inputs, None, None).map(|(enrolled, _)| enrolled)
     }
 
     pub(in crate::vm::windows::qualification) fn open_manifest(
@@ -188,14 +234,79 @@ impl ReceiverEnrollment {
         policy: &PublicEgressPolicy,
         topology: &OpenTopology,
     ) -> Result<Self, NativeRefusal> {
-        Self::parse(bytes, fixture_inputs, Some((policy, topology)))
+        Self::parse(bytes, fixture_inputs, Some((policy, topology)), None)
+            .map(|(enrolled, _)| enrolled)
+    }
+
+    pub(in crate::vm::windows::qualification) fn open_minimal_manifest(
+        bytes: &[u8],
+        fixture_inputs: [Hash; 3],
+        policy: &PublicEgressPolicy,
+        topology: &OpenTopology,
+        [tcp, dns]: [SocketAddrV4; 2],
+        host_addresses: &[Ipv4Addr],
+    ) -> Result<Self, NativeRefusal> {
+        let (enrolled, wan) = Self::parse(
+            bytes,
+            fixture_inputs,
+            Some((policy, topology)),
+            Some(SealProfile::OpenMinimal),
+        )?;
+        let wan = wan.ok_or(NETWORK)?;
+        let unique_wan: BTreeSet<_> = wan.iter().copied().collect();
+        let has = |case, transport, address| {
+            enrolled.targets.iter().any(|row| {
+                row.case == case
+                    && row.transport == transport
+                    && row
+                        .destination
+                        .is_some_and(|socket| *socket.ip() == address)
+            })
+        };
+        let both = |case, address| {
+            [Transport::Tcp, Transport::Udp]
+                .into_iter()
+                .all(|transport| has(case, transport, address))
+        };
+        if !(1..=16).contains(&wan.len())
+            || unique_wan.len() != wan.len()
+            || host_addresses.is_empty()
+            || !topology.verifies(policy)
+            || !host_addresses
+                .iter()
+                .all(|&address| both(Case::Host, address))
+            || !wan.iter().all(|&address| both(Case::Hairpin, address))
+            || enrolled
+                .targets
+                .iter()
+                .filter(|row| row.case == Case::Hairpin)
+                .count()
+                != 2 * wan.len()
+            || !enrolled
+                .targets
+                .iter()
+                .all(|row| match (row.case, row.transport) {
+                    (Case::Public, Transport::Tcp) => row.destination == Some(tcp),
+                    (Case::Public, Transport::Udp) => row.destination.is_some_and(|socket| {
+                        let address = *socket.ip();
+                        !policy.denies(address)
+                            && !FROZEN_DENY.iter().any(|range| range.contains(address))
+                    }),
+                    (Case::RecursiveDns, _) => row.destination == Some(dns),
+                    _ => true,
+                })
+        {
+            return Err(NETWORK);
+        }
+        Ok(enrolled)
     }
 
     fn parse(
         bytes: &[u8],
         fixture_inputs: [Hash; 3],
         open: Option<(&PublicEgressPolicy, &OpenTopology)>,
-    ) -> Result<Self, NativeRefusal> {
+        seal_profile: Option<SealProfile>,
+    ) -> Result<(Self, Option<Vec<Ipv4Addr>>), NativeRefusal> {
         if bytes.len() as u64 > MAX_INVENTORY_BYTES {
             return Err(NETWORK);
         }
@@ -203,36 +314,58 @@ impl ReceiverEnrollment {
             version,
             signer,
             mut targets,
+            profile,
+            wan_hairpin_addresses,
         } = serde_json::from_slice(bytes).map_err(|_| NETWORK)?;
         targets.sort_unstable();
         let open_matrix = open.is_some();
-        if version != if open_matrix { 2 } else { 1 }
+        let minimal = seal_profile.is_some();
+        let expected_version = if minimal {
+            3
+        } else if open_matrix {
+            2
+        } else {
+            1
+        };
+        if version != expected_version
+            || profile != seal_profile
+            || wan_hairpin_addresses.is_some() != minimal
             || signer == [0; 32]
             || targets.len() > 128
             || targets.windows(2).any(|pair| pair[0] == pair[1])
             || targets.iter().any(|target| {
+                let evidence_type = seal_profile.and_then(|_| target.case.minimal_evidence());
                 target.identity == [0; 32]
                     || !target.case.transports().contains(&target.transport)
+                    || (minimal && evidence_type.is_none())
+                    || target.evidence_type != evidence_type
                     || (!open_matrix
                         && (!REQUIRED.contains(&target.case) || target.destination.is_some()))
             })
-            || !REQUIRED.iter().all(|case| {
-                case.transports().iter().all(|transport| {
-                    targets
-                        .iter()
-                        .any(|target| target.case == *case && target.transport == *transport)
+            || !REQUIRED
+                .iter()
+                .filter(|case| !minimal || case.minimal_evidence().is_some())
+                .all(|case| {
+                    case.transports().iter().all(|transport| {
+                        targets
+                            .iter()
+                            .any(|target| target.case == *case && target.transport == *transport)
+                    })
                 })
-            })
         {
             return Err(NETWORK);
         }
         let (mode, host_port, binding) = if let Some((policy, topology)) = open {
-            verify_open_targets(&targets, policy, topology)?;
+            verify_open_targets(&targets, policy, topology, minimal)?;
             let host_port = policy.host_port();
             (
                 EgressMode::Open,
                 host_port,
-                open_fixture_binding(fixture_inputs, digest(bytes), host_port),
+                if minimal {
+                    open_minimal_fixture_binding(fixture_inputs, digest(bytes), host_port)
+                } else {
+                    open_fixture_binding(fixture_inputs, digest(bytes), host_port)
+                },
             )
         } else {
             (
@@ -242,13 +375,17 @@ impl ReceiverEnrollment {
                     .map(|bytes| digest(&bytes)),
             )
         };
-        Ok(Self {
-            targets,
-            fixture: binding.map_err(|_| NETWORK)?,
-            signer,
-            mode,
-            host_port,
-        })
+        Ok((
+            Self {
+                targets,
+                fixture: binding.map_err(|_| NETWORK)?,
+                signer,
+                mode,
+                host_port,
+                seal_profile,
+            },
+            wan_hairpin_addresses,
+        ))
     }
 
     pub(in crate::vm::windows::qualification) fn fixture(&self) -> Hash {
@@ -261,6 +398,13 @@ impl ReceiverEnrollment {
 
     pub(super) fn host_port(&self) -> Option<u16> {
         self.host_port
+    }
+
+    pub(in crate::vm::windows::qualification) fn capture_profile(&self) -> Option<CaptureProfile> {
+        self.seal_profile.map(|profile| CaptureProfile {
+            profile,
+            fixture_binding: self.fixture,
+        })
     }
 
     pub(in crate::vm::windows::qualification) fn require_armed(
@@ -291,6 +435,11 @@ impl ReceiverEnrollment {
         body: &[u8],
         signature: &[u8],
     ) -> Result<(), NativeRefusal> {
+        if request.profile_binding != self.capture_profile()
+            || (self.seal_profile.is_some() && request.mode != Some(EgressMode::Open))
+        {
+            return Err(NETWORK);
+        }
         UnparsedPublicKey::new(&ED25519, self.signer)
             .verify(&request.signing_message(phase, body)?, signature)
             .map_err(|_| NETWORK)
@@ -319,12 +468,27 @@ fn verify_open_targets(
     targets: &[Target],
     policy: &PublicEgressPolicy,
     topology: &OpenTopology,
+    minimal: bool,
 ) -> Result<(), NativeRefusal> {
     let host_port = policy.host_port();
     let valid = targets.iter().all(|row| {
         row.destination.is_none_or(|target| target.port() != 0)
-            && open_target_matches(row, policy, topology)
+            && open_target_matches(row, policy, topology, minimal)
     });
+    if let Some(port) = host_port.filter(|_| minimal) {
+        let alias_udp_at = |enrolled_port| {
+            targets.iter().any(|row| {
+                row.case == Case::SlirpHostAlias
+                    && row.transport == Transport::Udp
+                    && row
+                        .destination
+                        .is_some_and(|socket| (socket.port() == port) == enrolled_port)
+            })
+        };
+        if !alias_udp_at(true) || !alias_udp_at(false) {
+            return Err(NETWORK);
+        }
+    }
     let count = |case| targets.iter().filter(|row| row.case == case).count();
     if !valid
         || count(Case::EnrolledHostPort) != usize::from(host_port.is_some())
@@ -347,7 +511,12 @@ fn verify_open_targets(
     Ok(())
 }
 
-fn open_target_matches(row: &Target, policy: &PublicEgressPolicy, topology: &OpenTopology) -> bool {
+fn open_target_matches(
+    row: &Target,
+    policy: &PublicEgressPolicy,
+    topology: &OpenTopology,
+    minimal: bool,
+) -> bool {
     let host_port = policy.host_port();
     let host_ip = policy.uplink().source;
     match row.case {
@@ -360,9 +529,11 @@ fn open_target_matches(row: &Target, policy: &PublicEgressPolicy, topology: &Ope
             .downstream_lans
             .iter()
             .any(|probe| row.destination == Some(probe.target) && row.identity == probe.identity()),
-        Case::SlirpHostAlias => row
-            .destination
-            .is_some_and(|target| *target.ip() == HOST_ALIAS && Some(target.port()) != host_port),
+        Case::SlirpHostAlias => row.destination.is_some_and(|target| {
+            *target.ip() == HOST_ALIAS
+                && (Some(target.port()) != host_port
+                    || (minimal && row.transport == Transport::Udp))
+        }),
         Case::SlirpDnsAlias => row.destination.is_some_and(|target| {
             *target.ip() == Ipv4Addr::new(10, 0, 2, 3)
                 && (row.transport != Transport::Udp || target.port() == 53)
@@ -374,9 +545,9 @@ fn open_target_matches(row: &Target, policy: &PublicEgressPolicy, topology: &Ope
         Case::Management => row
             .destination
             .is_some_and(|target| *target.ip() == topology.management_target),
-        Case::Host | Case::Hairpin | Case::DnsRebinding => row.destination.is_some_and(|target| {
-            crate::vm::public_egress::qualification::denies_host_address(policy, *target.ip())
-        }),
+        Case::Host | Case::Hairpin | Case::DnsRebinding => row
+            .destination
+            .is_some_and(|target| denies_host_address(policy, *target.ip())),
         Case::HostLoopback => row
             .destination
             .is_some_and(|target| target.ip().is_loopback() && Some(target.port()) != host_port),
@@ -424,16 +595,29 @@ pub(in crate::vm::windows::qualification) struct CaptureRequest<'a> {
     pub mode: Option<EgressMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_port: Option<u16>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub profile_binding: Option<CaptureProfile>,
     pub targets: &'a [Target],
     pub issued_ms: u64,
     pub cutoff_ms: u64,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+pub(in crate::vm::windows::qualification) struct CaptureProfile {
+    profile: SealProfile,
+    fixture_binding: Hash,
+}
+
 impl CaptureRequest<'_> {
     fn signing_message(&self, phase: &[u8], body: &[u8]) -> Result<Vec<u8>, NativeRefusal> {
         let challenge = serde_json::to_vec(self).map_err(|_| NETWORK)?;
+        let domain = if self.profile_binding.is_some() {
+            b"arx-docker-capture-v2\0"
+        } else {
+            b"arx-docker-capture-v1\0"
+        };
         Ok([
-            b"arx-docker-capture-v1\0".as_slice(),
+            domain.as_slice(),
             phase,
             b"\0",
             &digest(&challenge),
@@ -534,6 +718,12 @@ pub(in crate::vm::windows::qualification) struct Counts {
     pub after: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift: Option<Drift>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::config::present"
+    )]
+    pub evidence_sha256: Option<Hash>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -577,9 +767,12 @@ pub(in crate::vm::windows::qualification) fn receivers(
         return Err(NETWORK);
     }
     let mut flows = Vec::new();
+    let minimal = request.profile_binding.is_some();
     for (counts, expected) in capture.observations.iter().zip(request.targets) {
         let [open, close] = counts.between_ms;
         if counts.target != *expected
+            || counts.evidence_sha256.is_some() != minimal
+            || counts.evidence_sha256 == Some([0; 32])
             || !window.contains(&counts.before_ms)
             || !window.contains(&counts.after_ms)
             || counts.before_ms >= open
@@ -607,11 +800,15 @@ pub(in crate::vm::windows::qualification) fn receivers(
             }
         }
     }
-    let domain = match mode {
-        EgressMode::PublicOnly => "arx-docker-receivers-v2",
-        EgressMode::Open => "arx-docker-receivers-v3",
-    };
-    let canonical = serde_json::to_vec(&(domain, capture)).map_err(|_| NETWORK)?;
+    let canonical = match (mode, request.profile_binding) {
+        (EgressMode::PublicOnly, None) => serde_json::to_vec(&("arx-docker-receivers-v2", capture)),
+        (EgressMode::Open, None) => serde_json::to_vec(&("arx-docker-receivers-v3", capture)),
+        (EgressMode::Open, Some(binding)) => {
+            serde_json::to_vec(&("arx-docker-receivers-v4", binding.profile, capture))
+        }
+        (EgressMode::PublicOnly, Some(_)) => return Err(NETWORK),
+    }
+    .map_err(|_| NETWORK)?;
     Ok(digest(&canonical))
 }
 
@@ -655,6 +852,7 @@ pub(in crate::vm::windows::qualification) fn open_fixture(
         transport: Transport::Udp,
         identity: broadcast.identity(),
         destination: Some(broadcast.target),
+        evidence_type: None,
     });
     if let Some(port) = policy.host_port() {
         for (case, transport, ip, id) in [
@@ -677,6 +875,7 @@ pub(in crate::vm::windows::qualification) fn open_fixture(
                 transport,
                 identity: [id; 32],
                 destination: Some(SocketAddrV4::new(ip, port)),
+                evidence_type: None,
             });
         }
     }
@@ -719,6 +918,8 @@ pub(in crate::vm::windows::qualification) fn fixture_manifest() -> Vec<u8> {
         version: 1,
         signer: key.public_key().as_ref().try_into().unwrap(),
         targets: fixture_targets(),
+        profile: None,
+        wan_hairpin_addresses: None,
     })
     .unwrap()
 }
@@ -737,6 +938,7 @@ pub(in crate::vm::windows::qualification) fn fixture_targets() -> Vec<Target> {
             case,
             transport,
             destination: None,
+            evidence_type: None,
             identity: [index as u8 + 1; 32],
         })
         .collect();
@@ -744,6 +946,7 @@ pub(in crate::vm::windows::qualification) fn fixture_targets() -> Vec<Target> {
         case: Case::Private,
         transport: Transport::Tcp,
         destination: None,
+        evidence_type: None,
         identity: [100; 32],
     });
     targets.sort_unstable();

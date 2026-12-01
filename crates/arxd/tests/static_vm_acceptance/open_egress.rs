@@ -4,7 +4,9 @@ use super::{
     EgressMode, Failure, Ipv4Addr, PublicEgressPolicy, PublicEgressSpec, Result, SYNTHETIC_SUBNET,
     StaticPlan, check, is_public_ipv4, opaque_nonzero_hex, parse_ipv4_endpoint,
 };
-use arxd::vm::public_egress::qualification::{OpenTopology, ReceiptPins, verify_open_receipt};
+use arxd::vm::public_egress::qualification::{
+    OpenTopology, ReceiptPins, SealProfile, verify_profiled_open_receipt,
+};
 use serde::Deserialize;
 use serde_json::Value;
 #[cfg(test)]
@@ -15,7 +17,15 @@ use sha2::{Digest, Sha256};
 #[serde(deny_unknown_fields)]
 pub(super) struct OpenEgressSpec {
     pub(super) receiver_witness_sha256: String,
+    #[serde(default, deserialize_with = "optional_profile")]
+    pub(super) seal_profile: Option<SealProfile>,
     topology: OpenTopology,
+}
+
+fn optional_profile<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> std::result::Result<Option<SealProfile>, D::Error> {
+    SealProfile::deserialize(value).map(Some)
 }
 
 impl PublicEgressSpec {
@@ -85,7 +95,7 @@ impl OpenEgressSpec {
             .map(|raw| parse_ipv4_endpoint(raw).ok_or(Failure::Check("open_network_target")));
         let [tcp, dns] = targets;
         check(
-            verify_open_receipt(
+            verify_profiled_open_receipt(
                 bytes,
                 ReceiptPins {
                     qualification: hash(&plan.qualification_sha256)?,
@@ -98,6 +108,7 @@ impl OpenEgressSpec {
                 None,
                 &self.topology,
                 hash(&self.receiver_witness_sha256)?,
+                self.seal_profile,
             ),
             "open_network_receipt",
         )
@@ -289,6 +300,18 @@ fn driver_binds_open_receipt_to_catalog_policy_and_broadcast_controls() {
     }});
     assert_eq!(
         static_qualification_digest(&catalog, &plan),
+        Ok(plan.qualification_sha256.as_str())
+    );
+    let mut minimal_plan = raw;
+    minimal_plan["public_egress"]["open"]["seal_profile"] = json!("open-minimal");
+    let minimal_plan =
+        StaticPlan::parse_bytes(&serde_json::to_vec(&minimal_plan).unwrap()).unwrap();
+    assert!(static_qualification_digest(&catalog, &minimal_plan).is_err());
+    catalog["capability"]["selected_static_qualification"]["egress_modes"]["open"]["public_egress"]
+        ["seal_profile"] = json!("open-minimal");
+    assert!(static_qualification_digest(&catalog, &plan).is_err());
+    assert_eq!(
+        static_qualification_digest(&catalog, &minimal_plan),
         Ok(plan.qualification_sha256.as_str())
     );
     catalog["capability"]["selected_static_qualification"]["egress_modes"]["open"] = Value::Null;

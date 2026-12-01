@@ -19,7 +19,7 @@ use crate::vm::{
     public_egress::{
         EgressMode, MAX_POLICY_BYTES, PublicEgressPolicy, RouteObservation,
         public_only_qualification,
-        qualification::{OpenTopology, ReceiptPins},
+        qualification::{OpenTopology, ReceiptPins, SealProfile},
     },
     qualification_record::{
         DockerDependencies, DockerFresh, DockerRecipe, DockerSelection, Hash, HostDependency,
@@ -48,6 +48,7 @@ pub(crate) struct PreparedStaticDossier {
     enrollment: PathPin,
     _seal: File,
     selection: DockerSelection,
+    seal_profile: Option<SealProfile>,
 }
 
 impl PreparedStaticDossier {
@@ -55,7 +56,7 @@ impl PreparedStaticDossier {
         path: &LocalPath,
         expected: &crate::config::ExpectedVmStore,
         enrollment: &LocalPath,
-        selection: DockerSelection,
+        (selection, seal_profile): (DockerSelection, Option<SealProfile>),
     ) -> Result<Self, NativeRefusal> {
         let custody = NativeRefusal::PathCustodyUnverified;
         let user = current_user().map_err(|_| NativeRefusal::IdentityUnverified)?;
@@ -85,6 +86,7 @@ impl PreparedStaticDossier {
             enrollment,
             _seal: seal,
             selection,
+            seal_profile,
         };
         held.verify()?;
         Ok(held)
@@ -109,6 +111,9 @@ impl PreparedStaticDossier {
             .map_err(|_| REFUSAL)?;
         let bytes = read_bounded(&enrollment_file, MAX_ENROLLMENT_BYTES).map_err(|_| REFUSAL)?;
         let enrollment = enrollment::Enrollment::parse(&bytes)?;
+        if enrollment.seal_profile != self.seal_profile {
+            return Err(NativeRefusal::NetworkFenceUnverified);
+        }
         let witness = enrollment
             .network_witness
             .as_ref()
@@ -198,9 +203,14 @@ impl PreparedStaticDossier {
         fresh: &DockerFresh<'_>,
     ) -> Result<(VerifiedDockerEvidence, Vec<File>), NativeRefusal> {
         self.verify()?;
-        self.root
+        let (evidence, rows) = self
+            .root
             .read_selected_docker(&self.selection, fresh)
-            .map_err(|_| REFUSAL)
+            .map_err(|_| REFUSAL)?;
+        if evidence.open_network().and_then(|row| row.seal_profile) != self.seal_profile {
+            return Err(NativeRefusal::NetworkFenceUnverified);
+        }
+        Ok((evidence, rows))
     }
 }
 
@@ -234,7 +244,7 @@ impl StaticDossier {
     }
 
     pub(crate) fn network_catalog(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut catalog = serde_json::json!({
             "manifest": crate::vm::public_egress::EGRESS_MANIFEST,
             "mode": self.mode(),
             "production_eligible": self.admits(self.mode()).is_ok(),
@@ -244,7 +254,15 @@ impl StaticDossier {
             "policy_sha256": hex::encode(self.dependencies.policy),
             "network_qualified": self.watch.require_current().is_ok(),
             "receiver_witness_sha256": self.evidence.open_network().map(|row| hex::encode(row.witness)),
-        })
+        });
+        if let Some(profile) = self
+            .evidence
+            .open_network()
+            .and_then(|row| row.seal_profile)
+        {
+            catalog["seal_profile"] = serde_json::json!(profile);
+        }
+        catalog
     }
 
     pub(crate) fn require_current(&self) -> Result<(), NativeRefusal> {
@@ -822,6 +840,7 @@ pub(super) fn held_bytes(pin: &PathPin, max: u64) -> Result<Vec<u8>, NativeRefus
 /// A fixture, topology or trust profile is an input even after the trial
 /// releases its child. Their raw content stays under these holds.
 pub(super) struct DockerInputEnrollment<'a> {
+    pub(super) seal_profile: Option<SealProfile>,
     pub(super) release: &'a ReleaseEnrollment,
     pub(super) runtime_profile: EnrolledFile<'a>,
     pub(super) policy: &'a LocalPath,
@@ -836,6 +855,7 @@ pub(super) struct DockerInputEnrollment<'a> {
 }
 
 pub(super) struct HeldDockerInputs<'a> {
+    seal_profile: Option<SealProfile>,
     release: [PathPin; 2],
     scope: &'a test::Scope,
     token: &'a VmToken,
@@ -932,6 +952,7 @@ impl<'a> HeldDockerInputs<'a> {
             return Err(NativeRefusal::GuestEndpointUnverified);
         }
         Ok(Self {
+            seal_profile: enrollment.seal_profile,
             release,
             scope,
             token,
@@ -1009,11 +1030,26 @@ impl<'a> HeldDockerInputs<'a> {
         recheck_file(&self.receiver_inventory)?;
         let bytes = held_bytes(&self.receiver_inventory, MAX_INVENTORY_BYTES)?;
         let inputs = [measured(image)?, measured(network)?, measured(probe)?];
-        match self.network_profile()?.1 {
-            Some(open) => {
+        let (public, open) = self.network_profile()?;
+        match (self.seal_profile, open) {
+            (Some(SealProfile::OpenMinimal), Some(open)) => {
+                let topology = held_bytes(&self.topology, MAX_METADATA)?;
+                let addresses =
+                    route_watch::enrolled_host_addresses(&topology, &self.parsed_policy)?;
+                ReceiverEnrollment::open_minimal_manifest(
+                    &bytes,
+                    inputs,
+                    &self.parsed_policy,
+                    &open,
+                    public.sockets(),
+                    &addresses,
+                )
+            }
+            (None, Some(open)) => {
                 ReceiverEnrollment::open_manifest(&bytes, inputs, &self.parsed_policy, &open)
             }
-            None => ReceiverEnrollment::from_manifest(&bytes, inputs),
+            (None, None) => ReceiverEnrollment::from_manifest(&bytes, inputs),
+            (Some(_), None) => Err(NativeRefusal::NetworkFenceUnverified),
         }
     }
 

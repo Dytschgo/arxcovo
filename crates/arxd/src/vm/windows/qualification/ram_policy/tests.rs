@@ -85,6 +85,20 @@ fn reviewed_docker(enrollment: &Value, now: u64) -> Result<RamPolicy, NativeRefu
 }
 
 #[test]
+fn open_minimal_enrollment_requires_mailbox_and_receiver_inventory() {
+    let mut input = docker_enrollment();
+    input["seal_profile"] = json!("open-minimal");
+    assert!(matches!(
+        reviewed_docker(&input, NOW),
+        Err(NativeRefusal::NetworkFenceUnverified)
+    ));
+    input["receiver_mailbox"] = json!(r"D:\fixture\mailbox");
+    assert!(reviewed_docker(&input, NOW).is_ok());
+    input.as_object_mut().unwrap().remove("receiver_inventory");
+    assert!(reviewed_docker(&input, NOW).is_err());
+}
+
+#[test]
 fn both_qualifiers_select_the_reviewed_16_gib_floor_with_commit_still_required() {
     let refusal = Err(NativeRefusal::ReservesUnverified);
     for (mut input, collect) in [
