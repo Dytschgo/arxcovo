@@ -15,6 +15,7 @@ on:
           - all
           - vm-policy
           - public-egress
+          - vm-paths
 permissions:
   contents: read
 concurrency:

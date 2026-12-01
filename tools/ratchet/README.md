@@ -75,7 +75,13 @@ red time.
   fencing, the per-flow matcher, route and uplink checks, per-VM mode
   binding, binary qualification, admission, and the Windows and shared
   policy and executable custody), judged by `cargo test -p arxd --test
-  vm_public_egress --test vm_public_egress_policy`. Its `inactive_items`
+  vm_public_egress --test vm_public_egress_policy`. The third is `vm-paths`:
+  `crates/arxd/src/vm/paths.rs` (the VM path fence and artifact custody:
+  drive-local path spelling, reserved device names, root containment and
+  overlap, artifact role binding and writability, and size-and-SHA-256
+  pins), judged by `cargo test -p arxd --test vm_paths --test vm_runtime`.
+  It compiles the same on every platform, so it has no exclusions. The
+  `public-egress` scope's `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
   items compiled for another platform than the x86_64 Windows sweep
   (`cfg(unix)`, `cfg(not(windows))` or non-x86_64 Windows). Those mutants
@@ -142,7 +148,8 @@ red time.
   reviewed baseline. The scheduled `Mutants` workflow (`.github/workflows/mutants.yml`, weekly and
   `workflow_dispatch` with an optional `scope` input, not required) runs the
   same command for every scope, in the shard count `SCOPES` gives it (six for
-  `vm-policy`, twelve for `public-egress`), on `windows-latest`, and uploads
+  `vm-policy` and `vm-paths`, twelve for `public-egress`), on
+  `windows-latest`, and uploads
   one `mutation-summary-<scope>` per scope. `collect_mutants.py matrix`
   turns `SCOPES` into the workflow's shard and summary matrices.
 - **Flakes.** `collect_flakes.py` reads a nightly `flake-sweep.json`
