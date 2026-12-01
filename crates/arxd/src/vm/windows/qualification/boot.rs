@@ -42,9 +42,11 @@ pub(super) fn marker() -> Result<[u8; 32], NativeRefusal> {
     {
         return Err(reason);
     }
-    Ok(digest(
-        &[b"arx-windows-boot-v1".as_slice(), &boot.to_le_bytes()].concat(),
-    ))
+    Ok(marker_from_id(boot))
+}
+
+pub(super) fn marker_from_id(boot: u32) -> [u8; 32] {
+    digest(&[b"arx-windows-boot-v1".as_slice(), &boot.to_le_bytes()].concat())
 }
 
 pub(super) fn uptime() -> u64 {

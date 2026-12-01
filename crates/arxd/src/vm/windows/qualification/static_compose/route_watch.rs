@@ -294,7 +294,10 @@ fn ipv4(addr: SOCKADDR_INET) -> Result<Ipv4Addr, NativeRefusal> {
         .into())
 }
 
-fn best_route(source: Ipv4Addr, target: Ipv4Addr) -> Result<RouteObservation, NativeRefusal> {
+pub(in crate::vm::windows::qualification) fn best_route(
+    source: Ipv4Addr,
+    target: Ipv4Addr,
+) -> Result<RouteObservation, NativeRefusal> {
     let mut route = MIB_IPFORWARDROW::default();
     let mut luid = NET_LUID_LH::default();
     // Both outputs point to initialized storage. Match the address byte

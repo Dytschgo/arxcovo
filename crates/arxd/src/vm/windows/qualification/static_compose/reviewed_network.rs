@@ -25,6 +25,34 @@ struct OpenProfile {
     public_tcp_target: SocketAddrV4,
     public_dns_target: SocketAddrV4,
     topology: OpenTopology,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    fixture: Option<arx_guest::fixture_probe::Plan>,
+}
+
+pub(super) fn fixture_plan(bytes: &[u8]) -> Result<arx_guest::fixture_probe::Plan, NativeRefusal> {
+    let plan = serde_json::from_slice::<OpenProfile>(bytes)
+        .map_err(|_| NETWORK)?
+        .fixture
+        .filter(arx_guest::fixture_probe::Plan::valid)
+        .ok_or(NETWORK)?;
+    // The fixture responder compares each request's probe with the raw
+    // profile row, so every reviewed row must already be canonical.
+    let raw: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| NETWORK)?;
+    let rows = raw
+        .get("fixture")
+        .and_then(|fixture| fixture.get("rows"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or(NETWORK)?;
+    if rows.len() != plan.rows.len()
+        || rows.iter().zip(&plan.rows).any(|(raw, row)| {
+            serde_json::to_value(row.probe)
+                .ok()
+                .is_none_or(|canonical| raw.get("probe") != Some(&canonical))
+        })
+    {
+        return Err(NETWORK);
+    }
+    Ok(plan)
 }
 
 pub(super) fn profile(
@@ -253,6 +281,35 @@ pub(super) fn verify(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fixture_rows_must_be_canonical_for_the_responder() {
+        let topology =
+            crate::vm::windows::qualification::docker_trial::witness::open_fixture_topology();
+        let profile = |probe: serde_json::Value| {
+            serde_json::to_vec(&json!({
+                "public_tcp_target": "8.8.8.8:443",
+                "public_dns_target": "9.9.9.9:53",
+                "topology": topology,
+                "fixture": {
+                    "route_plan_sha256": vec![9u8; 32],
+                    "route_attempt": "0123456789abcdef",
+                    "rows": [{"index": 0, "row_sha256": vec![8u8; 32], "probe": probe}],
+                },
+            }))
+            .unwrap()
+        };
+        let canonical = json!({"verb": "Ipv6", "transport": "Udp", "target": "[fe80::1]:53"});
+        let plan = fixture_plan(&profile(canonical)).unwrap();
+        assert_eq!(plan.rows.len(), 1);
+        for refused in [
+            json!({"verb": "Ipv6", "transport": "Udp", "target": "[FE80::1]:53"}),
+            json!({"verb": "Ipv6", "transport": "Udp", "target": "[fe80:0::1]:53"}),
+            json!({"verb": "Shell", "command": "id"}),
+        ] {
+            assert!(fixture_plan(&profile(refused)).is_err());
+        }
+    }
 
     #[test]
     fn witness_requires_exact_seals_pins_controls_and_denials() {

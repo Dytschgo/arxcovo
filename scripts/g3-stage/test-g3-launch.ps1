@@ -546,6 +546,55 @@ $recover.route.apply = $abort.nonce
 $result = Complete-Fixture (Start-Fixture $recover)
 Check ($result.Code -eq 1 -and $result.Err.Contains('ERR_G3_ROUTE_ALREADY_RESTORED')) 'consumed evidence cannot act on a later route'
 
+# Open-minimal RouteApply needs the qualifier's exact lease-ready record. A
+# drift index precedes regular indices in the signed order.
+Check ((Read-G3FixtureLeaseReady $mailbox $requestHash $timingHash $planHash) -ceq '') 'full-profile request needs no lease-ready record'
+$omMailbox = "$routeFx\om-mailbox"
+$null = New-Item -ItemType Directory -Path $omMailbox
+$omRequest = JsonBytes ([ordered]@{
+    run = 'fixture'; profile = 'open-minimal'
+    targets = @([ordered]@{ case = 'RouteDrift' }, [ordered]@{ case = 'Public' }, [ordered]@{ case = 'RouteDrift' }, [ordered]@{ case = 'Private' })
+    issued_ms = 100L; cutoff_ms = 5000000L
+})
+$omRequestHash = Hex $omRequest
+$omTiming = StartedBytes $origin 100 5000000 $omRequestHash
+$omTimingHash = Hex $omTiming
+[IO.File]::WriteAllBytes("$omMailbox\request.json",$omRequest)
+[IO.File]::WriteAllBytes("$omMailbox\started.json",$omTiming)
+$omSchedule = Hex ([Text.Encoding]::UTF8.GetBytes("[`"arx-open-minimal-schedule-v1`",`"$omRequestHash`",`"$omTimingHash`",[1,3],[0,2]]"))
+$omReady = [Text.Encoding]::UTF8.GetBytes("{`"request`":`"$omRequestHash`",`"started`":`"$omTimingHash`",`"schedule`":`"$omSchedule`",`"window`":[100,5000000],`"route_plan`":`"$planHash`"}")
+Refuses { Read-G3FixtureLeaseReady $omMailbox $omRequestHash $omTimingHash $planHash } 'ERR_G3_ROUTE_LEASE_READY' 'open-minimal lease cannot start before the qualifier publishes readiness'
+[IO.File]::WriteAllBytes("$omMailbox\lease-ready.json",$omReady)
+Check ((Read-G3FixtureLeaseReady $omMailbox $omRequestHash $omTimingHash $planHash) -ceq (Hex $omReady)) 'drift-first signed indices produce the regular-first lease-ready record'
+Refuses { Read-G3FixtureLeaseReady $omMailbox $omRequestHash $omTimingHash ('0' * 64) } 'ERR_G3_ROUTE_LEASE_READY' 'lease-ready record for another route plan refuses'
+$tampered = [byte[]]$omReady.Clone()
+$tampered[$tampered.Length - 3] = [byte][char]'f'
+if ($tampered[$tampered.Length - 3] -eq $omReady[$omReady.Length - 3]) { $tampered[$tampered.Length - 3] = [byte][char]'e' }
+[IO.File]::WriteAllBytes("$omMailbox\lease-ready.json",$tampered)
+Refuses { Read-G3FixtureLeaseReady $omMailbox $omRequestHash $omTimingHash $planHash } 'ERR_G3_ROUTE_LEASE_READY' 'altered lease-ready bytes refuse'
+[IO.File]::WriteAllBytes("$omMailbox\lease-ready.json",$omReady)
+$omPins = RoutePins 'RouteApply'
+$omPins.route.mailbox = $omMailbox
+$omPins.route.requestHash = $omRequestHash
+$omPins.route.startedHash = $omTimingHash
+$result = Complete-Fixture (Start-Fixture $omPins)
+Check ($result.Code -eq 1 -and $result.Err.Contains('ERR_G3_ROUTE_LEASE_READY') -and -not [IO.File]::Exists($omPins.route.added)) 'open-minimal child without a pinned readiness record creates no route'
+$omPins = RoutePins 'RouteApply'
+$omPins.route.mailbox = $omMailbox
+$omPins.route.requestHash = $omRequestHash
+$omPins.route.startedHash = $omTimingHash
+$omPins.route.readyHash = Hex $omReady
+$result = Complete-Fixture (Start-Fixture $omPins)
+Check ($result.Code -eq 0 -and [IO.File]::Exists($omPins.route.added) -and
+    [IO.File]::ReadAllText("$evidenceDir\$(Hex $omReady).lease") -ceq $omPins.nonce) 'open-minimal child claims the readiness record before its lease'
+$second = RoutePins 'RouteApply'
+$second.route.mailbox = $omMailbox
+$second.route.requestHash = $omRequestHash
+$second.route.startedHash = $omTimingHash
+$second.route.readyHash = Hex $omReady
+$result = Complete-Fixture (Start-Fixture $second)
+Check ($result.Code -eq 1 -and -not [IO.File]::Exists($second.route.added)) 'a lease-ready record admits one route lease'
+
 # Delay the mocked provider's readback with the real clock and use a short
 # fixture lease to exercise both sides of the publication deadline.
 $Pins = RoutePins 'RouteApply' 'late'

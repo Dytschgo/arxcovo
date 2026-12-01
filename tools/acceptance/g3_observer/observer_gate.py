@@ -2,6 +2,7 @@
 """SSH forced command limited to a run's private mailbox and clock samples."""
 
 import argparse
+import json
 import os
 import re
 import secrets
@@ -19,6 +20,29 @@ PUT = {"request": ("request.json", 256 * 1024), "started": ("started.json", 4096
 GET = {"armed": ("armed.sig", 64, 64), "capture": ("capture.bin", 65, 64 + 64 * 1024)}
 RUN_ID = re.compile(r"[0-9a-f]{32}")
 MAX_RUNS = 256
+
+
+def fixture_entry(run, action, kind):
+    match = re.fullmatch(r"(step|attempt|row)-([0-9]{3})", kind)
+    if kind not in {"lease", "refusals"} and match is None:
+        return None
+    request = json.loads(read_bounded(run / "request.json", 256 * 1024, "request.json"))
+    need(request.get("profile") == "open-minimal", "live fixture profile required")
+    need(read_bounded(run / "started.json", 4096, "started.json"), "run has not started")
+    if match:
+        family, row = match.groups()
+        limit = len(request["targets"])
+        need(1 <= limit <= 128 and int(row) < limit * (2 if family == "step" else 1), "fixture index")
+        if action == "get" and family in {"step", "row"}:
+            extension = "bin" if family == "step" else "json"
+            return (f"{kind}.{extension}", 65 if family == "step" else 2, 4096)
+        if action == "put" and family == "attempt":
+            return (f"{kind}.json", 2, 4096)
+    if action == "put" and kind == "lease":
+        return ("lease-ready.json", 2, 4096)
+    if action == "put" and kind == "refusals":
+        return ("refusals.json", 2, 64 * 1024)
+    raise Refused("fixture command not allowed")
 
 
 def exchange(root, words):
@@ -44,6 +68,13 @@ def exchange(root, words):
     directory(runs)
     run = runs / run_id
     directory(run)
+    fixture = fixture_entry(run, action, kind)
+    if fixture and action == "put":
+        name, minimum, limit = fixture
+        data = sys.stdin.buffer.read(limit + 1)
+        need(minimum <= len(data) <= limit, "invalid fixture record length")
+        publish_noreplace(run / name, data)
+        return 0
     if action == "put" and kind in PUT:
         name, limit = PUT[kind]
         if kind == "started":
@@ -56,8 +87,8 @@ def exchange(root, words):
         need(0 < len(data) <= limit, f"{name}: invalid size")
         publish_noreplace(run / name, data)
         return 0
-    if action == "get" and kind in GET:
-        name, minimum, limit = GET[kind]
+    if action == "get" and (kind in GET or fixture):
+        name, minimum, limit = fixture or GET[kind]
         directory(run / "out")
         try:
             data = read_bounded(run / "out" / name, limit, name)
@@ -84,6 +115,8 @@ def main():
         sys.stderr.write(f"observer_gate: refused: {error}\n")
     except OSError as error:
         sys.stderr.write(f"observer_gate: refused: {type(error).__name__}\n")
+    except (ValueError, KeyError, TypeError):
+        sys.stderr.write("observer_gate: refused: invalid request\n")
     return 2
 
 

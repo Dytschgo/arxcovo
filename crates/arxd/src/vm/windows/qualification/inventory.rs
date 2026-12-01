@@ -240,6 +240,14 @@ fn check_binding_with(
 }
 
 pub(super) fn protected_directory(dir: &File, owner: PSID) -> bool {
+    protected_object(dir, Some(owner))
+}
+
+pub(super) fn protected_system_object(file: &File) -> bool {
+    protected_object(file, None)
+}
+
+fn protected_object(dir: &File, owner: Option<PSID>) -> bool {
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     let (mut actual_owner, mut dacl, mut descriptor) = (null_mut(), null_mut(), null_mut());
     // The descriptor backs the returned SID and DACL until LocalFree.
@@ -266,7 +274,7 @@ pub(super) fn protected_directory(dir: &File, owner: PSID) -> bool {
 
 /// All non-null pointers are backed by a live Windows security descriptor
 /// or by the enrolled account SID.
-unsafe fn protected_descriptor(actual_owner: PSID, dacl: *const ACL, owner: PSID) -> bool {
+unsafe fn protected_descriptor(actual_owner: PSID, dacl: *const ACL, owner: Option<PSID>) -> bool {
     // Untrusted principals cannot change the DACL, delete children or add
     // entries. The verified CurrentUser token and its child have no enabled
     // administrators group. Same-account tampering is outside this boundary.
@@ -277,7 +285,8 @@ unsafe fn protected_descriptor(actual_owner: PSID, dacl: *const ACL, owner: PSID
     unsafe {
         !dacl.is_null()
             && !actual_owner.is_null()
-            && (EqualSid(actual_owner, owner) != 0 || trusted_writer(actual_owner))
+            && (owner.is_some_and(|owner| EqualSid(actual_owner, owner) != 0)
+                || trusted_writer(actual_owner))
             && (*dacl).AceCount <= 64
             && (0..u32::from((*dacl).AceCount)).all(|index| {
                 let mut ace = null_mut();
@@ -748,9 +757,9 @@ pub(super) mod tests {
         let foreign = canonical_sid("S-1-5-21-1-2-3-1002").unwrap();
         let system = canonical_sid("S-1-5-18").unwrap();
         let acl = Descriptor::from_sddl(READ_ONLY);
-        assert!(unsafe { protected_descriptor(owner.0, acl.dacl(), owner.0) });
-        assert!(unsafe { protected_descriptor(system.0, acl.dacl(), owner.0) });
-        assert!(!unsafe { protected_descriptor(foreign.0, acl.dacl(), owner.0) });
+        assert!(unsafe { protected_descriptor(owner.0, acl.dacl(), Some(owner.0)) });
+        assert!(unsafe { protected_descriptor(system.0, acl.dacl(), Some(owner.0)) });
+        assert!(!unsafe { protected_descriptor(foreign.0, acl.dacl(), Some(owner.0)) });
     }
 
     #[test]
@@ -759,7 +768,7 @@ pub(super) mod tests {
         let acl = Descriptor::from_sddl(
             "D:P(OD;;GW;a5140930-5512-42d8-aa70-7d472a726228;;WD)(A;;GRGX;;;WD)",
         );
-        assert!(!unsafe { protected_descriptor(owner.0, acl.dacl(), owner.0) });
+        assert!(!unsafe { protected_descriptor(owner.0, acl.dacl(), Some(owner.0)) });
     }
 
     #[test]
@@ -774,7 +783,7 @@ pub(super) mod tests {
         ] {
             let acl = Descriptor::from_sddl(&sddl);
             assert!(
-                !unsafe { protected_descriptor(owner.0, acl.dacl(), owner.0) },
+                !unsafe { protected_descriptor(owner.0, acl.dacl(), Some(owner.0)) },
                 "{sddl}"
             );
         }

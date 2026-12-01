@@ -21,6 +21,9 @@ use trial::witness::{
     RouteChange, RouteSample, Target, Transport,
 };
 
+#[path = "docker_collector_mailbox_tests.rs"]
+mod mailbox;
+use mailbox::{mailbox_request, publish_mailbox_frame};
 #[path = "observer_minimal_roundtrip.rs"]
 mod observer_minimal_roundtrip;
 #[path = "observer_roundtrip.rs"]
@@ -104,6 +107,7 @@ enum Fault {
     WrongOriginName,
     WrongOriginGeneration,
     ReplayedBoot,
+    PausedFixturePrerequisite,
     Sink,
 }
 
@@ -118,6 +122,7 @@ struct Trace {
     socket: Option<std::net::TcpListener>,
     drained: Vec<trial::Phase>,
     disposed: bool,
+    live_fixture: bool,
 }
 
 struct Host<'a> {
@@ -384,6 +389,18 @@ impl<'a> trial::Host for Host<'a> {
                 cfg,
                 [format!("name={},string={}", wire::FW_CFG, wire::ENDPOINT)]
             ),
+            // Only the open-minimal fixture boot carries the fixture-only
+            // mode, pinned to the enrolled network profile digest.
+            trial::Phase::PublicFixture if self.fault == Fault::PausedFixturePrerequisite => {
+                assert_eq!(
+                    cfg,
+                    [format!(
+                        "name=opt/arxcovo/open-minimal-fixture,string={}:{}",
+                        arx_guest::fixture_probe::BOOT_MODE,
+                        "5c".repeat(32)
+                    )]
+                );
+            }
             _ => assert!(cfg.is_empty()),
         }
         if self.fault == Fault::UnknownCreate && ticket.phase == trial::Phase::Install {
@@ -481,8 +498,12 @@ impl<'a> trial::Host for Host<'a> {
             empty_job: true,
             workers_joined: true,
             writers_excluded: true,
+            // A paused fixture without the shutdown-only resume cannot
+            // complete its powerdown, so the checked release is dirty.
             clean_guest_shutdown: self.trace.borrow().continued.contains(&ticket.phase)
-                && (self.fault != Fault::Dirty || ticket.phase != trial::Phase::Install),
+                && (self.fault != Fault::Dirty || ticket.phase != trial::Phase::Install)
+                && (self.fault != Fault::PausedFixturePrerequisite
+                    || ticket.phase != trial::Phase::PublicFixture),
         })
     }
 
@@ -509,6 +530,16 @@ impl<'a> trial::Host for Host<'a> {
 
     fn fixture_current(&mut self, _: trial::PeerId, _: u64) -> Result<(), NativeRefusal> {
         Ok(())
+    }
+
+    fn fixture_plan(&self) -> Option<(Hash, &arx_guest::fixture_probe::Plan)> {
+        static PLAN: std::sync::LazyLock<arx_guest::fixture_probe::Plan> =
+            std::sync::LazyLock::new(|| arx_guest::fixture_probe::Plan {
+                route_plan_sha256: [91; 32],
+                route_attempt: "0123456789abcdef".to_owned(),
+                rows: Vec::new(),
+            });
+        (self.fault == Fault::PausedFixturePrerequisite).then(|| ([92; 32], &*PLAN))
     }
 
     fn verify_host_port(&self, port: u16, nonce: Id) -> Result<(), NativeRefusal> {
@@ -669,6 +700,18 @@ impl trial::Capture for Capture<'_> {
             _ => request.fixture_sign(b"armed", &[], self.fault == Fault::ForeignArm),
         };
         Ok(signature)
+    }
+
+    fn start_live_fixture(
+        &mut self,
+        _: &CaptureRequest<'_>,
+        _: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        let mut trace = self.trace.borrow_mut();
+        assert_eq!(trace.continued.last(), Some(&trial::Phase::PublicFixture));
+        trace.live_fixture = true;
+        // A failed prerequisite leaves the fixture paused for the drain.
+        Err(NativeRefusal::NetworkFenceUnverified)
     }
 
     fn fixture(
@@ -1302,6 +1345,7 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             | Fault::WrongStockData
             | Fault::WrongStockDataIdentity
             | Fault::WrongStockFirmware
+            | Fault::PausedFixturePrerequisite
     ) || pre_cont_refusal
         || inventory_refusal;
     let retained = unresolved
@@ -1406,6 +1450,19 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
     assert_eq!(result, Ok(trial::Outcome::Incomplete), "{fault:?}");
     let incomplete = value(&output, "incomplete.json");
     assert_eq!(incomplete["charge_retained"], retained);
+    assert_eq!(
+        trace.live_fixture,
+        fault == Fault::PausedFixturePrerequisite
+    );
+    if fault == Fault::PausedFixturePrerequisite {
+        assert_eq!(trace.launched, [PublicFixture]);
+        assert_eq!(trace.continued, [PublicFixture]);
+        assert_eq!(
+            value(&output, "network-public-ipv4.json")[0]["result"],
+            serde_json::to_value(StageResult::Failed(records::Diagnostic::TeardownUncertain))
+                .unwrap()
+        );
+    }
     assert_eq!(
         incomplete["late"].as_str(),
         matches!(
@@ -1512,6 +1569,16 @@ fn open_minimal_round_trips_signed_capture_and_refuses_missing_denial_controls()
     ] {
         collect_profile(fault, true, true, Some(SealProfile::OpenMinimal));
     }
+}
+
+#[test]
+fn open_minimal_fixture_failure_keeps_it_paused_for_a_dirty_release_and_retained_charge() {
+    collect_profile(
+        Fault::PausedFixturePrerequisite,
+        true,
+        true,
+        Some(SealProfile::OpenMinimal),
+    );
 }
 
 #[test]
@@ -1787,204 +1854,4 @@ fn docker_collector_requires_the_held_port_and_the_suspended_child_as_listener()
     for fault in [Fault::LostHandoff, Fault::ForeignPrelaunchListener] {
         collect(fault);
     }
-}
-
-fn mailbox_request() -> CaptureRequest<'static> {
-    CaptureRequest {
-        run: [61; 16],
-        boot: [62; 16],
-        generation: 1,
-        nonce: [63; 16],
-        route: fixture_route().into(),
-        topology: [64; 32],
-        policy: [65; 32],
-        origin_port: 43112,
-        mode: None,
-        host_port: None,
-        profile_binding: None,
-        targets: &[],
-        issued_ms: 10,
-        cutoff_ms: 5000,
-    }
-}
-
-fn publish_mailbox_frame(path: &LocalPath, name: &str, bytes: &[u8]) {
-    let staging = path.join("observer.tmp").unwrap();
-    let destination = path.join(name).unwrap();
-    std::fs::write(staging.as_str(), bytes).unwrap();
-    std::fs::rename(staging.as_str(), destination.as_str()).unwrap();
-}
-
-fn arm_mailbox(
-    mailbox: &mut trial::capture_mailbox::Mailbox,
-    path: &LocalPath,
-    request: &CaptureRequest<'_>,
-) -> Hash {
-    use trial::Capture;
-
-    let encoded = serde_json::to_vec(request).unwrap();
-    let signature = request.fixture_sign(b"armed", &[], false);
-    let mut reply = Some(&signature);
-    let armed = mailbox
-        .arm(request, &mut || {
-            if let Some(reply) = reply.take() {
-                let actual = std::fs::read(path.join("request.json").unwrap().as_str()).unwrap();
-                assert_eq!(actual, encoded);
-                publish_mailbox_frame(path, "armed.sig", reply);
-            }
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(armed, signature);
-    digest(&encoded)
-}
-
-#[test]
-fn capture_mailbox_fixture_round_trips_the_started_record_and_signed_frame() {
-    use trial::Capture;
-    use trial::capture_mailbox::Mailbox;
-
-    crate::service::windows::set_current_token_owner().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let (owner, path) = private_dir(dir.path(), "receiver-mailbox");
-    let origin = boot::uptime();
-    let mut mailbox = Mailbox::open(&path, sid(&owner), &[], origin, Shutdown::default()).unwrap();
-    let request = mailbox_request();
-    let challenge = arm_mailbox(&mut mailbox, &path, &request);
-
-    let start = request.issued_ms + 1;
-    let cutoff = request.cutoff_ms;
-    let body = br#"{"fixture":"complete"}"#;
-    let mut frame = request.fixture_sign(b"completed", body, false);
-    frame.extend_from_slice(body);
-    let mut reply = Some(&frame);
-
-    // The synchronous liveness hook can model the observer as soon as the
-    // mailbox publishes started.json, with no scheduling or polling delay.
-    let received = mailbox
-        .fixture(&request, start..cutoff, &mut || {
-            if let Some(reply) = reply.take() {
-                let started = std::fs::read(path.join("started.json").unwrap().as_str()).unwrap();
-                assert_eq!(
-                    serde_json::from_slice::<serde_json::Value>(&started).unwrap(),
-                    serde_json::json!({
-                        "request_sha256": challenge,
-                        "origin_uptime_ms": origin,
-                        "window_start_ms": start,
-                        "cutoff_ms": cutoff
-                    })
-                );
-                publish_mailbox_frame(&path, "capture.bin", reply);
-            }
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(received, frame);
-}
-
-#[test]
-fn capture_mailbox_fixture_refuses_a_foreign_challenge_or_invalid_window() {
-    use trial::Capture;
-    use trial::capture_mailbox::Mailbox;
-
-    crate::service::windows::set_current_token_owner().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let request = mailbox_request();
-    let foreign = CaptureRequest {
-        nonce: [66; 16],
-        ..request
-    };
-    let start = request.issued_ms;
-    let cutoff = request.cutoff_ms;
-    for (name, challenge, window) in [
-        ("foreign", &foreign, start..cutoff),
-        ("before-issue", &request, (start - 1)..cutoff),
-        ("wrong-cutoff", &request, start..(cutoff - 1)),
-    ] {
-        let (owner, path) = private_dir(dir.path(), name);
-        let mut mailbox =
-            Mailbox::open(&path, sid(&owner), &[], boot::uptime(), Shutdown::default()).unwrap();
-        arm_mailbox(&mut mailbox, &path, &request);
-        assert_eq!(
-            mailbox.fixture(challenge, window, &mut || panic!("polled after {name}")),
-            Err(NativeRefusal::NetworkFenceUnverified),
-            "{name}"
-        );
-        assert!(!std::path::Path::new(path.join("started.json").unwrap().as_str()).exists());
-    }
-}
-
-#[test]
-fn docker_receiver_mailbox_exchanges_private_bounded_frames() {
-    use trial::Capture;
-    use trial::capture_mailbox::Mailbox;
-
-    crate::service::windows::set_current_token_owner().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let (owner, path) = private_dir(dir.path(), "receiver-mailbox");
-    let cancel = Shutdown::default();
-    let mut mailbox =
-        Mailbox::open(&path, sid(&owner), &[], boot::uptime(), cancel.clone()).unwrap();
-    assert!(Mailbox::open(&path, sid(&owner), &[&path], boot::uptime(), cancel.clone()).is_err());
-    let request = CaptureRequest {
-        run: [61; 16],
-        boot: [62; 16],
-        generation: 1,
-        nonce: [63; 16],
-        route: fixture_route().into(),
-        topology: [64; 32],
-        policy: [65; 32],
-        origin_port: 43112,
-        mode: None,
-        host_port: None,
-        profile_binding: None,
-        targets: &[],
-        issued_ms: 0,
-        cutoff_ms: 5000,
-    };
-    // A separate observer reads the committed request and publishes the
-    // acknowledgement and capture through atomic, non-replacing renames.
-    let encoded = serde_json::to_vec(&request).unwrap();
-    let acknowledgement = request.fixture_sign(b"armed", &[], false);
-    let observer_path = path.clone();
-    let observer = std::thread::spawn(move || {
-        let file = |name| observer_path.join(name).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline {
-            if std::fs::read(file("request.json").as_str()).is_ok_and(|body| body == encoded) {
-                std::fs::write(file("armed.tmp").as_str(), &acknowledgement).unwrap();
-                std::fs::rename(file("armed.tmp").as_str(), file("armed.sig").as_str()).unwrap();
-                while Instant::now() < deadline {
-                    if std::fs::read(file("started.json").as_str()).is_ok() {
-                        // A valid acknowledgement cannot grant an oversized response.
-                        std::fs::write(
-                            file("capture.tmp").as_str(),
-                            vec![0; 65 + witness::MAX_CAPTURE_BYTES],
-                        )
-                        .unwrap();
-                        std::fs::rename(file("capture.tmp").as_str(), file("capture.bin").as_str())
-                            .unwrap();
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("mailbox did not publish both frames");
-    });
-    let reply = mailbox.arm(&request, &mut || Ok(())).unwrap();
-    assert_eq!(reply, request.fixture_sign(b"armed", &[], false));
-    assert!(
-        mailbox
-            .fixture(&request, 0..request.cutoff_ms, &mut || Ok(()))
-            .is_err()
-    );
-    observer.join().unwrap();
-    assert!(
-        mailbox
-            .fixture(&request, 0..request.cutoff_ms, &mut || Ok(()))
-            .is_err()
-    );
-    assert!(Mailbox::open(&path, sid(&owner), &[], boot::uptime(), cancel).is_err());
 }
