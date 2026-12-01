@@ -1363,8 +1363,6 @@ class MutationTests(unittest.TestCase):
             "disagree with its libtest totals": lib_log(*SECURITY_TESTS, running=3),
             "disagree with its libtest totals ": lib_log(*SECURITY_TESTS, reported=1),
             "disagree with its libtest totals  ": lib_log(SECURITY_TESTS[0], SECURITY_TESTS[0]),
-            "exactly one passing library test run": lib_log(*SECURITY_TESTS) + (
-                b"\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"),
             "exactly one passing library test run ": lib_log(*SECURITY_TESTS).replace(b"0 failed", b"1 failed"),
             "exactly one passing library test run  ": lib_log(*SECURITY_TESTS).replace(b"test result: ok.", b""),
             "the scope's one Test command": lib_log(*SECURITY_TESTS, test_filter="security::"),
@@ -1377,6 +1375,49 @@ class MutationTests(unittest.TestCase):
                 baseline_tests(LIB_SCOPE, log)
         with self.assertRaisesRegex(ValueError, "Only a library-judged scope"):
             baseline_tests(SCOPES["vm-policy"], lib_log(*SECURITY_TESTS))
+
+    def test_library_baseline_requires_one_matching_test_package(self):
+        log = lib_log(*SECURITY_TESTS)
+        package = b"--package=arxd@0.1.0"
+        header = b"*** cargo test --verbose " + package
+        self.assertEqual(baseline_tests(LIB_SCOPE, log.replace(header, b"*** cargo test --verbose --package=arxd")),
+                         sorted(SECURITY_TESTS))
+        for args in (b"--package=other@0.1.0 ", b"", package + b" --package=arxd ", b"--package=arxd@ "):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "one Test command"):
+                baseline_tests(LIB_SCOPE, log.replace(header + b" ", b"*** cargo test --verbose " + args))
+
+    def test_library_baseline_decodes_escaped_cargo_path(self):
+        log = lib_log(*SECURITY_TESTS).replace(
+            b"*** cargo test", rb"*** C:\\Program\ Files\\Bob\'s\ Tools\\bin\\cargo.exe test")
+        self.assertEqual(baseline_tests(LIB_SCOPE, log), sorted(SECURITY_TESTS))
+
+    def test_library_baseline_counts_only_an_ordered_successful_test_phase(self):
+        log = lib_log(*SECURITY_TESTS)
+        exit_marker = b"*** result: Success"
+        test_header = b"*** cargo test --verbose"
+        build, _, test = log.partition(test_header)
+        setup, _, run_and_exit = test.partition(b"\nrunning ")
+        run, _, _ = (b"\nrunning " + run_and_exit).partition(exit_marker)
+        cases_only, _, totals = run.partition(b"test result:")
+        result = b"test result:" + totals
+        failed = b"test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        prefix = build + test_header + setup
+        cases = {
+            "run in Build": build.replace(exit_marker, run + exit_marker) + test_header + setup + exit_marker,
+            "run after exit": prefix + b"\n" + exit_marker + run,
+            "result before cases": prefix + b"\n" + result + cases_only + exit_marker,
+            "extra failure before run": prefix + b"\n" + failed + run + exit_marker,
+            "extra failure after pass": prefix + run + failed + exit_marker,
+            "two runs": prefix + run + run + exit_marker,
+            "extra passing result": prefix + run + result + exit_marker,
+            "missing exit": prefix + run,
+            "failed exit": prefix + run + b"*** result: Failure(101)",
+        }
+        for case, bad_log in cases.items():
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                baseline_tests(LIB_SCOPE, bad_log)
+        # A genuine Test phase still counts with unrelated output on either side.
+        self.assertEqual(baseline_tests(LIB_SCOPE, run + log + b"\n" + run), sorted(SECURITY_TESTS))
 
     @patch.dict(SCOPES, {"lib-scope": LIB_SCOPE})
     def test_summary_refuses_a_library_sweep_whose_baseline_ran_nothing(self):
@@ -1458,9 +1499,16 @@ class MutationTests(unittest.TestCase):
 
     def test_workflow_hands_library_scopes_their_baseline_logs(self):
         workflow = (ROOT / ".github/workflows/mutants.yml").read_text(encoding="utf-8")
-        self.assertIn("${{ runner.temp }}/mutants/mutants.out/log/baseline.log", workflow)
+        upload = workflow.partition("      - name: Upload library baseline log\n")[2].partition("\n\n")[0]
+        self.assertIn("if: ${{ always() && steps.judge.outputs.kind == 'lib' }}", upload)
+        self.assertIn("path: ${{ runner.temp }}/mutants/mutants.out/log/baseline.log", upload)
+        self.assertEqual(workflow.count("${{ runner.temp }}/mutants/mutants.out/log/baseline.log"), 1)
+        download = workflow.partition("      - name: Download library baseline logs\n")[2].partition("      - name:")[0]
+        self.assertIn("if: ${{ steps.judge.outputs.kind == 'lib' }}", download)
+        self.assertIn("pattern: mutants-baseline-${{ matrix.scope }}-shard-*", download)
         self.assertIn('collect_mutants.py judge --scope "$SCOPE"', workflow)
-        self.assertIn('args+=(--baseline-log "$dir/mutants.out/log/baseline.log")', workflow)
+        self.assertIn('args+=(--baseline-log "$SHARDS/baselines/mutants-baseline-$SCOPE-shard-$k/baseline.log")',
+                      workflow)
         with patch.dict(SCOPES, {"lib-scope": LIB_SCOPE}):
             for scope, kind in (("vm-policy", "tests"), ("public-egress", "tests"), ("lib-scope", "lib")):
                 output = io.StringIO()

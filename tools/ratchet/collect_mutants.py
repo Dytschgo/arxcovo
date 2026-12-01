@@ -92,6 +92,7 @@ SHA = re.compile(r"[0-9a-f]{40}")
 SHARD = re.compile(r"(0|[1-9][0-9]?)/([1-9][0-9]?)")
 TARGET = re.compile(r"[0-9a-z_]+-[0-9a-z_]+-[0-9a-z_]+(-[0-9a-z_]+)?")
 PACKAGE_ARG = re.compile(r"--package=([0-9A-Za-z_-]+)(@[0-9A-Za-z.+-]+)?")
+CARGO_EXECUTABLE = re.compile(r"(?:.*[\\/])?cargo(?:\.exe)?", re.DOTALL)
 # A library test filter names one module path and ends in `::`, so it selects
 # that module's tests (e.g. `security::tests::`) and not a sibling's.
 LIB_TESTS = re.compile(r"[a-z_][a-z0-9_]*(::[a-z_][a-z0-9_]*)*::")
@@ -99,9 +100,10 @@ MUTANT_LIST = "scope-mutants.json"
 # cargo-mutants 27.1.0 writes the unmutated baseline's cargo output here.
 BASELINE_LOG = Path("mutants.out") / "log" / "baseline.log"
 MAX_LOG_BYTES = 32 * 1024 * 1024
-# Each phase's header: `*** cargo test ...`, or the full cargo path when Cargo
-# set $CARGO (a path with spaces is quoted and so refused).
-CARGO_HEADER = re.compile(r"\*\*\* (?:\S*[\\/])?cargo(?:\.exe)? (test(?: \S+)*)")
+# cargo-mutants 27.1.0's process.rs quote_argv uses spaces between arguments
+# and backslash escapes inside them, including for Windows path separators.
+LOG_ARG = re.compile(r"""(?:\\[tnr \\'"]|[^ \\'"\t\r\n])+""")
+LOG_CONTROL_ESCAPES = {"t": "\t", "n": "\n", "r": "\r"}
 LIBTEST_RUNNING = re.compile(r"running ([0-9]+) tests?")
 LIBTEST_CASE = re.compile(r"test (\S+) \.\.\. (ok|ignored(?:, .*)?)")
 LIBTEST_RESULT = re.compile(r"test result: ok\. ([0-9]+) passed; 0 failed; ([0-9]+) ignored; 0 measured; "
@@ -299,13 +301,21 @@ def bounded_json(path, limit):
     return json.loads(bounded_bytes(path, limit))
 
 
+def logged_argv(command):
+    """Decode a cargo-mutants command header, or return no args for another message."""
+    tokens = LOG_ARG.findall(command)
+    if " ".join(tokens) != command:
+        return []
+    return [re.sub(r"\\(.)", lambda m: LOG_CONTROL_ESCAPES.get(m[1], m[1]), arg) for arg in tokens]
+
+
 def baseline_tests(spec, log):
     """Names of the library tests a scope's baseline ran and passed, from its cargo-mutants log.
 
     A library judge whose filter selects nothing still passes its baseline, and
     every mutant then counts as missed, so the evidence must show tests ran.
-    The log must hold the scope's exact Test command, one libtest run with at
-    least one passing test, and per-test lines that agree with its totals.
+    The scope's exact Test command must exit successfully and produce one
+    libtest run with at least one passing test and matching per-test totals.
     libtest filters by substring, so every selected name must also start with
     the module path: a look-alike module elsewhere is refused, not counted.
     """
@@ -313,22 +323,33 @@ def baseline_tests(spec, log):
     if lib_tests is None:
         raise ValueError("Only a library-judged scope records baseline tests")
     try:
-        lines = [line.rstrip() for line in log.decode("utf-8").splitlines()]
+        lines = [line.removesuffix("\r") for line in log.decode("utf-8").split("\n")]
     except UnicodeDecodeError:
         raise ValueError("Baseline log is not UTF-8") from None
-    commands = [match[1].split() for line in lines if (match := CARGO_HEADER.fullmatch(line))]
-    tests = [command for command in commands if "--no-run" not in command]
-    if len(tests) != 1 or [arg for arg in tests[0] if not arg.startswith("--package")] != phase_argv(spec, "Test"):
+    tests = []
+    for index, line in enumerate(lines):
+        if line.startswith("*** "):
+            argv = logged_argv(line[4:])
+            if argv[1:2] == ["test"] and CARGO_EXECUTABLE.fullmatch(argv[0]) and "--no-run" not in argv[2:]:
+                tests.append((index, argv[1:]))
+    if len(tests) != 1 or not matches_phase_args(spec, "Test", tests[0][1]):
         raise ValueError("Baseline log does not hold the scope's one Test command")
-    running = [match for line in lines if (match := LIBTEST_RUNNING.fullmatch(line))]
-    results = [match for line in lines if (match := LIBTEST_RESULT.fullmatch(line))]
-    if len(running) != 1 or len(results) != 1:
+    start = tests[0][0] + 1
+    end = next((i for i in range(start, len(lines)) if lines[i].startswith("*** ")), len(lines))
+    if lines[end:end + 1] != ["*** result: Success"]:
+        raise ValueError("Baseline log Test command has no successful exit marker")
+
+    # Keep all libtest lines in order, including failure and extra-run markers.
+    run = [line for line in lines[start:end] if line.startswith(("running ", "test "))]
+    running = LIBTEST_RUNNING.fullmatch(run[0]) if run else None
+    result = LIBTEST_RESULT.fullmatch(run[-1]) if run else None
+    cases = [LIBTEST_CASE.fullmatch(line) for line in run[1:-1]]
+    if not running or not result or None in cases:
         raise ValueError("Baseline log must hold exactly one passing library test run")
-    cases = [match for line in lines if (match := LIBTEST_CASE.fullmatch(line))]
     names = [match[1] for match in cases]
     passed = sorted(match[1] for match in cases if match[2] == "ok")
-    if (len(set(names)) != len(names) or int(running[0][1]) != len(cases)
-            or int(results[0][1]) != len(passed) or int(results[0][2]) != len(cases) - len(passed)):
+    if (len(set(names)) != len(names) or int(running[1]) != len(cases)
+            or int(result[1]) != len(passed) or int(result[2]) != len(cases) - len(passed)):
         raise ValueError("Baseline log test lines disagree with its libtest totals")
     if not passed:
         raise ValueError(f"Baseline ran no test under {lib_tests}; every mutant would count as missed")
@@ -380,6 +401,14 @@ def phase_argv(spec, phase):
             raise ValueError(f"Unexpected cargo-mutants phase {phase!r}")
 
 
+def matches_phase_args(spec, phase, args):
+    """Accept the scope's exact phase arguments and one name or name@version package."""
+    packages = [arg for arg in args if arg.startswith("--package")]
+    rest = [arg for arg in args if not arg.startswith("--package")]
+    package = PACKAGE_ARG.fullmatch(packages[0]) if len(packages) == 1 else None
+    return package is not None and package[1] == spec["package"] and rest == phase_argv(spec, phase)
+
+
 # cargo-mutants 27.1.0 records a failed process as `Failure(i32)` (process.rs `Exit`).
 EXIT_CODE_MIN, EXIT_CODE_MAX = -2**31, 2**31 - 1
 
@@ -417,12 +446,9 @@ def check_phases(spec, outcome, verdict):
         argv = result.get("argv") if isinstance(result, dict) else None
         if not isinstance(argv, list) or len(argv) < 2 or not all(type(arg) is str for arg in argv):
             raise ValueError("Outcome phase has no argv")
-        if re.split(r"[\\/]", argv[0])[-1] not in ("cargo", "cargo.exe"):
+        if not CARGO_EXECUTABLE.fullmatch(argv[0]):
             raise ValueError("Outcome phase did not run cargo")
-        packages = [arg for arg in argv[1:] if arg.startswith("--package")]
-        rest = [arg for arg in argv[1:] if not arg.startswith("--package")]
-        package = len(packages) == 1 and PACKAGE_ARG.fullmatch(packages[0])
-        if not package or package[1] != spec["package"] or rest != phase_argv(spec, result.get("phase")):
+        if not matches_phase_args(spec, result.get("phase"), argv[1:]):
             raise ValueError("Outcome phase command differs from the scope's package and test targets")
     recorded = tuple((result["phase"], phase_status(result.get("process_status"))) for result in phases)
     if recorded not in VERDICT_PHASES[verdict]:
