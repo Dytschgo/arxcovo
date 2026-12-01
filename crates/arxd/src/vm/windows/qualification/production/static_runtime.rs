@@ -98,6 +98,9 @@ impl StaticMachine<'_> {
         installer: Option<InstallerStage>,
         deadline: Instant,
     ) -> Result<(CheckedLaunchCore<'a>, BootIo), NativeRefusal> {
+        if plan.has_refusal_trace() {
+            return Err(NativeRefusal::NetworkFenceUnverified);
+        }
         let cwd = self.m4.command_cwd()?;
         let bundle = if plan.kind() == PlanKind::PublicEgressBoot {
             &self.dossier.patched.bundle

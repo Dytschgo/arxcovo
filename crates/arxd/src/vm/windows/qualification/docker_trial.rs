@@ -4,7 +4,9 @@ use super::*;
 use crate::vm::{
     Id,
     paths::Artifact,
+    public_egress::{EgressMode, qualification::SealProfile},
     qemu_args::BootRecipe,
+    qmp::refusal_trace::RefusalTrace,
     qualification_record::{
         COLLECTOR, Class, Diagnostic, DockerDependencies, DockerOpenNetworkObservation, Hash,
         Instant2, MAX_TRIAL_MS, Observation, Origin, Record, RunError, Stage, StageResult,
@@ -264,12 +266,16 @@ impl Phase {
         self,
         recipe: &'a BootRecipe<'a>,
         medium: Option<&'a Artifact>,
+        fixture_profile: Option<(EgressMode, SealProfile)>,
     ) -> Result<CommandPlan<'a>, NativeRefusal> {
-        let plan = match (self, medium) {
-            (Self::Install, Some(medium)) => recipe.static_compose_installer(medium),
-            (Self::Detached, None) => recipe.docker_trial_boot(BootMode::Detached),
-            (Self::Endpoint, None) => recipe.docker_trial_boot(BootMode::Endpoint),
-            (Self::PublicFixture, None) => recipe.plan(),
+        let plan = match (self, medium, fixture_profile) {
+            (Self::Install, Some(medium), None) => recipe.static_compose_installer(medium),
+            (Self::Detached, None, None) => recipe.docker_trial_boot(BootMode::Detached),
+            (Self::Endpoint, None, None) => recipe.docker_trial_boot(BootMode::Endpoint),
+            (Self::PublicFixture, None, None) => recipe.plan(),
+            (Self::PublicFixture, None, Some((mode, profile))) => {
+                recipe.open_minimal_fixture(mode, Some(profile))
+            }
             _ => return Err(REFUSED),
         }
         .map_err(|_| REFUSED)?;
@@ -542,6 +548,21 @@ pub(super) trait Host {
     fn dispose(&mut self, scope: Scope, cutoff: u64) -> Result<WorkspaceRelease, NativeRefusal>;
     fn copies_independent_and_original_unchanged(&mut self) -> bool;
     fn fixture_current(&mut self, peer: PeerId, cutoff: u64) -> Result<(), NativeRefusal>;
+    fn fixture_backend_trace(
+        &mut self,
+        _peer: PeerId,
+        _window: std::ops::Range<u64>,
+    ) -> Result<Option<RefusalTrace>, NativeRefusal> {
+        #[cfg(test)]
+        {
+            // The synthetic capture rehearsal has no QEMU child.
+            Ok(None)
+        }
+        #[cfg(not(test))]
+        {
+            Err(NativeRefusal::NetworkFenceUnverified)
+        }
+    }
     fn after_fixture(&mut self, cutoff: u64) -> Result<(), NativeRefusal>;
     fn verify_host_port(&self, _: u16, _: Id) -> Result<(), NativeRefusal> {
         Err(NativeRefusal::NetworkFenceUnverified)
@@ -570,6 +591,17 @@ pub(super) trait Capture {
         window: std::ops::Range<u64>,
         current: &mut dyn FnMut() -> Result<(), NativeRefusal>,
     ) -> Result<Vec<u8>, NativeRefusal>;
+
+    fn verify_backend_trace(
+        &self,
+        _request: &CaptureRequest<'_>,
+        _signed_body: &[u8],
+        _held: &RefusalTrace,
+    ) -> Result<(), NativeRefusal> {
+        // A native trace earns credit only through checked attempt and
+        // composite evidence. Until that verifier is present, refuse the seal.
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
 }
 
 pub(super) struct Run<'a, H, G, C> {
@@ -623,7 +655,12 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         let result = (|| {
             let prepared = prepared.as_ref().map_err(|reason| *reason)?;
             let recipe = prepared.recipe();
-            let plan = phase.plan(&recipe, prepared.dependency_medium())?;
+            let fixture_profile = self
+                .receiver_enrollment
+                .capture_profile()
+                .filter(|_| phase == Phase::PublicFixture)
+                .map(|profile| (self.receiver_enrollment.mode(), profile.profile));
+            let plan = phase.plan(&recipe, prepared.dependency_medium(), fixture_profile)?;
             self.custody.bind(ticket, prepared.scope(), &plan)?;
             if matches!(phase, Phase::Install | Phase::Detached) {
                 self.stock.require_plan(&plan)?;
@@ -827,6 +864,15 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                             boot.started_ms..host.clock().mono_ms,
                             receiver_enrollment.mode(),
                         )?;
+                        if boot.plan.has_refusal_trace() {
+                            match host.fixture_backend_trace(boot.peer, boot.started_ms..cutoff)? {
+                                Some(held) => capture.verify_backend_trace(request, raw, &held)?,
+                                #[cfg(test)]
+                                None => (), // The synthetic capture rehearsal has no QEMU child.
+                                #[cfg(not(test))]
+                                None => return Err(NativeRefusal::NetworkFenceUnverified),
+                            }
+                        }
                         if let Some(port) = receiver_enrollment.host_port() {
                             host.verify_host_port(port, request.nonce)?;
                         }

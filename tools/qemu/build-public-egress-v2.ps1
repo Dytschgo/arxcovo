@@ -32,6 +32,7 @@ param(
     [string] $Toolchain = 'D:/ArxcovoData/toolchains/msys64',
     [string] $Patch = (Join-Path $PSScriptRoot 'arxcovo-public-egress-v2.patch'),
     [string] $InstallPath = 'D:/ArxcovoData/qemu/11.1.3-arx-egress-3',
+    [switch] $RefusalTrace,
     [ValidateRange(1, 8)] [int] $Jobs = 4,
     [long] $RamReserve = 16GB,
     [long] $CFloor = 20GB
@@ -40,6 +41,16 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $Build = '11.1.3-arx-egress-3'
+$ReceiptName = 'public-egress-v2-receipt.json'
+$BuildDescription = 'ADR 0087 PR 2a, patched libslirp implementing egress policy versions 1 and 2.'
+if ($RefusalTrace) {
+    $Build = '11.1.3-arx-egress-4'
+    $ReceiptName = 'public-egress-refusal-trace-receipt.json'
+    $BuildDescription = 'ADR 0087 amendment 2, patched libslirp with fixture-only refusal observation.'
+    if (!$PSBoundParameters.ContainsKey('InstallPath')) {
+        $InstallPath = "D:/ArxcovoData/qemu/$Build"
+    }
+}
 $Pins = [ordered]@{
     'qemu-11.1.3.tar.xz'       = '5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22'
     'qemu-11.1.3.tar.xz.sig'   = '362dc9aacb38575aea217380b55065416843dc84cbaf0dd58aab5a5e44d41c8f'
@@ -158,8 +169,17 @@ $clean = @($check | Where-Object { $_ -match '^\S+: \d+ total files, 0 altered f
 if ($LASTEXITCODE -or $clean.Count -ne $ucrt.Count -or $check.Count -ne $ucrt.Count) {
     throw 'UCRT64 toolchain files do not match their packages'
 }
-$patchHash = Sha $Patch
-"patch $patchHash"
+$patches = [ordered]@{ 'arxcovo-public-egress-v2.patch' = $Patch }
+if ($RefusalTrace) {
+    $patches['arxcovo-refusal-trace.patch'] = Join-Path $PSScriptRoot 'arxcovo-refusal-trace.patch'
+}
+$patchHashes = [ordered]@{}
+foreach ($name in $patches.Keys) {
+    $patchHashes[$name] = Sha $patches[$name]
+    "patch $name $($patchHashes[$name])"
+}
+$patchHash = $patchHashes['arxcovo-public-egress-v2.patch']
+$patchLines = ($patchHashes.Keys | ForEach-Object { "Patch tools/qemu/$_ SHA-256 $($patchHashes[$_])" }) -join "`n"
 
 # --- Source tree -------------------------------------------------------------
 Step 'extract'
@@ -170,10 +190,12 @@ if ($LASTEXITCODE) { throw 'QEMU extraction failed' }
 if ($LASTEXITCODE) { throw 'libslirp extraction failed' }
 Push-Location -LiteralPath $source
 try {
-    & $Git -c core.autocrlf=false apply --check $Patch *> "$Log/patch.log"
-    if ($LASTEXITCODE) { throw 'Patch does not apply' }
-    & $Git -c core.autocrlf=false apply $Patch *>> "$Log/patch.log"
-    if ($LASTEXITCODE) { throw 'Patch apply failed' }
+    foreach ($name in $patches.Keys) {
+        & $Git -c core.autocrlf=false apply --check $patches[$name] *>> "$Log/patch.log"
+        if ($LASTEXITCODE) { throw "Patch does not apply: $name" }
+        & $Git -c core.autocrlf=false apply $patches[$name] *>> "$Log/patch.log"
+        if ($LASTEXITCODE) { throw "Patch apply failed: $name" }
+    }
 } finally { Pop-Location }
 
 # --- Configure ---------------------------------------------------------------
@@ -292,7 +314,7 @@ $tools = @($installed | Where-Object { $Packages -contains $_ })
 WriteLf "$stage\RECEIPT.txt" @"
 # QEMU $Build Windows x64 receipt
 
-Build: ADR 0087 PR 2a, patched libslirp implementing egress policy versions 1 and 2.
+Build: $BuildDescription
 Configure prefix: $InstallPath (the staged payload is relocatable).
 
 ## Pinned inputs
@@ -301,7 +323,7 @@ QEMU archive qemu-11.1.3.tar.xz SHA-256 $($Pins['qemu-11.1.3.tar.xz'])
 QEMU detached signature SHA-256 $($Pins['qemu-11.1.3.tar.xz.sig']), GnuPG VALIDSIG $Fingerprint
 libslirp archive libslirp-v4.9.7.tar.bz2 SHA-256 $($Pins['libslirp-v4.9.7.tar.bz2'])
 libslirp provenance: MSYS2 4.9.7-2 recipe at $slirpCommit, recipe SHA-256 $($Pins['PKGBUILD.libslirp'])
-Patch tools/qemu/arxcovo-public-egress-v2.patch SHA-256 $patchHash
+$patchLines
 Policy versions implemented: 1 (public-only) and 2 (mode=open|public_only, optional host_port).
 
 ## Toolchain and configure
@@ -375,6 +397,13 @@ $json = [ordered]@{
     firmware_code = (& $pin 'share/edk2-x86_64-code.fd')
     firmware_vars = (& $pin 'share/edk2-i386-vars.fd')
 }
-WriteLf "$Root\public-egress-v2-receipt.json" ($json | ConvertTo-Json -Depth 6)
+if ($RefusalTrace) {
+    $json.refusal_trace = [ordered]@{
+        wire_version = 1
+        patch_file = 'tools/qemu/arxcovo-refusal-trace.patch'
+        patch_sha256 = $patchHashes['arxcovo-refusal-trace.patch']
+    }
+}
+WriteLf "$Root\$ReceiptName" ($json | ConvertTo-Json -Depth 6)
 Step 'done'
 [pscustomobject]@{ Stage = $stage; Receipt = $receipt; Manifest = $manifest; QemuSystem = $qemu; Files = $files.Count }

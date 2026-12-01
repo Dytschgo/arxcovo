@@ -12,6 +12,9 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+pub(super) mod refusal_trace;
+
 const MAX_RECORD: usize = 65_536;
 const MAX_EVENTS: u8 = 64;
 const SETUP: Duration = Duration::from_secs(10);
@@ -221,6 +224,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<R, W> {
         let (name, arguments) = match command {
             Command::Capabilities => ("qmp_capabilities", None),
             Command::Status => ("query-status", None),
+            #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+            Command::RefusalTrace => ("x-query-arx-refusal-trace", None),
             #[cfg(all(windows, target_arch = "x86_64"))]
             Command::Accelerators => ("query-accelerators", None),
             Command::Continue => ("cont", None),
@@ -276,6 +281,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<R, W> {
 enum Command<'a> {
     Capabilities,
     Status,
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    RefusalTrace,
     #[cfg(all(windows, target_arch = "x86_64"))]
     Accelerators,
     Continue,

@@ -40,8 +40,8 @@ Windows route selection and the socket operation are separate calls.
 
 ## Policy v2 (ADR 0087)
 
-Only the `11.1.3-arx-egress-3` build parses version 2. That build is made
-from [arxcovo-public-egress-v2.patch](arxcovo-public-egress-v2.patch). It
+Version 2 first shipped in the `11.1.3-arx-egress-3` build, made from
+[arxcovo-public-egress-v2.patch](arxcovo-public-egress-v2.patch). It
 still accepts version 1 artifacts and enforces them exactly as the E1a build
 does. The E1a build (`11.1.3-arx-egress-2`, [receipt](public-egress-receipt.json))
 stays pinned for version 1 and refuses version 2.
@@ -222,6 +222,44 @@ The libslirp harness covers the version 2 parser, the open table, address
 capture, per-flow routes and the host-port path without opening a socket.
 Guest boot, open and public-only egress, the host-port path, socket binding
 under traffic and route drift are **unverified on real hardware**.
+
+### Open-minimal fixture refusal observation
+
+`-RefusalTrace` applies [the trace patch](arxcovo-refusal-trace.patch) after
+the policy v2 patch and stages `11.1.3-arx-egress-4` with both patch digests
+and the wire version in its build receipt. Run the coordinator build gate
+before each clean build and use `-Jobs 2` or fewer. Compare every staged
+file and both receipts from distinct roots before recording executable pins.
+
+Only the disposable open-minimal fixture plan adds `-arx-refusal-trace`.
+The same executable runs with tracing disabled in production, full `open`
+qualification and `public_only` qualification. Full `open` and v2
+`public_only` require fresh qualification against the new executable pin
+before use. V1 `public_only` retains the E1a pin.
+
+The native qualifier queries `x-query-arx-refusal-trace` through the private
+QMP channel of the held child. The snapshot is read-only and contains up to
+256 refusal records represented as lowercase hex. Disabled tracing, overflow
+or an undecodable refusal fails the query. The qualifier requires an empty
+snapshot at prelaunch and checks the sequence and time window when it reads
+the fixture evidence. Each 84-byte record contains the following fields.
+
+| Offset | Bytes | Field |
+| --- | ---: | --- |
+| 0 | 4 | Refusal site, IP version, IP protocol, TCP flags |
+| 4 | 4 | One-based sequence, big-endian |
+| 8 | 8 | Windows kernel uptime in milliseconds, big-endian |
+| 16 | 32 | Source and destination, 16 bytes each. IPv4 uses four bytes followed by zeros |
+| 48 | 4 | Source and destination ports, big-endian. Zero for protocols without ports |
+| 52 | 32 | TCP sequence with zero padding, UDP payload SHA-256, or ICMP message SHA-256 |
+
+Refusal sites are IPv4 ingress validation (1), TCP destination policy (2),
+peer or route policy (3), IPv6 ingress (4), UDP destination policy (5), and
+the IPv4 martian address check (6). Literal-loopback proof uses sites 6
+for TCP and 5 for UDP. Both precede any host socket open.
+The live verifier still needs the held guest attempt, the matching trace
+record and both receiver controls in the signed row evidence. The live
+paths are **unverified on real hardware**.
 
 ## M4 qualification witness distribution
 

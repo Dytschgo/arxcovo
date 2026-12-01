@@ -1083,7 +1083,7 @@ fn admit_against(
     let (planned_policy, planned_image) = plan
         .public_egress_policy()
         .zip(plan.public_egress_image())
-        .filter(|_| plan.kind() == PlanKind::PublicEgressBoot)
+        .filter(|_| plan.kind() == PlanKind::PublicEgressBoot && !plan.has_refusal_trace())
         .filter(|_| {
             plan.static_origin_lease()
                 .is_some_and(OriginPortLease::verify)

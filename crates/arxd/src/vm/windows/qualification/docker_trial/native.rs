@@ -242,6 +242,12 @@ impl<'a> HostInputs<'a> {
         if ticket.scope != self.scope {
             return Err(REFUSED);
         }
+        let trace = plan.has_refusal_trace();
+        if trace
+            != (ticket.phase == Phase::PublicFixture && self.receivers.capture_profile().is_some())
+        {
+            return Err(NETWORK);
+        }
         let bundle = if plan.kind() == PlanKind::PublicEgressBoot {
             &self.inputs.patched.bundle
         } else {
@@ -309,6 +315,7 @@ struct Active<'a> {
     guards: Vec<File>,
     continued: bool,
     installed: bool,
+    refusal_trace: bool,
 }
 
 pub(super) struct Media {
@@ -790,6 +797,7 @@ impl<'a> Host for PhaseHost<'a> {
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|_| ENDPOINT)?;
         let origin_port = plan.static_origin_lease().map(OriginPortLease::port);
+        let refusal_trace = plan.has_refusal_trace();
         let (core, io) = env.launch(ticket, plan.clone(), pins, installer, cutoff)?;
         let peer = PeerId {
             pid: core.child.verify_live().map_err(|_| JOB)?,
@@ -808,6 +816,7 @@ impl<'a> Host for PhaseHost<'a> {
             guards: staged.guards,
             continued: false,
             installed: false,
+            refusal_trace,
         });
         Ok(peer)
     }
@@ -874,6 +883,15 @@ impl<'a> Host for PhaseHost<'a> {
                     .map_err(|_| NativeRefusal::WhpxUnverified)?;
                 if qmp.status(cancel).await != Ok(crate::vm::qmp::RunStatus::Prelaunch) {
                     return Err(QMP);
+                }
+                if active.refusal_trace
+                    && !qmp
+                        .refusal_trace(cancel, setup)
+                        .await
+                        .map_err(|_| NETWORK)?
+                        .is_empty()
+                {
+                    return Err(NETWORK);
                 }
                 Ok((qmp, pipe))
             },
@@ -1004,6 +1022,45 @@ impl<'a> Host for PhaseHost<'a> {
             .as_ref()
             .ok_or(NETWORK)?
             .verify(port, nonce)
+    }
+
+    fn fixture_backend_trace(
+        &mut self,
+        peer: PeerId,
+        window: std::ops::Range<u64>,
+    ) -> Result<Option<RefusalTrace>, NativeRefusal> {
+        self.fixture_current(peer, window.end)?;
+        let env = &self.env;
+        let active = self
+            .active
+            .as_mut()
+            .filter(|a| a.refusal_trace)
+            .ok_or(NETWORK)?;
+        let core = &active.core;
+        let qmp = active.qmp.as_mut().ok_or(NETWORK)?;
+        let cutoff = window.end;
+        let deadline = env
+            .by(cutoff)
+            .min(Deadline::now() + Duration::from_secs(10));
+        let trace = env.runtime.block_on(monitor_running(
+            async {
+                qmp.refusal_trace(env.cancel, deadline)
+                    .await
+                    .map_err(|_| NETWORK)
+            },
+            || core.check_running(|| env.live(cutoff, false), false),
+            env.cancel,
+            deadline,
+            |_| NETWORK,
+        ))?;
+        let origin = env.anchor.origin_mono_ms;
+        self.fixture_current(peer, cutoff)?;
+        let start = origin.checked_add(window.start).ok_or(NETWORK)?;
+        let end = origin.checked_add(cutoff).ok_or(NETWORK)?;
+        if !trace.within(start..end) {
+            return Err(NETWORK);
+        }
+        Ok(Some(trace))
     }
 
     fn after_fixture(&mut self, cutoff: u64) -> Result<(), NativeRefusal> {

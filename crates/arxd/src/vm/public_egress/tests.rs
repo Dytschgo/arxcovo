@@ -143,8 +143,7 @@ fn reviewed_builds_qualify_only_their_own_pins_and_policy_versions() {
     assert!(b.payload_count > 0 && b.qemu.size > 0 && b.receipt.size > 0);
 }
 
-/// The checked-in v2 receipt, patch and build scripts are the ones the
-/// pinned PR 2a build came from, and the Rust pins repeat its payload pins.
+/// The original v2 receipt binds the PR 2a build and its payload pins.
 #[test]
 fn shipped_v2_receipt_binds_the_modes_build_pins() {
     const RECEIPT: &[u8] = include_bytes!(concat!(
@@ -154,10 +153,6 @@ fn shipped_v2_receipt_binds_the_modes_build_pins() {
     const PATCH: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tools/qemu/arxcovo-public-egress-v2.patch"
-    ));
-    const SCRIPT: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tools/qemu/build-public-egress-v2.ps1"
     ));
     const EXTRACT: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -188,7 +183,12 @@ fn shipped_v2_receipt_binds_the_modes_build_pins() {
     assert_eq!(receipt["manifest_id"], EGRESS_MANIFEST);
     assert_eq!(receipt["max_policy_version"], build.max_policy_version);
     assert_eq!(receipt["patch_sha256"], sha(PATCH));
-    assert_eq!(receipt["build_script_sha256"], sha(SCRIPT));
+    // The historical receipt records the script from PR 2a. The current
+    // script can also build the refusal-trace candidate.
+    assert_eq!(
+        receipt["build_script_sha256"],
+        "be14a06af6245a0d5f91a32a2fea11828c6f722dd11ca5ef5de0695372810dfe"
+    );
     assert_eq!(receipt["extract_script_sha256"], sha(EXTRACT));
     assert_eq!(pin(&receipt["qemu_system"]), build.qemu);
     assert_eq!(pin(&receipt["qemu_img"]), build.qemu_img);
@@ -410,6 +410,16 @@ fn admission_binds_the_held_objects_to_the_exact_plan_inputs() {
     assert_eq!(
         admit_against(&plan, evidence, &reviewed).map(QualifiedEgressBinary::pin),
         Ok(configured)
+    );
+    let fixture = sealed
+        .open_minimal_fixture(
+            EgressMode::Open,
+            Some(qualification::SealProfile::OpenMinimal),
+        )
+        .unwrap();
+    assert_eq!(
+        admit_against(&fixture, evidence, &reviewed),
+        Err(EgressRefusal::PlanMismatch)
     );
     assert_eq!(
         admit(&plan, evidence),
