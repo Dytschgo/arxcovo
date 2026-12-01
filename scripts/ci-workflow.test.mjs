@@ -110,6 +110,37 @@ test('CI runs unconditional Rust and UI matrices in parallel behind the existing
   assertHostedC14Quarantine(workflow);
 });
 
+test('the CI retry watcher executes only default-branch code with job-scoped permissions', () => {
+  const retryWorkflow = readFileSync(new URL('../.github/workflows/ci-capacity-retry.yml', import.meta.url), 'utf8');
+  assert.deepEqual(yaml.load(retryWorkflow, { schema: yaml.CORE_SCHEMA }), {
+    name: 'CI runner capacity retry',
+    on: { workflow_run: { workflows: ['CI'], types: ['completed'] } },
+    permissions: {},
+    jobs: {
+      retry: {
+        if: "(github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') && github.event.workflow_run.run_attempt < 3",
+        'runs-on': 'ubuntu-latest',
+        'timeout-minutes': 3,
+        concurrency: { group: 'ci-capacity-retry-${{ github.event.workflow_run.id }}', 'cancel-in-progress': false },
+        permissions: { actions: 'write', contents: 'read' },
+        steps: [
+          { uses: checkout.slice('uses: '.length), with: { ref: '${{ github.sha }}', 'persist-credentials': false } },
+          {
+            name: 'Retry jobs cancelled by hosted macOS capacity',
+            env: {
+              GH_TOKEN: '${{ github.token }}',
+              DEFAULT_BRANCH: '${{ github.event.repository.default_branch }}',
+              CI_RUN_ID: '${{ github.event.workflow_run.id }}',
+              CI_RUN_ATTEMPT: '${{ github.event.workflow_run.run_attempt }}',
+            },
+            run: 'node scripts/ci-capacity-retry.mjs',
+          },
+        ],
+      },
+    },
+  });
+});
+
 test('hosted C14 quarantine cannot widen past that single step', () => {
   assertHostedC14Quarantine(workflow);
   const probe = 'python3 -I -B tools/ci/m3-containers/delegated-build-probe.py';

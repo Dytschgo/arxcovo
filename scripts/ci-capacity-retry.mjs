@@ -1,0 +1,143 @@
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+const workflowPath = '.github/workflows/ci.yml';
+const matrix = ['ubuntu-latest', 'windows-latest', 'macos-latest'];
+const jobNames = new Set(matrix.flatMap(os => ['rust', 'ui', 'verify'].map(job => `${job} (${os})`)));
+const macWorkers = new Set(['rust (macos-latest)', 'ui (macos-latest)']);
+const acquisitionError = 'The job was not acquired by Runner of type hosted even after multiple attempts';
+const gateSteps = ['Set up job', 'Require every Rust and UI worker to succeed', 'Complete job'];
+
+function hasOnlyFailure(annotations, message, line) {
+  if (!Array.isArray(annotations) || annotations.length >= 100) return false;
+  const failures = annotations.filter(annotation => annotation.annotation_level === 'failure');
+  return failures.length === 1 && failures[0].message === message && failures[0].path === '.github' &&
+    (line === undefined || failures[0].start_line === line);
+}
+
+function capacityCandidate(job) {
+  return macWorkers.has(job.name) && job.conclusion === 'cancelled' &&
+    job.labels?.length === 1 && job.labels[0] === 'macos-latest' &&
+    job.runner_id === 0 && job.runner_name === '' && job.steps?.length === 0;
+}
+
+function gateCandidate(job) {
+  return job.name.startsWith('verify (') && job.conclusion === 'failure' &&
+    job.labels?.length === 1 && job.labels[0] === 'ubuntu-latest' && job.steps?.length === gateSteps.length &&
+    job.steps.every((step, index) => step.name === gateSteps[index] && step.number === index + 1 &&
+      step.status === 'completed' && step.conclusion === (index === 1 ? 'failure' : 'success'));
+}
+
+function shouldRetry(result, readAnnotations) {
+  const { jobs, total_count: total } = result;
+  if (total !== jobNames.size || !Array.isArray(jobs) || jobs.length !== total) return false;
+
+  const seenNames = new Set();
+  const seenIds = new Set();
+  const capacity = [];
+  const gates = [];
+  for (const job of jobs) {
+    if (!jobNames.has(job.name) || seenNames.has(job.name) || seenIds.has(job.id) ||
+        !Number.isSafeInteger(job.id) || job.id < 1 || job.status !== 'completed' ||
+        !Array.isArray(job.steps)) return false;
+    seenNames.add(job.name);
+    seenIds.add(job.id);
+    if (job.conclusion === 'success' &&
+        job.steps.every(step => ['success', 'skipped'].includes(step.conclusion))) continue;
+    if (capacityCandidate(job)) capacity.push(job.id);
+    else if (gateCandidate(job)) gates.push(job.id);
+    else return false;
+  }
+
+  // With the trusted CI definition, a verify job's sole guard fails when a
+  // worker is cancelled. Count that exact dependent failure with its cause.
+  return capacity.length > 0 &&
+    capacity.every(id => hasOnlyFailure(readAnnotations(id), acquisitionError, 1)) &&
+    gates.every(id => hasOnlyFailure(readAnnotations(id), 'Process completed with exit code 1.'));
+}
+
+function positiveInteger(value) {
+  if (!/^[1-9]\d*$/.test(value)) return undefined;
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : undefined;
+}
+
+function isCurrentCI(run, id, attempt) {
+  return run.id === id && run.name === 'CI' && run.path === workflowPath && run.run_attempt === attempt &&
+    run.status === 'completed' && ['failure', 'cancelled'].includes(run.conclusion);
+}
+
+export function retryCapacity({ repository, defaultBranch, workflowBlob, runId, expectedAttempt, api, publicApi, rerun }) {
+  const id = positiveInteger(runId);
+  const attempt = positiveInteger(expectedAttempt);
+  if (!id || !attempt || attempt >= 3) return false;
+
+  const runPath = `actions/runs/${id}`;
+  const run = api(runPath);
+  if (!isCurrentCI(run, id, attempt)) return false;
+  const isTrustedWorkflow = ref => {
+    if (!/^[a-f0-9]{40}$/.test(ref)) return false;
+    const file = api(`contents/${workflowPath}?ref=${ref}`);
+    return file.type === 'file' && file.sha === workflowBlob;
+  };
+  const currentPull = pull => {
+    if (!Number.isSafeInteger(pull?.number) || pull.number < 1) return false;
+    const pr = publicApi(`pulls/${pull.number}`);
+    return pr.state === 'open' && pr.head?.sha === run.head_sha &&
+      pr.base?.ref === defaultBranch && pr.base?.repo?.full_name === repository;
+  };
+
+  const pull = run.event === 'pull_request' && run.pull_requests?.length === 1 ? run.pull_requests[0] : undefined;
+  if (run.event === 'pull_request') {
+    if (!currentPull(pull)) return false;
+  } else if (!['push', 'workflow_dispatch'].includes(run.event) ||
+      run.head_branch !== defaultBranch || run.head_repository?.full_name !== repository) {
+    return false;
+  }
+
+  const jobs = api(`${runPath}/attempts/${attempt}/jobs?per_page=100`);
+  const annotations = id => publicApi(`check-runs/${id}/annotations?per_page=100`);
+  if (!shouldRetry(jobs, annotations) || !isTrustedWorkflow(run.head_sha) ||
+      (pull && !isTrustedWorkflow(pull.base?.sha))) return false;
+
+  // Avoid replaying old completion events after a human or another watcher
+  // starts a new attempt, or after the PR advances while we classify the jobs.
+  if ((pull && !currentPull(pull)) || !isCurrentCI(api(runPath), id, attempt)) return false;
+  rerun(id);
+  return true;
+}
+
+function main() {
+  const { CI_RUN_ID, CI_RUN_ATTEMPT, DEFAULT_BRANCH, GITHUB_REPOSITORY, GH_TOKEN } = process.env;
+  if (!GH_TOKEN || !DEFAULT_BRANCH || !/^[\w.-]+\/[\w.-]+$/.test(GITHUB_REPOSITORY ?? '')) {
+    throw new Error('Missing GitHub Actions context');
+  }
+
+  const exec = (file, args) => execFileSync(file, args, {
+    encoding: 'utf8', timeout: 15_000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const api = path => JSON.parse(exec('gh', ['api', `repos/${GITHUB_REPOSITORY}/${path}`]));
+  // Check annotations and PR state are public. Keep checks and pull-requests
+  // permissions off the job token.
+  const publicApi = path => JSON.parse(exec('curl', [
+    '--disable', '--silent', '--fail', '--max-time', '10', '--max-filesize', '1048576',
+    '--header', 'Accept: application/vnd.github+json', `https://api.github.com/repos/${GITHUB_REPOSITORY}/${path}`,
+  ]));
+  const retried = retryCapacity({
+    repository: GITHUB_REPOSITORY, defaultBranch: DEFAULT_BRANCH,
+    workflowBlob: exec('git', ['rev-parse', `HEAD:${workflowPath}`]).trim(),
+    runId: CI_RUN_ID, expectedAttempt: CI_RUN_ATTEMPT, api, publicApi,
+    rerun: id => exec('gh', ['run', 'rerun', String(id), '--failed', '--repo', GITHUB_REPOSITORY]),
+  });
+  console.log(retried ? 'Requested a retry for hosted macOS capacity cancellations.' : 'CI run does not qualify for a capacity retry.');
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    main();
+  } catch {
+    // API responses may contain untrusted strings and must stay out of logs.
+    console.error('Could not inspect CI or request the capacity retry.');
+    process.exitCode = 1;
+  }
+}
