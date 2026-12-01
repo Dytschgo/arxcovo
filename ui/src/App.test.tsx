@@ -182,7 +182,9 @@ describe('virtual machines', () => {
     expect(await screen.findByText('Never (static)')).toBeTruthy();
     expect(screen.getByRole('heading', { level: 1, name: 'web-static' })).toBeTruthy();
     expect(screen.getByText('nightly 2026-11-22')).toBeTruthy();
-    const hosts = screen.getByRole('list', { name: 'Compatible hosts' });
+    // The host list is a separate request from the VM (VmPage loads them
+    // independently), so the VM can render first; wait for the list itself.
+    const hosts = await screen.findByRole('list', { name: 'Compatible hosts' });
     const harbor = within(hosts).getByText('harbor').closest('li')!;
     expect(harbor.getAttribute('aria-disabled')).toBe('true');
     expect(within(harbor).getByText('arm64 host cannot run x86_64 guests')).toBeTruthy();
