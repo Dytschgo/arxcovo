@@ -187,8 +187,8 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
                             native::release::commit(db, &proof, receipt,
                                 || supervisor.controller.native_clock()).map(|_| ())
                         })
-                    }).await;
-                }));
+                    }).await
+                }))?;
             worker_finished.store(true, Ordering::SeqCst);
             Ok(())
         },
