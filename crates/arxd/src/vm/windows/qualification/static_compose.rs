@@ -51,35 +51,64 @@ pub(crate) struct PreparedStaticDossier {
     seal_profile: Option<SealProfile>,
 }
 
+/// Safe diagnostics for preparing a dossier. Filesystem errors and owner
+/// identities are discarded at the check that refused.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DossierHoldRefusal {
+    OwnerIdentity,
+    DossierPin,
+    DossierIdentity,
+    DossierAcl,
+    EnrollmentPin,
+    EnrollmentAcl,
+    EnrollmentRead,
+    EnrollmentClass,
+    DossierReadAccess,
+    SealOpen,
+    SealMetadata,
+    SealRead,
+    SealDigest,
+    DossierBinding,
+    EnrollmentBinding,
+    EnrollmentAclRecheck,
+}
+
 impl PreparedStaticDossier {
     pub(crate) fn hold(
         path: &LocalPath,
         expected: &crate::config::ExpectedVmStore,
         enrollment: &LocalPath,
         (selection, seal_profile): (DockerSelection, Option<SealProfile>),
-    ) -> Result<Self, NativeRefusal> {
-        let custody = NativeRefusal::PathCustodyUnverified;
-        let user = current_user().map_err(|_| NativeRefusal::IdentityUnverified)?;
+    ) -> Result<Self, DossierHoldRefusal> {
+        use DossierHoldRefusal as Refusal;
+        let user = current_user().map_err(|_| Refusal::OwnerIdentity)?;
         let owner = user_sid(&user);
-        let pin = PathPin::open(path, true, false)?;
-        expected.verify_directory(&pin.leaf).map_err(|_| custody)?;
+        let pin = PathPin::open(path, true, false).map_err(|_| Refusal::DossierPin)?;
+        expected
+            .verify_directory(&pin.leaf)
+            .map_err(|_| Refusal::DossierIdentity)?;
         if !sink::held_private_protected(&pin.leaf, owner) {
-            return Err(custody);
+            return Err(Refusal::DossierAcl);
         }
-        let enrollment = PathPin::open(enrollment, false, false)?;
+        let enrollment =
+            PathPin::open(enrollment, false, false).map_err(|_| Refusal::EnrollmentPin)?;
         if !sink::held_private(&enrollment.leaf, owner) {
-            return Err(custody);
+            return Err(Refusal::EnrollmentAcl);
         }
         docker_trial::require_enrollment(
-            &read_bounded(&enrollment.leaf, MAX_ENROLLMENT_BYTES).map_err(|_| REFUSAL)?,
-        )?;
-        let root = Arc::new(foreground::ReadDossier::open(pin, owner)?);
-        let seal = root.seal()?;
-        let length = seal.metadata().map_err(|_| REFUSAL)?.len();
-        let bytes =
-            crate::vm::qualification_record::read_bounded(&seal, length).map_err(|_| REFUSAL)?;
+            &read_bounded(&enrollment.leaf, MAX_ENROLLMENT_BYTES)
+                .map_err(|_| Refusal::EnrollmentRead)?,
+        )
+        .map_err(|_| Refusal::EnrollmentClass)?;
+        let root = Arc::new(
+            foreground::ReadDossier::open(pin, owner).map_err(|_| Refusal::DossierReadAccess)?,
+        );
+        let seal = root.seal().map_err(|_| Refusal::SealOpen)?;
+        let length = seal.metadata().map_err(|_| Refusal::SealMetadata)?.len();
+        let bytes = crate::vm::qualification_record::read_bounded(&seal, length)
+            .map_err(|_| Refusal::SealRead)?;
         if digest(&bytes) != selection.seal_sha256 {
-            return Err(REFUSAL);
+            return Err(Refusal::SealDigest);
         }
         let held = Self {
             root,
@@ -88,15 +117,22 @@ impl PreparedStaticDossier {
             selection,
             seal_profile,
         };
-        held.verify()?;
+        held.check_binding()?;
         Ok(held)
     }
 
     pub(crate) fn verify(&self) -> Result<(), NativeRefusal> {
-        let custody = NativeRefusal::PathCustodyUnverified;
-        self.root.verify().map_err(|_| custody)?;
-        inventory::binding(&self.enrollment).map_err(|_| custody)?;
-        require_held_private(&self.enrollment.leaf).map_err(|_| custody)
+        self.check_binding()
+            .map_err(|_| NativeRefusal::PathCustodyUnverified)
+    }
+
+    fn check_binding(&self) -> Result<(), DossierHoldRefusal> {
+        self.root
+            .verify()
+            .map_err(|_| DossierHoldRefusal::DossierBinding)?;
+        inventory::binding(&self.enrollment).map_err(|_| DossierHoldRefusal::EnrollmentBinding)?;
+        require_held_private(&self.enrollment.leaf)
+            .map_err(|_| DossierHoldRefusal::EnrollmentAclRecheck)
     }
 
     pub(crate) fn select(

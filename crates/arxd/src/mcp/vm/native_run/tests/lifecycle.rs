@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "lifecycle/contention.rs"]
+mod contention;
+
 struct Starting {
     owner: Arc<native_run::Run>,
     worker: PendingOperation,
@@ -83,11 +86,11 @@ async fn live_windows_witness_is_withdrawn_before_teardown_and_never_resurrected
                 release.notified().await;
                 Some(())
             },
-            async |()| settled.set(true),
+            async |()| { settled.set(true); Ok(()) },
         );
         tokio::pin!(teardown);
         tokio::select! {
-            () = &mut teardown => panic!("stalled teardown finished before its release"),
+            _ = &mut teardown => panic!("stalled teardown finished before its release"),
             () = async {
                 entered.notified().await;
                 let stopped = call(&client, "vm_get", args.clone()).await;
@@ -97,7 +100,7 @@ async fn live_windows_witness_is_withdrawn_before_teardown_and_never_resurrected
         }
         assert!(!settled.get());
         release.notify_one();
-        teardown.await;
+        teardown.await.unwrap();
     }
     assert!(settled.get());
     assert!(!owner.witnessed());
@@ -675,7 +678,7 @@ async fn release_settles_without_a_receipt_and_keeps_its_proof_across_store_fail
             }
             Ok(())
         },
-    ).await;
+    ).await.unwrap();
     assert_eq!(observations.get(), 2);
     assert_eq!(*commits.borrow(), [false, false]);
     assert_eq!(vm_state(&h, vm), 3, "an unreceipted release must fence its writer");
@@ -696,7 +699,7 @@ async fn release_after_owner_stop_carries_the_receipt_without_fencing() {
     owner.settle_with(h.supervisor(), || Ok(()), |_, stop| {
         commits.borrow_mut().push(stop.is_some());
         Ok(())
-    }).await;
+    }).await.unwrap();
     assert_eq!(*commits.borrow(), [true]);
     assert_eq!(vm_state(&h, vm), 1, "a receipted stop must not enter recovery");
     assert_admission_closed(&h);
@@ -740,7 +743,7 @@ async fn retryable_release_rollback_keeps_the_on_time_stop_and_its_receipt() {
             _ => panic!("the clean release kept failing: {committed:?}"),
         }
         committed
-    }).await;
+    }).await.unwrap();
     assert_eq!(attempts.get(), 2);
     // The second attempt released on time: stopped, clean and the original
     // stop receipt succeeded instead of being interrupted by a fence.
@@ -821,7 +824,7 @@ async fn retry_fence_serialized_with_concurrent_stop_admission_preserves_on_time
         // Drive the owner through one transient failure and past wait_retry's
         // conditional fence check while stop admission still holds the gate.
         tokio::select! {
-            () = &mut settle_fut => panic!("settle_with completed before barrier release"),
+            _ = &mut settle_fut => panic!("settle_with completed before barrier release"),
             res = &mut stop_fut => panic!("vm_stop completed before barrier release: {res}"),
             res = after_retry_fence => res.unwrap(),
         }
@@ -829,7 +832,8 @@ async fn retry_fence_serialized_with_concurrent_stop_admission_preserves_on_time
         // owner, and returns its pending receipt; then allow the clean release
         // to commit before the stop deadline.
         barrier.release();
-        let (stop, ()) = tokio::join!(stop_fut, settle_fut);
+        let (stop, settled) = tokio::join!(stop_fut, settle_fut);
+        settled.unwrap();
         stop
     };
 
@@ -880,8 +884,8 @@ async fn teardown_retry_keeps_one_launch_and_is_woken_by_the_reaper() {
             }
             Some(launch)
         },
-        async |proof| settled.set(Some(proof)),
-    ).await;
+        async |proof| { settled.set(Some(proof)); Ok(()) },
+    ).await.unwrap();
     assert_eq!(attempts.get(), 2);
     assert!(std::ptr::eq(settled.get().unwrap(), launch));
     assert!(started.elapsed() < Duration::from_secs(1), "retry waited instead of waking");

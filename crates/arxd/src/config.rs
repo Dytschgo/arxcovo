@@ -916,13 +916,6 @@ impl RootPin {
         Ok(())
     }
 
-    fn verify_static_root(&self, configured: &Path) -> Result<()> {
-        self.verify(configured)?;
-        self.verify_mounted_name(configured)?;
-        crate::vm::qualification::require_held_private_protected(&self.leaf)?;
-        Ok(())
-    }
-
     pub(crate) fn require_disjoint(&self, other: &Self) -> Result<()> {
         let first = full_directory_identity(&self.leaf)?;
         let second = full_directory_identity(&other.leaf)?;
@@ -1932,6 +1925,7 @@ impl TestVms {
             .as_deref()
             .map(|profile| {
                 StaticComposeCustody::acquire(profile, &configured_state, &pin, secret.as_ref())
+                    .map_err(|_| StaticComposeCustodyRefusal)
             })
             .transpose()?;
         let custody = VmCustody {

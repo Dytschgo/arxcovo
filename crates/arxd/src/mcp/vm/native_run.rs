@@ -32,8 +32,8 @@ const OBSERVE: Duration = Duration::from_secs(20);
 /// Short backoff while a concurrent dispatch, such as a `vm_get` poll, holds
 /// the foreground gate at the moment a validated boot is ready to commit.
 const GATE_RETRY: Duration = Duration::from_millis(10);
-/// Prompt bounded retry for establishing a recovery fence after a post-commit
-/// pre-entry failure when the immediate store write fails transiently.
+/// Prompt bounded retry for a release or recovery fence when the immediate
+/// ledger write fails transiently.
 const FENCE_RETRY_DELAY: Duration = Duration::from_millis(20);
 const FENCE_RETRY_WINDOW: Duration = Duration::from_secs(3);
 /// After a stop, drain or loss signal, an in-flight script exchange gets at
@@ -108,6 +108,8 @@ pub(super) struct Run {
     stop_handoff_barrier: Mutex<Option<Arc<BlockingBarrier>>>,
     #[cfg(test)]
     after_retry_fence: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
+    after_script_cutoff_sample: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 #[derive(Default)]
@@ -203,6 +205,8 @@ impl Run {
             stop_handoff_barrier: Mutex::default(),
             #[cfg(test)]
             after_retry_fence: Mutex::default(),
+            #[cfg(test)]
+            after_script_cutoff_sample: Mutex::default(),
         }
     }
 
@@ -216,6 +220,20 @@ impl Run {
         let (tx, rx) = tokio::sync::oneshot::channel();
         *self.after_retry_fence.lock().unwrap() = Some(tx);
         rx
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_after_script_cutoff_sample(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.after_script_cutoff_sample.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    #[cfg(test)]
+    fn signal_script_cutoff_sample(&self) {
+        if let Some(signal) = self.after_script_cutoff_sample.lock().unwrap().take() {
+            let _ = signal.send(());
+        }
     }
 
     #[cfg(test)]
@@ -870,8 +888,7 @@ impl Run {
             // No workspace was touched. Hand the committed epoch to recovery
             // instead of failing the worker, which would fence all TEST
             // admission.
-            self.hand_off(supervisor).await;
-            return Ok(());
+            return self.hand_off(supervisor).await;
         };
         let expected = binding(scope);
         let workspace = qualification.hold_start_workspace(expected);
@@ -952,7 +969,7 @@ impl Run {
                         },
                     )
                     .map_err(fail)?;
-                match NativeLaunch::hold(
+                let settled = match NativeLaunch::hold(
                     qualification,
                     LaunchRequest {
                         plan,
@@ -986,22 +1003,24 @@ impl Run {
                         self.settle_refusal(supervisor, refusal, |_| Err(PATH))
                             .await
                     }
-                }
-                Ok::<_, StartRefusal<'_>>(())
+                };
+                Ok::<_, StartRefusal<'_>>(settled)
             }
             .await;
-            if let Err(refusal) = result {
-                self.settle_refusal(supervisor, refusal, |_| Err(PATH))
-                    .await;
+            match result {
+                Ok(settled) => settled,
+                Err(refusal) => {
+                    self.settle_refusal(supervisor, refusal, |_| Err(PATH))
+                        .await
+                }
             }
         } else {
             let refusal = StartRefusal::before_create(None, expected, Some(pair), PATH);
             self.settle_refusal(supervisor, refusal, |expected| {
                 qualification.hold_start_workspace(expected)
             })
-            .await;
+            .await
         }
-        Ok(())
     }
 
     fn observe_run(
@@ -1034,8 +1053,8 @@ impl Run {
         launch: &mut L,
         authorize: &impl ScriptAuthorizer,
         revoked: impl Fn() -> bool,
-        settle: impl AsyncFnOnce(L::Proof),
-    ) {
+        settle: impl AsyncFnOnce(L::Proof) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         let release = supervisor.track_release();
         release.launched();
         let refresh = || self.observe_run(supervisor, false, &revoked);
@@ -1103,7 +1122,7 @@ impl Run {
             },
             settle,
         )
-        .await;
+        .await
     }
 
     /// One admitted script on the owned channel, authorized at dispatch.
@@ -1178,15 +1197,15 @@ impl Run {
         };
         // The terminal cutoff: the worker deadline, or a stop, revocation or
         // lost run after the final sample, suppresses the result.
-        let result = result
-            .and_then(|result| {
-                if Instant::now() >= deadline {
-                    return Err(REFUSED);
-                }
-                self.observe_run(supervisor, true, revoked).map(|_| result)
-            })
-            .ok()
-            .and_then(|(status, code)| guest_result(status, code));
+        let result = if let Ok((status, code)) = result
+            && self
+                .verify_script_cutoff(supervisor, launch, deadline, revoked)
+                .await
+        {
+            guest_result(status, code)
+        } else {
+            None
+        };
         match result {
             Some(result) => {
                 self.settle_script(supervisor, worker, Settlement::Guest(result))
@@ -1206,6 +1225,52 @@ impl Run {
         }
     }
 
+    async fn verify_script_cutoff<L: LiveLaunch>(
+        &self,
+        supervisor: &Supervisor,
+        launch: &L,
+        deadline: Instant,
+        revoked: &impl Fn() -> bool,
+    ) -> bool {
+        let retry_by = (tokio::time::Instant::now() + CONTENTION_BUDGET).min(deadline.into());
+        let stopped = || {
+            Instant::now() >= deadline
+                || self.cancel.is_cancelled()
+                || supervisor.cancel.is_cancelled()
+                || revoked()
+        };
+        while !stopped() {
+            let mut busy = false;
+            // Recheck the live child and its held custody after any backoff,
+            // as well as the ledger's lease and exact writer.
+            let current = launch.check_live(|| {
+                let captured = Instant::now();
+                match supervisor
+                    .controller
+                    .native_run_current(&self.principal, self.target, true)
+                {
+                    Ok(true) => Ok(captured),
+                    Ok(false) => Err(REFUSED),
+                    Err(error) => {
+                        busy = store::contended(&error);
+                        Err(REFUSED)
+                    }
+                }
+            });
+            #[cfg(test)]
+            self.signal_script_cutoff_sample();
+            if current.is_ok() {
+                return !stopped();
+            }
+            let now = tokio::time::Instant::now();
+            if !busy || now >= retry_by {
+                break;
+            }
+            tokio::time::sleep_until((now + GATE_RETRY).min(retry_by)).await;
+        }
+        false
+    }
+
     async fn interrupted(&self, supervisor: &Supervisor) {
         tokio::select! {
             _ = self.cancel.cancelled() => {}
@@ -1223,18 +1288,19 @@ impl Run {
         &self,
         supervisor: &Supervisor,
         mut stop: impl AsyncFnMut() -> Option<P>,
-        settle: impl AsyncFnOnce(P),
-    ) {
+        settle: impl AsyncFnOnce(P) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         self.withdraw();
         if let Some(job) = self.take_script() {
             self.settle_script(supervisor, job.worker, Settlement::Cancelled);
         }
         loop {
             if let Some(proof) = stop().await {
-                settle(proof).await;
+                settle(proof).await?;
                 break;
             }
             if !self.wait_retry(supervisor).await {
+                self.fence_after_drain(supervisor, fence_cutoff()).await?;
                 break;
             }
         }
@@ -1242,12 +1308,13 @@ impl Run {
         while self.receipt_deadline().is_some() {
             tokio::select! {
                 biased;
-                _ = supervisor.cancel.cancelled() => return,
+                _ = supervisor.cancel.cancelled() => return Ok(()),
                 _ = self.retry.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
             self.retry_receipts(supervisor);
         }
+        Ok(())
     }
 
     /// Commits the exact start under the foreground gate, then publishes a
@@ -1299,7 +1366,7 @@ impl Run {
         supervisor: &Supervisor,
         mut refusal: StartRefusal<'_>,
         mut acquire: impl FnMut(WorkspaceBinding) -> Result<ProductionWorkspace, NativeRefusal>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.withdraw();
         let release = supervisor.track_release();
         if !matches!(refusal.creation(), StartCreation::NeverCreated) {
@@ -1320,37 +1387,38 @@ impl Run {
             if let Some(held) = refusal.observe(Instant::now() + OBSERVE, &|| false, &mut acquire)
                 && let Some(proof) = held.release()
             {
-                self.settle_proof(supervisor, proof).await;
-                return;
+                return self.settle_proof(supervisor, proof).await;
             }
             if !refusal.can_progress() {
                 // No later observation can prove this release. Hand the
                 // unresolved epoch to recovery instead of pinning the lease
                 // and registration until drain.
-                self.hand_off(supervisor).await;
-                return;
+                return self.hand_off(supervisor).await;
             }
             if !self.wait_retry(supervisor).await {
-                return;
+                return self.fence_after_drain(supervisor, fence_cutoff()).await;
             }
         }
     }
 
-    pub(super) async fn hand_off(&self, supervisor: &Supervisor) {
+    pub(super) async fn hand_off(&self, supervisor: &Supervisor) -> anyhow::Result<()> {
         while supervisor.controller.fence_native_run(self.target).is_err() {
             tokio::select! {
                 biased;
-                _ = supervisor.cancel.cancelled() => return,
+                _ = supervisor.cancel.cancelled() => {
+                    return self.fence_after_drain(supervisor, fence_cutoff()).await;
+                }
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
         }
+        Ok(())
     }
 
     pub(super) async fn settle_proof(
         &self,
         supervisor: &Supervisor,
         proof: &ReleasedGeneration<'_>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.settle_with(
             supervisor,
             || {
@@ -1364,7 +1432,7 @@ impl Run {
                 })
             },
         )
-        .await;
+        .await
     }
 
     /// The held proof stays with this owner across observation, gate or
@@ -1374,32 +1442,61 @@ impl Run {
         supervisor: &Supervisor,
         mut observe: impl FnMut() -> anyhow::Result<O>,
         mut commit: impl FnMut(&O, Option<&StopReceipt>) -> anyhow::Result<()>,
-    ) {
+    ) -> anyhow::Result<()> {
+        let mut commit_observed = |observed: &O| {
+            // Serialize only the bounded ledger decision with stop admission.
+            // No handle reopen, hashing or waits under the gate.
+            let _gate = release_gate(supervisor)?;
+            let stop = self
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("TEST owner unavailable"))?
+                .stop
+                .clone();
+            if stop.is_none() {
+                self.retry_receipts(supervisor);
+                supervisor.controller.fence_native_run(self.target)?;
+            }
+            commit(observed, stop.as_deref())
+        };
         loop {
-            let committed = (|| -> anyhow::Result<()> {
-                let observed = observe()?;
-                // Serialize only the bounded ledger decision with stop
-                // admission; no handle reopen, hashing or waits under the gate.
-                let _gate = supervisor
-                    .gate
-                    .try_lock()
-                    .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
-                let stop = self
-                    .state
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("TEST owner unavailable"))?
-                    .stop
-                    .clone();
-                if stop.is_none() {
-                    self.retry_receipts(supervisor);
-                    supervisor.controller.fence_native_run(self.target)?;
+            let (observed, error) = match observe() {
+                Ok(observed) => match commit_observed(&observed) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => (Some(observed), error),
+                },
+                Err(error) => (None, error),
+            };
+            if !self.wait_retry(supervisor).await {
+                let fence_by = fence_cutoff();
+                // Shutdown stops guest effects, but an admitted stop still
+                // owns its receipt. Keep the checked proof while retrying a
+                // busy commit, leaving part of the same window to fence.
+                if store::contended(&error)
+                    && let Some(observed) = observed
+                    && retry_settlement(fence_by - CONTENTION_BUDGET, || commit_observed(&observed))
+                        .await
+                        .is_ok()
+                {
+                    return Ok(());
                 }
-                commit(&observed, stop.as_deref())
-            })();
-            if committed.is_ok() || !self.wait_retry(supervisor).await {
-                break;
+                // A failed fence is an unconfirmed worker completion. The
+                // durable epoch stays available to recovery.
+                return self.fence_after_drain(supervisor, fence_by).await;
             }
         }
+    }
+
+    async fn fence_after_drain(
+        &self,
+        supervisor: &Supervisor,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<()> {
+        retry_settlement(deadline, || {
+            let _gate = release_gate(supervisor)?;
+            supervisor.controller.fence_native_run(self.target)
+        })
+        .await
     }
 
     /// Whether this owner holds an admitted stop that can still succeed.
@@ -1433,13 +1530,39 @@ impl Run {
         }
         tokio::select! {
             biased;
-            _ = supervisor.cancel.cancelled() => {
-                // Drain hands the durable unresolved epoch to orphan recovery.
-                let _ = supervisor.controller.fence_native_run(self.target);
-                false
-            }
+            _ = supervisor.cancel.cancelled() => false,
             _ = self.retry.notified() => true,
             _ = tokio::time::sleep(Duration::from_secs(1)) => true,
+        }
+    }
+}
+
+fn release_gate(supervisor: &Supervisor) -> anyhow::Result<std::sync::MutexGuard<'_, Gate>> {
+    supervisor.gate.try_lock().map_err(|error| {
+        match error {
+            std::sync::TryLockError::WouldBlock => store::LiveAccess::Contended,
+            std::sync::TryLockError::Poisoned(_) => store::LiveAccess::Poisoned,
+        }
+        .into()
+    })
+}
+
+fn fence_cutoff() -> tokio::time::Instant {
+    tokio::time::Instant::now() + FENCE_RETRY_WINDOW
+}
+
+async fn retry_settlement(
+    deadline: tokio::time::Instant,
+    mut settle: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    loop {
+        let now = tokio::time::Instant::now();
+        anyhow::ensure!(now < deadline, "TEST shutdown settlement unconfirmed");
+        match settle() {
+            Err(error) if store::contended(&error) => {
+                tokio::time::sleep_until((now + FENCE_RETRY_DELAY).min(deadline)).await;
+            }
+            result => return result,
         }
     }
 }
