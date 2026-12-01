@@ -359,4 +359,10 @@ jobs:
     steps:
       - name: Require every Rust and UI worker to succeed
         shell: pwsh
-        run: if ('${{ needs.rust.result }}' -ne 'success' -or '${{ needs.ui.result }}' -ne 'success') { exit 1 }
+        run: |
+          $rust = '${{ needs.rust.result }}'
+          $ui = '${{ needs.ui.result }}'
+          if ($rust -ne 'success' -or $ui -ne 'success') {
+            Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui"
+            exit 1
+          }
