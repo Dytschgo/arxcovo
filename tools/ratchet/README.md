@@ -82,7 +82,16 @@ red time.
   `windows-latest` and uploads `mutation-summary-vm-policy`.
 - **Flakes.** `collect_flakes.py` reads a nightly `flake-sweep.json`
   artifact. The sweep schedules 20 iterations each of Hosted C13, A10 and
-  C16. The `flake_count` value counts probes with at least one valid failure
+  C16. The same workflow's Windows job builds the `arxd` library test once
+  and repeats the two journey tests 20 times into `flake-sweep-windows.json`
+  (`arxcovo/flake-sweep-windows/1`, about 17 runner-minutes, hard bound 30).
+  A hosted A10 first event with `phase=preflight-setup` and
+  `category=endpoint` is stored as `A10 first=endpoint phase=preflight-setup`,
+  separate from that category in another phase. The ledger journey key is
+  `journey.rs:202 interrupted cleanup-unconfirmed` when the panic row says
+  `interrupted` instead of `succeeded` and names `cleanup_unconfirmed`. The
+  owner-stop key is `journey.rs:855 Elapsed`. The `flake_count` value counts
+  probes with at least one valid failure
   and one valid pass, excluding deterministic repeat failures. When iteration
   1 passes and every later iteration fails with the same signature after
   confirmed cleanup, the artifact reports `repeat_failure` for the probe and
