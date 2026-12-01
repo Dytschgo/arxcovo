@@ -136,7 +136,7 @@ pub(super) enum StaticRootCheck {
 }
 
 /// Diagnostics from acquisition contain only check names and root roles.
-/// The foreground config boundary still emits StaticComposeCustodyRefusal.
+/// The foreground config boundary still emits `StaticComposeCustodyRefusal`.
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum StaticComposeAcquireRefusal {
