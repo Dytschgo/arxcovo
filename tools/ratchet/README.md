@@ -56,7 +56,16 @@ red time.
   mutated files and the test targets that judge them. The first scope is
   `vm-policy`: `crates/arxd/src/vm/policy.rs` (the owner-PC resource fence:
   owner idle, CPU and RAM reserve, disk cap, free-space floor and lease
-  bounds), judged by `cargo test -p arxd --test vm_policy`. The score is
+  bounds), judged by `cargo test -p arxd --test vm_policy`. The second is
+  `public-egress`: `crates/arxd/src/vm/public_egress.rs` (the static VM
+  egress fence: policy grammar and fingerprint, frozen deny tables, CIDR
+  fencing, the per-flow matcher, route and uplink checks, per-VM mode
+  binding, binary qualification and admission), judged by
+  `cargo test -p arxd --test vm_public_egress`. Its `exclude_re` drops the
+  file-custody functions (`Held`, `CustodiedPolicy`, `HeldExecutable`,
+  `custody::`, `leaf_name`) from both the sweep and the listing; that code is
+  platform-gated I/O whose `cfg(unix)` mutants a Windows sweep would report
+  as missed. The score is
   `caught / (caught + missed)` in percent, rounded to hundredths. Timeouts
   and unviable mutants are counted but excluded. The row's `details` name the
   scope, files, tests, platform, tool version and command, so the value is
@@ -78,8 +87,11 @@ red time.
   Test. Any other phase sequence or exit is refused. The reader rejects a summary whose files, tests or command
   differ from the current scope definition, so a changed scope needs a fresh
   reviewed baseline. The scheduled `Mutants` workflow (`.github/workflows/mutants.yml`, weekly and
-  `workflow_dispatch`, not required) runs the same command in six shards on
-  `windows-latest` and uploads `mutation-summary-vm-policy`.
+  `workflow_dispatch` with an optional `scope` input, not required) runs the
+  same command for every scope, in the shard count `SCOPES` gives it (six for
+  `vm-policy`, twelve for `public-egress`), on `windows-latest`, and uploads
+  one `mutation-summary-<scope>` per scope. `collect_mutants.py matrix`
+  turns `SCOPES` into the workflow's shard and summary matrices.
 - **Flakes.** `collect_flakes.py` reads a nightly `flake-sweep.json`
   artifact. The sweep schedules 20 iterations each of Hosted C13, A10 and
   C16. The `flake_count` value counts probes with at least one valid failure

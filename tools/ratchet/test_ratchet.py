@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,8 +12,8 @@ from unittest.mock import patch
 from collect_ci import attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption
 from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
 from collect_mutants import (
-    CARGO_MUTANTS_VERSION, SCOPES, canonical_command, list_argv, mutants_argv, read_summary, score_percent,
-    shard_slice, summarize,
+    CARGO_MUTANTS_VERSION, SCOPES, canonical_command, list_argv, matrix, mutants_argv, read_summary,
+    score_percent, shard_slice, summarize,
 )
 import ratchet
 from ratchet import GUARDED, compare, excluded, fitness, load_snapshot, main, metric, mutation_metric
@@ -571,6 +572,59 @@ class MutationTests(unittest.TestCase):
             mutants_argv("vm-policy", "out", jobs=0)
         with self.assertRaisesRegex(ValueError, "Unknown mutation scope"):
             mutants_argv("whole-core", "out")
+
+    def test_public_egress_scope_excludes_file_custody_from_sweep_and_listing(self):
+        spec = SCOPES["public-egress"]
+        filters = ["--file", "crates/arxd/src/vm/public_egress.rs", "--exclude-re", spec["exclude_re"]]
+        argv = mutants_argv("public-egress", "out", shard="3/12")
+        # The sweep and the unsharded listing share the filter, so shard slices line up.
+        self.assertEqual(argv[argv.index("--file"):argv.index("--file") + 4], filters)
+        self.assertEqual(list_argv("public-egress")[-4:], filters)
+        self.assertEqual(argv[-3:], ["--cargo-arg=--locked", "--cargo-arg=--test",
+                                     "--cargo-arg=vm_public_egress"])
+        self.assertIn(f"--exclude-re {spec['exclude_re']}", canonical_command("public-egress"))
+        self.assertNotIn("--exclude-re", mutants_argv("vm-policy", "out"))
+        # Names as `cargo mutants --list` 27.1.0 prints them for this file.
+        excluded_names = (
+            "replace Held::verify -> Result<(), HeldError> with Ok(())",
+            "replace == with != in Held::names",
+            "replace <impl std::fmt::Debug for CustodiedPolicy>::fmt -> std::fmt::Result with Ok(Default::default())",
+            "delete ! in CustodiedPolicy::open",
+            "replace HeldExecutable::pin -> ArtifactPin with Default::default()",
+            "replace | with & in custody::read_only",
+            "replace && with || in leaf_name",
+        )
+        kept_names = (
+            "replace == with != in admit_against",
+            "replace || with && in PublicEgressPolicy::verify_route",
+            "replace QualifiedEgressBinary::supports -> Result<(), EgressRefusal> with Ok(())",
+            "replace EgressBinaryPin::qualify -> Result<QualifiedEgressBinary, EgressRefusal> with Ok(Default::default())",
+            "replace Ipv4Cidr::contains -> bool with true",
+            "replace * with +",
+        )
+        pattern = re.compile(spec["exclude_re"])
+        for name in excluded_names:
+            with self.subTest(excluded=name):
+                self.assertTrue(pattern.search(f"crates/arxd/src/vm/public_egress.rs:1:1: {name}"))
+        for name in kept_names:
+            with self.subTest(kept=name):
+                self.assertFalse(pattern.search(f"crates/arxd/src/vm/public_egress.rs:1:1: {name}"))
+
+    def test_workflow_matrix_has_one_job_per_shard_of_each_selected_scope(self):
+        plan = matrix("all")
+        self.assertEqual([row["scope"] for row in plan["scopes"]["include"]], sorted(SCOPES))
+        self.assertEqual(len(plan["shards"]["include"]), sum(spec["shards"] for spec in SCOPES.values()))
+        single = matrix("public-egress")
+        self.assertEqual(single["scopes"], {"include": [{"scope": "public-egress", "shards": 12}]})
+        self.assertEqual([(row["shard"], row["shards"]) for row in single["shards"]["include"]],
+                         [(index, 12) for index in range(12)])
+        self.assertTrue(all(1 <= spec["shards"] <= 32 for spec in SCOPES.values()))
+        with self.assertRaisesRegex(ValueError, "Unknown mutation scope"):
+            matrix("whole-core")
+        # The dispatch input offers exactly the defined scopes.
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/mutants.yml").read_text(encoding="utf-8")
+        options = re.search(r"options:\n((?:\s+- \S+\n)+)", workflow)[1].split()
+        self.assertEqual(sorted(option for option in options if option != "-"), sorted(["all", *SCOPES]))
 
     def test_shard_slices_match_cargo_mutants_listings(self):
         # Shard sizes `cargo mutants --list --shard K/N` printed for the 47 vm-policy mutants (27.1.0).

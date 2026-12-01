@@ -25,6 +25,20 @@ SCOPES = {
         "tests": ["vm_policy"],
         "covers": "VM host resource fence: owner idle, CPU and RAM reserve, "
                   "disk cap, free-space floor and lease bounds",
+        "shards": 6,
+    },
+    "public-egress": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/vm/public_egress.rs"],
+        "tests": ["vm_public_egress"],
+        # The file-custody half (held handles, owner-only ACLs, file identity)
+        # is platform-gated I/O; a Windows sweep would report its cfg(unix)
+        # mutants as missed. The scope keeps the pure policy evaluation.
+        "exclude_re": r"\b(Held|CustodiedPolicy|HeldExecutable|custody)(::|>)|\bleaf_name\b",
+        "covers": "Static VM egress policy: policy grammar and fingerprint, frozen "
+                  "deny tables, CIDR fencing, per-flow matcher, route and uplink "
+                  "checks, per-VM mode binding, binary qualification and admission",
+        "shards": 12,
     },
 }
 # cargo-mutants exit codes that still produce a complete measurement:
@@ -51,14 +65,33 @@ def scope_spec(scope):
         raise ValueError(f"Unknown mutation scope {scope!r}") from None
 
 
+def scope_filters(spec):
+    """The mutated files and the optional name exclusion; the sweep and the listing share them."""
+    argv = [arg for path in spec["files"] for arg in ("--file", path)]
+    if "exclude_re" in spec:
+        argv += ["--exclude-re", spec["exclude_re"]]
+    return argv
+
+
+def matrix(scope):
+    """Workflow matrices: one job per shard of each selected scope, and one summary per scope."""
+    scopes = sorted(SCOPES) if scope == "all" else [scope]
+    for name in scopes:
+        scope_spec(name)
+    return {
+        "shards": {"include": [{"scope": name, "shard": index, "shards": SCOPES[name]["shards"]}
+                               for name in scopes for index in range(SCOPES[name]["shards"])]},
+        "scopes": {"include": [{"scope": name, "shards": SCOPES[name]["shards"]} for name in scopes]},
+    }
+
+
 def mutants_argv(scope, output, *, jobs=1, shard=None):
     """The cargo-mutants command for a scope; the same argv runs locally and in CI."""
     spec = scope_spec(scope)
     if type(jobs) is not int or not 1 <= jobs <= 8:
         raise ValueError("cargo-mutants jobs must be 1 to 8")
     argv = ["cargo", "mutants", "--no-shuffle", "-j", str(jobs), "--test-package", spec["package"]]
-    for path in spec["files"]:
-        argv += ["--file", path]
+    argv += scope_filters(spec)
     if shard is not None:
         match = SHARD.fullmatch(shard)
         if not match or int(match[1]) >= int(match[2]) or int(match[2]) > MAX_SHARDS:
@@ -75,10 +108,8 @@ def mutants_argv(scope, output, *, jobs=1, shard=None):
 def list_argv(scope):
     """List every mutant of a scope, unsharded, so a summary can prove full coverage."""
     spec = scope_spec(scope)
-    argv = ["cargo", "mutants", "--list", "--json", "--no-shuffle", "--test-package", spec["package"]]
-    for path in spec["files"]:
-        argv += ["--file", path]
-    return argv
+    return ["cargo", "mutants", "--list", "--json", "--no-shuffle", "--test-package", spec["package"],
+            *scope_filters(spec)]
 
 
 def canonical_command(scope):
@@ -356,7 +387,13 @@ def main():
                        help=f"a shard's {MUTANT_LIST}; repeat for every shard")
     merge.add_argument("--shard", required=True, action="append", nargs=2, metavar=("K/N", "OUTCOMES"),
                        help="a shard label and its outcomes.json; repeat for every shard (0/1 if unsharded)")
+    plan = commands.add_parser("matrix", help="print the workflow matrices as GitHub output lines")
+    plan.add_argument("--scope", required=True, choices=["all", *sorted(SCOPES)])
     args = parser.parse_args()
+    if args.action == "matrix":
+        for name, value in matrix(args.scope).items():
+            print(f"{name}={json.dumps(value, separators=(',', ':'))}")
+        return 0
     if args.action == "run":
         return run(args.scope, args.output, args.jobs, args.shard)
     shards = [(label, bounded_json(path, MAX_OUTCOMES_BYTES)) for label, path in args.shard]
