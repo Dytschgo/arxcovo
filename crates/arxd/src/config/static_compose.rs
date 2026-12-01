@@ -9,6 +9,11 @@ use super::{
     windows_path_contains,
 };
 #[cfg(all(windows, target_arch = "x86_64"))]
+use crate::vm::{
+    paths::LocalPath,
+    qualification::{DossierHoldRefusal, PreparedStaticDossier, require_held_private_protected},
+};
+#[cfg(all(windows, target_arch = "x86_64"))]
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -111,11 +116,76 @@ impl StaticComposeProfile {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StaticRoot {
+    State,
+    Secret,
+    Backup,
+    Registry,
+    Dossier,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StaticRootCheck {
+    ConfiguredPath,
+    EnrolledPin,
+    Identity,
+    MountedName,
+    PrivateAcl,
+}
+
+/// Diagnostics from acquisition contain only check names and root roles.
+/// The foreground config boundary still emits StaticComposeCustodyRefusal.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StaticComposeAcquireRefusal {
+    Root(StaticRoot, StaticRootCheck),
+    HeldDirectoryDisjointness(StaticRoot, StaticRoot),
+    EnrollmentPath,
+    EnrollmentParent,
+    EnrollmentParentPin,
+    EnrollmentParentMountedName,
+    EnrollmentParentHeldPath,
+    OverlapRootPath(StaticRoot),
+    OverlapRootHeldPath(StaticRoot),
+    EnrollmentOverlap(StaticRoot),
+    SelectionPins,
+    Dossier(DossierHoldRefusal),
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl std::fmt::Display for StaticComposeAcquireRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&StaticComposeCustodyRefusal, f)
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl std::error::Error for StaticComposeAcquireRefusal {}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl RootPin {
+    fn check_static_root(&self, configured: &Path) -> Result<(), StaticRootCheck> {
+        self.verify(configured)
+            .map_err(|_| StaticRootCheck::Identity)?;
+        self.verify_mounted_name(configured)
+            .map_err(|_| StaticRootCheck::MountedName)?;
+        require_held_private_protected(&self.leaf).map_err(|_| StaticRootCheck::PrivateAcl)
+    }
+
+    pub(super) fn verify_static_root(&self, configured: &Path) -> Result<()> {
+        self.check_static_root(configured)
+            .map_err(|_| StaticComposeCustodyRefusal.into())
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) struct StaticComposeCustody {
     pub(super) backup: Option<ComposeRoot>,
     pub(super) registry: Option<ComposeRoot>,
     dossiers: Vec<ComposeRoot>,
-    pub(super) qualifications: Vec<crate::vm::qualification::PreparedStaticDossier>,
+    pub(super) qualifications: Vec<PreparedStaticDossier>,
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -125,86 +195,129 @@ impl StaticComposeCustody {
         state_path: &Path,
         state: &RootPin,
         secret: Option<&ComposeRoot>,
-    ) -> Result<Self> {
-        use crate::vm::{paths::LocalPath, qualification::PreparedStaticDossier};
-        let acquire = || {
-            let local = |raw: &str| LocalPath::parse(raw).map_err(|_| StaticComposeCustodyRefusal);
-            let hold = |raw: &str, expected: &ExpectedVmStore| {
-                let configured = PathBuf::from(local(raw)?.as_str());
-                let path = vm_path(&configured)?;
-                let pin = RootPin::acquire_enrolled(&path, expected)?;
-                pin.verify_static_root(&configured)?;
-                Ok::<_, anyhow::Error>(ComposeRoot { configured, pin })
-            };
-            state.verify_static_root(state_path)?;
-            if let Some(root) = secret {
-                root.pin.verify_static_root(&root.configured)?;
-            }
-            let backup = profile
-                .backup
-                .as_ref()
-                .map(|backup| hold(&backup.root, &backup.expected_root))
-                .transpose()?;
-            let registry = profile
-                .registry
-                .as_ref()
-                .map(|registry| hold(&registry.root, &registry.expected_root))
-                .transpose()?;
-            let dossiers = profile
-                .selections()
-                .map(|selected| hold(&selected.dossier, &selected.expected_dossier_root))
-                .collect::<Result<Vec<_>>>()?;
-            let mut roots = vec![(state_path, state)];
-            roots.extend(
-                secret
-                    .into_iter()
-                    .chain(&backup)
-                    .chain(&registry)
-                    .chain(&dossiers)
-                    .map(|root| (root.configured.as_path(), &root.pin)),
-            );
-            for (index, (_, root)) in roots.iter().enumerate() {
-                for (_, other) in &roots[..index] {
-                    root.require_disjoint(other)?;
-                }
-            }
-            let mut qualifications = Vec::with_capacity(dossiers.len());
-            for selected in profile.selections() {
-                let enrollment = local(&selected.enrollment)?;
-                // Check both path spellings and held identities for every root.
-                let enrollment_path = vm_path(Path::new(enrollment.as_str()))?;
-                let enrollment_parent = enrollment_path
-                    .parent()
-                    .ok_or(StaticComposeCustodyRefusal)?;
-                let parent = RootPin::acquire(enrollment_parent)?;
-                parent.verify_mounted_name(enrollment_parent)?;
-                let parent_path = held_volume_path(&parent.leaf)?;
-                for (name, root) in &roots {
-                    anyhow::ensure!(
-                        !local(name.to_str().ok_or(StaticComposeCustodyRefusal)?)?
-                            .overlaps(&enrollment)
-                            && !windows_path_contains(&held_volume_path(&root.leaf)?, &parent_path),
-                        StaticComposeCustodyRefusal
-                    );
-                }
-                qualifications.push(
-                    PreparedStaticDossier::hold(
-                        &local(&selected.dossier)?,
-                        &selected.expected_dossier_root,
-                        &enrollment,
-                        selected.pins()?,
-                    )
-                    .map_err(|_| StaticComposeCustodyRefusal)?,
-                );
-            }
-            Ok(Self {
-                backup,
-                registry,
-                dossiers,
-                qualifications,
+    ) -> Result<Self, StaticComposeAcquireRefusal> {
+        use StaticComposeAcquireRefusal as Refusal;
+        state
+            .check_static_root(state_path)
+            .map_err(|check| Refusal::Root(StaticRoot::State, check))?;
+        if let Some(root) = secret {
+            root.pin
+                .check_static_root(&root.configured)
+                .map_err(|check| Refusal::Root(StaticRoot::Secret, check))?;
+        }
+        let backup = profile
+            .backup
+            .as_ref()
+            .map(|backup| Self::hold_root(StaticRoot::Backup, &backup.root, &backup.expected_root))
+            .transpose()?;
+        let registry = profile
+            .registry
+            .as_ref()
+            .map(|registry| {
+                Self::hold_root(
+                    StaticRoot::Registry,
+                    &registry.root,
+                    &registry.expected_root,
+                )
             })
-        };
-        acquire().map_err(|_: anyhow::Error| StaticComposeCustodyRefusal.into())
+            .transpose()?;
+        let dossiers = profile
+            .selections()
+            .map(|selected| {
+                Self::hold_root(
+                    StaticRoot::Dossier,
+                    &selected.dossier,
+                    &selected.expected_dossier_root,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut roots = vec![(StaticRoot::State, state_path, state)];
+        roots.extend(
+            [
+                (StaticRoot::Secret, secret),
+                (StaticRoot::Backup, backup.as_ref()),
+                (StaticRoot::Registry, registry.as_ref()),
+            ]
+            .into_iter()
+            .filter_map(|(role, root)| root.map(|root| (role, root)))
+            .chain(dossiers.iter().map(|root| (StaticRoot::Dossier, root)))
+            .map(|(role, root)| (role, root.configured.as_path(), &root.pin)),
+        );
+        for (index, (role, _, root)) in roots.iter().enumerate() {
+            for (other_role, _, other) in &roots[..index] {
+                root.require_disjoint(other)
+                    .map_err(|_| Refusal::HeldDirectoryDisjointness(*role, *other_role))?;
+            }
+        }
+        let qualifications = profile
+            .selections()
+            .map(|selected| Self::hold_selection(selected, &roots))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            backup,
+            registry,
+            dossiers,
+            qualifications,
+        })
+    }
+
+    fn hold_root(
+        role: StaticRoot,
+        raw: &str,
+        expected: &ExpectedVmStore,
+    ) -> Result<ComposeRoot, StaticComposeAcquireRefusal> {
+        use StaticComposeAcquireRefusal as Refusal;
+        let invalid_path = || Refusal::Root(role, StaticRootCheck::ConfiguredPath);
+        let parsed = LocalPath::parse(raw).map_err(|_| invalid_path())?;
+        let configured = PathBuf::from(parsed.as_str());
+        let path = vm_path(&configured).map_err(|_| invalid_path())?;
+        let pin = RootPin::acquire_enrolled(&path, expected)
+            .map_err(|_| Refusal::Root(role, StaticRootCheck::EnrolledPin))?;
+        pin.check_static_root(&configured)
+            .map_err(|check| Refusal::Root(role, check))?;
+        Ok(ComposeRoot { configured, pin })
+    }
+
+    fn hold_selection(
+        selected: &StaticComposeSelection,
+        roots: &[(StaticRoot, &Path, &RootPin)],
+    ) -> Result<PreparedStaticDossier, StaticComposeAcquireRefusal> {
+        use StaticComposeAcquireRefusal as Refusal;
+        let enrollment =
+            LocalPath::parse(&selected.enrollment).map_err(|_| Refusal::EnrollmentPath)?;
+        // Check both path spellings and held identities for every root.
+        let enrollment_path =
+            vm_path(Path::new(enrollment.as_str())).map_err(|_| Refusal::EnrollmentPath)?;
+        let enrollment_parent = enrollment_path.parent().ok_or(Refusal::EnrollmentParent)?;
+        let parent =
+            RootPin::acquire(enrollment_parent).map_err(|_| Refusal::EnrollmentParentPin)?;
+        parent
+            .verify_mounted_name(enrollment_parent)
+            .map_err(|_| Refusal::EnrollmentParentMountedName)?;
+        let parent_path =
+            held_volume_path(&parent.leaf).map_err(|_| Refusal::EnrollmentParentHeldPath)?;
+        for (role, name, root) in roots {
+            let name = name.to_str().ok_or(Refusal::OverlapRootPath(*role))?;
+            let local = LocalPath::parse(name).map_err(|_| Refusal::OverlapRootPath(*role))?;
+            if local.overlaps(&enrollment)
+                || windows_path_contains(
+                    &held_volume_path(&root.leaf)
+                        .map_err(|_| Refusal::OverlapRootHeldPath(*role))?,
+                    &parent_path,
+                )
+            {
+                return Err(Refusal::EnrollmentOverlap(*role));
+            }
+        }
+        let dossier = LocalPath::parse(&selected.dossier)
+            .map_err(|_| Refusal::Root(StaticRoot::Dossier, StaticRootCheck::ConfiguredPath))?;
+        PreparedStaticDossier::hold(
+            &dossier,
+            &selected.expected_dossier_root,
+            &enrollment,
+            selected.pins().map_err(|_| Refusal::SelectionPins)?,
+        )
+        .map_err(Refusal::Dossier)
     }
 
     pub(super) fn verify(&self) -> Result<()> {
