@@ -219,14 +219,6 @@ test('Rust retains every native, Python and package validation with exact comman
         with:
           toolchain: 1.95.0
           components: rustfmt, clippy`,
-    `name: Cache Windows Rust dependencies
-        if: runner.os == 'Windows' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: windows-deps-v1-\${{ hashFiles('Cargo.lock', 'vendor/libsqlite3-sys-0.35.0/**') }}
-          env-vars: ImageOS ImageVersion
-          cache-bin: 'false'
-          cache-workspace-crates: 'false'`,
     `name: Cache macOS Rust dependencies
         if: runner.os == 'macOS' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
