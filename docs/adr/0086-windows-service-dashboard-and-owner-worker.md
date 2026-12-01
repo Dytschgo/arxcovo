@@ -187,7 +187,7 @@ Each PR covers one concern with meaningful tests. None installs or starts a serv
   - **Native.** The same-session native worker-exit test now records the active command's PID and its grandchild's PID with their start times while live. It asserts that both are gone after the revoked worker's Job closes.
 
   The installed LocalSystem session-0 to interactive launch, VMs and DPAPI under that installed worker, and logged-off behavior remain **unverified on real hardware**.
-- **Consequence.** The owner's VMs run inside the worker's kill-on-close Job. A service stop first requests each live run's checked stop as above. Logoff, a session switch or worker loss still end every VM the worker started, including static VMs, by Job termination, and the next owner launch's startup sweep recovers their state. In this profile, static VMs serve only while the owner is logged on. That is the current behaviour, and whether to accept it is a pending owner decision (below). The checked stop under the installed worker, the nested QEMU process custody and media release are **unverified on real hardware**.
+- **Consequence.** The owner's VMs run inside the worker's kill-on-close Job. A service stop first requests each live run's checked stop as above. Logoff, a session switch or worker loss still end every VM the worker started, including static VMs, by Job termination, and the next owner launch's startup sweep recovers their state. In this profile, static VMs serve only while the owner is logged on. The owner accepted this session-bound uptime for v1 (Owner decision on static VMs at logoff, below). The checked stop under the installed worker, the nested QEMU process custody and media release are **unverified on real hardware**.
 
 #### End-to-end invariants and evidence
 
@@ -246,8 +246,8 @@ Each PR covers one concern with meaningful tests. None installs or starts a serv
   covers installed ACL and access readback, verified credential loading,
   exclusive bind from a second account, SCM status from the Medium
   worker, session notifications and failure actions in effect. These
-  paths are **unverified on real hardware**. Both arming gates and the
-  pending static-VM logoff decision carry forward.
+  paths are **unverified on real hardware**. Both arming gates carry forward. The
+  static-VM logoff decision was settled on 2026-12-01 (option A, below).
 
 
 ### ADR 0087 PR 4a amendment
@@ -304,7 +304,7 @@ PR 5 itself carries these forward:
 - **Before the dashboard can change any VM.** Prove dashboard session isolation as required above. Until then the dashboard offers only the read-only VM views.
 - **A service-side VM audit, if wanted.** VM refusals at the service, such as when the worker is absent, leave no durable row today. Recording them needs a reviewed migration of the service activity store's tool vocabulary.
 - **PR 7.** Verify that the installed configure surface retains the live caller-token check when setting `vm_config`, and that the service leaves the configured path unopened.
-- **Pending owner decision.** Static VMs in this profile stop at owner logoff, because the worker's Job ends them. The PR 5 review raised this as a design conflict with the hosting ADRs, for the owner to decide before VM hosting is armed. The owner can accept session-bound uptime or approve an architecture that keeps the main static VM serving across logoff. Running them without an owner session would need an execution identity this ADR does not provide. Any change goes through docs/ROADMAP.md and a new ADR.
+- **Owner decision on static VMs at logoff (option A, owner decision 2026-12-01, Dylan's reply "Slim A yes" as relayed by oversight (the babysitter thread)).** Static VMs in this profile stop at owner logoff, because the worker's Job ends them. The PR 5 review raised this as a design conflict with the hosting ADRs. The owner chose option A and accepts session-bound uptime for v1: `arx-main-web` serves only while he is signed in. This settles the item before PR 7. Option B is a separate owner-token VM host that keeps static VMs serving across logoff. It needs an execution identity this ADR does not provide, and it is recorded in docs/ROADMAP.md for a later release; any such change needs a new ADR.
 
 ## Consequences
 
