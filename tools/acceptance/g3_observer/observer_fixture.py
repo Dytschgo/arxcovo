@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import subprocess
 import sys
 from pathlib import Path
 
@@ -13,9 +12,8 @@ import static_network_witness as network
 from observer_files import monotonic_ms
 from observer_receive import Row, compact, report
 from observer_sign import (
-    cmd_pubkey, expected_arrivals, load_request, load_started, openssl, write_armed, write_capture,
+    create_key, expected_arrivals, load_request, load_started, publish_public_key, write_armed, write_capture,
 )
-from types import SimpleNamespace
 
 PROFILE = {
     "public_tcp_target": "198.51.100.42:40800",
@@ -92,9 +90,7 @@ def main(action, run_arg, *args):
     pub = run / "observer-public.json"
     if action == "init":
         (run / "out").mkdir()
-        subprocess.run([openssl(), "genpkey", "-algorithm", "ED25519", "-out", str(key)],
-                       check=True, timeout=10, capture_output=True)
-        cmd_pubkey(SimpleNamespace(key=key, output=pub))
+        publish_public_key(create_key(key), pub)
         (run / "profile.json").write_bytes(compact(PROFILE))
         return
     raw, request = load_request(run)

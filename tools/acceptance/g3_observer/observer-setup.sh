@@ -25,7 +25,7 @@ done
   echo "relay and operator must use distinct SSH keys" >&2
   exit 1
 }
-for file in observer_files.py observer_gate.py observer_sign.py observer_receive.py observer-keygen.sh; do
+for file in observer_files.py observer_gate.py observer_sign.py observer_receive.py open_minimal.py observer-keygen.sh; do
   [ -f "$source/$file" ] || { echo "reviewed observer files missing" >&2; exit 1; }
 done
 [ -f "$repo/tools/acceptance/static_network_witness.py" ]
@@ -36,7 +36,7 @@ fi
 
 useradd --create-home --home-dir "$home" --shell /bin/bash --user-group arxobs
 install -d -o arxobs -g arxobs -m 0700 "$home/.ssh" "$base" "$base/bin"
-for file in observer_files.py observer_gate.py observer_sign.py observer_receive.py observer-keygen.sh; do
+for file in observer_files.py observer_gate.py observer_sign.py observer_receive.py open_minimal.py observer-keygen.sh; do
   install -o arxobs -g arxobs -m 0500 "$source/$file" "$base/bin/$file"
 done
 install -o arxobs -g arxobs -m 0400 "$repo/tools/acceptance/static_network_witness.py" "$base/static_network_witness.py"

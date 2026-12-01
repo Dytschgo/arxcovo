@@ -23,9 +23,10 @@ from observer_files import (
 )
 from observer_gate import MAX_RUNS, RUN_ID
 from observer_sign import (
-    ARM_SECONDS, CAPTURE_SECONDS, MAX_REQUEST_BYTES, clock_map, fields,
+    ARM_SECONDS, CAPTURE_SECONDS, MAX_REQUEST_BYTES, MINIMAL, capture_domain, clock_map, fields,
     is_int, load_request, load_started, strict_json, target_row, write_armed, write_capture,
 )
+import open_minimal
 
 LOCAL_CASES = {"Private", "OnLink", "Cgnat", "PublicNumberedLan"}
 PHASES = ("before", "guest", "after")
@@ -40,23 +41,29 @@ def compact(value):
 
 def load_plan(path):
     plan = strict_json(read_bounded(path, MAX_REQUEST_BYTES, "receiver plan"), "receiver plan")
-    fields(plan, ("policy", "topology", "host_port", "targets"), label="receiver plan")
+    fields(plan, ("policy", "topology", "host_port", "targets"), ("profile",), label="receiver plan")
+    need(plan.get("profile", MINIMAL) == MINIMAL, "receiver plan profile")
     need(isinstance(plan["targets"], list) and 1 <= len(plan["targets"]) <= 128, "receiver plan size")
     return plan
 
 
 def local_targets(plan, request):
     need(request.get("mode") == "open", "open request required")
-    need(all(plan[key] == request.get(key) for key in ("policy", "topology", "host_port")),
-         "request policy, topology or host port differs from plan")
+    need(all(plan.get(key) == request.get(key) for key in ("policy", "topology", "host_port", "profile")),
+         "request policy, topology, host port or profile differs from plan")
+    profile = request.get("profile")
+    if profile == MINIMAL:
+        open_minimal.require_matrix(request)
+    allowed = open_minimal.LOCAL_CASES if profile == MINIMAL else LOCAL_CASES
     need(len(plan["targets"]) == len(request["targets"]), "receiver plan row count")
     def identity(target):
-        return target["case"], target["transport"], bytes(target["identity"]), target.get("destination")
+        return (target["case"], target["transport"], bytes(target["identity"]), target.get("destination"),
+                target.get("evidence_type"))
 
     receivers = {}
     for row in plan["targets"]:
         fields(row, ("target", "receiver"), label="receiver plan row")
-        name = identity(target_row(row["target"], "receiver plan target"))
+        name = identity(target_row(row["target"], "receiver plan target", profile))
         need(name not in receivers, "duplicate receiver plan target")
         receivers[name] = row["receiver"]
     local, unmet = {}, []
@@ -65,7 +72,7 @@ def local_targets(plan, request):
         need(name in receivers, f"receiver plan differs from request at row {index}")
         receiver = receivers.pop(name)
         if receiver == "local":
-            need(target["case"] in LOCAL_CASES and "destination" in target,
+            need(target["case"] in allowed and "destination" in target,
                  f"row {index} requires independent external instrumentation")
             host, _, port = target["destination"].partition(":")
             address = ipaddress.IPv4Address(host)
@@ -263,13 +270,19 @@ def external_rows(run, request, rows):
     return data["route_change"], ordered
 
 
-def report(run, request, rows, started, offset, uncertainty, latest):
+def report(run, request, rows, started, offset, uncertainty, latest, evidence=None):
+    """Merge local and external rows; `evidence(index, row)` adds open-minimal local digests."""
     change, external = external_rows(run, request, rows)
-    observations = [
-        rows[index].report(offset, uncertainty, started["window_start_ms"], latest)
-        if index in rows else external[index]
-        for index in range(len(request["targets"]))
-    ]
+    need((evidence is not None) == (request.get("profile") == MINIMAL), "local evidence digests")
+    observations = []
+    for index in range(len(request["targets"])):
+        if index in rows:
+            row = rows[index].report(offset, uncertainty, started["window_start_ms"], latest)
+            if evidence is not None:
+                row["evidence_sha256"] = evidence(index, rows[index])
+            observations.append(row)
+        else:
+            observations.append(external[index])
     return compact(dict(run=request["run"], boot=request["boot"], generation=request["generation"],
                         nonce=request["nonce"], route_change=change, observations=observations))
 
@@ -298,7 +311,7 @@ def collect(run, key, pub, plan):
         publish_noreplace(run / "tags.json", compact([
             [index, *(payload.hex() for payload in values)] for index, values in tags.items()
         ]))
-        write_armed(run, key, pub, request_raw, arm_deadline)
+        write_armed(run, key, pub, request_raw, arm_deadline, capture_domain(request))
         print(f"armed {run.name}; {len(rows)} local rows", flush=True)
         started_path = run / "started.json"
         deadline = monotonic_ms() + CAPTURE_SECONDS * 1_000
@@ -332,7 +345,11 @@ def collect(run, key, pub, plan):
             raise Refused("finish step missing")
 
         latest = monotonic_ms() + offset - uncertainty
-        body = report(run, request, rows, started, offset, uncertainty, latest)
+        evidence = None
+        if request.get("profile") == MINIMAL:
+            def evidence(index, row):
+                return open_minimal.local_evidence(run, request_raw, index, tags[index], row, offset, uncertainty)
+        body = report(run, request, rows, started, offset, uncertainty, latest, evidence)
         publish_noreplace(run / "report.json", body)
         write_capture(run, key, pub, request_raw, request, started, body, deadline, latest)
         print("capture.bin published", flush=True)

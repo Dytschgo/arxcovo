@@ -1,0 +1,1 @@
+{"public_tcp_target":"8.8.8.8:443","public_dns_target":"9.9.9.9:53","topology":{"vpn_target":"172.20.0.9","management_target":"192.168.50.9","downstream_lans":[{"subnet":"172.19.0.0/24","target":"172.19.0.255:40807"}]}}

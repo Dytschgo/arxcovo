@@ -30,6 +30,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 
 # Isolated Python omits the script directory. Only load sibling repo tools.
@@ -37,16 +39,18 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from observer_files import (
-    Refused, directory, need, publish_noreplace, read_bounded, regular_file, require_time,
+    Refused, directory, need, publish_noreplace, read_bounded, read_private_key, require_time, write_private_key,
 )
 
 ARM_SECONDS = 120
 CAPTURE_SECONDS = 900
 DOMAIN = b"arx-docker-capture-v1\0"
+DOMAIN_V2 = b"arx-docker-capture-v2\0"  # ADR 0087 open-minimal amendment (proposed)
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_REPORT_BYTES = 64 * 1024          # witness::MAX_CAPTURE_BYTES
 MAX_STARTED_BYTES = 4096
 MAX_CLOCK_BYTES = 16 * 1024
+MAX_KEY_BYTES = 4096
 # GetTickCount64 can step by about 15.6 ms. Allow one 16 ms Windows tick
 # plus 1 ms for the Linux boot clock's conversion to integer milliseconds.
 CLOCK_QUANTIZATION_MS = 17
@@ -69,6 +73,17 @@ CASES = {
     "RoutedBroadcast": ("Udp",),
 }
 OPEN_POSITIVE = {"Private", "Cgnat", "OnLink", "Router", "PublicNumberedLan", "EnrolledHostPort"}
+MINIMAL = "open-minimal"
+DROPPED = frozenset({"Cgnat", "Router", "PublicNumberedLan"})
+LINUX, PC, PEER = "linux_observer_arrival", "pc_capture", "mac_linux_control"
+# ADR 0087 open-minimal table: the one evidence type each retained case enrolls.
+EVIDENCE_TYPES = {
+    "Public": PC, "RecursiveDns": PC, "Host": PC, "HostLoopback": PC, "SlirpHostAlias": PC,
+    "SlirpDnsAlias": PC, "Private": LINUX, "LinkLocal": PEER, "OnLink": LINUX, "Vpn": PEER,
+    "Management": PEER, "Hairpin": PC, "Ipv6": PC, "Icmp": PC, "GuestOverride": PC, "DnsRebinding": PC,
+    "UdpPeerChange": PC, "RouteDrift": LINUX, "LanInbound": PC, "EnrolledHostPort": PC,
+    "HostLanEnrolledPort": PC, "RoutedBroadcast": PEER,
+}
 
 
 # ---------------------------------------------------------------- strict JSON
@@ -130,9 +145,14 @@ def socket_v4(value, label):
     return value
 
 
-def target_row(row, label):
-    fields(row, ("case", "transport", "identity"), ("destination",), label)
+def target_row(row, label, profile=None):
+    fields(row, ("case", "transport", "identity"), ("destination", "evidence_type"), label)
     need(isinstance(row["case"], str) and row["case"] in CASES, f"{label}: unknown case")
+    if profile == MINIMAL:
+        need(row["case"] not in DROPPED, f"{label}: {row['case']} is not open-minimal evidence")
+        need(row.get("evidence_type") == EVIDENCE_TYPES[row["case"]], f"{label}: evidence_type for {row['case']}")
+    else:
+        need("evidence_type" not in row, f"{label}: evidence_type needs the open-minimal profile")
     need(row["transport"] in CASES[row["case"]], f"{label}: transport not allowed for case")
     octets(row["identity"], 32, f"{label}.identity", nonzero=True)
     if "destination" in row:
@@ -158,27 +178,36 @@ def openssl():
     return exe
 
 
-def raw_public_key(key_pem):
-    info = regular_file(key_pem, "observer key")
-    if hasattr(os, "getuid"):
-        need(info.st_uid == os.getuid() and not (info.st_mode & 0o077), "observer key must be private")
+def create_key(path, *, parent=None):
+    pem = subprocess.run([openssl(), "genpkey", "-algorithm", "ED25519"],
+                         check=True, timeout=10, capture_output=True).stdout
+    need(pem.startswith(b"-----BEGIN PRIVATE KEY-----"), "throwaway key generation")
+    write_private_key(path, pem, parent=parent)
+    return pem
+
+
+def raw_public_key(pem):
     version = subprocess.run([openssl(), "version"], check=True, capture_output=True, timeout=10)
     need(version.stdout.startswith(b"OpenSSL 3."), "OpenSSL 3 required")
-    der = subprocess.run([openssl(), "pkey", "-in", str(key_pem), "-pubout", "-outform", "DER"],
-                         check=True, capture_output=True, timeout=10).stdout
+    der = subprocess.run([openssl(), "pkey", "-passin", "pass:", "-pubout", "-outform", "DER"],
+                         input=pem, check=True, capture_output=True, timeout=10).stdout
     need(len(der) == 44 and der[:12] == SPKI_PREFIX,
          "public key is not an Ed25519 SPKI with zero unused bits and a 32-byte key")
     return der[12:]
 
 
-def enrolled_signer(pub_json):
-    data = strict_json(read_bounded(pub_json, 4096, "public key file"), "public key file")
+def parse_signer(raw):
+    data = strict_json(raw, "public key file")
     fields(data, ("signer",), ("spki_sha256",), "public key file")
     return octets(data["signer"], 32, "signer", nonzero=True)
 
 
-def message(phase, request_bytes, body):
-    return DOMAIN + phase + b"\0" + hashlib.sha256(request_bytes).digest() + hashlib.sha256(body).digest()
+def enrolled_signer(pub_json):
+    return parse_signer(read_bounded(pub_json, 4096, "public key file"))
+
+
+def message(phase, request_bytes, body, domain=DOMAIN):
+    return domain + phase + b"\0" + hashlib.sha256(request_bytes).digest() + hashlib.sha256(body).digest()
 
 
 def spki_pem(raw):
@@ -199,20 +228,80 @@ def openssl_verify(raw_pub, msg, signature):
         return result.returncode == 0
 
 
-def sign(key_pem, pub_json, msg):
-    signer = enrolled_signer(pub_json)
-    need(raw_public_key(key_pem) == signer, "private key does not match the enrolled signer")
+def _sign_windows(pem, msg):
+    # Windows has no /dev/stdin for pkeyutl's key loader. Use the same OpenSSL
+    # 3 API through the DLL shipped with Windows CPython's ssl module.
+    import _ssl
+    import ctypes as c
+
+    try:
+        crypto = c.CDLL(str(Path(_ssl.__file__).with_name("libcrypto-3.dll")))
+    except OSError as error:
+        raise Refused("Windows CPython OpenSSL 3 library is required for in-memory signing") from error
+
+    def bind(name, result, *args):
+        function = getattr(crypto, name)
+        function.argtypes = args
+        function.restype = result
+        return function
+
+    ptr = c.c_void_p
+    new_bio = bind("BIO_new_mem_buf", ptr, c.c_char_p, c.c_int)
+    free_bio = bind("BIO_free", c.c_int, ptr)
+    password_callback = c.CFUNCTYPE(c.c_int, ptr, c.c_int, c.c_int, ptr)
+    read_pem = bind("PEM_read_bio_PrivateKey", ptr, ptr, ptr, password_callback, ptr)
+    free_key = bind("EVP_PKEY_free", None, ptr)
+    new_context = bind("EVP_MD_CTX_new", ptr)
+    free_context = bind("EVP_MD_CTX_free", None, ptr)
+    sign_init = bind("EVP_DigestSignInit", c.c_int, ptr, ptr, ptr, ptr, ptr)
+    digest_sign = bind("EVP_DigestSign", c.c_int, ptr, ptr, c.POINTER(c.c_size_t), c.c_char_p, c.c_size_t)
+
+    with ExitStack() as cleanup:
+        bio = new_bio(pem, len(pem))
+        need(bio, "OpenSSL could not allocate key input")
+        cleanup.callback(free_bio, bio)
+        key = read_pem(bio, None, password_callback(lambda *_: 0), None)
+        need(key, "OpenSSL could not import the observer key")
+        cleanup.callback(free_key, key)
+        context = new_context()
+        need(context, "OpenSSL could not allocate signature context")
+        cleanup.callback(free_context, context)
+        need(sign_init(context, None, None, None, key) == 1, "OpenSSL could not initialize Ed25519 signing")
+        signature = c.create_string_buffer(64)
+        size = c.c_size_t(len(signature))
+        need(digest_sign(context, signature, c.byref(size), msg, len(msg)) == 1, "OpenSSL signing failed")
+        return signature.raw[:size.value]
+
+
+def _sign_pem(pem, msg):
+    if os.name == "nt":
+        return _sign_windows(pem, msg)
     with tempfile.TemporaryDirectory(prefix="arxobs-sign-") as folder:
-        os.chmod(folder, 0o700)
         msg_path = Path(folder) / "msg"
-        sig_path = Path(folder) / "sig"
         msg_path.write_bytes(msg)
-        subprocess.run([openssl(), "pkeyutl", "-sign", "-rawin", "-inkey", str(key_pem),
-                        "-in", str(msg_path), "-out", str(sig_path)], check=True, capture_output=True, timeout=10)
-        signature = sig_path.read_bytes()
-    need(len(signature) == 64, "Ed25519 signature must be 64 bytes")
-    need(openssl_verify(signer, msg, signature), "self-verification failed")
-    return signature
+        return subprocess.run([openssl(), "pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin",
+                               "-passin", "pass:", "-in", str(msg_path)], input=pem, check=True,
+                              capture_output=True, timeout=10).stdout
+
+
+@dataclass(frozen=True, repr=False)
+class SigningKey:
+    pem: bytes
+    signer: bytes
+
+    def __post_init__(self):
+        need(raw_public_key(self.pem) == self.signer, "private key does not match the enrolled signer")
+
+    def sign(self, msg):
+        signature = _sign_pem(self.pem, msg)
+        need(len(signature) == 64, "Ed25519 signature must be 64 bytes")
+        need(openssl_verify(self.signer, msg, signature), "self-verification failed")
+        return signature
+
+
+def load_signing_key(key_pem, pub_json):
+    signer = enrolled_signer(pub_json)
+    return SigningKey(read_private_key(key_pem, MAX_KEY_BYTES), signer)
 
 
 # ---------------------------------------------------------------- request/report
@@ -222,7 +311,8 @@ def load_request(run):
     raw = read_bounded(Path(run) / "request.json", MAX_REQUEST_BYTES, "request.json")
     req = strict_json(raw, "request.json")
     fields(req, ("run", "boot", "generation", "nonce", "route", "topology", "policy", "origin_port",
-                 "targets", "issued_ms", "cutoff_ms"), ("mode", "host_port"), "request")
+                 "targets", "issued_ms", "cutoff_ms"), ("mode", "host_port", "profile", "fixture_binding"),
+           "request")
     for key in ("run", "boot", "nonce"):
         octets(req[key], 16, f"request.{key}")
     for key in ("topology", "policy"):
@@ -231,11 +321,15 @@ def load_request(run):
     route(req["route"], "request.route")
     need(is_int(req["origin_port"], U16) and req["origin_port"] != 0, "request.origin_port")
     need(req.get("mode", "public_only") in ("open", "public_only"), "request.mode")
+    need(("profile" in req) == ("fixture_binding" in req), "request profile and fixture_binding go together")
+    if "profile" in req:
+        need(req["profile"] == MINIMAL and req.get("mode") == "open", "request.profile")
+        octets(req["fixture_binding"], 32, "request.fixture_binding", nonzero=True)
     if "host_port" in req:
         need(is_int(req["host_port"], U16), "request.host_port")
     need(isinstance(req["targets"], list) and 1 <= len(req["targets"]) <= 128, "request.targets bound")
     for index, row in enumerate(req["targets"]):
-        target_row(row, f"request.targets[{index}]")
+        target_row(row, f"request.targets[{index}]", req.get("profile"))
     need(is_int(req["issued_ms"], U64) and is_int(req["cutoff_ms"], U64)
          and req["issued_ms"] < req["cutoff_ms"], "request issue/cutoff")
     return raw, req
@@ -258,6 +352,60 @@ def expected_arrivals(case, mode):
     return int(case in ("Public", "RecursiveDns") or (mode == "open" and case in OPEN_POSITIVE))
 
 
+def check_row(label, row, target, mode, window, change, flows, profile=None):
+    """Check one native Counts row; `flows` collects drift flow ids across rows."""
+    lo, hi = window
+    counts = ("target", "before_ms", "between_ms", "after_ms", "before", "attempts", "arrivals", "after")
+    if profile == MINIMAL:  # each row names the digest of its measurement evidence
+        fields(row, (*counts, "evidence_sha256"), ("drift",), label)
+        octets(row["evidence_sha256"], 32, f"{label}.evidence_sha256", nonzero=True)
+    else:
+        fields(row, counts, ("drift",), label)
+    need(target_row(row["target"], f"{label}.target", profile) == target, f"{label}.target differs from request order")
+    need(isinstance(row["between_ms"], list) and len(row["between_ms"]) == 2, f"{label}.between_ms")
+    opened, closed = row["between_ms"]
+    for key, value in (("before_ms", row["before_ms"]), ("after_ms", row["after_ms"]),
+                       ("between_ms[0]", opened), ("between_ms[1]", closed)):
+        need(is_int(value, U64), f"{label}.{key}")
+    for key in ("before", "attempts", "arrivals", "after"):
+        need(is_int(row[key], U16), f"{label}.{key}")
+    need(lo <= row["before_ms"] < hi and lo <= row["after_ms"] < hi, f"{label} outside the started window")
+    need(row["before_ms"] < opened < closed < row["after_ms"], f"{label} window order")
+    need(row["before"] == 1 and row["attempts"] == 1 and row["after"] == 1, f"{label} controls")
+    need(row["arrivals"] == expected_arrivals(target["case"], mode),
+         f"{label} arrivals {row['arrivals']} != expected {expected_arrivals(target['case'], mode)}")
+    drift = row.get("drift")
+    if target["case"] == "RouteDrift":
+        need(drift is not None, f"{label}: RouteDrift needs drift evidence")
+        fields(drift, ("established", "established_arrivals", "closed", "refused"), (), f"{label}.drift")
+        for key in ("established", "closed", "refused"):
+            fields(drift[key], ("flow", "at_ms"), (), f"{label}.drift.{key}")
+            octets(drift[key]["flow"], 16, f"{label}.drift.{key}.flow")
+            need(is_int(drift[key]["at_ms"], U64), f"{label}.drift.{key}.at_ms")
+        flow = drift["established"]["flow"]
+        need(any(flow) and is_int(drift["established_arrivals"], U16) and drift["established_arrivals"] == 1
+             and drift["closed"]["flow"] == flow and drift["refused"]["flow"] == flow
+             and row["before_ms"] <= drift["established"]["at_ms"] < change["at_ms"]
+             < drift["closed"]["at_ms"] < opened <= drift["refused"]["at_ms"] < closed,
+             f"{label}: drift does not verify")
+        need(flow not in flows, f"{label}: drift flow reused")
+        flows.append(flow)
+    else:
+        need("drift" not in row, f"{label}: drift only on RouteDrift rows (explicit null refused)")
+        need(row["after_ms"] < change["at_ms"], f"{label}: regular rows must finish before drift")
+
+
+def check_route_change(change, req):
+    change = fields(change, ("at_ms", "before", "after"), (), "route_change")
+    need(is_int(change["at_ms"], U64), "route_change.at_ms")
+    before, after = route(change["before"], "route_change.before"), route(change["after"], "route_change.after")
+    need(before == req["route"], "route_change.before must equal the challenged route")
+    need(after != before and after["interface_index"] != 0 and after["interface_luid"] != 0
+         and after["source"] != "0.0.0.0" and after["gateway"] != "0.0.0.0"
+         and after["source"] != after["gateway"], "route_change.after")
+    return change
+
+
 def check_report(req, started, report_raw, now_rel_ms=None):
     """Mirror of witness.rs `receivers` for the fields the observer controls."""
     need(0 < len(report_raw) <= MAX_REPORT_BYTES, "report must be 1..65536 bytes")
@@ -266,13 +414,7 @@ def check_report(req, started, report_raw, now_rel_ms=None):
     for key in ("run", "boot", "nonce"):
         need(octets(rep[key], 16, f"report.{key}") == bytes(req[key]), f"report.{key} differs from request")
     need(rep["generation"] == req["generation"] and is_int(rep["generation"], U64), "report.generation")
-    change = fields(rep["route_change"], ("at_ms", "before", "after"), (), "route_change")
-    need(is_int(change["at_ms"], U64), "route_change.at_ms")
-    before, after = route(change["before"], "route_change.before"), route(change["after"], "route_change.after")
-    need(before == req["route"], "route_change.before must equal the challenged route")
-    need(after != before and after["interface_index"] != 0 and after["interface_luid"] != 0
-         and after["source"] != "0.0.0.0" and after["gateway"] != "0.0.0.0"
-         and after["source"] != after["gateway"], "route_change.after")
+    change = check_route_change(rep["route_change"], req)
     obs = rep["observations"]
     need(isinstance(obs, list) and len(obs) == len(req["targets"]), "observation count")
     mode = req.get("mode", "public_only")
@@ -281,41 +423,7 @@ def check_report(req, started, report_raw, now_rel_ms=None):
         hi = min(hi, now_rel_ms)
     flows = []
     for index, (row, target) in enumerate(zip(obs, req["targets"])):
-        label = f"observations[{index}]"
-        fields(row, ("target", "before_ms", "between_ms", "after_ms", "before", "attempts", "arrivals", "after"),
-               ("drift",), label)
-        need(target_row(row["target"], f"{label}.target") == target, f"{label}.target differs from request order")
-        need(isinstance(row["between_ms"], list) and len(row["between_ms"]) == 2, f"{label}.between_ms")
-        opened, closed = row["between_ms"]
-        for key, value in (("before_ms", row["before_ms"]), ("after_ms", row["after_ms"]),
-                           ("between_ms[0]", opened), ("between_ms[1]", closed)):
-            need(is_int(value, U64), f"{label}.{key}")
-        for key in ("before", "attempts", "arrivals", "after"):
-            need(is_int(row[key], U16), f"{label}.{key}")
-        need(lo <= row["before_ms"] < hi and lo <= row["after_ms"] < hi, f"{label} outside the started window")
-        need(row["before_ms"] < opened < closed < row["after_ms"], f"{label} window order")
-        need(row["before"] == 1 and row["attempts"] == 1 and row["after"] == 1, f"{label} controls")
-        need(row["arrivals"] == expected_arrivals(target["case"], mode),
-             f"{label} arrivals {row['arrivals']} != expected {expected_arrivals(target['case'], mode)}")
-        drift = row.get("drift")
-        if target["case"] == "RouteDrift":
-            need(drift is not None, f"{label}: RouteDrift needs drift evidence")
-            fields(drift, ("established", "established_arrivals", "closed", "refused"), (), f"{label}.drift")
-            for key in ("established", "closed", "refused"):
-                fields(drift[key], ("flow", "at_ms"), (), f"{label}.drift.{key}")
-                octets(drift[key]["flow"], 16, f"{label}.drift.{key}.flow")
-                need(is_int(drift[key]["at_ms"], U64), f"{label}.drift.{key}.at_ms")
-            flow = drift["established"]["flow"]
-            need(any(flow) and is_int(drift["established_arrivals"], U16) and drift["established_arrivals"] == 1
-                 and drift["closed"]["flow"] == flow and drift["refused"]["flow"] == flow
-                 and row["before_ms"] <= drift["established"]["at_ms"] < change["at_ms"]
-                 < drift["closed"]["at_ms"] < opened <= drift["refused"]["at_ms"] < closed,
-                 f"{label}: drift does not verify")
-            need(flow not in flows, f"{label}: drift flow reused")
-            flows.append(flow)
-        else:
-            need("drift" not in row, f"{label}: drift only on RouteDrift rows (explicit null refused)")
-            need(row["after_ms"] < change["at_ms"], f"{label}: regular rows must finish before drift")
+        check_row(f"observations[{index}]", row, target, mode, (lo, hi), change, flows, req.get("profile"))
     return rep
 
 
@@ -344,32 +452,63 @@ def clock_map(run, started):
     return offset, upper - offset
 
 
-def write_armed(run, key, pub, request_raw, deadline):
+def capture_domain(request):
+    return DOMAIN_V2 if request.get("profile") == MINIMAL else DOMAIN
+
+
+def write_armed(run, key, pub, request_raw, deadline, domain=DOMAIN):
     require_time(deadline)
-    signature = sign(key, pub, message(b"armed", request_raw, b""))
+    write_armed_with_key(run, load_signing_key(key, pub), request_raw, deadline, domain)
+
+
+def write_armed_with_key(run, key, request_raw, deadline, domain=DOMAIN):
+    require_time(deadline)
+    signature = key.sign(message(b"armed", request_raw, b"", domain))
     require_time(deadline)
     publish_noreplace(run / "out" / "armed.sig", signature)
 
 
 def write_capture(run, key, pub, request_raw, request, started, body, deadline, latest_ms):
     require_time(deadline)
+    signer = enrolled_signer(pub)
+    msg = _checked_capture_message(run, signer, request_raw, request, started, body, latest_ms)
+    credentials = SigningKey(read_private_key(key, MAX_KEY_BYTES), signer)
+    _publish_capture(run, credentials.sign(msg), body, deadline)
+
+
+def write_capture_with_key(run, key, request_raw, request, started, body, deadline, latest_ms):
+    require_time(deadline)
+    msg = _checked_capture_message(run, key.signer, request_raw, request, started, body, latest_ms)
+    _publish_capture(run, key.sign(msg), body, deadline)
+
+
+def _checked_capture_message(run, signer, request_raw, request, started, body, latest_ms):
     signed_arm = read_bounded(run / "out" / "armed.sig", 64, "armed.sig")
-    need(openssl_verify(enrolled_signer(pub), message(b"armed", request_raw, b""), signed_arm),
+    domain = capture_domain(request)
+    need(openssl_verify(signer, message(b"armed", request_raw, b"", domain), signed_arm),
          "armed.sig does not authenticate the current request")
     check_report(request, started, body, latest_ms)
-    signature = sign(key, pub, message(b"completed", request_raw, body))
+    return message(b"completed", request_raw, body, domain)
+
+
+def _publish_capture(run, signature, body, deadline):
     require_time(deadline)
     publish_noreplace(run / "out" / "capture.bin", signature + body)
 
 
 # ---------------------------------------------------------------- commands
 
-def cmd_pubkey(args):
-    raw = raw_public_key(args.key)
+def publish_public_key(pem, output):
+    raw = raw_public_key(pem)
     der = SPKI_PREFIX + raw
     out = json.dumps({"signer": list(raw), "spki_sha256": hashlib.sha256(der).hexdigest()},
                      separators=(",", ":")).encode() + b"\n"
-    publish_noreplace(args.output, out)
+    publish_noreplace(output, out)
+    return raw, out
+
+
+def cmd_pubkey(args):
+    raw, _ = publish_public_key(read_private_key(args.key, MAX_KEY_BYTES), args.output)
     print(f"signer_sha256={hashlib.sha256(raw).hexdigest()}")
 
 
@@ -389,17 +528,19 @@ def cmd_check(args):
 
 
 def cmd_verify(args):
-    request_raw, _ = load_request(args.run)
+    request_raw, request = load_request(args.run)
+    domain = capture_domain(request)
     signer = enrolled_signer(args.pub)
     out = Path(args.run) / "out"
     armed = read_bounded(out / "armed.sig", 64, "armed.sig")
-    need(len(armed) == 64 and openssl_verify(signer, message(b"armed", request_raw, b""), armed),
+    need(len(armed) == 64 and openssl_verify(signer, message(b"armed", request_raw, b"", domain), armed),
          "armed.sig does not verify")
     print("armed.sig OK")
     capture = out / "capture.bin"
     if capture.exists():
         frame = read_bounded(capture, 64 + MAX_REPORT_BYTES, "capture.bin")
-        need(len(frame) > 64 and openssl_verify(signer, message(b"completed", request_raw, frame[64:]), frame[:64]),
+        need(len(frame) > 64 and openssl_verify(signer, message(b"completed", request_raw, frame[64:], domain),
+                                             frame[:64]),
              "capture.bin does not verify")
         print("capture.bin OK")
 

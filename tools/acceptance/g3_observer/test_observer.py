@@ -12,9 +12,12 @@ import time
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import observer_files
+import observer_sign
 from observer_files import Refused, deadline_from_file, monotonic_ms, publish_noreplace
 from observer_receive import Listeners, Row, compact, external_rows, local_targets, run_tags
 from observer_sign import clock_map, enrolled_signer, message, openssl_verify, write_armed
@@ -220,6 +223,76 @@ class GateTests(unittest.TestCase):
 
 
 class SignerCliTests(unittest.TestCase):
+    def test_live_armed_signing_opens_the_key_once_and_uses_held_bytes_after_a_swap(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "out").mkdir()
+            key, public = root / "key.pem", root / "pub.json"
+            pem = observer_sign.create_key(key)
+            signer, _ = observer_sign.publish_public_key(pem, public)
+            replacement = root / "replacement.pem"
+            other_signer = observer_sign.raw_public_key(observer_sign.create_key(replacement))
+            run = subprocess.run
+            seen = []
+
+            def check_command(args, **kwargs):
+                self.assertFalse(any(key.name in str(arg) for arg in args), "OpenSSL received the key path")
+                result = run(args, **kwargs)
+                if args[1] == "pkey":
+                    self.assertTrue(kwargs.get("input") == pem, "public derivation did not receive the held bytes")
+                    replacement.replace(key)
+                    seen.append("derive")
+                if args[1] == "pkeyutl" and "-sign" in args:
+                    self.assertTrue(kwargs.get("input") == pem, "signing did not receive the held bytes")
+                    seen.append("sign")
+                return result
+
+            raw = b"synthetic request bytes"
+            with (mock.patch.object(observer_files, "_private_key_handle", wraps=observer_files._private_key_handle)
+                  as key_opens, mock.patch.object(subprocess, "run", side_effect=check_command)):
+                write_armed(root, key, public, raw, monotonic_ms() + 10_000)
+            key_opens.assert_called_once_with(key, None)
+            self.assertEqual(seen, ["derive"] if os.name == "nt" else ["derive", "sign"])
+            signature = (root / "out" / "armed.sig").read_bytes()
+            signed = message(b"armed", raw, b"")
+            self.assertTrue(openssl_verify(signer, signed, signature))
+            self.assertFalse(openssl_verify(other_signer, signed, signature))
+
+    def test_live_signer_refuses_keys_with_extra_links_or_broad_permissions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            key = root / "key.pem"
+            observer_sign.create_key(key)
+            extra = root / "link.pem"
+            os.link(key, extra)
+            with self.assertRaisesRegex(Refused, "single-link file identity"):
+                observer_sign.read_private_key(key, observer_sign.MAX_KEY_BYTES)
+            extra.unlink()
+            if os.name == "nt":
+                subprocess.run(["icacls", str(key), "/grant", "*S-1-1-0:(R)"],
+                               check=True, capture_output=True, timeout=10)
+            else:
+                key.chmod(0o644)
+            with self.assertRaisesRegex(Refused, "owner-only"):
+                observer_sign.read_private_key(key, observer_sign.MAX_KEY_BYTES)
+
+    def test_live_signer_refuses_a_key_behind_a_directory_link(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ordinary = root / "ordinary"
+            ordinary.mkdir()
+            key = ordinary / "key.pem"
+            observer_sign.create_key(key)
+            self.assertTrue(observer_sign.read_private_key(key, observer_sign.MAX_KEY_BYTES))
+            link = root / "link"
+            if os.name == "nt":
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(ordinary)],
+                               check=True, capture_output=True, timeout=10)
+            else:
+                link.symlink_to(ordinary, target_is_directory=True)
+            with self.assertRaises((OSError, Refused)):
+                observer_sign.read_private_key(link / key.name, observer_sign.MAX_KEY_BYTES)
+
     def test_all_signer_subcommands_execute_with_a_throwaway_capture(self):
         def run(script, *args):
             result = subprocess.run([sys.executable, "-I", "-B", str(HERE / script), *map(str, args)],

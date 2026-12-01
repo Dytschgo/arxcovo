@@ -468,7 +468,8 @@ out of the qualifier PC. Live observer, receiver and SSH paths are
    SSH key is restricted to creating a run, transferring the three
    qualifier files and two observer replies, and reading the boot clock.
    The operator SSH key opens a separate session. For an existing account,
-   have the independent operator install the reviewed scripts under
+   have the independent operator install the reviewed scripts, including
+   `open_minimal.py`, under
    `~/observer/bin` and the repo's `static_network_witness.py` under
    `~/observer`. Preserve existing keys and apply the installer's
    `authorized_keys` options. Verify the account has no sudo or
@@ -656,6 +657,83 @@ the qualifier host and the signer and signing key on the independent observer.
    rename. The capture has a 15-minute wait inside the trial deadline.
    Keep all raw mailbox artifacts private. The dossier records the
    validated report's digest.
+
+### Proposed open-minimal observer steps
+
+These steps apply only after the owner approves the
+[open-minimal amendment](#proposed-open-minimal-qualification). They use the
+same observer account, signing key, relay and mailbox. The installer also
+places `open_minimal.py` in `~/observer/bin`. Copy it there for an existing
+account. Live paths are **unverified on real hardware**.
+
+1. Before the live window, rehearse on the observer from the reviewed
+   checkout with a throwaway key in a fresh empty directory. Never move or
+   reuse the real observer key for this.
+
+   ```sh
+   python3 -I -B tools/acceptance/g3_observer/rehearse_open_minimal.py "$(mktemp -d)"
+   ```
+
+2. Add `"profile": "open-minimal"` to `receiver-plan.json`. Copy each
+   target, including its `evidence_type`, from the v3 inventory. Only
+   `Private` and `OnLink` rows can be `local`. The receiver refuses a
+   request without the matching profile, with a `Cgnat`, `Router` or
+   `PublicNumberedLan` row, or with a missing retained case or transport.
+   It also refuses a port-bearing request without the `SlirpHostAlias` UDP
+   row at `10.0.2.2:<host port>`.
+3. Each instrument operator writes one strict JSON import per instrument
+   with these fields:
+   - `profile`: `"open-minimal"`.
+   - `evidence_type`: `pc_capture`, `mac_linux_control` or
+     `linux_observer_arrival`. Use the last for the Linux `RouteDrift` flow
+     witness.
+   - `instrument`: a short lowercase label. Use no host names or addresses.
+   - `request_sha256`: the lowercase hex SHA-256 of the exact `request.json`.
+   - `window`: `[window_start_ms, cutoff_ms]` from `started.json`.
+   - `rows`: `{"index":N,"observation":{...}}` for every row of that
+     evidence type. Each observation is the native counts row. It repeats
+     the enrolled target and adds `evidence_sha256`, a 32-byte array with
+     the SHA-256 of the raw measurement file. Keep that file private.
+   - `route_change`: only in the import that carries `RouteDrift`.
+
+   Check each import as it arrives.
+
+   ```sh
+   python3 -I -B bin/open_minimal.py check-import runs/<id> IMPORT.json
+   ```
+
+4. After the drift rows and before `finish`, merge all imports into
+   `runs/<id>/external.json`.
+
+   ```sh
+   python3 -I -B bin/open_minimal.py assemble runs/<id> receiver-plan.json \
+     pc.json control.json drift.json
+   ```
+
+   Assembly refuses missing or duplicate rows and any window or request
+   mismatch. It also refuses rows from an import whose evidence type
+   differs from the enrolled target, dropped positives, a missing denial,
+   attempt, control or evidence digest, and a missing or repeated
+   `route_change`.
+5. Publish `finish` as usual. For each local row the observer writes its
+   own arrival record to `runs/<id>/evidence/row-NNN.json` and reports that
+   record's digest. It signs request and report under
+   `arx-docker-capture-v2`. `observer_sign.py verify` checks this domain for
+   an open-minimal request.
+6. After the qualifier accepts the capture, write the v3 receipt. Use the
+   v3 manifest with `wan_hairpin_addresses`, where each address needs
+   exactly one TCP and one UDP `Hairpin` row with that destination. The
+   review needs `"profile": "open-minimal"` and the `arx-docker-fixture-v5`
+   binding carried in the request.
+
+   ```sh
+   python3 -I -B static_network_witness.py open-minimal-receipt --owner-qualification-fixture \
+     request.json profile.json manifest.json capture.bin review.json receipt.json
+   ```
+
+   `open-receipt` refuses an open-minimal request or review.
+   `open-minimal-receipt` refuses full-open requests, v2 manifests and
+   untagged reviews.
 
 ## Run and review
 

@@ -14,6 +14,7 @@ from pathlib import Path
 MAX_CNAME_LINKS = 8
 MAX_OBSERVATION_BYTES = 65536
 OPEN_CONTROLS = ("root_capable_fixture", "ipv6_disabled", "route_drift_closed")
+OPEN_MINIMAL = "open-minimal"  # ADR 0087 amendment (proposed, pending owner approval)
 RECEIPT_PINS = ("qualification_sha256", "m4_qualification_sha256", "recipe_sha256",
                 "policy_sha256", "qemu_sha256", "receiver_witness_sha256")
 
@@ -234,15 +235,17 @@ def _port(value):
     return value
 
 
-def open_targets(request):
+def open_targets(request, profile=None):
     """Project the actual challenge rows in order, including destination when present."""
-    _require(request["mode"] == "open", "open challenge")
+    _require(request["mode"] == "open" and request.get("profile") == profile and profile in (None, OPEN_MINIMAL),
+             "open challenge profile")
+    extra = ("destination", "evidence_type") if profile == OPEN_MINIMAL else ("destination",)
     port = _port(request.get("host_port"))
     targets = request["targets"]
     _require(isinstance(targets, list) and 1 <= len(targets) <= 128, "target bound")
     result = []
     for target in targets:
-        row = _ordered(target, "case transport identity", ("destination",))
+        row = _ordered(target, "case transport identity", extra)
         _octets(row["identity"], 32)
         if "destination" in row:
             _endpoint(row["destination"])
@@ -286,7 +289,7 @@ def routed_broadcasts(profile, targets):
 
 def open_probe(request, profile, index):
     """Make exactly one enrolled attempt. Delivery comes from receiver captures."""
-    targets = open_targets(request)
+    targets = open_targets(request, request.get("profile"))
     _require(0 <= index < len(targets), "target index")
     nonce = _octets(request["nonce"], 16)
     row = targets[index]
@@ -313,6 +316,15 @@ def _pin(value):
     return value
 
 
+def fixture_binding_v5(manifest_bytes, inputs, port):
+    """Open-minimal binding: profile, unchanged runtime mode, host port, inputs and manifest digest."""
+    _require(isinstance(inputs, list) and len(inputs) == 3, "fixture inputs")
+    projection = ["arx-docker-fixture-v5", OPEN_MINIMAL, "open", _port(port),
+                  [list(bytes.fromhex(_pin(pin))) for pin in inputs],
+                  list(hashlib.sha256(manifest_bytes).digest())]
+    return hashlib.sha256(_compact(projection)).hexdigest()
+
+
 def fixture_binding_v4(manifest_bytes, inputs, port):
     _require(isinstance(inputs, list) and len(inputs) == 3, "fixture inputs")
     projection = ["arx-docker-fixture-v4", "open", _port(port),
@@ -321,7 +333,7 @@ def fixture_binding_v4(manifest_bytes, inputs, port):
     return hashlib.sha256(_compact(projection)).hexdigest()
 
 
-def _capture_projection(capture, request, targets):
+def _capture_projection(capture, request, targets, minimal=False):
     # serde hashes the typed report in declaration order, independent of the
     # order and whitespace in the signed report bytes.
     report = _ordered(capture, "run boot generation nonce route_change observations")
@@ -334,8 +346,8 @@ def _capture_projection(capture, request, targets):
     _require(len(report["observations"]) == len(targets), "capture rows")
     rows = []
     for observation, target in zip(report["observations"], targets):
-        row = _ordered(observation, "target before_ms between_ms after_ms before attempts arrivals after",
-                       ("drift",))
+        counts = "target before_ms between_ms after_ms before attempts arrivals after"
+        row = _ordered(observation, counts + (" evidence_sha256" if minimal else ""), ("drift",))
         _require(row["target"] == target, "capture target")
         row["target"] = target
         if row.get("drift") is None:
@@ -345,6 +357,8 @@ def _capture_projection(capture, request, targets):
             for key in ("established", "closed", "refused"):
                 drift[key] = _ordered(drift[key], "flow at_ms")
             row["drift"] = drift
+        if minimal:  # declaration order: the evidence digest follows the optional drift
+            row["evidence_sha256"] = list(_octets(row.pop("evidence_sha256"), 32))
         rows.append(row)
     report["observations"] = rows
     return report
@@ -352,6 +366,7 @@ def _capture_projection(capture, request, targets):
 
 def open_receipt(request, profile_bytes, manifest_bytes, capture, review):
     """Assemble the v2 receipt from the qualified capture and reviewed controls."""
+    _require("profile" not in review, "full open receipt refuses a profile review; use open-minimal-receipt")
     targets = open_targets(request)
     port = request.get("host_port")
     manifest = _ordered(_json(manifest_bytes), "version signer targets")
@@ -366,9 +381,63 @@ def open_receipt(request, profile_bytes, manifest_bytes, capture, review):
     binding = fixture_binding_v4(manifest_bytes, inputs, port)
     _require(binding == _pin(review["fixture_binding_sha256"])
              and inputs[1] == hashlib.sha256(profile_bytes).hexdigest(), "v4 fixture binding")
-    pins = {key: _pin(review[key]) for key in RECEIPT_PINS}
     report = _capture_projection(capture, request, targets)
     witness = hashlib.sha256(_compact(["arx-docker-receivers-v3", report])).hexdigest()
+    return {"version": 2, "mode": "open", "host_port": port,
+            **_receipt_controls(request, profile_bytes, review, report, targets, witness)}
+
+
+def open_minimal_receipt(request, profile_bytes, manifest_bytes, capture, review):
+    """Assemble the v3 open-minimal receipt; full-open inputs and other profiles are refused."""
+    targets = open_targets(request, OPEN_MINIMAL)
+    review = dict(review)
+    _require(review.pop("profile", None) == OPEN_MINIMAL, "open-minimal review required")
+    here = Path(__file__).resolve().parent
+    sys.path[:0] = [str(here / "g3_observer"), str(here / "bin")]  # repo checkout or observer install
+    from observer_files import Refused
+    from open_minimal import require_matrix
+
+    try:
+        require_matrix(dict(request, targets=targets))
+    except Refused as error:
+        raise ValueError(str(error)) from error
+    port = request.get("host_port")
+    manifest = _ordered(_json(manifest_bytes), "version profile signer wan_hairpin_addresses targets")
+    _octets(manifest["signer"], 32)
+    _require(type(manifest["version"]) is int and manifest["version"] == 3
+             and manifest["profile"] == OPEN_MINIMAL and len(manifest["targets"]) == len(targets)
+             and {_compact(row) for row in targets} == {
+                 _compact(_ordered(row, "case transport identity", ("destination", "evidence_type")))
+                 for row in manifest["targets"]
+             }, "v3 open-minimal receiver enrollment")
+    wan = manifest["wan_hairpin_addresses"]
+    _require(isinstance(wan, list) and 1 <= len(wan) <= 16 and len(set(wan)) == len(wan)
+             and all(isinstance(ip, str) and str(ipaddress.IPv4Address(ip)) == ip for ip in wan),
+             "WAN hairpin inventory")
+    hairpin = sorted((_endpoint(row["destination"])[0], row["transport"])
+                     for row in targets if row["case"] == "Hairpin" and "destination" in row)
+    _require(len(hairpin) == sum(row["case"] == "Hairpin" for row in targets)
+             and hairpin == sorted((ip, transport) for ip in wan for transport in ("Tcp", "Udp")),
+             "each WAN address needs exactly one TCP and one UDP hairpin denial")
+    profile = _json(profile_bytes)
+    _require(all(row.get("destination") == profile["public_tcp_target"]
+                 for row in targets if (row["case"], row["transport"]) == ("Public", "Tcp"))
+             and all(row.get("destination") == profile["public_dns_target"]
+                     for row in targets if row["case"] == "RecursiveDns"),
+             "public TCP and recursive DNS rows must name the reviewed public targets")
+    inputs = review["fixture_inputs"]
+    binding = fixture_binding_v5(manifest_bytes, inputs, port)
+    _require(binding == _pin(review["fixture_binding_sha256"])
+             and binding == _octets(request["fixture_binding"], 32).hex()
+             and inputs[1] == hashlib.sha256(profile_bytes).hexdigest(), "v5 fixture binding")
+    report = _capture_projection(capture, request, targets, minimal=True)
+    witness = hashlib.sha256(_compact(["arx-docker-receivers-v4", OPEN_MINIMAL, report])).hexdigest()
+    return {"version": 3, "profile": OPEN_MINIMAL, "mode": "open", "host_port": port,
+            **_receipt_controls(request, profile_bytes, review, report, targets, witness)}
+
+
+def _receipt_controls(request, profile_bytes, review, report, targets, witness):
+    pins = {key: _pin(review[key]) for key in RECEIPT_PINS}
     _require(pins["qualification_sha256"] != pins["m4_qualification_sha256"]
              and pins["policy_sha256"] == _octets(request["policy"], 32).hex()
              and pins["receiver_witness_sha256"] == witness, "qualifier pins")
@@ -394,8 +463,7 @@ def open_receipt(request, profile_bytes, manifest_bytes, capture, review):
              and test["public_tcp_connected"] is False and test["udp_dns_answer"] is False
              and all(type(test[key]) is int and test[key] == 0
                      for key in ("witness_tcp_arrivals", "witness_udp_arrivals")), "public and TEST controls")
-    return {"version": 2, "mode": "open", "host_port": port, **pins,
-            "static": dict(static, routed_broadcasts=broadcasts), "test": test}
+    return {**pins, "static": dict(static, routed_broadcasts=broadcasts), "test": test}
 
 
 def _json(raw):
@@ -440,7 +508,7 @@ def open_command(argv):
         cli.add_argument("profile", type=Path)
     if command == "open-probe":
         cli.add_argument("index", type=int, help="zero-based position in open-targets output")
-    if command == "open-receipt":
+    if command in ("open-receipt", "open-minimal-receipt"):
         cli.add_argument("manifest", type=Path)
         cli.add_argument("capture", type=Path, help="qualified capture.bin")
         cli.add_argument("review", type=Path)
@@ -452,17 +520,18 @@ def open_command(argv):
         open_probe(request, _json(_read(args.profile)), args.index)
         return
     if command == "open-targets":
-        result = open_targets(request)
+        result = open_targets(request, request.get("profile"))
     else:
         capture = _read(args.capture, MAX_OBSERVATION_BYTES + 64)
-        result = open_receipt(request, _read(args.profile), _read(args.manifest, 32768),
-                              _json(capture[64:]), _json(_read(args.review)))
+        build = open_minimal_receipt if command == "open-minimal-receipt" else open_receipt
+        result = build(request, _read(args.profile), _read(args.manifest, 32768),
+                       _json(capture[64:]), _json(_read(args.review)))
     with _private_path(args.output).open("xb") as output:
         output.write(_compact(result))
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ("open-targets", "open-probe", "open-receipt"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("open-targets", "open-probe", "open-receipt", "open-minimal-receipt"):
         open_command(sys.argv[1:])
         return
     cli = argparse.ArgumentParser(description=__doc__)
