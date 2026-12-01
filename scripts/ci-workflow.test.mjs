@@ -11,7 +11,7 @@ const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta
 const playwrightConfig = readFileSync(new URL('../playwright.config.ts', import.meta.url), 'utf8');
 const jobs = Object.fromEntries([...workflow.split('\njobs:\n')[1].matchAll(/^ {2}(\w+):\n([\s\S]*?)(?=^ {2}\w+:\n|$(?![\s\S]))/gm)].map(([, id, body]) => [id, body]));
 const matrix = '    strategy:\n      fail-fast: false\n      matrix:\n        os: [ubuntu-latest, windows-latest, macos-latest]\n';
-const rustTimeout = "    timeout-minutes: 20";
+const rustTimeout = "    timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 20 }}";
 const gate = "if ('${{ needs.rust.result }}' -ne 'success' -or '${{ needs.ui.result }}' -ne 'success') { exit 1 }";
 const checkout = 'uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262';
 const steps = id => jobs[id].split('    steps:\n')[1].trimEnd().split(/^ {6}- /m).slice(1).map(step => step.trimEnd());
@@ -219,6 +219,14 @@ test('Rust retains every native, Python and package validation with exact comman
         with:
           toolchain: 1.95.0
           components: rustfmt, clippy`,
+    `name: Cache Windows Rust dependencies
+        if: runner.os == 'Windows' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-deps-v1-\${{ hashFiles('Cargo.lock', 'vendor/libsqlite3-sys-0.35.0/**') }}
+          env-vars: ImageOS ImageVersion
+          cache-bin: 'false'
+          cache-workspace-crates: 'false'`,
     `name: Cache macOS Rust dependencies
         if: runner.os == 'macOS' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -504,7 +512,7 @@ test('UI retains every Node, browser and Electron validation with exact commands
   assert.doesNotMatch(playwrightConfig, /\bheadless\s*:\s*false\b/, 'headed smoke needs a reviewed install change');
 });
 
-test('CI replaces superseded PR runs and gives only Windows Rust a 13-minute job limit', () => {
+test('CI replaces superseded PR runs and gives only Windows Rust a 25-minute job limit', () => {
   const concurrency = workflow.match(/^concurrency:\n((?:[ \t]+[^\n]*\n)+)/m)?.[1];
   assert.equal(concurrency, "  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n");
   assert.equal((workflow.match(/^\s*concurrency:/gm) ?? []).length, 1);
