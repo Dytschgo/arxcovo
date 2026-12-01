@@ -61,12 +61,12 @@ def owner_only_sddl(sddl, user, protected):
     match = SDDL.fullmatch(sddl or "")
     if not match or "NO_ACCESS_CONTROL" in match["flags"] or (protected and "P" not in match["flags"]):
         return False
-    owners = {"SY", "BA", user}
-    if match["owner"] not in owners:
+    if match["owner"] != user:
         return False
+    trustees = {"SY", "BA", "OW", user}
     for ace in re.findall(r"\(([^()]*)\)", match["aces"]):
         parts = ace.split(";")
-        if len(parts) != 6 or (parts[0] != "D" and (parts[0] != "A" or parts[5] not in owners | {"OW"})):
+        if len(parts) != 6 or (parts[0] != "D" and (parts[0] != "A" or parts[5] not in trustees)):
             return False
     return True
 
@@ -102,6 +102,7 @@ if os.name == "nt":
     advapi.GetSecurityInfo.argtypes = [w.HANDLE, c.c_int, w.DWORD, pointer_out, pointer_out,
                                        pointer_out, pointer_out, pointer_out]
     advapi.GetSecurityInfo.restype = w.DWORD
+    advapi.GetSecurityDescriptorOwner.argtypes = [pointer, pointer_out, c.POINTER(w.BOOL)]
     advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
         pointer, w.DWORD, w.DWORD, c.POINTER(w.LPWSTR), c.POINTER(w.ULONG)]
     advapi.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, c.POINTER(w.HANDLE)]
@@ -122,7 +123,9 @@ if os.name == "nt":
         with ExitStack() as cleanup:
             security = pointer()
             if create:
-                sddl = PRIVATE_SDDL if folder else PRIVATE_FILE_SDDL
+                dacl = PRIVATE_SDDL if folder else PRIVATE_FILE_SDDL
+                # Select TokenUser at creation, independent of the token's default owner.
+                sddl = f"O:{_user_sid()}{dacl}"
                 if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
                         sddl, 1, c.byref(security), None):
                     raise c.WinError(c.get_last_error())
@@ -164,16 +167,33 @@ if os.name == "nt":
         if error:
             raise c.WinError(error)
         try:
-            text = w.LPWSTR()
-            if not advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                    descriptor, 1, wanted, c.byref(text), None):
-                raise c.WinError(c.get_last_error())
-            try:
-                return text.value
-            finally:
-                kernel.LocalFree(text)
+            return _render_private_sddl(descriptor)
         finally:
             kernel.LocalFree(descriptor)
+
+    def _render_private_sddl(descriptor):
+        # SDDL can render an owner as LA, BA, etc. Compare the actual SID to TokenUser.
+        owner, defaulted = pointer(), w.BOOL()
+        if not advapi.GetSecurityDescriptorOwner(descriptor, c.byref(owner), c.byref(defaulted)):
+            raise c.WinError(c.get_last_error())
+        need(owner.value, "Windows security descriptor has no owner")
+        text = w.LPWSTR()
+        if not advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor, 1, 0x4, c.byref(text), None):  # DACL_SECURITY_INFORMATION
+            raise c.WinError(c.get_last_error())
+        try:
+            return f"O:{_sid_string(owner)}{text.value}"
+        finally:
+            kernel.LocalFree(text)
+
+    def _sid_string(sid):
+        text = w.LPWSTR()
+        if not advapi.ConvertSidToStringSidW(sid, c.byref(text)):
+            raise c.WinError(c.get_last_error())
+        try:
+            return text.value
+        finally:
+            kernel.LocalFree(text)
 
     def _user_sid():
         token = w.HANDLE()
@@ -185,13 +205,7 @@ if os.name == "nt":
             buffer = c.create_string_buffer(size.value)
             if not advapi.GetTokenInformation(token, 1, buffer, size, c.byref(size)):
                 raise c.WinError(c.get_last_error())
-            text = w.LPWSTR()
-            if not advapi.ConvertSidToStringSidW(pointer.from_buffer(buffer).value, c.byref(text)):
-                raise c.WinError(c.get_last_error())
-            try:
-                return text.value
-            finally:
-                kernel.LocalFree(text)
+            return _sid_string(pointer.from_buffer(buffer))
         finally:
             _winapi.CloseHandle(token.value)
 

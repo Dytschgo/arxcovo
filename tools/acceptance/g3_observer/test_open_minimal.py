@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import open_minimal
+import observer_files
 import rehearse_open_minimal as rehearsal
 import static_network_witness as network
 from observer_files import Refused, owner_only_sddl, private_directory, read_private_key
@@ -291,6 +292,11 @@ class Custody(unittest.TestCase):
         rehearsal.init(run)
         with private_directory(run) as parent:
             self.assertTrue(read_private_key(run / rehearsal.KEY, 4096, parent=parent))
+            if os.name == "nt":
+                user = observer_files._user_sid()
+                self.assertTrue(observer_files._windows_sddl(parent).startswith(f"O:{user}D:"))
+                with observer_files._private_key_handle(run / rehearsal.KEY, parent) as (key, _):
+                    self.assertTrue(observer_files._windows_sddl(key).startswith(f"O:{user}D:"))
         if os.name != "nt":
             self.assertEqual(run.stat().st_mode & 0o777, 0o700)
             self.assertEqual((run / rehearsal.KEY).stat().st_mode & 0o077, 0)
@@ -312,6 +318,30 @@ class Custody(unittest.TestCase):
             with self.subTest(step=step.__name__), self.assertRaisesRegex(Refused, "owner-only"):
                 step(run)
         self.assertFalse((run / "out" / "armed.sig").exists())
+
+    def test_administrators_group_is_allowed_in_dacl_but_cannot_own_the_directory(self):
+        user = "S-1-5-21-1-2-3-1001"
+        dacl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
+        self.assertTrue(owner_only_sddl(f"O:{user}{dacl}", user, True))
+        for owner in ("BA", "S-1-5-32-544"):
+            self.assertFalse(owner_only_sddl(f"O:{owner}{dacl}", user, True))
+
+    @unittest.skipUnless(os.name == "nt", "Windows SDDL owner aliases")
+    def test_windows_renders_owner_as_a_numeric_sid_even_for_a_well_known_account(self):
+        import ctypes as c
+
+        descriptor = c.c_void_p()
+        # LA resolves to the local Administrator account's SID without accessing its token.
+        dacl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
+        self.assertTrue(observer_files.advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            f"O:LA{dacl}", 1, c.byref(descriptor), None))
+        try:
+            rendered = observer_files._render_private_sddl(descriptor)
+            owner = rendered.split("D:", 1)[0].removeprefix("O:")
+            self.assertTrue(owner.startswith("S-1-5-21-") and owner.endswith("-500"))
+            self.assertTrue(owner_only_sddl(rendered, owner, True))
+        finally:
+            observer_files.kernel.LocalFree(descriptor)
 
     def test_arm_and_capture_refuse_a_directory_init_did_not_create(self):
         foreign = self.root / "foreign"
