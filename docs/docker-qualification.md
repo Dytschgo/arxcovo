@@ -243,6 +243,11 @@ exercises the format. Live paths are **unverified on real hardware**.
    supply the Linux peer record privately to the PC collector. The PC
    collector submits the sole import for each such row and binds all
    required PC, guest and peer measurements into the composite digest.
+   The observer checks each peer constituent against the originating
+   instrument's own private original or its signature under the enrolled
+   instrument key. The PC relay copy alone is insufficient.
+   Match the bounded slirp refusal trace to each guest attempt for denials
+   enforced by slirp.
    `HostLoopback` additionally requires literal-loopback input and a
    correlated pre-socket refusal from the held slirp backend for each
    transport, together with zero PC loopback receiver arrivals and two
@@ -253,12 +258,17 @@ exercises the format. Live paths are **unverified on real hardware**.
    checks the native attempt and backend records against the signed row
    digests. Use a fresh mailbox and window if collection fails.
 
-After the proposed production watch ships, keep the original strict
-topology pin with the seal. Foreground derives its comparison from those
-held bytes. Only individually proven denied-destination route changes can
-be ignored. Ordinary tailnet peer changes, reconnects, address or link
-changes and reboot can still require requalification. Keep the WAN and
-downstream inventory retirement checks.
+Open-minimal qualification must seal the exact reviewed executable that
+production holds. Enable its refusal trace only in the open-minimal
+fixture. Production, full `open` and `public_only` refuse the trace flag.
+Qualify full `open` and `public_only` on the new executable pin before use.
+
+Keep the strict retirement rules unless the owner explicitly chooses C-B
+after the read-only measurement. C-B would exempt only eligible directly
+attached tailnet `/32` adds and deletes on the pinned VPN adapter. The
+original full topology pin stays with the seal. Reconnects, readdressing,
+drift-link flaps and reboots still require qualification. Keep WAN and
+downstream inventory retirement checks in either option.
 
 ### Open fixture tooling
 

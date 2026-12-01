@@ -807,8 +807,10 @@ self-addressed traffic. The route lease uses its separate existing click.
 Keep the isolated link and its management receiver available through
 qualification and while relying on the selection. A drift-link or VPN
 adapter flap, host readdressing, a different Default Switch address or
-reboot still requires fresh qualification under the proposed production
-criteria. Confirm that the drift route targets a dedicated receiver,
+reboot still requires fresh qualification in both proposed retirement
+options. Measure about a week of read-only network change notifications
+before deciding whether to implement C-B. Share only event and retirement
+counts. Confirm that the drift route targets a dedicated receiver,
 separate from the observer relay, and that the route restores before the
 observer signs. Live capture and topology behavior are **unverified on real
 hardware**.
