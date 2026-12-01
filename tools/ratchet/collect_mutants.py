@@ -60,6 +60,15 @@ SCOPES = {
                   "and Windows and shared policy and executable custody",
         "shards": 12,
     },
+    "vm-paths": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/vm/paths.rs"],
+        "tests": ["vm_runtime"],
+        "covers": "VM path fence and artifact custody: drive-local path spelling, "
+                  "reserved device names, root containment and overlap, artifact "
+                  "role binding and writability, and size-and-SHA-256 pins",
+        "shards": 6,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
