@@ -64,7 +64,7 @@ async fn shutdown_retries_a_contended_release_for_the_admitted_owner_stop() {
         let settle = owner.settle_with(
             &supervisor,
             || Ok(()),
-            |_, receipt| {
+            |&(), receipt| {
                 assert!(receipt.is_some(), "the owner lost the exact stop receipt");
                 attempts.set(attempts.get() + 1);
                 let result = ctl.native_store().try_native_transaction(|db| {
@@ -108,7 +108,7 @@ async fn shutdown_retries_the_fence_when_release_cannot_be_proven() {
         let settle = starting.owner.settle_with(
             &supervisor,
             || anyhow::bail!("fixture cannot prove release"),
-            |_: &(), _| panic!("an unproven release reached commit"),
+            |&(), _| panic!("an unproven release reached commit"),
         );
         tokio::pin!(settle);
         assert_retrying(settle.as_mut()).await;
@@ -147,7 +147,7 @@ async fn shutdown_reports_unconfirmed_when_the_exact_fence_stays_busy() {
         let settle = starting.owner.settle_with(
             &supervisor,
             || anyhow::bail!("fixture cannot prove release"),
-            |_: &(), _| panic!("an unproven release reached commit"),
+            |&(), _| panic!("an unproven release reached commit"),
         );
         tokio::pin!(settle);
         assert_retrying(settle.as_mut()).await;
