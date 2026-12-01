@@ -110,7 +110,8 @@ jobs:
       - name: Pin hosted guest PowerShell quarantine scope
         run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'
       - run: cargo fmt --all --check
-      - name: Verify pinned SQLite binding build
+      - &prepare-sqlite-paths
+        name: Prepare pinned SQLite build paths
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -126,6 +127,12 @@ jobs:
             Add-Content -LiteralPath $env:GITHUB_ENV -Value "$name=$value"
             Write-Output "$name=$value"
           }
+      - name: Verify pinned SQLite binding build
+        if: runner.os != 'Windows'
+        shell: pwsh
+        run: &prove-pinned-sqlite |
+          $ErrorActionPreference = 'Stop'
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
           $metadata = Join-Path $proofRoot 'metadata.json'
           $messages = Join-Path $proofRoot 'build-messages.jsonl'
           python -I -B -m unittest discover -s scripts -p 'test_bound_sqlite_loader.py'
@@ -303,6 +310,32 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: python -I -B -m unittest discover -s tools/ci -p 'test_windows_diag_sample.py' && python -I -B tools/ci/windows_diag_sample.py
+  windows_clippy:
+    name: rust-clippy (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+      - name: Cache Windows Rust dependencies
+        if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Match the existing Rust job's key and leave that job as the sole writer.
+          shared-key: windows-deps-v1-${{ hashFiles('Cargo.lock', 'vendor/libsqlite3-sys-0.35.0/**') }}-rust
+          env-vars: ImageOS ImageVersion
+          cache-bin: 'false'
+          cache-workspace-crates: 'false'
+          save-if: 'false'
+      - *prepare-sqlite-paths
+      - name: Verify pinned SQLite binding build
+        shell: pwsh
+        run: *prove-pinned-sqlite
   ui:
     name: ui (${{ matrix.os }})
     strategy:
@@ -341,7 +374,7 @@ jobs:
         run: npm run test:desktop
   verify:
     name: verify (${{ matrix.os }})
-    needs: [rust, ui]
+    needs: [rust, windows_clippy, ui]
     if: ${{ always() }}
     strategy:
       fail-fast: false
@@ -352,4 +385,4 @@ jobs:
     steps:
       - name: Require every Rust and UI worker to succeed
         shell: pwsh
-        run: if ('${{ needs.rust.result }}' -ne 'success' -or '${{ needs.ui.result }}' -ne 'success') { exit 1 }
+        run: if ('${{ needs.rust.result }}' -ne 'success' -or '${{ needs.windows_clippy.result }}' -ne 'success' -or '${{ needs.ui.result }}' -ne 'success') { exit 1 }

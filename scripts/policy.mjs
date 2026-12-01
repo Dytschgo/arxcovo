@@ -41,9 +41,9 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       !/^[a-f0-9]{40}$/.test(run.head_sha ?? '') || run.head_sha !== listed.head_sha ||
       (kind !== 'main' && (!Number.isSafeInteger(repositoryId) || repositoryId < 1 || run.head_repository?.id !== repositoryId)) ||
       !Number.isFinite(S) || !Number.isFinite(U) || U - S !== wall.seconds || U - S < 0 || U - S > 604800) return unavailable('run-invalid');
-  if (!payload || ![3, 9].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
+  if (!payload || ![3, 9, 10].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
   if (expectedJobCount && payload.total_count !== expectedJobCount) return unavailable('jobs-invalid');
-  const split = payload.total_count === 9;
+  const split = payload.total_count !== 3;
   const names = new Map((split ? ['rust', 'ui', 'verify'] : ['verify']).flatMap(phase => {
     const gate = split && phase === 'verify';
     return ['ubuntu-latest', 'windows-latest', 'macos-latest'].map(os => {
@@ -52,6 +52,7 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       return [`${phase} (${os})`, { label, gate }];
     });
   }));
+  if (payload.total_count === 10) names.set('rust-clippy (windows-latest)', { label: 'windows-latest', gate: false });
   const ids = new Set(), intervals = [];
   for (const job of payload.jobs) {
     const expected = names.get(job?.name);
@@ -68,7 +69,7 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
     if (!inherited && !(S <= c && c <= s && s <= e && e <= U)) return unavailable('jobs-invalid');
     intervals.push({ c, s, e, gate: expected.gate, inherited });
   }
-  // The trusted split gates depend on both complete matrices. Early creation is
+  // The trusted split gates depend on all workers. Early creation is
   // ineligible even when execution starts later; dependency waits earn no credit.
   if (split) {
     const workersCompleted = Math.max(...intervals.filter(({ gate }) => !gate).map(({ e }) => e));

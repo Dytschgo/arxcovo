@@ -12,8 +12,15 @@ const playwrightConfig = readFileSync(new URL('../playwright.config.ts', import.
 const jobs = Object.fromEntries([...workflow.split('\njobs:\n')[1].matchAll(/^ {2}(\w+):\n([\s\S]*?)(?=^ {2}\w+:\n|$(?![\s\S]))/gm)].map(([, id, body]) => [id, body]));
 const matrix = '    strategy:\n      fail-fast: false\n      matrix:\n        os: [ubuntu-latest, windows-latest, macos-latest]\n';
 const rustTimeout = "    timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 20 }}";
-const gate = "if ('${{ needs.rust.result }}' -ne 'success' -or '${{ needs.ui.result }}' -ne 'success') { exit 1 }";
+const windowsClippyTimeout = '    timeout-minutes: 25';
+const rustEnv = "    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n";
+const workers = ['rust', 'windows_clippy', 'ui'];
+const gate = "if ('${{ needs.rust.result }}' -ne 'success' -or '${{ needs.windows_clippy.result }}' -ne 'success' -or '${{ needs.ui.result }}' -ne 'success') { exit 1 }";
 const checkout = 'uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262';
+const rustToolchain = `uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy`;
 const steps = id => jobs[id].split('    steps:\n')[1].trimEnd().split(/^ {6}- /m).slice(1).map(step => step.trimEnd());
 const hostedC14Step = `name: Hosted C14 target-authorized delegated build
         if: runner.os == 'Linux'
@@ -47,7 +54,7 @@ function assertHostedC14Quarantine(workflowText) {
   assert.equal(workflowText.split(hostedC14Step).join('').includes('continue-on-error'), false);
   assert.doesNotMatch(workflowText, /^[ \t]*(?:-[ \t]+)?["'][^\n]*["'][ \t]*:/m);
   const parsed = Object.fromEntries([...workflowText.split('\njobs:\n')[1].matchAll(/^ {2}(\w+):\n([\s\S]*?)(?=^ {2}\w+:\n|$(?![\s\S]))/gm)].map(([, id, body]) => [id, body]));
-  const bodies = ['rust', 'ui', 'verify'].flatMap(id => parsed[id].split('    steps:\n')[1].trimEnd().split(/^ {6}- /m).slice(1).map(step => step.trimEnd()));
+  const bodies = Object.values(parsed).flatMap(job => job.split('    steps:\n')[1].trimEnd().split(/^ {6}- /m).slice(1).map(step => step.trimEnd()));
   const quarantined = bodies.filter(step => step.startsWith('name: Hosted C14 target-authorized delegated build\n'));
   assert.equal(quarantined.length, 1);
   assert.equal(quarantined[0], hostedC14Step);
@@ -93,11 +100,11 @@ function assertParsedHostedC14Quarantine(workflowText) {
   assert.equal(named.length, 1);
 }
 
-test('CI runs unconditional Rust and UI matrices in parallel behind the existing required checks', () => {
+test('CI runs all Rust and UI workers in parallel behind the existing required checks', () => {
   assert.deepEqual(workflow.split('\n').filter(line => /^\S/.test(line)), ['name: CI', 'on:', 'concurrency:', 'permissions:', 'jobs:']);
-  assert.deepEqual(Object.keys(jobs), ['rust', 'ui', 'verify']);
+  assert.deepEqual(Object.keys(jobs), [...workers, 'verify']);
   for (const id of ['rust', 'ui']) {
-    const env = id === 'rust' ? "    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n" : '';
+    const env = id === 'rust' ? rustEnv : '';
     const runner = id === 'rust'
       ? `\${{ matrix.os == 'ubuntu-latest' && '${RUST_UBUNTU_RUNNER}' || matrix.os }}`
       : '${{ matrix.os }}';
@@ -105,7 +112,8 @@ test('CI runs unconditional Rust and UI matrices in parallel behind the existing
     assert.equal(jobs[id].split('    steps:\n')[0], `    name: ${id} (\${{ matrix.os }})\n${matrix}    runs-on: ${runner}\n${timeout}\n${env}`);
     assert.doesNotMatch(jobs[id], /^ {4}(?:needs|if|environment|services|concurrency):/m);
   }
-  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, ui]\n    if: \${{ always() }}\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: ${gate}\n`);
+  assert.equal(jobs.windows_clippy.split('    steps:\n')[0], `    name: rust-clippy (windows-latest)\n    runs-on: windows-latest\n${windowsClippyTimeout}\n${rustEnv}`);
+  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, windows_clippy, ui]\n    if: \${{ always() }}\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: ${gate}\n`);
   assert.match(workflow, /^permissions:\n {2}contents: read\njobs:/m);
   assertHostedC14Quarantine(workflow);
 });
@@ -161,16 +169,14 @@ test('hosted C14 quarantine cannot widen past that single step', () => {
   }
 });
 
-test('required gates accept only both successful matrices, including failed, cancelled, skipped and missing results', () => {
+test('required gates reject every failed, cancelled, skipped or missing worker result', () => {
   const actualGate = jobs.verify.match(/^ {8}run: (.+)$/m)?.[1];
   assert.equal(actualGate, gate);
-  const cases = [];
-  for (const rust of ['success', 'failure', 'cancelled', 'skipped', '']) {
-    for (const ui of ['success', 'failure', 'cancelled', 'skipped', '']) {
-      const command = actualGate.replace('${{ needs.rust.result }}', rust).replace('${{ needs.ui.result }}', ui);
-      cases.push({ rust, ui, command });
-    }
-  }
+  const outcomes = ['success', 'failure', 'cancelled', 'skipped', ''];
+  const combinations = outcomes.flatMap(rust => outcomes.flatMap(clippy => outcomes.map(ui => [rust, clippy, ui])));
+  const commands = combinations.map(results => workers.reduce(
+    (command, worker, index) => command.replace(`\${{ needs.${worker}.result }}`, results[index]), actualGate,
+  ));
 
   const directory = mkdtempSync(join(tmpdir(), 'arxcovo-workflow-gate-'));
   const gatePath = join(directory, 'gate.ps1');
@@ -191,16 +197,16 @@ test('required gates accept only both successful matrices, including failed, can
     const result = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', batch], {
       encoding: 'utf8',
       env: { ...process.env, ARXCOVO_TEST_GATE: gatePath },
-      input: JSON.stringify(cases.map(({ command }) => command)),
+      input: JSON.stringify(commands),
       timeout,
     });
     assert.ok(!result.error, `PowerShell gate batch failed (timeout ${timeout} ms): ${result.error}`);
     assert.equal(result.signal, null, result.stderr);
     assert.equal(result.status, 0, result.stderr);
     const statuses = JSON.parse(result.stdout);
-    assert.equal(statuses.length, cases.length);
-    for (const [index, { rust, ui }] of cases.entries()) {
-      assert.equal(statuses[index], rust === 'success' && ui === 'success' ? 0 : 1, `rust=${rust}, ui=${ui}: ${result.stderr}`);
+    assert.equal(statuses.length, combinations.length);
+    for (const [index, results] of combinations.entries()) {
+      assert.equal(statuses[index], results.every(result => result === 'success') ? 0 : 1, JSON.stringify(results));
     }
   } finally {
     rmSync(gatePath, { force: true });
@@ -215,10 +221,7 @@ test('Rust retains every native, Python and package validation with exact comman
         shell: pwsh
         run: Add-Content -Path $env:GITHUB_ENV -Value "ARX_DIAG_T0=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"`,
     checkout,
-    `uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        with:
-          toolchain: 1.95.0
-          components: rustfmt, clippy`,
+    rustToolchain,
     `name: Cache Windows Rust dependencies
         if: runner.os == 'Windows' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -299,7 +302,8 @@ test('Rust retains every native, Python and package validation with exact comman
     `name: Pin hosted guest PowerShell quarantine scope
         run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'`,
     'run: cargo fmt --all --check',
-    `name: Verify pinned SQLite binding build
+    `&prepare-sqlite-paths
+        name: Prepare pinned SQLite build paths
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -314,7 +318,13 @@ test('Rust retains every native, Python and package validation with exact comman
             if ($value.Contains("\`n") -or $value.Contains("\`r")) { throw 'Invalid build path' }
             Add-Content -LiteralPath $env:GITHUB_ENV -Value "$name=$value"
             Write-Output "$name=$value"
-          }
+          }`,
+    `name: Verify pinned SQLite binding build
+        if: runner.os != 'Windows'
+        shell: pwsh
+        run: &prove-pinned-sqlite |
+          $ErrorActionPreference = 'Stop'
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
           $metadata = Join-Path $proofRoot 'metadata.json'
           $messages = Join-Path $proofRoot 'build-messages.jsonl'
           python -I -B -m unittest discover -s scripts -p 'test_bound_sqlite_loader.py'
@@ -478,6 +488,31 @@ test('Rust retains every native, Python and package validation with exact comman
   assert.equal((workflow.match(/windows_diag_sample/g) ?? []).length, 2);
 });
 
+test('the Windows sibling shares the path setup and proof with the Rust matrix', () => {
+  assert.deepEqual(steps('windows_clippy'), [
+    checkout,
+    rustToolchain,
+    `name: Cache Windows Rust dependencies
+        if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Match the existing Rust job's key and leave that job as the sole writer.
+          shared-key: windows-deps-v1-\${{ hashFiles('Cargo.lock', 'vendor/libsqlite3-sys-0.35.0/**') }}-rust
+          env-vars: ImageOS ImageVersion
+          cache-bin: 'false'
+          cache-workspace-crates: 'false'
+          save-if: 'false'`,
+    '*prepare-sqlite-paths',
+    `name: Verify pinned SQLite binding build
+        shell: pwsh
+        run: *prove-pinned-sqlite`,
+  ]);
+  const { rust, windows_clippy: clippy } = yaml.load(workflow, { schema: yaml.CORE_SCHEMA }).jobs;
+  const paths = rust.steps.find(step => step.name === 'Prepare pinned SQLite build paths');
+  const proof = rust.steps.find(step => step.name === 'Verify pinned SQLite binding build');
+  assert.deepEqual(clippy.steps.slice(-2), [paths, { name: proof.name, shell: proof.shell, run: proof.run }]);
+});
+
 test('UI retains every Node, browser and Electron validation with exact commands, predicates, actions and phase order', () => {
   assert.deepEqual(steps('ui'), [
     checkout,
@@ -512,12 +547,12 @@ test('UI retains every Node, browser and Electron validation with exact commands
   assert.doesNotMatch(playwrightConfig, /\bheadless\s*:\s*false\b/, 'headed smoke needs a reviewed install change');
 });
 
-test('CI replaces superseded PR runs and gives only Windows Rust a 25-minute job limit', () => {
+test('CI replaces superseded PR runs and gives both Windows Rust jobs a 25-minute limit', () => {
   const concurrency = workflow.match(/^concurrency:\n((?:[ \t]+[^\n]*\n)+)/m)?.[1];
   assert.equal(concurrency, "  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n");
   assert.equal((workflow.match(/^\s*concurrency:/gm) ?? []).length, 1);
-  for (const name of ['rust', 'ui', 'verify']) {
-    const timeout = name === 'rust' ? rustTimeout : '    timeout-minutes: 12';
+  for (const name of [...workers, 'verify']) {
+    const timeout = { rust: rustTimeout, windows_clippy: windowsClippyTimeout }[name] ?? '    timeout-minutes: 12';
     assert.deepEqual(jobs[name].match(/^ {4}timeout-minutes:.*$/gm), [timeout], name);
   }
   assert.deepEqual(workflow.match(/^.*\btimeout-minutes['"]?\s*:.*$/gm), [
@@ -526,15 +561,17 @@ test('CI replaces superseded PR runs and gives only Windows Rust a 25-minute job
     '        timeout-minutes: 2',
     '        timeout-minutes: 2',
     '        timeout-minutes: 5',
+    windowsClippyTimeout,
     '    timeout-minutes: 12',
     '    timeout-minutes: 12',
   ]);
 });
 
 test('CI disables dev debuginfo for Rust without overriding runtime profile defaults', () => {
-  assert.ok(jobs.rust.includes(`${rustTimeout}\n    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n    steps:\n`));
-  assert.equal((workflow.match(/^\s*env:/gm) ?? []).length, 2);
-  assert.deepEqual(workflow.match(/\bCARGO_\w+/g), ['CARGO_PROFILE_DEV_DEBUG', 'CARGO_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR']);
+  assert.ok(jobs.rust.includes(`${rustTimeout}\n${rustEnv}    steps:\n`));
+  assert.ok(jobs.windows_clippy.includes(`${windowsClippyTimeout}\n${rustEnv}    steps:\n`));
+  assert.equal((workflow.match(/^\s*env:/gm) ?? []).length, 3);
+  assert.deepEqual(workflow.match(/\bCARGO_\w+/g), ['CARGO_PROFILE_DEV_DEBUG', 'CARGO_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_PROFILE_DEV_DEBUG']);
   assertNoCargoProfileOverride(cargoPolicyFiles, path => readFileSync(new URL(path, import.meta.url), 'utf8'));
 });
 

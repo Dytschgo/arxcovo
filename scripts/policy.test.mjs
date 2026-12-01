@@ -170,6 +170,31 @@ test('every gate must be created after all six workers complete, even when its s
   }
 });
 
+test('ten-job timing charges the Windows Clippy worker and requires every gate to wait for it', () => {
+  const data = splitSample(undefined, Array(3).fill([750, 800, 850]));
+  const clippy = {
+    ...data.jobs.jobs.find(job => job.name === 'rust (windows-latest)'),
+    id: 10, name: 'rust-clippy (windows-latest)', started_at: iso(350), completed_at: iso(750),
+  };
+  data.jobs.jobs.push(clippy);
+  data.jobs.total_count = 10;
+
+  const result = measure(data);
+  assert.equal(result.credit, 'applied');
+  assert.equal(result.chargedSeconds, 600);
+  assert.equal(result.longestJobSeconds, 400);
+  for (const gate of data.jobs.jobs.filter(job => job.name.startsWith('verify ('))) {
+    gate.created_at = iso(749);
+    assertSplitInvalid(data, `${gate.name} was created before Clippy completed`);
+    gate.created_at = iso(750);
+  }
+  clippy.labels = ['ubuntu-latest'];
+  assertSplitInvalid(data, 'Clippy ran on an unexpected runner');
+  clippy.labels = ['windows-latest'];
+  clippy.conclusion = 'failure';
+  assert.equal(measure(data).credit, 'withheld:not-green');
+});
+
 test('exact-nine rejects counts, partial arrays, duplicate or unknown names, wrong labels and invalid IDs', () => {
   const mutations = [
     ...[0, 2, 3, 4, 6, 8, 10, 101, '9'].map(count => data => { data.jobs.total_count = count; }),
