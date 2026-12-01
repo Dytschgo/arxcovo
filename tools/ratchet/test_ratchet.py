@@ -12,8 +12,8 @@ from unittest.mock import patch
 from collect_ci import attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption
 from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
 from collect_mutants import (
-    CARGO_MUTANTS_VERSION, SCOPES, canonical_command, list_argv, matrix, mutants_argv, read_summary,
-    score_percent, shard_slice, summarize,
+    CARGO_MUTANTS_VERSION, SCOPES, canonical_command, check_inactive, gated_block, list_argv, matrix,
+    mutants_argv, read_summary, score_percent, shard_slice, summarize,
 )
 import ratchet
 from ratchet import GUARDED, compare, excluded, fitness, load_snapshot, main, metric, mutation_metric
@@ -573,45 +573,75 @@ class MutationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown mutation scope"):
             mutants_argv("whole-core", "out")
 
-    def test_public_egress_scope_excludes_file_custody_from_sweep_and_listing(self):
-        spec = SCOPES["public-egress"]
-        filters = ["--file", "crates/arxd/src/vm/public_egress.rs", "--exclude-re", spec["exclude_re"]]
+    def test_public_egress_scope_excludes_only_its_inactive_platform_lines(self):
+        path = "crates/arxd/src/vm/public_egress.rs"
         argv = mutants_argv("public-egress", "out", shard="3/12")
+        exclude = argv[argv.index("--exclude-re") + 1]
         # The sweep and the unsharded listing share the filter, so shard slices line up.
-        self.assertEqual(argv[argv.index("--file"):argv.index("--file") + 4], filters)
-        self.assertEqual(list_argv("public-egress")[-4:], filters)
-        self.assertEqual(argv[-3:], ["--cargo-arg=--locked", "--cargo-arg=--test",
-                                     "--cargo-arg=vm_public_egress"])
-        self.assertIn(f"--exclude-re {spec['exclude_re']}", canonical_command("public-egress"))
+        self.assertEqual(argv[argv.index("--file"):argv.index("--file") + 4], ["--file", path, "--exclude-re", exclude])
+        self.assertEqual(list_argv("public-egress")[-4:], ["--file", path, "--exclude-re", exclude])
+        self.assertEqual(argv[-5:], ["--cargo-arg=--locked", "--cargo-arg=--test", "--cargo-arg=vm_public_egress",
+                                     "--cargo-arg=--test", "--cargo-arg=vm_public_egress_policy"])
+        self.assertIn(f"--exclude-re {exclude}", canonical_command("public-egress"))
         self.assertNotIn("--exclude-re", mutants_argv("vm-policy", "out"))
-        # Names as `cargo mutants --list` 27.1.0 prints them for this file.
-        excluded_names = (
-            "replace Held::verify -> Result<(), HeldError> with Ok(())",
-            "replace == with != in Held::names",
-            "replace <impl std::fmt::Debug for CustodiedPolicy>::fmt -> std::fmt::Result with Ok(Default::default())",
-            "delete ! in CustodiedPolicy::open",
-            "replace HeldExecutable::pin -> ArtifactPin with Default::default()",
-            "replace | with & in custody::read_only",
-            "replace && with || in leaf_name",
-        )
-        kept_names = (
-            "replace == with != in admit_against",
-            "replace || with && in PublicEgressPolicy::verify_route",
-            "replace QualifiedEgressBinary::supports -> Result<(), EgressRefusal> with Ok(())",
-            "replace EgressBinaryPin::qualify -> Result<QualifiedEgressBinary, EgressRefusal> with Ok(Default::default())",
-            "replace Ipv4Cidr::contains -> bool with true",
-            "replace * with +",
-        )
-        pattern = re.compile(spec["exclude_re"])
-        for name in excluded_names:
+        # Names as `cargo mutants --list` 27.1.0 prints them: the Unix and the
+        # Windows variant of one function differ only in their line.
+        pattern = re.compile(exclude)
+        for name in (f"{path}:1459:9: replace custody::private -> Result<()> with Ok(())",
+                     f"{path}:1404:70: replace | with & in custody::read_only"):
             with self.subTest(excluded=name):
-                self.assertTrue(pattern.search(f"crates/arxd/src/vm/public_egress.rs:1:1: {name}"))
-        for name in kept_names:
+                self.assertTrue(pattern.search(name))
+        for name in (f"{path}:1475:9: replace custody::private -> Result<()> with Ok(())",
+                     f"{path}:1438:45: replace | with & in custody::directory",
+                     f"{path}:14040:9: replace Held::verify -> Result<(), HeldError> with Ok(())",
+                     f"crates/arxd/src/vm/other.rs:1404:9: replace f -> bool with true"):
             with self.subTest(kept=name):
-                self.assertFalse(pattern.search(f"crates/arxd/src/vm/public_egress.rs:1:1: {name}"))
+                self.assertFalse(pattern.search(name))
 
-    def test_workflow_matrix_has_one_job_per_shard_of_each_selected_scope(self):
+    def test_inactive_lines_must_lie_in_blocks_gated_to_another_platform(self):
+        source = "\n".join([
+            "fn shared() {",                                  # 1
+            "    let a = 1 | 2;",                             # 2
+            "}",                                              # 3
+            "/// Docs.",                                      # 4
+            "#[cfg(unix)]",                                   # 5
+            "fn unix() -> u32 {",                             # 6
+            "    7 // a } in a comment",                      # 7
+            "}",                                              # 8
+            "fn options() {",                                 # 9
+            "    #[cfg(unix)]",                               # 10
+            "    {",                                          # 11
+            "        flags(A | B);",                          # 12
+            "    }",                                          # 13
+            "    #[cfg(windows)]",                            # 14
+            "    {",                                          # 15
+            "        flags(C | D);",                          # 16
+            "    }",                                          # 17
+            "}",                                              # 18
+            '#[cfg(all(windows, not(target_arch = "x86_64")))]',  # 19
+            "fn other_arch() {",                              # 20
+            "    bail();",                                    # 21
+            "}",                                              # 22
+        ])
+        for line, gate in ((7, "#[cfg(unix)]"), (12, "#[cfg(unix)]"),
+                           (21, '#[cfg(all(windows, not(target_arch = "x86_64")))]')):
+            with self.subTest(line=line):
+                self.assertEqual(gated_block(source, line), gate)
+        for line in (1, 2, 16, 18, 0, 99):
+            with self.subTest(line=line):
+                self.assertIsNone(gated_block(source, line))
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root, "src.rs")
+            target.write_text(source, encoding="utf-8")
+            check_inactive({"files": ["src.rs"], "inactive_lines": [7, 12, 21]}, root)
+            # A line that drifted onto active code refuses the sweep.
+            with self.assertRaisesRegex(ValueError, "src.rs:16 is not in an inactive-platform block"):
+                check_inactive({"files": ["src.rs"], "inactive_lines": [7, 16]}, root)
+
+    @patch("collect_mutants.check_inactive")
+    def test_workflow_matrix_has_one_job_per_shard_of_each_selected_scope(self, checked):
         plan = matrix("all")
+        self.assertEqual(checked.call_count, len(SCOPES))
         self.assertEqual([row["scope"] for row in plan["scopes"]["include"]], sorted(SCOPES))
         self.assertEqual(len(plan["shards"]["include"]), sum(spec["shards"] for spec in SCOPES.values()))
         single = matrix("public-egress")

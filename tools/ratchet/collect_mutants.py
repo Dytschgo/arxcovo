@@ -30,16 +30,26 @@ SCOPES = {
     "public-egress": {
         "package": "arxd",
         "files": ["crates/arxd/src/vm/public_egress.rs"],
-        "tests": ["vm_public_egress"],
-        # The file-custody half (held handles, owner-only ACLs, file identity)
-        # is platform-gated I/O; a Windows sweep would report its cfg(unix)
-        # mutants as missed. The scope keeps the pure policy evaluation.
-        "exclude_re": r"\b(Held|CustodiedPolicy|HeldExecutable|custody)(::|>)|\bleaf_name\b",
-        "covers": "Static VM egress policy: policy grammar and fingerprint, frozen "
+        "tests": ["vm_public_egress", "vm_public_egress_policy"],
+        # Source lines (1-based) inside items or blocks compiled only for
+        # another platform than the sweep's x86_64 Windows target. Their
+        # mutants would build unchanged and count as missed. cargo-mutants
+        # names repeat across platform variants of one function, so the
+        # exclusion is by line, and `check_inactive` refuses a sweep unless
+        # every listed line still lies in such a gated block.
+        "inactive_lines": [1404, 1427, 1459, 1536, 1541, 1582],
+        "covers": "Static VM egress fence: policy grammar and fingerprint, frozen "
                   "deny tables, CIDR fencing, per-flow matcher, route and uplink "
-                  "checks, per-VM mode binding, binary qualification and admission",
+                  "checks, per-VM mode binding, binary qualification, admission, "
+                  "and Windows and shared policy and executable custody",
         "shards": 12,
     },
+}
+# The sweep platform's inactive cfg gates (sweeps run on x86_64-pc-windows-msvc).
+INACTIVE_CFGS = {
+    "#[cfg(unix)]",
+    "#[cfg(not(windows))]",
+    '#[cfg(all(windows, not(target_arch = "x86_64")))]',
 }
 # cargo-mutants exit codes that still produce a complete measurement:
 # all caught, some missed, some timed out. Baseline and usage failures do not.
@@ -66,18 +76,55 @@ def scope_spec(scope):
 
 
 def scope_filters(spec):
-    """The mutated files and the optional name exclusion; the sweep and the listing share them."""
+    """The mutated files and the inactive-line exclusion; the sweep and the listing share them."""
     argv = [arg for path in spec["files"] for arg in ("--file", path)]
-    if "exclude_re" in spec:
-        argv += ["--exclude-re", spec["exclude_re"]]
+    if spec.get("inactive_lines"):
+        (path,) = spec["files"]
+        lines = "|".join(str(line) for line in spec["inactive_lines"])
+        # cargo-mutants matches --exclude-re against the `--list` name `PATH:LINE:COL: ...`.
+        argv += ["--exclude-re", f"^{re.escape(path)}:({lines}):"]
     return argv
 
 
-def matrix(scope):
+def gated_block(source, line):
+    """The cfg attribute of the innermost block enclosing 1-based `line`, or None.
+
+    Walks back from the line's start, counting braces, to the line that opens
+    the enclosing block, then reads the attribute directly above that opener
+    (skipping doc comments and other attributes).
+    """
+    lines = source.split("\n")
+    if not 1 <= line <= len(lines):
+        return None
+    depth = 0
+    for index in range(line - 2, -1, -1):
+        text = lines[index].split("//")[0]
+        depth += text.count("}") - text.count("{")
+        if depth < 0:
+            for above in range(index - 1, -1, -1):
+                attribute = lines[above].strip()
+                if attribute in INACTIVE_CFGS:
+                    return attribute
+                if not (attribute.startswith("///") or attribute.startswith("#[")):
+                    return None
+            return None
+    return None
+
+
+def check_inactive(spec, root=ROOT):
+    """Refuse an exclusion line that no longer lies in a block gated to another platform."""
+    for line in spec.get("inactive_lines", ()):
+        (path,) = spec["files"]
+        source = (Path(root) / path).read_text(encoding="utf-8")
+        if gated_block(source, line) is None:
+            raise ValueError(f"{path}:{line} is not in an inactive-platform block; update the scope")
+
+
+def matrix(scope, root=ROOT):
     """Workflow matrices: one job per shard of each selected scope, and one summary per scope."""
     scopes = sorted(SCOPES) if scope == "all" else [scope]
     for name in scopes:
-        scope_spec(name)
+        check_inactive(scope_spec(name), root)
     return {
         "shards": {"include": [{"scope": name, "shard": index, "shards": SCOPES[name]["shards"]}
                                for name in scopes for index in range(SCOPES[name]["shards"])]},
@@ -353,6 +400,7 @@ def read_summary(document):
 
 
 def run(scope, output, jobs, shard):
+    check_inactive(scope_spec(scope))
     version = subprocess.run(["cargo", "mutants", "--version"], cwd=ROOT, capture_output=True,
                              check=True, timeout=60).stdout.decode().split()
     if version[-1:] != [CARGO_MUTANTS_VERSION]:

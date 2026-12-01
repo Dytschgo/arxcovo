@@ -60,12 +60,17 @@ red time.
   `public-egress`: `crates/arxd/src/vm/public_egress.rs` (the static VM
   egress fence: policy grammar and fingerprint, frozen deny tables, CIDR
   fencing, the per-flow matcher, route and uplink checks, per-VM mode
-  binding, binary qualification and admission), judged by
-  `cargo test -p arxd --test vm_public_egress`. Its `exclude_re` drops the
-  file-custody functions (`Held`, `CustodiedPolicy`, `HeldExecutable`,
-  `custody::`, `leaf_name`) from both the sweep and the listing; that code is
-  platform-gated I/O whose `cfg(unix)` mutants a Windows sweep would report
-  as missed. The score is
+  binding, binary qualification, admission, and the Windows and shared
+  policy and executable custody), judged by `cargo test -p arxd --test
+  vm_public_egress --test vm_public_egress_policy`. Its `inactive_lines`
+  exclude, from both the sweep and the listing, only mutants on source lines
+  compiled for another platform than the x86_64 Windows sweep (`cfg(unix)`,
+  `cfg(not(windows))` or non-x86_64 Windows); those would build unchanged and
+  count as missed. cargo-mutants names the Unix and Windows variants of one
+  function alike, so the exclusion is by line. `run` and the workflow's
+  `matrix` refuse to sweep unless every listed line still lies in a block
+  gated that way, so an edit that moves the lines forces a scope update. The
+  score is
   `caught / (caught + missed)` in percent, rounded to hundredths. Timeouts
   and unviable mutants are counted but excluded. The row's `details` name the
   scope, files, tests, platform, tool version and command, so the value is
