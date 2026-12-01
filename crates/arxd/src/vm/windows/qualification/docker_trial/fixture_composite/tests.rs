@@ -33,7 +33,7 @@ fn entry(role: &str, hash: Hash, seq: u32) -> serde_json::Value {
     ])
 }
 
-fn manifest(entries: Vec<serde_json::Value>) -> Vec<u8> {
+fn manifest(entries: &[serde_json::Value]) -> Vec<u8> {
     let enrolled = digest(&serde_json::to_vec(&target()).unwrap());
     serde_json::to_vec(&serde_json::json!([
         "arx-open-minimal-row-evidence-v1",
@@ -71,7 +71,7 @@ const HELD: Held = Held {
 
 #[test]
 fn signed_row_digest_must_bind_the_held_native_records() {
-    let good = manifest(vec![
+    let good = manifest(&[
         entry("native_attempt", [8; 32], 1),
         entry("native_refusal", [9; 32], 1),
         entry("pc_capture", [10; 32], 1),
@@ -100,16 +100,16 @@ fn signed_row_digest_must_bind_the_held_native_records() {
     };
     assert!(verify(&good, &row(&good), BINDING, [7; 32], 3, &unexpected).is_err());
     for refused in [
-        manifest(vec![
+        manifest(&[
             entry("native_attempt", [8; 32], 1),
             entry("pc_capture", [10; 32], 1),
         ]),
-        manifest(vec![
+        manifest(&[
             entry("native_attempt", [8; 32], 1),
             entry("native_attempt", [8; 32], 2),
             entry("native_refusal", [9; 32], 1),
         ]),
-        manifest(vec![
+        manifest(&[
             entry("native_refusal", [9; 32], 1),
             entry("native_attempt", [8; 32], 1),
         ]),

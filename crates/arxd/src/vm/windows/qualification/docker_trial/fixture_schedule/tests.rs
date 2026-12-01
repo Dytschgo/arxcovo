@@ -54,6 +54,15 @@ fn signed(step: Step, key: &Ed25519KeyPair) -> Vec<u8> {
     framed
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum FakeFault {
+    Cancel,
+    TamperTarget,
+    TamperWindow,
+    StaleCompletion,
+    SilentGuest,
+}
+
 struct Fake {
     clock: std::cell::Cell<u64>,
     digest: Hash,
@@ -61,11 +70,7 @@ struct Fake {
     window: [u64; 2],
     key: Ed25519KeyPair,
     calls: Vec<&'static str>,
-    cancel: bool,
-    tamper_target: bool,
-    tamper_window: bool,
-    stale_completion: bool,
-    silent_guest: bool,
+    fault: Option<FakeFault>,
     ready_ms: u64,
     lease: Option<Vec<u8>>,
 }
@@ -79,11 +84,7 @@ impl Fake {
             window: schedule.binding.window,
             key: signer(),
             calls: Vec::new(),
-            cancel: false,
-            tamper_target: false,
-            tamper_window: false,
-            stale_completion: false,
-            silent_guest: false,
+            fault: None,
             ready_ms: 0,
             lease: None,
         }
@@ -96,7 +97,7 @@ impl Fake {
 
 impl super::super::fixture_sequence::Channel for Fake {
     fn now(&self) -> Result<u64, NativeRefusal> {
-        if self.cancel {
+        if self.fault == Some(FakeFault::Cancel) {
             return Err(NETWORK);
         }
         let next = self.clock.get() + 1;
@@ -107,13 +108,14 @@ impl super::super::fixture_sequence::Channel for Fake {
         if phase == Phase::RegularReady {
             self.ready_ms = self.clock.get();
         }
-        let measured_ms = if self.stale_completion && phase == Phase::RegularComplete {
-            // An observer reusing the before-control time, which precedes
-            // the guest dispatch, for the after-control.
-            self.ready_ms
-        } else {
-            self.clock.get()
-        };
+        let measured_ms =
+            if self.fault == Some(FakeFault::StaleCompletion) && phase == Phase::RegularComplete {
+                // An observer reusing the before-control time, which precedes
+                // the guest dispatch, for the after-control.
+                self.ready_ms
+            } else {
+                self.clock.get()
+            };
         Ok(signed(
             Step {
                 schedule: self.digest,
@@ -132,7 +134,7 @@ impl super::super::fixture_sequence::Channel for Fake {
         Ok(())
     }
     fn exchange(&mut self, request: wire::Request) -> Result<wire::Reply, NativeRefusal> {
-        if self.silent_guest {
+        if self.fault == Some(FakeFault::SilentGuest) {
             // No responder in the image: the bounded serial exchange refuses.
             return Err(NativeRefusal::GuestEndpointUnverified);
         }
@@ -149,10 +151,10 @@ impl super::super::fixture_sequence::Channel for Fake {
             self.calls.push("guest");
             wire::ResultCode::Emitted { source_port: 45001 }
         };
-        if self.tamper_target {
+        if self.fault == Some(FakeFault::TamperTarget) {
             attempt.row_sha256 = [111; 32];
         }
-        if self.tamper_window {
+        if self.fault == Some(FakeFault::TamperWindow) {
             attempt.binding.window[1] -= 1;
         }
         Ok(wire::Reply::FixtureAttempt { attempt, outcome })
@@ -251,11 +253,13 @@ fn checks_attempts_and_arms_lease_only_after_the_entire_schedule() {
     assert_eq!(proof.held[0].index, 0);
     assert!(proof.regular_after[1].is_some());
 
-    for fault in 0..3 {
+    for fault in [
+        FakeFault::Cancel,
+        FakeFault::TamperTarget,
+        FakeFault::TamperWindow,
+    ] {
         let mut fake = Fake::new(&schedule());
-        fake.cancel = fault == 0;
-        fake.tamper_target = fault == 1;
-        fake.tamper_window = fault == 2;
+        fake.fault = Some(fault);
         let key = fake.key();
         assert!(
             super::super::fixture_sequence::run(
@@ -371,7 +375,7 @@ fn regular_after_control_must_follow_its_own_guest_dispatch() {
     // The signed step order and clock check alone accept this transcript:
     // each completion reuses its before-control time, before the dispatch.
     let mut fake = Fake::new(&schedule());
-    fake.stale_completion = true;
+    fake.fault = Some(FakeFault::StaleCompletion);
     let key = fake.key();
     assert_eq!(
         super::super::fixture_sequence::run(
@@ -410,7 +414,7 @@ fn fixture_without_a_responder_refuses_before_attesting_or_leasing() {
     ];
     let schedule = || Schedule::new(&request(&targets), b"pinned-started", 10..500).unwrap();
     let mut fake = Fake::new(&schedule());
-    fake.silent_guest = true;
+    fake.fault = Some(FakeFault::SilentGuest);
     let key = fake.key();
     assert_eq!(
         super::super::fixture_sequence::run(
