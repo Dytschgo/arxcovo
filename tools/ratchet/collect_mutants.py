@@ -8,6 +8,11 @@ import re
 import subprocess
 import sys
 
+try:
+    from collect_static import BLOCK_DELIMITER, RUST_TOKEN
+except ModuleNotFoundError:  # `python -I` leaves the script directory off sys.path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from collect_static import BLOCK_DELIMITER, RUST_TOKEN
 
 ROOT = Path(__file__).resolve().parents[2]
 CARGO_MUTANTS_VERSION = "27.1.0"
@@ -45,11 +50,18 @@ SCOPES = {
         "shards": 12,
     },
 }
-# The sweep platform's inactive cfg gates (sweeps run on x86_64-pc-windows-msvc).
-INACTIVE_CFGS = {
-    "#[cfg(unix)]",
-    "#[cfg(not(windows))]",
-    '#[cfg(all(windows, not(target_arch = "x86_64")))]',
+# The cfg the sweep platform (x86_64-pc-windows-msvc) compiles with. Any other
+# name or key, such as `test`, `feature` or `debug_assertions`, is unknown, so
+# a predicate that depends on it is never treated as inactive.
+SWEEP_CFG_NAMES = {"windows": True, "unix": False}
+SWEEP_CFG_VALUES = {
+    "target_arch": "x86_64",
+    "target_os": "windows",
+    "target_family": "windows",
+    "target_env": "msvc",
+    "target_vendor": "pc",
+    "target_pointer_width": "64",
+    "target_endian": "little",
 }
 # cargo-mutants exit codes that still produce a complete measurement:
 # all caught, some missed, some timed out. Baseline and usage failures do not.
@@ -86,37 +98,168 @@ def scope_filters(spec):
     return argv
 
 
-def gated_block(source, line):
-    """The cfg attribute of the innermost block enclosing 1-based `line`, or None.
+def rust_tokens(text):
+    """Significant Rust tokens as (is_literal, text, offset).
 
-    Walks back from the line's start, counting braces, to the line that opens
-    the enclosing block, then reads the attribute directly above that opener
-    (skipping doc comments and other attributes).
+    Comments and whitespace are dropped and every string, raw string and char
+    literal is one opaque token, so nothing inside them reads as syntax.
+    """
+    offset = 0
+    while offset < len(text):
+        token = RUST_TOKEN.match(text, offset)
+        start, offset = offset, token.end()
+        if token["raw"]:
+            terminator = '"' + token["hashes"]
+            end = text.find(terminator, offset)
+            if end < 0:
+                raise ValueError("Unterminated Rust raw string")
+            offset = end + len(terminator)
+            yield True, text[start:offset], start
+        elif token["block"]:
+            depth = 1
+            for delimiter in BLOCK_DELIMITER.finditer(text, offset):
+                depth += 1 if delimiter[0] == "/*" else -1
+                if not depth:
+                    offset = delimiter.end()
+                    break
+            else:
+                raise ValueError("Unterminated Rust block comment")
+        elif not (token["line"] or token["space"]):
+            yield bool(token["quoted"] or token["char"]), token[0], start
+
+
+def cfg_value(tokens):
+    """Kleene value of a cfg predicate on the sweep platform: True, False or None (unknown)."""
+    def predicate(index):
+        literal, name, _ = tokens[index]
+        if literal:
+            raise ValueError("cfg predicate name expected")
+        following = tokens[index + 1][1] if index + 1 < len(tokens) else None
+        if name in ("all", "any", "not") and following == "(":
+            values, index = [], index + 2
+            while tokens[index][1] != ")":
+                value, index = predicate(index)
+                values.append(value)
+                if tokens[index][1] == ",":
+                    index += 1
+                elif tokens[index][1] != ")":
+                    raise ValueError("cfg list separator expected")
+            index += 1
+            if name == "not":
+                if len(values) != 1:
+                    raise ValueError("cfg not() takes one predicate")
+                return (None if values[0] is None else not values[0]), index
+            if name == "all":
+                return (False if False in values else None if None in values else True), index
+            return (True if True in values else None if None in values else False), index
+        if following == "=":
+            literal, value, _ = tokens[index + 2]
+            if not literal or not value.startswith('"'):
+                raise ValueError("cfg value must be a string")
+            expected = SWEEP_CFG_VALUES.get(name)
+            return (None if expected is None else value == f'"{expected}"'), index + 3
+        return SWEEP_CFG_NAMES.get(name), index + 1
+
+    try:
+        value, end = predicate(0)
+    except (IndexError, ValueError):
+        return None
+    return value if end == len(tokens) else None
+
+
+def cfg_blocks(source):
+    """Every brace block as (open offset, close offset, cfg predicates applying to it).
+
+    Outer `#[cfg(..)]` attributes apply to the next `{` at their own bracket
+    depth unless a `;` or `,` there, or the close of their parentheses, ends
+    the item first; an inner `#![cfg(..)]` applies to its enclosing block, or
+    at file level to the whole file (the first entry). Unbalanced delimiters
+    and unterminated comments, literals or attributes refuse.
+    """
+    tokens = list(rust_tokens(source))
+    blocks, stack, pending, depth, module = [], [], [], 0, []
+    index = 0
+    while index < len(tokens):
+        literal, value, offset = tokens[index]
+        if not literal and value == "#":
+            inner = index + 1 < len(tokens) and tokens[index + 1][1] == "!"
+            start = index + (2 if inner else 1)
+            if start < len(tokens) and tokens[start][1] == "[":
+                level, end = 0, start
+                while True:
+                    if end >= len(tokens):
+                        raise ValueError("Unterminated Rust attribute")
+                    if not tokens[end][0] and tokens[end][1] in "([":
+                        level += 1
+                    elif not tokens[end][0] and tokens[end][1] in ")]":
+                        level -= 1
+                        if not level:
+                            break
+                    end += 1
+                body = tokens[start + 1:end]
+                if body and body[0][1] == "cfg":
+                    if len(body) < 3 or body[1][1] != "(" or body[-1][1] != ")":
+                        raise ValueError("Malformed cfg attribute")
+                    gate = body[2:-1]
+                    if inner:
+                        (stack[-1][1] if stack else module).append(gate)
+                    else:
+                        pending.append((depth, gate))
+                index = end + 1
+                continue
+        if not literal:
+            if value in "([":
+                depth += 1
+            elif value in ")]":
+                # An attribute inside parentheses (a parameter or field) ends with them.
+                depth -= 1
+                pending = [(level, gate) for level, gate in pending if level <= depth]
+            elif value in ";,":
+                pending = [(level, gate) for level, gate in pending if level < depth]
+            elif value == "{":
+                stack.append((offset, [gate for level, gate in pending if level == depth], depth))
+                pending = []
+            elif value == "}":
+                if not stack:
+                    raise ValueError("Unbalanced Rust braces")
+                opened, gates, level = stack.pop()
+                if level != depth:
+                    raise ValueError("Unbalanced Rust delimiters")
+                blocks.append((opened, offset, gates))
+                pending = []
+        index += 1
+    if stack or depth:
+        raise ValueError("Unbalanced Rust delimiters")
+    # A file-level `#![cfg(..)]` gates the whole module: a block around the file.
+    return [(-1, len(source), module), *blocks]
+
+
+def inactive_gate(source, line):
+    """The cfg predicate that excludes 1-based `line` from the sweep build, or None.
+
+    The whole line must lie inside a brace block one of whose cfg predicates
+    is definitely false on the sweep platform. Unknown or true predicates,
+    and lines outside any such block, give None.
     """
     lines = source.split("\n")
     if not 1 <= line <= len(lines):
         return None
-    depth = 0
-    for index in range(line - 2, -1, -1):
-        text = lines[index].split("//")[0]
-        depth += text.count("}") - text.count("{")
-        if depth < 0:
-            for above in range(index - 1, -1, -1):
-                attribute = lines[above].strip()
-                if attribute in INACTIVE_CFGS:
-                    return attribute
-                if not (attribute.startswith("///") or attribute.startswith("#[")):
-                    return None
-            return None
+    start = sum(len(text) + 1 for text in lines[:line - 1])
+    end = start + len(lines[line - 1])
+    for opened, closed, gates in cfg_blocks(source):
+        if opened < start and end <= closed:
+            for gate in gates:
+                if cfg_value(gate) is False:
+                    return "".join(token for _, token, _ in gate)
     return None
 
 
 def check_inactive(spec, root=ROOT):
-    """Refuse an exclusion line that no longer lies in a block gated to another platform."""
+    """Refuse an exclusion line that is not provably compiled out of the sweep build."""
     for line in spec.get("inactive_lines", ()):
         (path,) = spec["files"]
         source = (Path(root) / path).read_text(encoding="utf-8")
-        if gated_block(source, line) is None:
+        if inactive_gate(source, line) is None:
             raise ValueError(f"{path}:{line} is not in an inactive-platform block; update the scope")
 
 

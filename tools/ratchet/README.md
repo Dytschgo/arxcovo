@@ -68,8 +68,13 @@ red time.
   `cfg(not(windows))` or non-x86_64 Windows); those would build unchanged and
   count as missed. cargo-mutants names the Unix and Windows variants of one
   function alike, so the exclusion is by line. `run` and the workflow's
-  `matrix` refuse to sweep unless every listed line still lies in a block
-  gated that way, so an edit that moves the lines forces a scope update. The
+  `matrix` refuse to sweep unless every listed line lies wholly inside a
+  brace block whose `cfg` is definitely false on x86_64 Windows. The check
+  tokenizes Rust with `collect_static`'s `RUST_TOKEN`, so comments and
+  string literals never read as syntax, and evaluates `all`, `any` and `not`
+  in three-valued logic: an unknown name or key such as `feature` or `test`
+  never counts as false. Unbalanced or unterminated source refuses. An edit
+  that moves the lines therefore forces a scope update. The
   score is
   `caught / (caught + missed)` in percent, rounded to hundredths. Timeouts
   and unviable mutants are counted but excluded. The row's `details` name the
