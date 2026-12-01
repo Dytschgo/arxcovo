@@ -884,14 +884,16 @@ impl<'a> Host for PhaseHost<'a> {
                 if qmp.status(cancel).await != Ok(crate::vm::qmp::RunStatus::Prelaunch) {
                     return Err(QMP);
                 }
-                if active.refusal_trace
-                    && !qmp
+                if active.refusal_trace {
+                    // A fresh fixture backend has no refusals and no armed
+                    // drift checkpoint.
+                    let trace = qmp
                         .refusal_trace(cancel, setup)
                         .await
-                        .map_err(|_| NETWORK)?
-                        .is_empty()
-                {
-                    return Err(NETWORK);
+                        .map_err(|_| NETWORK)?;
+                    if !trace.is_empty() || trace.schedule().is_some() {
+                        return Err(NETWORK);
+                    }
                 }
                 Ok((qmp, pipe))
             },

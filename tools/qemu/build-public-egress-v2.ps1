@@ -399,7 +399,7 @@ $json = [ordered]@{
 }
 if ($RefusalTrace) {
     $json.refusal_trace = [ordered]@{
-        wire_version = 1
+        wire_version = 2
         patch_file = 'tools/qemu/arxcovo-refusal-trace.patch'
         patch_sha256 = $patchHashes['arxcovo-refusal-trace.patch']
     }

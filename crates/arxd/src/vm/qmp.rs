@@ -226,6 +226,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<R, W> {
             Command::Status => ("query-status", None),
             #[cfg(any(test, all(windows, target_arch = "x86_64")))]
             Command::RefusalTrace => ("x-query-arx-refusal-trace", None),
+            #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+            Command::DriftArm(arm) => ("x-arx-drift-arm", Some(arm.arguments().clone())),
+            #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+            Command::DriftRelease => ("x-arx-drift-release", None),
             #[cfg(all(windows, target_arch = "x86_64"))]
             Command::Accelerators => ("query-accelerators", None),
             Command::Continue => ("cont", None),
@@ -283,6 +287,10 @@ enum Command<'a> {
     Status,
     #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     RefusalTrace,
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    DriftArm(&'a refusal_trace::DriftArm),
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    DriftRelease,
     #[cfg(all(windows, target_arch = "x86_64"))]
     Accelerators,
     Continue,

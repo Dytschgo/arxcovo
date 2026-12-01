@@ -238,11 +238,13 @@ qualification and `public_only` qualification. Full `open` and v2
 before use. V1 `public_only` retains the E1a pin.
 
 The native qualifier queries `x-query-arx-refusal-trace` through the private
-QMP channel of the held child. The snapshot is read-only and contains up to
-256 refusal records represented as lowercase hex. Disabled tracing, overflow
-or an undecodable refusal fails the query. The qualifier requires an empty
-snapshot at prelaunch and checks the sequence and time window when it reads
-the fixture evidence. Each 84-byte record contains the following fields.
+QMP channel of the held child. The snapshot is read-only. It has wire
+version 2, up to 256 records as lowercase hex, and the armed drift schedule
+digest (empty until armed). Disabled tracing, overflow, an undecodable
+refusal or a failed drift checkpoint fails the query. The qualifier requires
+an empty, unarmed snapshot at prelaunch and checks the sequence, bindings
+and time window when it reads the fixture evidence. Each 92-byte record
+contains the following fields.
 
 | Offset | Bytes | Field |
 | --- | ---: | --- |
@@ -252,14 +254,51 @@ the fixture evidence. Each 84-byte record contains the following fields.
 | 16 | 32 | Source and destination, 16 bytes each. IPv4 uses four bytes followed by zeros |
 | 48 | 4 | Source and destination ports, big-endian. Zero for protocols without ports |
 | 52 | 32 | TCP sequence with zero padding, UDP payload SHA-256, or ICMP message SHA-256 |
+| 84 | 8 | Drift row index and logical flow ID, big-endian, or all ones when unbound |
 
 Refusal sites are IPv4 ingress validation (1), TCP destination policy (2),
 peer or route policy (3), IPv6 ingress (4), UDP destination policy (5), and
 the IPv4 martian address check (6). Literal-loopback proof uses sites 6
-for TCP and 5 for UDP. Both precede any host socket open.
+for TCP and 5 for UDP. Both precede any host socket open. Sites 7 and 8
+belong to the drift checkpoint below and are always bound; sites 2 and 5
+are bound only for a released drift retry.
 The live verifier still needs the held guest attempt, the matching trace
 record and both receiver controls in the signed row evidence. The live
 paths are **unverified on real hardware**.
+
+### Drift held-retry checkpoint
+
+Two further fixture-only QMP commands implement the bounded drift ingress
+checkpoint and its host-side continuation. Both refuse unless the fixture
+argument enabled the trace on the open `arxnet0` backend.
+
+- `x-arx-drift-arm` takes the checked schedule digest, a lifetime of at most
+  600,000 ms and up to 16 drift rows in increasing signed row order. Each row
+  names its row index, logical flow ID, transport, enrolled IPv4 target and
+  port. A TCP row binds the retry SYN's guest source port. A UDP row binds a
+  nonzero 16-byte payload tag and optionally its source port. The command
+  carries no packet bytes. It is single use and refused once the backend
+  fault has latched.
+- While armed, guest ingress holds the first matching retry per row before
+  any policy check or host socket operation and records site 7 with the
+  emission time. Any later segment on a held tuple (for example a SYN
+  retransmission) is dropped unevaluated and recorded as site 8. The row
+  still counts one attempt. Unmatched traffic keeps its normal path.
+- `x-arx-drift-release` takes no arguments. QEMU must report the guest
+  paused, and the backend requires its latched fault, completed flow closure
+  and every row held. It then evaluates each held retry once, in row order,
+  at the normal pre-socket policy gate (site 2 for TCP, 5 for UDP, bound to
+  the row) and consumes it. A target socket, an allowing gate, a missing,
+  extra or unexpected record, trace loss, a second release or expiry fails
+  the checkpoint and discards every held retry. A held retry is never
+  forwarded, and the release never resumes the guest.
+
+The backend fault stays latched after release, so guest traffic after a
+shutdown-only `cont` is refused at the gate and cannot change records the
+qualifier already holds. The libslirp harness covers TCP and UDP holds,
+SYN retransmission while held, refusal after closure and pause with no host
+socket operation, expiry, trace loss and unchanged enforcement. Live drift
+qualification is **unverified on real hardware**.
 
 ## M4 qualification witness distribution
 

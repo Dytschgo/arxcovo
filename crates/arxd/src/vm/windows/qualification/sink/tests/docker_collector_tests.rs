@@ -1206,17 +1206,45 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         }
     });
 
-    assert!(Detached.plan(&recipe[Endpoint as usize], None).is_err());
-    assert!(Endpoint.plan(&recipe[Detached as usize], None).is_err());
-    assert!(
-        PublicFixture
-            .plan(&recipe[Install as usize], Some(&medium))
-            .is_err()
-    );
-    assert!(Install.plan(&recipe[Install as usize], None).is_err());
     assert!(
         Detached
-            .plan(&recipe[Detached as usize], Some(&medium))
+            .plan(&recipe[Endpoint as usize], None, None)
+            .is_err()
+    );
+    assert!(
+        Endpoint
+            .plan(&recipe[Detached as usize], None, None)
+            .is_err()
+    );
+    assert!(
+        PublicFixture
+            .plan(&recipe[Install as usize], Some(&medium), None)
+            .is_err()
+    );
+    assert!(Install.plan(&recipe[Install as usize], None, None).is_err());
+    assert!(
+        Detached
+            .plan(&recipe[Detached as usize], Some(&medium), None)
+            .is_err()
+    );
+    // Only the public fixture phase may carry the fixture trace profile.
+    let fixture = Some((
+        crate::vm::public_egress::EgressMode::Open,
+        SealProfile::OpenMinimal,
+    ));
+    assert!(
+        Detached
+            .plan(&recipe[Detached as usize], None, fixture)
+            .is_err()
+    );
+    assert!(
+        Endpoint
+            .plan(&recipe[Endpoint as usize], None, fixture)
+            .is_err()
+    );
+    assert!(
+        Install
+            .plan(&recipe[Install as usize], Some(&medium), fixture)
             .is_err()
     );
 
