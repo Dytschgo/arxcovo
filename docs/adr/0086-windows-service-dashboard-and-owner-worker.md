@@ -93,7 +93,7 @@ Each PR covers one concern with meaningful tests. None installs or starts a serv
 4. **Owner execution through the worker.** Add dispatch from MCP to the ADR 0029 executor in the worker. Production dispatch remains disarmed until the installed-service proof below has passed. Dashboard command streams also require the session isolation proof below. Both surfaces return the worker's published refusal when it is absent.
 5. **VM, qualification and DPAPI through the worker.** Adds the VM catalog views and VM MCP tools, which use the worker's loaded profile for current-user DPAPI.
 6. **Install and provisioning surfaces.** Adds `service configure` flags for the dashboard and owner profile, installs the UI tree with integrity ACLs, creates `state\dashboard`, adds an elevated `arxd service dashboard-password`, SCM failure actions and session-change acceptance, and updates docs/service-install.md.
-7. **G2 acceptance runbook and logged-on smoke on this PC** (owner present). Covers boot, readiness, sign-out and sign-in, restart, clean stop, and IPC and token refusal. Logged-off paths stay **unverified on real hardware**.
+7. **[G2 acceptance runbook](../g2-acceptance.md) and logged-on smoke on this PC** (owner present). Covers boot, readiness, sign-out and sign-in, restart, clean stop, and IPC and token refusal. Logged-off paths stay **unverified on real hardware**.
 
 ### PR 2 config shape (as built)
 

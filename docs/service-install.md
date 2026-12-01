@@ -240,6 +240,9 @@ Program Files path and complete the Windows binary placement above.
 
 #### PR 7 owner-present checks
 
+Use the [G2 acceptance runbook and evidence collector](g2-acceptance.md)
+to batch the owner session. The probe commands here are its reference.
+
 These checks are **unverified on real hardware**. Keep only the reviewed
 source and binary hash, OS, time and sanitized pass/fail results. Keep
 private identity, configuration and credential data local.
@@ -337,8 +340,8 @@ private identity, configuration and credential data local.
    rechecking and release of the old worker's Job. Exercise the reviewed
    wrong-peer, wrong-session, wrong-logon, stale-generation and replay
    probes. Keep dispatch disarmed. Record any logged-off path left
-   unverified. Static VM uptime across logoff remains a pending owner
-   decision in ADR 0086.
+   unverified. Under ADR 0086 option A, static VMs are session-bound and
+   end at owner logoff.
 
 
 ## Linux (systemd 254 or newer)
