@@ -667,6 +667,12 @@ fn static_qualification_digest<'a>(catalog: &'a Value, plan: &StaticPlan) -> Res
         .ok_or(Failure::DaemonQualificationEvidenceUnavailable)?;
     let stock_qemu = hex::encode(STOCK_QEMU_1113.sha256);
     let stock_receipt = hex::encode(STOCK_RECEIPT_1113_SHA256);
+    let seal_profile = plan
+        .public_egress
+        .open
+        .as_ref()
+        .and_then(|open| open.seal_profile)
+        .map(|profile| serde_json::json!(profile));
     if digest != plan.qualification_sha256
         || recipe_id != plan.static_vm.recipe_id
         || recipe_sha != plan.static_vm.recipe_sha256
@@ -677,6 +683,7 @@ fn static_qualification_digest<'a>(catalog: &'a Value, plan: &StaticPlan) -> Res
         || receipt_sha == stock_receipt
         || policy_sha != plan.public_egress.policy_sha256
         || egress["network_qualified"] != true
+        || egress.get("seal_profile") != seal_profile.as_ref()
         || plan.public_egress.open.as_ref().is_some_and(|open| {
             egress["mode"] != "open"
                 || egress["production_eligible"] != true

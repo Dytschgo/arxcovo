@@ -361,6 +361,7 @@ impl MeasureEnv {
             review: crate::vm::public_egress::REVIEWED_EGRESS_BUILDS[0],
         };
         HeldDockerInputs {
+            seal_profile: None,
             release: [
                 self.hold_named("arxd.exe", b"daemon-binary"),
                 self.hold_named("arx-vm-qualify.exe", b"qualifier-binary"),

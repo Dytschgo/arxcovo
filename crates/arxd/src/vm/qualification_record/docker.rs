@@ -2,6 +2,28 @@
 
 use super::*;
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerOpenNetworkObservation {
+    pub policy: Hash,
+    pub topology: Hash,
+    pub receiver_witness: Hash,
+    /// Zero means the policy has no enrolled host port.
+    pub host_port: u16,
+    pub routed_broadcasts: u16,
+}
+
+impl DockerOpenNetworkObservation {
+    pub(super) fn validates(&self) -> bool {
+        [self.policy, self.topology, self.receiver_witness]
+            .into_iter()
+            .all(|hash| hash != [0; 32])
+            && (self.host_port == 0
+                || crate::vm::public_egress::host_port_enrollable(self.host_port))
+            && self.routed_broadcasts <= 32
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DockerRecipe {
@@ -149,6 +171,7 @@ pub struct OpenNetworkEvidence {
     pub witness: Hash,
     pub host_port: u16,
     pub routed_broadcasts: u16,
+    pub seal_profile: Option<crate::vm::public_egress::qualification::SealProfile>,
 }
 
 impl VerifiedDockerEvidence {
@@ -310,18 +333,19 @@ impl Rows {
             }) if class == Class::Docker => {
                 self.network = Some((*policy, *topology));
             }
-            StageResult::Passed(O::DockerOpenIpv4 {
-                policy,
-                topology,
-                receiver_witness,
-                host_port,
-                routed_broadcasts,
-            }) if class == Class::Docker => {
-                self.network = Some((*policy, *topology));
+            StageResult::Passed(O::DockerOpenIpv4(network) | O::DockerOpenMinimalIpv4(network))
+                if class == Class::Docker =>
+            {
+                self.network = Some((network.policy, network.topology));
                 self.open_network = Some(OpenNetworkEvidence {
-                    witness: *receiver_witness,
-                    host_port: *host_port,
-                    routed_broadcasts: *routed_broadcasts,
+                    witness: network.receiver_witness,
+                    host_port: network.host_port,
+                    routed_broadcasts: network.routed_broadcasts,
+                    seal_profile: matches!(
+                        result,
+                        StageResult::Passed(O::DockerOpenMinimalIpv4(_))
+                    )
+                    .then_some(crate::vm::public_egress::qualification::SealProfile::OpenMinimal),
                 });
             }
             StageResult::Passed(O::DockerInstalledEndpoint {
@@ -337,7 +361,8 @@ impl Rows {
                 | O::DockerDistribution { .. }
                 | O::DockerRecipeVerified { .. }
                 | O::DockerPublicIpv4 { .. }
-                | O::DockerOpenIpv4 { .. }
+                | O::DockerOpenIpv4(_)
+                | O::DockerOpenMinimalIpv4(_)
                 | O::DockerInstalledEndpoint { .. }
                 | O::Distribution { .. },
             ) => {
@@ -353,6 +378,32 @@ impl Rows {
 mod tests {
     use super::*;
     use crate::vm::public_egress::{E1A_EGRESS_BUILD, MODES_EGRESS_BUILD, ReviewedEgressBuild};
+
+    #[test]
+    fn docker_open_observations_preserve_flat_wire_shape() {
+        let network = DockerOpenNetworkObservation {
+            policy: [1; 32],
+            topology: [2; 32],
+            receiver_witness: [3; 32],
+            host_port: 0,
+            routed_broadcasts: 1,
+        };
+        let fields = serde_json::to_string(&network).unwrap();
+        for (kind, row) in [
+            (
+                "docker_open_ipv4",
+                Observation::DockerOpenIpv4(network.clone()),
+            ),
+            (
+                "docker_open_minimal_ipv4",
+                Observation::DockerOpenMinimalIpv4(network.clone()),
+            ),
+        ] {
+            let expected = format!(r#"{{"kind":"{kind}",{}"#, &fields[1..]);
+            assert_eq!(canonical(&row).unwrap(), expected.as_bytes());
+            assert_eq!(decode::<Observation>(expected.as_bytes()).unwrap(), row);
+        }
+    }
 
     fn dependencies(build: ReviewedEgressBuild) -> DockerDependencies {
         DockerDependencies {
