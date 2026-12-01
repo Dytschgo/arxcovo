@@ -65,7 +65,7 @@ function classifyCapacityJobs(result, readAnnotations) {
   // Each verify job reads the same aggregate results for the two worker matrices.
   const rust = capacity.has('rust (macos-latest)') ? 'cancelled' : 'success';
   const ui = capacity.has('ui (macos-latest)') ? 'cancelled' : 'success';
-  const ids = [...capacity.values()];
+  const ids = [...capacity.keys()].sort().map(name => capacity.get(name));
   if (!ids.length || !ids.every(id => hasAcquisitionFailure(readAnnotations(id))) ||
       !gates.every(id => hasDependencyFailure(readAnnotations(id), `dependency results: rust=${rust} ui=${ui}`))) return [];
   return ids;
@@ -133,8 +133,8 @@ export function retryCapacity({ repository, defaultBranch, workflowBlob, runId, 
 
   const jobs = api(`${runPath}/attempts/${attempt}/jobs?per_page=100`);
   const annotations = id => publicApi(`check-runs/${id}/annotations?per_page=100`);
-  const jobIds = classifyCapacityJobs(jobs, annotations);
-  if (!jobIds.length || !isTrustedWorkflow(run.head_sha) ||
+  const [jobId] = classifyCapacityJobs(jobs, annotations);
+  if (!jobId || !isTrustedWorkflow(run.head_sha) ||
       (pull && !isTrustedWorkflow(pull.base?.sha))) return false;
 
   const headRef = `refs/heads/${run.head_branch}`;
@@ -144,20 +144,17 @@ export function retryCapacity({ repository, defaultBranch, workflowBlob, runId, 
     return branch.ref === headRef && branch.object?.type === 'commit' && branch.object.sha === run.head_sha;
   };
 
-  let retried = false;
-  for (const jobId of jobIds) {
-    if (!isNewestRun(run, api) || !currentHead()) break;
+  if (!isNewestRun(run, api) || !currentHead()) return false;
 
-    // A human rerun would have to start and finish in the seconds between this
-    // GET and the POST for this request to start one extra attempt. GitHub has
-    // no attempt precondition and does not specify whether it rejects old job
-    // IDs. This POST targets only a classified capacity cancel and its dependents.
-    // Once the live attempt advances, remaining IDs must be classified afresh.
-    if (!isCurrentCI(api(runPath), id, attempt)) break;
-    api(`actions/jobs/${jobId}/rerun`, 'POST');
-    retried = true;
-  }
-  return retried;
+  // GitHub has no atomic attempt precondition between this GET and the POST.
+  if (!isCurrentCI(api(runPath), id, attempt)) return false;
+  api(`actions/jobs/${jobId}/rerun`, 'POST');
+
+  // An accepted rerun starts a new attempt even if a GET still shows the old one.
+  // Retrying both macOS workers needs both eligible attempts and fresh classification
+  // on the next completion. GitHub's annotation carry-over is unverified. If the
+  // copied cancellation lacks the acquisition annotation, a human must rerun it.
+  return true;
 }
 
 function main() {

@@ -14,7 +14,7 @@ const runPath = `actions/runs/${id}`;
 const rerunPath = jobId => `actions/jobs/${jobId}/rerun`;
 const prPath = 'pulls/123';
 const branchPath = 'git/ref/heads/main';
-const capacityIds = [7, 8];
+const rustCapacityId = 7;
 
 function dependencyAnnotation(rust, ui) {
   return {
@@ -95,19 +95,15 @@ function setup() {
   return s;
 }
 
-test('POSTs only the classified macOS job IDs, with a fresh branch and attempt check before each', () => {
+test('POSTs exactly once for two classified macOS jobs, choosing by name after fresh checks', () => {
   for (const [attempt, conclusion] of [[1, 'failure'], [2, 'failure'], [1, 'cancelled']]) {
     const s = setup();
     s.run.run_attempt = attempt;
     s.run.conclusion = conclusion;
+    s.jobs.reverse();
     assert.equal(s.retry({ expectedAttempt: String(attempt) }), true);
-    assert.deepEqual(s.retries, capacityIds);
-    const posts = s.requests.filter(request => request.startsWith('POST '));
-    assert.deepEqual(posts, capacityIds.map(jobId => `POST ${rerunPath(jobId)}`));
-    for (const post of posts) {
-      const index = s.requests.indexOf(post);
-      assert.deepEqual(s.requests.slice(index - 2, index), [`GET ${branchPath}`, `GET ${runPath}`]);
-    }
+    assert.deepEqual(s.retries, [rustCapacityId]);
+    assert.deepEqual(s.requests.slice(-3), [`GET ${branchPath}`, `GET ${runPath}`, `POST ${rerunPath(rustCapacityId)}`]);
   }
 });
 
@@ -225,13 +221,50 @@ test('rechecks the live run after classification and refuses a completed attempt
   }
 });
 
-test('advancing the run after an accepted job retry stops further POSTs from that classification', () => {
+test('returns success after the first accepted POST even if the run GET would still be stale', () => {
   const s = setup();
-  s.run.run_attempt = 2;
-  s.onPost = () => { s.latest = { ...s.run, run_attempt: 3, status: 'queued' }; };
-  assert.equal(s.retry({ expectedAttempt: '2' }), true);
-  assert.deepEqual(s.retries, [7]);
-  assert.equal(s.requests.at(-1), `GET ${runPath}`);
+  s.onPost = () => {
+    if (s.retries.length > 1) throw new Error('403: Only jobs from the current attempt can be re-run');
+    s.latest = { ...s.run };
+  };
+  assert.equal(s.retry(), true);
+  assert.deepEqual(s.retries, [rustCapacityId]);
+  assert.equal(s.requests.filter(request => request === `GET ${runPath}`).length, 2);
+  assert.equal(s.requests.at(-1), `POST ${rerunPath(rustCapacityId)}`);
+});
+
+test('fresh classification retries a copied cancellation at attempt two only with its annotation', () => {
+  for (const annotationCopied of [true, false]) {
+    const s = setup();
+    assert.equal(s.retry(), true);
+    assert.deepEqual(s.retries, [rustCapacityId]);
+
+    s.run.run_attempt = 2;
+    const rust = s.jobs.find(job => job.name === 'rust (macos-latest)');
+    Object.assign(rust, { id: 10, conclusion: 'success' });
+    const ui = s.jobs.find(job => job.name === 'ui (macos-latest)');
+    const acquisitionAnnotations = s.annotations.get(ui.id);
+    ui.id = 11;
+    if (annotationCopied) s.annotations.set(ui.id, acquisitionAnnotations);
+    for (const job of s.jobs.filter(job => job.conclusion === 'failure')) {
+      job.id += 20;
+      s.annotations.set(job.id, [dependencyAnnotation('success', 'cancelled')]);
+    }
+
+    const secondAttemptRequestStart = s.requests.length;
+    assert.equal(s.retry({ expectedAttempt: '2' }), annotationCopied);
+    const secondAttemptRequests = s.requests.slice(secondAttemptRequestStart);
+    assert.ok(secondAttemptRequests.includes(`GET ${runPath}/attempts/2/jobs?per_page=100`));
+    assert.ok(secondAttemptRequests.includes(`check-runs/${ui.id}/annotations?per_page=100`));
+    const expectedRetries = annotationCopied ? [rustCapacityId, ui.id] : [rustCapacityId];
+    assert.deepEqual(s.retries, expectedRetries);
+
+    s.run.run_attempt = 3;
+    const requestCount = s.requests.length;
+    assert.equal(s.retry({ expectedAttempt: '3' }), false);
+    assert.equal(s.requests.length, requestCount);
+    assert.deepEqual(s.retries, expectedRetries);
+  }
 });
 
 test('retries current open PRs with the trusted CI definition and leaves superseded PRs alone', () => {
@@ -246,7 +279,7 @@ test('retries current open PRs with the trusted CI definition and leaves superse
     s.pr = { state: prState, head: { sha: prHead }, base: { ref: 'main', repo: { full_name: repository } } };
     s.blobs.set(base, baseBlob);
     assert.equal(s.retry(), expected);
-    assert.deepEqual(s.retries, expected ? capacityIds : []);
+    assert.deepEqual(s.retries, expected ? [rustCapacityId] : []);
   }
 });
 
@@ -285,7 +318,7 @@ test('freshness compares run_number first and created_at only to break ties', ()
     const s = setup();
     s.otherRuns.push({ ...s.run, id: id + idOffset, run_number: s.run.run_number + numberOffset, created_at: time });
     assert.equal(s.retry(), expected);
-    assert.deepEqual(s.retries, expected ? capacityIds : []);
+    assert.deepEqual(s.retries, expected ? [rustCapacityId] : []);
   }
 });
 
@@ -305,7 +338,7 @@ test('a full newest page suffices even when the branch has more CI history', () 
   }));
   s.runCount = 499;
   assert.equal(s.retry(), true);
-  assert.deepEqual(s.retries, capacityIds);
+  assert.deepEqual(s.retries, [rustCapacityId]);
 });
 
 test('an unavailable or truncated run page stops before requesting a retry', () => {
