@@ -9,9 +9,12 @@ const fixture = JSON.parse(readFileSync(new URL('./fixtures/ci-capacity-cancel.j
 const { id, head_sha: head, head_repository: { full_name: repository } } = fixture.run;
 const workflowBlob = 'a'.repeat(40);
 const base = 'b'.repeat(40);
+const advancedHead = 'c'.repeat(40);
 const runPath = `actions/runs/${id}`;
-const rerunPath = `${runPath}/rerun-failed-jobs`;
+const rerunPath = jobId => `actions/jobs/${jobId}/rerun`;
 const prPath = 'pulls/123';
+const branchPath = 'git/ref/heads/main';
+const capacityIds = [7, 8];
 
 function dependencyAnnotation(rust, ui) {
   return {
@@ -39,7 +42,7 @@ function setup() {
     }
   }
   const s = {
-    run, jobs, annotations, retries: [], requests: [], otherRuns: [],
+    run, jobs, annotations, retries: [], requests: [], otherRuns: [], branchHead: head,
     blobs: new Map([[head, workflowBlob], [base, workflowBlob]]),
   };
   s.openPull = () => {
@@ -52,21 +55,26 @@ function setup() {
     repository, defaultBranch: 'main', workflowBlob, runId: String(id), expectedAttempt: '1',
     api: (path, method = 'GET') => {
       s.requests.push(`${method} ${path}`);
-      if (method === 'POST' && path === rerunPath) {
-        s.retries.push(id);
+      if (method === 'POST') {
+        const job = path.match(/^actions\/jobs\/(\d+)\/rerun$/)?.[1];
+        assert.ok(job, `Unexpected retry endpoint ${path}`);
+        s.retries.push(Number(job));
+        s.onPost?.();
         return;
       }
       assert.equal(method, 'GET');
       if (path === runPath) return globalThis.structuredClone(s.latest ?? s.run);
+      if (path === branchPath) return { ref: 'refs/heads/main', object: { type: 'commit', sha: s.branchHead } };
       if (path.startsWith('actions/workflows/ci.yml/runs?')) {
         const query = new URLSearchParams(path.split('?')[1]);
         assert.equal(query.get('branch'), s.run.head_branch);
-        assert.equal(query.get('head_sha'), head);
-        assert.equal(query.get('per_page'), '30');
+        assert.equal(query.get('head_sha'), null);
+        assert.equal(query.get('per_page'), '100');
         const event = query.get('event');
         assert.ok((s.run.event === 'pull_request' ? ['pull_request'] : ['push', 'workflow_dispatch']).includes(event));
-        const runs = [...s.otherRuns, s.run].filter(candidate => candidate.event === event);
-        return { total_count: s.runCount ?? runs.length, workflow_runs: runs };
+        s.onList?.();
+        const runs = [s.run, ...s.otherRuns].filter(candidate => candidate.event === event);
+        return { total_count: (event === s.run.event ? s.runCount : undefined) ?? runs.length, workflow_runs: runs };
       }
       if (path === `${runPath}/attempts/${s.run.run_attempt}/jobs?per_page=100`) {
         return { total_count: s.totalCount ?? s.jobs.length, jobs: s.jobs };
@@ -87,14 +95,19 @@ function setup() {
   return s;
 }
 
-test('retries only the failed jobs for capacity cancellations and the dependent verify failures', () => {
+test('POSTs only the classified macOS job IDs, with a fresh branch and attempt check before each', () => {
   for (const [attempt, conclusion] of [[1, 'failure'], [2, 'failure'], [1, 'cancelled']]) {
     const s = setup();
     s.run.run_attempt = attempt;
     s.run.conclusion = conclusion;
     assert.equal(s.retry({ expectedAttempt: String(attempt) }), true);
-    assert.deepEqual(s.retries, [id]);
-    assert.deepEqual(s.requests.slice(-2), [`GET ${runPath}`, `POST ${rerunPath}`]);
+    assert.deepEqual(s.retries, capacityIds);
+    const posts = s.requests.filter(request => request.startsWith('POST '));
+    assert.deepEqual(posts, capacityIds.map(jobId => `POST ${rerunPath(jobId)}`));
+    for (const post of posts) {
+      const index = s.requests.indexOf(post);
+      assert.deepEqual(s.requests.slice(index - 2, index), [`GET ${branchPath}`, `GET ${runPath}`]);
+    }
   }
 });
 
@@ -105,7 +118,7 @@ test('a single macOS capacity cancellation is sufficient', () => {
     s.annotations.set(job.id, [dependencyAnnotation('success', 'cancelled')]);
   }
   assert.equal(s.retry(), true);
-  assert.deepEqual(s.retries, [id]);
+  assert.deepEqual(s.retries, [8]);
 });
 
 test('the exact capacity annotation on an unassigned Windows worker still vetoes retry', () => {
@@ -212,6 +225,15 @@ test('rechecks the live run after classification and refuses a completed attempt
   }
 });
 
+test('advancing the run after an accepted job retry stops further POSTs from that classification', () => {
+  const s = setup();
+  s.run.run_attempt = 2;
+  s.onPost = () => { s.latest = { ...s.run, run_attempt: 3, status: 'queued' }; };
+  assert.equal(s.retry({ expectedAttempt: '2' }), true);
+  assert.deepEqual(s.retries, [7]);
+  assert.equal(s.requests.at(-1), `GET ${runPath}`);
+});
+
 test('retries current open PRs with the trusted CI definition and leaves superseded PRs alone', () => {
   for (const [prState, prHead, baseBlob, expected] of [
     ['open', head, workflowBlob, true],
@@ -224,41 +246,76 @@ test('retries current open PRs with the trusted CI definition and leaves superse
     s.pr = { state: prState, head: { sha: prHead }, base: { ref: 'main', repo: { full_name: repository } } };
     s.blobs.set(base, baseBlob);
     assert.equal(s.retry(), expected);
-    assert.deepEqual(s.retries, expected ? [id] : []);
+    assert.deepEqual(s.retries, expected ? capacityIds : []);
   }
 });
 
-test('a newer run at the same PR head vetoes a retry, even if queued or missing its PR association', () => {
-  for (const pull_requests of [[{ number: 123 }], []]) {
+test('a PR head or branch ref that advances after run listing vetoes a retry', () => {
+  for (const event of ['pull_request', 'push', 'workflow_dispatch']) {
+    const s = setup();
+    if (event === 'pull_request') s.openPull();
+    s.run.event = event;
+    s.onList = () => {
+      if (s.pr) s.pr.head.sha = advancedHead;
+      else s.branchHead = advancedHead;
+    };
+    assert.equal(s.retry(), false);
+    assert.deepEqual(s.retries, []);
+    assert.equal(s.requests.at(-1), s.pr ? prPath : `GET ${branchPath}`);
+  }
+});
+
+test('a newer run on the PR branch vetoes retry across heads and PR associations', () => {
+  for (const [sha, pull_requests] of [[head, [{ number: 123 }]], [advancedHead, []], [advancedHead, [{ number: 124 }]]]) {
     const s = setup();
     s.openPull();
-    s.otherRuns.push({ ...s.run, id: id + 1, status: 'queued', pull_requests });
+    s.otherRuns.push({ ...s.run, id: id + 1, run_number: s.run.run_number + 1, head_sha: sha, status: 'queued', pull_requests });
     assert.equal(s.retry(), false);
     assert.deepEqual(s.retries, []);
   }
 });
 
-test('an older same-head run and a newer run associated with a different PR allow retry', () => {
-  const s = setup();
-  s.openPull();
-  s.otherRuns.push({ ...s.run, id: id - 1 }, { ...s.run, id: id + 1, pull_requests: [{ number: 124 }] });
-  assert.equal(s.retry(), true);
-  assert.deepEqual(s.retries, [id]);
+test('freshness compares run_number first and created_at only to break ties', () => {
+  for (const [numberOffset, idOffset, time, expected] of [
+    [1, -1, '2026-12-01T16:12:42Z', false],
+    [-1, 1, '2026-12-01T16:12:44Z', true],
+    [0, -1, '2026-12-01T16:12:44Z', false],
+    [0, 1, '2026-12-01T16:12:42Z', true],
+  ]) {
+    const s = setup();
+    s.otherRuns.push({ ...s.run, id: id + idOffset, run_number: s.run.run_number + numberOffset, created_at: time });
+    assert.equal(s.retry(), expected);
+    assert.deepEqual(s.retries, expected ? capacityIds : []);
+  }
 });
 
-test('newer main CI at the same head vetoes retry for both push and manual runs', () => {
+test('newer main CI at a different head vetoes retry for both push and manual runs', () => {
   for (const event of ['push', 'workflow_dispatch']) {
     const s = setup();
-    s.otherRuns.push({ ...s.run, id: id + 1, event, created_at: '2026-12-01T16:12:44Z' });
+    s.otherRuns.push({ ...s.run, id: id + 1, run_number: s.run.run_number + 1, head_sha: advancedHead, event });
     assert.equal(s.retry(), false);
     assert.deepEqual(s.retries, []);
   }
 });
 
-test('partial same-head run results cannot establish freshness', () => {
+test('a full newest page suffices even when the branch has more CI history', () => {
+  const s = setup();
+  s.otherRuns = Array.from({ length: 99 }, (_, index) => ({
+    ...s.run, id: id - index - 1, run_number: s.run.run_number - index - 1,
+  }));
+  s.runCount = 499;
+  assert.equal(s.retry(), true);
+  assert.deepEqual(s.retries, capacityIds);
+});
+
+test('an unavailable or truncated run page stops before requesting a retry', () => {
   const s = setup();
   s.runCount = 2;
   assert.equal(s.retry(), false);
+  assert.deepEqual(s.retries, []);
+
+  s.onList = () => { throw new Error('Run list unavailable'); };
+  assert.throws(() => s.retry(), /Run list unavailable/);
   assert.deepEqual(s.retries, []);
 });
 

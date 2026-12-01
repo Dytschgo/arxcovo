@@ -41,9 +41,9 @@ function gateCandidate(job) {
       step.status === 'completed' && step.conclusion === (index === 1 ? 'failure' : 'success'));
 }
 
-function shouldRetry(result, readAnnotations) {
+function classifyCapacityJobs(result, readAnnotations) {
   const { jobs, total_count: total } = result;
-  if (total !== jobNames.size || !Array.isArray(jobs) || jobs.length !== total) return false;
+  if (total !== jobNames.size || !Array.isArray(jobs) || jobs.length !== total) return [];
 
   const seenNames = new Set();
   const seenIds = new Set();
@@ -52,22 +52,23 @@ function shouldRetry(result, readAnnotations) {
   for (const job of jobs) {
     if (!jobNames.has(job.name) || seenNames.has(job.name) || seenIds.has(job.id) ||
         !Number.isSafeInteger(job.id) || job.id < 1 || job.status !== 'completed' ||
-        !Array.isArray(job.steps)) return false;
+        !Array.isArray(job.steps)) return [];
     seenNames.add(job.name);
     seenIds.add(job.id);
     if (job.conclusion === 'success' &&
         job.steps.every(step => ['success', 'skipped'].includes(step.conclusion))) continue;
     if (capacityCandidate(job)) capacity.set(job.name, job.id);
     else if (gateCandidate(job)) gates.push(job.id);
-    else return false;
+    else return [];
   }
 
   // Each verify job reads the same aggregate results for the two worker matrices.
   const rust = capacity.has('rust (macos-latest)') ? 'cancelled' : 'success';
   const ui = capacity.has('ui (macos-latest)') ? 'cancelled' : 'success';
-  return capacity.size > 0 &&
-    [...capacity.values()].every(id => hasAcquisitionFailure(readAnnotations(id))) &&
-    gates.every(id => hasDependencyFailure(readAnnotations(id), `dependency results: rust=${rust} ui=${ui}`));
+  const ids = [...capacity.values()];
+  if (!ids.length || !ids.every(id => hasAcquisitionFailure(readAnnotations(id))) ||
+      !gates.every(id => hasDependencyFailure(readAnnotations(id), `dependency results: rust=${rust} ui=${ui}`))) return [];
+  return ids;
 }
 
 function positiveInteger(value) {
@@ -81,25 +82,23 @@ function isCurrentCI(run, id, attempt) {
     run.run_attempt === attempt && run.status === 'completed' && ['failure', 'cancelled'].includes(run.conclusion);
 }
 
-function isNewestRun(run, pull, api) {
+function isNewestRun(run, api) {
   const created = Date.parse(run.created_at);
-  if (!Number.isFinite(created) || typeof run.head_branch !== 'string' || !run.head_branch) return false;
+  if (!Number.isFinite(created) || !Number.isSafeInteger(run.run_number) || run.run_number < 1 ||
+      typeof run.head_branch !== 'string' || !run.head_branch) return false;
 
-  const events = pull ? ['pull_request'] : ['push', 'workflow_dispatch'];
+  const events = run.event === 'pull_request' ? ['pull_request'] : ['push', 'workflow_dispatch'];
   return events.every(event => {
-    const query = new URLSearchParams({ branch: run.head_branch, head_sha: run.head_sha, event, per_page: '30' });
+    const query = new URLSearchParams({ branch: run.head_branch, event, per_page: '100' });
     const { total_count: total, workflow_runs: runs } = api(`actions/workflows/ci.yml/runs?${query}`);
-    // A partial response cannot establish freshness. The same-head query normally returns very few runs.
-    if (!Array.isArray(runs) || runs.length !== total ||
+    // GitHub returns the newest runs first. Older pages cannot make the run stale.
+    if (!Number.isSafeInteger(total) || !Array.isArray(runs) || runs.length !== Math.min(total, 100) ||
         (event === run.event && !runs.some(candidate => candidate.id === run.id))) return false;
 
     return runs.every(candidate => {
-      // Missing PR associations cannot rule out a newer run for this PR.
-      if (pull && candidate.pull_requests?.length && candidate.pull_requests.every(associated =>
-        Number.isSafeInteger(associated?.number) && associated.number > 0 && associated.number !== pull.number)) return true;
       const candidateCreated = Date.parse(candidate.created_at);
-      return Number.isSafeInteger(candidate.id) && candidate.id > 0 && Number.isFinite(candidateCreated) &&
-        (candidateCreated < created || (candidateCreated === created && candidate.id <= run.id));
+      return Number.isSafeInteger(candidate.run_number) && candidate.run_number > 0 && Number.isFinite(candidateCreated) &&
+        (candidate.run_number < run.run_number || (candidate.run_number === run.run_number && candidateCreated <= created));
     });
   });
 }
@@ -134,17 +133,31 @@ export function retryCapacity({ repository, defaultBranch, workflowBlob, runId, 
 
   const jobs = api(`${runPath}/attempts/${attempt}/jobs?per_page=100`);
   const annotations = id => publicApi(`check-runs/${id}/annotations?per_page=100`);
-  if (!shouldRetry(jobs, annotations) || !isTrustedWorkflow(run.head_sha) ||
+  const jobIds = classifyCapacityJobs(jobs, annotations);
+  if (!jobIds.length || !isTrustedWorkflow(run.head_sha) ||
       (pull && !isTrustedWorkflow(pull.base?.sha))) return false;
 
-  if ((pull && !currentPull(pull)) || !isNewestRun(run, pull, api)) return false;
+  const headRef = `refs/heads/${run.head_branch}`;
+  const currentHead = () => {
+    if (pull) return currentPull(pull);
+    const branch = api(`git/ref/heads/${encodeURIComponent(run.head_branch)}`);
+    return branch.ref === headRef && branch.object?.type === 'commit' && branch.object.sha === run.head_sha;
+  };
 
-  // GitHub has no compare-and-swap rerun API. The remaining window is normally
-  // a few seconds between this GET and the POST. A human rerun would have to
-  // start and finish in that window. The watcher refuses all attempts >= 3.
-  if (!isCurrentCI(api(runPath), id, attempt)) return false;
-  api(`${runPath}/rerun-failed-jobs`, 'POST');
-  return true;
+  let retried = false;
+  for (const jobId of jobIds) {
+    if (!isNewestRun(run, api) || !currentHead()) break;
+
+    // A human rerun would have to start and finish in the seconds between this
+    // GET and the POST for this request to start one extra attempt. GitHub has
+    // no attempt precondition and does not specify whether it rejects old job
+    // IDs. This POST targets only a classified capacity cancel and its dependents.
+    // Once the live attempt advances, remaining IDs must be classified afresh.
+    if (!isCurrentCI(api(runPath), id, attempt)) break;
+    api(`actions/jobs/${jobId}/rerun`, 'POST');
+    retried = true;
+  }
+  return retried;
 }
 
 function main() {
@@ -153,11 +166,12 @@ function main() {
     throw new Error('Missing GitHub Actions context');
   }
 
-  const exec = (file, args) => execFileSync(file, args, {
-    encoding: 'utf8', timeout: 15_000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+  const exec = (file, args, maxBuffer = 1024 * 1024) => execFileSync(file, args, {
+    encoding: 'utf8', timeout: 15_000, maxBuffer, stdio: ['ignore', 'pipe', 'pipe'],
   });
   const api = (path, method = 'GET') => {
-    const body = exec('gh', ['api', '--method', method, `repos/${GITHUB_REPOSITORY}/${path}`]);
+    const maxBuffer = path.startsWith('actions/workflows/ci.yml/runs?') ? 4 * 1024 * 1024 : undefined;
+    const body = exec('gh', ['api', '--method', method, `repos/${GITHUB_REPOSITORY}/${path}`], maxBuffer);
     return method === 'GET' ? JSON.parse(body) : undefined;
   };
   // Check annotations and PR state are public. Keep checks and pull-requests
