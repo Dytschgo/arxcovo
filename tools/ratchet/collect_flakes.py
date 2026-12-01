@@ -167,20 +167,51 @@ def cleanup_confirmed(name, output):
     return len(results) == 1 and results[0].get("mode") == mode and results[0].get("cleanup") == "confirmed"
 
 
+PANIC_AT = re.compile(r"panicked at \S*journey\.rs:(?P<line>\d+)(?!\d):\d+:\s*$")
+LEDGER_LEFT = re.compile(r'left:\s+(?:"interrupted"|String\("interrupted"\))')
+LEDGER_RIGHT = re.compile(r'right:\s+(?:"succeeded"|String\("succeeded"\))')
+PANIC_END = ("thread ", "note: run with", "test ", "failures:")
+
+
+def panic_message(lines, line_no, *, through_right):
+    """Return one panic's payload, excluding earlier and later log lines.
+
+    Rust prints ``panicked at path:line:col:`` and then the panic message.
+    The ledger assertion message ends at its ``right:`` line. The owner-stop
+    expect message is the single line under that header.
+    """
+    for index, row in enumerate(lines):
+        found = PANIC_AT.search(row)
+        if found is None or int(found.group("line")) != line_no:
+            continue
+        message = []
+        for later in lines[index + 1:]:
+            if later.strip() == "" or later.startswith(PANIC_END):
+                break
+            message.append(later)
+            if through_right and re.match(r"\s*right:", later):
+                break
+        if not through_right:
+            return message[0] if message else ""
+        return "\n".join(message)
+    return None
+
+
 def journey_signature(name, lines):
     """Return the known journey key, never a raw panic row or path."""
-    text = "\n".join(lines)
     if name == WINDOWS_PROBE_NAMES[0]:
-        interrupted = re.search(r'left:\s+(?:"interrupted"|String\("interrupted"\))', text)
-        succeeded = re.search(r'right:\s+(?:"succeeded"|String\("succeeded"\))', text)
-        if re.search(r"journey\.rs:202(?!\d)", text) and interrupted and succeeded:
-            if "cleanup_unconfirmed" in text:
+        message = panic_message(lines, 202, through_right=True)
+        if message and LEDGER_LEFT.search(message) and LEDGER_RIGHT.search(message):
+            if "cleanup_unconfirmed" in message:
                 return JOURNEY_LEDGER
             return JOURNEY_LEDGER_STATE
-    elif (name == WINDOWS_PROBE_NAMES[1]
-            and re.search(r"journey\.rs:855(?!\d)", text)
-            and re.search(r"\bElapsed\b|deadline has elapsed", text)):
-        return JOURNEY_STOP
+        return None
+    if name == WINDOWS_PROBE_NAMES[1]:
+        message = panic_message(lines, 855, through_right=False)
+        if (message
+                and "closed-admission stop did not settle" in message
+                and re.search(r"\bElapsed\b|deadline has elapsed", message)):
+            return JOURNEY_STOP
     return None
 
 

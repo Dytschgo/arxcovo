@@ -74,6 +74,18 @@ STOP_LOG = "\n".join((
     "closed-admission stop did not settle: Elapsed",
     "TOKEN=secret",
 ))
+LEDGER_OTHER_FAILURE = "\n".join((
+    "thread 'tokio-runtime-worker' panicked at crates/arxd/src/mcp/vm/selected_test/journey.rs:202:21:",
+    'assertion `left == right` failed: {"state":"interrupted","reason":"different_failure"}',
+    '  left: "interrupted"',
+    ' right: "succeeded"',
+    "unrelated teardown: cleanup_unconfirmed",
+))
+STOP_OTHER_MESSAGE = "\n".join((
+    "diagnostic: retry deadline has elapsed",
+    "thread 'tokio-runtime-worker' panicked at crates/arxd/src/mcp/vm/selected_test/journey.rs:855:6:",
+    "closed admission ended for another reason",
+))
 
 
 def pattern(signature):
@@ -434,6 +446,23 @@ class SignatureTests(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(stop))
         self.assertEqual(signature_for(WINDOWS_PROBE_NAMES[1], 101, "TOKEN=secret\n"), "exit=101")
         self.assertIsNone(signature_for(WINDOWS_PROBE_NAMES[0], 0, LEDGER_LOG))
+
+    def test_journey_evidence_stays_inside_the_panic_message(self):
+        ledger, stop = WINDOWS_PROBE_NAMES
+        self.assertEqual(signature_for(ledger, 101, LEDGER_OTHER_FAILURE), JOURNEY_LEDGER_STATE)
+        self.assertNotIn("cleanup-unconfirmed", signature_for(ledger, 101, LEDGER_OTHER_FAILURE))
+        self.assertEqual(signature_for(ledger, 101, LEDGER_LOG + "\nunrelated teardown: cleanup_confirmed"), JOURNEY_LEDGER)
+        self.assertEqual(signature_for(stop, 101, STOP_OTHER_MESSAGE), "exit=101")
+        self.assertEqual(
+            signature_for(stop, 101, "diagnostic: retry deadline has elapsed\n" + STOP_LOG),
+            JOURNEY_STOP,
+        )
+        later_elapsed = "\n".join((
+            "thread 'tokio-runtime-worker' panicked at crates/arxd/src/mcp/vm/selected_test/journey.rs:855:6:",
+            "closed admission ended for another reason",
+            "diagnostic: retry deadline has elapsed",
+        ))
+        self.assertEqual(signature_for(stop, 101, later_elapsed), "exit=101")
 
     def test_container_logs_reject_malformed_or_free_form_diagnostics(self):
         for name, output in (
