@@ -8,14 +8,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from collect_ci import attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption
+from collect_ci import attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption, windows_rust_job_seconds
 from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
 from collect_mutants import (
     CARGO_MUTANTS_VERSION, SCOPES, canonical_command, list_argv, mutants_argv, read_summary, score_percent,
     shard_slice, summarize,
 )
 import ratchet
-from ratchet import GUARDED, compare, excluded, fitness, load_snapshot, main, metric, mutation_metric
+from ratchet import GUARDED, compare, excluded, fitness, load_snapshot, main, metric, mutation_metric, snapshot
 
 
 class StaticTests(unittest.TestCase):
@@ -197,6 +197,12 @@ class CiTests(unittest.TestCase):
 
     def test_paging_skips_newer_runs_and_seeds_from_older_page(self):
         def page(endpoint, _projection):
+            if endpoint.endswith("/attempts/1/jobs?per_page=100"):
+                return [{
+                    "name": "rust (windows-latest)", "conclusion": "success",
+                    "started_at": (self.cutoff - timedelta(minutes=3)).isoformat(),
+                    "completed_at": (self.cutoff - timedelta(minutes=1)).isoformat(),
+                }]
             if endpoint.endswith("page=1"):
                 return [self.run_row(n, self.cutoff) for n in range(130, 30, -1)]
             if endpoint.endswith("page=2"):
@@ -207,12 +213,29 @@ class CiTests(unittest.TestCase):
 
         with patch("collect_ci.gh_json", side_effect=page) as api:
             values, details = collect_ci("sha-30", self.cutoff)
-        self.assertEqual(api.call_count, 2)
+        self.assertEqual(api.call_count, 22)
         self.assertEqual(values, {
             "ci_wall_p50_s": 120, "ci_wall_p90_s": 120, "main_red_minutes_per_week": 0,
+            "ci_windows_rust_job_p50_s": 120, "ci_windows_rust_job_p90_s": 120,
         })
         self.assertEqual(details["ci_wall_p50_s"]["sample_run_ids"], list(range(30, 10, -1)))
         self.assertEqual(details["ci_wall_p90_s"]["sample_run_ids_from"], "ci_wall_p50_s")
+        self.assertEqual(details["ci_windows_rust_job_p50_s"]["sample_run_ids"], list(range(30, 10, -1)))
+        self.assertEqual(details["ci_windows_rust_job_p90_s"]["sample_run_ids_from"], "ci_windows_rust_job_p50_s")
+
+    def test_windows_rust_job_timing_requires_one_successful_job_and_valid_times(self):
+        valid = [{
+            "name": "rust (windows-latest)", "conclusion": "success",
+            "started_at": "2026-11-29T00:00:00+00:00",
+            "completed_at": "2026-11-29T00:12:00+00:00",
+        }]
+        with patch("collect_ci.gh_json", return_value=valid):
+            self.assertEqual(windows_rust_job_seconds(42), 720)
+        for rows in ([], valid * 2, [{**valid[0], "conclusion": "failure"}],
+                     [{**valid[0], "completed_at": "2026-11-28T23:59:00+00:00"}]):
+            with self.subTest(rows=rows), patch("collect_ci.gh_json", return_value=rows):
+                with self.assertRaises(ValueError):
+                    windows_rust_job_seconds(42)
 
     def test_missing_anchor_or_seed_is_rejected(self):
         rows = [self.run_row(n, self.cutoff) for n in range(30, 10, -1)]
@@ -259,6 +282,16 @@ class ScoreTests(unittest.TestCase):
                     path.write_bytes(data)
                     with self.assertRaisesRegex(ValueError, message):
                         load_snapshot(path)
+
+    def test_snapshot_marks_ci_metrics_unmeasured_when_main_history_is_unavailable(self):
+        reason = "CI history lacks the requested main revision or a completed pre-window run"
+        with patch("ratchet.collect_ci", side_effect=ValueError(reason)), \
+             patch("ratchet.static_metrics", return_value={}):
+            result = snapshot(Path.cwd(), "base-sha", datetime(2026, 11, 29, tzinfo=timezone.utc))
+        for name in ("ci_wall_p50_s", "ci_wall_p90_s", "ci_windows_rust_job_p50_s",
+                     "ci_windows_rust_job_p90_s", "main_red_minutes_per_week"):
+            self.assertEqual(result["metrics"][name]["status"], "unmeasured")
+            self.assertEqual(result["metrics"][name]["reason"], reason)
 
     def test_collect_static_uses_the_requested_checkout_revision(self):
         revision = "a" * 40

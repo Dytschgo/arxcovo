@@ -85,6 +85,20 @@ def nearest_rank(values, percentile):
     return ordered[math.ceil(len(ordered) * percentile) - 1]
 
 
+def windows_rust_job_seconds(run_id):
+    """Return the successful Windows Rust job wall time for one main run."""
+    jobs = gh_json(
+        f"runs/{run_id}/attempts/1/jobs?per_page=100",
+        '[.jobs[] | select(.name == "rust (windows-latest)") | {name,conclusion,started_at,completed_at}]',
+    )
+    if len(jobs) != 1 or jobs[0]["conclusion"] != "success":
+        raise ValueError("Main CI run lacks one successful Windows Rust job")
+    elapsed = (timestamp(jobs[0]["completed_at"]) - timestamp(jobs[0]["started_at"])).total_seconds()
+    if elapsed < 0:
+        raise ValueError("Invalid Windows Rust job duration")
+    return elapsed
+
+
 def ci_metrics(rows, as_of):
     start = as_of - timedelta(days=7)
     completed = []
@@ -169,10 +183,16 @@ def collect_ci(revision, as_of):
                and timestamp(row["updated_at"]) <= as_of for row in rows):
         raise ValueError("Requested main revision has no completed CI attempt as of the cutoff")
     values, run_ids, ignored = ci_metrics(rows, as_of)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        windows_seconds = list(pool.map(windows_rust_job_seconds, run_ids))
+    values["ci_windows_rust_job_p50_s"] = nearest_rank(windows_seconds, 0.5)
+    values["ci_windows_rust_job_p90_s"] = nearest_rank(windows_seconds, 0.9)
     cutoff = {"as_of": as_of.isoformat()}
     return values, {
         "ci_wall_p50_s": {**cutoff, "sample_run_ids": run_ids},
         "ci_wall_p90_s": {**cutoff, "sample_run_ids_from": "ci_wall_p50_s"},
+        "ci_windows_rust_job_p50_s": {**cutoff, "sample_run_ids": run_ids},
+        "ci_windows_rust_job_p90_s": {**cutoff, "sample_run_ids_from": "ci_windows_rust_job_p50_s"},
         "main_red_minutes_per_week": {
             **cutoff, "ignored_runner_interruptions": ignored,
         },
