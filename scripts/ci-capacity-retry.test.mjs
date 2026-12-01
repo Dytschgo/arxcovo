@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { URLSearchParams } from 'node:url';
 import { retryCapacity } from './ci-capacity-retry.mjs';
 
 // Trimmed job and annotation responses from attempt 1 of CI run 46688402630.
@@ -9,7 +10,15 @@ const { id, head_sha: head, head_repository: { full_name: repository } } = fixtu
 const workflowBlob = 'a'.repeat(40);
 const base = 'b'.repeat(40);
 const runPath = `actions/runs/${id}`;
+const rerunPath = `${runPath}/rerun-failed-jobs`;
 const prPath = 'pulls/123';
+
+function dependencyAnnotation(rust, ui) {
+  return {
+    annotation_level: 'failure', path: '.github', title: 'verify-needs',
+    message: `dependency results: rust=${rust} ui=${ui}`,
+  };
+}
 
 function setup() {
   const { run, capacity, gate, capacityAnnotations, gateAnnotations } = globalThis.structuredClone(fixture);
@@ -23,16 +32,42 @@ function setup() {
       };
       job.id = jobs.length + 1;
       jobs.push(job);
-      if (job.conclusion === 'failure') annotations.set(job.id, globalThis.structuredClone(gateAnnotations));
+      if (job.conclusion === 'failure') {
+        annotations.set(job.id, [...gateAnnotations, dependencyAnnotation('cancelled', 'cancelled')]);
+      }
       if (job.conclusion === 'cancelled') annotations.set(job.id, globalThis.structuredClone(capacityAnnotations));
     }
   }
-  const s = { run, jobs, annotations, retries: [], requests: [], blobs: new Map([[head, workflowBlob], [base, workflowBlob]]) };
+  const s = {
+    run, jobs, annotations, retries: [], requests: [], otherRuns: [],
+    blobs: new Map([[head, workflowBlob], [base, workflowBlob]]),
+  };
+  s.openPull = () => {
+    s.run.event = 'pull_request';
+    s.run.head_branch = 'feature/retry+fix';
+    s.run.pull_requests = [{ number: 123, base: { sha: base } }];
+    s.pr = { state: 'open', head: { sha: head }, base: { ref: 'main', repo: { full_name: repository } } };
+  };
   s.retry = (overrides = {}) => retryCapacity({
     repository, defaultBranch: 'main', workflowBlob, runId: String(id), expectedAttempt: '1',
-    api: path => {
-      s.requests.push(path);
+    api: (path, method = 'GET') => {
+      s.requests.push(`${method} ${path}`);
+      if (method === 'POST' && path === rerunPath) {
+        s.retries.push(id);
+        return;
+      }
+      assert.equal(method, 'GET');
       if (path === runPath) return globalThis.structuredClone(s.latest ?? s.run);
+      if (path.startsWith('actions/workflows/ci.yml/runs?')) {
+        const query = new URLSearchParams(path.split('?')[1]);
+        assert.equal(query.get('branch'), s.run.head_branch);
+        assert.equal(query.get('head_sha'), head);
+        assert.equal(query.get('per_page'), '30');
+        const event = query.get('event');
+        assert.ok((s.run.event === 'pull_request' ? ['pull_request'] : ['push', 'workflow_dispatch']).includes(event));
+        const runs = [...s.otherRuns, s.run].filter(candidate => candidate.event === event);
+        return { total_count: s.runCount ?? runs.length, workflow_runs: runs };
+      }
       if (path === `${runPath}/attempts/${s.run.run_attempt}/jobs?per_page=100`) {
         return { total_count: s.totalCount ?? s.jobs.length, jobs: s.jobs };
       }
@@ -47,7 +82,6 @@ function setup() {
       assert.ok(job, `Unexpected public request ${path}`);
       return s.annotations.get(Number(job)) ?? [];
     },
-    rerun: runId => s.retries.push(runId),
     ...overrides,
   });
   return s;
@@ -60,14 +94,45 @@ test('retries only the failed jobs for capacity cancellations and the dependent 
     s.run.conclusion = conclusion;
     assert.equal(s.retry({ expectedAttempt: String(attempt) }), true);
     assert.deepEqual(s.retries, [id]);
+    assert.deepEqual(s.requests.slice(-2), [`GET ${runPath}`, `POST ${rerunPath}`]);
   }
 });
 
 test('a single macOS capacity cancellation is sufficient', () => {
   const s = setup();
   s.jobs.find(job => job.name === 'rust (macos-latest)').conclusion = 'success';
+  for (const job of s.jobs.filter(job => job.conclusion === 'failure')) {
+    s.annotations.set(job.id, [dependencyAnnotation('success', 'cancelled')]);
+  }
   assert.equal(s.retry(), true);
   assert.deepEqual(s.retries, [id]);
+});
+
+test('the exact capacity annotation on an unassigned Windows worker still vetoes retry', () => {
+  const s = setup();
+  const worker = s.jobs.find(job => job.name === 'rust (windows-latest)');
+  Object.assign(worker, { conclusion: 'cancelled', runner_id: 0, runner_name: '' });
+  s.annotations.set(worker.id, fixture.capacityAnnotations);
+  assert.equal(s.retry(), false);
+  assert.deepEqual(s.retries, []);
+});
+
+test('verify needs the exact dependency annotation and cannot have other failures', () => {
+  const [generic] = fixture.gateAnnotations;
+  const matching = dependencyAnnotation('cancelled', 'cancelled');
+  for (const annotations of [
+    [generic],
+    [generic, { ...matching, title: 'other' }],
+    [generic, dependencyAnnotation('success', 'cancelled')],
+    [generic, dependencyAnnotation('cancelled', 'failure')],
+    [matching, { ...generic, message: 'Runner failed.' }],
+    [matching, generic, { ...generic, message: 'Runner failed.' }],
+  ]) {
+    const s = setup();
+    s.annotations.set(3, annotations);
+    assert.equal(s.retry(), false, JSON.stringify(annotations));
+    assert.deepEqual(s.retries, []);
+  }
 });
 
 test('a regular worker failure or cancellation with steps executed vetoes retry', () => {
@@ -131,16 +196,20 @@ test('stops at attempt three and ignores non-CI, stale and malformed events', ()
   }
 });
 
-test('rechecks the live attempt immediately before requesting a retry', () => {
-  const s = setup();
-  const original = s.annotations.get.bind(s.annotations);
-  s.annotations.get = key => {
-    s.latest = { ...s.run, run_attempt: 2 };
-    return original(key);
-  };
-  assert.equal(s.retry(), false);
-  assert.deepEqual(s.retries, []);
-  assert.equal(s.requests.at(-1), runPath);
+test('rechecks the live run after classification and refuses a completed attempt three or an active attempt', () => {
+  for (const liveChange of [{ run_attempt: 3 }, { status: 'in_progress' }]) {
+    const s = setup();
+    s.run.run_attempt = 2;
+    const original = s.annotations.get.bind(s.annotations);
+    s.annotations.get = key => {
+      s.latest = { ...s.run, ...liveChange };
+      return original(key);
+    };
+    assert.equal(s.retry({ expectedAttempt: '2' }), false);
+    assert.deepEqual(s.retries, []);
+    assert.equal(s.requests.at(-1), `GET ${runPath}`);
+    assert.equal(s.requests.filter(request => request === `GET ${runPath}`).length, 2);
+  }
 });
 
 test('retries current open PRs with the trusted CI definition and leaves superseded PRs alone', () => {
@@ -151,11 +220,54 @@ test('retries current open PRs with the trusted CI definition and leaves superse
     ['open', head, 'c'.repeat(40), false],
   ]) {
     const s = setup();
-    s.run.event = 'pull_request';
-    s.run.pull_requests = [{ number: 123, base: { sha: base } }];
+    s.openPull();
     s.pr = { state: prState, head: { sha: prHead }, base: { ref: 'main', repo: { full_name: repository } } };
     s.blobs.set(base, baseBlob);
     assert.equal(s.retry(), expected);
     assert.deepEqual(s.retries, expected ? [id] : []);
   }
+});
+
+test('a newer run at the same PR head vetoes a retry, even if queued or missing its PR association', () => {
+  for (const pull_requests of [[{ number: 123 }], []]) {
+    const s = setup();
+    s.openPull();
+    s.otherRuns.push({ ...s.run, id: id + 1, status: 'queued', pull_requests });
+    assert.equal(s.retry(), false);
+    assert.deepEqual(s.retries, []);
+  }
+});
+
+test('an older same-head run and a newer run associated with a different PR allow retry', () => {
+  const s = setup();
+  s.openPull();
+  s.otherRuns.push({ ...s.run, id: id - 1 }, { ...s.run, id: id + 1, pull_requests: [{ number: 124 }] });
+  assert.equal(s.retry(), true);
+  assert.deepEqual(s.retries, [id]);
+});
+
+test('newer main CI at the same head vetoes retry for both push and manual runs', () => {
+  for (const event of ['push', 'workflow_dispatch']) {
+    const s = setup();
+    s.otherRuns.push({ ...s.run, id: id + 1, event, created_at: '2026-12-01T16:12:44Z' });
+    assert.equal(s.retry(), false);
+    assert.deepEqual(s.retries, []);
+  }
+});
+
+test('partial same-head run results cannot establish freshness', () => {
+  const s = setup();
+  s.runCount = 2;
+  assert.equal(s.retry(), false);
+  assert.deepEqual(s.retries, []);
+});
+
+test('a fork run with no GitHub PR association is skipped', () => {
+  const s = setup();
+  s.openPull();
+  s.run.head_repository = { full_name: 'contributor/arxcovo' };
+  s.run.pull_requests = [];
+  assert.equal(s.retry(), false);
+  assert.deepEqual(s.retries, []);
+  assert.deepEqual(s.requests, [`GET ${runPath}`]);
 });

@@ -12,7 +12,13 @@ const playwrightConfig = readFileSync(new URL('../playwright.config.ts', import.
 const jobs = Object.fromEntries([...workflow.split('\njobs:\n')[1].matchAll(/^ {2}(\w+):\n([\s\S]*?)(?=^ {2}\w+:\n|$(?![\s\S]))/gm)].map(([, id, body]) => [id, body]));
 const matrix = '    strategy:\n      fail-fast: false\n      matrix:\n        os: [ubuntu-latest, windows-latest, macos-latest]\n';
 const rustTimeout = "    timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 20 }}";
-const gate = "if ('${{ needs.rust.result }}' -ne 'success' -or '${{ needs.ui.result }}' -ne 'success') { exit 1 }";
+const gate = `$rust = '\${{ needs.rust.result }}'
+$ui = '\${{ needs.ui.result }}'
+if ($rust -ne 'success' -or $ui -ne 'success') {
+  Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui"
+  exit 1
+}
+`;
 const checkout = 'uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262';
 const steps = id => jobs[id].split('    steps:\n')[1].trimEnd().split(/^ {6}- /m).slice(1).map(step => step.trimEnd());
 const hostedC14Step = `name: Hosted C14 target-authorized delegated build
@@ -105,7 +111,7 @@ test('CI runs unconditional Rust and UI matrices in parallel behind the existing
     assert.equal(jobs[id].split('    steps:\n')[0], `    name: ${id} (\${{ matrix.os }})\n${matrix}    runs-on: ${runner}\n${timeout}\n${env}`);
     assert.doesNotMatch(jobs[id], /^ {4}(?:needs|if|environment|services|concurrency):/m);
   }
-  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, ui]\n    if: \${{ always() }}\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: ${gate}\n`);
+  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, ui]\n    if: \${{ always() }}\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: |\n${gate.replace(/^./gm, '          $&')}`);
   assert.match(workflow, /^permissions:\n {2}contents: read\njobs:/m);
   assertHostedC14Quarantine(workflow);
 });
@@ -193,7 +199,7 @@ test('hosted C14 quarantine cannot widen past that single step', () => {
 });
 
 test('required gates accept only both successful matrices, including failed, cancelled, skipped and missing results', () => {
-  const actualGate = jobs.verify.match(/^ {8}run: (.+)$/m)?.[1];
+  const actualGate = yaml.load(workflow, { schema: yaml.CORE_SCHEMA }).jobs.verify.steps[0].run;
   assert.equal(actualGate, gate);
   const cases = [];
   for (const rust of ['success', 'failure', 'cancelled', 'skipped', '']) {
@@ -210,13 +216,13 @@ test('required gates accept only both successful matrices, including failed, can
     const batch = `
       $ErrorActionPreference = 'Stop'
       $commands = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
-      $statuses = foreach ($command in $commands) {
+      $results = foreach ($command in $commands) {
         [IO.File]::WriteAllText($env:ARXCOVO_TEST_GATE, $command)
         $LASTEXITCODE = 0
-        & $env:ARXCOVO_TEST_GATE
-        $LASTEXITCODE
+        $output = @(& $env:ARXCOVO_TEST_GATE)
+        @{ status = $LASTEXITCODE; output = $output }
       }
-      ConvertTo-Json -InputObject @($statuses) -Compress
+      ConvertTo-Json -InputObject @($results) -Compress
     `;
     const timeout = 60_000;
     const result = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', batch], {
@@ -228,10 +234,14 @@ test('required gates accept only both successful matrices, including failed, can
     assert.ok(!result.error, `PowerShell gate batch failed (timeout ${timeout} ms): ${result.error}`);
     assert.equal(result.signal, null, result.stderr);
     assert.equal(result.status, 0, result.stderr);
-    const statuses = JSON.parse(result.stdout);
-    assert.equal(statuses.length, cases.length);
+    const results = JSON.parse(result.stdout);
+    assert.equal(results.length, cases.length);
     for (const [index, { rust, ui }] of cases.entries()) {
-      assert.equal(statuses[index], rust === 'success' && ui === 'success' ? 0 : 1, `rust=${rust}, ui=${ui}: ${result.stderr}`);
+      const passed = rust === 'success' && ui === 'success';
+      assert.deepEqual(results[index], {
+        status: passed ? 0 : 1,
+        output: passed ? [] : [`::error title=verify-needs::dependency results: rust=${rust} ui=${ui}`],
+      }, `rust=${rust}, ui=${ui}`);
     }
   } finally {
     rmSync(gatePath, { force: true });

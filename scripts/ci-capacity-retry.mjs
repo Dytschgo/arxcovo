@@ -1,18 +1,31 @@
 import { execFileSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, URLSearchParams } from 'node:url';
 
 const workflowPath = '.github/workflows/ci.yml';
 const matrix = ['ubuntu-latest', 'windows-latest', 'macos-latest'];
 const jobNames = new Set(matrix.flatMap(os => ['rust', 'ui', 'verify'].map(job => `${job} (${os})`)));
 const macWorkers = new Set(['rust (macos-latest)', 'ui (macos-latest)']);
 const acquisitionError = 'The job was not acquired by Runner of type hosted even after multiple attempts';
+const gateTitle = 'verify-needs';
 const gateSteps = ['Set up job', 'Require every Rust and UI worker to succeed', 'Complete job'];
 
-function hasOnlyFailure(annotations, message, line) {
-  if (!Array.isArray(annotations) || annotations.length >= 100) return false;
-  const failures = annotations.filter(annotation => annotation.annotation_level === 'failure');
-  return failures.length === 1 && failures[0].message === message && failures[0].path === '.github' &&
-    (line === undefined || failures[0].start_line === line);
+function failureAnnotations(annotations) {
+  if (!Array.isArray(annotations) || annotations.length >= 100) return [];
+  return annotations.filter(annotation => annotation.annotation_level === 'failure');
+}
+
+function hasAcquisitionFailure(annotations) {
+  const failures = failureAnnotations(annotations);
+  return failures.length === 1 && failures[0].message === acquisitionError &&
+    failures[0].path === '.github' && failures[0].start_line === 1;
+}
+
+function hasDependencyFailure(annotations, message) {
+  const failures = failureAnnotations(annotations);
+  return failures.every(failure => failure.path === '.github') &&
+    failures.some(failure => failure.title === gateTitle && failure.message === message) &&
+    (failures.length === 1 || (failures.length === 2 &&
+      failures.some(failure => failure.message === 'Process completed with exit code 1.')));
 }
 
 function capacityCandidate(job) {
@@ -34,7 +47,7 @@ function shouldRetry(result, readAnnotations) {
 
   const seenNames = new Set();
   const seenIds = new Set();
-  const capacity = [];
+  const capacity = new Map();
   const gates = [];
   for (const job of jobs) {
     if (!jobNames.has(job.name) || seenNames.has(job.name) || seenIds.has(job.id) ||
@@ -44,16 +57,17 @@ function shouldRetry(result, readAnnotations) {
     seenIds.add(job.id);
     if (job.conclusion === 'success' &&
         job.steps.every(step => ['success', 'skipped'].includes(step.conclusion))) continue;
-    if (capacityCandidate(job)) capacity.push(job.id);
+    if (capacityCandidate(job)) capacity.set(job.name, job.id);
     else if (gateCandidate(job)) gates.push(job.id);
     else return false;
   }
 
-  // With the trusted CI definition, a verify job's sole guard fails when a
-  // worker is cancelled. Count that exact dependent failure with its cause.
-  return capacity.length > 0 &&
-    capacity.every(id => hasOnlyFailure(readAnnotations(id), acquisitionError, 1)) &&
-    gates.every(id => hasOnlyFailure(readAnnotations(id), 'Process completed with exit code 1.'));
+  // Each verify job reads the same aggregate results for the two worker matrices.
+  const rust = capacity.has('rust (macos-latest)') ? 'cancelled' : 'success';
+  const ui = capacity.has('ui (macos-latest)') ? 'cancelled' : 'success';
+  return capacity.size > 0 &&
+    [...capacity.values()].every(id => hasAcquisitionFailure(readAnnotations(id))) &&
+    gates.every(id => hasDependencyFailure(readAnnotations(id), `dependency results: rust=${rust} ui=${ui}`));
 }
 
 function positiveInteger(value) {
@@ -63,11 +77,34 @@ function positiveInteger(value) {
 }
 
 function isCurrentCI(run, id, attempt) {
-  return run.id === id && run.name === 'CI' && run.path === workflowPath && run.run_attempt === attempt &&
-    run.status === 'completed' && ['failure', 'cancelled'].includes(run.conclusion);
+  return attempt <= 2 && run.id === id && run.name === 'CI' && run.path === workflowPath &&
+    run.run_attempt === attempt && run.status === 'completed' && ['failure', 'cancelled'].includes(run.conclusion);
 }
 
-export function retryCapacity({ repository, defaultBranch, workflowBlob, runId, expectedAttempt, api, publicApi, rerun }) {
+function isNewestRun(run, pull, api) {
+  const created = Date.parse(run.created_at);
+  if (!Number.isFinite(created) || typeof run.head_branch !== 'string' || !run.head_branch) return false;
+
+  const events = pull ? ['pull_request'] : ['push', 'workflow_dispatch'];
+  return events.every(event => {
+    const query = new URLSearchParams({ branch: run.head_branch, head_sha: run.head_sha, event, per_page: '30' });
+    const { total_count: total, workflow_runs: runs } = api(`actions/workflows/ci.yml/runs?${query}`);
+    // A partial response cannot establish freshness. The same-head query normally returns very few runs.
+    if (!Array.isArray(runs) || runs.length !== total ||
+        (event === run.event && !runs.some(candidate => candidate.id === run.id))) return false;
+
+    return runs.every(candidate => {
+      // Missing PR associations cannot rule out a newer run for this PR.
+      if (pull && candidate.pull_requests?.length && candidate.pull_requests.every(associated =>
+        Number.isSafeInteger(associated?.number) && associated.number > 0 && associated.number !== pull.number)) return true;
+      const candidateCreated = Date.parse(candidate.created_at);
+      return Number.isSafeInteger(candidate.id) && candidate.id > 0 && Number.isFinite(candidateCreated) &&
+        (candidateCreated < created || (candidateCreated === created && candidate.id <= run.id));
+    });
+  });
+}
+
+export function retryCapacity({ repository, defaultBranch, workflowBlob, runId, expectedAttempt, api, publicApi }) {
   const id = positiveInteger(runId);
   const attempt = positiveInteger(expectedAttempt);
   if (!id || !attempt || attempt >= 3) return false;
@@ -100,10 +137,13 @@ export function retryCapacity({ repository, defaultBranch, workflowBlob, runId, 
   if (!shouldRetry(jobs, annotations) || !isTrustedWorkflow(run.head_sha) ||
       (pull && !isTrustedWorkflow(pull.base?.sha))) return false;
 
-  // Avoid replaying old completion events after a human or another watcher
-  // starts a new attempt, or after the PR advances while we classify the jobs.
-  if ((pull && !currentPull(pull)) || !isCurrentCI(api(runPath), id, attempt)) return false;
-  rerun(id);
+  if ((pull && !currentPull(pull)) || !isNewestRun(run, pull, api)) return false;
+
+  // GitHub has no compare-and-swap rerun API. The remaining window is normally
+  // a few seconds between this GET and the POST. A human rerun would have to
+  // start and finish in that window. The watcher refuses all attempts >= 3.
+  if (!isCurrentCI(api(runPath), id, attempt)) return false;
+  api(`${runPath}/rerun-failed-jobs`, 'POST');
   return true;
 }
 
@@ -116,7 +156,10 @@ function main() {
   const exec = (file, args) => execFileSync(file, args, {
     encoding: 'utf8', timeout: 15_000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const api = path => JSON.parse(exec('gh', ['api', `repos/${GITHUB_REPOSITORY}/${path}`]));
+  const api = (path, method = 'GET') => {
+    const body = exec('gh', ['api', '--method', method, `repos/${GITHUB_REPOSITORY}/${path}`]);
+    return method === 'GET' ? JSON.parse(body) : undefined;
+  };
   // Check annotations and PR state are public. Keep checks and pull-requests
   // permissions off the job token.
   const publicApi = path => JSON.parse(exec('curl', [
@@ -127,7 +170,6 @@ function main() {
     repository: GITHUB_REPOSITORY, defaultBranch: DEFAULT_BRANCH,
     workflowBlob: exec('git', ['rev-parse', `HEAD:${workflowPath}`]).trim(),
     runId: CI_RUN_ID, expectedAttempt: CI_RUN_ATTEMPT, api, publicApi,
-    rerun: id => exec('gh', ['run', 'rerun', String(id), '--failed', '--repo', GITHUB_REPOSITORY]),
   });
   console.log(retried ? 'Requested a retry for hosted macOS capacity cancellations.' : 'CI run does not qualify for a capacity retry.');
 }
