@@ -87,33 +87,36 @@ red time.
   The exclusions are **pinned, not inferred**. Each item records its line
   range, from its `#[cfg(..)]` attribute through its closing brace, the
   excluded lines inside it, and the SHA-256 of those exact LF-terminated
-  bytes as a human reviewed them. `run`, the workflow's `matrix` and the
+  bytes as a human reviewed them. The scope also records `file_sha256`, the
+  SHA-256 of the whole file's exact bytes. `run`, the workflow's `matrix` and the
   ratchet unit tests call `check_inactive`. It refuses with "re-review
-  exclusions" when any pinned byte or line has moved. It also refuses when a
-  pin's shape cannot gate its lines:
+  exclusions" when any pinned item byte or line has moved, and when the
+  whole-file digest has changed. It also refuses when a pin's shape cannot
+  gate its lines:
   - the first line must be a reviewed inactive gate;
   - the braces must open on the next line and close only on the last;
   - every excluded line must lie strictly inside;
   - no quote or comment delimiter may sit between the gate and an excluded
     line.
 
-  The digest is authoritative. No syntax is guessed, so comments, macros or
-  escapes cannot widen an exclusion. Any change inside a pinned item, and any edit above it that shifts its
-  line numbers, therefore fails `check_inactive` until the pins are
-  re-reviewed. Limit: the pins cover only the pinned items, so a same-line-count
-  edit outside them (e.g. an attribute on the enclosing module) is not
-  detected; a whole-file pin is a planned follow-up.
+  Each per-item digest is authoritative for that item. No syntax is guessed, so
+  comments, macros or escapes cannot widen an exclusion. The whole-file digest
+  covers every other byte. Any change inside a pinned item, any edit that shifts
+  its lines, and any same-line-count edit outside the items (an attribute on the
+  enclosing module, a top-of-file inner attribute, or a macro or string wrapper)
+  fails `check_inactive` until a human re-reviews the file and re-pins both the
+  item digests and `file_sha256`.
 
   **Re-pinning exclusions** (in the same PR as the source edit):
   1. Run `python -B tools/ratchet/collect_mutants.py pins --scope public-egress`.
-     It lists each item's recorded lines, current digest and whether it is
-     still pinned.
-  2. In the edited source, read each gated item again. Confirm that its
-     attribute still compiles it out of x86_64 Windows and that the lines to
+     It prints the whole-file digest and each item's recorded lines, current
+     digest and whether it is still pinned.
+  2. A human re-reads the file and each gated item. Confirm that each attribute
+     still compiles its item out of x86_64 Windows and that the lines to
      exclude are the ones cargo-mutants lists inside it
      (`cargo mutants --list --file <file>`).
-  3. Update `lines` and `excludes` in `SCOPES`, run `pins` again, and copy
-     the new digests into `sha256`.
+  3. Update `lines`, `excludes` and each item `sha256` in `SCOPES`, and copy
+     the new whole-file digest into `file_sha256`.
   4. Changed lines change the scope's command, so the next sweep is a fresh
      reviewed baseline.
 

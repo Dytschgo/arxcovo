@@ -15,8 +15,9 @@ from collect_ci import (
 )
 from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
 from collect_mutants import (
-    CARGO_MUTANTS_VERSION, ROOT, SCOPES, canonical_command, check_inactive, check_item, inactive_lines,
-    item_digest, list_argv, matrix, mutants_argv, pin_report, read_summary, score_percent, shard_slice, summarize,
+    CARGO_MUTANTS_VERSION, ROOT, SCOPES, canonical_command, check_inactive, check_item, file_digest,
+    inactive_lines, item_digest, list_argv, matrix, mutants_argv, pin_report, read_summary, score_percent,
+    shard_slice, summarize,
 )
 import ratchet
 from ratchet import GUARDED, compare, excluded, fitness, load_snapshot, main, metric, mutation_metric, snapshot
@@ -810,10 +811,12 @@ class MutationTests(unittest.TestCase):
 
     def test_the_reviewed_source_keeps_every_exclusion_pinned(self):
         spec = SCOPES["public-egress"]
+        (path,) = spec["files"]
         check_inactive(spec)
         self.assertEqual(inactive_lines(spec), [1404, 1427, 1459, 1536, 1541, 1582])
         report = pin_report(spec)
-        self.assertEqual(len(report), 6)
+        self.assertEqual(len(report), 7)
+        self.assertEqual(report[0], f"{path}: file sha256 {spec['file_sha256']} pinned")
         self.assertTrue(all(line.endswith(" pinned") for line in report), report)
         self.assertEqual(pin_report(SCOPES["vm-policy"]), [])
         check_inactive(SCOPES["vm-policy"])
@@ -858,6 +861,9 @@ class MutationTests(unittest.TestCase):
                 "    lhs || rhs",
                 "}",
             ]),
+            # Review c2900824: a same-line-count attribute on the enclosing module.
+            "enclosing module attribute": edited(
+                1384, b"pub(super) mod custody {", b"#[strip_cfg] pub(super) mod custody {"),
             "one byte in an excluded line": edited(1404, b"O_NONBLOCK", b"O_NONBLOCX"),
             "one byte in a gate": edited(1457, b"cfg(unix)", b"cfg(unis)"),
             "one byte in a closing brace line": edited(1592, b"}", b"} "),
@@ -878,6 +884,60 @@ class MutationTests(unittest.TestCase):
                         check_inactive(spec, root)
                     with self.assertRaisesRegex(ValueError, "re-review exclusions"):
                         matrix("public-egress", root)
+
+    def test_re_pin_updates_the_item_digest_and_the_whole_file_digest(self):
+        spec = SCOPES["public-egress"]
+        (path,) = spec["files"]
+        reviewed = (ROOT / path).read_bytes()
+        rows = reviewed.split(b"\n")
+        self.assertEqual(rows[1383], b"pub(super) mod custody {")
+        outside = list(rows)
+        outside[1383] = b"#[strip_cfg] pub(super) mod custody {"
+        outside_bytes = b"\n".join(outside)
+        self.assertEqual(outside_bytes.count(b"\n"), reviewed.count(b"\n"))
+        for item in spec["inactive_items"]:
+            self.assertEqual(item_digest(outside_bytes, item["lines"]), item["sha256"])
+        changed = list(rows)
+        self.assertIn(b"O_NONBLOCK", changed[1403])
+        changed[1403] = changed[1403].replace(b"O_NONBLOCK", b"O_NONBLOCX", 1)
+        edited = b"\n".join(changed)
+
+        def with_pins(source, *, items=False, whole_file=False):
+            updated = dict(spec)
+            updated["inactive_items"] = [dict(item) for item in spec["inactive_items"]]
+            if items:
+                updated["inactive_items"] = [
+                    {**item, "sha256": item_digest(source, item["lines"])}
+                    for item in updated["inactive_items"]
+                ]
+            if whole_file:
+                updated["file_sha256"] = file_digest(source)
+            return updated
+
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root, path)
+            target.parent.mkdir(parents=True)
+            target.write_bytes(reviewed)
+            check_inactive(spec, root)
+            target.write_bytes(outside_bytes)
+            with self.assertRaisesRegex(ValueError, "file digest differs from its reviewed bytes"):
+                check_inactive(spec, root)
+            file_only = with_pins(outside_bytes, whole_file=True)
+            check_inactive(file_only, root)
+            self.assertEqual(file_only["file_sha256"], file_digest(outside_bytes))
+            self.assertNotEqual(file_only["file_sha256"], spec["file_sha256"])
+            target.write_bytes(edited)
+            with self.assertRaisesRegex(ValueError, "re-review exclusions"):
+                check_inactive(with_pins(edited, items=True), root)
+            with self.assertRaisesRegex(ValueError, "Lines 1401-1405 differ"):
+                check_inactive(with_pins(edited, whole_file=True), root)
+            both = with_pins(edited, items=True, whole_file=True)
+            check_inactive(both, root)
+            self.assertTrue(all(line.endswith(" pinned") for line in pin_report(both, root)))
+            self.assertNotEqual(both["file_sha256"], spec["file_sha256"])
+            self.assertNotEqual(both["inactive_items"][0]["sha256"], spec["inactive_items"][0]["sha256"])
+            for old, new in zip(spec["inactive_items"][1:], both["inactive_items"][1:], strict=True):
+                self.assertEqual(old["sha256"], new["sha256"])
 
     def test_pinned_item_shape_keeps_a_re_pin_honest(self):
         def item(lines, excludes, rows):

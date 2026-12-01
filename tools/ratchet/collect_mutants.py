@@ -36,8 +36,10 @@ SCOPES = {
         # build unchanged and count as missed. cargo-mutants names repeat
         # across platform variants of one function, so the exclusion is by
         # line. Each item pins the reviewed bytes from its cfg attribute
-        # through its closing brace; `check_inactive` refuses a sweep when
-        # any pinned byte or line moves (README: re-pinning exclusions).
+        # through its closing brace, and `file_sha256` pins the whole file.
+        # `check_inactive` refuses a sweep when a pinned item or any other
+        # byte of the file moves (README: re-pinning exclusions).
+        "file_sha256": "87138f446d98524be8463511f3fb281b1a2b8ef6ba18916001baaee14b2cb46d",
         "inactive_items": [
             {"lines": [1401, 1405], "excludes": [1404],
              "sha256": "45733e58c6d2a957131548dd47c3e3c6c6575450ed6bd1cc0305ac09bd2a45a0"},
@@ -114,6 +116,11 @@ def item_digest(source, lines):
     return hashlib.sha256(b"".join(row + b"\n" for row in rows[first - 1:last])).hexdigest()
 
 
+def file_digest(source):
+    """SHA-256 of the file's exact bytes."""
+    return hashlib.sha256(source).hexdigest()
+
+
 def check_item(source, item):
     """One pinned item: its bytes are the reviewed bytes and its shape gates its excluded lines.
 
@@ -121,8 +128,8 @@ def check_item(source, item):
     item starts with one reviewed inactive gate, its braces open on the next
     line and close only on its last line, every excluded line lies strictly
     inside, and no quote or comment delimiter sits between the gate and an
-    excluded line. Context outside the pinned bytes (e.g. an enclosing macro or
-    module attribute) is not covered; see the README limit note.
+    excluded line. Bytes outside the item are not part of this check. The
+    whole-file pin in `check_inactive` covers them.
     """
     first, last = item["lines"]
     if item_digest(source, item["lines"]) != item["sha256"]:
@@ -149,7 +156,7 @@ def check_item(source, item):
 
 
 def check_inactive(spec, root=ROOT):
-    """Refuse a sweep unless every excluded line sits in its pinned, reviewed gated item."""
+    """Refuse a sweep unless each excluded line is in its reviewed item and the whole file matches."""
     items = spec.get("inactive_items", ())
     if not items:
         return
@@ -160,16 +167,23 @@ def check_inactive(spec, root=ROOT):
             check_item(source, item)
         except (ValueError, UnicodeDecodeError) as error:
             raise ValueError(f"{path}: {error}; re-review exclusions") from None
+    if file_digest(source) != spec.get("file_sha256"):
+        raise ValueError(f"{path}: file digest differs from its reviewed bytes; re-review exclusions")
 
 
 def pin_report(spec, root=ROOT):
-    """Each pinned item's recorded lines, current digest and state, for a human re-pin."""
+    """The whole-file digest, then each item's lines, current digest and state, for a human re-pin."""
     items = spec.get("inactive_items", ())
     if not items:
         return []
     (path,) = spec["files"]
     source = (Path(root) / path).read_bytes()
-    report = []
+    digest = file_digest(source)
+    if digest == spec.get("file_sha256"):
+        state = "pinned"
+    else:
+        state = "REFUSED: file digest differs from its reviewed bytes"
+    report = [f"{path}: file sha256 {digest} {state}"]
     for item in items:
         first, last = item["lines"]
         digest = item_digest(source, item["lines"])
@@ -499,7 +513,7 @@ def main():
                        help="a shard label and its outcomes.json; repeat for every shard (0/1 if unsharded)")
     plan = commands.add_parser("matrix", help="print the workflow matrices as GitHub output lines")
     plan.add_argument("--scope", required=True, choices=["all", *sorted(SCOPES)])
-    pins = commands.add_parser("pins", help="print each pinned exclusion item's current digest for re-review")
+    pins = commands.add_parser("pins", help="print the whole-file digest and each pinned exclusion item for re-review")
     pins.add_argument("--scope", required=True, choices=sorted(SCOPES))
     args = parser.parse_args()
     if args.action == "pins":
