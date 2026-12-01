@@ -741,31 +741,44 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             trial.map_or(limit, |trial| trial.min(limit)),
             async {
                 let mut events = Events::default();
-                if let Some(trial) = trial {
+                if trial.is_some() {
+                    before_trial(trial)?;
                     let status: Status =
                         serde_json::from_value(stream.command(Command::Status, &mut events).await?)
                             .map_err(|_| ChannelError::Invalid)?;
+                    before_trial(trial)?;
                     if status.running || status.status != RunStatus::Paused || events.guest_shutdown
                     {
                         return Err(ChannelError::Unexpected);
                     }
-                    // The guest must never resume after the trial expires.
-                    if Instant::now() >= trial {
-                        return Err(ChannelError::Timeout);
-                    }
                     empty(stream.command(Command::Continue, &mut events).await?)?;
+                    before_trial(trial)?;
                 }
+                // Timer polling order cannot be relied on: a reply that is ready
+                // together with the cutoff must not lead to another write.
+                before_trial(trial)?;
                 empty(stream.command(Command::Powerdown, &mut events).await?)?;
+                before_trial(trial)?;
                 while !events.guest_shutdown {
                     match stream.record().await? {
                         Record::Event(event) => events.observe(event)?,
                         _ => return Err(ChannelError::Unexpected),
                     }
+                    before_trial(trial)?;
                 }
                 Ok(())
             },
         )
         .await
+    }
+}
+
+/// Refuses at or after the fixture trial cutoff. The resume checks it with
+/// the same captured instant before every write and after every reply.
+fn before_trial(trial: Option<Instant>) -> Result<(), ChannelError> {
+    match trial {
+        Some(trial) if Instant::now() >= trial => Err(ChannelError::Timeout),
+        _ => Ok(()),
     }
 }
 

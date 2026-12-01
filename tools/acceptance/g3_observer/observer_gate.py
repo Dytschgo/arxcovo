@@ -20,14 +20,49 @@ PUT = {"request": ("request.json", 256 * 1024), "started": ("started.json", 4096
 GET = {"armed": ("armed.sig", 64, 64), "capture": ("capture.bin", 65, 64 + 64 * 1024)}
 RUN_ID = re.compile(r"[0-9a-f]{32}")
 MAX_RUNS = 256
+MAX_JSON_DEPTH = 32
+
+
+def nesting_within(text, limit):
+    """Whether objects and arrays nest at most `limit` deep, outside strings."""
+    depth, in_string, escaped = 0, False, False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > limit:
+                return False
+        elif char in "]}":
+            depth -= 1
+    return True
+
+
+def strict_request(raw):
+    """Decode request.json once, refusing ambiguity before any field is read."""
+    def unique(pairs):
+        names = [name for name, _ in pairs]
+        need(len(set(names)) == len(names), "request.json: duplicate JSON key")
+        return dict(pairs)
+
+    try:
+        text = raw.decode("utf-8")
+        need(nesting_within(text, MAX_JSON_DEPTH), "request.json: nested too deeply")
+        return json.loads(text, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise Refused("request.json: malformed JSON") from None
 
 
 def fixture_targets(run):
     """Return the open-minimal target count, refusing any other request shape."""
-    try:
-        request = json.loads(read_bounded(run / "request.json", 256 * 1024, "request.json"))
-    except ValueError:
-        raise Refused("request.json is not JSON") from None
+    request = strict_request(read_bounded(run / "request.json", 256 * 1024, "request.json"))
     need(isinstance(request, dict), "request.json must be an object")
     need(request.get("profile") == "open-minimal", "live fixture profile required")
     targets = request.get("targets")
@@ -127,7 +162,7 @@ def main():
         sys.stderr.write(f"observer_gate: refused: {error}\n")
     except OSError as error:
         sys.stderr.write(f"observer_gate: refused: {type(error).__name__}\n")
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         sys.stderr.write("observer_gate: refused: invalid request\n")
     return 2
 

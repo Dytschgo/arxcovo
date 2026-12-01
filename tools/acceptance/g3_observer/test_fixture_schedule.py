@@ -199,6 +199,52 @@ class FixtureGateTests(unittest.TestCase):
             self.assertFalse((run / "attempt-000.json").exists())
             self.assertFalse((run / "lease-ready.json").exists())
 
+    def test_ambiguous_deep_or_oversized_requests_get_a_typed_refusal(self):
+        target = b'{"case":"Host"}'
+        cases = {
+            "deep nesting": b'{"profile":"open-minimal","targets":[' + b"[" * 5000 + b"]" * 5000 + b"]}",
+            "nesting past the limit": b'{"profile":"open-minimal","targets":[{"case":"Host","x":'
+                                      + b"[" * 40 + b"]" * 40 + b"}]}",
+            "duplicate profile": b'{"profile":"other","profile":"open-minimal","targets":[' + target + b"]}",
+            "duplicate nested key": b'{"profile":"open-minimal","targets":[{"case":"Host","case":"Vpn"}]}',
+            "oversized": b'{"profile":"open-minimal","targets":[' + target + b'],"pad":"'
+                         + b"x" * (256 * 1024) + b'"}',
+        }
+        for name, body in cases.items():
+            result = self.gate("new")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            run_id = result.stdout.decode().strip()
+            run = self.root / "runs" / run_id
+            publish_noreplace(run / "request.json", body)
+            publish_noreplace(run / "started.json", b"{}")
+            for command in (f"put attempt-000 {run_id}", f"put lease {run_id}", f"get step-000 {run_id}"):
+                refused = self.gate(command, b"{}")
+                self.assertEqual(refused.returncode, 2, (name, command, refused.stderr[-300:]))
+                self.assertTrue(refused.stderr.startswith(b"observer_gate: refused: "), (name, refused.stderr[-300:]))
+                self.assertNotIn(b"Traceback", refused.stderr)
+            self.assertFalse((run / "attempt-000.json").exists(), name)
+            self.assertFalse((run / "lease-ready.json").exists(), name)
+
+
+class ReceiverTagsTests(unittest.TestCase):
+    def test_malformed_tag_entries_get_a_typed_refusal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            run = Path(temp)
+            good = b'[[0,"0a1b"],[3,"ff00","00ff"]]'
+            for body, accepted in ((good, True), (b"[1]", False), (b'[["0","0a"]]', False),
+                                   (b"[[0]]", False), (b'[[0,5]]', False), (b'{"0":["0a"]}', False),
+                                   (b'[[0,"zz"]]', False), (b'[[128,"0a"]]', False)):
+                (run / "tags.json").write_bytes(body)
+                result = subprocess.run([sys.executable, "-I", "-B", str(HERE / "observer_receive.py"),
+                                         "tags", str(run)], capture_output=True, timeout=30)
+                self.assertNotIn(b"Traceback", result.stderr, body)
+                if accepted:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.split(), [b"0", b"0a1b", b"3", b"ff00", b"00ff"])
+                else:
+                    self.assertNotEqual(result.returncode, 0, body)
+                    self.assertIn(b"observer_receive: refused: ", result.stderr, body)
+
 @unittest.skipUnless(os.name == "nt", "Windows relay")
 class FixtureRelayTests(unittest.TestCase):
     def test_relay_moves_each_step_attempt_and_record_in_schedule_order(self):

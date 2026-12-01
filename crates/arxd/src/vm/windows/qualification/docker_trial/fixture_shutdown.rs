@@ -1,5 +1,6 @@
 //! Custody and ordering for the one shutdown-only resume.
 use super::{NativeRefusal, PeerId, Phase, Ticket};
+use tokio::time::Instant as Deadline;
 
 const REFUSED: NativeRefusal = NativeRefusal::NetworkFenceUnverified;
 
@@ -12,11 +13,39 @@ enum Milestone {
     ShutdownStarted,
 }
 
+/// The trial cutoff, captured once when the resume is consumed and never
+/// re-derived. `deadline` is the monotonic instant that bounds the QMP
+/// resume; `uptime_ms` is the same cutoff on the boot uptime clock that the
+/// collector's release rule uses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct TrialCutoff {
+    deadline: Deadline,
+    uptime_ms: u64,
+}
+
+impl TrialCutoff {
+    pub fn capture(deadline: Deadline, uptime_ms: u64) -> Self {
+        Self {
+            deadline,
+            uptime_ms,
+        }
+    }
+
+    pub fn deadline(self) -> Deadline {
+        self.deadline
+    }
+
+    /// Open only while both clocks are before the captured cutoff.
+    pub fn open(self, now: Deadline, uptime_ms: u64) -> bool {
+        now < self.deadline && uptime_ms < self.uptime_ms
+    }
+}
+
 pub(super) struct ShutdownResume {
     ticket: Ticket,
     peer: PeerId,
     milestone: Milestone,
-    trial_cutoff: Option<u64>,
+    trial: Option<TrialCutoff>,
 }
 
 impl ShutdownResume {
@@ -28,7 +57,7 @@ impl ShutdownResume {
             ticket,
             peer,
             milestone: Milestone::AwaitRefusals,
-            trial_cutoff: None,
+            trial: None,
         })
     }
 
@@ -50,24 +79,24 @@ impl ShutdownResume {
         self.advance(Milestone::AwaitReport, Milestone::ShutdownReady)
     }
 
-    /// Consumes the resume for this run's trial, whose cutoff then binds the
-    /// drain's `cont` and powerdown.
+    /// Consumes the resume for this run's trial. The captured cutoff then
+    /// binds the drain's `cont`, powerdown and release decision.
     pub fn consume(
         &mut self,
         ticket: Ticket,
         peer: PeerId,
-        trial_cutoff: u64,
+        trial: TrialCutoff,
     ) -> Result<(), NativeRefusal> {
         if self.ticket != ticket || self.peer != peer {
             return Err(REFUSED);
         }
         self.advance(Milestone::ShutdownReady, Milestone::ShutdownStarted)?;
-        self.trial_cutoff = Some(trial_cutoff);
+        self.trial = Some(trial);
         Ok(())
     }
 
-    pub fn trial_cutoff(&self) -> Option<u64> {
-        self.trial_cutoff
+    pub fn trial(&self) -> Option<TrialCutoff> {
+        self.trial
     }
 
     pub fn authorized(&self) -> bool {
@@ -102,24 +131,35 @@ pub(super) enum DrainPath {
 /// A fixture boot never takes ordinary powerdown. A responsive guest could
 /// otherwise give a clean release after a failure before the backend paused
 /// it, and clear the charge without the amendment prerequisites.
-/// `trial_open` reports whether the consumed resume's trial cutoff is still
-/// ahead; after it, the fixture is never resumed.
+/// `trial_open` reports whether the consumed resume's captured cutoff is
+/// still ahead; after it, the fixture is never resumed.
 pub(super) fn drain_path(
     installer: bool,
     continued: bool,
     fixture: Option<&ShutdownResume>,
-    trial_open: impl FnOnce(u64) -> bool,
+    trial_open: impl FnOnce(TrialCutoff) -> bool,
 ) -> DrainPath {
     match (installer, continued, fixture) {
         (true, _, _) => DrainPath::Installer,
         (false, true, None) => DrainPath::Powerdown,
         (false, true, Some(guard))
-            if guard.authorized() && guard.trial_cutoff().is_some_and(trial_open) =>
+            if guard.authorized() && guard.trial().is_some_and(trial_open) =>
         {
             DrainPath::FixtureResume
         }
         _ => DrainPath::Uncertain,
     }
+}
+
+/// The final release decision for a fixture boot, taken after QMP shutdown
+/// and every custody check. It is clean only for the consumed resume and only
+/// while the same captured cutoff is still open on both clocks, matching the
+/// collector's rule that a release must finish before the trial cutoff.
+pub(super) fn release_within_trial(
+    fixture: Option<&ShutdownResume>,
+    trial_open: impl FnOnce(TrialCutoff) -> bool,
+) -> bool {
+    fixture.is_none_or(|guard| guard.authorized() && guard.trial().is_some_and(trial_open))
 }
 
 #[cfg(test)]

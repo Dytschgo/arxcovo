@@ -1074,8 +1074,16 @@ impl<'a> Host for PhaseHost<'a> {
         cutoff: u64,
     ) -> Result<(), NativeRefusal> {
         self.fixture_current(peer, cutoff)?;
+        // Capture the trial cutoff once; the drain never re-derives it.
+        let trial = fixture_shutdown::TrialCutoff::capture(
+            self.env.by(cutoff),
+            self.env.anchor.origin_mono_ms.saturating_add(cutoff),
+        );
+        if !trial.open(Deadline::now(), boot::uptime()) {
+            return Err(NETWORK);
+        }
         self.fixture_shutdown(ticket, peer)?
-            .consume(ticket, peer, cutoff)
+            .consume(ticket, peer, trial)
     }
 
     fn verify_host_port(&self, port: u16, nonce: Id) -> Result<(), NativeRefusal> {
@@ -1110,17 +1118,24 @@ impl<'a> Host for PhaseHost<'a> {
         let env = &self.env;
         let release = env.runtime.block_on(async {
             use fixture_shutdown::DrainPath;
+            let open =
+                |trial: fixture_shutdown::TrialCutoff| trial.open(Deadline::now(), boot::uptime());
             let trial = active
                 .fixture_shutdown
                 .as_ref()
-                .and_then(fixture_shutdown::ShutdownResume::trial_cutoff)
-                .map(|cutoff| env.by(cutoff));
+                .and_then(fixture_shutdown::ShutdownResume::trial);
             let path = fixture_shutdown::drain_path(
                 active.installer.is_some(),
                 active.continued,
                 active.fixture_shutdown.as_ref(),
-                |cutoff| Deadline::now() < env.by(cutoff),
+                open,
             );
+            // A resumed fixture finishes everything before its captured
+            // trial deadline; every other boot keeps the release budget.
+            let bound = match (path, trial) {
+                (DrainPath::FixtureResume, Some(trial)) => deadline.min(trial.deadline()),
+                _ => deadline,
+            };
             let shutdown = match (path, active.qmp.take()) {
                 (DrainPath::Installer, _) => active.installed,
                 (DrainPath::Powerdown, Some(qmp)) => tokio::time::timeout_at(
@@ -1133,8 +1148,8 @@ impl<'a> Host for PhaseHost<'a> {
                 // resume and the powerdown that follows it.
                 (DrainPath::FixtureResume, Some(qmp)) => match trial {
                     Some(trial) => tokio::time::timeout_at(
-                        trial.min(deadline - Duration::from_secs(3)),
-                        qmp.resume_for_fixture_shutdown(env.cancel, trial),
+                        trial.deadline().min(deadline - Duration::from_secs(3)),
+                        qmp.resume_for_fixture_shutdown(env.cancel, trial.deadline()),
                     )
                     .await
                     .is_ok_and(|result| result.is_ok()),
@@ -1145,22 +1160,28 @@ impl<'a> Host for PhaseHost<'a> {
                 }
             };
             drop(active.pipe.take());
-            let reap_by = deadline - Duration::from_secs(2);
+            let reap_by = bound.min(deadline - Duration::from_secs(2));
             let exited = shutdown && active.core.child.reap(reap_by).await.is_ok();
             if !exited {
                 active.core.workers.stop();
                 let _ = active.core.child.job.terminate();
             }
             let clean = exited && active.core.child.exit_code() == Ok(0);
-            active
+            let release = active
                 .core
-                .release_evidence_held(shutdown, clean, deadline, || true)
+                .release_evidence_held(shutdown, clean, bound, || true)
                 .await
-                .0
+                .0;
+            // Taken after every custody check, against the same captured
+            // cutoff: a late finish is dirty even within the release budget.
+            let within_trial =
+                fixture_shutdown::release_within_trial(active.fixture_shutdown.as_ref(), open);
+            (release, within_trial)
         });
+        let (release, within_trial) = release;
         let peer = active.peer;
         drop(active);
-        if release != StopDisposition::CleanRelease {
+        if release != StopDisposition::CleanRelease || !within_trial {
             return Err(JOB);
         }
         if ticket.phase == Phase::Install {
