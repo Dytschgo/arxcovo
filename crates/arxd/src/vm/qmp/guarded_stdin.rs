@@ -220,14 +220,9 @@ pub(crate) fn write_guarded_pipe(
     }
     let mut attempted_os_write = false;
     loop {
-        // 1. Slow / potentially blocking reads first: caller liveness and boot uptime.
-        if caller_closed() {
-            return if attempted_os_write {
-                GuardedWriteOutcome::Poisoned
-            } else {
-                GuardedWriteOutcome::CancelledBeforeWrite
-            };
-        }
+        // 1. Sample boot uptime first (when carried) so any caller drop,
+        //    poison, or cancellation occurring during `uptime_ms()` is caught
+        //    before `pipe.write(bytes)`.
         if let Some(uptime_cutoff) = cutoff.uptime_ms()
             && clocks.uptime_ms() >= uptime_cutoff
         {
@@ -237,9 +232,18 @@ pub(crate) fn write_guarded_pipe(
                 GuardedWriteOutcome::ExpiredBeforeWrite
             };
         }
-        // 2. Lock-free atomic checks after every slow read: poison, cancel,
-        //    then monotonic cutoff LAST immediately before `pipe.write(bytes)`,
-        //    with zero allocation, locking, or logging in between.
+        // 2. Check caller liveness, poison, and cancellation (note:
+        //    `Shutdown::is_cancelled()` reads a watch lock, not lock-free),
+        //    then sample the monotonic cutoff LAST immediately before
+        //    `pipe.write(bytes)` with zero allocation, locking, or logging
+        //    between that final monotonic sample and the OS write.
+        if caller_closed() {
+            return if attempted_os_write {
+                GuardedWriteOutcome::Poisoned
+            } else {
+                GuardedWriteOutcome::CancelledBeforeWrite
+            };
+        }
         if poisoned.load(Ordering::Acquire) {
             return GuardedWriteOutcome::Poisoned;
         }
@@ -264,10 +268,10 @@ pub(crate) fn write_guarded_pipe(
             Ok(_) | Err(_) => return GuardedWriteOutcome::Poisoned,
         }
     }
-    if caller_closed()
-        || cutoff
-            .uptime_ms()
-            .is_some_and(|uptime_cutoff| clocks.uptime_ms() >= uptime_cutoff)
+    if cutoff
+        .uptime_ms()
+        .is_some_and(|uptime_cutoff| clocks.uptime_ms() >= uptime_cutoff)
+        || caller_closed()
         || poisoned.load(Ordering::Acquire)
         || cancel.is_cancelled()
         || clocks.tokio_now() >= cutoff.deadline()
@@ -323,6 +327,24 @@ impl GuardedWorkerHooks {
     }
 }
 
+/// Caller-side drop guard armed when a guarded command is handed to the worker
+/// queue. If the awaiting future is dropped or unwound before receiving and
+/// consuming the worker's acknowledgement (including after the worker published
+/// `Ok(())` into the oneshot channel), `Drop` latches the shared poison flag so
+/// no subsequent frame can be written.
+struct PoisonOnUnconsumedAck<'a> {
+    poisoned: &'a AtomicBool,
+    consumed: bool,
+}
+
+impl Drop for PoisonOnUnconsumedAck<'_> {
+    fn drop(&mut self) {
+        if !self.consumed {
+            self.poisoned.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Sender handle attached to an opted-in held QEMU stdin channel.
 pub(crate) struct GuardedStdin {
     tx: mpsc::Sender<GuardedStdinCmd>,
@@ -338,21 +360,32 @@ impl GuardedStdin {
         if self.is_poisoned() {
             return Err(GuardedWriteError::Poisoned);
         }
-        let (ack, reply) = oneshot::channel();
-        if self
-            .tx
-            .send(GuardedStdinCmd::EnterGuarded { ack })
-            .await
-            .is_err()
-        {
+        let Ok(permit) = self.tx.reserve().await else {
             self.poison();
             return Err(GuardedWriteError::Poisoned);
+        };
+        if self.is_poisoned() {
+            return Err(GuardedWriteError::Poisoned);
         }
+        let (ack, reply) = oneshot::channel();
+        let mut ack_guard = PoisonOnUnconsumedAck {
+            poisoned: &self.poisoned,
+            consumed: false,
+        };
+        permit.send(GuardedStdinCmd::EnterGuarded { ack });
         match reply.await {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => {
+                if self.is_poisoned() {
+                    return Err(GuardedWriteError::Poisoned);
+                }
+                ack_guard.consumed = true;
+                Ok(())
+            }
             Ok(Err(error)) => {
                 if error == GuardedWriteError::Poisoned {
                     self.poison();
+                } else {
+                    ack_guard.consumed = true;
                 }
                 Err(error)
             }
@@ -377,21 +410,32 @@ impl GuardedStdin {
             self.poison();
             return Err(GuardedWriteError::Poisoned);
         }
-        let (ack, reply) = oneshot::channel();
-        if self
-            .tx
-            .send(GuardedStdinCmd::WriteGuarded { frame, cutoff, ack })
-            .await
-            .is_err()
-        {
+        let Ok(permit) = self.tx.reserve().await else {
             self.poison();
             return Err(GuardedWriteError::Poisoned);
+        };
+        if self.is_poisoned() {
+            return Err(GuardedWriteError::Poisoned);
         }
+        let (ack, reply) = oneshot::channel();
+        let mut ack_guard = PoisonOnUnconsumedAck {
+            poisoned: &self.poisoned,
+            consumed: false,
+        };
+        permit.send(GuardedStdinCmd::WriteGuarded { frame, cutoff, ack });
         match reply.await {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => {
+                if self.is_poisoned() {
+                    return Err(GuardedWriteError::Poisoned);
+                }
+                ack_guard.consumed = true;
+                Ok(())
+            }
             Ok(Err(error)) => {
                 if error == GuardedWriteError::Poisoned {
                     self.poison();
+                } else {
+                    ack_guard.consumed = true;
                 }
                 Err(error)
             }
