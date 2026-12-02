@@ -2,7 +2,10 @@
 //! the read-only refusal trace and the one-shot drift checkpoint
 //! (ADR 0087 amendment 2). The patched backend serves them only when the
 //! open-minimal fixture launch argument enabled the trace.
-use super::{ChannelError, Command, Events, Qmp, RunStatus, Status, Stream, bounded};
+use super::{
+    ChannelError, Command, Events, Qmp, RunStatus, Status, Stream, bounded,
+    guarded_stdin::{GuardedStdin, TrialCutoff},
+};
 use crate::service::Shutdown;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -258,9 +261,11 @@ impl DriftArm {
 
 /// `bounded` polls the command future before its timer and checks the
 /// absolute cutoff only after success, so a ready reply at the deadline could
-/// still let the client start the next write. The client skips that write
-/// if this check finds the deadline has arrived. Delivery of queued writes
-/// depends on the shared stdin-worker deadline check.
+/// still let the client enqueue the next write. Checking before enqueueing
+/// avoids submitting an already-expired frame, while the guarded stdin worker
+/// (`GuardedStdin` / `write_guarded_pipe`) enforces the dual-clock cutoff
+/// immediately before each OS pipe write (monotonic clock checked last) and
+/// poisons on unconsumed acks, short writes, or late completion.
 fn before(deadline: Instant) -> Result<(), ChannelError> {
     if Instant::now() >= deadline {
         return Err(ChannelError::Timeout);
@@ -276,21 +281,17 @@ fn empty_return(value: Value) -> Result<(), ChannelError> {
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
-    fn fixture_stream(&mut self) -> Result<Stream<R, W>, ChannelError> {
-        if self.installer.is_some() {
-            return Err(ChannelError::Unexpected);
-        }
-        self.stream.take().ok_or(ChannelError::Closed)
-    }
-
     /// A correlated error or refusal consumes complete exchanges. Keep the
     /// QMP channel for the checked drain and return the refusal. Any other
-    /// failure consumes the stream.
+    /// failure, or any latched guarded-stdin poison, consumes the stream.
     fn settle<T>(
         &mut self,
         stream: Stream<R, W>,
         result: Result<T, ChannelError>,
     ) -> Result<T, ChannelError> {
+        if self.guarded.as_ref().is_some_and(GuardedStdin::is_poisoned) {
+            return Err(ChannelError::Io);
+        }
         if matches!(
             result,
             Ok(_) | Err(ChannelError::Remote | ChannelError::Refused)
@@ -300,27 +301,51 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         result
     }
 
-    /// The sealed fixture caller supplies its native deadline and holds the
-    /// process while reading this snapshot. Loss is a QMP error.
+    /// The sealed fixture caller supplies its native cutoff and holds the
+    /// process while reading this snapshot. Before startup `cont`, the initial
+    /// empty check runs on the startup channel; after `cont`, it requires
+    /// guarded stdin mode and writes through `GuardedStdin`. Loss is a QMP
+    /// error.
     pub(in crate::vm) async fn refusal_trace(
         &mut self,
         cancel: &Shutdown,
-        deadline: Instant,
+        cutoff: TrialCutoff,
     ) -> Result<RefusalTrace, ChannelError> {
-        let mut stream = self.fixture_stream()?;
-        let result = bounded(cancel, deadline, async {
-            before(deadline)?;
-            stream
-                .command(Command::RefusalTrace, &mut Events::default())
-                .await
-                .and_then(RefusalTrace::decode)
-        })
-        .await;
+        if self.installer.is_some() || (self.started != self.guarded.is_some()) {
+            return Err(ChannelError::Unexpected);
+        }
+        let mut stream = self.stream.take().ok_or(ChannelError::Closed)?;
+        let result = {
+            let guarded = self.guarded.as_ref();
+            bounded(cancel, cutoff.deadline(), async {
+                before(cutoff.deadline())?;
+                let reply = match guarded {
+                    Some(guarded) => {
+                        stream
+                            .command_guarded(
+                                guarded,
+                                cutoff,
+                                Command::RefusalTrace,
+                                &mut Events::default(),
+                            )
+                            .await
+                    }
+                    None => {
+                        stream
+                            .command(Command::RefusalTrace, &mut Events::default())
+                            .await
+                    }
+                };
+                reply.and_then(RefusalTrace::decode)
+            })
+            .await
+        };
         self.settle(stream, result)
     }
 
-    /// Arms the single-use drift checkpoint before the guest submits its
-    /// retries. The backend refuses it once its fault has latched.
+    /// Arms the single-use drift checkpoint over the guarded stdin channel
+    /// before the guest submits its retries. The backend refuses it once its
+    /// fault has latched.
     #[cfg_attr(
         not(test),
         allow(
@@ -331,27 +356,39 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     pub(in crate::vm) async fn drift_arm(
         &mut self,
         cancel: &Shutdown,
-        deadline: Instant,
+        cutoff: TrialCutoff,
         arm: &DriftArm,
     ) -> Result<(), ChannelError> {
-        let mut stream = self.fixture_stream()?;
-        let result = bounded(cancel, deadline, async {
-            before(deadline)?;
-            empty_return(
-                stream
-                    .command(Command::DriftArm(arm), &mut Events::default())
-                    .await?,
-            )
-        })
-        .await;
+        if self.installer.is_some() || !self.started || self.guarded.is_none() {
+            return Err(ChannelError::Unexpected);
+        }
+        let mut stream = self.stream.take().ok_or(ChannelError::Closed)?;
+        let result = {
+            let guarded = self.guarded.as_ref().expect("checked guarded presence");
+            bounded(cancel, cutoff.deadline(), async {
+                before(cutoff.deadline())?;
+                empty_return(
+                    stream
+                        .command_guarded(
+                            guarded,
+                            cutoff,
+                            Command::DriftArm(arm),
+                            &mut Events::default(),
+                        )
+                        .await?,
+                )
+            })
+            .await
+        };
         self.settle(stream, result)
     }
 
-    /// Releases the held group once. QEMU must report the guest paused; the
-    /// backend then requires its latched, quiesced fault and accepts only
-    /// refusals at the policy gate. Never resumes the guest. The release is
-    /// single shot: with the guest not paused it is still sent, so the
-    /// backend consumes and discards the group, and the call is refused.
+    /// Releases the held group once over the guarded stdin channel. QEMU must
+    /// report the guest paused; the backend then requires its latched,
+    /// quiesced fault and accepts only refusals at the policy gate. Never
+    /// resumes the guest. The release is single shot: with the guest not
+    /// paused it is still sent, so the backend consumes and discards the
+    /// group, and the call is refused.
     #[cfg_attr(
         not(test),
         allow(
@@ -362,30 +399,41 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     pub(in crate::vm) async fn drift_release(
         &mut self,
         cancel: &Shutdown,
-        deadline: Instant,
+        cutoff: TrialCutoff,
     ) -> Result<(), ChannelError> {
-        let mut stream = self.fixture_stream()?;
-        let result = bounded(cancel, deadline, async {
-            let mut events = Events::default();
-            before(deadline)?;
-            let status: Status =
-                serde_json::from_value(stream.command(Command::Status, &mut events).await?)
-                    .map_err(|_| ChannelError::Invalid)?;
-            let paused = !status.running && status.status == RunStatus::Paused;
-            before(deadline)?;
-            match (
-                paused,
-                stream.command(Command::DriftRelease, &mut events).await,
-            ) {
-                (true, reply) => empty_return(reply?),
-                // The backend refuses a release while the guest runs and
-                // discards the group; anything else is unexpected.
-                (false, Err(ChannelError::Remote)) => Err(ChannelError::Refused),
-                (false, Err(error)) => Err(error),
-                (false, Ok(_)) => Err(ChannelError::Unexpected),
-            }
-        })
-        .await;
+        if self.installer.is_some() || !self.started || self.guarded.is_none() {
+            return Err(ChannelError::Unexpected);
+        }
+        let mut stream = self.stream.take().ok_or(ChannelError::Closed)?;
+        let result = {
+            let guarded = self.guarded.as_ref().expect("checked guarded presence");
+            bounded(cancel, cutoff.deadline(), async {
+                let mut events = Events::default();
+                before(cutoff.deadline())?;
+                let status: Status = serde_json::from_value(
+                    stream
+                        .command_guarded(guarded, cutoff, Command::Status, &mut events)
+                        .await?,
+                )
+                .map_err(|_| ChannelError::Invalid)?;
+                let paused = !status.running && status.status == RunStatus::Paused;
+                before(cutoff.deadline())?;
+                match (
+                    paused,
+                    stream
+                        .command_guarded(guarded, cutoff, Command::DriftRelease, &mut events)
+                        .await,
+                ) {
+                    (true, reply) => empty_return(reply?),
+                    // The backend refuses a release while the guest runs and
+                    // discards the group; anything else is unexpected.
+                    (false, Err(ChannelError::Remote)) => Err(ChannelError::Refused),
+                    (false, Err(error)) => Err(error),
+                    (false, Ok(_)) => Err(ChannelError::Unexpected),
+                }
+            })
+            .await
+        };
         self.settle(stream, result)
     }
 }

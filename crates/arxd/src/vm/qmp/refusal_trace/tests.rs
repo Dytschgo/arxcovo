@@ -1,9 +1,26 @@
 use super::*;
+use crate::vm::qmp::guarded_stdin::{
+    ClockSource, GuardedStdinCmd, GuardedStdinQueue, GuardedWriteError, GuardedWriteOutcome,
+    MAX_GUARDED_FRAME_BYTES, TrialCutoff, write_guarded_pipe,
+};
 use serde_json::json;
 use sha2::Digest as _;
+use std::{
+    future::Future,
+    io::{self, Write},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    task::{Context, Wake, Waker},
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 const GREETING: &[u8] = b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11,\"minor\":1,\"micro\":3},\"package\":\"\"},\"capabilities\":[]}}\r\n";
 const CAPABILITIES: &[u8] = b"{\"return\":{},\"id\":1}\r\n";
+const PRELAUNCH_STATUS: &[u8] =
+    b"{\"return\":{\"running\":false,\"status\":\"prelaunch\"},\"id\":2}\r\n";
+const CONT_OK: &[u8] = b"{\"return\":{},\"id\":3}\r\n";
 
 fn record(
     site: u8,
@@ -207,6 +224,193 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
 }
 
+fn cutoff() -> TrialCutoff {
+    TrialCutoff::monotonic(deadline())
+}
+
+struct LiveTokioClock(AtomicU64);
+
+impl LiveTokioClock {
+    fn new(uptime_ms: u64) -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(uptime_ms)))
+    }
+}
+
+impl ClockSource for LiveTokioClock {
+    fn tokio_now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn uptime_ms(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+struct ManualClocks {
+    tokio_now: Mutex<Instant>,
+    uptime_ms: AtomicU64,
+}
+
+impl ManualClocks {
+    fn new(now: Instant, uptime_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            tokio_now: Mutex::new(now),
+            uptime_ms: AtomicU64::new(uptime_ms),
+        })
+    }
+
+    fn set_tokio(&self, now: Instant) {
+        *self.tokio_now.lock().expect("clock mutex") = now;
+    }
+
+    fn set_uptime(&self, uptime_ms: u64) {
+        self.uptime_ms.store(uptime_ms, Ordering::Release);
+    }
+}
+
+impl ClockSource for ManualClocks {
+    fn tokio_now(&self) -> Instant {
+        *self.tokio_now.lock().expect("clock mutex")
+    }
+
+    fn uptime_ms(&self) -> u64 {
+        self.uptime_ms.load(Ordering::Acquire)
+    }
+}
+
+struct SharedBufPipe {
+    written: Arc<Mutex<Vec<u8>>>,
+    max_write: Option<usize>,
+    after_write: Option<Box<dyn FnMut() + Send>>,
+}
+
+impl Write for SharedBufPipe {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let len = self.max_write.map_or(buf.len(), |cap| buf.len().min(cap));
+        self.written
+            .lock()
+            .expect("written mutex")
+            .extend_from_slice(&buf[..len]);
+        if let Some(hook) = self.after_write.as_mut() {
+            hook();
+        }
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs a minimal in-process guarded stdin worker backed by `write_guarded_pipe`
+/// so cross-platform QMP tests exercise the real guarded channel contract.
+fn spawn_buf_guarded_worker(
+    mut queue: GuardedStdinQueue,
+    cancel: Shutdown,
+    mut pipe: SharedBufPipe,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut in_guarded = false;
+        while let Some(cmd) = queue.rx.recv().await {
+            match cmd {
+                GuardedStdinCmd::EnterGuarded { ack } => {
+                    if cancel.is_cancelled() {
+                        let _ = ack.send(Err(GuardedWriteError::Cancelled));
+                        break;
+                    }
+                    if queue.poisoned.load(Ordering::Acquire) {
+                        let _ = ack.send(Err(GuardedWriteError::Poisoned));
+                        break;
+                    }
+                    in_guarded = true;
+                    if ack.send(Ok(())).is_err() {
+                        queue.poisoned.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                GuardedStdinCmd::WriteGuarded { frame, cutoff, ack } => {
+                    if !in_guarded || queue.poisoned.load(Ordering::Acquire) {
+                        queue.poisoned.store(true, Ordering::Release);
+                        let _ = ack.send(Err(GuardedWriteError::Poisoned));
+                        break;
+                    }
+                    let outcome = write_guarded_pipe(
+                        &mut pipe,
+                        &frame,
+                        cutoff,
+                        &*queue.clocks,
+                        &queue.poisoned,
+                        &cancel,
+                        || ack.is_closed(),
+                    );
+                    match outcome {
+                        GuardedWriteOutcome::Written => {
+                            if queue.poisoned.load(Ordering::Acquire) || ack.send(Ok(())).is_err() {
+                                queue.poisoned.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        GuardedWriteOutcome::ExpiredBeforeWrite => {
+                            let _ = ack.send(Err(GuardedWriteError::Expired));
+                            break;
+                        }
+                        GuardedWriteOutcome::CancelledBeforeWrite => {
+                            let _ = ack.send(Err(GuardedWriteError::Cancelled));
+                            break;
+                        }
+                        GuardedWriteOutcome::Poisoned => {
+                            queue.poisoned.store(true, Ordering::Release);
+                            let _ = ack.send(Err(GuardedWriteError::Poisoned));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn guarded_qmp_over_replies(
+    replies: &'static [u8],
+    cancel: &Shutdown,
+    clocks: Arc<dyn ClockSource>,
+    max_write: Option<usize>,
+    after_write: Option<Box<dyn FnMut() + Send>>,
+) -> (
+    Qmp<&'static [u8], Vec<u8>>,
+    Arc<Mutex<Vec<u8>>>,
+    Arc<AtomicBool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let (stdin, queue) = GuardedStdinQueue::pair(clocks);
+    let poisoned = Arc::clone(&queue.poisoned);
+    let worker = spawn_buf_guarded_worker(
+        queue,
+        cancel.clone(),
+        SharedBufPipe {
+            written: Arc::clone(&written),
+            max_write,
+            after_write,
+        },
+    );
+    let mut qmp = Qmp {
+        stream: Some(Stream {
+            reader: tokio::io::BufReader::new(replies),
+            writer: Vec::new(),
+            next_id: 2,
+            pending: Vec::new(),
+        }),
+        started: true,
+        installer: None,
+        guarded: None,
+    };
+    qmp.enter_guarded_mode(stdin, cancel, cutoff())
+        .await
+        .unwrap();
+    (qmp, written, poisoned, worker)
+}
+
 #[tokio::test]
 async fn read_only_query_rejects_loss_on_the_correlated_channel() {
     let replies = [
@@ -221,7 +425,7 @@ async fn read_only_query_rejects_loss_on_the_correlated_channel() {
         .await
         .unwrap();
     assert!(matches!(
-        qmp.refusal_trace(&cancel, deadline()).await,
+        qmp.refusal_trace(&cancel, cutoff()).await,
         Err(ChannelError::Remote)
     ));
     assert!(qmp.stream.is_some());
@@ -230,78 +434,183 @@ async fn read_only_query_rejects_loss_on_the_correlated_channel() {
 }
 
 #[tokio::test]
-async fn drift_arm_sends_the_validated_rows_and_checks_the_reply() {
-    let replies = [
-        GREETING,
-        CAPABILITIES,
-        b"{\"return\":{},\"id\":2}\r\n",
-        b"{\"error\":{\"class\":\"GenericError\",\"desc\":\"Arxcovo drift checkpoint refused\"},\"id\":3}\r\n",
-        b"{\"return\":{\"held\":1},\"id\":4}\r\n",
-    ]
-    .concat();
+async fn unguarded_channel_refuses_drift_arm_release_and_post_cont_refusal_trace() {
+    let replies = [GREETING, CAPABILITIES, PRELAUNCH_STATUS, CONT_OK].concat();
     let arm = DriftArm::new([0xd1; 32], &holds(), Duration::from_mins(1)).unwrap();
     let mut writes = Vec::new();
     let cancel = Shutdown::default();
     let mut qmp = Qmp::handshake(replies.as_slice(), &mut writes, &cancel)
         .await
         .unwrap();
-    assert_eq!(qmp.drift_arm(&cancel, deadline(), &arm).await, Ok(()));
+    // Before startup `cont`, drift arm/release are refused without writing.
+    assert_eq!(
+        qmp.drift_arm(&cancel, cutoff(), &arm).await,
+        Err(ChannelError::Unexpected)
+    );
+    assert_eq!(
+        qmp.drift_release(&cancel, cutoff()).await,
+        Err(ChannelError::Unexpected)
+    );
+    qmp.release_startup_hold(&cancel, || true).await.unwrap();
+    // After `cont` without entering guarded mode, drift arm/release and
+    // post-`cont` refusal_trace are all refused without writing unguarded bytes.
+    assert_eq!(
+        qmp.drift_arm(&cancel, cutoff(), &arm).await,
+        Err(ChannelError::Unexpected)
+    );
+    assert_eq!(
+        qmp.drift_release(&cancel, cutoff()).await,
+        Err(ChannelError::Unexpected)
+    );
+    assert!(matches!(
+        qmp.refusal_trace(&cancel, cutoff()).await,
+        Err(ChannelError::Unexpected)
+    ));
+    drop(qmp);
+    let text = String::from_utf8(writes).unwrap();
+    assert!(text.contains("\"cont\""));
+    assert!(!text.contains("x-arx-drift-arm"));
+    assert!(!text.contains("x-arx-drift-release"));
+    assert!(!text.contains("x-query-arx-refusal-trace"));
+}
+
+#[tokio::test]
+async fn enter_guarded_mode_poisons_on_wrong_phase_or_expired_cutoff() {
+    let cancel = Shutdown::default();
+    let clocks = LiveTokioClock::new(1_000);
+    // Before `started`, entering guarded mode refuses and poisons the handle.
+    let (stdin, queue) = GuardedStdinQueue::pair(clocks.clone());
+    let poisoned = Arc::clone(&queue.poisoned);
+    let replies = [GREETING, CAPABILITIES].concat();
+    let mut writes = Vec::new();
+    let mut qmp = Qmp::handshake(replies.as_slice(), &mut writes, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        qmp.enter_guarded_mode(stdin, &cancel, cutoff()).await,
+        Err(ChannelError::Unexpected)
+    );
+    assert!(poisoned.load(Ordering::Acquire));
+    assert!(qmp.stream.is_none());
+    drop(queue);
+
+    // At or after the cutoff deadline, entering guarded mode refuses and poisons.
+    let (stdin, queue) = GuardedStdinQueue::pair(clocks);
+    let poisoned = Arc::clone(&queue.poisoned);
+    let mut qmp = Qmp {
+        stream: Some(Stream {
+            reader: tokio::io::BufReader::new(b"".as_slice()),
+            writer: Vec::new(),
+            next_id: 1,
+            pending: Vec::new(),
+        }),
+        started: true,
+        installer: None,
+        guarded: None,
+    };
+    let expired = TrialCutoff::monotonic(Instant::now());
+    assert_eq!(
+        qmp.enter_guarded_mode(stdin, &cancel, expired).await,
+        Err(ChannelError::Timeout)
+    );
+    assert!(poisoned.load(Ordering::Acquire));
+    assert!(qmp.stream.is_none());
+    drop(queue);
+}
+
+#[tokio::test]
+async fn drift_arm_sends_the_validated_rows_and_checks_the_reply() {
+    const REPLIES: &[u8] = b"{\"return\":{},\"id\":2}\r\n\
+{\"error\":{\"class\":\"GenericError\",\"desc\":\"Arxcovo drift checkpoint refused\"},\"id\":3}\r\n\
+{\"return\":{\"held\":1},\"id\":4}\r\n";
+    let arm = DriftArm::new([0xd1; 32], &holds(), Duration::from_mins(1)).unwrap();
+    let cancel = Shutdown::default();
+    let (mut qmp, writes, poisoned, worker) =
+        guarded_qmp_over_replies(REPLIES, &cancel, LiveTokioClock::new(1_000), None, None).await;
+    assert_eq!(qmp.drift_arm(&cancel, cutoff(), &arm).await, Ok(()));
     // The backend's single-use refusal keeps the channel for the drain.
     assert_eq!(
-        qmp.drift_arm(&cancel, deadline(), &arm).await,
+        qmp.drift_arm(&cancel, cutoff(), &arm).await,
         Err(ChannelError::Remote)
     );
     assert!(qmp.stream.is_some());
     // An unexpected reply consumes the channel.
     assert_eq!(
-        qmp.drift_arm(&cancel, deadline(), &arm).await,
+        qmp.drift_arm(&cancel, cutoff(), &arm).await,
         Err(ChannelError::Invalid)
     );
     assert_eq!(
-        qmp.drift_arm(&cancel, deadline(), &arm).await,
+        qmp.drift_arm(&cancel, cutoff(), &arm).await,
         Err(ChannelError::Closed)
     );
+    assert!(!poisoned.load(Ordering::Acquire));
     drop(qmp);
+    worker.await.unwrap();
     let expected = format!(
         "{{\"execute\":\"x-arx-drift-arm\",\"id\":2,\"arguments\":{}}}\r\n",
         arm.arguments()
     );
-    assert!(String::from_utf8(writes).unwrap().contains(&expected));
+    assert!(
+        String::from_utf8(writes.lock().unwrap().clone())
+            .unwrap()
+            .contains(&expected)
+    );
+}
+
+#[tokio::test]
+async fn drift_arm_full_16_row_group_fits_guarded_frame_bound() {
+    const REPLIES: &[u8] = b"{\"return\":{},\"id\":2}\r\n";
+    let max_holds: Vec<DriftHold> = (0..u16::try_from(MAX_DRIFT_HOLDS).unwrap())
+        .map(|index| DriftHold {
+            row: u32::MAX - 100 + u32::from(index),
+            flow: u32::MAX - 200 + u32::from(index),
+            target: SocketAddrV4::new(Ipv4Addr::new(192, 168, 250, 250), 60_000 + index),
+            retry: DriftRetry::Udp {
+                tag: [0xef; 16],
+                source_port: Some(port(50_000 + index)),
+            },
+        })
+        .collect();
+    let arm = DriftArm::new([0xff; 32], &max_holds, Duration::from_mins(10)).unwrap();
+    let cancel = Shutdown::default();
+    let (mut qmp, writes, poisoned, worker) =
+        guarded_qmp_over_replies(REPLIES, &cancel, LiveTokioClock::new(1_000), None, None).await;
+    assert_eq!(qmp.drift_arm(&cancel, cutoff(), &arm).await, Ok(()));
+    assert!(!poisoned.load(Ordering::Acquire));
+    drop(qmp);
+    worker.await.unwrap();
+    let written = writes.lock().unwrap().clone();
+    assert!(!written.is_empty() && written.len() <= MAX_GUARDED_FRAME_BYTES);
 }
 
 #[tokio::test]
 async fn drift_release_requires_a_paused_guest_and_never_resumes_it() {
-    let replies = [
-        GREETING,
-        CAPABILITIES,
-        b"{\"return\":{\"running\":true,\"status\":\"running\"},\"id\":2}\r\n",
-        b"{\"error\":{\"class\":\"GenericError\",\"desc\":\"Arxcovo drift release refused\"},\"id\":3}\r\n",
-        b"{\"return\":{\"running\":false,\"status\":\"paused\"},\"id\":4}\r\n",
-        b"{\"return\":{},\"id\":5}\r\n",
-        b"{\"return\":{\"running\":false,\"status\":\"paused\"},\"id\":6}\r\n",
-        b"{\"error\":{\"class\":\"GenericError\",\"desc\":\"Arxcovo drift release refused\"},\"id\":7}\r\n",
-    ]
-    .concat();
-    let mut writes = Vec::new();
+    const REPLIES: &[u8] = b"{\"return\":{\"running\":true,\"status\":\"running\"},\"id\":2}\r\n\
+{\"error\":{\"class\":\"GenericError\",\"desc\":\"Arxcovo drift release refused\"},\"id\":3}\r\n\
+{\"return\":{\"running\":false,\"status\":\"paused\"},\"id\":4}\r\n\
+{\"return\":{},\"id\":5}\r\n\
+{\"return\":{\"running\":false,\"status\":\"paused\"},\"id\":6}\r\n\
+{\"error\":{\"class\":\"GenericError\",\"desc\":\"Arxcovo drift release refused\"},\"id\":7}\r\n";
     let cancel = Shutdown::default();
-    let mut qmp = Qmp::handshake(replies.as_slice(), &mut writes, &cancel)
-        .await
-        .unwrap();
+    let (mut qmp, writes, poisoned, worker) =
+        guarded_qmp_over_replies(REPLIES, &cancel, LiveTokioClock::new(1_000), None, None).await;
     // A running guest is refused, but the release still reaches the backend
     // so that it consumes and discards the group.
     assert_eq!(
-        qmp.drift_release(&cancel, deadline()).await,
+        qmp.drift_release(&cancel, cutoff()).await,
         Err(ChannelError::Refused)
     );
-    assert_eq!(qmp.drift_release(&cancel, deadline()).await, Ok(()));
+    assert_eq!(qmp.drift_release(&cancel, cutoff()).await, Ok(()));
     // A repeated release is the backend's to refuse; the channel survives.
     assert_eq!(
-        qmp.drift_release(&cancel, deadline()).await,
+        qmp.drift_release(&cancel, cutoff()).await,
         Err(ChannelError::Remote)
     );
     assert!(qmp.stream.is_some());
+    assert!(!poisoned.load(Ordering::Acquire));
     drop(qmp);
-    let text = String::from_utf8(writes).unwrap();
+    worker.await.unwrap();
+    let text = String::from_utf8(writes.lock().unwrap().clone()).unwrap();
     assert!(text.contains(
         "{\"execute\":\"query-status\",\"id\":2}\r\n\
          {\"execute\":\"x-arx-drift-release\",\"id\":3}\r\n\
@@ -312,72 +621,343 @@ async fn drift_release_requires_a_paused_guest_and_never_resumes_it() {
     assert!(!text.contains("\"cont\""));
 }
 
-/// A QMP channel over an in-memory pipe whose far end the test drives.
-fn piped() -> (
-    Qmp<
-        tokio::io::ReadHalf<tokio::io::DuplexStream>,
-        tokio::io::WriteHalf<tokio::io::DuplexStream>,
-    >,
+/// Pipe setup: `peer_rx` receives every frame written by the guarded
+/// worker, and `peer_tx` feeds replies directly into `Qmp`'s reader.
+async fn guarded_pipe_pair(
+    clocks: Arc<dyn ClockSource>,
+    cancel: &Shutdown,
+) -> (
+    Qmp<tokio::io::DuplexStream, tokio::io::DuplexStream>,
     tokio::io::BufReader<tokio::io::DuplexStream>,
+    tokio::io::DuplexStream,
+    Arc<AtomicBool>,
+    tokio::task::JoinHandle<()>,
 ) {
-    let (host, peer) = tokio::io::duplex(4096);
-    let (reader, writer) = tokio::io::split(host);
-    let qmp = Qmp {
+    let (host_read, peer_tx) = tokio::io::duplex(4096);
+    let (host_startup_write, _unused_startup_read) = tokio::io::duplex(64);
+    let (peer_rx, mut worker_out) = tokio::io::duplex(4096);
+    let (stdin, mut queue) = GuardedStdinQueue::pair(clocks);
+    let poisoned = Arc::clone(&queue.poisoned);
+    let worker_cancel = cancel.clone();
+    let worker = tokio::spawn(async move {
+        let mut in_guarded = false;
+        while let Some(cmd) = queue.rx.recv().await {
+            match cmd {
+                GuardedStdinCmd::EnterGuarded { ack } => {
+                    if worker_cancel.is_cancelled() {
+                        let _ = ack.send(Err(GuardedWriteError::Cancelled));
+                        break;
+                    }
+                    in_guarded = true;
+                    if ack.send(Ok(())).is_err() {
+                        queue.poisoned.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                GuardedStdinCmd::WriteGuarded { frame, cutoff, ack } => {
+                    if !in_guarded || queue.poisoned.load(Ordering::Acquire) {
+                        queue.poisoned.store(true, Ordering::Release);
+                        let _ = ack.send(Err(GuardedWriteError::Poisoned));
+                        break;
+                    }
+                    let mut staging = Vec::new();
+                    let outcome = write_guarded_pipe(
+                        &mut staging,
+                        &frame,
+                        cutoff,
+                        &*queue.clocks,
+                        &queue.poisoned,
+                        &worker_cancel,
+                        || ack.is_closed(),
+                    );
+                    match outcome {
+                        GuardedWriteOutcome::Written => {
+                            if worker_out.write_all(&staging).await.is_err()
+                                || worker_out.flush().await.is_err()
+                                || queue.poisoned.load(Ordering::Acquire)
+                                || ack.send(Ok(())).is_err()
+                            {
+                                queue.poisoned.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        GuardedWriteOutcome::ExpiredBeforeWrite => {
+                            let _ = ack.send(Err(GuardedWriteError::Expired));
+                            break;
+                        }
+                        GuardedWriteOutcome::CancelledBeforeWrite => {
+                            let _ = ack.send(Err(GuardedWriteError::Cancelled));
+                            break;
+                        }
+                        GuardedWriteOutcome::Poisoned => {
+                            queue.poisoned.store(true, Ordering::Release);
+                            let _ = ack.send(Err(GuardedWriteError::Poisoned));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let mut qmp = Qmp {
         stream: Some(Stream {
-            reader: tokio::io::BufReader::new(reader),
-            writer,
+            reader: tokio::io::BufReader::new(host_read),
+            writer: host_startup_write,
             next_id: 1,
             pending: Vec::new(),
         }),
         started: true,
         installer: None,
+        guarded: None,
     };
-    (qmp, tokio::io::BufReader::new(peer))
+    qmp.enter_guarded_mode(stdin, cancel, cutoff())
+        .await
+        .unwrap();
+    (
+        qmp,
+        tokio::io::BufReader::new(peer_rx),
+        peer_tx,
+        poisoned,
+        worker,
+    )
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_reply_ready_at_the_deadline_never_lets_the_release_be_written() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let (mut qmp, mut peer) = piped();
     let cancel = Shutdown::default();
-    let cutoff = Instant::now() + Duration::from_secs(1);
+    let (mut qmp, mut peer_rx, mut peer_tx, poisoned, worker) =
+        guarded_pipe_pair(LiveTokioClock::new(1_000), &cancel).await;
+    let stop_at = Instant::now() + Duration::from_secs(1);
+    let trial = TrialCutoff::capture(stop_at, 2_000);
     let simulate = async {
         let mut command = String::new();
-        peer.read_line(&mut command).await.unwrap();
+        peer_rx.read_line(&mut command).await.unwrap();
         assert_eq!(command, "{\"execute\":\"query-status\",\"id\":1}\r\n");
         // The paused reply becomes ready exactly as the deadline passes, so
         // the timeout polls a ready command future first.
-        tokio::time::sleep_until(cutoff).await;
-        peer.get_mut()
+        tokio::time::sleep_until(stop_at).await;
+        peer_tx
             .write_all(b"{\"return\":{\"running\":false,\"status\":\"paused\"},\"id\":1}\r\n")
             .await
             .unwrap();
-        let mut rest = String::new();
-        assert_eq!(peer.read_line(&mut rest).await.unwrap(), 0, "{rest}");
     };
-    let ((), released) = tokio::join!(simulate, qmp.drift_release(&cancel, cutoff));
+    let ((), released) = tokio::join!(simulate, qmp.drift_release(&cancel, trial));
     assert_eq!(released, Err(ChannelError::Timeout));
     assert!(qmp.stream.is_none());
+    assert!(!poisoned.load(Ordering::Acquire));
+    drop(qmp);
+    worker.await.unwrap();
+    let mut rest = String::new();
+    assert_eq!(peer_rx.read_line(&mut rest).await.unwrap(), 0, "{rest}");
 }
 
 #[tokio::test(start_paused = true)]
 async fn no_drift_command_is_written_at_or_after_its_deadline() {
-    use tokio::io::AsyncBufReadExt;
     let arm = DriftArm::new([0xd1; 32], &holds(), Duration::from_mins(1)).unwrap();
     let cancel = Shutdown::default();
     for command in 0..3 {
-        let (mut qmp, mut peer) = piped();
-        let cutoff = Instant::now();
+        let (mut qmp, mut peer_rx, _peer_tx, poisoned, worker) =
+            guarded_pipe_pair(LiveTokioClock::new(1_000), &cancel).await;
+        let stop_at = TrialCutoff::capture(Instant::now(), 1_000);
         let result = match command {
-            0 => qmp.drift_arm(&cancel, cutoff, &arm).await,
-            1 => qmp.drift_release(&cancel, cutoff).await,
-            _ => qmp.refusal_trace(&cancel, cutoff).await.map(|_| ()),
+            0 => qmp.drift_arm(&cancel, stop_at, &arm).await,
+            1 => qmp.drift_release(&cancel, stop_at).await,
+            _ => qmp.refusal_trace(&cancel, stop_at).await.map(|_| ()),
         };
         assert_eq!(result, Err(ChannelError::Timeout));
+        assert!(!poisoned.load(Ordering::Acquire));
         drop(qmp);
+        worker.await.unwrap();
         let mut written = String::new();
-        assert_eq!(peer.read_line(&mut written).await.unwrap(), 0, "{written}");
+        assert_eq!(
+            peer_rx.read_line(&mut written).await.unwrap(),
+            0,
+            "{written}"
+        );
     }
+}
+
+#[tokio::test]
+async fn drift_release_queued_frame_expired_by_worker_writes_zero_bytes() {
+    // Exercise worker-side expiry between `query-status` and `x-arx-drift-release`
+    // on BOTH the boot-uptime clock and the monotonic clock while the caller's
+    // `Instant::now()` is still strictly before `cutoff.deadline()`.
+    for expire_uptime in [false, true] {
+        let now = Instant::now();
+        let trial = TrialCutoff::capture(now + Duration::from_secs(30), 5_000);
+        let clocks = ManualClocks::new(now, 1_000);
+        let cancel = Shutdown::default();
+        let (mut qmp, mut peer_rx, mut peer_tx, poisoned, worker) =
+            guarded_pipe_pair(Arc::clone(&clocks) as Arc<dyn ClockSource>, &cancel).await;
+        let simulate = async {
+            let mut command = String::new();
+            peer_rx.read_line(&mut command).await.unwrap();
+            assert_eq!(command, "{\"execute\":\"query-status\",\"id\":1}\r\n");
+            if expire_uptime {
+                clocks.set_uptime(5_000);
+            } else {
+                clocks.set_tokio(trial.deadline());
+            }
+            peer_tx
+                .write_all(b"{\"return\":{\"running\":false,\"status\":\"paused\"},\"id\":1}\r\n")
+                .await
+                .unwrap();
+        };
+        let ((), released) = tokio::join!(simulate, qmp.drift_release(&cancel, trial));
+        assert_eq!(released, Err(ChannelError::Timeout));
+        assert!(qmp.stream.is_none());
+        assert!(!poisoned.load(Ordering::Acquire));
+        drop(qmp);
+        worker.await.unwrap();
+        let mut rest = String::new();
+        assert_eq!(peer_rx.read_line(&mut rest).await.unwrap(), 0, "{rest}");
+    }
+}
+
+struct WakeFlag(Arc<AtomicBool>);
+
+impl Wake for WakeFlag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[tokio::test]
+async fn drift_arm_and_release_unconsumed_ack_poison_channel() {
+    let arm = DriftArm::new([0xd1; 32], &holds(), Duration::from_mins(1)).unwrap();
+    for send_release in [false, true] {
+        let cancel = Shutdown::default();
+        let clocks = LiveTokioClock::new(1_000);
+        let (stdin, mut queue) = GuardedStdinQueue::pair(clocks);
+        let poisoned = Arc::clone(&queue.poisoned);
+        let (host_read, _peer_tx) = tokio::io::duplex(256);
+        let (host_startup_write, _unused) = tokio::io::duplex(64);
+        let mut qmp = Qmp {
+            stream: Some(Stream {
+                reader: tokio::io::BufReader::new(host_read),
+                writer: host_startup_write,
+                next_id: 1,
+                pending: Vec::new(),
+            }),
+            started: true,
+            installer: None,
+            guarded: Some(stdin),
+        };
+        let woken = Arc::new(AtomicBool::new(false));
+        let waker = Waker::from(Arc::new(WakeFlag(Arc::clone(&woken))));
+        let mut cx = Context::from_waker(&waker);
+        let trial = cutoff();
+        let mut fut: std::pin::Pin<Box<dyn Future<Output = Result<(), ChannelError>> + '_>> =
+            if send_release {
+                Box::pin(qmp.drift_release(&cancel, trial))
+            } else {
+                Box::pin(qmp.drift_arm(&cancel, trial, &arm))
+            };
+        // First poll enqueues the guarded command and arms `PoisonOnUnconsumedAck`.
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        let Some(GuardedStdinCmd::WriteGuarded { frame, ack, .. }) = queue.rx.recv().await else {
+            panic!("expected guarded drift write");
+        };
+        assert!(!frame.is_empty());
+        // Worker publishes `Ok(())` on the oneshot ack, waking the caller.
+        ack.send(Ok(())).unwrap();
+        assert!(woken.load(Ordering::Acquire));
+        // Caller drops the future WITHOUT polling the ready ack.
+        drop(fut);
+        assert!(poisoned.load(Ordering::Acquire));
+        assert!(qmp.stream.is_none());
+    }
+}
+
+#[tokio::test]
+async fn drift_arm_short_write_or_late_completion_poisons_channel() {
+    const REPLIES: &[u8] = b"{\"return\":{},\"id\":2}\r\n";
+    let arm = DriftArm::new([0xd1; 32], &holds(), Duration::from_mins(1)).unwrap();
+
+    // Case 1: short write during `x-arx-drift-arm` immediately poisons.
+    let cancel = Shutdown::default();
+    let (mut qmp, writes, poisoned, worker) =
+        guarded_qmp_over_replies(REPLIES, &cancel, LiveTokioClock::new(1_000), Some(8), None).await;
+    assert_eq!(
+        qmp.drift_arm(&cancel, cutoff(), &arm).await,
+        Err(ChannelError::Io)
+    );
+    assert!(poisoned.load(Ordering::Acquire));
+    assert!(qmp.stream.is_none());
+    assert_eq!(writes.lock().unwrap().len(), 8);
+    drop(qmp);
+    worker.await.unwrap();
+
+    // Case 2: write completes at/after cutoff -> post-write recheck poisons.
+    let now = Instant::now();
+    let trial = TrialCutoff::capture(now + Duration::from_secs(30), 5_000);
+    let clocks = ManualClocks::new(now, 1_000);
+    let bump = Arc::clone(&clocks);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bump_calls = Arc::clone(&calls);
+    let (mut qmp, _writes, poisoned, worker) = guarded_qmp_over_replies(
+        REPLIES,
+        &cancel,
+        Arc::clone(&clocks) as Arc<dyn ClockSource>,
+        None,
+        Some(Box::new(move || {
+            bump_calls.fetch_add(1, Ordering::AcqRel);
+            bump.set_tokio(trial.deadline());
+        })),
+    )
+    .await;
+    assert_eq!(
+        qmp.drift_arm(&cancel, trial, &arm).await,
+        Err(ChannelError::Io)
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert!(poisoned.load(Ordering::Acquire));
+    assert!(qmp.stream.is_none());
+    drop(qmp);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn guarded_powerdown_routes_through_guarded_stdin_and_respects_cutoff() {
+    let cancel = Shutdown::default();
+    let now = Instant::now();
+    let trial = TrialCutoff::capture(now + Duration::from_secs(10), 5_000);
+    let clocks = ManualClocks::new(now, 1_000);
+    let (qmp, mut peer_rx, mut peer_tx, poisoned, worker) =
+        guarded_pipe_pair(Arc::clone(&clocks) as Arc<dyn ClockSource>, &cancel).await;
+    let simulate = async {
+        let mut command = String::new();
+        peer_rx.read_line(&mut command).await.unwrap();
+        assert_eq!(command, "{\"execute\":\"system_powerdown\",\"id\":1}\r\n");
+        peer_tx
+            .write_all(
+                b"{\"return\":{},\"id\":1}\r\n\
+                  {\"event\":\"SHUTDOWN\",\"data\":{\"guest\":true,\"reason\":\"guest-shutdown\"}}\r\n",
+            )
+            .await
+            .unwrap();
+    };
+    let ((), result) = tokio::join!(simulate, qmp.powerdown_by(&cancel, trial));
+    assert_eq!(result, Ok(()));
+    assert!(!poisoned.load(Ordering::Acquire));
+    worker.await.unwrap();
+
+    // Expired uptime cutoff skips writing `system_powerdown`.
+    clocks.set_uptime(5_000);
+    let (qmp, mut peer_rx, _peer_tx, poisoned, worker) =
+        guarded_pipe_pair(Arc::clone(&clocks) as Arc<dyn ClockSource>, &cancel).await;
+    assert_eq!(
+        qmp.powerdown_by(&cancel, trial).await,
+        Err(ChannelError::Timeout)
+    );
+    assert!(!poisoned.load(Ordering::Acquire));
+    worker.await.unwrap();
+    let mut written = String::new();
+    assert_eq!(
+        peer_rx.read_line(&mut written).await.unwrap(),
+        0,
+        "{written}"
+    );
 }
 
 /// The libslirp harness produces these records byte for byte
@@ -432,20 +1012,20 @@ fn c_produced_golden_records_decode_field_for_field() {
 
 #[tokio::test]
 async fn cancelled_drift_commands_consume_the_channel() {
-    let replies = [GREETING, CAPABILITIES].concat();
-    let mut writes = Vec::new();
     let cancel = Shutdown::default();
-    let mut qmp = Qmp::handshake(replies.as_slice(), &mut writes, &cancel)
-        .await
-        .unwrap();
+    let (mut qmp, _writes, poisoned, worker) =
+        guarded_qmp_over_replies(b"", &cancel, LiveTokioClock::new(1_000), None, None).await;
     cancel.cancel();
     assert_eq!(
-        qmp.drift_release(&cancel, deadline()).await,
+        qmp.drift_release(&cancel, cutoff()).await,
         Err(ChannelError::Cancelled)
     );
     assert!(qmp.stream.is_none());
     assert!(matches!(
-        qmp.refusal_trace(&cancel, deadline()).await,
+        qmp.refusal_trace(&cancel, cutoff()).await,
         Err(ChannelError::Closed)
     ));
+    assert!(!poisoned.load(Ordering::Acquire));
+    drop(qmp);
+    worker.await.unwrap();
 }

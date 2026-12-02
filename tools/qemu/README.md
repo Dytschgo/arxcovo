@@ -307,9 +307,14 @@ argument enabled the trace on the open `arxnet0` backend.
 
 The backend fault stays latched after release, so guest traffic after a
 shutdown-only `cont` is refused at the gate and cannot change records the
-qualifier already holds. Before each fixture command, the native client
-checks its deadline and skips the write if the deadline has arrived.
-Delivery of queued writes depends on the shared stdin-worker deadline check.
+qualifier already holds. After startup `cont` settles, open-minimal fixture
+launches enter guarded stdin mode (`GuardedStdin`), closing unguarded writes.
+Every post-`cont` fixture QMP command (`x-arx-drift-arm`,
+`x-arx-drift-release`, post-`cont` `x-query-arx-refusal-trace`, and guarded
+`system_powerdown`) carries its dual-clock `TrialCutoff` to the Windows stdin
+worker, which checks poison, cancellation, caller liveness, boot uptime, and
+the monotonic deadline (last) immediately before each OS pipe write and poisons
+the channel on unconsumed acknowledgements, short writes, or late completion.
 The libslirp harness covers TCP and UDP holds, SYN retransmission while
 held, refusal after closure and pause with no host socket operation and one
 policy evaluation per retry, single-shot release, idle expiry, truncated

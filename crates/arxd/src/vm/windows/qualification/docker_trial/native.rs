@@ -4,9 +4,11 @@ use crate::vm::{
     paths::ArtifactPin,
     qemu_args::{BootPurpose, StaticNetwork, qualifier_create},
     qemu_img::inspect_header,
+    qmp::guarded_stdin::{ClockSource, GuardedStdin, GuardedStdinQueue, TrialCutoff},
     qualification_record::BootAnchor,
     runtime::{InstallerBudget, InstallerPhase, InstallerRecipe},
     static_web::OriginPortLease,
+    windows::guarded_stdin::SystemClocks,
 };
 use std::io::{Read, Seek, SeekFrom};
 use tokio::{
@@ -195,12 +197,15 @@ pub(super) struct HostInputs<'a> {
 
 impl<'a> HostInputs<'a> {
     fn by(&self, cutoff: u64) -> Deadline {
-        let remaining = self
-            .anchor
-            .origin_mono_ms
-            .saturating_add(cutoff)
-            .saturating_sub(boot::uptime());
-        Deadline::now() + Duration::from_millis(remaining)
+        self.cutoff(cutoff).deadline()
+    }
+
+    fn cutoff(&self, cutoff: u64) -> TrialCutoff {
+        TrialCutoff::project(
+            Deadline::now,
+            boot::uptime,
+            self.anchor.origin_mono_ms.saturating_add(cutoff),
+        )
     }
 
     fn sample_route(
@@ -238,7 +243,7 @@ impl<'a> HostInputs<'a> {
         pins: Vec<PathPin>,
         installer: Option<InstallerStage>,
         cutoff: u64,
-    ) -> Result<(CheckedLaunchCore<'a>, BootIo), NativeRefusal> {
+    ) -> Result<(CheckedLaunchCore<'a>, BootIo, Option<GuardedStdin>), NativeRefusal> {
         if ticket.scope != self.scope {
             return Err(REFUSED);
         }
@@ -270,7 +275,15 @@ impl<'a> HostInputs<'a> {
             finalization_slots: None,
             pins,
         };
-        let (core, io, ()) = CheckedLaunchCore::hold_checked_for(
+        let (guarded_stdin, guarded_queue) = if trace {
+            let clocks: std::sync::Arc<dyn ClockSource> =
+                std::sync::Arc::new(SystemClocks::new(self.runtime.handle().clone()));
+            let (stdin, queue) = GuardedStdinQueue::pair(clocks);
+            (Some(stdin), Some(queue))
+        } else {
+            (None, None)
+        };
+        let (core, io, ()) = CheckedLaunchCore::hold_checked_with_guarded_stdin(
             &self.m4.held.token,
             launch,
             |_| Ok((self.live(cutoff, true)?, ())),
@@ -281,9 +294,10 @@ impl<'a> HostInputs<'a> {
                 .ok_or(JOB)
             },
             true,
+            guarded_queue,
         )
         .map_err(|failure| failure.reason)?;
-        Ok((core, io))
+        Ok((core, io, guarded_stdin))
     }
 }
 
@@ -316,6 +330,7 @@ struct Active<'a> {
     continued: bool,
     installed: bool,
     refusal_trace: bool,
+    guarded_stdin: Option<GuardedStdin>,
 }
 
 pub(super) struct Media {
@@ -428,7 +443,7 @@ impl<'a> PhaseHost<'a> {
             qualifier_create(&image, &disk, None, DISK_BYTES, PEAK_BYTES).map_err(|_| REFUSED)?;
         let pins = vec![duplicate(&self.env.assets.helper)?, duplicate(&staged)?];
         let env = &self.env;
-        let (mut launch, io) = env.launch(ticket, plan, pins, None, cutoff)?;
+        let (mut launch, io, _) = env.launch(ticket, plan, pins, None, cutoff)?;
         let (result, (release, exclusion)) = env.runtime.block_on(
             launch.helper_held(
                 io,
@@ -798,7 +813,8 @@ impl<'a> Host for PhaseHost<'a> {
         getrandom::fill(&mut id).map_err(|_| ENDPOINT)?;
         let origin_port = plan.static_origin_lease().map(OriginPortLease::port);
         let refusal_trace = plan.has_refusal_trace();
-        let (core, io) = env.launch(ticket, plan.clone(), pins, installer, cutoff)?;
+        let (core, io, guarded_stdin) =
+            env.launch(ticket, plan.clone(), pins, installer, cutoff)?;
         let peer = PeerId {
             pid: core.child.verify_live().map_err(|_| JOB)?,
             boot: id,
@@ -817,6 +833,7 @@ impl<'a> Host for PhaseHost<'a> {
             continued: false,
             installed: false,
             refusal_trace,
+            guarded_stdin,
         });
         Ok(peer)
     }
@@ -887,8 +904,9 @@ impl<'a> Host for PhaseHost<'a> {
                 if active.refusal_trace {
                     // A fresh fixture backend has no refusals and no armed
                     // drift checkpoint.
+                    let trace_cutoff = env.cutoff(cutoff).restrict_deadline(setup);
                     let trace = qmp
-                        .refusal_trace(cancel, setup)
+                        .refusal_trace(cancel, trace_cutoff)
                         .await
                         .map_err(|_| NETWORK)?;
                     if !trace.is_empty() || trace.schedule().is_some() {
@@ -917,28 +935,48 @@ impl<'a> Host for PhaseHost<'a> {
             .ok_or(QMP)?;
         prove_before_guest(active, env, cutoff)?;
         let qmp = active.qmp.as_mut().ok_or(QMP)?;
+        let mut guarded_stdin = if active.refusal_trace {
+            Some(active.guarded_stdin.take().ok_or(NETWORK)?)
+        } else {
+            None
+        };
         let core = &active.core;
         let port = active.origin_port;
-        let deadline = env.by(cutoff);
+        let trial_cutoff = env.cutoff(cutoff);
+        let deadline = trial_cutoff.deadline();
         let dispatch_by = deadline.min(Deadline::now() + Duration::from_secs(60));
+        let enter_cutoff = trial_cutoff.restrict_deadline(dispatch_by);
         env.runtime.block_on(monitor_running(
             async {
-                core.dispatch_cont(
-                    qmp,
-                    cancel,
-                    &mut || {
-                        if let Some(port) = port {
-                            witness::listener(&core.child, port)?.check(port, peer.pid)?;
-                        }
-                        env.live(cutoff, true)
-                    },
-                    Some(dispatch_by),
-                )
-                .await
-                .map_err(|error| match error {
-                    InstallerFailureReason::Native(reason) => reason,
-                    _ => QMP,
-                })
+                let cont = core
+                    .dispatch_cont(
+                        qmp,
+                        cancel,
+                        &mut || {
+                            if let Some(port) = port {
+                                witness::listener(&core.child, port)?.check(port, peer.pid)?;
+                            }
+                            env.live(cutoff, true)
+                        },
+                        Some(dispatch_by),
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        InstallerFailureReason::Native(reason) => reason,
+                        _ => QMP,
+                    });
+                if let Err(reason) = cont {
+                    if let Some(guarded) = guarded_stdin.take() {
+                        guarded.poison();
+                    }
+                    return Err(reason);
+                }
+                if let Some(guarded) = guarded_stdin.take() {
+                    qmp.enter_guarded_mode(guarded, cancel, enter_cutoff)
+                        .await
+                        .map_err(|_| QMP)?;
+                }
+                Ok(())
             },
             || core.check_running(|| env.live(cutoff, true), active.installer.is_some()),
             cancel,
@@ -1041,18 +1079,18 @@ impl<'a> Host for PhaseHost<'a> {
         let core = &active.core;
         let qmp = active.qmp.as_mut().ok_or(NETWORK)?;
         let cutoff = window.end;
-        let deadline = env
-            .by(cutoff)
-            .min(Deadline::now() + Duration::from_secs(10));
+        let trace_cutoff = env
+            .cutoff(cutoff)
+            .restrict_deadline(Deadline::now() + Duration::from_secs(10));
         let trace = env.runtime.block_on(monitor_running(
             async {
-                qmp.refusal_trace(env.cancel, deadline)
+                qmp.refusal_trace(env.cancel, trace_cutoff)
                     .await
                     .map_err(|_| NETWORK)
             },
             || core.check_running(|| env.live(cutoff, false), false),
             env.cancel,
-            deadline,
+            trace_cutoff.deadline(),
             |_| NETWORK,
         ))?;
         let origin = env.anchor.origin_mono_ms;
@@ -1082,13 +1120,19 @@ impl<'a> Host for PhaseHost<'a> {
             .take()
             .filter(|active| active.ticket == ticket)
             .ok_or(JOB)?;
-        let deadline = self.env.by(cutoff);
+        let trial_cutoff = self.env.cutoff(cutoff);
+        let deadline = trial_cutoff.deadline();
         let env = &self.env;
         let release = env.runtime.block_on(async {
             let shutdown = if active.installer.is_some() {
                 active.installed
             } else if active.continued {
                 match active.qmp.take() {
+                    Some(qmp) if active.refusal_trace => {
+                        let powerdown_cutoff =
+                            trial_cutoff.restrict_deadline(deadline - Duration::from_secs(3));
+                        qmp.powerdown_by(env.cancel, powerdown_cutoff).await.is_ok()
+                    }
                     Some(qmp) => tokio::time::timeout_at(
                         deadline - Duration::from_secs(3),
                         qmp.powerdown(env.cancel),
