@@ -56,13 +56,16 @@ function Test-G2MediumFixtureToken([string[]]$GroupRows) {
     $labels = @($GroupRows | ConvertFrom-Csv -Header Name, Type, Sid, Attributes |
         Where-Object { $_.Sid -match '\AS-1-16(?:-|\z)' })
     if ($labels.Count -ne 1) { throw 'G2 fixture expected exactly one token integrity label' }
-    switch -CaseSensitive ($labels[0].Sid) {
-        'S-1-16-8192' { return $true }   # Medium
-        'S-1-16-8448' { return $true }   # Medium Plus
-        'S-1-16-12288' { return $false } # High
-        'S-1-16-16384' { return $false } # System
-        default { throw 'G2 fixture received an unsupported or malformed token integrity SID' }
-    }
+    $sid = $labels[0].Sid
+    $invalidSid = 'G2 fixture received an unsupported or malformed token integrity SID'
+    if ($sid -cmatch '[^0-9S-]') { throw $invalidSid }
+
+    $ordinal = [StringComparison]::Ordinal
+    if ([string]::Equals($sid, 'S-1-16-8192', $ordinal) -or
+        [string]::Equals($sid, 'S-1-16-8448', $ordinal)) { return $true }  # Medium or Medium Plus
+    if ([string]::Equals($sid, 'S-1-16-12288', $ordinal) -or
+        [string]::Equals($sid, 'S-1-16-16384', $ordinal)) { return $false } # High or System
+    throw $invalidSid
 }
 
 $groupRow = '"Fixture Group","Group","S-1-5-32-545",""'
@@ -73,7 +76,16 @@ foreach ($sid in 'S-1-16-8192', 'S-1-16-8448') {
 foreach ($sid in 'S-1-16-12288', 'S-1-16-16384') {
     Assert-G2OwnerTest (-not (Test-G2MediumFixtureToken @($groupRow, ($labelRow -f $sid)))) "skip for $sid"
 }
-foreach ($sid in 'S-1-16-0', 'S-1-16-4096', 'S-1-16-20480', 'S-1-16-4294967296', 'S-1-16-High', 'S-1-16-') {
+$invalidSids = @(
+    'S-1-16-0', 'S-1-16-4096', 'S-1-16-20480', 'S-1-16-4294967296', 'S-1-16-High', 'S-1-16-'
+    "S-1-16-12`u{200B}288"  # High with a zero-width space
+    "S-1-16-16`u{00AD}384"  # System with a soft hyphen
+    "S-1-16-81`u{200B}92"   # Medium with a zero-width space
+    "S-1-16-84`u{00AD}48"   # Medium Plus with a soft hyphen
+    "S-1-16-819`u{FF12}"    # Full-width digit two
+    'S-1-16-8192 '          # Trailing space
+)
+foreach ($sid in $invalidSids) {
     Assert-G2OwnerRefusal {
         Test-G2MediumFixtureToken @($groupRow, ($labelRow -f $sid))
     } 'G2 fixture received an unsupported or malformed token integrity SID'
