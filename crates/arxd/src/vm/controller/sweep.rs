@@ -275,7 +275,7 @@ impl<C: Clock> VmController<C> {
                     // its transaction rolled back before any disposal, its
                     // claim stays durable and backs off, and custody stays
                     // uncertain. Later items still get this turn.
-                    tracing::warn!("VM reaper item check failed; claim kept for retry");
+                    tracing::warn!(target: "arxd::vm::controller", "VM reaper item check failed; claim kept for retry");
                     sweeps.settle(&work, self.clock.now().monotonic, false);
                     uncertain = true;
                 }
