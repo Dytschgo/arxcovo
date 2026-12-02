@@ -11,6 +11,14 @@ const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta
 const playwrightConfig = readFileSync(new URL('../playwright.config.ts', import.meta.url), 'utf8');
 const jobs = Object.fromEntries([...workflow.split('\njobs:\n')[1].matchAll(/^ {2}(\w+):\n([\s\S]*?)(?=^ {2}\w+:\n|$(?![\s\S]))/gm)].map(([, id, body]) => [id, body]));
 const matrix = '    strategy:\n      fail-fast: false\n      matrix:\n        os: [ubuntu-latest, windows-latest, macos-latest]\n';
+const rustMatrix = matrix.replace('os: [ubuntu-latest, windows-latest, macos-latest]\n', `os: [ubuntu-latest, macos-latest]
+        include:
+          - os: windows-latest
+            shard: 1
+          - os: windows-latest
+            shard: 2
+`);
+const rustName = "${{ matrix.os }}${{ matrix.shard && format(', shard {0}/2', matrix.shard) || '' }}";
 const rustTimeout = "    timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 20 }}";
 const gate = `$rust = '\${{ needs.rust.result }}'
 $ui = '\${{ needs.ui.result }}'
@@ -108,7 +116,9 @@ test('CI runs unconditional Rust and UI matrices in parallel behind the existing
       ? `\${{ matrix.os == 'ubuntu-latest' && '${RUST_UBUNTU_RUNNER}' || matrix.os }}`
       : '${{ matrix.os }}';
     const timeout = id === 'rust' ? rustTimeout : '    timeout-minutes: 12';
-    assert.equal(jobs[id].split('    steps:\n')[0], `    name: ${id} (\${{ matrix.os }})\n${matrix}    runs-on: ${runner}\n${timeout}\n${env}`);
+    const workerMatrix = id === 'rust' ? rustMatrix : matrix;
+    const name = id === 'rust' ? rustName : '${{ matrix.os }}';
+    assert.equal(jobs[id].split('    steps:\n')[0], `    name: ${id} (${name})\n${workerMatrix}    runs-on: ${runner}\n${timeout}\n${env}`);
     assert.doesNotMatch(jobs[id], /^ {4}(?:needs|if|environment|services|concurrency):/m);
   }
   assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, ui]\n    if: \${{ always() }}\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: |\n${gate.replace(/^./gm, '          $&')}`);
@@ -252,14 +262,14 @@ test('required gates accept only both successful matrices, including failed, can
 test('Rust retains every native, Python and package validation with exact commands, predicates, actions and phase order', () => {
   assert.deepEqual(steps('rust'), [
     `name: Anchor Windows diagnostic sample budget
-        if: runner.os == 'Windows'
+        if: matrix.shard == 2
         shell: pwsh
         run: Add-Content -Path $env:GITHUB_ENV -Value "ARX_DIAG_T0=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"`,
     checkout,
     `uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.95.0
-          components: rustfmt, clippy`,
+          components: \${{ runner.os == 'Linux' && 'rustfmt, clippy' || (matrix.shard != 2 && 'clippy') || '' }}`,
     `name: Cache Windows Rust dependencies
         if: runner.os == 'Windows' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -281,6 +291,7 @@ test('Rust retains every native, Python and package validation with exact comman
         with:
           tool: cargo-nextest@0.9.151`,
     `name: Pure Unix experiment guards (no provisioning)
+        if: runner.os != 'Windows' || matrix.shard == 1
         run: python -I -m unittest discover -s tools/unix-exec-validation -p 'test_*.py'`,
     `name: Compile fixed A4 helper without execution
         if: runner.os == 'Linux'
@@ -303,6 +314,7 @@ test('Rust retains every native, Python and package validation with exact comman
           python3 -m unittest discover -s tools/ci -p 'test_observe_dns.py'
           python3 tools/ci/observe_dns.py`,
     `name: Check static acceptance observers with fake transports
+        if: runner.os != 'Windows' || matrix.shard == 1
         run: python -I -B -m unittest discover -s tools/acceptance -p 'test_static_witness.py'`,
     `name: Test the G3 observer receiver and mailbox relay
         if: runner.os == 'Linux'
@@ -312,15 +324,19 @@ test('Rust retains every native, Python and package validation with exact comman
           python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
     `name: Test paused-trial ACL rollback on a scratch bundle
-        if: runner.os == 'Windows'
+        if: matrix.shard == 1
         shell: pwsh
         run: ./tools/acceptance/test-paused-trial-acl.ps1`,
     `name: Pin Windows cluster quarantine scope
+        if: runner.os != 'Windows' || matrix.shard == 1
         run: python -I -m unittest discover -s tools/ci -p 'test_windows_cluster_quarantine.py'`,
     `name: Pin hosted guest PowerShell quarantine scope
+        if: runner.os != 'Windows' || matrix.shard == 1
         run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'`,
-    'run: cargo fmt --all --check',
+    `if: runner.os == 'Linux'
+        run: cargo fmt --all --check`,
     `name: Check included peer transport test formatting
+        if: runner.os == 'Linux'
         shell: pwsh
         run: |
           # Cargo fmt does not follow include! into these test fragments.
@@ -328,6 +344,7 @@ test('Rust retains every native, Python and package validation with exact comman
           rustfmt --edition 2024 --check @fragments
           exit $LASTEXITCODE`,
     `name: Check included VM store test formatting
+        if: runner.os == 'Linux'
         shell: pwsh
         run: |
           # Cargo fmt does not follow include! into these test fragments.
@@ -361,8 +378,17 @@ test('Rust retains every native, Python and package validation with exact comman
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsWindows) {
-            # Clippy checks the same targets and emits the SQLite build-script proof.
-            cargo clippy --workspace --all-targets --locked --message-format=json-render-diagnostics -- -D warnings > $messages
+            # One invocation emits both Cargo's proof and nextest's binary inventory.
+            $build = @(cargo nextest list --workspace --locked --list-type binaries-only --message-format json --cargo-message-format json)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($build.Count -lt 2) { throw 'Missing Windows nextest build messages or binary inventory' }
+            $inventory = $build[-1] | ConvertFrom-Json -AsHashtable
+            if (-not $inventory['rust-binaries'].Count -or
+                [IO.Path]::GetFullPath($inventory['rust-build-meta']['target-directory']) -ne [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)) {
+              throw 'Invalid Windows nextest binary inventory'
+            }
+            $build[-1] | Set-Content -LiteralPath (Join-Path $proofRoot 'nextest-binaries.json') -Encoding utf8
+            $build[0..($build.Count - 2)] | Set-Content -LiteralPath $messages -Encoding utf8
           } else {
             cargo check --workspace --all-targets --locked --message-format=json > $messages
           }
@@ -406,7 +432,7 @@ test('Rust retains every native, Python and package validation with exact comman
           if ($IsWindows) {
             ./tools/ci/test-ntfs-test-temp.ps1
             ./tools/ci/test-windows-ntfs-vhdx.ps1
-            ./tools/ci/run-windows-nextest.ps1
+            ./tools/ci/run-windows-nextest.ps1 -Shard \${{ matrix.shard }}
           } else {
             cargo nextest run --workspace --locked
           }
@@ -443,8 +469,16 @@ test('Rust retains every native, Python and package validation with exact comman
         if: always() && runner.os == 'Windows'
         shell: pwsh
         run: ./tools/ci/windows-ntfs-test-temp.ps1 -Cleanup`,
+    `name: Preflight loader environment and lint Windows Rust
+        if: matrix.shard == 1
+        shell: pwsh
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
     `name: Windows authority compile-fail fence
-        if: runner.os == 'Windows'
+        if: matrix.shard == 2
         shell: pwsh
         run: |
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
@@ -509,13 +543,14 @@ test('Rust retains every native, Python and package validation with exact comman
         shell: bash
         run: python3 -I -B tools/ci/m3-containers/run.py --mode live`,
     `name: Read-only service artifact checks
+        if: runner.os != 'Windows' || matrix.shard == 1
         run: python -I scripts/test-service-artifacts.py`,
     `name: Pure Windows probe guards (no provisioning)
-        if: runner.os == 'Windows'
+        if: matrix.shard == 2
         shell: pwsh
         run: ./tools/windows-identity-probe/Test-CiValidation.ps1`,
     `name: Windows three-node diagnostic sample
-        if: runner.os == 'Windows'
+        if: matrix.shard == 2
         shell: pwsh
         run: python -I -B -m unittest discover -s tools/ci -p 'test_windows_diag_sample.py' && python -I -B tools/ci/windows_diag_sample.py`,
   ]);
@@ -523,17 +558,49 @@ test('Rust retains every native, Python and package validation with exact comman
   assert.equal((workflow.match(/windows_diag_sample/g) ?? []).length, 2);
 });
 
-test('Windows nextest runs both verified partitions and applies NTFS temp only to the NTFS partition', () => {
+test('Each Windows shard proves all four slices and runs its two slices from the verified build', () => {
   const runner = readFileSync(new URL('../tools/ci/run-windows-nextest.ps1', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   assert.match(runner, /\$GetNtfsTestTemp = \{ & \(Join-Path \$PSScriptRoot 'windows-ntfs-test-temp\.ps1'\) \}/);
-  assert.ok(runner.trimEnd().endsWith(`$union.UnionWith($ntfs)
-if ($scratch.Count -eq 0 -or $ntfs.Count -eq 0 -or $scratch.Overlaps($ntfs) -or -not $all.SetEquals($union)) {
-    throw "Windows nextest partitions do not cover the runnable suite exactly once (unfiltered: $($all.Count), scratch: $($scratch.Count), NTFS: $($ntfs.Count))"
+  assert.match(runner, /\[Parameter\(Mandatory\)\] \[ValidateSet\(1, 2\)\] \[int\]\$Shard/);
+  assert.ok(runner.trimEnd().endsWith(`$proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+$binaries = Join-Path $proofRoot 'nextest-binaries.json'
+$metadata = Join-Path $proofRoot 'metadata.json'
+$reuseArgs = @('--binaries-metadata', $binaries, '--cargo-metadata', $metadata)
+
+# List all four slices from this job's SQLite-verified build. Run with the
+# exact selectors that were checked, so the guard also covers the active shard.
+$all = Get-MatchingTests
+$union = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$selectors = @{}
+$counts = @{}
+foreach ($index in 1, 2) {
+    $partition = @('--partition', "hash:$index/2")
+    $selectors[$index] = @{
+        scratch = @('-E', "not ($ntfsFilter)") + $partition
+        ntfs = @('-E', $ntfsFilter) + $partition
+    }
+    $counts[$index] = @{}
+    foreach ($volume in 'scratch', 'ntfs') {
+        $tests = Get-MatchingTests -FilterArgs $selectors[$index][$volume]
+        if ($tests.Count -eq 0 -or $union.Overlaps($tests)) {
+            throw "Windows nextest shard $index/2 $volume selection is empty or overlaps an earlier slice"
+        }
+        $union.UnionWith($tests)
+        $counts[$index][$volume] = $tests.Count
+    }
 }
-Write-Host "Windows nextest coverage: $($scratch.Count) scratch + $($ntfs.Count) NTFS = $($all.Count) runnable tests, no overlaps"
+if (-not $all.SetEquals($union)) {
+    throw "Windows nextest shards do not cover the runnable suite exactly once (unfiltered: $($all.Count), union: $($union.Count))"
+}
+Write-Host "Windows nextest shard coverage: 1/2 ($($counts[1].scratch) scratch, $($counts[1].ntfs) NTFS) + 2/2 ($($counts[2].scratch) scratch, $($counts[2].ntfs) NTFS) = $($all.Count) runnable tests, no overlaps"
+$scratchCount = $counts[$Shard].scratch
+$ntfsCount = $counts[$Shard].ntfs
+Write-Host "Windows nextest coverage: $scratchCount scratch + $ntfsCount NTFS = $($scratchCount + $ntfsCount) runnable tests, no overlaps"
 
 $ntfsTemp = & $GetNtfsTestTemp
-cargo nextest run @reuseArgs @scratchArgs
+$scratchArgs = $selectors[$Shard].scratch
+$ntfsArgs = $selectors[$Shard].ntfs
+cargo nextest run @reuseArgs @scratchArgs --no-tests fail
 $scratchExit = $LASTEXITCODE
 
 $savedTmp = $env:TMP
@@ -541,7 +608,7 @@ $savedTemp = $env:TEMP
 try {
     $env:TMP = $ntfsTemp
     $env:TEMP = $ntfsTemp
-    cargo nextest run @reuseArgs @ntfsArgs
+    cargo nextest run @reuseArgs @ntfsArgs --no-tests fail
     $ntfsExit = $LASTEXITCODE
 } finally {
     $env:TMP = $savedTmp
@@ -667,7 +734,7 @@ test('CI replaces superseded PR runs and gives only Windows Rust a 25-minute job
 test('CI disables dev debuginfo for Rust without overriding runtime profile defaults', () => {
   assert.ok(jobs.rust.includes(`${rustTimeout}\n    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n    steps:\n`));
   assert.equal((workflow.match(/^\s*env:/gm) ?? []).length, 2);
-  assert.deepEqual(workflow.match(/\bCARGO_\w+/g), ['CARGO_PROFILE_DEV_DEBUG', 'CARGO_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR']);
+  assert.deepEqual(workflow.match(/\bCARGO_\w+/g), ['CARGO_PROFILE_DEV_DEBUG', 'CARGO_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR']);
   assertNoCargoProfileOverride(cargoPolicyFiles, path => readFileSync(new URL(path, import.meta.url), 'utf8'));
 });
 

@@ -77,6 +77,18 @@ test('main finds the latest full rerun behind a newer partial rerun', () => {
   ]);
 });
 
+test('main recovers a sharded run only with the same complete ten-job topology', () => {
+  for (const [scenario, state, description] of [
+    ['recovery-sharded-full-rerun', 'success', /attempt 2: wall 613s, charged 611s/],
+    ['recovery-sharded-topology-changed', 'failure', /attempt 1:.*did not succeed/],
+  ]) {
+    const result = evaluate(scenario);
+    assert.equal(result.error, null);
+    assert.equal(result.posts.at(-1).state, state);
+    assert.match(result.posts.at(-1).description, description);
+  }
+});
+
 for (const [scenario, readsRetry, reason] of [
   ['slow-first', false, /over 900s/],
   ['awaiting-rerun', false, /did not succeed/],

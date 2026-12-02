@@ -9,31 +9,42 @@ $scratchTemp = Join-Path $root 'scratch-tmp'
 $scratchAlt = Join-Path $root 'scratch-temp'
 $imageTemp = Join-Path $root 'image-tmp'
 $runs = [Collections.Generic.List[string]]::new()
+$lists = [Collections.Generic.List[string]]::new()
 
-# Model nextest's unfiltered and filtered inventories, then record each run.
+# Model nextest's unfiltered inventory and each slice, then record both runs.
 function cargo {
     $filter = $args.IndexOf('-E')
     $partition = if ($filter -lt 0) { 'all' }
         elseif ($args[$filter + 1].StartsWith('not (')) { 'scratch' }
         else { 'ntfs' }
+    $partitionIndex = $args.IndexOf('--partition')
+    $slice = if ($partitionIndex -ge 0) { $args[$partitionIndex + 1] } else { 'none' }
+    if ($args[2] -ne '--binaries-metadata' -or $args[3] -ne (Join-Path $proofRoot 'nextest-binaries.json') -or
+        $args[4] -ne '--cargo-metadata' -or $args[5] -ne (Join-Path $proofRoot 'metadata.json')) {
+        throw 'Expected reuse of the same verified build'
+    }
     $exitCode = 0
     if ($args[1] -eq 'run') {
-        $runs.Add("$partition|${env:TMP}|${env:TEMP}")
-        if ($args -contains '--test-threads' -or $args -contains '-j') {
-            throw 'Expected nextest default concurrency'
+        $runs.Add("$slice|$partition|${env:TMP}|${env:TEMP}")
+        if ($args -contains '--test-threads' -or $args -contains '-j' -or ($args[-2..-1] -join ' ') -ne '--no-tests fail') {
+            throw 'Expected default concurrency and fail-closed empty runs'
         }
         $exitCode = if ($partition -eq 'scratch') { $scratchCode } else { $ntfsCode }
-    } elseif ($args -contains 'binaries-only') {
-        '{}'
     } else {
-        $names = switch ($partition) {
-            'all' { 'portable', 'pin_a', 'pin_b' }
-            'scratch' { 'portable' }
-            'ntfs' {
-                'pin_a'
-                if ($inventory -ne 'missing') { 'pin_b' }
-                if ($inventory -eq 'overlap') { 'portable' }
+        $lists.Add("$slice|$partition")
+        $names = switch ("$slice|$partition") {
+            'none|all' { 'portable_a', 'portable_b', 'pin_a', 'pin_b', 'pin_c' }
+            'hash:1/2|scratch' { 'portable_a' }
+            'hash:1/2|ntfs' { 'pin_a' }
+            'hash:2/2|scratch' { 'portable_b' }
+            'hash:2/2|ntfs' {
+                if ($inventory -ne 'empty') { 'pin_b' }
+                if ($inventory -eq 'valid') { 'pin_c' }
+                if ($inventory -eq 'wrong') { 'foreign' }
+                if ($inventory -eq 'overlap') { 'pin_a', 'pin_c' }
+                if ($inventory -eq 'cross-volume') { 'portable_a', 'pin_c' }
             }
+            default { throw "Unexpected slice $slice|$partition" }
         }
         $cases = @{}
         foreach ($name in $names) { $cases[$name] = @{ 'filter-match' = @{status = 'matches'} } }
@@ -43,10 +54,11 @@ function cargo {
 }
 
 function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]$inventory = 'valid',
-    [string]$expectedError) {
+    [string]$expectedError, [int]$shard = 1) {
     $runs.Clear()
+    $lists.Clear()
     try {
-        & $runner -GetNtfsTestTemp {
+        & $runner -Shard $shard -GetNtfsTestTemp {
             if ($inventory -ne 'valid') { throw 'Setup ran before the coverage guard' }
             if (-not $ntfsTemp) { throw 'Windows NTFS test VHDX setup failed' }
             $ntfsTemp
@@ -58,7 +70,10 @@ function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]
     $code = $LASTEXITCODE
     if ($expectedError) { throw "Runner did not report '$expectedError'" }
     $expectedExit = if ($scratchCode) { $scratchCode } else { $ntfsCode }
-    $expectedRuns = "scratch|$scratchTemp|$scratchAlt,ntfs|$ntfsTemp|$ntfsTemp"
+    $expectedRuns = "hash:$shard/2|scratch|$scratchTemp|$scratchAlt,hash:$shard/2|ntfs|$ntfsTemp|$ntfsTemp"
+    if ($lists -join ',' -ne 'none|all,hash:1/2|scratch,hash:1/2|ntfs,hash:2/2|scratch,hash:2/2|ntfs') {
+        throw "Incorrect coverage listing: $lists"
+    }
     if ($runs -join ',' -ne $expectedRuns -or $code -ne $expectedExit -or
         $env:TMP -ne $scratchTemp -or $env:TEMP -ne $scratchAlt) {
         throw "Incorrect partition runs, temp paths or exit (runs=$runs, exit=$code)"
@@ -71,18 +86,20 @@ try {
     $env:TEMP = $scratchAlt
     New-Item -ItemType Directory -Path $proofRoot,$scratchTemp,$scratchAlt,$imageTemp -Force | Out-Null
     Test-Run $scratchTemp 0 0
-    Test-Run $imageTemp 0 0
+    Test-Run $imageTemp 0 0 -shard 2
     Test-Run $imageTemp 0 101
     Test-Run $imageTemp 100 0
     Test-Run $imageTemp 100 101
-    Test-Run $imageTemp 0 0 missing -expectedError 'Windows nextest partitions do not cover*'
-    Test-Run $imageTemp 0 0 overlap -expectedError 'Windows nextest partitions do not cover*'
+    Test-Run $imageTemp 0 0 missing -expectedError 'Windows nextest shards do not cover*'
+    Test-Run $imageTemp 0 0 wrong -expectedError 'Windows nextest shards do not cover*'
+    Test-Run $imageTemp 0 0 empty -expectedError 'Windows nextest shard 2/2 ntfs selection is empty*'
+    Test-Run $imageTemp 0 0 overlap -expectedError 'Windows nextest shard 2/2 ntfs selection is empty or overlaps*'
+    Test-Run $imageTemp 0 0 cross-volume -expectedError 'Windows nextest shard 2/2 ntfs selection is empty or overlaps*'
     Test-Run '' 0 0 -expectedError 'Windows NTFS test VHDX setup failed'
 } finally {
     $env:TMP = $savedTmp
     $env:TEMP = $savedTemp
     $env:RUNNER_TEMP = $savedRunnerTemp
-    [IO.File]::Delete((Join-Path $proofRoot 'nextest-binaries.json'))
     foreach ($path in $proofRoot, $scratchTemp, $scratchAlt, $imageTemp, $root) {
         [IO.Directory]::Delete($path)
     }

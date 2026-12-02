@@ -11,25 +11,30 @@ permissions:
   contents: read
 jobs:
   rust:
-    name: rust (${{ matrix.os }})
+    name: rust (${{ matrix.os }}${{ matrix.shard && format(', shard {0}/2', matrix.shard) || '' }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: windows-latest
+            shard: 1
+          - os: windows-latest
+            shard: 2
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 20 }}
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - name: Anchor Windows diagnostic sample budget
-        if: runner.os == 'Windows'
+        if: matrix.shard == 2
         shell: pwsh
         run: Add-Content -Path $env:GITHUB_ENV -Value "ARX_DIAG_T0=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.95.0
-          components: rustfmt, clippy
+          components: ${{ runner.os == 'Linux' && 'rustfmt, clippy' || (matrix.shard != 2 && 'clippy') || '' }}
       - name: Cache Windows Rust dependencies
         if: runner.os == 'Windows' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -51,6 +56,7 @@ jobs:
         with:
           tool: cargo-nextest@0.9.151
       - name: Pure Unix experiment guards (no provisioning)
+        if: runner.os != 'Windows' || matrix.shard == 1
         run: python -I -m unittest discover -s tools/unix-exec-validation -p 'test_*.py'
       - name: Compile fixed A4 helper without execution
         if: runner.os == 'Linux'
@@ -73,6 +79,7 @@ jobs:
           python3 -m unittest discover -s tools/ci -p 'test_observe_dns.py'
           python3 tools/ci/observe_dns.py
       - name: Check static acceptance observers with fake transports
+        if: runner.os != 'Windows' || matrix.shard == 1
         run: python -I -B -m unittest discover -s tools/acceptance -p 'test_static_witness.py'
       - name: Test the G3 observer receiver and mailbox relay
         if: runner.os == 'Linux'
@@ -82,15 +89,19 @@ jobs:
           python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test paused-trial ACL rollback on a scratch bundle
-        if: runner.os == 'Windows'
+        if: matrix.shard == 1
         shell: pwsh
         run: ./tools/acceptance/test-paused-trial-acl.ps1
       - name: Pin Windows cluster quarantine scope
+        if: runner.os != 'Windows' || matrix.shard == 1
         run: python -I -m unittest discover -s tools/ci -p 'test_windows_cluster_quarantine.py'
       - name: Pin hosted guest PowerShell quarantine scope
+        if: runner.os != 'Windows' || matrix.shard == 1
         run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'
-      - run: cargo fmt --all --check
+      - if: runner.os == 'Linux'
+        run: cargo fmt --all --check
       - name: Check included peer transport test formatting
+        if: runner.os == 'Linux'
         shell: pwsh
         run: |
           # Cargo fmt does not follow include! into these test fragments.
@@ -98,6 +109,7 @@ jobs:
           rustfmt --edition 2024 --check @fragments
           exit $LASTEXITCODE
       - name: Check included VM store test formatting
+        if: runner.os == 'Linux'
         shell: pwsh
         run: |
           # Cargo fmt does not follow include! into these test fragments.
@@ -131,8 +143,17 @@ jobs:
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsWindows) {
-            # Clippy checks the same targets and emits the SQLite build-script proof.
-            cargo clippy --workspace --all-targets --locked --message-format=json-render-diagnostics -- -D warnings > $messages
+            # One invocation emits both Cargo's proof and nextest's binary inventory.
+            $build = @(cargo nextest list --workspace --locked --list-type binaries-only --message-format json --cargo-message-format json)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($build.Count -lt 2) { throw 'Missing Windows nextest build messages or binary inventory' }
+            $inventory = $build[-1] | ConvertFrom-Json -AsHashtable
+            if (-not $inventory['rust-binaries'].Count -or
+                [IO.Path]::GetFullPath($inventory['rust-build-meta']['target-directory']) -ne [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)) {
+              throw 'Invalid Windows nextest binary inventory'
+            }
+            $build[-1] | Set-Content -LiteralPath (Join-Path $proofRoot 'nextest-binaries.json') -Encoding utf8
+            $build[0..($build.Count - 2)] | Set-Content -LiteralPath $messages -Encoding utf8
           } else {
             cargo check --workspace --all-targets --locked --message-format=json > $messages
           }
@@ -176,7 +197,7 @@ jobs:
           if ($IsWindows) {
             ./tools/ci/test-ntfs-test-temp.ps1
             ./tools/ci/test-windows-ntfs-vhdx.ps1
-            ./tools/ci/run-windows-nextest.ps1
+            ./tools/ci/run-windows-nextest.ps1 -Shard ${{ matrix.shard }}
           } else {
             cargo nextest run --workspace --locked
           }
@@ -213,8 +234,16 @@ jobs:
         if: always() && runner.os == 'Windows'
         shell: pwsh
         run: ./tools/ci/windows-ntfs-test-temp.ps1 -Cleanup
+      - name: Preflight loader environment and lint Windows Rust
+        if: matrix.shard == 1
+        shell: pwsh
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Windows authority compile-fail fence
-        if: runner.os == 'Windows'
+        if: matrix.shard == 2
         shell: pwsh
         run: |
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
@@ -298,13 +327,14 @@ jobs:
         shell: bash
         run: python3 -I -B tools/ci/m3-containers/run.py --mode live
       - name: Read-only service artifact checks
+        if: runner.os != 'Windows' || matrix.shard == 1
         run: python -I scripts/test-service-artifacts.py
       - name: Pure Windows probe guards (no provisioning)
-        if: runner.os == 'Windows'
+        if: matrix.shard == 2
         shell: pwsh
         run: ./tools/windows-identity-probe/Test-CiValidation.ps1
       - name: Windows three-node diagnostic sample
-        if: runner.os == 'Windows'
+        if: matrix.shard == 2
         shell: pwsh
         run: python -I -B -m unittest discover -s tools/ci -p 'test_windows_diag_sample.py' && python -I -B tools/ci/windows_diag_sample.py
   ui:

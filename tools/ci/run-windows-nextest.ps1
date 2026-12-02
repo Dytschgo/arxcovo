@@ -1,4 +1,5 @@
 param(
+    [Parameter(Mandatory)] [ValidateSet(1, 2)] [int]$Shard,
     [scriptblock]$GetNtfsTestTemp = { & (Join-Path $PSScriptRoot 'windows-ntfs-test-temp.ps1') }
 )
 
@@ -29,28 +30,45 @@ function Get-MatchingTests {
 # covers callers using real fixtures (including through shared fixture
 # constructors), plus the config custody module.
 $ntfsFilter = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows-ntfs-tests.filter') -Raw).Trim()
-$scratchArgs = @('-E', "not ($ntfsFilter)")
-$ntfsArgs = @('-E', $ntfsFilter)
 $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
 $binaries = Join-Path $proofRoot 'nextest-binaries.json'
 $metadata = Join-Path $proofRoot 'metadata.json'
-
-cargo nextest list --workspace --locked --list-type binaries-only --message-format json > $binaries
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $reuseArgs = @('--binaries-metadata', $binaries, '--cargo-metadata', $metadata)
 
+# List all four slices from this job's SQLite-verified build. Run with the
+# exact selectors that were checked, so the guard also covers the active shard.
 $all = Get-MatchingTests
-$scratch = Get-MatchingTests -FilterArgs $scratchArgs
-$ntfs = Get-MatchingTests -FilterArgs $ntfsArgs
-$union = [Collections.Generic.HashSet[string]]::new($scratch, [StringComparer]::Ordinal)
-$union.UnionWith($ntfs)
-if ($scratch.Count -eq 0 -or $ntfs.Count -eq 0 -or $scratch.Overlaps($ntfs) -or -not $all.SetEquals($union)) {
-    throw "Windows nextest partitions do not cover the runnable suite exactly once (unfiltered: $($all.Count), scratch: $($scratch.Count), NTFS: $($ntfs.Count))"
+$union = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$selectors = @{}
+$counts = @{}
+foreach ($index in 1, 2) {
+    $partition = @('--partition', "hash:$index/2")
+    $selectors[$index] = @{
+        scratch = @('-E', "not ($ntfsFilter)") + $partition
+        ntfs = @('-E', $ntfsFilter) + $partition
+    }
+    $counts[$index] = @{}
+    foreach ($volume in 'scratch', 'ntfs') {
+        $tests = Get-MatchingTests -FilterArgs $selectors[$index][$volume]
+        if ($tests.Count -eq 0 -or $union.Overlaps($tests)) {
+            throw "Windows nextest shard $index/2 $volume selection is empty or overlaps an earlier slice"
+        }
+        $union.UnionWith($tests)
+        $counts[$index][$volume] = $tests.Count
+    }
 }
-Write-Host "Windows nextest coverage: $($scratch.Count) scratch + $($ntfs.Count) NTFS = $($all.Count) runnable tests, no overlaps"
+if (-not $all.SetEquals($union)) {
+    throw "Windows nextest shards do not cover the runnable suite exactly once (unfiltered: $($all.Count), union: $($union.Count))"
+}
+Write-Host "Windows nextest shard coverage: 1/2 ($($counts[1].scratch) scratch, $($counts[1].ntfs) NTFS) + 2/2 ($($counts[2].scratch) scratch, $($counts[2].ntfs) NTFS) = $($all.Count) runnable tests, no overlaps"
+$scratchCount = $counts[$Shard].scratch
+$ntfsCount = $counts[$Shard].ntfs
+Write-Host "Windows nextest coverage: $scratchCount scratch + $ntfsCount NTFS = $($scratchCount + $ntfsCount) runnable tests, no overlaps"
 
 $ntfsTemp = & $GetNtfsTestTemp
-cargo nextest run @reuseArgs @scratchArgs
+$scratchArgs = $selectors[$Shard].scratch
+$ntfsArgs = $selectors[$Shard].ntfs
+cargo nextest run @reuseArgs @scratchArgs --no-tests fail
 $scratchExit = $LASTEXITCODE
 
 $savedTmp = $env:TMP
@@ -58,7 +76,7 @@ $savedTemp = $env:TEMP
 try {
     $env:TMP = $ntfsTemp
     $env:TEMP = $ntfsTemp
-    cargo nextest run @reuseArgs @ntfsArgs
+    cargo nextest run @reuseArgs @ntfsArgs --no-tests fail
     $ntfsExit = $LASTEXITCODE
 } finally {
     $env:TMP = $savedTmp
