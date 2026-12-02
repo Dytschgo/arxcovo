@@ -299,6 +299,11 @@ argument enabled the trace on the open `arxnet0` backend.
 - Expiry is checked wherever the group is observed: guest ingress, the
   release and the trace query. An expired group frees its held frames and
   the query reports it as unavailable, never as ready.
+- Trace loss is an error for the checkpoint. A full trace or a record that
+  cannot be decoded fails an armed group at once: every held frame is freed,
+  no further retry is held or allocated (a matching one is dropped), the
+  snapshot is invalid and a later release is refused without evaluating
+  anything.
 
 The backend fault stays latched after release, so guest traffic after a
 shutdown-only `cont` is refused at the gate and cannot change records the

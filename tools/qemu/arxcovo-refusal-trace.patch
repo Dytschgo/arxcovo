@@ -414,7 +414,7 @@ diff --git a/subprojects/slirp/src/arx-refusal-trace.c b/subprojects/slirp/src/a
 new file mode 100644
 --- /dev/null
 +++ b/subprojects/slirp/src/arx-refusal-trace.c
-@@ -0,0 +1,528 @@
+@@ -0,0 +1,539 @@
 +/* Fixture-only observation of guest-ingress refusals and the one-shot drift
 + * checkpoint (ADR 0087 amendment 2). Only the open-minimal fixture launch
 + * argument enables either; production plans never do. */
@@ -483,6 +483,18 @@ new file mode 100644
 +        discard_frame(hold);
 +    }
 +    trace->group = ARX_GROUP_FAILED;
++}
++
++/* Trace loss is an error for the checkpoint: an armed group fails, frees
++ * every held frame and accepts no further holds. Inside the release the
++ * frame being evaluated is still in use, so the release discards the group
++ * through its own failure path instead. */
++static void mark_lost(struct ArxTrace *trace)
++{
++    trace->lost = true;
++    if (trace->group == ARX_GROUP_ARMED && !trace->releasing) {
++        fail_group(trace);
++    }
 +}
 +
 +/* An armed group past its lifetime is discarded wherever it is observed. */
@@ -652,7 +664,7 @@ new file mode 100644
 +        return;
 +    }
 +    if (trace->count == ARX_TRACE_COUNT) {
-+        trace->lost = true;
++        mark_lost(trace);
 +        return;
 +    }
 +
@@ -673,7 +685,7 @@ new file mode 100644
 +        put_be(record + 84, hold ? hold->key.row : ARX_UNBOUND, 4);
 +        put_be(record + 88, hold ? hold->key.flow : ARX_UNBOUND, 4);
 +    } else {
-+        trace->lost = true;
++        mark_lost(trace);
 +    }
 +#ifdef _WIN32
 +    WSASetLastError(saved_wsa_error);
@@ -861,8 +873,7 @@ new file mode 100644
 +            return true;
 +        }
 +        if (len > ARX_HOLD_FRAME || !(hold->frame = g_try_malloc(len))) {
-+            trace->lost = true;
-+            fail_group(trace);
++            mark_lost(trace);
 +            return true;
 +        }
 +        memcpy(hold->frame, pkt, len);
@@ -1148,7 +1159,7 @@ diff --git a/subprojects/slirp/src/udp.c b/subprojects/slirp/src/udp.c
 diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/arx-egress-test.c
 --- a/subprojects/slirp/test/arx-egress-test.c
 +++ b/subprojects/slirp/test/arx-egress-test.c
-@@ -288,6 +288,459 @@ static void packet(Slirp *slirp, int protocol, uint32_t destination, uint16_t po
+@@ -288,6 +288,522 @@ static void packet(Slirp *slirp, int protocol, uint32_t destination, uint16_t po
      slirp_input(slirp, frame, 14 + 20 + len);
  }
  
@@ -1527,6 +1538,69 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
 +    cleanup(slirp);
 +}
 +
++/* A guest UDP fragment: ip_input refuses it and the trace cannot decode a
++ * fragment's flow identity, so recording it loses the trace. */
++static void fragment(Slirp *slirp)
++{
++    uint8_t frame[14 + 20 + 8 + 2] = { 0 };
++    uint8_t *ip = frame + 14;
++    uint32_t source = htonl(TEST_GUEST);
++    uint32_t dst = htonl(TEST_LAN_PEER);
++
++    put16(frame + 12, ETH_P_IP);
++    ip[0] = 0x45;
++    put16(ip + 2, sizeof(frame) - 14);
++    put16(ip + 6, 0x2000); /* More fragments. */
++    ip[8] = 64;
++    ip[9] = IPPROTO_UDP;
++    memcpy(ip + 12, &source, 4);
++    memcpy(ip + 16, &dst, 4);
++    put16(ip + 10, checksum(ip, 20));
++    slirp_input(slirp, frame, sizeof(frame));
++}
++
++/* Trace loss while armed is an error: the group fails, every held frame is
++ * freed, no further hold allocates or forwards, the snapshot is invalid and
++ * a later release is refused. Both a partially held and a fully held group,
++ * for a full trace and for a record that cannot be decoded. */
++static void test_drift_trace_loss(void)
++{
++    const uint8_t *records;
++    const uint8_t *schedule;
++    size_t length;
++
++    for (int full = 0; full < 2; full++) {
++        for (int decode_failure = 0; decode_failure < 2; decode_failure++) {
++            Slirp *slirp = drift_fixture(60000);
++
++            drift_retries(slirp, full);
++            g_assert_cmpuint(arx_trace_held_bytes(slirp), >, 0);
++            if (decode_failure) {
++                fragment(slirp);
++            } else {
++                for (size_t i = 0; i < 256; i++) {
++                    packet(slirp, IPPROTO_UDP, 0x7f000001, 40800);
++                }
++            }
++            g_assert_cmpuint(arx_trace_held_bytes(slirp), ==, 0);
++            g_assert_false(slirp_arx_trace_snapshot(slirp, &records, &length, &schedule));
++
++            /* The unfilled row, or a repeat of a held one, allocates nothing
++             * and reaches no host socket. */
++            drift_retries(slirp, true);
++            g_assert_cmpuint(arx_trace_held_bytes(slirp), ==, 0);
++            g_assert_cmpuint(host.connects, ==, 0);
++            g_assert_cmpuint(host.sends, ==, 0);
++
++            route_change(slirp);
++            g_assert_false(slirp_arx_drift_release(slirp, true));
++            g_assert_cmpuint(arx_trace_gate_evaluations(slirp), ==, 0);
++            g_assert_cmpuint(arx_trace_held_bytes(slirp), ==, 0);
++            cleanup(slirp);
++        }
++    }
++}
++
 +static void test_refusal_trace(void)
 +{
 +    const uint8_t *records;
@@ -1608,12 +1682,13 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
  static void test_pre_translation(void)
  {
      Slirp *slirp = fixture(true);
-@@ -887,6 +1340,8 @@ int main(int argc, char **argv)
+@@ -887,6 +1403,9 @@ int main(int argc, char **argv)
      g_test_add_func("/arx-egress/matcher", test_matcher);
      g_test_add_func("/arx-egress/policy-parser", test_parser);
      g_test_add_func("/arx-egress/pre-translation", test_pre_translation);
 +    g_test_add_func("/arx-egress/refusal-trace", test_refusal_trace);
 +    g_test_add_func("/arx-egress/drift-checkpoint", test_drift_checkpoint);
++    g_test_add_func("/arx-egress/drift-trace-loss", test_drift_trace_loss);
      g_test_add_func("/arx-egress/post-translation", test_post_translation);
      g_test_add_func("/arx-egress/public-and-stock", test_public_and_stock);
      g_test_add_func("/arx-egress/udp-lifetime", test_udp_lifetime);
