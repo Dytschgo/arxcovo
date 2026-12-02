@@ -1647,7 +1647,7 @@ impl<'a> Host for Windows<'a> {
     type Opens = Opens<'a>;
     type Slot = Slot;
     type Reader = PipeOutput;
-    type Writer = tokio::io::DuplexStream;
+    type Writer = PipeInput;
     type Channel = tokio::net::windows::named_pipe::NamedPipeClient;
 
     fn open_contract(

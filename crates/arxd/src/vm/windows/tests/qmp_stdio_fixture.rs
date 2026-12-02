@@ -246,13 +246,14 @@ async fn scenario(
             pipe: output,
             results: std::sync::Arc::clone(&results),
         },
-        cancel.clone(),
+        WorkerShutdown::from(&cancel),
         tokio::runtime::Handle::current(),
     )
     .unwrap();
     let workers = WorkerSet {
         cancel,
         workers: vec![worker],
+        release: WorkerRelease::Ordinary,
     };
     let mut reader = BufReader::new(reader);
     assert!(
@@ -312,7 +313,7 @@ async fn scenario(
     }
     let (mut stderr, stderr_worker) = start_output(
         File::from(error),
-        workers.cancel.clone(),
+        WorkerShutdown::from(&workers.cancel),
         tokio::runtime::Handle::current(),
     )
     .unwrap();

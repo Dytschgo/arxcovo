@@ -4,6 +4,9 @@ binary_id(=arxd) and (
     | test(=mcp::vm::selected_test::journey::selected_dispatch_refuses_a_static_vm_as_unqualified)
     | test(/^vm::windows::tests::(custody_rejects_hard_links|custody_walk_refuses|pinned_ancestors_cannot|custody_refuses_junction|an_existing_writable_leaf_pin|installer_release_reopen|installer_setup_refuses|a_junction_on_an_empty_pinned_parent)/)
     | test(/^vm::windows::offline_read::ntfs::tests::released_pair_/)
+    | test(=vm::windows::guarded_stdin::tests::dropping_live_guarded_owner_poisons_terminates_and_wakes_idle_workers)
+    | test(=vm::windows::guarded_stdin::tests::dropping_owner_after_checked_release_preserves_clean_disposition)
+    | test(=vm::windows::guarded_stdin::tests::dropping_quarantined_owner_poisons_without_waiting_for_watch_reader)
     | (
         test(/^vm::windows::qualification::capacity::tests::(a_leaf_|a_drive_letter_rebound|the_vhd_query|still_bound_confirms_drift_)/)
         | test(/^vm::windows::qualification::inventory::tests::(opening_qemu_|distribution_opens_|inventory_|patched_inventory_|held_payload_|limits_refuse_|binding_confirms_|bundle_check_)/)

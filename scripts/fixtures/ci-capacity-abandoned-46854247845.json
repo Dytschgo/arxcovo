@@ -1,0 +1,405 @@
+{
+  "run": {
+    "id": 46854247845,
+    "name": "CI",
+    "path": ".github/workflows/ci.yml",
+    "status": "completed",
+    "conclusion": "failure",
+    "run_attempt": 1,
+    "run_number": 2081,
+    "created_at": "2026-12-02T09:45:40Z",
+    "event": "push",
+    "head_branch": "main",
+    "head_sha": "dad3e655983b7e1529645bd9f3b3aa888ea006e4",
+    "head_repository": {
+      "full_name": "Dytschgo/arxcovo"
+    }
+  },
+  "workflowBlob": "70f154dcf51b28631d2fc958bc25725242c86c6e",
+  "jobResponse": {
+    "total_count": 9,
+    "jobs": [
+      {
+        "id": 143366538178,
+        "name": "ui (ubuntu-latest)",
+        "status": "completed",
+        "conclusion": "success",
+        "labels": ["ubuntu-latest"],
+        "runner_id": 1000044460,
+        "runner_name": "GitHub Actions 1000044460",
+        "steps": [
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" }
+        ]
+      },
+      {
+        "id": 143366538448,
+        "name": "rust (windows-latest)",
+        "status": "completed",
+        "conclusion": "success",
+        "labels": ["windows-latest"],
+        "runner_id": 1000044459,
+        "runner_name": "GitHub Actions 1000044459",
+        "steps": [
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" }
+        ]
+      },
+      {
+        "id": 143366538574,
+        "name": "ui (macos-latest)",
+        "status": "completed",
+        "conclusion": "cancelled",
+        "labels": ["macos-latest"],
+        "runner_id": 0,
+        "runner_name": "",
+        "steps": []
+      },
+      {
+        "id": 143366538649,
+        "name": "rust (macos-latest)",
+        "status": "completed",
+        "conclusion": "success",
+        "labels": ["macos-latest"],
+        "runner_id": 1000044462,
+        "runner_name": "GitHub Actions 1000044462",
+        "steps": [
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" }
+        ]
+      },
+      {
+        "id": 143366538691,
+        "name": "ui (windows-latest)",
+        "status": "completed",
+        "conclusion": "success",
+        "labels": ["windows-latest"],
+        "runner_id": 1000044463,
+        "runner_name": "GitHub Actions 1000044463",
+        "steps": [
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" }
+        ]
+      },
+      {
+        "id": 143366538826,
+        "name": "rust (ubuntu-latest)",
+        "status": "completed",
+        "conclusion": "success",
+        "labels": ["ubuntu-24.04"],
+        "runner_id": 1000044464,
+        "runner_name": "GitHub Actions 1000044464",
+        "steps": [
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "success" },
+          { "conclusion": "skipped" },
+          { "conclusion": "skipped" },
+          { "conclusion": "success" },
+          { "conclusion": "success" }
+        ]
+      },
+      {
+        "id": 143375298577,
+        "name": "verify (macos-latest)",
+        "status": "completed",
+        "conclusion": "failure",
+        "labels": ["ubuntu-latest"],
+        "runner_id": 1000044495,
+        "runner_name": "GitHub Actions 1000044495",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1
+          },
+          {
+            "name": "Require every Rust and UI worker to succeed",
+            "status": "completed",
+            "conclusion": "failure",
+            "number": 2
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3
+          }
+        ]
+      },
+      {
+        "id": 143375298799,
+        "name": "verify (ubuntu-latest)",
+        "status": "completed",
+        "conclusion": "failure",
+        "labels": ["ubuntu-latest"],
+        "runner_id": 1000044496,
+        "runner_name": "GitHub Actions 1000044496",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1
+          },
+          {
+            "name": "Require every Rust and UI worker to succeed",
+            "status": "completed",
+            "conclusion": "failure",
+            "number": 2
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3
+          }
+        ]
+      },
+      {
+        "id": 143375299070,
+        "name": "verify (windows-latest)",
+        "status": "completed",
+        "conclusion": "failure",
+        "labels": ["ubuntu-latest"],
+        "runner_id": 1000044497,
+        "runner_name": "GitHub Actions 1000044497",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1
+          },
+          {
+            "name": "Require every Rust and UI worker to succeed",
+            "status": "completed",
+            "conclusion": "failure",
+            "number": 2
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3
+          }
+        ]
+      }
+    ]
+  },
+  "annotations": {
+    "143366538574": [
+      {
+        "annotation_level": "failure",
+        "path": ".github",
+        "start_line": 1,
+        "title": "",
+        "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+      },
+      {
+        "annotation_level": "notice",
+        "path": ".github",
+        "start_line": 1,
+        "title": "",
+        "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+      }
+    ],
+    "143375298577": [
+      {
+        "annotation_level": "failure",
+        "path": ".github",
+        "start_line": 11,
+        "title": "",
+        "message": "Process completed with exit code 1."
+      },
+      {
+        "annotation_level": "failure",
+        "path": ".github",
+        "start_line": 10,
+        "title": "verify-needs",
+        "message": "dependency results: rust=success ui=abandoned"
+      }
+    ],
+    "143375298799": [
+      {
+        "annotation_level": "failure",
+        "path": ".github",
+        "start_line": 11,
+        "title": "",
+        "message": "Process completed with exit code 1."
+      },
+      {
+        "annotation_level": "failure",
+        "path": ".github",
+        "start_line": 10,
+        "title": "verify-needs",
+        "message": "dependency results: rust=success ui=abandoned"
+      }
+    ],
+    "143375299070": [
+      {
+        "annotation_level": "failure",
+        "path": ".github",
+        "start_line": 11,
+        "title": "",
+        "message": "Process completed with exit code 1."
+      },
+      {
+        "annotation_level": "failure",
+        "path": ".github",
+        "start_line": 10,
+        "title": "verify-needs",
+        "message": "dependency results: rust=success ui=abandoned"
+      }
+    ]
+  }
+}
