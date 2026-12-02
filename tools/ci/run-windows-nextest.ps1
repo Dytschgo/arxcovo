@@ -1,5 +1,5 @@
 param(
-    [scriptblock]$ReadFileSystem
+    [scriptblock]$GetNtfsTestTemp = { & (Join-Path $PSScriptRoot 'windows-ntfs-test-temp.ps1') }
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,11 +49,20 @@ if ($scratch.Count -eq 0 -or $ntfs.Count -eq 0 -or $scratch.Overlaps($ntfs) -or 
 }
 Write-Host "Windows nextest coverage: $($scratch.Count) scratch + $($ntfs.Count) NTFS = $($all.Count) runnable tests, no overlaps"
 
-$runNtfs = & (Join-Path $PSScriptRoot 'test-ntfs-scratch.ps1') -TestIdentities $ntfs @PSBoundParameters
+$ntfsTemp = & $GetNtfsTestTemp
 cargo nextest run @reuseArgs @scratchArgs
 $scratchExit = $LASTEXITCODE
-if (-not $runNtfs) { exit $scratchExit }
 
-cargo nextest run @reuseArgs @ntfsArgs
+$savedTmp = $env:TMP
+$savedTemp = $env:TEMP
+try {
+    $env:TMP = $ntfsTemp
+    $env:TEMP = $ntfsTemp
+    cargo nextest run @reuseArgs @ntfsArgs
+    $ntfsExit = $LASTEXITCODE
+} finally {
+    $env:TMP = $savedTmp
+    $env:TEMP = $savedTemp
+}
 if ($scratchExit -ne 0) { exit $scratchExit }
-exit $LASTEXITCODE
+exit $ntfsExit
