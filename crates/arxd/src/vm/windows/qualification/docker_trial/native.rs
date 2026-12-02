@@ -943,32 +943,20 @@ impl<'a> Host for PhaseHost<'a> {
             let qmp = active.qmp.take().ok_or(QMP)?;
             let guarded = active.guarded_stdin.take().ok_or(NETWORK)?;
             let enter_cutoff = trial_cutoff.restrict_deadline(dispatch_by);
-            let mut handoff = GuardedContHandoff::new(qmp, guarded);
-            env.runtime.block_on(monitor_running(
-                async {
-                    core.dispatch_cont_guarded(
-                        &mut handoff,
-                        cancel,
-                        &mut || {
-                            if let Some(port) = port {
-                                witness::listener(&core.child, port)?.check(port, peer.pid)?;
-                            }
-                            env.live(cutoff, true)
-                        },
-                        enter_cutoff,
-                    )
-                    .await
-                    .map_err(|error| match error {
-                        InstallerFailureReason::Native(reason) => reason,
-                        _ => QMP,
-                    })
+            let handoff = GuardedContHandoff::new(qmp, guarded);
+            let qmp = env.runtime.block_on(core.monitor_cont_guarded(
+                handoff,
+                cancel,
+                &mut || {
+                    if let Some(port) = port {
+                        witness::listener(&core.child, port)?.check(port, peer.pid)?;
+                    }
+                    env.live(cutoff, true)
                 },
                 || core.check_running(|| env.live(cutoff, true), active.installer.is_some()),
-                cancel,
-                dispatch_by,
-                |_| QMP,
+                enter_cutoff,
             ))?;
-            active.qmp = Some(handoff.finish());
+            active.qmp = Some(qmp);
         } else {
             let qmp = active.qmp.as_mut().ok_or(QMP)?;
             env.runtime.block_on(monitor_running(

@@ -473,11 +473,18 @@ impl GuardedStdin {
         Arc::clone(&self.poisoned)
     }
 
-    /// Checks every carried clock on `cutoff` using this channel's shared
-    /// `ClockSource`, sampling the monotonic clock last. Equality on either
-    /// clock means closed.
-    pub(crate) fn cutoff_open(&self, cutoff: TrialCutoff) -> bool {
-        cutoff.is_open(&*self.clocks)
+    /// Checks only the boot-uptime axis of `cutoff` when carried. Equality
+    /// means closed.
+    pub(crate) fn uptime_open(&self, cutoff: TrialCutoff) -> bool {
+        cutoff
+            .uptime_ms()
+            .is_none_or(|limit| self.clocks.uptime_ms() < limit)
+    }
+
+    /// Checks only the monotonic axis of `cutoff` against this channel's
+    /// shared `ClockSource`. Equality means closed.
+    pub(crate) fn monotonic_open(&self, cutoff: TrialCutoff) -> bool {
+        self.clocks.tokio_now() < cutoff.deadline()
     }
 
     /// Synchronously enqueues `EnterGuarded` into the bounded channel so tests

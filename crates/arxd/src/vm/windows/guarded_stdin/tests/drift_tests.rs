@@ -1,4 +1,6 @@
-use super::super::{GuardedContHandoff, dispatch_cont_and_enter_guarded};
+use super::super::{
+    GuardedContHandoff, dispatch_cont_and_enter_guarded, monitor_cont_and_enter_guarded,
+};
 use super::{
     BOUND, ExpireAxis, MockClocks, RecordingPipe, WakeSignal, finish_worker,
     park_before_guarded_write, spawn_cleanly_exited_fixture_child,
@@ -829,4 +831,154 @@ async fn dropped_checked_release_poisons_guarded_drift_channel_and_prevents_clea
     .await;
     assert_eq!(disposition, StopDisposition::DirtyRelease);
     assert!(held.is_some());
+}
+
+/// Blocker regression (equivalent to Sol's repro): cancellation fires DURING
+/// the final post-ack uptime sample in `Qmp::enter_guarded_mode` (after
+/// `bounded` has already returned `Ok(())`). QMP must refuse commit, poison
+/// `GuardedStdin`, and leave the stream consumed even before `handoff` drops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_during_final_entry_uptime_sample_poisons_aborted_handoff() {
+    struct CancelOnFinalSample {
+        tokio_now: Instant,
+        calls: AtomicUsize,
+        cancel: Shutdown,
+    }
+    impl ClockSource for CancelOnFinalSample {
+        fn tokio_now(&self) -> Instant {
+            self.tokio_now
+        }
+
+        fn uptime_ms(&self) -> u64 {
+            if self.calls.fetch_add(1, Ordering::AcqRel) == 2 {
+                self.cancel.cancel();
+            }
+            1_000
+        }
+    }
+
+    let now = Instant::now();
+    let cutoff = TrialCutoff::capture(now + Duration::from_secs(10), 10_000);
+    let cancel = Shutdown::default();
+    let clocks = Arc::new(CancelOnFinalSample {
+        tokio_now: now,
+        calls: AtomicUsize::new(0),
+        cancel: cancel.clone(),
+    });
+    let (child_io, parent_io) = fixture_stdio();
+    let gate = Arc::new(DispatchGate::default());
+    let (stdin, queue) = GuardedStdinQueue::pair(Arc::clone(&clocks) as Arc<dyn ClockSource>);
+    let shared_poisoned = Arc::clone(&queue.poisoned);
+    let mut workers = WorkerSet::default();
+    let (read, write) =
+        attach_stdio_with_guarded(parent_io, Arc::clone(&gate), Some(queue), &mut workers).unwrap();
+
+    let (cont_replied_tx, _cont_replied_rx) = mpsc::channel();
+    let peer = spawn_cont_peer(child_io, false, cont_replied_tx);
+    let qmp = Qmp::handshake(read, write, &cancel).await.unwrap();
+    let mut handoff = GuardedContHandoff::new(qmp, stdin);
+
+    let result = monitor_running(
+        async {
+            dispatch_cont_and_enter_guarded(
+                &gate,
+                &mut handoff,
+                &cancel,
+                &mut || Ok(std::time::Instant::now()),
+                cutoff,
+            )
+            .await
+            .map_err(|error| match error {
+                InstallerFailureReason::Native(reason) => reason,
+                _ => NativeRefusal::QmpUnverified,
+            })
+        },
+        || Ok(()),
+        &cancel,
+        cutoff.deadline(),
+        |_| NativeRefusal::QmpUnverified,
+    )
+    .await;
+
+    assert_eq!(result, Err(NativeRefusal::QmpUnverified));
+    assert_eq!(clocks.calls.load(Ordering::Acquire), 3);
+    assert!(
+        shared_poisoned.load(Ordering::Acquire),
+        "aborted handoff left poison clear (stream closed before owner drop: {})",
+        handoff.is_stream_closed()
+    );
+    assert!(handoff.is_stream_closed());
+    drop(handoff);
+
+    workers.stop();
+    workers.join_all(Instant::now() + BOUND).await.unwrap();
+    tokio::task::spawn_blocking(move || peer.join().expect("peer thread"))
+        .await
+        .unwrap();
+}
+
+/// Blocker regression: `Qmp::enter_guarded_mode` succeeds cleanly, then the
+/// outer `monitor_running` refuses at its terminal check (either terminal
+/// `observe()` error or terminal `check()` cancellation). Because
+/// `GuardedContHandoff` stays armed until `finish()` AFTER `monitor_running`
+/// returns `Ok`, dropping the refused handoff poisons `GuardedStdin` before
+/// closing the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monitor_terminal_refusal_after_successful_entry_poisons_and_closes_stream() {
+    for terminal_cancel in [false, true] {
+        let now = Instant::now();
+        let cutoff = TrialCutoff::capture(now + Duration::from_secs(10), 10_000);
+        let clocks = MockClocks::new(now, 1_000);
+        let (child_io, parent_io) = fixture_stdio();
+        let gate = Arc::new(DispatchGate::default());
+        let (stdin, queue) = GuardedStdinQueue::pair(Arc::clone(&clocks) as Arc<dyn ClockSource>);
+        let shared_poisoned = Arc::clone(&queue.poisoned);
+        let mut workers = WorkerSet::default();
+        let (read, write) =
+            attach_stdio_with_guarded(parent_io, Arc::clone(&gate), Some(queue), &mut workers)
+                .unwrap();
+
+        let (cont_replied_tx, _cont_replied_rx) = mpsc::channel();
+        let peer = spawn_cont_peer(child_io, false, cont_replied_tx);
+        let cancel = Shutdown::default();
+        let qmp = Qmp::handshake(read, write, &cancel).await.unwrap();
+        let handoff = GuardedContHandoff::new(qmp, stdin);
+
+        let observe_calls = AtomicUsize::new(0);
+        let obs_cancel = cancel.clone();
+        let result = monitor_cont_and_enter_guarded(
+            &gate,
+            handoff,
+            &cancel,
+            &mut || Ok(std::time::Instant::now()),
+            || {
+                // Call 0 is the pre-work check; call 1 is `monitor_running`'s
+                // terminal sample after guarded entry already succeeded.
+                if observe_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    Ok(())
+                } else if terminal_cancel {
+                    obs_cancel.cancel();
+                    Ok(())
+                } else {
+                    Err(NativeRefusal::JobUnverified)
+                }
+            },
+            cutoff,
+        )
+        .await;
+
+        let expected = if terminal_cancel {
+            NativeRefusal::QmpUnverified
+        } else {
+            NativeRefusal::JobUnverified
+        };
+        assert_eq!(result.err(), Some(expected));
+        assert!(shared_poisoned.load(Ordering::Acquire));
+
+        workers.stop();
+        workers.join_all(Instant::now() + BOUND).await.unwrap();
+        tokio::task::spawn_blocking(move || peer.join().expect("peer thread"))
+            .await
+            .unwrap();
+    }
 }

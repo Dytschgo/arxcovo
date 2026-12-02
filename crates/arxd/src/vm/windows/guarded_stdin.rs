@@ -568,16 +568,19 @@ pub(super) fn run_guarded_stdin_worker<P: io::Write>(
 
 /// Drop-safe owner for startup `cont` settlement and guarded-stdin entry.
 ///
-/// Constructed BEFORE entering `monitor_running` or awaiting `cont`, so any
-/// refusal, cancellation, timeout, or dropped future — before polling, after
-/// the `cont` reply while awaiting `DispatchGate::settle`, or during
-/// `Qmp::enter_guarded_mode` — immediately poisons `GuardedStdin` and consumes
-/// `Qmp`'s stream.
+/// Constructed BEFORE entering `monitor_running` or awaiting `cont`, and stays
+/// ARMED until `finish()` is called AFTER `monitor_running` has accepted the
+/// launch past its terminal `observe()` and `check()`. Any refusal,
+/// cancellation, timeout, or dropped future — before polling, after the `cont`
+/// reply while awaiting `DispatchGate::settle`, during `enter_guarded_mode`, or
+/// at the outer monitor's terminal check — immediately poisons `GuardedStdin`
+/// before closing `Qmp`'s stream.
 pub(super) struct GuardedContHandoff<R, W> {
     qmp: Option<Qmp<R, W>>,
     guarded: Option<GuardedStdin>,
     poisoned: Arc<AtomicBool>,
-    completed: bool,
+    entered: bool,
+    accepted: bool,
 }
 
 impl<R, W> GuardedContHandoff<R, W> {
@@ -587,15 +590,19 @@ impl<R, W> GuardedContHandoff<R, W> {
             qmp: Some(qmp),
             guarded: Some(guarded),
             poisoned,
-            completed: false,
+            entered: false,
+            accepted: false,
         }
     }
 
+    /// Disarms the handoff guard ONLY after the outer monitor has accepted the
+    /// launch past its terminal checks.
     pub(super) fn finish(mut self) -> Qmp<R, W> {
         debug_assert!(
-            self.completed,
+            self.entered,
             "handoff finished before guarded mode was entered"
         );
+        self.accepted = true;
         self.qmp.take().expect("qmp retained until finish")
     }
 
@@ -607,7 +614,7 @@ impl<R, W> GuardedContHandoff<R, W> {
 
 impl<R, W> Drop for GuardedContHandoff<R, W> {
     fn drop(&mut self) {
-        if !self.completed {
+        if !self.accepted {
             if let Some(guarded) = self.guarded.take() {
                 guarded.poison();
             }
@@ -625,7 +632,9 @@ impl<R, W> Drop for GuardedContHandoff<R, W> {
 ///
 /// Any cancellation, timeout, error, or dropped future from before `cont`
 /// settlement through guarded entry immediately poisons `GuardedStdin` and
-/// consumes `Qmp`'s stream.
+/// consumes `Qmp`'s stream. Leaves `handoff` ARMED (`accepted == false`) so
+/// any subsequent refusal by the outer monitor's terminal checks still poisons
+/// `GuardedStdin` before closing the stream.
 pub(super) async fn dispatch_cont_and_enter_guarded<R, W>(
     gate: &Arc<DispatchGate>,
     handoff: &mut GuardedContHandoff<R, W>,
@@ -709,9 +718,48 @@ where
     qmp.enter_guarded_mode(guarded, cancel, cutoff)
         .await
         .map_err(InstallerFailureReason::from)?;
-    guard.handoff.completed = true;
+    // Mark guarded entry complete while keeping `handoff.accepted == false`
+    // until the outer monitor accepts the launch and calls `handoff.finish()`.
+    guard.handoff.entered = true;
     guard.completed = true;
     Ok(())
+}
+
+/// Runs `dispatch_cont_and_enter_guarded` inside `monitor_running`, keeping
+/// `handoff` owned and armed across `monitor_running`'s terminal `observe()`
+/// and `check()`. Any refusal before, during, or at the monitor's terminal
+/// check drops the armed `GuardedContHandoff`, latching poison before closing
+/// the stream.
+pub(super) async fn monitor_cont_and_enter_guarded<R, W>(
+    gate: &Arc<DispatchGate>,
+    handoff: GuardedContHandoff<R, W>,
+    cancel: &Shutdown,
+    revalidate: &mut impl FnMut() -> Result<std::time::Instant, NativeRefusal>,
+    observe: impl FnMut() -> Result<(), NativeRefusal>,
+    cutoff: TrialCutoff,
+) -> Result<Qmp<R, W>, NativeRefusal>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let handoff = super::monitor_running(
+        async move {
+            let mut handoff = handoff;
+            dispatch_cont_and_enter_guarded(gate, &mut handoff, cancel, revalidate, cutoff)
+                .await
+                .map_err(|error| match error {
+                    InstallerFailureReason::Native(reason) => reason,
+                    _ => NativeRefusal::QmpUnverified,
+                })?;
+            Ok(handoff)
+        },
+        observe,
+        cancel,
+        cutoff.deadline(),
+        |_| NativeRefusal::QmpUnverified,
+    )
+    .await?;
+    Ok(handoff.finish())
 }
 
 #[cfg(test)]

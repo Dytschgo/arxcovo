@@ -3893,14 +3893,15 @@ impl CheckedLaunchCore<'_> {
         .map_err(InstallerFailureReason::Native)
     }
 
-    async fn dispatch_cont_guarded(
+    async fn monitor_cont_guarded(
         &self,
-        handoff: &mut guarded_stdin::GuardedContHandoff<PipeOutput, PipeInput>,
+        handoff: guarded_stdin::GuardedContHandoff<PipeOutput, PipeInput>,
         cancel: &Shutdown,
         revalidate: &mut impl FnMut() -> Result<std::time::Instant, NativeRefusal>,
+        observe: impl FnMut() -> Result<(), NativeRefusal>,
         cutoff: super::qmp::guarded_stdin::TrialCutoff,
-    ) -> Result<(), InstallerFailureReason> {
-        guarded_stdin::dispatch_cont_and_enter_guarded(
+    ) -> Result<PipeQmp, NativeRefusal> {
+        guarded_stdin::monitor_cont_and_enter_guarded(
             &self.gate,
             handoff,
             cancel,
@@ -3909,6 +3910,7 @@ impl CheckedLaunchCore<'_> {
                     .recheck_all(&self.pins, Some(&self.workspace))
                     .and_then(|()| revalidate())
             },
+            observe,
             cutoff,
         )
         .await

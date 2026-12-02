@@ -1137,3 +1137,67 @@ async fn cancelled_drift_commands_consume_the_channel() {
     drop(qmp);
     worker.await.unwrap();
 }
+
+#[tokio::test]
+async fn enter_guarded_mode_poisons_and_consumes_when_cancelled_during_final_uptime_sample() {
+    struct CancelOnThirdUptime {
+        tokio_now: Instant,
+        calls: AtomicUsize,
+        cancel: Shutdown,
+    }
+    impl ClockSource for CancelOnThirdUptime {
+        fn tokio_now(&self) -> Instant {
+            self.tokio_now
+        }
+
+        fn uptime_ms(&self) -> u64 {
+            // 1: pre-enqueue check, 2: post-ack check inside `bounded`,
+            // 3: final commit check after `bounded` returned `Ok(())`.
+            if self.calls.fetch_add(1, Ordering::AcqRel) == 2 {
+                self.cancel.cancel();
+            }
+            1_000
+        }
+    }
+
+    let cancel = Shutdown::default();
+    let now = Instant::now();
+    let trial = TrialCutoff::capture(now + Duration::from_secs(30), 5_000);
+    let clocks = Arc::new(CancelOnThirdUptime {
+        tokio_now: now,
+        calls: AtomicUsize::new(0),
+        cancel: cancel.clone(),
+    });
+    let (stdin, queue) = GuardedStdinQueue::pair(Arc::clone(&clocks) as Arc<dyn ClockSource>);
+    let poisoned = Arc::clone(&queue.poisoned);
+    let worker = spawn_buf_guarded_worker(
+        queue,
+        Shutdown::default(),
+        SharedBufPipe {
+            written: Arc::new(Mutex::new(Vec::new())),
+            max_write: None,
+            after_write: None,
+        },
+    );
+    let mut qmp = Qmp {
+        stream: Some(Stream {
+            reader: tokio::io::BufReader::new(b"".as_slice()),
+            writer: Vec::new(),
+            next_id: 1,
+            pending: Vec::new(),
+        }),
+        started: true,
+        installer: None,
+        guarded: None,
+    };
+    assert_eq!(
+        qmp.enter_guarded_mode(stdin, &cancel, trial).await,
+        Err(ChannelError::Cancelled)
+    );
+    assert!(poisoned.load(Ordering::Acquire));
+    assert!(qmp.stream.is_none());
+    assert!(qmp.guarded.is_none());
+    assert_eq!(clocks.calls.load(Ordering::Acquire), 3);
+    drop(qmp);
+    worker.await.unwrap();
+}
