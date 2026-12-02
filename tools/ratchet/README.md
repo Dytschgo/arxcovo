@@ -33,14 +33,16 @@ red time.
 - **Windows CI tests skipped.** `windows_ci_tests_skipped` is the highest
   intentional skip count observed on ReFS in the five latest completed main
   pushes at the cutoff. Use each push's latest completed attempt and the
-  Windows Rust job it ran or reused. NTFS jobs report zero but cannot establish
-  a scoreboard zero. At least one ReFS job must run both partitions to establish
-  zero, and any older positive observations must age out of the window.
+  Windows Rust job it ran or reused. A window with only NTFS jobs is
+  unmeasured because it cannot confirm that ReFS runs the NTFS partition.
+  Zero requires a readable ReFS job that starts both partitions and no
+  positive ReFS counts left in the window.
   The collector reads at most 4 MiB per job log and considers only production
-  output after the runner self-test. It validates the exact coverage line and
-  the [#533 warning](https://github.com/Dytschgo/arxcovo/issues/533) against the
-  NTFS partition size. Without a warning, both nextest starts must match the
-  inventory. Old logs without a production report supply no observation.
+  output after the runner self-test. It accepts the legacy scratch filesystem
+  line and the restored runner's line with a volume GUID. It validates the
+  exact coverage line and the [#533 warning](https://github.com/Dytschgo/arxcovo/issues/533)
+  against the NTFS partition size. Without a warning, both nextest starts
+  must match the inventory. Old logs without a production report supply no observation.
   Missing ReFS evidence or a failed log read or parse leaves the row unmeasured.
 - **Main red time.** Sum minutes in the seven days ending at the cutoff.
   Use the highest-numbered completed main push workflow run observed at each
@@ -268,10 +270,11 @@ the base checkout with that CI run's ID and attempt:
 python -B tools/ratchet/ratchet.py check-windows-skips --run-id RUN_ID --attempt ATTEMPT
 ```
 
-Lower the cap to zero in the [#533 fix](https://github.com/Dytschgo/arxcovo/issues/533)
-once a hosted ReFS job runs both partitions. Preserve the production inventory,
-filesystem and nextest start lines, or update the parser and fixtures with
-equivalent evidence.
+Lower the cap to zero in a reviewed baseline update after the
+[#533 fix](https://github.com/Dytschgo/arxcovo/issues/533) has landed and the
+main scoreboard confirms zero. Preserve the production inventory, filesystem
+and nextest start lines, or update the parser and fixtures with equivalent
+evidence.
 
 The known-issue guard compares the ROADMAP in the exact base and head
 checkouts. Keep one bold title per top-level entry. Identity is the

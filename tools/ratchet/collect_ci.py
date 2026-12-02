@@ -16,12 +16,19 @@ SAMPLE_SIZE = 20
 WINDOWS_SKIP_METRIC = "windows_ci_tests_skipped"
 WINDOWS_SKIP_SAMPLE_SIZE = 5
 MAX_JOB_LOG_BYTES = 4 * 1024 * 1024
-WINDOWS_SELF_TEST_END = "Windows nextest partition and NTFS scratch helper regressions passed"
+WINDOWS_SELF_TEST_END = {
+    "Windows nextest partition and NTFS scratch helper regressions passed",
+    "Windows nextest partition regressions passed",
+}
 LOG_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
 ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
 COUNT = r"([1-9][0-9]{0,8})"
 WINDOWS_COVERAGE = re.compile(
     rf"Windows nextest coverage: {COUNT} scratch \+ {COUNT} NTFS = {COUNT} runnable tests, no overlaps"
+)
+VOLUME_GUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+WINDOWS_FILESYSTEM = re.compile(
+    rf"Windows runner scratch filesystem: (ReFS|NTFS)(?: \(volume {VOLUME_GUID}\))?"
 )
 WINDOWS_SKIP = re.compile(
     rf"(?:##\[warning\]|::warning::)Intentionally skipping {COUNT} NTFS-dependent Windows tests "
@@ -69,7 +76,7 @@ def windows_skip_report(log):
     for line in log.splitlines():
         line = ANSI_COLOR.sub("", LOG_TIMESTAMP.sub("", line)).strip()
         if not real:
-            real = line == WINDOWS_SELF_TEST_END
+            real = line in WINDOWS_SELF_TEST_END
             continue
         if line.startswith("##[group]Run "):
             break
@@ -81,9 +88,14 @@ def windows_skip_report(log):
             if sum(coverage[:2]) != coverage[2]:
                 raise ValueError("Invalid Windows nextest coverage total")
         elif line.startswith("Windows runner scratch filesystem:"):
-            if coverage is None or filesystem is not None:
-                raise ValueError("Unexpected Windows scratch filesystem report")
-            filesystem = line.removeprefix("Windows runner scratch filesystem: ")
+            # The VHDX helper self-test can print probe output after the
+            # partition self-test and before the real coverage line.
+            if coverage is None:
+                continue
+            match = WINDOWS_FILESYSTEM.fullmatch(line)
+            if filesystem is not None or not match:
+                raise ValueError("Invalid Windows scratch filesystem report")
+            filesystem = match[1]
         elif line.startswith(("##[warning]Intentionally skipping", "::warning::Intentionally skipping")):
             match = WINDOWS_SKIP.fullmatch(line)
             if filesystem != "ReFS" or skipped is not None or starts or not match:
@@ -95,8 +107,8 @@ def windows_skip_report(log):
             starts.append(int(match[1]))
     if coverage is None:
         return None
-    if filesystem not in {"ReFS", "NTFS"}:
-        raise ValueError("Missing or unsupported production Windows scratch filesystem")
+    if filesystem is None:
+        raise ValueError("Missing production Windows scratch filesystem")
     scratch, ntfs, _ = coverage
     if skipped is not None:
         if skipped != ntfs or starts not in ([], [scratch]):
@@ -203,11 +215,14 @@ def windows_skip_observation(run_id, attempt):
         raise ValueError("Invalid CI run ID or attempt")
     jobs = gh_json(
         f"runs/{run_id}/jobs?filter=all&per_page=100",
-        '{total_count,listed:(.jobs|length),windows:[.jobs[] | select(.name == "rust (windows-latest)") '
+        '{total_count,listed:(.jobs|length),attempts:([.jobs[].run_attempt]|unique),'
+        'windows:[.jobs[] | select(.name == "rust (windows-latest)") '
         '| {id,status,run_attempt,runner_id,started_at,steps:[.steps[]|{started_at}]}]}',
     )
     if jobs["total_count"] != jobs["listed"]:
         raise ValueError("Incomplete Windows Rust job history")
+    if attempt not in jobs["attempts"]:
+        raise ValueError("Requested CI attempt does not exist in the job history")
     # A failed-jobs-only rerun can reuse the Windows job from a prior attempt.
     eligible = [job for job in jobs["windows"] if 0 < job["run_attempt"] <= attempt]
     latest = max((job["run_attempt"] for job in eligible), default=0)

@@ -29,6 +29,18 @@ NTFS_START = "2026-12-02T02:23:49.1328290Z     Starting 232 tests across 1 binar
 NEXT_STEP = "2026-12-02T02:28:49.1328290Z ##[group]Run python -I -B scripts/check-bound-sqlite.py\n"
 REFS_LOG = SELF_TEST + COVERAGE + REFS + WARNING + SCRATCH_START
 NTFS_LOG = SELF_TEST + COVERAGE + NTFS + SCRATCH_START + NTFS_START
+VHDX_SELF_TEST = """2026-12-02T03:01:49.9614221Z Windows nextest coverage: 1 scratch + 2 NTFS = 3 runnable tests, no overlaps
+2026-12-02T03:01:50.0512256Z Windows nextest partition regressions passed
+2026-12-02T03:01:50.9128484Z Windows runner scratch filesystem: exFAT (volume 60183151-967b-42a3-b34c-ad8c38d1d8ef)
+2026-12-02T03:01:50.9128484Z Windows runner scratch filesystem: ReFS (volume 60183151-967b-42a3-b34c-ad8c38d1d8ef)
+2026-12-02T03:01:51.1328290Z Windows NTFS VHDX setup, probe and cleanup regressions passed
+"""
+VHDX_REFS = "Windows runner scratch filesystem: ReFS (volume 205c101e-5d1e-43bb-9056-8b2667e5ffc1)\n"
+VHDX_SETUP = """Windows NTFS VHDX probe: E:\\ filesystem NTFS (volume cbc66956-fa46-447f-a509-0cbb535fc19d)
+Windows NTFS VHDX setup elapsed: 1942 ms
+"""
+VHDX_REFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS + VHDX_SETUP + SCRATCH_START + NTFS_START
+VHDX_NTFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS.replace("ReFS", "NTFS") + SCRATCH_START + NTFS_START
 
 
 class WindowsSkipTests(unittest.TestCase):
@@ -40,10 +52,12 @@ class WindowsSkipTests(unittest.TestCase):
 
     def test_both_partitions_prove_zero_even_on_refs(self):
         self.assertEqual(windows_skip_report(NTFS_LOG), (0, "NTFS"))
-        self.assertEqual(windows_skip_report(NTFS_LOG.replace(NTFS, REFS)), (0, "ReFS"))
+        self.assertEqual(windows_skip_report(VHDX_NTFS_LOG), (0, "NTFS"))
+        self.assertEqual(windows_skip_report(VHDX_REFS_LOG), (0, "ReFS"))
 
     def test_self_test_only_is_not_an_observation(self):
         self.assertIsNone(windows_skip_report(SELF_TEST))
+        self.assertIsNone(windows_skip_report(VHDX_SELF_TEST))
         self.assertIsNone(windows_skip_report(SELF_TEST + NEXT_STEP + COVERAGE + REFS + WARNING))
         self.assertIsNone(windows_skip_report(COVERAGE + REFS + WARNING))
 
@@ -60,6 +74,8 @@ class WindowsSkipTests(unittest.TestCase):
             REFS_LOG.replace(WARNING, ""),
             NTFS_LOG.replace(NTFS_START, NEXT_STEP + NTFS_START),
             REFS_LOG + NTFS_START,
+            VHDX_REFS_LOG.replace(NTFS_START, ""),
+            VHDX_REFS_LOG.replace("205c101e-5d1e-43bb-9056-8b2667e5ffc1", "bad-guid"),
         ):
             with self.subTest(log=log), self.assertRaises(ValueError):
                 windows_skip_report(log)
@@ -67,23 +83,23 @@ class WindowsSkipTests(unittest.TestCase):
     def test_five_runs_keep_refs_maximum_across_newer_ntfs_runs(self):
         runs = [{"id": n, "run_number": n, "run_attempt": 1} for n in range(1, 8)]
         runs.append({"id": 7, "run_number": 7, "run_attempt": 2})
-        reports = {1: (999, "ReFS"), 3: (225, "ReFS"), 4: (232, "ReFS")}
+        logs = {1: REFS_LOG, 3: REFS_LOG, 4: REFS_LOG, 5: VHDX_REFS_LOG}
 
         def observe(run_id, attempt):
             self.assertEqual(attempt, 2 if run_id == 7 else 1)
-            skipped, fs = reports.get(run_id, (0, "NTFS"))
+            skipped, fs = windows_skip_report(logs.get(run_id, VHDX_NTFS_LOG))
             return {"skipped": skipped, "filesystem": fs}
 
         with patch("collect_ci.windows_skip_observation", side_effect=observe):
             value, details = collect_windows_skips(runs)
             self.assertEqual(value, 232)
             self.assertEqual([sample["run_id"] for sample in details["samples"]], [7, 6, 5, 4, 3])
-            reports.clear()
+            runs.extend({"id": n, "run_number": n, "run_attempt": 1} for n in (8, 9))
+            self.assertEqual(collect_windows_skips(runs)[0], 0)
+            runs.append({"id": 10, "run_number": 10, "run_attempt": 1})
             value, details = collect_windows_skips(runs)
             self.assertIsNone(value)
             self.assertIn("No production Windows nextest report from a ReFS runner", details["reason"])
-            reports[5] = (0, "ReFS")
-            self.assertEqual(collect_windows_skips(runs)[0], 0)
 
     def test_malformed_sample_cannot_be_used_to_confirm_zero(self):
         rows = [{"id": n, "run_number": n, "run_attempt": 1} for n in (1, 2)]
@@ -101,7 +117,10 @@ class WindowsSkipTests(unittest.TestCase):
     def test_attempt_uses_only_the_completed_windows_job_available_at_that_attempt(self):
         job = {"id": 81, "status": "completed", "run_attempt": 1, "runner_id": 7,
                "started_at": "2026-12-02T02:00:00Z", "steps": []}
-        payload = {"listed": 3, "total_count": 3, "windows": [job, job | {"id": 83, "run_attempt": 3}]}
+        payload = {
+            "listed": 3, "total_count": 3, "attempts": [1, 2, 3],
+            "windows": [job, job | {"id": 83, "run_attempt": 3}],
+        }
         with patch("collect_ci.gh_json", return_value=payload) as api, \
              patch("collect_ci.gh_job_log", return_value=REFS_LOG) as log:
             self.assertEqual(windows_skip_observation(42, 2), {
@@ -109,6 +128,15 @@ class WindowsSkipTests(unittest.TestCase):
             })
             self.assertEqual(api.call_args.args[0], "runs/42/jobs?filter=all&per_page=100")
             log.assert_called_once_with(81)
+
+    def test_nonexistent_attempt_cannot_reuse_an_earlier_windows_job(self):
+        job = {"id": 81, "status": "completed", "run_attempt": 1, "runner_id": 7,
+               "started_at": "2026-12-02T02:00:00Z", "steps": []}
+        payload = {"listed": 1, "total_count": 1, "attempts": [1], "windows": [job]}
+        with patch("collect_ci.gh_json", return_value=payload), patch("collect_ci.gh_job_log") as log:
+            with self.assertRaisesRegex(ValueError, "Requested CI attempt does not exist"):
+                windows_skip_observation(42, 999)
+            log.assert_not_called()
 
     def test_logs_are_bounded_at_the_actions_api(self):
         process = MagicMock()
