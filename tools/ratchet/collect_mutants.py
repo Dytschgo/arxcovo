@@ -71,6 +71,29 @@ SCOPES = {
                   "role binding and writability, and size-and-SHA-256 pins",
         "shards": 6,
     },
+    "windows-security": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/security.rs"],
+        # `private` and the DPAPI helpers are `pub(crate)` or reached only by
+        # the crate's own unit tests, so the library tests of this module judge.
+        "tests": [],
+        "lib_tests": "security::tests::",
+        # The two `cfg(unix)` items (the Unix `private` and `private_metadata`)
+        # build unchanged on the x86_64 Windows sweep. Same pin discipline as
+        # public-egress: per-item bytes plus the whole file.
+        "file_sha256": "87769fad18202ee56969ee4fd239fbdec44cc9b57cb94268705ff0f6cb91d021",
+        "inactive_items": [
+            {"lines": [4, 7], "excludes": [6],
+             "sha256": "0d0e0a770281f009ac7a339c9915dc1b55208e7186b4a86c93f0894936961a4b"},
+            {"lines": [9, 18], "excludes": [11, 14],
+             "sha256": "ee387e4e8936fbca53bee37f46d3dd07f697a8aa9088a22e5d5a204a81fc53a3"},
+        ],
+        "covers": "Private-file and DPAPI fence: the Windows owner-only DACL check "
+                  "(current user, SYSTEM and Administrators only, deny ACEs inert, "
+                  "other ACE types refused) and DPAPI user-scope blob form and "
+                  "bounded current-user unprotect",
+        "shards": 6,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
@@ -182,6 +205,23 @@ def file_digest(source):
     return hashlib.sha256(source).hexdigest()
 
 
+def code_of(row):
+    """A row without its whole-line plain `//` comment when that comment is inert.
+
+    A comment line that holds no brace, quote or other comment delimiter can
+    neither hide syntax from rustc nor move the brace count, so it may sit
+    between a gate and an excluded line (e.g. a `// SAFETY:` note). Doc
+    comments, comments after code and any other comment stay in the row, so
+    the delimiter check below still refuses them.
+    """
+    stripped = row.strip()
+    comment = stripped[2:]
+    if (stripped.startswith("//") and comment[:1] not in ("/", "!")
+            and not any(mark in comment for mark in ("{", "}", '"', "'", "/*", "*/", "//"))):
+        return ""
+    return row
+
+
 def check_item(source, item):
     """One pinned item: its bytes are the reviewed bytes and its shape gates its excluded lines.
 
@@ -189,7 +229,7 @@ def check_item(source, item):
     item starts with one reviewed inactive gate, its braces open on the next
     line and close only on its last line, every excluded line lies strictly
     inside, and no quote or comment delimiter sits between the gate and an
-    excluded line. Bytes outside the item are not part of this check. The
+    excluded line, apart from inert whole-line `//` comments (`code_of`). Bytes outside the item are not part of this check. The
     whole-file pin in `check_inactive` covers them.
     """
     first, last = item["lines"]
@@ -211,7 +251,7 @@ def check_item(source, item):
     for line in item["excludes"]:
         if not first + 1 < line < last:
             raise ValueError(f"Line {line} is not inside the gated item at lines {first}-{last}")
-        between = "".join(text[1:line - first])
+        between = "".join(code_of(row) for row in text[1:line - first])
         if any(mark in between for mark in ('"', "'", "/*", "*/", "//")):
             raise ValueError(f"A literal or comment separates line {line} from its gate")
 
