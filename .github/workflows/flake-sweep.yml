@@ -248,10 +248,8 @@ jobs:
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Both sweep selectors call FixtureQualification::open, which pins the NTFS root.
-          $journeys = @(
-            'arxd mcp::vm::selected_test::journey::closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger'
-            'arxd mcp::vm::selected_test::journey::closed_admission_withdraws_witness_and_settles_exact_owner_stop'
-          )
+          $journeys = @(python -B tools/ratchet/collect_flakes.py list-windows-journeys)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (./tools/ci/test-ntfs-scratch.ps1 -TestIdentities $journeys)) {
             Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'skipped=true'
             exit 0

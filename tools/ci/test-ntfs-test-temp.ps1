@@ -2,8 +2,10 @@ $ErrorActionPreference = 'Stop'
 $runner = Join-Path $PSScriptRoot 'run-windows-nextest.ps1'
 $savedRunnerTemp = $env:RUNNER_TEMP
 $savedSummary = $env:GITHUB_STEP_SUMMARY
+$savedTmp = $env:TMP
 $root = Join-Path $env:TMP "arx-test-ntfs-$([guid]::NewGuid())"
 $proofRoot = Join-Path $root 'arx-bound-sqlite'
+$junction = Join-Path $root 'redirect'
 $runs = [Collections.Generic.List[string]]::new()
 
 # Model nextest's unfiltered and filtered inventories, then record each run.
@@ -35,22 +37,29 @@ function cargo {
     Set-Variable -Name LASTEXITCODE -Value $exitCode -Scope 1
 }
 
-function Test-Run([string]$format, [int]$scratchCode, [int]$ntfsCode, [string]$inventory = 'valid') {
+function Test-Run([string]$format, [int]$scratchCode, [int]$ntfsCode, [string]$inventory = 'valid',
+    [string]$expectedError, [string]$expectedTarget) {
     $runs.Clear()
     Set-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value 'Existing summary'
     $output = try {
         & $runner -ReadFileSystem {
-            param($path)
-            if ($path -cne $env:TMP) { throw 'Probed the wrong fixture directory' }
+            param($handle, $finalPath)
+            if ($expectedTarget -and (-not $finalPath.StartsWith('\\?\Volume{') -or
+                -not $finalPath.EndsWith($expectedTarget, [StringComparison]::OrdinalIgnoreCase))) {
+                throw 'Filesystem query did not receive the resolved junction target'
+            }
+            if ($format -eq 'probe-error') { throw 'Volume query failed' }
             $format
         } 6>&1
     } catch {
+        if ($expectedError -and $_.Exception.Message -like $expectedError -and $runs.Count -eq 0 -and
+            ((Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY) -join '|') -ceq 'Existing summary') { return }
         if ($inventory -ne 'valid' -and $_.Exception.Message -like 'Windows nextest partitions do not cover*' -and $runs.Count -eq 0) { return }
         if ($format -eq 'exFAT' -and $_.Exception.Message -like 'Unsupported Windows runner scratch filesystem*' -and $runs.Count -eq 0) { return }
         throw
     }
     $code = $LASTEXITCODE
-    if ($inventory -ne 'valid' -or $format -eq 'exFAT') { throw 'Runner accepted an invalid inventory or unsupported filesystem' }
+    if ($inventory -ne 'valid' -or $format -eq 'exFAT' -or $expectedError) { throw 'Runner accepted an invalid inventory or filesystem probe' }
     $summary = @(Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY)
     $warnings = @($output | ForEach-Object { "$_" } | Where-Object { $_ -like '::warning::*' })
     if ($format -eq 'ReFS') {
@@ -81,7 +90,20 @@ try {
     Test-Run ReFS 0 0 missing
     Test-Run ReFS 0 0 overlap
     Test-Run exFAT 0 0
+    Test-Run probe-error 0 0 -expectedError 'Volume query failed'
+    $env:TMP = Join-Path $root 'missing'
+    Test-Run NTFS 0 0 -expectedError '*Cannot find path*'
+
+    # Put a junction in a parent component. On each simulated target filesystem
+    # the native open must reach the real directory before the mock can answer.
+    New-Item -ItemType Junction -Path $junction -Target $root | Out-Null
+    $env:TMP = Join-Path $junction 'arx-bound-sqlite'
+    $suffix = '\' + (Split-Path $root -Leaf) + '\arx-bound-sqlite'
+    Test-Run ReFS 0 0 -expectedTarget $suffix
+    Test-Run NTFS 0 0 -expectedTarget $suffix
 } finally {
+    $env:TMP = $savedTmp
+    if (Test-Path -LiteralPath $junction) { [IO.Directory]::Delete($junction) }
     $env:RUNNER_TEMP = $savedRunnerTemp
     $env:GITHUB_STEP_SUMMARY = $savedSummary
     [IO.File]::Delete((Join-Path $root 'summary'))
