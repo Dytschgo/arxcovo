@@ -17,6 +17,42 @@ red time.
   is `updated_at − run_started_at` in seconds, the same wall-time fields the
   CI budget tool uses before queue credit. p50 and p90 use nearest rank
   (sort the sample and select rank `ceil(n × percentile)`).
+- **Windows Rust job wall time.** Independently sample the latest 20
+  completed main push first attempts with usable timestamps for both Windows
+  Rust shards (or the single job on older runs). Take the longer shard duration
+  for each run. Include cancelled and timed-out jobs at their elapsed
+  wall time; `ci_windows_rust_job_cancels` reports their count in that sample.
+  A job counts as started only with a valid job `started_at` and runner
+  assignment, or a step with a valid `started_at`. Exclude runs with an unstarted
+  shard from both percentiles and the cancel count. List observations with unusable times
+  in the p50 row details. If fewer than 20 usable observations remain, return
+  all three Windows rows as unmeasured with the reason. p50 and
+  p90 use nearest rank. These are scoreboard metrics only;
+  the current fixed baseline has no rows for them, so they are not guarded yet.
+  Add a guard after a baseline exists, either in the next ratchet base
+  measurement or in a follow-up after enough main runs are collected.
+- **Windows CI tests skipped.** `windows_ci_tests_skipped` is the highest
+  intentional skip count observed on ReFS in the five latest completed main
+  pushes at the cutoff. Use each push's latest completed attempt and the
+  Windows Rust shards it ran or reused, summing their counts. A window with only NTFS jobs is
+  unmeasured because it cannot confirm that ReFS runs the NTFS partition.
+  Zero requires a readable ReFS job that completes both partitions and no
+  positive ReFS counts left in the window.
+  The collector requests a short-lived job log URL from GitHub and downloads
+  at most 4 MiB from storage without forwarding the GitHub token. The two
+  requests and body read share a 30-second deadline. The collector requires
+  exactly one decimal `Content-Length` within the limit, rejects any
+  `Transfer-Encoding`, and reads the declared length in bounded blocks.
+  Fetch failures report the operation and
+  HTTP status when available. The parser reads production output after the
+  runner self-test. It accepts the
+  legacy scratch filesystem line and the restored runner's line with a volume
+  GUID. It validates the coverage line and the
+  [#533 warning](https://github.com/Dytschgo/arxcovo/issues/533) against the
+  NTFS partition size. Each executed partition needs a start and a completion
+  summary matching its inventory. The GitHub runner's teardown line must
+  follow them. Old logs without a production report supply no observation.
+  Missing ReFS evidence or a failed log read or parse leaves the row unmeasured.
 - **Main red time.** Sum minutes in the seven days ending at the cutoff.
   Use the highest-numbered completed main push workflow run observed at each
   point, including reruns of that run. A product failure starts or continues
@@ -53,10 +89,110 @@ red time.
   once. Platform-gated code follows the Windows configuration for this
   metric. Project allowances still apply.
 - **Mutation score.** `collect_mutants.py` defines each measured scope: the
-  mutated files and the test targets that judge them. The first scope is
+  mutated files and the tests that judge them. The first scope is
   `vm-policy`: `crates/arxd/src/vm/policy.rs` (the owner-PC resource fence:
   owner idle, CPU and RAM reserve, disk cap, free-space floor and lease
-  bounds), judged by `cargo test -p arxd --test vm_policy`. The score is
+  bounds), judged by `cargo test -p arxd --test vm_policy`. The second is
+  `public-egress`: `crates/arxd/src/vm/public_egress.rs` (the static VM
+  egress fence: policy grammar and fingerprint, frozen deny tables, CIDR
+  fencing, the per-flow matcher, route and uplink checks, per-VM mode
+  binding, binary qualification, admission, and the Windows and shared
+  policy and executable custody), judged by `cargo test -p arxd --test
+  vm_public_egress --test vm_public_egress_policy`. The third is `vm-paths`:
+  `crates/arxd/src/vm/paths.rs` (the VM path fence and artifact custody:
+  drive-local path spelling, reserved device names, root containment and
+  overlap, artifact role binding and writability, and size-and-SHA-256
+  pins), judged by `cargo test -p arxd --test vm_paths --test vm_runtime`.
+  It compiles the same on every platform, so it has no exclusions.
+
+  A scope can instead be judged by its package's own unit tests, for
+  `pub(crate)` code that only `cargo test --lib` reaches. Its `lib_tests`
+  names one module path ending in `::` (for example `security::tests::`), and
+  its `tests` list stays empty; a scope never has both. The sweep passes
+  `--cargo-arg=--lib`, so both the Build and the Test phase compile and run
+  only the library's unit-test binary. It also passes
+  `--cargo-test-arg=<filter>`, which cargo-mutants 27.1.0 adds to the Test
+  phase only, so each mutant runs just that module's tests. The summarizer
+  accepts only exactly those phases (`cargo test --no-run --lib`, then
+  `cargo test --lib <filter>`).
+
+  A filter that matches no test still passes its baseline, and every mutant
+  would then count as missed, so a library judge must prove from its
+  baseline log (`mutants.out/log/baseline.log`) that its tests ran. The log
+  must hold the scope's one Test command and exactly one libtest run. Its
+  per-test lines must agree with the libtest totals, at least one test must
+  pass, and every selected test name must start with the module path.
+  libtest matches the filter as a substring, so a look-alike module such as
+  `other::security::tests::` is refused, not counted. `run` checks this after
+  the sweep and fails the shard. The workflow uploads each shard's log, and
+  `summarize` requires one log per shard (`--baseline-log`, in shard order)
+  and the same tests in every baseline. The summary and the metric row record
+  `lib_tests` and `lib_tests_passed`, and the reader refuses a library summary
+  whose `lib_tests_passed` is below one. Scopes without `lib_tests` take no
+  baseline log and keep their commands and summaries byte for byte. Their
+  summaries may not carry either field, even as null. The plan job cannot
+  check a filter, because it has no Rust toolchain and the tests may be
+  compiled only for the sweep's Windows target.
+
+  The fourth scope is `windows-security`: `crates/arxd/src/security.rs` (the
+  owner-only file DACL check on Windows, which admits only the current user,
+  SYSTEM and Administrators, treats deny ACEs as inert and refuses other ACE
+  types, plus the DPAPI user-scope blob form and the bounded current-user
+  unprotect), judged by `cargo test -p arxd --lib security::tests::`. Its
+  `vm_acl` functions are `unsafe fn`, which cargo-mutants does not mutate.
+  The `cluster-join-receipt` scope measures `crates/arxd/src/cluster/join_receipt.rs`
+  with `cargo test -p arxd --lib cluster::join_receipt::tests::`. It covers
+  bounded receipt decoding, founder and joiner origin rules, and binding to
+  trusted history and the root certificate. All production items in this file
+  are compiled on Windows, so the scope needs no platform exclusions.
+
+  The `public-egress` and `windows-security` scopes' `inactive_items`
+  exclude, from both the sweep and the listing, only mutants on lines inside
+  items compiled for another platform than the x86_64 Windows sweep
+  (`cfg(unix)`, `cfg(not(windows))` or non-x86_64 Windows). Those mutants
+  would build unchanged and count as missed. cargo-mutants names the Unix and
+  Windows variants of one function alike, so the exclusion is by line.
+
+  The exclusions are **pinned, not inferred**. Each item records its line
+  range, from its `#[cfg(..)]` attribute through its closing brace, the
+  excluded lines inside it, and the SHA-256 of those exact LF-terminated
+  bytes as a human reviewed them. The scope also records `file_sha256`, the
+  SHA-256 of the whole file's exact bytes. `run`, the workflow's `matrix` and the
+  ratchet unit tests call `check_inactive`. It refuses with "re-review
+  exclusions" when any pinned item byte or line has moved, and when the
+  whole-file digest has changed. It also refuses when a pin's shape cannot
+  gate its lines:
+  - the first line must be a reviewed inactive gate;
+  - the braces must open on the next line and close only on the last;
+  - every excluded line must lie strictly inside;
+  - no quote or comment delimiter may sit between the gate and an excluded
+    line. The only exception is an inert whole-line `//` comment, such as a
+    `// SAFETY:` note: no doc comment, no code before it, and no brace, quote
+    or further comment delimiter in its text. Such a comment can neither hide
+    syntax nor move the brace count.
+
+  Each per-item digest is authoritative for that item. No syntax is guessed, so
+  comments, macros or escapes cannot widen an exclusion. The whole-file digest
+  covers every other byte. Any change inside a pinned item, any edit that shifts
+  its lines, and any same-line-count edit outside the items (an attribute on the
+  enclosing module, a top-of-file inner attribute, or a macro or string wrapper)
+  fails `check_inactive` until a human re-reviews the file and re-pins both the
+  item digests and `file_sha256`.
+
+  **Re-pinning exclusions** (in the same PR as the source edit):
+  1. Run `python -B tools/ratchet/collect_mutants.py pins --scope <scope>`.
+     It prints the whole-file digest and each item's recorded lines, current
+     digest and whether it is still pinned.
+  2. A human re-reads the file and each gated item. Confirm that each attribute
+     still compiles its item out of x86_64 Windows and that the lines to
+     exclude are the ones cargo-mutants lists inside it
+     (`cargo mutants --list --file <file>`).
+  3. Update `lines`, `excludes` and each item `sha256` in `SCOPES`, and copy
+     the new whole-file digest into `file_sha256`.
+  4. Changed lines change the scope's command, so the next sweep is a fresh
+     reviewed baseline.
+
+  The score is
   `caught / (caught + missed)` in percent, rounded to hundredths. Timeouts
   and unviable mutants are counted but excluded. The row's `details` name the
   scope, files, tests, platform, tool version and command, so the value is
@@ -71,18 +207,32 @@ red time.
   that list, so the shards together cover each listed mutant once. It also
   refuses any tested mutant outside the scope's package and files, and any
   Build or Test command other than `cargo test` on the scope's package and
-  test targets. A verdict counts only when its recorded phases produce it:
+  test targets or library test filter. A verdict counts only when its recorded phases produce it:
   the baseline and a missed mutant need a successful Build and a passing
   Test, a caught mutant a successful Build and a Test that exited nonzero,
   an unviable mutant only a failed Build, and a timeout a timed-out Build or
   Test. Any other phase sequence or exit is refused. The reader rejects a summary whose files, tests or command
   differ from the current scope definition, so a changed scope needs a fresh
   reviewed baseline. The scheduled `Mutants` workflow (`.github/workflows/mutants.yml`, weekly and
-  `workflow_dispatch`, not required) runs the same command in six shards on
-  `windows-latest` and uploads `mutation-summary-vm-policy`.
+  `workflow_dispatch` with an optional `scope` input, not required) runs the
+  same command for every scope, in the shard count `SCOPES` gives it (six for
+  `vm-policy`, `vm-paths` and `windows-security`, ten for `cluster-join-receipt`,
+  twelve for `public-egress`), on
+  `windows-latest`, and uploads
+  one `mutation-summary-<scope>` per scope. `collect_mutants.py matrix`
+  turns `SCOPES` into the workflow's shard and summary matrices.
 - **Flakes.** `collect_flakes.py` reads a nightly `flake-sweep.json`
   artifact. The sweep schedules 20 iterations each of Hosted C13, A10 and
-  C16. The `flake_count` value counts probes with at least one valid failure
+  C16. The same workflow's Windows job builds the `arxd` library test once
+  and repeats the two journey tests 20 times into `flake-sweep-windows.json`
+  (`arxcovo/flake-sweep-windows/1`, about 17 runner-minutes, hard bound 30).
+  A hosted A10 first event with `phase=preflight-setup` and
+  `category=endpoint` is stored as `A10 first=endpoint phase=preflight-setup`,
+  separate from that category in another phase. The ledger journey key is
+  `journey.rs:202 interrupted cleanup-unconfirmed` when the panic row says
+  `interrupted` instead of `succeeded` and names `cleanup_unconfirmed`. The
+  owner-stop key is `journey.rs:855 Elapsed`. The `flake_count` value counts
+  probes with at least one valid failure
   and one valid pass, excluding deterministic repeat failures. When iteration
   1 passes and every later iteration fails with the same signature after
   confirmed cleanup, the artifact reports `repeat_failure` for the probe and
@@ -163,6 +313,23 @@ an artifact in the same workflow run. The PR job uses a separate base
 checkout for the Python collectors and requires all four artifact rows to
 match the event base SHA. Windows dependency caching helps the Clippy runs
 while leaving workspace crates to be measured on each side.
+
+The Windows skip guard runs after a successful main CI push, once its Windows
+job log is available. It compares that job's skip count with the fixed
+scoreboard baseline from the measured commit. The initial cap is 232 tests
+with a zero noise band. An increase or a missing production report fails
+the check. To check a completed PR job before merge, run the following from
+the base checkout with that CI run's ID and attempt:
+
+```powershell
+python -B tools/ratchet/ratchet.py check-windows-skips --run-id RUN_ID --attempt ATTEMPT
+```
+
+Lower the cap to zero in a reviewed baseline update after the
+[#533 fix](https://github.com/Dytschgo/arxcovo/issues/533) has landed and the
+main scoreboard confirms zero. Preserve the production inventory, filesystem
+and nextest start lines, or update the parser and fixtures with equivalent
+evidence.
 
 The known-issue guard compares the ROADMAP in the exact base and head
 checkouts. Keep one bold title per top-level entry. Identity is the

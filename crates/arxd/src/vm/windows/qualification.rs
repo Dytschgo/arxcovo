@@ -5,7 +5,7 @@
 //! Native observations here are **unverified on real hardware**.
 
 mod activity;
-mod boot;
+pub(super) mod boot;
 mod capacity;
 #[allow(
     dead_code,
@@ -46,7 +46,7 @@ pub(crate) use sink::{
 };
 mod static_compose;
 pub use static_compose::measure_topology;
-pub(crate) use static_compose::{PreparedStaticDossier, StaticDossier};
+pub(crate) use static_compose::{DossierHoldRefusal, PreparedStaticDossier, StaticDossier};
 mod test;
 
 pub use paused::{

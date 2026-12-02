@@ -4,18 +4,25 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from collect_ci import attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption
+from collect_ci import (
+    WINDOWS_SKIP_METRIC, attempts, ci_metrics, collect_ci, collect_windows_rust_jobs, nearest_rank, runner_interruption,
+    windows_rust_job_metrics,
+)
 from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
 from collect_mutants import (
-    CARGO_MUTANTS_VERSION, SCOPES, canonical_command, list_argv, mutants_argv, read_summary, score_percent,
-    shard_slice, summarize,
+    CARGO_MUTANTS_VERSION, ROOT, SCOPES, canonical_command, check_inactive, check_item, file_digest,
+    MUTANT_LIST, baseline_tests, inactive_lines, item_digest, judge, list_argv, matrix, mutants_argv, phase_argv,
+    pin_report, read_summary, score_percent, shard_slice, summarize,
 )
+import collect_mutants
 import ratchet
-from ratchet import GUARDED, compare, excluded, fitness, load_snapshot, main, metric, mutation_metric
+from ratchet import GUARDED, compare, excluded, fitness, load_snapshot, main, metric, mutation_metric, snapshot
 
 
 class StaticTests(unittest.TestCase):
@@ -197,6 +204,13 @@ class CiTests(unittest.TestCase):
 
     def test_paging_skips_newer_runs_and_seeds_from_older_page(self):
         def page(endpoint, _projection):
+            if endpoint.endswith("/attempts/1/jobs?per_page=100"):
+                return [{
+                    "name": "rust (windows-latest)", "conclusion": "success", "runner_id": 7,
+                    "started_at": (self.cutoff - timedelta(minutes=3)).isoformat(),
+                    "completed_at": (self.cutoff - timedelta(minutes=1)).isoformat(),
+                    "steps": [{"conclusion": "success", "started_at": (self.cutoff - timedelta(minutes=3)).isoformat()}],
+                }]
             if endpoint.endswith("page=1"):
                 return [self.run_row(n, self.cutoff) for n in range(130, 30, -1)]
             if endpoint.endswith("page=2"):
@@ -205,14 +219,103 @@ class CiTests(unittest.TestCase):
                 ]
             self.fail(f"Unexpected endpoint {endpoint}")
 
-        with patch("collect_ci.gh_json", side_effect=page) as api:
+        skip_details = {"samples": [{"run_id": 30, "skipped": 232, "filesystem": "ReFS"}]}
+        with (
+            patch("collect_ci.gh_json", side_effect=page) as api,
+            patch("collect_ci.collect_windows_skips", return_value=(232, skip_details)) as skips,
+        ):
             values, details = collect_ci("sha-30", self.cutoff)
-        self.assertEqual(api.call_count, 2)
+        self.assertEqual(api.call_count, 22)
+        self.assertEqual(skips.call_args.args[0][0]["id"], 30)
         self.assertEqual(values, {
             "ci_wall_p50_s": 120, "ci_wall_p90_s": 120, "main_red_minutes_per_week": 0,
+            "ci_windows_rust_job_p50_s": 120, "ci_windows_rust_job_p90_s": 120,
+            "ci_windows_rust_job_cancels": 0,
+            WINDOWS_SKIP_METRIC: 232,
         })
         self.assertEqual(details["ci_wall_p50_s"]["sample_run_ids"], list(range(30, 10, -1)))
         self.assertEqual(details["ci_wall_p90_s"]["sample_run_ids_from"], "ci_wall_p50_s")
+        self.assertEqual(details["ci_windows_rust_job_p50_s"]["sample_run_ids"], list(range(30, 10, -1)))
+        self.assertEqual(details["ci_windows_rust_job_p90_s"]["sample_run_ids_from"], "ci_windows_rust_job_p50_s")
+        self.assertEqual(details["ci_windows_rust_job_cancels"]["sample_run_ids_from"], "ci_windows_rust_job_p50_s")
+        self.assertEqual(details[WINDOWS_SKIP_METRIC], {"as_of": self.cutoff.isoformat(), **skip_details})
+
+    def test_windows_job_p90_includes_timeout_cancels_and_excludes_never_started(self):
+        observations = []
+        for index in range(17):
+            observations.append({
+                "run_id": index, "conclusion": "success", "runner_id": 2,
+                "started_at": "2026-11-29T00:00:00+00:00",
+                "completed_at": "2026-11-29T00:11:40+00:00", "steps": [{"conclusion": "success"}],
+            })
+        for index in range(3):
+            observations.append({
+                "run_id": 17 + index, "conclusion": "cancelled" if index == 0 else "timed_out", "runner_id": 3,
+                "started_at": "2026-11-29T00:00:00+00:00", "completed_at": "2026-11-29T00:20:06+00:00",
+                "steps": [{"conclusion": "cancelled"}],
+            })
+        observations.append({
+            "run_id": 20, "conclusion": "cancelled", "runner_id": None,
+            "started_at": "2026-11-29T00:00:00+00:00", "completed_at": "2026-11-29T00:20:06+00:00", "steps": [],
+        })
+        observations.append({
+            "run_id": 21, "conclusion": "cancelled", "runner_id": None, "started_at": "2026-11-29T00:00:00+00:00",
+            "completed_at": "2026-11-29T00:20:06+00:00", "steps": [{"started_at": "bad step timestamp"}],
+        })
+        observations.append({
+            "run_id": 22, "conclusion": "cancelled", "runner_id": 4, "started_at": "2026-11-29T00:00:00+00:00",
+            "completed_at": None, "steps": [{"conclusion": "cancelled"}],
+        })
+        observations.append({
+            "run_id": 23, "conclusion": "cancelled", "runner_id": 5,
+            "started_at": "2026-11-29T00:00:00+00:00", "completed_at": "bad timestamp", "steps": [{"started_at": "bad"}],
+        })
+        values, details = windows_rust_job_metrics([
+            {"run_id": row["run_id"], "jobs": [row]} for row in observations
+        ])
+        self.assertEqual(values["ci_windows_rust_job_p50_s"], 700)
+        self.assertEqual(values["ci_windows_rust_job_p90_s"], 1206)
+        self.assertEqual(values["ci_windows_rust_job_cancels"], 3)
+        self.assertEqual(details["excluded_never_started_count"], 2)
+        self.assertEqual(details["missing_job_observations"], [
+            {"run_id": 21, "reason": "invalid start timestamp; job excluded as not started"},
+            {"run_id": 22, "reason": "started job has no usable timestamps"},
+            {"run_id": 23, "reason": "started job has no usable timestamps"},
+        ])
+        self.assertEqual(details["sample_run_ids"][-3:], [17, 18, 19])
+
+    def test_windows_timing_uses_one_maximum_per_complete_shard_pair(self):
+        def job(shard, seconds, *, conclusion="success", runner=7):
+            return {
+                "name": f"rust (windows-latest, shard {shard}/2)",
+                "conclusion": conclusion,
+                "runner_id": runner,
+                "started_at": self.cutoff.isoformat(),
+                "completed_at": (self.cutoff + timedelta(seconds=seconds)).isoformat(),
+            }
+
+        runs = [
+            [job(1, 610), job(2, 500)],
+            [job(2, 740, conclusion="timed_out"), job(1, 490)],
+            [job(1, 900), job(2, 20, conclusion="cancelled", runner=None)],
+            [job(1, 850)],
+            [job(1, 660), job(2, 710), job(2, 710)],
+            [job(1, 580), job(2, 580) | {"name": "rust (windows-latest)"}],
+        ]
+        rows = [self.run_row(number, self.cutoff) for number in range(1, len(runs) + 1)]
+        with (
+            patch("collect_ci.SAMPLE_SIZE", 2),
+            patch("collect_ci.gh_json", side_effect=list(reversed(runs))),
+        ):
+            values, details = collect_windows_rust_jobs(rows, self.cutoff)
+        self.assertEqual(values, {
+            "ci_windows_rust_job_p50_s": 610,
+            "ci_windows_rust_job_p90_s": 740,
+            "ci_windows_rust_job_cancels": 1,
+        })
+        self.assertEqual(details["sample_run_ids"], [2, 1])
+        self.assertEqual(details["excluded_never_started_count"], 1)
+        self.assertEqual([row["run_id"] for row in details["missing_job_observations"]], [6, 5, 4])
 
     def test_missing_anchor_or_seed_is_rejected(self):
         rows = [self.run_row(n, self.cutoff) for n in range(30, 10, -1)]
@@ -259,6 +362,142 @@ class ScoreTests(unittest.TestCase):
                     path.write_bytes(data)
                     with self.assertRaisesRegex(ValueError, message):
                         load_snapshot(path)
+
+    def test_snapshot_marks_ci_metrics_unmeasured_when_main_history_is_unavailable(self):
+        reason = "CI history lacks the requested main revision or a completed pre-window run"
+        with patch("ratchet.collect_ci", side_effect=ValueError(reason)), \
+             patch("ratchet.static_metrics", return_value={}):
+            result = snapshot(Path.cwd(), "base-sha", datetime(2026, 11, 29, tzinfo=timezone.utc))
+        for name in ("ci_wall_p50_s", "ci_wall_p90_s", "ci_windows_rust_job_p50_s",
+                     "ci_windows_rust_job_p90_s", "ci_windows_rust_job_cancels", "main_red_minutes_per_week",
+                     WINDOWS_SKIP_METRIC):
+            self.assertEqual(result["metrics"][name]["status"], "unmeasured")
+            self.assertEqual(result["metrics"][name]["reason"], reason)
+
+    def test_snapshot_completes_with_unusable_windows_job_timestamp(self):
+        reason = "Insufficient started Windows Rust job timing samples"
+        values = {
+            "ci_wall_p50_s": 700, "ci_wall_p90_s": 1200, "main_red_minutes_per_week": 0,
+        }
+        details = {
+            "ci_wall_p50_s": {"sample_run_ids": []},
+            "ci_wall_p90_s": {"sample_run_ids_from": "ci_wall_p50_s"},
+            "main_red_minutes_per_week": {"ignored_runner_interruptions": []},
+            WINDOWS_SKIP_METRIC: {"reason": "No production nextest report"},
+            **{name: {"reason": reason, "missing_job_observations": [
+                {"run_id": 42, "reason": "invalid job timestamps or duration"},
+            ]} for name in ("ci_windows_rust_job_p50_s", "ci_windows_rust_job_p90_s", "ci_windows_rust_job_cancels")},
+        }
+        with patch("ratchet.collect_ci", return_value=(values, details)), \
+             patch("ratchet.static_metrics", return_value={}):
+            result = snapshot(Path.cwd(), "base-sha", datetime(2026, 11, 29, tzinfo=timezone.utc))
+        for name in ("ci_windows_rust_job_p50_s", "ci_windows_rust_job_p90_s", "ci_windows_rust_job_cancels"):
+            self.assertEqual(result["metrics"][name]["status"], "unmeasured")
+            self.assertEqual(result["metrics"][name]["reason"], reason)
+
+    def test_snapshot_keeps_fewer_than_twenty_windows_jobs_unmeasured_with_details(self):
+        cutoff = datetime(2026, 11, 29, tzinfo=timezone.utc)
+
+        def run(number, end):
+            return {
+                "id": number, "run_number": number, "run_attempt": 1, "head_sha": f"sha-{number}",
+                "status": "completed", "conclusion": "success",
+                "run_started_at": (end - timedelta(minutes=2)).isoformat(), "updated_at": end.isoformat(),
+            }
+
+        def api(endpoint, _projection):
+            if endpoint.endswith("page=1"):
+                return [run(number, cutoff) for number in range(130, 30, -1)]
+            if endpoint.endswith("page=2"):
+                return [run(number, cutoff) for number in range(30, 10, -1)] + [
+                    run(10, cutoff - timedelta(days=8)),
+                ]
+            if endpoint.endswith("/attempts/1/jobs?per_page=100"):
+                run_id = int(endpoint.split("/")[1])
+                if run_id == 11:
+                    return [{"name": "rust (windows-latest)", "conclusion": "cancelled", "runner_id": 4,
+                             "started_at": "malformed", "completed_at": "malformed", "steps": []}]
+                if run_id == 10:
+                    return [{"name": "rust (windows-latest)", "conclusion": "cancelled", "runner_id": None,
+                             "started_at": cutoff.isoformat(), "completed_at": cutoff.isoformat(), "steps": []}]
+                return [{"name": "rust (windows-latest)", "conclusion": "success", "runner_id": 5,
+                         "started_at": cutoff.isoformat(), "completed_at": (cutoff + timedelta(seconds=700)).isoformat(),
+                         "steps": []}]
+            self.fail(f"Unexpected endpoint {endpoint}")
+
+        with (
+            patch("collect_ci.gh_json", side_effect=api),
+            patch("collect_ci.collect_windows_skips", return_value=(None, {"reason": "No production nextest report"})),
+            patch("ratchet.static_metrics", return_value={}),
+        ):
+            result = snapshot(Path.cwd(), "sha-30", cutoff)
+        row = result["metrics"]["ci_windows_rust_job_p90_s"]
+        self.assertEqual(row["status"], "unmeasured")
+        self.assertEqual(row["reason"], "Insufficient started Windows Rust job timing samples")
+        self.assertEqual(len(row["details"]["sample_run_ids"]), 19)
+        self.assertIn({"run_id": 11, "reason": "invalid start timestamp; job excluded as not started"},
+                      row["details"]["missing_job_observations"])
+        self.assertEqual(result["metrics"]["ci_windows_rust_job_cancels"]["status"], "unmeasured")
+
+    def test_zero_runner_id_never_started_job_does_not_displace_windows_sample(self):
+        cutoff = datetime(2026, 11, 29, tzinfo=timezone.utc)
+        start = cutoff - timedelta(minutes=3)
+        end = cutoff - timedelta(minutes=1)
+        old = cutoff - timedelta(days=8)
+
+        def job(**fields):
+            return {
+                "name": "rust (windows-latest)",
+                "conclusion": "success",
+                "runner_id": 42,
+                "started_at": start.isoformat(),
+                "completed_at": end.isoformat(),
+                **fields,
+            }
+
+        def api(endpoint, _projection):
+            if endpoint.endswith("page=1"):
+                return [{
+                    "id": number,
+                    "run_number": number,
+                    "run_attempt": 1,
+                    "head_sha": f"sha-{number}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_started_at": ((old if number == 1 else end) - timedelta(minutes=2)).isoformat(),
+                    "updated_at": (old if number == 1 else end).isoformat(),
+                } for number in range(21, 0, -1)]
+            if not endpoint.endswith("/attempts/1/jobs?per_page=100"):
+                self.fail(endpoint)
+            run_id = int(endpoint.split("/")[1])
+            if run_id == 21:
+                return [job(
+                    conclusion="cancelled",
+                    runner_id=0,
+                    completed_at=(start + timedelta(seconds=1)).isoformat(),
+                    steps=[],
+                )]
+            duration = 1206 if run_id <= 3 else 700
+            historical_end = old if run_id == 1 else end
+            return [job(
+                started_at=(historical_end - timedelta(seconds=duration)).isoformat(),
+                completed_at=historical_end.isoformat(),
+                steps=[],
+            )]
+
+        with (
+            patch("collect_ci.gh_json", side_effect=api),
+            patch("collect_ci.collect_windows_skips", return_value=(232, {"samples": []})),
+            patch("ratchet.static_metrics", return_value={}),
+        ):
+            metrics = snapshot(Path.cwd(), "sha-21", cutoff)["metrics"]
+        sample = metrics["ci_windows_rust_job_p50_s"]["details"]["sample_run_ids"]
+        self.assertEqual(sample, list(range(20, 0, -1)))
+        self.assertNotIn(21, sample)
+        self.assertEqual(metrics["ci_windows_rust_job_p90_s"]["value"], 1206)
+        self.assertEqual(metrics["ci_windows_rust_job_cancels"]["value"], 0)
+        self.assertEqual(metrics[WINDOWS_SKIP_METRIC]["value"], 232)
+        self.assertEqual(metrics[WINDOWS_SKIP_METRIC]["noise_band"], 0)
 
     def test_collect_static_uses_the_requested_checkout_revision(self):
         revision = "a" * 40
@@ -531,6 +770,49 @@ def outcomes(*rows, baseline="Success", file=POLICY, target="vm_policy", **overr
     return document
 
 
+SECURITY = "crates/arxd/src/security.rs"
+# A library-judged scope fixture; the real definitions live in SCOPES.
+LIB_SCOPE = {"package": "arxd", "files": [SECURITY], "tests": [], "lib_tests": "security::tests::",
+             "covers": "fixture", "shards": 3}
+
+
+SECURITY_TESTS = ("security::tests::dpapi_scope_accepts_only_user_scope_version_one_blobs",
+                  "security::tests::windows::private_admits_only_the_current_user_system_and_administrators")
+
+
+def lib_log(*passed, ignored=(), running=None, reported=None, test_filter="security::tests::"):
+    """A cargo-mutants 27.1.0 baseline.log of `cargo test --lib <filter>`, shaped like a real one."""
+    cases = [f"test {name} ... ok" for name in passed] + [f"test {name} ... ignored" for name in ignored]
+    total = len(cases) if running is None else running
+    lines = [
+        "", "*** baseline", "",
+        "*** cargo test --no-run --verbose --package=arxd@0.1.0 --locked --lib",
+        "   Compiling arxd v0.1.0 (D:\\a\\arxcovo\\arxcovo)",
+        "    Finished `test` profile [unoptimized] target(s) in 412.10s",
+        "", "*** result: Success", "",
+        f"*** cargo test --verbose --package=arxd@0.1.0 --locked --lib {test_filter}",
+        "    Finished `test` profile [unoptimized] target(s) in 0.42s",
+        f"     Running `D:\\a\\target\\debug\\deps\\arxd-0123456789abcdef.exe {test_filter}`",
+        "", f"running {total} test{'' if total == 1 else 's'}", *cases, "",
+        f"test result: ok. {len(passed) if reported is None else reported} passed; 0 failed; {len(ignored)} ignored; 0 measured; 2055 filtered out; "
+        "finished in 0.01s", "", "", "*** result: Success", "",
+    ]
+    return "\n".join(lines).encode()
+
+
+def lib_outcomes(*rows, file=SECURITY):
+    """outcomes.json whose phases ran `cargo test -p arxd --lib` and filtered the Test phase."""
+    document = outcomes(*rows, file=file)
+    for outcome in document["outcomes"]:
+        for result in outcome["phase_results"]:
+            argv = result["argv"]
+            del argv[argv.index("--test"):]
+            argv.append("--lib")
+            if result["phase"] == "Test":
+                argv.append("security::tests::")
+    return document
+
+
 LABELS = ("3:30: replace * with +", "75:13: replace || with &&", "75:36: replace > with >=",
           "76:44: replace > with >=", "81:9: replace disk -> u64 with 0", "93:39: replace > with >=",
           "96:35: replace > with >=")
@@ -571,6 +853,277 @@ class MutationTests(unittest.TestCase):
             mutants_argv("vm-policy", "out", jobs=0)
         with self.assertRaisesRegex(ValueError, "Unknown mutation scope"):
             mutants_argv("whole-core", "out")
+
+    def test_public_egress_scope_excludes_only_its_inactive_platform_lines(self):
+        path = "crates/arxd/src/vm/public_egress.rs"
+        argv = mutants_argv("public-egress", "out", shard="3/12")
+        exclude = argv[argv.index("--exclude-re") + 1]
+        # The sweep and the unsharded listing share the filter, so shard slices line up.
+        self.assertEqual(argv[argv.index("--file"):argv.index("--file") + 4], ["--file", path, "--exclude-re", exclude])
+        self.assertEqual(list_argv("public-egress")[-4:], ["--file", path, "--exclude-re", exclude])
+        self.assertEqual(argv[-5:], ["--cargo-arg=--locked", "--cargo-arg=--test", "--cargo-arg=vm_public_egress",
+                                     "--cargo-arg=--test", "--cargo-arg=vm_public_egress_policy"])
+        self.assertIn(f"--exclude-re {exclude}", canonical_command("public-egress"))
+        self.assertNotIn("--exclude-re", mutants_argv("vm-policy", "out"))
+        # Names as `cargo mutants --list` 27.1.0 prints them: the Unix and the
+        # Windows variant of one function differ only in their line.
+        pattern = re.compile(exclude)
+        for name in (f"{path}:1459:9: replace custody::private -> Result<()> with Ok(())",
+                     f"{path}:1404:70: replace | with & in custody::read_only"):
+            with self.subTest(excluded=name):
+                self.assertTrue(pattern.search(name))
+        for name in (f"{path}:1475:9: replace custody::private -> Result<()> with Ok(())",
+                     f"{path}:1438:45: replace | with & in custody::directory",
+                     f"{path}:14040:9: replace Held::verify -> Result<(), HeldError> with Ok(())",
+                     f"crates/arxd/src/vm/other.rs:1404:9: replace f -> bool with true"):
+            with self.subTest(kept=name):
+                self.assertFalse(pattern.search(name))
+
+    def test_the_reviewed_source_keeps_every_exclusion_pinned(self):
+        spec = SCOPES["public-egress"]
+        (path,) = spec["files"]
+        check_inactive(spec)
+        self.assertEqual(inactive_lines(spec), [1404, 1427, 1459, 1536, 1541, 1582])
+        report = pin_report(spec)
+        self.assertEqual(len(report), 7)
+        self.assertEqual(report[0], f"{path}: file sha256 {spec['file_sha256']} pinned")
+        self.assertTrue(all(line.endswith(" pinned") for line in report), report)
+        self.assertEqual(pin_report(SCOPES["vm-policy"]), [])
+        check_inactive(SCOPES["vm-policy"])
+
+    def test_windows_security_scope_excludes_only_its_unix_items(self):
+        spec = SCOPES["windows-security"]
+        path = "crates/arxd/src/security.rs"
+        check_inactive(spec)
+        self.assertEqual(inactive_lines(spec), [6, 11, 14])
+        self.assertTrue(all(line.endswith(" pinned") for line in pin_report(spec)))
+        self.assertEqual(len(matrix("windows-security")["shards"]["include"]), 6)
+        argv = mutants_argv("windows-security", "out", shard="2/6")
+        exclude = argv[argv.index("--exclude-re") + 1]
+        self.assertEqual(exclude, r"^crates/arxd/src/security\.rs:(6|11|14):")
+        self.assertEqual(argv[-3:], ["--cargo-arg=--locked", "--cargo-arg=--lib",
+                                     "--cargo-test-arg=security::tests::"])
+        self.assertEqual(list_argv("windows-security")[-4:], ["--file", path, "--exclude-re", exclude])
+        pattern = re.compile(exclude)
+        # Names as `cargo mutants --list` 27.1.0 prints them; the Unix and the
+        # Windows `private` differ only in their line.
+        for name in (f"{path}:6:5: replace private -> Result<()> with Ok(())",
+                     f"{path}:11:5: replace private_metadata -> Result<()> with Ok(())",
+                     f"{path}:14:24: replace & with | in private_metadata"):
+            with self.subTest(excluded=name):
+                self.assertTrue(pattern.search(name))
+        for name in (f"{path}:114:5: replace private -> Result<()> with Ok(())",
+                     f"{path}:164:35: replace == with != in private",
+                     f"{path}:61:1: replace a with b",
+                     "crates/arxd/src/security/tests.rs:6:5: replace a with b"):
+            with self.subTest(kept=name):
+                self.assertFalse(pattern.search(name))
+        reviewed = (ROOT / path).read_bytes()
+        rows = reviewed.split(b"\n")
+        self.assertTrue(rows[11].strip().startswith(b"// SAFETY:"))
+
+        def edited(line, old, new):
+            changed = list(rows)
+            self.assertIn(old, changed[line - 1])
+            changed[line - 1] = changed[line - 1].replace(old, new, 1)
+            return b"\n".join(changed)
+
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root, path)
+            target.parent.mkdir(parents=True)
+            target.write_bytes(reviewed)
+            check_inactive(spec, root)
+            for label, source in {
+                "gate": edited(9, b"cfg(unix)", b"cfg(windows)"),
+                "safety comment": edited(12, b"SAFETY:", b"SAFETY: }"),
+                "excluded line": edited(14, b"0o077", b"0o070"),
+                "active Windows code": edited(172, b"EqualSid", b"EqualSid "),
+                "line inserted above": b"\n".join([b"", *rows]),
+            }.items():
+                target.write_bytes(source)
+                with self.subTest(label), self.assertRaisesRegex(ValueError, "re-review exclusions"):
+                    check_inactive(spec, root)
+
+    def test_reviewer_fixtures_and_any_byte_change_in_a_pinned_item_refuse(self):
+        spec = SCOPES["public-egress"]
+        (path,) = spec["files"]
+        reviewed = (ROOT / path).read_bytes()
+        rows = reviewed.split(b"\n")
+
+        def replaced(first, last, lines):
+            return b"\n".join([*rows[:first - 1], *(line.encode() for line in lines), *rows[last:]])
+
+        def edited(line, old, new):
+            changed = list(rows)
+            self.assertIn(old, changed[line - 1])
+            changed[line - 1] = changed[line - 1].replace(old, new, 1)
+            return b"\n".join(changed)
+
+        refused = {
+            # Review 3 of #500: an inner attribute inside a macro token tree.
+            "macro inner attribute": replaced(1401, 1405, [
+                "macro_rules! ignore { ($($tokens:tt)*) => {} }",
+                "ignore!(#![cfg(unix)]);",
+                "pub fn shared(lhs: bool, rhs: bool) -> bool {",
+                "    lhs || rhs",
+                "}",
+            ]),
+            # Review 3 of #500: rustc decodes the escape to `windows`.
+            "escaped cfg value": replaced(1401, 1405, [
+                "",
+                '#[cfg(target_os = "win\\u{64}ows")]',
+                "pub fn shared(lhs: bool, rhs: bool) -> bool {",
+                "    lhs || rhs",
+                "}",
+            ]),
+            # Review 2 of #500: gate syntax spelled inside a block comment.
+            "block comment": replaced(1401, 1405, [
+                "/* #[cfg(unix)]",
+                "{ */",
+                "{",
+                "    lhs || rhs",
+                "}",
+            ]),
+            # Review c2900824: a same-line-count attribute on the enclosing module.
+            "enclosing module attribute": edited(
+                1384, b"pub(super) mod custody {", b"#[strip_cfg] pub(super) mod custody {"),
+            "one byte in an excluded line": edited(1404, b"O_NONBLOCK", b"O_NONBLOCX"),
+            "one byte in a gate": edited(1457, b"cfg(unix)", b"cfg(unis)"),
+            "one byte in a closing brace line": edited(1592, b"}", b"} "),
+            "a line inserted above": b"\n".join([*rows[:1300], b"", *rows[1300:]]),
+            "CRLF line endings": reviewed.replace(b"\n", b"\r\n"),
+            "truncated": b"\n".join(rows[:1500]),
+        }
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root, path)
+            target.parent.mkdir(parents=True)
+            target.write_bytes(reviewed)
+            check_inactive(spec, root)
+            self.assertEqual(len(matrix("public-egress", root)["shards"]["include"]), 12)
+            for label, source in refused.items():
+                target.write_bytes(source)
+                with self.subTest(label):
+                    with self.assertRaisesRegex(ValueError, "re-review exclusions"):
+                        check_inactive(spec, root)
+                    with self.assertRaisesRegex(ValueError, "re-review exclusions"):
+                        matrix("public-egress", root)
+
+    def test_re_pin_updates_the_item_digest_and_the_whole_file_digest(self):
+        spec = SCOPES["public-egress"]
+        (path,) = spec["files"]
+        reviewed = (ROOT / path).read_bytes()
+        rows = reviewed.split(b"\n")
+        self.assertEqual(rows[1383], b"pub(super) mod custody {")
+        outside = list(rows)
+        outside[1383] = b"#[strip_cfg] pub(super) mod custody {"
+        outside_bytes = b"\n".join(outside)
+        self.assertEqual(outside_bytes.count(b"\n"), reviewed.count(b"\n"))
+        for item in spec["inactive_items"]:
+            self.assertEqual(item_digest(outside_bytes, item["lines"]), item["sha256"])
+        changed = list(rows)
+        self.assertIn(b"O_NONBLOCK", changed[1403])
+        changed[1403] = changed[1403].replace(b"O_NONBLOCK", b"O_NONBLOCX", 1)
+        edited = b"\n".join(changed)
+
+        def with_pins(source, *, items=False, whole_file=False):
+            updated = dict(spec)
+            updated["inactive_items"] = [dict(item) for item in spec["inactive_items"]]
+            if items:
+                updated["inactive_items"] = [
+                    {**item, "sha256": item_digest(source, item["lines"])}
+                    for item in updated["inactive_items"]
+                ]
+            if whole_file:
+                updated["file_sha256"] = file_digest(source)
+            return updated
+
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root, path)
+            target.parent.mkdir(parents=True)
+            target.write_bytes(reviewed)
+            check_inactive(spec, root)
+            target.write_bytes(outside_bytes)
+            with self.assertRaisesRegex(ValueError, "file digest differs from its reviewed bytes"):
+                check_inactive(spec, root)
+            file_only = with_pins(outside_bytes, whole_file=True)
+            check_inactive(file_only, root)
+            self.assertEqual(file_only["file_sha256"], file_digest(outside_bytes))
+            self.assertNotEqual(file_only["file_sha256"], spec["file_sha256"])
+            target.write_bytes(edited)
+            with self.assertRaisesRegex(ValueError, "re-review exclusions"):
+                check_inactive(with_pins(edited, items=True), root)
+            with self.assertRaisesRegex(ValueError, "Lines 1401-1405 differ"):
+                check_inactive(with_pins(edited, whole_file=True), root)
+            both = with_pins(edited, items=True, whole_file=True)
+            check_inactive(both, root)
+            self.assertTrue(all(line.endswith(" pinned") for line in pin_report(both, root)))
+            self.assertNotEqual(both["file_sha256"], spec["file_sha256"])
+            self.assertNotEqual(both["inactive_items"][0]["sha256"], spec["inactive_items"][0]["sha256"])
+            for old, new in zip(spec["inactive_items"][1:], both["inactive_items"][1:], strict=True):
+                self.assertEqual(old["sha256"], new["sha256"])
+
+    def test_pinned_item_shape_keeps_a_re_pin_honest(self):
+        def item(lines, excludes, rows):
+            source = "\n".join(rows).encode() + b"\n"
+            return source, {"lines": lines, "excludes": excludes, "sha256": item_digest(source, lines)}
+
+        valid = [
+            "fn shared() {}",                                     # 1
+            "#[cfg(unix)]",                                       # 2
+            "fn unix() -> u32 {",                                 # 3
+            "    let a = 1 | 2;",                                 # 4
+            "    if a > 0 { a } else { 0 }",                      # 5
+            "}",                                                  # 6
+        ]
+        source, good = item([2, 6], [4, 5], valid)
+        check_item(source, good)
+        bad_digest = dict(good, sha256="0" * 64)
+        with self.assertRaisesRegex(ValueError, "differ from their reviewed bytes"):
+            check_item(source, bad_digest)
+        cases = {
+            "not a reviewed inactive gate": (valid[:1] + ["#[cfg(windows)]"] + valid[2:], [2, 6], [4]),
+            "does not open the gated item": (valid[:2] + ["fn unix() -> u32", "{", "    1", "}"], [2, 6], [4]),
+            "closes before line": (valid[:3] + ["}", "fn active() {", "}"], [2, 6], [5]),
+            "is not inside the gated item": (valid, [2, 6], [3]),
+            "separates line 5 from its gate": (valid[:3] + ['    let s = "x";', "    s.len()", "}"], [2, 6], [5]),
+            # A comment that could carry syntax or a brace still separates.
+            "separates line 5 from its gate ": (valid[:3] + ["    // note {}", "    1", "}"], [2, 6], [5]),
+            "separates line 5 from its gate  ": (valid[:3] + ["    // isn't", "    1", "}"], [2, 6], [5]),
+            "separates line 5 from its gate   ": (valid[:3] + ["    /// doc", "    1", "}"], [2, 6], [5]),
+            "separates line 5 from its gate    ": (valid[:3] + ["    //! inner", "    1", "}"], [2, 6], [5]),
+            "separates line 5 from its gate     ": (valid[:3] + ["    // see /* x", "    1", "}"], [2, 6], [5]),
+            "separates line 5 from its gate      ": (valid[:3] + ["    let a = 1; // note", "    a", "}"],
+                                                     [2, 6], [5]),
+            "separates line 5 from its gate       ": (valid[:3] + ["    // a // b", "    1", "}"], [2, 6], [5]),
+        }
+        for message, (rows, lines, excludes) in cases.items():
+            source, pinned = item(lines, excludes, rows)
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message.strip()):
+                check_item(source, pinned)
+        # An inert whole-line comment (e.g. a `// SAFETY:` note) neither hides
+        # syntax nor moves the brace count, so it may precede an excluded line.
+        source, inert = item([2, 6], [5], valid[:3] + ["    // SAFETY: no preconditions.", "    1", "}"])
+        check_item(source, inert)
+        with self.assertRaisesRegex(ValueError, "outside the file"):
+            item_digest(b"one\n", [1, 5])
+
+    @patch("collect_mutants.check_inactive")
+    def test_workflow_matrix_has_one_job_per_shard_of_each_selected_scope(self, checked):
+        plan = matrix("all")
+        self.assertEqual(checked.call_count, len(SCOPES))
+        self.assertEqual([row["scope"] for row in plan["scopes"]["include"]], sorted(SCOPES))
+        self.assertEqual(len(plan["shards"]["include"]), sum(spec["shards"] for spec in SCOPES.values()))
+        single = matrix("public-egress")
+        self.assertEqual(single["scopes"], {"include": [{"scope": "public-egress", "shards": 12}]})
+        self.assertEqual([(row["shard"], row["shards"]) for row in single["shards"]["include"]],
+                         [(index, 12) for index in range(12)])
+        self.assertTrue(all(1 <= spec["shards"] <= 32 for spec in SCOPES.values()))
+        with self.assertRaisesRegex(ValueError, "Unknown mutation scope"):
+            matrix("whole-core")
+        # The dispatch input offers exactly the defined scopes.
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/mutants.yml").read_text(encoding="utf-8")
+        options = re.search(r"options:\n((?:\s+- \S+\n)+)", workflow)[1].split()
+        self.assertEqual(sorted(option for option in options if option != "-"), sorted(["all", *SCOPES]))
 
     def test_shard_slices_match_cargo_mutants_listings(self):
         # Shard sizes `cargo mutants --list --shard K/N` printed for the 47 vm-policy mutants (27.1.0).
@@ -782,6 +1335,329 @@ class MutationTests(unittest.TestCase):
         }.items():
             with self.subTest(key), self.assertRaises(ValueError):
                 read_summary({**summary, key: value})
+
+    def test_existing_scope_commands_stay_byte_identical(self):
+        # Recorded from main before library judges existed: a summary is read
+        # only against this exact command, so a drift would void every baseline.
+        commands = {
+            "vm-policy": "cargo mutants --no-shuffle --test-package arxd --file crates/arxd/src/vm/policy.rs "
+                         "-o OUT --cargo-arg=--locked --cargo-arg=--test --cargo-arg=vm_policy",
+            "public-egress": "cargo mutants --no-shuffle --test-package arxd --file "
+                             "crates/arxd/src/vm/public_egress.rs --exclude-re "
+                             "^crates/arxd/src/vm/public_egress\\.rs:(1404|1427|1459|1536|1541|1582): -o OUT "
+                             "--cargo-arg=--locked --cargo-arg=--test --cargo-arg=vm_public_egress "
+                             "--cargo-arg=--test --cargo-arg=vm_public_egress_policy",
+            "vm-paths": "cargo mutants --no-shuffle --test-package arxd --file crates/arxd/src/vm/paths.rs "
+                        "-o OUT --cargo-arg=--locked --cargo-arg=--test --cargo-arg=vm_paths "
+                        "--cargo-arg=--test --cargo-arg=vm_runtime",
+        }
+        for scope, command in commands.items():
+            with self.subTest(scope):
+                self.assertEqual(canonical_command(scope), command)
+                self.assertNotIn("lib_tests", SCOPES[scope])
+        self.assertEqual(phase_argv(SCOPES["vm-paths"], "Build"),
+                         ["test", "--no-run", "--verbose", "--locked", "--test", "vm_paths", "--test", "vm_runtime"])
+        self.assertEqual(phase_argv(SCOPES["vm-paths"], "Test"),
+                         ["test", "--verbose", "--locked", "--test", "vm_paths", "--test", "vm_runtime"])
+        # A summary of a test-target scope carries no library judge, and a smuggled one is refused.
+        summary = self.summary()
+        self.assertNotIn("lib_tests", summary)
+        self.assertNotIn("lib_tests", mutation_metric(summary)["details"])
+        with self.assertRaisesRegex(ValueError, "lib_tests differs"):
+            read_summary({**summary, "lib_tests": "policy::tests::"})
+
+    def test_each_scope_is_judged_by_test_targets_or_one_library_filter(self):
+        for name, spec in SCOPES.items():
+            with self.subTest(name):
+                tests, lib_tests = judge(spec)
+                self.assertTrue(bool(tests) != (lib_tests is not None))
+        self.assertEqual(judge({"tests": [], "lib_tests": "security::tests::"}), ([], "security::tests::"))
+        self.assertEqual(judge({"tests": [], "lib_tests": "vm::windows::tests::"}), ([], "vm::windows::tests::"))
+        for spec, message in (
+            ({"tests": []}, "needs test targets or a library test filter"),
+            ({"tests": ["vm_policy"], "lib_tests": "policy::tests::"}, "not both"),
+        ):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, message):
+                judge(spec)
+        # Only one module path: no libtest flag, no second filter, no unanchored tail.
+        for lib_tests in ("security::tests", "--exact", "--include-ignored", "security::tests:: --exact",
+                          "security::tests::x", "Security::tests::", "::", "", "security:::tests::", 5,
+                          ["security::tests::"]):
+            spec = {"tests": [], "lib_tests": lib_tests}
+            with self.subTest(lib_tests=lib_tests), self.assertRaisesRegex(ValueError, "module path ending in ::"):
+                judge(spec)
+            with self.subTest(argv=lib_tests), patch.dict(SCOPES, {"lib-scope": {**LIB_SCOPE, **spec}}), \
+                    self.assertRaisesRegex(ValueError, "module path ending in ::"):
+                mutants_argv("lib-scope", "out")
+
+    @patch.dict(SCOPES, {"lib-scope": LIB_SCOPE})
+    def test_library_judge_builds_only_the_lib_tests_and_filters_the_test_phase(self):
+        argv = mutants_argv("lib-scope", "D:/out", jobs=2, shard="0/3")
+        self.assertEqual(argv[-5:], ["-o", "D:/out", "--cargo-arg=--locked", "--cargo-arg=--lib",
+                                     "--cargo-test-arg=security::tests::"])
+        self.assertNotIn("--", argv)
+        self.assertNotIn("--cargo-arg=--test", argv)
+        self.assertEqual(canonical_command("lib-scope"),
+                         "cargo mutants --no-shuffle --test-package arxd --file crates/arxd/src/security.rs "
+                         "-o OUT --cargo-arg=--locked --cargo-arg=--lib --cargo-test-arg=security::tests::")
+        # Listing runs no tests, so it is the same as for a test-target scope.
+        self.assertEqual(list_argv("lib-scope"), [
+            "cargo", "mutants", "--list", "--json", "--no-shuffle", "--test-package", "arxd",
+            "--file", "crates/arxd/src/security.rs",
+        ])
+        # cargo-mutants appends --cargo-arg to both phases and --cargo-test-arg to Test only.
+        self.assertEqual(phase_argv(LIB_SCOPE, "Build"), ["test", "--no-run", "--verbose", "--locked", "--lib"])
+        self.assertEqual(phase_argv(LIB_SCOPE, "Test"),
+                         ["test", "--verbose", "--locked", "--lib", "security::tests::"])
+        labels = ("114:5: replace private -> Result<()> with Ok(())", "135:19: replace != with == in private",
+                  "192:5: replace user_scope_dpapi -> bool with true")
+        listed = listing(*labels, file=SECURITY)
+
+        def sweep():
+            return lib_outcomes((labels[0], "CaughtMutant"), (labels[1], "MissedMutant"), (labels[2], "Unviable"))
+
+        summary = summarize("lib-scope", [("0/1", sweep())], [listed], commit=COMMIT, platform=PLATFORM,
+                            baseline_logs=[lib_log(*SECURITY_TESTS)])
+        self.assertEqual((summary["tests"], summary["lib_tests"]), ([], "security::tests::"))
+        self.assertEqual(list(summary)[list(summary).index("tests") + 1:][:2], ["lib_tests", "lib_tests_passed"])
+        self.assertEqual(summary["lib_tests_passed"], 2)
+        self.assertEqual((summary["caught"], summary["missed"], summary["unviable"], summary["score_percent"]),
+                         (1, 1, 1, 50.0))
+        self.assertEqual(read_summary(summary), summary)
+        row = mutation_metric(summary)
+        self.assertEqual((row["details"]["lib_tests"], row["details"]["lib_tests_passed"], row["details"]["command"]),
+                         ("security::tests::", 2, canonical_command("lib-scope")))
+        for key, value in {"lib_tests": "security::", "tests": ["security"]}.items():
+            with self.subTest(changed=key), self.assertRaisesRegex(ValueError, f"{key} differs"):
+                read_summary({**summary, key: value})
+        dropped = dict(summary)
+        del dropped["lib_tests"]
+        with self.assertRaisesRegex(ValueError, "lib_tests differs"):
+            read_summary(dropped)
+        # Each phase must be exactly the library judge: an unfiltered or refiltered
+        # Test, a filtered Build, a missing --lib or an integration target is refused.
+        for case, (index, edit) in {
+            "Test without its filter": (1, lambda argv: argv.pop()),
+            "Test with another filter": (1, lambda argv: argv.__setitem__(-1, "security::")),
+            "Test with a second filter": (1, lambda argv: argv.append("vm::")),
+            "Test without --lib": (1, lambda argv: argv.remove("--lib")),
+            "Build with the filter": (0, lambda argv: argv.append("security::tests::")),
+            "Build without --lib": (0, lambda argv: argv.remove("--lib")),
+            "Build of an integration target": (0, lambda argv: argv.extend(["--test", "vm_policy"])),
+        }.items():
+            for outcome in (0, 1):
+                changed = sweep()
+                edit(changed["outcomes"][outcome]["phase_results"][index]["argv"])
+                with self.subTest(case, outcome=outcome), self.assertRaisesRegex(ValueError, "package and test"):
+                    summarize("lib-scope", [("0/1", changed)], [listed], commit=COMMIT, platform=PLATFORM,
+                              baseline_logs=[lib_log(*SECURITY_TESTS)])
+        # A test-target sweep never stands in for the library judge, nor the reverse.
+        with self.assertRaisesRegex(ValueError, "package and test targets"):
+            summarize("lib-scope", [("0/1", outcomes((labels[0], "CaughtMutant"), file=SECURITY))], [listed],
+                      commit=COMMIT, platform=PLATFORM, baseline_logs=[lib_log(*SECURITY_TESTS)])
+        with self.assertRaisesRegex(ValueError, "package and test targets"):
+            self.summary(shards=[("0/1", lib_outcomes((LABELS[0], "CaughtMutant"), file=POLICY))],
+                         lists=[listing(LABELS[0])])
+
+    @patch.dict(SCOPES, {"lib-scope": LIB_SCOPE})
+    def test_library_baseline_must_run_tests_of_its_module_only(self):
+        self.assertEqual(baseline_tests(LIB_SCOPE, lib_log(*SECURITY_TESTS)), sorted(SECURITY_TESTS))
+        self.assertEqual(baseline_tests(LIB_SCOPE, lib_log(*SECURITY_TESTS).replace(b"\n", b"\r\n")),
+                         sorted(SECURITY_TESTS))
+        # cargo-mutants names cargo by its full path when Cargo set $CARGO, doubling backslashes.
+        full_path = lib_log(*SECURITY_TESTS).replace(
+            b"*** cargo test", rb"*** C:\\Users\\x\\.rustup\\toolchains\\1.95.0\\bin\\cargo.exe test")
+        self.assertEqual(baseline_tests(LIB_SCOPE, full_path), sorted(SECURITY_TESTS))
+        with self.assertRaisesRegex(ValueError, "one Test command"):
+            baseline_tests(LIB_SCOPE, full_path.replace(b"cargo.exe test --verbose", b"rustc.exe test --verbose"))
+        ignored = lib_log(*SECURITY_TESTS, ignored=["security::tests::slow"])
+        self.assertEqual(baseline_tests(LIB_SCOPE, ignored), sorted(SECURITY_TESTS))
+        cases = {
+            # Review of #515: a valid filter that matches nothing passes its baseline.
+            "ran no test under security::tests::": lib_log(),
+            "ran no test under security::tests:: ": lib_log(ignored=["security::tests::slow"]),
+            # libtest matches substrings: a look-alike module is refused, not counted.
+            "outside security::tests::: sibling::my_security::tests::x":
+                lib_log(*SECURITY_TESTS, "sibling::my_security::tests::x"),
+            "outside security::tests::: other::security::tests::y": lib_log("other::security::tests::y"),
+            "disagree with its libtest totals": lib_log(*SECURITY_TESTS, running=3),
+            "disagree with its libtest totals ": lib_log(*SECURITY_TESTS, reported=1),
+            "disagree with its libtest totals  ": lib_log(SECURITY_TESTS[0], SECURITY_TESTS[0]),
+            "exactly one passing library test run ": lib_log(*SECURITY_TESTS).replace(b"0 failed", b"1 failed"),
+            "exactly one passing library test run  ": lib_log(*SECURITY_TESTS).replace(b"test result: ok.", b""),
+            "the scope's one Test command": lib_log(*SECURITY_TESTS, test_filter="security::"),
+            "the scope's one Test command ": lib_log(*SECURITY_TESTS).replace(b" --lib security", b" security"),
+            "the scope's one Test command  ": lib_log(*SECURITY_TESTS).replace(b"*** cargo test --verbose", b"***"),
+            "not UTF-8": lib_log(*SECURITY_TESTS) + b"\xff",
+        }
+        for message, log in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(ValueError, re.escape(message.strip())):
+                baseline_tests(LIB_SCOPE, log)
+        with self.assertRaisesRegex(ValueError, "Only a library-judged scope"):
+            baseline_tests(SCOPES["vm-policy"], lib_log(*SECURITY_TESTS))
+
+    def test_library_baseline_requires_one_matching_test_package(self):
+        log = lib_log(*SECURITY_TESTS)
+        package = b"--package=arxd@0.1.0"
+        header = b"*** cargo test --verbose " + package
+        for valid in (b"arxd", b"arxd@0.1.0", b"arxd@1.2.3-rc.1+build", b"arxd@1.2.3+001"):
+            with self.subTest(package=valid):
+                self.assertEqual(baseline_tests(LIB_SCOPE, log.replace(header, b"*** cargo test --verbose --package=" + valid)),
+                                 sorted(SECURITY_TESTS))
+        for args in (b"--package=other@0.1.0 ", b"", package + b" --package=arxd ", b"--package=arxd@ ",
+                     b"--package=arxd@garbage ", b"--package=arxd@1.2 ", b"--package=arxd@01.2.3 ",
+                     b"--package=arxd@1.2.3-rc.01 ", b"--package=arxd@1.2.3-rc..1 ", b"--package=arxd@1.2.3+ "):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "one Test command"):
+                baseline_tests(LIB_SCOPE, log.replace(header + b" ", b"*** cargo test --verbose " + args))
+
+    def test_library_baseline_decodes_escaped_cargo_path(self):
+        log = lib_log(*SECURITY_TESTS).replace(
+            b"*** cargo test", rb"*** C:\\Program\ Files\\Bob\'s\ Tools\\bin\\cargo.exe test")
+        self.assertEqual(baseline_tests(LIB_SCOPE, log), sorted(SECURITY_TESTS))
+
+    def test_library_baseline_counts_only_an_ordered_successful_test_phase(self):
+        log = lib_log(*SECURITY_TESTS)
+        exit_marker = b"*** result: Success\n"
+        test_header = b"*** cargo test --verbose"
+        build, _, test = log.partition(test_header)
+        setup, _, run_and_exit = test.partition(b"\nrunning ")
+        run, _, _ = (b"\nrunning " + run_and_exit).partition(exit_marker)
+        cases_only, _, totals = run.partition(b"test result:")
+        result = b"test result:" + totals
+        failed = b"test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        prefix = build + test_header + setup
+        cases = {
+            "run in Build": build.replace(exit_marker, run + exit_marker) + test_header + setup + exit_marker,
+            "run after exit": prefix + b"\n" + exit_marker + run,
+            "result before cases": prefix + b"\n" + result + cases_only + exit_marker,
+            "extra failure before run": prefix + b"\n" + failed + run + exit_marker,
+            "extra failure after pass": prefix + run + failed + exit_marker,
+            "two runs": prefix + run + run + exit_marker,
+            "extra passing result": prefix + run + result + exit_marker,
+            "unexpected setup output": prefix + b"\nerror: Test did not run\n" + run + exit_marker,
+            "unexpected output after totals": prefix + run + b"failures:\n" + exit_marker,
+            "wrong executable filter": log.replace(b"security::tests::`", b"sibling::tests::`"),
+            "missing exit": prefix + run,
+            "failed exit": prefix + run + b"*** result: Failure(101)\n",
+        }
+        for case, bad_log in cases.items():
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                baseline_tests(LIB_SCOPE, bad_log)
+        # Earlier output is outside the Test phase and does not affect its counts.
+        self.assertEqual(baseline_tests(LIB_SCOPE, run + log), sorted(SECURITY_TESTS))
+
+    def test_library_baseline_requires_exactly_one_newline_terminated_final_exit(self):
+        log = lib_log(*SECURITY_TESTS)
+        cases = {
+            "missing final newline": log[:-1],
+            "appended failure": log + b"\n*** result: Failure(101)\n",
+            "appended success": log + b"\n*** result: Success\n",
+            "trailing blank line": log + b"\n",
+            "trailing stray carriage return": log + b"\r",
+            "trailing text": log + b"error: stopped after reported success\n",
+            "trailing phase": log + log.split(b"*** baseline\n", 1)[1],
+        }
+        for case, bad_log in cases.items():
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                baseline_tests(LIB_SCOPE, bad_log)
+
+    @patch.dict(SCOPES, {"lib-scope": LIB_SCOPE})
+    def test_summary_refuses_a_library_sweep_whose_baseline_ran_nothing(self):
+        labels = ("114:5: replace private -> Result<()> with Ok(())", "135:19: replace != with == in private")
+        listed = listing(*labels, file=SECURITY)
+        # The reviewer's sweep: the baseline passed, and every mutant was "missed".
+        vacuous = lib_outcomes((labels[0], "MissedMutant"), (labels[1], "MissedMutant"))
+
+        def merge(logs, shards=None):
+            return summarize("lib-scope", shards or [("0/1", vacuous)], [listed] * len(shards or [0]),
+                             commit=COMMIT, platform=PLATFORM, baseline_logs=logs)
+
+        self.assertEqual(merge([lib_log(*SECURITY_TESTS)])["missed"], 2)
+        with self.assertRaisesRegex(ValueError, "ran no test under security::tests::"):
+            merge([lib_log()])
+        for logs in (None, [], [lib_log(*SECURITY_TESTS)] * 2):
+            with self.subTest(logs=logs), self.assertRaisesRegex(ValueError, "needs each shard's baseline log"):
+                merge(logs)
+        halves = [("0/2", lib_outcomes((labels[0], "CaughtMutant"))),
+                  ("1/2", lib_outcomes((labels[1], "CaughtMutant")))]
+        self.assertEqual(merge([lib_log(*SECURITY_TESTS)] * 2, halves)["caught"], 2)
+        with self.assertRaisesRegex(ValueError, "ran different library tests"):
+            merge([lib_log(*SECURITY_TESTS), lib_log(SECURITY_TESTS[0])], halves)
+        with self.assertRaisesRegex(ValueError, "ran no test"):
+            merge([lib_log(*SECURITY_TESTS), lib_log()], halves)
+        # A test-target scope takes no baseline logs, so its inputs stay as before.
+        with self.assertRaisesRegex(ValueError, "Only a library-judged scope takes baseline logs"):
+            summarize("vm-policy", self.shards, [self.listed] * 2, commit=COMMIT, platform=PLATFORM,
+                      baseline_logs=[lib_log(*SECURITY_TESTS)] * 2)
+        summary = merge([lib_log(*SECURITY_TESTS)])
+        for value in (0, None, -1, True, "2"):
+            changed = {**summary, "lib_tests_passed": value}
+            if value is None:
+                del changed["lib_tests_passed"]
+            with self.subTest(lib_tests_passed=value), self.assertRaisesRegex(ValueError, "lib_tests_passed"):
+                read_summary(changed)
+        # Review minor of #515: a test-target summary may not carry library fields, even as null.
+        plain = self.summary()
+        for extra in ({"lib_tests": None}, {"lib_tests_passed": 3}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "lib_tests"):
+                read_summary({**plain, **extra})
+
+    @patch.dict(SCOPES, {"lib-scope": LIB_SCOPE})
+    def test_run_fails_the_shard_when_the_library_baseline_ran_nothing(self):
+        listed = listing("114:5: replace private -> Result<()> with Ok(())", file=SECURITY)
+
+        def cargo(log, status=2):
+            def fake(argv, **_):
+                if argv[:3] == ["cargo", "mutants", "--version"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout=b"cargo-mutants 27.1.0\n")
+                if "--list" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(listed).encode())
+                out = Path(argv[argv.index("-o") + 1])
+                (out / "mutants.out/log").mkdir(parents=True, exist_ok=True)
+                if log is not None:
+                    (out / "mutants.out/log/baseline.log").write_bytes(log)
+                return subprocess.CompletedProcess(argv, status)
+            return fake
+
+        with tempfile.TemporaryDirectory() as scratch:
+            for name, (log, message) in {
+                "tests ran": (lib_log(*SECURITY_TESTS), None),
+                "zero tests": (lib_log(), "ran no test under security::tests::"),
+                "look-alike": (lib_log("other::security::tests::y"), "outside security::tests::"),
+                "no log": (None, "baseline.log"),
+            }.items():
+                output = Path(scratch, name)
+                with self.subTest(name), patch("collect_mutants.subprocess.run", side_effect=cargo(log)):
+                    if message is None:
+                        self.assertEqual(collect_mutants.run("lib-scope", output, 1, "0/1"), 0)
+                        self.assertTrue((output / MUTANT_LIST).is_file())
+                    else:
+                        with self.assertRaisesRegex((ValueError, OSError), message):
+                            collect_mutants.run("lib-scope", output, 1, "0/1")
+            # A test-target scope's run reads no baseline log.
+            with patch("collect_mutants.subprocess.run", side_effect=cargo(None)), \
+                    patch.dict(SCOPES, {"plain": {**SCOPES["vm-policy"], "files": [SECURITY]}}):
+                self.assertEqual(collect_mutants.run("plain", Path(scratch, "plain"), 1, "0/1"), 0)
+
+    def test_workflow_hands_library_scopes_their_baseline_logs(self):
+        workflow = (ROOT / ".github/workflows/mutants.yml").read_text(encoding="utf-8")
+        upload = workflow.partition("      - name: Upload library baseline log\n")[2].partition("\n\n")[0]
+        self.assertIn("if: ${{ always() && steps.judge.outputs.kind == 'lib' }}", upload)
+        self.assertIn("path: ${{ runner.temp }}/mutants/mutants.out/log/baseline.log", upload)
+        self.assertEqual(workflow.count("${{ runner.temp }}/mutants/mutants.out/log/baseline.log"), 1)
+        download = workflow.partition("      - name: Download library baseline logs\n")[2].partition("      - name:")[0]
+        self.assertIn("if: ${{ steps.judge.outputs.kind == 'lib' }}", download)
+        self.assertIn("pattern: mutants-baseline-${{ matrix.scope }}-shard-*", download)
+        self.assertIn('collect_mutants.py judge --scope "$SCOPE"', workflow)
+        self.assertIn('args+=(--baseline-log "$SHARDS/baselines/mutants-baseline-$SCOPE-shard-$k/baseline.log")',
+                      workflow)
+        with patch.dict(SCOPES, {"lib-scope": LIB_SCOPE}):
+            for scope, kind in (("vm-policy", "tests"), ("public-egress", "tests"), ("lib-scope", "lib")):
+                output = io.StringIO()
+                with self.subTest(scope), patch("sys.argv", ["collect_mutants.py", "judge", "--scope", scope]), \
+                        redirect_stdout(output):
+                    self.assertEqual(collect_mutants.main(), 0)
+                self.assertEqual(output.getvalue(), f"{kind}\n")
 
     def test_metric_row_is_measured_with_explicit_scope_details(self):
         row = mutation_metric(self.summary())

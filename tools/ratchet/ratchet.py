@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 
-from collect_ci import collect_ci, timestamp
+from collect_ci import WINDOWS_SKIP_METRIC, collect_ci, timestamp, windows_skip_observation
 from collect_mutants import MAX_SUMMARY_BYTES, bounded_json, read_summary
 from collect_static import (
     ISSUE_WEIGHTS, clippy_count, command, issue_entries, known_issues, read_source, workspace_code,
@@ -29,10 +29,17 @@ GUARDED = {
     "unsafe_blocks": ("blocks", "lower", 0, "tracked Rust workspace source"),
     "rust_files_over_2000_lines": ("files", "lower", 0, "tracked Rust workspace source"),
 }
+CI_GUARDED = {
+    WINDOWS_SKIP_METRIC: ("tests", "lower", 0, "GitHub Actions Windows Rust job logs"),
+}
 CI = {
     "ci_wall_p50_s": ("seconds", "lower", 60, "GitHub Actions main push CI"),
     "ci_wall_p90_s": ("seconds", "lower", 120, "GitHub Actions main push CI"),
+    "ci_windows_rust_job_p50_s": ("seconds", "lower", 60, "GitHub Actions slowest Windows Rust shard per run"),
+    "ci_windows_rust_job_p90_s": ("seconds", "lower", 120, "GitHub Actions slowest Windows Rust shard per run"),
+    "ci_windows_rust_job_cancels": ("jobs", "lower", None, "GitHub Actions Windows Rust job sample"),
     "main_red_minutes_per_week": ("minutes/week", "lower", 30, "GitHub Actions main push CI"),
+    **CI_GUARDED,
 }
 MUTATION = ("percent", "higher", 0, "cargo mutants")
 MUTATION_PENDING = "Needs lane E safety-core mutation sweep"
@@ -95,15 +102,32 @@ def mutation_metric(summary=None):
         "scope", "package", "files", "tests", "platform", "cargo_mutants_version", "command",
         "total", "caught", "missed", "timeout", "unviable",
     )}
+    if "lib_tests" in summary:
+        details["lib_tests"] = summary["lib_tests"]
+        details["lib_tests_passed"] = summary["lib_tests_passed"]
     details["score"] = "caught / (caught + missed); timeouts and unviable mutants excluded"
     return metric(MUTATION, summary["score_percent"], summary["commit"], details=details)
 
 
 def snapshot(root, revision, as_of, mutation=None):
-    values, ci_details = collect_ci(revision, as_of)
+    ci_reason = None
+    try:
+        values, ci_details = collect_ci(revision, as_of)
+    except ValueError as error:
+        if str(error) not in {
+            "CI history lacks the requested main revision or a completed pre-window run",
+            "Requested main revision has no completed CI attempt as of the cutoff",
+        }:
+            raise
+        values, ci_details = {}, {}
+        ci_reason = str(error)
     rows = static_metrics(root, revision)
-    rows.update({name: metric(CI[name], value, revision, details=ci_details[name])
-                 for name, value in values.items()})
+    for name, spec in CI.items():
+        reason = ci_details.get(name, {}).get("reason", ci_reason)
+        unit, direction, _, source = spec
+        rows[name] = metric((unit, direction, None, source), reason=reason,
+                            details=ci_details.get(name)) if reason else \
+            metric(spec, values[name], revision, details=ci_details[name])
     rows.update({name: metric((unit, direction, None, source), reason=reason)
                  for name, (unit, direction, source, reason) in UNMEASURED.items()})
     rows["mutation_score"] = mutation_metric(mutation)
@@ -160,10 +184,10 @@ def excluded(reference, observations, names=None):
     return reasons
 
 
-def compare(reference, observations):
+def compare(reference, observations, names=GUARDED):
     """Return numeric guard regressions outside their base noise bands."""
     regressions = []
-    for name in GUARDED:
+    for name in names:
         baseline, observed = reference[name], observations[name]
         if baseline["status"] != "measured" or observed["status"] != "measured":
             raise ValueError(f"Guarded metric {name} needs two measurements")
@@ -173,6 +197,24 @@ def compare(reference, observations):
         if name != "known_issue_weight" and -improvement > number(baseline["noise_band"]):
             regressions.append(name)
     return regressions
+
+
+def check_windows_skips(root, run_id, attempt):
+    reference = load_snapshot(root / "metrics/baseline.json")
+    observation = windows_skip_observation(run_id, attempt)
+    skipped = observation["skipped"]
+    if skipped is None:
+        raise ValueError("Windows Rust job has no production nextest report")
+    observed = {WINDOWS_SKIP_METRIC: metric(CI_GUARDED[WINDOWS_SKIP_METRIC], skipped)}
+    regressions = compare(reference, observed, CI_GUARDED)
+    reports = observation.get("shards", [observation])
+    job_ids = ", ".join(str(report["job_id"]) for report in reports)
+    print(f"{WINDOWS_SKIP_METRIC}: {reference[WINDOWS_SKIP_METRIC]['value']} -> {skipped} "
+          f"(Windows job IDs {job_ids}, band 0)")
+    if regressions:
+        print(f"Ratchet regressions: {', '.join(regressions)}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def compare_issues(base, head):
@@ -293,6 +335,9 @@ def main():
     check.add_argument("--base-root", type=Path, default=ROOT, help="checkout for the base ROADMAP")
     check.add_argument("--baseline", type=Path)
     check.add_argument("--base-sha", help="require the guarded rows to come from this commit")
+    skip_check = commands.add_parser("check-windows-skips", help="compare a CI job log with the skip baseline")
+    skip_check.add_argument("--run-id", type=int, required=True)
+    skip_check.add_argument("--attempt", type=int, required=True)
     score = commands.add_parser("fitness", help="score a snapshot against a fixed reference")
     score.add_argument("reference", type=Path)
     score.add_argument("observation", type=Path)
@@ -308,6 +353,8 @@ def main():
     if args.action == "mutation":
         print(json.dumps(mutation_metric(bounded_json(args.summary, MAX_SUMMARY_BYTES)), indent=2))
         return 0
+    if args.action == "check-windows-skips":
+        return check_windows_skips(ROOT, args.run_id, args.attempt)
 
     root = getattr(args, "root", ROOT).resolve(strict=True)
     revision = checkout_revision(root)

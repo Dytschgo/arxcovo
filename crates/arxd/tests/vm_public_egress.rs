@@ -1133,6 +1133,15 @@ fn admission_refuses_missing_or_mismatched_evidence_with_typed_reasons() {
         BootPurpose::InstalledStaticWeb(&lease, StaticNetwork::PublicEgress(&forged)),
     );
     let forged_plan = forged_plan.plan().unwrap();
+    // Another spelling that carries the held identity and pin.
+    let respelled = artifact(ArtifactRole::PublicEgressPolicy, "D:/vm/egress/other.txt")
+        .with_identity(custodied.identity())
+        .with_pin(pin);
+    let respelled_plan = inputs.recipe(
+        &inputs.patched,
+        BootPurpose::InstalledStaticWeb(&lease, StaticNetwork::PublicEgress(&respelled)),
+    );
+    let respelled_plan = respelled_plan.plan().unwrap();
     let restricted = inputs.recipe(
         &inputs.stock,
         BootPurpose::InstalledStaticWeb(&lease, StaticNetwork::RestrictedOrigin),
@@ -1173,7 +1182,10 @@ fn admission_refuses_missing_or_mismatched_evidence_with_typed_reasons() {
     };
 
     use EgressRefusal::*;
-    let mut checked = vec![(admit(&restricted, full), PlanMismatch)];
+    let mut checked = vec![
+        (admit(&restricted, full), PlanMismatch),
+        (admit(&respelled_plan, full), PolicyMismatch),
+    ];
     for (evidence, refusal) in [
         // Enrollment is checked before custody, so no evidence at all, or a
         // missing held policy without a profile, refuses as `Unenrolled`.
@@ -1292,6 +1304,11 @@ fn custody_rechecks_the_held_anchor_and_leaf_at_verification() {
     let pin = dir.write("policy.txt", policy_text().as_bytes());
     let custodied = CustodiedPolicy::open(dir.path(), "policy.txt", pin).unwrap();
     assert_eq!(custodied.verify(), Ok(()));
+    let debug = format!("{custodied:?}");
+    assert!(
+        debug.starts_with("CustodiedPolicy {") && !debug.contains("policy.txt"),
+        "{debug}"
+    );
     let leaf = dir.path().join("policy.txt");
     let refused = Err(EgressRefusal::PolicyCustody);
     #[cfg(unix)]

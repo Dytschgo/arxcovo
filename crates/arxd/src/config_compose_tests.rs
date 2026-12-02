@@ -1,8 +1,12 @@
+use super::static_compose::{StaticComposeAcquireRefusal, StaticRoot, StaticRootCheck};
 use super::*;
 use crate::{
     mcp::vm::Supervisor,
     store::vm::VmStore,
-    vm::compose_secrets::{Dpapi, SecretSource},
+    vm::{
+        compose_secrets::{Dpapi, SecretSource},
+        qualification::DossierHoldRefusal,
+    },
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -360,11 +364,7 @@ fn aliases_ancestry_and_reparse_paths_are_refused() {
     }
 }
 
-#[test]
-fn static_compose_custody_verifies_four_disjoint_pins_before_opening_state() {
-    use crate::vm::runtime::NativeRefusal;
-
-    let roots = Roots::new();
+fn static_profile(roots: &Roots) -> Value {
     let parent = roots.state.parent().unwrap();
     let dossier = parent.join("dossier");
     let backup = parent.join("backup");
@@ -380,7 +380,8 @@ fn static_compose_custody_verifies_four_disjoint_pins_before_opening_state() {
     let enrollment = parent.join("docker.json");
     fs::write(&enrollment, br#"{"class":"docker"}"#).unwrap();
     set_owner(&enrollment);
-    let backup_json = json!({
+    let mut raw = roots.profile();
+    raw["backup"] = json!({
         "root": backup,
         "expected_root": measured(&backup),
         "targets": [{
@@ -388,7 +389,6 @@ fn static_compose_custody_verifies_four_disjoint_pins_before_opening_state() {
             "database":"store.sqlite3", "max_bytes":8192
         }]
     });
-    let mut raw = roots.profile();
     raw["test_vms"]["enabled"] = json!(true);
     raw["test_vms"]["static_compose"] = json!({
         "selection": {
@@ -399,29 +399,85 @@ fn static_compose_custody_verifies_four_disjoint_pins_before_opening_state() {
             "scope": "aa".repeat(32)
         }
     });
-    // Exercise the root holder on CI even if its temp volume is C:.
-    // The separate profile validation test checks the D: restriction.
-    let flat = |profile: &Value| {
-        let mut vm: TestVms = serde_json::from_value(profile["test_vms"].clone()).unwrap();
-        let mut static_profile = vm.static_compose.take().unwrap();
-        static_profile.backup = Some(serde_json::from_value(profile["backup"].clone()).unwrap());
-        let state = RootPin::acquire_enrolled(&roots.state, vm.expected_store.as_ref().unwrap())?;
-        let secret = ComposeRoot {
-            configured: roots.secrets.clone(),
-            pin: RootPin::acquire_enrolled(
-                &roots.secrets,
-                &vm.expected_compose_secret_root.as_ref().unwrap().0,
-            )?,
-        };
-        StaticComposeCustody::acquire(&static_profile, &roots.state, &state, Some(&secret))
+    raw
+}
+
+// Exercise the root holder on CI even if its temp volume is C:.
+// The separate profile validation test checks the D: restriction.
+fn acquire_fixture(roots: &Roots, profile: &Value) -> Result<StaticComposeCustody> {
+    let mut vm: TestVms = serde_json::from_value(profile["test_vms"].clone()).unwrap();
+    let mut static_profile = vm.static_compose.take().unwrap();
+    static_profile.backup = Some(serde_json::from_value(profile["backup"].clone()).unwrap());
+    let state = RootPin::acquire_enrolled(&roots.state, vm.expected_store.as_ref().unwrap())?;
+    let secret = ComposeRoot {
+        configured: roots.secrets.clone(),
+        pin: RootPin::acquire_enrolled(
+            &roots.secrets,
+            &vm.expected_compose_secret_root.as_ref().unwrap().0,
+        )?,
     };
-    raw["backup"] = backup_json;
-    let held = flat(&raw).unwrap();
+    StaticComposeCustody::acquire(&static_profile, &roots.state, &state, Some(&secret))
+        .map_err(Into::into)
+}
+
+fn expect_static_refusal(roots: &Roots, profile: &Value, reason: StaticComposeAcquireRefusal) {
+    let error = acquire_fixture(roots, profile)
+        .err()
+        .expect("custody must refuse");
+    assert_eq!(
+        error.downcast_ref::<StaticComposeAcquireRefusal>(),
+        Some(&reason)
+    );
+    assert_eq!(error.to_string(), "static Compose custody refused");
+    assert_eq!(error.chain().count(), 1);
+}
+
+#[test]
+fn static_compose_custody_verifies_four_disjoint_pins_before_opening_state() {
+    use crate::vm::runtime::NativeRefusal;
+
+    let roots = Roots::new();
+    let mut raw = static_profile(&roots);
+    let parent = roots.state.parent().unwrap();
+    let held = acquire_fixture(&roots, &raw).unwrap_or_else(|error| {
+        if let Some(reason) = error.downcast_ref::<StaticComposeAcquireRefusal>() {
+            panic!("custody refused: {reason:?}");
+        }
+        panic!("fixture root pin refused: {error}");
+    });
     held.verify().unwrap();
-    assert!(open_for_delete(&backup).is_err());
-    assert!(open_for_delete(&dossier).is_err());
+    assert!(open_for_delete(&parent.join("backup")).is_err());
+    assert!(open_for_delete(&parent.join("dossier")).is_err());
     drop(held);
 
+    raw.as_object_mut().unwrap().remove("backup");
+    let vm = roots.load(&raw).unwrap();
+    assert_eq!(
+        vm.custody.select_static_dossier(None).err(),
+        Some(NativeRefusal::QualificationMissing),
+    );
+    vm.custody.verify().unwrap();
+    assert!(!roots.state.join("activity.sqlite3").exists());
+}
+
+#[test]
+fn static_compose_custody_refusals_name_failed_root_checks() {
+    use StaticComposeAcquireRefusal as Refusal;
+
+    let roots = Roots::new();
+    let mut raw = static_profile(&roots);
+    let parent = roots.state.parent().unwrap();
+    let dossier = parent.join("dossier");
+    let backup = parent.join("backup");
+    let registry = parent.join("registry");
+    fs::create_dir(&registry).unwrap();
+    set_owner(&registry);
+    icacls(&registry, &["/inheritance:d"]);
+    raw["test_vms"]["static_compose"]["registry"] = json!({
+        "root": registry,
+        "expected_root": measured(&registry),
+    });
+    let expect = |profile: &Value, reason| expect_static_refusal(&roots, profile, reason);
     for (pointer, value) in [
         (
             "/test_vms/expected_store/directory_file_id",
@@ -431,34 +487,76 @@ fn static_compose_custody_verifies_four_disjoint_pins_before_opening_state() {
             "/test_vms/expected_compose_secret_root/volume_serial",
             json!("00".repeat(8)),
         ),
+    ] {
+        let mut wrong = raw.clone();
+        *wrong.pointer_mut(pointer).unwrap() = value;
+        let error = acquire_fixture(&roots, &wrong).err().unwrap();
+        assert!(error.is::<VmStoreIdentityRefusal>(), "{pointer}");
+    }
+    for (pointer, value, reason) in [
         (
             "/test_vms/static_compose/selection/expected_dossier_root/directory_file_id",
-            json!("00".repeat(16)),
-        ),
-        (
-            "/test_vms/static_compose/selection/seal_sha256",
-            json!("11".repeat(32)),
+            json!("11".repeat(16)),
+            Refusal::Root(StaticRoot::Dossier, StaticRootCheck::EnrolledPin),
         ),
         (
             "/backup/expected_root/volume_guid",
             json!(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\"),
+            Refusal::Root(StaticRoot::Backup, StaticRootCheck::EnrolledPin),
+        ),
+        (
+            "/test_vms/static_compose/registry/expected_root/directory_file_id",
+            json!("11".repeat(16)),
+            Refusal::Root(StaticRoot::Registry, StaticRootCheck::EnrolledPin),
         ),
     ] {
         let mut wrong = raw.clone();
         *wrong.pointer_mut(pointer).unwrap() = value;
-        assert!(flat(&wrong).is_err(), "{pointer}");
+        expect(&wrong, reason);
     }
     // Identical and nested physical roots must both fail with correct pins.
     let nested = roots.secrets.join("nested");
     fs::create_dir(&nested).unwrap();
     set_owner(&nested);
     icacls(&nested, &["/inheritance:d"]);
-    for overlap in [&roots.state, &roots.secrets, &dossier, &nested] {
+    for (overlap, conflict) in [
+        (&roots.state, StaticRoot::State),
+        (&roots.secrets, StaticRoot::Secret),
+        (&dossier, StaticRoot::Dossier),
+        (&nested, StaticRoot::Secret),
+    ] {
         let mut wrong = raw.clone();
         wrong["backup"]["root"] = json!(overlap);
         wrong["backup"]["expected_root"] = json!(measured(overlap));
-        assert!(flat(&wrong).is_err());
+        let roles = if conflict == StaticRoot::Dossier {
+            (StaticRoot::Dossier, StaticRoot::Backup)
+        } else {
+            (StaticRoot::Backup, conflict)
+        };
+        expect(&wrong, Refusal::HeldDirectoryDisjointness(roles.0, roles.1));
     }
+    for (path, role) in [
+        (&roots.state, StaticRoot::State),
+        (&roots.secrets, StaticRoot::Secret),
+        (&backup, StaticRoot::Backup),
+        (&registry, StaticRoot::Registry),
+        (&dossier, StaticRoot::Dossier),
+    ] {
+        icacls(path, &["/inheritance:e"]);
+        expect(&raw, Refusal::Root(role, StaticRootCheck::PrivateAcl));
+        icacls(path, &["/inheritance:d"]);
+    }
+}
+
+#[test]
+fn static_compose_custody_refusals_name_failed_path_checks() {
+    use StaticComposeAcquireRefusal as Refusal;
+
+    let roots = Roots::new();
+    let raw = static_profile(&roots);
+    let expect = |profile: &Value, reason| expect_static_refusal(&roots, profile, reason);
+    let parent = roots.state.parent().unwrap();
+    let dossier = parent.join("dossier");
     let junction = parent.join("dossier-link");
     assert!(
         Command::new("cmd")
@@ -473,23 +571,141 @@ fn static_compose_custody_verifies_four_disjoint_pins_before_opening_state() {
     );
     let mut wrong = raw.clone();
     wrong["test_vms"]["static_compose"]["selection"]["dossier"] = json!(junction);
-    assert!(flat(&wrong).is_err());
+    expect(
+        &wrong,
+        Refusal::Root(StaticRoot::Dossier, StaticRootCheck::ConfiguredPath),
+    );
     fs::remove_dir(&junction).unwrap();
 
-    icacls(&backup, &["/inheritance:e"]);
-    assert!(
-        flat(&raw).is_err(),
-        "private ACL must be protected from inheritance"
-    );
+    let profile = serde_json::from_value(raw["test_vms"]["static_compose"].clone()).unwrap();
+    let state = RootPin::acquire(&roots.state).unwrap();
+    for (name, check) in [
+        (roots.secrets.clone(), StaticRootCheck::Identity),
+        (
+            roots.state.canonicalize().unwrap(),
+            StaticRootCheck::MountedName,
+        ),
+    ] {
+        assert_eq!(
+            StaticComposeCustody::acquire(&profile, &name, &state, None).err(),
+            Some(Refusal::Root(StaticRoot::State, check)),
+        );
+    }
+}
 
+#[test]
+fn static_compose_custody_refusals_name_failed_enrollment_and_seal_checks() {
+    use StaticComposeAcquireRefusal as Refusal;
+
+    let roots = Roots::new();
+    let mut raw = static_profile(&roots);
+    let parent = roots.state.parent().unwrap();
+    let enrollment_directory = parent.join("enrollment-directory");
+    fs::create_dir(&enrollment_directory).unwrap();
+    let expect = |profile: &Value, reason| expect_static_refusal(&roots, profile, reason);
+    for (field, value, reason) in [
+        (
+            "seal_sha256",
+            json!("11".repeat(32)),
+            Refusal::Dossier(DossierHoldRefusal::SealDigest),
+        ),
+        ("scope", json!("00".repeat(32)), Refusal::SelectionPins),
+        (
+            "enrollment",
+            json!(parent.join("missing.json")),
+            Refusal::EnrollmentPath,
+        ),
+        (
+            "enrollment",
+            json!(&parent.to_str().unwrap()[..3]),
+            Refusal::EnrollmentParent,
+        ),
+        (
+            "enrollment",
+            json!(enrollment_directory),
+            Refusal::Dossier(DossierHoldRefusal::EnrollmentPin),
+        ),
+    ] {
+        let mut wrong = raw.clone();
+        wrong["test_vms"]["static_compose"]["selection"][field] = value;
+        expect(&wrong, reason);
+    }
+
+    let nested = roots.secrets.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let nested_enrollment = nested.join("enrollment.json");
+    fs::write(&nested_enrollment, br#"{"class":"docker"}"#).unwrap();
+    let mut wrong = raw.clone();
+    wrong["test_vms"]["static_compose"]["selection"]["enrollment"] = json!(nested_enrollment);
+    expect(&wrong, Refusal::EnrollmentOverlap(StaticRoot::Secret));
+
+    let enrollment = parent.join("docker.json");
+    icacls(&enrollment, &["/grant", "*S-1-1-0:R"]);
+    expect(&raw, Refusal::Dossier(DossierHoldRefusal::EnrollmentAcl));
+    icacls(&enrollment, &["/remove:g", "*S-1-1-0"]);
+    fs::write(&enrollment, vec![0; 16_385]).unwrap();
+    expect(&raw, Refusal::Dossier(DossierHoldRefusal::EnrollmentRead));
+    fs::write(&enrollment, b"{}").unwrap();
+    expect(&raw, Refusal::Dossier(DossierHoldRefusal::EnrollmentClass));
+    fs::write(&enrollment, br#"{"class":"docker"}"#).unwrap();
+    let seal = parent.join("dossier").join("qualification.json");
+    fs::write(&seal, []).unwrap();
+    expect(&raw, Refusal::Dossier(DossierHoldRefusal::SealRead));
+    fs::remove_file(seal).unwrap();
+    expect(&raw, Refusal::Dossier(DossierHoldRefusal::SealOpen));
+
+    // The production config API still returns the original opaque error.
     raw.as_object_mut().unwrap().remove("backup");
-    let vm = roots.load(&raw).unwrap();
-    assert_eq!(
-        vm.custody.select_static_dossier(None).err(),
-        Some(NativeRefusal::QualificationMissing),
-    );
-    vm.custody.verify().unwrap();
+    let error = roots.load(&raw).err().expect("missing seal must refuse");
+    assert!(error.is::<StaticComposeCustodyRefusal>());
+    assert_eq!(error.to_string(), "static Compose custody refused");
+    assert_eq!(error.chain().count(), 1);
     assert!(!roots.state.join("activity.sqlite3").exists());
+}
+
+#[test]
+fn prepared_static_dossier_refusals_distinguish_its_own_root_checks() {
+    use crate::vm::{
+        paths::LocalPath, qualification::PreparedStaticDossier,
+        qualification_record::DockerSelection,
+    };
+
+    let roots = Roots::new();
+    static_profile(&roots);
+    let parent = roots.state.parent().unwrap();
+    let dossier_path = parent.join("dossier");
+    let expected = measured(&dossier_path);
+    let dossier = LocalPath::parse(dossier_path.to_str().unwrap()).unwrap();
+    let enrollment = LocalPath::parse(parent.join("docker.json").to_str().unwrap()).unwrap();
+    let hold = |path, pin| {
+        PreparedStaticDossier::hold(
+            path,
+            pin,
+            &enrollment,
+            (
+                DockerSelection {
+                    seal_sha256: [1; 32],
+                    scope: [2; 32],
+                },
+                None,
+            ),
+        )
+        .err()
+    };
+    assert_eq!(
+        hold(&enrollment, &expected),
+        Some(DossierHoldRefusal::DossierPin)
+    );
+    let other = measured(&roots.state);
+    assert_eq!(
+        hold(&dossier, &other),
+        Some(DossierHoldRefusal::DossierIdentity)
+    );
+    icacls(&dossier_path, &["/inheritance:e"]);
+    assert_eq!(
+        hold(&dossier, &expected),
+        Some(DossierHoldRefusal::DossierAcl)
+    );
 }
 
 const CANARY: &[u8] = b"synthetic compose custody fixture";

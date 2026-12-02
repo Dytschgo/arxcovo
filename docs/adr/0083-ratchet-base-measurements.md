@@ -27,3 +27,11 @@ partition for the lockfile and vendored sources. Candidate code is compiled
 on the PR runner, separate from the base measurement. The PR workflow file
 is itself reviewable input. Changes to the workflow or collector surface
 in the job summary, and the check remains advisory.
+
+The Windows test skip guard uses the fixed scoreboard cap and checks the
+completed Windows job after a successful main CI push. The log only becomes
+available after the job completes, so this guard runs separately from the
+static PR comparison. The same command can check a completed PR CI job from
+the base checkout. The scoreboard uses a recent maximum on ReFS and requires
+a ReFS run of both partitions to confirm zero. See the
+[collection rules](../../tools/ratchet/README.md#collection-rules).

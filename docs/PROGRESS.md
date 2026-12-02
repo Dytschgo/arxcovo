@@ -1,5 +1,211 @@
 # Arxcovo progress
 
+## Ratchet batch 10 (2026-12-02)
+
+*The last merged PR was [#546](https://github.com/Dytschgo/arxcovo/pull/546) at `ab466b7f` (11:55Z). Its PR CI passed on `6f9aecc2`. The first sharded main run was in progress at verification. [PR CI 46873396183](https://github.com/Dytschgo/arxcovo/actions/runs/46873396183) · [Main CI 46876049387](https://github.com/Dytschgo/arxcovo/actions/runs/46876049387)*
+
+### Merges
+
+Batch 9 [#538](https://github.com/Dytschgo/arxcovo/pull/538) merged at 06:18Z as `771400b3`. The first seven entries below landed before #538. This batch carries forward six incident entries and records #526, which landed after the batch 9 ledger cutoff. The remaining twelve entries are all merges after #538 through #546. Review verdicts refer to the reviewed PR heads or the reviews carried to the final heads. Sol and Astra are OpenAI models, Opus is Anthropic, and Gemini 4 Neon is Google via Antigravity.
+
+| PR and main SHA | Purpose and outcome | Builder | Review |
+| --- | --- | --- | --- |
+| [#529](https://github.com/Dytschgo/arxcovo/pull/529) `42d11861` | Split the hosted Windows suite by NTFS dependency and temporarily skipped the NTFS partition on ReFS. The final ReFS run passed 2,231 tests and reported 232 skipped. | Sol 6.2 high (3/3 exhausted), then Astra 6.2 high | Sol 6.2 high PASS `11ea6b8d` |
+| [#534](https://github.com/Dytschgo/arxcovo/pull/534) `37923ff5` | Restored the NTFS partition on hosted ReFS with a temporary NTFS VHDX. Hosted acceptance verified all 232 NTFS tests, the scratch partition and detach. | Sol 6.2 high | Sol 6.2 high code PASS `9958ab0f`, followed by hosted acceptance |
+| [#528](https://github.com/Dytschgo/arxcovo/pull/528) `d062959e` | Added the post-sync custody journal witness for Docker charge release. The third fix passed review. | Sol 6.2 high | Sol 6.2 high PASS `c553c457` |
+| [#535](https://github.com/Dytschgo/arxcovo/pull/535) `be9230c0` | Added the advisory guard for intentional Windows test skips. The first main delivery exposed the hosted log download failure fixed in #537. | Sol 6.2 high | Sol 6.2 high PASS `23ef5f3a` |
+| [#536](https://github.com/Dytschgo/arxcovo/pull/536) `839196a9` | Gave the held Docker inputs fixture a valid public-target profile. The fixture failed on the base and passed on the fix on Windows 11 with NTFS scratch. | Sol 6.2 high | Sol 6.2 high PASS `4b63cabd` |
+| [#537](https://github.com/Dytschgo/arxcovo/pull/537) `1f53103e` | Restored hosted Windows log downloads for the skip guard. The next main delivery measured zero skips for the Windows job. | Sol 6.2 high (3/3 exhausted), then Astra 6.2 high | Sol 6.2 high PASS `798e2fdb` |
+| [#526](https://github.com/Dytschgo/arxcovo/pull/526) `5629851b` | Made the macOS capacity watcher classify job metadata before PR lookups and authenticate inspection reads. Main CI passed. The original hosted API failure had no recorded HTTP status. | Sol 6.2 high | Sol 6.2 high PASS `dc15c108` |
+| [#515](https://github.com/Dytschgo/arxcovo/pull/515) `c2cdcec4` | Added a library-unit-test judge for mutation scopes. Six hosted baseline logs proved the selected library tests ran. Main CI passed. | Opus 5.5 high, then Sol 6.2 high | Sol 6.2 high PASS `d6a67cbd` |
+| [#517](https://github.com/Dytschgo/arxcovo/pull/517) `88242a51` | Raised the Windows security scope from 51.72% to 96.55% (28/29 viable). The coordinator verified equivalent diff content after the restack. | Opus 5.5 high, Sol 6.2 high for restack | Sol 6.2 high PASS `8b5fdfc1` carried |
+| [#524](https://github.com/Dytschgo/arxcovo/pull/524) `9457849d` | Added protected logs for elevated G2 batches, a pinned VM fixture and bounded Rotate waits. Astra completed the integrity SID checks after Sol exhausted its budget. The owner-present smoke remains pending. | Sol 6.2 high (3/3 exhausted), then Astra 6.2 high | Sol 6.2 high delta PASS `642376e6` |
+| [#540](https://github.com/Dytschgo/arxcovo/pull/540) `b02a8bf3` | Added C13 observer SQLite operation and error codes plus a bounded busy wait. Hosted C13 passed. The existing case remains unquarantined. | Sol 6.2 high | Sol 6.2 high PASS `a5984ac7` |
+| [#541](https://github.com/Dytschgo/arxcovo/pull/541) `ef0f6ce7` | Split peer transport tests, preserved the nextest inventory and added a formatting check for nine fragments. Oversized Rust files fell from 20 to 19. | Sol 6.2 high | Sol 6.2 high PASS `f8b141b4` |
+| [#542](https://github.com/Dytschgo/arxcovo/pull/542) `ca28283a` | Split the VM store by topic, preserving SQL bytes and the nextest inventory. Both scoped formatting checks survived integration. Oversized Rust files fell from 19 to 18. | Sol 6.2 high | Sol 6.2 high delta PASS `6c2ee3af` carried |
+| [#543](https://github.com/Dytschgo/arxcovo/pull/543) `dad3e655` | Raised the cluster join receipt mutation score from 75.00% to 97.22%. The hosted summary recorded 70 of 72 viable mutations caught. | Sol 6.2 high | Sol 6.2 high code PASS `84256ce0`, followed by artifact verification |
+| [#539](https://github.com/Dytschgo/arxcovo/pull/539) `ada3b22d` | Moved five Windows acceptance fixture steps to the UI worker. Kept at a 1,062 s Windows Rust median against the 1,079 s keep threshold. | Sol 6.2 high | Sol 6.2 high PASS `e2477c5b`, followed by timing verification |
+| [#545](https://github.com/Dytschgo/arxcovo/pull/545) `d68b686f` | Made the retry watcher accept `abandoned` for a dependency only when the macOS cancellation passes the capacity classification. The replay reached one retry request. | Sol 6.2 high | Sol 6.2 high PASS `06597066` |
+| [#532](https://github.com/Dytschgo/arxcovo/pull/532) `2485500f` | Added the guarded Windows fixture stdin worker shared by #523 and #525. The hosted follow-up put the new PathPin tests in the NTFS selector. | Gemini 4 Neon (3/3 exhausted), then Astra 6.2 high | Sol 6.2 high PASS `93bb341d`, carried after the NTFS filter change |
+| [#544](https://github.com/Dytschgo/arxcovo/pull/544) `6c73d777` | Extended direct formatting checks to tracked first-party Rust files and fixed five files with drift. Passed review on the third fix. | Sol 6.2 high | Sol 6.2 high PASS `7f9845b8` |
+| [#546](https://github.com/Dytschgo/arxcovo/pull/546) `ab466b7f` | Sharded both Windows nextest partitions across two workers with cross-worker coverage evidence. Kept at a 605 s median of shard maxima. Required PR CI passed and the advisory time check was red. | Sol 6.2 high (3/3 exhausted), then Astra 6.2 high | Sol 6.2 high threat-model PASS on `6f9aecc2` |
+
+### Lane C experiments
+
+- #539 moved five fixture steps into the existing UI job. The three hosted attempts on `0b0ab313` measured Windows Rust at 1,070, 645 and 1,062 s and Windows UI at 225, 171 and 217 s. The Rust median improved by 77 s from the 1,139 s baseline, clearing the revised keep rule of at least 60 s. [Hosted samples 46835484802](https://github.com/Dytschgo/arxcovo/actions/runs/46835484802)
+- #546's three samples on `0aa88670` measured slower-shard times of 724, 605 and 486 s. The 605 s median cleared the 882 s keep threshold against a 1,062 s baseline. All sampled Windows Rust shards passed. The final head `6f9aecc2` passed PR CI with a 705 s slower shard. [Hosted samples 46864875684](https://github.com/Dytschgo/arxcovo/actions/runs/46864875684) · [Final PR CI 46873396183](https://github.com/Dytschgo/arxcovo/actions/runs/46873396183)
+
+### Open work and acceptance gates
+
+- **G3 approval** — ADR 0087 amendment 2 is still draft pending the owner's approval. It recommends commissioning under C-A. Any approval of C-B is a separate owner decision based on the measurements. Under the owner's Neon/Astra fallback rule, a fresh Gemini 4 Neon builder took over #523 after the previous three attempts and wired it to the merged #532 prerequisite. Independent Sol review failed on `c2bcd760` (Neon attempt 1 of 3). #523 still needs a reproducible QEMU bundle receipt. The #525 fixture serial draft still depends on #523, and its latest delta review is deferred. [ADR amendment #493](https://github.com/Dytschgo/arxcovo/pull/493) · [Backend #523](https://github.com/Dytschgo/arxcovo/pull/523) · [Fixture #525](https://github.com/Dytschgo/arxcovo/pull/525)
+- **Homelab** — Verify the T3 link and host readiness before starting Path A. The six scoped steps still require the owner's availability for one-use secret cards under ADR 0088. [Homelab Path A](adr/0088-homelab-agent-sudo-via-secret-cards.md)
+- **G2** — The service smoke still needs an owner-present session. #520 and #524 provide the runbook, collector and elevated-batch evidence preparation. [G2 prep #520](https://github.com/Dytschgo/arxcovo/pull/520) · [G2 evidence #524](https://github.com/Dytschgo/arxcovo/pull/524)
+- The G2 and G3 live paths, live M4 Steps 3–5, live M5, static VM operation and Cloudflare Tunnel publishing remain **unverified on real hardware**.
+
+## Ratchet batch 9 (2026-12-02)
+
+*Coordinator ledger through 05:37Z. The last merged PR at this checkpoint was #537 (`1f53103e`). Main CI passed on that commit. [Main CI 46816314012](https://github.com/Dytschgo/arxcovo/actions/runs/46816314012)*
+
+### Owner decisions
+
+- **2026-12-01** — "use fast on sol agents or astra but normal speed, spawn as much as u want". The coordinator uses the ultrafast service tier for Sol and normal speed for Astra. Concurrency has no fixed agent cap and follows the machine's CPU, RAM and disk reserves and the merge flow.
+- **2026-12-01** — "Slim A yes". The ADR 0087 open-minimal amendment was approved and landed in #488, with #490 and #489 implementing the qualifier and observer. ADR 0086 option A keeps v1 static VMs session-bound. #492 records option B, a separate VM host that survives logoff, in the ROADMAP. Stage the first static VM stopped and schedule Calm Life for a later session. #487 stays parked. [ADR 0087](adr/0087-open-egress-for-owner-static-vms.md) · [#492](https://github.com/Dytschgo/arxcovo/pull/492)
+- **2026-12-02** — "use neon if all fails or astra". An exhausted builder stops and hands evidence to an independent reviewer for diagnosis. The coordinator can then assign a fresh Gemini 4 Neon or Astra 6.2 builder with its own budget. The exhausted tally stays recorded and review stays independent. #525 went to Neon after diagnosis `c964172b`.
+- **2026-12-02** — "dont use opus as subagents for future runs". The in-flight #523 Opus builder completed attempt 2. The coordinator opened no new Opus delegations after this instruction. Astra took over for attempt 3 at normal speed, carrying the existing two attempts.
+
+### Merges
+
+The coordinator (Opus 5.5 high) recorded batch 8 in #506 (`67cbef17`). Sol review `43aaa9bd` requested changes and delta `d1521405` passed. The squash SHAs below are from main. Review prefixes are from the final heads' `agent-review` statuses.
+
+| PR and main SHA | Purpose and outcome | Builder | Review |
+| --- | --- | --- | --- |
+| [#508](https://github.com/Dytschgo/arxcovo/pull/508) `647abe6d` | Lane D split the clone qualification tests. The guarded count of Rust files over 2,000 lines went from 28 to 27. | Sol 6.2 high | Opus PASS `4b1fefee` |
+| [#507](https://github.com/Dytschgo/arxcovo/pull/507) `e419bd49` | Lane E pinned the entire public-egress source file so the mutation exclusion fails closed when that source changes. | Grok 4.7 | Sol PASS `4b412af3` |
+| [#510](https://github.com/Dytschgo/arxcovo/pull/510) `871d20e2` | Lane D split production and snapshot qualification tests, with 41 test cases preserved and two fewer oversized files. | Sol 6.2 high | Opus PASS `11cb0176` |
+| [#512](https://github.com/Dytschgo/arxcovo/pull/512) `9f0f8928` | Lane E raised the measured mutation score for the scoped VM paths from 69.23% to 100%. | Opus 5.5 high | Sol PASS `61810c6f` |
+| [#511](https://github.com/Dytschgo/arxcovo/pull/511) `ab5b73c7` | Lane B kept native-run settlement bounded under ledger contention and fixed both Windows journey failures. The coordinator verified the lint delta. | Sol 6.2 high | Opus code PASS `27da8717`; initial advisory ratchet finding corrected |
+| [#513](https://github.com/Dytschgo/arxcovo/pull/513) `3ea7b270` | Lane D split paused qualification tests, preserving 49 test cases. | Sol 6.2 high | Opus PASS `a330896e` |
+| [#514](https://github.com/Dytschgo/arxcovo/pull/514) `40ca47f2` | Lane D split the VM qualifier tests, preserving 48 cases. | Sol 6.2 high | Opus PASS `e9c11fab` |
+| [#518](https://github.com/Dytschgo/arxcovo/pull/518) `6e5ff7bd` | Lane D split the M4 acceptance ledger tests. 28 deterministic tests passed, two live tests stayed ignored, and the frozen run sheet hash matched. | Sol 6.2 high | Opus PASS `0ff0e4f7` |
+| [#516](https://github.com/Dytschgo/arxcovo/pull/516) `3eb7d6ba` | Lane B made the refusing Static Compose custody check visible in test diagnostics. The coordinator verified the lint delta. | Sol 6.2 high | Opus PASS `6bfb4797` |
+| [#520](https://github.com/Dytschgo/arxcovo/pull/520) `2c6363c3` | G2 prepared the Windows service smoke runbook, evidence collector and MCP refusal probe. Owner-present acceptance remains pending. | Sol 6.2 high, ultrafast | Opus FAIL `e1183970`, delta PASS `4baf5772` |
+| [#521](https://github.com/Dytschgo/arxcovo/pull/521) `2aaf95ab` | Lane D split static VM acceptance tests. 19 deterministic cases passed and runbook filters stayed intact. | Sol 6.2 high, ultrafast | Astra source PASS `e84211d3`; advisory CI time failed |
+| [#522](https://github.com/Dytschgo/arxcovo/pull/522) `84d3f798` | Lane C enabled a bounded retry watcher for hosted macOS capacity cancellations. The builder reached attempt 3 and passed. Rollout measurement is pending. | Sol 6.2 high, ultrafast | Sol PASS `4f94762b` |
+| [#527](https://github.com/Dytschgo/arxcovo/pull/527) `bfec721e` | Routed Windows fixture temp to NTFS. Its PR run passed the custody tests, then its main push exposed load and cleanup failures on the C: fallback. | Sol 6.2 high | Sol PASS `dc708225` |
+| [#529](https://github.com/Dytschgo/arxcovo/pull/529) `42d11861` | Scoped the NTFS set, then temporarily skipped it on ReFS. Sol exhausted 3/3 fixes when the C: partition still failed. Fresh Astra passed on its second fix. | Sol 6.2 high, then Astra 6.2 high | Sol PASS `11ea6b8d` |
+| [#530](https://github.com/Dytschgo/arxcovo/pull/530) `71cb15e9` | Pinned the new Ubuntu 24.04 runner image for hosted C16 on Azure and AWS. | Sol 6.2 high | Sol PASS `66ebe50d` |
+| [#534](https://github.com/Dytschgo/arxcovo/pull/534) `37923ff5` | Restored the 232 NTFS tests on hosted ReFS with a temporary NTFS VHDX. Both partitions passed and the VHDX detached. | Sol 6.2 high, ultrafast | Sol code PASS `9958ab0f`, followed by hosted acceptance |
+| [#528](https://github.com/Dytschgo/arxcovo/pull/528) `d062959e` | G3 journal prerequisite witnesses charge release after sync. Sol used the full three-fix budget and passed on attempt 3. The local NTFS run passed 240/241, with the remaining case reproduced on main and fixed in #536. | Sol 6.2 high, ultrafast | Sol PASS `c553c457` |
+| [#535](https://github.com/Dytschgo/arxcovo/pull/535) `be9230c0` | Added the advisory guard for intentional Windows CI skips. The first main delivery exposed a hosted log-download failure. | Sol 6.2 high, ultrafast | Sol PASS `23ef5f3a` |
+| [#536](https://github.com/Dytschgo/arxcovo/pull/536) `839196a9` | Fixed the held Docker inputs test fixture for Windows 11 by giving it a valid public-target profile. | Sol 6.2 high, ultrafast | Sol PASS `4b63cabd` |
+| [#537](https://github.com/Dytschgo/arxcovo/pull/537) `1f53103e` | Restored hosted log downloads for the Windows skip ratchet. Sol exhausted 3/3 fixes. Fresh Astra addressed the remaining header validation finding. | Sol 6.2 high, then Astra 6.2 high | Sol PASS `798e2fdb` |
+
+### Main-red incident, 2026-12-02
+
+- The first failure was the Ubuntu job at 00:04:50Z; the Windows job failed at 00:08:27Z and the run at about 00:14Z. GitHub's rollout moved hosted Windows D: scratch to ReFS, where PathPin's NTFS requirement refused custody fixtures. #527 moved fixture temp to the C: profile. On the first main attempt, two Compose operations failed to settle. On the second, a reaper assertion found a custody path still present. The first attempt also had a separate Ubuntu C13 failure and macOS cancellation. [Runner image rollout](https://github.com/actions/runner-images/issues/15315) · [Main CI 46774788807](https://github.com/Dytschgo/arxcovo/actions/runs/46774788807)
+- #529 narrowed the C: fallback to the NTFS-dependent partition. Disposal and journey cleanup still failed there, including a vault timeout at two test threads. Oversight time-boxed the fix-forward, then allowed a reversible ReFS-only skip after the primary builder exhausted its attempts. The final hosted PR run passed 2,231 scratch tests and reported 232 skipped under #533. Main went green at 02:45Z. [#529 hosted audit](https://github.com/Dytschgo/arxcovo/actions/runs/46793226915) · [Main CI 46795008712](https://github.com/Dytschgo/arxcovo/actions/runs/46795008712)
+- Oversight made NTFS restoration the top Lane C task with a 24-hour target, required a guard against rising skips, and required a recorded local NTFS partition run before any custody, VM or native-code merge while the skip remained. It also required checking main push CI before the next merge. #534's hosted ReFS run verified a distinct NTFS volume, 2,231 scratch tests, all 232 NTFS tests and successful detach. The run passed at 03:00Z, #533 closed at 03:01Z and oversight retired the local pre-merge gate. [Hosted acceptance 46797816988](https://github.com/Dytschgo/arxcovo/actions/runs/46797816988/job/143176158122) · [Issue #533](https://github.com/Dytschgo/arxcovo/issues/533)
+- #535 added the `windows_ci_tests_skipped` scoreboard metric and advisory guard. #537 repaired the hosted log fetch. The first successful main delivery on #537 read `232 → 0` for the measured Windows job. The scoreboard aggregates the latest five completed main pushes, so an earlier positive sample can remain until it ages out. [Windows skip ratchet 46818031640](https://github.com/Dytschgo/arxcovo/actions/runs/46818031640)
+
+### Lane C experiments
+
+- #509 closed after a reported 714 s median (from rounded minute samples; 716 s from GitHub job timestamps) for the longer Windows job against the 702 s p50 and 1,116 s p90 baseline. #502 already records `kept: false` in batch 8 because #503 superseded its 30-minute timeout. [#509](https://github.com/Dytschgo/arxcovo/pull/509) · [#502](https://github.com/Dytschgo/arxcovo/pull/502)
+- #519 closed. The first head measured 609 s but failed independent review because its SQLite proof was on the wrong worker. The corrected head passed review and measured 1,034 s against a 642 s threshold. [First head](https://github.com/Dytschgo/arxcovo/actions/runs/46691120339) · [Corrected head](https://github.com/Dytschgo/arxcovo/actions/runs/46709580548)
+- #522 stays in use pending measurement against about nine manual reruns per day. The first deliveries verified that a nonqualifying run was declined and a successful run skipped the retry job. A subsequent delivery failed to inspect the run and did not request a retry. #526 is queued to fix that inspection path. [Declined delivery 46759910061](https://github.com/Dytschgo/arxcovo/actions/runs/46759910061) · [Skipped delivery 46760842507](https://github.com/Dytschgo/arxcovo/actions/runs/46760842507) · [Failed delivery 46763212943](https://github.com/Dytschgo/arxcovo/actions/runs/46763212943)
+
+### Open work and acceptance gates
+
+- **G3** — ADR 0087 amendment 2 remains in draft [#493](https://github.com/Dytschgo/arxcovo/pull/493), pending owner approval. That approval gates the implementation stack. Backend drift [#523](https://github.com/Dytschgo/arxcovo/pull/523) is draft and also needs #532 integration and a reproducible QEMU bundle receipt. Opus 5.5 high completed two attempts and Astra 6.2 high completed attempt 3, with Sol review `dc7d6b4a` passing. Fixture serial [#525](https://github.com/Dytschgo/arxcovo/pull/525) is draft and depends on the backend and guarded stdin worker. Opus 5.5 high exhausted 3/3 (`bceb4b60`), then Gemini 4 Neon xhigh took over with a fresh budget after independent diagnosis. The latest fixture review in the ledger, `4b43f68e`, still requires a production drain and journal-replay proof. Neon also built [#532](https://github.com/Dytschgo/arxcovo/pull/532), the shared guarded stdin worker, which still needs its independent review and green required checks. Prerequisite [#532](https://github.com/Dytschgo/arxcovo/pull/532) (guarded stdin worker cutoff, Gemini 4 Neon) failed Sol review `38eda25a`; its re-review `d8e4fccb` still flagged poison-check ordering, owning-Job termination and dropped-acknowledgement handling, and those findings await a passing re-review.
+- **Queued** — [#526](https://github.com/Dytschgo/arxcovo/pull/526) retry watcher inspection (Sol 6.2 high ultrafast, Sol delta PASS `dc15c108`), [#515](https://github.com/Dytschgo/arxcovo/pull/515) library mutation judge (Opus 5.5 high, Sol fixes through attempt 3 and delta PASS `d6a67cbd`), then [#524](https://github.com/Dytschgo/arxcovo/pull/524) G2 smoke follow-up (Sol 6.2 high ultrafast, Sol delta PASS `a5a639bc`). [#517](https://github.com/Dytschgo/arxcovo/pull/517) Windows security mutation scope (Opus 5.5 high, Sol stacked PASS `8b5fdfc1`) follows after #515 merges and needs a restack, delta review and fresh gates.
+- **Parked** — [#487](https://github.com/Dytschgo/arxcovo/pull/487) Calm Life OCI assembler stays open for the later Calm Life session. Its independent `agent-review` is failing.
+- G2's owner-present smoke, G3 live drift and fixture paths, live M4 Steps 3–5, live M5, static VM operation and Cloudflare Tunnel publishing remain **unverified on real hardware**. Hosted CI and fixture evidence are recorded above.
+
+## Ratchet batch 8 (2026-12-01, coordinator Claude Opus 5.5 / high)
+
+*Snapshot as of main `3022adb5` (after #500).*
+
+Oversight resumed the Phase 1 lanes at 06:10 under low-RAM rules: at most 3 builders and 2 reviewers. G3 and G2 PR 7 are waiting on the owner (approval of #493, hardware answers and homelab setup).
+
+**Merged since batch 7 (`544652de`).**
+- **Lane D (code health):** three test-only splits, with every test leaf name and body preserved:
+  - #496 (`49aa3dff`): arx-guest Compose tests;
+  - #498 (`35fc15cf`): native-run tests;
+  - #499 (`33170404`): executor tests.
+  The guarded count of Rust files over 2000 lines went from 31 to 28.
+- **Lane B (flakes):**
+  - #497 (`2dbe9f4c`): the nightly sweep repeats the two Windows journey tests, and the A10 `first=endpoint` signature gets its own key.
+  - #505 (`190a767c`): fixes the `App.test.tsx` "Compatible hosts" flake. The cause was a test race: the VM and the host list load independently, and the test read the list synchronously. Before the fix, it failed 28/40 runs with a 2 ms host-list skew; after, 0/40.
+- **Lane E (test strength):** #500 (`3022adb5`) adds the `public-egress` mutation scope.
+  - The score went from 75.63% to 94.54% (225 caught, 13 missed, 60 unviable).
+  - Windows and shared custody code stay in scope. Only 12 mutants on platform-gated lines are excluded, and the reviewed source bytes are pinned so the exclusion fails closed.
+  - The Opus builder used 3 of 3 attempts. Reviews `2c6a8ba9`, `571c943d` and `29c62c72` failed; final review `c2900824` passed. The coordinator corrected two documentation overclaims.
+- **Lane C (CI speed and stability):**
+  - #495 (`4073b1e9`) reverted the #428 Windows Rust cache. The cache's probation wall p50 was 749 s against a 706 s threshold.
+  - Without the cache, the Windows rust job hit the 20-minute timeout on main `2dbe9f4c`, and main went red. #501 (`e9bd59e9`) restored the cache; it is a coordinator `git revert`, reviewed in `a1403928`. The probation rule had missed the job's own timeout.
+  - #502 (`d0f4d0af`) set a per-OS timeout with Windows at 30 minutes. Oversight called that too loose. #503 (`30c7c3a6`) tightened it to 25 minutes.
+  - The evidence: even with a full cache hit, the Windows job is bimodal. The fast mode runs 9.9–12.8 min with a test step of 6.6–8.9 min. The slow mode runs 18.3–18.6 min with a test step of 13.6–14.0 min. One uncached run took 19.3 min.
+  - #504 (`8da95450`) scores Windows rust job wall time p50/p90 on the scoreboard. It is not yet guarded. The Luna builder used 3 of 3 attempts; a fresh Grok builder fixed the last finding (`runner_id` 0), reviewed in `cf44d48d`.
+
+**Gates.** Unchanged since batch 7.
+- G3 is waiting on owner approval of ADR 0087 amendment 2 (#493, draft), the hardware decisions and homelab setup.
+- #487 stays parked.
+- G2 PR 7, the owner-present smoke, remains.
+
+**Follow-ups.**
+- **Lane C:** find the root cause of the Windows slow mode (test parallelism on hosted runners, the 2-minute SQLite build check). Add a guard for `ci_windows_rust_job_p90_s` once a baseline exists.
+- **Lane E:** a whole-file pin for the public-egress exclusion (ROADMAP P3).
+
+**Process.**
+- **#490's commit subject:** later squash merges pass the PR title explicitly.
+- **Keep/revert rules:** a Lane C rule must include each job's own timeout, not only whole-run wall time.
+- **Builder tallies:**
+  - #500: Opus, 3 of 3.
+  - #504: Luna, 3 of 3, then Grok, 1 of 3.
+  - #497: Grok, 2 of 3.
+  - #503, #496, #498, #499 and #505: 1 of 3 or fewer.
+
+## Ratchet batch 7 (2026-12-01, coordinator Claude Opus 5.5 / high)
+
+*Snapshot as of main `f71a8d96` (after #489). Main CI run 46553082050 is green on that commit, and it is the first main run that exercises the native open-minimal round trip.*
+
+**Owner decisions, 2026-12-01.** Dylan replied "Slim A yes", relayed by oversight.
+- **Slim:** he approved the ADR 0087 open-minimal amendment.
+- **A:** static VMs are session-bound for v1 (ADR 0086). Option B, a separate owner-token VM host, is a ROADMAP P3.
+- **Yes:** the stopped `arx-main-web` comes first, and Calm Life follows in a later session. #487 stays parked.
+
+**Merged since batch 6 (`368bf122`).**
+- #491 (`7f7ea418`): docs batch 6.
+- #488 (`0261545d`): ADR 0087 open-minimal amendment and runbooks. The approval note was recorded by the coordinator.
+- #490 (`5ec78f6f`): native open-minimal qualifier, binding and foreground readback. Its PR title is "feat(g3): qualify and select open-minimal Docker seals". The squash subject on main came out as `restack: #490 onto main…`, because the restacked branch held a single commit. Later merges pass the PR title explicitly.
+- #492 (`ac6bf1e2`): ADR 0086 option A recorded, plus ROADMAP entries for option B and the macOS `three_node` flake.
+- #489 (`f71a8d96`): open-minimal observer imports, the v3 receipt and the synthetic rehearsal.
+  - Reviews: `6495a6d0` FAIL, `b7970ea8` FAIL, final attempt `00e57956` FAIL (Opus builder, 3 of 3 used).
+  - A fresh Sol builder, approved by oversight, made key custody handle-bound in the rehearsal and the shared `observer_sign.py`, and added the receipt preflight (review `a5013ea3` PASS).
+  - The first combined-tree CI run failed on hosted Windows. The old owner check compared SDDL text, and Windows rendered the built-in RID-500 owner SID as `LA`. The fix sets and compares the numeric owner SID, and the check is stricter than before (review `4d4ef7ce` PASS).
+
+**Pinned release** (agent-built, no PR), from `f71a8d96ddf4a942922fbe02217a64c2415eb787`, staged read-only under `D:/Temp/arx-g3-release/f71a8d96/`:
+- `arxd.exe` `11136b6b…`;
+- `arx-vm-qualify.exe` `4a9483af…`, with `--measure-topology`, `--full-docker`, open-minimal and the 16 GiB waiver;
+- `arx-guest.exe` `9aa27ee4…`;
+- the Linux guest `280842a0…`, ELF64 x86-64, maximum `GLIBC_2.34`;
+- manifest `50a723d3…`.
+The independent provenance review passed (`36a3043f`). It did not rerun a reproducibility build, because RAM was close to the gate.
+
+**Gates.**
+- **G3: the open-minimal live session cannot be booked yet.** The commissioning plan is in `D:/Temp/arx-g3-ready/commissioning.md` (`0855cfe4`).
+  - **Cases:** 19 of the 21 retained cases apply to the port-free run, which needs at least 35 rows, with 41 recommended and two more for each additional reviewed WAN address.
+  - **RouteDrift and Management:** these need an isolated second path. The plan is the PC's spare `Ethernet 2` cabled directly to a second NIC on the Linux host. The static IP on the PC side is the owner's UAC click.
+  - **Vpn:** the recommendation is the Mac mini on the tailnet.
+  - **pktmon:** it needs one owner UAC click per capture window.
+- **Live instruments need a design change.** A tooling builder stopped without charging an attempt:
+  - the Docker trial has no guest command channel (`RunScript` is rejected by design);
+  - the evidence ownership in amendment 1 does not fit the Linux-assisted rows.
+- **ADR 0087 amendment 2, draft #493:** it covers the guest probe verbs, single-owner evidence, HostLoopback slirp evidence, route-watch options and an implementation plan.
+  - Reviews: `51744b55` FAIL (same-binary pin, Linux original copy), `2d5d32a4` FAIL (the VM pause contradiction), `d2b82b03` PASS. The coordinator applied the wording nits.
+  - It is waiting for owner approval.
+  - **Route-watch choice:** C-A retains the strict Windows network-change and reboot rules. Under C-B, only an eligible on-link tailnet peer /32 add or delete on the pinned adapter preserves the selection. Protected paths and route modifications still trigger retirement. The VM still pauses. After a checked stop, the owner can start it again on the same Windows boot while the qualification is still valid.
+- **Calm Life (#487):** parked by owner decision.
+- **G2:** the logoff decision is settled as option A. PR 7, the owner-present smoke, remains.
+
+**G3 readiness checklist** (updates batch 6).
+- [x] Seal profile chosen: open-minimal (#488–#490 merged).
+- [x] One pinned release from main (`f71a8d96`), staged, hashed and provenance-reviewed. It will be rebuilt after the amendment-2 implementation PRs change the executable.
+- [ ] ADR 0087 amendment 2 (#493) owner approval, then the backend observation, fixture serial channel and live instruments PRs, followed by a release rebuild. The production-watch PR is conditional on the owner choosing C-B after measurement.
+- [ ] Homelab setup (owner, in person), then observer deploy and rehearsal on the Linux host, plus live control checks.
+- [ ] Hardware: the `Ethernet 2` direct link (a USB NIC on the Linux host if needed), the Mac mini on the tailnet, and a permanent static IP on `Ethernet 2` (owner decisions).
+- [ ] Router evidence, read-only (about 8 minutes, remote).
+- [ ] Owner session: about 135 owner minutes in total across homelab and G3 (75 in person, 7 UAC clicks, 53 remote).
+- [x] RAM: about 20.5 GiB free and 20.7 GiB free commit measured, against a waiver floor of 16 GiB and 10 GiB commit.
+
+**Lanes resumed (oversight, 06:10).**
+- Lane B (Grok 4.7): the Windows journey family and the A10 `first=endpoint` signature in the flake sweep.
+- Lane C (Luna): the #428 Windows cache probation decision.
+- Lane E (Opus): a mutation scope for the egress policy.
+- Lane D (large-file split) is queued.
+
+**Process.**
+- **Builder tallies.** #489: Opus 3 of 3 used, then a fresh Sol builder with 1 of 3 charged. #487: Opus 3 of 3 used, then Sol at 2 of 3; parked. The #493 design author used 2 of 3.
+
 ## Ratchet batch 6 (2026-11-30, coordinator Claude Opus 5.5 / high)
 
 *Snapshot as of main `368bf122` (after #484). Main CI is green on that commit.*

@@ -33,8 +33,7 @@ pub(super) async fn run(
     ) else {
         // As in production: nothing was created, so the committed epoch
         // goes to recovery and the start settles instead of staying pending.
-        owner.hand_off(supervisor).await;
-        return Ok(());
+        return owner.hand_off(supervisor).await;
     };
     let mut launch = GuestPeer {
         source,
@@ -51,11 +50,10 @@ pub(super) async fn run(
             || issuer.epoch().effects_revoked(),
             async |()| {
                 let proof = source.release_run(&workspace, pair);
-                owner.settle_proof(supervisor, &proof).await;
+                owner.settle_proof(supervisor, &proof).await
             },
         )
-        .await;
-    Ok(())
+        .await
 }
 
 struct GuestPeer<'a> {

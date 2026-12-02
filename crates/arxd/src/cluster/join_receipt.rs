@@ -231,17 +231,28 @@ pub(in crate::cluster) mod tests {
         node: u64,
         origin: Origin,
     ) -> (Vec<u8>, Vec<u8>, ExpectedIdentity) {
+        fixture_with_ca(node, origin, |params| {
+            (params, KeyPair::generate().unwrap())
+        })
+    }
+
+    fn fixture_with_ca(
+        node: u64,
+        origin: Origin,
+        configure_ca: impl FnOnce(CertificateParams) -> (CertificateParams, KeyPair),
+    ) -> (Vec<u8>, Vec<u8>, ExpectedIdentity) {
+        use rcgen::PublicKeyData;
+
         let now = time::OffsetDateTime::now_utc();
         let mut p = CertificateParams::default();
         p.not_before = now - time::Duration::days(1);
         p.not_after = now + time::Duration::days(2);
         p.is_ca = IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
         p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        let ca_key = KeyPair::generate().unwrap();
+        let (p, ca_key) = configure_ca(p);
         let ca = p.self_signed(&ca_key).unwrap();
         let issuer = rcgen::Issuer::new(p, ca_key);
         let key = KeyPair::generate().unwrap();
-        use rcgen::PublicKeyData;
         let digest = KeyDigest::of_spki(&key.subject_public_key_info()).unwrap();
         let n = NodeId::new(node).unwrap();
         let mut p = CertificateParams::default();
@@ -323,7 +334,9 @@ pub(in crate::cluster) mod tests {
                 leaf: vec![48, 0],
                 artifact: "sealed-key".into(),
             };
-            assert_eq!(PublicIdentity::decode(bytes).unwrap(), expected);
+            let decoded = PublicIdentity::decode(bytes).unwrap();
+            assert_eq!(decoded, expected);
+            assert_eq!(decoded.origin.founder(), node == 1);
             assert_eq!(serde_json::to_vec(&expected).unwrap(), bytes);
         }
     }
@@ -440,5 +453,173 @@ pub(in crate::cluster) mod tests {
             assert!(!basename(s));
         }
         assert!(basename("sealed-key_01"));
+    }
+
+    #[test]
+    fn decode_requires_a_signed_log_index_and_canonical_joiner_anchors() {
+        let (bytes, _, _) = fixture(
+            18,
+            Origin::Redeem {
+                term: 7,
+                leader: 1,
+                index: 13,
+                anchors: vec![(1, [9; 32])],
+            },
+        );
+        let mut record = PublicIdentity::decode(&bytes).unwrap();
+        let decode =
+            |record: &PublicIdentity| PublicIdentity::decode(&serde_json::to_vec(record).unwrap());
+
+        for (index, valid) in [(i64::MAX as u64, true), (i64::MAX as u64 + 1, false)] {
+            record.origin = Origin::Redeem {
+                term: 7,
+                leader: 1,
+                index,
+                anchors: vec![(1, [9; 32])],
+            };
+            assert_eq!(decode(&record).is_ok(), valid, "log index {index}");
+        }
+
+        let sixteen = (1..=16).map(|node| (node, [9; 32])).collect::<Vec<_>>();
+        let seventeen = (1..=17).map(|node| (node, [9; 32])).collect::<Vec<_>>();
+        for (anchors, valid, case) in [
+            (sixteen, true, "maximum"),
+            (seventeen, false, "over maximum"),
+            (vec![], false, "missing"),
+            (vec![(0, [9; 32])], false, "zero node"),
+            (vec![(18, [9; 32])], false, "own node"),
+            (vec![(1, [9; 32]), (1, [8; 32])], false, "repeated node"),
+            (vec![(2, [9; 32]), (1, [8; 32])], false, "descending nodes"),
+            (vec![(1, [9; 32]), (2, [8; 32])], true, "ascending nodes"),
+        ] {
+            record.origin = Origin::Redeem {
+                term: 7,
+                leader: 1,
+                index: 13,
+                anchors,
+            };
+            assert_eq!(decode(&record).is_ok(), valid, "{case} anchors");
+        }
+    }
+
+    #[test]
+    fn decode_caps_the_record_even_with_valid_trailing_whitespace() {
+        let (mut bytes, _, _) = fixture(
+            1,
+            Origin::Found {
+                term: 7,
+                leader: 1,
+                index: 11,
+            },
+        );
+        let record = PublicIdentity::decode(&bytes).unwrap();
+        bytes.resize(8192, b' ');
+        assert_eq!(PublicIdentity::decode(&bytes).unwrap(), record);
+        bytes.push(b' ');
+        assert!(serde_json::from_slice::<PublicIdentity>(&bytes).is_ok());
+        assert_eq!(PublicIdentity::decode(&bytes), Err(InvalidIdentity));
+    }
+
+    #[test]
+    fn verify_binds_each_declared_identity_field_and_the_root_fingerprint() {
+        let (bytes, root, mut expected) = fixture(
+            2,
+            Origin::Redeem {
+                term: 7,
+                leader: 1,
+                index: 13,
+                anchors: vec![(1, [9; 32])],
+            },
+        );
+        let now = now();
+        let record = PublicIdentity::decode(&bytes).unwrap();
+        assert_eq!(record.verify(&expected, &root, now), Ok(()));
+
+        // Keep the certificate and trusted tuple valid so their checks
+        // cannot mask a mismatch in the persisted receipt.
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let mut other_ca = expected.ca;
+        other_ca[0] ^= 1;
+        for (field, alternate) in [
+            ("cluster", serde_json::to_value([2_u8; 16]).unwrap()),
+            ("node", serde_json::json!(3)),
+            (
+                "key",
+                serde_json::json!(different_key(expected.key).as_bytes()),
+            ),
+            ("ca", serde_json::json!(other_ca)),
+        ] {
+            let mut altered = value.clone();
+            altered[field] = alternate;
+            let record = PublicIdentity::decode(&serde_json::to_vec(&altered).unwrap()).unwrap();
+            assert_eq!(
+                record.verify(&expected, &root, now),
+                Err(InvalidIdentity),
+                "{field}"
+            );
+        }
+
+        // The trusted tuple and persisted receipt now agree about the hash.
+        // The original, otherwise valid CA still has to match that hash.
+        let mut record = record;
+        record.ca = other_ca;
+        expected.ca = other_ca;
+        assert_eq!(record.verify(&expected, &root, now), Err(InvalidIdentity));
+    }
+
+    #[test]
+    fn verify_caps_a_valid_ca_certificate_at_4096_bytes() {
+        fn padding_extension(padding: u16) -> rcgen::CustomExtension {
+            // DER OCTET STRING with a two-byte length.
+            let [high, low] = padding.to_be_bytes();
+            let mut content = vec![0x04, 0x82, high, low];
+            content.resize(4 + usize::from(padding), 0);
+            rcgen::CustomExtension::from_oid_content(&[1, 2, 3, 4], content)
+        }
+
+        let now = now();
+        for (size, result) in [(4096, Ok(())), (4097, Err(InvalidIdentity))] {
+            let (bytes, root, expected) = fixture_with_ca(
+                1,
+                Origin::Found {
+                    term: 7,
+                    leader: 1,
+                    index: 11,
+                },
+                |mut params| {
+                    // Ed25519 keeps the signature length fixed when padding changes.
+                    let key = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+                    let trial_padding = 3500;
+                    params
+                        .custom_extensions
+                        .push(padding_extension(trial_padding));
+                    let trial_size = params.self_signed(&key).unwrap().der().len();
+                    let final_padding = size + usize::from(trial_padding) - trial_size;
+                    *params.custom_extensions.last_mut().unwrap() =
+                        padding_extension(u16::try_from(final_padding).unwrap());
+                    (params, key)
+                },
+            );
+            assert_eq!(root.len(), size);
+            let record = PublicIdentity::decode(&bytes).unwrap();
+
+            // Both roots can validate the leaf. The receipt size bound is
+            // the only reason the larger, correctly pinned root is refused.
+            PeerVerifier::new(
+                CertificateDer::from(root.clone()),
+                expected.cluster,
+                Arc::new(|_, _, _| Ok(())),
+            )
+            .unwrap()
+            .server()
+            .verify_client_cert(&CertificateDer::from(record.leaf()), &[], now)
+            .unwrap();
+
+            assert_eq!(
+                record.verify(&expected, &root, now),
+                result,
+                "root size {size}"
+            );
+        }
     }
 }

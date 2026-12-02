@@ -1,4 +1,5 @@
 export const RUST_UBUNTU_RUNNER = 'ubuntu-24.04';
+const WINDOWS_COVERAGE_STEP = 'Verify Windows nextest execution coverage';
 const MAIN_STALE_SECONDS = 60 * 60;
 
 export function budget(latest, candidate, speed) {
@@ -41,9 +42,9 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       !/^[a-f0-9]{40}$/.test(run.head_sha ?? '') || run.head_sha !== listed.head_sha ||
       (kind !== 'main' && (!Number.isSafeInteger(repositoryId) || repositoryId < 1 || run.head_repository?.id !== repositoryId)) ||
       !Number.isFinite(S) || !Number.isFinite(U) || U - S !== wall.seconds || U - S < 0 || U - S > 604800) return unavailable('run-invalid');
-  if (!payload || ![3, 9].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
+  if (!payload || ![3, 9, 10].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
   if (expectedJobCount && payload.total_count !== expectedJobCount) return unavailable('jobs-invalid');
-  const split = payload.total_count === 9;
+  const split = payload.total_count !== 3;
   const names = new Map((split ? ['rust', 'ui', 'verify'] : ['verify']).flatMap(phase => {
     const gate = split && phase === 'verify';
     return ['ubuntu-latest', 'windows-latest', 'macos-latest'].map(os => {
@@ -52,6 +53,12 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       return [`${phase} (${os})`, { label, gate }];
     });
   }));
+  if (payload.total_count === 10) {
+    names.delete('rust (windows-latest)');
+    for (const shard of [1, 2]) {
+      names.set(`rust (windows-latest, shard ${shard}/2)`, { label: 'windows-latest', gate: false });
+    }
+  }
   const ids = new Set(), intervals = [];
   for (const job of payload.jobs) {
     const expected = names.get(job?.name);
@@ -59,6 +66,11 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
         job.run_id !== run.id || job.run_attempt !== attempt || job.head_sha !== run.head_sha ||
         !Array.isArray(job.labels) || job.labels.length !== 1 || job.labels[0] !== expected.label ||
         job.status !== 'completed' || typeof job.conclusion !== 'string' || !job.conclusion || job.conclusion === 'skipped') return unavailable('jobs-invalid');
+    if (payload.total_count === 10 && expected.gate && job.conclusion === 'success') {
+      if (!Array.isArray(job.steps)) return unavailable('jobs-invalid');
+      const checks = job.steps.filter(step => step?.name === WINDOWS_COVERAGE_STEP);
+      if (checks?.length !== 1 || checks[0].status !== 'completed' || checks[0].conclusion !== 'success') return unavailable('jobs-invalid');
+    }
     ids.add(job.id);
     const c = timestamp(job.created_at), s = timestamp(job.started_at), e = timestamp(job.completed_at);
     if (![c, s, e].every(Number.isFinite)) return unavailable('jobs-invalid');

@@ -1,0 +1,560 @@
+//! Opt-in guarded stdin worker and system dual-clock source for held QEMU
+//! fixture launches.
+//!
+//! Only launches that explicitly attach a `GuardedStdinQueue` run this worker
+//! on their existing held stdin pipe. Production, installer, and full-profile
+//! launches keep `None` and stay on the unchanged `attach_stdio` worker loop.
+use super::{Dispatch, DispatchGate, WorkerShutdown, WorkerStop, qualification::boot};
+use crate::vm::qmp::guarded_stdin::{
+    ClockSource, GuardedStdinCmd, GuardedStdinQueue, GuardedWriteError, GuardedWriteOutcome,
+    PipeCancellation, write_guarded_pipe,
+};
+use std::{
+    io,
+    pin::Pin,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Waker},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf, duplex},
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
+
+/// Shared gate serializing unguarded startup writes against guarded-mode entry.
+///
+/// Writers hold this mutex across the closed check and `DuplexStream` write;
+/// `enter_guarded` sets `closed = true` under the same mutex BEFORE probing or
+/// dropping the reader. No accepted unguarded write can ever land between the
+/// empty-buffer check and closing the startup stream.
+pub(super) struct StartupWriteGate {
+    closed: Mutex<bool>,
+}
+
+impl StartupWriteGate {
+    fn new() -> Self {
+        Self {
+            closed: Mutex::new(false),
+        }
+    }
+
+    pub(super) fn close(&self) {
+        *self.closed.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+}
+
+/// Unguarded startup writer for an opted-in guarded stdin channel.
+///
+/// Once guarded mode is entered, `StartupWriteGate::close` permanently causes
+/// every write on this handle to return `BrokenPipe` with zero bytes written.
+/// Any subsequent QMP commands on the channel (including future #523 commands)
+/// must go through `GuardedStdin`.
+pub(super) struct StartupStdinWriter {
+    stream: DuplexStream,
+    gate: Arc<StartupWriteGate>,
+}
+
+fn startup_closed_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "unguarded stdin permanently closed for guarded mode",
+    )
+}
+
+impl AsyncWrite for StartupStdinWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let closed = this
+            .gate
+            .closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Poll::Ready(Err(startup_closed_error()));
+        }
+        Pin::new(&mut this.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let closed = this
+            .gate
+            .closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Poll::Ready(Err(startup_closed_error()));
+        }
+        Pin::new(&mut this.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let closed = this
+            .gate
+            .closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Poll::Ready(Err(startup_closed_error()));
+        }
+        Pin::new(&mut this.stream).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let closed = this
+            .gate
+            .closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Poll::Ready(Err(startup_closed_error()));
+        }
+        Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
+    }
+}
+
+/// Creates a synchronized startup writer, reader, and close gate for an
+/// opted-in guarded stdin worker.
+pub(super) fn startup_stdin_pair() -> (StartupStdinWriter, DuplexStream, Arc<StartupWriteGate>) {
+    let (stream, input) = duplex(8192);
+    let gate = Arc::new(StartupWriteGate::new());
+    (
+        StartupStdinWriter {
+            stream,
+            gate: Arc::clone(&gate),
+        },
+        input,
+        gate,
+    )
+}
+
+/// Real dual-clock source on Windows, reading Tokio monotonic time on the
+/// launch's runtime handle and boot uptime from `GetTickCount64`.
+pub(super) struct SystemClocks {
+    runtime: tokio::runtime::Handle,
+}
+
+impl SystemClocks {
+    pub(super) fn new(runtime: tokio::runtime::Handle) -> Self {
+        Self { runtime }
+    }
+}
+
+impl ClockSource for SystemClocks {
+    fn tokio_now(&self) -> Instant {
+        let _guard = self.runtime.enter();
+        Instant::now()
+    }
+
+    fn uptime_ms(&self) -> u64 {
+        boot::uptime()
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WorkerMode {
+    Startup,
+    Guarded,
+    Done,
+}
+
+enum StartupEvent {
+    Cancelled,
+    Command(Option<GuardedStdinCmd>),
+    Input(io::Result<usize>),
+}
+
+/// Ensures an unexpected worker unwind mid-write latches the shared poison flag.
+struct PoisonOnUnwind {
+    poisoned: Arc<AtomicBool>,
+    in_flight: bool,
+}
+
+impl Drop for PoisonOnUnwind {
+    fn drop(&mut self) {
+        if self.in_flight {
+            self.poisoned.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Non-blocking check for whether any unguarded bytes remain buffered in
+/// `input` when entering guarded mode.
+fn has_pending_input(input: &mut Option<DuplexStream>) -> bool {
+    let Some(stream) = input.as_mut() else {
+        return false;
+    };
+    let mut probe = [0u8; 1];
+    let mut buf = ReadBuf::new(&mut probe);
+    let mut cx = Context::from_waker(Waker::noop());
+    match Pin::new(stream).poll_read(&mut cx, &mut buf) {
+        Poll::Ready(Ok(())) => !buf.filled().is_empty(),
+        Poll::Ready(Err(_)) => true,
+        Poll::Pending => false,
+    }
+}
+
+async fn read_optional(input: &mut Option<DuplexStream>, bytes: &mut [u8]) -> io::Result<usize> {
+    match input.as_mut() {
+        Some(stream) => stream.read(bytes).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_optional(
+    commands: &mut Option<mpsc::Receiver<GuardedStdinCmd>>,
+) -> Option<GuardedStdinCmd> {
+    match commands.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn reject_queued(rx: &mut mpsc::Receiver<GuardedStdinCmd>, error: GuardedWriteError) {
+    rx.close();
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            GuardedStdinCmd::EnterGuarded { ack } | GuardedStdinCmd::WriteGuarded { ack, .. } => {
+                let _ = ack.send(Err(error));
+            }
+        }
+    }
+}
+
+fn enter_guarded(
+    state: &mut StartupState<'_, impl io::Write>,
+    ack: oneshot::Sender<Result<(), GuardedWriteError>>,
+) -> WorkerMode {
+    // Atomically stop accepting unguarded startup writes BEFORE probing or
+    // dropping `input`: every write that serialized before this close already
+    // placed its bytes in `input`, and every write after gets `BrokenPipe`.
+    state.startup_gate.close();
+    let pending = has_pending_input(state.input);
+    #[cfg(test)]
+    state.hooks.on_before_drop_startup_input();
+    drop(state.input.take());
+    if state.cancel.is_cancelled() {
+        let _ = ack.send(Err(GuardedWriteError::Cancelled));
+        return WorkerMode::Done;
+    }
+    if pending || state.gate.current() != Dispatch::Idle || state.poisoned.load(Ordering::Acquire) {
+        state.poisoned.store(true, Ordering::Release);
+        let _ = ack.send(Err(GuardedWriteError::Poisoned));
+        return WorkerMode::Done;
+    }
+    if ack.send(Ok(())).is_err() {
+        // Caller dropped before observing guarded-entry confirmation: poison.
+        state.poisoned.store(true, Ordering::Release);
+        return WorkerMode::Done;
+    }
+    WorkerMode::Guarded
+}
+
+struct StartupState<'a, P> {
+    pipe: &'a mut P,
+    input: &'a mut Option<DuplexStream>,
+    startup_gate: &'a StartupWriteGate,
+    commands: &'a mut Option<mpsc::Receiver<GuardedStdinCmd>>,
+    gate: &'a DispatchGate,
+    poisoned: &'a AtomicBool,
+    cancel: &'a WorkerShutdown,
+    runtime: &'a tokio::runtime::Handle,
+    bytes: &'a mut [u8; 4096],
+    #[cfg(test)]
+    hooks: &'a crate::vm::qmp::guarded_stdin::GuardedWorkerHooks,
+}
+
+fn poison_startup(state: &mut StartupState<'_, impl io::Write>) {
+    state.startup_gate.close();
+    drop(state.input.take());
+    state.poisoned.store(true, Ordering::Release);
+    if let Some(rx) = state.commands.as_mut() {
+        reject_queued(rx, GuardedWriteError::Poisoned);
+    }
+}
+
+fn step_startup<P: io::Write>(state: &mut StartupState<'_, P>) -> io::Result<WorkerMode> {
+    if state.input.is_none() && state.commands.is_none() {
+        return Ok(WorkerMode::Done);
+    }
+    let event = state.runtime.block_on(async {
+        tokio::select! {
+            biased;
+            () = state.cancel.cancelled() => StartupEvent::Cancelled,
+            cmd = recv_optional(state.commands), if state.commands.is_some() => {
+                StartupEvent::Command(cmd)
+            }
+            result = read_optional(state.input, state.bytes), if state.input.is_some() => {
+                StartupEvent::Input(result)
+            }
+        }
+    });
+    match event {
+        StartupEvent::Cancelled => {
+            state.startup_gate.close();
+            if let Some(rx) = state.commands.as_mut() {
+                reject_queued(rx, GuardedWriteError::Cancelled);
+            }
+            Ok(WorkerMode::Done)
+        }
+        StartupEvent::Command(None) => {
+            *state.commands = None;
+            Ok(WorkerMode::Startup)
+        }
+        StartupEvent::Command(Some(GuardedStdinCmd::EnterGuarded { ack })) => {
+            let next = enter_guarded(state, ack);
+            if next == WorkerMode::Done
+                && let Some(rx) = state.commands.as_mut()
+            {
+                let err = if state.cancel.is_cancelled() {
+                    GuardedWriteError::Cancelled
+                } else {
+                    GuardedWriteError::Poisoned
+                };
+                reject_queued(rx, err);
+            }
+            Ok(next)
+        }
+        StartupEvent::Command(Some(GuardedStdinCmd::WriteGuarded { ack, .. })) => {
+            let _ = ack.send(Err(GuardedWriteError::Poisoned));
+            poison_startup(state);
+            Ok(WorkerMode::Done)
+        }
+        StartupEvent::Input(Ok(0)) => {
+            *state.input = None;
+            Ok(WorkerMode::Startup)
+        }
+        StartupEvent::Input(Ok(count)) => {
+            if state.poisoned.load(Ordering::Acquire) || !state.gate.begin_write() {
+                poison_startup(state);
+                return Ok(WorkerMode::Done);
+            }
+            #[cfg(test)]
+            state.gate.checkpoint(true);
+            let written = state
+                .gate
+                .write_pipe(state.pipe, &state.bytes[..count], state.cancel);
+            #[cfg(test)]
+            state.gate.checkpoint(false);
+            state.gate.end_write(matches!(written, Ok(true)));
+            match written {
+                Ok(true) if !state.gate.tripped() => Ok(WorkerMode::Startup),
+                Ok(_) => {
+                    poison_startup(state);
+                    Ok(WorkerMode::Done)
+                }
+                Err(error)
+                    if state.cancel.is_cancelled() || error.kind() == io::ErrorKind::BrokenPipe =>
+                {
+                    poison_startup(state);
+                    Ok(WorkerMode::Done)
+                }
+                Err(error) => {
+                    poison_startup(state);
+                    Err(error)
+                }
+            }
+        }
+        StartupEvent::Input(Err(error)) => {
+            poison_startup(state);
+            Err(error)
+        }
+    }
+}
+
+struct GuardedState<'a, P> {
+    pipe: &'a mut P,
+    rx: &'a mut mpsc::Receiver<GuardedStdinCmd>,
+    clocks: &'a dyn ClockSource,
+    poisoned: &'a AtomicBool,
+    unwind: &'a mut PoisonOnUnwind,
+    cancel: &'a WorkerShutdown,
+    runtime: &'a tokio::runtime::Handle,
+    #[cfg(test)]
+    hooks: &'a crate::vm::qmp::guarded_stdin::GuardedWorkerHooks,
+}
+
+fn step_guarded<P: io::Write>(state: &mut GuardedState<'_, P>) -> WorkerMode {
+    let next = state.runtime.block_on(async {
+        tokio::select! {
+            biased;
+            () = state.cancel.cancelled() => None,
+            cmd = state.rx.recv() => Some(cmd),
+        }
+    });
+    let Some(Some(cmd)) = next else {
+        if state.cancel.is_cancelled() {
+            reject_queued(state.rx, GuardedWriteError::Cancelled);
+        }
+        return WorkerMode::Done;
+    };
+    match cmd {
+        GuardedStdinCmd::EnterGuarded { ack } => {
+            // Unguarded writes are already permanently disabled and any prior
+            // guarded frame completed before this FIFO message arrived.
+            if state.cancel.is_cancelled() {
+                let _ = ack.send(Err(GuardedWriteError::Cancelled));
+                reject_queued(state.rx, GuardedWriteError::Cancelled);
+                return WorkerMode::Done;
+            }
+            if state.poisoned.load(Ordering::Acquire) {
+                let _ = ack.send(Err(GuardedWriteError::Poisoned));
+                reject_queued(state.rx, GuardedWriteError::Poisoned);
+                return WorkerMode::Done;
+            }
+            if ack.send(Ok(())).is_err() {
+                state.poisoned.store(true, Ordering::Release);
+                reject_queued(state.rx, GuardedWriteError::Poisoned);
+                return WorkerMode::Done;
+            }
+            WorkerMode::Guarded
+        }
+        GuardedStdinCmd::WriteGuarded { frame, cutoff, ack } => {
+            if state.poisoned.load(Ordering::Acquire) {
+                let _ = ack.send(Err(GuardedWriteError::Poisoned));
+                reject_queued(state.rx, GuardedWriteError::Poisoned);
+                return WorkerMode::Done;
+            }
+            #[cfg(test)]
+            state.hooks.on_before_guarded_write();
+            state.unwind.in_flight = true;
+            let outcome = write_guarded_pipe(
+                state.pipe,
+                &frame,
+                cutoff,
+                state.clocks,
+                state.poisoned,
+                state.cancel,
+                || ack.is_closed(),
+            );
+            state.unwind.in_flight = false;
+            match outcome {
+                GuardedWriteOutcome::Written => {
+                    if state.poisoned.load(Ordering::Acquire) {
+                        let _ = ack.send(Err(GuardedWriteError::Poisoned));
+                        reject_queued(state.rx, GuardedWriteError::Poisoned);
+                        WorkerMode::Done
+                    } else if ack.send(Ok(())).is_err() {
+                        // Caller dropped before observing the acknowledgement:
+                        // delivery outcome is unknown to the caller, so poison
+                        // the channel and refuse every queued/future command.
+                        state.poisoned.store(true, Ordering::Release);
+                        reject_queued(state.rx, GuardedWriteError::Poisoned);
+                        WorkerMode::Done
+                    } else {
+                        WorkerMode::Guarded
+                    }
+                }
+                GuardedWriteOutcome::ExpiredBeforeWrite => {
+                    let _ = ack.send(Err(GuardedWriteError::Expired));
+                    reject_queued(state.rx, GuardedWriteError::Expired);
+                    WorkerMode::Done
+                }
+                GuardedWriteOutcome::CancelledBeforeWrite => {
+                    let _ = ack.send(Err(GuardedWriteError::Cancelled));
+                    reject_queued(state.rx, GuardedWriteError::Cancelled);
+                    WorkerMode::Done
+                }
+                GuardedWriteOutcome::Poisoned => {
+                    state.poisoned.store(true, Ordering::Release);
+                    let _ = ack.send(Err(GuardedWriteError::Poisoned));
+                    reject_queued(state.rx, GuardedWriteError::Poisoned);
+                    WorkerMode::Done
+                }
+            }
+        }
+    }
+}
+
+/// Runs the guarded stdin worker on `pipe`.
+///
+/// Generic over `P: io::Write` so deterministic tests exercise the exact
+/// production worker loop with injected clocks and fake or real OS pipes.
+pub(super) fn run_guarded_stdin_worker<P: io::Write>(
+    mut pipe: P,
+    input: DuplexStream,
+    startup_gate: &StartupWriteGate,
+    queue: GuardedStdinQueue,
+    gate: &Arc<DispatchGate>,
+    cancel: impl Into<WorkerShutdown>,
+    runtime: &tokio::runtime::Handle,
+) -> io::Result<()> {
+    let cancel = cancel.into();
+    let GuardedStdinQueue {
+        rx,
+        poisoned,
+        clocks,
+        #[cfg(test)]
+        hooks,
+    } = queue;
+    let _stopped = WorkerStop(Arc::clone(gate));
+    let mut unwind = PoisonOnUnwind {
+        poisoned: Arc::clone(&poisoned),
+        in_flight: false,
+    };
+    let mut input = Some(input);
+    let mut commands = Some(rx);
+    let mut mode = WorkerMode::Startup;
+    let mut bytes = [0u8; 4096];
+
+    while !cancel.is_cancelled() {
+        match mode {
+            WorkerMode::Startup => {
+                let mut state = StartupState {
+                    pipe: &mut pipe,
+                    input: &mut input,
+                    startup_gate,
+                    commands: &mut commands,
+                    gate,
+                    poisoned: &poisoned,
+                    cancel: &cancel,
+                    runtime,
+                    bytes: &mut bytes,
+                    #[cfg(test)]
+                    hooks: &hooks,
+                };
+                mode = step_startup(&mut state)?;
+            }
+            WorkerMode::Guarded => {
+                let Some(rx) = commands.as_mut() else {
+                    break;
+                };
+                let mut state = GuardedState {
+                    pipe: &mut pipe,
+                    rx,
+                    clocks: &*clocks,
+                    poisoned: &poisoned,
+                    unwind: &mut unwind,
+                    cancel: &cancel,
+                    runtime,
+                    #[cfg(test)]
+                    hooks: &hooks,
+                };
+                mode = step_guarded(&mut state);
+            }
+            WorkerMode::Done => break,
+        }
+    }
+    startup_gate.close();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
