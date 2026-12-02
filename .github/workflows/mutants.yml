@@ -18,6 +18,7 @@ on:
           - vm-paths
           - windows-security
           - cluster-join-receipt
+          - static-compose-custody
 permissions:
   contents: read
 concurrency:
