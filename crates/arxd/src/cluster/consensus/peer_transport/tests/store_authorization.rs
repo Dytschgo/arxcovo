@@ -77,6 +77,21 @@ async fn gated_call_observer_ignores_unrelated_handshake_during_dispatch_gate() 
             );
             assert_eq!(event, expected);
         }
+        let stages = trace
+            .inbound
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(peer, _)| *peer == source)
+            .map(|(_, (_, stage, _))| *stage)
+            .collect::<Vec<_>>();
+        assert!(stages.ends_with(&[
+            "dispatch start",
+            "dispatch returned",
+            "reply send start",
+            "reply send returned",
+            "finished",
+        ]));
         assert!(
             trace
                 .server_events
@@ -186,6 +201,12 @@ async fn strict_client_waits_for_applied_store(expire: bool, reply_delay: Option
     let boundary = Stage::BeforeClientAuthorization;
     let hold = gate(&sender, boundary);
     let authenticated = gate(&sender, Stage::ClientAuthenticated);
+    #[cfg(target_os = "linux")]
+    let trace = {
+        let trace = GatedCallTrace::default();
+        trace.entry.set(Instant::now()).unwrap();
+        trace
+    };
     {
         let resources = sender
             .shared
@@ -212,7 +233,7 @@ async fn strict_client_waits_for_applied_store(expire: bool, reply_delay: Option
             Instant::now() + OBSERVE,
             &caller,
             #[cfg(target_os = "linux")]
-            None,
+            Some(&trace),
         ));
         tokio::select! {
             _ = &mut exchange => panic!("outbound finished before its authorization boundary"),
@@ -253,6 +274,29 @@ async fn strict_client_waits_for_applied_store(expire: bool, reply_delay: Option
             assert!(matches!(result, Err(Refusal::Tls)));
         } else {
             assert!(matches!(result, Ok(Reply::Append(Ok(_)))));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let stages = trace.caller.lock().unwrap();
+            if expire {
+                assert!(matches!(
+                    stages.last(),
+                    Some((_, "outbound applied pre-frame authorization", Some(error)))
+                        if error.starts_with("StoreBusy, busy polls: 1,")
+                ));
+            } else {
+                let labels = stages
+                    .iter()
+                    .map(|(_, stage, _)| *stage)
+                    .collect::<Vec<_>>();
+                assert!(labels.ends_with(&[
+                    "request sent",
+                    "reply read",
+                    "reply EOF",
+                    "outbound applied reply authorization start",
+                    "outbound applied reply authorization",
+                ]));
+            }
         }
     }
     let mut request_read = false;
