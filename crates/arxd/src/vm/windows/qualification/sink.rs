@@ -97,6 +97,7 @@ pub(super) enum WrittenRows {
 pub(super) enum SealFailure {
     Output(SinkError),
     Withheld { error: SinkError, rows: WrittenRows },
+    StoredRows(Vec<records::FileKind>),
 }
 
 impl From<SinkError> for SealFailure {
@@ -109,6 +110,7 @@ impl From<SealFailure> for SinkError {
     fn from(failure: SealFailure) -> Self {
         match failure {
             SealFailure::Output(error) | SealFailure::Withheld { error, .. } => error,
+            SealFailure::StoredRows(_) => Self::Invalid,
         }
     }
 }
@@ -218,6 +220,9 @@ thread_local! {
     /// Test-only: runs once between the debris listing and its removal.
     static AFTER_LISTING: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Test-only: runs after the row commits, before reopening the first row.
+    static BEFORE_ROW_READBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn fault(name: &str, step: Step) -> io::Result<()> {
@@ -315,19 +320,33 @@ impl EvidenceDir {
         issued: Instant2,
         entries: &[Entry<'_, St, R>],
         summary: &B,
-        withheld: Option<WrittenRows>,
+        seal_failure: Option<SealFailure>,
     ) -> Result<Vec<DiagnosticFile>, SinkError> {
-        if withheld.is_none() && self.closed.replace(true) {
+        if seal_failure.is_none() && self.closed.replace(true) {
             return Err(SinkError::Closed);
         }
         let binding = self.docker_binding(dependencies, issued)?;
         let contract = binding.aggregate_backing_cap_bytes.contract();
         let binding = json(&binding)?;
-        if matches!(withheld, Some(WrittenRows::All)) {
-            self.write_summary(contract, &binding, summary, &[], true)?;
-            return Ok(Vec::new());
+        match seal_failure {
+            Some(SealFailure::Withheld {
+                rows: WrittenRows::All,
+                ..
+            }) => {
+                self.write_summary(contract, &binding, summary, &[] as &[&str], true)?;
+                Ok(Vec::new())
+            }
+            Some(SealFailure::StoredRows(files)) => {
+                self.write_summary(contract, &binding, summary, &files, false)?;
+                Err(SinkError::Invalid)
+            }
+            Some(SealFailure::Output(error)) => Err(error),
+            Some(SealFailure::Withheld {
+                rows: WrittenRows::None,
+                ..
+            }) => self.write_diagnostics(contract, &binding, entries, summary, true),
+            None => self.write_diagnostics(contract, &binding, entries, summary, false),
         }
-        self.write_diagnostics(contract, &binding, entries, summary, withheld.is_some())
     }
 
     pub(super) fn docker_binding(
@@ -382,7 +401,8 @@ impl EvidenceDir {
                 unwritten.push(file);
             }
         }
-        self.write_summary(contract, binding, summary, &unwritten, publication_refused)?;
+        let names: Vec<_> = unwritten.iter().map(|file| file.name()).collect();
+        self.write_summary(contract, binding, summary, &names, publication_refused)?;
         if composed {
             Ok(unwritten)
         } else {
@@ -395,10 +415,9 @@ impl EvidenceDir {
         contract: u16,
         binding: &str,
         summary: &B,
-        unwritten: &[DiagnosticFile],
+        unwritten: &[impl Serialize],
         publication_refused: bool,
     ) -> Result<(), SinkError> {
-        let names: Vec<&str> = unwritten.iter().map(|file| file.name()).collect();
         let body = json(summary)?;
         let fields = body
             .strip_prefix('{')
@@ -412,7 +431,7 @@ impl EvidenceDir {
         };
         let bytes = format!(
             r#"{{"contract":{contract},"origin":"native","binding":{binding},{fields},"unwritten":{}{refusal}}}"#,
-            json(&names)?
+            json(&unwritten)?
         );
         self.commit_checked(DiagnosticFile::Incomplete, bytes.as_bytes())
     }
@@ -554,18 +573,9 @@ impl EvidenceDir {
         }
         // Reopen by the held directory, and hold each exact row without
         // write/delete sharing across verification and the final rename.
-        let mut held = Vec::with_capacity(files.len());
+        let held = self.hold_stored_rows(files)?;
         check(true)
-            .and_then(|fresh| {
-                fresh.read(seal_bytes, self.scope, |kind| {
-                    let file =
-                        open_relative(&self.pin.leaf, &kind.name(), Node::File, false, false)
-                            .map_err(|_| records::RunError::Output)?;
-                    file_identity(&file, false).map_err(|_| records::RunError::Output)?;
-                    held.push(file.try_clone().map_err(|_| records::RunError::Output)?);
-                    Ok(file)
-                })
-            })
+            .and_then(|fresh| fresh.read(seal_bytes, self.scope, memory))
             .map_err(|error| refused(error, WrittenRows::All))?;
         let mut withheld = false;
         self.commit_checked_at_rename(COMPLETE, seal_bytes, || {
@@ -586,6 +596,40 @@ impl EvidenceDir {
         })?;
         drop(held);
         Ok(())
+    }
+
+    fn hold_stored_rows(
+        &self,
+        files: &[(records::FileKind, Vec<u8>)],
+    ) -> Result<Vec<File>, SealFailure> {
+        #[cfg(test)]
+        if let Some(inject) = BEFORE_ROW_READBACK.with_borrow_mut(Option::take) {
+            inject();
+        }
+
+        let mut held = Vec::with_capacity(files.len());
+        let mut failed = Vec::new();
+        for (kind, expected) in files {
+            let opened = open_relative(&self.pin.leaf, &kind.name(), Node::File, false, false);
+            let checked = opened.and_then(|file| {
+                file_identity(&file, false)?;
+                // The in-memory rows already passed the seal reader. A byte
+                // comparison identifies the exact stored file that failed.
+                match records::read_bounded(&file, expected.len() as u64) {
+                    Ok(stored) if stored == *expected => Ok(file),
+                    _ => Err(io::Error::other("stored evidence row differs")),
+                }
+            });
+            match checked {
+                Ok(file) => held.push(file),
+                Err(_) => failed.push(*kind),
+            }
+        }
+        if failed.is_empty() {
+            Ok(held)
+        } else {
+            Err(SealFailure::StoredRows(failed))
+        }
     }
 
     /// The binding every published file carries. The scope and run are the

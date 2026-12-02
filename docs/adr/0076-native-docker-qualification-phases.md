@@ -39,6 +39,13 @@ boot identity and RAM waiver validity. A refusal leaves the trial timing
 and charge state intact and adds `publication_refused` to the incomplete
 summary.
 
+The drain checks the trial deadline against the original issue sample.
+Its separate release budget is measured from the start of the drain.
+Before committing the marker, the sink reopens, pins, and compares each
+stored row with the verified bundle. Failed readback lists the affected
+rows under `unwritten` in the incomplete summary and returns an output
+failure.
+
 The Docker dossier binds the selected same-boot M4 TEST seal in its measured
 dependencies. Inherited stages cite that seal explicitly. Their original
 measurements and timestamps stay in the TEST dossier. The verifier checks

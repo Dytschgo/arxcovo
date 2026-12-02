@@ -28,7 +28,8 @@ mod observer_roundtrip;
 #[path = "release_witness_tests.rs"]
 mod release_witness_tests;
 use release_witness_tests::{
-    SettlementClock, SettlementFault, assert_cleanup, assert_complete_chain, assert_journal,
+    SettlementClock, SettlementFault, StoredRowFault, assert_cleanup, assert_complete_chain,
+    assert_journal, assert_stored_row_failure, inject_stored_row_fault,
 };
 
 const PACKAGES: Hash = [31; 32];
@@ -43,6 +44,7 @@ enum Fault {
     Dirty,
     Late,
     LateDrain,
+    RoundedDrain,
     LateDispose,
     LateDisposeTrial,
     Settlement(SettlementFault),
@@ -111,6 +113,7 @@ enum Fault {
     WrongOriginGeneration,
     ReplayedBoot,
     Sink,
+    StoredRow(StoredRowFault),
 }
 
 #[derive(Default)]
@@ -133,6 +136,7 @@ struct Host<'a> {
     time: &'a SettlementClock,
     trace: &'a RefCell<Trace>,
     journal: LocalPath,
+    output: &'a LocalPath,
     orphan: LocalPath,
     recipes: &'a [BootRecipe<'a>; 4],
     medium: &'a Artifact,
@@ -167,7 +171,7 @@ impl<'a> trial::Host for Host<'a> {
     }
 
     fn on_boot(&self) -> Result<(Instant2, Hash), NativeRefusal> {
-        let now = self.time.publication_sample(self.fault);
+        let now = self.time.publication_sample(self.fault, self.output);
         Ok((TEST_BOOT.on_boot(now).unwrap(), TEST_BOOT.marker))
     }
 
@@ -250,6 +254,7 @@ impl<'a> trial::Host for Host<'a> {
         if trace.continued.contains(&ticket.phase) {
             assert_eq!(ticket.phase, trial::Phase::Endpoint);
             assert_eq!(trace.listener_checks, 2);
+            self.time.rounded_drain_start(self.fault);
             if self.fault == Fault::EndpointRouteDrift {
                 return Err(NativeRefusal::NetworkFenceUnverified);
             }
@@ -473,6 +478,10 @@ impl<'a> trial::Host for Host<'a> {
             match self.fault {
                 Fault::Late => self.time.set(records::MAX_TRIAL_MS + 10),
                 Fault::LateDrain => self.time.set(cutoff + 1),
+                Fault::RoundedDrain => {
+                    assert_eq!(cutoff, records::MAX_TRIAL_MS - 700 + 30_000);
+                    self.time.set(records::MAX_TRIAL_MS - 100);
+                }
                 _ => {}
             }
         }
@@ -1232,6 +1241,9 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
     let journal = root.join("docker-trial.charge").unwrap();
     let orphan = root.join("staged-partial.qcow2").unwrap();
     let time = SettlementClock::default();
+    if fault == Fault::RoundedDrain {
+        time.set(900);
+    }
     let cancel = Shutdown::default();
     let mut custody = custody;
     if let Fault::Settlement(fault) = fault {
@@ -1245,6 +1257,7 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             time: &time,
             trace: &trace,
             journal: journal.clone(),
+            output: &output,
             orphan: orphan.clone(),
             recipes: &recipe,
             medium: &medium,
@@ -1274,7 +1287,10 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
     if fault == Fault::Sink {
         FAULT.set(Some((COMPLETE, Step::Flush)));
     }
+    let held_fault = inject_stored_row_fault(fault, &output);
     let result = outcome.run();
+    drop(held_fault);
+    time.assert_publication_stage(fault);
     FAULT.set(None);
     let trace = trace.into_inner();
     assert_eq!(trace.staged, trace.drained);
@@ -1314,8 +1330,8 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             | Fault::WrongStockFirmware
     ) || pre_cont_refusal
         || inventory_refusal;
-    let complete =
-        fault == Fault::None || matches!(fault, Fault::Settlement(fault) if fault.completes());
+    let complete = matches!(fault, Fault::None | Fault::RoundedDrain)
+        || matches!(fault, Fault::Settlement(fault) if fault.completes());
     let retained = unresolved
         || matches!(
             fault,
@@ -1415,6 +1431,10 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         return;
     }
     assert!(!names(&output).contains(&COMPLETE.to_owned()));
+    if matches!(fault, Fault::StoredRow(_)) {
+        assert_stored_row_failure(&output, &result);
+        return;
+    }
     if fault == Fault::Sink {
         assert!(matches!(result, Err(records::RunError::Output)));
         assert!(names(&output).contains(&"cleanup.json".to_owned()));

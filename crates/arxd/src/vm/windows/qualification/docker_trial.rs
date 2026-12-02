@@ -678,6 +678,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
     fn run_boot<T>(
         &mut self,
         phase: Phase,
+        issued: Instant2,
         cutoff: u64,
         verify: impl FnOnce(
             &mut H,
@@ -853,6 +854,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         if !release?.clean(peer)
             || !release_in_time(
                 self.cancel,
+                issued,
                 release_start,
                 cutoff,
                 release_cutoff,
@@ -869,6 +871,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
     fn collect(
         &mut self,
         stage: Stage,
+        issued: Instant2,
         cutoff: u64,
         fixture: &mut Option<PeerId>,
     ) -> Result<Observation, NativeRefusal> {
@@ -884,6 +887,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
             Stage::PublicIpv4Network => {
                 let (receiver_witness, peer) = self.run_boot(
                     Phase::PublicFixture,
+                    issued,
                     cutoff,
                     |host, _, capture, receiver_enrollment, boot| {
                         let request = boot
@@ -944,17 +948,22 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                 })
             }
             Stage::DockerRecipe => {
-                self.run_boot(Phase::Install, cutoff, |_, _, _, _, _| Ok(()))?;
-                self.run_boot(Phase::Detached, cutoff, |host, guest, _, _, boot| {
-                    health(
-                        host,
-                        guest,
-                        boot.peer,
-                        boot.ticket.challenge,
-                        packages,
-                        cutoff,
-                    )
-                })?;
+                self.run_boot(Phase::Install, issued, cutoff, |_, _, _, _, _| Ok(()))?;
+                self.run_boot(
+                    Phase::Detached,
+                    issued,
+                    cutoff,
+                    |host, guest, _, _, boot| {
+                        health(
+                            host,
+                            guest,
+                            boot.peer,
+                            boot.ticket.challenge,
+                            packages,
+                            cutoff,
+                        )
+                    },
+                )?;
                 if !self.host.copies_independent_and_original_unchanged() {
                     return Err(REFUSED);
                 }
@@ -968,53 +977,58 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
             Stage::InstalledGuestEndpoint => {
                 let runtime = self.runtime;
                 let cancel = self.cancel;
-                self.run_boot(Phase::Endpoint, cutoff, |host, guest, _, _, boot| {
-                    let peer = boot.peer;
-                    let challenge = boot.ticket.challenge;
-                    if !fixture.is_some_and(|first| first.boot != peer.boot) {
-                        return Err(NativeRefusal::GuestEndpointUnverified);
-                    }
-                    health(host, guest, peer, challenge, packages, cutoff)?;
-                    let provision: TrialResponse = exchange(
-                        host,
-                        guest,
-                        peer,
-                        &TrialRequest::DockerTrialProvision { challenge },
-                        cutoff,
-                    )?;
-                    let ack: ComposeResponse = exchange(
-                        host,
-                        guest,
-                        peer,
-                        &arx_guest::docker_trial::compose_hello(challenge),
-                        cutoff,
-                    )?;
-                    let TrialResponse::DockerTrialProvisioned {
-                        challenge: echoed,
-                        certificate_der,
-                    } = provision
-                    else {
-                        return Err(NativeRefusal::GuestEndpointUnverified);
-                    };
-                    if echoed != challenge
-                        || !arx_guest::docker_trial::matches_compose_ack(challenge, &ack)
-                        || dependencies.origin_profile != origin::profile_pin()
-                    {
-                        return Err(NativeRefusal::GuestEndpointUnverified);
-                    }
-                    let port = boot.plan.static_origin_lease().ok_or(REFUSED)?.port();
-                    host.listener(peer, port, cutoff)?.check(port, peer.pid)?;
-                    let remaining = cutoff.saturating_sub(host.clock().mono_ms);
-                    runtime.block_on(origin::probe(
-                        port,
-                        challenge,
-                        &certificate_der,
-                        Duration::from_millis(remaining),
-                        cancel,
-                    ))?;
-                    host.listener(peer, port, cutoff)?.check(port, peer.pid)?;
-                    Ok(())
-                })?;
+                self.run_boot(
+                    Phase::Endpoint,
+                    issued,
+                    cutoff,
+                    |host, guest, _, _, boot| {
+                        let peer = boot.peer;
+                        let challenge = boot.ticket.challenge;
+                        if !fixture.is_some_and(|first| first.boot != peer.boot) {
+                            return Err(NativeRefusal::GuestEndpointUnverified);
+                        }
+                        health(host, guest, peer, challenge, packages, cutoff)?;
+                        let provision: TrialResponse = exchange(
+                            host,
+                            guest,
+                            peer,
+                            &TrialRequest::DockerTrialProvision { challenge },
+                            cutoff,
+                        )?;
+                        let ack: ComposeResponse = exchange(
+                            host,
+                            guest,
+                            peer,
+                            &arx_guest::docker_trial::compose_hello(challenge),
+                            cutoff,
+                        )?;
+                        let TrialResponse::DockerTrialProvisioned {
+                            challenge: echoed,
+                            certificate_der,
+                        } = provision
+                        else {
+                            return Err(NativeRefusal::GuestEndpointUnverified);
+                        };
+                        if echoed != challenge
+                            || !arx_guest::docker_trial::matches_compose_ack(challenge, &ack)
+                            || dependencies.origin_profile != origin::profile_pin()
+                        {
+                            return Err(NativeRefusal::GuestEndpointUnverified);
+                        }
+                        let port = boot.plan.static_origin_lease().ok_or(REFUSED)?.port();
+                        host.listener(peer, port, cutoff)?.check(port, peer.pid)?;
+                        let remaining = cutoff.saturating_sub(host.clock().mono_ms);
+                        runtime.block_on(origin::probe(
+                            port,
+                            challenge,
+                            &certificate_der,
+                            Duration::from_millis(remaining),
+                            cancel,
+                        ))?;
+                        host.listener(peer, port, cutoff)?.check(port, peer.pid)?;
+                        Ok(())
+                    },
+                )?;
                 if !self.host.copies_independent_and_original_unchanged() {
                     return Err(REFUSED);
                 }
@@ -1068,7 +1082,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                     None
                 }
                 _ if passed && in_time(self.cancel, issued, cutoff, start) => {
-                    Some(match self.collect(stage, cutoff, &mut fixture) {
+                    Some(match self.collect(stage, issued, cutoff, &mut fixture) {
                         Ok(observation) => StageResult::Passed(observation),
                         Err(_) if self.custody.release_uncertain => {
                             StageResult::Failed(Diagnostic::TeardownUncertain)
@@ -1105,7 +1119,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
             rows.push(row);
         }
         let decision = TrialFinish::new(finished, settlement, late);
-        let withheld = if passed && decision.permits_seal() {
+        let seal_failure = if passed && decision.permits_seal() {
             let bundle = produce_bundle(Origin::Native, binding, &rows, finished.utc)?;
             let host = std::cell::RefCell::new(self.host);
             match self.evidence.publish_docker_with_clock(
@@ -1132,8 +1146,8 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                 || host.borrow().on_boot().map_err(|_| SinkError::Invalid),
             ) {
                 Ok(()) => return Ok(Outcome::Complete),
-                Err(sink::SealFailure::Withheld { rows, .. }) => Some(rows),
                 Err(sink::SealFailure::Output(_)) => return Err(RunError::Output),
+                Err(failure) => Some(failure),
             }
         } else {
             None
@@ -1179,7 +1193,13 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         };
         let unwritten = self
             .evidence
-            .publish_docker_diagnostics(&self.dependencies, issued, &entries, &summary, withheld)
+            .publish_docker_diagnostics(
+                &self.dependencies,
+                issued,
+                &entries,
+                &summary,
+                seal_failure,
+            )
             .map_err(|_| RunError::Output)?;
         if !unwritten.is_empty() {
             return Err(RunError::Output);
@@ -1221,13 +1241,19 @@ fn in_time(cancel: &Shutdown, start: Instant2, cutoff: u64, now: Instant2) -> bo
 
 fn release_in_time(
     cancel: &Shutdown,
-    start: Instant2,
+    issued: Instant2,
+    release_start: Instant2,
     trial_cutoff: u64,
     release_cutoff: u64,
     now: Instant2,
 ) -> bool {
-    in_time(cancel, start, trial_cutoff, now) && !journal::closed(start, release_cutoff, now)
+    in_time(cancel, issued, trial_cutoff, now)
+        && clocks_agree(release_start, now)
+        && !journal::closed(release_start, release_cutoff, now)
 }
+
+#[cfg(test)]
+mod timing_tests;
 
 fn health<H>(
     host: &mut H,

@@ -28,6 +28,13 @@ pub(super) enum PublicationClock {
     StaleAtRename,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum StoredRowFault {
+    Missing,
+    Unreadable,
+    Invalid,
+}
+
 impl SettlementFault {
     pub(super) fn releases(self) -> bool {
         matches!(
@@ -60,7 +67,10 @@ pub(super) struct SettlementClock {
     utc_offset: Rc<Cell<u64>>,
     pub(super) cutoff: Rc<Cell<u64>>,
     ceiling: Rc<Cell<Option<u64>>>,
-    publication_reads: Cell<usize>,
+    next: Cell<Option<Instant2>>,
+    sampled_before_rows: Cell<bool>,
+    sampled_at_rename: Cell<bool>,
+    injected_at_rename: Cell<bool>,
 }
 
 impl SettlementClock {
@@ -71,29 +81,66 @@ impl SettlementClock {
     pub(super) fn sample(&self) -> Instant2 {
         let mono_ms = self.mono.get();
         self.set((mono_ms + 20).min(self.ceiling.get().unwrap_or(u64::MAX)));
-        Instant2 {
+        self.next.take().unwrap_or(Instant2 {
             mono_ms,
             utc: ISSUE.utc + mono_ms / 1000 + self.utc_offset.get(),
+        })
+    }
+
+    pub(super) fn rounded_drain_start(&self, fault: Fault) {
+        if fault == Fault::RoundedDrain {
+            let mono_ms = records::MAX_TRIAL_MS - 700;
+            self.set(mono_ms);
+            self.next.set(Some(Instant2 {
+                mono_ms,
+                utc: ISSUE.utc + 25_198,
+            }));
         }
     }
 
-    pub(super) fn publication_sample(&self, fault: Fault) -> Instant2 {
+    pub(super) fn publication_sample(&self, fault: Fault, output: &LocalPath) -> Instant2 {
         let Fault::Settlement(SettlementFault::Publication(clock)) = fault else {
             return self.sample();
         };
-        let reads = self.publication_reads.get() + 1;
-        self.publication_reads.set(reads);
+        let files = names(output);
+        let exists = |name: &str| files.iter().any(|file| file == name);
+        let at_rename = exists(&temporary_name(COMPLETE));
+        let after_rename_capture = at_rename && self.sampled_at_rename.replace(true);
+        let before_rows = !exists("inputs.json");
+        let after_initial_capture = before_rows && self.sampled_before_rows.replace(true);
         let cutoff = records::MAX_TRIAL_MS;
         let mono = match clock {
             PublicationClock::At => cutoff,
             PublicationClock::After => cutoff + 20,
-            PublicationClock::CrossesAtRename if reads == 7 => cutoff + 20,
-            PublicationClock::StaleBeforeRows if reads == 2 => cutoff + 6000,
-            PublicationClock::StaleAtRename if reads == 7 => cutoff + 6000,
+            PublicationClock::StaleBeforeRows if after_initial_capture => cutoff + 6000,
+            PublicationClock::CrossesAtRename | PublicationClock::StaleAtRename
+                if after_rename_capture && !self.injected_at_rename.replace(true) =>
+            {
+                assert!(exists("cleanup.json"));
+                assert!(!exists(COMPLETE));
+                cutoff
+                    + if clock == PublicationClock::CrossesAtRename {
+                        20
+                    } else {
+                        6000
+                    }
+            }
+            PublicationClock::CrossesAtRename if self.injected_at_rename.get() => cutoff + 20,
             _ => cutoff - 20,
         };
         self.set(mono);
         self.sample()
+    }
+
+    pub(super) fn assert_publication_stage(&self, fault: Fault) {
+        if matches!(
+            fault,
+            Fault::Settlement(SettlementFault::Publication(
+                PublicationClock::CrossesAtRename | PublicationClock::StaleAtRename
+            ))
+        ) {
+            assert!(self.injected_at_rename.get());
+        }
     }
 
     pub(super) fn approach_trial_cutoff(&self, fault: Fault, trace: &Trace) {
@@ -243,6 +290,60 @@ pub(super) fn assert_cleanup(path: &LocalPath, retained: bool, late: bool) {
     assert_eq!(row_late, late);
 }
 
+pub(super) fn inject_stored_row_fault(
+    fault: Fault,
+    output: &LocalPath,
+) -> Option<Rc<RefCell<Option<std::fs::File>>>> {
+    let Fault::StoredRow(fault) = fault else {
+        return None;
+    };
+    let output = output.clone();
+    let held = Rc::new(RefCell::new(None));
+    let handle = held.clone();
+    BEFORE_ROW_READBACK.with_borrow_mut(|inject| {
+        *inject = Some(Box::new(move || {
+            let path = output.join("network-public-ipv4.json").unwrap();
+            assert!(std::fs::exists(path.as_str()).unwrap());
+            assert!(std::fs::exists(output.join("cleanup.json").unwrap().as_str()).unwrap());
+            match fault {
+                StoredRowFault::Missing => std::fs::remove_file(path.as_str()).unwrap(),
+                StoredRowFault::Unreadable => {
+                    *handle.borrow_mut() = Some(
+                        OpenOptions::new()
+                            .write(true)
+                            .share_mode(0)
+                            .open(path.as_str())
+                            .unwrap(),
+                    );
+                }
+                StoredRowFault::Invalid => {
+                    let mut bytes = std::fs::read(path.as_str()).unwrap();
+                    bytes[0] ^= 1;
+                    std::fs::write(path.as_str(), bytes).unwrap();
+                }
+            }
+        }));
+    });
+    Some(held)
+}
+
+pub(super) fn assert_stored_row_failure(
+    path: &LocalPath,
+    result: &Result<trial::Outcome, records::RunError>,
+) {
+    assert!(BEFORE_ROW_READBACK.with_borrow(Option::is_none));
+    assert_eq!(result, &Err(records::RunError::Output));
+    assert_cleanup(path, false, false);
+    let summary = value(path, "incomplete.json");
+    assert_eq!(
+        summary["unwritten"],
+        serde_json::json!(["network-public-ipv4.json"])
+    );
+    assert_eq!(summary["charge_retained"], false);
+    assert!(summary["late"].is_null());
+    assert!(summary.get("publication_refused").is_none());
+}
+
 pub(super) fn assert_complete_chain(path: &LocalPath, late: bool) {
     let rows: Vec<Record> = records::FileKind::ALL
         .iter()
@@ -319,6 +420,22 @@ fn docker_collector_respects_the_finish_decision_during_publication() {
     ] {
         collect(Fault::Settlement(SettlementFault::Publication(clock)));
     }
+}
+
+#[test]
+fn docker_collector_reports_missing_unreadable_and_invalid_stored_rows() {
+    for fault in [
+        StoredRowFault::Missing,
+        StoredRowFault::Unreadable,
+        StoredRowFault::Invalid,
+    ] {
+        collect(Fault::StoredRow(fault));
+    }
+}
+
+#[test]
+fn docker_collector_releases_after_a_timely_drain_with_rounded_utc() {
+    collect(Fault::RoundedDrain);
 }
 
 #[test]
