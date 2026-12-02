@@ -24,10 +24,12 @@ mod fixture_schedule;
 pub(in crate::vm::windows::qualification) mod fixture_sequence;
 pub(in crate::vm::windows::qualification) mod fixture_shutdown;
 mod host_port;
+pub(super) mod journal;
 pub(super) mod native;
 pub(super) mod origin;
 pub(super) use origin::profile_pin as origin_profile_pin;
 pub(in crate::vm::windows) mod witness;
+use journal::{ReleaseWindow, Settlement};
 use witness::{CaptureRequest, Listener, ReceiverEnrollment, RouteSample, Target};
 
 const REFUSED: NativeRefusal = NativeRefusal::PathCustodyUnverified;
@@ -331,7 +333,12 @@ pub(super) struct Custody {
     dispatched: u16,
     charged: bool,
     release_uncertain: bool,
+    #[cfg(test)]
+    pub(super) settlement_io: Option<SettlementIo>,
 }
+
+#[cfg(test)]
+type SettlementIo = Box<dyn FnMut(&mut File, &[u8]) -> std::io::Result<()>>;
 
 impl Custody {
     pub(super) fn claim(
@@ -354,11 +361,8 @@ impl Custody {
         };
         let mut journal =
             sink::create_trial_journal(&root.leaf, CHARGE_FILE).map_err(|_| REFUSED)?;
-        journal.write_all(b"ARXDOCKER1").map_err(|_| REFUSED)?;
-        journal.write_all(&scope.run).map_err(|_| REFUSED)?;
-        journal.write_all(&scope.evidence).map_err(|_| REFUSED)?;
         journal
-            .write_all(&PEAK_BYTES.to_le_bytes())
+            .write_all(&journal::header(scope))
             .map_err(|_| REFUSED)?;
         journal.sync_all().map_err(|_| REFUSED)?;
         Ok(Self {
@@ -369,6 +373,8 @@ impl Custody {
             dispatched: 0,
             charged: true,
             release_uncertain: false,
+            #[cfg(test)]
+            settlement_io: None,
         })
     }
 
@@ -378,12 +384,14 @@ impl Custody {
         }
         inventory::binding(&self.root)?;
         let generation = u64::from(self.dispatched) + 1;
+        // A failed append or sync can leave an intent beyond the last
+        // confirmed phase. In that case there is no provable clean release.
+        self.release_uncertain = true;
         self.journal
             .write_all(&[phase as u8])
             .map_err(|_| REFUSED)?;
         self.journal.sync_all().map_err(|_| REFUSED)?;
         self.dispatched += 1;
-        self.release_uncertain = true;
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|_| REFUSED)?;
         Ok(Ticket {
@@ -431,27 +439,64 @@ impl Custody {
 
     fn settle(
         &mut self,
-        release: WorkspaceRelease,
-        fresh: impl FnOnce() -> bool,
-    ) -> Result<(), NativeRefusal> {
-        if release.scope != self.scope || !release.owned_leaves_absent || !release.helpers_joined {
-            return Err(REFUSED);
+        release: &WorkspaceRelease,
+        window: ReleaseWindow,
+        sample: impl FnOnce() -> (Instant2, bool),
+    ) -> Settlement {
+        if !self.charged
+            || self.release_uncertain
+            || release.scope != self.scope
+            || !release.owned_leaves_absent
+            || !release.helpers_joined
+            || inventory::binding(&self.root).is_err()
+        {
+            return Settlement::UNCERTAIN;
         }
-        inventory::binding(&self.root)?;
-        let entries = listing(&self.root.leaf).map_err(|_| REFUSED)?;
+        let Ok(entries) = listing(&self.root.leaf) else {
+            return Settlement::UNCERTAIN;
+        };
         if !matches!(entries.as_slice(), [(name, attributes)]
             if name == CHARGE_FILE
                 && attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0)
         {
-            return Err(REFUSED);
+            return Settlement::UNCERTAIN;
         }
-        if !fresh() {
-            return Err(REFUSED);
+        let Some((mut records, provisional)) = journal::provisional(release, self.dispatched)
+        else {
+            return Settlement::UNCERTAIN;
+        };
+        self.release_uncertain = true;
+        if self
+            .persist_settlement_record(&records[provisional..])
+            .is_err()
+        {
+            return Settlement::UNCERTAIN;
         }
-        self.journal.write_all(b"released").map_err(|_| REFUSED)?;
-        self.journal.sync_all().map_err(|_| REFUSED)?;
+        // This sample is the release decision. The witness records it even
+        // if writing the witness itself takes us past the deadline.
+        let (now, cancelled) = sample();
+        if let Some(reason) = window.refusal(now, cancelled) {
+            return Settlement::Retained(Some(reason));
+        }
+        let witness = journal::append_witness(&mut records, window, now);
+        let settlement = journal::replay(&records);
+        // A reported I/O error leaves the live run retained. Replay can still
+        // find a complete witness and prove the timely decision from disk.
+        if !settlement.released() || self.persist_settlement_record(&records[witness..]).is_err() {
+            return Settlement::UNCERTAIN;
+        }
         self.charged = false;
-        Ok(())
+        self.release_uncertain = false;
+        settlement
+    }
+
+    fn persist_settlement_record(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(io) = &mut self.settlement_io {
+            return io(&mut self.journal, bytes);
+        }
+        self.journal.write_all(bytes)?;
+        self.journal.sync_all()
     }
 }
 
@@ -721,6 +766,35 @@ pub(super) enum Outcome {
     Incomplete,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TrialFinish {
+    finished: Instant2,
+    settlement: Settlement,
+    late: Option<Diagnostic>,
+}
+
+impl TrialFinish {
+    pub(super) fn new(
+        finished: Instant2,
+        settlement: Settlement,
+        late: Option<Diagnostic>,
+    ) -> Self {
+        Self {
+            finished,
+            settlement,
+            late,
+        }
+    }
+
+    pub(super) fn finished(self) -> Instant2 {
+        self.finished
+    }
+
+    pub(super) fn permits_seal(self) -> bool {
+        self.settlement.released() && self.late.is_none()
+    }
+}
+
 struct RunningBoot<'a, 'plan> {
     peer: PeerId,
     ticket: Ticket,
@@ -733,6 +807,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
     fn run_boot<T>(
         &mut self,
         phase: Phase,
+        issued: Instant2,
         cutoff: u64,
         verify: impl FnOnce(
             &mut H,
@@ -911,6 +986,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         if !release?.clean(peer)
             || !release_in_time(
                 self.cancel,
+                issued,
                 release_start,
                 cutoff,
                 release_cutoff,
@@ -927,6 +1003,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
     fn collect(
         &mut self,
         stage: Stage,
+        issued: Instant2,
         cutoff: u64,
         fixture: &mut Option<PeerId>,
     ) -> Result<Observation, NativeRefusal> {
@@ -942,6 +1019,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
             Stage::PublicIpv4Network => {
                 let (receiver_witness, peer) = self.run_boot(
                     Phase::PublicFixture,
+                    issued,
                     cutoff,
                     |host, guest, capture, receiver_enrollment, boot| {
                         if let Some((_, plan)) = host.fixture_plan() {
@@ -1014,17 +1092,22 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                 })
             }
             Stage::DockerRecipe => {
-                self.run_boot(Phase::Install, cutoff, |_, _, _, _, _| Ok(()))?;
-                self.run_boot(Phase::Detached, cutoff, |host, guest, _, _, boot| {
-                    health(
-                        host,
-                        guest,
-                        boot.peer,
-                        boot.ticket.challenge,
-                        packages,
-                        cutoff,
-                    )
-                })?;
+                self.run_boot(Phase::Install, issued, cutoff, |_, _, _, _, _| Ok(()))?;
+                self.run_boot(
+                    Phase::Detached,
+                    issued,
+                    cutoff,
+                    |host, guest, _, _, boot| {
+                        health(
+                            host,
+                            guest,
+                            boot.peer,
+                            boot.ticket.challenge,
+                            packages,
+                            cutoff,
+                        )
+                    },
+                )?;
                 if !self.host.copies_independent_and_original_unchanged() {
                     return Err(REFUSED);
                 }
@@ -1038,53 +1121,58 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
             Stage::InstalledGuestEndpoint => {
                 let runtime = self.runtime;
                 let cancel = self.cancel;
-                self.run_boot(Phase::Endpoint, cutoff, |host, guest, _, _, boot| {
-                    let peer = boot.peer;
-                    let challenge = boot.ticket.challenge;
-                    if !fixture.is_some_and(|first| first.boot != peer.boot) {
-                        return Err(NativeRefusal::GuestEndpointUnverified);
-                    }
-                    health(host, guest, peer, challenge, packages, cutoff)?;
-                    let provision: TrialResponse = exchange(
-                        host,
-                        guest,
-                        peer,
-                        &TrialRequest::DockerTrialProvision { challenge },
-                        cutoff,
-                    )?;
-                    let ack: ComposeResponse = exchange(
-                        host,
-                        guest,
-                        peer,
-                        &arx_guest::docker_trial::compose_hello(challenge),
-                        cutoff,
-                    )?;
-                    let TrialResponse::DockerTrialProvisioned {
-                        challenge: echoed,
-                        certificate_der,
-                    } = provision
-                    else {
-                        return Err(NativeRefusal::GuestEndpointUnverified);
-                    };
-                    if echoed != challenge
-                        || !arx_guest::docker_trial::matches_compose_ack(challenge, &ack)
-                        || dependencies.origin_profile != origin::profile_pin()
-                    {
-                        return Err(NativeRefusal::GuestEndpointUnverified);
-                    }
-                    let port = boot.plan.static_origin_lease().ok_or(REFUSED)?.port();
-                    host.listener(peer, port, cutoff)?.check(port, peer.pid)?;
-                    let remaining = cutoff.saturating_sub(host.clock().mono_ms);
-                    runtime.block_on(origin::probe(
-                        port,
-                        challenge,
-                        &certificate_der,
-                        Duration::from_millis(remaining),
-                        cancel,
-                    ))?;
-                    host.listener(peer, port, cutoff)?.check(port, peer.pid)?;
-                    Ok(())
-                })?;
+                self.run_boot(
+                    Phase::Endpoint,
+                    issued,
+                    cutoff,
+                    |host, guest, _, _, boot| {
+                        let peer = boot.peer;
+                        let challenge = boot.ticket.challenge;
+                        if !fixture.is_some_and(|first| first.boot != peer.boot) {
+                            return Err(NativeRefusal::GuestEndpointUnverified);
+                        }
+                        health(host, guest, peer, challenge, packages, cutoff)?;
+                        let provision: TrialResponse = exchange(
+                            host,
+                            guest,
+                            peer,
+                            &TrialRequest::DockerTrialProvision { challenge },
+                            cutoff,
+                        )?;
+                        let ack: ComposeResponse = exchange(
+                            host,
+                            guest,
+                            peer,
+                            &arx_guest::docker_trial::compose_hello(challenge),
+                            cutoff,
+                        )?;
+                        let TrialResponse::DockerTrialProvisioned {
+                            challenge: echoed,
+                            certificate_der,
+                        } = provision
+                        else {
+                            return Err(NativeRefusal::GuestEndpointUnverified);
+                        };
+                        if echoed != challenge
+                            || !arx_guest::docker_trial::matches_compose_ack(challenge, &ack)
+                            || dependencies.origin_profile != origin::profile_pin()
+                        {
+                            return Err(NativeRefusal::GuestEndpointUnverified);
+                        }
+                        let port = boot.plan.static_origin_lease().ok_or(REFUSED)?.port();
+                        host.listener(peer, port, cutoff)?.check(port, peer.pid)?;
+                        let remaining = cutoff.saturating_sub(host.clock().mono_ms);
+                        runtime.block_on(origin::probe(
+                            port,
+                            challenge,
+                            &certificate_der,
+                            Duration::from_millis(remaining),
+                            cancel,
+                        ))?;
+                        host.listener(peer, port, cutoff)?.check(port, peer.pid)?;
+                        Ok(())
+                    },
+                )?;
                 if !self.host.copies_independent_and_original_unchanged() {
                     return Err(REFUSED);
                 }
@@ -1124,51 +1212,42 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         let mut rows = Vec::new();
         let mut fixture = None;
         let mut passed = true;
-        let mut late = false;
+        let mut late = None;
+        let mut settlement = Settlement::UNCERTAIN;
         let mut finished = issued;
         for &stage in stages(Class::Docker) {
             let start = self.host.clock();
-            let result = if stage == Stage::Cleanup {
-                // Settlement may release the charge only while both the
-                // release deadline and the whole trial are still live.
-                if !self.custody.release_uncertain
-                    && !late
-                    && in_time(self.cancel, issued, cutoff, start)
-                {
-                    let release_cutoff =
-                        start.mono_ms.saturating_add(RELEASE_BUDGET_MS).min(cutoff);
-                    if let Ok(proof) = self.host.dispose(self.custody.scope, release_cutoff) {
-                        let _ = self.custody.settle(proof, || {
-                            let now = self.host.clock();
-                            let fresh =
-                                release_in_time(self.cancel, start, cutoff, release_cutoff, now)
-                                    && clocks_agree(issued, now);
-                            late |= !fresh;
-                            fresh
-                        });
+            let result = match stage {
+                Stage::Cleanup => {
+                    if late.is_none() && in_time(self.cancel, issued, cutoff, start) {
+                        settlement = self.settle_cleanup(ReleaseWindow::new(issued, start));
                     }
+                    late = late.or(settlement.late());
+                    None
                 }
-                late |= !in_time(self.cancel, issued, cutoff, self.host.clock());
+                _ if passed && in_time(self.cancel, issued, cutoff, start) => {
+                    Some(match self.collect(stage, issued, cutoff, &mut fixture) {
+                        Ok(observation) => StageResult::Passed(observation),
+                        Err(_) if self.custody.release_uncertain => {
+                            StageResult::Failed(Diagnostic::TeardownUncertain)
+                        }
+                        Err(_) => StageResult::Failed(Diagnostic::ObservationInvalid),
+                    })
+                }
+                _ => Some(StageResult::Inconclusive(Diagnostic::PrerequisiteMissing)),
+            };
+            // The cleanup row, summary, and seal eligibility share this sample.
+            finished = self.host.clock();
+            late = late.or_else(|| trial_lateness(self.cancel, issued, cutoff, finished));
+            let result = result.unwrap_or_else(|| {
                 StageResult::Passed(Observation::Cleanup {
                     dispatched_effects: self.custody.dispatched,
-                    released: !self.custody.charged,
-                    charge_retained: self.custody.charged,
-                    late,
+                    released: settlement.released(),
+                    charge_retained: !settlement.released(),
+                    late: late.is_some(),
                 })
-            } else if passed && in_time(self.cancel, issued, cutoff, start) {
-                match self.collect(stage, cutoff, &mut fixture) {
-                    Ok(observation) => StageResult::Passed(observation),
-                    Err(_) if self.custody.release_uncertain => {
-                        StageResult::Failed(Diagnostic::TeardownUncertain)
-                    }
-                    Err(_) => StageResult::Failed(Diagnostic::ObservationInvalid),
-                }
-            } else {
-                StageResult::Inconclusive(Diagnostic::PrerequisiteMissing)
-            };
-            finished = self.host.clock();
-            late |= !in_time(self.cancel, issued, cutoff, finished);
-            passed &= result.passes(stage, Origin::Native) && !late;
+            });
+            passed &= result.passes(stage, Origin::Native) && late.is_none();
             let row = Record {
                 contract: binding.aggregate_backing_cap_bytes.contract(),
                 collector: COLLECTOR,
@@ -1183,36 +1262,40 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
             prior = digest(&canonical(&row)?);
             rows.push(row);
         }
-        if passed {
+        let decision = TrialFinish::new(finished, settlement, late);
+        let seal_failure = if passed && decision.permits_seal() {
             let bundle = produce_bundle(Origin::Native, binding, &rows, finished.utc)?;
             let host = std::cell::RefCell::new(self.host);
-            self.evidence
-                .publish_docker_with_clock(
-                    &bundle,
-                    issued,
-                    self.cancel,
-                    || {
-                        let mut host = host.borrow_mut();
-                        let (now, _) = host.on_boot().map_err(|_| SinkError::Invalid)?;
-                        if host
-                            .measure()
-                            .map_err(|_| SinkError::Invalid)?
-                            .key(self.evidence.scope())
-                            != Some(binding.dependencies)
-                        {
-                            return Err(SinkError::Invalid);
-                        }
-                        Ok(sink::DockerPublishSample {
-                            dependencies: &self.dependencies,
-                            captured_uptime_ms: now.mono_ms,
-                            settled: !self.custody.charged,
-                        })
-                    },
-                    || host.borrow().on_boot().map_err(|_| SinkError::Invalid),
-                )
-                .map_err(|_| RunError::Output)?;
-            return Ok(Outcome::Complete);
-        }
+            match self.evidence.publish_docker_with_clock(
+                &bundle,
+                issued,
+                decision,
+                self.cancel,
+                || {
+                    let mut host = host.borrow_mut();
+                    let (now, _) = host.on_boot().map_err(|_| SinkError::Invalid)?;
+                    if host
+                        .measure()
+                        .map_err(|_| SinkError::Invalid)?
+                        .key(self.evidence.scope())
+                        != Some(binding.dependencies)
+                    {
+                        return Err(SinkError::Invalid);
+                    }
+                    Ok(sink::DockerPublishSample {
+                        dependencies: &self.dependencies,
+                        captured_uptime_ms: now.mono_ms,
+                    })
+                },
+                || host.borrow().on_boot().map_err(|_| SinkError::Invalid),
+            ) {
+                Ok(()) => return Ok(Outcome::Complete),
+                Err(sink::SealFailure::Output(_)) => return Err(RunError::Output),
+                Err(failure) => Some(failure),
+            }
+        } else {
+            None
+        };
 
         let entries: Vec<_> = rows
             .iter()
@@ -1249,37 +1332,72 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                 .collect(),
             unmeasured: [],
             dispatched_effects: self.custody.dispatched,
-            charge_retained: self.custody.charged,
-            late: late.then_some(if self.cancel.is_cancelled() {
-                Diagnostic::Cancelled
-            } else {
-                Diagnostic::Expired
-            }),
+            charge_retained: !settlement.released(),
+            late,
         };
         let unwritten = self
             .evidence
-            .publish_docker_diagnostics(&self.dependencies, issued, &entries, &summary)
+            .publish_docker_diagnostics(
+                &self.dependencies,
+                issued,
+                &entries,
+                &summary,
+                seal_failure,
+            )
             .map_err(|_| RunError::Output)?;
         if !unwritten.is_empty() {
             return Err(RunError::Output);
         }
         Ok(Outcome::Incomplete)
     }
+
+    fn settle_cleanup(&mut self, window: ReleaseWindow) -> Settlement {
+        if self.custody.release_uncertain {
+            return Settlement::UNCERTAIN;
+        }
+        let Ok(proof) = self.host.dispose(self.custody.scope, window.cutoff()) else {
+            return Settlement::UNCERTAIN;
+        };
+        self.custody.settle(&proof, window, || {
+            let cancelled = self.cancel.cancel_state();
+            (self.host.clock(), *cancelled)
+        })
+    }
+}
+
+fn trial_lateness(
+    cancel: &Shutdown,
+    issued: Instant2,
+    cutoff: u64,
+    now: Instant2,
+) -> Option<Diagnostic> {
+    if cancel.is_cancelled() {
+        Some(Diagnostic::Cancelled)
+    } else {
+        (journal::closed(issued, cutoff, now) || !clocks_agree(issued, now))
+            .then_some(Diagnostic::Expired)
+    }
 }
 
 fn in_time(cancel: &Shutdown, start: Instant2, cutoff: u64, now: Instant2) -> bool {
-    !cancel.is_cancelled() && now.mono_ms < cutoff && clocks_agree(start, now)
+    trial_lateness(cancel, start, cutoff, now).is_none()
 }
 
 fn release_in_time(
     cancel: &Shutdown,
-    start: Instant2,
+    issued: Instant2,
+    release_start: Instant2,
     trial_cutoff: u64,
     release_cutoff: u64,
     now: Instant2,
 ) -> bool {
-    in_time(cancel, start, trial_cutoff, now) && now.mono_ms < release_cutoff
+    in_time(cancel, issued, trial_cutoff, now)
+        && clocks_agree(release_start, now)
+        && !journal::closed(release_start, release_cutoff, now)
 }
+
+#[cfg(test)]
+mod timing_tests;
 
 fn health<H>(
     host: &mut H,
