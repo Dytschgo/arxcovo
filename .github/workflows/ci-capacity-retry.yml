@@ -17,6 +17,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       actions: write
+      checks: read
       contents: read
     steps:
       # For workflow_run, github.sha is the default-branch commit.
