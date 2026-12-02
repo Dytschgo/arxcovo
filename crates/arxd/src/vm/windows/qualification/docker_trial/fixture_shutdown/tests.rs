@@ -758,6 +758,14 @@ async fn run_descheduled_live_fixture_drain_case(
     Some(drain_release_outcome(release, within_trial))
 }
 
+fn report_nested_job_skip() {
+    assert!(
+        std::env::var_os("CI").is_none_or(|value| value != "true"),
+        "SKIPPED: nested Job unsupported (CI=true requires the live-child Job path)"
+    );
+    eprintln!("SKIPPED: nested Job unsupported");
+}
+
 /// Live-child production-finalization acceptance test: spawns a real harmless
 /// `fixture_sleeper` child held in a real Windows Job (never QEMU), drives the
 /// real guarded stdin worker + `execute_fixture_resume` into a late write at
@@ -774,6 +782,7 @@ async fn descheduled_write_at_cutoff_poisons_terminates_live_child_through_final
     ] {
         let Some(outcome) = run_descheduled_live_fixture_drain_case(target, claim_shutdown).await
         else {
+            report_nested_job_skip();
             return;
         };
         assert_eq!(outcome, Err(NativeRefusal::JobUnverified));
@@ -795,5 +804,8 @@ pub(in crate::vm::windows::qualification) fn run_descheduled_fixture_drain_probe
             DescheduleTarget::Cont,
             false,
         ))
-        .unwrap_or(Err(NativeRefusal::JobUnverified))
+        .unwrap_or_else(|| {
+            report_nested_job_skip();
+            Err(NativeRefusal::JobUnverified)
+        })
 }
