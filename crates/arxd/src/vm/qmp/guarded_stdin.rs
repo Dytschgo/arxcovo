@@ -1,0 +1,419 @@
+//! Bounded, ordered guarded stdin channel and dual-clock cutoff enforcement
+//! for held QEMU fixture launches.
+//!
+//! A held QEMU stdin channel can transition once from startup mode into
+//! guarded mode via a worker-acknowledged command that accounts for earlier
+//! writes and permanently disables unguarded writes. In guarded mode, each
+//! queued complete frame carries its absolute `TrialCutoff` (both Tokio
+//! monotonic time and boot uptime where available), and the stdin worker
+//! checks cancellation and both clocks immediately before each OS write
+//! (including retries and short-write continuations) and again before
+//! acknowledging completion.
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "generic guarded stdin API consumed by open-minimal fixture QMP callers (#523, #525)"
+    )
+)]
+
+use crate::service::Shutdown;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
+
+/// Maximum queued guarded commands on one held fixture stdin channel.
+pub(crate) const GUARDED_QUEUE_CAPACITY: usize = 16;
+
+/// Maximum serialized byte length of a single guarded QMP command frame.
+/// Bounded to match the stdio bridge capacity while accommodating fixture
+/// control commands such as `x-arx-drift-arm` and shutdown commands.
+pub(crate) const MAX_GUARDED_FRAME_BYTES: usize = 8192;
+
+/// Dual-clock source shared across QMP callers, the guarded stdin worker, and
+/// native custody checks.
+pub(crate) trait ClockSource: Send + Sync {
+    /// Current Tokio monotonic instant (used for wake bounds and monotonic cutoffs).
+    fn tokio_now(&self) -> Instant;
+
+    /// Current boot-uptime clock in milliseconds (`GetTickCount64` on Windows).
+    fn uptime_ms(&self) -> u64;
+}
+
+/// Absolute cutoff carried intact through QMP, the guarded stdin worker, and
+/// native custody checks.
+///
+/// `deadline` is always enforced (and serves as the async wake bound); when
+/// `uptime_ms` is present, the boot-uptime clock is enforced directly alongside
+/// it. Equality on either clock means closed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TrialCutoff {
+    deadline: Instant,
+    uptime_ms: Option<u64>,
+}
+
+impl TrialCutoff {
+    /// Captures a dual-clock cutoff carrying both monotonic and boot-uptime bounds.
+    pub(crate) fn capture(deadline: Instant, uptime_ms: u64) -> Self {
+        Self {
+            deadline,
+            uptime_ms: Some(uptime_ms),
+        }
+    }
+
+    /// Captures a monotonic-only cutoff for callers without a boot-uptime bound.
+    pub(crate) fn monotonic(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            uptime_ms: None,
+        }
+    }
+
+    /// Projects a dual-clock `TrialCutoff` by sampling Tokio time before boot
+    /// uptime so a scheduling gap between the two reads can only make the wake
+    /// bound earlier, never later.
+    pub(crate) fn project(
+        tokio_now: impl FnOnce() -> Instant,
+        uptime_now: impl FnOnce() -> u64,
+        cutoff_uptime_ms: u64,
+    ) -> Self {
+        let now = tokio_now();
+        let remaining = cutoff_uptime_ms.saturating_sub(uptime_now());
+        Self {
+            deadline: now + Duration::from_millis(remaining),
+            uptime_ms: Some(cutoff_uptime_ms),
+        }
+    }
+
+    pub(crate) fn deadline(self) -> Instant {
+        self.deadline
+    }
+
+    pub(crate) fn uptime_ms(self) -> Option<u64> {
+        self.uptime_ms
+    }
+
+    /// Open only while every carried clock is strictly before the cutoff.
+    pub(crate) fn open(self, now: Instant, uptime_ms: u64) -> bool {
+        now < self.deadline && self.uptime_ms.is_none_or(|cutoff| uptime_ms < cutoff)
+    }
+
+    /// Checks every carried clock directly via `clocks`. Equality closes.
+    pub(crate) fn is_open(self, clocks: &dyn ClockSource) -> bool {
+        let now = clocks.tokio_now();
+        let uptime = clocks.uptime_ms();
+        self.open(now, uptime)
+    }
+
+    /// Restricts this cutoff by another bound (such as a shorter release
+    /// budget). Can only tighten either clock, never extend it or drop an
+    /// existing boot-uptime bound.
+    pub(crate) fn restrict(self, other: Self) -> Self {
+        let uptime_ms = match (self.uptime_ms, other.uptime_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        Self {
+            deadline: self.deadline.min(other.deadline),
+            uptime_ms,
+        }
+    }
+
+    /// Restricts only the monotonic deadline, never extending it.
+    pub(crate) fn restrict_deadline(self, bound: Instant) -> Self {
+        Self {
+            deadline: self.deadline.min(bound),
+            uptime_ms: self.uptime_ms,
+        }
+    }
+}
+
+/// Refusal reported by the guarded stdin worker for a mode transition or
+/// guarded frame write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GuardedWriteError {
+    /// Cutoff closed before any OS pipe write occurred (zero bytes written).
+    Expired,
+    /// Cancellation or abandoned caller before any OS pipe write (zero bytes written).
+    Cancelled,
+    /// Partial write, interrupted write crossing cutoff, late write completion,
+    /// I/O error, or unaccounted pre-guarded state permanently poisoned the channel.
+    Poisoned,
+}
+
+/// Ordered commands accepted by the guarded stdin worker.
+pub(crate) enum GuardedStdinCmd {
+    /// Accounts for any earlier unguarded writes and permanently disables
+    /// unguarded writes on the held stdin pipe.
+    EnterGuarded {
+        ack: oneshot::Sender<Result<(), GuardedWriteError>>,
+    },
+    /// Writes one complete, bounded frame while every carried clock remains
+    /// open, acknowledging completion only after rechecking every clock.
+    WriteGuarded {
+        frame: Vec<u8>,
+        cutoff: TrialCutoff,
+        ack: oneshot::Sender<Result<(), GuardedWriteError>>,
+    },
+}
+
+/// Outcome of a single guarded OS pipe write attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GuardedWriteOutcome {
+    /// Complete frame written and re-verified before cutoff on every clock.
+    Written,
+    /// Zero OS write calls occurred because a carried clock reached the cutoff.
+    ExpiredBeforeWrite,
+    /// Zero OS write calls occurred because of cancellation or dropped caller.
+    CancelledBeforeWrite,
+    /// Partial write, interrupted retry after expiry/cancel, late completion,
+    /// or I/O error. The worker must poison the channel and stop writing.
+    Poisoned,
+}
+
+/// Writes one complete, bounded frame directly to `pipe`, checking
+/// cancellation, every carried clock, and caller liveness immediately before
+/// EACH OS write (including `Interrupted` retries and short-write
+/// continuations) and again before acknowledging completion.
+pub(crate) fn write_guarded_pipe(
+    pipe: &mut impl std::io::Write,
+    mut bytes: &[u8],
+    cutoff: TrialCutoff,
+    clocks: &dyn ClockSource,
+    cancel: &Shutdown,
+    caller_closed: impl Fn() -> bool,
+) -> GuardedWriteOutcome {
+    if bytes.is_empty() || bytes.len() > MAX_GUARDED_FRAME_BYTES {
+        return GuardedWriteOutcome::Poisoned;
+    }
+    let mut attempted_os_write = false;
+    let mut wrote_any = false;
+    while !bytes.is_empty() {
+        if cancel.is_cancelled() {
+            return if attempted_os_write || wrote_any {
+                GuardedWriteOutcome::Poisoned
+            } else {
+                GuardedWriteOutcome::CancelledBeforeWrite
+            };
+        }
+        if !cutoff.is_open(clocks) {
+            return if attempted_os_write || wrote_any {
+                GuardedWriteOutcome::Poisoned
+            } else {
+                GuardedWriteOutcome::ExpiredBeforeWrite
+            };
+        }
+        if caller_closed() {
+            return if attempted_os_write || wrote_any {
+                GuardedWriteOutcome::Poisoned
+            } else {
+                GuardedWriteOutcome::CancelledBeforeWrite
+            };
+        }
+        attempted_os_write = true;
+        match pipe.write(bytes) {
+            Ok(0) => return GuardedWriteOutcome::Poisoned,
+            Ok(written) => {
+                let Some(rest) = bytes.get(written..) else {
+                    return GuardedWriteOutcome::Poisoned;
+                };
+                wrote_any = true;
+                bytes = rest;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return GuardedWriteOutcome::Poisoned,
+        }
+    }
+    if cancel.is_cancelled() || caller_closed() || !cutoff.is_open(clocks) {
+        return GuardedWriteOutcome::Poisoned;
+    }
+    GuardedWriteOutcome::Written
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+pub(crate) type WorkerHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+#[derive(Default)]
+pub(crate) struct GuardedWorkerHooks {
+    before_guarded_write: std::sync::Mutex<Option<WorkerHook>>,
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+impl GuardedWorkerHooks {
+    pub(crate) fn set_before_guarded_write(&self, hook: Option<WorkerHook>) {
+        *self.before_guarded_write.lock().expect("worker hook mutex") = hook;
+    }
+
+    pub(crate) fn on_before_guarded_write(&self) {
+        let hook = self
+            .before_guarded_write
+            .lock()
+            .expect("worker hook mutex")
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// Sender handle attached to an opted-in held QEMU stdin channel.
+pub(crate) struct GuardedStdin {
+    tx: mpsc::Sender<GuardedStdinCmd>,
+    poisoned: Arc<AtomicBool>,
+}
+
+impl GuardedStdin {
+    /// Requests the worker-acknowledged transition into guarded mode, which
+    /// accounts for any earlier unguarded writes and permanently disables
+    /// unguarded writes on the channel. Calling again once already cleanly in
+    /// guarded mode is a verified no-op; a poisoned channel always refuses.
+    pub(crate) async fn enter_guarded_mode(&self) -> Result<(), GuardedWriteError> {
+        if self.is_poisoned() {
+            return Err(GuardedWriteError::Poisoned);
+        }
+        let (ack, reply) = oneshot::channel();
+        if self
+            .tx
+            .send(GuardedStdinCmd::EnterGuarded { ack })
+            .await
+            .is_err()
+        {
+            self.poison();
+            return Err(GuardedWriteError::Poisoned);
+        }
+        match reply.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                if error == GuardedWriteError::Poisoned {
+                    self.poison();
+                }
+                Err(error)
+            }
+            Err(_) => {
+                self.poison();
+                Err(GuardedWriteError::Poisoned)
+            }
+        }
+    }
+
+    /// Enqueues one complete, bounded frame carrying `cutoff` and awaits the
+    /// worker's post-write acknowledgement.
+    pub(crate) async fn write_guarded(
+        &self,
+        frame: Vec<u8>,
+        cutoff: TrialCutoff,
+    ) -> Result<(), GuardedWriteError> {
+        if self.is_poisoned() {
+            return Err(GuardedWriteError::Poisoned);
+        }
+        if frame.is_empty() || frame.len() > MAX_GUARDED_FRAME_BYTES {
+            self.poison();
+            return Err(GuardedWriteError::Poisoned);
+        }
+        let (ack, reply) = oneshot::channel();
+        if self
+            .tx
+            .send(GuardedStdinCmd::WriteGuarded { frame, cutoff, ack })
+            .await
+            .is_err()
+        {
+            self.poison();
+            return Err(GuardedWriteError::Poisoned);
+        }
+        match reply.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                if error == GuardedWriteError::Poisoned {
+                    self.poison();
+                }
+                Err(error)
+            }
+            Err(_) => {
+                self.poison();
+                Err(GuardedWriteError::Poisoned)
+            }
+        }
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn poison(&self) {
+        self.poisoned.store(true, Ordering::Release);
+    }
+
+    /// Synchronously enqueues `EnterGuarded` into the bounded channel so tests
+    /// can deterministically order enqueue before unparking a worker.
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) fn enqueue_enter_guarded(&self) -> oneshot::Receiver<Result<(), GuardedWriteError>> {
+        let (ack, reply) = oneshot::channel();
+        self.tx
+            .try_send(GuardedStdinCmd::EnterGuarded { ack })
+            .expect("guarded queue has capacity");
+        reply
+    }
+}
+
+/// Worker side installed only on an opted-in held QEMU stdin worker.
+pub(crate) struct GuardedStdinQueue {
+    pub(crate) rx: mpsc::Receiver<GuardedStdinCmd>,
+    pub(crate) poisoned: Arc<AtomicBool>,
+    pub(crate) clocks: Arc<dyn ClockSource>,
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) hooks: Arc<GuardedWorkerHooks>,
+}
+
+impl GuardedStdinQueue {
+    pub(crate) fn pair(clocks: Arc<dyn ClockSource>) -> (GuardedStdin, Self) {
+        let (tx, rx) = mpsc::channel(GUARDED_QUEUE_CAPACITY);
+        let poisoned = Arc::new(AtomicBool::new(false));
+        (
+            GuardedStdin {
+                tx,
+                poisoned: Arc::clone(&poisoned),
+            },
+            Self {
+                rx,
+                poisoned,
+                clocks,
+                #[cfg(all(test, windows, target_arch = "x86_64"))]
+                hooks: Arc::new(GuardedWorkerHooks::default()),
+            },
+        )
+    }
+
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) fn pair_with_hooks(
+        clocks: Arc<dyn ClockSource>,
+        hooks: Arc<GuardedWorkerHooks>,
+    ) -> (GuardedStdin, Self) {
+        let (tx, rx) = mpsc::channel(GUARDED_QUEUE_CAPACITY);
+        let poisoned = Arc::new(AtomicBool::new(false));
+        (
+            GuardedStdin {
+                tx,
+                poisoned: Arc::clone(&poisoned),
+            },
+            Self {
+                rx,
+                poisoned,
+                clocks,
+                hooks,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests;

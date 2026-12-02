@@ -55,6 +55,7 @@ use windows_sys::Win32::{
 };
 
 mod desktop;
+mod guarded_stdin;
 mod host_memory;
 pub(super) mod offline_read;
 pub mod qualification;
@@ -2396,6 +2397,17 @@ fn attach_stdio(
     gate: std::sync::Arc<DispatchGate>,
     set: &mut WorkerSet,
 ) -> io::Result<BootIo> {
+    attach_stdio_with_guarded(stdio, gate, None, set)
+}
+
+/// Only opted-in fixture launches supply `guarded`; production QMP, installer,
+/// and full-profile boots pass `None` and stay on the unchanged input worker.
+fn attach_stdio_with_guarded(
+    stdio: Stdio,
+    gate: std::sync::Arc<DispatchGate>,
+    guarded: Option<super::qmp::guarded_stdin::GuardedStdinQueue>,
+    set: &mut WorkerSet,
+) -> io::Result<BootIo> {
     use tokio::io::{AsyncReadExt, duplex};
 
     let (writer, mut input) = duplex(8192);
@@ -2408,49 +2420,63 @@ fn attach_stdio(
     )?;
     set.workers.push(output);
     let cancel = set.cancel.clone();
-    set.workers.push(Worker::start("arx-vm-input", move || {
-        let _stopped = WorkerStop(gate.clone());
-        let mut pipe = File::from(stdio.input);
-        let mut bytes = [0; 4096];
-        while !cancel.is_cancelled() {
-            let count = runtime.block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Ok(0),
-                    result = input.read(&mut bytes) => result,
-                }
-            })?;
-            if count == 0 || cancel.is_cancelled() {
-                break;
-            }
-            // Past the armed deadline nothing is written and stdin closes.
-            if !gate.begin_write() {
-                break;
-            }
-            #[cfg(test)]
-            gate.checkpoint(true);
-            let written = gate.write_pipe(&mut pipe, &bytes[..count], &cancel);
-            #[cfg(test)]
-            gate.checkpoint(false);
-            // The worker, not the QMP reply, records whether it was in time.
-            gate.end_write(matches!(written, Ok(true)));
-            match written {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error)
-                    if cancel.is_cancelled() || error.kind() == io::ErrorKind::BrokenPipe =>
-                {
+    let input_worker = if let Some(queue) = guarded {
+        Worker::start("arx-vm-input", move || {
+            guarded_stdin::run_guarded_stdin_worker(
+                File::from(stdio.input),
+                input,
+                queue,
+                gate,
+                cancel,
+                runtime,
+            )
+        })?
+    } else {
+        Worker::start("arx-vm-input", move || {
+            let _stopped = WorkerStop(gate.clone());
+            let mut pipe = File::from(stdio.input);
+            let mut bytes = [0; 4096];
+            while !cancel.is_cancelled() {
+                let count = runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Ok(0),
+                        result = input.read(&mut bytes) => result,
+                    }
+                })?;
+                if count == 0 || cancel.is_cancelled() {
                     break;
                 }
-                Err(error) => return Err(error),
+                // Past the armed deadline nothing is written and stdin closes.
+                if !gate.begin_write() {
+                    break;
+                }
+                #[cfg(test)]
+                gate.checkpoint(true);
+                let written = gate.write_pipe(&mut pipe, &bytes[..count], &cancel);
+                #[cfg(test)]
+                gate.checkpoint(false);
+                // The worker, not the QMP reply, records whether it was in time.
+                gate.end_write(matches!(written, Ok(true)));
+                match written {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error)
+                        if cancel.is_cancelled() || error.kind() == io::ErrorKind::BrokenPipe =>
+                    {
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+                // A late completion is ambiguous delivery: stop and close stdin.
+                if gate.tripped() {
+                    break;
+                }
             }
-            // A late completion is ambiguous delivery: stop and close stdin.
-            if gate.tripped() {
-                break;
-            }
-        }
-        Ok(())
-    })?);
+            Ok(())
+        })?
+    };
+    set.workers.push(input_worker);
     let cancel = set.cancel.clone();
     set.workers.push(Worker::start("arx-vm-error", move || {
         let mut pipe = File::from(stdio.error);
@@ -2986,7 +3012,21 @@ impl<'a> CheckedLaunchCore<'a> {
         before_spawn: impl FnOnce() -> Result<(), NativeRefusal>,
         docker: bool,
     ) -> Result<(Self, BootIo, T), HoldRefusal> {
+        Self::hold_checked_with_guarded_stdin(token, inputs, refresh, before_spawn, docker, None)
+    }
+
+    fn hold_checked_with_guarded_stdin<T>(
+        token: &'a VmToken,
+        inputs: LaunchInputs<'a, '_>,
+        refresh: impl FnOnce(&CommandPlan<'_>) -> Result<(std::time::Instant, T), NativeRefusal>,
+        before_spawn: impl FnOnce() -> Result<(), NativeRefusal>,
+        docker: bool,
+        guarded_stdin: Option<super::qmp::guarded_stdin::GuardedStdinQueue>,
+    ) -> Result<(Self, BootIo, T), HoldRefusal> {
         let kind = inputs.plan.kind();
+        if guarded_stdin.is_some() && (!docker || kind != PlanKind::PublicEgressBoot) {
+            return Err(NativeRefusal::NetworkFenceUnverified.into());
+        }
         // ADR 0064: a public-egress plan also stays closed until its patched
         // build, policy custody and route evidence have native qualification.
         if matches!(
@@ -3160,7 +3200,7 @@ impl<'a> CheckedLaunchCore<'a> {
                     .map_err(|_| NativeRefusal::JobUnverified)
             },
             |workers| {
-                attach_stdio(parent, gate.clone(), workers)
+                attach_stdio_with_guarded(parent, gate.clone(), guarded_stdin, workers)
                     .map_err(|_| NativeRefusal::QmpUnverified)
             },
         )?;
@@ -4411,7 +4451,7 @@ mod tests {
         (dir, text)
     }
 
-    fn fixture_stdio() -> (Stdio, Stdio) {
+    pub(super) fn fixture_stdio() -> (Stdio, Stdio) {
         let mut descriptor = null_mut();
         // Test-only descriptor gives the current creator/owner and SYSTEM access.
         succeeded(unsafe {
@@ -5481,7 +5521,7 @@ mod tests {
     const BOUND: Duration = Duration::from_secs(10);
 
     /// Bytes waiting in the child's stdin pipe, without consuming them.
-    fn queued(pipe: &OwnedHandle) -> u32 {
+    pub(super) fn queued(pipe: &OwnedHandle) -> u32 {
         let mut available = 0;
         // Peek only reports the count; a closed writer with no data is zero.
         let ok = unsafe {
