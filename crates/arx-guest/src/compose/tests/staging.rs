@@ -35,8 +35,9 @@ fn render_is_canonical_hardened_and_disables_restart() {
 
 #[test]
 fn manifest_rejects_every_forbidden_input() {
-    assert!(Project::parse(&bytes(&manifest())).is_ok());
     type Edit = fn(&mut Value);
+
+    assert!(Project::parse(&bytes(&manifest())).is_ok());
     let cases: Vec<(&str, Edit, ManifestRule)> = vec![
         (
             "include",
