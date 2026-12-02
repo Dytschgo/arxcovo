@@ -1,4 +1,4 @@
-use super::run_guarded_stdin_worker;
+use super::{StartupStdinWriter, run_guarded_stdin_worker, startup_stdin_pair};
 use crate::{
     service::Shutdown,
     vm::{
@@ -22,10 +22,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    io::{AsyncWriteExt, DuplexStream, duplex},
-    time::Instant,
-};
+use tokio::{io::AsyncWriteExt, time::Instant};
 
 const BOUND: Duration = Duration::from_secs(10);
 const QUERY_STATUS: &[u8] = b"{\"execute\":\"query-status\",\"id\":1}\r\n";
@@ -97,7 +94,7 @@ impl Write for RecordingPipe {
 }
 
 struct SpawnedFakeWorker {
-    writer: DuplexStream,
+    writer: StartupStdinWriter,
     stdin: GuardedStdin,
     gate: Arc<DispatchGate>,
     hooks: Arc<GuardedWorkerHooks>,
@@ -113,7 +110,7 @@ fn spawn_fake_worker<P: Write + Send + 'static>(
     written: Arc<Mutex<Vec<u8>>>,
     write_calls: Arc<AtomicUsize>,
 ) -> SpawnedFakeWorker {
-    let (writer, input) = duplex(8192);
+    let (writer, input, startup_gate) = startup_stdin_pair();
     let gate = Arc::new(DispatchGate::default());
     let hooks = Arc::new(GuardedWorkerHooks::default());
     let clock_source: Arc<dyn ClockSource> = clocks;
@@ -121,7 +118,15 @@ fn spawn_fake_worker<P: Write + Send + 'static>(
     let runtime = tokio::runtime::Handle::current();
     let worker_gate = Arc::clone(&gate);
     let handle = Worker::start("arx-test-guarded-stdin", move || {
-        run_guarded_stdin_worker(pipe, input, queue, &worker_gate, &cancel, &runtime)
+        run_guarded_stdin_worker(
+            pipe,
+            input,
+            &startup_gate,
+            queue,
+            &worker_gate,
+            &cancel,
+            &runtime,
+        )
     })
     .expect("spawn fake guarded stdin worker");
     SpawnedFakeWorker {
@@ -623,6 +628,184 @@ async fn interrupted_write_before_cutoff_retries_and_acknowledges_cleanly() {
     );
     assert!(!worker.stdin.is_poisoned());
     assert_eq!(worker.write_calls.load(Ordering::Acquire), 2);
+    assert_eq!(*worker.written.lock().unwrap(), QUERY_STATUS);
+    drop((worker.stdin, worker.writer));
+    finish_worker(worker.handle).await;
+}
+
+/// Blocker 2: if poison latches on the sender (e.g. an empty frame) while a
+/// valid frame is already queued or parked in the worker, zero bytes are
+/// written and every queued frame is refused with `Poisoned`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_frame_refuses_with_zero_bytes_after_sender_poisons_channel() {
+    let now = Instant::now();
+    let cutoff = TrialCutoff::capture(now + Duration::from_secs(5), 5_000);
+    let clocks = MockClocks::new(now, 1_000);
+    let cancel = Shutdown::default();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let worker = spawn_fake_worker(
+        RecordingPipe {
+            written: Arc::clone(&written),
+            calls: Arc::clone(&calls),
+        },
+        clocks,
+        cancel,
+        Arc::clone(&written),
+        Arc::clone(&calls),
+    );
+    worker.stdin.enter_guarded_mode().await.unwrap();
+
+    // Park the worker right before writing frame 1, queue frame 2 behind it,
+    // then poison the channel via an invalid empty guarded write on the sender.
+    let (reached, release) = park_before_guarded_write(&worker.hooks);
+    let reply1 = worker
+        .stdin
+        .enqueue_write_guarded(QUERY_STATUS.to_vec(), cutoff);
+    reached
+        .recv_timeout(BOUND)
+        .expect("worker parked before frame 1");
+    let reply2 = worker
+        .stdin
+        .enqueue_write_guarded(CONT_CMD.to_vec(), cutoff);
+    assert_eq!(
+        worker.stdin.write_guarded(Vec::new(), cutoff).await,
+        Err(GuardedWriteError::Poisoned)
+    );
+    assert!(worker.stdin.is_poisoned());
+    release.send(()).unwrap();
+
+    assert_eq!(reply1.await.unwrap(), Err(GuardedWriteError::Poisoned));
+    assert_eq!(reply2.await.unwrap(), Err(GuardedWriteError::Poisoned));
+    assert_eq!(worker.write_calls.load(Ordering::Acquire), 0);
+    assert!(worker.written.lock().unwrap().is_empty());
+    drop((worker.stdin, worker.writer));
+    finish_worker(worker.handle).await;
+}
+
+struct OpenClocksShortWorkerPipe {
+    written: Arc<Mutex<Vec<u8>>>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Write for OpenClocksShortWorkerPipe {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        let partial = buf.len().min(5);
+        self.written
+            .lock()
+            .expect("written")
+            .extend_from_slice(&buf[..partial]);
+        Ok(partial)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Blocker 3: a short OS pipe write while both clocks are open immediately
+/// poisons the channel with no continuation write and refuses the next command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_write_with_open_clocks_poisons_immediately_and_refuses_next_command() {
+    let now = Instant::now();
+    let cutoff = TrialCutoff::capture(now + Duration::from_secs(5), 5_000);
+    let clocks = MockClocks::new(now, 1_000);
+    let cancel = Shutdown::default();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let worker = spawn_fake_worker(
+        OpenClocksShortWorkerPipe {
+            written: Arc::clone(&written),
+            calls: Arc::clone(&calls),
+        },
+        clocks,
+        cancel,
+        Arc::clone(&written),
+        Arc::clone(&calls),
+    );
+    worker.stdin.enter_guarded_mode().await.unwrap();
+    assert_eq!(
+        worker
+            .stdin
+            .write_guarded(QUERY_STATUS.to_vec(), cutoff)
+            .await,
+        Err(GuardedWriteError::Poisoned)
+    );
+    assert!(worker.stdin.is_poisoned());
+    assert_eq!(worker.write_calls.load(Ordering::Acquire), 1);
+    assert_eq!(*worker.written.lock().unwrap(), QUERY_STATUS[..5]);
+    assert_eq!(
+        worker.stdin.write_guarded(CONT_CMD.to_vec(), cutoff).await,
+        Err(GuardedWriteError::Poisoned)
+    );
+    assert_eq!(worker.write_calls.load(Ordering::Acquire), 1);
+    drop((worker.stdin, worker.writer));
+    finish_worker(worker.handle).await;
+}
+
+/// Blocker 4: `enter_guarded_mode` closes unguarded startup writers atomically
+/// BEFORE probing and dropping the startup reader, so a concurrent write
+/// attempting to land between the empty-buffer check and reader drop gets
+/// `BrokenPipe` and is never silently discarded after returning `Ok(())`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guarded_entry_closes_startup_writes_atomically_before_dropping_input() {
+    let now = Instant::now();
+    let cutoff = TrialCutoff::capture(now + Duration::from_secs(5), 5_000);
+    let clocks = MockClocks::new(now, 1_000);
+    let cancel = Shutdown::default();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut worker = spawn_fake_worker(
+        RecordingPipe {
+            written: Arc::clone(&written),
+            calls: Arc::clone(&calls),
+        },
+        clocks,
+        cancel,
+        Arc::clone(&written),
+        Arc::clone(&calls),
+    );
+
+    // Park enter_guarded right between `has_pending_input` and `drop(input.take())`.
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    worker
+        .hooks
+        .set_before_drop_startup_input(Some(Arc::new(move || {
+            let _ = reached_tx.send(());
+            release_rx
+                .lock()
+                .expect("release lock")
+                .recv_timeout(BOUND)
+                .expect("release before drop");
+        })));
+    let enter_reply = worker.stdin.enqueue_enter_guarded();
+    reached_rx
+        .recv_timeout(BOUND)
+        .expect("worker parked before dropping startup input");
+
+    // A concurrent startup write attempted in the window MUST fail immediately
+    // with BrokenPipe rather than returning Ok(()) and being silently dropped.
+    let err = worker
+        .writer
+        .write_all(CONT_CMD)
+        .await
+        .expect_err("startup write in transition window must fail with BrokenPipe");
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    release_tx.send(()).unwrap();
+    assert_eq!(enter_reply.await.unwrap(), Ok(()));
+    assert!(worker.written.lock().unwrap().is_empty());
+
+    // Subsequent guarded write succeeds cleanly.
+    assert_eq!(
+        worker
+            .stdin
+            .write_guarded(QUERY_STATUS.to_vec(), cutoff)
+            .await,
+        Ok(())
+    );
     assert_eq!(*worker.written.lock().unwrap(), QUERY_STATUS);
     drop((worker.stdin, worker.writer));
     finish_worker(worker.handle).await;
