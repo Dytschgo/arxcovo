@@ -35,20 +35,21 @@ red time.
   pushes at the cutoff. Use each push's latest completed attempt and the
   Windows Rust job it ran or reused. A window with only NTFS jobs is
   unmeasured because it cannot confirm that ReFS runs the NTFS partition.
-  Zero requires a readable ReFS job that starts both partitions and no
+  Zero requires a readable ReFS job that completes both partitions and no
   positive ReFS counts left in the window.
   The collector requests a short-lived job log URL from GitHub and downloads
   at most 4 MiB from storage without forwarding the GitHub token. The two
   requests and body read share a 30-second deadline. The collector rejects
-  incomplete bodies and responses without a content length or chunked
-  framing. Fetch failures report the operation and HTTP status when
-  available. The parser
-  considers only production output after the runner self-test. It accepts the
+  incomplete bodies, conflicting framing headers, and responses without a
+  content length or chunked framing. Fetch failures report the operation and
+  HTTP status when available. The parser reads production output after the
+  runner self-test. It accepts the
   legacy scratch filesystem line and the restored runner's line with a volume
-  GUID. It validates the
-  exact coverage line and the [#533 warning](https://github.com/Dytschgo/arxcovo/issues/533)
-  against the NTFS partition size. Without a warning, both nextest starts
-  must match the inventory. Old logs without a production report supply no observation.
+  GUID. It validates the coverage line and the
+  [#533 warning](https://github.com/Dytschgo/arxcovo/issues/533) against the
+  NTFS partition size. Each executed partition needs a start and a completion
+  summary matching its inventory. The GitHub runner's teardown line must
+  follow them. Old logs without a production report supply no observation.
   Missing ReFS evidence or a failed log read or parse leaves the row unmeasured.
 - **Main red time.** Sum minutes in the seven days ending at the cutoff.
   Use the highest-numbered completed main push workflow run observed at each

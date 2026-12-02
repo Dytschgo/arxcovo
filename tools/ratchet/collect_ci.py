@@ -42,6 +42,8 @@ WINDOWS_SKIP = re.compile(
     r"on ReFS runner scratch\. See https://github\.com/Dytschgo/arxcovo/issues/533"
 )
 NEXTEST_START = re.compile(rf"Starting {COUNT} tests? across [1-9][0-9]* binar(?:y|ies)(?: \([^()]*\))?")
+NEXTEST_SUMMARY = re.compile(rf"Summary \[\s*[0-9]+\.[0-9]+s\] {COUNT} tests? run: .+")
+WINDOWS_JOB_END = "Cleaning up orphan processes"
 
 
 def gh_json(endpoint, projection):
@@ -114,14 +116,37 @@ def signed_job_log_url(location):
     raise JobLogFetchError("Validate Windows Rust job log redirect", 302)
 
 
+class CompleteHTTPLineStream:
+    """Require CRLF on the control lines read by http.client's chunk decoder."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def readline(self, limit):
+        line = self.stream.readline(limit)
+        if not line.endswith(b"\r\n"):
+            raise IncompleteRead(b"")
+        return line
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
 def read_job_log_body(response):
-    length = response.headers.get("Content-Length")
-    if length is not None:
-        length = length.strip()
-        if not re.fullmatch(r"[0-9]{1,20}", length):
+    lengths = response.headers.get_all("Content-Length", ())
+    encodings = response.headers.get_all("Transfer-Encoding", ())
+    if len(lengths) > 1 or len(encodings) > 1 or (lengths and encodings):
+        raise JobLogFetchError("Ambiguous Windows Rust job log framing headers", response.status)
+    length = response.length
+    if lengths:
+        if length is None or not re.fullmatch(r"[0-9]+", lengths[0].strip()):
             raise JobLogFetchError("Invalid Windows Rust job log Content-Length", response.status)
-        length = int(length)
-    elif not response.chunked:
+    elif response.chunked:
+        # http.client handles chunk sizes, data and trailers. Its buffered
+        # readline can return a partial size line or EOF before the trailer
+        # terminator without raising, so enforce complete lines at that seam.
+        response.fp = CompleteHTTPLineStream(response.fp)
+    else:
         # An EOF-delimited body cannot distinguish completion from truncation.
         raise JobLogFetchError("Windows Rust job log response has no length or chunked framing", response.status)
     try:
@@ -195,15 +220,22 @@ def gh_job_log(job_id):
 def windows_skip_report(log):
     """Read the production skip count and filesystem, or None for pre-report logs."""
     real = False
+    after_workspace = job_ended = False
     coverage = filesystem = skipped = None
-    starts = []
-    for line in log.splitlines():
-        line = ANSI_COLOR.sub("", LOG_TIMESTAMP.sub("", line)).strip()
+    partition = None
+    completed = []
+    for raw in log.splitlines(keepends=True):
+        line = ANSI_COLOR.sub("", LOG_TIMESTAMP.sub("", raw)).strip()
         if not real:
             real = line in WINDOWS_SELF_TEST_END
             continue
-        if line.startswith("##[group]Run "):
+        if line == WINDOWS_JOB_END and raw.endswith("\n"):
+            job_ended = True
             break
+        if line.startswith("##[group]Run "):
+            after_workspace = True
+        if after_workspace:
+            continue
         if line.startswith("Windows nextest coverage:"):
             match = WINDOWS_COVERAGE.fullmatch(line)
             if coverage is not None or not match:
@@ -222,24 +254,31 @@ def windows_skip_report(log):
             filesystem = match[1]
         elif line.startswith(("##[warning]Intentionally skipping", "::warning::Intentionally skipping")):
             match = WINDOWS_SKIP.fullmatch(line)
-            if filesystem != "ReFS" or skipped is not None or starts or not match:
+            if filesystem != "ReFS" or skipped is not None or partition is not None or completed or not match:
                 raise ValueError("Invalid Windows nextest skip warning")
             skipped = int(match[1])
         elif match := NEXTEST_START.fullmatch(line):
-            if filesystem is None:
-                raise ValueError("Unexpected Windows nextest start without a filesystem report")
-            starts.append(int(match[1]))
+            if filesystem is None or partition is not None:
+                raise ValueError("Unexpected Windows nextest partition start")
+            partition = int(match[1])
+        elif match := NEXTEST_SUMMARY.fullmatch(line):
+            if partition != int(match[1]):
+                raise ValueError("Windows nextest summary does not match its partition")
+            completed.append(partition)
+            partition = None
     if coverage is None:
         return None
     if filesystem is None:
         raise ValueError("Missing production Windows scratch filesystem")
+    if not job_ended:
+        raise ValueError("Missing Windows Rust job teardown marker")
     scratch, ntfs, _ = coverage
     if skipped is not None:
-        if skipped != ntfs or starts not in ([], [scratch]):
+        if skipped != ntfs or completed != [scratch] or partition is not None:
             raise ValueError("Windows nextest skip warning disagrees with the inventory or runs")
         return skipped, filesystem
-    if starts != [scratch, ntfs]:
-        raise ValueError("Missing evidence that both Windows nextest partitions ran")
+    if completed != [scratch, ntfs] or partition is not None:
+        raise ValueError("Missing completion summaries for both Windows nextest partitions")
     return 0, filesystem
 
 

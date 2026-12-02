@@ -31,9 +31,14 @@ SCRATCH_START = (
     "\x1b[1m29\x1b[0m binaries (284 tests skipped)\n"
 )
 NTFS_START = "2026-12-02T02:23:49.1328290Z     Starting 232 tests across 1 binary (1835 tests and 28 binaries skipped)\n"
+SCRATCH_SUMMARY = "2026-12-02T02:21:51.4188353Z Summary [ 156.253s] 2231 tests run: 2231 passed, 284 skipped\n"
+NTFS_SUMMARY = "2026-12-02T02:28:44.1328290Z Summary [ 275.612s] 232 tests run: 232 passed (3 slow), 1835 skipped\n"
 NEXT_STEP = "2026-12-02T02:28:49.1328290Z ##[group]Run python -I -B scripts/check-bound-sqlite.py\n"
-REFS_LOG = SELF_TEST + COVERAGE + REFS + WARNING + SCRATCH_START
-NTFS_LOG = SELF_TEST + COVERAGE + NTFS + SCRATCH_START + NTFS_START
+JOB_END = "2026-12-02T02:29:49.1328290Z Cleaning up orphan processes\n"
+SCRATCH_PARTITION = SCRATCH_START + SCRATCH_SUMMARY
+BOTH_PARTITIONS = SCRATCH_PARTITION + NTFS_START + NTFS_SUMMARY
+REFS_LOG = SELF_TEST + COVERAGE + REFS + WARNING + SCRATCH_PARTITION + JOB_END
+NTFS_LOG = SELF_TEST + COVERAGE + NTFS + BOTH_PARTITIONS + JOB_END
 VHDX_SELF_TEST = """2026-12-02T03:01:49.9614221Z Windows nextest coverage: 1 scratch + 2 NTFS = 3 runnable tests, no overlaps
 2026-12-02T03:01:50.0512256Z Windows nextest partition regressions passed
 2026-12-02T03:01:50.9128484Z Windows runner scratch filesystem: exFAT (volume 60183151-967b-42a3-b34c-ad8c38d1d8ef)
@@ -44,8 +49,8 @@ VHDX_REFS = "Windows runner scratch filesystem: ReFS (volume 205c101e-5d1e-43bb-
 VHDX_SETUP = """Windows NTFS VHDX probe: E:\\ filesystem NTFS (volume cbc66956-fa46-447f-a509-0cbb535fc19d)
 Windows NTFS VHDX setup elapsed: 1942 ms
 """
-VHDX_REFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS + VHDX_SETUP + SCRATCH_START + NTFS_START
-VHDX_NTFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS.replace("ReFS", "NTFS") + SCRATCH_START + NTFS_START
+VHDX_REFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS + VHDX_SETUP + BOTH_PARTITIONS + JOB_END
+VHDX_NTFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS.replace("ReFS", "NTFS") + BOTH_PARTITIONS + JOB_END
 JOB_LOG_URL = "https://api.github.com/repos/Dytschgo/arxcovo/actions/jobs/81/logs"
 STORAGE_URL = "https://productionresultssa4.blob.core.windows.net/log?sig=fixture-signature"
 
@@ -54,11 +59,18 @@ def signed_redirect(location=STORAGE_URL):
     return HTTPError(JOB_LOG_URL, 302, "Found", {"Location": location}, io.BytesIO())
 
 
-def log_response(body):
-    response = io.BytesIO(body)
-    response.status = 200
-    response.headers = {"Content-Length": str(len(body))}
+def wire_response(headers, body):
+    class FixtureSocket:
+        def makefile(self, mode):
+            return io.BytesIO(b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + body)
+
+    response = HTTPResponse(FixtureSocket())
+    response.begin()
     return response
+
+
+def log_response(body):
+    return wire_response(f"Content-Length: {len(body)}\r\n".encode(), body)
 
 
 class WindowsSkipTests(unittest.TestCase):
@@ -66,7 +78,8 @@ class WindowsSkipTests(unittest.TestCase):
         mocked = WARNING.replace("skipping 232", "skipping 2")
         for prefix in ("##[warning]", "::warning::"):
             log = mocked + REFS_LOG.replace("##[warning]", prefix)
-            self.assertEqual(windows_skip_report(log + NEXT_STEP + WARNING), (232, "ReFS"))
+            log = log.removesuffix(JOB_END) + NEXT_STEP + WARNING + JOB_END
+            self.assertEqual(windows_skip_report(log), (232, "ReFS"))
 
     def test_both_partitions_prove_zero_even_on_refs(self):
         self.assertEqual(windows_skip_report(NTFS_LOG), (0, "NTFS"))
@@ -91,7 +104,7 @@ class WindowsSkipTests(unittest.TestCase):
             REFS_LOG.replace(REFS, ""),
             REFS_LOG.replace(WARNING, ""),
             NTFS_LOG.replace(NTFS_START, NEXT_STEP + NTFS_START),
-            REFS_LOG + NTFS_START,
+            REFS_LOG.replace(JOB_END, NTFS_START + JOB_END),
             VHDX_REFS_LOG.replace(NTFS_START, ""),
             VHDX_REFS_LOG.replace("205c101e-5d1e-43bb-9056-8b2667e5ffc1", "bad-guid"),
         ):
@@ -195,29 +208,22 @@ class WindowsSkipTests(unittest.TestCase):
             self.assertEqual(open_url.call_count, len(outcome))
 
     def test_log_download_reads_at_most_the_limit_plus_one(self):
-        class LargeLog(io.BytesIO):
-            status = 200
-            headers = {"Content-Length": str(MAX_JOB_LOG_BYTES + 2)}
-
-            def read(self, size):
-                self.requested = size
-                return super().read(size)
-
-        response = LargeLog(b"x" * (MAX_JOB_LOG_BYTES + 2))
+        response = log_response(b"x" * (MAX_JOB_LOG_BYTES + 2))
         with (
             patch.dict(os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}),
             patch("collect_ci.subprocess.check_output", return_value=b"fixture-local-token\n") as credential,
             patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]),
+            patch.object(response, "read", wraps=response.read) as read,
             self.assertRaisesRegex(JobLogFetchError, "read limit"),
         ):
             fetch_job_log(81)
         self.assertEqual(credential.call_args.args[0], ["gh", "auth", "token", "--hostname", "github.com"])
-        self.assertEqual(response.requested, MAX_JOB_LOG_BYTES + 1)
+        read.assert_called_once_with(MAX_JOB_LOG_BYTES + 1)
         self.assertTrue(response.closed)
 
     def test_truncated_log_with_coverage_cannot_pass_the_fetch(self):
         body = VHDX_REFS_LOG.encode()
-        # This partial body already has enough lines for the parser to return zero.
+        # The full job text can still be part of an incomplete HTTP response.
         self.assertEqual(windows_skip_report(body.decode()), (0, "ReFS"))
         for headers, payload, message in (
             (f"Content-Length: {len(body) + 100}\r\n", body, "Incomplete Windows Rust job log body"),
@@ -225,14 +231,7 @@ class WindowsSkipTests(unittest.TestCase):
              "Incomplete Windows Rust job log body"),
             ("", body, "no length or chunked framing"),
         ):
-            wire = b"HTTP/1.1 200 OK\r\n" + headers.encode() + b"\r\n" + payload
-
-            class FixtureSocket:
-                def makefile(self, mode):
-                    return io.BytesIO(wire)
-
-            response = HTTPResponse(FixtureSocket())
-            response.begin()
+            response = wire_response(headers.encode(), payload)
             with (
                 self.subTest(headers=headers),
                 patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
@@ -241,6 +240,55 @@ class WindowsSkipTests(unittest.TestCase):
             ):
                 fetch_job_log(81)
 
+    def test_chunked_decoder_requires_complete_chunks_and_trailers(self):
+        body = VHDX_REFS_LOG.encode()
+        first = f"{len(body):x}\r\n".encode() + body + b"\r\n"
+        tail = b"01\r\n\n\r\n0\r\nExample: trailer\r\n\r\n"
+        headers = b"Transfer-Encoding: chunked\r\n"
+        # Include EOF after the review's partial b"01" size and after a
+        # complete zero-size line whose trailer terminator has not arrived.
+        truncated = [first[:-3], first[:-1], *(first + tail[:i] for i in range(len(tail)))]
+        for index, wire in enumerate(truncated):
+            with (
+                self.subTest(cut=index),
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), wire_response(headers, wire)]),
+                self.assertRaisesRegex(JobLogFetchError, "Incomplete Windows Rust job log body"),
+            ):
+                fetch_job_log(81)
+        with (
+            patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+            patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), wire_response(headers, first + tail)]),
+        ):
+            self.assertEqual(fetch_job_log(81), body + b"\n")
+
+    def test_conflicting_or_duplicate_framing_headers_are_rejected(self):
+        body = VHDX_REFS_LOG.encode()
+        length = f"Content-Length: {len(body)}\r\n".encode()
+        for extra in (length, b"Content-Length: 1\r\n", b"Transfer-Encoding: chunked\r\n"):
+            with (
+                self.subTest(extra=extra),
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), wire_response(length + extra, body)]),
+                self.assertRaisesRegex(JobLogFetchError, "Ambiguous Windows Rust job log framing headers"),
+            ):
+                fetch_job_log(81)
+
+    def test_well_framed_log_without_terminal_output_cannot_report_zero(self):
+        for log, message in (
+            (VHDX_REFS_LOG.removesuffix(JOB_END), "Missing Windows Rust job teardown marker"),
+            (VHDX_REFS_LOG.rstrip("\n"), "Missing Windows Rust job teardown marker"),
+            (VHDX_REFS_LOG.replace(NTFS_SUMMARY, ""), "Missing completion summaries"),
+            (VHDX_REFS_LOG.replace(SCRATCH_SUMMARY, ""), "Unexpected Windows nextest partition start"),
+        ):
+            with (
+                self.subTest(message=message),
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), log_response(log.encode())]),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                windows_skip_report(fetch_job_log(81).decode())
+
     def test_slow_drip_body_hits_the_total_deadline(self):
         with tempfile.TemporaryDirectory() as scratch:
             worker = Path(scratch) / "slow_fetch.py"
@@ -248,6 +296,7 @@ class WindowsSkipTests(unittest.TestCase):
             worker.write_text(f"""
 import sys
 import time
+from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, {str(Path(__file__).parent)!r})
@@ -256,7 +305,9 @@ from collect_ci import write_job_log
 
 class SlowLog:
     status = 200
-    headers = {{"Content-Length": "500"}}
+    length = 500
+    headers = Message()
+    headers["Content-Length"] = "500"
 
     def __enter__(self):
         return self
