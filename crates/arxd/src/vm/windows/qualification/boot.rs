@@ -49,7 +49,7 @@ pub(super) fn marker_from_id(boot: u32) -> [u8; 32] {
     digest(&[b"arx-windows-boot-v1".as_slice(), &boot.to_le_bytes()].concat())
 }
 
-pub(super) fn uptime() -> u64 {
+pub(in crate::vm::windows) fn uptime() -> u64 {
     // Unlike the adjusted system clock, uptime is measured from kernel boot.
     unsafe { GetTickCount64() }
 }

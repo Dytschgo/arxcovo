@@ -1,0 +1,47 @@
+{
+  "run": {
+    "id": 46688402630,
+    "name": "CI",
+    "path": ".github/workflows/ci.yml",
+    "status": "completed",
+    "conclusion": "failure",
+    "run_attempt": 1,
+    "run_number": 1948,
+    "created_at": "2026-12-01T16:12:43Z",
+    "event": "push",
+    "head_branch": "main",
+    "head_repository": { "full_name": "Dytschgo/arxcovo" },
+    "head_sha": "40ca47f2c71dc1025e6ff559d818d1e7dcaa9e11"
+  },
+  "capacity": {
+    "id": 142788687117,
+    "name": "ui (macos-latest)",
+    "status": "completed",
+    "conclusion": "cancelled",
+    "labels": ["macos-latest"],
+    "runner_id": 0,
+    "runner_name": "",
+    "steps": []
+  },
+  "capacityAnnotations": [
+    { "annotation_level": "failure", "path": ".github", "start_line": 1, "message": "The job was not acquired by Runner of type hosted even after multiple attempts" },
+    { "annotation_level": "notice", "path": ".github", "start_line": 1, "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times." }
+  ],
+  "gate": {
+    "id": 142802687594,
+    "name": "verify (ubuntu-latest)",
+    "status": "completed",
+    "conclusion": "failure",
+    "labels": ["ubuntu-latest"],
+    "runner_id": 1000042442,
+    "runner_name": "GitHub Actions 1000042442",
+    "steps": [
+      { "name": "Set up job", "status": "completed", "conclusion": "success", "number": 1 },
+      { "name": "Require every Rust and UI worker to succeed", "status": "completed", "conclusion": "failure", "number": 2 },
+      { "name": "Complete job", "status": "completed", "conclusion": "success", "number": 3 }
+    ]
+  },
+  "gateAnnotations": [
+    { "annotation_level": "failure", "path": ".github", "start_line": 5, "message": "Process completed with exit code 1." }
+  ]
+}
