@@ -8,7 +8,7 @@ use super::{
     guest::GuestChannel,
     paths::{ArtifactPin, ArtifactRole, FileIdentity, LocalPath},
     qemu_args::{CommandPlan, InstallerArtifact, PlanKind, SerialName},
-    qmp::{ChannelError, Qmp},
+    qmp::{ChannelError, Qmp, guarded_stdin::PipeCancellation},
     runtime::{
         FRESHNESS, InstallerFailure, InstallerFailureReason, InstallerStage, NativeRefusal,
         StopDisposition, StopEvidence, fresh_observation,
@@ -2022,15 +2022,50 @@ impl Worker {
     }
 }
 
+/// Pipe workers hold only a receiver. Closing the owner wakes an idle worker
+/// even when another thread is holding a read guard on the watch value.
+struct WorkerShutdown(tokio::sync::watch::Receiver<bool>);
+
+impl From<&Shutdown> for WorkerShutdown {
+    fn from(cancel: &Shutdown) -> Self {
+        Self(cancel.subscribe())
+    }
+}
+
+impl PipeCancellation for WorkerShutdown {
+    fn is_cancelled(&self) -> bool {
+        self.0.has_changed().is_err() || *self.0.borrow()
+    }
+}
+
+impl WorkerShutdown {
+    async fn cancelled(&self) {
+        let _ = self.0.clone().wait_for(|cancelled| *cancelled).await;
+    }
+}
+
 #[derive(Default)]
 struct WorkerSet {
     cancel: Shutdown,
     workers: Vec<Worker>,
+    release: WorkerRelease,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum WorkerRelease {
+    #[default]
+    Ordinary,
+    GuardedPending,
+    GuardedReleased,
 }
 
 impl WorkerSet {
     fn stop(&self) {
         self.cancel.cancel();
+        self.cancel_io();
+    }
+
+    fn cancel_io(&self) {
         for worker in &self.workers {
             worker.cancel_io();
         }
@@ -2079,7 +2114,13 @@ struct WorkersEnded {
 
 impl Drop for WorkerSet {
     fn drop(&mut self) {
-        self.stop();
+        if self.release == WorkerRelease::Ordinary {
+            self.stop();
+        } else {
+            // Workers hold receivers only. Dropping our sender wakes pending
+            // reads without taking the watch value's write lock.
+            self.cancel_io();
+        }
     }
 }
 
@@ -2215,7 +2256,7 @@ impl DispatchGate {
         &self,
         pipe: &mut impl std::io::Write,
         mut bytes: &[u8],
-        cancel: &Shutdown,
+        cancel: &impl PipeCancellation,
     ) -> io::Result<bool> {
         while !bytes.is_empty() {
             let current = self.state.borrow();
@@ -2343,7 +2384,7 @@ impl tokio::io::AsyncRead for PipeOutput {
 /// so the reader classifies the end it observes as I/O, not EOF.
 fn start_output(
     mut pipe: impl std::io::Read + Send + 'static,
-    cancel: Shutdown,
+    cancel: WorkerShutdown,
     executor: tokio::runtime::Handle,
 ) -> io::Result<(PipeOutput, Worker)> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2496,13 +2537,16 @@ fn attach_stdio_with_guarded(
     );
     let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
 
+    if guarded.is_some() {
+        set.release = WorkerRelease::GuardedPending;
+    }
     let (reader, output) = start_output(
         File::from(stdio.output),
-        set.cancel.clone(),
+        WorkerShutdown::from(&set.cancel),
         runtime.clone(),
     )?;
     set.workers.push(output);
-    let cancel = set.cancel.clone();
+    let cancel = WorkerShutdown::from(&set.cancel);
     let (writer, input_worker) = if let Some(queue) = guarded {
         let (writer, input, startup_gate) = guarded_stdin::startup_stdin_pair();
         let worker = Worker::start("arx-vm-input", move || {
@@ -2512,7 +2556,7 @@ fn attach_stdio_with_guarded(
                 &startup_gate,
                 queue,
                 &gate,
-                &cancel,
+                cancel,
                 &runtime,
             )
         })?;
@@ -2565,7 +2609,7 @@ fn attach_stdio_with_guarded(
         (PipeInput::Direct(writer), worker)
     };
     set.workers.push(input_worker);
-    let cancel = set.cancel.clone();
+    let cancel = WorkerShutdown::from(&set.cancel);
     set.workers.push(Worker::start("arx-vm-error", move || {
         let mut pipe = File::from(stdio.error);
         let mut bytes = [0; 4096];
@@ -2579,7 +2623,7 @@ fn attach_stdio_with_guarded(
 fn read_pipe(
     pipe: &mut impl std::io::Read,
     bytes: &mut [u8],
-    cancel: &Shutdown,
+    cancel: &WorkerShutdown,
 ) -> io::Result<Option<usize>> {
     match pipe.read(bytes) {
         Ok(0) => Ok(None),
@@ -2997,18 +3041,11 @@ struct CheckedLaunchCore<'a> {
 }
 
 impl Drop for CheckedLaunchCore<'_> {
-    /// Fail-safe cleanup when an opted-in guarded launch is dropped or unwound
-    /// without completing checked release. Synchronous `Drop` cannot await
-    /// checked reap, worker join, or writer exclusion, so it latches guarded
-    /// poison, stops stdio workers, issues best-effort Job termination, and
-    /// relies on `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` when `child.job` closes.
-    /// That yields a non-clean, uncertain outcome and can never report
-    /// `CleanRelease`. Production non-guarded launches (`guarded_poisoned` is
-    /// `None`) stay unchanged.
     fn drop(&mut self) {
-        if let Some(flag) = &self.guarded_poisoned {
+        if self.workers.release == WorkerRelease::GuardedPending
+            && let Some(flag) = &self.guarded_poisoned
+        {
             flag.store(true, std::sync::atomic::Ordering::Release);
-            self.workers.stop();
             if !matches!(self.child.job.active(), Ok(0)) {
                 let _ = self.child.job.terminate();
             }
@@ -4102,6 +4139,9 @@ async fn release_checked_child(
     verify_release: impl FnOnce() -> bool + Send + 'static,
 ) -> (StopDisposition, Option<HeldWriters>) {
     let guarded_poisoned = target.guarded_poisoned;
+    if guarded_poisoned.is_some() {
+        target.workers.release = WorkerRelease::GuardedPending;
+    }
     let mut drop_guard = PoisonOnDroppedRelease {
         guarded_poisoned,
         completed: false,
@@ -4166,6 +4206,9 @@ async fn release_checked_child(
     } else {
         (disposition, held)
     };
+    if guarded_poisoned.is_some() && result.0 != StopDisposition::ChargedQuarantine {
+        target.workers.release = WorkerRelease::GuardedReleased;
+    }
     drop_guard.completed = true;
     result
 }
@@ -4668,7 +4711,7 @@ mod tests {
             let cancel = Shutdown::default();
             let (output, worker) = start_output(
                 ScriptedPipe(script),
-                cancel.clone(),
+                WorkerShutdown::from(&cancel),
                 tokio::runtime::Handle::current(),
             )
             .unwrap();
