@@ -43,6 +43,7 @@ All metrics are collected automatically, either in CI or by a nightly job on thi
 | Stability | Main static VM uptime (external probe) | measure → 99.9 % |
 | Flakes | Tests that fail and then pass on rerun (nightly N=20 runs) | measure → 0 for 30 days |
 | CI | Main CI wall time, p50 and p90 | ~12 min → p50 < 5 min |
+| CI | `windows_ci_tests_skipped` (recent maximum on ReFS) | 232 → 0 ([#533](https://github.com/Dytschgo/arxcovo/issues/533)) |
 | CI | Minutes per week that main is red | measure → < 30 |
 | Bugs | Open known issues weighted by severity (P1=10, P2=3, P3=1) | measure → 0 P1/P2 |
 | Bugs | Time from bug report to merged fix | measure → < 24 h |
