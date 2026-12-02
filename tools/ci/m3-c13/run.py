@@ -41,10 +41,12 @@ FIRST_PREFIX = (
 FIRST = re.compile(FIRST_PREFIX
                    + r"(?:assertion|spawn|helper-reap|listener|daemon-refused|terminal-io|pipe-io)")
 ASSERTION = re.compile(
-    FIRST_PREFIX + r"assertion at=(?:m3_activation_linux\.rs|publish_only_probe\.rs):[1-9][0-9]{0,9} "
-    r"message=(?:assertion-failed|assertion-equality|value-unavailable|process-exited|"
+    FIRST_PREFIX + r"assertion at=(?:(?:m3_activation_linux\.rs|publish_only_probe\.rs):"
+    r"[1-9][0-9]{0,9} message=(?:assertion-failed|assertion-equality|value-unavailable|process-exited|"
     r"readiness-elapsed|mint-refused|join-refused|terminal-unprotected|publication-refused|"
-    r"publication-possession-refused|publication-helper-failed)"
+    r"publication-possession-refused|publication-helper-failed)|"
+    r"m3_activation_linux\.rs:[1-9][0-9]{0,9} message=value-unavailable "
+    r"sqlite=(?:[0-9]{1,3}\(-?[0-9]{1,10}\)|unavailable)/(?:open|prepare|step))"
 )
 FIRST_LIMIT = 160
 OWNER_EXIT = re.compile(
