@@ -505,6 +505,126 @@ async fn write_guarded_pipe_stops_when_poisoned_before_or_after_write() {
     assert_eq!(pipe.written, frame);
 }
 
+struct PoisonDuringUptimeClocks {
+    tokio_now: Instant,
+    uptime_ms: u64,
+    poisoned: Arc<AtomicBool>,
+    uptime_calls: AtomicUsize,
+}
+
+impl ClockSource for PoisonDuringUptimeClocks {
+    fn tokio_now(&self) -> Instant {
+        self.tokio_now
+    }
+
+    fn uptime_ms(&self) -> u64 {
+        self.uptime_calls.fetch_add(1, Ordering::AcqRel);
+        self.poisoned.store(true, Ordering::Release);
+        self.uptime_ms
+    }
+}
+
+struct CancelDuringUptimeClocks {
+    tokio_now: Instant,
+    uptime_ms: u64,
+    cancel: Shutdown,
+    uptime_calls: AtomicUsize,
+}
+
+impl ClockSource for CancelDuringUptimeClocks {
+    fn tokio_now(&self) -> Instant {
+        self.tokio_now
+    }
+
+    fn uptime_ms(&self) -> u64 {
+        self.uptime_calls.fetch_add(1, Ordering::AcqRel);
+        self.cancel.cancel();
+        self.uptime_ms
+    }
+}
+
+struct CountingPipe {
+    calls: AtomicUsize,
+    written: Vec<u8>,
+}
+
+impl Write for CountingPipe {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        self.written.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Poison or cancellation latching while the worker is inside the pre-write
+/// `uptime_ms()` read must abort before `pipe.write` with zero bytes written.
+#[tokio::test(start_paused = true)]
+async fn poison_or_cancel_latched_during_uptime_read_writes_zero_bytes() {
+    let frame = b"{\"execute\":\"cont\",\"id\":1}\r\n";
+    let t0 = Instant::now();
+    let cutoff = TrialCutoff::capture(t0 + Duration::from_secs(5), 5_000);
+
+    let poisoned = Arc::new(AtomicBool::new(false));
+    let cancel = Shutdown::default();
+    let poison_clocks = PoisonDuringUptimeClocks {
+        tokio_now: t0,
+        uptime_ms: 1_000,
+        poisoned: Arc::clone(&poisoned),
+        uptime_calls: AtomicUsize::new(0),
+    };
+    let mut pipe = CountingPipe {
+        calls: AtomicUsize::new(0),
+        written: Vec::new(),
+    };
+    assert_eq!(
+        write_guarded_pipe(
+            &mut pipe,
+            frame,
+            cutoff,
+            &poison_clocks,
+            &poisoned,
+            &cancel,
+            || false,
+        ),
+        GuardedWriteOutcome::Poisoned
+    );
+    assert_eq!(poison_clocks.uptime_calls.load(Ordering::Acquire), 1);
+    assert_eq!(pipe.calls.load(Ordering::Acquire), 0);
+    assert!(pipe.written.is_empty());
+
+    let cancel_probe = Shutdown::default();
+    let clean_poison = AtomicBool::new(false);
+    let cancel_clocks = CancelDuringUptimeClocks {
+        tokio_now: t0,
+        uptime_ms: 1_000,
+        cancel: cancel_probe.clone(),
+        uptime_calls: AtomicUsize::new(0),
+    };
+    let mut cancel_pipe = CountingPipe {
+        calls: AtomicUsize::new(0),
+        written: Vec::new(),
+    };
+    assert_eq!(
+        write_guarded_pipe(
+            &mut cancel_pipe,
+            frame,
+            cutoff,
+            &cancel_clocks,
+            &clean_poison,
+            &cancel_probe,
+            || false,
+        ),
+        GuardedWriteOutcome::CancelledBeforeWrite
+    );
+    assert_eq!(cancel_clocks.uptime_calls.load(Ordering::Acquire), 1);
+    assert_eq!(cancel_pipe.calls.load(Ordering::Acquire), 0);
+    assert!(cancel_pipe.written.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn guarded_stdin_handle_tracks_mode_poison_and_frame_bounds() {
     use super::super::ChannelError;
