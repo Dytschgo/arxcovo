@@ -1,0 +1,416 @@
+import io
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from email.errors import MessageDefect
+from email.message import Message
+from http.client import HTTPResponse
+import os
+from pathlib import Path
+import socket
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+from collect_ci import (
+    JobLogFetchError, MAX_JOB_LOG_BYTES, WINDOWS_SKIP_METRIC, collect_windows_skips, fetch_job_log, gh_job_log,
+    windows_skip_observation, windows_skip_report,
+)
+from ratchet import ROOT, check_windows_skips, load_snapshot
+
+
+SELF_TEST = """2026-12-02T02:16:49.9614221Z Windows nextest coverage: 1 scratch + 2 NTFS = 3 runnable tests, no overlaps
+2026-12-02T02:16:49.9615853Z Windows runner scratch filesystem: exFAT
+2026-12-02T02:16:50.0512256Z Windows nextest partition and NTFS scratch helper regressions passed
+"""
+COVERAGE = "2026-12-02T02:19:14.8955503Z Windows nextest coverage: 2231 scratch + 232 NTFS = 2463 runnable tests, no overlaps\n"
+REFS = "2026-12-02T02:19:14.9106812Z Windows runner scratch filesystem: ReFS\n"
+NTFS = REFS.replace("ReFS", "NTFS")
+WARNING = (
+    "2026-12-02T02:19:14.9128484Z ##[warning]Intentionally skipping 232 NTFS-dependent Windows tests "
+    "on ReFS runner scratch. See https://github.com/Dytschgo/arxcovo/issues/533\n"
+)
+SCRATCH_START = (
+    "2026-12-02T02:19:15.1653553Z \x1b[32;1m    Starting\x1b[0m \x1b[1m2231\x1b[0m tests across "
+    "\x1b[1m29\x1b[0m binaries (284 tests skipped)\n"
+)
+NTFS_START = "2026-12-02T02:23:49.1328290Z     Starting 232 tests across 1 binary (1835 tests and 28 binaries skipped)\n"
+SCRATCH_SUMMARY = "2026-12-02T02:21:51.4188353Z Summary [ 156.253s] 2231 tests run: 2231 passed, 284 skipped\n"
+NTFS_SUMMARY = "2026-12-02T02:28:44.1328290Z Summary [ 275.612s] 232 tests run: 232 passed (3 slow), 1835 skipped\n"
+NEXT_STEP = "2026-12-02T02:28:49.1328290Z ##[group]Run python -I -B scripts/check-bound-sqlite.py\n"
+JOB_END = "2026-12-02T02:29:49.1328290Z Cleaning up orphan processes\n"
+SCRATCH_PARTITION = SCRATCH_START + SCRATCH_SUMMARY
+BOTH_PARTITIONS = SCRATCH_PARTITION + NTFS_START + NTFS_SUMMARY
+REFS_LOG = SELF_TEST + COVERAGE + REFS + WARNING + SCRATCH_PARTITION + JOB_END
+NTFS_LOG = SELF_TEST + COVERAGE + NTFS + BOTH_PARTITIONS + JOB_END
+VHDX_SELF_TEST = """2026-12-02T03:01:49.9614221Z Windows nextest coverage: 1 scratch + 2 NTFS = 3 runnable tests, no overlaps
+2026-12-02T03:01:50.0512256Z Windows nextest partition regressions passed
+2026-12-02T03:01:50.9128484Z Windows runner scratch filesystem: exFAT (volume 60183151-967b-42a3-b34c-ad8c38d1d8ef)
+2026-12-02T03:01:50.9128484Z Windows runner scratch filesystem: ReFS (volume 60183151-967b-42a3-b34c-ad8c38d1d8ef)
+2026-12-02T03:01:51.1328290Z Windows NTFS VHDX setup, probe and cleanup regressions passed
+"""
+VHDX_REFS = "Windows runner scratch filesystem: ReFS (volume 205c101e-5d1e-43bb-9056-8b2667e5ffc1)\n"
+VHDX_SETUP = """Windows NTFS VHDX probe: E:\\ filesystem NTFS (volume cbc66956-fa46-447f-a509-0cbb535fc19d)
+Windows NTFS VHDX setup elapsed: 1942 ms
+"""
+VHDX_REFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS + VHDX_SETUP + BOTH_PARTITIONS + JOB_END
+VHDX_NTFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS.replace("ReFS", "NTFS") + BOTH_PARTITIONS + JOB_END
+JOB_LOG_URL = "https://api.github.com/repos/Dytschgo/arxcovo/actions/jobs/81/logs"
+STORAGE_URL = "https://productionresultssa4.blob.core.windows.net/log?sig=fixture-signature"
+
+
+def signed_redirect(location=STORAGE_URL):
+    headers = Message()
+    headers["Location"] = location
+    return HTTPError(JOB_LOG_URL, 302, "Found", headers, io.BytesIO())
+
+
+def wire_response(headers, body):
+    class FixtureSocket:
+        def makefile(self, mode):
+            return io.BytesIO(b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + body)
+
+    response = HTTPResponse(FixtureSocket())
+    response.begin()
+    return response
+
+
+def log_response(body):
+    return wire_response(f"Content-Length: {len(body)}\r\n".encode(), body)
+
+
+class WindowsSkipTests(unittest.TestCase):
+    def test_refs_log_reads_only_production_skip_warning(self):
+        mocked = WARNING.replace("skipping 232", "skipping 2")
+        for prefix in ("##[warning]", "::warning::"):
+            log = mocked + REFS_LOG.replace("##[warning]", prefix)
+            log = log.removesuffix(JOB_END) + NEXT_STEP + WARNING + JOB_END
+            self.assertEqual(windows_skip_report(log), (232, "ReFS"))
+
+    def test_both_partitions_prove_zero_even_on_refs(self):
+        self.assertEqual(windows_skip_report(NTFS_LOG), (0, "NTFS"))
+        self.assertEqual(windows_skip_report(VHDX_NTFS_LOG), (0, "NTFS"))
+        self.assertEqual(windows_skip_report(VHDX_REFS_LOG), (0, "ReFS"))
+
+    def test_self_test_only_is_not_an_observation(self):
+        self.assertIsNone(windows_skip_report(SELF_TEST))
+        self.assertIsNone(windows_skip_report(VHDX_SELF_TEST))
+        self.assertIsNone(windows_skip_report(SELF_TEST + NEXT_STEP + COVERAGE + REFS + WARNING))
+        self.assertIsNone(windows_skip_report(COVERAGE + REFS + WARNING))
+
+    def test_malformed_or_incomplete_production_log_is_rejected(self):
+        for log in (
+            REFS_LOG.replace("= 2463", "= 9999"),
+            REFS_LOG.replace("no overlaps", "no overlaps maybe"),
+            REFS_LOG.replace("skipping 232", "skipping 233"),
+            REFS_LOG.replace("skipping 232", "skipping -232"),
+            REFS_LOG.replace("/533", "/532"),
+            REFS_LOG.replace(WARNING, WARNING + WARNING),
+            REFS_LOG.replace(REFS, NTFS),
+            REFS_LOG.replace(REFS, ""),
+            REFS_LOG.replace(WARNING, ""),
+            NTFS_LOG.replace(NTFS_START, NEXT_STEP + NTFS_START),
+            REFS_LOG.replace(JOB_END, NTFS_START + JOB_END),
+            VHDX_REFS_LOG.replace(NTFS_START, ""),
+            VHDX_REFS_LOG.replace("205c101e-5d1e-43bb-9056-8b2667e5ffc1", "bad-guid"),
+        ):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                windows_skip_report(log)
+
+    def test_five_runs_keep_refs_maximum_across_newer_ntfs_runs(self):
+        runs = [{"id": n, "run_number": n, "run_attempt": 1} for n in range(1, 8)]
+        runs.append({"id": 7, "run_number": 7, "run_attempt": 2})
+        logs = {1: REFS_LOG, 3: REFS_LOG, 4: REFS_LOG, 5: VHDX_REFS_LOG}
+
+        def observe(run_id, attempt):
+            self.assertEqual(attempt, 2 if run_id == 7 else 1)
+            skipped, fs = windows_skip_report(logs.get(run_id, VHDX_NTFS_LOG))
+            return {"skipped": skipped, "filesystem": fs}
+
+        with patch("collect_ci.windows_skip_observation", side_effect=observe):
+            value, details = collect_windows_skips(runs)
+            self.assertEqual(value, 232)
+            self.assertEqual([sample["run_id"] for sample in details["samples"]], [7, 6, 5, 4, 3])
+            runs.extend({"id": n, "run_number": n, "run_attempt": 1} for n in (8, 9))
+            self.assertEqual(collect_windows_skips(runs)[0], 0)
+            runs.append({"id": 10, "run_number": 10, "run_attempt": 1})
+            value, details = collect_windows_skips(runs)
+            self.assertIsNone(value)
+            self.assertIn("No production Windows nextest report from a ReFS runner", details["reason"])
+
+    def test_malformed_sample_cannot_be_used_to_confirm_zero(self):
+        rows = [{"id": n, "run_number": n, "run_attempt": 1} for n in (1, 2)]
+
+        def observe(run_id, _attempt):
+            if run_id == 2:
+                raise ValueError("Invalid Windows nextest skip warning")
+            return {"skipped": 0, "filesystem": "ReFS"}
+
+        with patch("collect_ci.windows_skip_observation", side_effect=observe):
+            value, details = collect_windows_skips(rows)
+        self.assertIsNone(value)
+        self.assertEqual(details["samples"][0]["reason"], "Invalid Windows nextest skip warning")
+
+    def test_attempt_uses_only_the_completed_windows_job_available_at_that_attempt(self):
+        job = {"id": 81, "status": "completed", "run_attempt": 1, "runner_id": 7,
+               "started_at": "2026-12-02T02:00:00Z", "steps": []}
+        payload = {
+            "listed": 3, "total_count": 3, "attempts": [1, 2, 3],
+            "windows": [job, job | {"id": 83, "run_attempt": 3}],
+        }
+        with patch("collect_ci.gh_json", return_value=payload) as api, \
+             patch("collect_ci.gh_job_log", return_value=REFS_LOG) as log:
+            self.assertEqual(windows_skip_observation(42, 2), {
+                "job_id": 81, "job_attempt": 1, "skipped": 232, "filesystem": "ReFS",
+            })
+            self.assertEqual(api.call_args.args[0], "runs/42/jobs?filter=all&per_page=100")
+            log.assert_called_once_with(81)
+
+    def test_nonexistent_attempt_cannot_reuse_an_earlier_windows_job(self):
+        job = {"id": 81, "status": "completed", "run_attempt": 1, "runner_id": 7,
+               "started_at": "2026-12-02T02:00:00Z", "steps": []}
+        payload = {"listed": 1, "total_count": 1, "attempts": [1], "windows": [job]}
+        with patch("collect_ci.gh_json", return_value=payload), patch("collect_ci.gh_job_log") as log:
+            with self.assertRaisesRegex(ValueError, "Requested CI attempt does not exist"):
+                windows_skip_observation(42, 999)
+            log.assert_not_called()
+
+    def test_logs_follow_signed_redirect_without_forwarding_job_token(self):
+        response = log_response(VHDX_REFS_LOG.encode())
+        with (
+            patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+            patch("collect_ci.subprocess.Popen", side_effect=AssertionError("hosted fetch must use Python HTTP")),
+            patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]) as open_url,
+        ):
+            self.assertEqual(windows_skip_report(fetch_job_log(81).decode()), (0, "ReFS"))
+        api_request, blob_request = [call.args[0] for call in open_url.call_args_list]
+        self.assertEqual(api_request.full_url, JOB_LOG_URL)
+        self.assertEqual(api_request.get_header("Authorization"), "Bearer fixture-token")
+        self.assertEqual(blob_request.full_url, STORAGE_URL)
+        self.assertIsNone(blob_request.get_header("Authorization"))
+        self.assertTrue(response.closed)
+
+    def test_log_fetch_errors_report_stage_and_status_without_body_or_url(self):
+        for outcome, operation, status in (
+            ([HTTPError(JOB_LOG_URL, 403, "private detail", {}, io.BytesIO(b"private body"))],
+             "Request Windows Rust job log URL", 403),
+            ([signed_redirect(), HTTPError(STORAGE_URL, 404, "private detail", {}, io.BytesIO(b"private body"))],
+             "Download Windows Rust job log", 404),
+            ([signed_redirect("https://other.invalid/log?sig=fixture-signature")],
+             "Validate Windows Rust job log redirect", 302),
+            ([HTTPError(JOB_LOG_URL, 302, "Found", Message(), io.BytesIO())],
+             "Windows Rust job log redirect missing Location header", 302),
+            ([signed_redirect(), TimeoutError("private detail")], "Download Windows Rust job log timed out", None),
+        ):
+            with (
+                self.subTest(operation=operation),
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("urllib.request.OpenerDirector.open", side_effect=outcome) as open_url,
+                self.assertRaises(JobLogFetchError) as failure,
+            ):
+                fetch_job_log(81)
+            self.assertEqual(failure.exception.status, status)
+            self.assertEqual(str(failure.exception), operation if status is None else f"{operation} (HTTP {status})")
+            self.assertEqual(open_url.call_count, len(outcome))
+
+    def test_reported_header_defects_stop_the_fetch_at_either_hop(self):
+        for storage in (False, True):
+            api = signed_redirect()
+            responses = [api, log_response(b"")] if storage else [api]
+            response = responses[-1]
+            response.headers.defects.append(MessageDefect("private detail"))
+            operation = "Download Windows Rust job log" if storage else "Request Windows Rust job log URL"
+            with (
+                self.subTest(operation=operation),
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("urllib.request.OpenerDirector.open", side_effect=responses) as open_url,
+                patch.object(response, "read") as read,
+                self.assertRaises(JobLogFetchError) as failure,
+            ):
+                fetch_job_log(81)
+            self.assertEqual(str(failure.exception), f"{operation} (HTTP {response.status})")
+            self.assertEqual(open_url.call_count, len(responses))
+            read.assert_not_called()
+            self.assertTrue(response.closed)
+
+    def test_wire_header_syntax_is_checked_on_both_connections(self):
+        redirect = b"HTTP/1.1 302 Found\r\nLocation: " + STORAGE_URL.encode() + b"\r\n"
+        storage = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+        for field in (b"Missing colon\r\n", b"X-Note: first\r\n second\r\n", b"X-Note:\r\n\tsecond\r\n"):
+            for hop in (0, 1):
+                with self.subTest(field=field, hop=hop), ExitStack() as stack:
+                    replies = [redirect, storage][:hop + 1]
+                    replies[hop] += field
+                    sockets = []
+                    for reply in replies:
+                        client, server = socket.socketpair()
+                        sockets.append(stack.enter_context(client))
+                        stack.enter_context(server)
+                        server.sendall(reply + b"\r\n")
+                        server.shutdown(socket.SHUT_WR)
+
+                    def connect(connection):
+                        connection.sock = sockets.pop(0)
+
+                    stack.enter_context(patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "no_proxy": "*"}))
+                    stack.enter_context(patch("http.client.HTTPSConnection.connect", connect))
+                    read = stack.enter_context(patch.object(HTTPResponse, "read"))
+                    with self.assertRaises(JobLogFetchError) as failure:
+                        fetch_job_log(81)
+                    operation = "Download Windows Rust job log" if hop else "Request Windows Rust job log URL"
+                    self.assertEqual(failure.exception.operation, operation)
+                    self.assertFalse(sockets)
+                    read.assert_not_called()
+
+    def test_log_download_reads_exact_length_in_bounded_blocks(self):
+        body = VHDX_REFS_LOG.encode()
+        response = log_response(body)
+        with (
+            patch.dict(os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}),
+            patch("collect_ci.subprocess.check_output", return_value=b"fixture-local-token\n") as credential,
+            patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]),
+            patch.object(response, "read", wraps=response.read) as read,
+            patch("collect_ci.JOB_LOG_READ_SIZE", 128),
+        ):
+            self.assertEqual(fetch_job_log(81), body)
+        self.assertEqual(credential.call_args.args[0], ["gh", "auth", "token", "--hostname", "github.com"])
+        sizes = [call.args[0] for call in read.call_args_list]
+        self.assertGreater(len(sizes), 1)
+        self.assertEqual(sum(sizes), len(body))
+        self.assertEqual(max(sizes), 128)
+        self.assertTrue(response.closed)
+
+    def test_truncated_log_with_coverage_cannot_pass_the_fetch(self):
+        body = VHDX_REFS_LOG.encode()
+        # The full job text can still be part of an incomplete HTTP response.
+        self.assertEqual(windows_skip_report(body.decode()), (0, "ReFS"))
+        response = wire_response(f"Content-Length: {len(body) + 100}\r\n".encode(), body)
+        with (
+            patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+            patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]),
+            patch("collect_ci.JOB_LOG_READ_SIZE", 128),
+            self.assertRaisesRegex(JobLogFetchError, "Incomplete Windows Rust job log body"),
+        ):
+            fetch_job_log(81)
+
+    def test_transfer_encoding_is_rejected_before_reading_the_body(self):
+        for headers in (
+            b"Transfer-Encoding: chunked\r\n",
+            b"Transfer-Encoding: identity\r\n",
+            b"Transfer-Encoding:\r\n",
+            b"Content-Length: 0\r\nTransfer-Encoding: gzip, chunked\r\n",
+        ):
+            response = wire_response(headers, b"")
+            with (
+                self.subTest(headers=headers),
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]),
+                patch.object(response, "read") as read,
+                self.assertRaisesRegex(JobLogFetchError, "Unexpected Transfer-Encoding"),
+            ):
+                fetch_job_log(81)
+            read.assert_not_called()
+
+    def test_invalid_content_lengths_are_rejected_before_reading_the_body(self):
+        for headers, message in (
+            (b"", "Expected exactly one"),
+            (b"Content-Length: 1\r\nContent-Length: 1\r\n", "Expected exactly one"),
+            (b"Content-Length: 1\r\nContent-Length: 2\r\n", "Expected exactly one"),
+            (b"Content-Length: -1\r\n", "Invalid Windows Rust job log Content-Length"),
+            (b"Content-Length: +1\r\n", "Invalid Windows Rust job log Content-Length"),
+            (b"Content-Length: 1, 1\r\n", "Invalid Windows Rust job log Content-Length"),
+            (b"Content-Length: invalid\r\n", "Invalid Windows Rust job log Content-Length"),
+            (f"Content-Length: {MAX_JOB_LOG_BYTES + 1}\r\n".encode(), "exceeds the read limit"),
+        ):
+            response = wire_response(headers, b"")
+            with (
+                self.subTest(headers=headers),
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]),
+                patch.object(response, "read") as read,
+                self.assertRaisesRegex(JobLogFetchError, message),
+            ):
+                fetch_job_log(81)
+            read.assert_not_called()
+
+    def test_well_framed_log_without_terminal_output_cannot_report_zero(self):
+        for log, message in (
+            (VHDX_REFS_LOG.removesuffix(JOB_END), "Missing Windows Rust job teardown marker"),
+            (VHDX_REFS_LOG.rstrip("\n"), "Missing Windows Rust job teardown marker"),
+            (VHDX_REFS_LOG.replace(NTFS_SUMMARY, ""), "Missing completion summaries"),
+            (VHDX_REFS_LOG.replace(SCRATCH_SUMMARY, ""), "Unexpected Windows nextest partition start"),
+        ):
+            with (
+                self.subTest(message=message),
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), log_response(log.encode())]),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                windows_skip_report(fetch_job_log(81).decode())
+
+    def test_slow_drip_body_hits_the_total_deadline(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            worker = Path(scratch) / "slow_fetch.py"
+            started = Path(scratch) / "body-started"
+            worker.write_text(f"""
+import sys
+import time
+from email.message import Message
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+from test_windows_skips import signed_redirect
+from collect_ci import write_job_log
+
+class SlowLog:
+    status = 200
+    length = 500
+    headers = Message()
+    headers["Content-Length"] = "500"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def read(self, limit):
+        body = bytearray()
+        for index in range(500):
+            time.sleep(0.01)
+            body.append(65)
+            if index == 4:
+                Path({str(started)!r}).touch()
+        return bytes(body)
+
+with patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), SlowLog()]):
+    sys.exit(write_job_log(81))
+""", encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("collect_ci.__file__", str(worker)),
+                patch("collect_ci.JOB_LOG_DEADLINE", 2),
+                self.assertRaisesRegex(JobLogFetchError, "Fetch Windows Rust job log timed out"),
+            ):
+                gh_job_log(81)
+            self.assertTrue(started.exists(), "deadline fired before the worker received several bytes")
+
+    def test_guard_rejects_one_extra_skip_and_accepts_zero(self):
+        row = load_snapshot(ROOT / "metrics/baseline.json")[WINDOWS_SKIP_METRIC]
+        self.assertEqual((row["status"], row["noise_band"]), ("measured", 0))
+        for cap, count, status in [(232, 0, 0), (232, 232, 0), (232, 233, 1), (0, 1, 1)]:
+            out, errors = io.StringIO(), io.StringIO()
+            with (
+                self.subTest(cap=cap, count=count),
+                patch("ratchet.load_snapshot", return_value={WINDOWS_SKIP_METRIC: row | {"value": cap}}),
+                patch("ratchet.windows_skip_observation", return_value={"job_id": 81, "skipped": count}),
+                redirect_stdout(out),
+                redirect_stderr(errors),
+            ):
+                self.assertEqual(check_windows_skips(ROOT, 42, 2), status)
+            self.assertIn(f"{WINDOWS_SKIP_METRIC}: {cap} -> {count}", out.getvalue())
+            self.assertEqual(WINDOWS_SKIP_METRIC in errors.getvalue(), bool(status))
+
+    def test_guard_requires_production_evidence(self):
+        with patch("ratchet.windows_skip_observation", return_value={"job_id": 81, "skipped": None}), \
+             self.assertRaisesRegex(ValueError, "no production nextest report"):
+            check_windows_skips(ROOT, 42, 1)

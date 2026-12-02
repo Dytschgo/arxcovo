@@ -13,6 +13,8 @@ use tokio::{
 };
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+pub(crate) mod guarded_stdin;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 pub(super) mod refusal_trace;
 
 const MAX_RECORD: usize = 65_536;
@@ -37,6 +39,17 @@ pub enum ChannelError {
     Closed,
     /// The caller's live resource revalidation refused the transition.
     Refused,
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+impl From<guarded_stdin::GuardedWriteError> for ChannelError {
+    fn from(error: guarded_stdin::GuardedWriteError) -> Self {
+        match error {
+            guarded_stdin::GuardedWriteError::Expired => Self::Timeout,
+            guarded_stdin::GuardedWriteError::Cancelled => Self::Cancelled,
+            guarded_stdin::GuardedWriteError::Poisoned => Self::Io,
+        }
+    }
 }
 
 pub(super) async fn bounded<T>(

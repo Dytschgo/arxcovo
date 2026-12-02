@@ -8,7 +8,7 @@ use super::{
     guest::GuestChannel,
     paths::{ArtifactPin, ArtifactRole, FileIdentity, LocalPath},
     qemu_args::{CommandPlan, InstallerArtifact, PlanKind, SerialName},
-    qmp::{ChannelError, Qmp},
+    qmp::{ChannelError, Qmp, guarded_stdin::PipeCancellation},
     runtime::{
         FRESHNESS, InstallerFailure, InstallerFailureReason, InstallerStage, NativeRefusal,
         StopDisposition, StopEvidence, fresh_observation,
@@ -55,6 +55,7 @@ use windows_sys::Win32::{
 };
 
 mod desktop;
+mod guarded_stdin;
 mod host_memory;
 pub(super) mod offline_read;
 pub mod qualification;
@@ -2021,15 +2022,50 @@ impl Worker {
     }
 }
 
+/// Pipe workers hold only a receiver. Closing the owner wakes an idle worker
+/// even when another thread is holding a read guard on the watch value.
+struct WorkerShutdown(tokio::sync::watch::Receiver<bool>);
+
+impl From<&Shutdown> for WorkerShutdown {
+    fn from(cancel: &Shutdown) -> Self {
+        Self(cancel.subscribe())
+    }
+}
+
+impl PipeCancellation for WorkerShutdown {
+    fn is_cancelled(&self) -> bool {
+        self.0.has_changed().is_err() || *self.0.borrow()
+    }
+}
+
+impl WorkerShutdown {
+    async fn cancelled(&self) {
+        let _ = self.0.clone().wait_for(|cancelled| *cancelled).await;
+    }
+}
+
 #[derive(Default)]
 struct WorkerSet {
     cancel: Shutdown,
     workers: Vec<Worker>,
+    release: WorkerRelease,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum WorkerRelease {
+    #[default]
+    Ordinary,
+    GuardedPending,
+    GuardedReleased,
 }
 
 impl WorkerSet {
     fn stop(&self) {
         self.cancel.cancel();
+        self.cancel_io();
+    }
+
+    fn cancel_io(&self) {
         for worker in &self.workers {
             worker.cancel_io();
         }
@@ -2078,7 +2114,15 @@ struct WorkersEnded {
 
 impl Drop for WorkerSet {
     fn drop(&mut self) {
-        self.stop();
+        if self.release == WorkerRelease::Ordinary {
+            self.stop();
+        } else {
+            // Guarded Drop takes no application locks and joins no workers.
+            // Dropping the last stop sender synchronously wakes workers in
+            // Handle::block_on through Tokio's bounded internal waiter-list
+            // and parking critical sections, as with other channel drops.
+            self.cancel_io();
+        }
     }
 }
 
@@ -2214,7 +2258,7 @@ impl DispatchGate {
         &self,
         pipe: &mut impl std::io::Write,
         mut bytes: &[u8],
-        cancel: &Shutdown,
+        cancel: &impl PipeCancellation,
     ) -> io::Result<bool> {
         while !bytes.is_empty() {
             let current = self.state.borrow();
@@ -2342,7 +2386,7 @@ impl tokio::io::AsyncRead for PipeOutput {
 /// so the reader classifies the end it observes as I/O, not EOF.
 fn start_output(
     mut pipe: impl std::io::Read + Send + 'static,
-    cancel: Shutdown,
+    cancel: WorkerShutdown,
     executor: tokio::runtime::Handle,
 ) -> io::Result<(PipeOutput, Worker)> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2379,12 +2423,73 @@ fn start_output(
     Ok((PipeOutput { stream, failed }, worker))
 }
 
+/// Asynchronous write end of the held child stdin pipe.
+///
+/// Production, installer, and full-profile launches use `Direct` (unchanged
+/// `DuplexStream`); opted-in guarded fixture launches use `Guarded`, whose
+/// startup writes close atomically with respect to `enter_guarded_mode()`.
+enum PipeInput {
+    Direct(tokio::io::DuplexStream),
+    Guarded(guarded_stdin::StartupStdinWriter),
+}
+
+impl tokio::io::AsyncWrite for PipeInput {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Direct(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            Self::Guarded(writer) => std::pin::Pin::new(writer).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Direct(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            Self::Guarded(writer) => std::pin::Pin::new(writer).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Direct(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            Self::Guarded(writer) => std::pin::Pin::new(writer).poll_shutdown(cx),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Direct(stream) => stream.is_write_vectored(),
+            Self::Guarded(writer) => writer.is_write_vectored(),
+        }
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Direct(stream) => std::pin::Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::Guarded(writer) => std::pin::Pin::new(writer).poll_write_vectored(cx, bufs),
+        }
+    }
+}
+
 /// Bounded asynchronous ends of the synchronous pipes. A full output buffer
 /// applies backpressure, and stderr is drained without retaining peer bytes.
 fn start_stdio(
     stdio: Stdio,
     gate: std::sync::Arc<DispatchGate>,
-) -> io::Result<(PipeOutput, tokio::io::DuplexStream, WorkerSet)> {
+) -> io::Result<(PipeOutput, PipeInput, WorkerSet)> {
     let mut workers = WorkerSet::default();
     let (read, write) = attach_stdio(stdio, gate, &mut workers)?;
     Ok((read, write, workers))
@@ -2396,75 +2501,131 @@ fn attach_stdio(
     gate: std::sync::Arc<DispatchGate>,
     set: &mut WorkerSet,
 ) -> io::Result<BootIo> {
+    attach_stdio_with_guarded(stdio, gate, None, set)
+}
+
+/// Latches guarded-stdin poison if stdio attach or early launch validation
+/// returns an error or unwinds before ownership transfers to `CheckedLaunchCore`.
+struct PoisonOnEarlyAttach(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+
+impl PoisonOnEarlyAttach {
+    fn take(&mut self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.0.take()
+    }
+}
+
+impl Drop for PoisonOnEarlyAttach {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.0 {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Only opted-in fixture launches supply `guarded`; production QMP, installer,
+/// and full-profile boots pass `None` and stay on the unchanged input worker.
+fn attach_stdio_with_guarded(
+    stdio: Stdio,
+    gate: std::sync::Arc<DispatchGate>,
+    guarded: Option<super::qmp::guarded_stdin::GuardedStdinQueue>,
+    set: &mut WorkerSet,
+) -> io::Result<BootIo> {
     use tokio::io::{AsyncReadExt, duplex};
 
-    let (writer, mut input) = duplex(8192);
+    let mut early_poison = PoisonOnEarlyAttach(
+        guarded
+            .as_ref()
+            .map(|queue| std::sync::Arc::clone(&queue.poisoned)),
+    );
     let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
 
+    if guarded.is_some() {
+        set.release = WorkerRelease::GuardedPending;
+    }
     let (reader, output) = start_output(
         File::from(stdio.output),
-        set.cancel.clone(),
+        WorkerShutdown::from(&set.cancel),
         runtime.clone(),
     )?;
     set.workers.push(output);
-    let cancel = set.cancel.clone();
-    set.workers.push(Worker::start("arx-vm-input", move || {
-        let _stopped = WorkerStop(gate.clone());
-        let mut pipe = File::from(stdio.input);
-        let mut bytes = [0; 4096];
-        while !cancel.is_cancelled() {
-            let count = runtime.block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Ok(0),
-                    result = input.read(&mut bytes) => result,
-                }
-            })?;
-            if count == 0 || cancel.is_cancelled() {
-                break;
-            }
-            // Past the armed deadline nothing is written and stdin closes.
-            if !gate.begin_write() {
-                break;
-            }
-            #[cfg(test)]
-            gate.checkpoint(true);
-            let written = gate.write_pipe(&mut pipe, &bytes[..count], &cancel);
-            #[cfg(test)]
-            gate.checkpoint(false);
-            // The worker, not the QMP reply, records whether it was in time.
-            gate.end_write(matches!(written, Ok(true)));
-            match written {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error)
-                    if cancel.is_cancelled() || error.kind() == io::ErrorKind::BrokenPipe =>
-                {
+    let cancel = WorkerShutdown::from(&set.cancel);
+    let (writer, input_worker) = if let Some(queue) = guarded {
+        let (writer, input, startup_gate) = guarded_stdin::startup_stdin_pair();
+        let worker = Worker::start("arx-vm-input", move || {
+            guarded_stdin::run_guarded_stdin_worker(
+                File::from(stdio.input),
+                input,
+                &startup_gate,
+                queue,
+                &gate,
+                cancel,
+                &runtime,
+            )
+        })?;
+        (PipeInput::Guarded(writer), worker)
+    } else {
+        let (writer, mut input) = duplex(8192);
+        let worker = Worker::start("arx-vm-input", move || {
+            let _stopped = WorkerStop(gate.clone());
+            let mut pipe = File::from(stdio.input);
+            let mut bytes = [0; 4096];
+            while !cancel.is_cancelled() {
+                let count = runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Ok(0),
+                        result = input.read(&mut bytes) => result,
+                    }
+                })?;
+                if count == 0 || cancel.is_cancelled() {
                     break;
                 }
-                Err(error) => return Err(error),
+                // Past the armed deadline nothing is written and stdin closes.
+                if !gate.begin_write() {
+                    break;
+                }
+                #[cfg(test)]
+                gate.checkpoint(true);
+                let written = gate.write_pipe(&mut pipe, &bytes[..count], &cancel);
+                #[cfg(test)]
+                gate.checkpoint(false);
+                // The worker, not the QMP reply, records whether it was in time.
+                gate.end_write(matches!(written, Ok(true)));
+                match written {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error)
+                        if cancel.is_cancelled() || error.kind() == io::ErrorKind::BrokenPipe =>
+                    {
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+                // A late completion is ambiguous delivery: stop and close stdin.
+                if gate.tripped() {
+                    break;
+                }
             }
-            // A late completion is ambiguous delivery: stop and close stdin.
-            if gate.tripped() {
-                break;
-            }
-        }
-        Ok(())
-    })?);
-    let cancel = set.cancel.clone();
+            Ok(())
+        })?;
+        (PipeInput::Direct(writer), worker)
+    };
+    set.workers.push(input_worker);
+    let cancel = WorkerShutdown::from(&set.cancel);
     set.workers.push(Worker::start("arx-vm-error", move || {
         let mut pipe = File::from(stdio.error);
         let mut bytes = [0; 4096];
         while !cancel.is_cancelled() && read_pipe(&mut pipe, &mut bytes, &cancel)?.is_some() {}
         Ok(())
     })?);
+    let _ = early_poison.take();
     Ok((reader, writer))
 }
 
 fn read_pipe(
     pipe: &mut impl std::io::Read,
     bytes: &mut [u8],
-    cancel: &Shutdown,
+    cancel: &WorkerShutdown,
 ) -> io::Result<Option<usize>> {
     match pipe.read(bytes) {
         Ok(0) => Ok(None),
@@ -2866,6 +3027,9 @@ struct CheckedLaunchCore<'a> {
     shutdown_observed: Option<(bool, bool)>,
     workers_ended: Option<WorkersEnded>,
     gate: std::sync::Arc<DispatchGate>,
+    /// Shared poison latch from the opted-in guarded stdin worker (`None` for
+    /// production, installer, and full-profile launches).
+    guarded_poisoned: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pins: std::sync::Arc<[PathPin]>,
     setup_vars_handoff: Option<File>,
     writers: Vec<usize>,
@@ -2876,6 +3040,19 @@ struct CheckedLaunchCore<'a> {
     finalization: Option<(super::PairSlots, [usize; 2])>,
     kind: PlanKind,
     installer: Option<InstallerStage>,
+}
+
+impl Drop for CheckedLaunchCore<'_> {
+    fn drop(&mut self) {
+        if self.workers.release == WorkerRelease::GuardedPending
+            && let Some(flag) = &self.guarded_poisoned
+        {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            if !matches!(self.child.job.active(), Ok(0)) {
+                let _ = self.child.job.terminate();
+            }
+        }
+    }
 }
 
 /// Creation custody comes from the kernel create edge, independent of the
@@ -2986,7 +3163,26 @@ impl<'a> CheckedLaunchCore<'a> {
         before_spawn: impl FnOnce() -> Result<(), NativeRefusal>,
         docker: bool,
     ) -> Result<(Self, BootIo, T), HoldRefusal> {
+        Self::hold_checked_with_guarded_stdin(token, inputs, refresh, before_spawn, docker, None)
+    }
+
+    fn hold_checked_with_guarded_stdin<T>(
+        token: &'a VmToken,
+        inputs: LaunchInputs<'a, '_>,
+        refresh: impl FnOnce(&CommandPlan<'_>) -> Result<(std::time::Instant, T), NativeRefusal>,
+        before_spawn: impl FnOnce() -> Result<(), NativeRefusal>,
+        docker: bool,
+        guarded_stdin: Option<super::qmp::guarded_stdin::GuardedStdinQueue>,
+    ) -> Result<(Self, BootIo, T), HoldRefusal> {
+        let mut early_poison = PoisonOnEarlyAttach(
+            guarded_stdin
+                .as_ref()
+                .map(|queue| std::sync::Arc::clone(&queue.poisoned)),
+        );
         let kind = inputs.plan.kind();
+        if guarded_stdin.is_some() && (!docker || kind != PlanKind::PublicEgressBoot) {
+            return Err(NativeRefusal::NetworkFenceUnverified.into());
+        }
         // ADR 0064: a public-egress plan also stays closed until its patched
         // build, policy custody and route evidence have native qualification.
         if matches!(
@@ -3160,10 +3356,11 @@ impl<'a> CheckedLaunchCore<'a> {
                     .map_err(|_| NativeRefusal::JobUnverified)
             },
             |workers| {
-                attach_stdio(parent, gate.clone(), workers)
+                attach_stdio_with_guarded(parent, gate.clone(), guarded_stdin, workers)
                     .map_err(|_| NativeRefusal::QmpUnverified)
             },
         )?;
+        let guarded_poisoned = early_poison.take();
         Ok((
             Self {
                 child,
@@ -3171,6 +3368,7 @@ impl<'a> CheckedLaunchCore<'a> {
                 shutdown_observed: None,
                 workers_ended: None,
                 gate,
+                guarded_poisoned,
                 pins: inputs.pins.into(),
                 setup_vars_handoff,
                 writers,
@@ -3188,9 +3386,9 @@ impl<'a> CheckedLaunchCore<'a> {
     }
 }
 
-type PipeQmp = Qmp<PipeOutput, tokio::io::DuplexStream>;
+type PipeQmp = Qmp<PipeOutput, PipeInput>;
 type SerialGuest = GuestChannel<tokio::net::windows::named_pipe::NamedPipeClient>;
-type BootIo = (PipeOutput, tokio::io::DuplexStream);
+type BootIo = (PipeOutput, PipeInput);
 type HeldRelease = (StopDisposition, Option<HeldWriters>);
 
 const LIVE_POLL: Duration = Duration::from_secs(1);
@@ -3426,12 +3624,21 @@ fn helper_release_deadline(
 }
 
 impl CheckedLaunchCore<'_> {
+    fn guarded_stdin_poisoned(&self) -> bool {
+        self.guarded_poisoned
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     fn check_running(
         &self,
         refresh: impl FnOnce() -> Result<std::time::Instant, NativeRefusal>,
         allow_exited: bool,
     ) -> Result<(), NativeRefusal> {
         let job_error = NativeRefusal::JobUnverified;
+        if self.guarded_stdin_poisoned() {
+            return Err(job_error);
+        }
         let captured = refresh()?;
         self.stock.recheck_all(&self.pins, Some(&self.workspace))?;
         self.child
@@ -3802,6 +4009,9 @@ impl CheckedLaunchCore<'_> {
     ) -> (StopDisposition, Option<HeldWriters>) {
         let (guest_shutdown, clean_process_exit) = match self.shutdown_observed {
             Some(_) => {
+                if self.guarded_stdin_poisoned() {
+                    self.shutdown_observed = Some((false, false));
+                }
                 let job_empty = matches!(self.child.job.active(), Ok(0));
                 let (workers, job) = (&self.workers, &self.child.job);
                 match retry_shutdown_observation(&mut self.shutdown_observed, job_empty, || {
@@ -3813,9 +4023,13 @@ impl CheckedLaunchCore<'_> {
                 }
             }
             None => {
-                let guest_shutdown = match qmp {
-                    Some(qmp) => qmp.powerdown(cancel).await.is_ok(),
-                    None => false,
+                let guest_shutdown = if self.guarded_stdin_poisoned() {
+                    false
+                } else {
+                    match qmp {
+                        Some(qmp) => qmp.powerdown(cancel).await.is_ok(),
+                        None => false,
+                    }
                 };
                 let grace = tokio::time::Instant::now() + Duration::from_secs(2);
                 let clean_process_exit = if guest_shutdown && self.child.reap(grace).await.is_ok() {
@@ -3849,24 +4063,17 @@ impl CheckedLaunchCore<'_> {
         deadline: tokio::time::Instant,
         verify_release: impl FnOnce() -> bool + Send + 'static,
     ) -> (StopDisposition, Option<HeldWriters>) {
-        let mut observed = StopEvidence {
-            guest_shutdown,
-            clean_process_exit,
-            ..StopEvidence::default()
-        };
-        observed.process_exited = self.child.reap(deadline).await.is_ok();
-        observed.job_empty = matches!(self.child.job.active(), Ok(0));
-        if self.workers_ended.is_none() {
-            self.workers_ended = self.workers.join_all(deadline).await.ok();
-        }
-        if let Some(ended) = self.workers_ended {
-            observed.workers_joined = true;
-            observed.clean_process_exit &= !ended.failed;
-        }
         let pins = self.pins.clone();
         let writers = self.writers.clone();
-        finish_release_held(
-            observed,
+        release_checked_child(
+            ReleaseChild {
+                child: &mut self.child,
+                workers: &mut self.workers,
+                workers_ended: &mut self.workers_ended,
+                guarded_poisoned: self.guarded_poisoned.as_deref(),
+            },
+            guest_shutdown,
+            clean_process_exit,
             deadline,
             move || {
                 let guards = writers
@@ -3881,6 +4088,126 @@ impl CheckedLaunchCore<'_> {
         )
         .await
     }
+}
+
+struct ReleaseChild<'a> {
+    child: &'a mut Child,
+    workers: &'a mut WorkerSet,
+    workers_ended: &'a mut Option<WorkersEnded>,
+    guarded_poisoned: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+/// Latches guarded-stdin poison if a checked release future is dropped or
+/// unwound mid-await before returning a disposition. Any subsequent retry on
+/// that launch then sees poison and cannot report `CleanRelease`; if the owner
+/// itself drops, `CheckedLaunchCore::drop` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+/// yields a non-clean, uncertain outcome.
+struct PoisonOnDroppedRelease<'a> {
+    guarded_poisoned: Option<&'a std::sync::atomic::AtomicBool>,
+    completed: bool,
+}
+
+impl Drop for PoisonOnDroppedRelease<'_> {
+    fn drop(&mut self) {
+        if !self.completed
+            && let Some(flag) = self.guarded_poisoned
+        {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Checked release path shared by `CheckedLaunchCore::release_evidence_held`
+/// and every guarded-stdin owner (#523, #525, `stop_held`, native drain).
+///
+/// Whenever the guarded stdin worker has latched poison (before release,
+/// during reap/worker-join, or during async writer verification), this path
+/// refuses any clean release, stops stdio workers, forces checked termination
+/// of any live owning Job (`ChargedQuarantine` if termination or custody
+/// cannot be verified), and re-checks poison as the final synchronous step
+/// after every `.await` immediately before returning (`DirtyRelease` or
+/// `ChargedQuarantine`, never `CleanRelease`).
+async fn release_checked_child(
+    target: ReleaseChild<'_>,
+    mut guest_shutdown: bool,
+    mut clean_process_exit: bool,
+    deadline: tokio::time::Instant,
+    reopen_writers: impl FnOnce() -> io::Result<HeldWriters> + Send + 'static,
+    verify_release: impl FnOnce() -> bool + Send + 'static,
+) -> (StopDisposition, Option<HeldWriters>) {
+    let guarded_poisoned = target.guarded_poisoned;
+    if guarded_poisoned.is_some() {
+        target.workers.release = WorkerRelease::GuardedPending;
+    }
+    let mut drop_guard = PoisonOnDroppedRelease {
+        guarded_poisoned,
+        completed: false,
+    };
+    let is_poisoned =
+        || guarded_poisoned.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    if is_poisoned() {
+        guest_shutdown = false;
+        clean_process_exit = false;
+        target.workers.stop();
+        if !matches!(target.child.job.active(), Ok(0)) && target.child.job.terminate().is_err() {
+            drop_guard.completed = true;
+            return (StopDisposition::ChargedQuarantine, None);
+        }
+    }
+    let mut observed = StopEvidence {
+        guest_shutdown,
+        clean_process_exit,
+        ..StopEvidence::default()
+    };
+    observed.process_exited = target.child.reap(deadline).await.is_ok();
+    observed.job_empty = matches!(target.child.job.active(), Ok(0));
+    if target.workers_ended.is_none() {
+        *target.workers_ended = target.workers.join_all(deadline).await.ok();
+    }
+    if let Some(ended) = *target.workers_ended {
+        observed.workers_joined = true;
+        observed.clean_process_exit &= !ended.failed;
+    }
+    if is_poisoned() {
+        observed.guest_shutdown = false;
+        observed.clean_process_exit = false;
+        if !observed.job_empty {
+            if target.child.job.terminate().is_err() {
+                drop_guard.completed = true;
+                return (StopDisposition::ChargedQuarantine, None);
+            }
+            observed.process_exited = target.child.reap(deadline).await.is_ok();
+            observed.job_empty = matches!(target.child.job.active(), Ok(0));
+        }
+    }
+    let (disposition, held) = finish_release_held_checked(
+        observed,
+        deadline,
+        guarded_poisoned,
+        reopen_writers,
+        verify_release,
+    )
+    .await;
+    // Final synchronous poison check after every `.await`: no CleanRelease can
+    // ever be returned if poison latched during async writer verification.
+    let result = if is_poisoned() {
+        if !matches!(target.child.job.active(), Ok(0)) {
+            target.workers.stop();
+            let _ = target.child.job.terminate();
+            (StopDisposition::ChargedQuarantine, None)
+        } else if disposition == StopDisposition::CleanRelease {
+            (StopDisposition::DirtyRelease, held)
+        } else {
+            (disposition, held)
+        }
+    } else {
+        (disposition, held)
+    };
+    if guarded_poisoned.is_some() && result.0 != StopDisposition::ChargedQuarantine {
+        target.workers.release = WorkerRelease::GuardedReleased;
+    }
+    drop_guard.completed = true;
+    result
 }
 
 type HeldWriters = (std::sync::Arc<[PathPin]>, Vec<File>);
@@ -3945,8 +4272,18 @@ async fn finish_release<T: Send + 'static>(
 }
 
 async fn finish_release_held<T: Send + 'static>(
+    observed: StopEvidence,
+    deadline: tokio::time::Instant,
+    reopen: impl FnOnce() -> io::Result<T> + Send + 'static,
+    verify_release: impl FnOnce() -> bool + Send + 'static,
+) -> (StopDisposition, Option<T>) {
+    finish_release_held_checked(observed, deadline, None, reopen, verify_release).await
+}
+
+async fn finish_release_held_checked<T: Send + 'static>(
     mut observed: StopEvidence,
     deadline: tokio::time::Instant,
+    guarded_poisoned: Option<&std::sync::atomic::AtomicBool>,
     reopen: impl FnOnce() -> io::Result<T> + Send + 'static,
     verify_release: impl FnOnce() -> bool + Send + 'static,
 ) -> (StopDisposition, Option<T>) {
@@ -3976,6 +4313,13 @@ async fn finish_release_held<T: Send + 'static>(
         evidence = &mut rx => evidence.ok().flatten().filter(|_| Instant::now() < deadline),
     };
     observed.verify_release(|| verified.is_some());
+    // Final synchronous poison check immediately before constructing any
+    // `StopDisposition`: poison latched during async writer verification never
+    // constructs `CleanRelease`.
+    if guarded_poisoned.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        observed.guest_shutdown = false;
+        observed.clean_process_exit = false;
+    }
     (observed.disposition(), verified)
 }
 
@@ -4364,7 +4708,7 @@ mod tests {
             let cancel = Shutdown::default();
             let (output, worker) = start_output(
                 ScriptedPipe(script),
-                cancel.clone(),
+                WorkerShutdown::from(&cancel),
                 tokio::runtime::Handle::current(),
             )
             .unwrap();
@@ -4411,7 +4755,7 @@ mod tests {
         (dir, text)
     }
 
-    fn fixture_stdio() -> (Stdio, Stdio) {
+    pub(super) fn fixture_stdio() -> (Stdio, Stdio) {
         let mut descriptor = null_mut();
         // Test-only descriptor gives the current creator/owner and SYSTEM access.
         succeeded(unsafe {
@@ -4447,6 +4791,10 @@ mod tests {
 
     pub(super) fn fixture_launch(probe: usize) -> Option<(Child, Stdio)> {
         fixture_spawn(FIXTURE, probe)
+    }
+
+    pub(super) fn fixture_sleeper_launch() -> Option<(Child, Stdio)> {
+        fixture_spawn(SLEEPER, 0)
     }
 
     fn fixture_spawn(fixture: &str, probe: usize) -> Option<(Child, Stdio)> {
@@ -5481,7 +5829,7 @@ mod tests {
     const BOUND: Duration = Duration::from_secs(10);
 
     /// Bytes waiting in the child's stdin pipe, without consuming them.
-    fn queued(pipe: &OwnedHandle) -> u32 {
+    pub(super) fn queued(pipe: &OwnedHandle) -> u32 {
         let mut available = 0;
         // Peek only reports the count; a closed writer with no data is zero.
         let ok = unsafe {
@@ -5507,7 +5855,7 @@ mod tests {
     struct Gated {
         child: Stdio,
         gate: std::sync::Arc<DispatchGate>,
-        write: tokio::io::DuplexStream,
+        write: PipeInput,
         workers: WorkerSet,
         _read: PipeOutput,
     }

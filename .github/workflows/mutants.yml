@@ -16,6 +16,8 @@ on:
           - vm-policy
           - public-egress
           - vm-paths
+          - windows-security
+          - cluster-join-receipt
 permissions:
   contents: read
 concurrency:
@@ -54,6 +56,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Identify the scope's judge
+        id: judge
+        shell: pwsh
+        env:
+          SCOPE: ${{ matrix.scope }}
+        run: |
+          $kind = python -I -B tools/ratchet/collect_mutants.py judge --scope "$env:SCOPE"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "kind=$kind" >> $env:GITHUB_OUTPUT
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.95.0
@@ -80,6 +91,14 @@ jobs:
             ${{ runner.temp }}/mutants/mutants.out/outcomes.json
           if-no-files-found: error
           retention-days: 30
+      - name: Upload library baseline log
+        if: ${{ always() && steps.judge.outputs.kind == 'lib' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mutants-baseline-${{ matrix.scope }}-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/mutants/mutants.out/log/baseline.log
+          if-no-files-found: warn
+          retention-days: 30
 
   summary:
     name: mutants summary (${{ matrix.scope }})
@@ -96,24 +115,43 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Identify the scope's judge
+        id: judge
+        env:
+          SCOPE: ${{ matrix.scope }}
+        run: |
+          kind=$(python3 -I -B tools/ratchet/collect_mutants.py judge --scope "$SCOPE")
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: mutants-${{ matrix.scope }}-shard-*
           path: ${{ runner.temp }}/shards
+      - name: Download library baseline logs
+        if: ${{ steps.judge.outputs.kind == 'lib' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: mutants-baseline-${{ matrix.scope }}-shard-*
+          path: ${{ runner.temp }}/shards/baselines
       - name: Summarize and render the scoreboard row
         env:
           SCOPE: ${{ matrix.scope }}
           SHARD_COUNT: ${{ matrix.shards }}
           SHARDS: ${{ runner.temp }}/shards
           OUT: ${{ runner.temp }}/mutation-summary.json
+          JUDGE: ${{ steps.judge.outputs.kind }}
         run: |
           set -euo pipefail
           # Name every shard explicitly; the summarizer refuses a missing,
           # repeated or mislabeled shard and any mutant outside the scope.
+          # A library-judged scope also proves from each baseline log that its
+          # filter ran tests, and only tests of its module.
           args=()
           for ((k = 0; k < SHARD_COUNT; k++)); do
             dir="$SHARDS/mutants-$SCOPE-shard-$k"
             args+=(--mutants "$dir/scope-mutants.json" --shard "$k/$SHARD_COUNT" "$dir/mutants.out/outcomes.json")
+            if [ "$JUDGE" = lib ]; then
+              args+=(--baseline-log "$SHARDS/baselines/mutants-baseline-$SCOPE-shard-$k/baseline.log")
+            fi
           done
           python3 -I -B tools/ratchet/collect_mutants.py summarize --scope "$SCOPE" \
             --commit "$GITHUB_SHA" --platform x86_64-pc-windows-msvc "${args[@]}" > "$OUT"

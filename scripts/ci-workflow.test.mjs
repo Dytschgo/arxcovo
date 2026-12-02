@@ -12,7 +12,13 @@ const playwrightConfig = readFileSync(new URL('../playwright.config.ts', import.
 const jobs = Object.fromEntries([...workflow.split('\njobs:\n')[1].matchAll(/^ {2}(\w+):\n([\s\S]*?)(?=^ {2}\w+:\n|$(?![\s\S]))/gm)].map(([, id, body]) => [id, body]));
 const matrix = '    strategy:\n      fail-fast: false\n      matrix:\n        os: [ubuntu-latest, windows-latest, macos-latest]\n';
 const rustTimeout = "    timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 20 }}";
-const gate = "if ('${{ needs.rust.result }}' -ne 'success' -or '${{ needs.ui.result }}' -ne 'success') { exit 1 }";
+const gate = `$rust = '\${{ needs.rust.result }}'
+$ui = '\${{ needs.ui.result }}'
+if ($rust -ne 'success' -or $ui -ne 'success') {
+  Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui"
+  exit 1
+}
+`;
 const checkout = 'uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262';
 const steps = id => jobs[id].split('    steps:\n')[1].trimEnd().split(/^ {6}- /m).slice(1).map(step => step.trimEnd());
 const hostedC14Step = `name: Hosted C14 target-authorized delegated build
@@ -105,9 +111,40 @@ test('CI runs unconditional Rust and UI matrices in parallel behind the existing
     assert.equal(jobs[id].split('    steps:\n')[0], `    name: ${id} (\${{ matrix.os }})\n${matrix}    runs-on: ${runner}\n${timeout}\n${env}`);
     assert.doesNotMatch(jobs[id], /^ {4}(?:needs|if|environment|services|concurrency):/m);
   }
-  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, ui]\n    if: \${{ always() }}\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: ${gate}\n`);
+  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, ui]\n    if: \${{ always() }}\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: |\n${gate.replace(/^./gm, '          $&')}`);
   assert.match(workflow, /^permissions:\n {2}contents: read\njobs:/m);
   assertHostedC14Quarantine(workflow);
+});
+
+test('the CI retry watcher executes only default-branch code with job-scoped permissions', () => {
+  const retryWorkflow = readFileSync(new URL('../.github/workflows/ci-capacity-retry.yml', import.meta.url), 'utf8');
+  assert.deepEqual(yaml.load(retryWorkflow, { schema: yaml.CORE_SCHEMA }), {
+    name: 'CI runner capacity retry',
+    on: { workflow_run: { workflows: ['CI'], types: ['completed'] } },
+    permissions: {},
+    jobs: {
+      retry: {
+        if: "(github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') && github.event.workflow_run.run_attempt < 3",
+        'runs-on': 'ubuntu-latest',
+        'timeout-minutes': 3,
+        concurrency: { group: 'ci-capacity-retry-${{ github.event.workflow_run.id }}', 'cancel-in-progress': false },
+        permissions: { actions: 'write', checks: 'read', contents: 'read' },
+        steps: [
+          { uses: checkout.slice('uses: '.length), with: { ref: '${{ github.sha }}', 'persist-credentials': false } },
+          {
+            name: 'Retry jobs cancelled by hosted macOS capacity',
+            env: {
+              GH_TOKEN: '${{ github.token }}',
+              DEFAULT_BRANCH: '${{ github.event.repository.default_branch }}',
+              CI_RUN_ID: '${{ github.event.workflow_run.id }}',
+              CI_RUN_ATTEMPT: '${{ github.event.workflow_run.run_attempt }}',
+            },
+            run: 'node scripts/ci-capacity-retry.mjs',
+          },
+        ],
+      },
+    },
+  });
 });
 
 test('hosted C14 quarantine cannot widen past that single step', () => {
@@ -162,7 +199,7 @@ test('hosted C14 quarantine cannot widen past that single step', () => {
 });
 
 test('required gates accept only both successful matrices, including failed, cancelled, skipped and missing results', () => {
-  const actualGate = jobs.verify.match(/^ {8}run: (.+)$/m)?.[1];
+  const actualGate = yaml.load(workflow, { schema: yaml.CORE_SCHEMA }).jobs.verify.steps[0].run;
   assert.equal(actualGate, gate);
   const cases = [];
   for (const rust of ['success', 'failure', 'cancelled', 'skipped', '']) {
@@ -179,13 +216,13 @@ test('required gates accept only both successful matrices, including failed, can
     const batch = `
       $ErrorActionPreference = 'Stop'
       $commands = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
-      $statuses = foreach ($command in $commands) {
+      $results = foreach ($command in $commands) {
         [IO.File]::WriteAllText($env:ARXCOVO_TEST_GATE, $command)
         $LASTEXITCODE = 0
-        & $env:ARXCOVO_TEST_GATE
-        $LASTEXITCODE
+        $output = @(& $env:ARXCOVO_TEST_GATE)
+        @{ status = $LASTEXITCODE; output = $output }
       }
-      ConvertTo-Json -InputObject @($statuses) -Compress
+      ConvertTo-Json -InputObject @($results) -Compress
     `;
     const timeout = 60_000;
     const result = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', batch], {
@@ -197,10 +234,14 @@ test('required gates accept only both successful matrices, including failed, can
     assert.ok(!result.error, `PowerShell gate batch failed (timeout ${timeout} ms): ${result.error}`);
     assert.equal(result.signal, null, result.stderr);
     assert.equal(result.status, 0, result.stderr);
-    const statuses = JSON.parse(result.stdout);
-    assert.equal(statuses.length, cases.length);
+    const results = JSON.parse(result.stdout);
+    assert.equal(results.length, cases.length);
     for (const [index, { rust, ui }] of cases.entries()) {
-      assert.equal(statuses[index], rust === 'success' && ui === 'success' ? 0 : 1, `rust=${rust}, ui=${ui}: ${result.stderr}`);
+      const passed = rust === 'success' && ui === 'success';
+      assert.deepEqual(results[index], {
+        status: passed ? 0 : 1,
+        output: passed ? [] : [`::error title=verify-needs::dependency results: rust=${rust} ui=${ui}`],
+      }, `rust=${rust}, ui=${ui}`);
     }
   } finally {
     rmSync(gatePath, { force: true });
@@ -263,49 +304,36 @@ test('Rust retains every native, Python and package validation with exact comman
           python3 tools/ci/observe_dns.py`,
     `name: Check static acceptance observers with fake transports
         run: python -I -B -m unittest discover -s tools/acceptance -p 'test_static_witness.py'`,
-    `name: Locate OpenSSL for the Windows G3 observer tests
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $gitExecPath = git --exec-path
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $gitRoot = Split-Path (Split-Path (Split-Path $gitExecPath))
-          $openssl = (Get-Item -LiteralPath (Join-Path $gitRoot 'usr/bin/openssl.exe') -ErrorAction Stop).FullName
-          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ARX_OBSERVER_OPENSSL=$openssl"`,
     `name: Test the G3 observer receiver and mailbox relay
-        if: runner.os != 'macOS'
+        if: runner.os == 'Linux'
         shell: pwsh
         run: |
-          if ($IsLinux) { $env:ARX_OBSERVER_SOCKET_TEST = '1' }
+          $env:ARX_OBSERVER_SOCKET_TEST = '1'
           python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
-    `name: Test the M2 acceptance relay with synthetic clients
-        if: runner.os == 'Windows'
-        run: python -I -B -m unittest discover -s tools/acceptance/m2 -v`,
-    `name: Test G2 evidence collection with fixtures
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          ./tools/acceptance/g2/test-evidence.ps1 -ScratchRoot $env:RUNNER_TEMP
-          ./tools/acceptance/g2/test-owner-batch.ps1
-          python -I -B -m unittest discover -s tools/acceptance/g2 -p 'test_mcp_probe.py' -v`,
     `name: Test paused-trial ACL rollback on a scratch bundle
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./tools/acceptance/test-paused-trial-acl.ps1`,
-    `name: Test isolated G3 staging guards without provisioning
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/g3-stage/test-g3-stage.ps1 -ScratchRoot $env:RUNNER_TEMP`,
-    `name: Test click-only G3 launchers without elevation
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/g3-stage/test-g3-launch.ps1 -ScratchRoot $env:RUNNER_TEMP`,
     `name: Pin Windows cluster quarantine scope
         run: python -I -m unittest discover -s tools/ci -p 'test_windows_cluster_quarantine.py'`,
     `name: Pin hosted guest PowerShell quarantine scope
         run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'`,
     'run: cargo fmt --all --check',
+    `name: Check included peer transport test formatting
+        shell: pwsh
+        run: |
+          # Cargo fmt does not follow include! into these test fragments.
+          $fragments = @(Get-ChildItem -LiteralPath crates/arxd/src/cluster/consensus/peer_transport/tests -File -Filter '*.rs' | Select-Object -ExpandProperty FullName)
+          rustfmt --edition 2024 --check @fragments
+          exit $LASTEXITCODE`,
+    `name: Check included VM store test formatting
+        shell: pwsh
+        run: |
+          # Cargo fmt does not follow include! into these test fragments.
+          $fragments = @(Get-ChildItem -LiteralPath crates/arxd/src/store/vm/tests -File -Filter '*.rs' | Select-Object -ExpandProperty FullName)
+          rustfmt --edition 2024 --check @fragments
+          exit $LASTEXITCODE`,
     `name: Verify pinned SQLite binding build
         shell: pwsh
         run: |
@@ -375,7 +403,13 @@ test('Rust retains every native, Python and package validation with exact comman
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:ARX_TEST_NETWORK_PROBE_PYTHON = $python
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
-          cargo nextest run --workspace --locked
+          if ($IsWindows) {
+            ./tools/ci/test-ntfs-test-temp.ps1
+            ./tools/ci/test-windows-ntfs-vhdx.ps1
+            ./tools/ci/run-windows-nextest.ps1
+          } else {
+            cargo nextest run --workspace --locked
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsLinux) {
             $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
@@ -405,6 +439,10 @@ test('Rust retains every native, Python and package validation with exact comman
             }
             $receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $proofRoot 'arxd-receipt.json') -Encoding ascii -NoNewline
           }`,
+    `name: Detach Windows NTFS test VHDX
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/ci/windows-ntfs-test-temp.ps1 -Cleanup`,
     `name: Windows authority compile-fail fence
         if: runner.os == 'Windows'
         shell: pwsh
@@ -485,9 +523,97 @@ test('Rust retains every native, Python and package validation with exact comman
   assert.equal((workflow.match(/windows_diag_sample/g) ?? []).length, 2);
 });
 
-test('UI retains every Node, browser and Electron validation with exact commands, predicates, actions and phase order', () => {
+test('Windows nextest runs both verified partitions and applies NTFS temp only to the NTFS partition', () => {
+  const runner = readFileSync(new URL('../tools/ci/run-windows-nextest.ps1', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  assert.match(runner, /\$GetNtfsTestTemp = \{ & \(Join-Path \$PSScriptRoot 'windows-ntfs-test-temp\.ps1'\) \}/);
+  assert.ok(runner.trimEnd().endsWith(`$union.UnionWith($ntfs)
+if ($scratch.Count -eq 0 -or $ntfs.Count -eq 0 -or $scratch.Overlaps($ntfs) -or -not $all.SetEquals($union)) {
+    throw "Windows nextest partitions do not cover the runnable suite exactly once (unfiltered: $($all.Count), scratch: $($scratch.Count), NTFS: $($ntfs.Count))"
+}
+Write-Host "Windows nextest coverage: $($scratch.Count) scratch + $($ntfs.Count) NTFS = $($all.Count) runnable tests, no overlaps"
+
+$ntfsTemp = & $GetNtfsTestTemp
+cargo nextest run @reuseArgs @scratchArgs
+$scratchExit = $LASTEXITCODE
+
+$savedTmp = $env:TMP
+$savedTemp = $env:TEMP
+try {
+    $env:TMP = $ntfsTemp
+    $env:TEMP = $ntfsTemp
+    cargo nextest run @reuseArgs @ntfsArgs
+    $ntfsExit = $LASTEXITCODE
+} finally {
+    $env:TMP = $savedTmp
+    $env:TEMP = $savedTemp
+}
+if ($scratchExit -ne 0) { exit $scratchExit }
+exit $ntfsExit`));
+});
+
+test('the nightly Windows sweep uses NTFS only for its two PathPin journeys', () => {
+  const sweep = yaml.load(readFileSync(new URL('../.github/workflows/flake-sweep.yml', import.meta.url), 'utf8'));
+  const windowsSteps = sweep.jobs['sweep-windows'].steps;
+  assert.equal(windowsSteps[3].name, 'Build the arxd library test once');
+  assert.deepEqual(windowsSteps[4], {
+    name: 'Repeat the two NTFS-dependent Windows journey tests',
+    shell: 'pwsh',
+    run: String.raw`python -I -B scripts/check-bound-sqlite.py --check-loader-env
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# Both sweep selectors call FixtureQualification::open, which pins the NTFS root.
+$env:TMP = ./tools/ci/windows-ntfs-test-temp.ps1
+$env:TEMP = $env:TMP
+python -B tools/ratchet/collect_flakes.py sweep-windows --binary "$env:ARX_JOURNEY_TEST" --output flake-sweep-windows.json
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+`,
+  });
+  assert.equal(windowsSteps.length, 7);
+  assert.deepEqual(windowsSteps[5], {
+    name: 'Detach Windows NTFS test VHDX',
+    if: 'always()',
+    shell: 'pwsh',
+    run: './tools/ci/windows-ntfs-test-temp.ps1 -Cleanup',
+  });
+  assert.equal(windowsSteps[6].if, 'always()');
+  assert.equal(windowsSteps[6].with.name, 'flake-sweep-windows');
+});
+
+test('UI requires Windows acceptance fixtures and every Node, browser and Electron validation with exact commands, predicates, actions and phase order', () => {
   assert.deepEqual(steps('ui'), [
     checkout,
+    `name: Locate OpenSSL for the Windows G3 observer tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $gitExecPath = git --exec-path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $gitRoot = Split-Path (Split-Path (Split-Path $gitExecPath))
+          $openssl = (Get-Item -LiteralPath (Join-Path $gitRoot 'usr/bin/openssl.exe') -ErrorAction Stop).FullName
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ARX_OBSERVER_OPENSSL=$openssl"`,
+    `name: Test the G3 observer receiver and mailbox relay
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
+    `name: Test the M2 acceptance relay with synthetic clients
+        if: runner.os == 'Windows'
+        run: python -I -B -m unittest discover -s tools/acceptance/m2 -v`,
+    `name: Test G2 evidence collection with fixtures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./tools/acceptance/g2/test-evidence.ps1 -ScratchRoot $env:RUNNER_TEMP
+          ./tools/acceptance/g2/test-owner-batch.ps1
+          python -I -B -m unittest discover -s tools/acceptance/g2 -p 'test_mcp_probe.py' -v`,
+    `name: Test isolated G3 staging guards without provisioning
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/g3-stage/test-g3-stage.ps1 -ScratchRoot $env:RUNNER_TEMP`,
+    `name: Test click-only G3 launchers without elevation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/g3-stage/test-g3-launch.ps1 -ScratchRoot $env:RUNNER_TEMP`,
     `uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0

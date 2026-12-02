@@ -1165,28 +1165,28 @@ fn checked_blob<'a>(bytes: &'a [u8], header: &[u8], max: usize) -> &'a [u8] {
     body
 }
 
+#[track_caller]
 fn open_database(path: PathBuf) -> rusqlite::Connection {
-    let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .expect("C13 observed store");
-    db.busy_timeout(Duration::from_millis(200)).unwrap();
-    db
+    // Limit the observer timeout by the remaining campaign budget.
+    // SQLite handles database contention through its own busy handler.
+    let remaining = phase_end().saturating_duration_since(Instant::now());
+    c13_failure::open_database(&path, remaining)
 }
 
 fn inventory(node: &Node) -> Inventory {
+    // One extra row lets the assertion below detect an oversized inventory.
+    const SQL: &str = "SELECT idx, body FROM log ORDER BY idx LIMIT 65";
     let db = open_database(node.root.join("state/cluster-log.sqlite3"));
-    let mut query = db
-        .prepare("SELECT idx, body FROM log ORDER BY idx LIMIT 65")
-        .unwrap();
-    let mut rows = query.query([]).unwrap();
+    let mut query = c13_failure::prepare(&db, SQL);
+    let mut rows = c13_failure::step(query.query([]));
     let mut seen = Inventory {
         counts: [0; 7],
         membership: vec![],
         redeems: vec![],
     };
-    while let Some(row) = rows.next().unwrap() {
-        let idx: u64 = row.get(0).unwrap();
-        let blob: Vec<u8> = row.get(1).unwrap();
+    while let Some(row) = c13_failure::step(rows.next()) {
+        let idx: u64 = c13_failure::step(row.get(0));
+        let blob: Vec<u8> = c13_failure::step(row.get(1));
         let body = checked_blob(&blob, b"ARXLE2\0\0", 4163);
         let pos = Position::decode(&body[8..32]);
         assert_eq!(pos.index, idx);
@@ -1208,11 +1208,11 @@ fn inventory(node: &Node) -> Inventory {
 
 fn applied(node: &Node) -> (Position, Membership) {
     let db = open_database(node.root.join("state/cluster-state.sqlite3"));
-    let blob: Vec<u8> = db
-        .query_row("SELECT snapshot FROM sm WHERE singleton=1", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
+
+    // A ready node must have a committed singleton state snapshot.
+    let mut query = c13_failure::prepare(&db, "SELECT snapshot FROM sm WHERE singleton=1");
+    let blob: Vec<u8> = c13_failure::step(query.query_row([], |row| row.get(0)));
+
     let body = checked_blob(&blob, b"ARXSM1\0\0\0\x03\x01", 16384);
     let applied = Position::decode(&body[11..35]);
     assert_eq!(body[35], 1);

@@ -25,6 +25,12 @@ use trial::witness::{
 mod observer_minimal_roundtrip;
 #[path = "observer_roundtrip.rs"]
 mod observer_roundtrip;
+#[path = "release_witness_tests.rs"]
+mod release_witness_tests;
+use release_witness_tests::{
+    SettlementClock, SettlementFault, StoredRowFault, assert_cleanup, assert_complete_chain,
+    assert_journal, assert_stored_row_failure, inject_stored_row_fault,
+};
 
 const PACKAGES: Hash = [31; 32];
 
@@ -38,8 +44,10 @@ enum Fault {
     Dirty,
     Late,
     LateDrain,
+    RoundedDrain,
     LateDispose,
     LateDisposeTrial,
+    Settlement(SettlementFault),
     WrongStockExecutable,
     WrongStockData,
     WrongStockDataIdentity,
@@ -105,6 +113,7 @@ enum Fault {
     WrongOriginGeneration,
     ReplayedBoot,
     Sink,
+    StoredRow(StoredRowFault),
 }
 
 #[derive(Default)]
@@ -124,9 +133,10 @@ struct Host<'a> {
     dependencies: DockerDependencies,
     rows: Vec<Record>,
     fault: Fault,
-    time: Cell<u64>,
+    time: &'a SettlementClock,
     trace: &'a RefCell<Trace>,
     journal: LocalPath,
+    output: &'a LocalPath,
     orphan: LocalPath,
     recipes: &'a [BootRecipe<'a>; 4],
     medium: &'a Artifact,
@@ -157,16 +167,12 @@ impl trial::Prepared for Prepared<'_> {
 impl<'a> trial::Host for Host<'a> {
     type Prepared = Prepared<'a>;
     fn clock(&self) -> Instant2 {
-        let mono_ms = self.time.get();
-        self.time.set(mono_ms + 20);
-        Instant2 {
-            mono_ms,
-            utc: ISSUE.utc + mono_ms / 1000,
-        }
+        self.time.sample()
     }
 
     fn on_boot(&self) -> Result<(Instant2, Hash), NativeRefusal> {
-        Ok((TEST_BOOT.on_boot(self.clock()).unwrap(), TEST_BOOT.marker))
+        let now = self.time.publication_sample(self.fault, self.output);
+        Ok((TEST_BOOT.on_boot(now).unwrap(), TEST_BOOT.marker))
     }
 
     fn measure(&mut self) -> Result<DockerDependencies, NativeRefusal> {
@@ -207,9 +213,8 @@ impl<'a> trial::Host for Host<'a> {
             .chain([ticket.phase])
             .map(|phase| phase as u8)
             .collect();
-        let header_bytes = b"ARXDOCKER1".len() + 16 + 32 + 8;
         assert_eq!(
-            &charge[header_bytes..],
+            &charge[trial::journal::HEADER_LEN..],
             expected,
             "stage intent must already be present"
         );
@@ -249,6 +254,7 @@ impl<'a> trial::Host for Host<'a> {
         if trace.continued.contains(&ticket.phase) {
             assert_eq!(ticket.phase, trial::Phase::Endpoint);
             assert_eq!(trace.listener_checks, 2);
+            self.time.rounded_drain_start(self.fault);
             if self.fault == Fault::EndpointRouteDrift {
                 return Err(NativeRefusal::NetworkFenceUnverified);
             }
@@ -472,6 +478,10 @@ impl<'a> trial::Host for Host<'a> {
             match self.fault {
                 Fault::Late => self.time.set(records::MAX_TRIAL_MS + 10),
                 Fault::LateDrain => self.time.set(cutoff + 1),
+                Fault::RoundedDrain => {
+                    assert_eq!(cutoff, records::MAX_TRIAL_MS - 700 + 30_000);
+                    self.time.set(records::MAX_TRIAL_MS - 100);
+                }
                 _ => {}
             }
         }
@@ -492,6 +502,7 @@ impl<'a> trial::Host for Host<'a> {
         cutoff: u64,
     ) -> Result<trial::WorkspaceRelease, NativeRefusal> {
         self.trace.borrow_mut().disposed = true;
+        self.time.cutoff.set(cutoff);
         match self.fault {
             Fault::WorkspaceLeftover => {
                 std::fs::File::create_new(self.orphan.as_str()).unwrap();
@@ -528,6 +539,8 @@ impl<'a> trial::Host for Host<'a> {
     }
 
     fn copies_independent_and_original_unchanged(&mut self) -> bool {
+        self.time
+            .approach_trial_cutoff(self.fault, &self.trace.borrow());
         true
     }
 }
@@ -1236,14 +1249,24 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
     let trace = RefCell::new(Trace::default());
     let journal = root.join("docker-trial.charge").unwrap();
     let orphan = root.join("staged-partial.qcow2").unwrap();
+    let time = SettlementClock::default();
+    if fault == Fault::RoundedDrain {
+        time.set(900);
+    }
+    let cancel = Shutdown::default();
+    let mut custody = custody;
+    if let Fault::Settlement(fault) = fault {
+        time.inject(&mut custody, fault, cancel.clone());
+    }
     let outcome = trial::Run {
         host: Host {
             dependencies: dependencies.clone(),
             rows,
             fault,
-            time: Cell::new(0),
+            time: &time,
             trace: &trace,
             journal: journal.clone(),
+            output: &output,
             orphan: orphan.clone(),
             recipes: &recipe,
             medium: &medium,
@@ -1267,13 +1290,16 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         receiver_enrollment,
         custody,
         evidence: &evidence,
-        cancel: &Shutdown::default(),
+        cancel: &cancel,
         runtime: &runtime,
     };
     if fault == Fault::Sink {
         FAULT.set(Some((COMPLETE, Step::Flush)));
     }
+    let held_fault = inject_stored_row_fault(fault, &output);
     let result = outcome.run();
+    drop(held_fault);
+    time.assert_publication_stage(fault);
     FAULT.set(None);
     let trace = trace.into_inner();
     assert_eq!(trace.staged, trace.drained);
@@ -1313,11 +1339,14 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             | Fault::WrongStockFirmware
     ) || pre_cont_refusal
         || inventory_refusal;
+    let complete = matches!(fault, Fault::None | Fault::RoundedDrain)
+        || matches!(fault, Fault::Settlement(fault) if fault.completes());
     let retained = unresolved
         || matches!(
             fault,
             Fault::WorkspaceLeftover | Fault::LateDispose | Fault::LateDisposeTrial
-        );
+        )
+        || matches!(fault, Fault::Settlement(fault) if !fault.releases());
     assert_eq!(trace.disposed, !unresolved);
     assert_eq!(
         std::fs::exists(orphan.as_str()).unwrap(),
@@ -1326,8 +1355,10 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             Fault::Stage | Fault::UnknownCreate | Fault::WorkspaceLeftover
         ),
     );
-    let charge = std::fs::read(journal.as_str()).unwrap();
-    assert_eq!(charge.ends_with(b"released"), !retained);
+    assert_journal(&journal, fault, retained);
+    if matches!(fault, Fault::Settlement(fault) if fault.releases()) {
+        assert_complete_chain(&output, fault.lateness().is_some());
+    }
     assert!(
         trial::Custody::claim(
             PathPin::open(&root, true, true).unwrap(),
@@ -1336,7 +1367,9 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         )
         .is_err()
     );
-    if fault == Fault::None {
+    if complete {
+        assert_cleanup(&output, false, false);
+        assert!(!names(&output).contains(&"incomplete.json".to_owned()));
         assert_eq!(result, Ok(trial::Outcome::Complete));
         assert_eq!(trace.launched, phases);
         assert_eq!(trace.continued, phases);
@@ -1348,7 +1381,7 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             scope: evidence.scope(),
         };
         let fresh = records::DockerFresh {
-            now: TEST_BOOT.on_boot(NOW).unwrap(),
+            now: TEST_BOOT.on_boot(time.sample()).unwrap(),
             boot_marker: TEST_BOOT.marker,
             dependencies: &dependencies,
         };
@@ -1407,6 +1440,10 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         return;
     }
     assert!(!names(&output).contains(&COMPLETE.to_owned()));
+    if matches!(fault, Fault::StoredRow(_)) {
+        assert_stored_row_failure(&output, &result);
+        return;
+    }
     if fault == Fault::Sink {
         assert!(matches!(result, Err(records::RunError::Output)));
         assert!(names(&output).contains(&"cleanup.json".to_owned()));
@@ -1415,14 +1452,15 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
     assert_eq!(result, Ok(trial::Outcome::Incomplete), "{fault:?}");
     let incomplete = value(&output, "incomplete.json");
     assert_eq!(incomplete["charge_retained"], retained);
-    assert_eq!(
-        incomplete["late"].as_str(),
-        matches!(
-            fault,
-            Fault::Late | Fault::LateDispose | Fault::LateDisposeTrial
-        )
-        .then_some("expired")
-    );
+    let late = fault.lateness();
+    assert_eq!(incomplete["late"].as_str(), late);
+    if fault.publication_refused() {
+        assert_eq!(incomplete["publication_refused"], true);
+        assert!(incomplete["blocked_at"].is_null());
+    } else {
+        assert!(incomplete.get("publication_refused").is_none());
+    }
+    assert_cleanup(&output, retained, late.is_some());
     if matches!(
         fault,
         Fault::Stage
@@ -1619,23 +1657,6 @@ fn docker_collector_refuses_foreign_trial_scope_before_create() {
 }
 
 #[test]
-fn docker_collector_requires_clean_release() {
-    collect(Fault::Dirty);
-}
-
-#[test]
-fn docker_collector_retains_charge_when_drain_reply_is_late() {
-    collect(Fault::LateDrain);
-    collect(Fault::Late);
-}
-
-#[test]
-fn docker_collector_retains_charge_when_dispose_reply_is_late() {
-    collect(Fault::LateDispose);
-    collect(Fault::LateDisposeTrial);
-}
-
-#[test]
 fn docker_collector_refuses_wrong_stock_pins_before_dispatch() {
     collect(Fault::WrongStockExecutable);
     collect(Fault::WrongStockFirmware);
@@ -1645,24 +1666,6 @@ fn docker_collector_refuses_wrong_stock_pins_before_dispatch() {
 fn docker_collector_refuses_substituted_stock_data_directory_before_dispatch() {
     collect(Fault::WrongStockData);
     collect(Fault::WrongStockDataIdentity);
-}
-
-#[test]
-fn docker_collector_retains_staged_crashes_and_refuses_bad_proofs() {
-    for fault in [
-        Fault::Stage,
-        Fault::UnknownCreate,
-        Fault::WorkspaceLeftover,
-        Fault::WrongPackages,
-        Fault::ForeignGuest,
-        Fault::WrongCompose,
-        Fault::WrongOrigin,
-        Fault::WrongOriginCertificate,
-        Fault::WrongFixture,
-        Fault::ReplayedBoot,
-    ] {
-        collect(fault);
-    }
 }
 
 #[test]

@@ -15,7 +15,9 @@ SUMMARY_SCHEMA = 1
 MAX_OUTCOMES_BYTES = 32 * 1024 * 1024
 MAX_SUMMARY_BYTES = 1024 * 1024
 MAX_SHARDS = 32
-# A scope is a fixed set of mutated files and the test targets that judge them.
+# A scope is a fixed set of mutated files and the tests that judge them:
+# integration test targets (`tests`), or, for code only the package's own unit
+# tests reach, one library test filter (`lib_tests`, with `tests` empty).
 # Changing a scope changes what its score means, so the reader rejects
 # summaries whose recorded scope differs from the definition here.
 SCOPES = {
@@ -69,6 +71,38 @@ SCOPES = {
                   "role binding and writability, and size-and-SHA-256 pins",
         "shards": 6,
     },
+    "windows-security": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/security.rs"],
+        # `private` and the DPAPI helpers are `pub(crate)` or reached only by
+        # the crate's own unit tests, so the library tests of this module judge.
+        "tests": [],
+        "lib_tests": "security::tests::",
+        # The two `cfg(unix)` items (the Unix `private` and `private_metadata`)
+        # build unchanged on the x86_64 Windows sweep. Same pin discipline as
+        # public-egress: per-item bytes plus the whole file.
+        "file_sha256": "87769fad18202ee56969ee4fd239fbdec44cc9b57cb94268705ff0f6cb91d021",
+        "inactive_items": [
+            {"lines": [4, 7], "excludes": [6],
+             "sha256": "0d0e0a770281f009ac7a339c9915dc1b55208e7186b4a86c93f0894936961a4b"},
+            {"lines": [9, 18], "excludes": [11, 14],
+             "sha256": "ee387e4e8936fbca53bee37f46d3dd07f697a8aa9088a22e5d5a204a81fc53a3"},
+        ],
+        "covers": "Private-file and DPAPI fence: the Windows owner-only DACL check "
+                  "(current user, SYSTEM and Administrators only, deny ACEs inert, "
+                  "other ACE types refused) and DPAPI user-scope blob form and "
+                  "bounded current-user unprotect",
+        "shards": 6,
+    },
+    "cluster-join-receipt": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/cluster/join_receipt.rs"],
+        "tests": [],
+        "lib_tests": "cluster::join_receipt::tests::",
+        "covers": "Cluster identity receipt: bounded public record, founder or "
+                  "joiner origin, trusted history and certificate binding",
+        "shards": 10,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
@@ -89,8 +123,44 @@ COUNTS = tuple(OUTCOME_COUNTS.values())
 SHA = re.compile(r"[0-9a-f]{40}")
 SHARD = re.compile(r"(0|[1-9][0-9]?)/([1-9][0-9]?)")
 TARGET = re.compile(r"[0-9a-z_]+-[0-9a-z_]+-[0-9a-z_]+(-[0-9a-z_]+)?")
-PACKAGE_ARG = re.compile(r"--package=([0-9A-Za-z_-]+)(@[0-9A-Za-z.+-]+)?")
+# cargo-mutants emits the full package version when it qualifies the name.
+SEMVER_NUMBER = r"(?:0|[1-9][0-9]*)"
+SEMVER_PRERELEASE_ID = rf"(?:{SEMVER_NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+SEMVER_BUILD_ID = r"[0-9A-Za-z-]+"
+SEMVER = (rf"{SEMVER_NUMBER}(?:\.{SEMVER_NUMBER}){{2}}"
+          rf"(?:-{SEMVER_PRERELEASE_ID}(?:\.{SEMVER_PRERELEASE_ID})*)?"
+          rf"(?:\+{SEMVER_BUILD_ID}(?:\.{SEMVER_BUILD_ID})*)?")
+PACKAGE_NAME = r"[0-9A-Za-z_-]+"
+PACKAGE_ARG = re.compile(rf"--package=({PACKAGE_NAME})(?:@{SEMVER})?")
+CARGO_EXECUTABLE = re.compile(r"(?:.*[\\/])?cargo(?:\.exe)?", re.DOTALL)
+# A library test filter names one module path and ends in `::`, so it selects
+# that module's tests (e.g. `security::tests::`) and not a sibling's.
+LIB_TESTS = re.compile(r"[a-z_][a-z0-9_]*(::[a-z_][a-z0-9_]*)*::")
 MUTANT_LIST = "scope-mutants.json"
+# cargo-mutants 27.1.0 writes the unmutated baseline's cargo output here.
+BASELINE_LOG = Path("mutants.out") / "log" / "baseline.log"
+MAX_LOG_BYTES = 32 * 1024 * 1024
+# cargo-mutants 27.1.0's process.rs quote_argv uses spaces between arguments
+# and backslash escapes inside them, including for Windows path separators.
+LOG_ARG = re.compile(r"""(?:\\[tnr \\'"]|[^ \\'"\t\r\n])+""")
+LOG_CONTROL_ESCAPES = {"t": "\t", "n": "\n", "r": "\r"}
+ELAPSED_SECONDS = r"[0-9]+\.[0-9]{2}s"
+LIBTEST_RUNNING = re.compile(r"running [0-9]+ tests?")
+LIBTEST_CASE = re.compile(r"test ([^\s\x00-\x1f\x7f]+) \.\.\. (ok|ignored(?:, [^\x00-\x1f\x7f]+)?)")
+LIBTEST_RESULT = re.compile(r"test result: ok\. ([0-9]+) passed; 0 failed; ([0-9]+) ignored; 0 measured; "
+                            rf"[0-9]+ filtered out; finished in {ELAPSED_SECONDS}")
+SUCCESS_MARKER = "*** result: Success"
+
+
+def cargo_status(label, payload):
+    """One Cargo status line, plain or with Cargo's green status label."""
+    label = f"{label:>12}"
+    return re.compile(rf"(?:{label}|\x1b\[1m\x1b\[92m{label}\x1b\[0m) {payload}")
+
+
+CARGO_FRESH = cargo_status("Fresh", rf"{PACKAGE_NAME} v{SEMVER}(?: \([^\x00-\x1f\x7f]+\))?")
+CARGO_FINISHED = cargo_status("Finished", rf"`test` profile \[[a-z+ ]+\] target\(s\) in {ELAPSED_SECONDS}")
+CARGO_RUNNING = cargo_status("Running", rf"`[^`\x00-\x1f\x7f]+ ({LIB_TESTS.pattern})`")
 
 
 def scope_spec(scope):
@@ -98,6 +168,20 @@ def scope_spec(scope):
         return SCOPES[scope]
     except KeyError:
         raise ValueError(f"Unknown mutation scope {scope!r}") from None
+
+
+def judge(spec):
+    """The scope's integration test targets and its library test filter (or None); exactly one judges."""
+    tests, lib_tests = spec["tests"], spec.get("lib_tests")
+    if lib_tests is None:
+        if not tests:
+            raise ValueError("A scope needs test targets or a library test filter")
+        return tests, None
+    if tests:
+        raise ValueError("A scope is judged by test targets or by a library test filter, not both")
+    if type(lib_tests) is not str or not LIB_TESTS.fullmatch(lib_tests):
+        raise ValueError("A library test filter must be a module path ending in ::")
+    return tests, lib_tests
 
 
 def scope_filters(spec):
@@ -130,6 +214,23 @@ def file_digest(source):
     return hashlib.sha256(source).hexdigest()
 
 
+def code_of(row):
+    """A row without its whole-line plain `//` comment when that comment is inert.
+
+    A comment line that holds no brace, quote or other comment delimiter can
+    neither hide syntax from rustc nor move the brace count, so it may sit
+    between a gate and an excluded line (e.g. a `// SAFETY:` note). Doc
+    comments, comments after code and any other comment stay in the row, so
+    the delimiter check below still refuses them.
+    """
+    stripped = row.strip()
+    comment = stripped[2:]
+    if (stripped.startswith("//") and comment[:1] not in ("/", "!")
+            and not any(mark in comment for mark in ("{", "}", '"', "'", "/*", "*/", "//"))):
+        return ""
+    return row
+
+
 def check_item(source, item):
     """One pinned item: its bytes are the reviewed bytes and its shape gates its excluded lines.
 
@@ -137,7 +238,7 @@ def check_item(source, item):
     item starts with one reviewed inactive gate, its braces open on the next
     line and close only on its last line, every excluded line lies strictly
     inside, and no quote or comment delimiter sits between the gate and an
-    excluded line. Bytes outside the item are not part of this check. The
+    excluded line, apart from inert whole-line `//` comments (`code_of`). Bytes outside the item are not part of this check. The
     whole-file pin in `check_inactive` covers them.
     """
     first, last = item["lines"]
@@ -159,7 +260,7 @@ def check_item(source, item):
     for line in item["excludes"]:
         if not first + 1 < line < last:
             raise ValueError(f"Line {line} is not inside the gated item at lines {first}-{last}")
-        between = "".join(text[1:line - first])
+        between = "".join(code_of(row) for row in text[1:line - first])
         if any(mark in between for mark in ('"', "'", "/*", "*/", "//")):
             raise ValueError(f"A literal or comment separates line {line} from its gate")
 
@@ -231,9 +332,15 @@ def mutants_argv(scope, output, *, jobs=1, shard=None):
         argv += ["--shard", shard]
     # --cargo-arg reaches both the build and test phases; arguments after
     # `--` reach only the test phase, so the build would compile every target.
+    tests, lib_tests = judge(spec)
     argv += ["-o", str(output), "--cargo-arg=--locked"]
-    for target in spec["tests"]:
+    for target in tests:
         argv += ["--cargo-arg=--test", f"--cargo-arg={target}"]
+    if lib_tests is not None:
+        # `--lib` builds and runs only the library's unit-test binary. The
+        # filter is a libtest name filter, so --cargo-test-arg passes it to the
+        # test phase only: the build needs no filter.
+        argv += ["--cargo-arg=--lib", f"--cargo-test-arg={lib_tests}"]
     return argv
 
 
@@ -252,12 +359,83 @@ def canonical_command(scope):
     return " ".join(argv)
 
 
-def bounded_json(path, limit):
+def bounded_bytes(path, limit):
     with Path(path).open("rb") as source:
         data = source.read(limit + 1)
     if len(data) > limit:
         raise ValueError(f"{path} exceeds the {limit} byte read limit")
-    return json.loads(data)
+    return data
+
+
+def bounded_json(path, limit):
+    return json.loads(bounded_bytes(path, limit))
+
+
+def logged_argv(command):
+    """Decode a cargo-mutants command header, or return no args for another message."""
+    tokens = LOG_ARG.findall(command)
+    if " ".join(tokens) != command:
+        return []
+    return [re.sub(r"\\(.)", lambda m: LOG_CONTROL_ESCAPES.get(m[1], m[1]), arg) for arg in tokens]
+
+
+def baseline_tests(spec, log):
+    """Names of the library tests a scope's baseline ran and passed, from its cargo-mutants log.
+
+    A library judge whose filter selects nothing still passes its baseline, and
+    every mutant then counts as missed, so the evidence must show tests ran.
+    The scope's exact Test command must exit successfully and produce one
+    libtest run with at least one passing test and matching per-test totals.
+    libtest filters by substring, so every selected name must also start with
+    the module path: a look-alike module elsewhere is refused, not counted.
+    """
+    _, lib_tests = judge(spec)
+    if lib_tests is None:
+        raise ValueError("Only a library-judged scope records baseline tests")
+    try:
+        lines = log.decode("utf-8").replace("\r\n", "\n").split("\n")
+    except UnicodeDecodeError:
+        raise ValueError("Baseline log is not UTF-8") from None
+    tests = []
+    for index, line in enumerate(lines):
+        if line.startswith("*** "):
+            argv = logged_argv(line[4:])
+            if argv[1:2] == ["test"] and CARGO_EXECUTABLE.fullmatch(argv[0]) and "--no-run" not in argv[2:]:
+                tests.append((index, argv[1:]))
+    if len(tests) != 1 or not matches_phase_args(spec, "Test", tests[0][1]):
+        raise ValueError("Baseline log does not hold the scope's one Test command")
+    # Each hosted 27.1.0 baseline ends with the Test process result. The
+    # last empty element is the line terminator, with no bytes after it.
+    if lines[-2:] != [SUCCESS_MARKER, ""]:
+        raise ValueError("Baseline log must end with the newline-terminated Test success marker")
+
+    # Test reuses the Build output. Consume only the Cargo status rows that
+    # precede the single libtest run, then validate every line through EOF.
+    phase = lines[tests[0][0] + 1:-2]
+    first_after_fresh = next((i for i, line in enumerate(phase) if not CARGO_FRESH.fullmatch(line)), len(phase))
+    run = phase[first_after_fresh:]
+    if len(run) < 8:
+        raise ValueError("Baseline log must hold exactly one passing library test run")
+    finished, executable, setup_gap, running_line, *case_lines, totals_gap, result_line, libtest_gap, marker_gap = run
+    running_command = CARGO_RUNNING.fullmatch(executable)
+    result = LIBTEST_RESULT.fullmatch(result_line)
+    cases = [LIBTEST_CASE.fullmatch(line) for line in case_lines]
+    if (not CARGO_FINISHED.fullmatch(finished) or not running_command or running_command[1] != lib_tests
+            or not LIBTEST_RUNNING.fullmatch(running_line) or not result or None in cases
+            or any((setup_gap, totals_gap, libtest_gap, marker_gap))):
+        raise ValueError("Baseline log must hold exactly one passing library test run")
+    names = [match[1] for match in cases]
+    passed = sorted(match[1] for match in cases if match[2] == "ok")
+    expected_running = f"running {len(cases)} {'test' if len(cases) == 1 else 'tests'}"
+    if (len(set(names)) != len(names) or running_line != expected_running
+            or result[1] != str(len(passed)) or result[2] != str(len(cases) - len(passed))):
+        raise ValueError("Baseline log test lines disagree with its libtest totals")
+    if not passed:
+        raise ValueError(f"Baseline ran no test under {lib_tests}; every mutant would count as missed")
+    stray = sorted(name for name in names if not name.startswith(lib_tests))
+    if stray:
+        raise ValueError(f"Baseline ran a test outside {lib_tests}: {stray[0]}")
+    return passed
 
 
 def count(value, name):
@@ -288,14 +466,26 @@ def read_mutant_list(scope, document):
 
 def phase_argv(spec, phase):
     """The cargo arguments after the package that cargo-mutants runs for a phase of this scope."""
-    tests = [arg for target in spec["tests"] for arg in ("--test", target)]
+    targets, lib_tests = judge(spec)
+    tests = [arg for target in targets for arg in ("--test", target)]
+    # cargo-mutants 27.1.0 appends --cargo-arg values to both phases, then
+    # --cargo-test-arg values to the Test phase only (cargo.rs `cargo_argv`).
+    lib, test_filter = (["--lib"], [lib_tests]) if lib_tests is not None else ([], [])
     match phase:
         case "Build":
-            return ["test", "--no-run", "--verbose", "--locked", *tests]
+            return ["test", "--no-run", "--verbose", "--locked", *tests, *lib]
         case "Test":
-            return ["test", "--verbose", "--locked", *tests]
+            return ["test", "--verbose", "--locked", *tests, *lib, *test_filter]
         case _:
             raise ValueError(f"Unexpected cargo-mutants phase {phase!r}")
+
+
+def matches_phase_args(spec, phase, args):
+    """Accept the scope's exact phase arguments and one name or name@version package."""
+    packages = [arg for arg in args if arg.startswith("--package")]
+    rest = [arg for arg in args if not arg.startswith("--package")]
+    package = PACKAGE_ARG.fullmatch(packages[0]) if len(packages) == 1 else None
+    return package is not None and package[1] == spec["package"] and rest == phase_argv(spec, phase)
 
 
 # cargo-mutants 27.1.0 records a failed process as `Failure(i32)` (process.rs `Exit`).
@@ -335,12 +525,9 @@ def check_phases(spec, outcome, verdict):
         argv = result.get("argv") if isinstance(result, dict) else None
         if not isinstance(argv, list) or len(argv) < 2 or not all(type(arg) is str for arg in argv):
             raise ValueError("Outcome phase has no argv")
-        if re.split(r"[\\/]", argv[0])[-1] not in ("cargo", "cargo.exe"):
+        if not CARGO_EXECUTABLE.fullmatch(argv[0]):
             raise ValueError("Outcome phase did not run cargo")
-        packages = [arg for arg in argv[1:] if arg.startswith("--package")]
-        rest = [arg for arg in argv[1:] if not arg.startswith("--package")]
-        package = len(packages) == 1 and PACKAGE_ARG.fullmatch(packages[0])
-        if not package or package[1] != spec["package"] or rest != phase_argv(spec, result.get("phase")):
+        if not matches_phase_args(spec, result.get("phase"), argv[1:]):
             raise ValueError("Outcome phase command differs from the scope's package and test targets")
     recorded = tuple((result["phase"], phase_status(result.get("process_status"))) for result in phases)
     if recorded not in VERDICT_PHASES[verdict]:
@@ -400,15 +587,28 @@ def shard_slice(names, index, count):
     return names[index * size:(index + 1) * size]
 
 
-def summarize(scope, shards, mutant_lists, *, commit, platform):
+def summarize(scope, shards, mutant_lists, *, commit, platform, baseline_logs=None):
     """Merge the outcomes of every shard of one sweep into a summary document.
 
     `shards` pairs each shard label `K/N` (`0/1` for an unsharded run) with its
     outcomes.json. `mutant_lists` holds the scope's unsharded mutant list as
     recorded by each shard; they must agree. Together the shards must cover
     that list exactly: each shard holds its own slice and every mutant once.
+    A library-judged scope also needs each shard's baseline log, in shard
+    order, and every baseline must have run the same nonempty set of tests.
     """
     spec = scope_spec(scope)
+    _, lib_tests = judge(spec)
+    if lib_tests is None:
+        if baseline_logs:
+            raise ValueError("Only a library-judged scope takes baseline logs")
+        ran = None
+    else:
+        if not baseline_logs or len(baseline_logs) != len(shards):
+            raise ValueError("A library-judged scope needs each shard's baseline log")
+        ran = [baseline_tests(spec, log) for log in baseline_logs]
+        if any(names != ran[0] for names in ran[1:]):
+            raise ValueError("Shard baselines ran different library tests")
     if not SHA.fullmatch(commit):
         raise ValueError("Commit must be a full lowercase SHA-1")
     if not TARGET.fullmatch(platform):
@@ -445,6 +645,7 @@ def summarize(scope, shards, mutant_lists, *, commit, platform):
         "package": spec["package"],
         "files": spec["files"],
         "tests": spec["tests"],
+        **({"lib_tests": lib_tests, "lib_tests_passed": len(ran[0])} if ran is not None else {}),
         "commit": commit,
         "platform": platform,
         "cargo_mutants_version": CARGO_MUTANTS_VERSION,
@@ -465,6 +666,13 @@ def read_summary(document):
     for key in ("package", "files", "tests"):
         if document.get(key) != spec[key]:
             raise ValueError(f"Mutation summary {key} differs from its scope definition")
+    if ("lib_tests" in document) != ("lib_tests" in spec) or document.get("lib_tests") != spec.get("lib_tests"):
+        raise ValueError("Mutation summary lib_tests differs from its scope definition")
+    if "lib_tests" in spec:
+        if count(document.get("lib_tests_passed"), "lib_tests_passed") < 1:
+            raise ValueError("Mutation summary lib_tests_passed must show its baseline ran tests")
+    elif "lib_tests_passed" in document:
+        raise ValueError("Mutation summary lib_tests_passed belongs only to a library judge")
     if document.get("cargo_mutants_version") != CARGO_MUTANTS_VERSION:
         raise ValueError(f"Expected a cargo-mutants {CARGO_MUTANTS_VERSION} summary")
     if document.get("command") != canonical_command(document["scope"]):
@@ -501,6 +709,9 @@ def run(scope, output, jobs, shard):
     status = subprocess.run(mutants_argv(scope, output, jobs=jobs, shard=shard), cwd=ROOT).returncode
     if status not in MEASURED_EXITS:
         raise ValueError(f"cargo-mutants exited {status} without a complete measurement")
+    if judge(scope_spec(scope))[1] is not None:
+        # Fail the shard now when the library judge ran nothing or strayed.
+        baseline_tests(scope_spec(scope), bounded_bytes(Path(output) / BASELINE_LOG, MAX_LOG_BYTES))
     return 0
 
 
@@ -520,6 +731,10 @@ def main():
                        help=f"a shard's {MUTANT_LIST}; repeat for every shard")
     merge.add_argument("--shard", required=True, action="append", nargs=2, metavar=("K/N", "OUTCOMES"),
                        help="a shard label and its outcomes.json; repeat for every shard (0/1 if unsharded)")
+    merge.add_argument("--baseline-log", action="append", type=Path, default=[],
+                       help="a shard's mutants.out/log/baseline.log, in shard order; library-judged scopes only")
+    kind = commands.add_parser("judge", help="print `lib` for a library-judged scope, else `tests`")
+    kind.add_argument("--scope", required=True, choices=sorted(SCOPES))
     plan = commands.add_parser("matrix", help="print the workflow matrices as GitHub output lines")
     plan.add_argument("--scope", required=True, choices=["all", *sorted(SCOPES)])
     pins = commands.add_parser("pins", help="print the whole-file digest and each pinned exclusion item for re-review")
@@ -535,9 +750,14 @@ def main():
         return 0
     if args.action == "run":
         return run(args.scope, args.output, args.jobs, args.shard)
+    if args.action == "judge":
+        print("tests" if judge(scope_spec(args.scope))[1] is None else "lib")
+        return 0
     shards = [(label, bounded_json(path, MAX_OUTCOMES_BYTES)) for label, path in args.shard]
     lists = [bounded_json(path, MAX_OUTCOMES_BYTES) for path in args.mutants]
-    summary = summarize(args.scope, shards, lists, commit=args.commit, platform=args.platform)
+    logs = [bounded_bytes(path, MAX_LOG_BYTES) for path in args.baseline_log]
+    summary = summarize(args.scope, shards, lists, commit=args.commit, platform=args.platform,
+                        baseline_logs=logs or None)
     print(json.dumps(summary, indent=2))
     return 0
 

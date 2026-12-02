@@ -47,7 +47,7 @@ pub(super) fn marker() -> Result<[u8; 32], NativeRefusal> {
     ))
 }
 
-pub(super) fn uptime() -> u64 {
+pub(in crate::vm::windows) fn uptime() -> u64 {
     // Unlike the adjusted system clock, uptime is measured from kernel boot.
     unsafe { GetTickCount64() }
 }

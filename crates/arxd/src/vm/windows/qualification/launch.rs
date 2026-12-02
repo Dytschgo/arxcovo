@@ -258,7 +258,7 @@ impl<'a> QualifierLaunch<'a> {
         baseline: &'a Baseline,
         inputs: LaunchInputs<'a, 'a>,
         refresh: impl FnOnce() -> Result<std::time::Instant, NativeRefusal>,
-    ) -> Result<(Self, PipeOutput, tokio::io::DuplexStream), NativeRefusal> {
+    ) -> Result<(Self, PipeOutput, PipeInput), NativeRefusal> {
         Self::hold(
             permit,
             HeldRecipeScope::from_baseline(baseline),
