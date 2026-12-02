@@ -455,7 +455,13 @@ async fn failed_vault_job_drain_finishes_publication_cleanup() {
     assert_eq!(fake.deletes.load(SeqCst), 1);
     assert!(!fake.record.load(SeqCst));
     assert!(!fake.local.load(SeqCst));
-    assert!(supervisor.controller.publication_intent().unwrap().is_none());
+    assert!(
+        supervisor
+            .controller
+            .publication_intent()
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

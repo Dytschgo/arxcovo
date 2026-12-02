@@ -5,7 +5,7 @@
 //! Native observations here are **unverified on real hardware**.
 
 mod activity;
-mod boot;
+pub(super) mod boot;
 mod capacity;
 #[allow(
     dead_code,
