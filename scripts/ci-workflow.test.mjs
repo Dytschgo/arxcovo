@@ -21,6 +21,23 @@ if ($rust -ne 'success' -or $ui -ne 'success') {
 `;
 const checkout = 'uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262';
 const steps = id => jobs[id].split('    steps:\n')[1].trimEnd().split(/^ {6}- /m).slice(1).map(step => step.trimEnd());
+const includedRustfmt = {
+  name: 'Check Rust include! formatting',
+  shell: 'pwsh',
+  run: `python -I -B -m unittest discover -s tools/ci -p test_included_rustfmt.py
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+python -I -B tools/ci/check-included-rustfmt.py
+exit $LASTEXITCODE
+`,
+};
+
+function assertIncludedRustfmt(workflowText) {
+  const rust = yaml.load(workflowText, { schema: yaml.CORE_SCHEMA }).jobs.rust;
+  const checks = rust.steps.filter(step => step.name === includedRustfmt.name);
+  assert.deepEqual(checks, [includedRustfmt]);
+  assert.deepEqual(rust.steps[rust.steps.indexOf(checks[0]) - 1], { run: 'cargo fmt --all --check' });
+}
+
 const hostedC14Step = `name: Hosted C14 target-authorized delegated build
         if: runner.os == 'Linux'
         timeout-minutes: 2
@@ -249,6 +266,20 @@ test('required gates accept only both successful matrices, including failed, can
   }
 });
 
+test('all Rust matrix jobs require the include formatting step and propagate its exit code', () => {
+  assertIncludedRustfmt(workflow);
+  const block = `      - name: ${includedRustfmt.name}\n        shell: pwsh\n        run: |\n${includedRustfmt.run.replace(/^./gm, '          $&')}`;
+  assert.ok(workflow.includes(block));
+  for (const replacement of [
+    '',
+    block.replace('        shell: pwsh', '        if: ${{ false }}\n        shell: pwsh'),
+    block.replace('        shell: pwsh', '        continue-on-error: true\n        shell: pwsh'),
+    block.replace('          exit $LASTEXITCODE', '          exit 0'),
+  ]) {
+    assert.throws(() => assertIncludedRustfmt(workflow.replace(block, replacement)), { code: 'ERR_ASSERTION' });
+  }
+});
+
 test('Rust retains every native, Python and package validation with exact commands, predicates, actions and phase order', () => {
   assert.deepEqual(steps('rust'), [
     `name: Anchor Windows diagnostic sample budget
@@ -347,20 +378,10 @@ test('Rust retains every native, Python and package validation with exact comman
     `name: Pin hosted guest PowerShell quarantine scope
         run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'`,
     'run: cargo fmt --all --check',
-    `name: Check included peer transport test formatting
+    `name: Check Rust include! formatting
         shell: pwsh
         run: |
-          # Cargo fmt does not follow include! into these test fragments.
-          $fragments = @(Get-ChildItem -LiteralPath crates/arxd/src/cluster/consensus/peer_transport/tests -File -Filter '*.rs' | Select-Object -ExpandProperty FullName)
-          rustfmt --edition 2024 --check @fragments
-          exit $LASTEXITCODE`,
-    `name: Check included VM store test formatting
-        shell: pwsh
-        run: |
-          # Cargo fmt does not follow include! into these test fragments.
-          $fragments = @(Get-ChildItem -LiteralPath crates/arxd/src/store/vm/tests -File -Filter '*.rs' | Select-Object -ExpandProperty FullName)
-          rustfmt --edition 2024 --check @fragments
-          exit $LASTEXITCODE`,
+${includedRustfmt.run.trimEnd().replace(/^./gm, '          $&')}`,
     `name: Verify pinned SQLite binding build
         shell: pwsh
         run: |
