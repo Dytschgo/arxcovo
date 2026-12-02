@@ -153,9 +153,15 @@ fn fake_fixture_channel(clocks: Arc<dyn ClockSource>, cancel: Shutdown) -> FakeF
                         let _ = ack.send(Err(GuardedWriteError::Poisoned));
                         break;
                     }
-                    match write_guarded_pipe(&mut pipe, &frame, cutoff, &*clocks, &cancel, || {
-                        ack.is_closed()
-                    }) {
+                    match write_guarded_pipe(
+                        &mut pipe,
+                        &frame,
+                        cutoff,
+                        &*clocks,
+                        &poisoned,
+                        &cancel,
+                        || ack.is_closed(),
+                    ) {
                         GuardedWriteOutcome::Written => {
                             let _ = ack.send(Ok(()));
                         }
@@ -663,10 +669,15 @@ async fn qmp_fixture_resume_stops_on_poisoned_short_interrupted_or_late_write() 
             let Some(GuardedStdinCmd::WriteGuarded { frame, cutoff, ack }) = rx.recv().await else {
                 return;
             };
-            let outcome =
-                write_guarded_pipe(&mut pipe, &frame, cutoff, &*clocks, &worker_cancel, || {
-                    ack.is_closed()
-                });
+            let outcome = write_guarded_pipe(
+                &mut pipe,
+                &frame,
+                cutoff,
+                &*clocks,
+                &poisoned,
+                &worker_cancel,
+                || ack.is_closed(),
+            );
             assert_eq!(outcome, GuardedWriteOutcome::Poisoned);
             poisoned.store(true, Ordering::Release);
             let _ = ack.send(Err(GuardedWriteError::Poisoned));

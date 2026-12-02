@@ -1110,7 +1110,8 @@ impl<'a> Host for PhaseHost<'a> {
         // worker, and native custody checks.
         let trial = self.env.capture_cutoff(cutoff);
         let _guard = self.env.runtime.enter();
-        if !trial.open(Deadline::now(), boot::uptime()) {
+        let uptime = boot::uptime();
+        if !trial.open(Deadline::now(), uptime) {
             return Err(NETWORK);
         }
         self.fixture_shutdown(ticket, peer)?
@@ -1256,14 +1257,14 @@ async fn drain_active(
         }
         // Carry both clocks intact to QMP and the guarded stdin worker,
         // restricted only by a shorter release budget and never extended by a
-        // fresh 30 s release budget.
+        // fresh 30 s release budget. If an OS deschedule occurs between the
+        // worker's final monotonic check and `WriteFile`, at most that single
+        // frame can reach the pipe and the post-write poison forces checked Job
+        // termination (`DirtyRelease` / `TeardownUncertain`, charge retained).
         (DrainPath::FixtureResume, Some(qmp)) => match (trial, bounds, guarded_stdin.as_ref()) {
             (Some(trial), Some(bounds), Some(stdin)) => {
-                qmp.resume_for_fixture_shutdown(cancel, bounds.qmp_dispatch, stdin, clocks)
+                fixture_shutdown::execute_fixture_resume(qmp, cancel, trial, bounds, stdin, clocks)
                     .await
-                    .is_ok()
-                    && !stdin.is_poisoned()
-                    && open(trial)
             }
             _ => false,
         },
@@ -1272,6 +1273,19 @@ async fn drain_active(
     drop(guarded_stdin);
     drop(active.pipe.take());
     finalize_drain(active, shutdown, trial, bounds, release_cutoff, clocks).await
+}
+
+fn combine_unclean_disposition(
+    initial: StopDisposition,
+    follow_up: Option<StopDisposition>,
+) -> StopDisposition {
+    if initial == StopDisposition::ChargedQuarantine
+        || follow_up == Some(StopDisposition::ChargedQuarantine)
+    {
+        StopDisposition::ChargedQuarantine
+    } else {
+        StopDisposition::DirtyRelease
+    }
 }
 
 async fn finalize_drain(
@@ -1318,13 +1332,18 @@ async fn finalize_drain(
         if !job_empty && active.core.child.job.terminate().is_err() {
             return (StopDisposition::ChargedQuarantine, false);
         }
-        if active.core.workers_ended.is_none() || !job_empty {
-            let _ = active
-                .core
-                .release_evidence_held(false, false, failure_bound, || true)
-                .await;
-        }
-        release = StopDisposition::DirtyRelease;
+        let follow_up = if active.core.workers_ended.is_none() || !job_empty {
+            Some(
+                active
+                    .core
+                    .release_evidence_held(false, false, failure_bound, || true)
+                    .await
+                    .0,
+            )
+        } else {
+            None
+        };
+        release = combine_unclean_disposition(release, follow_up);
     }
     (release, within_trial)
 }
@@ -1543,5 +1562,38 @@ mod tests {
             Err(REFUSED)
         );
         assert_eq!(destination.len(), 256 << 10);
+    }
+
+    #[test]
+    fn combine_unclean_disposition_never_downgrades_charged_quarantine() {
+        assert_eq!(
+            combine_unclean_disposition(StopDisposition::ChargedQuarantine, None),
+            StopDisposition::ChargedQuarantine
+        );
+        assert_eq!(
+            combine_unclean_disposition(
+                StopDisposition::ChargedQuarantine,
+                Some(StopDisposition::DirtyRelease),
+            ),
+            StopDisposition::ChargedQuarantine
+        );
+        assert_eq!(
+            combine_unclean_disposition(
+                StopDisposition::DirtyRelease,
+                Some(StopDisposition::ChargedQuarantine),
+            ),
+            StopDisposition::ChargedQuarantine
+        );
+        assert_eq!(
+            combine_unclean_disposition(StopDisposition::CleanRelease, None),
+            StopDisposition::DirtyRelease
+        );
+        assert_eq!(
+            combine_unclean_disposition(
+                StopDisposition::DirtyRelease,
+                Some(StopDisposition::DirtyRelease),
+            ),
+            StopDisposition::DirtyRelease
+        );
     }
 }

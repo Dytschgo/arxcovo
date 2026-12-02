@@ -22,7 +22,7 @@ mod fixture_operands;
 mod fixture_route;
 mod fixture_schedule;
 pub(in crate::vm::windows::qualification) mod fixture_sequence;
-mod fixture_shutdown;
+pub(in crate::vm::windows::qualification) mod fixture_shutdown;
 mod host_port;
 pub(super) mod native;
 pub(super) mod origin;

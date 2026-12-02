@@ -269,7 +269,7 @@ async fn qmp_resume_drives_windows_guarded_worker_and_poisons_to_dirty_release()
             },
             windows::{
                 DispatchGate, Job, StopDisposition, StopEvidence,
-                guarded_stdin::run_guarded_stdin_worker,
+                guarded_stdin::{run_guarded_stdin_worker, startup_stdin_pair},
             },
         },
     };
@@ -289,7 +289,7 @@ async fn qmp_resume_drives_windows_guarded_worker_and_poisons_to_dirty_release()
         uptime_ms: AtomicU64::new(1_000),
     });
     let cancel = Shutdown::default();
-    let (stdin_tx, stdin_rx) = tokio::io::duplex(4096);
+    let (stdin_tx, stdin_rx, startup_gate) = startup_stdin_pair();
     let (mut stdout_tx, stdout_rx) = tokio::io::duplex(4096);
     let clock_source: Arc<dyn ClockSource> = clocks.clone();
     let (stdin, queue) = GuardedStdinQueue::pair(clock_source);
@@ -305,7 +305,15 @@ async fn qmp_resume_drives_windows_guarded_worker_and_poisons_to_dirty_release()
     let worker_cancel = cancel.clone();
     let handle = tokio::runtime::Handle::current();
     let thread = std::thread::spawn(move || {
-        run_guarded_stdin_worker(pipe, stdin_rx, queue, &gate, &worker_cancel, &handle)
+        run_guarded_stdin_worker(
+            pipe,
+            stdin_rx,
+            &startup_gate,
+            queue,
+            &gate,
+            &worker_cancel,
+            &handle,
+        )
     });
     stdout_tx
         .write_all(b"{\"return\":{\"status\":\"paused\",\"running\":false},\"id\":1}\r\n")
@@ -343,4 +351,229 @@ async fn qmp_resume_drives_windows_guarded_worker_and_poisons_to_dirty_release()
         .disposition(),
         StopDisposition::DirtyRelease
     );
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DescheduleTarget {
+    Cont,
+    Powerdown,
+}
+
+/// Models an OS thread deschedule between the worker's final monotonic check
+/// and the start of `pipe.write` on the target command (`cont` or
+/// `system_powerdown`): clocks are strictly open before `write` is entered,
+/// then advance to the exact cutoff right as `write` begins.
+struct DescheduleEdgePipe {
+    target_call: usize,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    write_uptime_at_target: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
+    clocks: std::sync::Arc<WorkerTestClocks>,
+    cutoff: TrialCutoff,
+}
+
+impl std::io::Write for DescheduleEdgePipe {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        let call = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+        if call == self.target_call {
+            // Simulate OS deschedule after the final pre-write check: both
+            // carried clocks reach the cutoff right as `WriteFile` begins.
+            *self.clocks.tokio_now.lock().expect("clock mutex") = self.cutoff.deadline();
+            if let Some(ms) = self.cutoff.uptime_ms() {
+                self.clocks.uptime_ms.store(ms, Ordering::Release);
+            }
+            *self
+                .write_uptime_at_target
+                .lock()
+                .expect("write uptime mutex") = Some(self.clocks.uptime_ms.load(Ordering::Acquire));
+        }
+        self.written.lock().expect("written").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn consumed_fixture_guard(trial: TrialCutoff) -> Result<ShutdownResume, NativeRefusal> {
+    let peer = PeerId {
+        pid: 41,
+        boot: [42; 16],
+    };
+    let fixture = ticket(Phase::PublicFixture, 9);
+    let mut guard = ShutdownResume::new(fixture, peer, true)?;
+    guard.recorded_refusals()?;
+    guard.restored_route()?;
+    guard.verified_report()?;
+    guard.consume(fixture, peer, trial)?;
+    Ok(guard)
+}
+
+fn terminate_dirty_fixture_job(
+    guard: &ShutdownResume,
+    clocks: &dyn crate::vm::qmp::guarded_stdin::ClockSource,
+) -> Result<(), NativeRefusal> {
+    use crate::vm::windows::{Job, StopDisposition, StopEvidence};
+
+    let job = Job::with_process_limit(64 << 20, None, Some(1)).unwrap();
+    job.terminate().unwrap();
+    let job_empty = matches!(job.active(), Ok(0));
+    assert!(job_empty);
+    let disposition = StopEvidence {
+        guest_shutdown: false,
+        clean_process_exit: false,
+        process_exited: true,
+        job_empty,
+        workers_joined: true,
+        artifacts_reopened: true,
+    }
+    .disposition();
+    assert_eq!(disposition, StopDisposition::DirtyRelease);
+    let within_trial = release_within_trial(Some(guard), |c| c.is_open(clocks));
+    assert!(!within_trial);
+    if disposition != StopDisposition::CleanRelease || !within_trial {
+        return Err(NativeRefusal::JobUnverified);
+    }
+    Ok(())
+}
+
+async fn run_descheduled_fixture_drain_case(target: DescheduleTarget) -> Result<(), NativeRefusal> {
+    use crate::{
+        service::Shutdown,
+        vm::{
+            qmp::{
+                Qmp,
+                guarded_stdin::{ClockSource, GuardedStdinQueue},
+            },
+            windows::{
+                DispatchGate,
+                guarded_stdin::{run_guarded_stdin_worker, startup_stdin_pair},
+            },
+        },
+    };
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let now = Deadline::now();
+    let cutoff_ms = 5_000u64;
+    let trial = TrialCutoff::capture(now + Duration::from_secs(5), cutoff_ms);
+    let fresh_release = TrialCutoff::capture(now + Duration::from_secs(30), 30_000);
+    let clocks = Arc::new(WorkerTestClocks {
+        tokio_now: Mutex::new(now),
+        uptime_ms: AtomicU64::new(4_999),
+    });
+    let guard = consumed_fixture_guard(trial)?;
+    assert_eq!(
+        drain_path(false, true, Some(&guard), |c| c.is_open(&*clocks)),
+        DrainPath::FixtureResume
+    );
+    let bounds = drain_bounds(trial, fresh_release, clocks.tokio_now());
+    assert_eq!(bounds.qmp_dispatch, trial);
+
+    let cancel = Shutdown::default();
+    let (stdin_tx, stdin_rx, startup_gate) = startup_stdin_pair();
+    let (mut stdout_tx, stdout_rx) = tokio::io::duplex(4096);
+    let clock_source: Arc<dyn ClockSource> = clocks.clone();
+    let (stdin, queue) = GuardedStdinQueue::pair(clock_source);
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let write_uptime_at_target = Arc::new(Mutex::new(None));
+    let target_call = match target {
+        DescheduleTarget::Cont => 2,
+        DescheduleTarget::Powerdown => 3,
+    };
+    let pipe = DescheduleEdgePipe {
+        target_call,
+        calls: Arc::clone(&calls),
+        written: Arc::clone(&written),
+        write_uptime_at_target: Arc::clone(&write_uptime_at_target),
+        clocks: Arc::clone(&clocks),
+        cutoff: bounds.qmp_dispatch,
+    };
+    let gate = Arc::new(DispatchGate::default());
+    let worker_cancel = cancel.clone();
+    let handle = tokio::runtime::Handle::current();
+    let thread = std::thread::spawn(move || {
+        run_guarded_stdin_worker(
+            pipe,
+            stdin_rx,
+            &startup_gate,
+            queue,
+            &gate,
+            &worker_cancel,
+            &handle,
+        )
+    });
+
+    // Even if QEMU replies to every command and emits guest SHUTDOWN right
+    // after the descheduled write, the drain MUST still fail closed.
+    let replies = concat!(
+        "{\"return\":{\"status\":\"paused\",\"running\":false},\"id\":1}\r\n",
+        "{\"return\":{},\"id\":2}\r\n",
+        "{\"return\":{},\"id\":3}\r\n",
+        "{\"event\":\"SHUTDOWN\",\"data\":{\"guest\":true,\"reason\":\"guest-shutdown\"}}\r\n",
+    );
+    stdout_tx.write_all(replies.as_bytes()).await.unwrap();
+
+    let qmp = Qmp::for_fixture_test(stdout_rx, stdin_tx);
+    let shutdown = execute_fixture_resume(qmp, &cancel, trial, bounds, &stdin, &*clocks).await;
+    assert!(
+        !shutdown,
+        "descheduled late write must never yield clean shutdown"
+    );
+    assert!(
+        stdin.is_poisoned(),
+        "descheduled late write must poison channel"
+    );
+    assert_eq!(*write_uptime_at_target.lock().unwrap(), Some(cutoff_ms));
+    assert_eq!(calls.load(Ordering::Acquire), target_call);
+    let wire = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    assert!(wire.contains("\"query-status\""), "{wire}");
+    assert!(wire.contains("\"cont\""), "{wire}");
+    if target == DescheduleTarget::Cont {
+        assert!(!wire.contains("system_powerdown"), "{wire}");
+    } else {
+        assert!(wire.contains("system_powerdown"), "{wire}");
+    }
+    drop(stdin);
+    let worker_res = tokio::task::spawn_blocking(move || thread.join().unwrap())
+        .await
+        .unwrap();
+    assert!(worker_res.is_ok());
+    terminate_dirty_fixture_job(&guard, &*clocks)
+}
+
+/// Residual user-space deschedule window test: advancing clocks to the cutoff
+/// between the worker's final monotonic check and `pipe.write` on either `cont`
+/// or `system_powerdown` is bounded to that single frame, poisons the channel,
+/// refuses subsequent commands, terminates the Job, yields `DirtyRelease`, and
+/// fails the drain (`JobUnverified`) so the charge stays retained.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn descheduled_write_at_cutoff_poisons_terminates_job_and_gives_dirty_release() {
+    for target in [DescheduleTarget::Cont, DescheduleTarget::Powerdown] {
+        assert_eq!(
+            run_descheduled_fixture_drain_case(target).await,
+            Err(NativeRefusal::JobUnverified)
+        );
+    }
+}
+
+/// Synchronous entry point for `docker_collector_tests` to drive the real
+/// guarded worker + QMP fixture resume + Job termination inside `Host::drain`.
+pub(in crate::vm::windows::qualification) fn run_descheduled_fixture_drain_probe()
+-> Result<(), NativeRefusal> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .expect("probe runtime");
+    runtime.block_on(run_descheduled_fixture_drain_case(DescheduleTarget::Cont))
 }

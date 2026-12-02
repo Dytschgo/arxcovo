@@ -183,5 +183,28 @@ pub(super) fn release_within_trial(
     fixture.is_none_or(|guard| guard.authorized() && guard.trial().is_some_and(trial_open))
 }
 
+/// Executes the guarded QMP shutdown-only resume (`query-status`, `cont`,
+/// `system_powerdown`, guest `SHUTDOWN`) under `bounds.qmp_dispatch`, returning
+/// `true` only if QMP succeeded cleanly, the guarded stdin channel is not
+/// poisoned, and `trial` remains open on every carried clock.
+pub(super) async fn execute_fixture_resume<R, W>(
+    qmp: crate::vm::qmp::Qmp<R, W>,
+    cancel: &crate::service::Shutdown,
+    trial: TrialCutoff,
+    bounds: DrainBounds,
+    stdin: &crate::vm::qmp::guarded_stdin::GuardedStdin,
+    clocks: &dyn crate::vm::qmp::guarded_stdin::ClockSource,
+) -> bool
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    qmp.resume_for_fixture_shutdown(cancel, bounds.qmp_dispatch, stdin, clocks)
+        .await
+        .is_ok()
+        && !stdin.is_poisoned()
+        && trial.is_open(clocks)
+}
+
 #[cfg(test)]
-mod tests;
+pub(in crate::vm::windows::qualification) mod tests;

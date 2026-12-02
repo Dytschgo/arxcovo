@@ -771,10 +771,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
 
     /// The native fixture guard authorizes a consumed channel for shutdown.
     /// `trial` carries both clocks intact into QMP and the guarded stdin
-    /// worker: entering guarded mode permanently disables unguarded writes,
+    /// worker: entering guarded mode atomically closes unguarded writes,
     /// `query-status`, `cont`, and `system_powerdown` are sent as complete
     /// bounded frames carrying the cutoff with worker acknowledgements, and
     /// both clocks are checked directly after every reply, event, and completion.
+    ///
+    /// Residual user-space deschedule window: if the OS deschedules the stdin
+    /// worker between its final monotonic clock sample and `WriteFile`, at most
+    /// that single validated frame can reach the pipe at or after the cutoff;
+    /// the post-write check immediately poisons the channel and forces checked
+    /// Job termination (`DirtyRelease` / `TeardownUncertain` with charge
+    /// retained, and no clean result). QEMU-side cutoff enforcement is noted as
+    /// possible future hardening.
     #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     pub(super) async fn resume_for_fixture_shutdown(
         mut self,

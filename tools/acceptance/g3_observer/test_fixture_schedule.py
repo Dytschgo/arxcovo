@@ -212,6 +212,10 @@ class FixtureGateTests(unittest.TestCase):
             "non-finite Infinity in ignored field": b'{"profile":"open-minimal","targets":[' + target
                                                     + b'],"ignored":Infinity}',
             "non-finite -Infinity in target": b'{"profile":"open-minimal","targets":[{"case":"Host","x":-Infinity}]}',
+            "overflow float 1e999 in ignored field": b'{"profile":"open-minimal","targets":[' + target
+                                                     + b'],"ignored":1e999}',
+            "overflow float -1e999 in ignored field": b'{"profile":"open-minimal","targets":[' + target
+                                                      + b'],"ignored":-1e999}',
             "oversized": b'{"profile":"open-minimal","targets":[' + target + b'],"pad":"'
                          + b"x" * (256 * 1024) + b'"}',
         }

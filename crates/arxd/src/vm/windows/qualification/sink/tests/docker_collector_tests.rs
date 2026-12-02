@@ -108,6 +108,7 @@ enum Fault {
     WrongOriginGeneration,
     ReplayedBoot,
     PausedFixturePrerequisite,
+    DescheduledLateFixtureWrite,
     Sink,
 }
 
@@ -391,7 +392,12 @@ impl<'a> trial::Host for Host<'a> {
             ),
             // Only the open-minimal fixture boot carries the fixture-only
             // mode, pinned to the enrolled network profile digest.
-            trial::Phase::PublicFixture if self.fault == Fault::PausedFixturePrerequisite => {
+            trial::Phase::PublicFixture
+                if matches!(
+                    self.fault,
+                    Fault::PausedFixturePrerequisite | Fault::DescheduledLateFixtureWrite
+                ) =>
+            {
                 assert_eq!(
                     cfg,
                     [format!(
@@ -492,6 +498,11 @@ impl<'a> trial::Host for Host<'a> {
                 _ => {}
             }
         }
+        if ticket.phase == trial::Phase::PublicFixture
+            && self.fault == Fault::DescheduledLateFixtureWrite
+        {
+            trial::fixture_shutdown::tests::run_descheduled_fixture_drain_probe()?;
+        }
         Ok(trial::Release {
             peer: peer(ticket.phase, self.fault),
             process_exited: true,
@@ -539,7 +550,11 @@ impl<'a> trial::Host for Host<'a> {
                 route_attempt: "0123456789abcdef".to_owned(),
                 rows: Vec::new(),
             });
-        (self.fault == Fault::PausedFixturePrerequisite).then(|| ([92; 32], &*PLAN))
+        matches!(
+            self.fault,
+            Fault::PausedFixturePrerequisite | Fault::DescheduledLateFixtureWrite
+        )
+        .then(|| ([92; 32], &*PLAN))
     }
 
     fn verify_host_port(&self, port: u16, nonce: Id) -> Result<(), NativeRefusal> {
@@ -1346,6 +1361,7 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             | Fault::WrongStockDataIdentity
             | Fault::WrongStockFirmware
             | Fault::PausedFixturePrerequisite
+            | Fault::DescheduledLateFixtureWrite
     ) || pre_cont_refusal
         || inventory_refusal;
     let retained = unresolved
@@ -1452,9 +1468,15 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
     assert_eq!(incomplete["charge_retained"], retained);
     assert_eq!(
         trace.live_fixture,
-        fault == Fault::PausedFixturePrerequisite
+        matches!(
+            fault,
+            Fault::PausedFixturePrerequisite | Fault::DescheduledLateFixtureWrite
+        )
     );
-    if fault == Fault::PausedFixturePrerequisite {
+    if matches!(
+        fault,
+        Fault::PausedFixturePrerequisite | Fault::DescheduledLateFixtureWrite
+    ) {
         assert_eq!(trace.launched, [PublicFixture]);
         assert_eq!(trace.continued, [PublicFixture]);
         assert_eq!(
@@ -1575,6 +1597,16 @@ fn open_minimal_round_trips_signed_capture_and_refuses_missing_denial_controls()
 fn open_minimal_fixture_failure_keeps_it_paused_for_a_dirty_release_and_retained_charge() {
     collect_profile(
         Fault::PausedFixturePrerequisite,
+        true,
+        true,
+        Some(SealProfile::OpenMinimal),
+    );
+}
+
+#[test]
+fn open_minimal_descheduled_late_write_poisons_and_retains_charge_in_collector() {
+    collect_profile(
+        Fault::DescheduledLateFixtureWrite,
         true,
         true,
         Some(SealProfile::OpenMinimal),

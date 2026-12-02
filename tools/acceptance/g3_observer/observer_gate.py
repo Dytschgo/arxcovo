@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import secrets
@@ -55,10 +56,20 @@ def strict_request(raw):
     def no_constant(_):
         raise Refused("request.json: non-finite number")
 
+    def finite_float(token):
+        value = float(token)
+        need(math.isfinite(value), "request.json: non-finite number")
+        return value
+
     try:
         text = raw.decode("utf-8")
         need(nesting_within(text, MAX_JSON_DEPTH), "request.json: nested too deeply")
-        return json.loads(text, object_pairs_hook=unique, parse_constant=no_constant)
+        return json.loads(
+            text,
+            object_pairs_hook=unique,
+            parse_constant=no_constant,
+            parse_float=finite_float,
+        )
     except (ValueError, RecursionError):
         raise Refused("request.json: malformed JSON") from None
 
