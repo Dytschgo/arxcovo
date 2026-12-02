@@ -1,12 +1,15 @@
 import io
 from contextlib import redirect_stderr, redirect_stdout
+from http.client import HTTPResponse
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
 from collect_ci import (
-    JobLogFetchError, MAX_JOB_LOG_BYTES, WINDOWS_SKIP_METRIC, collect_windows_skips, gh_job_log,
+    JobLogFetchError, MAX_JOB_LOG_BYTES, WINDOWS_SKIP_METRIC, collect_windows_skips, fetch_job_log, gh_job_log,
     windows_skip_observation, windows_skip_report,
 )
 from ratchet import ROOT, check_windows_skips, load_snapshot
@@ -54,6 +57,7 @@ def signed_redirect(location=STORAGE_URL):
 def log_response(body):
     response = io.BytesIO(body)
     response.status = 200
+    response.headers = {"Content-Length": str(len(body))}
     return response
 
 
@@ -159,7 +163,7 @@ class WindowsSkipTests(unittest.TestCase):
             patch("collect_ci.subprocess.Popen", side_effect=AssertionError("hosted fetch must use Python HTTP")),
             patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]) as open_url,
         ):
-            self.assertEqual(windows_skip_report(gh_job_log(81)), (0, "ReFS"))
+            self.assertEqual(windows_skip_report(fetch_job_log(81).decode()), (0, "ReFS"))
         api_request, blob_request = [call.args[0] for call in open_url.call_args_list]
         self.assertEqual(api_request.full_url, JOB_LOG_URL)
         self.assertEqual(api_request.get_header("Authorization"), "Bearer fixture-token")
@@ -175,7 +179,9 @@ class WindowsSkipTests(unittest.TestCase):
              "Download Windows Rust job log", 404),
             ([signed_redirect("https://other.invalid/log?sig=fixture-signature")],
              "Validate Windows Rust job log redirect", 302),
-            ([signed_redirect(), TimeoutError("private detail")], "Download Windows Rust job log", None),
+            ([HTTPError(JOB_LOG_URL, 302, "Found", {}, io.BytesIO())],
+             "Windows Rust job log redirect missing Location header", 302),
+            ([signed_redirect(), TimeoutError("private detail")], "Download Windows Rust job log timed out", None),
         ):
             with (
                 self.subTest(operation=operation),
@@ -183,7 +189,7 @@ class WindowsSkipTests(unittest.TestCase):
                 patch("urllib.request.OpenerDirector.open", side_effect=outcome) as open_url,
                 self.assertRaises(JobLogFetchError) as failure,
             ):
-                gh_job_log(81)
+                fetch_job_log(81)
             self.assertEqual(failure.exception.status, status)
             self.assertEqual(str(failure.exception), operation if status is None else f"{operation} (HTTP {status})")
             self.assertEqual(open_url.call_count, len(outcome))
@@ -191,6 +197,7 @@ class WindowsSkipTests(unittest.TestCase):
     def test_log_download_reads_at_most_the_limit_plus_one(self):
         class LargeLog(io.BytesIO):
             status = 200
+            headers = {"Content-Length": str(MAX_JOB_LOG_BYTES + 2)}
 
             def read(self, size):
                 self.requested = size
@@ -203,10 +210,80 @@ class WindowsSkipTests(unittest.TestCase):
             patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]),
             self.assertRaisesRegex(JobLogFetchError, "read limit"),
         ):
-            gh_job_log(81)
+            fetch_job_log(81)
         self.assertEqual(credential.call_args.args[0], ["gh", "auth", "token", "--hostname", "github.com"])
         self.assertEqual(response.requested, MAX_JOB_LOG_BYTES + 1)
         self.assertTrue(response.closed)
+
+    def test_truncated_log_with_coverage_cannot_pass_the_fetch(self):
+        body = VHDX_REFS_LOG.encode()
+        # This partial body already has enough lines for the parser to return zero.
+        self.assertEqual(windows_skip_report(body.decode()), (0, "ReFS"))
+        for headers, payload, message in (
+            (f"Content-Length: {len(body) + 100}\r\n", body, "Incomplete Windows Rust job log body"),
+            ("Transfer-Encoding: chunked\r\n", f"{len(body):x}\r\n".encode() + body + b"\r\n",
+             "Incomplete Windows Rust job log body"),
+            ("", body, "no length or chunked framing"),
+        ):
+            wire = b"HTTP/1.1 200 OK\r\n" + headers.encode() + b"\r\n" + payload
+
+            class FixtureSocket:
+                def makefile(self, mode):
+                    return io.BytesIO(wire)
+
+            response = HTTPResponse(FixtureSocket())
+            response.begin()
+            with (
+                self.subTest(headers=headers),
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]),
+                self.assertRaisesRegex(JobLogFetchError, message),
+            ):
+                fetch_job_log(81)
+
+    def test_slow_drip_body_hits_the_total_deadline(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            worker = Path(scratch) / "slow_fetch.py"
+            started = Path(scratch) / "body-started"
+            worker.write_text(f"""
+import sys
+import time
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+from test_windows_skips import signed_redirect
+from collect_ci import write_job_log
+
+class SlowLog:
+    status = 200
+    headers = {{"Content-Length": "500"}}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def read(self, limit):
+        body = bytearray()
+        for index in range(500):
+            time.sleep(0.01)
+            body.append(65)
+            if index == 4:
+                Path({str(started)!r}).touch()
+        return bytes(body)
+
+with patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), SlowLog()]):
+    sys.exit(write_job_log(81))
+""", encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("collect_ci.__file__", str(worker)),
+                patch("collect_ci.JOB_LOG_DEADLINE", 2),
+                self.assertRaisesRegex(JobLogFetchError, "Fetch Windows Rust job log timed out"),
+            ):
+                gh_job_log(81)
+            self.assertTrue(started.exists(), "deadline fired before the worker received several bytes")
 
     def test_guard_rejects_one_extra_skip_and_accepts_zero(self):
         row = load_snapshot(ROOT / "metrics/baseline.json")[WINDOWS_SKIP_METRIC]

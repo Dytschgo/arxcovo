@@ -38,8 +38,11 @@ red time.
   Zero requires a readable ReFS job that starts both partitions and no
   positive ReFS counts left in the window.
   The collector requests a short-lived job log URL from GitHub and downloads
-  at most 4 MiB from storage without forwarding the GitHub token. Fetch
-  failures report the operation and HTTP status when available. The parser
+  at most 4 MiB from storage without forwarding the GitHub token. The two
+  requests and body read share a 30-second deadline. The collector rejects
+  incomplete bodies and responses without a content length or chunked
+  framing. Fetch failures report the operation and HTTP status when
+  available. The parser
   considers only production output after the runner self-test. It accepts the
   legacy scratch filesystem line and the restored runner's line with a volume
   GUID. It validates the

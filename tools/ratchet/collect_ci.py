@@ -2,13 +2,14 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 import json
 import math
 import os
 import re
 import subprocess
-from urllib.error import HTTPError
+import sys
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -20,7 +21,8 @@ SAMPLE_SIZE = 20
 WINDOWS_SKIP_METRIC = "windows_ci_tests_skipped"
 WINDOWS_SKIP_SAMPLE_SIZE = 5
 MAX_JOB_LOG_BYTES = 4 * 1024 * 1024
-JOB_LOG_TIMEOUT = 15
+JOB_LOG_SOCKET_TIMEOUT = 15
+JOB_LOG_DEADLINE = 30
 WINDOWS_SELF_TEST_END = {
     "Windows nextest partition and NTFS scratch helper regressions passed",
     "Windows nextest partition regressions passed",
@@ -57,6 +59,7 @@ class JobLogFetchError(ValueError):
     """A log fetch failure with no credentials, signed URL, or response body."""
 
     def __init__(self, operation, status=None):
+        self.operation = operation
         self.status = status
         super().__init__(operation if status is None else f"{operation} (HTTP {status})")
 
@@ -84,16 +87,24 @@ def job_log_token():
 
 def open_job_log_response(opener, request, operation):
     try:
-        return opener.open(request, timeout=JOB_LOG_TIMEOUT)
+        return opener.open(request, timeout=JOB_LOG_SOCKET_TIMEOUT)
     except HTTPError as error:
         return error
+    except URLError as error:
+        if isinstance(error.reason, TimeoutError):
+            raise JobLogFetchError(f"{operation} timed out") from None
+        raise JobLogFetchError(operation) from None
+    except TimeoutError:
+        raise JobLogFetchError(f"{operation} timed out") from None
     except (OSError, HTTPException, ValueError):
         raise JobLogFetchError(operation) from None
 
 
 def signed_job_log_url(location):
+    if not location:
+        raise JobLogFetchError("Windows Rust job log redirect missing Location header", 302)
     try:
-        url = urlsplit(location or "")
+        url = urlsplit(location)
         if (url.scheme == "https" and (url.hostname or "").endswith(".blob.core.windows.net")
                 and url.username is None and url.password is None
                 and url.port in (None, 443) and not url.fragment):
@@ -103,9 +114,32 @@ def signed_job_log_url(location):
     raise JobLogFetchError("Validate Windows Rust job log redirect", 302)
 
 
-def gh_job_log(job_id):
-    if type(job_id) is not int or job_id <= 0:
-        raise ValueError("Invalid Windows Rust job ID")
+def read_job_log_body(response):
+    length = response.headers.get("Content-Length")
+    if length is not None:
+        length = length.strip()
+        if not re.fullmatch(r"[0-9]{1,20}", length):
+            raise JobLogFetchError("Invalid Windows Rust job log Content-Length", response.status)
+        length = int(length)
+    elif not response.chunked:
+        # An EOF-delimited body cannot distinguish completion from truncation.
+        raise JobLogFetchError("Windows Rust job log response has no length or chunked framing", response.status)
+    try:
+        data = response.read(MAX_JOB_LOG_BYTES + 1)
+    except IncompleteRead:
+        raise JobLogFetchError("Incomplete Windows Rust job log body", response.status) from None
+    except TimeoutError:
+        raise JobLogFetchError("Read Windows Rust job log timed out", response.status) from None
+    except (OSError, HTTPException):
+        raise JobLogFetchError("Read Windows Rust job log", response.status) from None
+    if len(data) > MAX_JOB_LOG_BYTES:
+        raise JobLogFetchError("Windows Rust job log exceeds the read limit", response.status)
+    if length is not None and len(data) != length:
+        raise JobLogFetchError("Incomplete Windows Rust job log body", response.status)
+    return data
+
+
+def fetch_job_log(job_id):
     opener = build_opener(NoRedirect())
     request = Request(f"https://api.github.com/{API}/jobs/{job_id}/logs", headers={
         "Accept": "application/vnd.github+json",
@@ -122,13 +156,40 @@ def gh_job_log(job_id):
     with open_job_log_response(opener, Request(location), download) as response:
         if response.status != 200:
             raise JobLogFetchError(download, response.status)
+        return read_job_log_body(response)
+
+
+def write_job_log(job_id):
+    try:
+        data = fetch_job_log(job_id)
+    except JobLogFetchError as error:
+        print(json.dumps([error.operation, error.status]), file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(data)
+    return 0
+
+
+def gh_job_log(job_id):
+    if type(job_id) is not int or job_id <= 0:
+        raise ValueError("Invalid Windows Rust job ID")
+    # Socket timeouts measure inactivity. A worker process bounds the whole
+    # transaction even if headers or the body keep arriving in small pieces.
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", __file__, "--fetch-job-log", str(job_id)],
+            capture_output=True, timeout=JOB_LOG_DEADLINE, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise JobLogFetchError("Fetch Windows Rust job log timed out") from None
+    except OSError:
+        raise JobLogFetchError("Start Windows Rust job log fetch") from None
+    if result.returncode:
         try:
-            data = response.read(MAX_JOB_LOG_BYTES + 1)
-        except (OSError, HTTPException):
-            raise JobLogFetchError("Read Windows Rust job log", response.status) from None
-        if len(data) > MAX_JOB_LOG_BYTES:
-            raise JobLogFetchError("Windows Rust job log exceeds the read limit", response.status)
-    return data.decode("utf-8", errors="replace")
+            operation, status = json.loads(result.stderr)
+        except (TypeError, ValueError):
+            raise JobLogFetchError("Fetch Windows Rust job log") from None
+        raise JobLogFetchError(operation, status)
+    return result.stdout.decode("utf-8", errors="replace")
 
 
 def windows_skip_report(log):
@@ -500,3 +561,9 @@ def collect_ci(revision, as_of):
         for name in ("ci_windows_rust_job_p50_s", "ci_windows_rust_job_p90_s", "ci_windows_rust_job_cancels"):
             details[name] = {**cutoff, **windows_details}
     return values, details
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] != "--fetch-job-log":
+        sys.exit("Expected --fetch-job-log JOB_ID")
+    sys.exit(write_job_log(int(sys.argv[2])))
