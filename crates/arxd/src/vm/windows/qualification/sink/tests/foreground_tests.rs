@@ -1,4 +1,5 @@
 use super::*;
+use crate::vm::windows::qualification::docker_trial::{TrialFinish, journal::Settlement};
 use crate::vm::windows::qualification::foreground::ReadDossier;
 
 #[test]
@@ -287,12 +288,16 @@ fn docker_dossier_reads_only_its_own_class_and_exact_rows() {
         Ok(DockerPublishSample {
             dependencies: &dependencies,
             captured_uptime_ms: on_boot.mono_ms,
-            settled: true,
         })
     };
-    dir.publish_docker_with_clock(&good, ISSUE, &cancel, sample, || {
-        Ok((on_boot, TEST_BOOT.marker))
-    })
+    dir.publish_docker_with_clock(
+        &good,
+        ISSUE,
+        TrialFinish::new(NOW, Settlement::Released, None),
+        &cancel,
+        sample,
+        || Ok((on_boot, TEST_BOOT.marker)),
+    )
     .unwrap();
     let selection = DockerSelection {
         seal_sha256: digest(&good.seal),
@@ -444,7 +449,6 @@ fn docker_marker_requires_a_fresh_settled_readback_and_create_new_rename() {
     let now = TEST_BOOT.on_boot(NOW).unwrap();
     for case in [
         "cancelled",
-        "unsettled",
         "stale",
         "reboot",
         "clock",
@@ -474,6 +478,7 @@ fn docker_marker_requires_a_fresh_settled_readback_and_create_new_rename() {
         let result = dir.publish_docker_with_clock(
             &bundle,
             ISSUE,
+            TrialFinish::new(NOW, Settlement::Released, None),
             &cancel,
             || {
                 let step = samples.get() + 1;
@@ -498,7 +503,6 @@ fn docker_marker_requires_a_fresh_settled_readback_and_create_new_rename() {
                 Ok(DockerPublishSample {
                     dependencies: &dependencies,
                     captured_uptime_ms: now.mono_ms,
-                    settled: case != "unsettled" || step != 3,
                 })
             },
             || {
@@ -523,12 +527,51 @@ fn docker_marker_requires_a_fresh_settled_readback_and_create_new_rename() {
         );
         FAULT.with(|fault| fault.set(None));
         assert!(result.is_err(), "{case}");
+        assert_eq!(
+            matches!(
+                result,
+                Err(SealFailure::Withheld {
+                    rows: WrittenRows::All,
+                    ..
+                })
+            ),
+            matches!(case, "cancelled" | "clock" | "stale" | "reboot"),
+            "{case}"
+        );
         if case == "collision" {
             assert_eq!(read(&path, COMPLETE), b"already present");
         } else {
             assert!(!names(&path).contains(&COMPLETE.to_owned()), "{case}");
         }
         assert!(!names(&path).contains(&temporary_name(COMPLETE)), "{case}");
+    }
+}
+
+#[test]
+fn docker_marker_rejects_ineligible_decisions_before_sampling() {
+    use records::Diagnostic;
+
+    for (settlement, late) in [
+        (Settlement::Retained(None), None),
+        (Settlement::Released, Some(Diagnostic::Expired)),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let (path, dir) = claimed(work.path(), &[]);
+        let (_, bundle, _) = docker_fixture(&dir);
+        let decision = TrialFinish::new(NOW, settlement, late);
+        let result = dir.publish_docker_with_clock(
+            &bundle,
+            ISSUE,
+            decision,
+            &crate::service::Shutdown::default(),
+            || panic!("ineligible decision started remeasurement"),
+            || panic!("ineligible decision read the clock"),
+        );
+        assert!(matches!(
+            result,
+            Err(SealFailure::Output(SinkError::Invalid))
+        ));
+        assert_eq!(names(&path), [CLAIM]);
     }
 }
 
@@ -559,16 +602,17 @@ fn expired_ram_waiver_refuses_both_native_markers_at_rename() {
             dir.publish_docker_with_clock(
                 &bundle,
                 ISSUE,
+                TrialFinish::new(NOW, Settlement::Released, None),
                 &cancel,
                 || {
                     Ok(DockerPublishSample {
                         dependencies: &dependencies,
                         captured_uptime_ms: TEST_BOOT.on_boot(NOW).unwrap().mono_ms,
-                        settled: true,
                     })
                 },
                 || Ok((TEST_BOOT.on_boot(clock()).unwrap(), TEST_BOOT.marker)),
             )
+            .map_err(SinkError::from)
         } else {
             let (dependencies, _, bundle) = complete_test_fixture(&dir);
             dir.publish_complete(&bundle, ISSUE, &cancel, clock, || {
