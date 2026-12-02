@@ -16,6 +16,7 @@ on:
           - vm-policy
           - public-egress
           - vm-paths
+          - windows-security
 permissions:
   contents: read
 concurrency:

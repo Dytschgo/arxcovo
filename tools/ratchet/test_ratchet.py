@@ -856,6 +856,59 @@ class MutationTests(unittest.TestCase):
         self.assertEqual(pin_report(SCOPES["vm-policy"]), [])
         check_inactive(SCOPES["vm-policy"])
 
+    def test_windows_security_scope_excludes_only_its_unix_items(self):
+        spec = SCOPES["windows-security"]
+        path = "crates/arxd/src/security.rs"
+        check_inactive(spec)
+        self.assertEqual(inactive_lines(spec), [6, 11, 14])
+        self.assertTrue(all(line.endswith(" pinned") for line in pin_report(spec)))
+        self.assertEqual(len(matrix("windows-security")["shards"]["include"]), 6)
+        argv = mutants_argv("windows-security", "out", shard="2/6")
+        exclude = argv[argv.index("--exclude-re") + 1]
+        self.assertEqual(exclude, r"^crates/arxd/src/security\.rs:(6|11|14):")
+        self.assertEqual(argv[-3:], ["--cargo-arg=--locked", "--cargo-arg=--lib",
+                                     "--cargo-test-arg=security::tests::"])
+        self.assertEqual(list_argv("windows-security")[-4:], ["--file", path, "--exclude-re", exclude])
+        pattern = re.compile(exclude)
+        # Names as `cargo mutants --list` 27.1.0 prints them; the Unix and the
+        # Windows `private` differ only in their line.
+        for name in (f"{path}:6:5: replace private -> Result<()> with Ok(())",
+                     f"{path}:11:5: replace private_metadata -> Result<()> with Ok(())",
+                     f"{path}:14:24: replace & with | in private_metadata"):
+            with self.subTest(excluded=name):
+                self.assertTrue(pattern.search(name))
+        for name in (f"{path}:114:5: replace private -> Result<()> with Ok(())",
+                     f"{path}:164:35: replace == with != in private",
+                     f"{path}:61:1: replace a with b",
+                     "crates/arxd/src/security/tests.rs:6:5: replace a with b"):
+            with self.subTest(kept=name):
+                self.assertFalse(pattern.search(name))
+        reviewed = (ROOT / path).read_bytes()
+        rows = reviewed.split(b"\n")
+        self.assertTrue(rows[11].strip().startswith(b"// SAFETY:"))
+
+        def edited(line, old, new):
+            changed = list(rows)
+            self.assertIn(old, changed[line - 1])
+            changed[line - 1] = changed[line - 1].replace(old, new, 1)
+            return b"\n".join(changed)
+
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root, path)
+            target.parent.mkdir(parents=True)
+            target.write_bytes(reviewed)
+            check_inactive(spec, root)
+            for label, source in {
+                "gate": edited(9, b"cfg(unix)", b"cfg(windows)"),
+                "safety comment": edited(12, b"SAFETY:", b"SAFETY: }"),
+                "excluded line": edited(14, b"0o077", b"0o070"),
+                "active Windows code": edited(172, b"EqualSid", b"EqualSid "),
+                "line inserted above": b"\n".join([b"", *rows]),
+            }.items():
+                target.write_bytes(source)
+                with self.subTest(label), self.assertRaisesRegex(ValueError, "re-review exclusions"):
+                    check_inactive(spec, root)
+
     def test_reviewer_fixtures_and_any_byte_change_in_a_pinned_item_refuse(self):
         spec = SCOPES["public-egress"]
         (path,) = spec["files"]
@@ -998,12 +1051,24 @@ class MutationTests(unittest.TestCase):
             "closes before line": (valid[:3] + ["}", "fn active() {", "}"], [2, 6], [5]),
             "is not inside the gated item": (valid, [2, 6], [3]),
             "separates line 5 from its gate": (valid[:3] + ['    let s = "x";', "    s.len()", "}"], [2, 6], [5]),
-            "separates line 5 from its gate ": (valid[:3] + ["    // note", "    1", "}"], [2, 6], [5]),
+            # A comment that could carry syntax or a brace still separates.
+            "separates line 5 from its gate ": (valid[:3] + ["    // note {}", "    1", "}"], [2, 6], [5]),
+            "separates line 5 from its gate  ": (valid[:3] + ["    // isn't", "    1", "}"], [2, 6], [5]),
+            "separates line 5 from its gate   ": (valid[:3] + ["    /// doc", "    1", "}"], [2, 6], [5]),
+            "separates line 5 from its gate    ": (valid[:3] + ["    //! inner", "    1", "}"], [2, 6], [5]),
+            "separates line 5 from its gate     ": (valid[:3] + ["    // see /* x", "    1", "}"], [2, 6], [5]),
+            "separates line 5 from its gate      ": (valid[:3] + ["    let a = 1; // note", "    a", "}"],
+                                                     [2, 6], [5]),
+            "separates line 5 from its gate       ": (valid[:3] + ["    // a // b", "    1", "}"], [2, 6], [5]),
         }
         for message, (rows, lines, excludes) in cases.items():
             source, pinned = item(lines, excludes, rows)
             with self.subTest(message), self.assertRaisesRegex(ValueError, message.strip()):
                 check_item(source, pinned)
+        # An inert whole-line comment (e.g. a `// SAFETY:` note) neither hides
+        # syntax nor moves the brace count, so it may precede an excluded line.
+        source, inert = item([2, 6], [5], valid[:3] + ["    // SAFETY: no preconditions.", "    1", "}"])
+        check_item(source, inert)
         with self.assertRaisesRegex(ValueError, "outside the file"):
             item_digest(b"one\n", [1, 5])
 
