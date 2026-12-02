@@ -22,6 +22,7 @@ Subcommands (RUN is a run directory created by observer_gate.py `new`):
 """
 
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -30,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -179,18 +181,29 @@ def openssl():
 
 
 def create_key(path, *, parent=None):
-    pem = subprocess.run([openssl(), "genpkey", "-algorithm", "ED25519"],
-                         check=True, timeout=10, capture_output=True).stdout
-    need(pem.startswith(b"-----BEGIN PRIVATE KEY-----"), "throwaway key generation")
+    """Create a fresh throwaway key for the synthetic fixtures."""
+    # RFC 8032 §5.1.5 defines a 32-byte random seed. RFC 8410 §7 wraps it
+    # in an Ed25519 PKCS#8 key. Only fixture key creation needs this encoding.
+    der = bytes.fromhex("302e020100300506032b657004220420") + os.urandom(32)
+    pem = b"-----BEGIN PRIVATE KEY-----\n" + base64.encodebytes(der) + b"-----END PRIVATE KEY-----\n"
     write_private_key(path, pem, parent=parent)
     return pem
 
 
+def _public_key_command(phase, *args, input=None):
+    exe = openssl()
+    start = time.monotonic()
+    try:
+        return subprocess.run([exe, phase, *args], input=input, check=True, capture_output=True, timeout=10).stdout
+    except subprocess.TimeoutExpired:
+        elapsed_ms = round((time.monotonic() - start) * 1000)
+        raise Refused(f"openssl {phase}: TimeoutExpired after {elapsed_ms} ms") from None
+
+
 def raw_public_key(pem):
-    version = subprocess.run([openssl(), "version"], check=True, capture_output=True, timeout=10)
-    need(version.stdout.startswith(b"OpenSSL 3."), "OpenSSL 3 required")
-    der = subprocess.run([openssl(), "pkey", "-passin", "pass:", "-pubout", "-outform", "DER"],
-                         input=pem, check=True, capture_output=True, timeout=10).stdout
+    version = _public_key_command("version")
+    need(version.startswith(b"OpenSSL 3."), "OpenSSL 3 required")
+    der = _public_key_command("pkey", "-passin", "pass:", "-pubout", "-outform", "DER", input=pem)
     need(len(der) == 44 and der[:12] == SPKI_PREFIX,
          "public key is not an Ed25519 SPKI with zero unused bits and a 32-byte key")
     return der[12:]
@@ -211,7 +224,6 @@ def message(phase, request_bytes, body, domain=DOMAIN):
 
 
 def spki_pem(raw):
-    import base64
     b64 = base64.b64encode(SPKI_PREFIX + raw).decode()
     return f"-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----\n".encode()
 
