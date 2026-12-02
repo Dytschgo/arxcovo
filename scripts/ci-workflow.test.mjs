@@ -128,7 +128,7 @@ test('the CI retry watcher executes only default-branch code with job-scoped per
         'runs-on': 'ubuntu-latest',
         'timeout-minutes': 3,
         concurrency: { group: 'ci-capacity-retry-${{ github.event.workflow_run.id }}', 'cancel-in-progress': false },
-        permissions: { actions: 'write', contents: 'read' },
+        permissions: { actions: 'write', checks: 'read', contents: 'read' },
         steps: [
           { uses: checkout.slice('uses: '.length), with: { ref: '${{ github.sha }}', 'persist-credentials': false } },
           {
