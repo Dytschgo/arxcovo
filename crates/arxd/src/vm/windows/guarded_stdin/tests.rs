@@ -8,13 +8,16 @@ use crate::{
         },
         runtime::{FRESHNESS, NativeRefusal, StopDisposition, StopEvidence},
         windows::{
-            Dispatch, DispatchGate, Job, Worker, WorkerSet, attach_stdio_with_guarded,
-            tests::{fixture_stdio, queued},
+            Dispatch, DispatchGate, Job, PipeInput, ReleaseChild, Worker, WorkerSet,
+            attach_stdio_with_guarded, release_checked_child,
+            tests::{fixture_sleeper_launch, fixture_stdio, queued},
         },
     },
 };
 use std::{
-    io::{self, Write},
+    future::poll_fn,
+    io::{self, IoSlice, Write},
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -22,7 +25,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, time::Instant};
+use tokio::{
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex},
+    time::Instant,
+};
 
 const BOUND: Duration = Duration::from_secs(10);
 const QUERY_STATUS: &[u8] = b"{\"execute\":\"query-status\",\"id\":1}\r\n";
@@ -110,11 +116,20 @@ fn spawn_fake_worker<P: Write + Send + 'static>(
     written: Arc<Mutex<Vec<u8>>>,
     write_calls: Arc<AtomicUsize>,
 ) -> SpawnedFakeWorker {
+    spawn_fake_worker_with_clocks(pipe, clocks, cancel, written, write_calls)
+}
+
+fn spawn_fake_worker_with_clocks<P: Write + Send + 'static>(
+    pipe: P,
+    clocks: Arc<dyn ClockSource>,
+    cancel: Shutdown,
+    written: Arc<Mutex<Vec<u8>>>,
+    write_calls: Arc<AtomicUsize>,
+) -> SpawnedFakeWorker {
     let (writer, input, startup_gate) = startup_stdin_pair();
     let gate = Arc::new(DispatchGate::default());
     let hooks = Arc::new(GuardedWorkerHooks::default());
-    let clock_source: Arc<dyn ClockSource> = clocks;
-    let (stdin, queue) = GuardedStdinQueue::pair_with_hooks(clock_source, Arc::clone(&hooks));
+    let (stdin, queue) = GuardedStdinQueue::pair_with_hooks(clocks, Arc::clone(&hooks));
     let runtime = tokio::runtime::Handle::current();
     let worker_gate = Arc::clone(&gate);
     let handle = Worker::start("arx-test-guarded-stdin", move || {
@@ -819,4 +834,241 @@ fn startup_gate_freshness_refusal_stays_intact() {
     let gate = DispatchGate::default();
     *gate.test.clock.lock().unwrap() = Some(base + FRESHNESS);
     assert_eq!(gate.arm(base), Err(NativeRefusal::ReservesUnverified));
+}
+
+struct ParkOnPostWriteUptimeClocks {
+    tokio_now: Instant,
+    uptime_ms: u64,
+    calls: AtomicUsize,
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl ClockSource for ParkOnPostWriteUptimeClocks {
+    fn tokio_now(&self) -> Instant {
+        self.tokio_now
+    }
+
+    fn uptime_ms(&self) -> u64 {
+        let call = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+        // Call 1 is pre-write; call 2 is post-write AFTER `caller_closed()` ran.
+        if call == 2 {
+            if let Some(tx) = self.entered.lock().expect("entered").take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().expect("release").take() {
+                rx.recv_timeout(BOUND)
+                    .expect("release post-write uptime check");
+            }
+        }
+        self.uptime_ms
+    }
+}
+
+/// If the caller drops its acknowledgement channel while the worker is in the
+/// post-write recheck so `ack.send(Ok(()))` fails, the worker must latch poison,
+/// reject every queued/future frame with zero further OS writes, and exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_ack_during_post_write_check_poisons_channel_and_refuses_next_frame() {
+    let now = Instant::now();
+    let cutoff = TrialCutoff::capture(now + Duration::from_secs(5), 5_000);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let clocks = Arc::new(ParkOnPostWriteUptimeClocks {
+        tokio_now: now,
+        uptime_ms: 1_000,
+        calls: AtomicUsize::new(0),
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    let cancel = Shutdown::default();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let worker = spawn_fake_worker_with_clocks(
+        RecordingPipe {
+            written: Arc::clone(&written),
+            calls: Arc::clone(&calls),
+        },
+        Arc::clone(&clocks) as Arc<dyn ClockSource>,
+        cancel,
+        Arc::clone(&written),
+        Arc::clone(&calls),
+    );
+    worker.stdin.enter_guarded_mode().await.unwrap();
+
+    let reply1 = worker
+        .stdin
+        .enqueue_write_guarded(QUERY_STATUS.to_vec(), cutoff);
+    entered_rx
+        .recv_timeout(BOUND)
+        .expect("worker parked inside post-write uptime_ms");
+    // Caller disappears AFTER post-write `caller_closed()` returned false.
+    drop(reply1);
+    let reply2 = worker
+        .stdin
+        .enqueue_write_guarded(CONT_CMD.to_vec(), cutoff);
+    release_tx.send(()).unwrap();
+
+    assert_eq!(reply2.await.unwrap(), Err(GuardedWriteError::Poisoned));
+    assert!(worker.stdin.is_poisoned());
+    assert_eq!(
+        worker
+            .stdin
+            .write_guarded(POWERDOWN_CMD.to_vec(), cutoff)
+            .await,
+        Err(GuardedWriteError::Poisoned)
+    );
+    assert_eq!(worker.write_calls.load(Ordering::Acquire), 1);
+    assert_eq!(*worker.written.lock().unwrap(), QUERY_STATUS);
+    drop((worker.stdin, worker.writer));
+    finish_worker(worker.handle).await;
+}
+
+struct ExpireOnUptimeCall {
+    tokio_now: Instant,
+    open_uptime_ms: u64,
+    expired_uptime_ms: u64,
+    expire_on_call: usize,
+    calls: AtomicUsize,
+}
+
+impl ClockSource for ExpireOnUptimeCall {
+    fn tokio_now(&self) -> Instant {
+        self.tokio_now
+    }
+
+    fn uptime_ms(&self) -> u64 {
+        let call = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+        if call >= self.expire_on_call {
+            self.expired_uptime_ms
+        } else {
+            self.open_uptime_ms
+        }
+    }
+}
+
+/// Real live `fixture_sleeper` child held in a real Windows Job: a post-write
+/// cutoff poison on its guarded stdin pipe leads `release_checked_child` to
+/// terminate the live owning Job, verify exit + empty Job + joined workers,
+/// and return `DirtyRelease` (never `CleanRelease`), even if the caller passes
+/// `guest_shutdown = true, clean_process_exit = true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poisoned_guarded_worker_terminates_owning_live_job_through_checked_release() {
+    let Some((mut child, parent_io)) = fixture_sleeper_launch() else {
+        return;
+    };
+    let pid = child.verify_live().unwrap();
+    assert_eq!(child.job.active().unwrap(), 1);
+    child.resume().unwrap();
+
+    let now = Instant::now();
+    let cutoff = TrialCutoff::capture(now + Duration::from_secs(5), 5_000);
+    let clocks = Arc::new(ExpireOnUptimeCall {
+        tokio_now: now,
+        open_uptime_ms: 1_000,
+        expired_uptime_ms: 5_000,
+        expire_on_call: 2,
+        calls: AtomicUsize::new(0),
+    });
+    let gate = Arc::new(DispatchGate::default());
+    let (stdin, queue) = GuardedStdinQueue::pair(Arc::clone(&clocks) as Arc<dyn ClockSource>);
+    let poisoned = Arc::clone(&queue.poisoned);
+    let mut workers = WorkerSet::default();
+    let (mut read, write) =
+        attach_stdio_with_guarded(parent_io, Arc::clone(&gate), Some(queue), &mut workers).unwrap();
+
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 256];
+    tokio::time::timeout(BOUND, async {
+        while !seen.windows(13).any(|window| window == b"ARX_JOB_READY") {
+            let count = read.read(&mut chunk).await.expect("read sleeper stdout");
+            assert!(count > 0 && seen.len() < 4096, "sleeper readiness absent");
+            seen.extend_from_slice(&chunk[..count]);
+        }
+    })
+    .await
+    .expect("sleeper ready within bound");
+    assert!(
+        !child.exited().unwrap(),
+        "sleeper must be live before poison"
+    );
+    assert_eq!(child.verify_live().unwrap(), pid);
+    assert!(child.job.active().unwrap() >= 1);
+
+    stdin.enter_guarded_mode().await.unwrap();
+    assert_eq!(
+        stdin.write_guarded(CONT_CMD.to_vec(), cutoff).await,
+        Err(GuardedWriteError::Poisoned)
+    );
+    assert!(stdin.is_poisoned());
+    assert_eq!(clocks.calls.load(Ordering::Acquire), 2);
+    assert!(
+        !child.exited().unwrap(),
+        "sleeper must remain live until checked release terminates its Job"
+    );
+    assert_eq!(child.verify_live().unwrap(), pid);
+    assert!(child.job.active().unwrap() >= 1);
+
+    drop((stdin, read, write));
+    let mut workers_ended = None;
+    let (disposition, held) = release_checked_child(
+        ReleaseChild {
+            child: &mut child,
+            workers: &mut workers,
+            workers_ended: &mut workers_ended,
+            guarded_poisoned: Some(&poisoned),
+        },
+        true,
+        true,
+        Instant::now() + Duration::from_secs(3),
+        || Ok((Arc::new([]), Vec::new())),
+        || true,
+    )
+    .await;
+
+    assert_eq!(disposition, StopDisposition::DirtyRelease);
+    assert!(held.is_some());
+    assert!(
+        child.exited().unwrap(),
+        "checked release must terminate live sleeper"
+    );
+    assert_eq!(child.job.active().unwrap(), 0, "owning Job must be empty");
+    assert!(workers_ended.is_some());
+}
+
+/// `PipeInput::Direct` preserves `is_write_vectored` / `poll_write_vectored`
+/// passthrough identically to `DuplexStream`, and `PipeInput::Guarded` rejects
+/// vectored writes with `BrokenPipe` once guarded mode closes the startup gate.
+#[tokio::test]
+async fn pipe_input_direct_preserves_vectored_write_passthrough() {
+    let (client, mut server) = duplex(256);
+    let expected_vectored = client.is_write_vectored();
+    let mut direct = PipeInput::Direct(client);
+    assert_eq!(direct.is_write_vectored(), expected_vectored);
+
+    let slices = [IoSlice::new(b"hello "), IoSlice::new(b"vectored")];
+    let written = poll_fn(|cx| Pin::new(&mut direct).poll_write_vectored(cx, &slices))
+        .await
+        .expect("vectored write on PipeInput::Direct");
+    assert!(written > 0);
+    let mut got = vec![0u8; written];
+    server.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, &b"hello vectored"[..written]);
+
+    let (writer, mut startup_reader, gate) = startup_stdin_pair();
+    let mut guarded = PipeInput::Guarded(writer);
+    assert_eq!(guarded.is_write_vectored(), expected_vectored);
+    let written = poll_fn(|cx| Pin::new(&mut guarded).poll_write_vectored(cx, &slices))
+        .await
+        .expect("startup vectored write before guarded mode");
+    assert!(written > 0);
+    let mut startup_got = vec![0u8; written];
+    startup_reader.read_exact(&mut startup_got).await.unwrap();
+    assert_eq!(startup_got, &b"hello vectored"[..written]);
+
+    gate.close();
+    let err = poll_fn(|cx| Pin::new(&mut guarded).poll_write_vectored(cx, &slices))
+        .await
+        .expect_err("vectored write after guarded close must fail");
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
 }

@@ -220,20 +220,37 @@ pub(crate) fn write_guarded_pipe(
     }
     let mut attempted_os_write = false;
     loop {
-        if poisoned.load(Ordering::Acquire) {
-            return GuardedWriteOutcome::Poisoned;
-        }
-        if cancel.is_cancelled() || caller_closed() {
+        // 1. Slow / potentially blocking reads first: caller liveness and boot uptime.
+        if caller_closed() {
             return if attempted_os_write {
                 GuardedWriteOutcome::Poisoned
             } else {
                 GuardedWriteOutcome::CancelledBeforeWrite
             };
         }
-        // Final check immediately before the OS write: monotonic time is
-        // sampled last inside `is_open`, with zero allocation, locking, or
-        // logging between that sample and `pipe.write(bytes)`.
-        if !cutoff.is_open(clocks) {
+        if let Some(uptime_cutoff) = cutoff.uptime_ms()
+            && clocks.uptime_ms() >= uptime_cutoff
+        {
+            return if attempted_os_write {
+                GuardedWriteOutcome::Poisoned
+            } else {
+                GuardedWriteOutcome::ExpiredBeforeWrite
+            };
+        }
+        // 2. Lock-free atomic checks after every slow read: poison, cancel,
+        //    then monotonic cutoff LAST immediately before `pipe.write(bytes)`,
+        //    with zero allocation, locking, or logging in between.
+        if poisoned.load(Ordering::Acquire) {
+            return GuardedWriteOutcome::Poisoned;
+        }
+        if cancel.is_cancelled() {
+            return if attempted_os_write {
+                GuardedWriteOutcome::Poisoned
+            } else {
+                GuardedWriteOutcome::CancelledBeforeWrite
+            };
+        }
+        if clocks.tokio_now() >= cutoff.deadline() {
             return if attempted_os_write {
                 GuardedWriteOutcome::Poisoned
             } else {
@@ -247,10 +264,13 @@ pub(crate) fn write_guarded_pipe(
             Ok(_) | Err(_) => return GuardedWriteOutcome::Poisoned,
         }
     }
-    if poisoned.load(Ordering::Acquire)
+    if caller_closed()
+        || cutoff
+            .uptime_ms()
+            .is_some_and(|uptime_cutoff| clocks.uptime_ms() >= uptime_cutoff)
+        || poisoned.load(Ordering::Acquire)
         || cancel.is_cancelled()
-        || caller_closed()
-        || !cutoff.is_open(clocks)
+        || clocks.tokio_now() >= cutoff.deadline()
     {
         return GuardedWriteOutcome::Poisoned;
     }

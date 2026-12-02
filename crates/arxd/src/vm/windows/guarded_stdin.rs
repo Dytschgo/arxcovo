@@ -110,6 +110,27 @@ impl AsyncWrite for StartupStdinWriter {
         }
         Pin::new(&mut this.stream).poll_shutdown(cx)
     }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let closed = this
+            .gate
+            .closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Poll::Ready(Err(startup_closed_error()));
+        }
+        Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
+    }
 }
 
 /// Creates a synchronized startup writer, reader, and close gate for an
@@ -241,7 +262,11 @@ fn enter_guarded(
         let _ = ack.send(Err(GuardedWriteError::Poisoned));
         return WorkerMode::Done;
     }
-    let _ = ack.send(Ok(()));
+    if ack.send(Ok(())).is_err() {
+        // Caller dropped before observing guarded-entry confirmation: poison.
+        state.poisoned.store(true, Ordering::Release);
+        return WorkerMode::Done;
+    }
     WorkerMode::Guarded
 }
 
@@ -397,7 +422,11 @@ fn step_guarded<P: io::Write>(state: &mut GuardedState<'_, P>) -> WorkerMode {
                 reject_queued(state.rx, GuardedWriteError::Poisoned);
                 return WorkerMode::Done;
             }
-            let _ = ack.send(Ok(()));
+            if ack.send(Ok(())).is_err() {
+                state.poisoned.store(true, Ordering::Release);
+                reject_queued(state.rx, GuardedWriteError::Poisoned);
+                return WorkerMode::Done;
+            }
             WorkerMode::Guarded
         }
         GuardedStdinCmd::WriteGuarded { frame, cutoff, ack } => {
@@ -425,8 +454,14 @@ fn step_guarded<P: io::Write>(state: &mut GuardedState<'_, P>) -> WorkerMode {
                         let _ = ack.send(Err(GuardedWriteError::Poisoned));
                         reject_queued(state.rx, GuardedWriteError::Poisoned);
                         WorkerMode::Done
+                    } else if ack.send(Ok(())).is_err() {
+                        // Caller dropped before observing the acknowledgement:
+                        // delivery outcome is unknown to the caller, so poison
+                        // the channel and refuse every queued/future command.
+                        state.poisoned.store(true, Ordering::Release);
+                        reject_queued(state.rx, GuardedWriteError::Poisoned);
+                        WorkerMode::Done
                     } else {
-                        let _ = ack.send(Ok(()));
                         WorkerMode::Guarded
                     }
                 }
