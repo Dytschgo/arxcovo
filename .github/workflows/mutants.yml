@@ -17,6 +17,7 @@ on:
           - public-egress
           - vm-paths
           - windows-security
+          - cluster-join-receipt
 permissions:
   contents: read
 concurrency:

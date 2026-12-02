@@ -139,6 +139,12 @@ red time.
   types, plus the DPAPI user-scope blob form and the bounded current-user
   unprotect), judged by `cargo test -p arxd --lib security::tests::`. Its
   `vm_acl` functions are `unsafe fn`, which cargo-mutants does not mutate.
+  The `cluster-join-receipt` scope measures `crates/arxd/src/cluster/join_receipt.rs`
+  with `cargo test -p arxd --lib cluster::join_receipt::tests::`. It covers
+  bounded receipt decoding, founder and joiner origin rules, and binding to
+  trusted history and the root certificate. All production items in this file
+  are compiled on Windows, so the scope needs no platform exclusions.
+
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
   items compiled for another platform than the x86_64 Windows sweep
@@ -209,7 +215,8 @@ red time.
   reviewed baseline. The scheduled `Mutants` workflow (`.github/workflows/mutants.yml`, weekly and
   `workflow_dispatch` with an optional `scope` input, not required) runs the
   same command for every scope, in the shard count `SCOPES` gives it (six for
-  `vm-policy`, `vm-paths` and `windows-security`, twelve for `public-egress`), on
+  `vm-policy`, `vm-paths` and `windows-security`, ten for `cluster-join-receipt`,
+  twelve for `public-egress`), on
   `windows-latest`, and uploads
   one `mutation-summary-<scope>` per scope. `collect_mutants.py matrix`
   turns `SCOPES` into the workflow's shard and summary matrices.

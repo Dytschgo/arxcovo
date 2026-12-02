@@ -304,49 +304,36 @@ test('Rust retains every native, Python and package validation with exact comman
           python3 tools/ci/observe_dns.py`,
     `name: Check static acceptance observers with fake transports
         run: python -I -B -m unittest discover -s tools/acceptance -p 'test_static_witness.py'`,
-    `name: Locate OpenSSL for the Windows G3 observer tests
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $gitExecPath = git --exec-path
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $gitRoot = Split-Path (Split-Path (Split-Path $gitExecPath))
-          $openssl = (Get-Item -LiteralPath (Join-Path $gitRoot 'usr/bin/openssl.exe') -ErrorAction Stop).FullName
-          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ARX_OBSERVER_OPENSSL=$openssl"`,
     `name: Test the G3 observer receiver and mailbox relay
-        if: runner.os != 'macOS'
+        if: runner.os == 'Linux'
         shell: pwsh
         run: |
-          if ($IsLinux) { $env:ARX_OBSERVER_SOCKET_TEST = '1' }
+          $env:ARX_OBSERVER_SOCKET_TEST = '1'
           python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
-    `name: Test the M2 acceptance relay with synthetic clients
-        if: runner.os == 'Windows'
-        run: python -I -B -m unittest discover -s tools/acceptance/m2 -v`,
-    `name: Test G2 evidence collection with fixtures
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          ./tools/acceptance/g2/test-evidence.ps1 -ScratchRoot $env:RUNNER_TEMP
-          ./tools/acceptance/g2/test-owner-batch.ps1
-          python -I -B -m unittest discover -s tools/acceptance/g2 -p 'test_mcp_probe.py' -v`,
     `name: Test paused-trial ACL rollback on a scratch bundle
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./tools/acceptance/test-paused-trial-acl.ps1`,
-    `name: Test isolated G3 staging guards without provisioning
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/g3-stage/test-g3-stage.ps1 -ScratchRoot $env:RUNNER_TEMP`,
-    `name: Test click-only G3 launchers without elevation
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/g3-stage/test-g3-launch.ps1 -ScratchRoot $env:RUNNER_TEMP`,
     `name: Pin Windows cluster quarantine scope
         run: python -I -m unittest discover -s tools/ci -p 'test_windows_cluster_quarantine.py'`,
     `name: Pin hosted guest PowerShell quarantine scope
         run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'`,
     'run: cargo fmt --all --check',
+    `name: Check included peer transport test formatting
+        shell: pwsh
+        run: |
+          # Cargo fmt does not follow include! into these test fragments.
+          $fragments = @(Get-ChildItem -LiteralPath crates/arxd/src/cluster/consensus/peer_transport/tests -File -Filter '*.rs' | Select-Object -ExpandProperty FullName)
+          rustfmt --edition 2024 --check @fragments
+          exit $LASTEXITCODE`,
+    `name: Check included VM store test formatting
+        shell: pwsh
+        run: |
+          # Cargo fmt does not follow include! into these test fragments.
+          $fragments = @(Get-ChildItem -LiteralPath crates/arxd/src/store/vm/tests -File -Filter '*.rs' | Select-Object -ExpandProperty FullName)
+          rustfmt --edition 2024 --check @fragments
+          exit $LASTEXITCODE`,
     `name: Verify pinned SQLite binding build
         shell: pwsh
         run: |
@@ -591,9 +578,42 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   assert.equal(windowsSteps[6].with.name, 'flake-sweep-windows');
 });
 
-test('UI retains every Node, browser and Electron validation with exact commands, predicates, actions and phase order', () => {
+test('UI requires Windows acceptance fixtures and every Node, browser and Electron validation with exact commands, predicates, actions and phase order', () => {
   assert.deepEqual(steps('ui'), [
     checkout,
+    `name: Locate OpenSSL for the Windows G3 observer tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $gitExecPath = git --exec-path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $gitRoot = Split-Path (Split-Path (Split-Path $gitExecPath))
+          $openssl = (Get-Item -LiteralPath (Join-Path $gitRoot 'usr/bin/openssl.exe') -ErrorAction Stop).FullName
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ARX_OBSERVER_OPENSSL=$openssl"`,
+    `name: Test the G3 observer receiver and mailbox relay
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -I -B -m unittest discover -s tools/acceptance/g3_observer -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
+    `name: Test the M2 acceptance relay with synthetic clients
+        if: runner.os == 'Windows'
+        run: python -I -B -m unittest discover -s tools/acceptance/m2 -v`,
+    `name: Test G2 evidence collection with fixtures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./tools/acceptance/g2/test-evidence.ps1 -ScratchRoot $env:RUNNER_TEMP
+          ./tools/acceptance/g2/test-owner-batch.ps1
+          python -I -B -m unittest discover -s tools/acceptance/g2 -p 'test_mcp_probe.py' -v`,
+    `name: Test isolated G3 staging guards without provisioning
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/g3-stage/test-g3-stage.ps1 -ScratchRoot $env:RUNNER_TEMP`,
+    `name: Test click-only G3 launchers without elevation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/g3-stage/test-g3-launch.ps1 -ScratchRoot $env:RUNNER_TEMP`,
     `uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0

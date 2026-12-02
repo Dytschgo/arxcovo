@@ -20,10 +20,10 @@ function hasAcquisitionFailure(annotations) {
     failures[0].path === '.github' && failures[0].start_line === 1;
 }
 
-function hasDependencyFailure(annotations, message) {
+function hasDependencyFailure(annotations, messages) {
   const failures = failureAnnotations(annotations);
   return failures.every(failure => failure.path === '.github') &&
-    failures.some(failure => failure.title === gateTitle && failure.message === message) &&
+    failures.some(failure => failure.title === gateTitle && messages.includes(failure.message)) &&
     (failures.length === 1 || (failures.length === 2 &&
       failures.some(failure => failure.message === 'Process completed with exit code 1.')));
 }
@@ -62,12 +62,15 @@ function classifyCapacityJobs(result) {
     else return;
   }
 
-  // Each verify job reads the same aggregate results for the two worker matrices.
-  const rust = capacity.has('rust (macos-latest)') ? 'cancelled' : 'success';
-  const ui = capacity.has('ui (macos-latest)') ? 'cancelled' : 'success';
   if (!capacity.size) return;
+  // GitHub can report an unacquired worker as cancelled in the Jobs API and
+  // its matrix as abandoned in needs.<job>.result (CI run 46854247845).
+  const dependencyResults = worker => capacity.has(`${worker} (macos-latest)`)
+    ? ['cancelled', 'abandoned'] : ['success'];
+  const gateMessages = dependencyResults('rust').flatMap(rust =>
+    dependencyResults('ui').map(ui => `dependency results: rust=${rust} ui=${ui}`));
   const ids = [...capacity.keys()].sort().map(name => capacity.get(name));
-  return { ids, gates, gateMessage: `dependency results: rust=${rust} ui=${ui}` };
+  return { ids, gates, gateMessages };
 }
 
 function positiveInteger(value) {
@@ -135,9 +138,9 @@ export function retryCapacity({ repository, defaultBranch, workflowBlob, runId, 
   if (!capacity || (pull && !currentPull(pull))) return false;
 
   const annotations = id => api('check annotations', `check-runs/${id}/annotations?per_page=100`);
-  const { ids, gates, gateMessage } = capacity;
+  const { ids, gates, gateMessages } = capacity;
   if (!ids.every(id => hasAcquisitionFailure(annotations(id))) ||
-      !gates.every(id => hasDependencyFailure(annotations(id), gateMessage)) ||
+      !gates.every(id => hasDependencyFailure(annotations(id), gateMessages)) ||
       !isTrustedWorkflow(run.head_sha) ||
       (pull && !isTrustedWorkflow(pull.base?.sha))) return false;
 
