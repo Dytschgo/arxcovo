@@ -188,8 +188,7 @@ jobs:
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
           if ($IsWindows) {
             ./tools/ci/test-ntfs-test-temp.ps1
-            $fixtureTemp = Join-Path $env:LOCALAPPDATA "Temp\arx-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-            ./tools/ci/run-windows-nextest.ps1 -Fallback $fixtureTemp
+            ./tools/ci/run-windows-nextest.ps1
           } else {
             cargo nextest run --workspace --locked
           }

@@ -418,8 +418,7 @@ test('Rust retains every native, Python and package validation with exact comman
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
           if ($IsWindows) {
             ./tools/ci/test-ntfs-test-temp.ps1
-            $fixtureTemp = Join-Path $env:LOCALAPPDATA "Temp\\arx-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-            ./tools/ci/run-windows-nextest.ps1 -Fallback $fixtureTemp
+            ./tools/ci/run-windows-nextest.ps1
           } else {
             cargo nextest run --workspace --locked
           }
@@ -532,21 +531,21 @@ test('Rust retains every native, Python and package validation with exact comman
   assert.equal((workflow.match(/windows_diag_sample/g) ?? []).length, 2);
 });
 
-test('Windows nextest limits concurrency only when using the NTFS fallback', () => {
+test('Windows nextest runs scratch on both filesystems and reports the verified NTFS set on ReFS', () => {
   const runner = readFileSync(new URL('../tools/ci/run-windows-nextest.ps1', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
-  assert.deepEqual(runner.split('\n').filter(line => /cargo nextest run|--test-threads|NEXTEST_TEST_THREADS|\$ntfsRunArgs\s*=/.test(line)), [
-    'cargo nextest run @reuseArgs @scratchArgs',
-    '$ntfsRunArgs = @()',
-    "        $ntfsRunArgs = @('--test-threads', '2')",
-    '    cargo nextest run @reuseArgs @ntfsArgs @ntfsRunArgs',
-  ]);
-  assert.ok(runner.includes(`$ntfsRunArgs = @()
-try {
-    & (Join-Path $PSScriptRoot 'use-ntfs-test-temp.ps1') -Fallback $Fallback
-    if ($env:TMP -ne $savedTmp) {
-        # Hosted public Windows runners have four CPUs. Cap the relocated
-        # fixtures at two workers to leave headroom for C: I/O contention.
-        $ntfsRunArgs = @('--test-threads', '2')`));
+  const helper = readFileSync(new URL('../tools/ci/test-ntfs-scratch.ps1', import.meta.url), 'utf8');
+  assert.ok(runner.trimEnd().endsWith(`$runNtfs = & (Join-Path $PSScriptRoot 'test-ntfs-scratch.ps1') -TestIdentities $ntfs @PSBoundParameters
+cargo nextest run @reuseArgs @scratchArgs
+$scratchExit = $LASTEXITCODE
+if (-not $runNtfs) { exit $scratchExit }
+
+cargo nextest run @reuseArgs @ntfsArgs
+if ($scratchExit -ne 0) { exit $scratchExit }
+exit $LASTEXITCODE`));
+  assert.match(helper, /if \(\$format -eq 'NTFS'\) \{ return \$true \}\s+if \(\$format -ne 'ReFS'\) \{ throw /);
+  assert.ok(helper.includes('Intentionally skipping $($TestIdentities.Count) NTFS-dependent Windows tests on ReFS runner scratch. See https://github.com/Dytschgo/arxcovo/issues/533'));
+  assert.ok(helper.includes('Write-Host "::warning::$message"'));
+  assert.ok(helper.includes('Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY'));
 });
 
 test('the nightly Windows sweep uses NTFS only for its two PathPin journeys', () => {
@@ -555,17 +554,25 @@ test('the nightly Windows sweep uses NTFS only for its two PathPin journeys', ()
   assert.equal(windowsSteps[3].name, 'Build the arxd library test once');
   assert.deepEqual(windowsSteps[4], {
     name: 'Repeat the two NTFS-dependent Windows journey tests',
+    id: 'journeys',
     shell: 'pwsh',
     run: String.raw`python -I -B scripts/check-bound-sqlite.py --check-loader-env
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 # Both sweep selectors call FixtureQualification::open, which pins the NTFS root.
-$fixtureTemp = Join-Path $env:LOCALAPPDATA "Temp\arx-sweep-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-./tools/ci/use-ntfs-test-temp.ps1 -Fallback $fixtureTemp
+$journeys = @(
+  'arxd mcp::vm::selected_test::journey::closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger'
+  'arxd mcp::vm::selected_test::journey::closed_admission_withdraws_witness_and_settles_exact_owner_stop'
+)
+if (-not (./tools/ci/test-ntfs-scratch.ps1 -TestIdentities $journeys)) {
+  Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'skipped=true'
+  exit 0
+}
 python -B tools/ratchet/collect_flakes.py sweep-windows --binary "$env:ARX_JOURNEY_TEST" --output flake-sweep-windows.json
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 `,
   });
   assert.equal(windowsSteps.length, 6);
+  assert.equal(windowsSteps[5].if, "always() && steps.journeys.outputs.skipped != 'true'");
   assert.equal(windowsSteps[5].with.name, 'flake-sweep-windows');
 });
 

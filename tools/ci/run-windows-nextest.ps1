@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)] [string]$Fallback
+    [scriptblock]$ReadFileSystem
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,25 +23,6 @@ function Get-MatchingTests {
         }
     }
     return ,$tests
-}
-
-function Measure-FixtureIo {
-    param([string]$Root)
-
-    $directory = [IO.Directory]::CreateDirectory((Join-Path $Root "arx-io-$([guid]::NewGuid())"))
-    $bytes = [byte[]]::new(4096)
-    try {
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        for ($i = 0; $i -lt 128; $i++) {
-            $path = Join-Path $directory.FullName "$i.bin"
-            [IO.File]::WriteAllBytes($path, $bytes)
-            [void][IO.File]::ReadAllBytes($path)
-            [IO.File]::Delete($path)
-        }
-        return [math]::Round($timer.Elapsed.TotalMilliseconds, 1)
-    } finally {
-        [IO.Directory]::Delete($directory.FullName)
-    }
 }
 
 # PathPin::pin_observed calls verify_ntfs before walking a path. The filter
@@ -68,42 +49,11 @@ if ($scratch.Count -eq 0 -or $ntfs.Count -eq 0 -or $scratch.Overlaps($ntfs) -or 
 }
 Write-Host "Windows nextest coverage: $($scratch.Count) scratch + $($ntfs.Count) NTFS = $($all.Count) runnable tests, no overlaps"
 
+$runNtfs = & (Join-Path $PSScriptRoot 'test-ntfs-scratch.ps1') -TestIdentities $ntfs @PSBoundParameters
 cargo nextest run @reuseArgs @scratchArgs
 $scratchExit = $LASTEXITCODE
+if (-not $runNtfs) { exit $scratchExit }
 
-$savedTmp = $env:TMP
-$savedTemp = $env:TEMP
-$ntfsRunArgs = @()
-try {
-    & (Join-Path $PSScriptRoot 'use-ntfs-test-temp.ps1') -Fallback $Fallback
-    if ($env:TMP -ne $savedTmp) {
-        # Hosted public Windows runners have four CPUs. Cap the relocated
-        # fixtures at two workers to leave headroom for C: I/O contention.
-        $ntfsRunArgs = @('--test-threads', '2')
-        Write-Host 'Windows NTFS fallback concurrency: 2 nextest workers'
-
-        # Compare small fixture operations on both volumes of this runner.
-        # These buffered timings characterize this job, not raw disk throughput.
-        try {
-            $defender = (Get-MpComputerStatus -ErrorAction Stop).RealTimeProtectionEnabled
-            Write-Host "Windows Defender real-time protection: $defender"
-        } catch {
-            Write-Host 'Windows Defender real-time protection: unavailable'
-        }
-        try {
-            $scratchMs = Measure-FixtureIo $savedTmp
-            $ntfsMs = Measure-FixtureIo $env:TMP
-            Write-Host "Windows fixture I/O (128 create/read/delete cycles): runner scratch ${scratchMs}ms, NTFS fallback ${ntfsMs}ms"
-        } catch {
-            Write-Host 'Windows fixture I/O comparison: unavailable'
-        }
-    }
-    cargo nextest run @reuseArgs @ntfsArgs @ntfsRunArgs
-    $ntfsExit = $LASTEXITCODE
-} finally {
-    $env:TMP = $savedTmp
-    $env:TEMP = $savedTemp
-}
-
+cargo nextest run @reuseArgs @ntfsArgs
 if ($scratchExit -ne 0) { exit $scratchExit }
-exit $ntfsExit
+exit $LASTEXITCODE
