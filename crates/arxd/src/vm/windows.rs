@@ -2117,8 +2117,10 @@ impl Drop for WorkerSet {
         if self.release == WorkerRelease::Ordinary {
             self.stop();
         } else {
-            // Workers hold receivers only. Dropping our sender wakes pending
-            // reads without taking the watch value's write lock.
+            // Guarded Drop takes no application locks and joins no workers.
+            // Dropping the last stop sender synchronously wakes workers in
+            // Handle::block_on through Tokio's bounded internal waiter-list
+            // and parking critical sections, as with other channel drops.
             self.cancel_io();
         }
     }
