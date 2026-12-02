@@ -258,8 +258,9 @@ impl DriftArm {
 
 /// `bounded` polls the command future before its timer and checks the
 /// absolute cutoff only after success, so a ready reply at the deadline could
-/// still let the next command be written. Every fixture write checks the
-/// captured deadline first and is never sent at or after it.
+/// still let the client start the next write. The client skips that write
+/// if this check finds the deadline has arrived. Delivery of queued writes
+/// depends on the shared stdin-worker deadline check.
 fn before(deadline: Instant) -> Result<(), ChannelError> {
     if Instant::now() >= deadline {
         return Err(ChannelError::Timeout);

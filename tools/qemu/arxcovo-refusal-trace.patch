@@ -414,7 +414,7 @@ diff --git a/subprojects/slirp/src/arx-refusal-trace.c b/subprojects/slirp/src/a
 new file mode 100644
 --- /dev/null
 +++ b/subprojects/slirp/src/arx-refusal-trace.c
-@@ -0,0 +1,539 @@
+@@ -0,0 +1,545 @@
 +/* Fixture-only observation of guest-ingress refusals and the one-shot drift
 + * checkpoint (ADR 0087 amendment 2). Only the open-minimal fixture launch
 + * argument enables either; production plans never do. */
@@ -497,10 +497,15 @@ new file mode 100644
 +    }
 +}
 +
++static bool expired(const struct ArxTrace *trace)
++{
++    return g_get_monotonic_time() >= trace->expires;
++}
++
 +/* An armed group past its lifetime is discarded wherever it is observed. */
 +static void expire(struct ArxTrace *trace)
 +{
-+    if (trace->group == ARX_GROUP_ARMED && g_get_monotonic_time() >= trace->expires) {
++    if (trace->group == ARX_GROUP_ARMED && expired(trace)) {
 +        fail_group(trace);
 +    }
 +}
@@ -929,7 +934,8 @@ new file mode 100644
 +                                                          : ARX_REFUSE_UDP;
 +
 +        /* Flow closure is a precondition, not a policy evaluation. */
-+        if (target_socket(&slirp->tcb, hold) || target_socket(&slirp->udb, hold)) {
++        if (target_socket(&slirp->tcb, hold) || target_socket(&slirp->udb, hold) ||
++            expired(trace)) {
 +            ok = false;
 +            break;
 +        }
@@ -947,7 +953,7 @@ new file mode 100644
 +             !target_socket(&slirp->tcb, hold) && !target_socket(&slirp->udb, hold);
 +    }
 +    trace->releasing = false;
-+    if (!ok) {
++    if (!ok || expired(trace)) {
 +        fail_group(trace);
 +        return false;
 +    }
@@ -1159,7 +1165,31 @@ diff --git a/subprojects/slirp/src/udp.c b/subprojects/slirp/src/udp.c
 diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/arx-egress-test.c
 --- a/subprojects/slirp/test/arx-egress-test.c
 +++ b/subprojects/slirp/test/arx-egress-test.c
-@@ -288,6 +288,522 @@ static void packet(Slirp *slirp, int protocol, uint32_t destination, uint16_t po
+@@ -76,6 +76,23 @@ static NETIO_STATUS fake_luid(NET_IFINDEX index, PNET_LUID luid)
+ #undef ConvertInterfaceIndexToLuid
+ #undef g_get_monotonic_time
+ 
++/* Advance the trace clock to the one-millisecond arm deadline after the
++ * selected policy evaluation. This does not depend on clock read counts. */
++static Slirp *timed_release;
++static unsigned expire_after;
++
++static gint64 trace_time(void)
++{
++    if (timed_release && arx_trace_gate_evaluations(timed_release) >= expire_after) {
++        return now + 1000;
++    }
++    return now;
++}
++
++#define g_get_monotonic_time trace_time
++#include "../src/arx-refusal-trace.c"
++#undef g_get_monotonic_time
++
+ static struct {
+     unsigned opened, live, closed, connects, sends, sendtos, pauses;
+     uint32_t peer;
+@@ -288,6 +305,543 @@ static void packet(Slirp *slirp, int protocol, uint32_t destination, uint16_t po
      slirp_input(slirp, frame, 14 + 20 + len);
  }
  
@@ -1447,7 +1477,7 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
 +    slirp = drift_fixture(1);
 +    drift_retries(slirp, true);
 +    g_assert_cmpuint(arx_trace_held_bytes(slirp), >, 0);
-+    g_usleep(5000);
++    now += 5000;
 +    g_assert_false(slirp_arx_trace_snapshot(slirp, &records, &length, &schedule));
 +    g_assert_cmpuint(arx_trace_held_bytes(slirp), ==, 0);
 +    route_change(slirp);
@@ -1511,7 +1541,7 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
 +    /* An expired group fails the release. */
 +    slirp = drift_fixture(1);
 +    drift_retries(slirp, true);
-+    g_usleep(5000);
++    now += 5000;
 +    drift_retries(slirp, true); /* Late retries are dropped, never forwarded. */
 +    g_assert_cmpuint(host.connects, ==, 0);
 +    g_assert_cmpuint(host.sends, ==, 0);
@@ -1535,6 +1565,27 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
 +    g_assert_true(slirp_arx_trace_enable(slirp));
 +    g_atomic_int_set(&slirp->arx->faulted, true);
 +    g_assert_false(slirp_arx_drift_arm(slirp, drift_schedule, holds, 2, 1000));
++    cleanup(slirp);
++}
++
++static void test_drift_release_expiry(gconstpointer data)
++{
++    const uint8_t *records, *schedule;
++    size_t length;
++    Slirp *slirp = drift_fixture(1);
++
++    drift_retries(slirp, true);
++    route_change(slirp);
++    expire_after = GPOINTER_TO_UINT(data);
++    timed_release = slirp;
++    g_assert_false(slirp_arx_drift_release(slirp, true));
++    g_assert_cmpuint(arx_trace_gate_evaluations(slirp), ==, expire_after);
++    g_assert_cmpuint(arx_trace_held_bytes(slirp), ==, 0);
++    g_assert_false(slirp_arx_trace_snapshot(slirp, &records, &length, &schedule));
++    g_assert_false(slirp_arx_drift_release(slirp, true));
++    g_assert_cmpuint(arx_trace_gate_evaluations(slirp), ==, expire_after);
++    g_assert_cmpuint(host.opened, ==, 0);
++    timed_release = NULL;
 +    cleanup(slirp);
 +}
 +
@@ -1682,12 +1733,16 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
  static void test_pre_translation(void)
  {
      Slirp *slirp = fixture(true);
-@@ -887,6 +1403,9 @@ int main(int argc, char **argv)
+@@ -887,6 +1441,13 @@ int main(int argc, char **argv)
      g_test_add_func("/arx-egress/matcher", test_matcher);
      g_test_add_func("/arx-egress/policy-parser", test_parser);
      g_test_add_func("/arx-egress/pre-translation", test_pre_translation);
 +    g_test_add_func("/arx-egress/refusal-trace", test_refusal_trace);
 +    g_test_add_func("/arx-egress/drift-checkpoint", test_drift_checkpoint);
++    g_test_add_data_func("/arx-egress/drift-expiry-between-rows",
++                         GUINT_TO_POINTER(1), test_drift_release_expiry);
++    g_test_add_data_func("/arx-egress/drift-expiry-before-snapshot",
++                         GUINT_TO_POINTER(2), test_drift_release_expiry);
 +    g_test_add_func("/arx-egress/drift-trace-loss", test_drift_trace_loss);
      g_test_add_func("/arx-egress/post-translation", test_post_translation);
      g_test_add_func("/arx-egress/public-and-stock", test_public_and_stock);

@@ -296,9 +296,9 @@ argument enabled the trace on the open `arxnet0` backend.
   repeated or premature release, or expiry discards every held retry and
   invalidates the snapshot. A held retry is never forwarded, and the
   release never resumes the guest.
-- Expiry is checked wherever the group is observed: guest ingress, the
-  release and the trace query. An expired group frees its held frames and
-  the query reports it as unavailable, never as ready.
+- The backend checks expiry on guest ingress and trace queries, before
+  evaluating each held retry and before accepting the completed release.
+  Expiry discards the held frames and makes the snapshot unavailable.
 - Trace loss is an error for the checkpoint. A full trace or a record that
   cannot be decoded fails an armed group at once: every held frame is freed,
   no further retry is held or allocated (a matching one is dropped), the
@@ -307,8 +307,9 @@ argument enabled the trace on the open `arxnet0` backend.
 
 The backend fault stays latched after release, so guest traffic after a
 shutdown-only `cont` is refused at the gate and cannot change records the
-qualifier already holds. The native client checks its captured deadline
-before every QMP write and never sends a fixture command at or after it.
+qualifier already holds. Before each fixture command, the native client
+checks its deadline and skips the write if the deadline has arrived.
+Delivery of queued writes depends on the shared stdin-worker deadline check.
 The libslirp harness covers TCP and UDP holds, SYN retransmission while
 held, refusal after closure and pause with no host socket operation and one
 policy evaluation per retry, single-shot release, idle expiry, truncated
