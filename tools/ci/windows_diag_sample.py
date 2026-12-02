@@ -112,7 +112,11 @@ def cargo_argv(phase):
         raise Guard("internal")
     verb = ["list", "-T", "json"] if phase == "list" else ["run"]
     no_tests = [] if phase == "list" else ["--no-tests", "fail"]
-    return ["cargo", "nextest", *verb, "--workspace", "--locked", "--cargo-quiet",
+    target = os.path.join(ROOT, "target")
+    return ["cargo", "nextest", *verb,
+            "--binaries-metadata", os.path.join(target, "nextest", "binaries-metadata.json"),
+            "--cargo-metadata", os.path.join(target, "nextest", "cargo-metadata.json"),
+            "--workspace-remap", ROOT, "--target-dir-remap", target,
             "--user-config-file", "none", "--config-file", "/".join(CONFIG_REL),
             "-P", PROFILE, "--run-ignored", "only", *no_tests, "-E", FILTER]
 

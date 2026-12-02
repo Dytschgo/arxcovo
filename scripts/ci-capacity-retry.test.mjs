@@ -140,11 +140,15 @@ test('a single macOS capacity cancellation is sufficient', () => {
 });
 
 test('the sharded workflow can retry capacity failures only when Windows coverage was skipped by the dependency gate', () => {
-  for (const conclusion of ['skipped', 'failure']) {
+  for (const [archived, conclusion] of [[false, 'skipped'], [false, 'failure'], [true, 'skipped'], [true, 'failure']]) {
     const s = setup();
     const first = s.jobs.find(job => job.name === 'rust (windows-latest)');
     first.name = 'rust (windows-latest, shard 1/2)';
     s.jobs.push({ ...first, name: 'rust (windows-latest, shard 2/2)', id: 10 });
+    if (archived) {
+      s.jobs.push({ ...first, name: 'rust (windows-latest, build)', id: 11 },
+        { ...first, name: 'rust (windows-latest, checks)', id: 12 });
+    }
     const steps = ['Check out Windows nextest verifier', 'Select Windows nextest artifacts',
       'Download Windows nextest evidence', 'Verify Windows nextest execution coverage'];
     for (const gate of s.jobs.filter(job => job.name.startsWith('verify ('))) {
@@ -154,6 +158,13 @@ test('the sharded workflow can retry capacity failures only when Windows coverag
         name, number: index + 3, status: 'completed',
         conclusion: gate.name === 'verify (macos-latest)' && index === 3 ? conclusion : 'skipped',
       })));
+    }
+    if (archived) {
+      for (const annotations of s.annotations.values()) {
+        for (const annotation of annotations) {
+          if (annotation.title === 'verify-needs') annotation.message += ' windows_build=success windows_test=success';
+        }
+      }
     }
     assert.equal(s.retry(), conclusion === 'skipped');
   }

@@ -14,6 +14,7 @@ verify = verifier["verify"]
 verify_archives = verifier["verify_archives"]
 RUN_ID = "46863904730"
 SHA = "a" * 40
+BUILD_DIGEST = "b" * 64
 INVENTORY = [
     ("arxd", "portable_1", "1", "scratch"),
     ("arxd", "portable_2", "2", "scratch"),
@@ -44,7 +45,7 @@ def artifact(root, shard, inventory):
         suite = ET.SubElement(report, "testsuite", name="arxd", tests="1")
         ET.SubElement(suite, "testcase", classname="arxd", name=name)
         ET.ElementTree(report).write(directory / f"{volume}.xml", encoding="utf-8", xml_declaration=True)
-    seal(directory, run_id=RUN_ID, sha=SHA, attempt="1", shard=shard)
+    seal(directory, run_id=RUN_ID, sha=SHA, attempt="1", shard=shard, build_digest=BUILD_DIGEST)
     return directory
 
 
@@ -74,6 +75,11 @@ class WindowsNextestEvidenceTests(unittest.TestCase):
     def test_foreign_sha_fails_closed(self):
         seal(self.second, sha="b" * 40)
         with self.assertRaisesRegex(ValueError, "different run or SHA"):
+            self.verify()
+
+    def test_foreign_build_fails_closed(self):
+        seal(self.second, build_digest="c" * 64)
+        with self.assertRaisesRegex(ValueError, "different build"):
             self.verify()
 
     def test_duplicated_shard_fails_closed(self):

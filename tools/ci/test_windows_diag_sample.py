@@ -1250,7 +1250,10 @@ class SourceTests(unittest.TestCase):
             self.assertNotIn(token, self.SRC)
 
     def test_fixed_argv_matches_brief(self):
-        head = ["--workspace", "--locked", "--cargo-quiet", "--user-config-file", "none",
+        target = REPO / "target"
+        head = ["--binaries-metadata", str(target / "nextest/binaries-metadata.json"),
+                "--cargo-metadata", str(target / "nextest/cargo-metadata.json"),
+                "--workspace-remap", str(REPO), "--target-dir-remap", str(target), "--user-config-file", "none",
                 "--config-file", "tools/ci/windows-diag-sample.nextest.toml", "-P", "diag-sample",
                 "--run-ignored", "only"]
         expr = ["-E", "package(arxd) & kind(lib) & test(/^cluster::consensus::three_node::/) & not test(=cluster::consensus::three_node::r1_apply_wait_deadline) & not test(=cluster::consensus::three_node::r2_isolated_read_refusal) & not test(=cluster::consensus::three_node::r3_store_wait_deadline_and_heartbeat) & not test(=cluster::consensus::three_node::r4_read_admission_and_caller_abort) & not test(=cluster::consensus::three_node::r5_shutdown_read_owners)"]
