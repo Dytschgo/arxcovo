@@ -36,11 +36,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import open_minimal
 import static_network_witness as network
+from fixture_signing import fixture_signing_key, publish_fixture_public_key
 from observer_files import Refused, monotonic_ms, need, private_directory, publish_noreplace, read_bounded, read_private_key
 from observer_receive import Row, compact, local_targets, report
 from observer_sign import (
-    MAX_KEY_BYTES, SigningKey, capture_domain, create_key, expected_arrivals, load_request, load_started,
-    parse_signer, publish_public_key, strict_json, write_armed_with_key, write_capture_with_key,
+    MAX_KEY_BYTES, capture_domain, create_key, expected_arrivals, load_request, load_started,
+    parse_signer, strict_json, write_armed_with_key, write_capture_with_key,
 )
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "open-minimal"
@@ -73,7 +74,7 @@ def init(run):
         except FileExistsError as error:
             raise Refused("rehearsal directory must not exist yet; init creates it") from error
         pem = create_key(run / KEY, parent=parent)
-        _, public = publish_public_key(pem, run / PUBLIC)
+        _, public = publish_fixture_public_key(pem, run / PUBLIC)
         publish_noreplace(run / "profile.json", compact(PROFILE))
         (run / "out").mkdir(mode=0o700)
         publish_noreplace(run / ENROLLED, compact(dict(
@@ -94,7 +95,7 @@ def require_enrolled(run):
         need(marker == dict(marker=MARKER, key_sha256=open_minimal.sha256_hex(pem),
                             public_sha256=open_minimal.sha256_hex(public)),
              "rehearsal key or enrollment differs from init")
-        return SigningKey(pem, parse_signer(public))
+        return fixture_signing_key(pem, parse_signer(public))
 
 
 def require_absent(run, names):
