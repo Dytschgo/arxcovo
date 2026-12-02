@@ -720,9 +720,14 @@ def main(argv=None):
     windows = commands.add_parser("sweep-windows", help="repeat the Windows journey tests")
     windows.add_argument("--binary", type=Path, required=True)
     windows.add_argument("--output", type=Path, required=True)
+    commands.add_parser("list-windows-journeys", help="print the Windows sweep test identities")
     show = commands.add_parser("metric", help="print the flake_count scoreboard row")
     show.add_argument("artifact", type=Path)
     args = parser.parse_args(argv)
+    if args.action == "list-windows-journeys":
+        for _, selector, _ in WINDOWS_PROBES:
+            print(f"arxd {selector}")
+        return 0
     if args.action == "record":
         row = iteration_record(args.name, args.iteration, args.exit_code, read_bounded(args.output_file))
         print(json.dumps(row, sort_keys=True), flush=True)

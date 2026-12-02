@@ -713,37 +713,41 @@ class RunnerTests(unittest.TestCase):
                     with self.assertRaisesRegex(fixture.Refusal, "^runner-systemd$"):
                         run.checked_runner_platform(env, host, head, end, vetted)
 
-    def test_20261122_accepts_pinned_aws_and_azure_variants_and_refuses_unknown_kernel(self):
+    def test_dual_variant_images_accept_only_the_pinned_aws_and_azure_kernels(self):
         host = fixture.load_pins()["host"]
         vetted = {**fixture.TOOLS, "ip": "/usr/bin/ip"}
-        profile = next(item for item in host["profiles"]
-                       if (item["image_os"], item["image_version"]) == ("ubuntu24", "20261122.23.1"))
-        env = self.hosted_env(profile)
-        head = env["GITHUB_SHA"]
+        profiles = {(item["image_os"], item["image_version"]): item for item in host["profiles"]}
         end = 1
+        accepted = ("7.0.0-1018-aws", "7.0.0-1020-azure")
+        refused = ("7.0.0-1021-azure", "7.0.0-1014-aws", "7.0.0-1020", "7.0.0-1020-azure-extra")
 
-        for kernel in ("7.0.0-1018-aws", "7.0.0-1020-azure"):
-            with self.subTest(accepted_kernel=kernel), patch.object(
-                run, "os_version", return_value="24.04"
-            ), patch.object(
-                run.os, "uname", return_value=SimpleNamespace(release=kernel, machine="x86_64"), create=True
-            ), patch.object(run, "host_command", return_value="255.4-1ubuntu8.19\n") as package:
-                receipt = run.checked_runner_platform(env, host, head, end, vetted)
-                package.assert_called_once_with("dpkg", end, "-W", "-f=${Version}", "systemd", tools=vetted)
-                self.assertEqual(receipt["image_os"], "ubuntu24")
-                self.assertEqual(receipt["image_version"], "20261122.23.1")
-                self.assertEqual(receipt["kernel"], kernel)
-                self.assertEqual(receipt["systemd"], "255.4-1ubuntu8.19")
+        for version in ("20261122.23.1", "20261129.29.1"):
+            with self.subTest(image=version):
+                self.assertIn(("ubuntu24", version), profiles)
+                env = self.hosted_env(profiles[("ubuntu24", version)])
+                head = env["GITHUB_SHA"]
 
-        for unknown_kernel in ("7.0.0-1021-azure", "7.0.0-1014-aws", "7.0.0-1020", "7.0.0-1020-azure-extra"):
-            with self.subTest(unknown_kernel=unknown_kernel), patch.object(
-                run, "os_version", return_value="24.04"
-            ), patch.object(
-                run.os, "uname", return_value=SimpleNamespace(release=unknown_kernel, machine="x86_64"), create=True
-            ), patch.object(run, "host_command", return_value="255.4-1ubuntu8.19") as package:
-                with self.assertRaisesRegex(fixture.Refusal, "^runner-kernel-os$"):
-                    run.checked_runner_platform(env, host, head, end, vetted)
-                package.assert_not_called()
+                with patch.object(run, "os_version", return_value="24.04"), patch.object(
+                    run.os, "uname", create=True
+                ) as uname:
+                    for kernel in accepted:
+                        with self.subTest(accepted_kernel=kernel), patch.object(
+                            run, "host_command", return_value="255.4-1ubuntu8.19\n"
+                        ) as package:
+                            uname.return_value = SimpleNamespace(release=kernel, machine="x86_64")
+                            receipt = run.checked_runner_platform(env, host, head, end, vetted)
+                            package.assert_called_once_with("dpkg", end, "-W", "-f=${Version}", "systemd", tools=vetted)
+                            self.assertEqual(receipt["image_os"], "ubuntu24")
+                            self.assertEqual(receipt["image_version"], version)
+                            self.assertEqual(receipt["kernel"], kernel)
+                            self.assertEqual(receipt["systemd"], "255.4-1ubuntu8.19")
+
+                    for kernel in refused:
+                        with self.subTest(refused_kernel=kernel), patch.object(run, "host_command") as package:
+                            uname.return_value = SimpleNamespace(release=kernel, machine="x86_64")
+                            with self.assertRaisesRegex(fixture.Refusal, "^runner-kernel-os$"):
+                                run.checked_runner_platform(env, host, head, end, vetted)
+                            package.assert_not_called()
 
     def test_variant_systemd_check_binds_to_the_matched_variant_only(self):
         host = {
