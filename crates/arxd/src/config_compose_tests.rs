@@ -461,6 +461,43 @@ fn static_compose_custody_verifies_four_disjoint_pins_before_opening_state() {
 }
 
 #[test]
+fn static_compose_profile_rejects_enrollment_inside_its_dossier() {
+    let roots = Roots::new();
+    let mut raw = static_profile(&roots);
+    raw.as_object_mut().unwrap().remove("backup");
+    let enrollment = roots
+        .state
+        .parent()
+        .unwrap()
+        .join("dossier")
+        .join("enrollment.json");
+    raw["test_vms"]["static_compose"]["selection"]["enrollment"] = json!(enrollment);
+
+    let error = roots.load(&raw).err().expect("profile overlap must refuse");
+    assert_eq!(error.to_string(), "static Compose path overlap");
+    assert!(!roots.state.join("activity.sqlite3").exists());
+}
+
+#[test]
+fn static_compose_custody_rechecks_backup_and_enrollment_acls() {
+    let roots = Roots::new();
+    let raw = static_profile(&roots);
+    let held = acquire_fixture(&roots, &raw).unwrap();
+    held.verify().unwrap();
+
+    let parent = roots.state.parent().unwrap();
+    for name in ["backup", "docker.json"] {
+        let path = parent.join(name);
+        icacls(&path, &["/grant", "*S-1-1-0:R"]);
+        let error = held.verify().expect_err(name);
+        assert!(error.is::<StaticComposeCustodyRefusal>(), "{name}: {error}");
+
+        icacls(&path, &["/remove:g", "*S-1-1-0"]);
+        held.verify().unwrap();
+    }
+}
+
+#[test]
 fn static_compose_custody_refusals_name_failed_root_checks() {
     use StaticComposeAcquireRefusal as Refusal;
 
@@ -636,8 +673,12 @@ fn static_compose_custody_refusals_name_failed_enrollment_and_seal_checks() {
     let nested_enrollment = nested.join("enrollment.json");
     fs::write(&nested_enrollment, br#"{"class":"docker"}"#).unwrap();
     let mut wrong = raw.clone();
-    wrong["test_vms"]["static_compose"]["selection"]["enrollment"] = json!(nested_enrollment);
-    expect(&wrong, Refusal::EnrollmentOverlap(StaticRoot::Secret));
+    // Naming the secret root itself overlaps by spelling even though its
+    // parent is outside the secret root.
+    for path in [&nested_enrollment, &roots.secrets] {
+        wrong["test_vms"]["static_compose"]["selection"]["enrollment"] = json!(path);
+        expect(&wrong, Refusal::EnrollmentOverlap(StaticRoot::Secret));
+    }
 
     let enrollment = parent.join("docker.json");
     icacls(&enrollment, &["/grant", "*S-1-1-0:R"]);
