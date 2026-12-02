@@ -468,6 +468,7 @@ impl GuardedStdin {
 
     /// Clones the shared poison latch so a handoff guard can latch poison even
     /// after transferring `GuardedStdin` ownership into guarded entry.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn poison_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.poisoned)
     }

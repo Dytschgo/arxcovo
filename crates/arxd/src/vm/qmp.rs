@@ -465,7 +465,7 @@ pub struct Qmp<R, W> {
     guarded: Option<guarded_stdin::GuardedStdin>,
 }
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+#[cfg(all(windows, target_arch = "x86_64"))]
 impl<R, W> Qmp<R, W> {
     /// Drops the underlying QMP stream so no further commands can be sent.
     pub(in crate::vm) fn close_stream(&mut self) {

@@ -523,6 +523,60 @@ fn spawn_cont_peer(
     })
 }
 
+async fn assert_pre_poll_cont_cancel(
+    gate: &Arc<DispatchGate>,
+    mut handoff: GuardedContHandoff<crate::vm::windows::PipeOutput, crate::vm::windows::PipeInput>,
+    cancel: &Shutdown,
+    cutoff: TrialCutoff,
+    shared_poisoned: &Arc<std::sync::atomic::AtomicBool>,
+) {
+    cancel.cancel();
+    let result = monitor_running(
+        async {
+            dispatch_cont_and_enter_guarded(
+                gate,
+                &mut handoff,
+                cancel,
+                &mut || Ok(std::time::Instant::now()),
+                cutoff,
+            )
+            .await
+            .map_err(|_| NativeRefusal::QmpUnverified)
+        },
+        || Ok(()),
+        cancel,
+        cutoff.deadline(),
+        |_| NativeRefusal::QmpUnverified,
+    )
+    .await;
+    assert_eq!(result, Err(NativeRefusal::QmpUnverified));
+    drop(handoff);
+    assert!(shared_poisoned.load(Ordering::Acquire));
+}
+
+fn park_cont_settlement(
+    gate: &DispatchGate,
+    cont_replied_rx: mpsc::Receiver<()>,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (at_settle_tx, at_settle_rx) = mpsc::channel();
+    let (unpark_tx, unpark_rx) = mpsc::channel::<()>();
+    let unpark_rx = Mutex::new(unpark_rx);
+    let cont_replied_rx = Mutex::new(cont_replied_rx);
+    let after_write_count = AtomicUsize::new(0);
+    *gate.test.checkpoint.lock().unwrap() = Some(Box::new(move |before_write| {
+        if !before_write && after_write_count.fetch_add(1, Ordering::AcqRel) == 1 {
+            cont_replied_rx
+                .lock()
+                .expect("replied lock")
+                .recv_timeout(BOUND)
+                .expect("peer replied to cont");
+            let _ = at_settle_tx.send(());
+            let _ = unpark_rx.lock().expect("unpark lock").recv_timeout(BOUND);
+        }
+    }));
+    (at_settle_rx, unpark_tx)
+}
+
 async fn assert_cont_settlement_failure(mode: ContSettleFailure) {
     let now = Instant::now();
     let cutoff = match mode {
@@ -549,28 +603,7 @@ async fn assert_cont_settlement_failure(mode: ContSettleFailure) {
     let mut handoff = GuardedContHandoff::new(qmp, stdin);
 
     if pre_poll {
-        cancel.cancel();
-        let result = monitor_running(
-            async {
-                dispatch_cont_and_enter_guarded(
-                    &gate,
-                    &mut handoff,
-                    &cancel,
-                    &mut || Ok(std::time::Instant::now()),
-                    cutoff,
-                )
-                .await
-                .map_err(|_| NativeRefusal::QmpUnverified)
-            },
-            || Ok(()),
-            &cancel,
-            cutoff.deadline(),
-            |_| NativeRefusal::QmpUnverified,
-        )
-        .await;
-        assert_eq!(result, Err(NativeRefusal::QmpUnverified));
-        drop(handoff);
-        assert!(shared_poisoned.load(Ordering::Acquire));
+        assert_pre_poll_cont_cancel(&gate, handoff, &cancel, cutoff, &shared_poisoned).await;
         workers.stop();
         workers.join_all(Instant::now() + BOUND).await.unwrap();
         tokio::task::spawn_blocking(move || peer.join().expect("peer thread"))
@@ -581,22 +614,7 @@ async fn assert_cont_settlement_failure(mode: ContSettleFailure) {
 
     // Park the stdin worker right AFTER writing `cont` and BEFORE calling
     // `gate.end_write`, holding `gate.settle` open after the `cont` reply.
-    let (at_settle_tx, at_settle_rx) = mpsc::channel();
-    let (unpark_tx, unpark_rx) = mpsc::channel::<()>();
-    let unpark_rx = Mutex::new(unpark_rx);
-    let cont_replied_rx = Mutex::new(cont_replied_rx);
-    let after_write_count = AtomicUsize::new(0);
-    *gate.test.checkpoint.lock().unwrap() = Some(Box::new(move |before_write| {
-        if !before_write && after_write_count.fetch_add(1, Ordering::AcqRel) == 1 {
-            cont_replied_rx
-                .lock()
-                .expect("replied lock")
-                .recv_timeout(BOUND)
-                .expect("peer replied to cont");
-            let _ = at_settle_tx.send(());
-            let _ = unpark_rx.lock().expect("unpark lock").recv_timeout(BOUND);
-        }
-    }));
+    let (at_settle_rx, unpark_tx) = park_cont_settlement(&gate, cont_replied_rx);
 
     let fail_observe = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fail_observe_cb = Arc::clone(&fail_observe);
