@@ -285,10 +285,11 @@ use. V1 `public_only` keeps the E1a pin.
 Commission under the strict C-A retirement rules. Collect about a week of
 read-only events for the separate owner decision on C-B. The deferred
 option would preserve only the selection across eligible directly attached
-tailnet `/32` adds and deletes on the pinned VPN adapter. The backend still pauses a running VM. Once the network
-settles, the owner uses `vm_stop` if the old run remains active, waits for
-checked stop or custody recovery to report `Stopped`, and uses `vm_start`
-on the same Windows boot with a fresh request ID. That start rechecks
+tailnet `/32` adds and deletes on the pinned VPN adapter. The backend still pauses a running VM. If the owner later approves C-B and
+the selection remains valid, wait for the network to settle. Use `vm_stop` if
+the old run remains active, wait for checked stop or custody recovery to
+report `Stopped`, then use `vm_start` on the same Windows boot with a fresh
+request ID. That start rechecks
 admission and the routes and can reuse the still-valid qualification. The
 original topology pin stays with the seal. Reconnects, readdressing,
 drift-link flaps and reboots still require qualification. Keep WAN and
