@@ -2,11 +2,15 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from http.client import HTTPException
 import json
 import math
+import os
 import re
 import subprocess
-from threading import Timer
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 API = "repos/Dytschgo/arxcovo/actions"
@@ -16,6 +20,7 @@ SAMPLE_SIZE = 20
 WINDOWS_SKIP_METRIC = "windows_ci_tests_skipped"
 WINDOWS_SKIP_SAMPLE_SIZE = 5
 MAX_JOB_LOG_BYTES = 4 * 1024 * 1024
+JOB_LOG_TIMEOUT = 15
 WINDOWS_SELF_TEST_END = {
     "Windows nextest partition and NTFS scratch helper regressions passed",
     "Windows nextest partition regressions passed",
@@ -48,23 +53,81 @@ def gh_json(endpoint, projection):
     return json.loads(result.stdout)
 
 
+class JobLogFetchError(ValueError):
+    """A log fetch failure with no credentials, signed URL, or response body."""
+
+    def __init__(self, operation, status=None):
+        self.status = status
+        super().__init__(operation if status is None else f"{operation} (HTTP {status})")
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def job_log_token():
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        return token
+    try:
+        token = subprocess.check_output(
+            ["gh", "auth", "token", "--hostname", "github.com"],
+            stderr=subprocess.DEVNULL, timeout=10,
+        ).decode("ascii").strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise JobLogFetchError("Resolve Windows Rust job log credentials") from None
+    if not token:
+        raise JobLogFetchError("Resolve Windows Rust job log credentials")
+    return token
+
+
+def open_job_log_response(opener, request, operation):
+    try:
+        return opener.open(request, timeout=JOB_LOG_TIMEOUT)
+    except HTTPError as error:
+        return error
+    except (OSError, HTTPException, ValueError):
+        raise JobLogFetchError(operation) from None
+
+
+def signed_job_log_url(location):
+    try:
+        url = urlsplit(location or "")
+        if (url.scheme == "https" and (url.hostname or "").endswith(".blob.core.windows.net")
+                and url.username is None and url.password is None
+                and url.port in (None, 443) and not url.fragment):
+            return location
+    except ValueError:
+        pass
+    raise JobLogFetchError("Validate Windows Rust job log redirect", 302)
+
+
 def gh_job_log(job_id):
     if type(job_id) is not int or job_id <= 0:
         raise ValueError("Invalid Windows Rust job ID")
-    args = ["gh", "api", f"{API}/jobs/{job_id}/logs"]
-    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
-        deadline = Timer(30, process.kill)
-        deadline.start()
+    opener = build_opener(NoRedirect())
+    request = Request(f"https://api.github.com/{API}/jobs/{job_id}/logs", headers={
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    })
+    request.add_unredirected_header("Authorization", f"Bearer {job_log_token()}")
+    request_url = "Request Windows Rust job log URL"
+    with open_job_log_response(opener, request, request_url) as api:
+        if api.status != 302:
+            raise JobLogFetchError(request_url, api.status)
+        location = signed_job_log_url(api.headers.get("Location"))
+    # The signed storage URL authenticates the download on its own.
+    download = "Download Windows Rust job log"
+    with open_job_log_response(opener, Request(location), download) as response:
+        if response.status != 200:
+            raise JobLogFetchError(download, response.status)
         try:
-            data = process.stdout.read(MAX_JOB_LOG_BYTES + 1)
-            if len(data) > MAX_JOB_LOG_BYTES:
-                raise ValueError("Windows Rust job log exceeds the read limit")
-            if process.wait():
-                raise ValueError("Windows Rust job log request failed or timed out")
-        finally:
-            deadline.cancel()
-            if process.poll() is None:
-                process.kill()
+            data = response.read(MAX_JOB_LOG_BYTES + 1)
+        except (OSError, HTTPException):
+            raise JobLogFetchError("Read Windows Rust job log", response.status) from None
+        if len(data) > MAX_JOB_LOG_BYTES:
+            raise JobLogFetchError("Windows Rust job log exceeds the read limit", response.status)
     return data.decode("utf-8", errors="replace")
 
 
@@ -251,7 +314,9 @@ def collect_windows_skips(rows):
             try:
                 sample.update(observation.result())
             except (KeyError, OSError, TypeError, ValueError, subprocess.TimeoutExpired) as error:
-                sample["reason"] = str(error) if type(error) is ValueError else type(error).__name__
+                sample["reason"] = (
+                    str(error) if type(error) in (ValueError, JobLogFetchError) else type(error).__name__
+                )
             details["samples"].append(sample)
     if any("reason" in sample for sample in details["samples"]):
         return None, {**details, "reason": "Could not measure every sampled Windows Rust job log"}

@@ -1,10 +1,12 @@
 import io
 from contextlib import redirect_stderr, redirect_stdout
+import os
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 from collect_ci import (
-    MAX_JOB_LOG_BYTES, WINDOWS_SKIP_METRIC, collect_windows_skips, gh_job_log,
+    JobLogFetchError, MAX_JOB_LOG_BYTES, WINDOWS_SKIP_METRIC, collect_windows_skips, gh_job_log,
     windows_skip_observation, windows_skip_report,
 )
 from ratchet import ROOT, check_windows_skips, load_snapshot
@@ -41,6 +43,18 @@ Windows NTFS VHDX setup elapsed: 1942 ms
 """
 VHDX_REFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS + VHDX_SETUP + SCRATCH_START + NTFS_START
 VHDX_NTFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS.replace("ReFS", "NTFS") + SCRATCH_START + NTFS_START
+JOB_LOG_URL = "https://api.github.com/repos/Dytschgo/arxcovo/actions/jobs/81/logs"
+STORAGE_URL = "https://productionresultssa4.blob.core.windows.net/log?sig=fixture-signature"
+
+
+def signed_redirect(location=STORAGE_URL):
+    return HTTPError(JOB_LOG_URL, 302, "Found", {"Location": location}, io.BytesIO())
+
+
+def log_response(body):
+    response = io.BytesIO(body)
+    response.status = 200
+    return response
 
 
 class WindowsSkipTests(unittest.TestCase):
@@ -138,16 +152,61 @@ class WindowsSkipTests(unittest.TestCase):
                 windows_skip_observation(42, 999)
             log.assert_not_called()
 
-    def test_logs_are_bounded_at_the_actions_api(self):
-        process = MagicMock()
-        process.stdout = io.BytesIO(b"x" * (MAX_JOB_LOG_BYTES + 2))
-        process.poll.return_value = None
-        with patch("collect_ci.subprocess.Popen") as start:
-            start.return_value.__enter__.return_value = process
-            with self.assertRaisesRegex(ValueError, "read limit"):
+    def test_logs_follow_signed_redirect_without_forwarding_job_token(self):
+        response = log_response(VHDX_REFS_LOG.encode())
+        with (
+            patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+            patch("collect_ci.subprocess.Popen", side_effect=AssertionError("hosted fetch must use Python HTTP")),
+            patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]) as open_url,
+        ):
+            self.assertEqual(windows_skip_report(gh_job_log(81)), (0, "ReFS"))
+        api_request, blob_request = [call.args[0] for call in open_url.call_args_list]
+        self.assertEqual(api_request.full_url, JOB_LOG_URL)
+        self.assertEqual(api_request.get_header("Authorization"), "Bearer fixture-token")
+        self.assertEqual(blob_request.full_url, STORAGE_URL)
+        self.assertIsNone(blob_request.get_header("Authorization"))
+        self.assertTrue(response.closed)
+
+    def test_log_fetch_errors_report_stage_and_status_without_body_or_url(self):
+        for outcome, operation, status in (
+            ([HTTPError(JOB_LOG_URL, 403, "private detail", {}, io.BytesIO(b"private body"))],
+             "Request Windows Rust job log URL", 403),
+            ([signed_redirect(), HTTPError(STORAGE_URL, 404, "private detail", {}, io.BytesIO(b"private body"))],
+             "Download Windows Rust job log", 404),
+            ([signed_redirect("https://other.invalid/log?sig=fixture-signature")],
+             "Validate Windows Rust job log redirect", 302),
+            ([signed_redirect(), TimeoutError("private detail")], "Download Windows Rust job log", None),
+        ):
+            with (
+                self.subTest(operation=operation),
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("urllib.request.OpenerDirector.open", side_effect=outcome) as open_url,
+                self.assertRaises(JobLogFetchError) as failure,
+            ):
                 gh_job_log(81)
-        self.assertEqual(process.stdout.tell(), MAX_JOB_LOG_BYTES + 1)
-        process.kill.assert_called_once_with()
+            self.assertEqual(failure.exception.status, status)
+            self.assertEqual(str(failure.exception), operation if status is None else f"{operation} (HTTP {status})")
+            self.assertEqual(open_url.call_count, len(outcome))
+
+    def test_log_download_reads_at_most_the_limit_plus_one(self):
+        class LargeLog(io.BytesIO):
+            status = 200
+
+            def read(self, size):
+                self.requested = size
+                return super().read(size)
+
+        response = LargeLog(b"x" * (MAX_JOB_LOG_BYTES + 2))
+        with (
+            patch.dict(os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}),
+            patch("collect_ci.subprocess.check_output", return_value=b"fixture-local-token\n") as credential,
+            patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]),
+            self.assertRaisesRegex(JobLogFetchError, "read limit"),
+        ):
+            gh_job_log(81)
+        self.assertEqual(credential.call_args.args[0], ["gh", "auth", "token", "--hostname", "github.com"])
+        self.assertEqual(response.requested, MAX_JOB_LOG_BYTES + 1)
+        self.assertTrue(response.closed)
 
     def test_guard_rejects_one_extra_skip_and_accepts_zero(self):
         row = load_snapshot(ROOT / "metrics/baseline.json")[WINDOWS_SKIP_METRIC]

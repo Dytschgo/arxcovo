@@ -3,12 +3,16 @@ on:
   push:
     branches: [t3/fix-ratchet-windows-log-download]
 permissions:
+  contents: read
   actions: read
 jobs:
   probe:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       - name: Compare clients against the failed Windows job
         env:
           GH_TOKEN: ${{ github.token }}
@@ -27,8 +31,14 @@ jobs:
 
           endpoint = "repos/Dytschgo/arxcovo/actions/jobs/143204667574/logs"
           cli = subprocess.run(["gh", "api", endpoint], capture_output=True, timeout=30)
+          cli_error = cli.stderr.decode(errors="replace")
           print("gh status:", cli.returncode, "bytes:", len(cli.stdout),
-                "HTTP:", re.findall(r"HTTP (\d{3})", cli.stderr.decode(errors="replace")))
+                "HTTP:", re.findall(r"HTTP (\d{3})", cli_error))
+          terms = ("gzip", "unexpected", "unexpected eof", "invalid character", "encoding", "malformed",
+                   "redirect", "content-type", "resource not accessible", "timed out", "tls", "connection",
+                   "no such host", "authentication", "request", "json", "unsupported", "header")
+          print("gh error terms:", [term for term in terms if term in cli_error.lower()])
+          subprocess.run(["gh", "--version"], check=True)
           api = urllib.request.build_opener(NoRedirect())
           headers = {"Accept": "application/vnd.github+json",
                      "X-GitHub-Api-Version": "2022-11-28",
@@ -58,3 +68,7 @@ jobs:
           except OSError as error:
               raise SystemExit(type(error).__name__) from None
           PY
+      - name: Run the fixed collector with the read-only job token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/ratchet/ratchet.py check-windows-skips --run-id 46806182955 --attempt 1
