@@ -188,6 +188,7 @@ jobs:
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
           if ($IsWindows) {
             ./tools/ci/test-ntfs-test-temp.ps1
+            ./tools/ci/test-windows-ntfs-vhdx.ps1
             ./tools/ci/run-windows-nextest.ps1
           } else {
             cargo nextest run --workspace --locked
@@ -221,6 +222,10 @@ jobs:
             }
             $receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $proofRoot 'arxd-receipt.json') -Encoding ascii -NoNewline
           }
+      - name: Detach Windows NTFS test VHDX
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/ci/windows-ntfs-test-temp.ps1 -Cleanup
       - name: Windows authority compile-fail fence
         if: runner.os == 'Windows'
         shell: pwsh
