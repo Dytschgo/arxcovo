@@ -470,13 +470,7 @@ async fn script_run(h: &Harness, client: &Client, number: u64) -> ScriptRun {
         .with_entry(vm, |owner| owner.cloned())
         .unwrap()
         .unwrap();
-    let args = json!({"vm_id":hex::encode(vm)});
-    let status = call(client, "vm_get", args.clone()).await;
-    assert_eq!(status["ready"], true, "{status}");
-    assert_eq!(
-        status["native_boot_witness"]["operation_id"],
-        hex::encode(epoch)
-    );
+    let (args, witness) = read_ready_script_witness(client, vm, epoch).await;
     ScriptRun {
         vm,
         epoch,
@@ -487,10 +481,21 @@ async fn script_run(h: &Harness, client: &Client, number: u64) -> ScriptRun {
         revoked,
         teardown,
         finished,
-        witness: status["native_boot_witness"].clone(),
+        witness,
         args,
         _cleanup: cleanup,
     }
+}
+
+async fn read_ready_script_witness(client: &Client, vm: Id, epoch: Id) -> (Value, Value) {
+    let args = json!({"vm_id":hex::encode(vm)});
+    let status = call(client, "vm_get", args.clone()).await;
+    assert_eq!(status["ready"], true, "{status}");
+    assert_eq!(
+        status["native_boot_witness"]["operation_id"],
+        hex::encode(epoch)
+    );
+    (args, status["native_boot_witness"].clone())
 }
 
 async fn operation(client: &Client, receipt: &Value) -> Value {
