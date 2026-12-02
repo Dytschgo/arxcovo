@@ -21,20 +21,20 @@ if ($rust -ne 'success' -or $ui -ne 'success') {
 `;
 const checkout = 'uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262';
 const steps = id => jobs[id].split('    steps:\n')[1].trimEnd().split(/^ {6}- /m).slice(1).map(step => step.trimEnd());
-const includedRustfmt = {
-  name: 'Check Rust include! formatting',
+const trackedRustfmt = {
+  name: 'Check tracked Rust formatting',
   shell: 'pwsh',
-  run: `python -I -B -m unittest discover -s tools/ci -p test_included_rustfmt.py
+  run: `python -I -B -m unittest discover -s tools/ci -p test_tracked_rustfmt.py
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-python -I -B tools/ci/check-included-rustfmt.py
+python -I -B tools/ci/check-tracked-rustfmt.py
 exit $LASTEXITCODE
 `,
 };
 
-function assertIncludedRustfmt(workflowText) {
+function assertTrackedRustfmt(workflowText) {
   const rust = yaml.load(workflowText, { schema: yaml.CORE_SCHEMA }).jobs.rust;
-  const checks = rust.steps.filter(step => step.name === includedRustfmt.name);
-  assert.deepEqual(checks, [includedRustfmt]);
+  const checks = rust.steps.filter(step => step.name === trackedRustfmt.name);
+  assert.deepEqual(checks, [trackedRustfmt]);
   assert.deepEqual(rust.steps[rust.steps.indexOf(checks[0]) - 1], { run: 'cargo fmt --all --check' });
 }
 
@@ -266,9 +266,9 @@ test('required gates accept only both successful matrices, including failed, can
   }
 });
 
-test('all Rust matrix jobs require the include formatting step and propagate its exit code', () => {
-  assertIncludedRustfmt(workflow);
-  const block = `      - name: ${includedRustfmt.name}\n        shell: pwsh\n        run: |\n${includedRustfmt.run.replace(/^./gm, '          $&')}`;
+test('all Rust matrix jobs require the tracked Rust formatting step and propagate its exit code', () => {
+  assertTrackedRustfmt(workflow);
+  const block = `      - name: ${trackedRustfmt.name}\n        shell: pwsh\n        run: |\n${trackedRustfmt.run.replace(/^./gm, '          $&')}`;
   assert.ok(workflow.includes(block));
   for (const replacement of [
     '',
@@ -276,7 +276,7 @@ test('all Rust matrix jobs require the include formatting step and propagate its
     block.replace('        shell: pwsh', '        continue-on-error: true\n        shell: pwsh'),
     block.replace('          exit $LASTEXITCODE', '          exit 0'),
   ]) {
-    assert.throws(() => assertIncludedRustfmt(workflow.replace(block, replacement)), { code: 'ERR_ASSERTION' });
+    assert.throws(() => assertTrackedRustfmt(workflow.replace(block, replacement)), { code: 'ERR_ASSERTION' });
   }
 });
 
@@ -378,10 +378,10 @@ test('Rust retains every native, Python and package validation with exact comman
     `name: Pin hosted guest PowerShell quarantine scope
         run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'`,
     'run: cargo fmt --all --check',
-    `name: Check Rust include! formatting
+    `name: Check tracked Rust formatting
         shell: pwsh
         run: |
-${includedRustfmt.run.trimEnd().replace(/^./gm, '          $&')}`,
+${trackedRustfmt.run.trimEnd().replace(/^./gm, '          $&')}`,
     `name: Verify pinned SQLite binding build
         shell: pwsh
         run: |
