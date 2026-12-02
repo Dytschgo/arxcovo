@@ -1,5 +1,5 @@
 //! Compose session frames. They share the v1 framing and 32 KiB ceiling with
-//! the legacy messages but are decoded only after a pinned ComposeHello on a
+//! the legacy messages but are decoded only after a pinned `ComposeHello` on a
 //! guest that serves Compose. Every tag starts with `Compose`.
 //!
 //! No reply carries a path, URL or host instruction. Replies hold opaque IDs
@@ -19,10 +19,10 @@ use crate::compose_backup::{
 use crate::protocol::{Message, ProtocolError, private};
 
 /// Version of the Compose session. Pinned separately from the legacy frame
-/// version (which stays at 1) and bumped to v3 for protected SQLite backups
+/// version (which stays at 1) and bumped to v3 for protected `SQLite` backups
 /// (leg E4).
 pub const COMPOSE_PROTOCOL_VERSION: u32 = 3;
-/// The closed, sorted capability set. A ComposeHello must name exactly this
+/// The closed, sorted capability set. A `ComposeHello` must name exactly this
 /// list; anything else closes the connection.
 pub const COMPOSE_CAPABILITIES: [&str; 6] = [
     "backup",
@@ -128,7 +128,7 @@ pub enum ComposeRequest {
         epoch: u64,
         data: SecretText,
     },
-    /// Begins a consistent SQLite online backup of an enrolled project volume
+    /// Begins a consistent `SQLite` online backup of an enrolled project volume
     /// into root-owned guest staging under the project's maintenance lease.
     ComposeBackupBegin {
         id: u32,
@@ -783,7 +783,9 @@ impl Message for ComposeRequest {
                 field(is_lower_hex(operation_id, 32) && is_project_id(project_id))
             }
             Self::ComposeOperation { id, operation_id }
-            | Self::ComposeReconcile { id, operation_id } => {
+            | Self::ComposeReconcile { id, operation_id }
+            | Self::ComposeBackupMeta { id, operation_id }
+            | Self::ComposeBackupRelease { id, operation_id } => {
                 validate_id(*id)?;
                 field(is_lower_hex(operation_id, 32))
             }
@@ -861,11 +863,6 @@ impl Message for ComposeRequest {
                         && (1..=MAX_BACKUP_BYTES).contains(max_bytes)
                         && (1..=MAX_BACKUP_DEADLINE_S).contains(deadline_s),
                 )
-            }
-            Self::ComposeBackupMeta { id, operation_id }
-            | Self::ComposeBackupRelease { id, operation_id } => {
-                validate_id(*id)?;
-                field(is_lower_hex(operation_id, 32))
             }
             Self::ComposeBackupChunk {
                 id,
