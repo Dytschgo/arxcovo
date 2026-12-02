@@ -418,11 +418,11 @@ test('Rust retains every native, Python and package validation with exact comman
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
           if ($IsWindows) {
             ./tools/ci/test-ntfs-test-temp.ps1
-            # Hosted runners can provision D: as ReFS. PathPin requires NTFS.
             $fixtureTemp = Join-Path $env:LOCALAPPDATA "Temp\\arx-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-            ./tools/ci/use-ntfs-test-temp.ps1 -Fallback $fixtureTemp
+            ./tools/ci/run-windows-nextest.ps1 -Fallback $fixtureTemp
+          } else {
+            cargo nextest run --workspace --locked
           }
-          cargo nextest run --workspace --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsLinux) {
             $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
@@ -530,6 +530,26 @@ test('Rust retains every native, Python and package validation with exact comman
   ]);
   assert.equal((workflow.match(/ARX_DIAG_T0/g) ?? []).length, 1);
   assert.equal((workflow.match(/windows_diag_sample/g) ?? []).length, 2);
+});
+
+test('the nightly Windows sweep uses NTFS only for its two PathPin journeys', () => {
+  const sweep = yaml.load(readFileSync(new URL('../.github/workflows/flake-sweep.yml', import.meta.url), 'utf8'));
+  const windowsSteps = sweep.jobs['sweep-windows'].steps;
+  assert.equal(windowsSteps[3].name, 'Build the arxd library test once');
+  assert.deepEqual(windowsSteps[4], {
+    name: 'Repeat the two NTFS-dependent Windows journey tests',
+    shell: 'pwsh',
+    run: String.raw`python -I -B scripts/check-bound-sqlite.py --check-loader-env
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# Both sweep selectors call FixtureQualification::open, which pins the NTFS root.
+$fixtureTemp = Join-Path $env:LOCALAPPDATA "Temp\arx-sweep-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+./tools/ci/use-ntfs-test-temp.ps1 -Fallback $fixtureTemp
+python -B tools/ratchet/collect_flakes.py sweep-windows --binary "$env:ARX_JOURNEY_TEST" --output flake-sweep-windows.json
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+`,
+  });
+  assert.equal(windowsSteps.length, 6);
+  assert.equal(windowsSteps[5].with.name, 'flake-sweep-windows');
 });
 
 test('UI retains every Node, browser and Electron validation with exact commands, predicates, actions and phase order', () => {
