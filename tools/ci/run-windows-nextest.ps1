@@ -38,6 +38,15 @@ $binaries = Join-Path $proofRoot 'nextest-binaries.json'
 $metadata = Join-Path $proofRoot 'metadata.json'
 $reuseArgs = @('--binaries-metadata', $binaries, '--cargo-metadata', $metadata, '-P', 'windows-ci')
 
+# Shard 1 also runs Windows Clippy. The main-run JUnit timings assigned about
+# 40% of test time to these families, leaving the rest for shard 2. Both
+# selectors are intersected with the existing filesystem filters below.
+$shardOneFilters = @{
+    scratch = 'binary_id(=arxd) & test(/^mcp::vm::/)'
+    ntfs = 'binary_id(=arxd) & test(/^vm::windows::qualification::production::(clone|disposal)::tests::/)'
+}
+$volumeFilters = @{ scratch = "not ($ntfsFilter)"; ntfs = $ntfsFilter }
+
 # List all four slices from this job's SQLite-verified build. Run with the
 # exact selectors that were checked, so the guard also covers the active shard.
 $all = Get-MatchingTests
@@ -46,13 +55,12 @@ $selectors = @{}
 $counts = @{}
 $manifestRows = [Collections.Generic.List[string]]::new()
 foreach ($index in 1, 2) {
-    $partition = @('--partition', "hash:$index/2")
-    $selectors[$index] = @{
-        scratch = @('-E', "not ($ntfsFilter)") + $partition
-        ntfs = @('-E', $ntfsFilter) + $partition
-    }
+    $selectors[$index] = @{}
     $counts[$index] = @{}
     foreach ($volume in 'scratch', 'ntfs') {
+        $filter = $shardOneFilters[$volume]
+        if ($index -eq 2) { $filter = "not ($filter)" }
+        $selectors[$index][$volume] = @('-E', "($($volumeFilters[$volume])) & ($filter)")
         $tests = Get-MatchingTests -FilterArgs $selectors[$index][$volume]
         if ($tests.Count -eq 0 -or $union.Overlaps($tests)) {
             throw "Windows nextest shard $index/2 $volume selection is empty or overlaps an earlier slice"

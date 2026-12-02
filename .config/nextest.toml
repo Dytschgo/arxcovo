@@ -15,6 +15,12 @@ platform = 'cfg(target_os = "linux")'
 filter = 'test(=cluster::consensus::bound_start::enrollment_ingress::hosted::clock_reuse_campaign::retained_issuer_replays_exact_request_and_refuses_controlled_expiry)'
 success-output = "final"
 
+# Start the longest NTFS tests early so each shard can run shorter tests while
+# they finish. The main-run JUnit receipts measured these at up to 60–79 s.
+[[profile.windows-ci.overrides]]
+filter = 'binary_id(=arxd) & test(/^vm::windows::qualification::production::(build::tests::build_(faults_keep|transient_disposal)|disposal::tests::(t33_transient|t70_more_than_128))/)'
+priority = 100
+
 # Inherit the default test configuration and capture identities from each CI run.
 [profile.windows-ci.junit]
 path = "junit.xml"

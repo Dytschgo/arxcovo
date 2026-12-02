@@ -130,6 +130,21 @@ class WindowsNextestEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "execution differs from shard 1/2 ntfs"):
             self.verify()
 
+    def test_rebalanced_inventory_requires_new_receipts_on_both_workers(self):
+        rebalanced = [
+            (binary, name, "2" if shard == "1" else "1", volume)
+            for binary, name, shard, volume in INVENTORY
+        ]
+        previous = (self.second / "ntfs.xml").read_bytes()
+        artifact(self.root, "1", rebalanced)
+        artifact(self.root, "2", rebalanced)
+        self.assertEqual(self.verify(), 4)
+
+        (self.second / "ntfs.xml").write_bytes(previous)
+        seal(self.second)
+        with self.assertRaisesRegex(ValueError, "execution differs from shard 2/2 ntfs"):
+            self.verify()
+
     def test_a_report_with_a_skipped_case_cannot_supply_execution_evidence(self):
         path = self.second / "ntfs.xml"
         report = ET.parse(path)

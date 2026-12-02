@@ -70,17 +70,24 @@ test('the ten-job budget includes both Windows Rust shards and requires all thre
   const coverage = { name: 'Verify Windows nextest execution coverage', status: 'completed', conclusion: 'success' };
   const gates = data.jobs.jobs.filter(job => job.name.startsWith('verify ('));
   for (const gate of gates) gate.steps = [coverage];
-  const result = measure(data);
-  assert.deepEqual([result.credit, result.chargedSeconds, result.longestJobSeconds], ['applied', 790, 650]);
+  for (const slow of [first, second]) {
+    const fast = slow === first ? second : first;
+    slow.completed_at = iso(850);
+    fast.completed_at = iso(650);
+    const result = measure(data);
+    assert.deepEqual([result.credit, result.chargedSeconds, result.longestJobSeconds], ['applied', 790, 650], slow.name);
+    for (const gate of gates) {
+      gate.created_at = iso(849);
+      assertSplitInvalid(data, `early ${gate.name} with slower ${slow.name}`);
+      gate.created_at = iso(850);
+    }
+  }
   for (const gate of gates) {
     for (const steps of [[], [{ ...coverage, conclusion: 'skipped' }], [coverage, coverage]]) {
       gate.steps = steps;
       assertSplitInvalid(data, `invalid execution coverage check for ${gate.name}`);
     }
     gate.steps = [coverage];
-    gate.created_at = iso(849);
-    assertSplitInvalid(data, `early ${gate.name}`);
-    gate.created_at = iso(850);
   }
   second.conclusion = 'failure';
   assert.equal(measure(data).credit, 'withheld:not-green');

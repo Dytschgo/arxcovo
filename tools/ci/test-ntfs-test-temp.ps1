@@ -15,15 +15,23 @@ $report = Join-Path $root 'target/nextest/windows-ci/junit.xml'
 $evidence = Join-Path $proofRoot 'windows-nextest-evidence'
 $runs = [Collections.Generic.List[string]]::new()
 $lists = [Collections.Generic.List[string]]::new()
+$ntfsFilter = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows-ntfs-tests.filter') -Raw).Trim()
+$scratchShardOne = 'binary_id(=arxd) & test(/^mcp::vm::/)'
+$ntfsShardOne = 'binary_id(=arxd) & test(/^vm::windows::qualification::production::(clone|disposal)::tests::/)'
+$expectedFilters = @{
+    "(not ($ntfsFilter)) & ($scratchShardOne)" = '1|scratch'
+    "($ntfsFilter) & ($ntfsShardOne)" = '1|ntfs'
+    "(not ($ntfsFilter)) & (not ($scratchShardOne))" = '2|scratch'
+    "($ntfsFilter) & (not ($ntfsShardOne))" = '2|ntfs'
+}
 
 # Model nextest's unfiltered inventory and each slice, then record both runs.
 function cargo {
     $filter = $args.IndexOf('-E')
-    $partition = if ($filter -lt 0) { 'all' }
-        elseif ($args[$filter + 1].StartsWith('not (')) { 'scratch' }
-        else { 'ntfs' }
-    $partitionIndex = $args.IndexOf('--partition')
-    $slice = if ($partitionIndex -ge 0) { $args[$partitionIndex + 1] } else { 'none' }
+    $slice = if ($filter -lt 0) { 'all' } else { $expectedFilters[$args[$filter + 1]] }
+    if (-not $slice -or $args -contains '--partition' -or @($args -ceq '-E').Count -gt 1) {
+        throw 'Expected one complementary shard-and-filesystem filter per slice'
+    }
     if ($args[2] -ne '--binaries-metadata' -or $args[3] -ne (Join-Path $proofRoot 'nextest-binaries.json') -or
         $args[4] -ne '--cargo-metadata' -or $args[5] -ne (Join-Path $proofRoot 'metadata.json') -or
         ($args[6..7] -join ' ') -ne '-P windows-ci') {
@@ -31,29 +39,29 @@ function cargo {
     }
     $exitCode = 0
     if ($args[1] -eq 'run') {
-        $runs.Add("$slice|$partition|${env:TMP}|${env:TEMP}")
+        $runs.Add("$slice|${env:TMP}|${env:TEMP}")
         if ($args -contains '--test-threads' -or $args -contains '-j' -or ($args[-2..-1] -join ' ') -ne '--no-tests fail') {
             throw 'Expected default concurrency and fail-closed empty runs'
         }
-        $exitCode = if ($partition -eq 'scratch') { $scratchCode } else { $ntfsCode }
+        $exitCode = if ($slice.EndsWith('|scratch')) { $scratchCode } else { $ntfsCode }
         if ($exitCode -eq 0) {
-            "$slice|$partition" | Set-Content -LiteralPath $report
+            $slice | Set-Content -LiteralPath $report
         }
     } else {
-        $lists.Add("$slice|$partition")
-        $names = switch ("$slice|$partition") {
-            'none|all' { 'portable_a', 'portable_b', 'pin_a', 'pin_b', 'pin_c' }
-            'hash:1/2|scratch' { 'portable_a' }
-            'hash:1/2|ntfs' { 'pin_a' }
-            'hash:2/2|scratch' { 'portable_b' }
-            'hash:2/2|ntfs' {
+        $lists.Add($slice)
+        $names = switch ($slice) {
+            'all' { 'portable_a', 'portable_b', 'pin_a', 'pin_b', 'pin_c' }
+            '1|scratch' { 'portable_a' }
+            '1|ntfs' { 'pin_a' }
+            '2|scratch' { 'portable_b' }
+            '2|ntfs' {
                 if ($inventory -ne 'empty') { 'pin_b' }
                 if ($inventory -eq 'valid') { 'pin_c' }
                 if ($inventory -eq 'wrong') { 'foreign' }
                 if ($inventory -eq 'overlap') { 'pin_a', 'pin_c' }
                 if ($inventory -eq 'cross-volume') { 'portable_a', 'pin_c' }
             }
-            default { throw "Unexpected slice $slice|$partition" }
+            default { throw "Unexpected slice $slice" }
         }
         $cases = @{}
         foreach ($name in $names) { $cases[$name] = @{ 'filter-match' = @{status = 'matches'} } }
@@ -79,8 +87,8 @@ function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]
     $code = $LASTEXITCODE
     if ($expectedError) { throw "Runner did not report '$expectedError'" }
     $expectedExit = if ($scratchCode) { $scratchCode } else { $ntfsCode }
-    $expectedRuns = "hash:$shard/2|scratch|$scratchTemp|$scratchAlt,hash:$shard/2|ntfs|$ntfsTemp|$ntfsTemp"
-    if ($lists -join ',' -ne 'none|all,hash:1/2|scratch,hash:1/2|ntfs,hash:2/2|scratch,hash:2/2|ntfs') {
+    $expectedRuns = "$shard|scratch|$scratchTemp|$scratchAlt,$shard|ntfs|$ntfsTemp|$ntfsTemp"
+    if ($lists -join ',' -ne 'all,1|scratch,1|ntfs,2|scratch,2|ntfs') {
         throw "Incorrect coverage listing: $lists"
     }
     if ($runs -join ',' -ne $expectedRuns -or $code -ne $expectedExit -or
@@ -89,7 +97,7 @@ function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]
     }
     if ($expectedExit -eq 0) {
         foreach ($volume in 'scratch', 'ntfs') {
-            if ((Get-Content -LiteralPath (Join-Path $evidence "$volume.xml")) -ne "hash:$shard/2|$volume") {
+            if ((Get-Content -LiteralPath (Join-Path $evidence "$volume.xml")) -ne "$shard|$volume") {
                 throw "Missing or incorrect execution receipt for $volume"
             }
         }
@@ -117,7 +125,11 @@ try {
     New-Item -ItemType Directory -Path (Split-Path -Parent $report) -Force | Out-Null
     Push-Location $root
     Test-Run $scratchTemp 0 0
+    $firstInventoryHash = (Get-FileHash -LiteralPath (Join-Path $evidence 'inventory.tsv')).Hash
     Test-Run $imageTemp 0 0 -shard 2
+    if ((Get-FileHash -LiteralPath (Join-Path $evidence 'inventory.tsv')).Hash -cne $firstInventoryHash) {
+        throw 'The selected worker changed the shared inventory'
+    }
     Test-Run $imageTemp 0 101
     Test-Run $imageTemp 100 0
     Test-Run $imageTemp 100 101

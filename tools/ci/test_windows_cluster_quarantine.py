@@ -674,6 +674,10 @@ HEAVY_FILTER = (
 
 C15_FILTER = ('test(=cluster::consensus::bound_start::enrollment_ingress::hosted::'
               'clock_reuse_campaign::retained_issuer_replays_exact_request_and_refuses_controlled_expiry)')
+WINDOWS_CI_PRIORITY_FILTER = (
+    'binary_id(=arxd) & test(/^vm::windows::qualification::production::'
+    '(build::tests::build_(faults_keep|transient_disposal)|disposal::tests::(t33_transient|t70_more_than_128))/)'
+)
 
 
 def assert_heavy_service_group(source):
@@ -681,7 +685,7 @@ def assert_heavy_service_group(source):
     # Exact semantic shape forbids retries, timeout/fail-fast/default-slot changes,
     # widened platform scope, extra overrides and accidental extra membership.
     # Amendment A14 admits the Linux C15 success-output override. The Windows
-    # CI profile adds a JUnit receipt and inherits all execution settings.
+    # CI profile adds a JUnit receipt and prioritizes four slow NTFS cases.
     assert tomllib.loads(source) == {
         'test-groups': {'windows-heavy-service': {'max-threads': 2}},
         'profile': {'default': {'overrides': [{
@@ -692,7 +696,10 @@ def assert_heavy_service_group(source):
             'platform': 'cfg(target_os = "linux")',
             'filter': C15_FILTER,
             'success-output': 'final',
-        }]}, 'windows-ci': {'junit': {
+        }]}, 'windows-ci': {'overrides': [{
+            'filter': WINDOWS_CI_PRIORITY_FILTER,
+            'priority': 100,
+        }], 'junit': {
             'path': 'junit.xml',
             'store-success-output': False,
             'store-failure-output': False,
@@ -728,6 +735,9 @@ class HeavyServiceGroupTests(unittest.TestCase):
                            'success-output = "final"\nthreads-required = 2'),
             source.replace('cfg(target_os = "linux")', 'cfg(unix)'),
             source.replace(C15_FILTER, 'test(clock_reuse_campaign)'),
+            source.replace('[[profile.windows-ci.overrides]]', '[[profile.default.overrides]]'),
+            source.replace('priority = 100', 'priority = 100\nthreads-required = 2'),
+            source.replace(WINDOWS_CI_PRIORITY_FILTER, 'all()'),
         ]
         filters = HEAVY_FILTER.split(' | ')
         for item in filters:
