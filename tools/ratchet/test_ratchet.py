@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from collect_ci import (
-    attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption, windows_rust_job_metrics,
+    WINDOWS_SKIP_METRIC, attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption,
+    windows_rust_job_metrics,
 )
 from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
 from collect_mutants import (
@@ -216,19 +217,26 @@ class CiTests(unittest.TestCase):
                 ]
             self.fail(f"Unexpected endpoint {endpoint}")
 
-        with patch("collect_ci.gh_json", side_effect=page) as api:
+        skip_details = {"samples": [{"run_id": 30, "skipped": 232, "filesystem": "ReFS"}]}
+        with (
+            patch("collect_ci.gh_json", side_effect=page) as api,
+            patch("collect_ci.collect_windows_skips", return_value=(232, skip_details)) as skips,
+        ):
             values, details = collect_ci("sha-30", self.cutoff)
         self.assertEqual(api.call_count, 22)
+        self.assertEqual(skips.call_args.args[0][0]["id"], 30)
         self.assertEqual(values, {
             "ci_wall_p50_s": 120, "ci_wall_p90_s": 120, "main_red_minutes_per_week": 0,
             "ci_windows_rust_job_p50_s": 120, "ci_windows_rust_job_p90_s": 120,
             "ci_windows_rust_job_cancels": 0,
+            WINDOWS_SKIP_METRIC: 232,
         })
         self.assertEqual(details["ci_wall_p50_s"]["sample_run_ids"], list(range(30, 10, -1)))
         self.assertEqual(details["ci_wall_p90_s"]["sample_run_ids_from"], "ci_wall_p50_s")
         self.assertEqual(details["ci_windows_rust_job_p50_s"]["sample_run_ids"], list(range(30, 10, -1)))
         self.assertEqual(details["ci_windows_rust_job_p90_s"]["sample_run_ids_from"], "ci_windows_rust_job_p50_s")
         self.assertEqual(details["ci_windows_rust_job_cancels"]["sample_run_ids_from"], "ci_windows_rust_job_p50_s")
+        self.assertEqual(details[WINDOWS_SKIP_METRIC], {"as_of": self.cutoff.isoformat(), **skip_details})
 
     def test_windows_job_p90_includes_timeout_cancels_and_excludes_never_started(self):
         observations = []
@@ -324,7 +332,8 @@ class ScoreTests(unittest.TestCase):
              patch("ratchet.static_metrics", return_value={}):
             result = snapshot(Path.cwd(), "base-sha", datetime(2026, 11, 29, tzinfo=timezone.utc))
         for name in ("ci_wall_p50_s", "ci_wall_p90_s", "ci_windows_rust_job_p50_s",
-                     "ci_windows_rust_job_p90_s", "ci_windows_rust_job_cancels", "main_red_minutes_per_week"):
+                     "ci_windows_rust_job_p90_s", "ci_windows_rust_job_cancels", "main_red_minutes_per_week",
+                     WINDOWS_SKIP_METRIC):
             self.assertEqual(result["metrics"][name]["status"], "unmeasured")
             self.assertEqual(result["metrics"][name]["reason"], reason)
 
@@ -337,6 +346,7 @@ class ScoreTests(unittest.TestCase):
             "ci_wall_p50_s": {"sample_run_ids": []},
             "ci_wall_p90_s": {"sample_run_ids_from": "ci_wall_p50_s"},
             "main_red_minutes_per_week": {"ignored_runner_interruptions": []},
+            WINDOWS_SKIP_METRIC: {"reason": "No production nextest report"},
             **{name: {"reason": reason, "missing_job_observations": [
                 {"run_id": 42, "reason": "invalid job timestamps or duration"},
             ]} for name in ("ci_windows_rust_job_p50_s", "ci_windows_rust_job_p90_s", "ci_windows_rust_job_cancels")},
@@ -378,7 +388,11 @@ class ScoreTests(unittest.TestCase):
                          "steps": []}]
             self.fail(f"Unexpected endpoint {endpoint}")
 
-        with patch("collect_ci.gh_json", side_effect=api), patch("ratchet.static_metrics", return_value={}):
+        with (
+            patch("collect_ci.gh_json", side_effect=api),
+            patch("collect_ci.collect_windows_skips", return_value=(None, {"reason": "No production nextest report"})),
+            patch("ratchet.static_metrics", return_value={}),
+        ):
             result = snapshot(Path.cwd(), "sha-30", cutoff)
         row = result["metrics"]["ci_windows_rust_job_p90_s"]
         self.assertEqual(row["status"], "unmeasured")
@@ -434,13 +448,19 @@ class ScoreTests(unittest.TestCase):
                 steps=[],
             )]
 
-        with patch("collect_ci.gh_json", side_effect=api), patch("ratchet.static_metrics", return_value={}):
+        with (
+            patch("collect_ci.gh_json", side_effect=api),
+            patch("collect_ci.collect_windows_skips", return_value=(232, {"samples": []})),
+            patch("ratchet.static_metrics", return_value={}),
+        ):
             metrics = snapshot(Path.cwd(), "sha-21", cutoff)["metrics"]
         sample = metrics["ci_windows_rust_job_p50_s"]["details"]["sample_run_ids"]
         self.assertEqual(sample, list(range(20, 0, -1)))
         self.assertNotIn(21, sample)
         self.assertEqual(metrics["ci_windows_rust_job_p90_s"]["value"], 1206)
         self.assertEqual(metrics["ci_windows_rust_job_cancels"]["value"], 0)
+        self.assertEqual(metrics[WINDOWS_SKIP_METRIC]["value"], 232)
+        self.assertEqual(metrics[WINDOWS_SKIP_METRIC]["noise_band"], 0)
 
     def test_collect_static_uses_the_requested_checkout_revision(self):
         revision = "a" * 40
