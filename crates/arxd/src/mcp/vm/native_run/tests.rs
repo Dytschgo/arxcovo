@@ -24,55 +24,109 @@ mod scripts;
 
 fn assert_admission_closed(h: &Harness) {
     let candidate = h.supervisor().candidate();
-    assert!(candidate.dispatch(runtime::NativeMutation::Boot, |_| ()).is_err());
-    assert!(matches!(candidate.capability(), runtime::NativeCapability::Unavailable(_)));
+    assert!(
+        candidate
+            .dispatch(runtime::NativeMutation::Boot, |_| ())
+            .is_err()
+    );
+    assert!(matches!(
+        candidate.capability(),
+        runtime::NativeCapability::Unavailable(_)
+    ));
 }
 
-type BoundClone = (Id, crate::vm::PairSlots, [crate::vm::ArtifactEvidence; 2], native::Scope);
+type BoundClone = (
+    Id,
+    crate::vm::PairSlots,
+    [crate::vm::ArtifactEvidence; 2],
+    native::Scope,
+);
 
 /// A stopped TEST clone whose clean released pair is bound to a native
 /// workspace. Every later request goes through the closed dispatcher.
 async fn bound_clone(h: &Harness, client: &Client) -> BoundClone {
-    let build = call(client, "vm_template_build", json!({
-        "recipe_id":hex::encode(Controller::windows_recipe_id()), "request_id":key(500)
-    })).await;
+    let build = call(
+        client,
+        "vm_template_build",
+        json!({
+            "recipe_id":hex::encode(Controller::windows_recipe_id()), "request_id":key(500)
+        }),
+    )
+    .await;
     assert_eq!(build["ok"], true, "{build}");
     h.hold_build.notify_one();
     let template = terminal(client, &build).await["template_id"].clone();
-    let create = call(client, "vm_create", json!({
-        "template_id":template, "request_id":key(501)
-    })).await;
+    let create = call(
+        client,
+        "vm_create",
+        json!({
+            "template_id":template, "request_id":key(501)
+        }),
+    )
+    .await;
     let cloned = terminal(client, &create).await;
     assert_eq!(cloned["state"], "succeeded", "{cloned}");
     let vm = parse_id(cloned["vm_id"].as_str().unwrap()).unwrap();
     let supervisor = h.supervisor();
     let controller = &supervisor.controller;
     let store = controller.native_store();
-    let (slots, pins, scope) = store.transact(|db| {
-        let (slots, pins) = store::snapshot::active(db, vm, false)?.unwrap().pair;
-        let generation = slots.disk.generation;
-        let scope = native::Scope {
-            generation,
-            production: FileIdentity { volume: pins[0].identity.volume, file: [32; 16] },
-            workspace: FileIdentity { volume: pins[0].identity.volume, file: pins[0].directory },
-            lease: FileIdentity { volume: pins[0].identity.volume, file: [33; 16] },
-        };
-        db.execute("UPDATE vm_generations SET active=0 WHERE id=?1", [generation])?;
-        db.execute("INSERT INTO vm_native_generations
+    let (slots, pins, scope) = store
+        .transact(|db| {
+            let (slots, pins) = store::snapshot::active(db, vm, false)?.unwrap().pair;
+            let generation = slots.disk.generation;
+            let scope = native::Scope {
+                generation,
+                production: FileIdentity {
+                    volume: pins[0].identity.volume,
+                    file: [32; 16],
+                },
+                workspace: FileIdentity {
+                    volume: pins[0].identity.volume,
+                    file: pins[0].directory,
+                },
+                lease: FileIdentity {
+                    volume: pins[0].identity.volume,
+                    file: [33; 16],
+                },
+            };
+            db.execute(
+                "UPDATE vm_generations SET active=0 WHERE id=?1",
+                [generation],
+            )?;
+            db.execute(
+                "INSERT INTO vm_native_generations
              (generation,host,origin,protocol,volume,production,state,directory,lease)
             SELECT ?1,id,'clone',1,?2,?3,'bound',?4,?5 FROM vm_state_host",
-            params![generation, scope.production.volume.to_be_bytes(), scope.production.file,
-                scope.workspace.file, scope.lease.file])?;
-        for (slot, pin) in [slots.disk, slots.vars].into_iter().zip(pins) {
-            db.execute("INSERT INTO vm_native_slots
+                params![
+                    generation,
+                    scope.production.volume.to_be_bytes(),
+                    scope.production.file,
+                    scope.workspace.file,
+                    scope.lease.file
+                ],
+            )?;
+            for (slot, pin) in [slots.disk, slots.vars].into_iter().zip(pins) {
+                db.execute(
+                    "INSERT INTO vm_native_slots
                 (generation,role,object_key,state,file,bytes,content_digest)
                 VALUES (?1,?2,?3,'verified',?4,?5,?6)",
-                params![generation, slot.role, slot.key, pin.identity.file,
-                    pin.pin.size, pin.pin.sha256])?;
-        }
-        db.execute("UPDATE vm_generations SET active=1 WHERE id=?1", [generation])?;
-        Ok((slots, pins, scope))
-    }).unwrap();
+                    params![
+                        generation,
+                        slot.role,
+                        slot.key,
+                        pin.identity.file,
+                        pin.pin.size,
+                        pin.pin.sha256
+                    ],
+                )?;
+            }
+            db.execute(
+                "UPDATE vm_generations SET active=1 WHERE id=?1",
+                [generation],
+            )?;
+            Ok((slots, pins, scope))
+        })
+        .unwrap();
     // The fixture clone handler is now out of the request path. Every
     // subsequent request goes through the closed foreground dispatcher.
     supervisor.gate.lock().unwrap().fixture = None;
@@ -82,33 +136,52 @@ async fn bound_clone(h: &Harness, client: &Client) -> BoundClone {
 
 fn start_request(vm: Id, number: u64) -> Request<'static> {
     Request {
-        principal: "alpha", vm, request_id: RequestId::parse(&key(number)).unwrap(),
-        operation: Operation::Start, disk: DiskClaim::default(),
+        principal: "alpha",
+        vm,
+        request_id: RequestId::parse(&key(number)).unwrap(),
+        operation: Operation::Start,
+        disk: DiskClaim::default(),
     }
 }
 
 fn operation_count(h: &Harness) -> i64 {
-    h.supervisor().controller.native_store().transact(|db| {
-        Ok(db.query_row("SELECT count(*) FROM vm_operations", [], |r| r.get(0))?)
-    }).unwrap()
+    h.supervisor()
+        .controller
+        .native_store()
+        .transact(|db| Ok(db.query_row("SELECT count(*) FROM vm_operations", [], |r| r.get(0))?))
+        .unwrap()
 }
 
 fn writer_epoch(h: &Harness, generation: Id) -> (Id, bool) {
-    h.supervisor().controller.native_store().transact(|db| {
-        Ok(db.query_row("SELECT epoch,boot IS NOT NULL FROM vm_native_writer WHERE generation=?1",
-            [generation], |r| Ok((r.get(0)?, r.get(1)?)))?)
-    }).unwrap()
+    h.supervisor()
+        .controller
+        .native_store()
+        .transact(|db| {
+            Ok(db.query_row(
+                "SELECT epoch,boot IS NOT NULL FROM vm_native_writer WHERE generation=?1",
+                [generation],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap()
 }
 
 fn unresolved_epoch(h: &Harness, vm: Id) -> Option<(Id, Id)> {
-    h.supervisor().controller.native_store().transact(|db| {
-        Ok(db.query_row(
-            "SELECT g.id,r.epoch FROM vm_generations g
+    h.supervisor()
+        .controller
+        .native_store()
+        .transact(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT g.id,r.epoch FROM vm_generations g
              JOIN vm_snapshot_release r ON r.generation=g.id
              WHERE g.vm_id=?1 AND g.active=1 AND r.disposition IS NULL",
-            [vm], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?)
-    }).unwrap()
+                    [vm],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })
+        .unwrap()
 }
 
 async fn windows_harness() -> Harness {
@@ -116,17 +189,31 @@ async fn windows_harness() -> Harness {
 }
 
 fn vm_state(h: &Harness, vm: Id) -> i64 {
-    h.supervisor().controller.native_store().transact(|db| {
-        Ok(db.query_row("SELECT state FROM vm_instances WHERE id=?1", [vm], |r| r.get(0))?)
-    }).unwrap()
+    h.supervisor()
+        .controller
+        .native_store()
+        .transact(|db| {
+            Ok(
+                db.query_row("SELECT state FROM vm_instances WHERE id=?1", [vm], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap()
 }
 
 /// The synthetic Job origin of a fixture child's checked creation edge.
 fn fixture_origin(scope: native::Scope) -> native::recovery::Origin {
     native::recovery::Origin {
         boot: [34; 32],
-        database: FileIdentity { volume: scope.production.volume, file: [35; 16] },
-        lock: FileIdentity { volume: scope.production.volume, file: [36; 16] },
+        database: FileIdentity {
+            volume: scope.production.volume,
+            file: [35; 16],
+        },
+        lock: FileIdentity {
+            volume: scope.production.volume,
+            file: [36; 16],
+        },
     }
 }
 
@@ -211,7 +298,8 @@ async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
         while !done() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await;
+    })
+    .await;
     assert!(waited.is_ok(), "timed out waiting for {what}");
 }
 
@@ -243,7 +331,10 @@ impl crate::vm::test_issuer::SelectedSource for FixtureSelection<'_> {
     fn recipes(&self) -> crate::vm::qualification_record::TestRecipes {
         use crate::vm::qualification_record::RecipeIdentity;
         crate::vm::qualification_record::TestRecipes {
-            ubuntu: RecipeIdentity { recipe_id: [0x11; 16], recipe_sha256: [1; 32] },
+            ubuntu: RecipeIdentity {
+                recipe_id: [0x11; 16],
+                recipe_sha256: [1; 32],
+            },
             windows: RecipeIdentity {
                 recipe_id: Controller::windows_recipe_id(),
                 recipe_sha256: [0x22; 32],
@@ -266,7 +357,10 @@ impl crate::vm::test_issuer::SelectedSource for FixtureSelection<'_> {
         }
         let captured = Instant::now();
         let reading = advance()?;
-        let elapsed = reading.monotonic.saturating_duration_since(self.origin).as_millis();
+        let elapsed = reading
+            .monotonic
+            .saturating_duration_since(self.origin)
+            .as_millis();
         Ok(crate::vm::selection_epoch::Sample {
             captured,
             now: crate::vm::qualification_record::Instant2 {
@@ -315,7 +409,10 @@ impl native_run::ScriptAuthorizer for FixtureAuthorizer<'_> {
         let issuer = crate::vm::test_issuer::TestIssuer::open(
             &Installation::fixture(),
             self.controller,
-            FixtureSelection { origin: Instant::now(), revoked: self.revoked },
+            FixtureSelection {
+                origin: Instant::now(),
+                revoked: self.revoked,
+            },
             &selection_config(),
         )?;
         issuer.authorize(worker, target, script, timeout_s, cancel)
@@ -340,7 +437,10 @@ impl LedgerRead {
                 Ok(())
             })
         });
-        tokio::time::timeout(Duration::from_secs(5), ready).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
         Self { release, done }
     }
 
