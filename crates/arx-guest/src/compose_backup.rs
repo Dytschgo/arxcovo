@@ -1,11 +1,11 @@
-//! Protected SQLite online backup helper for static Compose volumes (ADR 0064 §6, leg E4).
+//! Protected `SQLite` online backup helper for static Compose volumes (ADR 0064 §6, leg E4).
 //!
-//! Uses the workspace-pinned bundled SQLite library and its Online Backup API so
+//! Uses the workspace-pinned bundled `SQLite` library and its Online Backup API so
 //! WAL transactions are captured consistently into a portable single-file copy,
 //! verified with `PRAGMA quick_check`, and bounded by size and deadline.
 //!
 //! Real guest volume mounts, Linux privilege drops and host custody are
-//! **unverified on real hardware**; hosted CI verifies SQLite WAL backup,
+//! **unverified on real hardware**; hosted CI verifies `SQLite` WAL backup,
 //! `quick_check`, symlink/path-isolation refusal, size/deadline bounds and
 //! offline restore against local fixtures.
 
@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 /// Decoded payload size per typed serial backup chunk (16 KiB).
 pub const BACKUP_CHUNK_BYTES: usize = 16 * 1024;
-/// Initial maximum size of one protected SQLite backup (512 MiB).
+/// Initial maximum size of one protected `SQLite` backup (512 MiB).
 pub const MAX_BACKUP_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum number of chunks in a single backup transfer.
 pub const MAX_BACKUP_CHUNKS: u32 = (MAX_BACKUP_BYTES / BACKUP_CHUNK_BYTES as u64) as u32;
@@ -33,20 +33,20 @@ pub const DEFAULT_BACKUP_DEADLINE_S: u32 = 120;
 pub const MAX_BACKUP_DEADLINE_S: u32 = 300;
 /// Pages copied per Online Backup API step so deadlines are enforced promptly.
 pub const BACKUP_PAGES_PER_STEP: i32 = 64;
-/// Sleep interval when SQLite reports BUSY/LOCKED between backup steps.
+/// Sleep interval when `SQLite` reports BUSY/LOCKED between backup steps.
 pub const BACKUP_STEP_SLEEP: Duration = Duration::from_millis(10);
-/// Exact workspace-pinned SQLite version number (3.50.2).
-pub const SQLITE_PINNED_VERSION_NUMBER: i32 = 3050002;
-/// Exact workspace-pinned SQLite source ID.
+/// Exact workspace-pinned `SQLite` version number (3.50.2).
+pub const SQLITE_PINNED_VERSION_NUMBER: i32 = 3_050_002;
+/// Exact workspace-pinned `SQLite` source ID.
 pub const SQLITE_PINNED_SOURCE_ID: &str =
     "2025-06-28 14:00:48 2af157d77fb1304a74176eaee7fbc7c7e932d946bf25325e9c26c91db19e3079";
-/// Standard 16-byte SQLite 3 database header magic.
+/// Standard 16-byte `SQLite` 3 database header magic.
 pub const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 const MAX_DB_BASENAME: usize = 64;
 const MAX_VOLUME_SLOT: usize = 16;
 
-/// Verified metadata of a staged portable SQLite backup.
+/// Verified metadata of a staged portable `SQLite` backup.
 /// Carries no filesystem path.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,7 +56,7 @@ pub struct StagedBackupMeta {
     pub digest: String,
 }
 
-/// Closed failure classification for the guest SQLite backup helper.
+/// Closed failure classification for the guest `SQLite` backup helper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupHelperError {
     Unavailable,
@@ -78,11 +78,12 @@ pub struct BackupRestoreReport {
     pub digest: String,
 }
 
-/// Validates an enrolled SQLite database basename.
+/// Validates an enrolled `SQLite` database basename.
 ///
 /// Only a single lowercase filename ending in `.db`, `.sqlite`, or `.sqlite3`
 /// is accepted; separators, parent traversal, NUL and hidden/dot prefixes are
 /// rejected.
+#[must_use]
 pub fn is_db_basename(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_DB_BASENAME {
@@ -104,6 +105,7 @@ pub fn is_db_basename(name: &str) -> bool {
 }
 
 /// Validates a Compose volume slot name (matches `manifest::VolumeSpec`).
+#[must_use]
 pub fn is_volume_slot(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
@@ -115,7 +117,12 @@ pub fn is_volume_slot(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-/// Confirms the linked bundled SQLite library matches the exact workspace pin.
+/// Confirms the linked bundled `SQLite` library matches the exact workspace pin.
+///
+/// # Errors
+///
+/// Returns [`BackupHelperError::Unavailable`] if the linked version or
+/// source ID differs from the workspace pin.
 pub fn verify_pinned_sqlite() -> Result<(), BackupHelperError> {
     // SAFETY: sqlite3_libversion_number and sqlite3_sourceid return static
     // read-only values from the bundled SQLite library.
@@ -132,6 +139,7 @@ pub fn verify_pinned_sqlite() -> Result<(), BackupHelperError> {
 }
 
 /// Computes the exact number of 16 KiB chunks for a non-zero backup size.
+#[must_use]
 pub fn chunk_count(total_bytes: u64) -> Option<u32> {
     if total_bytes == 0 || total_bytes > MAX_BACKUP_BYTES {
         return None;
@@ -142,6 +150,7 @@ pub fn chunk_count(total_bytes: u64) -> Option<u32> {
 }
 
 /// Expected decoded byte length for chunk `index` of a `total_bytes` backup.
+#[must_use]
 pub fn expected_chunk_len(total_bytes: u64, index: u32) -> Option<usize> {
     let chunks = chunk_count(total_bytes)?;
     if index >= chunks {
@@ -182,7 +191,7 @@ fn verify_real_dir(dir: &Path) -> Result<(), BackupHelperError> {
     Ok(())
 }
 
-/// Returns a path suitable for passing to SQLite with `SQLITE_OPEN_NOFOLLOW`.
+/// Returns a path suitable for passing to `SQLite` with `SQLITE_OPEN_NOFOLLOW`.
 ///
 /// On Unix, once `parent` has been verified as a real non-symlink directory,
 /// we canonicalize `parent` and re-join the unfollowed leaf basename so OS
@@ -257,8 +266,13 @@ fn remove_sqlite_artifacts(path: &Path) {
     }
 }
 
-/// Runs `PRAGMA quick_check` on an opened read-only SQLite connection and
+/// Runs `PRAGMA quick_check` on an opened read-only `SQLite` connection and
 /// requires the exact single-row response `"ok"`.
+///
+/// # Errors
+///
+/// Returns [`BackupHelperError::Corrupt`] if the query fails or its result
+/// is anything other than the single row `"ok"`.
 pub fn verify_sqlite_quick_check(conn: &Connection) -> Result<(), BackupHelperError> {
     let mut stmt = conn
         .prepare("PRAGMA quick_check;")
@@ -275,9 +289,14 @@ pub fn verify_sqlite_quick_check(conn: &Connection) -> Result<(), BackupHelperEr
     }
 }
 
-/// Verifies a staged portable SQLite file on disk: regular non-symlink, size in
-/// `1..=max_bytes`, SQLite header magic, `PRAGMA quick_check` == `"ok"`, and
+/// Verifies a staged portable `SQLite` file on disk: regular non-symlink, size in
+/// `1..=max_bytes`, `SQLite` header magic, `PRAGMA quick_check` == `"ok"`, and
 /// returns its verified `StagedBackupMeta` (size, chunks, SHA-256).
+///
+/// # Errors
+///
+/// Returns a [`BackupHelperError`] if the library pin differs or if the
+/// file is missing, unsafe, too large, unreadable, or fails verification.
 pub fn verify_portable_sqlite_file(
     path: &Path,
     max_bytes: u64,
@@ -387,9 +406,9 @@ fn open_readonly_no_follow(path: &Path) -> Result<File, BackupHelperError> {
     Ok(file)
 }
 
-/// Runs a consistent SQLite Online Backup from `volume_data_dir/<db_basename>`
+/// Runs a consistent `SQLite` Online Backup from `volume_data_dir/<db_basename>`
 /// into the exclusive staging leaf `staging_file`, enforcing:
-/// - pinned SQLite library version and source ID
+/// - pinned `SQLite` library version and source ID
 /// - strict database basename and disjoint volume/staging directories
 /// - no-follow symlink/reparse rejection on the directory, DB, and `-wal`/`-shm`/`-journal`
 /// - bounded wall-clock `deadline` checked between Online Backup steps
@@ -398,6 +417,11 @@ fn open_readonly_no_follow(path: &Path) -> Result<File, BackupHelperError> {
 /// - `PRAGMA quick_check` == `"ok"` on the portable output
 ///
 /// Any failure cleans up `staging_file` before returning.
+///
+/// # Errors
+///
+/// Returns a [`BackupHelperError`] if input or path validation fails, the
+/// deadline or size bound is exceeded, or backup or verification fails.
 pub fn backup_sqlite_online(
     volume_data_dir: &Path,
     db_basename: &str,
@@ -469,15 +493,15 @@ pub fn backup_sqlite_online(
                 match backup.step(BACKUP_PAGES_PER_STEP) {
                     Ok(rusqlite::backup::StepResult::Done) => break,
                     Ok(rusqlite::backup::StepResult::More) => {}
-                    Ok(rusqlite::backup::StepResult::Busy)
-                    | Ok(rusqlite::backup::StepResult::Locked) => {
+                    Ok(
+                        rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked,
+                    ) => {
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         if remaining.is_zero() {
                             return Err(BackupHelperError::TimedOut);
                         }
                         thread::sleep(remaining.min(BACKUP_STEP_SLEEP));
                     }
-                    Ok(_) => return Err(BackupHelperError::BackupFailed),
                     Err(rusqlite::Error::SqliteFailure(err, _))
                         if matches!(
                             err.code,
@@ -490,7 +514,7 @@ pub fn backup_sqlite_online(
                         }
                         thread::sleep(remaining.min(BACKUP_STEP_SLEEP));
                     }
-                    Err(_) => return Err(BackupHelperError::BackupFailed),
+                    Ok(_) | Err(_) => return Err(BackupHelperError::BackupFailed),
                 }
                 // Check size ceiling mid-copy so oversized databases stop promptly.
                 if let Ok(meta) = fs::symlink_metadata(staging_file)

@@ -18,6 +18,10 @@ const NETWORK_KEY: &str = "arx-project";
 /// Renders canonical Compose YAML for `project` at `revision` and `slot`,
 /// projecting each declared secret slot onto its pinned immutable tmpfs
 /// instance name from `secret_instances`.
+///
+/// # Panics
+///
+/// Panics if a declared secret slot has no entry in `secret_instances`.
 pub fn render(
     project: &Project,
     revision: u64,

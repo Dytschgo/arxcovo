@@ -390,9 +390,9 @@ impl Docker {
     }
 
     fn exec(&mut self, argv: &[String]) -> RunResult {
-        let args: Vec<&str> = argv.iter().map(String::as_str).collect();
-        assert_eq!(&args[..2], ["--config", DOCKER_CONFIG]);
-        match &args[2..] {
+        let tokens: Vec<&str> = argv.iter().map(String::as_str).collect();
+        assert_eq!(&tokens[..2], ["--config", DOCKER_CONFIG]);
+        match &tokens[2..] {
             [
                 "image",
                 "inspect",

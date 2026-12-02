@@ -1,14 +1,14 @@
 //! The first request must be a Hello. Every valid Hello starts a fresh session
-//! and receives a HelloAck echoing its challenge. A Hello buffered across a
+//! and receives a `HelloAck` echoing its challenge. A Hello buffered across a
 //! virtio-serial port close can reach the guest before the host's fresh Hello,
 //! so both are serviced on the same connection.
 //!
 //! Requests are processed serially. A Hello arriving during a script is read
 //! only after the script finishes and its result is written. The host matches
-//! the HelloAck to its challenge and discards frames before the matching ack.
+//! the `HelloAck` to its challenge and discards frames before the matching ack.
 //! The loop retains no challenge or request history across resets.
 //!
-//! A guest that serves Compose also accepts a pinned ComposeHello, which
+//! A guest that serves Compose also accepts a pinned `ComposeHello`, which
 //! starts a Compose session in the same way. Frames whose tag does not start
 //! with `Compose` are decoded exactly as on a legacy guest, so legacy sessions
 //! keep their framing and wire format. Per settled design §3, a Compose-qualified
@@ -45,6 +45,11 @@ pub enum ScriptOutcome {
 }
 
 /// Serves a single connection until clean EOF or the first protocol error.
+///
+/// # Errors
+///
+/// Returns a [`ProtocolError`] if the handshake is missing or a request
+/// or response frame cannot be processed.
 pub fn serve(
     mut reader: impl Read,
     mut writer: impl Write,
@@ -105,6 +110,11 @@ enum Mode {
 
 /// Serves a connection on a guest that may serve Compose. With `None` this is
 /// exactly [`serve`].
+///
+/// # Errors
+///
+/// Returns a [`ProtocolError`] if a request lacks the required handshake,
+/// a frame fails validation, or transport I/O fails.
 pub fn serve_with_compose(
     mut reader: impl Read,
     mut writer: impl Write,

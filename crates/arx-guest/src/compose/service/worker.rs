@@ -29,6 +29,11 @@ use crate::compose_backup::BackupHelperError;
 
 impl ComposeService {
     pub(super) fn reconcile(&self, id: u32, operation_id: &str) -> ComposeResponse {
+        enum ReconcileOutcome {
+            Unavailable,
+            Settled(Box<Settlement>),
+        }
+
         let mut inner = lock(&self.shared.inner);
         let recovering = inner.store_uncertain;
         if recovering {
@@ -157,11 +162,6 @@ impl ComposeService {
         // Hold the VM exclusively while running read-only observation.
         inner.running = Some(operation_id.to_owned());
         drop(inner);
-
-        enum ReconcileOutcome {
-            Unavailable,
-            Settled(Box<Settlement>),
-        }
 
         let outcome = {
             let mut runner = lock(&self.shared.runner);
@@ -1141,7 +1141,7 @@ impl Steps<'_> {
     }
 
     /// Conservative volume provisioning: uses a complete `volume ls` inventory
-    /// to distinguish Absence, OwnedPresent, Collision, and Unavailable. A
+    /// to distinguish Absence, `OwnedPresent`, Collision, and Unavailable. A
     /// failed or truncated query never authorizes create, reuse, preparation,
     /// or uncharging.
     fn ensure_volume(&mut self, project: &str, volume: &VolumeSpec) -> Result<(), Step> {
@@ -1423,8 +1423,8 @@ impl Steps<'_> {
                 RunResult::OutputIncomplete { .. }
                 | RunResult::TimedOut
                 | RunResult::Signaled
-                | RunResult::LaunchFailed => return None,
-                RunResult::Exited { .. } => return None,
+                | RunResult::LaunchFailed
+                | RunResult::Exited { .. } => return None,
             };
             let mut store = lock(&self.shared.store);
             for slot in &service.secrets {
