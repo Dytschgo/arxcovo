@@ -132,6 +132,28 @@
         ]
       }
     },
+    "windows_ci_tests_skipped": {
+      "status": "measured",
+      "value": 232,
+      "unit": "tests",
+      "direction": "lower",
+      "noise_band": 0,
+      "weight": 1,
+      "source": "GitHub Actions rust (windows-latest) job log",
+      "measured_at_commit": "95a698e492ff7a66f8c15f5965c69f4152bb92d1",
+      "details": {
+        "samples": [
+          {
+            "run_id": 46793226915,
+            "attempt": 1,
+            "job_id": 143160998126,
+            "job_attempt": 1,
+            "skipped": 232,
+            "filesystem": "ReFS"
+          }
+        ]
+      }
+    },
     "arxd_crash_free_hours": {
       "status": "unmeasured",
       "value": null,
