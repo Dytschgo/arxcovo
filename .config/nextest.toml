@@ -14,3 +14,10 @@ test-group = 'windows-heavy-service'
 platform = 'cfg(target_os = "linux")'
 filter = 'test(=cluster::consensus::bound_start::enrollment_ingress::hosted::clock_reuse_campaign::retained_issuer_replays_exact_request_and_refuses_controlled_expiry)'
 success-output = "final"
+
+# Inherit the default test configuration and capture identities from each CI run.
+[profile.windows-ci.junit]
+path = "junit.xml"
+store-success-output = false
+store-failure-output = false
+report-skipped = "none"
