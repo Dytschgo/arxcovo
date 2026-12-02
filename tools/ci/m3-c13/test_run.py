@@ -58,6 +58,33 @@ class LauncherTests(unittest.TestCase):
         for invalid in ("", listed + listed, listed.replace(RUN.SELECTOR, RUN.PROBE)):
             self.assertFalse(RUN.exact_listing(invalid, RUN.SELECTOR))
 
+    def test_sqlite_assertion_is_reported_without_quarantine(self):
+        prefix = ("C13 first phase=recovery category=assertion "
+                  "at=m3_activation_linux.rs:1180 message=value-unavailable")
+        cleanup = ("C13 cleanup spawned=4 signaled=4 reaped=4 clean=4 "
+                   "helpers=38 helpers_reaped=38 helper_unknown=0")
+        for detail in ("14(14)/open", "5(261)/prepare", "6(262)/step", "unavailable/step"):
+            with self.subTest(detail=detail):
+                first = f"{prefix} sqlite={detail}"
+                _, capture = self.evidence(first, cleanup)
+                with patch.object(RUN, "write_quarantine_marker") as marker:
+                    status, output, roles, _ = self.fixture_campaign(101, capture, b"")
+                self.assertEqual((status, roles), (1, 8))
+                self.assertEqual(capture.first, first)
+                self.assertIn(first + "\n", output)
+                marker.assert_not_called()
+
+        for first in (
+            f"{prefix} sqlite=5(261)/query",
+            f"{prefix} sqlite=5(261)/prepare path=fixture-private-output",
+            f"{prefix} sqlite=5(12345678901)/prepare",
+            f"{prefix.replace('m3_activation_linux.rs', 'publish_only_probe.rs')} sqlite=5(261)/prepare",
+            f"{RUN.MINT_QUARANTINE} sqlite=5(261)/prepare",
+        ):
+            with self.subTest(first=first):
+                _, capture = self.evidence(first, cleanup)
+                self.assertIsNone(capture.first)
+
     def test_hosted_gate_is_complete(self):
         env = dict(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Linux")
         with patch.object(RUN.sys, "platform", "linux"):
