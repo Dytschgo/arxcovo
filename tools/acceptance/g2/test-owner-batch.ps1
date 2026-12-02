@@ -71,10 +71,12 @@ try {
 Assert-G2OwnerRefusal { Open-G2PinnedVmFixture $fixture $fixtureHash } 'ERR_BUNDLE_G2_VM_FIXTURE_PIN'
 Assert-G2OwnerRefusal { Open-G2PinnedVmFixture $fixture '' } 'ERR_BUNDLE_G2_VM_FIXTURE_PIN'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-try {
-    $ownerSid = $identity.User.Value
-    $isAdministrator = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole('Administrator')
-} finally { $identity.Dispose() }
+try { $ownerSid = $identity.User.Value } finally { $identity.Dispose() }
+$groups = & ([IO.Path]::Combine([Environment]::SystemDirectory, 'whoami.exe')) /groups /fo csv /nh
+if ($LASTEXITCODE -ne 0) { throw 'G2 fixture could not query token integrity' }
+$integrityLabels = [regex]::Matches(($groups -join "`n"), '"(S-1-16-[0-9]+)"')
+if ($integrityLabels.Count -ne 1) { throw 'G2 fixture expected exactly one token integrity label' }
+$isMedium = $integrityLabels[0].Groups[1].Value -ceq 'S-1-16-8192'
 & {
     # Use the production fixture ACL and the caller's own SID in scratch.
     $copyRoot = Join-Path $fixtureRoot 'protected-copy-fixture'
@@ -103,7 +105,7 @@ try {
     $deny = $stagedAcl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) |
         Where-Object { $_.IdentityReference.Value -ceq 'S-1-3-4' }
     Assert-G2OwnerTest ($deny.AccessControlType -eq 'Deny' -and $deny.FileSystemRights -eq 'ChangePermissions') 'owner-rights ACE removes DACL write access'
-    if (-not $isAdministrator) {
+    if ($isMedium) {
         try {
             [IO.File]::Open($staged, 'Open', 'Write', 'None').Dispose()
             throw 'G2 Medium fixture unexpectedly opened for write'
@@ -112,6 +114,9 @@ try {
             [IO.FileSystemAclExtensions]::SetAccessControl($stagedInfo, (New-G2VmFixtureAcl $ownerSid))
             throw 'G2 Medium fixture unexpectedly opened for DACL changes'
         } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw } }
+        'G2 Medium fixture write and DACL refusal checks passed'
+    } else {
+        'SKIP G2 fixture write and DACL refusal checks require a medium-integrity Windows runner'
     }
 
     [IO.File]::WriteAllText($fixture, '{"fixture":true}')
@@ -148,7 +153,7 @@ $runId = '0123456789ab'
     $existing = Join-Path $fixtureRoot "Arxcovo-g2-$runId"
     $null = [IO.Directory]::CreateDirectory($existing)
     # Simulate trusted ancestors only. The normal directory and ACL reads
-    # still apply to the existing Medium-owned output directory.
+    # still apply to the existing scratch output directory.
     $readDirectoryAcl = ${function:Get-G2OrdinaryDirectoryAcl}
     function Get-G2OrdinaryDirectoryAcl([string]$Path) {
         if ($Path -ceq $existing) { & $readDirectoryAcl $Path }
