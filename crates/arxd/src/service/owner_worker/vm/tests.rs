@@ -1,5 +1,6 @@
 //! ADR 0086 PR 5: the VM request set and the shape checks on worker replies.
 use super::*;
+use crate::mcp::vm::{call_forwarded, tests::idle_supervisor};
 use serde_json::json;
 
 fn tool(principal: &str, name: &str, arguments: &Value) -> VmOperation {
@@ -52,6 +53,61 @@ fn forwarded_tools_are_the_foreground_vm_set_without_any_static_or_backup_delete
         assert!(!forwarded(refused), "{refused}");
         assert!(!tool("agent", refused, &json!({})).valid(), "{refused}");
     }
+}
+
+#[test]
+fn static_vm_and_backup_maintenance_names_never_reach_dispatch() {
+    let state = crate::service::application::tests::private_temp();
+    let connection = idle_supervisor(&state).connection("agent".into());
+    let inventory = connection.inventory();
+
+    for name in [
+        "static_vm_delete",
+        "vm_delete",
+        "backup_delete",
+        "vm_backup_delete",
+        "compose_backup_delete",
+        "compose_volume_delete",
+        "compose_project_delete",
+        "compose_backup_restore",
+        "backup-retire",
+        "backup_retire",
+        "compose_backup_retire",
+    ] {
+        let (ok, value) = call_forwarded(&inventory, name, Default::default(), &|| {
+            panic!("{name} reached VM dispatch");
+        });
+        assert!(!ok, "{name}");
+        assert_eq!(Value::Object(value), json!({"reason":"invalid"}), "{name}");
+    }
+}
+
+#[test]
+fn forwarded_replies_keep_success_and_refusal_in_the_worker_envelope() {
+    let state = crate::service::application::tests::private_temp();
+    let connection = idle_supervisor(&state).connection("agent".into());
+    let inventory = connection.inventory();
+    let (ok, value) = call_forwarded(&inventory, "vm_list", Default::default(), &|| false);
+    assert!(ok);
+    assert_eq!(value.get("entries"), Some(&json!([])));
+    assert!(!value.contains_key("ok"));
+
+    // The shared snapshot-delete name reaches the foreground and returns
+    // its typed refusal for an unknown VM and restore point.
+    let now_ms = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+    let arguments = json!({
+        "vm_id":"01".repeat(16),
+        "snapshot_id":"02".repeat(16),
+        "request_id":format!("{now_ms:016x}0000000000000001"),
+    });
+    let (ok, value) = call_forwarded(
+        &inventory,
+        "vm_snapshot_delete",
+        arguments.as_object().unwrap().clone(),
+        &|| false,
+    );
+    assert!(!ok);
+    assert_eq!(Value::Object(value), json!({"reason":"not_found"}));
 }
 
 #[test]
