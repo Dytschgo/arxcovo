@@ -354,6 +354,13 @@ test('Rust retains every native, Python and package validation with exact comman
           $fragments = @(Get-ChildItem -LiteralPath crates/arxd/src/cluster/consensus/peer_transport/tests -File -Filter '*.rs' | Select-Object -ExpandProperty FullName)
           rustfmt --edition 2024 --check @fragments
           exit $LASTEXITCODE`,
+    `name: Check included VM store test formatting
+        shell: pwsh
+        run: |
+          # Cargo fmt does not follow include! into these test fragments.
+          $fragments = @(Get-ChildItem -LiteralPath crates/arxd/src/store/vm/tests -File -Filter '*.rs' | Select-Object -ExpandProperty FullName)
+          rustfmt --edition 2024 --check @fragments
+          exit $LASTEXITCODE`,
     `name: Verify pinned SQLite binding build
         shell: pwsh
         run: |
