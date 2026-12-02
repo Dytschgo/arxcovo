@@ -246,8 +246,8 @@ Commission the separate receivers before booking the live Docker window.
 
 ### Open-minimal staging
 
-After owner approval of the ADR 0087 amendment and a complete observer
-rehearsal, apply the [open-minimal procedure](docker-qualification.md#open-minimal-qualification)
+After a complete observer rehearsal, apply the approved
+[open-minimal procedure](docker-qualification.md#open-minimal-qualification)
 to steps 1–4. Confirm the WAN and downstream inventories from router
 evidence and commission every retained receiver, capture path and control
 before booking the session. Keep the same-boot TEST and DNS restoration
@@ -258,6 +258,40 @@ enrollments. Use fresh matching evidence for each port-free or port-bearing
 run and retire it on topology or inventory change. The full-open steps
 above apply when foreground has no `seal_profile`. Live paths are
 **unverified on real hardware**.
+
+#### Live commissioning gate
+
+Follow the
+[approved second amendment to ADR 0087](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-live-evidence-path).
+Book the port-free session only after the fixture, trace and instrument
+changes are reviewed and pinned. Commission under the strict C-A watch and
+collect about a week of read-only events for the later owner decision on
+C-B. Measure how often C-B would permit a manual restart without
+requalification on the same Windows boot. The backend would still pause the
+running VM under C-B. Rehearse the signed mailbox and imports with a
+throwaway key. Exercise all actual controls and confirm coverage in one
+pre-session owner-approved PC capture window.
+Confirm both off-uplink paths, the isolated drift receiver, and the private
+WAN and downstream inventory from router evidence. An empty downstream
+inventory needs evidence before omitting `RoutedBroadcast` rows.
+
+Keep the tailnet and link state stable from topology measurement through
+selection, including the enrolled VPN peer and drift/management link. In
+the session, arm the PC instruments before Docker and keep one owner UAC
+click for capture and one for the route lease. Complete the before-control,
+attested attempt and after-control sequence for all regular rows before
+the drift group. Keep the original signed row indices in the report. Wait
+for the lease-ready record and require backend refusal evidence after flow
+closure and pause. Keep the fixture paused until the refusal evidence is
+recorded, Windows has restored and selected the original route, and the
+native qualifier has verified the observer's signed report, in that order.
+The qualifier then resumes the disposable fixture solely for bounded guest
+shutdown. Require guest-initiated `SHUTDOWN` and clean release before
+selecting the dossier. A failed prerequisite leaves the guest paused for
+checked failure teardown. Finish at the stopped VM, with the separate Calm
+Life port-bearing run deferred. Plan the commissioning estimate of
+75 minutes in person, seven UAC clicks and 53 minutes remote, plus any
+conditional recovery. Live paths are **unverified on real hardware**.
 
 ## After PR 4: Calm Life workload acceptance
 
