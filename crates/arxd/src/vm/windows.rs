@@ -3970,6 +3970,20 @@ impl CheckedLaunchCore<'_> {
         .await
     }
 
+    fn writer_reopener(&self) -> impl Fn() -> io::Result<HeldWriters> + Clone + Send + 'static {
+        let pins = self.pins.clone();
+        let writers = self.writers.clone();
+        move || {
+            let guards = writers
+                .iter()
+                .map(|&index| pins[index].reopen_without_writer())
+                .collect::<io::Result<Vec<_>>>()?;
+            // Keep every pin and the additional writer exclusions
+            // through the read-only generation check.
+            Ok((pins.clone(), guards))
+        }
+    }
+
     async fn release_evidence_held(
         &mut self,
         guest_shutdown: bool,
@@ -3977,8 +3991,7 @@ impl CheckedLaunchCore<'_> {
         deadline: tokio::time::Instant,
         verify_release: impl FnOnce() -> bool + Send + 'static,
     ) -> (StopDisposition, Option<HeldWriters>) {
-        let pins = self.pins.clone();
-        let writers = self.writers.clone();
+        let reopen = self.writer_reopener();
         release_checked_child(
             ReleaseChild {
                 child: &mut self.child,
@@ -3989,15 +4002,7 @@ impl CheckedLaunchCore<'_> {
             guest_shutdown,
             clean_process_exit,
             deadline,
-            move || {
-                let guards = writers
-                    .iter()
-                    .map(|&index| pins[index].reopen_without_writer())
-                    .collect::<io::Result<Vec<_>>>()?;
-                // Keep every pin and the additional writer exclusions
-                // through the read-only generation check.
-                Ok((pins, guards))
-            },
+            reopen,
             verify_release,
         )
         .await
@@ -4632,7 +4637,7 @@ mod tests {
         fixture_spawn(FIXTURE, probe)
     }
 
-    pub(super) fn fixture_sleeper_launch() -> Option<(Child, Stdio)> {
+    pub(in crate::vm::windows) fn fixture_sleeper_launch() -> Option<(Child, Stdio)> {
         fixture_spawn(SLEEPER, 0)
     }
 

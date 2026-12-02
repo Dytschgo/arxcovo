@@ -1158,9 +1158,7 @@ impl<'a> Host for PhaseHost<'a> {
         ));
         let peer = active.peer;
         drop(active);
-        if release != StopDisposition::CleanRelease || !within_trial {
-            return Err(JOB);
-        }
+        drain_release_outcome(release, within_trial)?;
         if ticket.phase == Phase::Install {
             self.installed = Some(self.installed_pair()?);
         }
@@ -1259,8 +1257,13 @@ async fn drain_active(
         // restricted only by a shorter release budget and never extended by a
         // fresh 30 s release budget. If an OS deschedule occurs between the
         // worker's final monotonic check and `WriteFile`, at most that single
-        // frame can reach the pipe and the post-write poison forces checked Job
-        // termination (`DirtyRelease` / `TeardownUncertain`, charge retained).
+        // frame can reach the pipe and the post-write poison forces checked
+        // release (`release_checked_child`): a live owning Job is terminated
+        // (`DirtyRelease`), an already-empty Job still refuses `CleanRelease`
+        // (`DirtyRelease`), and any failure to terminate or verify exit, empty
+        // Job, joined workers, or writer exclusion yields `ChargedQuarantine`.
+        // In every poisoned case the drain refuses clean release
+        // (`TeardownUncertain`) and retains the charge.
         (DrainPath::FixtureResume, Some(qmp)) => match (trial, bounds, guarded_stdin.as_ref()) {
             (Some(trial), Some(bounds), Some(stdin)) => {
                 fixture_shutdown::execute_fixture_resume(qmp, cancel, trial, bounds, stdin, clocks)
@@ -1273,6 +1276,16 @@ async fn drain_active(
     drop(guarded_stdin);
     drop(active.pipe.take());
     finalize_drain(active, shutdown, trial, bounds, release_cutoff, clocks).await
+}
+
+pub(super) fn drain_release_outcome(
+    release: StopDisposition,
+    within_trial: bool,
+) -> Result<(), NativeRefusal> {
+    if release != StopDisposition::CleanRelease || !within_trial {
+        return Err(JOB);
+    }
+    Ok(())
 }
 
 fn combine_unclean_disposition(
@@ -1288,6 +1301,110 @@ fn combine_unclean_disposition(
     }
 }
 
+pub(super) struct DrainFinalizeTarget<'a> {
+    pub(super) child: &'a mut crate::vm::windows::Child,
+    pub(super) workers: &'a mut crate::vm::windows::WorkerSet,
+    pub(super) workers_ended: &'a mut Option<crate::vm::windows::WorkersEnded>,
+    pub(super) guarded_poisoned: Option<&'a std::sync::atomic::AtomicBool>,
+    pub(super) fixture_shutdown: Option<&'a fixture_shutdown::ShutdownResume>,
+}
+
+pub(super) struct DrainFinalizeSpec<'a> {
+    pub(super) shutdown: bool,
+    pub(super) trial: Option<fixture_shutdown::TrialCutoff>,
+    pub(super) bounds: Option<fixture_shutdown::DrainBounds>,
+    pub(super) release_cutoff: fixture_shutdown::TrialCutoff,
+    pub(super) clocks: &'a dyn crate::vm::qmp::guarded_stdin::ClockSource,
+}
+
+pub(super) async fn finalize_drain_child(
+    target: DrainFinalizeTarget<'_>,
+    spec: DrainFinalizeSpec<'_>,
+    reopen_writers: impl Fn() -> std::io::Result<crate::vm::windows::HeldWriters>
+    + Clone
+    + Send
+    + 'static,
+    verify_release: impl Fn() -> bool + Clone + Send + 'static,
+) -> (StopDisposition, bool) {
+    let deadline = spec.release_cutoff.deadline();
+    let open = |cutoff: fixture_shutdown::TrialCutoff| cutoff.is_open(spec.clocks);
+    let clean_bound = spec.bounds.map_or(deadline, |b| b.clean_bound);
+    let reap_release_deadline = deadline
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or_else(|| spec.clocks.tokio_now());
+    let reap_by = spec.bounds.map_or(reap_release_deadline, |b| b.reap_by);
+    let failure_bound = spec.bounds.map_or(deadline, |b| b.failure_bound);
+    let poisoned = target
+        .guarded_poisoned
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    let exited = !poisoned
+        && spec.shutdown
+        && target.child.reap(reap_by).await.is_ok()
+        && spec.trial.is_none_or(open);
+    let (clean, release_bound) = if exited {
+        (target.child.exit_code() == Ok(0), clean_bound)
+    } else if poisoned {
+        // Guarded-stdin poison delegates checked worker stop and live
+        // owning-Job termination directly to `release_checked_child` (#532)
+        // under the bounded failure teardown window.
+        (false, failure_bound)
+    } else {
+        // Keep the existing bounded failure teardown available after trial
+        // expiry or a failed graceful shutdown.
+        target.workers.stop();
+        if !matches!(target.child.job.active(), Ok(0)) && target.child.job.terminate().is_err() {
+            return (StopDisposition::ChargedQuarantine, false);
+        }
+        (false, failure_bound)
+    };
+    let mut release = crate::vm::windows::release_checked_child(
+        crate::vm::windows::ReleaseChild {
+            child: target.child,
+            workers: target.workers,
+            workers_ended: target.workers_ended,
+            guarded_poisoned: target.guarded_poisoned,
+        },
+        !poisoned && spec.shutdown && exited,
+        clean,
+        release_bound,
+        reopen_writers.clone(),
+        verify_release.clone(),
+    )
+    .await
+    .0;
+    let within_trial = fixture_shutdown::release_within_trial(target.fixture_shutdown, open);
+    if (release != StopDisposition::CleanRelease || !within_trial) && exited {
+        target.workers.stop();
+        let job_empty = matches!(target.child.job.active(), Ok(0));
+        if !job_empty && target.child.job.terminate().is_err() {
+            return (StopDisposition::ChargedQuarantine, false);
+        }
+        let follow_up = if target.workers_ended.is_none() || !job_empty {
+            Some(
+                crate::vm::windows::release_checked_child(
+                    crate::vm::windows::ReleaseChild {
+                        child: target.child,
+                        workers: target.workers,
+                        workers_ended: target.workers_ended,
+                        guarded_poisoned: target.guarded_poisoned,
+                    },
+                    false,
+                    false,
+                    failure_bound,
+                    reopen_writers,
+                    verify_release,
+                )
+                .await
+                .0,
+            )
+        } else {
+            None
+        };
+        release = combine_unclean_disposition(release, follow_up);
+    }
+    (release, within_trial)
+}
+
 async fn finalize_drain(
     active: &mut Active<'_>,
     shutdown: bool,
@@ -1296,56 +1413,26 @@ async fn finalize_drain(
     release_cutoff: fixture_shutdown::TrialCutoff,
     clocks: &dyn crate::vm::qmp::guarded_stdin::ClockSource,
 ) -> (StopDisposition, bool) {
-    let deadline = release_cutoff.deadline();
-    let open = |cutoff: fixture_shutdown::TrialCutoff| cutoff.is_open(clocks);
-    let clean_bound = bounds.map_or(deadline, |b| b.clean_bound);
-    let reap_release_deadline = deadline
-        .checked_sub(Duration::from_secs(2))
-        .unwrap_or_else(|| clocks.tokio_now());
-    let reap_by = bounds.map_or(reap_release_deadline, |b| b.reap_by);
-    let failure_bound = bounds.map_or(deadline, |b| b.failure_bound);
-    let exited =
-        shutdown && active.core.child.reap(reap_by).await.is_ok() && trial.is_none_or(open);
-    let (clean, release_bound) = if exited {
-        (active.core.child.exit_code() == Ok(0), clean_bound)
-    } else {
-        // Keep the existing bounded failure teardown available after trial
-        // expiry or a poisoned guarded write.
-        active.core.workers.stop();
-        if !matches!(active.core.child.job.active(), Ok(0))
-            && active.core.child.job.terminate().is_err()
-        {
-            return (StopDisposition::ChargedQuarantine, false);
-        }
-        (false, failure_bound)
-    };
-    let mut release = active
-        .core
-        .release_evidence_held(shutdown && exited, clean, release_bound, || true)
-        .await
-        .0;
-    let within_trial =
-        fixture_shutdown::release_within_trial(active.fixture_shutdown.as_ref(), open);
-    if (release != StopDisposition::CleanRelease || !within_trial) && exited {
-        active.core.workers.stop();
-        let job_empty = matches!(active.core.child.job.active(), Ok(0));
-        if !job_empty && active.core.child.job.terminate().is_err() {
-            return (StopDisposition::ChargedQuarantine, false);
-        }
-        let follow_up = if active.core.workers_ended.is_none() || !job_empty {
-            Some(
-                active
-                    .core
-                    .release_evidence_held(false, false, failure_bound, || true)
-                    .await
-                    .0,
-            )
-        } else {
-            None
-        };
-        release = combine_unclean_disposition(release, follow_up);
-    }
-    (release, within_trial)
+    let reopen = active.core.writer_reopener();
+    finalize_drain_child(
+        DrainFinalizeTarget {
+            child: &mut active.core.child,
+            workers: &mut active.core.workers,
+            workers_ended: &mut active.core.workers_ended,
+            guarded_poisoned: active.core.guarded_poisoned.as_deref(),
+            fixture_shutdown: active.fixture_shutdown.as_ref(),
+        },
+        DrainFinalizeSpec {
+            shutdown,
+            trial,
+            bounds,
+            release_cutoff,
+            clocks,
+        },
+        reopen,
+        || true,
+    )
+    .await
 }
 
 impl PhaseHost<'_> {
