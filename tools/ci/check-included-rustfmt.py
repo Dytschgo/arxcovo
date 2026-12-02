@@ -1,11 +1,13 @@
 """Check Rust files reached through include!, which cargo fmt does not follow."""
 
+from functools import cache
 import os
 from pathlib import Path
 import re
 import stat
 import subprocess
 import sys
+import tomllib
 
 
 TOKENS = re.compile(
@@ -60,27 +62,25 @@ def string_value(token):
     return re.sub(r"\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|\n[ \t\r\n]*|.)", unescape, token[1:-1], flags=re.DOTALL)
 
 
-def include_expression(tokens, source):
-    """Evaluate literals and concat! with literals or CARGO_MANIFEST_DIR."""
+def include_expression(tokens):
+    """Return the literal path or the suffix that needs a crate manifest dir."""
     if tokens[-1:] == [","]:
         tokens = tokens[:-1]
     if len(tokens) == 1:
-        return string_value(tokens[0])
+        return False, string_value(tokens[0])
     if tokens[:3] != ["concat", "!", "("] or tokens[-1:] != [")"]:
         raise ValueError("unsupported path expression (expected a literal or concat!)")
 
     parts = tokens[3:-1]
     manifest_dir = ["env", "!", "(", '"CARGO_MANIFEST_DIR"', ")"]
-    prefix = ""
-    if parts[:5] == manifest_dir:
-        manifest = next((parent for parent in source.parents if (parent / "Cargo.toml").is_file()), None)
-        if manifest is None or parts[5:6] != [","]:
-            raise ValueError("CARGO_MANIFEST_DIR requires a crate manifest and a path suffix")
-        prefix = str(manifest)
+    uses_manifest = parts[:5] == manifest_dir
+    if uses_manifest:
+        if parts[5:6] != [","]:
+            raise ValueError("CARGO_MANIFEST_DIR requires a path suffix")
         parts = parts[6:]
     if not parts or any(separator != "," for separator in parts[1::2]):
         raise ValueError("expected comma-separated concat! arguments")
-    return prefix + "".join(map(string_value, parts[::2]))
+    return uses_manifest, "".join(map(string_value, parts[::2]))
 
 
 def is_reparse(path):
@@ -107,7 +107,7 @@ def source_files(crates):
                 yield source
 
 
-def included_files(source, root):
+def include_invocations(source):
     text = source.read_text(encoding="utf-8")
     if "include" not in text:
         return
@@ -136,34 +136,93 @@ def included_files(source, root):
             if ends:
                 raise ValueError("unclosed include! invocation")
 
-            path = source.parent / include_expression(expression, source)
-            # Walk the lexical path first so a symlink followed by '..' cannot hide.
-            for component in (*reversed(path.parents), path):
-                if component.is_relative_to(root) and is_reparse(component):
-                    raise ValueError(f"include target traverses a symlink or reparse point: {path}")
-            target = path.resolve(strict=True)
-            if not target.is_relative_to(root) or not target.is_file():
-                raise ValueError(f"include target must be a file inside the repository: {path}")
-        except (OSError, ValueError) as error:
-            line = text.count("\n", 0, name_offset) + 1
-            raise ValueError(f"{source.relative_to(root)}:{line}: cannot resolve include!: {error}") from error
+            uses_manifest, suffix = include_expression(expression)
+        except ValueError as error:
+            yield text.count("\n", 0, name_offset) + 1, False, error
+        else:
+            yield text.count("\n", 0, name_offset) + 1, uses_manifest, suffix
 
-        if target.suffix == ".rs":
-            yield target
+
+def resolve_target(source, root, manifest, uses_manifest, suffix):
+    if isinstance(suffix, ValueError):
+        raise suffix
+    if uses_manifest and manifest is None:
+        raise ValueError("cannot determine the compiling crate for CARGO_MANIFEST_DIR")
+    path = source.parent / (str(manifest) + suffix if uses_manifest else suffix)
+    # Walk the lexical path first so a symlink followed by '..' cannot hide.
+    for component in (*reversed(path.parents), path):
+        if component.is_relative_to(root) and is_reparse(component):
+            raise ValueError(f"include target traverses a symlink or reparse point: {path}")
+    target = path.resolve(strict=True)
+    if not target.is_relative_to(root) or not target.is_file():
+        raise ValueError(f"include target must be a file inside the repository: {path}")
+    return target
+
+
+def discover_targets(root):
+    crates = root / "crates"
+
+    @cache
+    def is_package(directory):
+        manifest = directory / "Cargo.toml"
+        if not manifest.is_file():
+            return False
+        with manifest.open("rb") as file:
+            return "package" in tomllib.load(file)
+
+    sources = {
+        source: next((parent for parent in source.parents
+                      if parent.is_relative_to(crates) and is_package(parent)), None)
+        for source in source_files(crates)
+    }
+    manifests = set(sources.values()) - {None}
+    invocations = {}
+    fragments = set()
+    pending = sorted(sources)
+
+    # Identify potential fragments before assigning contexts. A shared fragment's
+    # location does not make it a root of its own crate's include chain.
+    while pending:
+        source = pending.pop()
+        if source in invocations:
+            continue
+        invocations[source] = list(include_invocations(source))
+        for _, uses_manifest, suffix in invocations[source]:
+            for manifest in manifests if uses_manifest else (None,):
+                try:
+                    target = resolve_target(source, root, manifest, uses_manifest, suffix)
+                except (OSError, ValueError):
+                    continue  # Only an actual include chain can establish a missing target.
+                fragments.add(target)
+                pending.append(target)
+
+    targets = set()
+    visited = set()
+    pending = [(source, sources[source]) for source in sorted(sources.keys() - fragments)]
+    while pending:
+        source, manifest = pending.pop()
+        if (source, manifest) in visited:
+            continue
+        visited.add((source, manifest))
+        for line, uses_manifest, suffix in invocations[source]:
+            try:
+                target = resolve_target(source, root, manifest, uses_manifest, suffix)
+            except (OSError, ValueError) as error:
+                context = f" (crate {manifest.relative_to(root)})" if manifest else ""
+                raise ValueError(f"{source.relative_to(root)}:{line}: cannot resolve include!{context}: {error}") from error
+            targets.add(target)
+            pending.append((target, manifest))
+
+    for source in sorted(sources.keys() - {path for path, _ in visited}):
+        if invocations[source]:
+            raise ValueError(f"{source.relative_to(root)}: ambiguous include! chain has no compiling root")
+    return targets
 
 
 def main():
     root = Path.cwd().resolve()
     try:
-        sources = set(source_files(root / "crates"))
-        targets = set()
-        pending = sorted(sources)
-        while pending:
-            for target in included_files(pending.pop(), root):
-                targets.add(target)
-                if target not in sources:
-                    sources.add(target)
-                    pending.append(target)
+        targets = discover_targets(root)
         if not targets:
             raise ValueError("no Rust include! targets found under crates/")
 

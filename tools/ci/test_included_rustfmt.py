@@ -31,11 +31,13 @@ class IncludedRustfmtTest(unittest.TestCase):
 const EXAMPLE: &str = r#"include!("example.rs")"#;
 #[cfg(test)]
 include /* keep scanning */ ! (
-    concat!(env!("CARGO_MANIFEST_DIR"), "/src/first.rs",)
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/first.inc",)
 );
-include! { "first.rs" }
+include! { "first.inc" }
+const TEXT: &str = include_str!("irrelevant.txt");
+const BYTES: &[u8] = include_bytes!("irrelevant.bin");
 ''')
-        self.write("crates/another-crate/src/first.rs", 'include!(r#"../../../support/second.rs"#);\n')
+        self.write("crates/another-crate/src/first.inc", 'include!(r#"../../../support/second.rs"#);\n')
         self.write("support/second.rs", r'include!("third\u{2e}rs");' + "\n")
         self.write("support/third.rs", "fn third() {}\n")
         self.rustfmt.return_value.returncode = 1
@@ -43,15 +45,39 @@ include! { "first.rs" }
         self.assertEqual(main(), 1)
         self.rustfmt.assert_called_once_with([
             "rustfmt", "--edition", "2024", "--check", "--",
-            "crates/another-crate/src/first.rs", "support/second.rs", "support/third.rs",
+            "crates/another-crate/src/first.inc", "support/second.rs", "support/third.rs",
         ])
         self.assertIn("Checking 3 Rust include! targets with rustfmt", self.stdout.getvalue())
 
+    def test_shared_fragment_uses_each_compiling_crate(self):
+        for crate in ("alpha", "beta"):
+            self.write(f"crates/{crate}/Cargo.toml", f'[package]\nname = "{crate}"\n')
+            self.write(f"crates/{crate}/src/lib.rs", 'include!("../../support/shared.rs");\n')
+            self.write(f"crates/{crate}/src/compiled.inc", "fn compiled() {}\n")
+        self.write("crates/support/Cargo.toml", '[package]\nname = "support"\n')
+        self.write("crates/support/shared.rs", 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/compiled.inc"));\n')
+        self.rustfmt.return_value.returncode = 0
+
+        self.assertEqual(main(), 0, self.stderr.getvalue())
+        self.rustfmt.assert_called_once_with([
+            "rustfmt", "--edition", "2024", "--check", "--",
+            "crates/alpha/src/compiled.inc", "crates/beta/src/compiled.inc", "crates/support/shared.rs",
+        ])
+
+    def test_cyclic_chain_without_a_compiling_root_is_ambiguous(self):
+        self.write("crates/another-crate/src/a.rs", 'include!("b.inc");\n')
+        self.write("crates/another-crate/src/b.inc", 'include!("a.rs");\n')
+        self.assertEqual(main(), 1)
+        self.assertIn("a.rs: ambiguous include! chain has no compiling root", self.stderr.getvalue())
+        self.rustfmt.assert_not_called()
+
     def test_missing_and_unhandled_targets_fail_before_rustfmt(self):
+        self.write("crates/Cargo.toml", "[workspace]\n")
         source = "crates/another-crate/src/lib.rs"
         for invocation, message in [
             ('include!("missing.rs");\n', "missing.rs"),
             ('include!(env!("OUT_DIR"));\n', "unsupported path expression"),
+            ('include!(concat!(env!("CARGO_MANIFEST_DIR"), "/file.rs"));\n', "cannot determine the compiling crate"),
         ]:
             with self.subTest(invocation=invocation):
                 self.write(source, invocation)

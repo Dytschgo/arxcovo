@@ -545,6 +545,20 @@ async fn start_behind_a_held_registration_is_busy_without_a_durable_write() {
             .unwrap()
     );
 
+    assert_occupied_slot_start_requests_leave_ledger_unchanged(&h, vm, &started);
+
+    resume.send(()).unwrap();
+    assert_admission_closed(&h);
+    drop(client);
+    let _ = h.shutdown().await;
+}
+
+fn assert_occupied_slot_start_requests_leave_ledger_unchanged(
+    h: &Harness,
+    vm: Id,
+    started: &Value,
+) {
+    let supervisor = h.supervisor();
     // Insert an unrelated expired terminal operation and advance fake UTC
     // within the replay window. Occupied-slot replay and refusals must make
     // zero durable writes (no retry-clock advance and no expired-row pruning).
@@ -566,8 +580,8 @@ async fn start_behind_a_held_registration_is_busy_without_a_durable_write() {
         )?;
         Ok(())
     }).unwrap();
-    let operations = operation_count(&h);
-    let high_water_before = retry_high_water(&h);
+    let operations = operation_count(h);
+    let high_water_before = retry_high_water(h);
     h.now.store(UTC + 5_000, Ordering::SeqCst);
 
     // Exact replay returns the old receipt with zero durable writes.
@@ -584,15 +598,15 @@ async fn start_behind_a_held_registration_is_busy_without_a_durable_write() {
             |_, _, _, _| panic!("a replay reached a worker"),
         )
         .unwrap();
-    assert_eq!(replay, started);
+    assert_eq!(&replay, started);
     assert_eq!(
-        retry_high_water(&h),
+        retry_high_water(h),
         high_water_before,
         "occupied-slot replay advanced vm_retry_clock"
     );
-    assert_eq!(operation_count(&h), operations);
+    assert_eq!(operation_count(h), operations);
     assert!(
-        operation_exists(&h, expired_op),
+        operation_exists(h, expired_op),
         "occupied-slot replay pruned an expired operation"
     );
 
@@ -607,8 +621,8 @@ async fn start_behind_a_held_registration_is_busy_without_a_durable_write() {
         |_, _, _, _| panic!("a colliding key reached a worker"),
     );
     assert_eq!(collision.unwrap_err().0, "key_collision");
-    assert_eq!(retry_high_water(&h), high_water_before);
-    assert!(operation_exists(&h, expired_op));
+    assert_eq!(retry_high_water(h), high_water_before);
+    assert!(operation_exists(h, expired_op));
 
     let stale_req = Request {
         principal: "alpha",
@@ -626,8 +640,8 @@ async fn start_behind_a_held_registration_is_busy_without_a_durable_write() {
         |_, _, _, _| panic!("a stale key reached a worker"),
     );
     assert_eq!(stale.unwrap_err().0, "stale_key");
-    assert_eq!(retry_high_water(&h), high_water_before);
-    assert!(operation_exists(&h, expired_op));
+    assert_eq!(retry_high_water(h), high_water_before);
+    assert!(operation_exists(h, expired_op));
 
     // Fresh valid key returns Busy while keeping both high_water_ms and the
     // unrelated expired terminal operation row intact.
@@ -641,20 +655,15 @@ async fn start_behind_a_held_registration_is_busy_without_a_durable_write() {
     );
     assert_eq!(fresh.unwrap_err().0, "busy");
     assert_eq!(
-        retry_high_water(&h),
+        retry_high_water(h),
         high_water_before,
         "occupied-slot busy advanced vm_retry_clock"
     );
-    assert_eq!(operation_count(&h), operations);
+    assert_eq!(operation_count(h), operations);
     assert!(
-        operation_exists(&h, expired_op),
+        operation_exists(h, expired_op),
         "occupied-slot busy pruned an expired operation"
     );
-
-    resume.send(()).unwrap();
-    assert_admission_closed(&h);
-    drop(client);
-    let _ = h.shutdown().await;
 }
 
 fn cleanup_id(h: &Harness, vm: Id) -> Option<i64> {

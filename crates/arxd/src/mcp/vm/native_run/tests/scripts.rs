@@ -342,9 +342,7 @@ impl ScriptRun {
     }
 }
 
-async fn script_run(h: &Harness, client: &Client, number: u64) -> ScriptRun {
-    let (vm, slots, pins, scope) = bound_clone(h, client).await;
-    let supervisor = h.supervisor().clone();
+async fn prepare_script_launch(supervisor: &Arc<Supervisor>) -> (ScriptLaunch, ComposedCleanup) {
     assert!(
         supervisor
             .native_scripts
@@ -374,16 +372,26 @@ async fn script_run(h: &Harness, client: &Client, number: u64) -> ScriptRun {
     let mut qmp = Qmp::handshake(read, write, &ready).await.unwrap();
     qmp.release_startup_hold(&ready, || true).await.unwrap();
     let channel = GuestChannel::ready(serial, &mut qmp, &ready).await.unwrap();
-    let pings = Arc::new(AtomicUsize::new(0));
     let launch = ScriptLaunch {
-        alive: alive.clone(),
-        pings: pings.clone(),
+        alive,
+        pings: Arc::new(AtomicUsize::new(0)),
         channel,
         _qmp: qmp,
-        control: control.clone(),
-        teardown: teardown.clone(),
+        control,
+        teardown,
         proof: None,
     };
+    (launch, cleanup)
+}
+
+async fn script_run(h: &Harness, client: &Client, number: u64) -> ScriptRun {
+    let (vm, slots, pins, scope) = bound_clone(h, client).await;
+    let supervisor = h.supervisor().clone();
+    let (launch, cleanup) = prepare_script_launch(&supervisor).await;
+    let alive = launch.alive.clone();
+    let control = launch.control.clone();
+    let pings = launch.pings.clone();
+    let teardown = launch.teardown.clone();
     let finished = Arc::new(AtomicBool::new(false));
     let worker_finished = finished.clone();
     let revoked = Arc::new(AtomicBool::new(false));
