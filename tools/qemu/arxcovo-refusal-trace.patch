@@ -22,7 +22,7 @@ diff --git a/net/slirp.c b/net/slirp.c
  #include "qobject/qdict.h"
  #include "util.h"
  #include "migration/register.h"
-@@ -105,6 +106,156 @@ static struct slirp_config_str *slirp_configs;
+@@ -105,6 +106,157 @@ static struct slirp_config_str *slirp_configs;
  static QTAILQ_HEAD(, SlirpState) slirp_stacks =
      QTAILQ_HEAD_INITIALIZER(slirp_stacks);
  
@@ -170,8 +170,9 @@ diff --git a/net/slirp.c b/net/slirp.c
 +{
 +    Slirp *slirp = arx_fixture_slirp();
 +
-+    if (!slirp || !runstate_check(RUN_STATE_PAUSED) ||
-+        !slirp_arx_drift_release(slirp)) {
++    /* A wrong-phase release still consumes and discards the checkpoint. */
++    if (!slirp ||
++        !slirp_arx_drift_release(slirp, runstate_check(RUN_STATE_PAUSED))) {
 +        error_setg(errp, "Arxcovo drift release refused");
 +    }
 +}
@@ -179,7 +180,7 @@ diff --git a/net/slirp.c b/net/slirp.c
  static int slirp_hostfwd(SlirpState *s, const char *redir_str, Error **errp);
  static int slirp_guestfwd(SlirpState *s, const char *config_str, Error **errp);
  
-@@ -706,6 +857,14 @@ static int net_slirp_init(NetClientState *peer, const char *model,
+@@ -706,6 +858,14 @@ static int net_slirp_init(NetClientState *peer, const char *model,
          goto error;
      }
      s->arx_public_egress = arx_policy != NULL;
@@ -315,7 +316,7 @@ diff --git a/subprojects/slirp/meson.build b/subprojects/slirp/meson.build
 diff --git a/subprojects/slirp/src/arx-egress.c b/subprojects/slirp/src/arx-egress.c
 --- a/subprojects/slirp/src/arx-egress.c
 +++ b/subprojects/slirp/src/arx-egress.c
-@@ -447,6 +447,23 @@ bool slirp_arx_enable(Slirp *slirp, const char *path, void (*fault)(void))
+@@ -447,19 +447,39 @@ bool slirp_arx_enable(Slirp *slirp, const char *path, void (*fault)(void))
      return true;
  }
  
@@ -339,7 +340,31 @@ diff --git a/subprojects/slirp/src/arx-egress.c b/subprojects/slirp/src/arx-egre
  bool arx_allows(Slirp *slirp, struct in_addr address)
  {
      struct ArxEgress *policy = slirp->arx;
-@@ -655,6 +672,9 @@ bool slirp_arx_enable(Slirp *slirp, const char *path, void (*fault)(void))
+     uint32_t host = ntohl(address.s_addr);
+ 
+-    return !g_atomic_int_get(&policy->faulted) &&
+-           (address.s_addr & slirp->vnetwork_mask.s_addr) !=
+-               slirp->vnetwork_addr.s_addr &&
+-           !(policy->open
+-                 ? prefix_matches(arx_open_special, G_N_ELEMENTS(arx_open_special), host)
+-                 : prefix_matches(arx_special, G_N_ELEMENTS(arx_special), host)) &&
+-           !prefix_matches((const struct ArxPrefix *)policy->deny->data,
+-                           policy->deny->len, host);
++    /* The fixture release gate sees each evaluation exactly once. */
++    return arx_release_gate(
++        slirp,
++        !g_atomic_int_get(&policy->faulted) &&
++            (address.s_addr & slirp->vnetwork_mask.s_addr) !=
++                slirp->vnetwork_addr.s_addr &&
++            !(policy->open
++                  ? prefix_matches(arx_open_special, G_N_ELEMENTS(arx_open_special), host)
++                  : prefix_matches(arx_special, G_N_ELEMENTS(arx_special), host)) &&
++            !prefix_matches((const struct ArxPrefix *)policy->deny->data,
++                            policy->deny->len, host));
+ }
+ 
+ bool arx_check_peer(Slirp *slirp, const struct sockaddr_storage *peer)
+@@ -655,6 +675,9 @@ bool slirp_arx_enable(Slirp *slirp, const char *path, void (*fault)(void))
      return false;
  }
  
@@ -352,7 +377,7 @@ diff --git a/subprojects/slirp/src/arx-egress.c b/subprojects/slirp/src/arx-egre
 diff --git a/subprojects/slirp/src/arx-egress.h b/subprojects/slirp/src/arx-egress.h
 --- a/subprojects/slirp/src/arx-egress.h
 +++ b/subprojects/slirp/src/arx-egress.h
-@@ -3,6 +3,28 @@
+@@ -3,6 +3,32 @@
  #define SLIRP_ARX_EGRESS_H
  
  struct socket;
@@ -375,6 +400,10 @@ diff --git a/subprojects/slirp/src/arx-egress.h b/subprojects/slirp/src/arx-egre
 +bool arx_trace_start(Slirp *slirp);
 +void arx_trace_refusal(Slirp *slirp, enum ArxRefusal reason);
 +bool arx_drift_ingress(Slirp *slirp, const uint8_t *pkt, int len);
++bool arx_release_gate(Slirp *slirp, bool allowed);
++void arx_trace_cleanup(Slirp *slirp);
++size_t arx_trace_held_bytes(Slirp *slirp);
++unsigned arx_trace_gate_evaluations(Slirp *slirp);
 +bool arx_fault_latched(Slirp *slirp);
 +bool arx_fault_quiesced(Slirp *slirp);
 +void arx_slirp_input_gate(Slirp *slirp, const uint8_t *pkt, int pkt_len);
@@ -385,7 +414,7 @@ diff --git a/subprojects/slirp/src/arx-refusal-trace.c b/subprojects/slirp/src/a
 new file mode 100644
 --- /dev/null
 +++ b/subprojects/slirp/src/arx-refusal-trace.c
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,528 @@
 +/* Fixture-only observation of guest-ingress refusals and the one-shot drift
 + * checkpoint (ADR 0087 amendment 2). Only the open-minimal fixture launch
 + * argument enables either; production plans never do. */
@@ -408,7 +437,7 @@ new file mode 100644
 +    enum ArxHoldState state;
 +    uint16_t sport; /* Network order source port of the held tuple. */
 +    int length;
-+    uint8_t frame[ARX_HOLD_FRAME];
++    uint8_t *frame; /* Owned copy of the held frame, NULL once discarded. */
 +};
 +
 +struct ArxTrace {
@@ -421,6 +450,9 @@ new file mode 100644
 +    size_t holds;
 +    struct ArxHold hold[SLIRP_ARX_DRIFT_HOLDS];
 +    const struct ArxHold *binding; /* The hold a new record belongs to. */
++    bool releasing;      /* Inside the single release. */
++    bool gate_allowed;   /* The policy gate allowed a held retry. */
++    unsigned evaluations; /* Policy evaluations made while releasing. */
 +};
 +
 +bool arx_trace_start(Slirp *slirp)
@@ -432,18 +464,82 @@ new file mode 100644
 +    return slirp->arx_trace != NULL;
 +}
 +
++static void discard_frame(struct ArxHold *hold)
++{
++    g_free(hold->frame);
++    hold->frame = NULL;
++    hold->length = 0;
++}
++
++/* Discard every held retry and invalidate the snapshot. Held tuples remain
++ * drop filters. */
++static void fail_group(struct ArxTrace *trace)
++{
++    for (size_t i = 0; i < trace->holds; i++) {
++        struct ArxHold *hold = &trace->hold[i];
++        if (hold->state == ARX_HOLD_HELD) {
++            hold->state = ARX_HOLD_SPENT;
++        }
++        discard_frame(hold);
++    }
++    trace->group = ARX_GROUP_FAILED;
++}
++
++/* An armed group past its lifetime is discarded wherever it is observed. */
++static void expire(struct ArxTrace *trace)
++{
++    if (trace->group == ARX_GROUP_ARMED && g_get_monotonic_time() >= trace->expires) {
++        fail_group(trace);
++    }
++}
++
++void arx_trace_cleanup(Slirp *slirp)
++{
++    struct ArxTrace *trace = slirp->arx_trace;
++
++    if (!trace) {
++        return;
++    }
++    for (size_t i = 0; i < trace->holds; i++) {
++        discard_frame(&trace->hold[i]);
++    }
++    g_free(trace);
++    slirp->arx_trace = NULL;
++}
++
 +bool slirp_arx_trace_snapshot(Slirp *slirp, const uint8_t **records, size_t *len,
 +                              const uint8_t **schedule)
 +{
-+    const struct ArxTrace *trace = slirp->arx_trace;
++    struct ArxTrace *trace = slirp->arx_trace;
 +
-+    if (!trace || trace->lost || trace->group == ARX_GROUP_FAILED) {
++    if (!trace) {
++        return false;
++    }
++    expire(trace);
++    if (trace->lost || trace->group == ARX_GROUP_FAILED) {
 +        return false;
 +    }
 +    *records = &trace->records[0][0];
 +    *len = trace->count * ARX_TRACE_WIDTH;
 +    *schedule = trace->group == ARX_GROUP_NONE ? NULL : trace->schedule;
 +    return true;
++}
++
++/* Fixture introspection for the libslirp harness. */
++size_t arx_trace_held_bytes(Slirp *slirp)
++{
++    const struct ArxTrace *trace = slirp->arx_trace;
++    size_t bytes = 0;
++
++    for (size_t i = 0; trace && i < trace->holds; i++) {
++        bytes += trace->hold[i].frame ? (size_t)trace->hold[i].length : 0;
++    }
++    return bytes;
++}
++
++unsigned arx_trace_gate_evaluations(Slirp *slirp)
++{
++    return slirp->arx_trace ? slirp->arx_trace->evaluations : 0;
 +}
 +
 +static uint16_t be16(const uint8_t *p)
@@ -461,17 +557,27 @@ new file mode 100644
 +
 +/* IPv4 addresses occupy the first four bytes of their 16-byte fields. The
 + * correlation field holds a TCP sequence, a UDP payload SHA-256, or an ICMP
-+ * message SHA-256. Never retain application bytes. */
++ * message SHA-256. Never retain application bytes. Lengths are checked
++ * before any header pointer is formed. */
 +static bool decode(const struct ArxTraceInput *input, uint8_t *out)
 +{
-+    const uint8_t *ip = input->packet + ETH_HLEN;
-+    size_t length = input->length - ETH_HLEN;
++    const uint8_t *ip;
++    size_t length;
 +    size_t header;
 +    size_t payload;
 +    unsigned protocol;
-+    uint16_t ether = be16(input->packet + 12);
++    uint16_t ether;
 +
-+    if (ether == ETH_P_IP && length >= 20 && ip[0] >> 4 == 4) {
++    if (input->length < ETH_HLEN) {
++        return false;
++    }
++    length = (size_t)input->length - ETH_HLEN;
++    ether = be16(input->packet + 12);
++    if (ether == ETH_P_IP && length >= 20) {
++        ip = input->packet + ETH_HLEN;
++        if (ip[0] >> 4 != 4) {
++            return false;
++        }
 +        header = (ip[0] & 15) * 4;
 +        size_t total = be16(ip + 2);
 +        if (header < 20 || total < header || total > length) {
@@ -486,7 +592,11 @@ new file mode 100644
 +            /* A fragment carries no usable flow identity. */
 +            return false;
 +        }
-+    } else if (ether == ETH_P_IPV6 && length >= 40 && ip[0] >> 4 == 6) {
++    } else if (ether == ETH_P_IPV6 && length >= 40) {
++        ip = input->packet + ETH_HLEN;
++        if (ip[0] >> 4 != 6) {
++            return false;
++        }
 +        header = 40;
 +        payload = be16(ip + 4);
 +        if (payload > length - header) {
@@ -576,6 +686,22 @@ new file mode 100644
 +    trace_record(slirp, reason, slirp->arx_trace ? slirp->arx_trace->binding : NULL);
 +}
 +
++/* Every guest-destination policy evaluation passes through here. During the
++ * release this one evaluation is both the refusal evidence and the
++ * acceptance check: an allowing result is recorded and still denied, so a
++ * held retry is never forwarded. */
++bool arx_release_gate(Slirp *slirp, bool allowed)
++{
++    struct ArxTrace *trace = slirp->arx_trace;
++
++    if (!trace || !trace->releasing) {
++        return allowed;
++    }
++    trace->evaluations++;
++    trace->gate_allowed |= allowed;
++    return false;
++}
++
 +bool slirp_arx_drift_arm(Slirp *slirp, const uint8_t *schedule,
 +                         const struct SlirpArxDriftHold *holds, size_t count,
 +                         uint32_t ttl_ms)
@@ -623,74 +749,62 @@ new file mode 100644
 +    return true;
 +}
 +
-+/* Discard every held retry. Held tuples remain drop filters. */
-+static void fail_group(struct ArxTrace *trace)
-+{
-+    for (size_t i = 0; i < trace->holds; i++) {
-+        struct ArxHold *hold = &trace->hold[i];
-+        if (hold->state == ARX_HOLD_HELD) {
-+            hold->state = ARX_HOLD_SPENT;
-+        }
-+        hold->length = 0;
-+        memset(hold->frame, 0, sizeof(hold->frame));
-+    }
-+    trace->group = ARX_GROUP_FAILED;
-+}
-+
 +struct ArxTuple {
 +    uint8_t protocol;
 +    uint8_t flags;
 +    uint32_t dst;   /* Network order. */
 +    uint16_t sport; /* Network order. */
 +    uint16_t dport; /* Network order. */
-+    const uint8_t *payload;
++    size_t payload_offset; /* From the start of the frame. */
 +    size_t payload_len;
 +};
 +
 +/* A well-formed, unfragmented IPv4 TCP or UDP frame from the guest. Anything
-+ * else takes the normal path and its existing checks. */
++ * else takes the normal path and its existing checks. Every header length
++ * is checked against the frame before it is read. */
 +static bool guest_tuple(Slirp *slirp, const uint8_t *pkt, int len, struct ArxTuple *t)
 +{
-+    const uint8_t *ip = pkt + ETH_HLEN;
-+    const uint8_t *transport = ip + 20;
++    const size_t ip = ETH_HLEN;
++    const size_t transport = ETH_HLEN + 20;
 +    size_t total;
 +    size_t payload;
 +
-+    if (len < ETH_HLEN + 20 || be16(pkt + 12) != ETH_P_IP || ip[0] != 0x45) {
++    if (len < 0 || (size_t)len < transport || be16(pkt + 12) != ETH_P_IP ||
++        pkt[ip] != 0x45) {
 +        return false;
 +    }
-+    total = be16(ip + 2);
-+    if (total < 20 || total > (size_t)len - ETH_HLEN || (be16(ip + 6) & 0x3fff) ||
-+        memcmp(ip + 12, &slirp->vdhcp_startaddr.s_addr, 4)) {
++    total = be16(pkt + ip + 2);
++    if (total < 20 || total > (size_t)len - ETH_HLEN || (be16(pkt + ip + 6) & 0x3fff) ||
++        memcmp(pkt + ip + 12, &slirp->vdhcp_startaddr.s_addr, 4)) {
 +        return false;
 +    }
 +    payload = total - 20;
-+    t->protocol = ip[9];
++    t->protocol = pkt[ip + 9];
 +    if (t->protocol == IPPROTO_TCP) {
 +        size_t offset;
 +        if (payload < 20) {
 +            return false;
 +        }
-+        offset = (size_t)(transport[12] >> 4) * 4;
++        offset = (size_t)(pkt[transport + 12] >> 4) * 4;
 +        if (offset < 20 || offset > payload) {
 +            return false;
 +        }
-+        t->flags = transport[13];
-+        t->payload = transport + offset;
++        t->flags = pkt[transport + 13];
++        t->payload_offset = transport + offset;
 +        t->payload_len = payload - offset;
 +    } else if (t->protocol == IPPROTO_UDP) {
-+        if (payload < 8 || be16(transport + 4) != payload) {
++        if (payload < 8 || be16(pkt + transport + 4) != payload) {
 +            return false;
 +        }
 +        t->flags = 0;
-+        t->payload = transport + 8;
++        t->payload_offset = transport + 8;
 +        t->payload_len = payload - 8;
 +    } else {
 +        return false;
 +    }
-+    memcpy(&t->dst, ip + 16, 4);
-+    memcpy(&t->sport, transport, 2);
-+    memcpy(&t->dport, transport + 2, 2);
++    memcpy(&t->dst, pkt + ip + 16, 4);
++    memcpy(&t->sport, pkt + transport, 2);
++    memcpy(&t->dport, pkt + transport + 2, 2);
 +    return true;
 +}
 +
@@ -701,7 +815,8 @@ new file mode 100644
 +           t->sport == hold->sport;
 +}
 +
-+static bool armed_retry(const struct ArxHold *hold, const struct ArxTuple *t)
++static bool armed_retry(const struct ArxHold *hold, const struct ArxTuple *t,
++                        const uint8_t *pkt)
 +{
 +    if (hold->state != ARX_HOLD_ARMED || t->protocol != hold->key.protocol ||
 +        t->dst != hold->key.address.s_addr || t->dport != htons(hold->key.port)) {
@@ -713,7 +828,7 @@ new file mode 100644
 +    }
 +    return (!hold->key.source_port || t->sport == htons(hold->key.source_port)) &&
 +           t->payload_len >= SLIRP_ARX_DRIFT_TAG &&
-+           !memcmp(t->payload, hold->key.tag, SLIRP_ARX_DRIFT_TAG);
++           !memcmp(pkt + t->payload_offset, hold->key.tag, SLIRP_ARX_DRIFT_TAG);
 +}
 +
 +/* Runs before any policy check or host socket operation. Returns true when
@@ -727,9 +842,7 @@ new file mode 100644
 +        !guest_tuple(slirp, pkt, len, &tuple)) {
 +        return false;
 +    }
-+    if (trace->group == ARX_GROUP_ARMED && g_get_monotonic_time() >= trace->expires) {
-+        fail_group(trace);
-+    }
++    expire(trace);
 +    for (size_t i = 0; i < trace->holds; i++) {
 +        if (held_tuple(&trace->hold[i], &tuple)) {
 +            /* A retransmission or later segment: dropped unevaluated. */
@@ -739,7 +852,7 @@ new file mode 100644
 +    }
 +    for (size_t i = 0; i < trace->holds; i++) {
 +        struct ArxHold *hold = &trace->hold[i];
-+        if (!armed_retry(hold, &tuple)) {
++        if (!armed_retry(hold, &tuple, pkt)) {
 +            continue;
 +        }
 +        if (trace->group != ARX_GROUP_ARMED) {
@@ -747,7 +860,7 @@ new file mode 100644
 +            trace_record(slirp, ARX_HELD_DROP, hold);
 +            return true;
 +        }
-+        if (len > ARX_HOLD_FRAME) {
++        if (len > ARX_HOLD_FRAME || !(hold->frame = g_try_malloc(len))) {
 +            trace->lost = true;
 +            fail_group(trace);
 +            return true;
@@ -774,49 +887,55 @@ new file mode 100644
 +    return false;
 +}
 +
-+/* The host-side continuation. The caller runs it on the QEMU main loop with
-+ * the guest paused. Each held retry is evaluated once, in row order, at the
-+ * normal pre-socket policy gate. Only a denial there is accepted, so a held
-+ * retry is never forwarded. Any other outcome discards the whole group. */
-+bool slirp_arx_drift_release(Slirp *slirp)
++/* The host-side continuation, single use whether or not it succeeds. The
++ * caller runs it on the QEMU main loop and reports whether the guest is
++ * paused. Each held retry is evaluated exactly once, in row order, at the
++ * normal pre-socket policy gate, and only a denial there is accepted. Any
++ * refusal, including a wrong phase or a repeated call, discards the group
++ * and invalidates the snapshot. */
++bool slirp_arx_drift_release(Slirp *slirp, bool guest_paused)
 +{
 +    struct ArxTrace *trace = slirp->arx_trace;
 +    bool ok;
 +
-+    if (!trace || trace->group != ARX_GROUP_ARMED) {
++    if (!trace) {
 +        return false;
 +    }
-+    ok = !trace->lost && g_get_monotonic_time() < trace->expires &&
++    expire(trace);
++    ok = trace->group == ARX_GROUP_ARMED && guest_paused && !trace->lost &&
 +         arx_fault_quiesced(slirp);
 +    for (size_t i = 0; ok && i < trace->holds; i++) {
-+        ok = trace->hold[i].state == ARX_HOLD_HELD;
++        ok = trace->hold[i].state == ARX_HOLD_HELD && trace->hold[i].frame;
 +    }
++    trace->releasing = true;
 +    for (size_t i = 0; ok && i < trace->holds; i++) {
 +        struct ArxHold *hold = &trace->hold[i];
 +        const struct ArxTraceInput input = { hold->frame, hold->length };
 +        const struct ArxTraceInput *previous = slirp->arx_input;
 +        uint32_t before = trace->count;
++        unsigned evaluations = trace->evaluations;
 +        unsigned site = hold->key.protocol == IPPROTO_TCP ? ARX_REFUSE_TCP
 +                                                          : ARX_REFUSE_UDP;
 +
-+        /* The latched fault makes the gate deny every guest destination.
-+         * Check it and the closed flows first; never reach a socket. */
-+        if (target_socket(&slirp->tcb, hold) || target_socket(&slirp->udb, hold) ||
-+            arx_allows(slirp, hold->key.address)) {
++        /* Flow closure is a precondition, not a policy evaluation. */
++        if (target_socket(&slirp->tcb, hold) || target_socket(&slirp->udb, hold)) {
 +            ok = false;
 +            break;
 +        }
 +        trace->binding = hold;
++        trace->gate_allowed = false;
 +        slirp->arx_input = &input;
 +        arx_slirp_input_gate(slirp, hold->frame, hold->length);
 +        slirp->arx_input = previous;
 +        trace->binding = NULL;
 +        hold->state = ARX_HOLD_SPENT;
-+        hold->length = 0;
-+        ok = !trace->lost && trace->count == before + 1 &&
++        discard_frame(hold);
++        ok = !trace->lost && trace->evaluations == evaluations + 1 &&
++             !trace->gate_allowed && trace->count == before + 1 &&
 +             trace->records[before][0] == site &&
 +             !target_socket(&slirp->tcb, hold) && !target_socket(&slirp->udb, hold);
 +    }
++    trace->releasing = false;
 +    if (!ok) {
 +        fail_group(trace);
 +        return false;
@@ -849,7 +968,7 @@ diff --git a/subprojects/slirp/src/ip_input.c b/subprojects/slirp/src/ip_input.c
 diff --git a/subprojects/slirp/src/libslirp.h b/subprojects/slirp/src/libslirp.h
 --- a/subprojects/slirp/src/libslirp.h
 +++ b/subprojects/slirp/src/libslirp.h
-@@ -70,6 +70,41 @@ typedef struct Slirp Slirp;
+@@ -70,6 +70,44 @@ typedef struct Slirp Slirp;
  SLIRP_EXPORT
  bool slirp_arx_enable(Slirp *slirp, const char *path, void (*fault)(void));
  
@@ -884,9 +1003,12 @@ diff --git a/subprojects/slirp/src/libslirp.h b/subprojects/slirp/src/libslirp.h
 +bool slirp_arx_drift_arm(Slirp *slirp, const uint8_t *schedule,
 +                         const struct SlirpArxDriftHold *holds, size_t count,
 +                         uint32_t ttl_ms);
-+/* Single use. Requires the latched, quiesced fault and every retry held. */
++/* Single use whether or not it succeeds: any refusal, including a running
++ * guest or a repeated call, discards the group and invalidates the
++ * snapshot. Requires the paused guest, the latched and quiesced fault and
++ * every retry held. */
 +SLIRP_EXPORT
-+bool slirp_arx_drift_release(Slirp *slirp);
++bool slirp_arx_drift_release(Slirp *slirp, bool guest_paused);
 +
  /* Flags passed to SlirpAddPollCb and to be returned by SlirpGetREventsCb. */
  enum {
@@ -898,7 +1020,7 @@ diff --git a/subprojects/slirp/src/slirp.c b/subprojects/slirp/src/slirp.c
      }
  
      arx_cleanup(slirp);
-+    g_free(slirp->arx_trace);
++    arx_trace_cleanup(slirp);
      ip_cleanup(slirp);
      ip6_cleanup(slirp);
      m_cleanup(slirp);
@@ -1026,7 +1148,7 @@ diff --git a/subprojects/slirp/src/udp.c b/subprojects/slirp/src/udp.c
 diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/arx-egress-test.c
 --- a/subprojects/slirp/test/arx-egress-test.c
 +++ b/subprojects/slirp/test/arx-egress-test.c
-@@ -288,6 +288,364 @@ static void packet(Slirp *slirp, int protocol, uint32_t destination, uint16_t po
+@@ -288,6 +288,459 @@ static void packet(Slirp *slirp, int protocol, uint32_t destination, uint16_t po
      slirp_input(slirp, frame, 14 + 20 + len);
  }
  
@@ -1065,6 +1187,7 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
 +        put16(transport + 4, len);
 +    } else {
 +        uint8_t pseudo[12 + 20 + 64] = { 0 };
++        memcpy(transport + 4, "\x11\x22\x33\x44", 4);
 +        transport[12] = 0x50;
 +        transport[13] = flags;
 +        put16(transport + 14, 4096);
@@ -1146,6 +1269,29 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
 +    g_assert_cmpmem(record + 84, 8, binding, 8);
 +}
 +
++/* Golden v2 records shared with the Rust decoder test
++ * (crates/arxd/src/vm/qmp/refusal_trace/tests.rs), with the uptime field set
++ * to 1: the held TCP retry of row 3 and the held UDP retry of row 5. */
++static const char golden_tcp[] =
++    "070406020000000100000000000000010a00020f000000000000000000000000c0a8010a0000000000000000000000009c42005011223344000000000000000000000000000000000000000000000000000000000000000300000007";
++static const char golden_udp[] =
++    "070411000000000200000000000000010a00020f000000000000000000000000c0a8010a0000000000000000000000009c430035fe3e6ab9f94efd88eab2c6fd266699c970d10b57262df84c34e164df6b91723a0000000500000008";
++
++static void assert_golden(const uint8_t *record, const char *golden)
++{
++    uint8_t copy[TRACE_WIDTH];
++    GString *hex = g_string_new("");
++
++    memcpy(copy, record, sizeof(copy));
++    memset(copy + 8, 0, 8);
++    copy[15] = 1;
++    for (size_t i = 0; i < sizeof(copy); i++) {
++        g_string_append_printf(hex, "%02x", copy[i]);
++    }
++    g_assert_cmpstr(hex->str, ==, golden);
++    g_string_free(hex, true);
++}
++
 +static void test_drift_checkpoint(void)
 +{
 +    struct SlirpArxDriftHold holds[2];
@@ -1213,6 +1359,9 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
 +    g_assert_cmpuint(length, ==, 4 * TRACE_WIDTH);
 +    assert_record(records, ARX_HELD, IPPROTO_TCP, 3, 7);
 +    g_assert_cmpuint(records[3], ==, TH_SYN);
++    assert_golden(records, golden_tcp);
++    assert_golden(records + TRACE_WIDTH, golden_udp);
++    g_assert_cmpuint(arx_trace_held_bytes(slirp), >, 0);
 +    g_assert_cmpmem(records + 48, 4, "\x9c\x42\x00\x50", 4);
 +    assert_record(records + TRACE_WIDTH, ARX_HELD, IPPROTO_UDP, 5, 8);
 +    assert_record(records + 2 * TRACE_WIDTH, ARX_HELD_DROP, IPPROTO_TCP, 3, 7);
@@ -1223,8 +1372,10 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
 +    g_assert_false(arx_fault_quiesced(slirp));
 +    route_change(slirp);
 +    g_assert_cmpuint(host.pauses, ==, 1);
-+    g_assert_true(slirp_arx_drift_release(slirp));
-+    g_assert_false(slirp_arx_drift_release(slirp));
++    g_assert_cmpuint(arx_trace_gate_evaluations(slirp), ==, 0);
++    g_assert_true(slirp_arx_drift_release(slirp, true));
++    g_assert_cmpuint(arx_trace_gate_evaluations(slirp), ==, 2);
++    g_assert_cmpuint(arx_trace_held_bytes(slirp), ==, 0);
 +    g_assert_cmpuint(host.opened, ==, opened);
 +    g_assert_cmpuint(host.connects, ==, connects);
 +    g_assert_cmpuint(host.sends, ==, sends);
@@ -1251,33 +1402,99 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
 +    g_assert_cmpmem(records, held_length, held, held_length);
 +    assert_record(records + 8 * TRACE_WIDTH, ARX_REFUSE_TCP, IPPROTO_TCP,
 +                  UINT32_MAX, UINT32_MAX);
++    /* Later traffic is evaluated outside the release. */
++    g_assert_cmpuint(arx_trace_gate_evaluations(slirp), ==, 2);
++    /* Release is single shot: a duplicate is refused and invalidates the
++     * snapshot. */
++    g_assert_false(slirp_arx_drift_release(slirp, true));
++    g_assert_false(slirp_arx_trace_snapshot(slirp, &records, &length, &schedule));
++    cleanup(slirp);
++
++    /* A release while the guest runs consumes the checkpoint: a later
++     * paused release of the same group is refused and the snapshot is
++     * invalid. */
++    slirp = drift_fixture(60000);
++    drift_retries(slirp, true);
++    route_change(slirp);
++    g_assert_false(slirp_arx_drift_release(slirp, false));
++    g_assert_cmpuint(arx_trace_held_bytes(slirp), ==, 0);
++    g_assert_false(slirp_arx_trace_snapshot(slirp, &records, &length, &schedule));
++    g_assert_false(slirp_arx_drift_release(slirp, true));
++    g_assert_cmpuint(arx_trace_gate_evaluations(slirp), ==, 0);
++    cleanup(slirp);
++
++    /* A release before arming consumes the trace's checkpoint too. */
++    slirp = mode_fixture(true, 0);
++    g_assert_true(slirp_arx_trace_enable(slirp));
++    g_assert_false(slirp_arx_drift_release(slirp, true));
++    g_assert_false(slirp_arx_trace_snapshot(slirp, &records, &length, &schedule));
++    g_assert_false(slirp_arx_drift_arm(slirp, drift_schedule, holds, 2, 1000));
++    cleanup(slirp);
++
++    /* An idle expired group reports no readiness: the snapshot path itself
++     * discards it and frees the held frames. */
++    slirp = drift_fixture(1);
++    drift_retries(slirp, true);
++    g_assert_cmpuint(arx_trace_held_bytes(slirp), >, 0);
++    g_usleep(5000);
++    g_assert_false(slirp_arx_trace_snapshot(slirp, &records, &length, &schedule));
++    g_assert_cmpuint(arx_trace_held_bytes(slirp), ==, 0);
++    route_change(slirp);
++    g_assert_false(slirp_arx_drift_release(slirp, true));
++    cleanup(slirp);
++
++    /* Truncated and malformed frames never form a hold or reach a socket,
++     * and the frame parser reads no byte beyond the frame. */
++    slirp = drift_fixture(60000);
++    {
++        uint8_t *frame = g_malloc0(14 + 20 + 20);
++        frame[12] = 0x08;
++        frame[14] = 0x45;
++        frame[14 + 9] = IPPROTO_TCP;
++        frame[14 + 3] = 40;
++        memcpy(frame + 14 + 12, "\x0a\x00\x02\x0f", 4);
++        memcpy(frame + 14 + 16, "\xc0\xa8\x01\x0a", 4);
++        frame[14 + 20 + 12] = 0xf0; /* A TCP data offset beyond the frame. */
++        for (int len = 0; len <= 14 + 20 + 19; len++) {
++            uint8_t *exact = g_memdup2(frame, len ? len : 1);
++            slirp_input(slirp, exact, len);
++            g_free(exact);
++        }
++        g_free(frame);
++    }
++    g_assert_cmpuint(arx_trace_held_bytes(slirp), ==, 0);
++    g_assert_cmpuint(host.opened, ==, 0);
++    g_assert_cmpuint(host.connects, ==, 0);
++    drift_retries(slirp, true);
++    g_assert_cmpuint(arx_trace_held_bytes(slirp), >, 0);
 +    cleanup(slirp);
 +
 +    /* Release before the route change fails and discards the group. Held
 +     * tuples stay dropped and the failed checkpoint has no snapshot. */
 +    slirp = drift_fixture(60000);
 +    drift_retries(slirp, true);
-+    g_assert_false(slirp_arx_drift_release(slirp));
++    g_assert_false(slirp_arx_drift_release(slirp, true));
++    g_assert_cmpuint(arx_trace_held_bytes(slirp), ==, 0);
 +    g_assert_false(slirp_arx_trace_snapshot(slirp, &records, &length, &schedule));
 +    connects = host.connects;
 +    drift_retries(slirp, true);
 +    g_assert_cmpuint(host.connects, ==, connects);
 +    route_change(slirp);
-+    g_assert_false(slirp_arx_drift_release(slirp));
++    g_assert_false(slirp_arx_drift_release(slirp, true));
 +    cleanup(slirp);
 +
 +    /* A latched fault that has not quiesced the backend is not enough. */
 +    slirp = drift_fixture(60000);
 +    drift_retries(slirp, true);
 +    g_atomic_int_set(&slirp->arx->faulted, true);
-+    g_assert_false(slirp_arx_drift_release(slirp));
++    g_assert_false(slirp_arx_drift_release(slirp, true));
 +    cleanup(slirp);
 +
 +    /* A missing retry fails the release. */
 +    slirp = drift_fixture(60000);
 +    drift_retries(slirp, false);
 +    route_change(slirp);
-+    g_assert_false(slirp_arx_drift_release(slirp));
++    g_assert_false(slirp_arx_drift_release(slirp, true));
 +    cleanup(slirp);
 +
 +    /* An expired group fails the release. */
@@ -1288,7 +1505,7 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
 +    g_assert_cmpuint(host.connects, ==, 0);
 +    g_assert_cmpuint(host.sends, ==, 0);
 +    route_change(slirp);
-+    g_assert_false(slirp_arx_drift_release(slirp));
++    g_assert_false(slirp_arx_drift_release(slirp, true));
 +    cleanup(slirp);
 +
 +    /* Trace loss fails the release. */
@@ -1299,7 +1516,7 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
 +    }
 +    g_assert_false(slirp_arx_trace_snapshot(slirp, &records, &length, &schedule));
 +    route_change(slirp);
-+    g_assert_false(slirp_arx_drift_release(slirp));
++    g_assert_false(slirp_arx_drift_release(slirp, true));
 +    cleanup(slirp);
 +
 +    /* Arming after the fault latched is refused. */
@@ -1391,7 +1608,7 @@ diff --git a/subprojects/slirp/test/arx-egress-test.c b/subprojects/slirp/test/a
  static void test_pre_translation(void)
  {
      Slirp *slirp = fixture(true);
-@@ -887,6 +1245,8 @@ int main(int argc, char **argv)
+@@ -887,6 +1340,8 @@ int main(int argc, char **argv)
      g_test_add_func("/arx-egress/matcher", test_matcher);
      g_test_add_func("/arx-egress/policy-parser", test_parser);
      g_test_add_func("/arx-egress/pre-translation", test_pre_translation);

@@ -284,20 +284,31 @@ argument enabled the trace on the open `arxnet0` backend.
   emission time. Any later segment on a held tuple (for example a SYN
   retransmission) is dropped unevaluated and recorded as site 8. The row
   still counts one attempt. Unmatched traffic keeps its normal path.
-- `x-arx-drift-release` takes no arguments. QEMU must report the guest
-  paused, and the backend requires its latched fault, completed flow closure
-  and every row held. It then evaluates each held retry once, in row order,
-  at the normal pre-socket policy gate (site 2 for TCP, 5 for UDP, bound to
-  the row) and consumes it. A target socket, an allowing gate, a missing,
-  extra or unexpected record, trace loss, a second release or expiry fails
-  the checkpoint and discards every held retry. A held retry is never
-  forwarded, and the release never resumes the guest.
+- `x-arx-drift-release` takes no arguments and is single use whether or not
+  it succeeds. QEMU passes whether the guest is paused, and the backend
+  requires the paused guest, its latched fault, completed flow closure and
+  every row held. It then evaluates each held retry exactly once, in row
+  order, at the normal pre-socket policy gate (site 2 for TCP, 5 for UDP,
+  bound to the row) and consumes it. That single evaluation is both the
+  refusal evidence and the acceptance check: a gate that would allow is
+  recorded, still denied and fails the checkpoint. A running guest, a
+  target socket, a missing, extra or unexpected record, trace loss, a
+  repeated or premature release, or expiry discards every held retry and
+  invalidates the snapshot. A held retry is never forwarded, and the
+  release never resumes the guest.
+- Expiry is checked wherever the group is observed: guest ingress, the
+  release and the trace query. An expired group frees its held frames and
+  the query reports it as unavailable, never as ready.
 
 The backend fault stays latched after release, so guest traffic after a
 shutdown-only `cont` is refused at the gate and cannot change records the
-qualifier already holds. The libslirp harness covers TCP and UDP holds,
-SYN retransmission while held, refusal after closure and pause with no host
-socket operation, expiry, trace loss and unchanged enforcement. Live drift
+qualifier already holds. The native client checks its captured deadline
+before every QMP write and never sends a fixture command at or after it.
+The libslirp harness covers TCP and UDP holds, SYN retransmission while
+held, refusal after closure and pause with no host socket operation and one
+policy evaluation per retry, single-shot release, idle expiry, truncated
+frames, trace loss and unchanged enforcement. It also pins two golden v2
+records that the Rust decoder test checks byte for byte. Live drift
 qualification is **unverified on real hardware**.
 
 ## M4 qualification witness distribution

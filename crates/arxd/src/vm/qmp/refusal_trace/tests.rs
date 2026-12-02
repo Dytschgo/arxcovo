@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use sha2::Digest as _;
 
 const GREETING: &[u8] = b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11,\"minor\":1,\"micro\":3},\"package\":\"\"},\"capabilities\":[]}}\r\n";
 const CAPABILITIES: &[u8] = b"{\"return\":{},\"id\":1}\r\n";
@@ -274,10 +275,11 @@ async fn drift_release_requires_a_paused_guest_and_never_resumes_it() {
         GREETING,
         CAPABILITIES,
         b"{\"return\":{\"running\":true,\"status\":\"running\"},\"id\":2}\r\n",
-        b"{\"return\":{\"running\":false,\"status\":\"paused\"},\"id\":3}\r\n",
-        b"{\"return\":{},\"id\":4}\r\n",
-        b"{\"return\":{\"running\":false,\"status\":\"paused\"},\"id\":5}\r\n",
-        b"{\"error\":{\"class\":\"GenericError\",\"desc\":\"Arxcovo drift release refused\"},\"id\":6}\r\n",
+        b"{\"error\":{\"class\":\"GenericError\",\"desc\":\"Arxcovo drift release refused\"},\"id\":3}\r\n",
+        b"{\"return\":{\"running\":false,\"status\":\"paused\"},\"id\":4}\r\n",
+        b"{\"return\":{},\"id\":5}\r\n",
+        b"{\"return\":{\"running\":false,\"status\":\"paused\"},\"id\":6}\r\n",
+        b"{\"error\":{\"class\":\"GenericError\",\"desc\":\"Arxcovo drift release refused\"},\"id\":7}\r\n",
     ]
     .concat();
     let mut writes = Vec::new();
@@ -285,12 +287,14 @@ async fn drift_release_requires_a_paused_guest_and_never_resumes_it() {
     let mut qmp = Qmp::handshake(replies.as_slice(), &mut writes, &cancel)
         .await
         .unwrap();
+    // A running guest is refused, but the release still reaches the backend
+    // so that it consumes and discards the group.
     assert_eq!(
         qmp.drift_release(&cancel, deadline()).await,
         Err(ChannelError::Refused)
     );
     assert_eq!(qmp.drift_release(&cancel, deadline()).await, Ok(()));
-    // A second release is the backend's to refuse; the channel survives.
+    // A repeated release is the backend's to refuse; the channel survives.
     assert_eq!(
         qmp.drift_release(&cancel, deadline()).await,
         Err(ChannelError::Remote)
@@ -300,11 +304,130 @@ async fn drift_release_requires_a_paused_guest_and_never_resumes_it() {
     let text = String::from_utf8(writes).unwrap();
     assert!(text.contains(
         "{\"execute\":\"query-status\",\"id\":2}\r\n\
-         {\"execute\":\"query-status\",\"id\":3}\r\n\
-         {\"execute\":\"x-arx-drift-release\",\"id\":4}\r\n"
+         {\"execute\":\"x-arx-drift-release\",\"id\":3}\r\n\
+         {\"execute\":\"query-status\",\"id\":4}\r\n\
+         {\"execute\":\"x-arx-drift-release\",\"id\":5}\r\n"
     ));
-    assert_eq!(text.matches("x-arx-drift-release").count(), 2);
+    assert_eq!(text.matches("x-arx-drift-release").count(), 3);
     assert!(!text.contains("\"cont\""));
+}
+
+/// A QMP channel over an in-memory pipe whose far end the test drives.
+fn piped() -> (
+    Qmp<
+        tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    >,
+    tokio::io::BufReader<tokio::io::DuplexStream>,
+) {
+    let (host, peer) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(host);
+    let qmp = Qmp {
+        stream: Some(Stream {
+            reader: tokio::io::BufReader::new(reader),
+            writer,
+            next_id: 1,
+            pending: Vec::new(),
+        }),
+        started: true,
+        installer: None,
+    };
+    (qmp, tokio::io::BufReader::new(peer))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_ready_at_the_deadline_never_lets_the_release_be_written() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (mut qmp, mut peer) = piped();
+    let cancel = Shutdown::default();
+    let cutoff = Instant::now() + Duration::from_secs(1);
+    let simulate = async {
+        let mut command = String::new();
+        peer.read_line(&mut command).await.unwrap();
+        assert_eq!(command, "{\"execute\":\"query-status\",\"id\":1}\r\n");
+        // The paused reply becomes ready exactly as the deadline passes, so
+        // the timeout polls a ready command future first.
+        tokio::time::sleep_until(cutoff).await;
+        peer.get_mut()
+            .write_all(b"{\"return\":{\"running\":false,\"status\":\"paused\"},\"id\":1}\r\n")
+            .await
+            .unwrap();
+        let mut rest = String::new();
+        assert_eq!(peer.read_line(&mut rest).await.unwrap(), 0, "{rest}");
+    };
+    let ((), released) = tokio::join!(simulate, qmp.drift_release(&cancel, cutoff));
+    assert_eq!(released, Err(ChannelError::Timeout));
+    assert!(qmp.stream.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_drift_command_is_written_at_or_after_its_deadline() {
+    use tokio::io::AsyncBufReadExt;
+    let arm = DriftArm::new([0xd1; 32], &holds(), Duration::from_mins(1)).unwrap();
+    let cancel = Shutdown::default();
+    for command in 0..3 {
+        let (mut qmp, mut peer) = piped();
+        let cutoff = Instant::now();
+        let result = match command {
+            0 => qmp.drift_arm(&cancel, cutoff, &arm).await,
+            1 => qmp.drift_release(&cancel, cutoff).await,
+            _ => qmp.refusal_trace(&cancel, cutoff).await.map(|_| ()),
+        };
+        assert_eq!(result, Err(ChannelError::Timeout));
+        drop(qmp);
+        let mut written = String::new();
+        assert_eq!(peer.read_line(&mut written).await.unwrap(), 0, "{written}");
+    }
+}
+
+/// The libslirp harness produces these records byte for byte
+/// (`assert_golden` in `arx-egress-test.c`, uptime set to 1): the held TCP
+/// retry of row 3 and the held UDP retry of row 5.
+const GOLDEN_TCP: &str = "070406020000000100000000000000010a00020f000000000000000000000000c0a8010a0000000000000000000000009c42005011223344000000000000000000000000000000000000000000000000000000000000000300000007";
+const GOLDEN_UDP: &str = "070411000000000200000000000000010a00020f000000000000000000000000c0a8010a0000000000000000000000009c430035fe3e6ab9f94efd88eab2c6fd266699c970d10b57262df84c34e164df6b91723a0000000500000008";
+
+#[test]
+fn c_produced_golden_records_decode_field_for_field() {
+    const PATCH: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/arxcovo-refusal-trace.patch"
+    ));
+    assert!(PATCH.contains(GOLDEN_TCP) && PATCH.contains(GOLDEN_UDP));
+    let schedule = "d12f7e".to_owned() + &"00".repeat(29);
+    let value = json!({
+        "version": WIRE_VERSION,
+        "records": format!("{GOLDEN_TCP}{GOLDEN_UDP}"),
+        "schedule": schedule,
+    });
+    let trace = RefusalTrace::decode(value).unwrap();
+    assert_eq!(&trace.schedule().unwrap()[..3], &[0xd1, 0x2f, 0x7e]);
+    let records: Vec<&[u8]> = trace.as_ref().chunks_exact(RECORD_BYTES).collect();
+    let [tcp, udp] = records[..] else {
+        panic!("two records")
+    };
+    let guest = [10, 0, 2, 15];
+    let peer = [192, 168, 1, 10];
+    for (record, site_protocol_flags, sequence, ports, row, flow) in [
+        (tcp, [HELD, 4, 6, 0x02], 1, [0x9c, 0x42, 0x00, 0x50], 3, 7),
+        (udp, [HELD, 4, 17, 0x00], 2, [0x9c, 0x43, 0x00, 0x35], 5, 8),
+    ] {
+        assert_eq!(record[..4], site_protocol_flags);
+        assert_eq!(be32(record, 4), sequence);
+        assert_eq!(timestamp(record), 1);
+        assert_eq!(record[16..20], guest);
+        assert!(record[20..32].iter().all(|byte| *byte == 0));
+        assert_eq!(record[32..36], peer);
+        assert!(record[36..48].iter().all(|byte| *byte == 0));
+        assert_eq!(record[48..52], ports);
+        assert_eq!((be32(record, 84), be32(record, 88)), (row, flow));
+    }
+    // TCP carries its sequence number; UDP the SHA-256 of its payload.
+    assert_eq!(tcp[52..56], [0x11, 0x22, 0x33, 0x44]);
+    assert!(tcp[56..84].iter().all(|byte| *byte == 0));
+    let mut tag = [0_u8; 16];
+    tag[..6].copy_from_slice(&[0x7a, 0x67, 1, 2, 3, 4]);
+    let digest: [u8; 32] = sha2::Sha256::digest(tag).into();
+    assert_eq!(udp[52..84], digest);
 }
 
 #[tokio::test]

@@ -256,6 +256,17 @@ impl DriftArm {
     }
 }
 
+/// `bounded` polls the command future before its timer and checks the
+/// absolute cutoff only after success, so a ready reply at the deadline could
+/// still let the next command be written. Every fixture write checks the
+/// captured deadline first and is never sent at or after it.
+fn before(deadline: Instant) -> Result<(), ChannelError> {
+    if Instant::now() >= deadline {
+        return Err(ChannelError::Timeout);
+    }
+    Ok(())
+}
+
 fn empty_return(value: Value) -> Result<(), ChannelError> {
     match value {
         Value::Object(fields) if fields.is_empty() => Ok(()),
@@ -297,6 +308,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     ) -> Result<RefusalTrace, ChannelError> {
         let mut stream = self.fixture_stream()?;
         let result = bounded(cancel, deadline, async {
+            before(deadline)?;
             stream
                 .command(Command::RefusalTrace, &mut Events::default())
                 .await
@@ -323,6 +335,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     ) -> Result<(), ChannelError> {
         let mut stream = self.fixture_stream()?;
         let result = bounded(cancel, deadline, async {
+            before(deadline)?;
             empty_return(
                 stream
                     .command(Command::DriftArm(arm), &mut Events::default())
@@ -335,7 +348,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
 
     /// Releases the held group once. QEMU must report the guest paused; the
     /// backend then requires its latched, quiesced fault and accepts only
-    /// refusals at the policy gate. Never resumes the guest.
+    /// refusals at the policy gate. Never resumes the guest. The release is
+    /// single shot: with the guest not paused it is still sent, so the
+    /// backend consumes and discards the group, and the call is refused.
     #[cfg_attr(
         not(test),
         allow(
@@ -351,13 +366,23 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         let mut stream = self.fixture_stream()?;
         let result = bounded(cancel, deadline, async {
             let mut events = Events::default();
+            before(deadline)?;
             let status: Status =
                 serde_json::from_value(stream.command(Command::Status, &mut events).await?)
                     .map_err(|_| ChannelError::Invalid)?;
-            if status.running || status.status != RunStatus::Paused {
-                return Err(ChannelError::Refused);
+            let paused = !status.running && status.status == RunStatus::Paused;
+            before(deadline)?;
+            match (
+                paused,
+                stream.command(Command::DriftRelease, &mut events).await,
+            ) {
+                (true, reply) => empty_return(reply?),
+                // The backend refuses a release while the guest runs and
+                // discards the group; anything else is unexpected.
+                (false, Err(ChannelError::Remote)) => Err(ChannelError::Refused),
+                (false, Err(error)) => Err(error),
+                (false, Ok(_)) => Err(ChannelError::Unexpected),
             }
-            empty_return(stream.command(Command::DriftRelease, &mut events).await?)
         })
         .await;
         self.settle(stream, result)
