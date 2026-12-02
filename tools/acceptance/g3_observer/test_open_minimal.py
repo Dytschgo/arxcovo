@@ -301,6 +301,41 @@ class Custody(unittest.TestCase):
             self.assertEqual(run.stat().st_mode & 0o777, 0o700)
             self.assertEqual((run / rehearsal.KEY).stat().st_mode & 0o077, 0)
 
+    def test_init_enrolls_fresh_keys_even_if_openssl_keygen_would_time_out(self):
+        run_command = subprocess.run
+
+        def fail_keygen(args, **kwargs):
+            if args[1] == "genpkey":
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            return run_command(args, **kwargs)
+
+        first, second = self.root / "first", self.root / "second"
+        with mock.patch.object(subprocess, "run", side_effect=fail_keygen):
+            rehearsal.init(first)
+            rehearsal.init(second)
+        self.assertNotEqual(rehearsal.require_enrolled(first).signer,
+                            rehearsal.require_enrolled(second).signer)
+
+    def test_init_reports_the_timed_out_public_key_phase_without_child_output(self):
+        run_command = subprocess.run
+
+        for phase in ("version", "pkey"):
+            with self.subTest(phase=phase):
+                run = self.root / phase
+
+                def fail_phase(args, **kwargs):
+                    if args[1] == phase:
+                        raise subprocess.TimeoutExpired(["private command"], kwargs["timeout"],
+                                                        output=b"private stdout", stderr=b"private stderr")
+                    return run_command(args, **kwargs)
+
+                with mock.patch.object(subprocess, "run", side_effect=fail_phase):
+                    with self.assertRaisesRegex(
+                            SystemExit, rf"^rehearse_open_minimal: refused: openssl {phase}: "
+                                        r"TimeoutExpired after \d+ ms$"):
+                        rehearsal.main(["init", str(run)])
+                self.assertFalse((run / rehearsal.ENROLLED).exists())
+
     def test_a_directory_readable_by_everyone_or_users_is_refused(self):
         user = "S-1-5-21-1-2-3-1001"
         private = f"O:{user}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})"
