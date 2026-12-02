@@ -189,10 +189,10 @@ for the independent per-mode selections.
 
 ### Open-minimal qualification
 
-Use this profile only after owner approval of the
-[ADR 0087 amendment](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-seal-profile-owner-approved-2026-12-01)
-and a complete observer rehearsal. Use the same `mode=open` policy, topology
-measurement, TEST selection, Docker qualifier and host-port procedure.
+Use this profile after a complete observer rehearsal, following the
+[approved open-minimal seal profile](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-seal-profile-owner-approved-2026-12-01)
+in ADR 0087. Use the same `mode=open` policy, topology measurement, TEST
+selection, Docker qualifier and host-port procedure.
 Confirm the private WAN address and downstream LAN inventories from router
 evidence. Keep exact policy denies and both transport witnesses for each WAN
 address, plus a UDP denial witness on every downstream segment.
@@ -219,6 +219,81 @@ topology or inventory change and repeat enrollment and qualification.
 The existing full-open and public-only procedures continue to use their
 current inventories and receipt versions. Live paths are
 **unverified on real hardware**.
+
+### Open-minimal live collection
+
+Use a pinned release with the reviewed producers defined in the
+[approved second amendment to ADR 0087](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-live-evidence-path).
+The synthetic rehearsal exercises the format. Live paths are
+**unverified on real hardware**.
+
+1. Before booking, arm and exercise the actual receivers with both controls.
+   Check capture coverage on the uplink, the isolated drift/management link
+   and the actual VPN adapter. Require controlled, distinct off-uplink VPN
+   and management paths. A missing capture path needs a reviewed calibrated
+   equivalent on that path. Keep the signed request, clock correlation and
+   raw evidence private.
+2. Arm as usual and wait for `started.json`. Keep the signed request indices
+   for all rows and the report. Derive the separate execution schedule in
+   the ADR. Complete every regular row, including `LanInbound` and any
+   enrolled-port or broadcast row, before the drift group. The observer
+   signs each scheduled readiness and completion with the schedule digest,
+   window, phase, step number and original index. Match guest attempts to
+   the held fixture serial peer and complete each after-control. The LAN
+   peer initiates `LanInbound`.
+3. Establish the drift flows and confirm the TCP and UDP retries are held
+   at the fixture backend's ingress checkpoint. Wait for the qualifier's
+   lease-ready record before applying the existing route lease. Check the
+   changed route, flow closure and QMP pause before the backend evaluates the
+   held retries. Record the backend's trace of refusal within the window and
+   independent zero-arrival measurements. A later guest serial reply is
+   unnecessary. Require the after-controls, checked route restoration and
+   verification that Windows selected the original route.
+4. For `Ipv6`, `Icmp`, `DnsRebinding`, `UdpPeerChange` and `LanInbound`,
+   supply the Linux peer record privately to the PC collector. The PC
+   collector submits the sole import for each such row and binds all
+   required PC, guest and peer measurements into the composite digest.
+   The observer checks each peer constituent against the originating
+   instrument's own private original or its signature under the key pinned
+   in the observer's private enrollment. The PC relay copy alone is
+   insufficient.
+   Match the bounded slirp refusal trace to each guest attempt for denials
+   enforced by slirp.
+   `HostLoopback` additionally requires literal-loopback input and a
+   correlated pre-socket refusal from the held slirp backend for each
+   transport, together with zero PC loopback receiver arrivals and two
+   working controls. Treat a missing attempt, trace, control or capture as
+   an unmet row.
+5. Verify the private constituent records before `assemble` and `finish`.
+   With the fixture still paused after step 3, the native qualifier verifies
+   the observer's signed report against the held attempts, backend records
+   and schedule transcript. Only then does it issue checked QMP `cont` on
+   the held fixture channel solely to send `system_powerdown` immediately
+   and run the existing bounded drain.
+   Require guest-initiated `SHUTDOWN` and clean release for the v3 receipt
+   flow. Traffic after `cont` is outside the closed evidence window and
+   cannot change the signed result. If any prerequisite fails, the
+   qualifier keeps the fixture paused for checked termination and custody
+   release. Use a fresh mailbox and window if collection fails.
+
+Open-minimal qualification must seal the exact reviewed executable that
+production holds. Enable its refusal trace only in the open-minimal
+fixture. Production, full `open` and `public_only` refuse the trace flag.
+Qualify full `open` and v2 `public_only` on the new executable pin before
+use. V1 `public_only` keeps the E1a pin.
+
+Commission under the strict C-A retirement rules. Collect about a week of
+read-only events for the separate owner decision on C-B. The deferred
+option would preserve only the selection across eligible directly attached
+tailnet `/32` adds and deletes on the pinned VPN adapter. The backend still pauses a running VM. If the owner later approves C-B and
+the selection remains valid, wait for the network to settle. Use `vm_stop` if
+the old run remains active, wait for checked stop or custody recovery to
+report `Stopped`, then use `vm_start` on the same Windows boot with a fresh
+request ID. That start rechecks
+admission and the routes and can reuse the still-valid qualification. The
+original topology pin stays with the seal. Reconnects, readdressing,
+drift-link flaps and reboots still require qualification. Keep WAN and
+downstream inventory retirement checks in either option.
 
 ### Open fixture tooling
 
@@ -658,13 +733,12 @@ the qualifier host and the signer and signing key on the independent observer.
    Keep all raw mailbox artifacts private. The dossier records the
    validated report's digest.
 
-### Proposed open-minimal observer steps
+### Open-minimal observer steps
 
-These steps apply only after the owner approves the
-[open-minimal amendment](#open-minimal-qualification). They use the
-same observer account, signing key, relay and mailbox. The installer also
-places `open_minimal.py` in `~/observer/bin`. Copy it there for an existing
-account. Live paths are **unverified on real hardware**.
+Use these steps with the [open-minimal seal profile](#open-minimal-qualification).
+They use the same observer account, signing key, relay and mailbox. The
+installer also places `open_minimal.py` in `~/observer/bin`. Copy it there
+for an existing account. Live paths are **unverified on real hardware**.
 
 1. Before the live window, rehearse on the observer from the reviewed
    checkout with a throwaway key in a fresh empty directory. Never move or
@@ -690,10 +764,13 @@ account. Live paths are **unverified on real hardware**.
    - `instrument`: a short lowercase label. Use no host names or addresses.
    - `request_sha256`: the lowercase hex SHA-256 of the exact `request.json`.
    - `window`: `[window_start_ms, cutoff_ms]` from `started.json`.
-   - `rows`: `{"index":N,"observation":{...}}` for every row of that
-     evidence type. Each observation is the native counts row. It repeats
+   - `rows`: `{"index":N,"observation":{...}}` for every row the instrument
+     owns. Each observation is the native counts row. It repeats
      the enrolled target and adds `evidence_sha256`, a 32-byte array with
-     the SHA-256 of the raw measurement file. Keep that file private.
+     the SHA-256 of the raw measurement file. For the
+     [live producers](#open-minimal-live-collection), use
+     the composite manifest digest on rows with multiple sources. Keep the
+     manifest and raw records private. A peer constituent claims no row.
    - `route_change`: only in the import that carries `RouteDrift`.
 
    Check each import as it arrives.

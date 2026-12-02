@@ -89,7 +89,7 @@ pub enum ProtocolError {
     UnsupportedVersion,
     /// A Compose frame field failed its fixed format or bound.
     InvalidComposeField,
-    /// A ComposeHello did not offer exactly the pinned capability list.
+    /// A `ComposeHello` did not offer exactly the pinned capability list.
     UnsupportedCapability,
     /// A Compose request arrived on a legacy session.
     ExpectedComposeHello,
@@ -136,6 +136,9 @@ pub(crate) mod private {
 
 /// A request or response supported by the guest frame codec.
 pub trait Message: private::Sealed + Serialize + DeserializeOwned {
+    /// # Errors
+    ///
+    /// Returns a [`ProtocolError`] if a field violates the wire protocol.
     fn validate(&self) -> Result<(), ProtocolError>;
 }
 
@@ -233,6 +236,11 @@ struct WireTags {
 }
 
 /// Reads one frame, returning `None` only at EOF before a new prefix.
+///
+/// # Errors
+///
+/// Returns a [`ProtocolError`] for transport errors, invalid framing, or
+/// a payload that fails decoding or message validation.
 pub fn read_frame<M: Message>(reader: &mut impl Read) -> Result<Option<M>, ProtocolError> {
     match read_payload(reader)? {
         Some(payload) => decode(payload.json()).map(Some),
@@ -308,7 +316,7 @@ pub(crate) fn peek_tag(json: &str) -> Option<String> {
 fn read_retrying_interrupts(reader: &mut impl Read, bytes: &mut [u8]) -> io::Result<usize> {
     loop {
         match reader.read(bytes) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             result => return result,
         }
     }
@@ -330,6 +338,11 @@ fn read_remaining(
 }
 
 /// Writes and flushes one frame after validation and bounded serialization.
+///
+/// # Errors
+///
+/// Returns a [`ProtocolError`] if validation or bounded serialization fails,
+/// or if the frame cannot be written and flushed.
 pub fn write_frame<M: Message>(writer: &mut impl Write, message: &M) -> Result<(), ProtocolError> {
     message.validate()?;
     // Cap serialization before writing the frame prefix to the transport.

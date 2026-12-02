@@ -53,6 +53,10 @@ impl Message for Response {
     }
 }
 
+/// # Errors
+///
+/// Returns an I/O error if the request frame or generation is invalid,
+/// activation fails, or the reply cannot be sent.
 pub fn serve(
     mut reader: impl Read,
     mut writer: impl Write,
@@ -72,6 +76,7 @@ pub fn serve(
     writer.flush()
 }
 
+#[must_use]
 pub fn server_name(generation: [u8; 16]) -> String {
     use std::fmt::Write as _;
     let mut name = String::from("arx-");
@@ -82,6 +87,7 @@ pub fn server_name(generation: [u8; 16]) -> String {
     name
 }
 
+#[must_use]
 pub fn health_body(nonce: [u8; 16]) -> String {
     use std::fmt::Write as _;
     let mut body = String::new();

@@ -27,6 +27,7 @@ pub const PACKAGES: [&str; 4] = [
 ];
 
 /// Exact installed Debian versions, including epochs and packaging suffixes.
+#[must_use]
 pub fn package_digest(versions: [&str; 4]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"arx-compose-packages-v1\0");
@@ -46,6 +47,7 @@ pub enum BootMode {
 }
 
 impl BootMode {
+    #[must_use]
     pub const fn value(self) -> &'static str {
         match self {
             Self::Detached => DETACHED,
@@ -69,14 +71,17 @@ impl Challenge {
         Ok(())
     }
 
+    #[must_use]
     pub fn origin_name(self) -> String {
         format!("arx-{}.invalid", self.compose_nonce())
     }
 
+    #[must_use]
     pub fn origin_health(self) -> String {
         format!("{}-{}\n", self.generation, self.compose_nonce())
     }
 
+    #[must_use]
     pub fn compose_nonce(self) -> String {
         self.nonce
             .iter()
@@ -127,8 +132,9 @@ impl Message for TrialResponse {
                 challenge,
                 certificate_der,
             } if (1..=MAX_ORIGIN_CERT).contains(&certificate_der.len()) => challenge.validate(),
-            Self::DockerTrialProvisioned { .. } => Err(ProtocolError::InvalidComposeField),
-            Self::DockerTrialHealthy { .. } => Err(ProtocolError::InvalidComposeField),
+            Self::DockerTrialProvisioned { .. } | Self::DockerTrialHealthy { .. } => {
+                Err(ProtocolError::InvalidComposeField)
+            }
         }
     }
 }
@@ -146,6 +152,7 @@ pub struct Health {
 }
 
 impl Health {
+    #[must_use]
     pub fn ready(&self) -> bool {
         self.recipe_layout
             && self.media_and_residue_absent
@@ -158,6 +165,7 @@ impl Health {
 
 /// Prove the path is the root of a dedicated tmpfs and carries the reviewed
 /// mount restrictions. The parent /run can itself be tmpfs.
+#[must_use]
 pub fn secret_mount_matches(mountinfo: &str) -> bool {
     let mut matched = false;
     for line in mountinfo.lines() {
@@ -195,6 +203,11 @@ pub trait Bootstrap {
 /// The detached boot accepts health only. On the separate endpoint copy,
 /// health precedes the one provisioning action and the exact Compose hello.
 /// This session installs no production broker or script executor.
+///
+/// # Errors
+///
+/// Returns a [`ProtocolError`] for invalid or out-of-order frames, failed
+/// health or provisioning checks, or transport errors.
 pub fn serve(
     mode: BootMode,
     mut reader: impl Read,
@@ -240,6 +253,7 @@ pub fn serve(
     Ok(())
 }
 
+#[must_use]
 pub fn compose_hello(challenge: Challenge) -> ComposeRequest {
     ComposeRequest::ComposeHello {
         version: COMPOSE_PROTOCOL_VERSION,
@@ -249,6 +263,7 @@ pub fn compose_hello(challenge: Challenge) -> ComposeRequest {
     }
 }
 
+#[must_use]
 pub fn matches_compose_ack(challenge: Challenge, response: &ComposeResponse) -> bool {
     *response == compose_ack(challenge)
 }
