@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
+import { mkdtempDisposableSync, mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { RUST_UBUNTU_RUNNER } from './policy.mjs';
 import yaml from 'js-yaml';
@@ -147,17 +147,25 @@ test('CI runs unconditional Rust and UI matrices in parallel behind the existing
           [[ "\${ids[0]}" != "\${ids[1]}" ]] || exit 1
           printf 'ids=%s,%s\\n' "\${ids[@]}" >> "$GITHUB_OUTPUT"
       - name: Download Windows nextest evidence
-        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
-        with:
-          artifact-ids: \${{ steps.windows_artifacts.outputs.ids }}
-          github-token: \${{ github.token }}
-          run-id: \${{ github.run_id }}
-          path: \${{ runner.temp }}/windows-nextest-evidence
-          merge-multiple: false
+        id: windows_evidence
+        shell: bash
+        env:
+          GH_TOKEN: \${{ github.token }}
+          WINDOWS_ARTIFACT_IDS: \${{ steps.windows_artifacts.outputs.ids }}
+        run: |
+          [[ "$WINDOWS_ARTIFACT_IDS" =~ ^[1-9][0-9]*,[1-9][0-9]*$ ]]
+          IFS=, read -r first second <<< "$WINDOWS_ARTIFACT_IDS"
+          directory=$(mktemp -d "$RUNNER_TEMP/windows-nextest-XXXXXX")
+          # The ZIP verifier rejects files over 20 MiB. Read one extra byte to detect overflow.
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$first/zip" | head -c 20971521 > "$directory/windows-nextest-1.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$second/zip" | head -c 20971521 > "$directory/windows-nextest-2.zip"
+          printf 'directory=%s\\n' "$directory" >> "$GITHUB_OUTPUT"
       - name: Verify Windows nextest execution coverage
+        env:
+          WINDOWS_EVIDENCE_DIR: \${{ steps.windows_evidence.outputs.directory }}
         run: |
           python3 -I -B -m unittest discover -s tools/ci -p 'test_windows_nextest_evidence.py'
-          python3 -I -B tools/ci/check-windows-nextest-evidence.py "$RUNNER_TEMP/windows-nextest-evidence" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT"
+          python3 -I -B tools/ci/check-windows-nextest-evidence.py "$WINDOWS_EVIDENCE_DIR" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT"
 `);
   assert.match(workflow, /^permissions:\n {2}contents: read\njobs:/m);
   assertHostedC14Quarantine(workflow);
@@ -192,6 +200,65 @@ test('the CI retry watcher executes only default-branch code with job-scoped per
       },
     },
   });
+});
+
+test('the verify jobs download both shard IDs directly when one of 101 artifacts would fall on page two', () => {
+  const steps = yaml.load(workflow, { schema: yaml.CORE_SCHEMA }).jobs.verify.steps;
+  const select = steps.find(step => step.id === 'windows_artifacts').run;
+  const download = steps.find(step => step.id === 'windows_evidence').run;
+  let bash = 'bash';
+  if (process.platform === 'win32') {
+    const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8' });
+    assert.equal(git.status, 0, git.stderr);
+    bash = resolve(git.stdout.trim(), '..', '..', '..', 'bin', 'bash.exe');
+  }
+  using scratch = mkdtempDisposableSync(join(tmpdir(), 'arxcovo-artifact-fixture-'));
+  const fixture = String.raw`
+    export GITHUB_REPOSITORY=fixture/arxcovo GITHUB_RUN_ID=54601
+    export RUNNER_TEMP="$PWD" GITHUB_OUTPUT=selected.out
+    for ((id=1; id<=101; id++)); do names[$id]="unrelated-$id"; done
+    names[1]=windows-nextest-1
+    names[101]=windows-nextest-2
+    gh() {
+      [[ "$1" == api ]]
+      if [[ "$2" == -X ]]; then
+        [[ "$3" == GET && "$4" == repos/fixture/arxcovo/actions/runs/54601/artifacts ]]
+        [[ "$5" == -f && "$6" == name=* && "$7" == -F && "$8" == per_page=2 && "$9" == --jq ]]
+        for ((id=1; id<=101; id++)); do
+          local name="\${names[$id]}"
+          if [[ "$6" == "name=$name" ]]; then
+            printf '%s:%s\n' "$name" "$id"
+            return
+          fi
+        done
+        return 1
+      fi
+      [[ "$#" == 2 ]]
+      case "$2" in
+        repos/fixture/arxcovo/actions/artifacts/1/zip) printf 'first archive' ;;
+        repos/fixture/arxcovo/actions/artifacts/101/zip) printf 'second archive' ;;
+        *) return 1 ;;
+      esac
+    }
+  `.replaceAll('\\${', '${');
+  const check = String.raw`
+    read -r selection < selected.out
+    [[ "$selection" == ids=1,101 ]]
+    export WINDOWS_ARTIFACT_IDS=1,101 GITHUB_OUTPUT=downloaded.out
+  `;
+  const result = spawnSync(bash, ['-seuo', 'pipefail'], {
+    cwd: scratch.path,
+    encoding: 'utf8',
+    input: [fixture, select, check, download, String.raw`
+      read -r output < downloaded.out
+      directory=$(cut -d= -f2- <<< "$output")
+      [[ $(cat "$directory/windows-nextest-1.zip") == 'first archive' ]]
+      [[ $(cat "$directory/windows-nextest-2.zip") == 'second archive' ]]
+    `].join('\n'),
+    timeout: 30_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
 });
 
 test('hosted C14 quarantine cannot widen past that single step', () => {
@@ -817,7 +884,7 @@ test('CI replaces superseded PR runs and gives only Windows Rust a 25-minute job
 
 test('CI disables dev debuginfo for Rust without overriding runtime profile defaults', () => {
   assert.ok(jobs.rust.includes(`${rustTimeout}\n    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n    steps:\n`));
-  assert.equal((workflow.match(/^\s*env:/gm) ?? []).length, 3);
+  assert.equal((workflow.match(/^\s*env:/gm) ?? []).length, 5);
   assert.deepEqual(workflow.match(/\bCARGO_\w+/g), ['CARGO_PROFILE_DEV_DEBUG', 'CARGO_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR']);
   assertNoCargoProfileOverride(cargoPolicyFiles, path => readFileSync(new URL(path, import.meta.url), 'utf8'));
 });

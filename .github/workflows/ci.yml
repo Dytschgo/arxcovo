@@ -463,14 +463,22 @@ jobs:
           [[ "${ids[0]}" != "${ids[1]}" ]] || exit 1
           printf 'ids=%s,%s\n' "${ids[@]}" >> "$GITHUB_OUTPUT"
       - name: Download Windows nextest evidence
-        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
-        with:
-          artifact-ids: ${{ steps.windows_artifacts.outputs.ids }}
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
-          path: ${{ runner.temp }}/windows-nextest-evidence
-          merge-multiple: false
+        id: windows_evidence
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINDOWS_ARTIFACT_IDS: ${{ steps.windows_artifacts.outputs.ids }}
+        run: |
+          [[ "$WINDOWS_ARTIFACT_IDS" =~ ^[1-9][0-9]*,[1-9][0-9]*$ ]]
+          IFS=, read -r first second <<< "$WINDOWS_ARTIFACT_IDS"
+          directory=$(mktemp -d "$RUNNER_TEMP/windows-nextest-XXXXXX")
+          # The ZIP verifier rejects files over 20 MiB. Read one extra byte to detect overflow.
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$first/zip" | head -c 20971521 > "$directory/windows-nextest-1.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$second/zip" | head -c 20971521 > "$directory/windows-nextest-2.zip"
+          printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
       - name: Verify Windows nextest execution coverage
+        env:
+          WINDOWS_EVIDENCE_DIR: ${{ steps.windows_evidence.outputs.directory }}
         run: |
           python3 -I -B -m unittest discover -s tools/ci -p 'test_windows_nextest_evidence.py'
-          python3 -I -B tools/ci/check-windows-nextest-evidence.py "$RUNNER_TEMP/windows-nextest-evidence" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT"
+          python3 -I -B tools/ci/check-windows-nextest-evidence.py "$WINDOWS_EVIDENCE_DIR" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT"

@@ -5,10 +5,13 @@ from pathlib import Path
 import re
 import stat
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
+from zipfile import BadZipFile, ZipFile
 
 
 MAX_BYTES = 4 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 5 * MAX_BYTES
 VOLUMES = ("scratch", "ntfs")
 EVIDENCE_FILES = {"inventory.tsv", "scratch.xml", "ntfs.xml"}
 POSITIVE_INTEGER = re.compile(r"[1-9][0-9]{0,19}")
@@ -115,10 +118,41 @@ def verify(root, run_id, sha, attempt):
     return len(executed)
 
 
+def verify_archives(root, run_id, sha, attempt):
+    names = ("windows-nextest-1", "windows-nextest-2")
+    expected = EVIDENCE_FILES | {"evidence.json"}
+    if {entry.name for entry in root.iterdir()} != {f"{name}.zip" for name in names}:
+        raise ValueError("Expected exactly one Windows nextest ZIP per shard")
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        extracted = Path(temp)
+        for name in names:
+            archive_path = root / f"{name}.zip"
+            info = archive_path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024
+                    or not 0 < info.st_size <= MAX_ARCHIVE_BYTES):
+                raise ValueError("Invalid Windows nextest ZIP size or file type")
+            with ZipFile(archive_path) as archive:
+                members = archive.infolist()
+                if len(members) != len(expected) or {entry.filename for entry in members} != expected:
+                    raise ValueError("Unexpected or duplicate Windows nextest ZIP member")
+                directory = extracted / name
+                directory.mkdir()
+                for entry in members:
+                    if not 0 < entry.file_size <= MAX_BYTES:
+                        raise ValueError("Invalid Windows nextest ZIP member size")
+                    # Write only the fixed names as regular files. Ignore ZIP paths and attributes.
+                    with archive.open(entry) as member:
+                        data = member.read(MAX_BYTES + 1)
+                    if len(data) != entry.file_size:
+                        raise ValueError("Invalid Windows nextest ZIP member length")
+                    (directory / entry.filename).write_bytes(data)
+        return verify(extracted, run_id, sha, attempt)
+
+
 if __name__ == "__main__":
     try:
         root, run_id, sha, attempt = sys.argv[1:]
-        count = verify(Path(root), run_id, sha, attempt)
+        count = verify_archives(Path(root), run_id, sha, attempt)
         print(f"Verified both Windows nextest inventories and execution of {count} tests")
-    except (OSError, ValueError, ET.ParseError) as error:
+    except (OSError, RuntimeError, ValueError, BadZipFile, ET.ParseError) as error:
         sys.exit(f"Windows nextest coverage verification failed: {error}")

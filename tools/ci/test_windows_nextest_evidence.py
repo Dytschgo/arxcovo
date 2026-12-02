@@ -5,9 +5,12 @@ import runpy
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from zipfile import BadZipFile, ZipFile
 
 
-verify = runpy.run_path(str(Path(__file__).with_name("check-windows-nextest-evidence.py")))["verify"]
+verifier = runpy.run_path(str(Path(__file__).with_name("check-windows-nextest-evidence.py")))
+verify = verifier["verify"]
+verify_archives = verifier["verify_archives"]
 RUN_ID = "46863904730"
 SHA = "a" * 40
 INVENTORY = [
@@ -133,4 +136,45 @@ class WindowsNextestEvidenceTests(unittest.TestCase):
         report.write(path)
         seal(self.second)
         with self.assertRaisesRegex(ValueError, "unsuccessful"):
+            self.verify()
+
+
+class WindowsNextestZipTests(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.archives = scratch / "downloads"
+        self.archives.mkdir()
+        for shard in ("1", "2"):
+            source = artifact(scratch, shard, INVENTORY)
+            with ZipFile(self.archives / f"windows-nextest-{shard}.zip", "w") as archive:
+                for file in source.iterdir():
+                    archive.write(file, file.name)
+
+    def verify(self):
+        return verify_archives(self.archives, RUN_ID, SHA, "1")
+
+    def test_checks_both_downloaded_archives(self):
+        self.assertEqual(self.verify(), 4)
+
+    def test_missing_download_fails_closed(self):
+        (self.archives / "windows-nextest-2.zip").unlink()
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            self.verify()
+
+    def test_invalid_zip_fails_closed(self):
+        (self.archives / "windows-nextest-2.zip").write_bytes(b"truncated ZIP")
+        with self.assertRaises(BadZipFile):
+            self.verify()
+
+    def test_zip_member_with_a_path_fails_closed(self):
+        with ZipFile(self.archives / "windows-nextest-2.zip", "a") as archive:
+            archive.writestr("../inventory.tsv", b"unexpected")
+        with self.assertRaisesRegex(ValueError, "Unexpected or duplicate"):
+            self.verify()
+
+    def test_oversized_member_fails_closed(self):
+        with ZipFile(self.archives / "windows-nextest-2.zip", "w") as archive:
+            for name in ("evidence.json", "inventory.tsv", "scratch.xml", "ntfs.xml"):
+                archive.writestr(name, b"x" * (verifier["MAX_BYTES"] + 1) if name == "inventory.tsv" else b"x")
+        with self.assertRaisesRegex(ValueError, "member size"):
             self.verify()
