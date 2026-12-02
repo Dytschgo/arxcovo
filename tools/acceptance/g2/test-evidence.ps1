@@ -155,4 +155,108 @@ if ($IsWindows) {
         if ($_.Exception.Message -ne 'G2_REPARSE_POINT') { throw }
     } finally { [IO.Directory]::Delete($link) }
 }
+
+$runId = '0123456789ab'
+$batchPin = 'd' * 64
+$fixturePin = 'e' * 64
+$installLines = @(
+    'G2_NATIVE_EXIT icacls-install-dacl 0'
+    'G2_NATIVE_EXIT icacls-install-owner 0'
+    'G2_NATIVE_EXIT icacls-dashboard-dacl 0'
+    'G2_NATIVE_EXIT icacls-dashboard-owner 0'
+    'G2_NATIVE_EXIT arxd-install 0'
+    'G2_NATIVE_EXIT arxd-configure 0'
+    'G2_NATIVE_EXIT arxd-configure-refusal 3'
+    'G2_CONFIGURE_TOKEN_REFUSED'
+    'G2_NATIVE_EXIT sc-qc 0'
+    'G2_NATIVE_EXIT arxd-dashboard-password 0'
+    'G2_PROVISIONING_VERIFIED'
+    'G2_WAIT initial-denial'
+    'G2_NATIVE_EXIT arxd-start 0'
+    'G2_SUPERVISOR_ATTRIBUTED'
+    'G2_WAIT initial-complete'
+    'G2_OWNER_BATCH_COMPLETE'
+)
+$rotateBeforeRecovery = @(
+    'G2_SUPERVISOR_ATTRIBUTED'
+    'G2_NATIVE_EXIT sc-qfailure 0'
+    'G2_NATIVE_EXIT sc-qfailureflag 0'
+    'G2_WAIT pre-rotation-session'
+    'G2_NATIVE_EXIT arxd-stop 0'
+    'G2_NATIVE_EXIT arxd-dashboard-password 0'
+    'G2_PROVISIONING_VERIFIED'
+    'G2_WAIT rotation-denial'
+    'G2_NATIVE_EXIT arxd-start 0'
+    'G2_SUPERVISOR_ATTRIBUTED'
+    'G2_ROTATE_RESTORE_VERIFIED'
+    'G2_WAIT rotation-complete'
+    'G2_NATIVE_EXIT arxd-stop 0'
+    'G2_WAIT clean-stop'
+)
+$recoveryLines = @(
+    'G2_NATIVE_EXIT arxd-collision-start 1'
+    foreach ($sample in 1..24) { "G2_RECOVERY_SAMPLE $sample win32=1066 service=6" }
+    'G2_NATIVE_EXIT arxd-stop 0'
+)
+$rotateAfterRecovery = @(
+    'G2_NATIVE_EXIT arxd-start 0'
+    'G2_SUPERVISOR_ATTRIBUTED'
+    'G2_ROTATE_RESTORE_VERIFIED'
+    'G2_WAIT restored'
+    'G2_OWNER_BATCH_COMPLETE'
+)
+
+function New-G2LogFixture([string]$Batch, [string]$Mode, [string[]]$Markers, [string]$Footer = 'G2_OWNER_BATCH_EXIT 0 OK') {
+    (@("G2_OWNER_BATCH_START 2 $runId $Batch $batchPin $binary $manifest $Mode") + $Markers + $Footer + '') -join "`n"
+}
+
+function Assert-G2InvalidLog([string]$Text, [string]$Batch, [string]$Label) {
+    try { $null = ConvertFrom-G2BatchLog $Text $runId $Batch $batchPin $binary $manifest }
+    catch {
+        Assert-G2Test ($_.Exception.Message -ceq 'G2_OWNER_LOG_FORMAT') $Label
+        return
+    }
+    throw "G2 fixture accepted invalid log: $Label"
+}
+
+$rotateLines = $rotateBeforeRecovery + $rotateAfterRecovery
+$rotateRecoveryLines = $rotateBeforeRecovery + $recoveryLines + $rotateAfterRecovery
+foreach ($case in @(
+    @{ Batch = 'install'; Mode = 'fixture=none'; Markers = $installLines }
+    @{ Batch = 'install'; Mode = "fixture=$fixturePin"; Markers = @('G2_VM_FIXTURE_VERIFIED') + $installLines }
+    @{ Batch = 'rotate'; Mode = 'recovery=0'; Markers = $rotateLines }
+    @{ Batch = 'rotate'; Mode = 'recovery=1'; Markers = $rotateRecoveryLines }
+)) {
+    $logText = New-G2LogFixture $case.Batch $case.Mode $case.Markers
+    $outcome = ConvertFrom-G2BatchLog $logText $runId $case.Batch $batchPin $binary $manifest
+    Assert-G2Test ($outcome.exit_code -eq 0 -and $outcome.mode -ceq $case.Mode) "full $($case.Batch) $($case.Mode) transcript"
+}
+
+$installLog = New-G2LogFixture install 'fixture=none' $installLines
+$waitsOnly = New-G2LogFixture install 'fixture=none' @('G2_WAIT initial-denial', 'G2_WAIT initial-complete', 'G2_OWNER_BATCH_COMPLETE')
+Assert-G2InvalidLog $waitsOnly install 'review fixture with only waits and completion'
+Assert-G2InvalidLog ($installLog.Replace('G2_NATIVE_EXIT arxd-install 0', 'G2_NATIVE_EXIT arxd-install 1')) install 'review fixture with failed install and success footer'
+Assert-G2InvalidLog ($installLog.Replace("G2_PROVISIONING_VERIFIED`n", '')) install 'missing required verification'
+Assert-G2InvalidLog ($installLog.Replace("G2_NATIVE_EXIT sc-qc 0`nG2_NATIVE_EXIT arxd-dashboard-password 0",
+    "G2_NATIVE_EXIT arxd-dashboard-password 0`nG2_NATIVE_EXIT sc-qc 0")) install 'reordered required native outcomes'
+Assert-G2InvalidLog ($installLog.Replace('G2_CONFIGURE_TOKEN_REFUSED', "G2_CONFIGURE_TOKEN_REFUSED`nG2_CONFIGURE_TOKEN_REFUSED")) install 'duplicate verification'
+Assert-G2InvalidLog ($installLog.Replace('G2_OWNER_BATCH_COMPLETE', "unexpected`nG2_OWNER_BATCH_COMPLETE")) install 'unexpected line'
+Assert-G2InvalidLog ($installLog.Replace('G2_OWNER_BATCH_COMPLETE', "G2_OWNER_BATCH_FAILED ERR_BUNDLE_G2_CLI`nG2_OWNER_BATCH_COMPLETE")) install 'failure marker before successful completion'
+Assert-G2InvalidLog ($installLog.Replace($runId, 'fedcba987654')) install 'mixed run'
+Assert-G2InvalidLog ($installLog.TrimEnd()) install 'unterminated record'
+Assert-G2InvalidLog (New-G2LogFixture install "fixture=$fixturePin" $installLines) install 'selected fixture lacked verification'
+Assert-G2InvalidLog (New-G2LogFixture rotate 'recovery=1' $rotateLines) rotate 'selected recovery lacked results'
+$recoveryLog = New-G2LogFixture rotate 'recovery=1' $rotateRecoveryLines
+Assert-G2InvalidLog ($recoveryLog.Replace('G2_RECOVERY_SAMPLE 12 ', 'G2_RECOVERY_SAMPLE 11 ')) rotate 'repeated recovery sample'
+Assert-G2InvalidLog ($recoveryLog.Replace('arxd-collision-start 1', 'arxd-collision-start 0')) rotate 'unexpected collision start success'
+$failedLog = New-G2LogFixture rotate 'recovery=0' @(
+    'G2_ROTATE_INTERRUPTED ERR_BUNDLE_G2_SIGNAL_TIMEOUT'
+    'G2_ROTATE_RESTORE_VERIFIED'
+    'G2_OWNER_BATCH_FAILED ERR_BUNDLE_G2_SIGNAL_TIMEOUT'
+) 'G2_OWNER_BATCH_EXIT 1 ERR_BUNDLE_G2_SIGNAL_TIMEOUT'
+$outcome = ConvertFrom-G2BatchLog $failedLog $runId rotate $batchPin $binary $manifest
+Assert-G2Test ($outcome.exit_code -eq 1 -and $outcome.error -ceq 'ERR_BUNDLE_G2_SIGNAL_TIMEOUT') 'derived interrupted outcome'
+Assert-G2InvalidLog ($failedLog.Replace('G2_OWNER_BATCH_EXIT 1 ERR_BUNDLE_G2_SIGNAL_TIMEOUT', 'G2_OWNER_BATCH_EXIT 0 OK')) rotate 'success footer conflicts with recorded failure'
+Assert-G2InvalidLog ($installLog.Replace('G2_OWNER_BATCH_EXIT 0 OK', 'G2_OWNER_BATCH_EXIT 1 ERR_BUNDLE_G2_CLI')) install 'failure footer conflicts with completed markers'
+
 "G2 evidence fixtures passed"

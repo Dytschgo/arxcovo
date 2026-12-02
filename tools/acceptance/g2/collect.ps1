@@ -1,11 +1,13 @@
 #Requires -Version 7.4
 [CmdletBinding(PositionalBinding = $false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('Capture', 'Record', 'Seal')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Capture', 'Record', 'ReadOwnerBatch', 'Seal')][string]$Action,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{12}\z')][string]$RunId,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{40}\z')][string]$SourceCommit,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$BinarySha256,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$UiManifestSha256,
+    [ValidatePattern('\A[0-9a-f]{64}\z')][string]$BatchSha256,
+    [ValidateSet('Install', 'Rotate')][string]$OwnerAction,
     [ValidateRange(1024, 65535)][int]$Port = 47613,
     [string]$Phase,
     [string]$Check,
@@ -49,8 +51,18 @@ function Get-G2Snapshot([string]$BinaryPath, $Previous) {
         $homeStatus $sessionStatus $os.LastBootUpTime $BinaryPath $Previous
 }
 
+function Read-G2OwnerResult([string]$Batch) {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $batchDirectory = Join-Path 'C:\Program Files' "Arxcovo-g2-$RunId"
+        Read-G2BatchLog $batchDirectory $RunId $Batch $BatchSha256 $BinarySha256 $UiManifestSha256 $identity.User.Value
+    } finally { $identity.Dispose() }
+}
+
 try {
     Assert-G2Medium
+    if (($Action -eq 'ReadOwnerBatch') -ne [bool]$OwnerAction -or
+        ($Action -in 'ReadOwnerBatch', 'Seal' -and -not $BatchSha256)) { throw 'G2_OWNER_LOG_ARGUMENTS' }
     $root = 'D:\Temp\arx-g2-pr7\observer'
     # The runbook makes this an owner-private, ordinary directory before capture.
     Assert-G2OrdinaryPath $root
@@ -92,9 +104,25 @@ try {
             $record.result = $Result
             $path = Join-Path $directory "$Check.json"
         }
+        'ReadOwnerBatch' {
+            if ($Phase -or $Check -or $Result) { throw 'G2_OWNER_LOG_ARGUMENTS' }
+            $batch = $OwnerAction.ToLowerInvariant()
+            $outcome = Read-G2OwnerResult $batch
+            $outcome.markers
+            "G2_OWNER_BATCH_READ $batch exit=$($outcome.exit_code) $($outcome.error)"
+            if ($outcome.exit_code -ne 0) { throw 'G2_OWNER_BATCH_FAILED' }
+            return
+        }
         'Seal' {
             if ($Phase -or $Check -or $Result) { throw 'G2_SEAL_ARGUMENTS' }
             $record = New-G2Bundle $directory $SourceCommit $BinarySha256 $UiManifestSha256 $Port
+            $record.batch_sha256 = $BatchSha256
+            $record.owner_batches = [ordered]@{}
+            foreach ($batch in 'install', 'rotate') {
+                $outcome = Read-G2OwnerResult $batch
+                if ($outcome.exit_code -ne 0) { throw 'G2_OWNER_BATCH_FAILED' }
+                $record.owner_batches[$batch] = $outcome
+            }
             $path = Join-Path $directory 'g2-evidence.json'
         }
     }

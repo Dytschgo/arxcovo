@@ -9,13 +9,13 @@ param(
     [string]$Workspace,
     [string]$ToolPath,
     [ValidatePattern('\Aclaude-code=[0-9a-f]{64}\z')][string]$Registration,
-    [switch]$UseVmFixture,
+    [ValidatePattern('\A[0-9a-f]{64}\z')][string]$VmFixtureSha256,
     [switch]$Recovery
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (($Action -eq 'Install' -and (-not $Workspace -or -not $ToolPath -or -not $Registration -or $Recovery)) -or
-    ($Action -eq 'Rotate' -and ($Workspace -or $ToolPath -or $Registration -or $UseVmFixture))) {
+    ($Action -eq 'Rotate' -and ($Workspace -or $ToolPath -or $Registration -or $VmFixtureSha256))) {
     throw 'G2_LAUNCH_ARGUMENTS'
 }
 
@@ -33,7 +33,7 @@ try {
         action = $Action; script = $path; sha256 = $BatchSha256; run = $RunId; sid = $identity.User.Value
         binary = $BinarySha256; manifest = $UiManifestSha256
         workspace = $Workspace; tool_path = $ToolPath; registration = $Registration
-        vm_fixture = [bool]$UseVmFixture; recovery = [bool]$Recovery
+        vm_fixture_sha256 = $VmFixtureSha256; recovery = [bool]$Recovery
     }
 } finally { $identity.Dispose() }
 # Caller paths can carry PowerShell provider metadata. Keep only the scalar
