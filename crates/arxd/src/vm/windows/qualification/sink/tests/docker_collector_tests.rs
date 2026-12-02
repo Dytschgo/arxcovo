@@ -25,6 +25,9 @@ use trial::witness::{
 mod observer_minimal_roundtrip;
 #[path = "observer_roundtrip.rs"]
 mod observer_roundtrip;
+#[path = "release_witness_tests.rs"]
+mod release_witness_tests;
+use release_witness_tests::{SettlementClock, SettlementFault, assert_cleanup, assert_journal};
 
 const PACKAGES: Hash = [31; 32];
 
@@ -40,6 +43,7 @@ enum Fault {
     LateDrain,
     LateDispose,
     LateDisposeTrial,
+    Settlement(SettlementFault),
     WrongStockExecutable,
     WrongStockData,
     WrongStockDataIdentity,
@@ -124,7 +128,7 @@ struct Host<'a> {
     dependencies: DockerDependencies,
     rows: Vec<Record>,
     fault: Fault,
-    time: Cell<u64>,
+    time: &'a SettlementClock,
     trace: &'a RefCell<Trace>,
     journal: LocalPath,
     orphan: LocalPath,
@@ -157,12 +161,7 @@ impl trial::Prepared for Prepared<'_> {
 impl<'a> trial::Host for Host<'a> {
     type Prepared = Prepared<'a>;
     fn clock(&self) -> Instant2 {
-        let mono_ms = self.time.get();
-        self.time.set(mono_ms + 20);
-        Instant2 {
-            mono_ms,
-            utc: ISSUE.utc + mono_ms / 1000,
-        }
+        self.time.sample()
     }
 
     fn on_boot(&self) -> Result<(Instant2, Hash), NativeRefusal> {
@@ -207,9 +206,8 @@ impl<'a> trial::Host for Host<'a> {
             .chain([ticket.phase])
             .map(|phase| phase as u8)
             .collect();
-        let header_bytes = b"ARXDOCKER1".len() + 16 + 32 + 8;
         assert_eq!(
-            &charge[header_bytes..],
+            &charge[trial::journal::HEADER_LEN..],
             expected,
             "stage intent must already be present"
         );
@@ -492,6 +490,7 @@ impl<'a> trial::Host for Host<'a> {
         cutoff: u64,
     ) -> Result<trial::WorkspaceRelease, NativeRefusal> {
         self.trace.borrow_mut().disposed = true;
+        self.time.cutoff.set(cutoff);
         match self.fault {
             Fault::WorkspaceLeftover => {
                 std::fs::File::create_new(self.orphan.as_str()).unwrap();
@@ -528,6 +527,8 @@ impl<'a> trial::Host for Host<'a> {
     }
 
     fn copies_independent_and_original_unchanged(&mut self) -> bool {
+        self.time
+            .approach_trial_cutoff(self.fault, &self.trace.borrow());
         true
     }
 }
@@ -1227,12 +1228,18 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
     let trace = RefCell::new(Trace::default());
     let journal = root.join("docker-trial.charge").unwrap();
     let orphan = root.join("staged-partial.qcow2").unwrap();
+    let time = SettlementClock::default();
+    let cancel = Shutdown::default();
+    let mut custody = custody;
+    if let Fault::Settlement(fault) = fault {
+        time.inject(&mut custody, fault, cancel.clone());
+    }
     let outcome = trial::Run {
         host: Host {
             dependencies: dependencies.clone(),
             rows,
             fault,
-            time: Cell::new(0),
+            time: &time,
             trace: &trace,
             journal: journal.clone(),
             orphan: orphan.clone(),
@@ -1258,7 +1265,7 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         receiver_enrollment,
         custody,
         evidence: &evidence,
-        cancel: &Shutdown::default(),
+        cancel: &cancel,
         runtime: &runtime,
     };
     if fault == Fault::Sink {
@@ -1304,11 +1311,14 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             | Fault::WrongStockFirmware
     ) || pre_cont_refusal
         || inventory_refusal;
+    let timely_witness =
+        fault == Fault::Settlement(SettlementFault::WitnessSyncCrossesReleaseCutoff);
     let retained = unresolved
         || matches!(
             fault,
             Fault::WorkspaceLeftover | Fault::LateDispose | Fault::LateDisposeTrial
-        );
+        )
+        || (matches!(fault, Fault::Settlement(_)) && !timely_witness);
     assert_eq!(trace.disposed, !unresolved);
     assert_eq!(
         std::fs::exists(orphan.as_str()).unwrap(),
@@ -1317,8 +1327,7 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             Fault::Stage | Fault::UnknownCreate | Fault::WorkspaceLeftover
         ),
     );
-    let charge = std::fs::read(journal.as_str()).unwrap();
-    assert_eq!(charge.ends_with(b"released"), !retained);
+    assert_journal(&journal, fault, retained);
     assert!(
         trial::Custody::claim(
             PathPin::open(&root, true, true).unwrap(),
@@ -1327,8 +1336,9 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         )
         .is_err()
     );
-    if fault == Fault::None {
+    if fault == Fault::None || timely_witness {
         assert_eq!(result, Ok(trial::Outcome::Complete));
+        assert_cleanup(&output, false, false);
         assert_eq!(trace.launched, phases);
         assert_eq!(trace.continued, phases);
         assert_eq!(trace.listener_checks, 2);
@@ -1339,7 +1349,7 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             scope: evidence.scope(),
         };
         let fresh = records::DockerFresh {
-            now: TEST_BOOT.on_boot(NOW).unwrap(),
+            now: TEST_BOOT.on_boot(time.sample()).unwrap(),
             boot_marker: TEST_BOOT.marker,
             dependencies: &dependencies,
         };
@@ -1406,14 +1416,9 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
     assert_eq!(result, Ok(trial::Outcome::Incomplete), "{fault:?}");
     let incomplete = value(&output, "incomplete.json");
     assert_eq!(incomplete["charge_retained"], retained);
-    assert_eq!(
-        incomplete["late"].as_str(),
-        matches!(
-            fault,
-            Fault::Late | Fault::LateDispose | Fault::LateDisposeTrial
-        )
-        .then_some("expired")
-    );
+    let late = fault.lateness();
+    assert_eq!(incomplete["late"].as_str(), late);
+    assert_cleanup(&output, retained, late.is_some());
     if matches!(
         fault,
         Fault::Stage
@@ -1610,23 +1615,6 @@ fn docker_collector_refuses_foreign_trial_scope_before_create() {
 }
 
 #[test]
-fn docker_collector_requires_clean_release() {
-    collect(Fault::Dirty);
-}
-
-#[test]
-fn docker_collector_retains_charge_when_drain_reply_is_late() {
-    collect(Fault::LateDrain);
-    collect(Fault::Late);
-}
-
-#[test]
-fn docker_collector_retains_charge_when_dispose_reply_is_late() {
-    collect(Fault::LateDispose);
-    collect(Fault::LateDisposeTrial);
-}
-
-#[test]
 fn docker_collector_refuses_wrong_stock_pins_before_dispatch() {
     collect(Fault::WrongStockExecutable);
     collect(Fault::WrongStockFirmware);
@@ -1636,24 +1624,6 @@ fn docker_collector_refuses_wrong_stock_pins_before_dispatch() {
 fn docker_collector_refuses_substituted_stock_data_directory_before_dispatch() {
     collect(Fault::WrongStockData);
     collect(Fault::WrongStockDataIdentity);
-}
-
-#[test]
-fn docker_collector_retains_staged_crashes_and_refuses_bad_proofs() {
-    for fault in [
-        Fault::Stage,
-        Fault::UnknownCreate,
-        Fault::WorkspaceLeftover,
-        Fault::WrongPackages,
-        Fault::ForeignGuest,
-        Fault::WrongCompose,
-        Fault::WrongOrigin,
-        Fault::WrongOriginCertificate,
-        Fault::WrongFixture,
-        Fault::ReplayedBoot,
-    ] {
-        collect(fault);
-    }
 }
 
 #[test]

@@ -13,6 +13,23 @@ Detached and endpoint boots each copy the installer output while the source
 pair is held without write sharing. The patched bundle uses the same paired
 firmware bytes as the stock installer.
 
+New charge journals start with `ARXDOCKER2`. The run, evidence binding,
+allocation and ordered phase intents retain their original layout. Once the
+workspace release proof is checked, the collector appends and syncs a
+provisional record binding that prefix to the workspace identity and the
+custody proof flags. It then samples cancellation and both clocks. Both
+clocks must agree and be strictly inside the trial and release deadlines.
+Only a timely sample permits a synced witness to the provisional record.
+The witness includes the sample, clock anchors and cutoffs. Both terminal
+records have fixed lengths and SHA-256 digests.
+
+Replay retains the charge if the witness is missing, torn or invalid. A
+complete, valid witness proves release even if the collector crashed after
+the sync. If the writer reported an I/O error, the live collector retains
+the charge and withholds the seal. Replay can still prove release if the
+same I/O left a complete, valid witness on disk. Existing `ARXDOCKER1`
+journals keep their terminal `released` marker semantics.
+
 The Docker dossier binds the selected same-boot M4 TEST seal in its measured
 dependencies. Inherited stages cite that seal explicitly. Their original
 measurements and timestamps stay in the TEST dossier. The verifier checks

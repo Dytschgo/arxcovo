@@ -1,0 +1,229 @@
+use super::*;
+use std::{io::Write, rc::Rc};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum SettlementFault {
+    TrialCutoff,
+    ReleaseCutoff,
+    Cancelled,
+    ClocksDisagree,
+    ProvisionalSyncError,
+    AfterProvisionalSync,
+    TornWitnessAppend,
+    InvalidWitnessSync,
+    WitnessSyncError,
+    WitnessSyncCrossesReleaseCutoff,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct SettlementClock {
+    mono: Rc<Cell<u64>>,
+    utc_offset: Rc<Cell<u64>>,
+    pub(super) cutoff: Rc<Cell<u64>>,
+}
+
+impl SettlementClock {
+    pub(super) fn set(&self, mono_ms: u64) {
+        self.mono.set(mono_ms);
+    }
+
+    pub(super) fn sample(&self) -> Instant2 {
+        let mono_ms = self.mono.get();
+        self.set(mono_ms + 20);
+        Instant2 {
+            mono_ms,
+            utc: ISSUE.utc + mono_ms / 1000 + self.utc_offset.get(),
+        }
+    }
+
+    pub(super) fn approach_trial_cutoff(&self, fault: Fault, trace: &Trace) {
+        if fault == Fault::Settlement(SettlementFault::TrialCutoff)
+            && trace.drained.last() == Some(&trial::Phase::Endpoint)
+        {
+            // Keep the release budget open when the trial cutoff is hit.
+            self.set(records::MAX_TRIAL_MS - 2_000);
+        }
+    }
+
+    pub(super) fn inject(
+        &self,
+        custody: &mut trial::Custody,
+        fault: SettlementFault,
+        cancel: Shutdown,
+    ) {
+        let time = self.clone();
+        custody.settlement_io = Some(Box::new(move |file, bytes| {
+            match (bytes[0], fault) {
+                (b'P', _) => {
+                    file.write_all(bytes)?;
+                    // Inject at the sync call, once the provisional bytes
+                    // have already been appended. The test syncs the real file.
+                    match fault {
+                        SettlementFault::TrialCutoff | SettlementFault::ReleaseCutoff => {
+                            time.set(time.cutoff.get());
+                        }
+                        SettlementFault::Cancelled => cancel.cancel(),
+                        SettlementFault::ClocksDisagree => time.utc_offset.set(4),
+                        SettlementFault::ProvisionalSyncError => {
+                            return Err(io::Error::other("provisional sync"));
+                        }
+                        _ => {}
+                    }
+                    file.sync_all()?;
+                    if fault == SettlementFault::AfterProvisionalSync {
+                        return Err(io::Error::other("interrupted after provisional sync"));
+                    }
+                }
+                (b'W', SettlementFault::TornWitnessAppend) => {
+                    file.write_all(&bytes[..bytes.len() - 1])?;
+                    return Err(io::Error::other("interrupted witness append"));
+                }
+                (b'W', SettlementFault::InvalidWitnessSync) => {
+                    let mut invalid = bytes.to_vec();
+                    *invalid.last_mut().unwrap() ^= 1;
+                    file.write_all(&invalid)?;
+                    file.sync_all()?;
+                    return Err(io::Error::other("invalid witness after sync"));
+                }
+                (b'W', SettlementFault::WitnessSyncError) => {
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    return Err(io::Error::other(
+                        "sync returned an error despite complete bytes",
+                    ));
+                }
+                (b'W', SettlementFault::WitnessSyncCrossesReleaseCutoff) => {
+                    file.write_all(bytes)?;
+                    time.set(time.cutoff.get());
+                    file.sync_all()?;
+                }
+                _ => panic!("unexpected settlement record for {fault:?}"),
+            }
+            Ok(())
+        }));
+    }
+}
+
+impl Fault {
+    pub(super) fn lateness(self) -> Option<&'static str> {
+        match self {
+            Self::Late
+            | Self::LateDispose
+            | Self::LateDisposeTrial
+            | Self::Settlement(SettlementFault::TrialCutoff | SettlementFault::ReleaseCutoff) => {
+                Some("expired")
+            }
+            Self::Settlement(SettlementFault::Cancelled) => Some("cancelled"),
+            Self::Settlement(SettlementFault::ClocksDisagree) => Some("clock_inconsistent"),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn assert_journal(path: &LocalPath, fault: Fault, retained: bool) {
+    let bytes = std::fs::read(path.as_str()).unwrap();
+    assert!(bytes.starts_with(b"ARXDOCKER2"));
+    if matches!(fault, Fault::Settlement(_)) {
+        assert_eq!(bytes[trial::journal::HEADER_LEN + 4], b'P');
+    }
+    let replay = trial::journal::replay(&bytes);
+    let complete_despite_error = fault == Fault::Settlement(SettlementFault::WitnessSyncError);
+    assert_eq!(
+        replay.released(),
+        !retained || complete_despite_error,
+        "{fault:?}"
+    );
+}
+
+pub(super) fn assert_cleanup(path: &LocalPath, retained: bool, late: bool) {
+    let file = value(path, "cleanup.json");
+    let StageResult::Passed(Observation::Cleanup {
+        released,
+        charge_retained,
+        late: row_late,
+        ..
+    }) = serde_json::from_value(file[0]["result"].clone()).unwrap()
+    else {
+        panic!("missing cleanup observation");
+    };
+    assert_eq!(released, !retained);
+    assert_eq!(charge_retained, retained);
+    assert_eq!(row_late, late);
+}
+
+#[test]
+fn docker_collector_retains_charge_when_settlement_sync_hits_cutoff() {
+    collect(Fault::Settlement(SettlementFault::TrialCutoff));
+    collect_matrix(
+        Fault::Settlement(SettlementFault::ReleaseCutoff),
+        true,
+        true,
+    );
+}
+
+#[test]
+fn docker_collector_rechecks_cancellation_and_clock_agreement_after_sync() {
+    for fault in [SettlementFault::Cancelled, SettlementFault::ClocksDisagree] {
+        collect_profile(
+            Fault::Settlement(fault),
+            true,
+            true,
+            Some(SealProfile::OpenMinimal),
+        );
+    }
+}
+
+#[test]
+fn docker_collector_keeps_the_timely_decision_when_witness_sync_hits_release_cutoff() {
+    collect(Fault::Settlement(
+        SettlementFault::WitnessSyncCrossesReleaseCutoff,
+    ));
+}
+
+#[test]
+fn docker_collector_retains_charge_when_settlement_io_is_interrupted() {
+    for fault in [
+        SettlementFault::ProvisionalSyncError,
+        SettlementFault::AfterProvisionalSync,
+        SettlementFault::TornWitnessAppend,
+        SettlementFault::InvalidWitnessSync,
+        SettlementFault::WitnessSyncError,
+    ] {
+        collect(Fault::Settlement(fault));
+    }
+}
+
+#[test]
+fn docker_collector_requires_clean_release() {
+    collect(Fault::Dirty);
+}
+
+#[test]
+fn docker_collector_retains_charge_when_drain_reply_is_late() {
+    collect(Fault::LateDrain);
+    collect(Fault::Late);
+}
+
+#[test]
+fn docker_collector_retains_charge_when_dispose_reply_is_late() {
+    collect(Fault::LateDispose);
+    collect(Fault::LateDisposeTrial);
+}
+
+#[test]
+fn docker_collector_retains_staged_crashes_and_refuses_bad_proofs() {
+    for fault in [
+        Fault::Stage,
+        Fault::UnknownCreate,
+        Fault::WorkspaceLeftover,
+        Fault::WrongPackages,
+        Fault::ForeignGuest,
+        Fault::WrongCompose,
+        Fault::WrongOrigin,
+        Fault::WrongOriginCertificate,
+        Fault::WrongFixture,
+        Fault::ReplayedBoot,
+    ] {
+        collect(fault);
+    }
+}
