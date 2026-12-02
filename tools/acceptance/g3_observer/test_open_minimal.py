@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import open_minimal
 import observer_files
+import observer_sign
 import rehearse_open_minimal as rehearsal
 import static_network_witness as network
 from observer_files import Refused, owner_only_sddl, private_directory, read_private_key
@@ -301,6 +302,27 @@ class Custody(unittest.TestCase):
             self.assertEqual(run.stat().st_mode & 0o777, 0o700)
             self.assertEqual((run / rehearsal.KEY).stat().st_mode & 0o077, 0)
 
+    @unittest.skipUnless(os.name == "nt", "Windows fixture libcrypto path")
+    def test_windows_rehearsal_enrolls_and_signs_without_launching_openssl(self):
+        first, second = self.root / "first", self.root / "second"
+        with mock.patch.object(observer_sign, "openssl", side_effect=AssertionError("OpenSSL CLI requested")):
+            rehearsal.init(first)
+            rehearsal.init(second)
+            self.assertNotEqual(rehearsal.require_enrolled(first).signer,
+                                rehearsal.require_enrolled(second).signer)
+            rehearsal.rebind(first)
+            rehearsal.arm(first)
+            body = rehearsal.capture(first)
+            self.assertEqual((first / "out" / "capture.bin").read_bytes()[64:], body)
+            rehearsal.rebind(second)
+            rehearsal.arm(second)
+            arm = second / "out" / "armed.sig"
+            signature = arm.read_bytes()
+            arm.write_bytes(bytes([signature[0] ^ 1]) + signature[1:])
+            with self.assertRaisesRegex(Refused, "armed.sig does not authenticate"):
+                rehearsal.capture(second)
+            self.assertFalse((second / "out" / "capture.bin").exists())
+
     def test_a_directory_readable_by_everyone_or_users_is_refused(self):
         user = "S-1-5-21-1-2-3-1001"
         private = f"O:{user}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})"
@@ -368,7 +390,8 @@ class Custody(unittest.TestCase):
         original = enrolled_signer(public)
         replacement_key = run / "replacement.pem"
         replacement_public = run / "replacement.json"
-        replacement, _ = rehearsal.publish_public_key(rehearsal.create_key(replacement_key), replacement_public)
+        replacement, _ = rehearsal.publish_fixture_public_key(
+            rehearsal.create_key(replacement_key), replacement_public)
         write_armed = rehearsal.write_armed_with_key
 
         def replace_then_arm(*args):

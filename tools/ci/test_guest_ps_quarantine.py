@@ -14,7 +14,12 @@ import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "crates/arx-guest/src/platform/windows.rs"
+GUEST_WINDOWS = ROOT / "crates/arx-guest/src/platform/windows"
+
+
+def _read_source():
+    paths = [GUEST_WINDOWS.with_suffix(".rs"), *sorted(GUEST_WINDOWS.rglob("*.rs"))]
+    return "\n".join(path.read_text(encoding="utf-8") for path in paths)
 
 
 def _norm(text):
@@ -210,7 +215,7 @@ POWERSHELL_EXACT = {
 # scripts and messages may change but no statement can be added or altered.
 POWERSHELL_TEST_CODE = {
     "wrapper_evaluates_utf8_multiline_with_implicit_success":
-        'assert_powershell_wrapper("".as_bytes(), 0);',
+        'assert_powershell_wrapper("".as_bytes(), 0,);',
     "wrapper_reports_implicit_error": 'assert_powershell_wrapper(b"", 1);',
     "production_identity_runs_powershell_and_removes_its_request_directory": r'''
         let root = TestRoot::new("");
@@ -380,11 +385,11 @@ def assert_powershell_timeout_quarantine(source):
 
 class PowerShellTimeoutQuarantineTests(unittest.TestCase):
     def test_exact_hosted_powershell_timeout_quarantine(self):
-        assert_powershell_timeout_quarantine(SOURCE.read_text(encoding="utf-8"))
+        assert_powershell_timeout_quarantine(_read_source())
 
     def test_mutations_widening_the_quarantine_fail(self):
-        source = SOURCE.read_text(encoding="utf-8")
-        early = "        if outcome.is_err() {\n            return;\n        }\n"
+        source = _read_source()
+        early = "    if outcome.is_err() {\n        return;\n    }\n"
         mutations = {
             "tolerate any error": (
                 ") && outcome == Ok(ScriptOutcome::TimedOut)",
@@ -402,72 +407,72 @@ class PowerShellTimeoutQuarantineTests(unittest.TestCase):
             "any Windows image": ('value.starts_with("win25")', 'value.starts_with("win")'),
             "forced CI": ('ci: std::env::var("CI").ok(),', 'ci: Some("true".to_owned()),'),
             "harness early return": (
-                "\n        settle_wrapper_outcome(\n",
-                "\n" + early + "        settle_wrapper_outcome(\n",
+                "\n    settle_wrapper_outcome(\n",
+                "\n" + early + "    settle_wrapper_outcome(\n",
             ),
             "wrapper settle early return": (
-                "        assert_powershell(outcome, expected, diagnose);\n        false\n",
-                "        if outcome.is_err() {\n            return true;\n        }\n"
-                "        assert_powershell(outcome, expected, diagnose);\n        false\n",
+                "    assert_powershell(outcome, expected, diagnose);\n    false\n",
+                "    if outcome.is_err() {\n        return true;\n    }\n"
+                "    assert_powershell(outcome, expected, diagnose);\n    false\n",
             ),
             "restricted settle early return": (
-                "restricted-identity: Ok(TimedOut)\");\n            return true;\n        }\n",
-                "restricted-identity: Ok(TimedOut)\");\n            return true;\n        }\n"
-                "        if outcome.is_err() {\n            return true;\n        }\n",
+                "restricted-identity: Ok(TimedOut)\");\n        return true;\n    }\n",
+                "restricted-identity: Ok(TimedOut)\");\n        return true;\n    }\n"
+                "    if outcome.is_err() {\n        return true;\n    }\n",
             ),
             "identity test early return": (
-                "        let expected = ScriptOutcome::Exited { exit_code: 7 };\n",
-                "        let expected = ScriptOutcome::Exited { exit_code: 7 };\n" + early,
+                "    let expected = ScriptOutcome::Exited { exit_code: 7 };\n",
+                "    let expected = ScriptOutcome::Exited { exit_code: 7 };\n" + early,
             ),
             "self-test early return": (
-                "        let tolerated = settle_restricted_outcome(\n",
-                early + "        let tolerated = settle_restricted_outcome(\n",
+                "    let tolerated = settle_restricted_outcome(\n",
+                early + "    let tolerated = settle_restricted_outcome(\n",
             ),
-            "self-test skips admission": ("        if !tolerated {", "        if !tolerated && outcome.is_ok() {"),
+            "self-test skips admission": ("    if !tolerated {", "    if !tolerated && outcome.is_ok() {"),
             "strict assertion widened": (
-                "        if outcome != Ok(expected) {\n            panic!(",
-                "        if outcome != Ok(expected) && outcome.is_ok() {\n            panic!(",
+                "    if outcome != Ok(expected) {\n        panic!(",
+                "    if outcome != Ok(expected) && outcome.is_ok() {\n        panic!(",
             ),
             "crash route widened": (
                 "let known = is_known_hosted_crash(outcome, ci, environment, image);",
                 "let known = outcome.is_err() || is_known_hosted_crash(outcome, ci, environment, image);",
             ),
             "crash code changed": (POWERSHELL_CRASH_CONST, "const HOSTED_POWERSHELL_CRASH: u32 = 0x8013_1624;"),
-            "new timeout caller": (
-                "    fn admission_requires_the_exact_sentinel_and_no_policy_conflict() {\n",
-                "    fn admission_requires_the_exact_sentinel_and_no_policy_conflict() {\n"
-                "        let _ = is_known_hosted_timeout;\n",
+            "new timeout caller in the transport tests": (
+                "fn idle_port_read_has_no_deadline_and_ends_on_stop() {\n",
+                "fn idle_port_read_has_no_deadline_and_ends_on_stop() {\n"
+                "    let _ = is_known_hosted_timeout;\n",
             ),
             "new restricted settle caller": (
-                "    fn admission_requires_the_exact_sentinel_and_no_policy_conflict() {\n",
-                "    fn admission_requires_the_exact_sentinel_and_no_policy_conflict() {\n"
-                "        let _ = settle_restricted_outcome::<fn() -> String>;\n",
+                "fn admission_requires_the_exact_sentinel_and_no_policy_conflict() {\n",
+                "fn admission_requires_the_exact_sentinel_and_no_policy_conflict() {\n"
+                "    let _ = settle_restricted_outcome::<fn() -> String>;\n",
             ),
         }
-        family = "    fn wrapper_family_tolerates_only_the_hosted_timeout() {\n"
+        family = "fn wrapper_family_tolerates_only_the_hosted_timeout() {\n"
         sneaky = (
             "settle_wrapper_outcome(Ok(ScriptOutcome::TimedOut), SETTLE_EXPECTED, "
             "&hosted_win25_runner(), String::new);"
         )
         for visibility in ("pub(crate) ", "pub ", "pub(super) ", "const ", ""):
-            caller = "    #[test]\n    " + visibility + "fn sneaky() {\n        " + sneaky + "\n    }\n\n"
+            caller = "#[test]\n" + visibility + "fn sneaky() {\n    " + sneaky + "\n}\n\n"
             mutations[f"new {visibility or 'private '}caller"] = (family, caller + family)
         mutations["nested caller"] = (
             family,
-            family + "        fn nested() {\n            " + sneaky + "\n        }\n",
+            family + "    fn nested() {\n        " + sneaky + "\n    }\n",
         )
         mutations["module-level caller"] = (
-            "    const SETTLE_EXPECTED: ScriptOutcome",
-            "    const SNEAKY: fn(Result<ScriptOutcome, &'static str>, ScriptOutcome, "
+            "const SETTLE_EXPECTED: ScriptOutcome",
+            "const SNEAKY: fn(Result<ScriptOutcome, &'static str>, ScriptOutcome, "
             "&HostedRunner, fn() -> String) -> bool = settle_wrapper_outcome;\n"
-            "    const SETTLE_EXPECTED: ScriptOutcome",
+            "const SETTLE_EXPECTED: ScriptOutcome",
         )
         mutations["pub test"] = (
-            "    fn wrapper_reports_implicit_error()",
-            "    pub(crate) fn wrapper_reports_implicit_error()",
+            "fn wrapper_reports_implicit_error()",
+            "pub(crate) fn wrapper_reports_implicit_error()",
         )
         for name in POWERSHELL_TIMEOUT_TESTS:
-            mutations[f"ignored {name}"] = (f"    fn {name}()", f"    #[ignore]\n    fn {name}()")
+            mutations[f"ignored {name}"] = (f"fn {name}()", f"#[ignore]\nfn {name}()")
         for label, (original, replacement) in mutations.items():
             with self.subTest(mutation=label):
                 mutant = source.replace(original, replacement, 1)

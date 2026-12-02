@@ -450,17 +450,14 @@ impl ComposeService {
             &instance,
             owner,
         );
-        let witness = match written {
-            Ok(witness) => witness,
-            Err(StoreError) => {
-                let _ = commit_settlement(
-                    &self.shared,
-                    &mut inner,
-                    &operation_id,
-                    Settlement::ambiguous(),
-                );
-                return operation_state(id, find(&inner, &operation_id).expect("journaled"));
-            }
+        let Ok(witness) = written else {
+            let _ = commit_settlement(
+                &self.shared,
+                &mut inner,
+                &operation_id,
+                Settlement::ambiguous(),
+            );
+            return operation_state(id, find(&inner, &operation_id).expect("journaled"));
         };
 
         // 3. Record `Observed` witness and atomically commit `Settled(Succeeded)`

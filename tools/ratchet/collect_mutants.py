@@ -103,6 +103,24 @@ SCOPES = {
                   "joiner origin, trusted history and certificate binding",
         "shards": 10,
     },
+    "static-compose-custody": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/config/static_compose.rs"],
+        "tests": [],
+        "lib_tests": "config::compose_custody_tests::",
+        "covers": "Static Compose custody: selection pins, enrolled roots, "
+                  "held-directory disjointness, enrollment isolation and revalidation",
+        "shards": 3,
+    },
+    "agent-delete-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/mcp/vm/forwarded.rs"],
+        "tests": [],
+        "lib_tests": "service::owner_worker::vm::tests::",
+        "covers": "Owner-worker VM forwarding fence: admitted tool names and schemas, "
+                  "static VM and backup delete refusal, and dispatch reply framing",
+        "shards": 2,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {

@@ -9,10 +9,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import static_network_witness as network
-from observer_files import monotonic_ms
+from fixture_signing import fixture_signing_key, publish_fixture_public_key
+from observer_files import monotonic_ms, read_private_key, require_time
 from observer_receive import Row, compact, report
 from observer_sign import (
-    create_key, expected_arrivals, load_request, load_started, publish_public_key, write_armed, write_capture,
+    MAX_KEY_BYTES, create_key, enrolled_signer, expected_arrivals, load_request, load_started,
+    write_armed_with_key, write_capture_with_key,
 )
 
 PROFILE = {
@@ -22,7 +24,7 @@ PROFILE = {
 }
 
 
-def capture(run, key, pub, raw, request, deadline):
+def capture(run, key, raw, request, deadline):
     started = load_started(run, raw, request)
     start = started["window_start_ms"]
     baseline = request["route"]
@@ -55,7 +57,7 @@ def capture(run, key, pub, raw, request, deadline):
     challenge = {name: request[name] for name in ("run", "boot", "generation", "nonce")}
     (run / "external.json").write_bytes(compact(dict(challenge, route_change=change, observations=external)))
     body = report(run, request, local, started, 0, 0, start + 20)
-    write_capture(run, key, pub, raw, request, started, body, deadline, start + 20)
+    write_capture_with_key(run, key, raw, request, started, body, deadline, start + 20)
 
 
 def receipt(run, request, witness):
@@ -86,19 +88,22 @@ def receipt(run, request, witness):
 
 def main(action, run_arg, *args):
     run = Path(run_arg)
-    key = run / "throwaway.pem"
+    key_path = run / "throwaway.pem"
     pub = run / "observer-public.json"
     if action == "init":
         (run / "out").mkdir()
-        publish_public_key(create_key(key), pub)
+        publish_fixture_public_key(create_key(key_path), pub)
         (run / "profile.json").write_bytes(compact(PROFILE))
         return
     raw, request = load_request(run)
     deadline = monotonic_ms() + 25_000
-    if action == "arm":
-        write_armed(run, key, pub, raw, deadline)
-    elif action == "capture":
-        capture(run, key, pub, raw, request, deadline)
+    if action in ("arm", "capture"):
+        require_time(deadline)
+        key = fixture_signing_key(read_private_key(key_path, MAX_KEY_BYTES), enrolled_signer(pub))
+        if action == "arm":
+            write_armed_with_key(run, key, raw, deadline)
+        else:
+            capture(run, key, raw, request, deadline)
     elif action == "receipt":
         receipt(run, request, *args)
     else:

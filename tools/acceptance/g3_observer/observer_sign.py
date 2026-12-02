@@ -22,6 +22,7 @@ Subcommands (RUN is a run directory created by observer_gate.py `new`):
 """
 
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -30,7 +31,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack
+import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -179,18 +181,29 @@ def openssl():
 
 
 def create_key(path, *, parent=None):
-    pem = subprocess.run([openssl(), "genpkey", "-algorithm", "ED25519"],
-                         check=True, timeout=10, capture_output=True).stdout
-    need(pem.startswith(b"-----BEGIN PRIVATE KEY-----"), "throwaway key generation")
+    """Create a fresh throwaway key for the synthetic fixtures."""
+    # RFC 8032 §5.1.5 defines a 32-byte random seed. RFC 8410 §7 wraps it
+    # in an Ed25519 PKCS#8 key. Only fixture key creation needs this encoding.
+    der = bytes.fromhex("302e020100300506032b657004220420") + os.urandom(32)
+    pem = b"-----BEGIN PRIVATE KEY-----\n" + base64.encodebytes(der) + b"-----END PRIVATE KEY-----\n"
     write_private_key(path, pem, parent=parent)
     return pem
 
 
+def _public_key_command(phase, *args, input=None):
+    exe = openssl()
+    start = time.monotonic()
+    try:
+        return subprocess.run([exe, phase, *args], input=input, check=True, capture_output=True, timeout=10).stdout
+    except subprocess.TimeoutExpired:
+        elapsed_ms = round((time.monotonic() - start) * 1000)
+        raise Refused(f"openssl {phase}: TimeoutExpired after {elapsed_ms} ms") from None
+
+
 def raw_public_key(pem):
-    version = subprocess.run([openssl(), "version"], check=True, capture_output=True, timeout=10)
-    need(version.stdout.startswith(b"OpenSSL 3."), "OpenSSL 3 required")
-    der = subprocess.run([openssl(), "pkey", "-passin", "pass:", "-pubout", "-outform", "DER"],
-                         input=pem, check=True, capture_output=True, timeout=10).stdout
+    version = _public_key_command("version")
+    need(version.startswith(b"OpenSSL 3."), "OpenSSL 3 required")
+    der = _public_key_command("pkey", "-passin", "pass:", "-pubout", "-outform", "DER", input=pem)
     need(len(der) == 44 and der[:12] == SPKI_PREFIX,
          "public key is not an Ed25519 SPKI with zero unused bits and a 32-byte key")
     return der[12:]
@@ -211,7 +224,6 @@ def message(phase, request_bytes, body, domain=DOMAIN):
 
 
 def spki_pem(raw):
-    import base64
     b64 = base64.b64encode(SPKI_PREFIX + raw).decode()
     return f"-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----\n".encode()
 
@@ -228,9 +240,7 @@ def openssl_verify(raw_pub, msg, signature):
         return result.returncode == 0
 
 
-def _sign_windows(pem, msg):
-    # Windows has no /dev/stdin for pkeyutl's key loader. Use the same OpenSSL
-    # 3 API through the DLL shipped with Windows CPython's ssl module.
+def _windows_crypto():
     import _ssl
     import ctypes as c
 
@@ -245,17 +255,19 @@ def _sign_windows(pem, msg):
         function.restype = result
         return function
 
+    return bind
+
+
+@contextmanager
+def _open_windows_private_key(bind, pem):
+    import ctypes as c
+
     ptr = c.c_void_p
     new_bio = bind("BIO_new_mem_buf", ptr, c.c_char_p, c.c_int)
     free_bio = bind("BIO_free", c.c_int, ptr)
     password_callback = c.CFUNCTYPE(c.c_int, ptr, c.c_int, c.c_int, ptr)
     read_pem = bind("PEM_read_bio_PrivateKey", ptr, ptr, ptr, password_callback, ptr)
     free_key = bind("EVP_PKEY_free", None, ptr)
-    new_context = bind("EVP_MD_CTX_new", ptr)
-    free_context = bind("EVP_MD_CTX_free", None, ptr)
-    sign_init = bind("EVP_DigestSignInit", c.c_int, ptr, ptr, ptr, ptr, ptr)
-    digest_sign = bind("EVP_DigestSign", c.c_int, ptr, ptr, c.POINTER(c.c_size_t), c.c_char_p, c.c_size_t)
-
     with ExitStack() as cleanup:
         bio = new_bio(pem, len(pem))
         need(bio, "OpenSSL could not allocate key input")
@@ -263,6 +275,21 @@ def _sign_windows(pem, msg):
         key = read_pem(bio, None, password_callback(lambda *_: 0), None)
         need(key, "OpenSSL could not import the observer key")
         cleanup.callback(free_key, key)
+        yield key
+
+
+def _sign_windows(pem, msg):
+    # Windows has no /dev/stdin for pkeyutl's key loader. Use the same OpenSSL
+    # 3 API through the DLL shipped with Windows CPython's ssl module.
+    import ctypes as c
+
+    bind = _windows_crypto()
+    ptr = c.c_void_p
+    new_context = bind("EVP_MD_CTX_new", ptr)
+    free_context = bind("EVP_MD_CTX_free", None, ptr)
+    sign_init = bind("EVP_DigestSignInit", c.c_int, ptr, ptr, ptr, ptr, ptr)
+    digest_sign = bind("EVP_DigestSign", c.c_int, ptr, ptr, c.POINTER(c.c_size_t), c.c_char_p, c.c_size_t)
+    with _open_windows_private_key(bind, pem) as key, ExitStack() as cleanup:
         context = new_context()
         need(context, "OpenSSL could not allocate signature context")
         cleanup.callback(free_context, context)
@@ -292,10 +319,13 @@ class SigningKey:
     def __post_init__(self):
         need(raw_public_key(self.pem) == self.signer, "private key does not match the enrolled signer")
 
+    def verify(self, msg, signature):
+        return openssl_verify(self.signer, msg, signature)
+
     def sign(self, msg):
         signature = _sign_pem(self.pem, msg)
         need(len(signature) == 64, "Ed25519 signature must be 64 bytes")
-        need(openssl_verify(self.signer, msg, signature), "self-verification failed")
+        need(self.verify(msg, signature), "self-verification failed")
         return signature
 
 
@@ -471,21 +501,22 @@ def write_armed_with_key(run, key, request_raw, deadline, domain=DOMAIN):
 def write_capture(run, key, pub, request_raw, request, started, body, deadline, latest_ms):
     require_time(deadline)
     signer = enrolled_signer(pub)
-    msg = _checked_capture_message(run, signer, request_raw, request, started, body, latest_ms)
+    msg = _checked_capture_message(
+        run, lambda msg, sig: openssl_verify(signer, msg, sig), request_raw, request, started, body, latest_ms)
     credentials = SigningKey(read_private_key(key, MAX_KEY_BYTES), signer)
     _publish_capture(run, credentials.sign(msg), body, deadline)
 
 
 def write_capture_with_key(run, key, request_raw, request, started, body, deadline, latest_ms):
     require_time(deadline)
-    msg = _checked_capture_message(run, key.signer, request_raw, request, started, body, latest_ms)
+    msg = _checked_capture_message(run, key.verify, request_raw, request, started, body, latest_ms)
     _publish_capture(run, key.sign(msg), body, deadline)
 
 
-def _checked_capture_message(run, signer, request_raw, request, started, body, latest_ms):
+def _checked_capture_message(run, verify, request_raw, request, started, body, latest_ms):
     signed_arm = read_bounded(run / "out" / "armed.sig", 64, "armed.sig")
     domain = capture_domain(request)
-    need(openssl_verify(signer, message(b"armed", request_raw, b"", domain), signed_arm),
+    need(verify(message(b"armed", request_raw, b"", domain), signed_arm),
          "armed.sig does not authenticate the current request")
     check_report(request, started, body, latest_ms)
     return message(b"completed", request_raw, body, domain)
@@ -499,7 +530,10 @@ def _publish_capture(run, signature, body, deadline):
 # ---------------------------------------------------------------- commands
 
 def publish_public_key(pem, output):
-    raw = raw_public_key(pem)
+    return publish_enrollment(raw_public_key(pem), output)
+
+
+def publish_enrollment(raw, output):
     der = SPKI_PREFIX + raw
     out = json.dumps({"signer": list(raw), "spki_sha256": hashlib.sha256(der).hexdigest()},
                      separators=(",", ":")).encode() + b"\n"
