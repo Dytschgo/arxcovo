@@ -73,9 +73,15 @@ $scratchExit = $LASTEXITCODE
 
 $savedTmp = $env:TMP
 $savedTemp = $env:TEMP
+$ntfsRunArgs = @()
 try {
     & (Join-Path $PSScriptRoot 'use-ntfs-test-temp.ps1') -Fallback $Fallback
     if ($env:TMP -ne $savedTmp) {
+        # Hosted public Windows runners have four CPUs. Cap the relocated
+        # fixtures at two workers to leave headroom for C: I/O contention.
+        $ntfsRunArgs = @('--test-threads', '2')
+        Write-Host 'Windows NTFS fallback concurrency: 2 nextest workers'
+
         # Compare small fixture operations on both volumes of this runner.
         # These buffered timings characterize this job, not raw disk throughput.
         try {
@@ -92,7 +98,7 @@ try {
             Write-Host 'Windows fixture I/O comparison: unavailable'
         }
     }
-    cargo nextest run @reuseArgs @ntfsArgs
+    cargo nextest run @reuseArgs @ntfsArgs @ntfsRunArgs
     $ntfsExit = $LASTEXITCODE
 } finally {
     $env:TMP = $savedTmp

@@ -532,6 +532,23 @@ test('Rust retains every native, Python and package validation with exact comman
   assert.equal((workflow.match(/windows_diag_sample/g) ?? []).length, 2);
 });
 
+test('Windows nextest limits concurrency only when using the NTFS fallback', () => {
+  const runner = readFileSync(new URL('../tools/ci/run-windows-nextest.ps1', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  assert.deepEqual(runner.split('\n').filter(line => /cargo nextest run|--test-threads|NEXTEST_TEST_THREADS|\$ntfsRunArgs\s*=/.test(line)), [
+    'cargo nextest run @reuseArgs @scratchArgs',
+    '$ntfsRunArgs = @()',
+    "        $ntfsRunArgs = @('--test-threads', '2')",
+    '    cargo nextest run @reuseArgs @ntfsArgs @ntfsRunArgs',
+  ]);
+  assert.ok(runner.includes(`$ntfsRunArgs = @()
+try {
+    & (Join-Path $PSScriptRoot 'use-ntfs-test-temp.ps1') -Fallback $Fallback
+    if ($env:TMP -ne $savedTmp) {
+        # Hosted public Windows runners have four CPUs. Cap the relocated
+        # fixtures at two workers to leave headroom for C: I/O contention.
+        $ntfsRunArgs = @('--test-threads', '2')`));
+});
+
 test('the nightly Windows sweep uses NTFS only for its two PathPin journeys', () => {
   const sweep = yaml.load(readFileSync(new URL('../.github/workflows/flake-sweep.yml', import.meta.url), 'utf8'));
   const windowsSteps = sweep.jobs['sweep-windows'].steps;
