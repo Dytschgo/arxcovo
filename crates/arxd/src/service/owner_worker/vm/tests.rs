@@ -1,7 +1,7 @@
 //! ADR 0086 PR 5: the VM request set and the shape checks on worker replies.
 use super::*;
 use crate::mcp::vm::{call_forwarded, tests::idle_supervisor};
-use serde_json::json;
+use serde_json::{Map, json};
 
 fn tool(principal: &str, name: &str, arguments: &Value) -> VmOperation {
     VmOperation::Tool {
@@ -74,7 +74,7 @@ fn static_vm_and_backup_maintenance_names_never_reach_dispatch() {
         "backup_retire",
         "compose_backup_retire",
     ] {
-        let (ok, value) = call_forwarded(&inventory, name, Default::default(), &|| {
+        let (ok, value) = call_forwarded(&inventory, name, Map::new(), &|| {
             panic!("{name} reached VM dispatch");
         });
         assert!(!ok, "{name}");
@@ -87,7 +87,7 @@ fn forwarded_replies_keep_success_and_refusal_in_the_worker_envelope() {
     let state = crate::service::application::tests::private_temp();
     let connection = idle_supervisor(&state).connection("agent".into());
     let inventory = connection.inventory();
-    let (ok, value) = call_forwarded(&inventory, "vm_list", Default::default(), &|| false);
+    let (ok, value) = call_forwarded(&inventory, "vm_list", Map::new(), &|| false);
     assert!(ok);
     assert_eq!(value.get("entries"), Some(&json!([])));
     assert!(!value.contains_key("ok"));
