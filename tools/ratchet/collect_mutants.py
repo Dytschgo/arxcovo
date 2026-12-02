@@ -94,6 +94,15 @@ SCOPES = {
                   "bounded current-user unprotect",
         "shards": 6,
     },
+    "cluster-join-receipt": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/cluster/join_receipt.rs"],
+        "tests": [],
+        "lib_tests": "cluster::join_receipt::tests::",
+        "covers": "Cluster identity receipt: bounded public record, founder or "
+                  "joiner origin, trusted history and certificate binding",
+        "shards": 10,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
