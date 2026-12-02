@@ -45,6 +45,12 @@ wall-time rule in effect with the same 900 s threshold. Above that threshold,
 with strict reductions in charged time and longest job execution. Candidates
 use attempt 1 of the latest completed same-head, same-repository PR run.
 
+For the ten-job layout, the budget validates the Windows execution-coverage
+step in all three successful `verify` jobs. When both Windows Rust shards
+succeed, one must show a successful Clippy step and the other a skipped Clippy
+step. The workflow runs Clippy on shard 2 after the time-budgeted diagnostic
+sample. Historical shard 1 Clippy results still qualify for queue credit.
+
 With the runner recovery amendment, the latest main push CI run is
 authoritative. An unfinished run keeps the status pending, and a missing
 baseline fails. A completed non-green baseline blocks even below 900 s unless

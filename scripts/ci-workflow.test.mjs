@@ -410,7 +410,7 @@ test('Rust retains every native, Python and package validation with exact comman
     `uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.95.0
-          components: \${{ runner.os == 'Linux' && 'rustfmt, clippy' || (matrix.shard != 2 && 'clippy') || '' }}`,
+          components: \${{ runner.os == 'Linux' && 'rustfmt, clippy' || (matrix.shard != 1 && 'clippy') || '' }}`,
     `name: Cache Windows Rust dependencies
         if: runner.os == 'Windows' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -599,14 +599,6 @@ ${trackedRustfmt.run.trimEnd().replace(/^./gm, '          $&')}`,
         if: always() && runner.os == 'Windows'
         shell: pwsh
         run: ./tools/ci/windows-ntfs-test-temp.ps1 -Cleanup`,
-    `name: Preflight loader environment and lint Windows Rust
-        if: matrix.shard == 1
-        shell: pwsh
-        run: |
-          python -I -B scripts/check-bound-sqlite.py --check-loader-env
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
     `name: Windows authority compile-fail fence
         if: matrix.shard == 2
         shell: pwsh
@@ -683,6 +675,14 @@ ${trackedRustfmt.run.trimEnd().replace(/^./gm, '          $&')}`,
         if: matrix.shard == 2
         shell: pwsh
         run: python -I -B -m unittest discover -s tools/ci -p 'test_windows_diag_sample.py' && python -I -B tools/ci/windows_diag_sample.py`,
+    `name: Preflight loader environment and lint Windows Rust
+        if: matrix.shard == 2
+        shell: pwsh
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
     `name: Upload Windows nextest evidence
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

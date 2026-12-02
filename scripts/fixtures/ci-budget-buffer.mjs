@@ -90,7 +90,10 @@ function recoveryJobs(attempt) {
   if (scenario.startsWith('recovery-sharded-') && !(attempt === 2 && scenario.endsWith('topology-changed'))) {
     const first = jobs.find(job => job.name === 'rust (windows-latest)');
     first.name = 'rust (windows-latest, shard 1/2)';
-    jobs.push({ ...first, id: 10, name: 'rust (windows-latest, shard 2/2)', conclusion: 'success', completed_at: at(offset + workerEnd) });
+    const clippy = { name: 'Preflight loader environment and lint Windows Rust', status: 'completed' };
+    first.steps = [{ ...clippy, conclusion: 'skipped' }];
+    jobs.push({ ...first, id: 10, name: 'rust (windows-latest, shard 2/2)', conclusion: 'success',
+      completed_at: at(offset + workerEnd), steps: [{ ...clippy, conclusion: 'success' }] });
     for (const gate of jobs.filter(job => job.name.startsWith('verify ('))) {
       gate.steps = [
         { name: 'Verify Windows nextest execution coverage', status: 'completed', conclusion: firstRed ? 'skipped' : 'success' },

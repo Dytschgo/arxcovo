@@ -1,5 +1,6 @@
 export const RUST_UBUNTU_RUNNER = 'ubuntu-24.04';
 const WINDOWS_COVERAGE_STEP = 'Verify Windows nextest execution coverage';
+const WINDOWS_CLIPPY_STEP = 'Preflight loader environment and lint Windows Rust';
 const MAIN_STALE_SECONDS = 60 * 60;
 
 export function budget(latest, candidate, speed) {
@@ -56,10 +57,11 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
   if (payload.total_count === 10) {
     names.delete('rust (windows-latest)');
     for (const shard of [1, 2]) {
-      names.set(`rust (windows-latest, shard ${shard}/2)`, { label: 'windows-latest', gate: false });
+      names.set(`rust (windows-latest, shard ${shard}/2)`, { label: 'windows-latest', gate: false, windowsShard: true });
     }
   }
   const ids = new Set(), intervals = [];
+  const windowsClippy = [];
   for (const job of payload.jobs) {
     const expected = names.get(job?.name);
     if (!job || !Number.isSafeInteger(job.id) || job.id < 1 || ids.has(job.id) || !expected || !names.delete(job.name) ||
@@ -71,6 +73,13 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       const checks = job.steps.filter(step => step?.name === WINDOWS_COVERAGE_STEP);
       if (checks?.length !== 1 || checks[0].status !== 'completed' || checks[0].conclusion !== 'success') return unavailable('jobs-invalid');
     }
+    if (expected.windowsShard && job.conclusion === 'success') {
+      if (!Array.isArray(job.steps)) return unavailable('jobs-invalid');
+      const checks = job.steps.filter(step => step?.name === WINDOWS_CLIPPY_STEP);
+      if (checks.length !== 1 || checks[0].status !== 'completed' ||
+          !['success', 'skipped'].includes(checks[0].conclusion)) return unavailable('jobs-invalid');
+      windowsClippy.push(checks[0].conclusion);
+    }
     ids.add(job.id);
     const c = timestamp(job.created_at), s = timestamp(job.started_at), e = timestamp(job.completed_at);
     if (![c, s, e].every(Number.isFinite)) return unavailable('jobs-invalid');
@@ -80,6 +89,8 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
     if (!inherited && !(S <= c && c <= s && s <= e && e <= U)) return unavailable('jobs-invalid');
     intervals.push({ c, s, e, gate: expected.gate, inherited });
   }
+  // Shard 1 ran Clippy before the move. Both placements describe the same work.
+  if (windowsClippy.length === 2 && windowsClippy[0] === windowsClippy[1]) return unavailable('jobs-invalid');
   // The trusted split gates depend on both complete matrices. Early creation is
   // ineligible even when execution starts later; dependency waits earn no credit.
   if (split) {

@@ -65,6 +65,11 @@ test('the ten-job budget includes both Windows Rust shards and requires all thre
   const first = data.jobs.jobs.find(job => job.name === 'rust (windows-latest)');
   first.name = 'rust (windows-latest, shard 1/2)';
   const second = { ...first, id: 10, name: 'rust (windows-latest, shard 2/2)', completed_at: iso(850) };
+  const clippy = { name: 'Preflight loader environment and lint Windows Rust', status: 'completed' };
+  const clippyPass = { ...clippy, conclusion: 'success' };
+  const clippySkip = { ...clippy, conclusion: 'skipped' };
+  first.steps = [clippySkip];
+  second.steps = [clippyPass];
   data.jobs.jobs.push(second);
   data.jobs.total_count = 10;
   const coverage = { name: 'Verify Windows nextest execution coverage', status: 'completed', conclusion: 'success' };
@@ -72,6 +77,19 @@ test('the ten-job budget includes both Windows Rust shards and requires all thre
   for (const gate of gates) gate.steps = [coverage];
   const result = measure(data);
   assert.deepEqual([result.credit, result.chargedSeconds, result.longestJobSeconds], ['applied', 790, 650]);
+  first.steps = [clippyPass];
+  second.steps = [clippySkip];
+  assert.deepEqual(measure(data), result, 'historical Clippy placement earns the same credit');
+  first.steps = [clippySkip];
+  for (const steps of [undefined, [], [clippySkip], [clippyPass, clippyPass],
+    [{ ...clippyPass, status: 'in_progress' }], [{ ...clippyPass, conclusion: 'failure' }]]) {
+    second.steps = steps;
+    assertSplitInvalid(data, 'missing, duplicate, unfinished or failed Clippy on shard 2');
+  }
+  second.steps = [clippyPass];
+  first.steps = [clippyPass];
+  assertSplitInvalid(data, 'both shards ran Clippy');
+  first.steps = [clippySkip];
   for (const gate of gates) {
     for (const steps of [[], [{ ...coverage, conclusion: 'skipped' }], [coverage, coverage]]) {
       gate.steps = steps;
