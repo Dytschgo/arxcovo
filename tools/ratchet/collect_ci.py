@@ -21,6 +21,7 @@ SAMPLE_SIZE = 20
 WINDOWS_SKIP_METRIC = "windows_ci_tests_skipped"
 WINDOWS_SKIP_SAMPLE_SIZE = 5
 MAX_JOB_LOG_BYTES = 4 * 1024 * 1024
+JOB_LOG_READ_SIZE = 64 * 1024
 JOB_LOG_SOCKET_TIMEOUT = 15
 JOB_LOG_DEADLINE = 30
 WINDOWS_SELF_TEST_END = {
@@ -116,52 +117,35 @@ def signed_job_log_url(location):
     raise JobLogFetchError("Validate Windows Rust job log redirect", 302)
 
 
-class CompleteHTTPLineStream:
-    """Require CRLF on the control lines read by http.client's chunk decoder."""
-
-    def __init__(self, stream):
-        self.stream = stream
-
-    def readline(self, limit):
-        line = self.stream.readline(limit)
-        if not line.endswith(b"\r\n"):
-            raise IncompleteRead(b"")
-        return line
-
-    def __getattr__(self, name):
-        return getattr(self.stream, name)
-
-
 def read_job_log_body(response):
+    # The Azure Get Blob response has a fixed length. Reject other framing
+    # before http.client has a chance to decode the body.
+    if response.headers.get_all("Transfer-Encoding"):
+        raise JobLogFetchError("Unexpected Transfer-Encoding for Windows Rust job log", response.status)
     lengths = response.headers.get_all("Content-Length", ())
-    encodings = response.headers.get_all("Transfer-Encoding", ())
-    if len(lengths) > 1 or len(encodings) > 1 or (lengths and encodings):
-        raise JobLogFetchError("Ambiguous Windows Rust job log framing headers", response.status)
+    if len(lengths) != 1:
+        raise JobLogFetchError("Expected exactly one Windows Rust job log Content-Length", response.status)
     length = response.length
-    if lengths:
-        if length is None or not re.fullmatch(r"[0-9]+", lengths[0].strip()):
-            raise JobLogFetchError("Invalid Windows Rust job log Content-Length", response.status)
-    elif response.chunked:
-        # http.client handles chunk sizes, data and trailers. Its buffered
-        # readline can return a partial size line or EOF before the trailer
-        # terminator without raising, so enforce complete lines at that seam.
-        response.fp = CompleteHTTPLineStream(response.fp)
-    else:
-        # An EOF-delimited body cannot distinguish completion from truncation.
-        raise JobLogFetchError("Windows Rust job log response has no length or chunked framing", response.status)
+    if length is None or not re.fullmatch(r"[0-9]+", lengths[0].strip(" \t")):
+        raise JobLogFetchError("Invalid Windows Rust job log Content-Length", response.status)
+    if length > MAX_JOB_LOG_BYTES:
+        raise JobLogFetchError("Windows Rust job log exceeds the read limit", response.status)
+
+    data = bytearray()
     try:
-        data = response.read(MAX_JOB_LOG_BYTES + 1)
+        while len(data) < length:
+            size = min(length - len(data), JOB_LOG_READ_SIZE)
+            chunk = response.read(size)
+            if len(chunk) != size:
+                raise JobLogFetchError("Incomplete Windows Rust job log body", response.status)
+            data.extend(chunk)
     except IncompleteRead:
         raise JobLogFetchError("Incomplete Windows Rust job log body", response.status) from None
     except TimeoutError:
         raise JobLogFetchError("Read Windows Rust job log timed out", response.status) from None
     except (OSError, HTTPException):
         raise JobLogFetchError("Read Windows Rust job log", response.status) from None
-    if len(data) > MAX_JOB_LOG_BYTES:
-        raise JobLogFetchError("Windows Rust job log exceeds the read limit", response.status)
-    if length is not None and len(data) != length:
-        raise JobLogFetchError("Incomplete Windows Rust job log body", response.status)
-    return data
+    return bytes(data)
 
 
 def fetch_job_log(job_id):

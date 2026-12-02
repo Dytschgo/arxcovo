@@ -39,9 +39,10 @@ red time.
   positive ReFS counts left in the window.
   The collector requests a short-lived job log URL from GitHub and downloads
   at most 4 MiB from storage without forwarding the GitHub token. The two
-  requests and body read share a 30-second deadline. The collector rejects
-  incomplete bodies, conflicting framing headers, and responses without a
-  content length or chunked framing. Fetch failures report the operation and
+  requests and body read share a 30-second deadline. The collector requires
+  exactly one decimal `Content-Length` within the limit, rejects any
+  `Transfer-Encoding`, and reads the declared length in bounded blocks.
+  Fetch failures report the operation and
   HTTP status when available. The parser reads production output after the
   runner self-test. It accepts the
   legacy scratch filesystem line and the restored runner's line with a volume

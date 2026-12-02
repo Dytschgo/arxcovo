@@ -207,72 +207,76 @@ class WindowsSkipTests(unittest.TestCase):
             self.assertEqual(str(failure.exception), operation if status is None else f"{operation} (HTTP {status})")
             self.assertEqual(open_url.call_count, len(outcome))
 
-    def test_log_download_reads_at_most_the_limit_plus_one(self):
-        response = log_response(b"x" * (MAX_JOB_LOG_BYTES + 2))
+    def test_log_download_reads_exact_length_in_bounded_blocks(self):
+        body = VHDX_REFS_LOG.encode()
+        response = log_response(body)
         with (
             patch.dict(os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}),
             patch("collect_ci.subprocess.check_output", return_value=b"fixture-local-token\n") as credential,
             patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]),
             patch.object(response, "read", wraps=response.read) as read,
-            self.assertRaisesRegex(JobLogFetchError, "read limit"),
+            patch("collect_ci.JOB_LOG_READ_SIZE", 128),
         ):
-            fetch_job_log(81)
+            self.assertEqual(fetch_job_log(81), body)
         self.assertEqual(credential.call_args.args[0], ["gh", "auth", "token", "--hostname", "github.com"])
-        read.assert_called_once_with(MAX_JOB_LOG_BYTES + 1)
+        sizes = [call.args[0] for call in read.call_args_list]
+        self.assertGreater(len(sizes), 1)
+        self.assertEqual(sum(sizes), len(body))
+        self.assertEqual(max(sizes), 128)
         self.assertTrue(response.closed)
 
     def test_truncated_log_with_coverage_cannot_pass_the_fetch(self):
         body = VHDX_REFS_LOG.encode()
         # The full job text can still be part of an incomplete HTTP response.
         self.assertEqual(windows_skip_report(body.decode()), (0, "ReFS"))
-        for headers, payload, message in (
-            (f"Content-Length: {len(body) + 100}\r\n", body, "Incomplete Windows Rust job log body"),
-            ("Transfer-Encoding: chunked\r\n", f"{len(body):x}\r\n".encode() + body + b"\r\n",
-             "Incomplete Windows Rust job log body"),
-            ("", body, "no length or chunked framing"),
+        response = wire_response(f"Content-Length: {len(body) + 100}\r\n".encode(), body)
+        with (
+            patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+            patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]),
+            patch("collect_ci.JOB_LOG_READ_SIZE", 128),
+            self.assertRaisesRegex(JobLogFetchError, "Incomplete Windows Rust job log body"),
         ):
-            response = wire_response(headers.encode(), payload)
+            fetch_job_log(81)
+
+    def test_transfer_encoding_is_rejected_before_reading_the_body(self):
+        for headers in (
+            b"Transfer-Encoding: chunked\r\n",
+            b"Transfer-Encoding: identity\r\n",
+            b"Transfer-Encoding:\r\n",
+            b"Content-Length: 0\r\nTransfer-Encoding: gzip, chunked\r\n",
+        ):
+            response = wire_response(headers, b"")
             with (
                 self.subTest(headers=headers),
                 patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
                 patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]),
+                patch.object(response, "read") as read,
+                self.assertRaisesRegex(JobLogFetchError, "Unexpected Transfer-Encoding"),
+            ):
+                fetch_job_log(81)
+            read.assert_not_called()
+
+    def test_invalid_content_lengths_are_rejected_before_reading_the_body(self):
+        for headers, message in (
+            (b"", "Expected exactly one"),
+            (b"Content-Length: 1\r\nContent-Length: 1\r\n", "Expected exactly one"),
+            (b"Content-Length: 1\r\nContent-Length: 2\r\n", "Expected exactly one"),
+            (b"Content-Length: -1\r\n", "Invalid Windows Rust job log Content-Length"),
+            (b"Content-Length: +1\r\n", "Invalid Windows Rust job log Content-Length"),
+            (b"Content-Length: 1, 1\r\n", "Invalid Windows Rust job log Content-Length"),
+            (b"Content-Length: invalid\r\n", "Invalid Windows Rust job log Content-Length"),
+            (f"Content-Length: {MAX_JOB_LOG_BYTES + 1}\r\n".encode(), "exceeds the read limit"),
+        ):
+            response = wire_response(headers, b"")
+            with (
+                self.subTest(headers=headers),
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]),
+                patch.object(response, "read") as read,
                 self.assertRaisesRegex(JobLogFetchError, message),
             ):
                 fetch_job_log(81)
-
-    def test_chunked_decoder_requires_complete_chunks_and_trailers(self):
-        body = VHDX_REFS_LOG.encode()
-        first = f"{len(body):x}\r\n".encode() + body + b"\r\n"
-        tail = b"01\r\n\n\r\n0\r\nExample: trailer\r\n\r\n"
-        headers = b"Transfer-Encoding: chunked\r\n"
-        # Include EOF after the review's partial b"01" size and after a
-        # complete zero-size line whose trailer terminator has not arrived.
-        truncated = [first[:-3], first[:-1], *(first + tail[:i] for i in range(len(tail)))]
-        for index, wire in enumerate(truncated):
-            with (
-                self.subTest(cut=index),
-                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
-                patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), wire_response(headers, wire)]),
-                self.assertRaisesRegex(JobLogFetchError, "Incomplete Windows Rust job log body"),
-            ):
-                fetch_job_log(81)
-        with (
-            patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
-            patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), wire_response(headers, first + tail)]),
-        ):
-            self.assertEqual(fetch_job_log(81), body + b"\n")
-
-    def test_conflicting_or_duplicate_framing_headers_are_rejected(self):
-        body = VHDX_REFS_LOG.encode()
-        length = f"Content-Length: {len(body)}\r\n".encode()
-        for extra in (length, b"Content-Length: 1\r\n", b"Transfer-Encoding: chunked\r\n"):
-            with (
-                self.subTest(extra=extra),
-                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
-                patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), wire_response(length + extra, body)]),
-                self.assertRaisesRegex(JobLogFetchError, "Ambiguous Windows Rust job log framing headers"),
-            ):
-                fetch_job_log(81)
+            read.assert_not_called()
 
     def test_well_framed_log_without_terminal_output_cannot_report_zero(self):
         for log, message in (
