@@ -1030,32 +1030,36 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         let mut finished = issued;
         for &stage in stages(Class::Docker) {
             let start = self.host.clock();
-            let result = if stage == Stage::Cleanup {
-                if late.is_none() && in_time(self.cancel, issued, cutoff, start) {
-                    settlement = self.settle_cleanup(ReleaseWindow::new(issued, start));
+            let result = match stage {
+                Stage::Cleanup => {
+                    if late.is_none() && in_time(self.cancel, issued, cutoff, start) {
+                        settlement = self.settle_cleanup(ReleaseWindow::new(issued, start));
+                    }
+                    late = late.or(settlement.late());
+                    None
                 }
-                late = late
-                    .or(settlement.late())
-                    .or_else(|| trial_lateness(self.cancel, issued, cutoff, self.host.clock()));
+                _ if passed && in_time(self.cancel, issued, cutoff, start) => {
+                    Some(match self.collect(stage, cutoff, &mut fixture) {
+                        Ok(observation) => StageResult::Passed(observation),
+                        Err(_) if self.custody.release_uncertain => {
+                            StageResult::Failed(Diagnostic::TeardownUncertain)
+                        }
+                        Err(_) => StageResult::Failed(Diagnostic::ObservationInvalid),
+                    })
+                }
+                _ => Some(StageResult::Inconclusive(Diagnostic::PrerequisiteMissing)),
+            };
+            // The cleanup row, summary, and seal eligibility share this sample.
+            finished = self.host.clock();
+            late = late.or_else(|| trial_lateness(self.cancel, issued, cutoff, finished));
+            let result = result.unwrap_or_else(|| {
                 StageResult::Passed(Observation::Cleanup {
                     dispatched_effects: self.custody.dispatched,
                     released: settlement.released(),
                     charge_retained: !settlement.released(),
                     late: late.is_some(),
                 })
-            } else if passed && in_time(self.cancel, issued, cutoff, start) {
-                match self.collect(stage, cutoff, &mut fixture) {
-                    Ok(observation) => StageResult::Passed(observation),
-                    Err(_) if self.custody.release_uncertain => {
-                        StageResult::Failed(Diagnostic::TeardownUncertain)
-                    }
-                    Err(_) => StageResult::Failed(Diagnostic::ObservationInvalid),
-                }
-            } else {
-                StageResult::Inconclusive(Diagnostic::PrerequisiteMissing)
-            };
-            finished = self.host.clock();
-            late = late.or_else(|| trial_lateness(self.cancel, issued, cutoff, finished));
+            });
             passed &= result.passes(stage, Origin::Native) && late.is_none();
             let row = Record {
                 contract: binding.aggregate_backing_cap_bytes.contract(),

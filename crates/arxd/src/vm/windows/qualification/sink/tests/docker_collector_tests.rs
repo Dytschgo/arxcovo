@@ -1311,14 +1311,20 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             | Fault::WrongStockFirmware
     ) || pre_cont_refusal
         || inventory_refusal;
-    let timely_witness =
-        fault == Fault::Settlement(SettlementFault::WitnessSyncCrossesReleaseCutoff);
+    let complete = matches!(
+        fault,
+        Fault::None
+            | Fault::Settlement(
+                SettlementFault::WitnessSyncCrossesReleaseCutoff
+                    | SettlementFault::FinalTrialCutoff { expired: false },
+            )
+    );
     let retained = unresolved
         || matches!(
             fault,
             Fault::WorkspaceLeftover | Fault::LateDispose | Fault::LateDisposeTrial
         )
-        || (matches!(fault, Fault::Settlement(_)) && !timely_witness);
+        || matches!(fault, Fault::Settlement(fault) if !fault.releases());
     assert_eq!(trace.disposed, !unresolved);
     assert_eq!(
         std::fs::exists(orphan.as_str()).unwrap(),
@@ -1336,9 +1342,10 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         )
         .is_err()
     );
-    if fault == Fault::None || timely_witness {
-        assert_eq!(result, Ok(trial::Outcome::Complete));
+    if complete {
         assert_cleanup(&output, false, false);
+        assert!(!names(&output).contains(&"incomplete.json".to_owned()));
+        assert_eq!(result, Ok(trial::Outcome::Complete));
         assert_eq!(trace.launched, phases);
         assert_eq!(trace.continued, phases);
         assert_eq!(trace.listener_checks, 2);

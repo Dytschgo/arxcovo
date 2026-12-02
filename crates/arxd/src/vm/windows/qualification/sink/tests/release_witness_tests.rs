@@ -13,6 +13,16 @@ pub(super) enum SettlementFault {
     InvalidWitnessSync,
     WitnessSyncError,
     WitnessSyncCrossesReleaseCutoff,
+    FinalTrialCutoff { expired: bool },
+}
+
+impl SettlementFault {
+    pub(super) fn releases(self) -> bool {
+        matches!(
+            self,
+            Self::WitnessSyncCrossesReleaseCutoff | Self::FinalTrialCutoff { .. }
+        )
+    }
 }
 
 #[derive(Clone, Default)]
@@ -20,6 +30,7 @@ pub(super) struct SettlementClock {
     mono: Rc<Cell<u64>>,
     utc_offset: Rc<Cell<u64>>,
     pub(super) cutoff: Rc<Cell<u64>>,
+    ceiling: Rc<Cell<Option<u64>>>,
 }
 
 impl SettlementClock {
@@ -29,7 +40,7 @@ impl SettlementClock {
 
     pub(super) fn sample(&self) -> Instant2 {
         let mono_ms = self.mono.get();
-        self.set(mono_ms + 20);
+        self.set((mono_ms + 20).min(self.ceiling.get().unwrap_or(u64::MAX)));
         Instant2 {
             mono_ms,
             utc: ISSUE.utc + mono_ms / 1000 + self.utc_offset.get(),
@@ -97,6 +108,15 @@ impl SettlementClock {
                     time.set(time.cutoff.get());
                     file.sync_all()?;
                 }
+                (b'W', SettlementFault::FinalTrialCutoff { expired }) => {
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    // The next read advances to equality when it starts
+                    // just inside the cutoff. Hold equality for the sink's
+                    // independent publication checks.
+                    time.ceiling.set(Some(records::MAX_TRIAL_MS));
+                    time.set(records::MAX_TRIAL_MS - if expired { 0 } else { 20 });
+                }
                 _ => panic!("unexpected settlement record for {fault:?}"),
             }
             Ok(())
@@ -110,9 +130,11 @@ impl Fault {
             Self::Late
             | Self::LateDispose
             | Self::LateDisposeTrial
-            | Self::Settlement(SettlementFault::TrialCutoff | SettlementFault::ReleaseCutoff) => {
-                Some("expired")
-            }
+            | Self::Settlement(
+                SettlementFault::TrialCutoff
+                | SettlementFault::ReleaseCutoff
+                | SettlementFault::FinalTrialCutoff { expired: true },
+            ) => Some("expired"),
             Self::Settlement(SettlementFault::Cancelled) => Some("cancelled"),
             Self::Settlement(SettlementFault::ClocksDisagree) => Some("clock_inconsistent"),
             _ => None,
@@ -178,6 +200,15 @@ fn docker_collector_keeps_the_timely_decision_when_witness_sync_hits_release_cut
     collect(Fault::Settlement(
         SettlementFault::WitnessSyncCrossesReleaseCutoff,
     ));
+}
+
+#[test]
+fn docker_collector_uses_one_final_trial_sample_for_cleanup_and_publication() {
+    for expired in [false, true] {
+        collect(Fault::Settlement(SettlementFault::FinalTrialCutoff {
+            expired,
+        }));
+    }
 }
 
 #[test]

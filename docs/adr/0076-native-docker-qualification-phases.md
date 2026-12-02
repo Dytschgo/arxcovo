@@ -27,8 +27,10 @@ Replay retains the charge if the witness is missing, torn or invalid. A
 complete, valid witness proves release even if the collector crashed after
 the sync. If the writer reported an I/O error, the live collector retains
 the charge and withholds the seal. Replay can still prove release if the
-same I/O left a complete, valid witness on disk. Existing `ARXDOCKER1`
-journals keep their terminal `released` marker semantics.
+same I/O left a complete, valid witness on disk. The new reader preserves
+the terminal `released` marker semantics of `ARXDOCKER1` journals. After
+downgrade, the prior binary refuses to claim a workspace containing an
+`ARXDOCKER2` journal because the workspace is nonempty.
 
 The Docker dossier binds the selected same-boot M4 TEST seal in its measured
 dependencies. Inherited stages cite that seal explicitly. Their original
