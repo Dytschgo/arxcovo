@@ -119,27 +119,37 @@ pub enum ManifestRule {
 pub struct Project(ProjectManifest);
 
 impl Project {
+    /// # Errors
+    ///
+    /// Returns [`ManifestRule::Malformed`] if JSON decoding fails, or the rule
+    /// reported by [`Self::validate`] for an invalid manifest.
     pub fn parse(bytes: &[u8]) -> Result<Self, ManifestRule> {
         let manifest: ProjectManifest =
             serde_json::from_slice(bytes).map_err(|_| ManifestRule::Malformed)?;
         Self::validate(manifest)
     }
 
+    /// # Errors
+    ///
+    /// Returns the [`ManifestRule`] violated by the manifest.
     pub fn validate(manifest: ProjectManifest) -> Result<Self, ManifestRule> {
         check(&manifest)?;
         Ok(Self(manifest))
     }
 
+    #[must_use]
     pub fn manifest(&self) -> &ProjectManifest {
         &self.0
     }
 
+    #[must_use]
     pub fn id(&self) -> &str {
         &self.0.project_id
     }
 
     /// The exact owner of a secret slot's source file. Validation guarantees
     /// every service that mounts the slot runs as this UID/GID.
+    #[must_use]
     pub fn slot_owner(&self, slot: &str) -> Option<(u32, u32)> {
         self.0
             .services
@@ -148,6 +158,7 @@ impl Project {
             .map(|service| (service.uid, service.gid))
     }
 
+    #[must_use]
     pub fn services_using(&self, slot: &str) -> Vec<String> {
         self.0
             .services
@@ -157,6 +168,7 @@ impl Project {
             .collect()
     }
 
+    #[must_use]
     pub fn images(&self) -> Vec<&str> {
         let mut images: Vec<&str> = self.0.services.iter().map(|s| s.image.as_str()).collect();
         images.sort_unstable();
@@ -328,6 +340,7 @@ fn is_label(text: &str, max: usize) -> bool {
 
 /// Project IDs: lowercase letter, then lowercase letters, digits or `-`, at
 /// most 24 bytes, not ending in `-`.
+#[must_use]
 pub fn is_project_id(text: &str) -> bool {
     is_label(text, MAX_ID)
 }
@@ -337,6 +350,7 @@ fn is_name(text: &str) -> bool {
 }
 
 /// Secret slots: lowercase letter, then lowercase letters, digits or `_`.
+#[must_use]
 pub fn is_slot_name(text: &str) -> bool {
     let bytes = text.as_bytes();
     !bytes.is_empty()
@@ -425,6 +439,7 @@ fn is_registry_host(text: &str) -> bool {
 }
 
 /// `[registry[:port]/]path@sha256:<64 lowercase hex>`, lowercase, no tag.
+#[must_use]
 pub fn is_image_ref(text: &str) -> bool {
     let Some((name, digest)) = text.split_once('@') else {
         return false;
