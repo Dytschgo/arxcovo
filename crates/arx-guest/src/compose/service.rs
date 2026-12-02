@@ -76,11 +76,23 @@ pub enum SecretMatch {
 /// Root-owned guest storage. The Linux store is fd-relative and no-follow and
 /// is **unverified on real hardware**; tests use an in-memory fake.
 pub trait ComposeStore: Send {
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the store cannot install the routing table.
     fn install_routes(&mut self, _table: &super::routing::RoutingTable) -> Result<(), StoreError> {
         Err(StoreError)
     }
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the persisted state cannot be read or exceeds its size limit.
     fn load_state(&mut self) -> Result<Option<Vec<u8>>, StoreError>;
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the state cannot be written and committed durably.
     fn save_state(&mut self, bytes: &[u8]) -> Result<(), StoreError>;
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the revision directory or Compose file cannot be written.
     fn write_revision(
         &mut self,
         project: &str,
@@ -89,6 +101,10 @@ pub trait ComposeStore: Send {
     ) -> Result<(), StoreError>;
     /// Writes a rotation-scoped compose file inside the revision directory so
     /// the prior committed `compose.yaml` remains intact until settlement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the rotation file cannot be written in the revision directory.
     fn write_rotation(
         &mut self,
         project: &str,
@@ -98,6 +114,11 @@ pub trait ComposeStore: Send {
     ) -> Result<(), StoreError>;
     /// Atomically publishes an immutable secret file on tmpfs owned by `owner`,
     /// mode 0400, returning its non-secret inode witness.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the immutable file cannot be published with the
+    /// required metadata or its identity cannot be verified.
     fn write_secret(
         &mut self,
         project: &str,
@@ -123,10 +144,19 @@ pub trait ComposeStore: Send {
         bytes: &[u8],
     ) -> SecretMatch;
     /// Sets the owner of a broker-created volume's empty data root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the volume root cannot be verified or assigned to `owner`.
     fn prepare_volume(&mut self, name: &str, owner: (u32, u32)) -> Result<(), StoreError>;
-    /// Runs the fixed SQLite Online Backup helper against the held broker-owned
+    /// Runs the fixed `SQLite` Online Backup helper against the held broker-owned
     /// volume and stages a verified, `quick_check`-passing portable copy under
     /// root-owned staging. Default returns `Unavailable` for non-backup fakes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`BackupHelperError`] if the helper is unavailable or cannot
+    /// produce and verify a staged copy within the supplied bounds.
     fn run_sqlite_backup(
         &mut self,
         _operation_id: &str,
@@ -139,6 +169,11 @@ pub trait ComposeStore: Send {
         Err(BackupHelperError::Unavailable)
     }
     /// Reads an exact byte slice from a root-owned staged backup file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the staging file cannot be verified or the
+    /// exact requested range cannot be read.
     fn read_backup_chunk(
         &mut self,
         _operation_id: &str,
@@ -158,6 +193,11 @@ pub trait ComposeStore: Send {
     }
     /// Removes only the broker-owned staged backup file for `operation_id`.
     /// Never touches project volumes or host backups.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the staging file or its directory cannot be
+    /// verified or removal cannot be completed.
     fn remove_backup_staging(&mut self, _operation_id: &str) -> Result<bool, StoreError> {
         Ok(false)
     }
@@ -598,6 +638,9 @@ pub struct ComposeService {
 }
 
 impl ComposeService {
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the stored state cannot be read or decoded.
     pub fn new(
         runner: Box<dyn CommandRunner>,
         mut store: Box<dyn ComposeStore>,
@@ -648,12 +691,12 @@ impl ComposeService {
                 .shared
                 .idle
                 .wait_timeout(inner, left)
-                .map(|(guard, _)| guard)
-                .unwrap_or_else(|poisoned| poisoned.into_inner().0);
+                .map_or_else(|poisoned| poisoned.into_inner().0, |(guard, _)| guard);
         }
         true
     }
 
+    #[must_use]
     pub fn handle(&self, request: ComposeRequest) -> ComposeResponse {
         match request {
             ComposeRequest::ComposeHello {
@@ -1640,7 +1683,7 @@ fn commit_settlement(
     let mut candidate = inner.state.clone();
     match settlement.into() {
         SettlementCommit::Existing(s) => {
-            apply_settlement_to_state(shared, &mut candidate, operation_id, s)
+            apply_settlement_to_state(shared, &mut candidate, operation_id, s);
         }
         SettlementCommit::Receipt(receipt) => {
             trim_journal(&mut candidate)?;
