@@ -141,6 +141,62 @@ async fn write_guarded_pipe_rejects_expired_dropped_and_oversized_before_write()
     assert!(buf.is_empty());
 }
 
+struct ShortPipe {
+    clocks: Arc<MockClocks>,
+    cutoff: TrialCutoff,
+    calls: AtomicUsize,
+    written: Vec<u8>,
+}
+
+impl Write for ShortPipe {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        self.written.extend_from_slice(&data[..4]);
+        self.clocks.set_uptime(self.cutoff.uptime_ms().unwrap());
+        Ok(4)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct InterruptedPipe {
+    clocks: Arc<MockClocks>,
+    cutoff: TrialCutoff,
+    calls: AtomicUsize,
+}
+
+impl Write for InterruptedPipe {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        self.clocks.set_tokio(self.cutoff.deadline());
+        Err(io::ErrorKind::Interrupted.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct LateFullPipe {
+    clocks: Arc<MockClocks>,
+    cutoff: TrialCutoff,
+    written: Vec<u8>,
+}
+
+impl Write for LateFullPipe {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.written.extend_from_slice(data);
+        self.clocks.set_uptime(self.cutoff.uptime_ms().unwrap());
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn write_guarded_pipe_poisons_on_short_interrupted_and_late_writes() {
     let frame = b"{\"execute\":\"cont\",\"id\":1}\r\n";
@@ -149,23 +205,6 @@ async fn write_guarded_pipe_poisons_on_short_interrupted_and_late_writes() {
     let cancel = Shutdown::default();
     let clocks = MockClocks::new(t0, 1_000);
 
-    struct ShortPipe {
-        clocks: Arc<MockClocks>,
-        cutoff: TrialCutoff,
-        calls: AtomicUsize,
-        written: Vec<u8>,
-    }
-    impl Write for ShortPipe {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.calls.fetch_add(1, Ordering::AcqRel);
-            self.written.extend_from_slice(&data[..4]);
-            self.clocks.set_uptime(self.cutoff.uptime_ms().unwrap());
-            Ok(4)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
     let mut short = ShortPipe {
         clocks: Arc::clone(&clocks),
         cutoff,
@@ -179,21 +218,6 @@ async fn write_guarded_pipe_poisons_on_short_interrupted_and_late_writes() {
     assert_eq!(short.calls.load(Ordering::Acquire), 1);
     assert_eq!(short.written, &frame[..4]);
 
-    struct InterruptedPipe {
-        clocks: Arc<MockClocks>,
-        cutoff: TrialCutoff,
-        calls: AtomicUsize,
-    }
-    impl Write for InterruptedPipe {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            self.calls.fetch_add(1, Ordering::AcqRel);
-            self.clocks.set_tokio(self.cutoff.deadline());
-            Err(io::ErrorKind::Interrupted.into())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
     clocks.set_tokio(t0);
     clocks.set_uptime(1_000);
     let mut interrupted = InterruptedPipe {
@@ -207,21 +231,6 @@ async fn write_guarded_pipe_poisons_on_short_interrupted_and_late_writes() {
     );
     assert_eq!(interrupted.calls.load(Ordering::Acquire), 1);
 
-    struct LateFullPipe {
-        clocks: Arc<MockClocks>,
-        cutoff: TrialCutoff,
-        written: Vec<u8>,
-    }
-    impl Write for LateFullPipe {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.written.extend_from_slice(data);
-            self.clocks.set_uptime(self.cutoff.uptime_ms().unwrap());
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
     clocks.set_tokio(t0);
     clocks.set_uptime(1_000);
     let mut late = LateFullPipe {

@@ -322,9 +322,9 @@ pub(super) fn run_guarded_stdin_worker<P: io::Write>(
     mut pipe: P,
     input: DuplexStream,
     queue: GuardedStdinQueue,
-    gate: Arc<DispatchGate>,
-    cancel: Shutdown,
-    runtime: tokio::runtime::Handle,
+    gate: &Arc<DispatchGate>,
+    cancel: &Shutdown,
+    runtime: &tokio::runtime::Handle,
 ) -> io::Result<()> {
     let GuardedStdinQueue {
         rx,
@@ -333,7 +333,7 @@ pub(super) fn run_guarded_stdin_worker<P: io::Write>(
         #[cfg(test)]
         hooks,
     } = queue;
-    let _stopped = WorkerStop(Arc::clone(&gate));
+    let _stopped = WorkerStop(Arc::clone(gate));
     let mut unwind = PoisonOnUnwind {
         poisoned: Arc::clone(&poisoned),
         in_flight: false,
@@ -350,10 +350,10 @@ pub(super) fn run_guarded_stdin_worker<P: io::Write>(
                     pipe: &mut pipe,
                     input: &mut input,
                     commands: &mut commands,
-                    gate: &gate,
+                    gate,
                     poisoned: &poisoned,
-                    cancel: &cancel,
-                    runtime: &runtime,
+                    cancel,
+                    runtime,
                     bytes: &mut bytes,
                 };
                 mode = step_startup(&mut state)?;
@@ -368,8 +368,8 @@ pub(super) fn run_guarded_stdin_worker<P: io::Write>(
                     clocks: &*clocks,
                     poisoned: &poisoned,
                     unwind: &mut unwind,
-                    cancel: &cancel,
-                    runtime: &runtime,
+                    cancel,
+                    runtime,
                     #[cfg(test)]
                     hooks: &hooks,
                 };

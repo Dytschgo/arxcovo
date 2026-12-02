@@ -121,7 +121,7 @@ fn spawn_fake_worker<P: Write + Send + 'static>(
     let runtime = tokio::runtime::Handle::current();
     let worker_gate = Arc::clone(&gate);
     let handle = Worker::start("arx-test-guarded-stdin", move || {
-        run_guarded_stdin_worker(pipe, input, queue, worker_gate, cancel, runtime)
+        run_guarded_stdin_worker(pipe, input, queue, &worker_gate, &cancel, &runtime)
     })
     .expect("spawn fake guarded stdin worker");
     SpawnedFakeWorker {

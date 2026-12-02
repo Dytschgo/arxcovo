@@ -2426,9 +2426,9 @@ fn attach_stdio_with_guarded(
                 File::from(stdio.input),
                 input,
                 queue,
-                gate,
-                cancel,
-                runtime,
+                &gate,
+                &cancel,
+                &runtime,
             )
         })?
     } else {
