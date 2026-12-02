@@ -347,6 +347,13 @@ test('Rust retains every native, Python and package validation with exact comman
     `name: Pin hosted guest PowerShell quarantine scope
         run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'`,
     'run: cargo fmt --all --check',
+    `name: Check included peer transport test formatting
+        shell: pwsh
+        run: |
+          # Cargo fmt does not follow include! into these test fragments.
+          $fragments = @(Get-ChildItem -LiteralPath crates/arxd/src/cluster/consensus/peer_transport/tests -File -Filter '*.rs' | Select-Object -ExpandProperty FullName)
+          rustfmt --edition 2024 --check @fragments
+          exit $LASTEXITCODE`,
     `name: Verify pinned SQLite binding build
         shell: pwsh
         run: |
