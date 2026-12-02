@@ -15877,7 +15877,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn idle_supervisor(temp: &tempfile::TempDir) -> Arc<Supervisor> {
+    pub(crate) fn idle_supervisor(temp: &tempfile::TempDir) -> Arc<Supervisor> {
         Supervisor::new(
             temp.path(),
             VmPolicy::default(),
