@@ -14,13 +14,42 @@ pub(super) enum SettlementFault {
     WitnessSyncError,
     WitnessSyncCrossesReleaseCutoff,
     FinalTrialCutoff { expired: bool },
+    FinalUtcCutoff,
+    Publication(PublicationClock),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum PublicationClock {
+    Before,
+    At,
+    After,
+    CrossesAtRename,
+    StaleBeforeRows,
+    StaleAtRename,
 }
 
 impl SettlementFault {
     pub(super) fn releases(self) -> bool {
         matches!(
             self,
-            Self::WitnessSyncCrossesReleaseCutoff | Self::FinalTrialCutoff { .. }
+            Self::WitnessSyncCrossesReleaseCutoff
+                | Self::FinalTrialCutoff { .. }
+                | Self::FinalUtcCutoff
+                | Self::Publication(_)
+        )
+    }
+
+    pub(super) fn completes(self) -> bool {
+        matches!(
+            self,
+            Self::WitnessSyncCrossesReleaseCutoff
+                | Self::FinalTrialCutoff { expired: false }
+                | Self::Publication(
+                    PublicationClock::Before
+                        | PublicationClock::At
+                        | PublicationClock::After
+                        | PublicationClock::CrossesAtRename
+                )
         )
     }
 }
@@ -31,6 +60,7 @@ pub(super) struct SettlementClock {
     utc_offset: Rc<Cell<u64>>,
     pub(super) cutoff: Rc<Cell<u64>>,
     ceiling: Rc<Cell<Option<u64>>>,
+    publication_reads: Cell<usize>,
 }
 
 impl SettlementClock {
@@ -45,6 +75,25 @@ impl SettlementClock {
             mono_ms,
             utc: ISSUE.utc + mono_ms / 1000 + self.utc_offset.get(),
         }
+    }
+
+    pub(super) fn publication_sample(&self, fault: Fault) -> Instant2 {
+        let Fault::Settlement(SettlementFault::Publication(clock)) = fault else {
+            return self.sample();
+        };
+        let reads = self.publication_reads.get() + 1;
+        self.publication_reads.set(reads);
+        let cutoff = records::MAX_TRIAL_MS;
+        let mono = match clock {
+            PublicationClock::At => cutoff,
+            PublicationClock::After => cutoff + 20,
+            PublicationClock::CrossesAtRename if reads == 7 => cutoff + 20,
+            PublicationClock::StaleBeforeRows if reads == 2 => cutoff + 6000,
+            PublicationClock::StaleAtRename if reads == 7 => cutoff + 6000,
+            _ => cutoff - 20,
+        };
+        self.set(mono);
+        self.sample()
     }
 
     pub(super) fn approach_trial_cutoff(&self, fault: Fault, trace: &Trace) {
@@ -117,6 +166,17 @@ impl SettlementClock {
                     time.ceiling.set(Some(records::MAX_TRIAL_MS));
                     time.set(records::MAX_TRIAL_MS - if expired { 0 } else { 20 });
                 }
+                (b'W', SettlementFault::FinalUtcCutoff) => {
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    time.set(records::MAX_TRIAL_MS - 20);
+                    time.utc_offset.set(1);
+                }
+                (b'W', SettlementFault::Publication(_)) => {
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    time.set(records::MAX_TRIAL_MS - 40);
+                }
                 _ => panic!("unexpected settlement record for {fault:?}"),
             }
             Ok(())
@@ -133,12 +193,22 @@ impl Fault {
             | Self::Settlement(
                 SettlementFault::TrialCutoff
                 | SettlementFault::ReleaseCutoff
-                | SettlementFault::FinalTrialCutoff { expired: true },
+                | SettlementFault::FinalTrialCutoff { expired: true }
+                | SettlementFault::FinalUtcCutoff,
             ) => Some("expired"),
             Self::Settlement(SettlementFault::Cancelled) => Some("cancelled"),
             Self::Settlement(SettlementFault::ClocksDisagree) => Some("clock_inconsistent"),
             _ => None,
         }
+    }
+
+    pub(super) fn publication_refused(self) -> bool {
+        matches!(
+            self,
+            Self::Settlement(SettlementFault::Publication(
+                PublicationClock::StaleBeforeRows | PublicationClock::StaleAtRename
+            ))
+        )
     }
 }
 
@@ -171,6 +241,31 @@ pub(super) fn assert_cleanup(path: &LocalPath, retained: bool, late: bool) {
     assert_eq!(released, !retained);
     assert_eq!(charge_retained, retained);
     assert_eq!(row_late, late);
+}
+
+pub(super) fn assert_complete_chain(path: &LocalPath, late: bool) {
+    let rows: Vec<Record> = records::FileKind::ALL
+        .iter()
+        .filter_map(|kind| {
+            let name = kind.name();
+            std::fs::exists(path.join(&name).unwrap().as_str())
+                .unwrap()
+                .then(|| decode::<Vec<Record>>(&read(path, &name)).unwrap())
+        })
+        .flatten()
+        .collect();
+    let stages = records::stages(records::Class::Docker);
+    assert_eq!(rows.len(), stages.len());
+    let mut prior = [0; 32];
+    for &stage in stages {
+        let row = rows.iter().find(|row| row.stage == stage).unwrap();
+        assert_eq!(row.prior, prior);
+        assert_eq!(
+            row.result.passes(stage, records::Origin::Native),
+            stage != Stage::Cleanup || !late
+        );
+        prior = digest(&records::canonical(row).unwrap());
+    }
 }
 
 #[test]
@@ -208,6 +303,21 @@ fn docker_collector_uses_one_final_trial_sample_for_cleanup_and_publication() {
         collect(Fault::Settlement(SettlementFault::FinalTrialCutoff {
             expired,
         }));
+    }
+    collect(Fault::Settlement(SettlementFault::FinalUtcCutoff));
+}
+
+#[test]
+fn docker_collector_respects_the_finish_decision_during_publication() {
+    for clock in [
+        PublicationClock::Before,
+        PublicationClock::At,
+        PublicationClock::After,
+        PublicationClock::CrossesAtRename,
+        PublicationClock::StaleBeforeRows,
+        PublicationClock::StaleAtRename,
+    ] {
+        collect(Fault::Settlement(SettlementFault::Publication(clock)));
     }
 }
 

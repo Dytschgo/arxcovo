@@ -86,7 +86,7 @@ impl ReleaseWindow {
     }
 }
 
-fn closed(start: Instant2, cutoff: u64, now: Instant2) -> bool {
+pub(super) fn closed(start: Instant2, cutoff: u64, now: Instant2) -> bool {
     // UTC has one-second resolution. Compare its checked elapsed time with
     // the same budget as the monotonic clock, with equality closed on either.
     now.mono_ms >= cutoff

@@ -32,6 +32,13 @@ the terminal `released` marker semantics of `ARXDOCKER1` journals. After
 downgrade, the prior binary refuses to claim a workspace containing an
 `ARXDOCKER2` journal because the workspace is nonempty.
 
+The collector's finishing sample decides trial freshness for cleanup and
+seal eligibility. Equality closes the cutoff on either clock. The sink
+rechecks independent publication constraints such as live input custody,
+boot identity and RAM waiver validity. A refusal leaves the trial timing
+and charge state intact and adds `publication_refused` to the incomplete
+summary.
+
 The Docker dossier binds the selected same-boot M4 TEST seal in its measured
 dependencies. Inherited stages cite that seal explicitly. Their original
 measurements and timestamps stay in the TEST dossier. The verifier checks

@@ -17,7 +17,7 @@ use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqA
 use std::fmt;
 
 use crate::vm::qualification_record::{
-    Binding, MAX_TRIAL_MS, PausedFailure, ReserveFailure, decode,
+    Binding, Class, MAX_TRIAL_MS, PausedFailure, ReserveFailure, decode,
 };
 /// The runner's record contract and collector versions.
 pub use crate::vm::qualification_record::{
@@ -45,6 +45,8 @@ enum Shape {
     /// A stage permitted in this file.
     FileStage,
     Object(&'static [(&'static str, Shape)]),
+    /// An incomplete run, with a final refusal flag for Docker publication.
+    Incomplete,
     /// `null` or the inner shape.
     Optional(&'static Shape),
     /// At most this many items of the inner shape.
@@ -605,7 +607,7 @@ fn rules(file: DiagnosticFile) -> Rules {
         F::RecipeDocker => records(&["docker_recipe"], &["docker_recipe_verified"]),
         F::Cleanup => records(&["cleanup"], &["cleanup"]),
         F::Incomplete => Rules {
-            top: Shape::Object(INCOMPLETE),
+            top: Shape::Incomplete,
             stages: &[],
             kinds: &[],
             network_diagnostic: false,
@@ -743,6 +745,7 @@ impl<'de> Visitor<'de> for Check<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let fields: &[(&str, Shape)] = match self.present() {
             Shape::Object(fields) => fields,
+            Shape::Incomplete => INCOMPLETE,
             Shape::StageResult => {
                 let key: String = map.next_key()?.map_or_else(reject, Ok)?;
                 let value = match key.as_str() {
@@ -777,6 +780,7 @@ impl<'de> Visitor<'de> for Check<'_> {
             _ => return reject(),
         };
         let mut contract = None;
+        let mut docker = false;
         for (name, shape) in fields {
             let key: String = map.next_key()?.map_or_else(reject, Ok)?;
             if key != *name {
@@ -792,8 +796,16 @@ impl<'de> Visitor<'de> for Check<'_> {
                     {
                         return reject();
                     }
+                    docker = binding.class == Class::Docker;
                 }
                 _ => map.next_value_seed(self.with(shape))?,
+            }
+        }
+        if matches!(self.present(), Shape::Incomplete) && docker {
+            match map.next_key::<String>()? {
+                None => return Ok(()),
+                Some(key) if key == "publication_refused" && map.next_value::<bool>()? => {}
+                Some(_) => return reject(),
             }
         }
         end(map)
@@ -874,6 +886,33 @@ pub(super) mod tests {
         assert!(check(
             DiagnosticFile::CustodyJobCapacity,
             unimplemented.as_bytes()
+        ));
+    }
+
+    #[test]
+    fn a_docker_summary_may_end_with_a_publication_refusal() {
+        let flagged = |summary: &str, suffix: &str| {
+            let prefix = summary.strip_suffix('}').unwrap();
+            format!("{prefix},{suffix}}}")
+        };
+        let test = summary("null", "[]");
+        let docker = test.replace(r#""class":"test""#, r#""class":"docker""#);
+        let refusal = r#""publication_refused":true"#;
+        assert!(check(
+            DiagnosticFile::Incomplete,
+            flagged(&docker, refusal).as_bytes()
+        ));
+        assert!(!check(
+            DiagnosticFile::Incomplete,
+            flagged(&test, refusal).as_bytes()
+        ));
+        assert!(!check(
+            DiagnosticFile::Incomplete,
+            flagged(&docker, r#""publication_refused":false"#).as_bytes()
+        ));
+        assert!(!check(
+            DiagnosticFile::Incomplete,
+            flagged(&docker, &format!("{refusal},{refusal}")).as_bytes()
         ));
     }
 

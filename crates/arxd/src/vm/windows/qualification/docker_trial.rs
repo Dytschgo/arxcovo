@@ -637,6 +637,35 @@ pub(super) enum Outcome {
     Incomplete,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TrialFinish {
+    finished: Instant2,
+    settlement: Settlement,
+    late: Option<Diagnostic>,
+}
+
+impl TrialFinish {
+    pub(super) fn new(
+        finished: Instant2,
+        settlement: Settlement,
+        late: Option<Diagnostic>,
+    ) -> Self {
+        Self {
+            finished,
+            settlement,
+            late,
+        }
+    }
+
+    pub(super) fn finished(self) -> Instant2 {
+        self.finished
+    }
+
+    pub(super) fn permits_seal(self) -> bool {
+        self.settlement.released() && self.late.is_none()
+    }
+}
+
 struct RunningBoot<'a, 'plan> {
     peer: PeerId,
     ticket: Ticket,
@@ -1075,36 +1104,40 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
             prior = digest(&canonical(&row)?);
             rows.push(row);
         }
-        if passed && settlement.released() {
+        let decision = TrialFinish::new(finished, settlement, late);
+        let withheld = if passed && decision.permits_seal() {
             let bundle = produce_bundle(Origin::Native, binding, &rows, finished.utc)?;
             let host = std::cell::RefCell::new(self.host);
-            self.evidence
-                .publish_docker_with_clock(
-                    &bundle,
-                    issued,
-                    self.cancel,
-                    || {
-                        let mut host = host.borrow_mut();
-                        let (now, _) = host.on_boot().map_err(|_| SinkError::Invalid)?;
-                        if host
-                            .measure()
-                            .map_err(|_| SinkError::Invalid)?
-                            .key(self.evidence.scope())
-                            != Some(binding.dependencies)
-                        {
-                            return Err(SinkError::Invalid);
-                        }
-                        Ok(sink::DockerPublishSample {
-                            dependencies: &self.dependencies,
-                            captured_uptime_ms: now.mono_ms,
-                            settled: settlement.released(),
-                        })
-                    },
-                    || host.borrow().on_boot().map_err(|_| SinkError::Invalid),
-                )
-                .map_err(|_| RunError::Output)?;
-            return Ok(Outcome::Complete);
-        }
+            match self.evidence.publish_docker_with_clock(
+                &bundle,
+                issued,
+                decision,
+                self.cancel,
+                || {
+                    let mut host = host.borrow_mut();
+                    let (now, _) = host.on_boot().map_err(|_| SinkError::Invalid)?;
+                    if host
+                        .measure()
+                        .map_err(|_| SinkError::Invalid)?
+                        .key(self.evidence.scope())
+                        != Some(binding.dependencies)
+                    {
+                        return Err(SinkError::Invalid);
+                    }
+                    Ok(sink::DockerPublishSample {
+                        dependencies: &self.dependencies,
+                        captured_uptime_ms: now.mono_ms,
+                    })
+                },
+                || host.borrow().on_boot().map_err(|_| SinkError::Invalid),
+            ) {
+                Ok(()) => return Ok(Outcome::Complete),
+                Err(sink::SealFailure::Withheld { rows, .. }) => Some(rows),
+                Err(sink::SealFailure::Output(_)) => return Err(RunError::Output),
+            }
+        } else {
+            None
+        };
 
         let entries: Vec<_> = rows
             .iter()
@@ -1146,7 +1179,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         };
         let unwritten = self
             .evidence
-            .publish_docker_diagnostics(&self.dependencies, issued, &entries, &summary)
+            .publish_docker_diagnostics(&self.dependencies, issued, &entries, &summary, withheld)
             .map_err(|_| RunError::Output)?;
         if !unwritten.is_empty() {
             return Err(RunError::Output);
@@ -1177,7 +1210,8 @@ fn trial_lateness(
     if cancel.is_cancelled() {
         Some(Diagnostic::Cancelled)
     } else {
-        (now.mono_ms >= cutoff || !clocks_agree(issued, now)).then_some(Diagnostic::Expired)
+        (journal::closed(issued, cutoff, now) || !clocks_agree(issued, now))
+            .then_some(Diagnostic::Expired)
     }
 }
 
@@ -1192,7 +1226,7 @@ fn release_in_time(
     release_cutoff: u64,
     now: Instant2,
 ) -> bool {
-    in_time(cancel, start, trial_cutoff, now) && now.mono_ms < release_cutoff
+    in_time(cancel, start, trial_cutoff, now) && !journal::closed(start, release_cutoff, now)
 }
 
 fn health<H>(

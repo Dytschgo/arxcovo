@@ -27,7 +27,9 @@ mod observer_minimal_roundtrip;
 mod observer_roundtrip;
 #[path = "release_witness_tests.rs"]
 mod release_witness_tests;
-use release_witness_tests::{SettlementClock, SettlementFault, assert_cleanup, assert_journal};
+use release_witness_tests::{
+    SettlementClock, SettlementFault, assert_cleanup, assert_complete_chain, assert_journal,
+};
 
 const PACKAGES: Hash = [31; 32];
 
@@ -165,7 +167,8 @@ impl<'a> trial::Host for Host<'a> {
     }
 
     fn on_boot(&self) -> Result<(Instant2, Hash), NativeRefusal> {
-        Ok((TEST_BOOT.on_boot(self.clock()).unwrap(), TEST_BOOT.marker))
+        let now = self.time.publication_sample(self.fault);
+        Ok((TEST_BOOT.on_boot(now).unwrap(), TEST_BOOT.marker))
     }
 
     fn measure(&mut self) -> Result<DockerDependencies, NativeRefusal> {
@@ -1311,14 +1314,8 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             | Fault::WrongStockFirmware
     ) || pre_cont_refusal
         || inventory_refusal;
-    let complete = matches!(
-        fault,
-        Fault::None
-            | Fault::Settlement(
-                SettlementFault::WitnessSyncCrossesReleaseCutoff
-                    | SettlementFault::FinalTrialCutoff { expired: false },
-            )
-    );
+    let complete =
+        fault == Fault::None || matches!(fault, Fault::Settlement(fault) if fault.completes());
     let retained = unresolved
         || matches!(
             fault,
@@ -1334,6 +1331,9 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         ),
     );
     assert_journal(&journal, fault, retained);
+    if matches!(fault, Fault::Settlement(fault) if fault.releases()) {
+        assert_complete_chain(&output, fault.lateness().is_some());
+    }
     assert!(
         trial::Custody::claim(
             PathPin::open(&root, true, true).unwrap(),
@@ -1425,6 +1425,12 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
     assert_eq!(incomplete["charge_retained"], retained);
     let late = fault.lateness();
     assert_eq!(incomplete["late"].as_str(), late);
+    if fault.publication_refused() {
+        assert_eq!(incomplete["publication_refused"], true);
+        assert!(incomplete["blocked_at"].is_null());
+    } else {
+        assert!(incomplete.get("publication_refused").is_none());
+    }
     assert_cleanup(&output, retained, late.is_some());
     if matches!(
         fault,
