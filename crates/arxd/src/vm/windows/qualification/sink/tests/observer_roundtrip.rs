@@ -1,4 +1,4 @@
-//! Synthetic observer events, real OpenSSL signatures, and the production verifier.
+//! Synthetic observer events, real OpenSSL library signatures, and the production verifier.
 use super::*;
 use crate::vm::public_egress::{EgressMode, PublicEgressPolicy};
 use serde_json::{Value, json};
@@ -9,6 +9,11 @@ fn observer(action: &str, run: &Path, extra: &[&str]) {
     let python =
         std::env::var_os("ARX_TEST_NETWORK_PROBE_PYTHON").unwrap_or_else(|| "python".into());
     let output = Command::new(python)
+        // The Windows fixture must use libcrypto in process, including under CI.
+        .env(
+            "ARX_OBSERVER_OPENSSL",
+            run.join("must-not-launch-openssl.exe"),
+        )
         .args(["-I", "-B"])
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -96,6 +101,7 @@ fn openssl_observer_round_trips_through_the_native_mailbox_verifier_and_receipt(
             Ok(())
         }
     };
+    // Python signs with OpenSSL; arxd independently verifies the frames with ring.
     let armed = mailbox
         .arm(
             &request,
