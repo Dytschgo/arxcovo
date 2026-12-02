@@ -128,7 +128,7 @@ test('the CI retry watcher executes only default-branch code with job-scoped per
         'runs-on': 'ubuntu-latest',
         'timeout-minutes': 3,
         concurrency: { group: 'ci-capacity-retry-${{ github.event.workflow_run.id }}', 'cancel-in-progress': false },
-        permissions: { actions: 'write', contents: 'read' },
+        permissions: { actions: 'write', checks: 'read', contents: 'read' },
         steps: [
           { uses: checkout.slice('uses: '.length), with: { ref: '${{ github.sha }}', 'persist-credentials': false } },
           {
@@ -418,11 +418,11 @@ test('Rust retains every native, Python and package validation with exact comman
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
           if ($IsWindows) {
             ./tools/ci/test-ntfs-test-temp.ps1
-            # Hosted runners can provision D: as ReFS. PathPin requires NTFS.
-            $fixtureTemp = Join-Path $env:LOCALAPPDATA "Temp\\arx-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-            ./tools/ci/use-ntfs-test-temp.ps1 -Fallback $fixtureTemp
+            ./tools/ci/test-windows-ntfs-vhdx.ps1
+            ./tools/ci/run-windows-nextest.ps1
+          } else {
+            cargo nextest run --workspace --locked
           }
-          cargo nextest run --workspace --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsLinux) {
             $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
@@ -452,6 +452,10 @@ test('Rust retains every native, Python and package validation with exact comman
             }
             $receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $proofRoot 'arxd-receipt.json') -Encoding ascii -NoNewline
           }`,
+    `name: Detach Windows NTFS test VHDX
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/ci/windows-ntfs-test-temp.ps1 -Cleanup`,
     `name: Windows authority compile-fail fence
         if: runner.os == 'Windows'
         shell: pwsh
@@ -530,6 +534,61 @@ test('Rust retains every native, Python and package validation with exact comman
   ]);
   assert.equal((workflow.match(/ARX_DIAG_T0/g) ?? []).length, 1);
   assert.equal((workflow.match(/windows_diag_sample/g) ?? []).length, 2);
+});
+
+test('Windows nextest runs both verified partitions and applies NTFS temp only to the NTFS partition', () => {
+  const runner = readFileSync(new URL('../tools/ci/run-windows-nextest.ps1', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  assert.match(runner, /\$GetNtfsTestTemp = \{ & \(Join-Path \$PSScriptRoot 'windows-ntfs-test-temp\.ps1'\) \}/);
+  assert.ok(runner.trimEnd().endsWith(`$union.UnionWith($ntfs)
+if ($scratch.Count -eq 0 -or $ntfs.Count -eq 0 -or $scratch.Overlaps($ntfs) -or -not $all.SetEquals($union)) {
+    throw "Windows nextest partitions do not cover the runnable suite exactly once (unfiltered: $($all.Count), scratch: $($scratch.Count), NTFS: $($ntfs.Count))"
+}
+Write-Host "Windows nextest coverage: $($scratch.Count) scratch + $($ntfs.Count) NTFS = $($all.Count) runnable tests, no overlaps"
+
+$ntfsTemp = & $GetNtfsTestTemp
+cargo nextest run @reuseArgs @scratchArgs
+$scratchExit = $LASTEXITCODE
+
+$savedTmp = $env:TMP
+$savedTemp = $env:TEMP
+try {
+    $env:TMP = $ntfsTemp
+    $env:TEMP = $ntfsTemp
+    cargo nextest run @reuseArgs @ntfsArgs
+    $ntfsExit = $LASTEXITCODE
+} finally {
+    $env:TMP = $savedTmp
+    $env:TEMP = $savedTemp
+}
+if ($scratchExit -ne 0) { exit $scratchExit }
+exit $ntfsExit`));
+});
+
+test('the nightly Windows sweep uses NTFS only for its two PathPin journeys', () => {
+  const sweep = yaml.load(readFileSync(new URL('../.github/workflows/flake-sweep.yml', import.meta.url), 'utf8'));
+  const windowsSteps = sweep.jobs['sweep-windows'].steps;
+  assert.equal(windowsSteps[3].name, 'Build the arxd library test once');
+  assert.deepEqual(windowsSteps[4], {
+    name: 'Repeat the two NTFS-dependent Windows journey tests',
+    shell: 'pwsh',
+    run: String.raw`python -I -B scripts/check-bound-sqlite.py --check-loader-env
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# Both sweep selectors call FixtureQualification::open, which pins the NTFS root.
+$env:TMP = ./tools/ci/windows-ntfs-test-temp.ps1
+$env:TEMP = $env:TMP
+python -B tools/ratchet/collect_flakes.py sweep-windows --binary "$env:ARX_JOURNEY_TEST" --output flake-sweep-windows.json
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+`,
+  });
+  assert.equal(windowsSteps.length, 7);
+  assert.deepEqual(windowsSteps[5], {
+    name: 'Detach Windows NTFS test VHDX',
+    if: 'always()',
+    shell: 'pwsh',
+    run: './tools/ci/windows-ntfs-test-temp.ps1 -Cleanup',
+  });
+  assert.equal(windowsSteps[6].if, 'always()');
+  assert.equal(windowsSteps[6].with.name, 'flake-sweep-windows');
 });
 
 test('UI retains every Node, browser and Electron validation with exact commands, predicates, actions and phase order', () => {

@@ -241,15 +241,20 @@ jobs:
           if ($item.Name -cnotmatch '^arxd-[a-f0-9]{16}\.exe$') { throw 'Invalid arxd library test name' }
           if (($item.LinkType -and $item.LinkType -ne 'HardLink') -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.PSIsContainer) { throw 'Invalid arxd library test artifact' }
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "ARX_JOURNEY_TEST=$($item.FullName)"
-      - name: Repeat the two Windows journey tests
+      - name: Repeat the two NTFS-dependent Windows journey tests
         shell: pwsh
         run: |
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $fixtureTemp = Join-Path $env:LOCALAPPDATA "Temp\arx-sweep-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          ./tools/ci/use-ntfs-test-temp.ps1 -Fallback $fixtureTemp
+          # Both sweep selectors call FixtureQualification::open, which pins the NTFS root.
+          $env:TMP = ./tools/ci/windows-ntfs-test-temp.ps1
+          $env:TEMP = $env:TMP
           python -B tools/ratchet/collect_flakes.py sweep-windows --binary "$env:ARX_JOURNEY_TEST" --output flake-sweep-windows.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Detach Windows NTFS test VHDX
+        if: always()
+        shell: pwsh
+        run: ./tools/ci/windows-ntfs-test-temp.ps1 -Cleanup
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

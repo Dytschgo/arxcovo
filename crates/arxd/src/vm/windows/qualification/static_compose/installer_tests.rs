@@ -378,7 +378,10 @@ impl MeasureEnv {
             stock_inventory: [0x11; 32],
             fixture: [
                 self.hold_named("fixture.img", b"fixture-image"),
-                self.hold_named("fixture-net.json", b"fixture-network"),
+                self.hold_named(
+                    "fixture-net.json",
+                    br#"{"public_tcp_target":"8.8.8.8:443","public_dns_target":"9.9.9.9:53"}"#,
+                ),
                 self.hold_named("probe.img", b"probe-image"),
             ],
             receiver_inventory: self.hold_named("receivers.json", &self.manifest_bytes),
@@ -565,6 +568,8 @@ fn docker_preflight_stage_binds_the_selected_m4_seal_before_the_output() {
         let modified = fs::metadata(&output).unwrap().modified().unwrap();
         let held = f.hold().unwrap();
         let mut inputs = env.inputs(&held);
+        let malformed_profile = env.hold_named("malformed-targets.json", b"fixture-network");
+        let valid_profile = std::mem::replace(&mut inputs.fixture[1], malformed_profile);
         let selected = inputs.m4_seal;
         let mut substituted = selected;
         substituted[0] ^= 1;
@@ -578,10 +583,7 @@ fn docker_preflight_stage_binds_the_selected_m4_seal_before_the_output() {
             bind_preflight_inputs(&inputs, selected, &evidence).err(),
             Some(NativeRefusal::NetworkFenceUnverified)
         );
-        inputs.fixture[1] = env.hold_named(
-            "fixture-targets.json",
-            br#"{"public_tcp_target":"8.8.8.8:443","public_dns_target":"9.9.9.9:53"}"#,
-        );
+        inputs.fixture[1] = valid_profile;
         for seal in [substituted, [0; 32], [0x64; 32]] {
             assert_eq!(
                 bind_preflight_inputs(&inputs, seal, &evidence).err(),
