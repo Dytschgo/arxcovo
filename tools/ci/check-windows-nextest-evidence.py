@@ -7,7 +7,7 @@ import stat
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 
 MAX_BYTES = 4 * 1024 * 1024
@@ -133,19 +133,25 @@ def verify_archives(root, run_id, sha, attempt):
                 raise ValueError("Invalid Windows nextest ZIP size or file type")
             with ZipFile(archive_path) as archive:
                 members = archive.infolist()
-                if len(members) != len(expected) or {entry.filename for entry in members} != expected:
+                # orig_filename retains the full name even when zipfile normalizes filename.
+                if len(members) != len(expected) or {entry.orig_filename for entry in members} != expected:
                     raise ValueError("Unexpected or duplicate Windows nextest ZIP member")
+                for entry in members:
+                    if (entry.filename != entry.orig_filename or entry.is_dir()
+                            or stat.S_ISDIR(entry.external_attr >> 16) or entry.external_attr & 0x10):
+                        raise ValueError("Unexpected Windows nextest ZIP member name or directory")
+                    if entry.compress_type not in (ZIP_STORED, ZIP_DEFLATED):
+                        raise ValueError("Unsupported Windows nextest ZIP compression")
+                    if not 0 < entry.file_size <= MAX_BYTES:
+                        raise ValueError("Invalid Windows nextest ZIP member size")
                 directory = extracted / name
                 directory.mkdir()
                 for entry in members:
-                    if not 0 < entry.file_size <= MAX_BYTES:
-                        raise ValueError("Invalid Windows nextest ZIP member size")
-                    # Write only the fixed names as regular files. Ignore ZIP paths and attributes.
                     with archive.open(entry) as member:
                         data = member.read(MAX_BYTES + 1)
                     if len(data) != entry.file_size:
                         raise ValueError("Invalid Windows nextest ZIP member length")
-                    (directory / entry.filename).write_bytes(data)
+                    (directory / entry.orig_filename).write_bytes(data)
         return verify(extracted, run_id, sha, attempt)
 
 

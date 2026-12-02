@@ -4,8 +4,9 @@ from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile, ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, ZipFile, ZipInfo
 
 
 verifier = runpy.run_path(str(Path(__file__).with_name("check-windows-nextest-evidence.py")))
@@ -146,15 +147,61 @@ class WindowsNextestZipTests(unittest.TestCase):
         self.archives.mkdir()
         for shard in ("1", "2"):
             source = artifact(scratch, shard, INVENTORY)
-            with ZipFile(self.archives / f"windows-nextest-{shard}.zip", "w") as archive:
-                for file in source.iterdir():
-                    archive.write(file, file.name)
+            self.write_archive(source, ZIP_STORED)
+        self.first_zip = self.archives / "windows-nextest-1.zip"
+
+    def write_archive(self, source, compression):
+        with ZipFile(self.archives / f"{source.name}.zip", "w", compression=compression) as archive:
+            for file in source.iterdir():
+                archive.write(file, file.name)
 
     def verify(self):
         return verify_archives(self.archives, RUN_ID, SHA, "1")
 
-    def test_checks_both_downloaded_archives(self):
+    def test_stored_archives_pass(self):
         self.assertEqual(self.verify(), 4)
+
+    def test_deflated_archives_pass(self):
+        for shard in ("1", "2"):
+            self.write_archive(self.archives.parent / f"windows-nextest-{shard}", ZIP_DEFLATED)
+        self.assertEqual(self.verify(), 4)
+
+    def assert_rejected_before_open(self, reason):
+        with patch.object(ZipFile, "open", side_effect=AssertionError("opened rejected archive member")):
+            with self.assertRaisesRegex(ValueError, reason):
+                self.verify()
+
+    def test_nul_suffixed_original_name_fails_closed(self):
+        with ZipFile(self.first_zip) as archive:
+            members = archive.infolist()
+        # Model the central directory as decoded by zipfile, before any member is opened.
+        members = [ZipInfo("inventory.tsv\0") if entry.filename == "inventory.tsv" else entry for entry in members]
+        with patch.object(ZipFile, "infolist", return_value=members):
+            self.assert_rejected_before_open("Unexpected or duplicate")
+
+    def test_extra_member_fails_closed(self):
+        with ZipFile(self.first_zip, "a") as archive:
+            archive.writestr("extra.txt", b"x")
+        self.assert_rejected_before_open("Unexpected or duplicate")
+
+    def test_duplicate_member_fails_closed(self):
+        with ZipFile(self.first_zip, "a") as archive, self.assertWarnsRegex(UserWarning, "Duplicate name"):
+            archive.writestr("scratch.xml", b"x")
+        self.assert_rejected_before_open("Unexpected or duplicate")
+
+    def test_directory_attributes_fail_closed(self):
+        for attributes in (0x10, 0o040755 << 16):
+            with self.subTest(attributes=attributes), ZipFile(self.first_zip) as archive:
+                members = archive.infolist()
+                members[-1].external_attr = attributes
+                with patch.object(ZipFile, "infolist", return_value=members):
+                    self.assert_rejected_before_open("directory")
+
+    def test_unsupported_compression_fails_closed(self):
+        for method in (ZIP_BZIP2, ZIP_LZMA):
+            with self.subTest(method=method):
+                self.write_archive(self.archives.parent / "windows-nextest-1", method)
+                self.assert_rejected_before_open("Unsupported Windows nextest ZIP compression")
 
     def test_missing_download_fails_closed(self):
         (self.archives / "windows-nextest-2.zip").unlink()
@@ -173,8 +220,7 @@ class WindowsNextestZipTests(unittest.TestCase):
             self.verify()
 
     def test_oversized_member_fails_closed(self):
-        with ZipFile(self.archives / "windows-nextest-2.zip", "w") as archive:
+        with ZipFile(self.first_zip, "w") as archive:
             for name in ("evidence.json", "inventory.tsv", "scratch.xml", "ntfs.xml"):
                 archive.writestr(name, b"x" * (verifier["MAX_BYTES"] + 1) if name == "inventory.tsv" else b"x")
-        with self.assertRaisesRegex(ValueError, "member size"):
-            self.verify()
+        self.assert_rejected_before_open("member size")
