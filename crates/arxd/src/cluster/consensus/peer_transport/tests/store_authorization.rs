@@ -90,6 +90,7 @@ async fn gated_call_observer_ignores_unrelated_handshake_during_dispatch_gate() 
             "dispatch returned",
             "reply send start",
             "reply send returned",
+            "finished",
         ]));
         assert!(
             trace
