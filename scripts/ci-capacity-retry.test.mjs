@@ -139,6 +139,37 @@ test('a single macOS capacity cancellation is sufficient', () => {
   assert.deepEqual(s.retries, [8]);
 });
 
+test('retries the recorded main run whose verify jobs report an abandoned UI matrix', () => {
+  // Attempt 1 GET responses for run 46854247845, trimmed to fields the watcher reads.
+  const { run, workflowBlob, jobResponse, annotations } = JSON.parse(readFileSync(
+    new URL('./fixtures/ci-capacity-abandoned-46854247845.json', import.meta.url), 'utf8',
+  ));
+  const path = `actions/runs/${run.id}`;
+  const reads = new Map([
+    [path, run],
+    [`${path}/attempts/1/jobs?per_page=100`, jobResponse],
+    ...Object.entries(annotations).map(([jobId, value]) => [`check-runs/${jobId}/annotations?per_page=100`, value]),
+    [`contents/.github/workflows/ci.yml?ref=${run.head_sha}`, { type: 'file', sha: workflowBlob }],
+    ['actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100', { total_count: 1, workflow_runs: [run] }],
+    ['actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&per_page=100', { total_count: 0, workflow_runs: [] }],
+    [branchPath, { ref: 'refs/heads/main', object: { type: 'commit', sha: run.head_sha } }],
+  ]);
+  const posts = [];
+  assert.equal(retryCapacity({
+    repository, defaultBranch: 'main', workflowBlob, runId: String(run.id), expectedAttempt: '1',
+    api(_operation, request, method = 'GET') {
+      if (method === 'POST') {
+        posts.push(request);
+        return;
+      }
+      assert.equal(method, 'GET');
+      assert.ok(reads.has(request), `Unexpected GET ${request}`);
+      return reads.get(request);
+    },
+  }), true);
+  assert.deepEqual(posts, [rerunPath(143366538574)]);
+});
+
 test('the exact capacity annotation on an unassigned Windows worker still vetoes retry', () => {
   const s = setup();
   const worker = s.jobs.find(job => job.name === 'rust (windows-latest)');
@@ -156,6 +187,7 @@ test('verify needs the exact dependency annotation and cannot have other failure
     [generic, { ...matching, title: 'other' }],
     [generic, dependencyAnnotation('success', 'cancelled')],
     [generic, dependencyAnnotation('cancelled', 'failure')],
+    [generic, { ...matching, message: 'dependency results: rust=abandoned ui=cancelled extra' }],
     [matching, { ...generic, message: 'Runner failed.' }],
     [matching, generic, { ...generic, message: 'Runner failed.' }],
   ]) {
@@ -164,6 +196,16 @@ test('verify needs the exact dependency annotation and cannot have other failure
     assert.equal(s.retry(), false, JSON.stringify(annotations));
     assert.deepEqual(s.retries, []);
   }
+});
+
+test('an abandoned dependency result requires a capacity cancellation in that matrix', () => {
+  const s = setup();
+  s.jobs.find(job => job.name === 'rust (macos-latest)').conclusion = 'success';
+  for (const job of s.jobs.filter(job => job.conclusion === 'failure')) {
+    s.annotations.set(job.id, [dependencyAnnotation('abandoned', 'abandoned')]);
+  }
+  assert.equal(s.retry(), false);
+  assert.deepEqual(s.retries, []);
 });
 
 test('a regular worker failure or cancellation with steps executed vetoes retry', () => {
@@ -365,6 +407,19 @@ test('retries current open PRs with the trusted CI definition and leaves superse
     assert.equal(s.retry(), expected);
     assert.deepEqual(s.retries, expected ? [rustCapacityId] : []);
   }
+});
+
+test('declines a PR with matching abandoned reports when its CI definition differs from main', () => {
+  const s = setup();
+  s.openPull();
+  s.jobs.find(job => job.name === 'ui (macos-latest)').conclusion = 'success';
+  for (const job of s.jobs.filter(job => job.conclusion === 'failure')) {
+    s.annotations.set(job.id, [dependencyAnnotation('abandoned', 'success')]);
+  }
+  s.blobs.set(head, advancedHead);
+  assert.equal(s.retry(), false);
+  assert.equal(s.requests.at(-1), `GET contents/.github/workflows/ci.yml?ref=${head}`);
+  assert.deepEqual(s.retries, []);
 });
 
 test('a PR head or branch ref that advances after run listing vetoes a retry', () => {
