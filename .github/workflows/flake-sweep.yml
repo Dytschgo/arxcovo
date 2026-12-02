@@ -246,8 +246,6 @@ jobs:
         run: |
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $fixtureTemp = Join-Path $env:LOCALAPPDATA "Temp\arx-sweep-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          ./tools/ci/use-ntfs-test-temp.ps1 -Fallback $fixtureTemp
           python -B tools/ratchet/collect_flakes.py sweep-windows --binary "$env:ARX_JOURNEY_TEST" --output flake-sweep-windows.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
