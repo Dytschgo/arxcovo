@@ -1019,6 +1019,10 @@ async fn inbound(
             .map_err(|_| Refusal::Identity)?;
         before_dispatch(shared, deadline)?;
     }
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some((trace, peer)) = trace {
+        trace.inbound(peer, "dispatch start", None);
+    }
     let reply = match request {
         Request::Append(r) => resources.dispatch.append(r).await.map(Reply::Append),
         Request::Ballot(r, pre) => resources
@@ -1028,6 +1032,14 @@ async fn inbound(
             .map(|r| Reply::Ballot(r, pre)),
         Request::Snapshot(v, s) => resources.dispatch.snapshot(v, s).await.map(Reply::Snapshot),
     };
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some((trace, peer)) = trace {
+        trace.inbound(
+            peer,
+            "dispatch returned",
+            trace_refusal(reply.as_ref().err()),
+        );
+    }
     if matches!(reply, Err(Refusal::Dispatch)) {
         shared
             .failed
@@ -1045,6 +1057,17 @@ async fn inbound(
     stage(shared, Stage::BeforeReply).await;
     if Instant::now() >= deadline {
         return Err(Refusal::Deadline);
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some((trace, peer)) = trace {
+        trace.inbound(peer, "reply send start", None);
+        let sent = send_frame(&mut stream, &frame).await;
+        trace.inbound(
+            peer,
+            "reply send returned",
+            trace_refusal(sent.as_ref().err()),
+        );
+        return sent;
     }
     send_frame(&mut stream, &frame).await
 }
@@ -1253,18 +1276,35 @@ async fn outbound(
     if caller.is_closed() {
         return Err(Refusal::Closed);
     }
+    #[cfg(all(test, target_os = "linux"))]
+    let mut probe = trace.map(|trace| {
+        trace.caller("outbound applied pre-frame authorization start", None);
+        peer_registry::StoreWaitProbe::new()
+    });
     let authorized = resources
         .registry
-        .authorize(peer.0, peer.1, peer.2, deadline, "peer-client")
+        .authorize_detailed(
+            peer.0,
+            peer.1,
+            peer.2,
+            deadline,
+            "peer-client",
+            #[cfg(all(test, target_os = "linux"))]
+            probe.as_mut(),
+            #[cfg(all(test, not(target_os = "linux")))]
+            None,
+        )
         .await;
     #[cfg(all(test, target_os = "linux"))]
-    if let Some(trace) = trace {
+    if let (Some(trace), Some(probe)) = (trace, probe) {
         trace.caller(
             "outbound applied pre-frame authorization",
-            authorized
-                .as_ref()
-                .err()
-                .map(|reason| format!("{reason:?}")),
+            authorized.as_ref().err().map(|reason| {
+                format!(
+                    "{reason:?}, busy polls: {}, last busy after start: {:?}",
+                    probe.busy_polls, probe.last_busy
+                )
+            }),
         );
     }
     authorized.map_err(|_| Refusal::Tls)?;
@@ -1291,6 +1331,10 @@ async fn outbound(
     }
     #[cfg(not(test))]
     send_frame(&mut stream, &frame).await?;
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(trace) = trace {
+        trace.caller("request sent", None);
+    }
     let frame = read_frame(
         &mut stream,
         peer_wire::Route {
@@ -1311,17 +1355,35 @@ async fn outbound(
         return Err(Refusal::Closed);
     }
     clean_end(&mut stream).await?;
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(trace) = trace {
+        trace.caller("reply EOF", None);
+    }
     let reply = Reply::decode(&frame, kind)?;
     expected.check(&reply)?;
     before_dispatch(shared, deadline)?;
     if caller.is_closed() {
         return Err(Refusal::Closed);
     }
-    resources
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(trace) = trace {
+        trace.caller("outbound applied reply authorization start", None);
+    }
+    let authorized = resources
         .registry
         .authorize(peer.0, peer.1, peer.2, deadline, "peer-client")
-        .await
-        .map_err(|_| Refusal::Identity)?;
+        .await;
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(trace) = trace {
+        trace.caller(
+            "outbound applied reply authorization",
+            authorized
+                .as_ref()
+                .err()
+                .map(|reason| format!("{reason:?}")),
+        );
+    }
+    authorized.map_err(|_| Refusal::Identity)?;
     before_dispatch(shared, deadline)?;
     if caller.is_closed() {
         return Err(Refusal::Closed);
@@ -1457,10 +1519,11 @@ impl GatedCallTrace {
 
     pub(super) fn caller(&self, stage: &'static str, error: Option<String>) {
         if let Some(entry) = self.entry.get() {
-            self.caller
-                .lock()
-                .unwrap()
-                .push((entry.elapsed(), stage, error));
+            let elapsed = entry.elapsed();
+            let mut caller = self.caller.lock().unwrap();
+            if caller.len() < GATED_EVENT_LIMIT {
+                caller.push((elapsed, stage, error));
+            }
         }
     }
 
@@ -1470,8 +1533,7 @@ impl GatedCallTrace {
         {
             let elapsed = entry.elapsed();
             let mut inbound = self.inbound.lock().unwrap();
-            // At most eight observations per accepted connection.
-            if inbound.len() < 8 * CONNECTIONS {
+            if inbound.len() < GATED_EVENT_LIMIT {
                 inbound.push((peer, (elapsed, stage, error)));
             }
         }
