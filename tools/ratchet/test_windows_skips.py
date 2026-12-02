@@ -1,8 +1,11 @@
 import io
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from email.errors import MessageDefect
+from email.message import Message
 from http.client import HTTPResponse
 import os
 from pathlib import Path
+import socket
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -56,7 +59,9 @@ STORAGE_URL = "https://productionresultssa4.blob.core.windows.net/log?sig=fixtur
 
 
 def signed_redirect(location=STORAGE_URL):
-    return HTTPError(JOB_LOG_URL, 302, "Found", {"Location": location}, io.BytesIO())
+    headers = Message()
+    headers["Location"] = location
+    return HTTPError(JOB_LOG_URL, 302, "Found", headers, io.BytesIO())
 
 
 def wire_response(headers, body):
@@ -192,7 +197,7 @@ class WindowsSkipTests(unittest.TestCase):
              "Download Windows Rust job log", 404),
             ([signed_redirect("https://other.invalid/log?sig=fixture-signature")],
              "Validate Windows Rust job log redirect", 302),
-            ([HTTPError(JOB_LOG_URL, 302, "Found", {}, io.BytesIO())],
+            ([HTTPError(JOB_LOG_URL, 302, "Found", Message(), io.BytesIO())],
              "Windows Rust job log redirect missing Location header", 302),
             ([signed_redirect(), TimeoutError("private detail")], "Download Windows Rust job log timed out", None),
         ):
@@ -206,6 +211,55 @@ class WindowsSkipTests(unittest.TestCase):
             self.assertEqual(failure.exception.status, status)
             self.assertEqual(str(failure.exception), operation if status is None else f"{operation} (HTTP {status})")
             self.assertEqual(open_url.call_count, len(outcome))
+
+    def test_reported_header_defects_stop_the_fetch_at_either_hop(self):
+        for storage in (False, True):
+            api = signed_redirect()
+            responses = [api, log_response(b"")] if storage else [api]
+            response = responses[-1]
+            response.headers.defects.append(MessageDefect("private detail"))
+            operation = "Download Windows Rust job log" if storage else "Request Windows Rust job log URL"
+            with (
+                self.subTest(operation=operation),
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+                patch("urllib.request.OpenerDirector.open", side_effect=responses) as open_url,
+                patch.object(response, "read") as read,
+                self.assertRaises(JobLogFetchError) as failure,
+            ):
+                fetch_job_log(81)
+            self.assertEqual(str(failure.exception), f"{operation} (HTTP {response.status})")
+            self.assertEqual(open_url.call_count, len(responses))
+            read.assert_not_called()
+            self.assertTrue(response.closed)
+
+    def test_wire_header_syntax_is_checked_on_both_connections(self):
+        redirect = b"HTTP/1.1 302 Found\r\nLocation: " + STORAGE_URL.encode() + b"\r\n"
+        storage = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+        for field in (b"Missing colon\r\n", b"X-Note: first\r\n second\r\n", b"X-Note:\r\n\tsecond\r\n"):
+            for hop in (0, 1):
+                with self.subTest(field=field, hop=hop), ExitStack() as stack:
+                    replies = [redirect, storage][:hop + 1]
+                    replies[hop] += field
+                    sockets = []
+                    for reply in replies:
+                        client, server = socket.socketpair()
+                        sockets.append(stack.enter_context(client))
+                        stack.enter_context(server)
+                        server.sendall(reply + b"\r\n")
+                        server.shutdown(socket.SHUT_WR)
+
+                    def connect(connection):
+                        connection.sock = sockets.pop(0)
+
+                    stack.enter_context(patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "no_proxy": "*"}))
+                    stack.enter_context(patch("http.client.HTTPSConnection.connect", connect))
+                    read = stack.enter_context(patch.object(HTTPResponse, "read"))
+                    with self.assertRaises(JobLogFetchError) as failure:
+                        fetch_job_log(81)
+                    operation = "Download Windows Rust job log" if hop else "Request Windows Rust job log URL"
+                    self.assertEqual(failure.exception.operation, operation)
+                    self.assertFalse(sockets)
+                    read.assert_not_called()
 
     def test_log_download_reads_exact_length_in_bounded_blocks(self):
         body = VHDX_REFS_LOG.encode()

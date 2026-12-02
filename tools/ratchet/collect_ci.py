@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from http.client import HTTPException, IncompleteRead
+from http.client import HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 import json
 import math
 import os
@@ -11,7 +11,7 @@ import subprocess
 import sys
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 
 API = "repos/Dytschgo/arxcovo/actions"
@@ -70,6 +70,51 @@ class JobLogFetchError(ValueError):
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class JobLogHeaderReader:
+    """Check physical lines before the email parser can normalize or discard them."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.expect_status = True
+
+    def close(self):
+        self.stream.close()
+
+    def readline(self, limit):
+        line = self.stream.readline(limit)
+        if self.expect_status:
+            self.expect_status = False
+        elif line in (b"\r\n", b"\n"):
+            # http.client reads another status after an informational 100.
+            self.expect_status = True
+        else:
+            name, colon, _ = line.partition(b":")
+            if (not colon or not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+                    or b"\r" in line.removesuffix(b"\n").removesuffix(b"\r")):
+                raise HTTPException("Invalid job log response headers")
+        return line
+
+
+class JobLogHTTPResponse(HTTPResponse):
+    def begin(self):
+        stream = self.fp
+        self.fp = JobLogHeaderReader(stream)
+        try:
+            super().begin()
+        finally:
+            if self.fp is not None:  # A bad status line can close the response.
+                self.fp = stream
+
+
+class JobLogHTTPSConnection(HTTPSConnection):
+    response_class = JobLogHTTPResponse
+
+
+class JobLogHTTPSHandler(HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(JobLogHTTPSConnection, request, context=self._context)
 
 
 def job_log_token():
@@ -149,7 +194,7 @@ def read_job_log_body(response):
 
 
 def fetch_job_log(job_id):
-    opener = build_opener(NoRedirect())
+    opener = build_opener(NoRedirect(), JobLogHTTPSHandler())
     request = Request(f"https://api.github.com/{API}/jobs/{job_id}/logs", headers={
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
@@ -157,13 +202,13 @@ def fetch_job_log(job_id):
     request.add_unredirected_header("Authorization", f"Bearer {job_log_token()}")
     request_url = "Request Windows Rust job log URL"
     with open_job_log_response(opener, request, request_url) as api:
-        if api.status != 302:
+        if api.status != 302 or api.headers.defects:
             raise JobLogFetchError(request_url, api.status)
         location = signed_job_log_url(api.headers.get("Location"))
     # The signed storage URL authenticates the download on its own.
     download = "Download Windows Rust job log"
     with open_job_log_response(opener, Request(location), download) as response:
-        if response.status != 200:
+        if response.status != 200 or response.headers.defects:
             raise JobLogFetchError(download, response.status)
         return read_job_log_body(response)
 
