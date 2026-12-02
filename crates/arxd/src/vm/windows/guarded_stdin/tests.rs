@@ -4,7 +4,7 @@ use crate::{
     vm::{
         qmp::guarded_stdin::{
             ClockSource, GuardedStdin, GuardedStdinQueue, GuardedWorkerHooks, GuardedWriteError,
-            TrialCutoff,
+            PipeCancellation, TrialCutoff,
         },
         runtime::{FRESHNESS, NativeRefusal, StopDisposition, StopEvidence},
         windows::{
@@ -1245,6 +1245,129 @@ async fn spawn_cleanly_exited_fixture_child() -> Option<(crate::vm::windows::Chi
     assert_eq!(child.job.active().unwrap(), 0);
     drop((read, write));
     Some((child, workers))
+}
+
+// Exercise the actual launch owner and field destructors, with a real Job and
+// pipe workers. The temporary directory stands in for launch inventory.
+async fn with_guarded_owner(
+    exit_cleanly: bool,
+    exercise: impl AsyncFnOnce(crate::vm::windows::CheckedLaunchCore<'_>, GuardedStdin),
+) {
+    use crate::vm::windows::{
+        CheckedLaunchCore, LocalPath, PathPin, PlanKind, StockLaunch, VmToken, WorkspaceCustody,
+        qualification::inventory::Bundle,
+    };
+
+    let Some((child, pipes)) = fixture_launch(0) else {
+        report_nested_job_skip();
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let slot = std::fs::File::create(dir.path().join("slot")).unwrap();
+    let path = LocalPath::parse(dir.path().to_str().unwrap()).unwrap();
+    let bundle = Bundle::empty_fixture(&path);
+    let token = VmToken::test_current_user();
+    let gate = Arc::new(DispatchGate::default());
+    let (stdin, queue) = GuardedStdinQueue::pair(MockClocks::new(Instant::now(), 1_000));
+    let flag = Arc::clone(&queue.poisoned);
+    let mut workers = WorkerSet::default();
+    let (_output, mut input) =
+        attach_stdio_with_guarded(pipes, Arc::clone(&gate), Some(queue), &mut workers).unwrap();
+    let mut core = CheckedLaunchCore {
+        child,
+        workers,
+        shutdown_observed: None,
+        workers_ended: None,
+        gate,
+        guarded_poisoned: Some(flag),
+        pins: Arc::new([]),
+        setup_vars_handoff: None,
+        writers: Vec::new(),
+        memory: 0,
+        cpu_rate: 0,
+        stock: StockLaunch {
+            bundle: &bundle,
+            token: &token,
+            cwd: PathPin::open(&path, true, false).unwrap(),
+        },
+        workspace: WorkspaceCustody::production(&bundle.root, &slot).unwrap(),
+        finalization: None,
+        kind: PlanKind::PublicEgressBoot,
+        installer: None,
+    };
+    core.child.resume().unwrap();
+    if exit_cleanly {
+        input.write_all(&[42]).await.unwrap();
+        core.child.reap(Instant::now() + BOUND).await.unwrap();
+        assert_eq!(core.child.exit_code(), Ok(0));
+    }
+    exercise(core, stdin).await;
+}
+
+#[tokio::test]
+async fn dropping_owner_after_checked_release_preserves_clean_disposition() {
+    with_guarded_owner(true, async |mut core, stdin| {
+        let (release, writers) = core
+            .release_evidence_held(true, true, Instant::now() + BOUND, || true)
+            .await;
+        drop(core);
+        assert!(!stdin.is_poisoned());
+        assert!(writers.is_some());
+        assert_eq!(release, StopDisposition::CleanRelease);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dropping_live_guarded_owner_poisons_terminates_and_wakes_idle_workers() {
+    with_guarded_owner(false, async |core, stdin| {
+        let job = Job(core.child.job.0.try_clone().unwrap());
+        assert_eq!(job.active().unwrap(), 1);
+        let stopped = crate::vm::windows::WorkerShutdown::from(&core.workers.cancel);
+        // Retain both the Job and the channel across owner Drop.
+        stdin.enter_guarded_mode().await.unwrap();
+        drop(core);
+        assert!(stdin.is_poisoned());
+        assert!(stopped.is_cancelled());
+        tokio::time::timeout(BOUND, async {
+            stopped.cancelled().await;
+            while job.active().unwrap() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dropping_quarantined_owner_poisons_without_waiting_for_watch_reader() {
+    with_guarded_owner(true, async |mut core, stdin| {
+        let (release, writers) = core
+            .release_evidence_held(true, true, Instant::now() + BOUND, || false)
+            .await;
+        assert_eq!(release, StopDisposition::ChargedQuarantine);
+        assert!(writers.is_none());
+        assert!(!stdin.is_poisoned());
+        let observer = core.workers.cancel.subscribe();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _read = observer.borrow();
+            ready_tx.send(()).unwrap();
+            done_rx.recv_timeout(BOUND).is_ok()
+        });
+        ready_rx.recv_timeout(BOUND).unwrap();
+        drop(core);
+        let _ = done_tx.send(());
+        assert!(
+            reader.join().unwrap(),
+            "owner Drop blocked on a watch reader"
+        );
+        assert!(stdin.is_poisoned());
+    })
+    .await;
 }
 
 /// Blocker 1: poison latched DURING async writer verification (after `reap`

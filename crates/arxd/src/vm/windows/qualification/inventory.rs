@@ -338,6 +338,11 @@ impl Bundle {
         Ok(&self.files[name].0)
     }
 
+    #[cfg(test)]
+    pub(in crate::vm::windows) fn empty_fixture(root: &LocalPath) -> Self {
+        Self::open(root).unwrap()
+    }
+
     fn open(root: &LocalPath) -> Result<Self, NativeRefusal> {
         Ok(Self {
             root: PathPin::open(root, true, false).map_err(|_| REFUSAL)?,

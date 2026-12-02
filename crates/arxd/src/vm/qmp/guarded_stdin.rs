@@ -35,6 +35,17 @@ use tokio::{
     time::Instant,
 };
 
+/// Cancellation sampled at the final pipe-write boundary.
+pub(crate) trait PipeCancellation {
+    fn is_cancelled(&self) -> bool;
+}
+
+impl PipeCancellation for Shutdown {
+    fn is_cancelled(&self) -> bool {
+        Shutdown::is_cancelled(self)
+    }
+}
+
 /// Maximum queued guarded commands on one held fixture stdin channel.
 pub(crate) const GUARDED_QUEUE_CAPACITY: usize = 16;
 
@@ -212,7 +223,7 @@ pub(crate) fn write_guarded_pipe(
     cutoff: TrialCutoff,
     clocks: &dyn ClockSource,
     poisoned: &AtomicBool,
-    cancel: &Shutdown,
+    cancel: &impl PipeCancellation,
     caller_closed: impl Fn() -> bool,
 ) -> GuardedWriteOutcome {
     if bytes.is_empty() || bytes.len() > MAX_GUARDED_FRAME_BYTES {
@@ -233,7 +244,7 @@ pub(crate) fn write_guarded_pipe(
             };
         }
         // 2. Check caller liveness, poison, and cancellation (note:
-        //    `Shutdown::is_cancelled()` reads a watch lock, not lock-free),
+        //    the cancellation check reads a watch lock),
         //    then sample the monotonic cutoff LAST immediately before
         //    `pipe.write(bytes)` with zero allocation, locking, or logging
         //    between that final monotonic sample and the OS write.

@@ -4,13 +4,10 @@
 //! Only launches that explicitly attach a `GuardedStdinQueue` run this worker
 //! on their existing held stdin pipe. Production, installer, and full-profile
 //! launches keep `None` and stay on the unchanged `attach_stdio` worker loop.
-use super::{Dispatch, DispatchGate, WorkerStop, qualification::boot};
-use crate::{
-    service::Shutdown,
-    vm::qmp::guarded_stdin::{
-        ClockSource, GuardedStdinCmd, GuardedStdinQueue, GuardedWriteError, GuardedWriteOutcome,
-        write_guarded_pipe,
-    },
+use super::{Dispatch, DispatchGate, WorkerShutdown, WorkerStop, qualification::boot};
+use crate::vm::qmp::guarded_stdin::{
+    ClockSource, GuardedStdinCmd, GuardedStdinQueue, GuardedWriteError, GuardedWriteOutcome,
+    PipeCancellation, write_guarded_pipe,
 };
 use std::{
     io,
@@ -277,7 +274,7 @@ struct StartupState<'a, P> {
     commands: &'a mut Option<mpsc::Receiver<GuardedStdinCmd>>,
     gate: &'a DispatchGate,
     poisoned: &'a AtomicBool,
-    cancel: &'a Shutdown,
+    cancel: &'a WorkerShutdown,
     runtime: &'a tokio::runtime::Handle,
     bytes: &'a mut [u8; 4096],
     #[cfg(test)]
@@ -388,7 +385,7 @@ struct GuardedState<'a, P> {
     clocks: &'a dyn ClockSource,
     poisoned: &'a AtomicBool,
     unwind: &'a mut PoisonOnUnwind,
-    cancel: &'a Shutdown,
+    cancel: &'a WorkerShutdown,
     runtime: &'a tokio::runtime::Handle,
     #[cfg(test)]
     hooks: &'a crate::vm::qmp::guarded_stdin::GuardedWorkerHooks,
@@ -496,9 +493,10 @@ pub(super) fn run_guarded_stdin_worker<P: io::Write>(
     startup_gate: &StartupWriteGate,
     queue: GuardedStdinQueue,
     gate: &Arc<DispatchGate>,
-    cancel: &Shutdown,
+    cancel: impl Into<WorkerShutdown>,
     runtime: &tokio::runtime::Handle,
 ) -> io::Result<()> {
+    let cancel = cancel.into();
     let GuardedStdinQueue {
         rx,
         poisoned,
@@ -526,7 +524,7 @@ pub(super) fn run_guarded_stdin_worker<P: io::Write>(
                     commands: &mut commands,
                     gate,
                     poisoned: &poisoned,
-                    cancel,
+                    cancel: &cancel,
                     runtime,
                     bytes: &mut bytes,
                     #[cfg(test)]
@@ -544,7 +542,7 @@ pub(super) fn run_guarded_stdin_worker<P: io::Write>(
                     clocks: &*clocks,
                     poisoned: &poisoned,
                     unwind: &mut unwind,
-                    cancel,
+                    cancel: &cancel,
                     runtime,
                     #[cfg(test)]
                     hooks: &hooks,
