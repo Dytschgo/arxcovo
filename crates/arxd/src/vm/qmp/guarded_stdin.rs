@@ -2,13 +2,18 @@
 //! for held QEMU fixture launches.
 //!
 //! A held QEMU stdin channel can transition once from startup mode into
-//! guarded mode via a worker-acknowledged command that accounts for earlier
-//! writes and permanently disables unguarded writes. In guarded mode, each
-//! queued complete frame carries its absolute `TrialCutoff` (both Tokio
-//! monotonic time and boot uptime where available), and the stdin worker
-//! checks cancellation and both clocks immediately before each OS write
-//! (including retries and short-write continuations) and again before
-//! acknowledging completion.
+//! guarded mode via a worker-acknowledged command that atomically closes
+//! unguarded writes and accounts for earlier writes. After guarded entry, every
+//! subsequent QMP command on that channel (including #523 and #525 commands)
+//! must go through `GuardedStdin`.
+//!
+//! In guarded mode, each queued complete frame carries its absolute
+//! `TrialCutoff` (both Tokio monotonic time and boot uptime where available),
+//! and the stdin worker checks poison, cancellation, caller liveness, and all
+//! carried clocks (with the monotonic clock sampled LAST) immediately before
+//! each OS write (including `Interrupted` retries) and again before
+//! acknowledging completion. Any short write immediately poisons the channel
+//! with no continuation write.
 #![cfg_attr(
     not(test),
     allow(
@@ -106,11 +111,16 @@ impl TrialCutoff {
         now < self.deadline && self.uptime_ms.is_none_or(|cutoff| uptime_ms < cutoff)
     }
 
-    /// Checks every carried clock directly via `clocks`. Equality closes.
+    /// Checks every carried clock directly via `clocks`, sampling the monotonic
+    /// clock LAST immediately before returning so the final read reflects time
+    /// as of the write. Equality on any carried clock means closed.
     pub(crate) fn is_open(self, clocks: &dyn ClockSource) -> bool {
-        let now = clocks.tokio_now();
-        let uptime = clocks.uptime_ms();
-        self.open(now, uptime)
+        if let Some(cutoff) = self.uptime_ms
+            && clocks.uptime_ms() >= cutoff
+        {
+            return false;
+        }
+        clocks.tokio_now() < self.deadline
     }
 
     /// Restricts this cutoff by another bound (such as a shorter release
@@ -180,15 +190,28 @@ pub(crate) enum GuardedWriteOutcome {
     Poisoned,
 }
 
-/// Writes one complete, bounded frame directly to `pipe`, checking
-/// cancellation, every carried clock, and caller liveness immediately before
-/// EACH OS write (including `Interrupted` retries and short-write
-/// continuations) and again before acknowledging completion.
+/// Writes one complete, bounded frame directly to `pipe`, checking poison,
+/// cancellation, caller liveness, and every carried clock (with the monotonic
+/// clock sampled LAST) immediately before EACH OS write (including
+/// `Interrupted` retries) and again before acknowledging completion.
+///
+/// Any short write (`written != bytes.len()`) immediately poisons the channel
+/// with no continuation write.
+///
+/// Residual user-space deschedule window: no user-space code can make the
+/// final monotonic read and `WriteFile` one atomic step, so an OS thread
+/// deschedule between them can submit at most this single already-validated
+/// frame at or after the cutoff. The post-write recheck makes that residual
+/// window provably fail-safe: it returns `Poisoned`, refusing retries and any
+/// subsequent command and forcing checked Job termination (`DirtyRelease` /
+/// `TeardownUncertain` with charge retained). QEMU-side cutoff enforcement is
+/// noted as possible future hardening.
 pub(crate) fn write_guarded_pipe(
     pipe: &mut impl std::io::Write,
-    mut bytes: &[u8],
+    bytes: &[u8],
     cutoff: TrialCutoff,
     clocks: &dyn ClockSource,
+    poisoned: &AtomicBool,
     cancel: &Shutdown,
     caller_closed: impl Fn() -> bool,
 ) -> GuardedWriteOutcome {
@@ -196,44 +219,39 @@ pub(crate) fn write_guarded_pipe(
         return GuardedWriteOutcome::Poisoned;
     }
     let mut attempted_os_write = false;
-    let mut wrote_any = false;
-    while !bytes.is_empty() {
-        if cancel.is_cancelled() {
-            return if attempted_os_write || wrote_any {
+    loop {
+        if poisoned.load(Ordering::Acquire) {
+            return GuardedWriteOutcome::Poisoned;
+        }
+        if cancel.is_cancelled() || caller_closed() {
+            return if attempted_os_write {
                 GuardedWriteOutcome::Poisoned
             } else {
                 GuardedWriteOutcome::CancelledBeforeWrite
             };
         }
+        // Final check immediately before the OS write: monotonic time is
+        // sampled last inside `is_open`, with zero allocation, locking, or
+        // logging between that sample and `pipe.write(bytes)`.
         if !cutoff.is_open(clocks) {
-            return if attempted_os_write || wrote_any {
+            return if attempted_os_write {
                 GuardedWriteOutcome::Poisoned
             } else {
                 GuardedWriteOutcome::ExpiredBeforeWrite
             };
         }
-        if caller_closed() {
-            return if attempted_os_write || wrote_any {
-                GuardedWriteOutcome::Poisoned
-            } else {
-                GuardedWriteOutcome::CancelledBeforeWrite
-            };
-        }
         attempted_os_write = true;
         match pipe.write(bytes) {
-            Ok(0) => return GuardedWriteOutcome::Poisoned,
-            Ok(written) => {
-                let Some(rest) = bytes.get(written..) else {
-                    return GuardedWriteOutcome::Poisoned;
-                };
-                wrote_any = true;
-                bytes = rest;
-            }
+            Ok(written) if written == bytes.len() => break,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return GuardedWriteOutcome::Poisoned,
+            Ok(_) | Err(_) => return GuardedWriteOutcome::Poisoned,
         }
     }
-    if cancel.is_cancelled() || caller_closed() || !cutoff.is_open(clocks) {
+    if poisoned.load(Ordering::Acquire)
+        || cancel.is_cancelled()
+        || caller_closed()
+        || !cutoff.is_open(clocks)
+    {
         return GuardedWriteOutcome::Poisoned;
     }
     GuardedWriteOutcome::Written
@@ -246,6 +264,7 @@ pub(crate) type WorkerHook = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 pub(crate) struct GuardedWorkerHooks {
     before_guarded_write: std::sync::Mutex<Option<WorkerHook>>,
+    before_drop_startup_input: std::sync::Mutex<Option<WorkerHook>>,
 }
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]
@@ -257,6 +276,24 @@ impl GuardedWorkerHooks {
     pub(crate) fn on_before_guarded_write(&self) {
         let hook = self
             .before_guarded_write
+            .lock()
+            .expect("worker hook mutex")
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(crate) fn set_before_drop_startup_input(&self, hook: Option<WorkerHook>) {
+        *self
+            .before_drop_startup_input
+            .lock()
+            .expect("worker hook mutex") = hook;
+    }
+
+    pub(crate) fn on_before_drop_startup_input(&self) {
+        let hook = self
+            .before_drop_startup_input
             .lock()
             .expect("worker hook mutex")
             .clone();
@@ -360,6 +397,21 @@ impl GuardedStdin {
         let (ack, reply) = oneshot::channel();
         self.tx
             .try_send(GuardedStdinCmd::EnterGuarded { ack })
+            .expect("guarded queue has capacity");
+        reply
+    }
+
+    /// Synchronously enqueues `WriteGuarded` into the bounded channel so tests
+    /// can deterministically order queued frames against poison transitions.
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) fn enqueue_write_guarded(
+        &self,
+        frame: Vec<u8>,
+        cutoff: TrialCutoff,
+    ) -> oneshot::Receiver<Result<(), GuardedWriteError>> {
+        let (ack, reply) = oneshot::channel();
+        self.tx
+            .try_send(GuardedStdinCmd::WriteGuarded { frame, cutoff, ack })
             .expect("guarded queue has capacity");
         reply
     }

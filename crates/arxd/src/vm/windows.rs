@@ -2380,12 +2380,55 @@ fn start_output(
     Ok((PipeOutput { stream, failed }, worker))
 }
 
+/// Asynchronous write end of the held child stdin pipe.
+///
+/// Production, installer, and full-profile launches use `Direct` (unchanged
+/// `DuplexStream`); opted-in guarded fixture launches use `Guarded`, whose
+/// startup writes close atomically with respect to `enter_guarded_mode()`.
+enum PipeInput {
+    Direct(tokio::io::DuplexStream),
+    Guarded(guarded_stdin::StartupStdinWriter),
+}
+
+impl tokio::io::AsyncWrite for PipeInput {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Direct(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            Self::Guarded(writer) => std::pin::Pin::new(writer).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Direct(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            Self::Guarded(writer) => std::pin::Pin::new(writer).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Direct(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            Self::Guarded(writer) => std::pin::Pin::new(writer).poll_shutdown(cx),
+        }
+    }
+}
+
 /// Bounded asynchronous ends of the synchronous pipes. A full output buffer
 /// applies backpressure, and stderr is drained without retaining peer bytes.
 fn start_stdio(
     stdio: Stdio,
     gate: std::sync::Arc<DispatchGate>,
-) -> io::Result<(PipeOutput, tokio::io::DuplexStream, WorkerSet)> {
+) -> io::Result<(PipeOutput, PipeInput, WorkerSet)> {
     let mut workers = WorkerSet::default();
     let (read, write) = attach_stdio(stdio, gate, &mut workers)?;
     Ok((read, write, workers))
@@ -2410,7 +2453,6 @@ fn attach_stdio_with_guarded(
 ) -> io::Result<BootIo> {
     use tokio::io::{AsyncReadExt, duplex};
 
-    let (writer, mut input) = duplex(8192);
     let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
 
     let (reader, output) = start_output(
@@ -2420,19 +2462,23 @@ fn attach_stdio_with_guarded(
     )?;
     set.workers.push(output);
     let cancel = set.cancel.clone();
-    let input_worker = if let Some(queue) = guarded {
-        Worker::start("arx-vm-input", move || {
+    let (writer, input_worker) = if let Some(queue) = guarded {
+        let (writer, input, startup_gate) = guarded_stdin::startup_stdin_pair();
+        let worker = Worker::start("arx-vm-input", move || {
             guarded_stdin::run_guarded_stdin_worker(
                 File::from(stdio.input),
                 input,
+                &startup_gate,
                 queue,
                 &gate,
                 &cancel,
                 &runtime,
             )
-        })?
+        })?;
+        (PipeInput::Guarded(writer), worker)
     } else {
-        Worker::start("arx-vm-input", move || {
+        let (writer, mut input) = duplex(8192);
+        let worker = Worker::start("arx-vm-input", move || {
             let _stopped = WorkerStop(gate.clone());
             let mut pipe = File::from(stdio.input);
             let mut bytes = [0; 4096];
@@ -2474,7 +2520,8 @@ fn attach_stdio_with_guarded(
                 }
             }
             Ok(())
-        })?
+        })?;
+        (PipeInput::Direct(writer), worker)
     };
     set.workers.push(input_worker);
     let cancel = set.cancel.clone();
@@ -3228,9 +3275,9 @@ impl<'a> CheckedLaunchCore<'a> {
     }
 }
 
-type PipeQmp = Qmp<PipeOutput, tokio::io::DuplexStream>;
+type PipeQmp = Qmp<PipeOutput, PipeInput>;
 type SerialGuest = GuestChannel<tokio::net::windows::named_pipe::NamedPipeClient>;
-type BootIo = (PipeOutput, tokio::io::DuplexStream);
+type BootIo = (PipeOutput, PipeInput);
 type HeldRelease = (StopDisposition, Option<HeldWriters>);
 
 const LIVE_POLL: Duration = Duration::from_secs(1);
@@ -5547,7 +5594,7 @@ mod tests {
     struct Gated {
         child: Stdio,
         gate: std::sync::Arc<DispatchGate>,
-        write: tokio::io::DuplexStream,
+        write: PipeInput,
         workers: WorkerSet,
         _read: PipeOutput,
     }

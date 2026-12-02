@@ -201,7 +201,7 @@ async fn installer_monitors_silent_accelerator_before_dispatch() {
     let result = installer_session(
         &child,
         stage,
-        (output_of(read), write),
+        (output_of(read), PipeInput::Direct(write)),
         &Shutdown::default(),
         || {
             if Instant::now() > start {
@@ -251,7 +251,7 @@ async fn installer_owner_return_after_shutdown_refuses_clean_settlement() {
     let result = installer_session(
         &child,
         stage,
-        (output_of(read), write),
+        (output_of(read), PipeInput::Direct(write)),
         &Shutdown::default(),
         || {
             if child.0.get() {
@@ -525,7 +525,7 @@ async fn installer_exit_ready_only_at_the_grace_cutoff_is_late() {
     let result = installer_session(
         &child,
         stage,
-        (output_of(read), write),
+        (output_of(read), PipeInput::Direct(write)),
         &Shutdown::default(),
         || Ok(std::time::Instant::now()),
     )
