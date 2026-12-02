@@ -30,6 +30,28 @@ red time.
   the current fixed baseline has no rows for them, so they are not guarded yet.
   Add a guard after a baseline exists, either in the next ratchet base
   measurement or in a follow-up after enough main runs are collected.
+- **Windows CI tests skipped.** `windows_ci_tests_skipped` is the highest
+  intentional skip count observed on ReFS in the five latest completed main
+  pushes at the cutoff. Use each push's latest completed attempt and the
+  Windows Rust job it ran or reused. A window with only NTFS jobs is
+  unmeasured because it cannot confirm that ReFS runs the NTFS partition.
+  Zero requires a readable ReFS job that completes both partitions and no
+  positive ReFS counts left in the window.
+  The collector requests a short-lived job log URL from GitHub and downloads
+  at most 4 MiB from storage without forwarding the GitHub token. The two
+  requests and body read share a 30-second deadline. The collector requires
+  exactly one decimal `Content-Length` within the limit, rejects any
+  `Transfer-Encoding`, and reads the declared length in bounded blocks.
+  Fetch failures report the operation and
+  HTTP status when available. The parser reads production output after the
+  runner self-test. It accepts the
+  legacy scratch filesystem line and the restored runner's line with a volume
+  GUID. It validates the coverage line and the
+  [#533 warning](https://github.com/Dytschgo/arxcovo/issues/533) against the
+  NTFS partition size. Each executed partition needs a start and a completion
+  summary matching its inventory. The GitHub runner's teardown line must
+  follow them. Old logs without a production report supply no observation.
+  Missing ReFS evidence or a failed log read or parse leaves the row unmeasured.
 - **Main red time.** Sum minutes in the seven days ending at the cutoff.
   Use the highest-numbered completed main push workflow run observed at each
   point, including reruns of that run. A product failure starts or continues
@@ -273,6 +295,23 @@ an artifact in the same workflow run. The PR job uses a separate base
 checkout for the Python collectors and requires all four artifact rows to
 match the event base SHA. Windows dependency caching helps the Clippy runs
 while leaving workspace crates to be measured on each side.
+
+The Windows skip guard runs after a successful main CI push, once its Windows
+job log is available. It compares that job's skip count with the fixed
+scoreboard baseline from the measured commit. The initial cap is 232 tests
+with a zero noise band. An increase or a missing production report fails
+the check. To check a completed PR job before merge, run the following from
+the base checkout with that CI run's ID and attempt:
+
+```powershell
+python -B tools/ratchet/ratchet.py check-windows-skips --run-id RUN_ID --attempt ATTEMPT
+```
+
+Lower the cap to zero in a reviewed baseline update after the
+[#533 fix](https://github.com/Dytschgo/arxcovo/issues/533) has landed and the
+main scoreboard confirms zero. Preserve the production inventory, filesystem
+and nextest start lines, or update the parser and fixtures with equivalent
+evidence.
 
 The known-issue guard compares the ROADMAP in the exact base and head
 checkouts. Keep one bold title per top-level entry. Identity is the
