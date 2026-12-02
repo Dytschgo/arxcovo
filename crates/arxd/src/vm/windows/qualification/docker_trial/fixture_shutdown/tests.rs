@@ -186,3 +186,161 @@ fn a_release_finishing_after_the_trial_cutoff_is_dirty() {
         )
     }));
 }
+
+#[test]
+fn drain_bounds_never_extend_trial_and_keep_failure_teardown_available() {
+    use std::time::Duration;
+
+    let now = Deadline::now();
+    let u0 = 10_000u64;
+    // Trial has 200 ms left; drain enters with a fresh 30 s release budget.
+    let trial = TrialCutoff::capture(now + Duration::from_millis(200), u0 + 200);
+    let fresh_release = TrialCutoff::capture(now + Duration::from_secs(30), u0 + 30_000);
+    let bounds = drain_bounds(trial, fresh_release, now);
+    // Fresh 30 s budget must NOT extend `trial` on either clock.
+    assert_eq!(bounds.qmp_dispatch, trial);
+    assert_eq!(bounds.clean_bound, trial.deadline());
+    assert_eq!(bounds.reap_by, trial.deadline());
+    // Bounded failure teardown keeps the full 30 s release budget after trial expiry.
+    assert_eq!(bounds.failure_bound, fresh_release.deadline());
+    assert!(bounds.failure_bound > trial.deadline());
+
+    // Trial has 60 s left; shorter 30 s release budget restricts dispatch further.
+    let long_trial = TrialCutoff::capture(now + Duration::from_mins(1), u0 + 60_000);
+    let restricted = drain_bounds(long_trial, fresh_release, now);
+    assert_eq!(
+        restricted.qmp_dispatch.deadline(),
+        fresh_release.deadline() - Duration::from_secs(3)
+    );
+    assert_eq!(restricted.qmp_dispatch.uptime_ms(), Some(u0 + 27_000));
+    assert_eq!(restricted.clean_bound, fresh_release.deadline());
+    assert_eq!(
+        restricted.reap_by,
+        fresh_release.deadline() - Duration::from_secs(2)
+    );
+    assert_eq!(restricted.failure_bound, fresh_release.deadline());
+}
+
+struct WorkerTestClocks {
+    tokio_now: std::sync::Mutex<Deadline>,
+    uptime_ms: std::sync::atomic::AtomicU64,
+}
+
+impl crate::vm::qmp::guarded_stdin::ClockSource for WorkerTestClocks {
+    fn tokio_now(&self) -> Deadline {
+        *self.tokio_now.lock().expect("clock mutex")
+    }
+
+    fn uptime_ms(&self) -> u64 {
+        self.uptime_ms.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct LateWritePipe {
+    written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    clocks: std::sync::Arc<WorkerTestClocks>,
+    cutoff_ms: u64,
+}
+
+impl std::io::Write for LateWritePipe {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.written.lock().expect("written").extend_from_slice(buf);
+        self.clocks
+            .uptime_ms
+            .store(self.cutoff_ms, std::sync::atomic::Ordering::Release);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qmp_resume_drives_windows_guarded_worker_and_poisons_to_dirty_release() {
+    use crate::{
+        service::Shutdown,
+        vm::{
+            qmp::{
+                ChannelError, Qmp,
+                guarded_stdin::{ClockSource, GuardedStdinQueue},
+            },
+            windows::{
+                DispatchGate, Job, StopDisposition, StopEvidence,
+                guarded_stdin::run_guarded_stdin_worker,
+            },
+        },
+    };
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let now = Deadline::now();
+    let cutoff = TrialCutoff::capture(now + Duration::from_secs(5), 5_000);
+    let clocks = Arc::new(WorkerTestClocks {
+        tokio_now: Mutex::new(now),
+        uptime_ms: AtomicU64::new(1_000),
+    });
+    let cancel = Shutdown::default();
+    let (stdin_tx, stdin_rx) = tokio::io::duplex(4096);
+    let (mut stdout_tx, stdout_rx) = tokio::io::duplex(4096);
+    let clock_source: Arc<dyn ClockSource> = clocks.clone();
+    let (stdin, queue) = GuardedStdinQueue::pair(clock_source);
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let pipe = LateWritePipe {
+        written: Arc::clone(&written),
+        calls: Arc::clone(&calls),
+        clocks: Arc::clone(&clocks),
+        cutoff_ms: 5_000,
+    };
+    let gate = Arc::new(DispatchGate::default());
+    let worker_cancel = cancel.clone();
+    let handle = tokio::runtime::Handle::current();
+    let thread = std::thread::spawn(move || {
+        run_guarded_stdin_worker(pipe, stdin_rx, queue, &gate, &worker_cancel, &handle)
+    });
+    stdout_tx
+        .write_all(b"{\"return\":{\"status\":\"paused\",\"running\":false},\"id\":1}\r\n")
+        .await
+        .unwrap();
+    let qmp = Qmp::for_fixture_test(stdout_rx, stdin_tx);
+    let result = qmp
+        .resume_for_fixture_shutdown(&cancel, cutoff, &stdin, &*clocks)
+        .await;
+    assert_eq!(result, Err(ChannelError::Io));
+    assert!(stdin.is_poisoned());
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    let wire = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    assert!(wire.contains("\"query-status\""), "{wire}");
+    assert!(!wire.contains("\"cont\""), "{wire}");
+    assert!(!wire.contains("system_powerdown"), "{wire}");
+    drop(stdin);
+    let worker_res = tokio::task::spawn_blocking(move || thread.join().unwrap())
+        .await
+        .unwrap();
+    assert!(worker_res.is_ok());
+    let job = Job::with_process_limit(64 << 20, None, Some(1)).unwrap();
+    job.terminate().unwrap();
+    let job_empty = matches!(job.active(), Ok(0));
+    assert!(job_empty);
+    assert_eq!(
+        StopEvidence {
+            guest_shutdown: false,
+            clean_process_exit: false,
+            process_exited: true,
+            job_empty,
+            workers_joined: true,
+            artifacts_reopened: true,
+        }
+        .disposition(),
+        StopDisposition::DirtyRelease
+    );
+}

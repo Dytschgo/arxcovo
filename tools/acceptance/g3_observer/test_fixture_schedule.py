@@ -207,6 +207,11 @@ class FixtureGateTests(unittest.TestCase):
                                       + b"[" * 40 + b"]" * 40 + b"}]}",
             "duplicate profile": b'{"profile":"other","profile":"open-minimal","targets":[' + target + b"]}",
             "duplicate nested key": b'{"profile":"open-minimal","targets":[{"case":"Host","case":"Vpn"}]}',
+            "non-finite NaN in ignored field": b'{"profile":"open-minimal","targets":[' + target
+                                               + b'],"ignored":NaN}',
+            "non-finite Infinity in ignored field": b'{"profile":"open-minimal","targets":[' + target
+                                                    + b'],"ignored":Infinity}',
+            "non-finite -Infinity in target": b'{"profile":"open-minimal","targets":[{"case":"Host","x":-Infinity}]}',
             "oversized": b'{"profile":"open-minimal","targets":[' + target + b'],"pad":"'
                          + b"x" * (256 * 1024) + b'"}',
         }
@@ -233,7 +238,10 @@ class ReceiverTagsTests(unittest.TestCase):
             good = b'[[0,"0a1b"],[3,"ff00","00ff"]]'
             for body, accepted in ((good, True), (b"[1]", False), (b'[["0","0a"]]', False),
                                    (b"[[0]]", False), (b'[[0,5]]', False), (b'{"0":["0a"]}', False),
-                                   (b'[[0,"zz"]]', False), (b'[[128,"0a"]]', False)):
+                                   (b'[[0,"zz"]]', False), (b'[[128,"0a"]]', False),
+                                   (b'[[0,"0a1"]]', False), (b'[[0,"abc"]]', False),
+                                   (b'[[0,"0a","123"]]', False), (b'[[0,"0A"]]', False),
+                                   (b'[[0,"a"]]', False), (b'[[0,""]]', False)):
                 (run / "tags.json").write_bytes(body)
                 result = subprocess.run([sys.executable, "-I", "-B", str(HERE / "observer_receive.py"),
                                          "tags", str(run)], capture_output=True, timeout=30)

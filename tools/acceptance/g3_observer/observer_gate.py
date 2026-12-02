@@ -52,10 +52,13 @@ def strict_request(raw):
         need(len(set(names)) == len(names), "request.json: duplicate JSON key")
         return dict(pairs)
 
+    def no_constant(_):
+        raise Refused("request.json: non-finite number")
+
     try:
         text = raw.decode("utf-8")
         need(nesting_within(text, MAX_JSON_DEPTH), "request.json: nested too deeply")
-        return json.loads(text, object_pairs_hook=unique)
+        return json.loads(text, object_pairs_hook=unique, parse_constant=no_constant)
     except (ValueError, RecursionError):
         raise Refused("request.json: malformed JSON") from None
 

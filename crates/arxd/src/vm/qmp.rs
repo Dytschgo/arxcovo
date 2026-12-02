@@ -57,7 +57,7 @@ pub(super) async fn bounded<T>(
 ) -> Result<T, ChannelError> {
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err(ChannelError::Cancelled),
+        () = cancel.cancelled() => Err(ChannelError::Cancelled),
         result = timeout_at(deadline, action) => {
             let value = result.map_err(|_| ChannelError::Timeout)??;
             // Tokio polls ready I/O before an expired timer. The cutoff is
@@ -207,22 +207,54 @@ struct Stream<R, W> {
     pending: Vec<u8>,
 }
 
+async fn read_record<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
+    reader: &mut BufReader<R>,
+    pending: &mut Vec<u8>,
+) -> Result<T, ChannelError> {
+    loop {
+        match reader.read_u8().await {
+            Ok(b'\n') => break,
+            Ok(_) if pending.len() == MAX_RECORD => return Err(ChannelError::Oversize),
+            Ok(byte) => pending.push(byte),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(ChannelError::Eof);
+            }
+            Err(_) => return Err(ChannelError::Io),
+        }
+    }
+    let bytes = std::mem::take(pending);
+    serde_json::from_slice(&bytes).map_err(|_| ChannelError::Invalid)
+}
+
+fn encode_command(command: Command<'_>, id: u64) -> String {
+    let (name, arguments) = match command {
+        Command::Capabilities => ("qmp_capabilities", None),
+        Command::Status => ("query-status", None),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Command::Accelerators => ("query-accelerators", None),
+        Command::Continue => ("cont", None),
+        Command::Powerdown => ("system_powerdown", None),
+        #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+        Command::Quit => ("quit", None),
+        Command::Screendump(filename) => (
+            "screendump",
+            Some(serde_json::json!({
+                "filename": filename, "format": "png", "device": "arxdisplay0", "head": 0
+            })),
+        ),
+    };
+    match arguments {
+        Some(arguments) => {
+            format!("{{\"execute\":\"{name}\",\"id\":{id},\"arguments\":{arguments}}}\r\n")
+        }
+        None => format!("{{\"execute\":\"{name}\",\"id\":{id}}}\r\n"),
+    }
+}
+
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<R, W> {
     /// Cancel-safe: a dropped call keeps its partial record for the next one.
     async fn record<T: serde::de::DeserializeOwned>(&mut self) -> Result<T, ChannelError> {
-        loop {
-            match self.reader.read_u8().await {
-                Ok(b'\n') => break,
-                Ok(_) if self.pending.len() == MAX_RECORD => return Err(ChannelError::Oversize),
-                Ok(byte) => self.pending.push(byte),
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return Err(ChannelError::Eof);
-                }
-                Err(_) => return Err(ChannelError::Io),
-            }
-        }
-        let bytes = std::mem::take(&mut self.pending);
-        serde_json::from_slice(&bytes).map_err(|_| ChannelError::Invalid)
+        read_record(&mut self.reader, &mut self.pending).await
     }
 
     async fn command(
@@ -232,28 +264,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<R, W> {
     ) -> Result<Value, ChannelError> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(ChannelError::Closed)?;
-        let (name, arguments) = match command {
-            Command::Capabilities => ("qmp_capabilities", None),
-            Command::Status => ("query-status", None),
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            Command::Accelerators => ("query-accelerators", None),
-            Command::Continue => ("cont", None),
-            Command::Powerdown => ("system_powerdown", None),
-            #[cfg(any(test, all(windows, target_arch = "x86_64")))]
-            Command::Quit => ("quit", None),
-            Command::Screendump(filename) => (
-                "screendump",
-                Some(serde_json::json!({
-                    "filename": filename, "format": "png", "device": "arxdisplay0", "head": 0
-                })),
-            ),
-        };
-        let request = match arguments {
-            Some(arguments) => {
-                format!("{{\"execute\":\"{name}\",\"id\":{id},\"arguments\":{arguments}}}\r\n")
-            }
-            None => format!("{{\"execute\":\"{name}\",\"id\":{id}}}\r\n"),
-        };
+        let request = encode_command(command, id);
         self.writer
             .write_all(request.as_bytes())
             .await
@@ -287,6 +298,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<R, W> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Command<'a> {
     Capabilities,
     Status,
@@ -425,6 +437,20 @@ pub struct Qmp<R, W> {
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) fn for_fixture_test(reader: R, writer: W) -> Self {
+        Self {
+            stream: Some(Stream {
+                reader: BufReader::new(reader),
+                writer,
+                next_id: 1,
+                pending: Vec::new(),
+            }),
+            started: true,
+            installer: None,
+        }
+    }
+
     pub(super) async fn screendump(&mut self, filename: &str) -> Result<(), ChannelError> {
         if self.installer.is_some() {
             return Err(ChannelError::Unexpected);
@@ -725,74 +751,167 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     /// Consumes the channel. Success is guest evidence only, independent of
     /// process exit, Job-empty, worker joins and artifact release.
     pub async fn powerdown(mut self, cancel: &Shutdown) -> Result<(), ChannelError> {
-        self.powerdown_with(cancel, None).await
-    }
-
-    /// The native fixture guard authorizes a consumed channel for shutdown.
-    /// `trial` is the trial cutoff: no `cont` is dispatched at or after it,
-    /// and it also bounds the powerdown that follows.
-    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
-    pub(super) async fn resume_for_fixture_shutdown(
-        mut self,
-        cancel: &Shutdown,
-        trial: Instant,
-    ) -> Result<(), ChannelError> {
-        self.powerdown_with(cancel, Some(trial)).await
-    }
-
-    async fn powerdown_with(
-        &mut self,
-        cancel: &Shutdown,
-        trial: Option<Instant>,
-    ) -> Result<(), ChannelError> {
         let mut stream = self.stream.take().ok_or(ChannelError::Closed)?;
         if !self.started || self.installer.is_some() {
             return Err(ChannelError::Unexpected);
         }
-        let limit = Instant::now() + POWERDOWN;
-        bounded(
-            cancel,
-            trial.map_or(limit, |trial| trial.min(limit)),
-            async {
-                let mut events = Events::default();
-                if trial.is_some() {
-                    before_trial(trial)?;
-                    let status: Status =
-                        serde_json::from_value(stream.command(Command::Status, &mut events).await?)
-                            .map_err(|_| ChannelError::Invalid)?;
-                    before_trial(trial)?;
-                    if status.running || status.status != RunStatus::Paused || events.guest_shutdown
-                    {
-                        return Err(ChannelError::Unexpected);
-                    }
-                    empty(stream.command(Command::Continue, &mut events).await?)?;
-                    before_trial(trial)?;
+        bounded(cancel, Instant::now() + POWERDOWN, async {
+            let mut events = Events::default();
+            empty(stream.command(Command::Powerdown, &mut events).await?)?;
+            while !events.guest_shutdown {
+                match stream.record().await? {
+                    Record::Event(event) => events.observe(event)?,
+                    _ => return Err(ChannelError::Unexpected),
                 }
-                // Timer polling order cannot be relied on: a reply that is ready
-                // together with the cutoff must not lead to another write.
-                before_trial(trial)?;
-                empty(stream.command(Command::Powerdown, &mut events).await?)?;
-                before_trial(trial)?;
-                while !events.guest_shutdown {
-                    match stream.record().await? {
-                        Record::Event(event) => events.observe(event)?,
-                        _ => return Err(ChannelError::Unexpected),
-                    }
-                    before_trial(trial)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// The native fixture guard authorizes a consumed channel for shutdown.
+    /// `trial` carries both clocks intact into QMP and the guarded stdin
+    /// worker: entering guarded mode permanently disables unguarded writes,
+    /// `query-status`, `cont`, and `system_powerdown` are sent as complete
+    /// bounded frames carrying the cutoff with worker acknowledgements, and
+    /// both clocks are checked directly after every reply, event, and completion.
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    pub(super) async fn resume_for_fixture_shutdown(
+        mut self,
+        cancel: &Shutdown,
+        trial: guarded_stdin::TrialCutoff,
+        stdin: &guarded_stdin::GuardedStdin,
+        clocks: &dyn guarded_stdin::ClockSource,
+    ) -> Result<(), ChannelError> {
+        let stream = self.stream.take().ok_or(ChannelError::Closed)?;
+        if !self.started || self.installer.is_some() {
+            return Err(ChannelError::Unexpected);
+        }
+        check_trial(cancel, trial, clocks)?;
+        let cutoff = trial.restrict_deadline(clocks.tokio_now() + POWERDOWN);
+        bounded_trial(cancel, cutoff, clocks, async {
+            stdin.enter_guarded_mode().await?;
+            check_trial(cancel, cutoff, clocks)?;
+            let Stream {
+                reader,
+                writer,
+                next_id,
+                pending,
+            } = stream;
+            // Unguarded writes are permanently disabled by the worker ack above.
+            drop(writer);
+            let mut session = GuardedSession {
+                reader,
+                next_id,
+                pending,
+                stdin,
+                cutoff,
+                clocks,
+                cancel,
+                events: Events::default(),
+            };
+            let status: Status = serde_json::from_value(session.command(Command::Status).await?)
+                .map_err(|_| ChannelError::Invalid)?;
+            check_trial(cancel, cutoff, clocks)?;
+            if status.running || status.status != RunStatus::Paused || session.events.guest_shutdown
+            {
+                return Err(ChannelError::Unexpected);
+            }
+            empty(session.command(Command::Continue).await?)?;
+            check_trial(cancel, cutoff, clocks)?;
+            empty(session.command(Command::Powerdown).await?)?;
+            check_trial(cancel, cutoff, clocks)?;
+            while !session.events.guest_shutdown {
+                let record = read_record(&mut session.reader, &mut session.pending).await?;
+                check_trial(cancel, cutoff, clocks)?;
+                match record {
+                    Record::Event(event) => session.events.observe(event)?,
+                    _ => return Err(ChannelError::Unexpected),
                 }
-                Ok(())
-            },
-        )
+                check_trial(cancel, cutoff, clocks)?;
+            }
+            check_trial(cancel, cutoff, clocks)?;
+            Ok(())
+        })
         .await
     }
 }
 
-/// Refuses at or after the fixture trial cutoff. The resume checks it with
-/// the same captured instant before every write and after every reply.
-fn before_trial(trial: Option<Instant>) -> Result<(), ChannelError> {
-    match trial {
-        Some(trial) if Instant::now() >= trial => Err(ChannelError::Timeout),
-        _ => Ok(()),
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+struct GuardedSession<'a, R> {
+    reader: BufReader<R>,
+    next_id: u64,
+    pending: Vec<u8>,
+    stdin: &'a guarded_stdin::GuardedStdin,
+    cutoff: guarded_stdin::TrialCutoff,
+    clocks: &'a dyn guarded_stdin::ClockSource,
+    cancel: &'a Shutdown,
+    events: Events,
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+impl<R: AsyncRead + Unpin> GuardedSession<'_, R> {
+    async fn command(&mut self, command: Command<'_>) -> Result<Value, ChannelError> {
+        check_trial(self.cancel, self.cutoff, self.clocks)?;
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).ok_or(ChannelError::Closed)?;
+        let request = encode_command(command, id);
+        self.stdin
+            .write_guarded(request.into_bytes(), self.cutoff)
+            .await?;
+        check_trial(self.cancel, self.cutoff, self.clocks)?;
+        loop {
+            let record = read_record(&mut self.reader, &mut self.pending).await?;
+            check_trial(self.cancel, self.cutoff, self.clocks)?;
+            match record {
+                Record::Reply(reply) if reply.id == id => return Ok(reply.result),
+                Record::Error(error) if error.id == id => {
+                    if error.error.class.is_empty() || error.error.desc.is_empty() {
+                        return Err(ChannelError::Invalid);
+                    }
+                    return Err(ChannelError::Remote);
+                }
+                Record::Event(event) => self.events.observe(event)?,
+                _ => return Err(ChannelError::Unexpected),
+            }
+        }
+    }
+}
+
+/// Refuses cancellation or expiry on any carried clock (equality means closed).
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn check_trial(
+    cancel: &Shutdown,
+    cutoff: guarded_stdin::TrialCutoff,
+    clocks: &dyn guarded_stdin::ClockSource,
+) -> Result<(), ChannelError> {
+    if cancel.is_cancelled() {
+        return Err(ChannelError::Cancelled);
+    }
+    if !cutoff.is_open(clocks) {
+        return Err(ChannelError::Timeout);
+    }
+    Ok(())
+}
+
+/// Uses `cutoff.deadline()` only as an async wake bound and checks all carried
+/// clocks directly at entry and completion.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+async fn bounded_trial<T>(
+    cancel: &Shutdown,
+    cutoff: guarded_stdin::TrialCutoff,
+    clocks: &dyn guarded_stdin::ClockSource,
+    action: impl Future<Output = Result<T, ChannelError>>,
+) -> Result<T, ChannelError> {
+    check_trial(cancel, cutoff, clocks)?;
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(ChannelError::Cancelled),
+        result = timeout_at(cutoff.deadline(), action) => {
+            let value = result.map_err(|_| ChannelError::Timeout)??;
+            check_trial(cancel, cutoff, clocks)?;
+            Ok(value)
+        }
     }
 }
 

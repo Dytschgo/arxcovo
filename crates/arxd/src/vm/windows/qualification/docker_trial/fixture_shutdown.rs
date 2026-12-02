@@ -1,8 +1,12 @@
 //! Custody and ordering for the one shutdown-only resume.
 use super::{NativeRefusal, PeerId, Phase, Ticket};
+pub(super) use crate::vm::qmp::guarded_stdin::TrialCutoff;
+use std::time::Duration;
 use tokio::time::Instant as Deadline;
 
 const REFUSED: NativeRefusal = NativeRefusal::NetworkFenceUnverified;
+const QMP_RELEASE_RESERVE: Duration = Duration::from_secs(3);
+const REAP_RELEASE_RESERVE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Milestone {
@@ -13,31 +17,48 @@ enum Milestone {
     ShutdownStarted,
 }
 
-/// The trial cutoff, captured once when the resume is consumed and never
-/// re-derived. `deadline` is the monotonic instant that bounds the QMP
-/// resume; `uptime_ms` is the same cutoff on the boot uptime clock that the
-/// collector's release rule uses.
+/// Effective cutoffs for one native fixture drain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct TrialCutoff {
-    deadline: Deadline,
-    uptime_ms: u64,
+pub(super) struct DrainBounds {
+    /// Cutoff carried intact to QMP and the guarded stdin worker: restricted
+    /// by a shorter release budget, never extended by a longer one.
+    pub qmp_dispatch: TrialCutoff,
+    /// Monotonic bound for clean reap and custody checks before `trial` closes.
+    pub clean_bound: Deadline,
+    /// Monotonic bound for reaping the cleanly shut down fixture child.
+    pub reap_by: Deadline,
+    /// Monotonic bound kept available for bounded failure teardown after expiry.
+    pub failure_bound: Deadline,
 }
 
-impl TrialCutoff {
-    pub fn capture(deadline: Deadline, uptime_ms: u64) -> Self {
-        Self {
-            deadline,
-            uptime_ms,
+/// Computes fixture drain bounds from the captured `trial` cutoff and the
+/// drain's `release` budget. A shorter release budget restricts dispatch
+/// further, a fresh 30 s release budget never extends `trial` on either clock,
+/// and bounded failure teardown stays available after trial expiry.
+pub(super) fn drain_bounds(trial: TrialCutoff, release: TrialCutoff, now: Deadline) -> DrainBounds {
+    let qmp_release_deadline = release
+        .deadline()
+        .checked_sub(QMP_RELEASE_RESERVE)
+        .unwrap_or(now);
+    let qmp_reserve_ms = u64::try_from(QMP_RELEASE_RESERVE.as_millis()).unwrap_or(u64::MAX);
+    let qmp_release = match release.uptime_ms() {
+        Some(uptime) => {
+            TrialCutoff::capture(qmp_release_deadline, uptime.saturating_sub(qmp_reserve_ms))
         }
-    }
-
-    pub fn deadline(self) -> Deadline {
-        self.deadline
-    }
-
-    /// Open only while both clocks are before the captured cutoff.
-    pub fn open(self, now: Deadline, uptime_ms: u64) -> bool {
-        now < self.deadline && uptime_ms < self.uptime_ms
+        None => TrialCutoff::monotonic(qmp_release_deadline),
+    };
+    let qmp_dispatch = trial.restrict(qmp_release);
+    let clean_bound = trial.restrict(release).deadline();
+    let reap_release_deadline = release
+        .deadline()
+        .checked_sub(REAP_RELEASE_RESERVE)
+        .unwrap_or(now);
+    let reap_by = clean_bound.min(reap_release_deadline);
+    DrainBounds {
+        qmp_dispatch,
+        clean_bound,
+        reap_by,
+        failure_bound: release.deadline(),
     }
 }
 

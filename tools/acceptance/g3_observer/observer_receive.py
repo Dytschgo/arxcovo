@@ -388,7 +388,7 @@ def main():
             entries = strict_json(read_bounded(args.run / "tags.json", 16 * 1024, "tags"), "tags")
             need(isinstance(entries, list) and all(
                 isinstance(entry, list) and len(entry) >= 2 and is_int(entry[0], 127)
-                and all(isinstance(tag, str) and re.fullmatch("[0-9a-f]{2,256}", tag) for tag in entry[1:])
+                and all(isinstance(tag, str) and re.fullmatch("(?:[0-9a-f]{2}){1,128}", tag) for tag in entry[1:])
                 for entry in entries), "tags.json entries")
             for entry in entries:
                 print(*entry)

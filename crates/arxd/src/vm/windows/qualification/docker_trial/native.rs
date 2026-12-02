@@ -195,13 +195,14 @@ pub(super) struct HostInputs<'a> {
 }
 
 impl<'a> HostInputs<'a> {
+    fn capture_cutoff(&self, cutoff: u64) -> fixture_shutdown::TrialCutoff {
+        let _guard = self.runtime.enter();
+        let cutoff_uptime_ms = self.anchor.origin_mono_ms.saturating_add(cutoff);
+        fixture_shutdown::TrialCutoff::project(Deadline::now, boot::uptime, cutoff_uptime_ms)
+    }
+
     fn by(&self, cutoff: u64) -> Deadline {
-        let remaining = self
-            .anchor
-            .origin_mono_ms
-            .saturating_add(cutoff)
-            .saturating_sub(boot::uptime());
-        Deadline::now() + Duration::from_millis(remaining)
+        self.capture_cutoff(cutoff).deadline()
     }
 
     fn sample_route(
@@ -239,7 +240,15 @@ impl<'a> HostInputs<'a> {
         pins: Vec<PathPin>,
         installer: Option<InstallerStage>,
         cutoff: u64,
-    ) -> Result<(CheckedLaunchCore<'a>, BootIo), NativeRefusal> {
+        open_minimal_fixture: bool,
+    ) -> Result<
+        (
+            CheckedLaunchCore<'a>,
+            BootIo,
+            Option<crate::vm::qmp::guarded_stdin::GuardedStdin>,
+        ),
+        NativeRefusal,
+    > {
         if ticket.scope != self.scope {
             return Err(REFUSED);
         }
@@ -265,7 +274,17 @@ impl<'a> HostInputs<'a> {
             finalization_slots: None,
             pins,
         };
-        let (core, io, ()) = CheckedLaunchCore::hold_checked_for(
+        let (guarded_stdin, guarded_queue) = if open_minimal_fixture {
+            let clocks = std::sync::Arc::new(crate::vm::windows::guarded_stdin::SystemClocks::new(
+                self.runtime.handle().clone(),
+            ));
+            let (stdin, queue) = crate::vm::qmp::guarded_stdin::GuardedStdinQueue::pair(clocks);
+            (Some(stdin), Some(queue))
+        } else {
+            (None, None)
+        };
+        let _guard = self.runtime.enter();
+        let (core, io, ()) = CheckedLaunchCore::hold_checked_with_guarded_stdin(
             &self.m4.held.token,
             launch,
             |_| Ok((self.live(cutoff, true)?, ())),
@@ -276,9 +295,10 @@ impl<'a> HostInputs<'a> {
                 .ok_or(JOB)
             },
             true,
+            guarded_queue,
         )
         .map_err(|failure| failure.reason)?;
-        Ok((core, io))
+        Ok((core, io, guarded_stdin))
     }
 }
 
@@ -303,6 +323,7 @@ struct Active<'a> {
     core: CheckedLaunchCore<'a>,
     io: Option<BootIo>,
     qmp: Option<PipeQmp>,
+    guarded_stdin: Option<crate::vm::qmp::guarded_stdin::GuardedStdin>,
     pipe: Option<NamedPipeClient>,
     serial: SerialName,
     origin_port: Option<u16>,
@@ -424,7 +445,7 @@ impl<'a> PhaseHost<'a> {
             qualifier_create(&image, &disk, None, DISK_BYTES, PEAK_BYTES).map_err(|_| REFUSED)?;
         let pins = vec![duplicate(&self.env.assets.helper)?, duplicate(&staged)?];
         let env = &self.env;
-        let (mut launch, io) = env.launch(ticket, plan, pins, None, cutoff)?;
+        let (mut launch, io, _) = env.launch(ticket, plan, pins, None, cutoff, false)?;
         let (result, (release, exclusion)) = env.runtime.block_on(
             launch.helper_held(
                 io,
@@ -793,7 +814,16 @@ impl<'a> Host for PhaseHost<'a> {
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|_| ENDPOINT)?;
         let origin_port = plan.static_origin_lease().map(OriginPortLease::port);
-        let (core, io) = env.launch(ticket, plan.clone(), pins, installer, cutoff)?;
+        let open_minimal_fixture =
+            ticket.phase == Phase::PublicFixture && env.fixture_plan.is_some();
+        let (core, io, guarded_stdin) = env.launch(
+            ticket,
+            plan.clone(),
+            pins,
+            installer,
+            cutoff,
+            open_minimal_fixture,
+        )?;
         let peer = PeerId {
             pid: core.child.verify_live().map_err(|_| JOB)?,
             boot: id,
@@ -804,6 +834,7 @@ impl<'a> Host for PhaseHost<'a> {
             core,
             io: Some(io),
             qmp: None,
+            guarded_stdin,
             pipe: None,
             serial: staged.serial,
             origin_port,
@@ -811,7 +842,7 @@ impl<'a> Host for PhaseHost<'a> {
             guards: staged.guards,
             continued: false,
             installed: false,
-            fixture_shutdown: (ticket.phase == Phase::PublicFixture && env.fixture_plan.is_some())
+            fixture_shutdown: open_minimal_fixture
                 .then(|| fixture_shutdown::ShutdownResume::new(ticket, peer, true))
                 .transpose()?,
             fixture_route: None,
@@ -1074,11 +1105,11 @@ impl<'a> Host for PhaseHost<'a> {
         cutoff: u64,
     ) -> Result<(), NativeRefusal> {
         self.fixture_current(peer, cutoff)?;
-        // Capture the trial cutoff once; the drain never re-derives it.
-        let trial = fixture_shutdown::TrialCutoff::capture(
-            self.env.by(cutoff),
-            self.env.anchor.origin_mono_ms.saturating_add(cutoff),
-        );
+        // Capture the trial cutoff once (sampling Tokio time before boot
+        // uptime); the drain carries it intact to QMP, the guarded stdin
+        // worker, and native custody checks.
+        let trial = self.env.capture_cutoff(cutoff);
+        let _guard = self.env.runtime.enter();
         if !trial.open(Deadline::now(), boot::uptime()) {
             return Err(NETWORK);
         }
@@ -1114,71 +1145,16 @@ impl<'a> Host for PhaseHost<'a> {
             return Err(JOB);
         }
         let mut active = self.active.take().ok_or(JOB)?;
-        let deadline = self.env.by(cutoff);
+        let release_cutoff = self.env.capture_cutoff(cutoff);
         let env = &self.env;
-        let release = env.runtime.block_on(async {
-            use fixture_shutdown::DrainPath;
-            let open =
-                |trial: fixture_shutdown::TrialCutoff| trial.open(Deadline::now(), boot::uptime());
-            let trial = active
-                .fixture_shutdown
-                .as_ref()
-                .and_then(fixture_shutdown::ShutdownResume::trial);
-            let path = fixture_shutdown::drain_path(
-                active.installer.is_some(),
-                active.continued,
-                active.fixture_shutdown.as_ref(),
-                open,
-            );
-            // A resumed fixture finishes everything before its captured
-            // trial deadline; every other boot keeps the release budget.
-            let bound = match (path, trial) {
-                (DrainPath::FixtureResume, Some(trial)) => deadline.min(trial.deadline()),
-                _ => deadline,
-            };
-            let shutdown = match (path, active.qmp.take()) {
-                (DrainPath::Installer, _) => active.installed,
-                (DrainPath::Powerdown, Some(qmp)) => tokio::time::timeout_at(
-                    deadline - Duration::from_secs(3),
-                    qmp.powerdown(env.cancel),
-                )
-                .await
-                .is_ok_and(|result| result.is_ok()),
-                // The trial cutoff, not the fresh release budget, bounds the
-                // resume and the powerdown that follows it.
-                (DrainPath::FixtureResume, Some(qmp)) => match trial {
-                    Some(trial) => tokio::time::timeout_at(
-                        trial.deadline().min(deadline - Duration::from_secs(3)),
-                        qmp.resume_for_fixture_shutdown(env.cancel, trial.deadline()),
-                    )
-                    .await
-                    .is_ok_and(|result| result.is_ok()),
-                    None => false,
-                },
-                (DrainPath::Powerdown | DrainPath::FixtureResume | DrainPath::Uncertain, _) => {
-                    false
-                }
-            };
-            drop(active.pipe.take());
-            let reap_by = bound.min(deadline - Duration::from_secs(2));
-            let exited = shutdown && active.core.child.reap(reap_by).await.is_ok();
-            if !exited {
-                active.core.workers.stop();
-                let _ = active.core.child.job.terminate();
-            }
-            let clean = exited && active.core.child.exit_code() == Ok(0);
-            let release = active
-                .core
-                .release_evidence_held(shutdown, clean, bound, || true)
-                .await
-                .0;
-            // Taken after every custody check, against the same captured
-            // cutoff: a late finish is dirty even within the release budget.
-            let within_trial =
-                fixture_shutdown::release_within_trial(active.fixture_shutdown.as_ref(), open);
-            (release, within_trial)
-        });
-        let (release, within_trial) = release;
+        let clocks =
+            crate::vm::windows::guarded_stdin::SystemClocks::new(env.runtime.handle().clone());
+        let (release, within_trial) = env.runtime.block_on(drain_active(
+            &mut active,
+            env.cancel,
+            release_cutoff,
+            &clocks,
+        ));
         let peer = active.peer;
         drop(active);
         if release != StopDisposition::CleanRelease || !within_trial {
@@ -1239,6 +1215,119 @@ impl<'a> Host for PhaseHost<'a> {
 }
 
 pub(super) struct Serial;
+
+async fn drain_active(
+    active: &mut Active<'_>,
+    cancel: &Shutdown,
+    release_cutoff: fixture_shutdown::TrialCutoff,
+    clocks: &dyn crate::vm::qmp::guarded_stdin::ClockSource,
+) -> (StopDisposition, bool) {
+    use fixture_shutdown::DrainPath;
+    let deadline = release_cutoff.deadline();
+    let open = |trial: fixture_shutdown::TrialCutoff| trial.is_open(clocks);
+    let trial = active
+        .fixture_shutdown
+        .as_ref()
+        .and_then(fixture_shutdown::ShutdownResume::trial);
+    let path = fixture_shutdown::drain_path(
+        active.installer.is_some(),
+        active.continued,
+        active.fixture_shutdown.as_ref(),
+        open,
+    );
+    let bounds = match (path, trial) {
+        (DrainPath::FixtureResume, Some(trial)) => Some(fixture_shutdown::drain_bounds(
+            trial,
+            release_cutoff,
+            clocks.tokio_now(),
+        )),
+        _ => None,
+    };
+    let qmp_release_deadline = deadline
+        .checked_sub(Duration::from_secs(3))
+        .unwrap_or_else(|| clocks.tokio_now());
+    let guarded_stdin = active.guarded_stdin.take();
+    let shutdown = match (path, active.qmp.take()) {
+        (DrainPath::Installer, _) => active.installed,
+        (DrainPath::Powerdown, Some(qmp)) => {
+            tokio::time::timeout_at(qmp_release_deadline, qmp.powerdown(cancel))
+                .await
+                .is_ok_and(|result| result.is_ok())
+        }
+        // Carry both clocks intact to QMP and the guarded stdin worker,
+        // restricted only by a shorter release budget and never extended by a
+        // fresh 30 s release budget.
+        (DrainPath::FixtureResume, Some(qmp)) => match (trial, bounds, guarded_stdin.as_ref()) {
+            (Some(trial), Some(bounds), Some(stdin)) => {
+                qmp.resume_for_fixture_shutdown(cancel, bounds.qmp_dispatch, stdin, clocks)
+                    .await
+                    .is_ok()
+                    && !stdin.is_poisoned()
+                    && open(trial)
+            }
+            _ => false,
+        },
+        (DrainPath::Powerdown | DrainPath::FixtureResume | DrainPath::Uncertain, _) => false,
+    };
+    drop(guarded_stdin);
+    drop(active.pipe.take());
+    finalize_drain(active, shutdown, trial, bounds, release_cutoff, clocks).await
+}
+
+async fn finalize_drain(
+    active: &mut Active<'_>,
+    shutdown: bool,
+    trial: Option<fixture_shutdown::TrialCutoff>,
+    bounds: Option<fixture_shutdown::DrainBounds>,
+    release_cutoff: fixture_shutdown::TrialCutoff,
+    clocks: &dyn crate::vm::qmp::guarded_stdin::ClockSource,
+) -> (StopDisposition, bool) {
+    let deadline = release_cutoff.deadline();
+    let open = |cutoff: fixture_shutdown::TrialCutoff| cutoff.is_open(clocks);
+    let clean_bound = bounds.map_or(deadline, |b| b.clean_bound);
+    let reap_release_deadline = deadline
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or_else(|| clocks.tokio_now());
+    let reap_by = bounds.map_or(reap_release_deadline, |b| b.reap_by);
+    let failure_bound = bounds.map_or(deadline, |b| b.failure_bound);
+    let exited =
+        shutdown && active.core.child.reap(reap_by).await.is_ok() && trial.is_none_or(open);
+    let (clean, release_bound) = if exited {
+        (active.core.child.exit_code() == Ok(0), clean_bound)
+    } else {
+        // Keep the existing bounded failure teardown available after trial
+        // expiry or a poisoned guarded write.
+        active.core.workers.stop();
+        if !matches!(active.core.child.job.active(), Ok(0))
+            && active.core.child.job.terminate().is_err()
+        {
+            return (StopDisposition::ChargedQuarantine, false);
+        }
+        (false, failure_bound)
+    };
+    let mut release = active
+        .core
+        .release_evidence_held(shutdown && exited, clean, release_bound, || true)
+        .await
+        .0;
+    let within_trial =
+        fixture_shutdown::release_within_trial(active.fixture_shutdown.as_ref(), open);
+    if (release != StopDisposition::CleanRelease || !within_trial) && exited {
+        active.core.workers.stop();
+        let job_empty = matches!(active.core.child.job.active(), Ok(0));
+        if !job_empty && active.core.child.job.terminate().is_err() {
+            return (StopDisposition::ChargedQuarantine, false);
+        }
+        if active.core.workers_ended.is_none() || !job_empty {
+            let _ = active
+                .core
+                .release_evidence_held(false, false, failure_bound, || true)
+                .await;
+        }
+        release = StopDisposition::DirtyRelease;
+    }
+    (release, within_trial)
+}
 
 impl PhaseHost<'_> {
     fn fixture_shutdown(
