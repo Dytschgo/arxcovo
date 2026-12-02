@@ -52,6 +52,38 @@ function Assert-G2OwnerRefusal([scriptblock]$Operation, [string]$Expected) {
     throw "G2 owner fixture accepted case expected to fail with $Expected"
 }
 
+function Test-G2MediumFixtureToken([string[]]$GroupRows) {
+    $labels = @($GroupRows | ConvertFrom-Csv -Header Name, Type, Sid, Attributes |
+        Where-Object { $_.Sid -match '\AS-1-16(?:-|\z)' })
+    if ($labels.Count -ne 1) { throw 'G2 fixture expected exactly one token integrity label' }
+    switch -CaseSensitive ($labels[0].Sid) {
+        'S-1-16-8192' { return $true }   # Medium
+        'S-1-16-8448' { return $true }   # Medium Plus
+        'S-1-16-12288' { return $false } # High
+        'S-1-16-16384' { return $false } # System
+        default { throw 'G2 fixture received an unsupported or malformed token integrity SID' }
+    }
+}
+
+$groupRow = '"Fixture Group","Group","S-1-5-32-545",""'
+$labelRow = '"Fixture Label","Label","{0}",""'
+foreach ($sid in 'S-1-16-8192', 'S-1-16-8448') {
+    Assert-G2OwnerTest (Test-G2MediumFixtureToken @($groupRow, ($labelRow -f $sid))) "run for $sid"
+}
+foreach ($sid in 'S-1-16-12288', 'S-1-16-16384') {
+    Assert-G2OwnerTest (-not (Test-G2MediumFixtureToken @($groupRow, ($labelRow -f $sid)))) "skip for $sid"
+}
+foreach ($sid in 'S-1-16-0', 'S-1-16-4096', 'S-1-16-20480', 'S-1-16-4294967296', 'S-1-16-High', 'S-1-16-') {
+    Assert-G2OwnerRefusal {
+        Test-G2MediumFixtureToken @($groupRow, ($labelRow -f $sid))
+    } 'G2 fixture received an unsupported or malformed token integrity SID'
+}
+Assert-G2OwnerRefusal { Test-G2MediumFixtureToken @($groupRow) } 'G2 fixture expected exactly one token integrity label'
+Assert-G2OwnerRefusal {
+    Test-G2MediumFixtureToken @($groupRow, ($labelRow -f 'S-1-16-8192'), ($labelRow -f 'S-1-16-8192'))
+} 'G2 fixture expected exactly one token integrity label'
+'G2 fixture token integrity parser cases passed'
+
 function Assert-BundleBootstrapPath([string]$Path) { Assert-G2OrdinaryPath $Path }
 
 $fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('g2-owner-fixture-' + [guid]::NewGuid().ToString('N'))
@@ -74,9 +106,7 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 try { $ownerSid = $identity.User.Value } finally { $identity.Dispose() }
 $groups = & ([IO.Path]::Combine([Environment]::SystemDirectory, 'whoami.exe')) /groups /fo csv /nh
 if ($LASTEXITCODE -ne 0) { throw 'G2 fixture could not query token integrity' }
-$integrityLabels = [regex]::Matches(($groups -join "`n"), '"(S-1-16-[0-9]+)"')
-if ($integrityLabels.Count -ne 1) { throw 'G2 fixture expected exactly one token integrity label' }
-$isMedium = $integrityLabels[0].Groups[1].Value -ceq 'S-1-16-8192'
+$isMedium = Test-G2MediumFixtureToken $groups
 & {
     # Use the production fixture ACL and the caller's own SID in scratch.
     $copyRoot = Join-Path $fixtureRoot 'protected-copy-fixture'
@@ -116,7 +146,7 @@ $isMedium = $integrityLabels[0].Groups[1].Value -ceq 'S-1-16-8192'
         } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw } }
         'G2 Medium fixture write and DACL refusal checks passed'
     } else {
-        'SKIP G2 fixture write and DACL refusal checks require a medium-integrity Windows runner'
+        'SKIP G2 fixture write and DACL refusal checks require Medium or Medium Plus integrity'
     }
 
     [IO.File]::WriteAllText($fixture, '{"fixture":true}')
