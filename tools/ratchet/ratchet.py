@@ -30,14 +30,14 @@ GUARDED = {
     "rust_files_over_2000_lines": ("files", "lower", 0, "tracked Rust workspace source"),
 }
 CI_GUARDED = {
-    WINDOWS_SKIP_METRIC: ("tests", "lower", 0, "GitHub Actions rust (windows-latest) job log"),
+    WINDOWS_SKIP_METRIC: ("tests", "lower", 0, "GitHub Actions Windows Rust job logs"),
 }
 CI = {
     "ci_wall_p50_s": ("seconds", "lower", 60, "GitHub Actions main push CI"),
     "ci_wall_p90_s": ("seconds", "lower", 120, "GitHub Actions main push CI"),
-    "ci_windows_rust_job_p50_s": ("seconds", "lower", 60, "GitHub Actions rust (windows-latest) job"),
-    "ci_windows_rust_job_p90_s": ("seconds", "lower", 120, "GitHub Actions rust (windows-latest) job"),
-    "ci_windows_rust_job_cancels": ("jobs", "lower", None, "GitHub Actions rust (windows-latest) job sample"),
+    "ci_windows_rust_job_p50_s": ("seconds", "lower", 60, "GitHub Actions slowest Windows Rust shard per run"),
+    "ci_windows_rust_job_p90_s": ("seconds", "lower", 120, "GitHub Actions slowest Windows Rust shard per run"),
+    "ci_windows_rust_job_cancels": ("jobs", "lower", None, "GitHub Actions Windows Rust job sample"),
     "main_red_minutes_per_week": ("minutes/week", "lower", 30, "GitHub Actions main push CI"),
     **CI_GUARDED,
 }
@@ -207,8 +207,10 @@ def check_windows_skips(root, run_id, attempt):
         raise ValueError("Windows Rust job has no production nextest report")
     observed = {WINDOWS_SKIP_METRIC: metric(CI_GUARDED[WINDOWS_SKIP_METRIC], skipped)}
     regressions = compare(reference, observed, CI_GUARDED)
+    reports = observation.get("shards", [observation])
+    job_ids = ", ".join(str(report["job_id"]) for report in reports)
     print(f"{WINDOWS_SKIP_METRIC}: {reference[WINDOWS_SKIP_METRIC]['value']} -> {skipped} "
-          f"(Windows job {observation['job_id']}, band 0)")
+          f"(Windows job IDs {job_ids}, band 0)")
     if regressions:
         print(f"Ratchet regressions: {', '.join(regressions)}", file=sys.stderr)
         return 1

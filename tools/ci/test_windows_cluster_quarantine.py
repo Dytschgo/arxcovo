@@ -680,7 +680,8 @@ def assert_heavy_service_group(source):
     import tomllib
     # Exact semantic shape forbids retries, timeout/fail-fast/default-slot changes,
     # widened platform scope, extra overrides and accidental extra membership.
-    # Amendment A14 admits only the Linux C15 success-output override.
+    # Amendment A14 admits the Linux C15 success-output override. The Windows
+    # CI profile adds a JUnit receipt and inherits all execution settings.
     assert tomllib.loads(source) == {
         'test-groups': {'windows-heavy-service': {'max-threads': 2}},
         'profile': {'default': {'overrides': [{
@@ -691,7 +692,12 @@ def assert_heavy_service_group(source):
             'platform': 'cfg(target_os = "linux")',
             'filter': C15_FILTER,
             'success-output': 'final',
-        }]}},
+        }]}, 'windows-ci': {'junit': {
+            'path': 'junit.xml',
+            'store-success-output': False,
+            'store-failure-output': False,
+            'report-skipped': 'none',
+        }}},
     }
 
 
@@ -709,6 +715,8 @@ class HeavyServiceGroupTests(unittest.TestCase):
             source.replace('cfg(windows)', 'cfg(unix)'),
             source + '\nretries = 1\n',
             source + '\n[profile.ci]\nretries = 1\n',
+            source.replace('[profile.windows-ci.junit]', '[profile.windows-ci]\nretries = 1\n\n[profile.windows-ci.junit]'),
+            source.replace('store-success-output = false', 'store-success-output = true'),
             source.replace("[[profile.default.overrides]]",
                            "[profile.default]\nretries = 1\n\n[[profile.default.overrides]]", 1),
             source.replace('success-output = "final"', 'success-output = "immediate"'),

@@ -12,7 +12,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from collect_ci import (
-    JobLogFetchError, MAX_JOB_LOG_BYTES, WINDOWS_SKIP_METRIC, collect_windows_skips, fetch_job_log, gh_job_log,
+    JobLogFetchError, MAX_JOB_LOG_BYTES, WINDOWS_RUST_JOB, WINDOWS_RUST_SHARDS, WINDOWS_SKIP_METRIC,
+    collect_windows_skips, fetch_job_log, gh_job_log,
     windows_skip_observation, windows_skip_report,
 )
 from ratchet import ROOT, check_windows_skips, load_snapshot
@@ -151,7 +152,7 @@ class WindowsSkipTests(unittest.TestCase):
         self.assertEqual(details["samples"][0]["reason"], "Invalid Windows nextest skip warning")
 
     def test_attempt_uses_only_the_completed_windows_job_available_at_that_attempt(self):
-        job = {"id": 81, "status": "completed", "run_attempt": 1, "runner_id": 7,
+        job = {"id": 81, "name": WINDOWS_RUST_JOB, "status": "completed", "run_attempt": 1, "runner_id": 7,
                "started_at": "2026-12-02T02:00:00Z", "steps": []}
         payload = {
             "listed": 3, "total_count": 3, "attempts": [1, 2, 3],
@@ -164,6 +165,31 @@ class WindowsSkipTests(unittest.TestCase):
             })
             self.assertEqual(api.call_args.args[0], "runs/42/jobs?filter=all&per_page=100")
             log.assert_called_once_with(81)
+
+    def test_shard_skip_reports_use_each_latest_job_and_require_both_logs(self):
+        base = {"status": "completed", "run_attempt": 1, "runner_id": 7,
+                "started_at": "2026-12-02T02:00:00Z", "steps": []}
+        left = base | {"id": 81, "name": WINDOWS_RUST_SHARDS[0]}
+        right = base | {"id": 82, "name": WINDOWS_RUST_SHARDS[1]}
+        retried = right | {"id": 83, "run_attempt": 2}
+        payload = {
+            "listed": 3, "total_count": 3, "attempts": [1, 2],
+            "windows": [left, right, retried],
+        }
+        with patch("collect_ci.gh_json", return_value=payload):
+            with patch("collect_ci.gh_job_log", side_effect=[REFS_LOG, VHDX_NTFS_LOG]) as log:
+                result = windows_skip_observation(42, 2)
+                self.assertEqual([call.args[0] for call in log.call_args_list], [81, 83])
+                self.assertEqual([(job["job_id"], job["job_attempt"]) for job in result["shards"]],
+                                 [(81, 1), (83, 2)])
+                self.assertEqual((result["skipped"], result["filesystem"]), (232, "ReFS"))
+            with patch("collect_ci.gh_job_log", return_value=REFS_LOG):
+                self.assertEqual(windows_skip_observation(42, 2)["skipped"], 464)
+            with patch("collect_ci.gh_job_log", side_effect=[VHDX_REFS_LOG, SELF_TEST]):
+                self.assertIsNone(windows_skip_observation(42, 2)["skipped"])
+            payload["windows"] = [left]
+            with self.assertRaisesRegex(ValueError, "Incomplete or mixed"):
+                windows_skip_observation(42, 2)
 
     def test_nonexistent_attempt_cannot_reuse_an_earlier_windows_job(self):
         job = {"id": 81, "status": "completed", "run_attempt": 1, "runner_id": 7,
