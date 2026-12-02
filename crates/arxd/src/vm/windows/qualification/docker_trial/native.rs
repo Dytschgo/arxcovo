@@ -8,7 +8,7 @@ use crate::vm::{
     qualification_record::BootAnchor,
     runtime::{InstallerBudget, InstallerPhase, InstallerRecipe},
     static_web::OriginPortLease,
-    windows::guarded_stdin::SystemClocks,
+    windows::guarded_stdin::{GuardedContHandoff, SystemClocks},
 };
 use std::io::{Read, Seek, SeekFrom};
 use tokio::{
@@ -934,22 +934,46 @@ impl<'a> Host for PhaseHost<'a> {
             .filter(|active| active.peer == peer && !active.continued)
             .ok_or(QMP)?;
         prove_before_guest(active, env, cutoff)?;
-        let qmp = active.qmp.as_mut().ok_or(QMP)?;
-        let mut guarded_stdin = if active.refusal_trace {
-            Some(active.guarded_stdin.take().ok_or(NETWORK)?)
-        } else {
-            None
-        };
         let core = &active.core;
         let port = active.origin_port;
         let trial_cutoff = env.cutoff(cutoff);
         let deadline = trial_cutoff.deadline();
         let dispatch_by = deadline.min(Deadline::now() + Duration::from_secs(60));
-        let enter_cutoff = trial_cutoff.restrict_deadline(dispatch_by);
-        env.runtime.block_on(monitor_running(
-            async {
-                let cont = core
-                    .dispatch_cont(
+        if active.refusal_trace {
+            let qmp = active.qmp.take().ok_or(QMP)?;
+            let guarded = active.guarded_stdin.take().ok_or(NETWORK)?;
+            let enter_cutoff = trial_cutoff.restrict_deadline(dispatch_by);
+            let mut handoff = GuardedContHandoff::new(qmp, guarded);
+            env.runtime.block_on(monitor_running(
+                async {
+                    core.dispatch_cont_guarded(
+                        &mut handoff,
+                        cancel,
+                        &mut || {
+                            if let Some(port) = port {
+                                witness::listener(&core.child, port)?.check(port, peer.pid)?;
+                            }
+                            env.live(cutoff, true)
+                        },
+                        enter_cutoff,
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        InstallerFailureReason::Native(reason) => reason,
+                        _ => QMP,
+                    })
+                },
+                || core.check_running(|| env.live(cutoff, true), active.installer.is_some()),
+                cancel,
+                dispatch_by,
+                |_| QMP,
+            ))?;
+            active.qmp = Some(handoff.finish());
+        } else {
+            let qmp = active.qmp.as_mut().ok_or(QMP)?;
+            env.runtime.block_on(monitor_running(
+                async {
+                    core.dispatch_cont(
                         qmp,
                         cancel,
                         &mut || {
@@ -964,25 +988,15 @@ impl<'a> Host for PhaseHost<'a> {
                     .map_err(|error| match error {
                         InstallerFailureReason::Native(reason) => reason,
                         _ => QMP,
-                    });
-                if let Err(reason) = cont {
-                    if let Some(guarded) = guarded_stdin.take() {
-                        guarded.poison();
-                    }
-                    return Err(reason);
-                }
-                if let Some(guarded) = guarded_stdin.take() {
-                    qmp.enter_guarded_mode(guarded, cancel, enter_cutoff)
-                        .await
-                        .map_err(|_| QMP)?;
-                }
-                Ok(())
-            },
-            || core.check_running(|| env.live(cutoff, true), active.installer.is_some()),
-            cancel,
-            dispatch_by,
-            |_| QMP,
-        ))?;
+                    })
+                },
+                || core.check_running(|| env.live(cutoff, true), active.installer.is_some()),
+                cancel,
+                dispatch_by,
+                |_| QMP,
+            ))?;
+        }
+        let qmp = active.qmp.as_mut().ok_or(QMP)?;
         active.continued = true;
         if let Some(installer) = active.installer {
             env.runtime.block_on(monitor_running(

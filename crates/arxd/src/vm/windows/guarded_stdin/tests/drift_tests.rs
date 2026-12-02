@@ -1,3 +1,4 @@
+use super::super::{GuardedContHandoff, dispatch_cont_and_enter_guarded};
 use super::{
     BOUND, ExpireAxis, MockClocks, RecordingPipe, WakeSignal, finish_worker,
     park_before_guarded_write, spawn_cleanly_exited_fixture_child,
@@ -12,9 +13,9 @@ use crate::{
             },
             refusal_trace::{DriftArm, DriftHold, DriftRetry},
         },
-        runtime::StopDisposition,
+        runtime::{InstallerFailureReason, NativeRefusal, StopDisposition},
         windows::{
-            DispatchGate, ReleaseChild, WorkerSet, attach_stdio_with_guarded,
+            DispatchGate, ReleaseChild, WorkerSet, attach_stdio_with_guarded, monitor_running,
             release_checked_child,
             tests::{fixture_stdio, queued},
         },
@@ -377,6 +378,309 @@ async fn drift_release_unconsumed_ack_poisons_worker_and_refuses_clean_child_rel
     .await;
     assert_eq!(disposition, StopDisposition::DirtyRelease);
     assert!(held.is_some());
+}
+
+/// Blocker 1 regression: boot uptime expires WHILE the Windows guarded stdin
+/// worker is processing `EnterGuarded` (after the pre-check passed and while
+/// the Tokio monotonic deadline is still open). Even though the worker sends
+/// `Ok(())`, `Qmp::enter_guarded_mode` must refuse with `Timeout`, poison
+/// `GuardedStdin`, and consume the QMP stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enter_guarded_mode_uptime_expiry_during_worker_ack_poisons_and_consumes_stream() {
+    let now = Instant::now();
+    // Tokio deadline is far open (+30s); uptime cutoff is 5_000 ms.
+    let cutoff = TrialCutoff::capture(now + Duration::from_secs(30), 5_000);
+    let clocks = MockClocks::new(now, 1_000);
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (writer, input, startup_gate) = super::super::startup_stdin_pair();
+    let gate = Arc::new(DispatchGate::default());
+    let hooks = Arc::new(GuardedWorkerHooks::default());
+    let (stdin, queue) = GuardedStdinQueue::pair_with_hooks(
+        Arc::clone(&clocks) as Arc<dyn ClockSource>,
+        Arc::clone(&hooks),
+    );
+    let shared_poisoned = Arc::clone(&queue.poisoned);
+    let runtime = tokio::runtime::Handle::current();
+    let worker_gate = Arc::clone(&gate);
+    let worker_cancel = Shutdown::default();
+    let pipe = RecordingPipe {
+        written: Arc::clone(&written),
+        calls: Arc::clone(&calls),
+    };
+    let handle = crate::vm::windows::Worker::start("arx-test-enter-uptime-expiry", move || {
+        super::super::run_guarded_stdin_worker(
+            pipe,
+            input,
+            &startup_gate,
+            queue,
+            &worker_gate,
+            &worker_cancel,
+            &runtime,
+        )
+    })
+    .expect("spawn guarded worker");
+
+    let (host_read, mut peer_tx) = tokio::io::duplex(512);
+    let cancel = Shutdown::default();
+    peer_tx
+        .write_all(
+            b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11,\"minor\":1,\"micro\":3},\"package\":\"\"},\"capabilities\":[]}}\r\n\
+              {\"return\":{},\"id\":1}\r\n\
+              {\"return\":{\"running\":false,\"status\":\"prelaunch\"},\"id\":2}\r\n\
+              {\"return\":{},\"id\":3}\r\n",
+        )
+        .await
+        .unwrap();
+    let mut qmp = Qmp::handshake(host_read, writer, &cancel).await.unwrap();
+    qmp.release_startup_hold(&cancel, || true).await.unwrap();
+    tokio::time::timeout(BOUND, async {
+        while !String::from_utf8_lossy(&written.lock().unwrap()).contains("\"cont\"") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Park the worker inside `enter_guarded` after the caller pre-check passed.
+    let (parked_tx, parked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    hooks.set_before_drop_startup_input(Some(Arc::new(move || {
+        let _ = parked_tx.send(());
+        release_rx
+            .lock()
+            .expect("release lock")
+            .recv_timeout(BOUND)
+            .expect("unpark enter_guarded");
+    })));
+
+    let enter_task = tokio::spawn(async move {
+        let result = qmp.enter_guarded_mode(stdin, &cancel, cutoff).await;
+        (result, qmp)
+    });
+    parked_rx
+        .recv_timeout(BOUND)
+        .expect("worker reached enter_guarded");
+    // Expire ONLY boot uptime; Tokio monotonic deadline stays ~30s in the future.
+    clocks.set_uptime(5_000);
+    release_tx.send(()).unwrap();
+
+    let (result, mut qmp) = enter_task.await.unwrap();
+    assert_eq!(result, Err(ChannelError::Timeout));
+    assert!(shared_poisoned.load(Ordering::Acquire));
+    assert!(qmp.is_stream_closed());
+    assert_eq!(
+        qmp.status(&Shutdown::default()).await,
+        Err(ChannelError::Closed)
+    );
+    drop(qmp);
+    finish_worker(handle).await;
+}
+
+#[derive(Clone, Copy)]
+enum ContSettleFailure {
+    CancelDuringSettle,
+    TimeoutDuringSettle,
+    OuterObserveDropDuringSettle,
+    PrePollCancel,
+}
+
+fn spawn_cont_peer(
+    child_io: crate::vm::windows::Stdio,
+    pre_poll: bool,
+    cont_replied_tx: mpsc::Sender<()>,
+) -> std::thread::JoinHandle<()> {
+    let peer_in_handle = child_io.input;
+    let peer_out_handle = child_io.output;
+    let _child_err = child_io.error;
+    std::thread::spawn(move || {
+        let mut from_host = BufReader::new(File::from(peer_in_handle));
+        let mut to_host = File::from(peer_out_handle);
+        let mut send = |line: &str| {
+            to_host.write_all(line.as_bytes()).unwrap();
+            to_host.flush().unwrap();
+        };
+        let mut read_cmd = || {
+            let mut line = String::new();
+            let count = from_host.read_line(&mut line).unwrap();
+            assert!(count > 0);
+            line
+        };
+        send(GREETING);
+        assert!(read_cmd().contains("qmp_capabilities"));
+        send("{\"return\":{},\"id\":1}\r\n");
+        if pre_poll {
+            return;
+        }
+        assert!(read_cmd().contains("query-status"));
+        send("{\"return\":{\"running\":false,\"status\":\"prelaunch\"},\"id\":2}\r\n");
+        assert!(read_cmd().contains("cont"));
+        // Reply to `cont` so `release_startup_hold` restores `qmp.stream`
+        // and `dispatch_cont_and_enter_guarded` enters `gate.settle`.
+        send("{\"return\":{},\"id\":3}\r\n");
+        let _ = cont_replied_tx.send(());
+    })
+}
+
+async fn assert_cont_settlement_failure(mode: ContSettleFailure) {
+    let now = Instant::now();
+    let cutoff = match mode {
+        ContSettleFailure::TimeoutDuringSettle => {
+            TrialCutoff::capture(now + Duration::from_millis(250), 10_000)
+        }
+        _ => TrialCutoff::capture(now + Duration::from_secs(10), 10_000),
+    };
+    let clocks = MockClocks::new(now, 1_000);
+    let (child_io, parent_io) = fixture_stdio();
+    let gate = Arc::new(DispatchGate::default());
+    let (stdin, queue) = GuardedStdinQueue::pair(Arc::clone(&clocks) as Arc<dyn ClockSource>);
+    let shared_poisoned = Arc::clone(&queue.poisoned);
+    let mut workers = WorkerSet::default();
+    let (read, write) =
+        attach_stdio_with_guarded(parent_io, Arc::clone(&gate), Some(queue), &mut workers).unwrap();
+
+    let (cont_replied_tx, cont_replied_rx) = mpsc::channel();
+    let pre_poll = matches!(mode, ContSettleFailure::PrePollCancel);
+    let peer = spawn_cont_peer(child_io, pre_poll, cont_replied_tx);
+
+    let cancel = Shutdown::default();
+    let qmp = Qmp::handshake(read, write, &cancel).await.unwrap();
+    let mut handoff = GuardedContHandoff::new(qmp, stdin);
+
+    if pre_poll {
+        cancel.cancel();
+        let result = monitor_running(
+            async {
+                dispatch_cont_and_enter_guarded(
+                    &gate,
+                    &mut handoff,
+                    &cancel,
+                    &mut || Ok(std::time::Instant::now()),
+                    cutoff,
+                )
+                .await
+                .map_err(|_| NativeRefusal::QmpUnverified)
+            },
+            || Ok(()),
+            &cancel,
+            cutoff.deadline(),
+            |_| NativeRefusal::QmpUnverified,
+        )
+        .await;
+        assert_eq!(result, Err(NativeRefusal::QmpUnverified));
+        drop(handoff);
+        assert!(shared_poisoned.load(Ordering::Acquire));
+        workers.stop();
+        workers.join_all(Instant::now() + BOUND).await.unwrap();
+        tokio::task::spawn_blocking(move || peer.join().expect("peer thread"))
+            .await
+            .unwrap();
+        return;
+    }
+
+    // Park the stdin worker right AFTER writing `cont` and BEFORE calling
+    // `gate.end_write`, holding `gate.settle` open after the `cont` reply.
+    let (at_settle_tx, at_settle_rx) = mpsc::channel();
+    let (unpark_tx, unpark_rx) = mpsc::channel::<()>();
+    let unpark_rx = Mutex::new(unpark_rx);
+    let cont_replied_rx = Mutex::new(cont_replied_rx);
+    let after_write_count = AtomicUsize::new(0);
+    *gate.test.checkpoint.lock().unwrap() = Some(Box::new(move |before_write| {
+        if !before_write && after_write_count.fetch_add(1, Ordering::AcqRel) == 1 {
+            cont_replied_rx
+                .lock()
+                .expect("replied lock")
+                .recv_timeout(BOUND)
+                .expect("peer replied to cont");
+            let _ = at_settle_tx.send(());
+            let _ = unpark_rx.lock().expect("unpark lock").recv_timeout(BOUND);
+        }
+    }));
+
+    let fail_observe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_observe_cb = Arc::clone(&fail_observe);
+    let trigger_cancel = cancel.clone();
+    let trigger_observe = Arc::clone(&fail_observe);
+    let trigger = tokio::task::spawn_blocking(move || {
+        at_settle_rx
+            .recv_timeout(BOUND)
+            .expect("worker parked in cont settlement");
+        std::thread::sleep(Duration::from_millis(30));
+        match mode {
+            ContSettleFailure::CancelDuringSettle => trigger_cancel.cancel(),
+            ContSettleFailure::TimeoutDuringSettle => {}
+            ContSettleFailure::OuterObserveDropDuringSettle => {
+                trigger_observe.store(true, Ordering::Release);
+            }
+            ContSettleFailure::PrePollCancel => unreachable!(),
+        }
+    });
+
+    let result = monitor_running(
+        async {
+            dispatch_cont_and_enter_guarded(
+                &gate,
+                &mut handoff,
+                &cancel,
+                &mut || Ok(std::time::Instant::now()),
+                cutoff,
+            )
+            .await
+            .map_err(|error| match error {
+                InstallerFailureReason::Native(reason) => reason,
+                _ => NativeRefusal::QmpUnverified,
+            })
+        },
+        || {
+            if fail_observe_cb.load(Ordering::Acquire) {
+                Err(NativeRefusal::JobUnverified)
+            } else {
+                Ok(())
+            }
+        },
+        &cancel,
+        cutoff.deadline(),
+        |_| NativeRefusal::QmpUnverified,
+    )
+    .await;
+
+    match mode {
+        ContSettleFailure::OuterObserveDropDuringSettle => {
+            assert_eq!(result, Err(NativeRefusal::JobUnverified));
+        }
+        ContSettleFailure::CancelDuringSettle | ContSettleFailure::TimeoutDuringSettle => {
+            assert_eq!(result, Err(NativeRefusal::QmpUnverified));
+        }
+        ContSettleFailure::PrePollCancel => unreachable!(),
+    }
+    assert!(shared_poisoned.load(Ordering::Acquire));
+    assert!(handoff.is_stream_closed());
+
+    let _ = unpark_tx.send(());
+    drop(handoff);
+    trigger.await.unwrap();
+    workers.stop();
+    workers.join_all(Instant::now() + BOUND).await.unwrap();
+    tokio::task::spawn_blocking(move || peer.join().expect("peer thread"))
+        .await
+        .unwrap();
+}
+
+/// Blocker 2 regression: cancellation, timeout, or outer monitor drop AFTER
+/// QEMU replies to `cont` (when `release_startup_hold` has restored `qmp.stream`)
+/// and WHILE `dispatch_cont_and_enter_guarded` awaits `DispatchGate::settle`
+/// must immediately poison `GuardedStdin` and consume the QMP stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cont_settlement_cancellation_timeout_and_outer_drop_poison_and_consume_stream() {
+    for mode in [
+        ContSettleFailure::CancelDuringSettle,
+        ContSettleFailure::TimeoutDuringSettle,
+        ContSettleFailure::OuterObserveDropDuringSettle,
+        ContSettleFailure::PrePollCancel,
+    ] {
+        assert_cont_settlement_failure(mode).await;
+    }
 }
 
 /// Early attach failure (`PoisonOnEarlyAttach`) poisons the `GuardedStdin`

@@ -519,6 +519,114 @@ async fn enter_guarded_mode_poisons_on_wrong_phase_or_expired_cutoff() {
 }
 
 #[tokio::test]
+async fn enter_guarded_mode_poisons_and_consumes_when_uptime_expired_while_tokio_open() {
+    struct SpyClocks {
+        tokio_now: Instant,
+        uptime_ms: u64,
+        order: Mutex<Vec<&'static str>>,
+    }
+    impl ClockSource for SpyClocks {
+        fn tokio_now(&self) -> Instant {
+            self.order.lock().expect("order").push("tokio_now");
+            self.tokio_now
+        }
+
+        fn uptime_ms(&self) -> u64 {
+            self.order.lock().expect("order").push("uptime_ms");
+            self.uptime_ms
+        }
+    }
+
+    let cancel = Shutdown::default();
+    let now = Instant::now();
+    // Tokio monotonic deadline is far in the future (+30s), while boot uptime
+    // has already reached the exact cutoff (5_000 >= 5_000).
+    let open_tokio_expired_uptime = TrialCutoff::capture(now + Duration::from_secs(30), 5_000);
+    let spy = Arc::new(SpyClocks {
+        tokio_now: now,
+        uptime_ms: 5_000,
+        order: Mutex::new(Vec::new()),
+    });
+    let (stdin, queue) = GuardedStdinQueue::pair(Arc::clone(&spy) as Arc<dyn ClockSource>);
+    let poisoned = Arc::clone(&queue.poisoned);
+    let worker = spawn_buf_guarded_worker(
+        queue,
+        cancel.clone(),
+        SharedBufPipe {
+            written: Arc::new(Mutex::new(Vec::new())),
+            max_write: None,
+            after_write: None,
+        },
+    );
+    let mut qmp = Qmp {
+        stream: Some(Stream {
+            reader: tokio::io::BufReader::new(b"".as_slice()),
+            writer: Vec::new(),
+            next_id: 1,
+            pending: Vec::new(),
+        }),
+        started: true,
+        installer: None,
+        guarded: None,
+    };
+    assert_eq!(
+        qmp.enter_guarded_mode(stdin, &cancel, open_tokio_expired_uptime)
+            .await,
+        Err(ChannelError::Timeout)
+    );
+    assert!(poisoned.load(Ordering::Acquire));
+    assert!(qmp.stream.is_none());
+    assert!(qmp.guarded.is_none());
+    assert_eq!(*spy.order.lock().unwrap(), vec!["uptime_ms"]);
+    drop(qmp);
+    worker.await.unwrap();
+
+    // When both axes are open, verify uptime is sampled before monotonic last.
+    let open_spy = Arc::new(SpyClocks {
+        tokio_now: now,
+        uptime_ms: 4_999,
+        order: Mutex::new(Vec::new()),
+    });
+    let (stdin, queue) = GuardedStdinQueue::pair(Arc::clone(&open_spy) as Arc<dyn ClockSource>);
+    let poisoned = Arc::clone(&queue.poisoned);
+    let worker = spawn_buf_guarded_worker(
+        queue,
+        cancel.clone(),
+        SharedBufPipe {
+            written: Arc::new(Mutex::new(Vec::new())),
+            max_write: None,
+            after_write: None,
+        },
+    );
+    let mut qmp = Qmp {
+        stream: Some(Stream {
+            reader: tokio::io::BufReader::new(b"".as_slice()),
+            writer: Vec::new(),
+            next_id: 1,
+            pending: Vec::new(),
+        }),
+        started: true,
+        installer: None,
+        guarded: None,
+    };
+    assert_eq!(
+        qmp.enter_guarded_mode(stdin, &cancel, open_tokio_expired_uptime)
+            .await,
+        Ok(())
+    );
+    assert!(!poisoned.load(Ordering::Acquire));
+    assert!(qmp.stream.is_some());
+    assert!(qmp.guarded.is_some());
+    let reads = open_spy.order.lock().unwrap().clone();
+    assert!(!reads.is_empty() && reads.len().is_multiple_of(2));
+    for pair in reads.chunks_exact(2) {
+        assert_eq!(pair, ["uptime_ms", "tokio_now"]);
+    }
+    drop(qmp);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
 async fn drift_arm_sends_the_validated_rows_and_checks_the_reply() {
     const REPLIES: &[u8] = b"{\"return\":{},\"id\":2}\r\n\
 {\"error\":{\"class\":\"GenericError\",\"desc\":\"Arxcovo drift checkpoint refused\"},\"id\":3}\r\n\

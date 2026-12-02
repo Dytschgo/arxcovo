@@ -3893,6 +3893,27 @@ impl CheckedLaunchCore<'_> {
         .map_err(InstallerFailureReason::Native)
     }
 
+    async fn dispatch_cont_guarded(
+        &self,
+        handoff: &mut guarded_stdin::GuardedContHandoff<PipeOutput, PipeInput>,
+        cancel: &Shutdown,
+        revalidate: &mut impl FnMut() -> Result<std::time::Instant, NativeRefusal>,
+        cutoff: super::qmp::guarded_stdin::TrialCutoff,
+    ) -> Result<(), InstallerFailureReason> {
+        guarded_stdin::dispatch_cont_and_enter_guarded(
+            &self.gate,
+            handoff,
+            cancel,
+            &mut || {
+                self.stock
+                    .recheck_all(&self.pins, Some(&self.workspace))
+                    .and_then(|()| revalidate())
+            },
+            cutoff,
+        )
+        .await
+    }
+
     async fn boot_installer(
         &mut self,
         stage: InstallerStage,

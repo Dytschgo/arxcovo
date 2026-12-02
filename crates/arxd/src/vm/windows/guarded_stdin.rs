@@ -5,9 +5,18 @@
 //! on their existing held stdin pipe. Production, installer, and full-profile
 //! launches keep `None` and stay on the unchanged `attach_stdio` worker loop.
 use super::{Dispatch, DispatchGate, WorkerShutdown, WorkerStop, qualification::boot};
-use crate::vm::qmp::guarded_stdin::{
-    ClockSource, GuardedStdinCmd, GuardedStdinQueue, GuardedWriteError, GuardedWriteOutcome,
-    PipeCancellation, write_guarded_pipe,
+use crate::{
+    service::Shutdown,
+    vm::{
+        qmp::{
+            ChannelError, Qmp,
+            guarded_stdin::{
+                ClockSource, GuardedStdin, GuardedStdinCmd, GuardedStdinQueue, GuardedWriteError,
+                GuardedWriteOutcome, PipeCancellation, TrialCutoff, write_guarded_pipe,
+            },
+        },
+        runtime::{InstallerFailureReason, NativeRefusal},
+    },
 };
 use std::{
     io,
@@ -17,6 +26,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Waker},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf, duplex},
@@ -553,6 +563,154 @@ pub(super) fn run_guarded_stdin_worker<P: io::Write>(
         }
     }
     startup_gate.close();
+    Ok(())
+}
+
+/// Drop-safe owner for startup `cont` settlement and guarded-stdin entry.
+///
+/// Constructed BEFORE entering `monitor_running` or awaiting `cont`, so any
+/// refusal, cancellation, timeout, or dropped future — before polling, after
+/// the `cont` reply while awaiting `DispatchGate::settle`, or during
+/// `Qmp::enter_guarded_mode` — immediately poisons `GuardedStdin` and consumes
+/// `Qmp`'s stream.
+pub(super) struct GuardedContHandoff<R, W> {
+    qmp: Option<Qmp<R, W>>,
+    guarded: Option<GuardedStdin>,
+    poisoned: Arc<AtomicBool>,
+    completed: bool,
+}
+
+impl<R, W> GuardedContHandoff<R, W> {
+    pub(super) fn new(qmp: Qmp<R, W>, guarded: GuardedStdin) -> Self {
+        let poisoned = guarded.poison_flag();
+        Self {
+            qmp: Some(qmp),
+            guarded: Some(guarded),
+            poisoned,
+            completed: false,
+        }
+    }
+
+    pub(super) fn finish(mut self) -> Qmp<R, W> {
+        debug_assert!(
+            self.completed,
+            "handoff finished before guarded mode was entered"
+        );
+        self.qmp.take().expect("qmp retained until finish")
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_stream_closed(&self) -> bool {
+        self.qmp.as_ref().is_none_or(Qmp::is_stream_closed)
+    }
+}
+
+impl<R, W> Drop for GuardedContHandoff<R, W> {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Some(guarded) = self.guarded.take() {
+                guarded.poison();
+            }
+            self.poisoned.store(true, Ordering::Release);
+            if let Some(qmp) = self.qmp.as_mut() {
+                qmp.close_stream();
+            }
+            self.qmp = None;
+        }
+    }
+}
+
+/// Dispatches startup `cont`, awaits `DispatchGate` worker settlement, and
+/// enters guarded stdin mode under one drop-safe guard.
+///
+/// Any cancellation, timeout, error, or dropped future from before `cont`
+/// settlement through guarded entry immediately poisons `GuardedStdin` and
+/// consumes `Qmp`'s stream.
+pub(super) async fn dispatch_cont_and_enter_guarded<R, W>(
+    gate: &Arc<DispatchGate>,
+    handoff: &mut GuardedContHandoff<R, W>,
+    cancel: &Shutdown,
+    revalidate: &mut impl FnMut() -> Result<std::time::Instant, NativeRefusal>,
+    cutoff: TrialCutoff,
+) -> Result<(), InstallerFailureReason>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    struct AbortOnExit<'a, R, W> {
+        handoff: &'a mut GuardedContHandoff<R, W>,
+        completed: bool,
+    }
+
+    impl<R, W> Drop for AbortOnExit<'_, R, W> {
+        fn drop(&mut self) {
+            if !self.completed {
+                if let Some(guarded) = self.handoff.guarded.take() {
+                    guarded.poison();
+                }
+                self.handoff.poisoned.store(true, Ordering::Release);
+                if let Some(qmp) = self.handoff.qmp.as_mut() {
+                    qmp.close_stream();
+                }
+            }
+        }
+    }
+
+    let mut guard = AbortOnExit {
+        handoff,
+        completed: false,
+    };
+    let qmp = guard
+        .handoff
+        .qmp
+        .as_mut()
+        .ok_or_else(|| InstallerFailureReason::from(ChannelError::Closed))?;
+    let mut refused = None;
+    let gate_ref = Arc::clone(gate);
+    let released = qmp
+        .release_startup_hold(cancel, || {
+            let armed = revalidate().and_then(|captured| {
+                gate_ref.arm_until(captured, Some(cutoff.deadline().into_std()))
+            });
+            match armed {
+                Ok(()) => true,
+                Err(reason) => {
+                    refused = Some(reason);
+                    false
+                }
+            }
+        })
+        .await;
+    released
+        .map_err(|error| refused.map_or_else(|| error.into(), InstallerFailureReason::Native))?;
+
+    // Wait for the stdin worker to finish writing `cont` and return the gate
+    // to `Idle`. `guard` is armed across this await so any cancel, timeout, or
+    // outer drop immediately poisons `GuardedStdin` and consumes `qmp`'s stream.
+    let grace = Duration::from_secs(2);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(InstallerFailureReason::Cancelled),
+        () = tokio::time::sleep_until(cutoff.deadline()) => return Err(InstallerFailureReason::Timeout),
+        result = gate.settle(grace) => result,
+    }
+    .map_err(InstallerFailureReason::Native)?;
+
+    let guarded = guard
+        .handoff
+        .guarded
+        .take()
+        .ok_or_else(|| InstallerFailureReason::from(ChannelError::Unexpected))?;
+    let qmp = guard
+        .handoff
+        .qmp
+        .as_mut()
+        .ok_or_else(|| InstallerFailureReason::from(ChannelError::Closed))?;
+    qmp.enter_guarded_mode(guarded, cancel, cutoff)
+        .await
+        .map_err(InstallerFailureReason::from)?;
+    guard.handoff.completed = true;
+    guard.completed = true;
     Ok(())
 }
 

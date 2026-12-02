@@ -360,6 +360,7 @@ impl Drop for PoisonOnUnconsumedAck<'_> {
 pub(crate) struct GuardedStdin {
     tx: mpsc::Sender<GuardedStdinCmd>,
     poisoned: Arc<AtomicBool>,
+    clocks: Arc<dyn ClockSource>,
 }
 
 impl GuardedStdin {
@@ -465,6 +466,19 @@ impl GuardedStdin {
         self.poisoned.store(true, Ordering::Release);
     }
 
+    /// Clones the shared poison latch so a handoff guard can latch poison even
+    /// after transferring `GuardedStdin` ownership into guarded entry.
+    pub(crate) fn poison_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.poisoned)
+    }
+
+    /// Checks every carried clock on `cutoff` using this channel's shared
+    /// `ClockSource`, sampling the monotonic clock last. Equality on either
+    /// clock means closed.
+    pub(crate) fn cutoff_open(&self, cutoff: TrialCutoff) -> bool {
+        cutoff.is_open(&*self.clocks)
+    }
+
     /// Synchronously enqueues `EnterGuarded` into the bounded channel so tests
     /// can deterministically order enqueue before unparking a worker.
     #[cfg(all(test, windows, target_arch = "x86_64"))]
@@ -509,6 +523,7 @@ impl GuardedStdinQueue {
             GuardedStdin {
                 tx,
                 poisoned: Arc::clone(&poisoned),
+                clocks: Arc::clone(&clocks),
             },
             Self {
                 rx,
@@ -531,6 +546,7 @@ impl GuardedStdinQueue {
             GuardedStdin {
                 tx,
                 poisoned: Arc::clone(&poisoned),
+                clocks: Arc::clone(&clocks),
             },
             Self {
                 rx,

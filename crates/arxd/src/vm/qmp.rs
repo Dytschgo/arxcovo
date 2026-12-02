@@ -465,6 +465,19 @@ pub struct Qmp<R, W> {
     guarded: Option<guarded_stdin::GuardedStdin>,
 }
 
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+impl<R, W> Qmp<R, W> {
+    /// Drops the underlying QMP stream so no further commands can be sent.
+    pub(in crate::vm) fn close_stream(&mut self) {
+        self.stream = None;
+    }
+
+    #[cfg(test)]
+    pub(in crate::vm) fn is_stream_closed(&self) -> bool {
+        self.stream.is_none()
+    }
+}
+
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     pub(super) async fn screendump(&mut self, filename: &str) -> Result<(), ChannelError> {
         if self.installer.is_some() {
@@ -765,10 +778,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         .await
     }
 
+    /// Checks both carried clocks of `cutoff` via `guarded`'s shared clock
+    /// source, sampling the monotonic clock last. Equality on either clock
+    /// means closed.
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    fn guarded_cutoff_open(
+        guarded: &guarded_stdin::GuardedStdin,
+        cutoff: guarded_stdin::TrialCutoff,
+    ) -> bool {
+        guarded.cutoff_open(cutoff) && Instant::now() < cutoff.deadline()
+    }
+
     /// Transitions a started non-installer QMP channel into guarded stdin mode
-    /// after startup `cont` has settled. Any refusal, timeout, cancellation, or
-    /// dropped future during the handoff poisons `guarded` and consumes the
-    /// QMP stream.
+    /// after startup `cont` has settled. Enforces the full dual-clock
+    /// `TrialCutoff` (checking boot uptime first and the monotonic clock last).
+    /// Any refusal, expiry on either clock, cancellation, or dropped future
+    /// during the handoff poisons `guarded` and consumes the QMP stream.
     #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     pub(in crate::vm) async fn enter_guarded_mode(
         &mut self,
@@ -804,21 +829,28 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
                 entered: false,
             };
             let result = bounded(cancel, deadline, async {
-                if Instant::now() >= deadline {
+                if !Self::guarded_cutoff_open(&guarded, cutoff) {
                     return Err(ChannelError::Timeout);
                 }
                 guarded
                     .enter_guarded_mode()
                     .await
-                    .map_err(ChannelError::from)
+                    .map_err(ChannelError::from)?;
+                if !Self::guarded_cutoff_open(&guarded, cutoff) {
+                    return Err(ChannelError::Timeout);
+                }
+                Ok(())
             })
             .await;
             match result {
-                Ok(()) if !guarded.is_poisoned() => {
+                Ok(()) if guarded.is_poisoned() => Err(ChannelError::Io),
+                Ok(()) if !Self::guarded_cutoff_open(&guarded, cutoff) => {
+                    Err(ChannelError::Timeout)
+                }
+                Ok(()) => {
                     abort.entered = true;
                     Ok(())
                 }
-                Ok(()) => Err(ChannelError::Io),
                 Err(error) => Err(error),
             }
         };
