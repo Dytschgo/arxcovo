@@ -189,10 +189,10 @@ for the independent per-mode selections.
 
 ### Open-minimal qualification
 
-Use this profile only after owner approval of the
-[ADR 0087 amendment](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-seal-profile-owner-approved-2026-12-01)
-and a complete observer rehearsal. Use the same `mode=open` policy, topology
-measurement, TEST selection, Docker qualifier and host-port procedure.
+Use this profile after a complete observer rehearsal, following the
+[approved open-minimal seal profile](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-seal-profile-owner-approved-2026-12-01)
+in ADR 0087. Use the same `mode=open` policy, topology measurement, TEST
+selection, Docker qualifier and host-port procedure.
 Confirm the private WAN address and downstream LAN inventories from router
 evidence. Keep exact policy denies and both transport witnesses for each WAN
 address, plus a UDP denial witness on every downstream segment.
@@ -220,12 +220,12 @@ The existing full-open and public-only procedures continue to use their
 current inventories and receipt versions. Live paths are
 **unverified on real hardware**.
 
-### Proposed open-minimal live collection
+### Open-minimal live collection
 
-Use this procedure only after owner approval of the
-[second ADR 0087 amendment](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-live-evidence-path-proposed-pending-owner-approval)
-and a pinned release with the reviewed producers. The synthetic rehearsal
-exercises the format. Live paths are **unverified on real hardware**.
+Use a pinned release with the reviewed producers defined in the
+[approved second amendment to ADR 0087](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-live-evidence-path).
+The synthetic rehearsal exercises the format. Live paths are
+**unverified on real hardware**.
 
 1. Before booking, arm and exercise the actual receivers with both controls.
    Check capture coverage on the uplink, the isolated drift/management link
@@ -282,10 +282,10 @@ fixture. Production, full `open` and `public_only` refuse the trace flag.
 Qualify full `open` and v2 `public_only` on the new executable pin before
 use. V1 `public_only` keeps the E1a pin.
 
-Keep the strict retirement rules unless the owner explicitly chooses C-B
-after the read-only measurement. C-B would preserve only the selection
-across eligible directly attached tailnet `/32` adds and deletes on the
-pinned VPN adapter. The backend still pauses a running VM. Once the network
+Commission under the strict C-A retirement rules. Collect about a week of
+read-only events for the separate owner decision on C-B. The deferred
+option would preserve only the selection across eligible directly attached
+tailnet `/32` adds and deletes on the pinned VPN adapter. The backend still pauses a running VM. Once the network
 settles, the owner uses `vm_stop` if the old run remains active, waits for
 checked stop or custody recovery to report `Stopped`, and uses `vm_start`
 on the same Windows boot with a fresh request ID. That start rechecks
@@ -732,13 +732,12 @@ the qualifier host and the signer and signing key on the independent observer.
    Keep all raw mailbox artifacts private. The dossier records the
    validated report's digest.
 
-### Proposed open-minimal observer steps
+### Open-minimal observer steps
 
-These steps apply only after the owner approves the
-[open-minimal amendment](#open-minimal-qualification). They use the
-same observer account, signing key, relay and mailbox. The installer also
-places `open_minimal.py` in `~/observer/bin`. Copy it there for an existing
-account. Live paths are **unverified on real hardware**.
+Use these steps with the [open-minimal seal profile](#open-minimal-qualification).
+They use the same observer account, signing key, relay and mailbox. The
+installer also places `open_minimal.py` in `~/observer/bin`. Copy it there
+for an existing account. Live paths are **unverified on real hardware**.
 
 1. Before the live window, rehearse on the observer from the reviewed
    checkout with a throwaway key in a fresh empty directory. Never move or
@@ -768,7 +767,7 @@ account. Live paths are **unverified on real hardware**.
      owns. Each observation is the native counts row. It repeats
      the enrolled target and adds `evidence_sha256`, a 32-byte array with
      the SHA-256 of the raw measurement file. For the
-     [proposed live producers](#proposed-open-minimal-live-collection), use
+     [live producers](#open-minimal-live-collection), use
      the composite manifest digest on rows with multiple sources. Keep the
      manifest and raw records private. A peer constituent claims no row.
    - `route_change`: only in the import that carries `RouteDrift`.

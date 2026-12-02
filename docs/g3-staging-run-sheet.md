@@ -246,8 +246,8 @@ Commission the separate receivers before booking the live Docker window.
 
 ### Open-minimal staging
 
-After owner approval of the ADR 0087 amendment and a complete observer
-rehearsal, apply the [open-minimal procedure](docker-qualification.md#open-minimal-qualification)
+After a complete observer rehearsal, apply the approved
+[open-minimal procedure](docker-qualification.md#open-minimal-qualification)
 to steps 1–4. Confirm the WAN and downstream inventories from router
 evidence and commission every retained receiver, capture path and control
 before booking the session. Keep the same-boot TEST and DNS restoration
@@ -259,16 +259,18 @@ run and retire it on topology or inventory change. The full-open steps
 above apply when foreground has no `seal_profile`. Live paths are
 **unverified on real hardware**.
 
-#### Proposed live commissioning gate
+#### Live commissioning gate
 
-Pending owner approval of the
-[second ADR 0087 amendment](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-live-evidence-path-proposed-pending-owner-approval),
-book the port-free session only after the fixture, trace and instrument
-changes are reviewed and pinned. Keep the strict watch while measuring how
-often C-B would permit a manual restart without requalification on the same
-Windows boot. The backend still pauses the running VM under C-B. Rehearse the signed
-mailbox and imports with a throwaway key. Exercise all actual controls and
-confirm coverage in one pre-session owner-approved PC capture window.
+Follow the
+[approved second amendment to ADR 0087](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-live-evidence-path).
+Book the port-free session only after the fixture, trace and instrument
+changes are reviewed and pinned. Commission under the strict C-A watch and
+collect about a week of read-only events for the later owner decision on
+C-B. Measure how often C-B would permit a manual restart without
+requalification on the same Windows boot. The backend would still pause the
+running VM under C-B. Rehearse the signed mailbox and imports with a
+throwaway key. Exercise all actual controls and confirm coverage in one
+pre-session owner-approved PC capture window.
 Confirm both off-uplink paths, the isolated drift receiver, and the private
 WAN and downstream inventory from router evidence. An empty downstream
 inventory needs evidence before omitting `RoutedBroadcast` rows.
@@ -288,8 +290,7 @@ shutdown. Require guest-initiated `SHUTDOWN` and clean release before
 selecting the dossier. A failed prerequisite leaves the guest paused for
 checked failure teardown. Finish at the stopped VM, with the separate Calm
 Life port-bearing run deferred. Plan the commissioning estimate of
-75 minutes in person, seven UAC clicks and 53
-minutes remote, plus unestimated owner review of the amendment and any
+75 minutes in person, seven UAC clicks and 53 minutes remote, plus any
 conditional recovery. Live paths are **unverified on real hardware**.
 
 ## After PR 4: Calm Life workload acceptance

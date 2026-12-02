@@ -791,11 +791,11 @@ $recovery = @{ Attempt = $attempt; LayoutSha256 = $layoutSha256; Launch = '<reco
 .\scripts\g3-stage\g3-launch.ps1 -Action Watch @recovery -Marker G3_LAUNCH_EXIT
 ```
 
-### Proposed open-minimal capture and link checks
+### Open-minimal capture and link checks
 
-After owner approval of the
-[second ADR 0087 amendment](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-live-evidence-path-proposed-pending-owner-approval)
-and delivery of the reviewed capture launcher, use one owner UAC click for
+Follow the
+[approved second amendment to ADR 0087](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-live-evidence-path).
+Once the reviewed capture launcher is available, use one owner UAC click for
 the rehearsal capture and one for each live Docker capture window. Keep
 the qualifier and receiver sockets under the Medium owner session. The
 launcher is hash-pinned, filters to enrolled interfaces and traffic, bounds
@@ -807,9 +807,9 @@ self-addressed traffic. The route lease uses its separate existing click.
 Keep the isolated link and its management receiver available through
 qualification and while relying on the selection. A drift-link or VPN
 adapter flap, host readdressing, a different Default Switch address or
-reboot still requires fresh qualification in both proposed retirement
-options. Measure about a week of read-only network change notifications
-before deciding whether to implement C-B. Share only event and retirement
+reboot still requires fresh qualification. Commission under the strict
+C-A retirement rules and collect about a week of read-only network change
+notifications for the deferred C-B decision. Share only event and retirement
 counts. Estimate how often a paused VM could be restarted on the same
 Windows boot using its existing qualification. Confirm that the drift route
 targets a dedicated receiver,
@@ -817,7 +817,7 @@ separate from the observer relay, and that the route restores before the
 observer signs. Live capture and topology behavior are **unverified on real
 hardware**.
 
-For proposed live open-minimal runs, wait for the qualifier's lease-ready
+For live open-minimal runs, wait for the qualifier's lease-ready
 record before the route-lease click. The reviewed launcher must verify its
 request, schedule, window and route plan binding. After the route change,
 keep the guest paused. Signal `observed` only after checked flow closure

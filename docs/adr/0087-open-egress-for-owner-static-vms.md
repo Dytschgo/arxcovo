@@ -2,7 +2,7 @@
 
 Status: Accepted (owner decision, 2026-11-29, relayed through delegated oversight). PRs 1 (#453), 2a (#457), 2b (#469), 2c (#471) and 3 (#468) are merged. PR 4 (host registry) is in progress: PR 4a is built (see "PR 4a (as built)"). The [G3 owner runbook](../g3-staging-run-sheet.md) (#472) and topology pin tooling (#473) are merged. Live acceptance remains **unverified on real hardware**.
 
-Amendment 2 is proposed and pending owner approval.
+Owner-approved 2026-12-02: commission under C-A; C-B deferred to a separate, measured owner decision.
 
 ## Owner decision
 
@@ -227,15 +227,15 @@ signature authenticates those reports, whose measurements still depend on
 capture integrity and placement. A switched Mac port can miss unrelated
 unicast. Live paths are **unverified on real hardware**.
 
-### Open-minimal live evidence path (proposed, pending owner approval)
+### Open-minimal live evidence path
 
 Amendment 1 defines the rows and the seal. The merged observer can validate
 imports and rehearse with synthetic observations. The native `PublicFixture`
 phase resumes the headless guest and waits for `capture.bin`. It has no probe
 dispatch. Several PC-owned rows need measurements from other machines, and
 the current watch retires an open-minimal selection on all IPv4 route,
-address and interface notifications. The decisions below are proposed.
-All live paths are **unverified on real hardware**.
+address and interface notifications. All live paths are
+**unverified on real hardware**.
 
 #### A. A fixture-only guest channel
 
@@ -471,24 +471,24 @@ independently reviewable.
 
 #### C. Production retirement for an open-minimal selection
 
-The owner can choose either option below. Qualification, full `open` and
-`public_only` keep their strict watches in both options.
+Commission under C-A. C-B is deferred to a separate owner decision based
+on the measurements below. Qualification, full `open` and `public_only`
+keep their strict watches in both options.
 
-**C-A. Keep the current retirement rules.** Choosing C-A accepts today's
-fragility. The selection retires and the VM needs fresh qualification after
-tailnet changes, reconnects, adapter or drift-link flaps, readdressing and
-Windows reboots. The initial proposal to exempt only already-denied
-destinations amounts to C-A for this
-PC's tailnet churn. The observed routes are directly attached `/32`s in
-`100.64.0.0/10`, which open mode allows on the uplink. Only the host's own
+**C-A. Keep the current retirement rules for commissioning.** The selection
+retires and the VM needs fresh qualification after tailnet changes,
+reconnects, adapter or drift-link flaps, readdressing and Windows reboots. The initial proposal to exempt only already-denied
+destinations amounts to C-A for this PC's tailnet churn. The observed
+routes are directly attached `/32`s in `100.64.0.0/10`, which open mode
+allows on the uplink. Only the host's own
 tailnet address is explicitly denied, and changes to it still trigger
 address retirement. Keep the strict rule while measuring the churn.
 
-**C-B. Preserve the selection across eligible tailnet peer route adds and
-deletes.** This changes only arxd's production `open-minimal` selection
-watch. The reviewed backend still latches on every IPv4 route, address or
-interface change notification, closes guest outbound flows and pauses a
-running VM. An eligible add or delete on its own leaves the selection valid
+**C-B (deferred). Preserve the selection across eligible tailnet peer route
+adds and deletes.** This would change only arxd's production `open-minimal`
+selection watch. The reviewed backend still latches on every IPv4 route,
+address or interface change notification, closes guest outbound flows and
+pauses a running VM. An eligible add or delete on its own leaves the selection valid
 on the same Windows boot, so the owner can restart the VM using the same
 qualification. Require every condition below before exempting an event.
 
@@ -521,7 +521,7 @@ selection and current routes and starts a new QEMU process with a fresh
 backend and route monitors. Manual recovery uses existing lifecycle
 operations and needs no separate restart PR. [Native static lifecycle](0077-native-static-lifecycle.md)
 
-On that new boot, an added peer route makes the backend refuse connections
+On that new VM start, an added peer route makes the backend refuse connections
 to that destination when its best route leaves through the VPN adapter. If
 a peer route disappears and the best route falls back to the uplink, open
 mode already permits that CGNAT traffic. The removed WireGuard route can no
@@ -549,26 +549,20 @@ Any relevant notification observed during sampling wins, retirement stays
 latched, and boot and host-port custody checks still apply. Qualification
 keeps the deliberate route lease, flow closure, refusal and checked restore.
 
-**Recommendation.** Commission under C-A and collect about a week of
-read-only Windows route, address and interface notifications before
-committing to the production
-watch PR. Keep private source data on the host and report only counts of
-events and retirement episodes under C-A, the initial denied-destination
-rule and C-B. Estimate how often C-B would permit a same-boot restart without
-requalification. Pauses and workload downtime still occur. Build C-B only
-if the owner chooses it and the measured event groups show that it would
-avoid enough repeat qualifications to justify the change.
-
-A later proposal could apply the same eligibility rule inside the backend's
-route callback to avoid pausing on those events. That change is outside this
-amendment. It would require a new reviewed executable pin and
-requalification of open-minimal, full `open` and v2 `public_only`.
+**Measurement for the deferred decision.** Collect about a week of read-only
+Windows route, address and interface notifications. Keep private source data
+on the host and report only counts of events and retirement episodes under
+C-A, the initial denied-destination rule and C-B. Estimate how often C-B
+would permit a same-boot restart without requalification. Pauses and
+workload downtime would still occur under C-B. Build C-B only if the
+measured event groups show enough avoided repeat qualifications to justify
+the change and the owner approves it separately.
 
 #### D. Implementation sequence and owner time
 
-After approval, use separate PRs with independent reviews and required
-checks. A single instrument PR would tie together three trust boundaries
-and make a capture failure harder to diagnose. Make the backend observation,
+Use separate PRs with independent reviews and required checks. A single
+instrument PR would tie together three trust boundaries and make a capture
+failure harder to diagnose. Make the backend observation,
 fixture channel, collector and production watch independently reviewable.
 Sizes include tests and exclude generated artifacts.
 
@@ -577,14 +571,13 @@ Sizes include tests and exclude generated artifacts.
 | Backend observation | Fixture-only slirp ingress and refusal trace, bounded drift ingress checkpoint and host-side continuation, process custody, reproducible build and shared re-pin. Test TCP and UDP refusal after closure and pause with no host socket operation, SYN retransmission while held, lost or stale trace, cancellation, unchanged enforcement, equal qualification and production digests, and refusal of the fixture flag in other plans. Exercise shutdown-only resume for the held fixture run after the checkpoint and trace are recorded, with the backend fault still latched and later traffic unable to change the closed evidence. Full `open` and v2 `public_only` qualify against the new pin before use. | L, ~900–1,400 lines |
 | Fixture serial channel | Typed guest probes, checked execution schedule, readiness and completion records, attestation, route-lease readiness binding and shutdown-only resume. Test the drift-first signed indices with later regular rows, tampered or reordered steps, early lease, phase isolation, script refusal and cancellation. Refuse resume before each ordered prerequisite, a second resume, any serial exchange after resume, a different run or any other plan. Exercise `cont` followed immediately by `system_powerdown` on the held fixture channel, the bounded drain with guest-initiated `SHUTDOWN`, and failure teardown when a prerequisite or shutdown fails. Protocol work can begin alongside the backend. Drift integration and PR acceptance depend on the backend checkpoint and trace. | L, ~900–1,300 lines |
 | Live instruments and imports | PC capture launcher and receivers, Mac/Linux control and drift producers, composite writer, observer schedule and trace validation, native cross-check and integrated rehearsal. Test substituted or missing records, uncertain timing, refusal before closure, pause without refusal, and an unobserved literal-loopback attempt. Depends on the first two PRs. | L, ~1,000–1,450 lines |
-| Production watch (conditional) | Implement only C-B's selection watch after measurement and owner choice. Test that an eligible add or delete leaves the held selection valid while the backend still pauses, and that checked stop and a fresh start on the same Windows boot reuse the qualification and refuse off-uplink flows. Test recovery fencing, wider prefixes, protected paths, modifications, address and link drift, sampling races and legacy profiles. | M, ~400–650 lines |
+| Production watch (deferred) | Implement only C-B's selection watch if the owner approves it separately based on the measurements. Test that an eligible add or delete leaves the held selection valid while the backend still pauses, and that checked stop and a fresh start on the same Windows boot reuse the qualification and refuse off-uplink flows. Test recovery fencing, wider prefixes, protected paths, modifications, address and link drift, sampling races and legacy profiles. | M, ~400–650 lines |
 
 Before booking, use a pinned release with the backend, fixture and instrument
-PRs. C-A lets commissioning proceed with the strict watch while the owner
-considers C-B. Rehearse with a throwaway key, then commission the actual
-receiver and capture paths before the live qualifier. Confirm pktmon
-visibility on the uplink, the isolated drift link and the actual VPN
-adapter. Missing visibility needs a reviewed,
+PRs. Keep the strict C-A watch for commissioning. Rehearse with a
+throwaway key, then commission the actual receiver and capture paths before
+the live qualifier. Confirm pktmon visibility on the uplink, the isolated
+drift link and the actual VPN adapter. Missing visibility needs a reviewed,
 calibrated equivalent on the same path or leaves the row unmet. Keep both
 off-uplink targets real and keep the Linux observer off the VPN. Confirm
 the WAN inventory and prove any empty downstream inventory from router
@@ -600,8 +593,8 @@ route-lease clicks. Fixture dispatch, refusal tracing, composite review and
 read-only event measurement are engineering/operator work with no planned
 extra clicks. C-A preserves the existing requalification burden. Any
 later approval of C-B is a separate owner decision based on the measured
-events. Owner review time is unestimated. Keep commissioning's existing
-allowances for recovery and an extra capture window. Budget no saving from
+events. Owner review time for that decision is unestimated. Keep
+commissioning's existing allowances for recovery and an extra capture window. Budget no saving from
 avoided requalification until the exemption is shown to cover actual churn.
 
 ## PR sequence
