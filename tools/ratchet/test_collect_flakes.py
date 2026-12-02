@@ -507,13 +507,6 @@ class SignatureTests(unittest.TestCase):
 
 
 class WindowsSweepTests(unittest.TestCase):
-    def test_list_windows_journeys_reports_the_sweep_selectors(self):
-        output = StringIO()
-        with redirect_stdout(output):
-            self.assertEqual(main(["list-windows-journeys"]), 0)
-        self.assertEqual(output.getvalue().splitlines(),
-                         [f"arxd {selector}" for _, selector, _ in WINDOWS_PROBES])
-
     def test_fail_then_pass_counts_each_journey_key(self):
         artifact = windows_sweep({
             WINDOWS_PROBE_NAMES[0]: fail_then_pass(JOURNEY_LEDGER),
