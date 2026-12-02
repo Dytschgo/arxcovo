@@ -1,6 +1,7 @@
 """Check Rust files reached through include!, which cargo fmt does not follow."""
 
 from functools import cache
+import json
 import os
 from pathlib import Path
 import re
@@ -143,24 +144,46 @@ def include_invocations(source):
             yield text.count("\n", 0, name_offset) + 1, uses_manifest, suffix
 
 
+def repository_file(root, path):
+    # Walk the lexical path first so a symlink followed by '..' cannot hide.
+    for component in (*reversed(path.parents), path):
+        if component.is_relative_to(root) and is_reparse(component):
+            raise ValueError(f"path traverses a symlink or reparse point: {path}")
+    target = path.resolve(strict=True)
+    if not target.is_relative_to(root) or not target.is_file():
+        raise ValueError(f"expected a file inside the repository: {path}")
+    return target
+
+
 def resolve_target(source, root, manifest, uses_manifest, suffix):
     if isinstance(suffix, ValueError):
         raise suffix
     if uses_manifest and manifest is None:
         raise ValueError("cannot determine the compiling crate for CARGO_MANIFEST_DIR")
     path = source.parent / (str(manifest) + suffix if uses_manifest else suffix)
-    # Walk the lexical path first so a symlink followed by '..' cannot hide.
-    for component in (*reversed(path.parents), path):
-        if component.is_relative_to(root) and is_reparse(component):
-            raise ValueError(f"include target traverses a symlink or reparse point: {path}")
-    target = path.resolve(strict=True)
-    if not target.is_relative_to(root) or not target.is_file():
-        raise ValueError(f"include target must be a file inside the repository: {path}")
-    return target
+    return repository_file(root, path)
+
+
+def cargo_target_roots(root):
+    try:
+        result = subprocess.run(
+            ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"],
+            cwd=root, check=True, stdout=subprocess.PIPE, encoding="utf-8",
+        )
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"cargo metadata failed with exit code {error.returncode}") from error
+
+    roots = set()
+    for package in json.loads(result.stdout)["packages"]:
+        manifest = repository_file(root, Path(package["manifest_path"])).parent
+        for target in package["targets"]:
+            roots.add((repository_file(root, Path(target["src_path"])), manifest))
+    return roots
 
 
 def discover_targets(root):
     crates = root / "crates"
+    declared_roots = cargo_target_roots(root)
 
     @cache
     def is_package(directory):
@@ -175,13 +198,13 @@ def discover_targets(root):
                       if parent.is_relative_to(crates) and is_package(parent)), None)
         for source in source_files(crates)
     }
-    manifests = set(sources.values()) - {None}
+    manifests = (set(sources.values()) - {None}) | {manifest for _, manifest in declared_roots}
     invocations = {}
     fragments = set()
-    pending = sorted(sources)
+    pending = sorted(sources.keys() | {source for source, _ in declared_roots})
 
-    # Identify potential fragments before assigning contexts. A shared fragment's
-    # location does not make it a root of its own crate's include chain.
+    # Identify potential fragments before assigning inferred contexts. Cargo's
+    # declared roots always retain their own context, even when used as fragments.
     while pending:
         source = pending.pop()
         if source in invocations:
@@ -198,12 +221,22 @@ def discover_targets(root):
 
     targets = set()
     visited = set()
-    pending = [(source, sources[source]) for source in sorted(sources.keys() - fragments)]
+    active = set()
+    roots = declared_roots | {(source, sources[source]) for source in sources.keys() - fragments}
+    pending = [(key, False) for key in sorted(roots, key=lambda key: (key[0], str(key[1])))]
     while pending:
-        source, manifest = pending.pop()
-        if (source, manifest) in visited:
+        key, exiting = pending.pop()
+        source, manifest = key
+        if exiting:
+            active.remove(key)
             continue
-        visited.add((source, manifest))
+        if key in active:
+            raise ValueError(f"{source.relative_to(root)}: cyclic include! chain in {manifest or root}")
+        if key in visited:
+            continue
+        active.add(key)
+        visited.add(key)
+        pending.append((key, True))
         for line, uses_manifest, suffix in invocations[source]:
             try:
                 target = resolve_target(source, root, manifest, uses_manifest, suffix)
@@ -211,7 +244,7 @@ def discover_targets(root):
                 context = f" (crate {manifest.relative_to(root)})" if manifest else ""
                 raise ValueError(f"{source.relative_to(root)}:{line}: cannot resolve include!{context}: {error}") from error
             targets.add(target)
-            pending.append((target, manifest))
+            pending.append(((target, manifest), False))
 
     for source in sorted(sources.keys() - {path for path, _ in visited}):
         if invocations[source]:
