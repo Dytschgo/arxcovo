@@ -121,23 +121,43 @@ test('CI runs unconditional Rust and UI matrices in parallel behind the existing
     assert.equal(jobs[id].split('    steps:\n')[0], `    name: ${id} (${name})\n${workerMatrix}    runs-on: ${runner}\n${timeout}\n${env}`);
     assert.doesNotMatch(jobs[id], /^ {4}(?:needs|if|environment|services|concurrency):/m);
   }
-  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, ui]\n    if: \${{ always() }}\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: |\n${gate.replace(/^./gm, '          $&')}` + `      - name: Check out Windows nextest verifier
-        if: matrix.os == 'windows-latest'
+  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, ui]\n    if: \${{ always() }}\n    permissions:\n      actions: read\n      contents: read\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: |\n${gate.replace(/^./gm, '          $&')}` + `      - name: Check out Windows nextest verifier
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Select Windows nextest artifacts
+        id: windows_artifacts
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: |
+          ids=()
+          for shard in 1 2; do
+            name="windows-nextest-$shard"
+            artifact=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \\
+              -f "name=$name" -F per_page=2 --jq '
+                select(.total_count == 1 and (.artifacts | length) == 1 and .artifacts[0].expired == false)
+                | .artifacts[0] | "\\(.name):\\(.id)"')
+            id="\${artifact#"$name:"}"
+            if [[ "$artifact" != "$name:$id" || ! "$id" =~ ^[1-9][0-9]*$ ]]; then
+              echo "Expected one current workflow artifact named $name" >&2
+              exit 1
+            fi
+            ids+=("$id")
+          done
+          [[ "\${ids[0]}" != "\${ids[1]}" ]] || exit 1
+          printf 'ids=%s,%s\\n' "\${ids[@]}" >> "$GITHUB_OUTPUT"
       - name: Download Windows nextest evidence
-        if: matrix.os == 'windows-latest'
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
         with:
-          pattern: windows-nextest-[12]
+          artifact-ids: \${{ steps.windows_artifacts.outputs.ids }}
+          github-token: \${{ github.token }}
+          run-id: \${{ github.run_id }}
           path: \${{ runner.temp }}/windows-nextest-evidence
           merge-multiple: false
       - name: Verify Windows nextest execution coverage
-        if: matrix.os == 'windows-latest'
         run: |
           python3 -I -B -m unittest discover -s tools/ci -p 'test_windows_nextest_evidence.py'
-          python3 -I -B tools/ci/check-windows-nextest-evidence.py "$RUNNER_TEMP/windows-nextest-evidence"
+          python3 -I -B tools/ci/check-windows-nextest-evidence.py "$RUNNER_TEMP/windows-nextest-evidence" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT"
 `);
   assert.match(workflow, /^permissions:\n {2}contents: read\njobs:/m);
   assertHostedC14Quarantine(workflow);
@@ -637,8 +657,6 @@ New-Item -ItemType Directory -Path $evidence -Force | Out-Null
 $manifestRows.Sort([StringComparer]::Ordinal)
 $manifest = Join-Path $evidence 'inventory.tsv'
 ($manifestRows -join "\`n") + "\`n" | Set-Content -LiteralPath $manifest -Encoding utf8 -NoNewline
-(Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant() |
-    Set-Content -LiteralPath (Join-Path $evidence 'inventory.sha256') -Encoding ascii -NoNewline
 
 # Nextest uses the workspace-relative store even when CARGO_TARGET_DIR is set.
 $report = Join-Path (Get-Location).Path 'target/nextest/windows-ci/junit.xml'
@@ -668,6 +686,18 @@ try {
 if ($scratchExit -ne 0) { exit $scratchExit }
 if ($ntfsExit -eq 0) {
     Move-Item -LiteralPath $report -Destination (Join-Path $evidence 'ntfs.xml') -Force
+    # Bind the inventory and both actual execution receipts to this job.
+    $hashes = [ordered]@{}
+    foreach ($file in 'inventory.tsv', 'scratch.xml', 'ntfs.xml') {
+        $hashes[$file] = (Get-FileHash -LiteralPath (Join-Path $evidence $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    [ordered]@{
+        run_id = $env:GITHUB_RUN_ID
+        sha = $env:GITHUB_SHA
+        attempt = $env:GITHUB_RUN_ATTEMPT
+        shard = [string]$Shard
+        sha256 = $hashes
+    } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $evidence 'evidence.json') -Encoding utf8 -NoNewline
 }
 exit $ntfsExit`));
 });
@@ -787,7 +817,7 @@ test('CI replaces superseded PR runs and gives only Windows Rust a 25-minute job
 
 test('CI disables dev debuginfo for Rust without overriding runtime profile defaults', () => {
   assert.ok(jobs.rust.includes(`${rustTimeout}\n    env:\n      CARGO_PROFILE_DEV_DEBUG: '0'\n    steps:\n`));
-  assert.equal((workflow.match(/^\s*env:/gm) ?? []).length, 2);
+  assert.equal((workflow.match(/^\s*env:/gm) ?? []).length, 3);
   assert.deepEqual(workflow.match(/\bCARGO_\w+/g), ['CARGO_PROFILE_DEV_DEBUG', 'CARGO_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR', 'CARGO_TARGET_DIR']);
   assertNoCargoProfileOverride(cargoPolicyFiles, path => readFileSync(new URL(path, import.meta.url), 'utf8'));
 });

@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 import runpy
 import tempfile
@@ -7,6 +8,8 @@ import xml.etree.ElementTree as ET
 
 
 verify = runpy.run_path(str(Path(__file__).with_name("check-windows-nextest-evidence.py")))["verify"]
+RUN_ID = "46863904730"
+SHA = "a" * 40
 INVENTORY = [
     ("arxd", "portable_1", "1", "scratch"),
     ("arxd", "portable_2", "2", "scratch"),
@@ -15,18 +18,29 @@ INVENTORY = [
 ]
 
 
+def seal(directory, **changes):
+    path = directory / "evidence.json"
+    binding = json.loads(path.read_bytes()) if path.exists() else {}
+    binding.update(changes)
+    binding["sha256"] = {
+        name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
+        for name in ("inventory.tsv", "scratch.xml", "ntfs.xml")
+    }
+    path.write_text(json.dumps(binding), encoding="utf-8")
+
+
 def artifact(root, shard, inventory):
     directory = root / f"windows-nextest-{shard}"
     directory.mkdir(exist_ok=True)
     manifest = "".join("\t".join(row) + "\n" for row in sorted(inventory)).encode()
     (directory / "inventory.tsv").write_bytes(manifest)
-    (directory / "inventory.sha256").write_text(hashlib.sha256(manifest).hexdigest(), encoding="ascii")
     for volume in ("scratch", "ntfs"):
         name, = [name for _, name, worker, kind in inventory if (worker, kind) == (shard, volume)]
         report = ET.Element("testsuites", tests="1", skipped="0", failures="0", errors="0")
         suite = ET.SubElement(report, "testsuite", name="arxd", tests="1")
         ET.SubElement(suite, "testcase", classname="arxd", name=name)
         ET.ElementTree(report).write(directory / f"{volume}.xml", encoding="utf-8", xml_declaration=True)
+    seal(directory, run_id=RUN_ID, sha=SHA, attempt="1", shard=shard)
     return directory
 
 
@@ -36,29 +50,70 @@ class WindowsNextestEvidenceTests(unittest.TestCase):
         self.first = artifact(self.root, "1", INVENTORY)
         self.second = artifact(self.root, "2", INVENTORY)
 
+    def verify(self, attempt="1"):
+        return verify(self.root, RUN_ID, SHA, attempt)
+
     def test_both_workers_prove_exact_execution(self):
-        self.assertEqual(verify(self.root), 4)
+        self.assertEqual(self.verify(), 4)
+
+    def test_mixed_attempts_from_the_same_run_and_sha_pass(self):
+        seal(self.second, attempt="2")
+        self.assertEqual(self.verify(attempt="2"), 4)
+        with self.assertRaisesRegex(ValueError, "Invalid Windows nextest evidence attempt"):
+            self.verify(attempt="1")
+
+    def test_foreign_run_id_fails_closed(self):
+        seal(self.second, run_id="99")
+        with self.assertRaisesRegex(ValueError, "different run or SHA"):
+            self.verify()
+
+    def test_foreign_sha_fails_closed(self):
+        seal(self.second, sha="b" * 40)
+        with self.assertRaisesRegex(ValueError, "different run or SHA"):
+            self.verify()
+
+    def test_duplicated_shard_fails_closed(self):
+        seal(self.second, shard="1")
+        with self.assertRaisesRegex(ValueError, "Wrong or duplicate"):
+            self.verify()
+
+    def test_missing_shard_fails_closed(self):
+        with tempfile.TemporaryDirectory() as dest:
+            self.second.rename(Path(dest) / "moved-shard")
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                self.verify()
+
+    def test_extra_artifact_fails_closed(self):
+        (self.root / "windows-nextest-1-copy").mkdir()
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            self.verify()
 
     def test_equal_slice_counts_cannot_hide_cross_worker_inventory_divergence(self):
         changed = INVENTORY[:-1] + [("arxd", "config::ntfs_3", "2", "ntfs")]
         artifact(self.root, "2", changed)
         with self.assertRaisesRegex(ValueError, "inventories differ between workers"):
-            verify(self.root)
+            self.verify()
 
     def test_missing_manifest_fails_closed(self):
         (self.second / "inventory.tsv").unlink()
         with self.assertRaises(FileNotFoundError):
-            verify(self.root)
+            self.verify()
 
     def test_digest_mismatch_fails_closed(self):
         (self.second / "inventory.tsv").write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
-            verify(self.root)
+            self.verify()
 
     def test_matching_manifests_cannot_cover_up_a_missing_execution_report(self):
         (self.second / "ntfs.xml").unlink()
         with self.assertRaises(FileNotFoundError):
-            verify(self.root)
+            self.verify()
+
+    def test_an_unsealed_receipt_from_another_run_fails(self):
+        path = self.second / "ntfs.xml"
+        path.write_bytes(path.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "digest mismatch: ntfs.xml"):
+            self.verify()
 
     def test_executing_the_full_union_under_wrong_partitions_fails(self):
         first = self.first / "ntfs.xml"
@@ -66,13 +121,16 @@ class WindowsNextestEvidenceTests(unittest.TestCase):
         left, right = first.read_bytes(), second.read_bytes()
         first.write_bytes(right)
         second.write_bytes(left)
+        seal(self.first)
+        seal(self.second)
         with self.assertRaisesRegex(ValueError, "execution differs from shard 1/2 ntfs"):
-            verify(self.root)
+            self.verify()
 
     def test_a_report_with_a_skipped_case_cannot_supply_execution_evidence(self):
         path = self.second / "ntfs.xml"
         report = ET.parse(path)
         ET.SubElement(report.find(".//testcase"), "skipped")
         report.write(path)
+        seal(self.second)
         with self.assertRaisesRegex(ValueError, "unsuccessful"):
-            verify(self.root)
+            self.verify()

@@ -77,8 +77,6 @@ New-Item -ItemType Directory -Path $evidence -Force | Out-Null
 $manifestRows.Sort([StringComparer]::Ordinal)
 $manifest = Join-Path $evidence 'inventory.tsv'
 ($manifestRows -join "`n") + "`n" | Set-Content -LiteralPath $manifest -Encoding utf8 -NoNewline
-(Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant() |
-    Set-Content -LiteralPath (Join-Path $evidence 'inventory.sha256') -Encoding ascii -NoNewline
 
 # Nextest uses the workspace-relative store even when CARGO_TARGET_DIR is set.
 $report = Join-Path (Get-Location).Path 'target/nextest/windows-ci/junit.xml'
@@ -108,5 +106,17 @@ try {
 if ($scratchExit -ne 0) { exit $scratchExit }
 if ($ntfsExit -eq 0) {
     Move-Item -LiteralPath $report -Destination (Join-Path $evidence 'ntfs.xml') -Force
+    # Bind the inventory and both actual execution receipts to this job.
+    $hashes = [ordered]@{}
+    foreach ($file in 'inventory.tsv', 'scratch.xml', 'ntfs.xml') {
+        $hashes[$file] = (Get-FileHash -LiteralPath (Join-Path $evidence $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    [ordered]@{
+        run_id = $env:GITHUB_RUN_ID
+        sha = $env:GITHUB_SHA
+        attempt = $env:GITHUB_RUN_ATTEMPT
+        shard = [string]$Shard
+        sha256 = $hashes
+    } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $evidence 'evidence.json') -Encoding utf8 -NoNewline
 }
 exit $ntfsExit

@@ -3,6 +3,9 @@ $runner = Join-Path $PSScriptRoot 'run-windows-nextest.ps1'
 $savedRunnerTemp = $env:RUNNER_TEMP
 $savedTmp = $env:TMP
 $savedTemp = $env:TEMP
+$savedRunId = $env:GITHUB_RUN_ID
+$savedSha = $env:GITHUB_SHA
+$savedAttempt = $env:GITHUB_RUN_ATTEMPT
 $root = Join-Path $env:TMP "arx-test-ntfs-$([guid]::NewGuid())"
 $proofRoot = Join-Path $root 'arx-bound-sqlite'
 $scratchTemp = Join-Path $root 'scratch-tmp'
@@ -90,6 +93,15 @@ function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]
                 throw "Missing or incorrect execution receipt for $volume"
             }
         }
+        $binding = Get-Content -LiteralPath (Join-Path $evidence 'evidence.json') -Raw | ConvertFrom-Json -AsHashtable
+        if ($binding.run_id -ne $env:GITHUB_RUN_ID -or $binding.sha -ne $env:GITHUB_SHA -or
+            $binding.attempt -ne $env:GITHUB_RUN_ATTEMPT -or $binding.shard -cne [string]$shard) {
+            throw 'Missing or incorrect workflow binding'
+        }
+        foreach ($file in 'inventory.tsv', 'scratch.xml', 'ntfs.xml') {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $evidence $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($binding.sha256[$file] -cne $hash) { throw "Missing or incorrect digest for $file" }
+        }
     }
     [IO.File]::Delete($report)
 }
@@ -98,6 +110,9 @@ try {
     $env:RUNNER_TEMP = $root
     $env:TMP = $scratchTemp
     $env:TEMP = $scratchAlt
+    $env:GITHUB_RUN_ID = '42'
+    $env:GITHUB_SHA = 'a' * 40
+    $env:GITHUB_RUN_ATTEMPT = '2'
     New-Item -ItemType Directory -Path $proofRoot,$scratchTemp,$scratchAlt,$imageTemp -Force | Out-Null
     New-Item -ItemType Directory -Path (Split-Path -Parent $report) -Force | Out-Null
     Push-Location $root
@@ -116,8 +131,11 @@ try {
     Pop-Location
     $env:TMP = $savedTmp
     $env:TEMP = $savedTemp
+    $env:GITHUB_RUN_ID = $savedRunId
+    $env:GITHUB_SHA = $savedSha
+    $env:GITHUB_RUN_ATTEMPT = $savedAttempt
     $env:RUNNER_TEMP = $savedRunnerTemp
-    foreach ($file in 'inventory.tsv', 'inventory.sha256', 'scratch.xml', 'ntfs.xml') {
+    foreach ($file in 'inventory.tsv', 'evidence.json', 'scratch.xml', 'ntfs.xml') {
         [IO.File]::Delete((Join-Path $evidence $file))
     }
     [IO.File]::Delete($report)

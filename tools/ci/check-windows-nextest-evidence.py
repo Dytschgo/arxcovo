@@ -1,6 +1,8 @@
 """Verify the Windows nextest manifests and completed test receipts."""
 import hashlib
+import json
 from pathlib import Path
+import re
 import stat
 import sys
 import xml.etree.ElementTree as ET
@@ -8,6 +10,8 @@ import xml.etree.ElementTree as ET
 
 MAX_BYTES = 4 * 1024 * 1024
 VOLUMES = ("scratch", "ntfs")
+EVIDENCE_FILES = {"inventory.tsv", "scratch.xml", "ntfs.xml"}
+POSITIVE_INTEGER = re.compile(r"[1-9][0-9]{0,19}")
 
 
 def read_evidence(path):
@@ -21,13 +25,30 @@ def read_evidence(path):
     return data
 
 
-def read_manifest(directory):
-    if not stat.S_ISDIR(directory.lstat().st_mode):
+def read_bundle(directory, run_id, sha, attempt, shard):
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
         raise ValueError("Invalid Windows nextest evidence directory")
-    manifest = read_evidence(directory / "inventory.tsv")
-    if read_evidence(directory / "inventory.sha256") != hashlib.sha256(manifest).hexdigest().encode("ascii"):
-        raise ValueError("Windows nextest inventory digest mismatch")
-    return manifest
+    binding = json.loads(read_evidence(directory / "evidence.json"))
+    if not isinstance(binding, dict) or binding.keys() != {"run_id", "sha", "attempt", "shard", "sha256"}:
+        raise ValueError("Invalid Windows nextest evidence binding")
+    if binding["run_id"] != run_id or binding["sha"] != sha:
+        raise ValueError("Windows nextest evidence belongs to a different run or SHA")
+    if binding["shard"] != shard:
+        raise ValueError("Wrong or duplicate Windows nextest evidence shard")
+    produced = binding["attempt"]
+    if not isinstance(produced, str) or not POSITIVE_INTEGER.fullmatch(produced) or int(produced) > int(attempt):
+        raise ValueError("Invalid Windows nextest evidence attempt")
+    hashes = binding["sha256"]
+    if not isinstance(hashes, dict) or hashes.keys() != EVIDENCE_FILES:
+        raise ValueError("Invalid Windows nextest evidence digests")
+    files = {}
+    for name in sorted(EVIDENCE_FILES):
+        data = read_evidence(directory / name)
+        if hashlib.sha256(data).hexdigest() != hashes[name]:
+            raise ValueError(f"Windows nextest evidence digest mismatch: {name}")
+        files[name] = data
+    return files
 
 
 def read_assignments(manifest):
@@ -45,8 +66,7 @@ def read_assignments(manifest):
     return assignments
 
 
-def read_executed(path):
-    data = read_evidence(path)
+def read_executed(data):
     if b"\x00" in data or b"<!" in data:
         raise ValueError("Unsupported declaration in Windows nextest report")
     report = ET.fromstring(data)
@@ -70,17 +90,23 @@ def read_executed(path):
     return tests
 
 
-def verify(root):
-    directories = {shard: root / f"windows-nextest-{shard}" for shard in ("1", "2")}
-    first, second = (read_manifest(directory) for directory in directories.values())
+def verify(root, run_id, sha, attempt):
+    if (not POSITIVE_INTEGER.fullmatch(run_id) or not re.fullmatch(r"[a-f0-9]{40}", sha)
+            or not POSITIVE_INTEGER.fullmatch(attempt)):
+        raise ValueError("Invalid current run identity")
+    names = {shard: f"windows-nextest-{shard}" for shard in ("1", "2")}
+    if {entry.name for entry in root.iterdir()} != set(names.values()):
+        raise ValueError("Expected exactly one Windows nextest evidence artifact per shard")
+    bundles = {shard: read_bundle(root / name, run_id, sha, attempt, shard) for shard, name in names.items()}
+    first, second = (bundle["inventory.tsv"] for bundle in bundles.values())
     if first != second:
         raise ValueError("Windows nextest inventories differ between workers")
     assignments = read_assignments(first)
     executed = set()
-    for shard, directory in directories.items():
+    for shard, bundle in bundles.items():
         for volume in VOLUMES:
             expected = {test for test, assigned in assignments.items() if assigned == (shard, volume)}
-            actual = read_executed(directory / f"{volume}.xml")
+            actual = read_executed(bundle[f"{volume}.xml"])
             if expected != actual or executed & actual:
                 raise ValueError(f"Windows nextest execution differs from shard {shard}/2 {volume} inventory")
             executed.update(actual)
@@ -91,6 +117,8 @@ def verify(root):
 
 if __name__ == "__main__":
     try:
-        print(f"Verified both Windows nextest inventories and execution of {verify(Path(sys.argv[1]))} tests")
-    except (IndexError, OSError, ValueError, ET.ParseError) as error:
+        root, run_id, sha, attempt = sys.argv[1:]
+        count = verify(Path(root), run_id, sha, attempt)
+        print(f"Verified both Windows nextest inventories and execution of {count} tests")
+    except (OSError, ValueError, ET.ParseError) as error:
         sys.exit(f"Windows nextest coverage verification failed: {error}")

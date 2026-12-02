@@ -66,7 +66,7 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
         job.run_id !== run.id || job.run_attempt !== attempt || job.head_sha !== run.head_sha ||
         !Array.isArray(job.labels) || job.labels.length !== 1 || job.labels[0] !== expected.label ||
         job.status !== 'completed' || typeof job.conclusion !== 'string' || !job.conclusion || job.conclusion === 'skipped') return unavailable('jobs-invalid');
-    if (payload.total_count === 10 && job.name === 'verify (windows-latest)' && job.conclusion === 'success') {
+    if (payload.total_count === 10 && expected.gate && job.conclusion === 'success') {
       if (!Array.isArray(job.steps)) return unavailable('jobs-invalid');
       const checks = job.steps.filter(step => step?.name === WINDOWS_COVERAGE_STEP);
       if (checks?.length !== 1 || checks[0].status !== 'completed' || checks[0].conclusion !== 'success') return unavailable('jobs-invalid');

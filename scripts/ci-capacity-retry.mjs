@@ -13,7 +13,8 @@ const acquisitionError = 'The job was not acquired by Runner of type hosted even
 const gateTitle = 'verify-needs';
 const gateSteps = ['Set up job', 'Require every Rust and UI worker to succeed', 'Complete job'];
 const windowsEvidenceSteps = [
-  'Check out Windows nextest verifier', 'Download Windows nextest evidence', 'Verify Windows nextest execution coverage',
+  'Check out Windows nextest verifier', 'Select Windows nextest artifacts',
+  'Download Windows nextest evidence', 'Verify Windows nextest execution coverage',
 ];
 
 function failureAnnotations(annotations) {
@@ -42,7 +43,7 @@ function capacityCandidate(job) {
 }
 
 function gateCandidate(job, sharded) {
-  const steps = sharded && job.name === 'verify (windows-latest)'
+  const steps = sharded
     ? [...gateSteps.slice(0, 2), ...windowsEvidenceSteps, gateSteps.at(-1)]
     : gateSteps;
   return job.name.startsWith('verify (') && job.conclusion === 'failure' &&
