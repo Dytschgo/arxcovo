@@ -337,6 +337,14 @@ jobs:
         if: matrix.shard == 2
         shell: pwsh
         run: python -I -B -m unittest discover -s tools/ci -p 'test_windows_diag_sample.py' && python -I -B tools/ci/windows_diag_sample.py
+      - name: Upload Windows nextest evidence
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-nextest-${{ matrix.shard }}
+          path: ${{ runner.temp }}/arx-bound-sqlite/windows-nextest-evidence/
+          if-no-files-found: error
+          overwrite: true
   ui:
     name: ui (${{ matrix.os }})
     strategy:
@@ -426,3 +434,20 @@ jobs:
             Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui"
             exit 1
           }
+      - name: Check out Windows nextest verifier
+        if: matrix.os == 'windows-latest'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Download Windows nextest evidence
+        if: matrix.os == 'windows-latest'
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          pattern: windows-nextest-[12]
+          path: ${{ runner.temp }}/windows-nextest-evidence
+          merge-multiple: false
+      - name: Verify Windows nextest execution coverage
+        if: matrix.os == 'windows-latest'
+        run: |
+          python3 -I -B -m unittest discover -s tools/ci -p 'test_windows_nextest_evidence.py'
+          python3 -I -B tools/ci/check-windows-nextest-evidence.py "$RUNNER_TEMP/windows-nextest-evidence"

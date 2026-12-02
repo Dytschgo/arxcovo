@@ -4,10 +4,17 @@ import { pathToFileURL, URLSearchParams } from 'node:url';
 const workflowPath = '.github/workflows/ci.yml';
 const matrix = ['ubuntu-latest', 'windows-latest', 'macos-latest'];
 const jobNames = new Set(matrix.flatMap(os => ['rust', 'ui', 'verify'].map(job => `${job} (${os})`)));
+const shardedJobNames = new Set([
+  ...[...jobNames].filter(name => name !== 'rust (windows-latest)'),
+  'rust (windows-latest, shard 1/2)', 'rust (windows-latest, shard 2/2)',
+]);
 const macWorkers = new Set(['rust (macos-latest)', 'ui (macos-latest)']);
 const acquisitionError = 'The job was not acquired by Runner of type hosted even after multiple attempts';
 const gateTitle = 'verify-needs';
 const gateSteps = ['Set up job', 'Require every Rust and UI worker to succeed', 'Complete job'];
+const windowsEvidenceSteps = [
+  'Check out Windows nextest verifier', 'Download Windows nextest evidence', 'Verify Windows nextest execution coverage',
+];
 
 function failureAnnotations(annotations) {
   if (!Array.isArray(annotations) || annotations.length >= 100) return [];
@@ -34,23 +41,29 @@ function capacityCandidate(job) {
     job.runner_id === 0 && job.runner_name === '' && job.steps?.length === 0;
 }
 
-function gateCandidate(job) {
+function gateCandidate(job, sharded) {
+  const steps = sharded && job.name === 'verify (windows-latest)'
+    ? [...gateSteps.slice(0, 2), ...windowsEvidenceSteps, gateSteps.at(-1)]
+    : gateSteps;
   return job.name.startsWith('verify (') && job.conclusion === 'failure' &&
-    job.labels?.length === 1 && job.labels[0] === 'ubuntu-latest' && job.steps?.length === gateSteps.length &&
-    job.steps.every((step, index) => step.name === gateSteps[index] && step.number === index + 1 &&
-      step.status === 'completed' && step.conclusion === (index === 1 ? 'failure' : 'success'));
+    job.labels?.length === 1 && job.labels[0] === 'ubuntu-latest' && job.steps?.length === steps.length &&
+    job.steps.every((step, index) => step.name === steps[index] && step.number === index + 1 &&
+      step.status === 'completed' && step.conclusion ===
+        (index === 1 ? 'failure' : index === 0 || index === steps.length - 1 ? 'success' : 'skipped'));
 }
 
 function classifyCapacityJobs(result) {
   const { jobs, total_count: total } = result;
-  if (total !== jobNames.size || !Array.isArray(jobs) || jobs.length !== total) return;
+  const sharded = total === shardedJobNames.size;
+  const expected = sharded ? shardedJobNames : jobNames;
+  if (total !== expected.size || !Array.isArray(jobs) || jobs.length !== total) return;
 
   const seenNames = new Set();
   const seenIds = new Set();
   const capacity = new Map();
   const gates = [];
   for (const job of jobs) {
-    if (!jobNames.has(job.name) || seenNames.has(job.name) || seenIds.has(job.id) ||
+    if (!expected.has(job.name) || seenNames.has(job.name) || seenIds.has(job.id) ||
         !Number.isSafeInteger(job.id) || job.id < 1 || job.status !== 'completed' ||
         !Array.isArray(job.steps)) return;
     seenNames.add(job.name);
@@ -58,7 +71,7 @@ function classifyCapacityJobs(result) {
     if (job.conclusion === 'success' &&
         job.steps.every(step => ['success', 'skipped'].includes(step.conclusion))) continue;
     if (capacityCandidate(job)) capacity.set(job.name, job.id);
-    else if (gateCandidate(job)) gates.push(job.id);
+    else if (gateCandidate(job, sharded)) gates.push(job.id);
     else return;
   }
 

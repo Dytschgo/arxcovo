@@ -139,6 +139,23 @@ test('a single macOS capacity cancellation is sufficient', () => {
   assert.deepEqual(s.retries, [8]);
 });
 
+test('the sharded workflow can retry capacity failures only when Windows coverage was skipped by the dependency gate', () => {
+  for (const conclusion of ['skipped', 'failure']) {
+    const s = setup();
+    const first = s.jobs.find(job => job.name === 'rust (windows-latest)');
+    first.name = 'rust (windows-latest, shard 1/2)';
+    s.jobs.push({ ...first, name: 'rust (windows-latest, shard 2/2)', id: 10 });
+    const gate = s.jobs.find(job => job.name === 'verify (windows-latest)');
+    gate.steps = globalThis.structuredClone(gate.steps);
+    const steps = ['Check out Windows nextest verifier', 'Download Windows nextest evidence', 'Verify Windows nextest execution coverage'];
+    gate.steps.at(-1).number += steps.length;
+    gate.steps.splice(2, 0, ...steps.map((name, index) => ({
+      name, number: index + 3, status: 'completed', conclusion,
+    })));
+    assert.equal(s.retry(), conclusion === 'skipped');
+  }
+});
+
 test('the exact capacity annotation on an unassigned Windows worker still vetoes retry', () => {
   const s = setup();
   const worker = s.jobs.find(job => job.name === 'rust (windows-latest)');

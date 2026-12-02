@@ -19,7 +19,10 @@ function Get-MatchingTests {
         if ($suite.Value.status -ne 'listed') { continue }
         foreach ($test in $suite.Value.testcases.GetEnumerator()) {
             if ($test.Value['filter-match'].status -eq 'matches') {
-                [void]$tests.Add("$($suite.Key) $($test.Key)")
+                if ($suite.Key -match '[\x00-\x1f]' -or $test.Key -match '[\x00-\x1f]') {
+                    throw 'Invalid Windows nextest test identity'
+                }
+                [void]$tests.Add("$($suite.Key)`t$($test.Key)")
             }
         }
     }
@@ -33,7 +36,7 @@ $ntfsFilter = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows-ntfs-t
 $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
 $binaries = Join-Path $proofRoot 'nextest-binaries.json'
 $metadata = Join-Path $proofRoot 'metadata.json'
-$reuseArgs = @('--binaries-metadata', $binaries, '--cargo-metadata', $metadata)
+$reuseArgs = @('--binaries-metadata', $binaries, '--cargo-metadata', $metadata, '-P', 'windows-ci')
 
 # List all four slices from this job's SQLite-verified build. Run with the
 # exact selectors that were checked, so the guard also covers the active shard.
@@ -41,6 +44,7 @@ $all = Get-MatchingTests
 $union = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $selectors = @{}
 $counts = @{}
+$manifestRows = [Collections.Generic.List[string]]::new()
 foreach ($index in 1, 2) {
     $partition = @('--partition', "hash:$index/2")
     $selectors[$index] = @{
@@ -55,6 +59,9 @@ foreach ($index in 1, 2) {
         }
         $union.UnionWith($tests)
         $counts[$index][$volume] = $tests.Count
+        foreach ($identity in $tests) {
+            $manifestRows.Add("$identity`t$index`t$volume")
+        }
     }
 }
 if (-not $all.SetEquals($union)) {
@@ -65,11 +72,27 @@ $scratchCount = $counts[$Shard].scratch
 $ntfsCount = $counts[$Shard].ntfs
 Write-Host "Windows nextest coverage: $scratchCount scratch + $ntfsCount NTFS = $($scratchCount + $ntfsCount) runnable tests, no overlaps"
 
+$evidence = Join-Path $proofRoot 'windows-nextest-evidence'
+New-Item -ItemType Directory -Path $evidence -Force | Out-Null
+$manifestRows.Sort([StringComparer]::Ordinal)
+$manifest = Join-Path $evidence 'inventory.tsv'
+($manifestRows -join "`n") + "`n" | Set-Content -LiteralPath $manifest -Encoding utf8 -NoNewline
+(Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant() |
+    Set-Content -LiteralPath (Join-Path $evidence 'inventory.sha256') -Encoding ascii -NoNewline
+
+# Nextest uses the workspace-relative store even when CARGO_TARGET_DIR is set.
+$report = Join-Path (Get-Location).Path 'target/nextest/windows-ci/junit.xml'
+if (Test-Path -LiteralPath $report) { throw 'Unexpected existing Windows nextest report' }
 $ntfsTemp = & $GetNtfsTestTemp
 $scratchArgs = $selectors[$Shard].scratch
 $ntfsArgs = $selectors[$Shard].ntfs
 cargo nextest run @reuseArgs @scratchArgs --no-tests fail
 $scratchExit = $LASTEXITCODE
+if ($scratchExit -eq 0) {
+    Move-Item -LiteralPath $report -Destination (Join-Path $evidence 'scratch.xml') -Force
+} elseif (Test-Path -LiteralPath $report) {
+    Remove-Item -LiteralPath $report
+}
 
 $savedTmp = $env:TMP
 $savedTemp = $env:TEMP
@@ -83,4 +106,7 @@ try {
     $env:TEMP = $savedTemp
 }
 if ($scratchExit -ne 0) { exit $scratchExit }
+if ($ntfsExit -eq 0) {
+    Move-Item -LiteralPath $report -Destination (Join-Path $evidence 'ntfs.xml') -Force
+}
 exit $ntfsExit

@@ -121,7 +121,24 @@ test('CI runs unconditional Rust and UI matrices in parallel behind the existing
     assert.equal(jobs[id].split('    steps:\n')[0], `    name: ${id} (${name})\n${workerMatrix}    runs-on: ${runner}\n${timeout}\n${env}`);
     assert.doesNotMatch(jobs[id], /^ {4}(?:needs|if|environment|services|concurrency):/m);
   }
-  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, ui]\n    if: \${{ always() }}\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: |\n${gate.replace(/^./gm, '          $&')}`);
+  assert.equal(jobs.verify, `    name: verify (\${{ matrix.os }})\n    needs: [rust, ui]\n    if: \${{ always() }}\n${matrix}    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    steps:\n      - name: Require every Rust and UI worker to succeed\n        shell: pwsh\n        run: |\n${gate.replace(/^./gm, '          $&')}` + `      - name: Check out Windows nextest verifier
+        if: matrix.os == 'windows-latest'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Download Windows nextest evidence
+        if: matrix.os == 'windows-latest'
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          pattern: windows-nextest-[12]
+          path: \${{ runner.temp }}/windows-nextest-evidence
+          merge-multiple: false
+      - name: Verify Windows nextest execution coverage
+        if: matrix.os == 'windows-latest'
+        run: |
+          python3 -I -B -m unittest discover -s tools/ci -p 'test_windows_nextest_evidence.py'
+          python3 -I -B tools/ci/check-windows-nextest-evidence.py "$RUNNER_TEMP/windows-nextest-evidence"
+`);
   assert.match(workflow, /^permissions:\n {2}contents: read\njobs:/m);
   assertHostedC14Quarantine(workflow);
 });
@@ -553,19 +570,33 @@ test('Rust retains every native, Python and package validation with exact comman
         if: matrix.shard == 2
         shell: pwsh
         run: python -I -B -m unittest discover -s tools/ci -p 'test_windows_diag_sample.py' && python -I -B tools/ci/windows_diag_sample.py`,
+    `name: Upload Windows nextest evidence
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-nextest-\${{ matrix.shard }}
+          path: \${{ runner.temp }}/arx-bound-sqlite/windows-nextest-evidence/
+          if-no-files-found: error
+          overwrite: true`,
   ]);
   assert.equal((workflow.match(/ARX_DIAG_T0/g) ?? []).length, 1);
   assert.equal((workflow.match(/windows_diag_sample/g) ?? []).length, 2);
 });
 
 test('Each Windows shard proves all four slices and runs its two slices from the verified build', () => {
+  const config = readFileSync(new URL('../.config/nextest.toml', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  assert.equal(config.split('[profile.windows-ci.junit]\n')[1], `path = "junit.xml"
+store-success-output = false
+store-failure-output = false
+report-skipped = "none"
+`);
   const runner = readFileSync(new URL('../tools/ci/run-windows-nextest.ps1', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   assert.match(runner, /\$GetNtfsTestTemp = \{ & \(Join-Path \$PSScriptRoot 'windows-ntfs-test-temp\.ps1'\) \}/);
   assert.match(runner, /\[Parameter\(Mandatory\)\] \[ValidateSet\(1, 2\)\] \[int\]\$Shard/);
   assert.ok(runner.trimEnd().endsWith(`$proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
 $binaries = Join-Path $proofRoot 'nextest-binaries.json'
 $metadata = Join-Path $proofRoot 'metadata.json'
-$reuseArgs = @('--binaries-metadata', $binaries, '--cargo-metadata', $metadata)
+$reuseArgs = @('--binaries-metadata', $binaries, '--cargo-metadata', $metadata, '-P', 'windows-ci')
 
 # List all four slices from this job's SQLite-verified build. Run with the
 # exact selectors that were checked, so the guard also covers the active shard.
@@ -573,6 +604,7 @@ $all = Get-MatchingTests
 $union = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $selectors = @{}
 $counts = @{}
+$manifestRows = [Collections.Generic.List[string]]::new()
 foreach ($index in 1, 2) {
     $partition = @('--partition', "hash:$index/2")
     $selectors[$index] = @{
@@ -587,6 +619,9 @@ foreach ($index in 1, 2) {
         }
         $union.UnionWith($tests)
         $counts[$index][$volume] = $tests.Count
+        foreach ($identity in $tests) {
+            $manifestRows.Add("$identity\`t$index\`t$volume")
+        }
     }
 }
 if (-not $all.SetEquals($union)) {
@@ -597,11 +632,27 @@ $scratchCount = $counts[$Shard].scratch
 $ntfsCount = $counts[$Shard].ntfs
 Write-Host "Windows nextest coverage: $scratchCount scratch + $ntfsCount NTFS = $($scratchCount + $ntfsCount) runnable tests, no overlaps"
 
+$evidence = Join-Path $proofRoot 'windows-nextest-evidence'
+New-Item -ItemType Directory -Path $evidence -Force | Out-Null
+$manifestRows.Sort([StringComparer]::Ordinal)
+$manifest = Join-Path $evidence 'inventory.tsv'
+($manifestRows -join "\`n") + "\`n" | Set-Content -LiteralPath $manifest -Encoding utf8 -NoNewline
+(Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant() |
+    Set-Content -LiteralPath (Join-Path $evidence 'inventory.sha256') -Encoding ascii -NoNewline
+
+# Nextest uses the workspace-relative store even when CARGO_TARGET_DIR is set.
+$report = Join-Path (Get-Location).Path 'target/nextest/windows-ci/junit.xml'
+if (Test-Path -LiteralPath $report) { throw 'Unexpected existing Windows nextest report' }
 $ntfsTemp = & $GetNtfsTestTemp
 $scratchArgs = $selectors[$Shard].scratch
 $ntfsArgs = $selectors[$Shard].ntfs
 cargo nextest run @reuseArgs @scratchArgs --no-tests fail
 $scratchExit = $LASTEXITCODE
+if ($scratchExit -eq 0) {
+    Move-Item -LiteralPath $report -Destination (Join-Path $evidence 'scratch.xml') -Force
+} elseif (Test-Path -LiteralPath $report) {
+    Remove-Item -LiteralPath $report
+}
 
 $savedTmp = $env:TMP
 $savedTemp = $env:TEMP
@@ -615,6 +666,9 @@ try {
     $env:TEMP = $savedTemp
 }
 if ($scratchExit -ne 0) { exit $scratchExit }
+if ($ntfsExit -eq 0) {
+    Move-Item -LiteralPath $report -Destination (Join-Path $evidence 'ntfs.xml') -Force
+}
 exit $ntfsExit`));
 });
 

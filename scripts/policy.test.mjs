@@ -67,8 +67,17 @@ test('the ten-job budget includes both Windows Rust shards and requires all thre
   const second = { ...first, id: 10, name: 'rust (windows-latest, shard 2/2)', completed_at: iso(850) };
   data.jobs.jobs.push(second);
   data.jobs.total_count = 10;
+  const windowsGate = data.jobs.jobs.find(job => job.name === 'verify (windows-latest)');
+  assertSplitInvalid(data, 'missing Windows execution coverage check');
+  const coverage = { name: 'Verify Windows nextest execution coverage', status: 'completed', conclusion: 'success' };
+  windowsGate.steps = [coverage];
   const result = measure(data);
   assert.deepEqual([result.credit, result.chargedSeconds, result.longestJobSeconds], ['applied', 790, 650]);
+  windowsGate.steps = [{ ...coverage, conclusion: 'skipped' }];
+  assertSplitInvalid(data, 'skipped Windows execution coverage check');
+  windowsGate.steps = [coverage, coverage];
+  assertSplitInvalid(data, 'duplicate Windows execution coverage check');
+  windowsGate.steps = [coverage];
   for (const gate of data.jobs.jobs.filter(job => job.name.startsWith('verify ('))) {
     gate.created_at = iso(849);
     assertSplitInvalid(data, `early ${gate.name}`);

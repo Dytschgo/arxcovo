@@ -8,6 +8,8 @@ $proofRoot = Join-Path $root 'arx-bound-sqlite'
 $scratchTemp = Join-Path $root 'scratch-tmp'
 $scratchAlt = Join-Path $root 'scratch-temp'
 $imageTemp = Join-Path $root 'image-tmp'
+$report = Join-Path $root 'target/nextest/windows-ci/junit.xml'
+$evidence = Join-Path $proofRoot 'windows-nextest-evidence'
 $runs = [Collections.Generic.List[string]]::new()
 $lists = [Collections.Generic.List[string]]::new()
 
@@ -20,8 +22,9 @@ function cargo {
     $partitionIndex = $args.IndexOf('--partition')
     $slice = if ($partitionIndex -ge 0) { $args[$partitionIndex + 1] } else { 'none' }
     if ($args[2] -ne '--binaries-metadata' -or $args[3] -ne (Join-Path $proofRoot 'nextest-binaries.json') -or
-        $args[4] -ne '--cargo-metadata' -or $args[5] -ne (Join-Path $proofRoot 'metadata.json')) {
-        throw 'Expected reuse of the same verified build'
+        $args[4] -ne '--cargo-metadata' -or $args[5] -ne (Join-Path $proofRoot 'metadata.json') -or
+        ($args[6..7] -join ' ') -ne '-P windows-ci') {
+        throw 'Expected reuse of the same verified build and profile'
     }
     $exitCode = 0
     if ($args[1] -eq 'run') {
@@ -30,6 +33,9 @@ function cargo {
             throw 'Expected default concurrency and fail-closed empty runs'
         }
         $exitCode = if ($partition -eq 'scratch') { $scratchCode } else { $ntfsCode }
+        if ($exitCode -eq 0) {
+            "$slice|$partition" | Set-Content -LiteralPath $report
+        }
     } else {
         $lists.Add("$slice|$partition")
         $names = switch ("$slice|$partition") {
@@ -78,6 +84,14 @@ function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]
         $env:TMP -ne $scratchTemp -or $env:TEMP -ne $scratchAlt) {
         throw "Incorrect partition runs, temp paths or exit (runs=$runs, exit=$code)"
     }
+    if ($expectedExit -eq 0) {
+        foreach ($volume in 'scratch', 'ntfs') {
+            if ((Get-Content -LiteralPath (Join-Path $evidence "$volume.xml")) -ne "hash:$shard/2|$volume") {
+                throw "Missing or incorrect execution receipt for $volume"
+            }
+        }
+    }
+    [IO.File]::Delete($report)
 }
 
 try {
@@ -85,6 +99,8 @@ try {
     $env:TMP = $scratchTemp
     $env:TEMP = $scratchAlt
     New-Item -ItemType Directory -Path $proofRoot,$scratchTemp,$scratchAlt,$imageTemp -Force | Out-Null
+    New-Item -ItemType Directory -Path (Split-Path -Parent $report) -Force | Out-Null
+    Push-Location $root
     Test-Run $scratchTemp 0 0
     Test-Run $imageTemp 0 0 -shard 2
     Test-Run $imageTemp 0 101
@@ -97,11 +113,18 @@ try {
     Test-Run $imageTemp 0 0 cross-volume -expectedError 'Windows nextest shard 2/2 ntfs selection is empty or overlaps*'
     Test-Run '' 0 0 -expectedError 'Windows NTFS test VHDX setup failed'
 } finally {
+    Pop-Location
     $env:TMP = $savedTmp
     $env:TEMP = $savedTemp
     $env:RUNNER_TEMP = $savedRunnerTemp
-    foreach ($path in $proofRoot, $scratchTemp, $scratchAlt, $imageTemp, $root) {
+    foreach ($file in 'inventory.tsv', 'inventory.sha256', 'scratch.xml', 'ntfs.xml') {
+        [IO.File]::Delete((Join-Path $evidence $file))
+    }
+    [IO.File]::Delete($report)
+    foreach ($path in $evidence, "$root/target/nextest/windows-ci", "$root/target/nextest", "$root/target",
+        $proofRoot, $scratchTemp, $scratchAlt, $imageTemp, $root) {
         [IO.Directory]::Delete($path)
     }
 }
 Write-Host 'Windows nextest partition regressions passed'
+exit 0
