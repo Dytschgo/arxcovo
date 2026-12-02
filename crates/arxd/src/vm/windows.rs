@@ -2461,6 +2461,24 @@ fn attach_stdio(
     attach_stdio_with_guarded(stdio, gate, None, set)
 }
 
+/// Latches guarded-stdin poison if stdio attach or early launch validation
+/// returns an error or unwinds before ownership transfers to `CheckedLaunchCore`.
+struct PoisonOnEarlyAttach(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+
+impl PoisonOnEarlyAttach {
+    fn take(&mut self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.0.take()
+    }
+}
+
+impl Drop for PoisonOnEarlyAttach {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.0 {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// Only opted-in fixture launches supply `guarded`; production QMP, installer,
 /// and full-profile boots pass `None` and stay on the unchanged input worker.
 fn attach_stdio_with_guarded(
@@ -2471,6 +2489,11 @@ fn attach_stdio_with_guarded(
 ) -> io::Result<BootIo> {
     use tokio::io::{AsyncReadExt, duplex};
 
+    let mut early_poison = PoisonOnEarlyAttach(
+        guarded
+            .as_ref()
+            .map(|queue| std::sync::Arc::clone(&queue.poisoned)),
+    );
     let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
 
     let (reader, output) = start_output(
@@ -2549,6 +2572,7 @@ fn attach_stdio_with_guarded(
         while !cancel.is_cancelled() && read_pipe(&mut pipe, &mut bytes, &cancel)?.is_some() {}
         Ok(())
     })?);
+    let _ = early_poison.take();
     Ok((reader, writer))
 }
 
@@ -2972,6 +2996,26 @@ struct CheckedLaunchCore<'a> {
     installer: Option<InstallerStage>,
 }
 
+impl Drop for CheckedLaunchCore<'_> {
+    /// Fail-safe cleanup when an opted-in guarded launch is dropped or unwound
+    /// without completing checked release. Synchronous `Drop` cannot await
+    /// checked reap, worker join, or writer exclusion, so it latches guarded
+    /// poison, stops stdio workers, issues best-effort Job termination, and
+    /// relies on `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` when `child.job` closes.
+    /// That yields a non-clean, uncertain outcome and can never report
+    /// `CleanRelease`. Production non-guarded launches (`guarded_poisoned` is
+    /// `None`) stay unchanged.
+    fn drop(&mut self) {
+        if let Some(flag) = &self.guarded_poisoned {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            self.workers.stop();
+            if !matches!(self.child.job.active(), Ok(0)) {
+                let _ = self.child.job.terminate();
+            }
+        }
+    }
+}
+
 /// Creation custody comes from the kernel create edge, independent of the
 /// refusal reason. Keeping the Job also preserves kill-on-close.
 enum LaunchCreation {
@@ -3091,6 +3135,11 @@ impl<'a> CheckedLaunchCore<'a> {
         docker: bool,
         guarded_stdin: Option<super::qmp::guarded_stdin::GuardedStdinQueue>,
     ) -> Result<(Self, BootIo, T), HoldRefusal> {
+        let mut early_poison = PoisonOnEarlyAttach(
+            guarded_stdin
+                .as_ref()
+                .map(|queue| std::sync::Arc::clone(&queue.poisoned)),
+        );
         let kind = inputs.plan.kind();
         if guarded_stdin.is_some() && (!docker || kind != PlanKind::PublicEgressBoot) {
             return Err(NativeRefusal::NetworkFenceUnverified.into());
@@ -3240,9 +3289,6 @@ impl<'a> CheckedLaunchCore<'a> {
             stdio,
         )
         .map_err(HoldRefusal::from_spawn)?;
-        let guarded_poisoned = guarded_stdin
-            .as_ref()
-            .map(|queue| std::sync::Arc::clone(&queue.poisoned));
         let (child, workers, (read, write)) = attach_checked_child(
             child,
             |child| {
@@ -3275,6 +3321,7 @@ impl<'a> CheckedLaunchCore<'a> {
                     .map_err(|_| NativeRefusal::QmpUnverified)
             },
         )?;
+        let guarded_poisoned = early_poison.take();
         Ok((
             Self {
                 child,
@@ -4011,13 +4058,35 @@ struct ReleaseChild<'a> {
     guarded_poisoned: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
+/// Latches guarded-stdin poison if a checked release future is dropped or
+/// unwound mid-await before returning a disposition. Any subsequent retry on
+/// that launch then sees poison and cannot report `CleanRelease`; if the owner
+/// itself drops, `CheckedLaunchCore::drop` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+/// yields a non-clean, uncertain outcome.
+struct PoisonOnDroppedRelease<'a> {
+    guarded_poisoned: Option<&'a std::sync::atomic::AtomicBool>,
+    completed: bool,
+}
+
+impl Drop for PoisonOnDroppedRelease<'_> {
+    fn drop(&mut self) {
+        if !self.completed
+            && let Some(flag) = self.guarded_poisoned
+        {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// Checked release path shared by `CheckedLaunchCore::release_evidence_held`
 /// and every guarded-stdin owner (#523, #525, `stop_held`, native drain).
 ///
-/// Whenever the guarded stdin worker has latched poison, this path refuses any
-/// clean release, stops stdio workers, forces checked termination of the live
-/// owning Job (`ChargedQuarantine` if termination fails), and verifies exit,
-/// empty Job, worker join, and writer exclusion (`DirtyRelease` or
+/// Whenever the guarded stdin worker has latched poison (before release,
+/// during reap/worker-join, or during async writer verification), this path
+/// refuses any clean release, stops stdio workers, forces checked termination
+/// of any live owning Job (`ChargedQuarantine` if termination or custody
+/// cannot be verified), and re-checks poison as the final synchronous step
+/// after every `.await` immediately before returning (`DirtyRelease` or
 /// `ChargedQuarantine`, never `CleanRelease`).
 async fn release_checked_child(
     target: ReleaseChild<'_>,
@@ -4028,6 +4097,10 @@ async fn release_checked_child(
     verify_release: impl FnOnce() -> bool + Send + 'static,
 ) -> (StopDisposition, Option<HeldWriters>) {
     let guarded_poisoned = target.guarded_poisoned;
+    let mut drop_guard = PoisonOnDroppedRelease {
+        guarded_poisoned,
+        completed: false,
+    };
     let is_poisoned =
         || guarded_poisoned.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
     if is_poisoned() {
@@ -4035,6 +4108,7 @@ async fn release_checked_child(
         clean_process_exit = false;
         target.workers.stop();
         if !matches!(target.child.job.active(), Ok(0)) && target.child.job.terminate().is_err() {
+            drop_guard.completed = true;
             return (StopDisposition::ChargedQuarantine, None);
         }
     }
@@ -4057,13 +4131,38 @@ async fn release_checked_child(
         observed.clean_process_exit = false;
         if !observed.job_empty {
             if target.child.job.terminate().is_err() {
+                drop_guard.completed = true;
                 return (StopDisposition::ChargedQuarantine, None);
             }
             observed.process_exited = target.child.reap(deadline).await.is_ok();
             observed.job_empty = matches!(target.child.job.active(), Ok(0));
         }
     }
-    finish_release_held(observed, deadline, reopen_writers, verify_release).await
+    let (disposition, held) = finish_release_held_checked(
+        observed,
+        deadline,
+        guarded_poisoned,
+        reopen_writers,
+        verify_release,
+    )
+    .await;
+    // Final synchronous poison check after every `.await`: no CleanRelease can
+    // ever be returned if poison latched during async writer verification.
+    let result = if is_poisoned() {
+        if !matches!(target.child.job.active(), Ok(0)) {
+            target.workers.stop();
+            let _ = target.child.job.terminate();
+            (StopDisposition::ChargedQuarantine, None)
+        } else if disposition == StopDisposition::CleanRelease {
+            (StopDisposition::DirtyRelease, held)
+        } else {
+            (disposition, held)
+        }
+    } else {
+        (disposition, held)
+    };
+    drop_guard.completed = true;
+    result
 }
 
 type HeldWriters = (std::sync::Arc<[PathPin]>, Vec<File>);
@@ -4128,8 +4227,18 @@ async fn finish_release<T: Send + 'static>(
 }
 
 async fn finish_release_held<T: Send + 'static>(
+    observed: StopEvidence,
+    deadline: tokio::time::Instant,
+    reopen: impl FnOnce() -> io::Result<T> + Send + 'static,
+    verify_release: impl FnOnce() -> bool + Send + 'static,
+) -> (StopDisposition, Option<T>) {
+    finish_release_held_checked(observed, deadline, None, reopen, verify_release).await
+}
+
+async fn finish_release_held_checked<T: Send + 'static>(
     mut observed: StopEvidence,
     deadline: tokio::time::Instant,
+    guarded_poisoned: Option<&std::sync::atomic::AtomicBool>,
     reopen: impl FnOnce() -> io::Result<T> + Send + 'static,
     verify_release: impl FnOnce() -> bool + Send + 'static,
 ) -> (StopDisposition, Option<T>) {
@@ -4159,6 +4268,13 @@ async fn finish_release_held<T: Send + 'static>(
         evidence = &mut rx => evidence.ok().flatten().filter(|_| Instant::now() < deadline),
     };
     observed.verify_release(|| verified.is_some());
+    // Final synchronous poison check immediately before constructing any
+    // `StopDisposition`: poison latched during async writer verification never
+    // constructs `CleanRelease`.
+    if guarded_poisoned.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        observed.guest_shutdown = false;
+        observed.clean_process_exit = false;
+    }
     (observed.disposition(), verified)
 }
 

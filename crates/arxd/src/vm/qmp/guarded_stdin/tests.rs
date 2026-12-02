@@ -373,7 +373,7 @@ async fn pre_write_samples_monotonic_clock_last_and_skips_uptime_for_monotonic_o
     assert_eq!(mono_clocks.uptime_calls.load(Ordering::Acquire), 0);
     assert_eq!(buf, frame);
 
-    // Case 3: clock expires during `caller_closed()` before final clock check.
+    // Case 3: monotonic clock expires during `caller_closed()` before final clock check.
     buf.clear();
     let edge_clocks = MockClocks::new(t0, 1_999);
     assert_eq!(
@@ -385,7 +385,7 @@ async fn pre_write_samples_monotonic_clock_last_and_skips_uptime_for_monotonic_o
             &poisoned,
             &cancel,
             || {
-                edge_clocks.set_uptime(2_000);
+                edge_clocks.set_tokio(deadline);
                 false
             }
         ),
@@ -623,6 +623,62 @@ async fn poison_or_cancel_latched_during_uptime_read_writes_zero_bytes() {
     assert_eq!(cancel_clocks.uptime_calls.load(Ordering::Acquire), 1);
     assert_eq!(cancel_pipe.calls.load(Ordering::Acquire), 0);
     assert!(cancel_pipe.written.is_empty());
+}
+
+struct CallerClosedDuringUptimeClocks {
+    tokio_now: Instant,
+    uptime_ms: u64,
+    closed: Arc<AtomicBool>,
+    uptime_calls: AtomicUsize,
+}
+
+impl ClockSource for CallerClosedDuringUptimeClocks {
+    fn tokio_now(&self) -> Instant {
+        self.tokio_now
+    }
+
+    fn uptime_ms(&self) -> u64 {
+        self.uptime_calls.fetch_add(1, Ordering::AcqRel);
+        self.closed.store(true, Ordering::Release);
+        self.uptime_ms
+    }
+}
+
+/// Caller disappearing during the pre-write `uptime_ms()` read must be caught
+/// before `pipe.write` with zero bytes written (`CancelledBeforeWrite`).
+#[tokio::test(start_paused = true)]
+async fn caller_closed_during_pre_write_uptime_read_writes_zero_bytes() {
+    let frame = b"{\"execute\":\"cont\",\"id\":1}\r\n";
+    let t0 = Instant::now();
+    let cutoff = TrialCutoff::capture(t0 + Duration::from_secs(5), 5_000);
+    let closed = Arc::new(AtomicBool::new(false));
+    let clocks = CallerClosedDuringUptimeClocks {
+        tokio_now: t0,
+        uptime_ms: 1_000,
+        closed: Arc::clone(&closed),
+        uptime_calls: AtomicUsize::new(0),
+    };
+    let poisoned = AtomicBool::new(false);
+    let cancel = Shutdown::default();
+    let mut pipe = CountingPipe {
+        calls: AtomicUsize::new(0),
+        written: Vec::new(),
+    };
+    assert_eq!(
+        write_guarded_pipe(
+            &mut pipe,
+            frame,
+            cutoff,
+            &clocks,
+            &poisoned,
+            &cancel,
+            || closed.load(Ordering::Acquire),
+        ),
+        GuardedWriteOutcome::CancelledBeforeWrite
+    );
+    assert_eq!(clocks.uptime_calls.load(Ordering::Acquire), 1);
+    assert_eq!(pipe.calls.load(Ordering::Acquire), 0);
+    assert!(pipe.written.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

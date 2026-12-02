@@ -9,13 +9,13 @@ use crate::{
         runtime::{FRESHNESS, NativeRefusal, StopDisposition, StopEvidence},
         windows::{
             Dispatch, DispatchGate, Job, PipeInput, ReleaseChild, Worker, WorkerSet,
-            attach_stdio_with_guarded, release_checked_child,
-            tests::{fixture_sleeper_launch, fixture_stdio, queued},
+            attach_stdio_with_guarded, release_checked_child, start_stdio,
+            tests::{fixture_launch, fixture_sleeper_launch, fixture_stdio, queued},
         },
     },
 };
 use std::{
-    future::poll_fn,
+    future::{Future, poll_fn},
     io::{self, IoSlice, Write},
     pin::Pin,
     sync::{
@@ -23,6 +23,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
+    task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
 use tokio::{
@@ -836,31 +837,32 @@ fn startup_gate_freshness_refusal_stays_intact() {
     assert_eq!(gate.arm(base), Err(NativeRefusal::ReservesUnverified));
 }
 
-struct ParkOnPostWriteUptimeClocks {
+struct ParkOnPostWriteTokioClocks {
     tokio_now: Instant,
     uptime_ms: u64,
-    calls: AtomicUsize,
+    tokio_calls: AtomicUsize,
     entered: Mutex<Option<mpsc::Sender<()>>>,
     release: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
-impl ClockSource for ParkOnPostWriteUptimeClocks {
+impl ClockSource for ParkOnPostWriteTokioClocks {
     fn tokio_now(&self) -> Instant {
-        self.tokio_now
-    }
-
-    fn uptime_ms(&self) -> u64 {
-        let call = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
-        // Call 1 is pre-write; call 2 is post-write AFTER `caller_closed()` ran.
+        let call = self.tokio_calls.fetch_add(1, Ordering::AcqRel) + 1;
+        // Call 1 is pre-write; call 2 is post-write AFTER post-write
+        // `caller_closed()` returned false, right before `ack.send(Ok(()))`.
         if call == 2 {
             if let Some(tx) = self.entered.lock().expect("entered").take() {
                 let _ = tx.send(());
             }
             if let Some(rx) = self.release.lock().expect("release").take() {
                 rx.recv_timeout(BOUND)
-                    .expect("release post-write uptime check");
+                    .expect("release post-write tokio check");
             }
         }
+        self.tokio_now
+    }
+
+    fn uptime_ms(&self) -> u64 {
         self.uptime_ms
     }
 }
@@ -874,10 +876,10 @@ async fn dropped_ack_during_post_write_check_poisons_channel_and_refuses_next_fr
     let cutoff = TrialCutoff::capture(now + Duration::from_secs(5), 5_000);
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
-    let clocks = Arc::new(ParkOnPostWriteUptimeClocks {
+    let clocks = Arc::new(ParkOnPostWriteTokioClocks {
         tokio_now: now,
         uptime_ms: 1_000,
-        calls: AtomicUsize::new(0),
+        tokio_calls: AtomicUsize::new(0),
         entered: Mutex::new(Some(entered_tx)),
         release: Mutex::new(Some(release_rx)),
     });
@@ -947,6 +949,14 @@ impl ClockSource for ExpireOnUptimeCall {
     }
 }
 
+fn report_nested_job_skip() {
+    assert!(
+        std::env::var_os("CI").is_none_or(|value| value != "true"),
+        "nested Job creation is required when CI=true"
+    );
+    eprintln!("SKIPPED: nested Job unsupported");
+}
+
 /// Real live `fixture_sleeper` child held in a real Windows Job: a post-write
 /// cutoff poison on its guarded stdin pipe leads `release_checked_child` to
 /// terminate the live owning Job, verify exit + empty Job + joined workers,
@@ -955,6 +965,7 @@ impl ClockSource for ExpireOnUptimeCall {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poisoned_guarded_worker_terminates_owning_live_job_through_checked_release() {
     let Some((mut child, parent_io)) = fixture_sleeper_launch() else {
+        report_nested_job_skip();
         return;
     };
     let pid = child.verify_live().unwrap();
@@ -1071,4 +1082,303 @@ async fn pipe_input_direct_preserves_vectored_write_passthrough() {
         .await
         .expect_err("vectored write after guarded close must fail");
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+}
+
+struct ParkFirstWritePipe {
+    release: Option<mpsc::Receiver<()>>,
+    written: Arc<Mutex<Vec<Vec<u8>>>>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Write for ParkFirstWritePipe {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(release) = self.release.take() {
+            release
+                .recv_timeout(BOUND)
+                .expect("release parked first write");
+        }
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        self.written.lock().expect("written").push(buf.to_vec());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct WakeSignal(mpsc::Sender<()>);
+
+impl Wake for WakeSignal {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Blocker 2: if the worker publishes `Ok(())` on the ack channel and the
+/// caller future is dropped BEFORE polling and consuming that ack, the caller's
+/// drop guard must latch poison so every subsequent frame is refused with zero
+/// bytes written (covered for both `write_guarded` and `enter_guarded_mode`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unread_ack_dropped_before_polling_poisons_channel_and_refuses_next_frame() {
+    let now = Instant::now();
+    let cutoff = TrialCutoff::monotonic(now + Duration::from_secs(5));
+    let clocks = MockClocks::new(now, 1_000);
+    let (release_tx, release_rx) = mpsc::channel();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let worker = spawn_fake_worker(
+        ParkFirstWritePipe {
+            release: Some(release_rx),
+            written: Arc::clone(&written),
+            calls: Arc::clone(&calls),
+        },
+        clocks,
+        Shutdown::default(),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::clone(&calls),
+    );
+    worker.stdin.enter_guarded_mode().await.unwrap();
+
+    let (wake_tx, wake_rx) = mpsc::channel();
+    let waker = Waker::from(Arc::new(WakeSignal(wake_tx)));
+    let mut pending = Box::pin(worker.stdin.write_guarded(b"first".to_vec(), cutoff));
+    assert_eq!(
+        pending.as_mut().poll(&mut Context::from_waker(&waker)),
+        Poll::Pending
+    );
+    release_tx.send(()).unwrap();
+    // Wait until the worker publishes `ack.send(Ok(()))` and wakes the future.
+    wake_rx.recv_timeout(BOUND).expect("ack published wake");
+    // Drop the future WITHOUT polling or consuming the published `Ok(())`.
+    drop(pending);
+
+    assert!(worker.stdin.is_poisoned());
+    assert_eq!(
+        worker.stdin.write_guarded(b"second".to_vec(), cutoff).await,
+        Err(GuardedWriteError::Poisoned)
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert_eq!(*written.lock().unwrap(), vec![b"first".to_vec()]);
+    drop((worker.stdin, worker.writer));
+    finish_worker(worker.handle).await;
+}
+
+/// Blocker 2 (`enter_guarded_mode`): dropping `enter_guarded_mode()` after the
+/// worker published `Ok(())` without polling poisons the channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unread_enter_guarded_ack_dropped_before_polling_poisons_channel() {
+    let now = Instant::now();
+    let cutoff = TrialCutoff::monotonic(now + Duration::from_secs(5));
+    let clocks = MockClocks::new(now, 1_000);
+    let written_buf = Arc::new(Mutex::new(Vec::new()));
+    let enter_calls = Arc::new(AtomicUsize::new(0));
+    let worker = spawn_fake_worker(
+        RecordingPipe {
+            written: Arc::clone(&written_buf),
+            calls: Arc::clone(&enter_calls),
+        },
+        clocks,
+        Shutdown::default(),
+        Arc::clone(&written_buf),
+        Arc::clone(&enter_calls),
+    );
+    let (enter_park_tx, enter_park_rx) = mpsc::channel();
+    let (enter_rel_tx, enter_rel_rx) = mpsc::channel::<()>();
+    let enter_rel_rx = Mutex::new(enter_rel_rx);
+    worker
+        .hooks
+        .set_before_drop_startup_input(Some(Arc::new(move || {
+            let _ = enter_park_tx.send(());
+            enter_rel_rx
+                .lock()
+                .expect("rel lock")
+                .recv_timeout(BOUND)
+                .expect("release enter");
+        })));
+    let (wake_tx, wake_rx) = mpsc::channel();
+    let waker = Waker::from(Arc::new(WakeSignal(wake_tx)));
+    let mut enter_fut = Box::pin(worker.stdin.enter_guarded_mode());
+    assert_eq!(
+        enter_fut.as_mut().poll(&mut Context::from_waker(&waker)),
+        Poll::Pending
+    );
+    enter_park_rx
+        .recv_timeout(BOUND)
+        .expect("worker parked in enter_guarded");
+    enter_rel_tx.send(()).unwrap();
+    wake_rx
+        .recv_timeout(BOUND)
+        .expect("enter_guarded ack published wake");
+    drop(enter_fut);
+    assert!(worker.stdin.is_poisoned());
+    assert_eq!(
+        worker.stdin.write_guarded(CONT_CMD.to_vec(), cutoff).await,
+        Err(GuardedWriteError::Poisoned)
+    );
+    assert_eq!(enter_calls.load(Ordering::Acquire), 0);
+    drop((worker.stdin, worker.writer));
+    finish_worker(worker.handle).await;
+}
+
+async fn spawn_cleanly_exited_fixture_child() -> Option<(crate::vm::windows::Child, WorkerSet)> {
+    let Some((mut child, parent_io)) = fixture_launch(0) else {
+        report_nested_job_skip();
+        return None;
+    };
+    let (mut read, mut write, workers) =
+        start_stdio(parent_io, Arc::new(DispatchGate::default())).unwrap();
+    child.resume().unwrap();
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 256];
+    tokio::time::timeout(BOUND, async {
+        while !seen.windows(13).any(|window| window == b"ARX_JOB_READY") {
+            let count = read.read(&mut chunk).await.expect("read fixture stdout");
+            assert!(count > 0 && seen.len() < 4096, "fixture readiness absent");
+            seen.extend_from_slice(&chunk[..count]);
+        }
+    })
+    .await
+    .expect("fixture ready");
+    write.write_all(&[42]).await.unwrap();
+    child.reap(Instant::now() + BOUND).await.unwrap();
+    assert_eq!(child.job.active().unwrap(), 0);
+    drop((read, write));
+    Some((child, workers))
+}
+
+/// Blocker 1: poison latched DURING async writer verification (after `reap`
+/// and `workers.join_all` already succeeded on a cleanly exited child) MUST
+/// still prevent `CleanRelease` and yield `DirtyRelease` (or `ChargedQuarantine`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poison_latched_during_release_verification_refuses_clean_release() {
+    let Some((mut child, mut workers)) = spawn_cleanly_exited_fixture_child().await else {
+        return;
+    };
+    let clocks = MockClocks::new(Instant::now(), 1_000);
+    let (stdin, queue) = GuardedStdinQueue::pair(clocks);
+    let poisoned = Arc::clone(&queue.poisoned);
+    drop(queue);
+
+    let mut workers_ended = None;
+    let (disposition, held) = release_checked_child(
+        ReleaseChild {
+            child: &mut child,
+            workers: &mut workers,
+            workers_ended: &mut workers_ended,
+            guarded_poisoned: Some(&poisoned),
+        },
+        true,
+        true,
+        Instant::now() + Duration::from_secs(3),
+        || Ok((Arc::new([]), Vec::new())),
+        move || {
+            // Latch poison inside the async writer-verification callback.
+            stdin.poison();
+            true
+        },
+    )
+    .await;
+
+    assert!(poisoned.load(Ordering::Acquire));
+    assert_eq!(disposition, StopDisposition::DirtyRelease);
+    assert!(held.is_some());
+}
+
+/// Dropping a `release_checked_child` future mid-await latches guarded poison
+/// so any subsequent retry on the same launch can never return `CleanRelease`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_release_future_poisons_guarded_channel_and_prevents_clean_retry() {
+    let Some((mut child, mut workers)) = spawn_cleanly_exited_fixture_child().await else {
+        return;
+    };
+    let clocks = MockClocks::new(Instant::now(), 1_000);
+    let (stdin, queue) = GuardedStdinQueue::pair(clocks);
+    let poisoned = Arc::clone(&queue.poisoned);
+    drop(queue);
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let mut workers_ended = None;
+    {
+        let mut release_fut = Box::pin(release_checked_child(
+            ReleaseChild {
+                child: &mut child,
+                workers: &mut workers,
+                workers_ended: &mut workers_ended,
+                guarded_poisoned: Some(&poisoned),
+            },
+            true,
+            true,
+            Instant::now() + Duration::from_secs(3),
+            move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(BOUND);
+                Ok((Arc::new([]), Vec::new()))
+            },
+            || true,
+        ));
+        let (wake_tx, _wake_rx) = mpsc::channel();
+        let waker = Waker::from(Arc::new(WakeSignal(wake_tx)));
+        tokio::time::timeout(BOUND, async {
+            while entered_rx.try_recv().is_err() {
+                let poll = release_fut.as_mut().poll(&mut Context::from_waker(&waker));
+                assert!(poll.is_pending(), "release future must park in reopen");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("release future reached reopen");
+        // Drop the release future mid-await while reopen worker is parked.
+        drop(release_fut);
+    }
+    let _ = release_tx.send(());
+    assert!(stdin.is_poisoned());
+
+    // Any subsequent release retry must see poison and refuse `CleanRelease`.
+    let (disposition, held) = release_checked_child(
+        ReleaseChild {
+            child: &mut child,
+            workers: &mut workers,
+            workers_ended: &mut workers_ended,
+            guarded_poisoned: Some(&poisoned),
+        },
+        true,
+        true,
+        Instant::now() + Duration::from_secs(3),
+        || Ok((Arc::new([]), Vec::new())),
+        || true,
+    )
+    .await;
+    assert_eq!(disposition, StopDisposition::DirtyRelease);
+    assert!(held.is_some());
+}
+
+/// Early error in `attach_stdio_with_guarded` (before ownership transfers)
+/// latches poison on the shared guarded-stdin handle.
+#[test]
+fn early_attach_error_poisons_guarded_channel() {
+    let clocks = {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let now = rt.block_on(async { Instant::now() });
+        MockClocks::new(now, 1_000)
+    };
+    let (stdin, queue) = GuardedStdinQueue::pair(clocks);
+    let (_child_io, parent_io) = fixture_stdio();
+    let mut workers = WorkerSet::default();
+    // Outside any Tokio runtime, `attach_stdio_with_guarded` returns an error
+    // immediately and must poison the shared handle before returning.
+    assert!(
+        attach_stdio_with_guarded(
+            parent_io,
+            Arc::new(DispatchGate::default()),
+            Some(queue),
+            &mut workers
+        )
+        .is_err()
+    );
+    assert!(stdin.is_poisoned());
 }
