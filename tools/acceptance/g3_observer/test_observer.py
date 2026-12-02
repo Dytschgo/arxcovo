@@ -223,6 +223,28 @@ class GateTests(unittest.TestCase):
 
 
 class SignerCliTests(unittest.TestCase):
+    def test_pubkey_reports_the_timed_out_phase_without_child_output(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            key, public = root / "key.pem", root / "pub.json"
+            observer_sign.create_key(key)
+            for phase in ("version", "pkey"):
+                with self.subTest(phase=phase):
+                    def fail_phase(args, **kwargs):
+                        self.assertEqual(kwargs["timeout"], 10)
+                        if args[1] == phase:
+                            raise subprocess.TimeoutExpired(["private command"], kwargs["timeout"],
+                                                            output=b"private stdout", stderr=b"private stderr")
+                        self.assertEqual(args[1], "version")
+                        return subprocess.CompletedProcess(args, 0, stdout=b"OpenSSL 3.fixture")
+
+                    with (mock.patch.object(observer_sign, "openssl", return_value="openssl"),
+                          mock.patch.object(subprocess, "run", side_effect=fail_phase)):
+                        with self.assertRaisesRegex(
+                                SystemExit, rf"^observer_sign: refused: openssl {phase}: TimeoutExpired after \d+ ms$"):
+                            observer_sign.main(["pubkey", str(key), str(public)])
+                    self.assertFalse(public.exists())
+
     def test_live_armed_signing_opens_the_key_once_and_uses_held_bytes_after_a_swap(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
