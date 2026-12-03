@@ -156,7 +156,12 @@ red time.
   namespace binding, enrolled byte cap, and final capacity check before
   staging. Both scopes pin the source files because cargo-mutants uses the
   same labels for platform variants. The two delete-fence scopes cover agent
-  dispatch.
+  dispatch. `snapshot-admission-fence` measures
+  `crates/arxd/src/vm/controller/snapshots.rs` with `cargo test -p arxd --lib
+  vm::controller::` across four Windows shards, covering snapshot delete-fence
+  refusal of owned Compose backups, static publication quiesce, custody
+  shutdown, active/offline and disk reservation gates, TEST-only native effect
+  authority, and snapshot worker invariants.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside

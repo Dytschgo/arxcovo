@@ -23,6 +23,7 @@ on:
           - compose-backup-custody-unix
           - agent-delete-fence
           - foreground-mcp-delete-fence
+          - snapshot-admission-fence
 permissions:
   contents: read
 concurrency:
