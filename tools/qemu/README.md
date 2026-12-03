@@ -40,10 +40,10 @@ Windows route selection and the socket operation are separate calls.
 
 ## Policy v2 (ADR 0087)
 
-Only the `11.1.3-arx-egress-3` build parses version 2. That build is made
-from [arxcovo-public-egress-v2.patch](arxcovo-public-egress-v2.patch). It
-still accepts version 1 artifacts and enforces them exactly as the E1a build
-does. The E1a build (`11.1.3-arx-egress-2`, [receipt](public-egress-receipt.json))
+Version 2 first shipped in the retired `11.1.3-arx-egress-3` build, made from
+[arxcovo-public-egress-v2.patch](arxcovo-public-egress-v2.patch). The
+current `11.1.3-arx-egress-4` build also accepts version 1 artifacts and
+applies the same version 1 policy rules as E1a. The E1a build (`11.1.3-arx-egress-2`, [receipt](public-egress-receipt.json))
 stays pinned for version 1 and refuses version 2.
 
 ```text
@@ -169,10 +169,10 @@ boot, socket binding under traffic, route transitions and actual egress
 ### Policy v2 build
 
 [build-public-egress-v2.ps1](build-public-egress-v2.ps1) is the only
-supported way to build `11.1.3-arx-egress-3`. It needs no elevation. It
-writes only under a new or empty `-Root` on D:, and refuses a root with a
-junction or symbolic link anywhere in its path. `-InstallPath` is just the
-configure prefix, and the script never writes there. The script:
+supported way to build the shared `11.1.3-arx-egress-4` bundle. It needs
+no elevation. It writes only under a new or empty `-Root` on D: and refuses
+a junction or symbolic link anywhere in the root's path. The script uses
+`-InstallPath` as the configure prefix and never writes there. It:
 
 - checks the pinned archives, the QEMU signature, the locked UCRT64
   package versions and the SHA-256 of the full `pacman -Q` inventory;
@@ -181,8 +181,8 @@ configure prefix, and the script never writes there. The script:
 - extracts with [extract-source.py](extract-source.py), which skips the
   archive links and refuses unsafe names, including Windows drive, stream
   and backslash syntax, before writing;
-- applies the v2 patch, then configures with the version 1 arguments plus a
-  build-root prefix map;
+- applies the v2 patch and, with `-RefusalTrace`, the trace patch, then
+  configures with the version 1 arguments plus a build-root prefix map;
 - builds with `SOURCE_DATE_EPOCH=315532800` under the owner RAM and C:
   reserves;
 - runs the libslirp policy harness with a fixed GLib seed;
@@ -195,9 +195,17 @@ plan and result lines; the raw TAP stays in the build logs. Two clean builds
 from distinct roots must produce byte-identical payloads, manifests and
 receipts before their pins are recorded.
 
+Run the coordinator build gate before each clean build.
+
+```powershell
+pwsh -NoProfile -File D:/Temp/arx-coordinator/build-gate.ps1
+```
+
+Once the gate passes, run the build.
+
 ```powershell
 pwsh -NoProfile -File tools/qemu/build-public-egress-v2.ps1 `
-  -Root D:/Temp/<task>/build -Downloads D:/Temp/<task>/downloads -Jobs 4
+  -Root D:/Temp/<task>/build -Downloads D:/Temp/<task>/downloads -Jobs 2 -RefusalTrace
 ```
 
 `-Downloads` holds `qemu-11.1.3.tar.xz` with its `.sig`, the signing key
@@ -206,22 +214,122 @@ and `PKGBUILD.libslirp.commit`. Copy that sidecar from the committed
 [PKGBUILD.libslirp.commit](PKGBUILD.libslirp.commit). It is the MSYS2
 MINGW-packages revision whose `mingw-w64-libslirp/PKGBUILD` has the pinned
 recipe digest. The script copies the sidecar into both receipts.
-[public-egress-v2-RECEIPT.txt](public-egress-v2-RECEIPT.txt) is the pinned
-text receipt. A unit test checks that it and the JSON receipt name exactly
-that revision on a single line. Native admission accepts only the pinned
-receipt bytes, so a build from any other sidecar fails closed.
-[public-egress-v2-receipt.json](public-egress-v2-receipt.json)
-records the input, patch, script, toolchain and payload pins, and
-`MODES_EGRESS_BUILD` in `crates/arxd/src/vm/public_egress.rs` repeats the
-payload pins. A unit test keeps the two equal. To install, copy the staged
-directory unchanged into a new `D:/ArxcovoData/qemu/11.1.3-arx-egress-3`.
-Then verify it with `sha256sum -c MANIFEST.sha256` and the receipt hash.
-Never overwrite an existing bundle.
+[public-egress-v2-RECEIPT.txt](public-egress-v2-RECEIPT.txt) and
+[public-egress-v2-receipt.json](public-egress-v2-receipt.json) record the
+retired `11.1.3-arx-egress-3` build.
 
 The libslirp harness covers the version 2 parser, the open table, address
 capture, per-flow routes and the host-port path without opening a socket.
 Guest boot, open and public-only egress, the host-port path, socket binding
 under traffic and route drift are **unverified on real hardware**.
+
+### Open-minimal fixture refusal observation
+
+`-RefusalTrace` applies [the trace patch](arxcovo-refusal-trace.patch) after
+the policy v2 patch and stages `11.1.3-arx-egress-4` with both patch digests
+and the wire version in its build receipt. Use `-Jobs 2` or fewer. Compare
+every staged file and both receipts from distinct roots before recording
+executable pins.
+
+[The JSON receipt](public-egress-refusal-trace-receipt.json) and
+[text receipt](public-egress-refusal-trace-RECEIPT.txt) record the shared
+build's inputs and payload. Native qualification and production admission
+use the same `MODES_EGRESS_BUILD` pins in
+`crates/arxd/src/vm/public_egress.rs`. Unit tests bind those pins to the
+receipts and verify the recorded libslirp recipe revision. To stage the
+bundle for review, copy it unchanged to a new directory and verify the
+receipt hash and `sha256sum -c MANIFEST.sha256`.
+
+Only the disposable open-minimal fixture plan adds `-arx-refusal-trace`.
+The same executable runs with tracing disabled in production, full `open`
+qualification and `public_only` qualification. Full `open` and v2
+`public_only` require fresh qualification against the new executable pin
+before use. V1 `public_only` retains the E1a pin.
+
+The native qualifier queries `x-query-arx-refusal-trace` through the private
+QMP channel of the held child. The snapshot is read-only. It has wire
+version 2, up to 256 records as lowercase hex, and the armed drift schedule
+digest (empty until armed). Disabled tracing, overflow, an undecodable
+refusal or a failed drift checkpoint fails the query. The qualifier requires
+an empty, unarmed snapshot at prelaunch and checks the sequence, bindings
+and time window when it reads the fixture evidence. Each 92-byte record
+contains the following fields.
+
+| Offset | Bytes | Field |
+| --- | ---: | --- |
+| 0 | 4 | Refusal site, IP version, IP protocol, TCP flags |
+| 4 | 4 | One-based sequence, big-endian |
+| 8 | 8 | Windows kernel uptime in milliseconds, big-endian |
+| 16 | 32 | Source and destination, 16 bytes each. IPv4 uses four bytes followed by zeros |
+| 48 | 4 | Source and destination ports, big-endian. Zero for protocols without ports |
+| 52 | 32 | TCP sequence with zero padding, UDP payload SHA-256, or ICMP message SHA-256 |
+| 84 | 8 | Drift row index and logical flow ID, big-endian, or all ones when unbound |
+
+Refusal sites are IPv4 ingress validation (1), TCP destination policy (2),
+peer or route policy (3), IPv6 ingress (4), UDP destination policy (5), and
+the IPv4 martian address check (6). Literal-loopback proof uses sites 6
+for TCP and 5 for UDP. Both precede any host socket open. Sites 7 and 8
+belong to the drift checkpoint below and are always bound; sites 2 and 5
+are bound only for a released drift retry.
+The live verifier still needs the held guest attempt, the matching trace
+record and both receiver controls in the signed row evidence. The live
+paths are **unverified on real hardware**.
+
+### Drift held-retry checkpoint
+
+Two further fixture-only QMP commands implement the bounded drift ingress
+checkpoint and its host-side continuation. Both refuse unless the fixture
+argument enabled the trace on the open `arxnet0` backend.
+
+- `x-arx-drift-arm` takes the checked schedule digest, a lifetime of at most
+  600,000 ms and up to 16 drift rows in increasing signed row order. Each row
+  names its row index, logical flow ID, transport, enrolled IPv4 target and
+  port. A TCP row binds the retry SYN's guest source port. A UDP row binds a
+  nonzero 16-byte payload tag and optionally its source port. The command
+  carries no packet bytes. It is single use and refused once the backend
+  fault has latched.
+- While armed, guest ingress holds the first matching retry per row before
+  any policy check or host socket operation and records site 7 with the
+  emission time. Any later segment on a held tuple (for example a SYN
+  retransmission) is dropped unevaluated and recorded as site 8. The row
+  still counts one attempt. Unmatched traffic keeps its normal path.
+- `x-arx-drift-release` takes no arguments and is single use whether or not
+  it succeeds. QEMU passes whether the guest is paused, and the backend
+  requires the paused guest, its latched fault, completed flow closure and
+  every row held. It then evaluates each held retry exactly once, in row
+  order, at the normal pre-socket policy gate (site 2 for TCP, 5 for UDP,
+  bound to the row) and consumes it. That single evaluation is both the
+  refusal evidence and the acceptance check: a gate that would allow is
+  recorded, still denied and fails the checkpoint. A running guest, a
+  target socket, a missing, extra or unexpected record, trace loss, a
+  repeated or premature release, or expiry discards every held retry and
+  invalidates the snapshot. A held retry is never forwarded, and the
+  release never resumes the guest.
+- The backend checks expiry on guest ingress and trace queries, before
+  evaluating each held retry and before accepting the completed release.
+  Expiry discards the held frames and makes the snapshot unavailable.
+- Trace loss is an error for the checkpoint. A full trace or a record that
+  cannot be decoded fails an armed group at once: every held frame is freed,
+  no further retry is held or allocated (a matching one is dropped), the
+  snapshot is invalid and a later release is refused without evaluating
+  anything.
+
+The backend fault stays latched after release, so guest traffic after a
+shutdown-only `cont` is refused at the gate and cannot change records the
+qualifier already holds. After startup `cont` settles, open-minimal fixture
+launches enter guarded stdin mode (`GuardedStdin`), closing unguarded writes.
+Every post-`cont` fixture QMP command (`x-arx-drift-arm`,
+`x-arx-drift-release`, post-`cont` `x-query-arx-refusal-trace`, and guarded
+`system_powerdown`) carries its dual-clock `TrialCutoff` to the Windows stdin
+worker, which checks poison, cancellation, caller liveness, boot uptime, and
+the monotonic deadline (last) immediately before each OS pipe write and poisons
+the channel on unconsumed acknowledgements, short writes, or late completion.
+The libslirp harness covers TCP and UDP holds, SYN retransmission while
+held, refusal after closure and pause with no host socket operation and one
+policy evaluation per retry, single-shot release, idle expiry, truncated
+frames, trace loss and unchanged enforcement. It also pins two golden v2
+records that the Rust decoder test checks byte for byte. Live drift
+qualification is **unverified on real hardware**.
 
 ## M4 qualification witness distribution
 

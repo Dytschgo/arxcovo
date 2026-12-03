@@ -609,7 +609,7 @@ sensitive and both nulls below are JSON nulls.
 | File | `source` | `build` | `attempt` | `parent` |
 | --- | --- | --- | --- | --- |
 | `bundle-stock.json` | Exact reviewed stock QEMU 11.1.3 directory on D: | `stock` | The 16-character lowercase hexadecimal G3 layout ID | `null` |
-| `bundle-v2.json` | Exact reviewed QEMU 11.1.3-arx-egress-3 directory on D: | `v2` | `null` | `D:\ArxcovoG3V2-<attempt>`, created by the v2 launch |
+| `bundle-v2.json` | Exact reviewed QEMU 11.1.3-arx-egress-4 directory on D: | `v2` | `null` | `D:\ArxcovoG3V2-<attempt>`, created by the v2 launch |
 
 At Medium, set `$attemptRoot` to the checked private directory, `$attempt` to
 its layout ID and `$stockSource` and `$v2Source` to the exact independently
@@ -685,8 +685,12 @@ binary modules by absolute path from the verified installation. It checks the
 elevated split token and enrolled SID before staging.
 It holds the source files against writers and verifies the reviewed source
 inventory digest before creating any destination.
-It stages stock at `D:\ArxcovoG3Stock-<attempt>` and v2 at
+It stages stock at `D:\ArxcovoG3Stock-<attempt>`. For v2, it stages the
+verified `11.1.3-arx-egress-4` source at the existing destination
 `D:\ArxcovoG3V2-<attempt>\11.1.3-arx-egress-3-qualification`.
+Verify that copy against the shared receipt.
+[Text receipt](../tools/qemu/public-egress-refusal-trace-RECEIPT.txt)
+
 The same v2 UAC click creates its fresh parent with the final ACL. An
 existing parent refuses staging. The D: root must prevent other trustees
 from changing root custody or deleting either protected child. The v2
@@ -831,9 +835,10 @@ the fixture paused for the qualifier's checked failure teardown.
 ## Static VM public-egress build
 
 Use the [owner Docker qualification runbook](docker-qualification.md) for
-the protected bundle preflight and the per-mode Docker dossier. G3 open
-mode uses `11.1.3-arx-egress-3` and the
-[policy v2 receipt pin](../tools/qemu/public-egress-v2-receipt.json).
+the protected bundle preflight and the per-mode Docker dossier. Full `open`
+and v2 `public_only` require fresh qualification against the shared
+`11.1.3-arx-egress-4` pin before use.
+[Shared bundle receipt](../tools/qemu/public-egress-refusal-trace-receipt.json)
 The stock TEST bundle remains separate. Before PR 4, use a port-free open
 policy for production. A host-port policy can qualify with a disposable
 listener but production returns `HostPortUnheld`.
