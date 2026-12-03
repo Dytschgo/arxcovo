@@ -6,6 +6,7 @@ $savedTemp = $env:TEMP
 $savedRunId = $env:GITHUB_RUN_ID
 $savedSha = $env:GITHUB_SHA
 $savedAttempt = $env:GITHUB_RUN_ATTEMPT
+$savedDigest = $env:WINDOWS_BUILD_DIGEST
 $root = Join-Path $env:TMP "arx-test-ntfs-$([guid]::NewGuid())"
 $proofRoot = Join-Path $root 'arx-bound-sqlite'
 $scratchTemp = Join-Path $root 'scratch-tmp'
@@ -13,6 +14,7 @@ $scratchAlt = Join-Path $root 'scratch-temp'
 $imageTemp = Join-Path $root 'image-tmp'
 $report = Join-Path $root 'target/nextest/windows-ci/junit.xml'
 $evidence = Join-Path $proofRoot 'windows-nextest-evidence'
+$target = Join-Path $root 'target'
 $runs = [Collections.Generic.List[string]]::new()
 $lists = [Collections.Generic.List[string]]::new()
 
@@ -24,9 +26,10 @@ function cargo {
         else { 'ntfs' }
     $partitionIndex = $args.IndexOf('--partition')
     $slice = if ($partitionIndex -ge 0) { $args[$partitionIndex + 1] } else { 'none' }
-    if ($args[2] -ne '--binaries-metadata' -or $args[3] -ne (Join-Path $proofRoot 'nextest-binaries.json') -or
-        $args[4] -ne '--cargo-metadata' -or $args[5] -ne (Join-Path $proofRoot 'metadata.json') -or
-        ($args[6..7] -join ' ') -ne '-P windows-ci') {
+    $expectedReuseArgs = @('--binaries-metadata', (Join-Path $target 'nextest/binaries-metadata.json'),
+        '--cargo-metadata', (Join-Path $target 'nextest/cargo-metadata.json'),
+        '--workspace-remap', $root, '--target-dir-remap', $target, '-P', 'windows-ci')
+    if (($args[2..11] -join '|') -cne ($expectedReuseArgs -join '|')) {
         throw 'Expected reuse of the same verified build and profile'
     }
     $exitCode = 0
@@ -95,7 +98,8 @@ function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]
         }
         $binding = Get-Content -LiteralPath (Join-Path $evidence 'evidence.json') -Raw | ConvertFrom-Json -AsHashtable
         if ($binding.run_id -ne $env:GITHUB_RUN_ID -or $binding.sha -ne $env:GITHUB_SHA -or
-            $binding.attempt -ne $env:GITHUB_RUN_ATTEMPT -or $binding.shard -cne [string]$shard) {
+            $binding.attempt -ne $env:GITHUB_RUN_ATTEMPT -or $binding.shard -cne [string]$shard -or
+            $binding.build_digest -cne $env:WINDOWS_BUILD_DIGEST) {
             throw 'Missing or incorrect workflow binding'
         }
         foreach ($file in 'inventory.tsv', 'scratch.xml', 'ntfs.xml') {
@@ -113,6 +117,7 @@ try {
     $env:GITHUB_RUN_ID = '42'
     $env:GITHUB_SHA = 'a' * 40
     $env:GITHUB_RUN_ATTEMPT = '2'
+    $env:WINDOWS_BUILD_DIGEST = 'b' * 64
     New-Item -ItemType Directory -Path $proofRoot,$scratchTemp,$scratchAlt,$imageTemp -Force | Out-Null
     New-Item -ItemType Directory -Path (Split-Path -Parent $report) -Force | Out-Null
     Push-Location $root
@@ -134,6 +139,7 @@ try {
     $env:GITHUB_RUN_ID = $savedRunId
     $env:GITHUB_SHA = $savedSha
     $env:GITHUB_RUN_ATTEMPT = $savedAttempt
+    $env:WINDOWS_BUILD_DIGEST = $savedDigest
     $env:RUNNER_TEMP = $savedRunnerTemp
     foreach ($file in 'inventory.tsv', 'evidence.json', 'scratch.xml', 'ntfs.xml') {
         [IO.File]::Delete((Join-Path $evidence $file))

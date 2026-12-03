@@ -33,7 +33,7 @@ def read_bundle(directory, run_id, sha, attempt, shard):
     if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
         raise ValueError("Invalid Windows nextest evidence directory")
     binding = json.loads(read_evidence(directory / "evidence.json"))
-    if not isinstance(binding, dict) or binding.keys() != {"run_id", "sha", "attempt", "shard", "sha256"}:
+    if not isinstance(binding, dict) or binding.keys() != {"run_id", "sha", "attempt", "shard", "build_digest", "sha256"}:
         raise ValueError("Invalid Windows nextest evidence binding")
     if binding["run_id"] != run_id or binding["sha"] != sha:
         raise ValueError("Windows nextest evidence belongs to a different run or SHA")
@@ -42,6 +42,9 @@ def read_bundle(directory, run_id, sha, attempt, shard):
     produced = binding["attempt"]
     if not isinstance(produced, str) or not POSITIVE_INTEGER.fullmatch(produced) or int(produced) > int(attempt):
         raise ValueError("Invalid Windows nextest evidence attempt")
+    build_digest = binding["build_digest"]
+    if not isinstance(build_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", build_digest):
+        raise ValueError("Invalid Windows nextest build proof digest")
     hashes = binding["sha256"]
     if not isinstance(hashes, dict) or hashes.keys() != EVIDENCE_FILES:
         raise ValueError("Invalid Windows nextest evidence digests")
@@ -51,7 +54,7 @@ def read_bundle(directory, run_id, sha, attempt, shard):
         if hashlib.sha256(data).hexdigest() != hashes[name]:
             raise ValueError(f"Windows nextest evidence digest mismatch: {name}")
         files[name] = data
-    return files
+    return build_digest, files
 
 
 def read_assignments(manifest):
@@ -100,7 +103,12 @@ def verify(root, run_id, sha, attempt):
     names = {shard: f"windows-nextest-{shard}" for shard in ("1", "2")}
     if {entry.name for entry in root.iterdir()} != set(names.values()):
         raise ValueError("Expected exactly one Windows nextest evidence artifact per shard")
-    bundles = {shard: read_bundle(root / name, run_id, sha, attempt, shard) for shard, name in names.items()}
+    builds, bundles = set(), {}
+    for shard, name in names.items():
+        build, bundles[shard] = read_bundle(root / name, run_id, sha, attempt, shard)
+        builds.add(build)
+    if len(builds) != 1:
+        raise ValueError("Windows nextest evidence belongs to different builds")
     first, second = (bundle["inventory.tsv"] for bundle in bundles.values())
     if first != second:
         raise ValueError("Windows nextest inventories differ between workers")

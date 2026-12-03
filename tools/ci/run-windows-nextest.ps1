@@ -34,11 +34,15 @@ function Get-MatchingTests {
 # constructors), plus the config custody module.
 $ntfsFilter = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows-ntfs-tests.filter') -Raw).Trim()
 $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
-$binaries = Join-Path $proofRoot 'nextest-binaries.json'
-$metadata = Join-Path $proofRoot 'metadata.json'
-$reuseArgs = @('--binaries-metadata', $binaries, '--cargo-metadata', $metadata, '-P', 'windows-ci')
+$workspace = (Get-Location).Path
+$target = Join-Path $workspace 'target'
+$binaries = Join-Path $target 'nextest/binaries-metadata.json'
+$metadata = Join-Path $target 'nextest/cargo-metadata.json'
+$reuseArgs = @('--binaries-metadata', $binaries, '--cargo-metadata', $metadata,
+    '--workspace-remap', $workspace, '--target-dir-remap', $target, '-P', 'windows-ci')
+if ($env:WINDOWS_BUILD_DIGEST -cnotmatch '^[a-f0-9]{64}$') { throw 'Missing Windows nextest build proof digest' }
 
-# List all four slices from this job's SQLite-verified build. Run with the
+# List all four slices from the shared SQLite-verified build. Run with the
 # exact selectors that were checked, so the guard also covers the active shard.
 $all = Get-MatchingTests
 $union = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -116,6 +120,7 @@ if ($ntfsExit -eq 0) {
         sha = $env:GITHUB_SHA
         attempt = $env:GITHUB_RUN_ATTEMPT
         shard = [string]$Shard
+        build_digest = $env:WINDOWS_BUILD_DIGEST
         sha256 = $hashes
     } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $evidence 'evidence.json') -Encoding utf8 -NoNewline
 }
