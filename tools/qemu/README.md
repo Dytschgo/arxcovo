@@ -206,17 +206,10 @@ and `PKGBUILD.libslirp.commit`. Copy that sidecar from the committed
 [PKGBUILD.libslirp.commit](PKGBUILD.libslirp.commit). It is the MSYS2
 MINGW-packages revision whose `mingw-w64-libslirp/PKGBUILD` has the pinned
 recipe digest. The script copies the sidecar into both receipts.
-[public-egress-v2-RECEIPT.txt](public-egress-v2-RECEIPT.txt) is the pinned
-text receipt. A unit test checks that it and the JSON receipt name exactly
-that revision on a single line. Native admission accepts only the pinned
-receipt bytes, so a build from any other sidecar fails closed.
-[public-egress-v2-receipt.json](public-egress-v2-receipt.json)
-records the input, patch, script, toolchain and payload pins, and
-`MODES_EGRESS_BUILD` in `crates/arxd/src/vm/public_egress.rs` repeats the
-payload pins. A unit test keeps the two equal. To install, copy the staged
-directory unchanged into a new `D:/ArxcovoData/qemu/11.1.3-arx-egress-3`.
-Then verify it with `sha256sum -c MANIFEST.sha256` and the receipt hash.
-Never overwrite an existing bundle.
+[public-egress-v2-RECEIPT.txt](public-egress-v2-RECEIPT.txt) and
+[public-egress-v2-receipt.json](public-egress-v2-receipt.json) record the
+original `11.1.3-arx-egress-3` build. The shared build below supplies the
+current policy v2 pin.
 
 The libslirp harness covers the version 2 parser, the open table, address
 capture, per-flow routes and the host-port path without opening a socket.
@@ -230,6 +223,15 @@ the policy v2 patch and stages `11.1.3-arx-egress-4` with both patch digests
 and the wire version in its build receipt. Run the coordinator build gate
 before each clean build and use `-Jobs 2` or fewer. Compare every staged
 file and both receipts from distinct roots before recording executable pins.
+
+[The JSON receipt](public-egress-refusal-trace-receipt.json) and
+[text receipt](public-egress-refusal-trace-RECEIPT.txt) record the shared
+build's inputs and payload. Native qualification and production admission
+use the same `MODES_EGRESS_BUILD` pins in
+`crates/arxd/src/vm/public_egress.rs`. Unit tests bind those pins to the
+receipts and verify the recorded libslirp recipe revision. To stage the
+bundle for review, copy it unchanged to a new directory and verify the
+receipt hash and `sha256sum -c MANIFEST.sha256`.
 
 Only the disposable open-minimal fixture plan adds `-arx-refusal-trace`.
 The same executable runs with tracing disabled in production, full `open`

@@ -29,8 +29,8 @@ use std::{
 /// The E1a policy version: public-only, no host port.
 pub const POLICY_VERSION: u32 = 1;
 /// The ADR 0087 policy version: an explicit [`EgressMode`] and an optional
-/// enrolled host port. Only the PR 2a build ([`MODES_EGRESS_BUILD`])
-/// implements it; the E1a build refuses it with
+/// enrolled host port. The shared [`MODES_EGRESS_BUILD`] accepts this
+/// version. The E1a build refuses it with
 /// [`EgressRefusal::PolicyUnsupported`].
 pub const POLICY_VERSION_MODES: u32 = 2;
 /// Upper bound of the policy artifact, checked before parsing.
@@ -894,30 +894,30 @@ pub const E1A_EGRESS_BUILD: ReviewedEgressBuild = ReviewedEgressBuild {
     max_policy_version: POLICY_VERSION,
 };
 
-/// The ADR 0087 PR 2a build (`11.1.3-arx-egress-3`), built by
-/// `tools/qemu/build-public-egress-v2.ps1` from
-/// `tools/qemu/arxcovo-public-egress-v2.patch`; its receipt is
-/// `tools/qemu/public-egress-v2-receipt.json`. The backend parses policy
-/// versions 1 and 2: `open` and `public_only`, and the single enrolled host
-/// TCP port through [`HOST_ALIAS`]. Real egress is **unverified on real
+/// The shared ADR 0087 amendment 2 build (`11.1.3-arx-egress-4`).
+/// `tools/qemu/build-public-egress-v2.ps1 -RefusalTrace` applies the policy
+/// v2 and refusal trace patches. The receipt is
+/// `tools/qemu/public-egress-refusal-trace-receipt.json`. Production and
+/// qualification use this bundle for policy v2. Only the open-minimal
+/// fixture enables tracing. Real egress is **unverified on real
 /// hardware**.
 pub const MODES_EGRESS_BUILD: ReviewedEgressBuild = ReviewedEgressBuild {
     qemu: ArtifactPin {
-        size: 28_672_071,
-        sha256: hex32("8d0dd48b9cbdc85776b593732ff3e5dcf1126ed6aca46b4fb87d0ca5a8050e9f"),
+        size: 28_696_933,
+        sha256: hex32("d4a7b779de32b66f5f51d02dad619f6b01b487b983bb19b7b5b427d20e28fa5d"),
     },
     receipt: ArtifactPin {
-        size: 3_597,
-        sha256: hex32("80a24b234c1795469e7d1210b26b89883c0de11b1275e4e25329b4395d6b6860"),
+        size: 3_908,
+        sha256: hex32("426ee6bfd8e55c138999889246f549e66af29ddd201f1bfb620ea07379678e27"),
     },
     manifest: ArtifactPin {
         size: 11_917,
-        sha256: hex32("f182a6c207f4a01f31e5b31adfb9999092d5c9100c9385c1945ac5b70c300034"),
+        sha256: hex32("f88ca3b5b9df87ef5e432fbee944c61ec5f6ef3670c2637f9f0cc4aabce6dd23"),
     },
     payload_count: 136,
     qemu_img: ArtifactPin {
         size: 2_518_302,
-        sha256: hex32("a166469bdb3f3ed3e7136eb56702fd79de7f54918f95f33e12a50453debc7d91"),
+        sha256: hex32("2a7cd4b1d726d64cc918fe61ebdfe4a255766e907d60b4e0764258aeaf187035"),
     },
     // The EDK2 firmware blobs are byte-identical to the E1a build's.
     firmware_code: ArtifactPin {

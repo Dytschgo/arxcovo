@@ -38,9 +38,9 @@ Leave existing VMs, their hypervisor settings and the old Lab Manager untouched.
   workspace peak reservation is 133 GiB for four independent pairs and
   installer seed headroom.
 - Supply the stock 11.1.3 bundle and the reviewed patched distribution
-  for the mode being qualified. For G3 open mode use
-  `11.1.3-arx-egress-3` from the
-  [policy v2 receipt](../tools/qemu/public-egress-v2-receipt.json).
+  for the mode being qualified. For policy v2 use the shared
+  `11.1.3-arx-egress-4` bundle.
+  [Shared bundle receipt](../tools/qemu/public-egress-refusal-trace-receipt.json)
   The legacy public-only v1 path can use E1a, `11.1.3-arx-egress-2`.
   Independently verify the QEMU source archive and signature, libslirp
   archive, patch and toolchain against review. Match the reviewed installed
