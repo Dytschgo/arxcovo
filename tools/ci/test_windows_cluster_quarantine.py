@@ -739,22 +739,18 @@ class HeavyServiceGroupTests(unittest.TestCase):
                     assert_heavy_service_group(mutant)
 
 
-# Kept in this module because the existing static CI step selects this file.
 B2_TEST = "b2_snapshot_barrier_races_busy_unpublish_pending_removal_and_old_origin"
 B2_TEST_ATTR = "#[tokio::test]"
-B2_TESTS_DECL = "pub(crate) mod tests {"
-# Raw substring counts after the macOS gate was removed, plus the one
-# Windows x86_64 gate on the included native TEST run fixture module.
-B2_TESTS_CFG = 24
-B2_TESTS_IGNORE = 0
-B2_DECL_CFG = 1
-B2_PATH_ATTRS = 0
+B2_VM = Path("crates/arxd/src/mcp/vm.rs")
+B2_TESTS = B2_VM.with_suffix("") / "tests.rs"
+B2_DECL = "pub(crate) mod tests;"
+B2_FRAGMENT = r'::std::include!\("((?:tests/[a-z_]+|vault_test_cases)\.rs)"\);'
+# Audited cfg and ignore counts across the fragments.
+B2_TOKENS = (24, 0)
 
 
 def _strip_block_comments(text):
-    # Join tokens a block comment splits (`ig/**/nore`) without dropping a
-    # `cfg` or `ignore` that is written in the raw text, including inside
-    # comments and strings. Those raw substrings are counted separately.
+    # Join tokens split by comments.
     return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
 
 
@@ -762,109 +758,122 @@ def _norm(text):
     return re.sub(r"\s+", "", text)
 
 
-def _tests_parts(source):
-    if source.count(B2_TESTS_DECL) != 1:
-        raise AssertionError("vm tests module binding required")
-    prefix, tests = source.split(B2_TESTS_DECL, 1)
-    start = prefix.rfind("\n}")
-    if start < 0:
-        raise AssertionError("vm tests module binding required")
-    # Attributes on `mod tests`, through the declaration, including any path.
-    declaration = prefix[start:] + B2_TESTS_DECL
-    return declaration, tests
+def _b2_items(source, pattern):
+    masked = _mask_comments(source)
+    for item in re.finditer(pattern, masked, re.M):
+        start = item.start()
+        prefix = masked[:start]
+        if sum(prefix.count(c) for c in "({[") == sum(prefix.count(c) for c in ")}]"):
+            yield source[_attribute_cut(prefix):start], source[start:item.end()]
 
 
-def assert_b2_runs_on_all_platforms(source):
-    declaration, tests = _tests_parts(source)
-    stripped = _strip_block_comments(tests)
-    if (tests.count("cfg"), tests.count("ignore"),
-            stripped.count("cfg"), stripped.count("ignore")) != (
-            B2_TESTS_CFG, B2_TESTS_IGNORE, B2_TESTS_CFG, B2_TESTS_IGNORE):
-        raise AssertionError("tests module cfg or ignore token count drifted")
-    decl_stripped = _strip_block_comments(declaration)
-    if (declaration.count("cfg"), decl_stripped.count("cfg")) != (B2_DECL_CFG, B2_DECL_CFG):
-        raise AssertionError("tests module declaration cfg count drifted")
-    file_stripped = _strip_block_comments(source)
-    if (source.count("#[path"), file_stripped.count("#[path")) != (B2_PATH_ATTRS, B2_PATH_ATTRS):
+def _read_b2_source(path):
+    current = ROOT
+    for part in path.parts:
+        current /= part
+        if current.is_symlink() or getattr(current.lstat(), "st_file_attributes", 0) & 0x400:
+            raise AssertionError(f"unsafe B2 path: {path}")
+    limit = 1 << 20
+    if not current.is_file():
+        raise AssertionError(f"not a file: {path}")
+    with current.open("rb") as source:
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise AssertionError(f"B2 source too large: {path}")
+    return data.decode("utf-8").replace("\r\n", "\n")
+
+
+def assert_b2_runs_on_all_platforms(read_source):
+    vm = read_source(B2_VM)
+    if "#[path" in vm or "#[path" in _strip_block_comments(vm):
         raise AssertionError("vm.rs path attribute would redirect the tests module")
-    masked = _mask_comments(tests)
-    starts = list(re.finditer(r"^[ \t]*async fn " + B2_TEST + r"\(", masked, re.M))
-    if len(starts) != 1:
-        raise AssertionError("b2 snapshot barrier test must have one active definition")
-    start = starts[0].start()
-    cut = _attribute_cut(masked[:start])
-    if _norm(tests[cut:start]) != B2_TEST_ATTR:
-        raise AssertionError("b2 snapshot barrier must stay an unconditional test")
+    bindings = list(_b2_items(vm, r"^" + re.escape(B2_DECL) + r"$"))
+    if [_norm(attrs) for attrs, _ in bindings] != ["#[cfg(test)]"]:
+        raise AssertionError("vm tests module binding required")
+
+    tests = read_source(B2_TESTS)
+    parts = {B2_TESTS: tests}
+    # ::std prevents local macros and imports from shadowing include!.
+    for attrs, line in _b2_items(tests, r"^[ \t]*(?:::std::)?include\s*!.*$"):
+        include = re.fullmatch(B2_FRAGMENT, line.strip())
+        if not include or _norm(_mask_comments(attrs)):
+            raise AssertionError("expected unconditional ::std::include! of a test fragment")
+        fragment = B2_TESTS.parent / include[1]
+        if fragment in parts:
+            raise AssertionError("duplicate test fragment include")
+        parts[fragment] = read_source(fragment)
+
+    sources = "\n".join(parts.values())
+    for version in (sources, _strip_block_comments(sources)):
+        if (version.count("cfg"), version.count("ignore")) != B2_TOKENS:
+            raise AssertionError("tests module cfg or ignore token count drifted")
+
+    signature = "async fn " + B2_TEST + "("
+    attributes = [
+        _norm(attrs)
+        for source in parts.values()
+        if signature in source
+        for attrs, _ in _b2_items(source, r"^" + re.escape(signature))
+    ]
+    if attributes != [B2_TEST_ATTR]:
+        raise AssertionError("b2 snapshot barrier must stay one unconditional test in mcp::vm::tests")
 
 
 class B2SnapshotBarrierCoverageTests(unittest.TestCase):
     def test_b2_snapshot_barrier_runs_on_all_platforms(self):
-        source = (ROOT / "crates/arxd/src/mcp/vm.rs").read_text(encoding="utf-8")
-        assert_b2_runs_on_all_platforms(source)
+        sources = {}
+
+        def read_source(path):
+            if path not in sources:
+                sources[path] = _read_b2_source(path)
+            return sources[path]
+
+        assert_b2_runs_on_all_platforms(read_source)
+        frag = B2_TESTS.parent / "tests/snapshot_protection.rs"
         signature = "async fn " + B2_TEST + "("
-        target = B2_TEST_ATTR + "\n    " + signature
+        target = B2_TEST_ATTR + "\n" + signature
         other = "async fn stale_copy_cleanup_preserves_committed_static_point_and_active_media("
-        mutants = {
-            "macOS gate restored": source.replace(
-                signature,
-                '#[cfg_attr(target_os = "macos", ignore = "flaky")]\n    ' + signature,
-                1,
-            ),
-            "test attribute removed": source.replace(target, signature, 1),
-            "test attribute commented out": source.replace(target, "// " + target, 1),
-            "renamed function": source.replace(signature, "async fn renamed(", 1),
-            "neighbor ignore": source.replace(other, "#[ignore]\n    " + other, 1),
-            "cfg on target function": source.replace(
-                target,
-                '    #[cfg(not(target_os="linux"))]\n    ' + target,
-                1,
-            ),
-            "cfg on neighbor": source.replace(
-                other, '#[cfg(not(target_os="linux"))]\n    ' + other, 1
-            ),
-            "cfg on tests module": source.replace(
-                "#[cfg(test)]\n" + B2_TESTS_DECL,
-                '#[cfg(not(target_os="linux"))]\n#[cfg(test)]\n' + B2_TESTS_DECL,
-                1,
-            ),
-            "inner cfg on tests module": source.replace(
-                B2_TESTS_DECL + "\n",
-                B2_TESTS_DECL + "\n    #![cfg(not(windows))]\n",
-                1,
-            ),
-            "comment cfg on target": source.replace(
-                target,
-                "    #[/* Fixture limitation */ cfg(not(target_os = \"windows\"))] "
-                "// Platform restriction\n    " + target,
-                1,
-            ),
-            "comment cfg on neighbor": source.replace(
-                "    #[tokio::test]\n    " + other,
-                "    #[/* Fixture limitation */ cfg(not(target_os = \"windows\"))]\n"
-                "    #[tokio::test]\n    " + other,
-                1,
-            ),
-            "raw cfg identifier": source.replace(
-                target,
-                "    #[r#cfg(not(target_os = \"windows\"))] // raw\n    " + target,
-                1,
-            ),
-            "macro generated cfg": source.replace(
-                B2_TESTS_DECL + "\n",
-                B2_TESTS_DECL + "\n"
-                "    macro_rules! hide { ($item:item) => { "
-                "#[cfg(not(target_os = \"windows\"))] $item }; }\n",
-                1,
-            ),
-            "comment split ignore": source.replace(
-                other, "#[ig/**/nore]\n    " + other, 1
-            ),
-        }
-        for label, mutant in mutants.items():
+        include = '::std::include!("tests/snapshot_protection.rs");'
+        gate = "#[cfg(not(windows))]\n"
+        start = sources[frag].index(target)
+        end = sources[frag].index("\n\n" + B2_TEST_ATTR + "\n" + other, start)
+        test = sources[frag][start:end]
+        cases = [
+            ("removed test", frag, test, ""),
+            ("renamed test", frag, signature, "async fn renamed("),
+            ("test attribute removed", frag, target, signature),
+            ("test attribute commented out", frag, target, "// " + target),
+            ("nested test", frag, test, "mod nested {\n" + test + "\n}"),
+            ("macOS gate restored", frag, target, '#[cfg_attr(target_os = "macos", ignore)]\n' + target),
+            ("cfg on test", frag, target, gate + target),
+            ("comment cfg on test", frag, target, "#[/* gate */ cfg(not(windows))]\n" + target),
+            ("raw cfg on test", frag, target, "#[r#cfg(not(windows))]\n" + target),
+            ("cfg on neighbor", frag, other, gate + other),
+            ("comment cfg on neighbor", frag, other, "#[/* gate */ cfg(not(windows))]\n" + other),
+            ("neighbor ignore", frag, other, "#[ignore]\n" + other),
+            ("comment split ignore", frag, other, "#[ig/**/nore]\n" + other),
+            ("cfg on module", B2_VM, B2_DECL, gate + B2_DECL),
+            ("redirected module", B2_VM, B2_DECL, '#[path = "other.rs"]\n' + B2_DECL),
+            ("inner cfg on module", B2_TESTS, "use super::", "#![cfg(not(windows))]\nuse super::"),
+            ("macro cfg", B2_TESTS, include,
+             "macro_rules! hide { ($i:item) => { #[cfg(not(windows))] $i }; }\n" + include),
+            ("removed include", B2_TESTS, include, "// " + include),
+            ("gated include", B2_TESTS, include, gate + include),
+            ("nested include", B2_TESTS, include, "mod nested {\n" + include + "\n}"),
+            ("unsafe include", B2_TESTS, include, '::std::include!("../snapshot_protection.rs");'),
+        ]
+        redirect = ('macro_rules! include { ("tests/snapshot_protection.rs") => '
+                    '{ ::std::include!("tests/snapshot_protection_filtered.rs"); }; '
+                    '($path:literal) => { ::std::include!($path); }; }')
+        for shadow in (redirect, 'use helper::redirect as include;', 'use helper::include;',
+                       '#[macro_use] mod helper;', '#[macro_use] extern crate helper;'):
+            cases.append((shadow, B2_TESTS, include, shadow + '\n' + include.removeprefix('::std::')))
+        for label, path, old, new in cases:
             with self.subTest(mutant=label):
-                self.assertNotEqual(mutant, source)
+                mutant = sources[path].replace(old, new, 1)
+                self.assertNotEqual(mutant, sources[path])
                 with self.assertRaises(AssertionError):
-                    assert_b2_runs_on_all_platforms(mutant)
+                    assert_b2_runs_on_all_platforms({**sources, path: mutant}.__getitem__)
 
 
 # The C11 case must run wherever the Linux-only hosted module is compiled.
