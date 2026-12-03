@@ -513,7 +513,7 @@ mod tests {
             let result = wait_for_receiver_store(
                 &node,
                 None,
-                |_, _| {
+                |(), _| {
                     assert!(node.try_lock().is_err());
                     if busy {
                         Err::<(), _>(ObservationRefusal::StoreBusy)
@@ -828,7 +828,7 @@ mod tests {
             .ok()
             .map(|_| rx.recv_timeout(Duration::from_secs(5)));
         drop(guard);
-        let joined = spawned.map(|worker| worker.join());
+        let joined = spawned.map(std::thread::JoinHandle::join);
         assert!(matches!(joined, Ok(Ok(()))));
         assert!(matches!(
             observed,
@@ -849,7 +849,7 @@ mod tests {
                 panic!("deliberate registry mutex poison");
             }
         });
-        let joined = spawned.map(|worker| worker.join());
+        let joined = spawned.map(std::thread::JoinHandle::join);
         assert!(matches!(joined, Ok(Err(_))));
         assert!(sm.0.is_poisoned());
         assert_eq!(

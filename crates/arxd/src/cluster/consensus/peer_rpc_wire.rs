@@ -21,7 +21,7 @@ pub(super) enum Kind {
 impl Kind {
     fn limit(self) -> usize {
         match self {
-            Self::AppendRequest => 264068,
+            Self::AppendRequest => 264_068,
             Self::AppendReply => 26,
             Self::VoteRequest | Self::PreVoteRequest => 60,
             Self::VoteReply | Self::PreVoteReply => 43,
@@ -102,7 +102,7 @@ fn frame(route: Route, kind: Kind, payload: &[u8]) -> Result<Vec<u8>, WireError>
     Ok(b)
 }
 fn body(bytes: &[u8], kind: Kind) -> Result<(Route, &[u8]), WireError> {
-    if bytes.len() < HEADER_LEN || bytes.len() > 264112 {
+    if bytes.len() < HEADER_LEN || bytes.len() > 264_112 {
         return Err(WireError::Limit);
     }
     let h = inspect_header(&bytes[..HEADER_LEN])?;
@@ -159,7 +159,7 @@ pub(super) fn encode_vote(
     put_optional(&mut b, r.last_log_id)?;
     b.push(u8::from(r.leadership_transfer_from.is_some()));
     if let Some(v) = r.leadership_transfer_from {
-        put_vote(&mut b, v)
+        put_vote(&mut b, v);
     }
     frame(route, kind, &b)
 }
@@ -378,11 +378,11 @@ mod tests {
         let mut b = [11u64.to_be_bytes(), 7u64.to_be_bytes()].concat();
         b.extend([0, 1]);
         for n in [8u64, 2, 0] {
-            b.extend(n.to_be_bytes())
+            b.extend(n.to_be_bytes());
         }
         b.push(1);
         for n in [9u64, 4] {
-            b.extend(n.to_be_bytes())
+            b.extend(n.to_be_bytes());
         }
         b.push(1);
         for (k, t) in [(Kind::VoteRequest, 3), (Kind::PreVoteRequest, 5)] {
@@ -413,13 +413,13 @@ mod tests {
             let mut b = [9u64.to_be_bytes(), 4u64.to_be_bytes()].concat();
             b.extend([1, u8::from(grant), 1]);
             for n in [8u64, 2, 0] {
-                b.extend(n.to_be_bytes())
+                b.extend(n.to_be_bytes());
             }
             for (k, t) in [(Kind::VoteReply, 4), (Kind::PreVoteReply, 6)] {
                 let expected = literal(t, &b);
                 assert_eq!(encode_vote_reply(route(), k, &r).unwrap(), expected);
                 let (_, q) = decode_vote_reply(&expected, k).unwrap();
-                assert_eq!(q, r)
+                assert_eq!(q, r);
             }
         }
     }
@@ -449,7 +449,7 @@ mod tests {
         x.push(0);
         assert!(decode_vote(&x, Kind::PreVoteRequest).is_err());
         for (k, max) in [
-            (1, 264068u32),
+            (1, 264_068_u32),
             (2, 26),
             (3, 60),
             (4, 43),
@@ -518,7 +518,7 @@ mod snapshot_tests {
         for (n, a) in [(1u64, b"a:1"), (2, b"b:2"), (3, b"c:3")] {
             canonical.extend(n.to_be_bytes());
             canonical.push(3);
-            canonical.extend(a)
+            canonical.extend(a);
         }
         let membership = MembershipBlob::new(canonical.clone()).unwrap();
         let mp = LogPos { index: 1, ..p };
@@ -539,11 +539,11 @@ mod snapshot_tests {
         let mut payload = [9u64.to_be_bytes(), 7u64.to_be_bytes()].concat();
         payload.extend([1, 1]);
         for n in [1u64, 7, 1] {
-            payload.extend(n.to_be_bytes())
+            payload.extend(n.to_be_bytes());
         }
         payload.push(1);
         for n in [1u64, 7, 1] {
-            payload.extend(n.to_be_bytes())
+            payload.extend(n.to_be_bytes());
         }
         payload.extend((canonical.len() as u16).to_be_bytes());
         payload.extend(canonical);

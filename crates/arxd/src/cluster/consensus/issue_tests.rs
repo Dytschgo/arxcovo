@@ -909,7 +909,7 @@ async fn anchored_single_voter_receipt_replay_and_revocation() {
         assert_eq!(proven.digest(),KeyDigest::of_spki(cert.public_key().raw).unwrap());
         let (wait,release)=arm(n,PausePoint::AfterCommit); release_hook=Some(release);
         let enrollment=n.enroll(&ca,&clock,input(&code,2),&der);tokio::pin!(enrollment);
-        tokio::select! { _=entered(wait)=>{}, r=&mut enrollment=>panic!("enrollment completed before revoke: {:?}",r.err()) }
+        tokio::select! { ()=entered(wait)=>{}, r=&mut enrollment=>panic!("enrollment completed before revoke: {:?}",r.err()) }
         n.propose(Command::Remove{cluster:[1;16],node:first.node,proposed_at_ms:NOW}).await.unwrap();
         release_hook.take().unwrap().send(()).unwrap();
         assert!(matches!(enrollment.await,Err(IssueError::Revoked)));

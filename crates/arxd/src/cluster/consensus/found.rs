@@ -755,7 +755,7 @@ pub(in crate::cluster::consensus) mod observation {
             "\ntrace_schema=deadline,append_term,append_leader,append_index,append_ok,apply_arrival,store_ok,responder_boundary,owner_send,entry_metrics_time,last_log,local_committed,last_applied,decision_metrics_time,last_log,local_committed,last_applied,apply_term,apply_leader,apply_index"
         );
         for (i, w) in s.trace.iter().enumerate() {
-            let _ = write!(out, "\ntrace={} scalar={}", i, w);
+            let _ = write!(out, "\ntrace={i} scalar={w}");
         }
         for (i, w) in s.words.iter().enumerate() {
             let _ = write!(

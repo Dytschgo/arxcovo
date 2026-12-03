@@ -7,9 +7,11 @@ pub(super) mod custody;
 mod tests;
 use super::enrollment::{ClusterId, NodeId};
 pub const MAX_CSR: usize = 4096;
+#[must_use]
 pub fn node_uri(cluster: ClusterId, node: NodeId) -> String {
     format!("arxcovo://cluster/{}/node/{}", hex::encode(cluster), node)
 }
+#[must_use]
 pub fn parse_node_uri(uri: &str) -> Option<(ClusterId, NodeId)> {
     if uri.len() > 77 {
         return None;

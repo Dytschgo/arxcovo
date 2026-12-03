@@ -87,7 +87,7 @@ fn canonical_codecs_and_full_payload_semantic_rejections() {
             bad_row(&b, |x| x[32] = tag);
         }
         bad_row(&b, |x| {
-            x[24..32].copy_from_slice(&(i64::MAX as u64 + 1).to_be_bytes())
+            x[24..32].copy_from_slice(&(i64::MAX as u64 + 1).to_be_bytes());
         });
         let mut flipped = b.clone();
         let n = flipped.len() - 1;
@@ -156,7 +156,7 @@ fn canonical_codecs_and_full_payload_semantic_rejections() {
     bad_meta(&b, |x| x[70..78].copy_from_slice(&5u64.to_be_bytes()));
     bad_meta(&b, |x| x[70..78].copy_from_slice(&2u64.to_be_bytes()));
     bad_meta(&b, |x| {
-        x[94..102].copy_from_slice(&(i64::MAX as u64 + 1).to_be_bytes())
+        x[94..102].copy_from_slice(&(i64::MAX as u64 + 1).to_be_bytes());
     });
     // The command codec retains all times; deterministic rejection belongs to apply.
     let mut core = EnrollmentState::new([1; 16], NodeId::new(10).unwrap());

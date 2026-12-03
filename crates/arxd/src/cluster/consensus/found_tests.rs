@@ -524,7 +524,7 @@ impl Drop for Gate {
 async fn drop_admitted(n: &ConsensusNode, ca: &ClusterCa, csr: &[u8], remaining: usize) {
     let future = issue(n, ca, csr);
     tokio::pin!(future);
-    tokio::select! {biased; r=&mut future=>panic!("unexpected result: {:?}",r.err()), _=async {while n.read_permits.available_permits()!=remaining {tokio::task::yield_now().await;}}=>{}}
+    tokio::select! {biased; r=&mut future=>panic!("unexpected result: {:?}",r.err()), ()=async {while n.read_permits.available_permits()!=remaining {tokio::task::yield_now().await;}}=>{}}
 }
 async fn released(n: &ConsensusNode) {
     timeout(Duration::from_secs(2), async {

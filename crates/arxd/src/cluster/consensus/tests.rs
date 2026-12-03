@@ -101,7 +101,7 @@ fn codec_rejects_noncanonical_and_out_of_bounds_memberships() {
         assert_eq!(
             decode(&MembershipBlob::new(bytes).unwrap()),
             Err(StoreError::Membership)
-        )
+        );
     };
     for (at, value) in [
         (0, 2),

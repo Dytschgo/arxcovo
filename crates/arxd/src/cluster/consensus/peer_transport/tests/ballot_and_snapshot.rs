@@ -83,7 +83,7 @@ async fn rpc_snapshot_independent_mismatches_zero_dispatch() {
     for offset in [52, 60, 61, 69, 77, 85, 86, valid.len() - 1] {
         let mut b = valid.clone();
         b[offset] ^= 1;
-        cases.push(b)
+        cases.push(b);
     }
     let mut old = valid.clone();
     old[4] = 1;
@@ -95,7 +95,7 @@ async fn rpc_snapshot_independent_mismatches_zero_dispatch() {
         let closed = receiver.close().await;
         assert!(closed.is_ok() && reclaimed(&receiver));
         assert!(result.is_err());
-        assert!(spy.calls.lock().unwrap().is_empty())
+        assert!(spy.calls.lock().unwrap().is_empty());
     }
     let mut huge = full_snapshot(&f);
     huge.snapshot = vec![0; 16385];
@@ -250,9 +250,9 @@ async fn rpc_snapshot_cancel_owned_future_at_tls_and_reply_phases() {
             matches!(result,Ok(Err(openraft::errors::StreamingError::Closed(ref c))) if *c==expected)
         );
         if phase != Stage::ReplyRead {
-            assert!(spy.calls.lock().unwrap().is_empty())
+            assert!(spy.calls.lock().unwrap().is_empty());
         } else {
-            assert_eq!(spy.calls.lock().unwrap().len(), 1)
+            assert_eq!(spy.calls.lock().unwrap().len(), 1);
         }
     }
 }
