@@ -60,6 +60,61 @@ function assertSplitInvalid(data, detail) {
   assert.throws(() => budget(measure(sample([[0, 0, 1000], [0, 0, 1000], [0, 0, 1000]], 1000)), result, true), detail);
 }
 
+test('the ten-job budget includes both Windows Rust shards and requires all three gates to wait for the slower one', () => {
+  const data = splitSample(Array(6).fill([0, 200, 650]), Array(3).fill([850, 860, 870]));
+  const first = data.jobs.jobs.find(job => job.name === 'rust (windows-latest)');
+  first.name = 'rust (windows-latest, shard 1/2)';
+  const second = { ...first, id: 10, name: 'rust (windows-latest, shard 2/2)', completed_at: iso(850) };
+  data.jobs.jobs.push(second);
+  data.jobs.total_count = 10;
+  const coverage = { name: 'Verify Windows nextest execution coverage', status: 'completed', conclusion: 'success' };
+  const gates = data.jobs.jobs.filter(job => job.name.startsWith('verify ('));
+  for (const gate of gates) gate.steps = [coverage];
+  const result = measure(data);
+  assert.deepEqual([result.credit, result.chargedSeconds, result.longestJobSeconds], ['applied', 790, 650]);
+  for (const gate of gates) {
+    for (const steps of [[], [{ ...coverage, conclusion: 'skipped' }], [coverage, coverage]]) {
+      gate.steps = steps;
+      assertSplitInvalid(data, `invalid execution coverage check for ${gate.name}`);
+    }
+    gate.steps = [coverage];
+    gate.created_at = iso(849);
+    assertSplitInvalid(data, `early ${gate.name}`);
+    gate.created_at = iso(850);
+  }
+  second.conclusion = 'failure';
+  assert.equal(measure(data).credit, 'withheld:not-green');
+  second.conclusion = 'success';
+  for (const name of [first.name, 'rust (windows-latest)', 'rust (windows-latest, shard 3/2)']) {
+    second.name = name;
+    assertSplitInvalid(data, name);
+  }
+  data.jobs.jobs.pop();
+  data.jobs.total_count = 9;
+  assertSplitInvalid(data, 'missing second shard cannot pass as historical nine-job CI');
+});
+
+test('the archive layout includes the build and both shards on the Windows execution path', () => {
+  const data = splitSample(Array(6).fill([0, 200, 530]), Array(3).fill([850, 860, 870]));
+  const first = data.jobs.jobs.find(job => job.name === 'rust (windows-latest)');
+  const build = { ...first, id: 11, name: 'rust (windows-latest, build)', completed_at: iso(450) };
+  const checks = { ...first, id: 12, name: 'rust (windows-latest, checks)' };
+  Object.assign(first, { name: 'rust (windows-latest, shard 1/2)', created_at: iso(450), started_at: iso(500), completed_at: iso(800) });
+  const second = { ...first, id: 10, name: 'rust (windows-latest, shard 2/2)', completed_at: iso(850) };
+  data.jobs.jobs.push(second, build, checks);
+  data.jobs.total_count = 12;
+  for (const gate of data.jobs.jobs.filter(job => job.name.startsWith('verify ('))) {
+    gate.steps = [{ name: 'Verify Windows nextest execution coverage', status: 'completed', conclusion: 'success' }];
+  }
+  const result = measure(data);
+  assert.deepEqual([result.credit, result.longestJobSeconds], ['applied', 600]);
+  build.completed_at = iso(501);
+  assertSplitInvalid(data, 'shard started before the shared build completed');
+  build.completed_at = iso(450);
+  checks.name = 'rust (windows-latest, unexpected)';
+  assertSplitInvalid(data, 'missing independent Windows checks job');
+});
+
 test('early-created nine-job gates are invalid and retain the original 900-second wall rule', () => {
   for (const seconds of [900, 901, 1000]) {
     const data = splitSample(undefined, Array(3).fill([0, 400, 500]), seconds);

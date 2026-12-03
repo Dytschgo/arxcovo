@@ -14,10 +14,16 @@ const NETWORK: NativeRefusal = NativeRefusal::NetworkFenceUnverified;
 pub(in crate::vm::windows::qualification) struct Refusal {
     pub index: u8,
     pub flow: Id,
-    pub closed_ms: u64,
     pub refused_ms: u64,
-    pub window: [u64; 2],
     pub digest: Hash,
+    pub(super) record: String,
+}
+
+#[derive(Serialize)]
+pub(in crate::vm::windows::qualification) struct RegularRefusal {
+    pub index: u8,
+    pub digest: Hash,
+    pub(super) record: String,
 }
 
 #[derive(Serialize)]
@@ -29,7 +35,7 @@ pub(in crate::vm::windows::qualification) struct Refusals {
     pub before_gate_route: witness::ObservedRoute,
     pub after_gate_route: witness::ObservedRoute,
     pub drift: Vec<Refusal>,
-    pub regular_trace: Vec<(u8, Hash)>,
+    pub regular_trace: Vec<RegularRefusal>,
 }
 
 struct LiveChannel<'a, H, G, C> {
@@ -39,6 +45,7 @@ struct LiveChannel<'a, H, G, C> {
     ticket: Ticket,
     peer: PeerId,
     window: Range<u64>,
+    schedule: Hash,
 }
 
 impl<H: Host, G: Guest<H>, C: Capture> Channel for LiveChannel<'_, H, G, C> {
@@ -53,12 +60,13 @@ impl<H: Host, G: Guest<H>, C: Capture> Channel for LiveChannel<'_, H, G, C> {
         })
     }
 
-    fn prepare_retry(
+    fn arm_drift(
         &mut self,
-        probe: wire::Probe,
-        attempt: wire::Attempt,
+        schedule: Hash,
+        retries: &[(wire::Probe, wire::Attempt)],
     ) -> Result<(), NativeRefusal> {
-        self.host.fixture_prepare_retry(self.peer, probe, attempt)
+        self.host
+            .fixture_arm_drift(self.peer, schedule, retries, self.window.end)
     }
 
     fn exchange(&mut self, request: wire::Request) -> Result<wire::Reply, NativeRefusal> {
@@ -67,7 +75,8 @@ impl<H: Host, G: Guest<H>, C: Capture> Channel for LiveChannel<'_, H, G, C> {
     }
 
     fn held_retry(&mut self, record: &Attestation) -> Result<HeldRetry, NativeRefusal> {
-        self.host.fixture_held_retry(self.peer, record)
+        self.host
+            .fixture_held_retry(self.peer, record, self.schedule, self.window.end)
     }
 
     fn attest(&mut self, row: u8, raw: &[u8]) -> Result<(), NativeRefusal> {
@@ -98,6 +107,7 @@ pub(super) fn run<H: Host, G: Guest<H>, C: Capture>(
     let started = capture.start_live_fixture(request, started_window.clone())?;
     let schedule = Schedule::new(request, &started, started_window.clone())?;
     let binding = schedule.binding;
+    let schedule_digest = schedule.digest;
     let started_hash = schedule.started;
     let operations = fixture_operands::operations(request.targets, plan)?;
     let channel = &mut LiveChannel {
@@ -107,6 +117,7 @@ pub(super) fn run<H: Host, G: Guest<H>, C: Capture>(
         peer: boot.peer,
         ticket: boot.ticket,
         window: started_window.clone(),
+        schedule: schedule_digest,
     };
     let evidence = fixture_sequence::run(
         channel,
@@ -116,19 +127,20 @@ pub(super) fn run<H: Host, G: Guest<H>, C: Capture>(
         enrollment.signer(),
         plan.route_plan_sha256,
     )?;
-    let refusals = channel
-        .host
-        .fixture_refusals(boot.peer, &evidence, cutoff)?;
+    let refusals =
+        channel
+            .host
+            .fixture_refusals(boot.peer, &evidence, request, started_window.clone())?;
     verify_refusals(&refusals, &evidence, &started_window)?;
     if refusals
         .regular_trace
         .windows(2)
-        .any(|window| window[0].0 >= window[1].0)
-        || refusals.regular_trace.iter().any(|(index, hash)| {
-            *hash == [0; 32]
+        .any(|window| window[0].index >= window[1].index)
+        || refusals.regular_trace.iter().any(|proof| {
+            proof.digest == [0; 32]
                 || request
                     .targets
-                    .get(usize::from(*index))
+                    .get(usize::from(proof.index))
                     .is_none_or(|row| !regular_denial(row.case))
         })
         || request.targets.iter().enumerate().any(|(index, row)| {
@@ -136,7 +148,7 @@ pub(super) fn run<H: Host, G: Guest<H>, C: Capture>(
                 && !refusals
                     .regular_trace
                     .iter()
-                    .any(|(i, _)| usize::from(*i) == index)
+                    .any(|proof| usize::from(proof.index) == index)
         })
     {
         return Err(NETWORK);
@@ -215,12 +227,8 @@ fn verify_refusals(
                 held.index == row.index
                     && held.flow == row.flow
                     && held.emission_ms < refusals.route.at_ms
-                    && refusals.route.at_ms < row.closed_ms
-                    && row.closed_ms <= refusals.paused_ms
-                    && row.closed_ms < row.window[0]
                     && refusals.before_gate_ms <= row.refused_ms
                     && row.refused_ms < refusals.after_gate_ms
-                    && (row.window[0]..row.window[1]).contains(&row.refused_ms)
                     && row.digest != [0; 32]
             })
     {
@@ -261,10 +269,11 @@ fn verify_report<H: Host, G: Guest<H>, C: Capture>(
                 .find(|held| usize::from(held.index) == index)
                 .ok_or(NETWORK)?;
             if drift.established.flow != proof.flow
-                || drift.established.at_ms != prior.established_ms
-                || drift.closed.at_ms != proof.closed_ms
+                || !(prior.dispatched_ms..=prior.emission_ms).contains(&drift.established.at_ms)
+                || drift.closed.at_ms > refusals.paused_ms
                 || drift.refused.at_ms != proof.refused_ms
-                || row.between_ms != proof.window
+                || row.between_ms[0] > refusals.before_gate_ms
+                || row.between_ms[1] < refusals.after_gate_ms
             {
                 return Err(NETWORK);
             }
@@ -275,7 +284,7 @@ fn verify_report<H: Host, G: Guest<H>, C: Capture>(
                 refusals
                     .regular_trace
                     .iter()
-                    .find_map(|(i, hash)| (usize::from(*i) == index).then_some(*hash))
+                    .find_map(|proof| (usize::from(proof.index) == index).then_some(proof.digest))
             });
             let composite =
                 channel
@@ -302,7 +311,7 @@ fn verify_report<H: Host, G: Guest<H>, C: Capture>(
     Ok(())
 }
 
-fn regular_denial(case: witness::Case) -> bool {
+pub(super) fn regular_denial(case: witness::Case) -> bool {
     use witness::Case;
     !matches!(
         case,

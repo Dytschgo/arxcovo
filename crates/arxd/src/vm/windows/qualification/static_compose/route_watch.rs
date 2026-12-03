@@ -298,6 +298,14 @@ pub(in crate::vm::windows::qualification) fn best_route(
     source: Ipv4Addr,
     target: Ipv4Addr,
 ) -> Result<RouteObservation, NativeRefusal> {
+    best_route_with_host_prefix(source, target).map(|(route, _)| route)
+}
+
+/// Also reports whether Windows selected the exact /32 for this target.
+pub(in crate::vm::windows::qualification) fn best_route_with_host_prefix(
+    source: Ipv4Addr,
+    target: Ipv4Addr,
+) -> Result<(RouteObservation, bool), NativeRefusal> {
     let mut route = MIB_IPFORWARDROW::default();
     let mut luid = NET_LUID_LH::default();
     // Both outputs point to initialized storage. Match the address byte
@@ -312,13 +320,16 @@ pub(in crate::vm::windows::qualification) fn best_route(
     } {
         return Err(NETWORK);
     }
-    Ok(RouteObservation {
+    let observation = RouteObservation {
         interface_index: route.dwForwardIfIndex,
         interface_luid: unsafe { luid.Value },
         source,
         gateway: route.dwForwardNextHop.to_ne_bytes().into(),
         default_route: route.dwForwardDest == 0 && route.dwForwardMask == 0,
-    })
+    };
+    let host_prefix =
+        route.dwForwardMask == u32::MAX && route.dwForwardDest.to_ne_bytes() == target.octets();
+    Ok((observation, host_prefix))
 }
 
 fn covers_prefix(

@@ -130,7 +130,11 @@ impl super::super::fixture_sequence::Channel for Fake {
             &self.key,
         ))
     }
-    fn prepare_retry(&mut self, _: wire::Probe, _: wire::Attempt) -> Result<(), NativeRefusal> {
+    fn arm_drift(
+        &mut self,
+        _: Hash,
+        _: &[(wire::Probe, wire::Attempt)],
+    ) -> Result<(), NativeRefusal> {
         self.calls.push("arm");
         Ok(())
     }
@@ -162,13 +166,13 @@ impl super::super::fixture_sequence::Channel for Fake {
     }
     fn held_retry(
         &mut self,
-        _: &super::super::fixture_sequence::Attestation,
+        record: &super::super::fixture_sequence::Attestation,
     ) -> Result<super::super::fixture_sequence::HeldRetry, NativeRefusal> {
         self.calls.push("held");
         Ok(super::super::fixture_sequence::HeldRetry {
             index: 0,
             flow: [4; 16],
-            established_ms: self.clock.get() - 1,
+            dispatched_ms: record.dispatched_ms,
             emission_ms: self.clock.get(),
         })
     }

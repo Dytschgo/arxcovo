@@ -32,6 +32,7 @@ pub(super) async fn poll_store_until(deadline: Instant) -> bool {
 
 type AppliedStore = Weak<Mutex<super::StateStore>>;
 
+#[derive(Debug)]
 pub(super) enum ObservationRefusal {
     StoreBusy,
     Unavailable(&'static str),
@@ -92,12 +93,11 @@ async fn wait_for_store_reporting<T>(
     stage: &'static str,
     outer_deadline: Option<Instant>,
     observe: impl FnMut(Option<Instant>) -> Result<T, ObservationRefusal>,
-) -> Result<T, VerifyRefusal> {
+) -> Result<T, ObservationRefusal> {
     wait_for_store(outer_deadline, observe)
         .await
-        .map_err(|error| {
+        .inspect_err(|error| {
             record(stage, error.diagnostic_category());
-            error.into()
         })
 }
 
@@ -139,6 +139,29 @@ pub(super) async fn wait_for_store<T>(
 #[derive(Clone)]
 pub(super) struct AppliedRegistry(AppliedStore);
 
+#[cfg(test)]
+pub(super) struct StoreWaitProbe {
+    started: Instant,
+    pub(super) busy_polls: u32,
+    pub(super) last_busy: Option<Duration>,
+}
+
+#[cfg(test)]
+impl StoreWaitProbe {
+    pub(super) fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            busy_polls: 0,
+            last_busy: None,
+        }
+    }
+
+    fn busy(&mut self) {
+        self.busy_polls = self.busy_polls.saturating_add(1);
+        self.last_busy = Some(self.started.elapsed());
+    }
+}
+
 impl AppliedRegistry {
     pub(super) fn new(sm: &SmAdapter) -> Self {
         Self(Arc::downgrade(&sm.0))
@@ -152,10 +175,38 @@ impl AppliedRegistry {
         deadline: Instant,
         stage: &'static str,
     ) -> Result<(), VerifyRefusal> {
-        wait_for_store_reporting(stage, Some(deadline), |deadline| {
-            self.observe(cluster, node, key, deadline)
-        })
+        self.authorize_detailed(
+            cluster,
+            node,
+            key,
+            deadline,
+            stage,
+            #[cfg(test)]
+            None,
+        )
         .await
+        .map_err(Into::into)
+    }
+
+    pub(super) async fn authorize_detailed(
+        &self,
+        cluster: ClusterId,
+        node: NodeId,
+        key: KeyDigest,
+        deadline: Instant,
+        stage: &'static str,
+        #[cfg(test)] mut probe: Option<&mut StoreWaitProbe>,
+    ) -> Result<(), ObservationRefusal> {
+        let observe = |deadline| self.observe(cluster, node, key, deadline);
+        #[cfg(test)]
+        let observe = |deadline| {
+            observe(deadline).inspect_err(|error| {
+                if let (Some(probe), ObservationRefusal::StoreBusy) = (&mut probe, error) {
+                    probe.busy();
+                }
+            })
+        };
+        wait_for_store_reporting(stage, Some(deadline), observe).await
     }
 
     fn observe(
@@ -365,6 +416,7 @@ impl LearnerGate {
             self.try_authorize(cluster, node, key, bootstrap_allowed, deadline)
         })
         .await
+        .map_err(Into::into)
     }
 
     fn try_authorize(
@@ -614,6 +666,44 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn applied_registry_reports_a_missed_repoll_after_store_release() {
+        let (_dir, sm) = fixture();
+        let registry = AppliedRegistry::new(&sm);
+        let mut probe = StoreWaitProbe::new();
+        let deadline = Instant::now() + Duration::from_millis(75);
+        {
+            let mut authorization = std::pin::pin!(registry.authorize_detailed(
+                [1; 16],
+                node(1),
+                key(1),
+                deadline,
+                "peer-client",
+                Some(&mut probe),
+            ));
+            {
+                let _held = sm.0.lock().unwrap();
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(authorization.as_mut().poll(&mut cx).is_pending());
+            }
+            // The guard is free before the cap, but the waiter misses its repoll.
+            tokio::time::advance(STORE_WAIT).await;
+            assert!(matches!(
+                futures_util::poll!(&mut authorization),
+                Poll::Ready(Err(ObservationRefusal::StoreBusy))
+            ));
+        }
+        assert!(Instant::now() < deadline);
+        assert_eq!(probe.busy_polls, 1);
+        assert_eq!(probe.last_busy, Some(Duration::ZERO));
+        assert!(
+            registry
+                .authorize([1; 16], node(1), key(1), deadline, "peer-client")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn applied_registry_refuses_at_the_shorter_rpc_deadline() {
         let (_dir, sm) = fixture();
         let registry = AppliedRegistry::new(&sm);
@@ -678,7 +768,7 @@ mod tests {
                     .is_pending()
             );
         }
-        assert_eq!(observation.await, Ok(Some(position(1))));
+        assert_eq!(observation.await.unwrap(), Some(position(1)));
     }
 
     #[test]

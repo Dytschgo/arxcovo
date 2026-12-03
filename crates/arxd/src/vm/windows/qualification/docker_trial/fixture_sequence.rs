@@ -7,7 +7,7 @@ use serde::Serialize;
 
 const NETWORK: NativeRefusal = NativeRefusal::NetworkFenceUnverified;
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 pub(in crate::vm::windows::qualification) struct Attestation {
     pub request: Request,
     pub reply: Reply,
@@ -19,7 +19,7 @@ pub(in crate::vm::windows::qualification) struct Attestation {
 pub(in crate::vm::windows::qualification) struct HeldRetry {
     pub index: u8,
     pub flow: Id,
-    pub established_ms: u64,
+    pub dispatched_ms: u64,
     pub emission_ms: u64,
 }
 
@@ -47,7 +47,11 @@ impl LeaseReady {
 pub(super) trait Channel {
     fn now(&self) -> Result<u64, NativeRefusal>;
     fn step(&mut self, step: u16, phase: Phase, row: u8) -> Result<Vec<u8>, NativeRefusal>;
-    fn prepare_retry(&mut self, probe: Probe, attempt: Attempt) -> Result<(), NativeRefusal>;
+    fn arm_drift(
+        &mut self,
+        schedule: Hash,
+        retries: &[(Probe, Attempt)],
+    ) -> Result<(), NativeRefusal>;
     fn exchange(&mut self, request: Request) -> Result<Reply, NativeRefusal>;
     fn held_retry(&mut self, record: &Attestation) -> Result<HeldRetry, NativeRefusal>;
     fn attest(&mut self, index: u8, raw: &[u8]) -> Result<(), NativeRefusal>;
@@ -57,6 +61,8 @@ pub(super) trait Channel {
 pub(in crate::vm::windows::qualification) struct ScheduledEvidence {
     pub regular_after: Vec<Option<u64>>,
     pub attempts: Vec<Option<Hash>>,
+    pub regular_attempts: Vec<Attestation>,
+    pub schedule: Hash,
     pub held: Vec<HeldRetry>,
     pub transcript: Hash,
     pub lease_ready: Hash,
@@ -76,6 +82,18 @@ pub(super) fn run(
     let mut regular_after = vec![None; targets.len()];
     let mut attempts = vec![None; targets.len()];
     let mut held = Vec::new();
+    let mut regular_attempts = Vec::new();
+    let retries = schedule
+        .drift
+        .iter()
+        .map(|&index| {
+            let original = usize::from(index);
+            let probe = operations[original]
+                .filter(|op| op.drift())
+                .ok_or(NETWORK)?;
+            Ok((probe, new_attempt(&schedule, &targets[original], index)?))
+        })
+        .collect::<Result<Vec<_>, NativeRefusal>>()?;
     // The before-control and, for a guest row, the attempt's host reply
     // time that this row's signed after-control must follow.
     let mut pending: Option<(u8, u64, u64)> = None;
@@ -88,7 +106,19 @@ pub(super) fn run(
             Phase::RegularReady | Phase::DriftReady => {
                 pending = Some((index, measured, measured));
                 if let Some(operation) = operations[original] {
-                    let record = attempt(channel, &schedule, &targets[original], index, operation)?;
+                    let identity = if phase == Phase::DriftReady {
+                        if held.is_empty() {
+                            channel.arm_drift(schedule.digest, &retries)?;
+                        }
+                        let (probe, identity) = *retries.get(held.len()).ok_or(NETWORK)?;
+                        if probe != operation || identity.index != index {
+                            return Err(NETWORK);
+                        }
+                        identity
+                    } else {
+                        new_attempt(&schedule, &targets[original], index)?
+                    };
+                    let record = attempt(channel, identity, operation)?;
                     if record.dispatched_ms < measured {
                         return Err(NETWORK);
                     }
@@ -97,8 +127,8 @@ pub(super) fn run(
                         let retry = channel.held_retry(&record)?;
                         if retry.index != index
                             || retry.flow == [0; 16]
-                            || retry.established_ms < measured
-                            || retry.established_ms >= retry.emission_ms
+                            || retry.dispatched_ms != record.dispatched_ms
+                            || retry.dispatched_ms > retry.emission_ms
                             || retry.emission_ms > record.received_ms
                             || held
                                 .iter()
@@ -107,6 +137,8 @@ pub(super) fn run(
                             return Err(NETWORK);
                         }
                         held.push(retry);
+                    } else {
+                        regular_attempts.push(record);
                     }
                     let raw = serde_json::to_vec(&record).map_err(|_| NETWORK)?;
                     attempts[original] = Some(digest(&raw));
@@ -150,30 +182,30 @@ pub(super) fn run(
     Ok(ScheduledEvidence {
         regular_after,
         attempts,
+        regular_attempts,
+        schedule: schedule.digest,
         held,
         transcript,
         lease_ready,
     })
 }
 
-fn attempt(
-    channel: &mut impl Channel,
-    schedule: &Schedule,
-    row: &Target,
-    index: u8,
-    probe: Probe,
-) -> Result<Attestation, NativeRefusal> {
+fn new_attempt(schedule: &Schedule, row: &Target, index: u8) -> Result<Attempt, NativeRefusal> {
     let mut tag = [0; 16];
     getrandom::fill(&mut tag).map_err(|_| NETWORK)?;
-    let attempt = Attempt {
+    Ok(Attempt {
         binding: schedule.binding,
         index,
         row_sha256: digest(&serde_json::to_vec(row).map_err(|_| NETWORK)?),
         tag,
-    };
-    if probe.drift() {
-        channel.prepare_retry(probe, attempt)?;
-    }
+    })
+}
+
+fn attempt(
+    channel: &mut impl Channel,
+    attempt: Attempt,
+    probe: Probe,
+) -> Result<Attestation, NativeRefusal> {
     let dispatched_ms = channel.now()?;
     let budget_ms = u16::try_from(
         u64::from(MAX_OPERATION_MS).min(attempt.binding.window[1].saturating_sub(dispatched_ms)),

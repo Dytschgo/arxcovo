@@ -531,7 +531,7 @@ Kept for reference only. On this PC the execution account is the owner's current
 - [ ] Create a dedicated local Windows account named `Arxcovo`, with account type **Standard user**. Keep its password out of chat, repository files and logs. ADR 0009 specifies S4U without collecting the account password; that mechanism remains unverified. A different mechanism requires a reviewed ADR, never an automatic password fallback. Do not add this account to Administrators or give it access to personal folders.
 - [ ] Keep the account out of Hyper-V Administrators too. Standard-account WHPX execution still requires a real probe; report failure rather than increasing its privileges. See docs/adr/0003-whpx-test-vm-spike.md.
 - [ ] Enable firmware virtualization if it is disabled. In Windows Features (`optionalfeatures.exe`), enable **Windows Hypervisor Platform**, then restart if requested. Do not disable host security features or change existing Hyper-V VMs. QEMU's WHPX backend requires this Windows feature; merely having QEMU installed is insufficient.
-- [ ] Install a Windows QEMU distribution reached through [QEMU's download page](https://www.qemu.org/download/#windows). Make `qemu-system-x86_64.exe` and `qemu-img.exe` readable/executable by the dedicated account. Record the chosen version and installation directory locally. Agents will verify its accelerator support; installation alone does not prove WHPX works.
+- [ ] Install a Windows QEMU distribution reached through [QEMU's download page](https://www.qemu.org/download/). Make `qemu-system-x86_64.exe` and `qemu-img.exe` readable/executable by the dedicated account. Record the chosen version and installation directory locally. Agents will verify its accelerator support; installation alone does not prove WHPX works.
 - [ ] Keep the pinned QEMU installation read/execute-only for the account. Designate private network probe targets locally. Any owner-installed firewall rules are defense in depth and must be tested; a program-path rule alone is not a complete sandbox.
 - [ ] Create a separate data folder, for example `D:\ArxcovoData`, with subfolders for templates, test VMs and evidence. Give the dedicated account modify rights there. Do not reuse Lab Manager paths, VM disks or state. Avoid granting broad access to the rest of the drive.
 - [ ] Configure a disk cap before real tests: start with **200 GiB aggregate** for Arxcovo data, maintaining **50 GiB free space** on the host volume. The application must account for templates, linked clones, snapshots and temporary install files together. Until that enforcement exists, do not launch unattended VM workloads. If an OS-enforced quota is added, have the owner configure and verify it; a qcow2 virtual capacity or folder name is not a physical-space cap.
@@ -609,7 +609,7 @@ sensitive and both nulls below are JSON nulls.
 | File | `source` | `build` | `attempt` | `parent` |
 | --- | --- | --- | --- | --- |
 | `bundle-stock.json` | Exact reviewed stock QEMU 11.1.3 directory on D: | `stock` | The 16-character lowercase hexadecimal G3 layout ID | `null` |
-| `bundle-v2.json` | Exact reviewed QEMU 11.1.3-arx-egress-3 directory on D: | `v2` | `null` | `D:\ArxcovoG3V2-<attempt>`, created by the v2 launch |
+| `bundle-v2.json` | Exact reviewed QEMU 11.1.3-arx-egress-4 directory on D: | `v2` | `null` | `D:\ArxcovoG3V2-<attempt>`, created by the v2 launch |
 
 At Medium, set `$attemptRoot` to the checked private directory, `$attempt` to
 its layout ID and `$stockSource` and `$v2Source` to the exact independently
@@ -685,8 +685,12 @@ binary modules by absolute path from the verified installation. It checks the
 elevated split token and enrolled SID before staging.
 It holds the source files against writers and verifies the reviewed source
 inventory digest before creating any destination.
-It stages stock at `D:\ArxcovoG3Stock-<attempt>` and v2 at
+It stages stock at `D:\ArxcovoG3Stock-<attempt>`. For v2, it stages the
+verified `11.1.3-arx-egress-4` source at the existing destination
 `D:\ArxcovoG3V2-<attempt>\11.1.3-arx-egress-3-qualification`.
+Verify that copy against the shared receipt.
+[Text receipt](../tools/qemu/public-egress-refusal-trace-RECEIPT.txt)
+
 The same v2 UAC click creates its fresh parent with the final ACL. An
 existing parent refuses staging. The D: root must prevent other trustees
 from changing root custody or deleting either protected child. The v2
@@ -791,12 +795,50 @@ $recovery = @{ Attempt = $attempt; LayoutSha256 = $layoutSha256; Launch = '<reco
 .\scripts\g3-stage\g3-launch.ps1 -Action Watch @recovery -Marker G3_LAUNCH_EXIT
 ```
 
+### Open-minimal capture and link checks
+
+Follow the
+[approved second amendment to ADR 0087](adr/0087-open-egress-for-owner-static-vms.md#open-minimal-live-evidence-path).
+Once the reviewed capture launcher is available, use one owner UAC click for
+the rehearsal capture and one for each live Docker capture window. Keep
+the qualifier and receiver sockets under the Medium owner session. The
+launcher is hash-pinned, filters to enrolled interfaces and traffic, bounds
+size and duration, auto-stops, and writes into private D: custody. Verify
+actual visibility with controls on the uplink, VPN adapter and isolated
+secondary link. Use calibrated PC receiver sockets for loopback and
+self-addressed traffic. The route lease uses its separate existing click.
+
+Keep the isolated link and its management receiver available through
+qualification and while relying on the selection. A drift-link or VPN
+adapter flap, host readdressing, a different Default Switch address or
+reboot still requires fresh qualification. Commission under the strict
+C-A retirement rules and collect about a week of read-only network change
+notifications for the deferred C-B decision. Share only event and retirement
+counts. Estimate how often a paused VM could be restarted on the same
+Windows boot using its existing qualification. Confirm that the drift route
+targets a dedicated receiver,
+separate from the observer relay, and that the route restores before the
+observer signs. Live capture and topology behavior are **unverified on real
+hardware**.
+
+For live open-minimal runs, wait for the qualifier's lease-ready
+record before the route-lease click. The reviewed launcher must verify its
+request, schedule, window and route plan binding. After the route change,
+keep the guest paused. Signal `observed` only after checked flow closure
+and a recorded backend trace showing that the held TCP and UDP retries were
+refused. Follow the existing restoration checks and verify that Windows
+selected the original route before the observer publishes the signed report.
+Once the native qualifier verifies the report, it resumes the disposable
+fixture solely for bounded guest shutdown. If any prerequisite fails, leave
+the fixture paused for the qualifier's checked failure teardown.
+
 ## Static VM public-egress build
 
 Use the [owner Docker qualification runbook](docker-qualification.md) for
-the protected bundle preflight and the per-mode Docker dossier. G3 open
-mode uses `11.1.3-arx-egress-3` and the
-[policy v2 receipt pin](../tools/qemu/public-egress-v2-receipt.json).
+the protected bundle preflight and the per-mode Docker dossier. Full `open`
+and v2 `public_only` require fresh qualification against the shared
+`11.1.3-arx-egress-4` pin before use.
+[Shared bundle receipt](../tools/qemu/public-egress-refusal-trace-receipt.json)
 The stock TEST bundle remains separate. Before PR 4, use a port-free open
 policy for production. A host-port policy can qualify with a disposable
 listener but production returns `HostPortUnheld`.

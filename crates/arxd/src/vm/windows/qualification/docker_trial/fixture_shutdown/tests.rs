@@ -319,18 +319,19 @@ async fn qmp_resume_drives_windows_guarded_worker_and_poisons_to_dirty_release()
         .write_all(b"{\"return\":{\"status\":\"paused\",\"running\":false},\"id\":1}\r\n")
         .await
         .unwrap();
-    let qmp = Qmp::for_fixture_test(stdout_rx, stdin_tx);
-    let result = qmp
-        .resume_for_fixture_shutdown(&cancel, cutoff, &stdin, &*clocks)
-        .await;
+    let mut qmp = Qmp::for_fixture_test(stdout_rx, stdin_tx);
+    let poisoned = stdin.poison_flag();
+    qmp.enter_guarded_mode(stdin, &cancel, cutoff)
+        .await
+        .unwrap();
+    let result = qmp.resume_for_fixture_shutdown(&cancel, cutoff).await;
     assert_eq!(result, Err(ChannelError::Io));
-    assert!(stdin.is_poisoned());
+    assert!(poisoned.load(Ordering::Acquire));
     assert_eq!(calls.load(Ordering::Acquire), 1);
     let wire = String::from_utf8(written.lock().unwrap().clone()).unwrap();
     assert!(wire.contains("\"query-status\""), "{wire}");
     assert!(!wire.contains("\"cont\""), "{wire}");
     assert!(!wire.contains("system_powerdown"), "{wire}");
-    drop(stdin);
     let worker_res = tokio::task::spawn_blocking(move || thread.join().unwrap())
         .await
         .unwrap();
@@ -493,10 +494,14 @@ async fn assert_descheduled_wire_boundary(target: DescheduleTarget) {
     );
     stdout_tx.write_all(replies.as_bytes()).await.unwrap();
 
-    let qmp = Qmp::for_fixture_test(stdout_rx, stdin_tx);
-    let shutdown = execute_fixture_resume(qmp, &cancel, trial, bounds, &stdin, &*clocks).await;
+    let mut qmp = Qmp::for_fixture_test(stdout_rx, stdin_tx);
+    let poisoned = stdin.poison_flag();
+    qmp.enter_guarded_mode(stdin, &cancel, bounds.qmp_dispatch)
+        .await
+        .unwrap();
+    let shutdown = execute_fixture_resume(qmp, &cancel, trial, bounds, &*clocks).await;
     assert!(!shutdown);
-    assert!(stdin.is_poisoned());
+    assert!(poisoned.load(Ordering::Acquire));
     assert_eq!(*write_uptime_at_target.lock().unwrap(), Some(cutoff_ms));
     assert_eq!(calls.load(Ordering::Acquire), target_call);
     let wire = String::from_utf8(written.lock().unwrap().clone()).unwrap();
@@ -507,7 +512,6 @@ async fn assert_descheduled_wire_boundary(target: DescheduleTarget) {
     } else {
         assert!(wire.contains("system_powerdown"), "{wire}");
     }
-    drop(stdin);
     let worker_res = tokio::task::spawn_blocking(move || thread.join().unwrap())
         .await
         .unwrap();
@@ -707,11 +711,14 @@ async fn run_descheduled_live_fixture_drain_case(
     );
     qmp_stdout_tx.write_all(replies.as_bytes()).await.unwrap();
     let cancel = Shutdown::default();
-    let qmp = Qmp::for_fixture_test(qmp_stdout_rx, live.write);
-    let shutdown =
-        execute_fixture_resume(qmp, &cancel, trial, bounds, &live.stdin, &*live.clocks).await;
+    let mut qmp = Qmp::for_fixture_test(qmp_stdout_rx, live.write);
+    let poisoned = live.stdin.poison_flag();
+    qmp.enter_guarded_mode(live.stdin, &cancel, bounds.qmp_dispatch)
+        .await
+        .unwrap();
+    let shutdown = execute_fixture_resume(qmp, &cancel, trial, bounds, &*live.clocks).await;
     assert!(!shutdown);
-    assert!(live.stdin.is_poisoned());
+    assert!(poisoned.load(Ordering::Acquire));
     assert!(live.clocks.expired.load(Ordering::Acquire));
     assert_eq!(live.guarded_writes.load(Ordering::Acquire), target_write);
     assert!(
@@ -721,7 +728,7 @@ async fn run_descheduled_live_fixture_drain_case(
     assert_eq!(live.child.verify_live().unwrap(), live.pid);
     assert!(live.child.job.active().unwrap() >= 1);
 
-    drop((live.stdin, live.read));
+    drop(live.read);
     let mut workers_ended = None;
     let (release, within_trial) = finalize_drain_child(
         DrainFinalizeTarget {

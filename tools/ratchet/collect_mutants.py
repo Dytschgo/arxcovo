@@ -41,7 +41,7 @@ SCOPES = {
         # through its closing brace, and `file_sha256` pins the whole file.
         # `check_inactive` refuses a sweep when a pinned item or any other
         # byte of the file moves (README: re-pinning exclusions).
-        "file_sha256": "87138f446d98524be8463511f3fb281b1a2b8ef6ba18916001baaee14b2cb46d",
+        "file_sha256": "155a7005f86bd5d9de8f129d36cd68dc402bf640e409bd3a675575390b346348",
         "inactive_items": [
             {"lines": [1401, 1405], "excludes": [1404],
              "sha256": "45733e58c6d2a957131548dd47c3e3c6c6575450ed6bd1cc0305ac09bd2a45a0"},
@@ -93,6 +93,33 @@ SCOPES = {
                   "other ACE types refused) and DPAPI user-scope blob form and "
                   "bounded current-user unprotect",
         "shards": 6,
+    },
+    "cluster-join-receipt": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/cluster/join_receipt.rs"],
+        "tests": [],
+        "lib_tests": "cluster::join_receipt::tests::",
+        "covers": "Cluster identity receipt: bounded public record, founder or "
+                  "joiner origin, trusted history and certificate binding",
+        "shards": 10,
+    },
+    "static-compose-custody": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/config/static_compose.rs"],
+        "tests": [],
+        "lib_tests": "config::compose_custody_tests::",
+        "covers": "Static Compose custody: selection pins, enrolled roots, "
+                  "held-directory disjointness, enrollment isolation and revalidation",
+        "shards": 3,
+    },
+    "agent-delete-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/mcp/vm/forwarded.rs"],
+        "tests": [],
+        "lib_tests": "service::owner_worker::vm::tests::",
+        "covers": "Owner-worker VM forwarding fence: admitted tool names and schemas, "
+                  "static VM and backup delete refusal, and dispatch reply framing",
+        "shards": 2,
     },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.

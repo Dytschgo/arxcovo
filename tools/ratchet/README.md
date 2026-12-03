@@ -18,12 +18,13 @@ red time.
   CI budget tool uses before queue credit. p50 and p90 use nearest rank
   (sort the sample and select rank `ceil(n × percentile)`).
 - **Windows Rust job wall time.** Independently sample the latest 20
-  completed main push attempt-1 Windows Rust jobs with usable start and
-  completion timestamps. Include cancelled and timed-out jobs at their elapsed
+  completed main push first attempts with usable timestamps for both Windows
+  Rust shards (or the single job on older runs). Take the longer shard duration
+  for each run. Include cancelled and timed-out jobs at their elapsed
   wall time; `ci_windows_rust_job_cancels` reports their count in that sample.
   A job counts as started only with a valid job `started_at` and runner
-  assignment, or a step with a valid `started_at`. Exclude other jobs from
-  both percentiles and the cancel count. List observations with unusable times
+  assignment, or a step with a valid `started_at`. Exclude runs with an unstarted
+  shard from both percentiles and the cancel count. List observations with unusable times
   in the p50 row details. If fewer than 20 usable observations remain, return
   all three Windows rows as unmeasured with the reason. p50 and
   p90 use nearest rank. These are scoreboard metrics only;
@@ -33,7 +34,7 @@ red time.
 - **Windows CI tests skipped.** `windows_ci_tests_skipped` is the highest
   intentional skip count observed on ReFS in the five latest completed main
   pushes at the cutoff. Use each push's latest completed attempt and the
-  Windows Rust job it ran or reused. A window with only NTFS jobs is
+  Windows Rust shards it ran or reused, summing their counts. A window with only NTFS jobs is
   unmeasured because it cannot confirm that ReFS runs the NTFS partition.
   Zero requires a readable ReFS job that completes both partitions and no
   positive ReFS counts left in the window.
@@ -139,6 +140,12 @@ red time.
   types, plus the DPAPI user-scope blob form and the bounded current-user
   unprotect), judged by `cargo test -p arxd --lib security::tests::`. Its
   `vm_acl` functions are `unsafe fn`, which cargo-mutants does not mutate.
+  The `cluster-join-receipt` scope measures `crates/arxd/src/cluster/join_receipt.rs`
+  with `cargo test -p arxd --lib cluster::join_receipt::tests::`. It covers
+  bounded receipt decoding, founder and joiner origin rules, and binding to
+  trusted history and the root certificate. All production items in this file
+  are compiled on Windows, so the scope needs no platform exclusions.
+
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
   items compiled for another platform than the x86_64 Windows sweep
@@ -209,7 +216,8 @@ red time.
   reviewed baseline. The scheduled `Mutants` workflow (`.github/workflows/mutants.yml`, weekly and
   `workflow_dispatch` with an optional `scope` input, not required) runs the
   same command for every scope, in the shard count `SCOPES` gives it (six for
-  `vm-policy`, `vm-paths` and `windows-security`, twelve for `public-egress`), on
+  `vm-policy`, `vm-paths` and `windows-security`, ten for `cluster-join-receipt`,
+  twelve for `public-egress`), on
   `windows-latest`, and uploads
   one `mutation-summary-<scope>` per scope. `collect_mutants.py matrix`
   turns `SCOPES` into the workflow's shard and summary matrices.

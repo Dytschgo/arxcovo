@@ -16,37 +16,79 @@ async fn reserved(h: &Harness, client: &Client) -> Starting {
     let controller = &supervisor.controller;
     let before = Instant::now();
     let request = Request {
-        principal: "alpha", vm, request_id: RequestId::parse(&key(502)).unwrap(),
-        operation: Operation::Start, disk: DiskClaim::default(),
+        principal: "alpha",
+        vm,
+        request_id: RequestId::parse(&key(502)).unwrap(),
+        operation: Operation::Start,
+        disk: DiskClaim::default(),
     };
     let (Admission::Admitted(worker), Some(_)) = controller
-        .admit_native_start(&Installation::fixture(), &request, HOST, RESOURCES).unwrap()
-    else { panic!("scoped start refused") };
+        .admit_native_start(&Installation::fixture(), &request, HOST, RESOURCES)
+        .unwrap()
+    else {
+        panic!("scoped start refused")
+    };
     assert!(worker.deadline() >= before + Duration::from_secs(360));
-    let target = Target { vm, generation: scope.generation, epoch: worker.admitted().unwrap().operation };
+    let target = Target {
+        vm,
+        generation: scope.generation,
+        epoch: worker.admitted().unwrap().operation,
+    };
     // Start admission invalidates the previous release and installs its own
     // operation as the unresolved writer epoch of the exact generation.
-    assert_eq!(unresolved_epoch(h, vm), Some((target.generation, target.epoch)));
+    assert_eq!(
+        unresolved_epoch(h, vm),
+        Some((target.generation, target.epoch))
+    );
     assert_eq!(controller.active_release_epoch(vm, false).unwrap(), None);
     // The same transaction records the exact never-created writer epoch.
     assert_eq!(writer_epoch(h, target.generation), (target.epoch, false));
-    assert!(controller.native_run_current("alpha", target, false).unwrap());
-    assert!(!controller.native_run_current("alpha", target, true).unwrap());
+    assert!(
+        controller
+            .native_run_current("alpha", target, false)
+            .unwrap()
+    );
+    assert!(
+        !controller
+            .native_run_current("alpha", target, true)
+            .unwrap()
+    );
     let owner = Arc::new(native_run::Run::new("alpha", target));
     let registration = supervisor.native_runs.register(vm, owner.clone()).unwrap();
-    let observed = Observed { target, scope, slots, pins, clean: true };
-    Starting { owner, worker, registration, observed }
+    let observed = Observed {
+        target,
+        scope,
+        slots,
+        pins,
+        clean: true,
+    };
+    Starting {
+        owner,
+        worker,
+        registration,
+        observed,
+    }
 }
 
 fn record_checked_creation(h: &Harness, observed: &Observed) {
     let origin = native::recovery::Origin {
         boot: [34; 32],
-        database: FileIdentity { volume: observed.scope.production.volume, file: [35; 16] },
-        lock: FileIdentity { volume: observed.scope.production.volume, file: [36; 16] },
+        database: FileIdentity {
+            volume: observed.scope.production.volume,
+            file: [35; 16],
+        },
+        lock: FileIdentity {
+            volume: observed.scope.production.volume,
+            file: [36; 16],
+        },
     };
-    h.supervisor().controller.native_store().transact(|db| {
-        native::recovery::record_job(db, observed.scope, observed.target.epoch, origin)
-    }).unwrap();
+    h.supervisor()
+        .controller
+        .native_store()
+        .transact(|db| {
+            native::recovery::record_job(db, observed.scope, observed.target.epoch, origin)
+        })
+        .unwrap();
 }
 
 #[tokio::test]
@@ -54,23 +96,47 @@ async fn live_windows_witness_is_withdrawn_before_teardown_and_never_resurrected
     let mut h = windows_harness().await;
     let client = h.client(0).await;
     let other = h.client(1).await;
-    let Starting { owner, worker, registration, observed } = reserved(&h, &client).await;
+    let Starting {
+        owner,
+        worker,
+        registration,
+        observed,
+    } = reserved(&h, &client).await;
     let target = observed.target;
     let args = json!({"vm_id":hex::encode(target.vm)});
     assert_eq!(call(&client, "vm_get", args.clone()).await["ready"], false);
-    assert!(!owner.commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true).await);
+    assert!(
+        !owner
+            .commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true)
+            .await
+    );
     record_checked_creation(&h, &observed);
-    assert!(!owner.commit_ready(h.supervisor(), &worker, || Some(target.epoch), || true).await);
-    assert!(!owner.commit_ready(h.supervisor(), &worker, || None, || true).await);
-    assert!(owner.commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true).await);
+    assert!(
+        !owner
+            .commit_ready(h.supervisor(), &worker, || Some(target.epoch), || true)
+            .await
+    );
+    assert!(
+        !owner
+            .commit_ready(h.supervisor(), &worker, || None, || true)
+            .await
+    );
+    assert!(
+        owner
+            .commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true)
+            .await
+    );
 
     let status = call(&client, "vm_get", args.clone()).await;
     assert_eq!(status["ready"], true);
-    assert_eq!(status["native_boot_witness"], json!({
-        "source":"guest_ready_handshake","vm_id":args["vm_id"],
-        "generation":hex::encode(target.generation),"operation_id":hex::encode(target.epoch),
-        "witness_id":hex::encode([42; 16]),
-    }));
+    assert_eq!(
+        status["native_boot_witness"],
+        json!({
+            "source":"guest_ready_handshake","vm_id":args["vm_id"],
+            "generation":hex::encode(target.generation),"operation_id":hex::encode(target.epoch),
+            "witness_id":hex::encode([42; 16]),
+        })
+    );
     let foreign = call(&other, "vm_get", args.clone()).await;
     assert_eq!(foreign["ok"], false);
     assert!(foreign.get("native_boot_witness").is_none());
@@ -86,7 +152,10 @@ async fn live_windows_witness_is_withdrawn_before_teardown_and_never_resurrected
                 release.notified().await;
                 Some(())
             },
-            async |()| { settled.set(true); Ok(()) },
+            async |()| {
+                settled.set(true);
+                Ok(())
+            },
         );
         tokio::pin!(teardown);
         tokio::select! {
@@ -121,7 +190,12 @@ async fn exact_starting_stop_replays_and_signals_under_closed_admission() {
     let mut h = windows_harness().await;
     let client = h.client(0).await;
     let other = h.client(1).await;
-    let Starting { owner, worker, registration: _registration, observed } = reserved(&h, &client).await;
+    let Starting {
+        owner,
+        worker,
+        registration: _registration,
+        observed,
+    } = reserved(&h, &client).await;
     let args = json!({"vm_id":hex::encode(observed.target.vm), "request_id":key(503)});
     let supervisor = h.supervisor();
     assert!(!owner.stop_signalled());
@@ -135,14 +209,23 @@ async fn exact_starting_stop_replays_and_signals_under_closed_admission() {
     // A replay returns the same receipt and nudges the retrying owner.
     assert_eq!(call(&client, "vm_stop", args).await, stop);
     assert!(owner.retry_signalled().await);
-    assert!(!owner.commit_ready(supervisor, &worker, || Some([42; 16]), || true).await);
+    assert!(
+        !owner
+            .commit_ready(supervisor, &worker, || Some([42; 16]), || true)
+            .await
+    );
     let ctl = &supervisor.controller;
-    ctl.native_store().transact(|db| {
-        let state: i64 = db.query_row("SELECT status FROM vm_operations WHERE operation_id=?1",
-            [observed.target.epoch], |r| r.get(0))?;
-        assert_eq!(state, Status::Interrupted.code());
-        Ok(())
-    }).unwrap();
+    ctl.native_store()
+        .transact(|db| {
+            let state: i64 = db.query_row(
+                "SELECT status FROM vm_operations WHERE operation_id=?1",
+                [observed.target.epoch],
+                |r| r.get(0),
+            )?;
+            assert_eq!(state, Status::Interrupted.code());
+            Ok(())
+        })
+        .unwrap();
     assert_admission_closed(&h);
     drop((client, other));
     let _ = h.shutdown().await;
@@ -152,23 +235,48 @@ async fn exact_starting_stop_replays_and_signals_under_closed_admission() {
 async fn unsuccessful_start_commit_and_expired_or_replaced_epochs_cannot_project() {
     let mut h = windows_harness().await;
     let client = h.client(0).await;
-    let Starting { owner, worker, registration: _registration, observed } = reserved(&h, &client).await;
+    let Starting {
+        owner,
+        worker,
+        registration: _registration,
+        observed,
+    } = reserved(&h, &client).await;
     record_checked_creation(&h, &observed);
     let target = observed.target;
     let args = json!({"vm_id":hex::encode(target.vm)});
     let ctl = &h.supervisor().controller;
     let trigger = "CREATE TRIGGER fail_start BEFORE UPDATE OF status ON vm_operations
         WHEN NEW.action=3 AND NEW.status=1 BEGIN SELECT RAISE(ABORT,'fixture commit failure'); END";
-    ctl.native_store().transact(|db| { db.execute_batch(trigger)?; Ok(()) }).unwrap();
-    assert!(!owner.commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true).await);
+    ctl.native_store()
+        .transact(|db| {
+            db.execute_batch(trigger)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        !owner
+            .commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true)
+            .await
+    );
     assert!(ctl.native_run_current("alpha", target, false).unwrap());
     let failed = call(&client, "vm_get", args.clone()).await;
     assert_eq!(failed["ready"], false);
     assert!(failed.get("native_boot_witness").is_none());
-    ctl.native_store().transact(|db| { db.execute_batch("DROP TRIGGER fail_start")?; Ok(()) }).unwrap();
+    ctl.native_store()
+        .transact(|db| {
+            db.execute_batch("DROP TRIGGER fail_start")?;
+            Ok(())
+        })
+        .unwrap();
 
-    assert!(owner.commit_ready(h.supervisor(), &worker, || Some([43; 16]), || true).await);
-    let expires = call(&client, "vm_get", args.clone()).await["expires_at_ms"].as_i64().unwrap();
+    assert!(
+        owner
+            .commit_ready(h.supervisor(), &worker, || Some([43; 16]), || true)
+            .await
+    );
+    let expires = call(&client, "vm_get", args.clone()).await["expires_at_ms"]
+        .as_i64()
+        .unwrap();
     h.now.store(expires, Ordering::SeqCst);
     let expired = call(&client, "vm_get", args.clone()).await;
     assert_eq!(expired["ready"], false);
@@ -176,7 +284,9 @@ async fn unsuccessful_start_commit_and_expired_or_replaced_epochs_cannot_project
     assert!(owner.stop_signalled());
     // Moving the clock backward cannot resurrect an already withdrawn proof.
     h.now.store(expires - 1, Ordering::SeqCst);
-    ctl.native_store().transact(|db| store::snapshot::invalidate_release(db, target.vm, [44; 16])).unwrap();
+    ctl.native_store()
+        .transact(|db| store::snapshot::invalidate_release(db, target.vm, [44; 16]))
+        .unwrap();
     let replaced = call(&client, "vm_get", args).await;
     assert_eq!(replaced["ready"], false);
     assert!(replaced.get("native_boot_witness").is_none());
@@ -190,17 +300,27 @@ async fn idle_stop_and_stale_start_epoch_each_clear_ready() {
     for replace in [false, true] {
         let mut h = windows_harness().await;
         let client = h.client(0).await;
-        let Starting { owner, worker, registration: _registration, observed } =
-            reserved(&h, &client).await;
+        let Starting {
+            owner,
+            worker,
+            registration: _registration,
+            observed,
+        } = reserved(&h, &client).await;
         record_checked_creation(&h, &observed);
-        assert!(owner.commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true).await);
+        assert!(
+            owner
+                .commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true)
+                .await
+        );
         let target = observed.target;
         let args = json!({"vm_id":hex::encode(target.vm)});
         assert_eq!(call(&client, "vm_get", args.clone()).await["ready"], true);
         if replace {
-            h.supervisor().controller.native_store().transact(|db| {
-                store::snapshot::invalidate_release(db, target.vm, [44; 16])
-            }).unwrap();
+            h.supervisor()
+                .controller
+                .native_store()
+                .transact(|db| store::snapshot::invalidate_release(db, target.vm, [44; 16]))
+                .unwrap();
         } else {
             let args = json!({"vm_id":args["vm_id"], "request_id":key(503)});
             let stop = call(&client, "vm_stop", args.clone()).await;
@@ -221,7 +341,12 @@ async fn idle_stop_and_stale_start_epoch_each_clear_ready() {
 async fn ready_commit_waits_out_a_concurrent_dispatch_on_the_gate() {
     let mut h = windows_harness().await;
     let client = h.client(0).await;
-    let Starting { owner, worker, registration: _registration, observed } = reserved(&h, &client).await;
+    let Starting {
+        owner,
+        worker,
+        registration: _registration,
+        observed,
+    } = reserved(&h, &client).await;
     record_checked_creation(&h, &observed);
     // A concurrent dispatch, such as a vm_get poll, holds the gate at the
     // moment the validated boot is ready to commit.
@@ -234,7 +359,11 @@ async fn ready_commit_waits_out_a_concurrent_dispatch_on_the_gate() {
     });
     held.recv().unwrap();
     let waiting = Instant::now();
-    assert!(owner.commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true).await);
+    assert!(
+        owner
+            .commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true)
+            .await
+    );
     assert!(waiting.elapsed() >= Duration::from_millis(100));
     holder.join().unwrap();
     let args = json!({"vm_id":hex::encode(observed.target.vm)});
@@ -248,7 +377,12 @@ async fn ready_commit_waits_out_a_concurrent_dispatch_on_the_gate() {
 async fn ready_commit_resamples_a_child_lost_while_the_gate_was_busy() {
     let mut h = windows_harness().await;
     let client = h.client(0).await;
-    let Starting { owner, worker, registration: _registration, observed } = reserved(&h, &client).await;
+    let Starting {
+        owner,
+        worker,
+        registration: _registration,
+        observed,
+    } = reserved(&h, &client).await;
     record_checked_creation(&h, &observed);
     // The final sample passes, then the child exits (or owner custody fails)
     // while a concurrent dispatch holds the gate. Loss lands before release.
@@ -267,23 +401,47 @@ async fn ready_commit_resamples_a_child_lost_while_the_gate_was_busy() {
     held.recv().unwrap();
     let samples = std::cell::Cell::new(0);
     let waiting = Instant::now();
-    let committed = owner.commit_ready(&supervisor, &worker, || Some([42; 16]), || {
-        samples.set(samples.get() + 1);
-        alive.load(Ordering::SeqCst)
-    }).await;
+    let committed = owner
+        .commit_ready(
+            &supervisor,
+            &worker,
+            || Some([42; 16]),
+            || {
+                samples.set(samples.get() + 1);
+                alive.load(Ordering::SeqCst)
+            },
+        )
+        .await;
     let waited = waiting.elapsed();
     holder.join().unwrap();
     assert!(!committed, "a witness was committed for an exited child");
-    assert!(samples.get() >= 2, "the final observation was not refreshed after the gate wait");
-    assert!(waited < Duration::from_secs(5), "a lost child delayed teardown");
+    assert!(
+        samples.get() >= 2,
+        "the final observation was not refreshed after the gate wait"
+    );
+    assert!(
+        waited < Duration::from_secs(5),
+        "a lost child delayed teardown"
+    );
     assert!(!owner.witnessed());
     let target = observed.target;
-    supervisor.controller.native_store().transact(|db| {
-        let state: i64 = db.query_row("SELECT status FROM vm_operations WHERE operation_id=?1",
-            [target.epoch], |r| r.get(0))?;
-        assert_eq!(state, Status::Pending.code(), "the start succeeded for an exited child");
-        Ok(())
-    }).unwrap();
+    supervisor
+        .controller
+        .native_store()
+        .transact(|db| {
+            let state: i64 = db.query_row(
+                "SELECT status FROM vm_operations WHERE operation_id=?1",
+                [target.epoch],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                state,
+                Status::Pending.code(),
+                "the start succeeded for an exited child"
+            );
+            Ok(())
+        })
+        .unwrap();
     let status = call(&client, "vm_get", json!({"vm_id":hex::encode(target.vm)})).await;
     assert_eq!(status["ready"], false);
     assert!(status.get("native_boot_witness").is_none());
@@ -293,18 +451,27 @@ async fn ready_commit_resamples_a_child_lost_while_the_gate_was_busy() {
 }
 
 fn retry_high_water(h: &Harness) -> i64 {
-    h.supervisor().controller.native_store().transact(|db| {
-        Ok(db.query_row("SELECT high_water_ms FROM vm_retry_clock", [], |r| r.get(0))?)
-    }).unwrap()
+    h.supervisor()
+        .controller
+        .native_store()
+        .transact(|db| {
+            Ok(db.query_row("SELECT high_water_ms FROM vm_retry_clock", [], |r| r.get(0))?)
+        })
+        .unwrap()
 }
 
 fn operation_exists(h: &Harness, operation: Id) -> bool {
-    h.supervisor().controller.native_store().transact(|db| {
-        Ok(db.query_row(
-            "SELECT count(*) FROM vm_operations WHERE operation_id=?1",
-            [operation], |r| r.get::<_, i64>(0),
-        )? == 1)
-    }).unwrap()
+    h.supervisor()
+        .controller
+        .native_store()
+        .transact(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM vm_operations WHERE operation_id=?1",
+                [operation],
+                |r| r.get::<_, i64>(0),
+            )? == 1)
+        })
+        .unwrap()
 }
 
 #[tokio::test]
@@ -315,33 +482,83 @@ async fn start_behind_a_held_registration_is_busy_without_a_durable_write() {
     let supervisor = h.supervisor();
     // A previous owner committed its clean release and still holds its
     // registration until its worker returns.
-    let previous = Target { vm, generation: scope.generation, epoch: [61; 16] };
-    let held = supervisor.native_runs
-        .register(vm, Arc::new(native_run::Run::new("alpha", previous))).unwrap();
-    let released = supervisor.controller.active_release_epoch(vm, false).unwrap();
+    let previous = Target {
+        vm,
+        generation: scope.generation,
+        epoch: [61; 16],
+    };
+    let held = supervisor
+        .native_runs
+        .register(vm, Arc::new(native_run::Run::new("alpha", previous)))
+        .unwrap();
+    let released = supervisor
+        .controller
+        .active_release_epoch(vm, false)
+        .unwrap();
     assert!(released.is_some());
     let operations = operation_count(&h);
     let busy = supervisor.gate.lock().unwrap().start_native_run(
-        supervisor, &Installation::fixture(), start_request(vm, 505), HOST, RESOURCES,
+        supervisor,
+        &Installation::fixture(),
+        start_request(vm, 505),
+        HOST,
+        RESOURCES,
         |_, _, _, _| panic!("a refused start reached its worker"),
     );
     assert_eq!(busy.unwrap_err().0, "busy");
     // No fresh pending operation or writer epoch was committed.
     assert_eq!(operation_count(&h), operations);
-    assert_eq!(supervisor.controller.active_release_epoch(vm, false).unwrap(), released);
+    assert_eq!(
+        supervisor
+            .controller
+            .active_release_epoch(vm, false)
+            .unwrap(),
+        released
+    );
     assert_eq!(unresolved_epoch(&h, vm), None);
 
     // Once the previous owner returns, the same fresh request starts and its
     // parked worker owns the slot.
     drop(held);
     let (resume, parked) = std::sync::mpsc::channel::<()>();
-    let started = supervisor.gate.lock().unwrap().start_native_run(
-        supervisor, &Installation::fixture(), start_request(vm, 505), HOST, RESOURCES,
-        move |_, _, _, _| { let _ = parked.recv(); Ok(()) },
-    ).unwrap();
+    let started = supervisor
+        .gate
+        .lock()
+        .unwrap()
+        .start_native_run(
+            supervisor,
+            &Installation::fixture(),
+            start_request(vm, 505),
+            HOST,
+            RESOURCES,
+            move |_, _, _, _| {
+                let _ = parked.recv();
+                Ok(())
+            },
+        )
+        .unwrap();
     assert!(unresolved_epoch(&h, vm).is_some());
-    assert!(supervisor.native_runs.with_entry(vm, |owner| owner.is_some()).unwrap());
+    assert!(
+        supervisor
+            .native_runs
+            .with_entry(vm, |owner| owner.is_some())
+            .unwrap()
+    );
 
+    assert_occupied_slot_start_requests_leave_ledger_unchanged(&h, vm, &started);
+
+    resume.send(()).unwrap();
+    assert_admission_closed(&h);
+    drop(client);
+    let _ = h.shutdown().await;
+}
+
+fn assert_occupied_slot_start_requests_leave_ledger_unchanged(
+    h: &Harness,
+    vm: Id,
+    started: &Value,
+) {
+    let supervisor = h.supervisor();
     // Insert an unrelated expired terminal operation and advance fake UTC
     // within the replay window. Occupied-slot replay and refusals must make
     // zero durable writes (no retry-clock advance and no expired-row pruning).
@@ -363,29 +580,49 @@ async fn start_behind_a_held_registration_is_busy_without_a_durable_write() {
         )?;
         Ok(())
     }).unwrap();
-    let operations = operation_count(&h);
-    let high_water_before = retry_high_water(&h);
+    let operations = operation_count(h);
+    let high_water_before = retry_high_water(h);
     h.now.store(UTC + 5_000, Ordering::SeqCst);
 
     // Exact replay returns the old receipt with zero durable writes.
-    let replay = supervisor.gate.lock().unwrap().start_native_run(
-        supervisor, &Installation::fixture(), start_request(vm, 505), HOST, RESOURCES,
-        |_, _, _, _| panic!("a replay reached a worker"),
-    ).unwrap();
-    assert_eq!(replay, started);
-    assert_eq!(retry_high_water(&h), high_water_before, "occupied-slot replay advanced vm_retry_clock");
-    assert_eq!(operation_count(&h), operations);
-    assert!(operation_exists(&h, expired_op), "occupied-slot replay pruned an expired operation");
+    let replay = supervisor
+        .gate
+        .lock()
+        .unwrap()
+        .start_native_run(
+            supervisor,
+            &Installation::fixture(),
+            start_request(vm, 505),
+            HOST,
+            RESOURCES,
+            |_, _, _, _| panic!("a replay reached a worker"),
+        )
+        .unwrap();
+    assert_eq!(&replay, started);
+    assert_eq!(
+        retry_high_water(h),
+        high_water_before,
+        "occupied-slot replay advanced vm_retry_clock"
+    );
+    assert_eq!(operation_count(h), operations);
+    assert!(
+        operation_exists(h, expired_op),
+        "occupied-slot replay pruned an expired operation"
+    );
 
     // Key collision (reusing the vm_create key 501) and stale key are refused
     // without advancing the retry clock or pruning unrelated rows.
     let collision = supervisor.gate.lock().unwrap().start_native_run(
-        supervisor, &Installation::fixture(), start_request(vm, 501), HOST, RESOURCES,
+        supervisor,
+        &Installation::fixture(),
+        start_request(vm, 501),
+        HOST,
+        RESOURCES,
         |_, _, _, _| panic!("a colliding key reached a worker"),
     );
     assert_eq!(collision.unwrap_err().0, "key_collision");
-    assert_eq!(retry_high_water(&h), high_water_before);
-    assert!(operation_exists(&h, expired_op));
+    assert_eq!(retry_high_water(h), high_water_before);
+    assert!(operation_exists(h, expired_op));
 
     let stale_req = Request {
         principal: "alpha",
@@ -395,28 +632,38 @@ async fn start_behind_a_held_registration_is_busy_without_a_durable_write() {
         disk: DiskClaim::default(),
     };
     let stale = supervisor.gate.lock().unwrap().start_native_run(
-        supervisor, &Installation::fixture(), stale_req, HOST, RESOURCES,
+        supervisor,
+        &Installation::fixture(),
+        stale_req,
+        HOST,
+        RESOURCES,
         |_, _, _, _| panic!("a stale key reached a worker"),
     );
     assert_eq!(stale.unwrap_err().0, "stale_key");
-    assert_eq!(retry_high_water(&h), high_water_before);
-    assert!(operation_exists(&h, expired_op));
+    assert_eq!(retry_high_water(h), high_water_before);
+    assert!(operation_exists(h, expired_op));
 
     // Fresh valid key returns Busy while keeping both high_water_ms and the
     // unrelated expired terminal operation row intact.
     let fresh = supervisor.gate.lock().unwrap().start_native_run(
-        supervisor, &Installation::fixture(), start_request(vm, 506), HOST, RESOURCES,
+        supervisor,
+        &Installation::fixture(),
+        start_request(vm, 506),
+        HOST,
+        RESOURCES,
         |_, _, _, _| panic!("a refused start reached its worker"),
     );
     assert_eq!(fresh.unwrap_err().0, "busy");
-    assert_eq!(retry_high_water(&h), high_water_before, "occupied-slot busy advanced vm_retry_clock");
-    assert_eq!(operation_count(&h), operations);
-    assert!(operation_exists(&h, expired_op), "occupied-slot busy pruned an expired operation");
-
-    resume.send(()).unwrap();
-    assert_admission_closed(&h);
-    drop(client);
-    let _ = h.shutdown().await;
+    assert_eq!(
+        retry_high_water(h),
+        high_water_before,
+        "occupied-slot busy advanced vm_retry_clock"
+    );
+    assert_eq!(operation_count(h), operations);
+    assert!(
+        operation_exists(h, expired_op),
+        "occupied-slot busy pruned an expired operation"
+    );
 }
 
 fn cleanup_id(h: &Harness, vm: Id) -> Option<i64> {
@@ -481,7 +728,10 @@ async fn pre_entry_runtime_init_error_fences_epoch_and_releases_registration() {
             .unwrap_or(false)
     })
     .await;
-    assert!(!entered.load(Ordering::SeqCst), "work closure ran despite pre-entry init failure");
+    assert!(
+        !entered.load(Ordering::SeqCst),
+        "work closure ran despite pre-entry init failure"
+    );
     assert_eq!(
         vm_state(&h, vm),
         3,
@@ -549,7 +799,11 @@ async fn enqueue_refusal_with_transient_fence_failure_establishes_recovery_claim
         panic!("expected committed unresolved start epoch after post-admit refusal");
     };
     assert_eq!(generation, scope.generation);
-    assert_eq!(vm_state(&h, vm), 1, "immediate fence trigger did not block the first fence attempt");
+    assert_eq!(
+        vm_state(&h, vm),
+        1,
+        "immediate fence trigger did not block the first fence attempt"
+    );
     assert_eq!(cleanup_id(&h, vm), None);
     assert_eq!(operation_status(&h, epoch), Status::Pending.code());
 
@@ -574,7 +828,10 @@ async fn enqueue_refusal_with_transient_fence_failure_establishes_recovery_claim
         "bounded recovery retry failed to fence the epoch after transient write failure cleared"
     );
     assert_eq!(vm_state(&h, vm), 3);
-    assert!(cleanup_id(&h, vm).is_some(), "recovery retry left no cleanup claim");
+    assert!(
+        cleanup_id(&h, vm).is_some(),
+        "recovery retry left no cleanup claim"
+    );
     assert_eq!(
         operation_status(&h, epoch),
         Status::Interrupted.code(),
@@ -596,17 +853,31 @@ async fn enqueue_refusal_with_transient_fence_failure_establishes_recovery_claim
 async fn reaper_wakes_a_live_owner_and_recovers_only_without_one() {
     let mut h = windows_harness().await;
     let client = h.client(0).await;
-    let Starting { owner, registration, observed, .. } = reserved(&h, &client).await;
+    let Starting {
+        owner,
+        registration,
+        observed,
+        ..
+    } = reserved(&h, &client).await;
     let vm = observed.target.vm;
     let supervisor = h.supervisor();
     let mut recovered = 0;
-    assert!(!supervisor.reap_native_run(vm, &mut || { recovered += 1; true }));
+    assert!(!supervisor.reap_native_run(vm, &mut || {
+        recovered += 1;
+        true
+    }));
     assert_eq!(recovered, 0, "the reaper competed with the live owner");
-    assert!(owner.retry_signalled().await, "the reaper did not wake the owner's retry");
+    assert!(
+        owner.retry_signalled().await,
+        "the reaper did not wake the owner's retry"
+    );
     // A busy gate is unconfirmed custody for one sweep turn.
     {
         let _gate = supervisor.gate.lock().unwrap();
-        assert!(!supervisor.reap_native_run(vm, &mut || { recovered += 1; true }));
+        assert!(!supervisor.reap_native_run(vm, &mut || {
+            recovered += 1;
+            true
+        }));
     }
     assert_eq!(recovered, 0);
     drop(registration);
@@ -628,9 +899,18 @@ async fn reaper_wakes_a_live_owner_and_recovers_only_without_one() {
 async fn expiry_ends_a_live_owner_and_waits_for_it_only_until_join_by() {
     let mut h = windows_harness().await;
     let client = h.client(0).await;
-    let Starting { owner, worker, registration, observed } = reserved(&h, &client).await;
+    let Starting {
+        owner,
+        worker,
+        registration,
+        observed,
+    } = reserved(&h, &client).await;
     record_checked_creation(&h, &observed);
-    assert!(owner.commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true).await);
+    assert!(
+        owner
+            .commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true)
+            .await
+    );
     assert!(owner.witnessed());
     let vm = observed.target.vm;
     let supervisor = h.supervisor();
@@ -640,8 +920,14 @@ async fn expiry_ends_a_live_owner_and_waits_for_it_only_until_join_by() {
     assert!(!supervisor.end_native_run(vm, began + Duration::from_millis(100)));
     assert!(began.elapsed() >= Duration::from_millis(100));
     assert!(!owner.witnessed(), "expiry left the live witness public");
-    assert!(owner.stop_signalled(), "expiry did not interrupt the live run");
-    assert!(owner.retry_signalled().await, "expiry did not wake a retrying owner");
+    assert!(
+        owner.stop_signalled(),
+        "expiry did not interrupt the live run"
+    );
+    assert!(
+        owner.retry_signalled().await,
+        "expiry did not wake a retrying owner"
+    );
     // The turn confirms as soon as the owner settles and leaves.
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
@@ -661,27 +947,42 @@ async fn expiry_ends_a_live_owner_and_waits_for_it_only_until_join_by() {
 async fn release_settles_without_a_receipt_and_keeps_its_proof_across_store_failure() {
     let mut h = windows_harness().await;
     let client = h.client(0).await;
-    let Starting { owner, registration: _registration, observed, .. } = reserved(&h, &client).await;
+    let Starting {
+        owner,
+        registration: _registration,
+        observed,
+        ..
+    } = reserved(&h, &client).await;
     let vm = observed.target.vm;
     // Without a stop receipt the exact writer is fenced and the release still
     // commits. A failed commit keeps the same held proof for the next attempt.
     let (observations, commits) = (std::cell::Cell::new(0), std::cell::RefCell::new(Vec::new()));
     let proof = "held proof";
-    owner.settle_with(
-        h.supervisor(),
-        || { observations.set(observations.get() + 1); Ok(proof) },
-        |held, stop| {
-            assert!(std::ptr::eq(*held, proof));
-            commits.borrow_mut().push(stop.is_some());
-            if commits.borrow().len() == 1 {
-                anyhow::bail!("database is locked");
-            }
-            Ok(())
-        },
-    ).await.unwrap();
+    owner
+        .settle_with(
+            h.supervisor(),
+            || {
+                observations.set(observations.get() + 1);
+                Ok(proof)
+            },
+            |held, stop| {
+                assert!(std::ptr::eq(*held, proof));
+                commits.borrow_mut().push(stop.is_some());
+                if commits.borrow().len() == 1 {
+                    anyhow::bail!("database is locked");
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(observations.get(), 2);
     assert_eq!(*commits.borrow(), [false, false]);
-    assert_eq!(vm_state(&h, vm), 3, "an unreceipted release must fence its writer");
+    assert_eq!(
+        vm_state(&h, vm),
+        3,
+        "an unreceipted release must fence its writer"
+    );
     assert_admission_closed(&h);
     drop(client);
     let _ = h.shutdown().await;
@@ -691,17 +992,33 @@ async fn release_settles_without_a_receipt_and_keeps_its_proof_across_store_fail
 async fn release_after_owner_stop_carries_the_receipt_without_fencing() {
     let mut h = windows_harness().await;
     let client = h.client(0).await;
-    let Starting { owner, registration: _registration, observed, .. } = reserved(&h, &client).await;
+    let Starting {
+        owner,
+        registration: _registration,
+        observed,
+        ..
+    } = reserved(&h, &client).await;
     let vm = observed.target.vm;
     let args = json!({"vm_id":hex::encode(vm), "request_id":key(504)});
     assert_eq!(call(&client, "vm_stop", args).await["ok"], true);
     let commits = std::cell::RefCell::new(Vec::new());
-    owner.settle_with(h.supervisor(), || Ok(()), |_, stop| {
-        commits.borrow_mut().push(stop.is_some());
-        Ok(())
-    }).await.unwrap();
+    owner
+        .settle_with(
+            h.supervisor(),
+            || Ok(()),
+            |_, stop| {
+                commits.borrow_mut().push(stop.is_some());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(*commits.borrow(), [true]);
-    assert_eq!(vm_state(&h, vm), 1, "a receipted stop must not enter recovery");
+    assert_eq!(
+        vm_state(&h, vm),
+        1,
+        "a receipted stop must not enter recovery"
+    );
     assert_admission_closed(&h);
     drop(client);
     let _ = h.shutdown().await;
@@ -711,45 +1028,81 @@ async fn release_after_owner_stop_carries_the_receipt_without_fencing() {
 async fn retryable_release_rollback_keeps_the_on_time_stop_and_its_receipt() {
     let mut h = windows_harness().await;
     let client = h.client(0).await;
-    let Starting { owner, worker, registration: _registration, observed } = reserved(&h, &client).await;
+    let Starting {
+        owner,
+        worker,
+        registration: _registration,
+        observed,
+    } = reserved(&h, &client).await;
     record_checked_creation(&h, &observed);
-    assert!(owner.commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true).await);
+    assert!(
+        owner
+            .commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true)
+            .await
+    );
     let vm = observed.target.vm;
-    let stop = call(&client, "vm_stop", json!({"vm_id":hex::encode(vm), "request_id":key(507)})).await;
+    let stop = call(
+        &client,
+        "vm_stop",
+        json!({"vm_id":hex::encode(vm), "request_id":key(507)}),
+    )
+    .await;
     assert_eq!(stop["ok"], true, "{stop}");
     let ctl = &h.supervisor().controller;
     // A one-shot SQLite rollback of the first release attempt. The failure
     // clears before the owner retries with the same clean proof.
     let trigger = "CREATE TRIGGER fail_release BEFORE UPDATE OF disposition ON vm_snapshot_release
         BEGIN SELECT RAISE(ABORT,'fixture release rollback'); END";
-    ctl.native_store().transact(|db| { db.execute_batch(trigger)?; Ok(()) }).unwrap();
+    ctl.native_store()
+        .transact(|db| {
+            db.execute_batch(trigger)?;
+            Ok(())
+        })
+        .unwrap();
     let attempts = std::cell::Cell::new(0);
-    owner.settle_with(h.supervisor(), || Ok(()), |_, receipt| {
-        attempts.set(attempts.get() + 1);
-        assert!(receipt.is_some(), "the owner lost its stop receipt");
-        let committed = ctl.native_store().try_native_transaction(|db| {
-            native::release::commit(db, &observed, receipt, || ctl.native_clock()).map(|_| ())
-        });
-        match attempts.get() {
-            1 => {
-                assert!(committed.is_err(), "the fixture rollback did not fire");
-                assert_eq!(vm_state(&h, vm), 2, "the rollback changed the VM state");
-                ctl.native_store().transact(|db| {
-                    db.execute_batch("DROP TRIGGER fail_release")?;
-                    Ok(())
-                }).unwrap();
-            }
-            2 => assert!(committed.is_ok(), "{committed:?}"),
-            _ => panic!("the clean release kept failing: {committed:?}"),
-        }
-        committed
-    }).await.unwrap();
+    owner
+        .settle_with(
+            h.supervisor(),
+            || Ok(()),
+            |_, receipt| {
+                attempts.set(attempts.get() + 1);
+                assert!(receipt.is_some(), "the owner lost its stop receipt");
+                let committed = ctl.native_store().try_native_transaction(|db| {
+                    native::release::commit(db, &observed, receipt, || ctl.native_clock())
+                        .map(|_| ())
+                });
+                match attempts.get() {
+                    1 => {
+                        assert!(committed.is_err(), "the fixture rollback did not fire");
+                        assert_eq!(vm_state(&h, vm), 2, "the rollback changed the VM state");
+                        ctl.native_store()
+                            .transact(|db| {
+                                db.execute_batch("DROP TRIGGER fail_release")?;
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                    2 => assert!(committed.is_ok(), "{committed:?}"),
+                    _ => panic!("the clean release kept failing: {committed:?}"),
+                }
+                committed
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(attempts.get(), 2);
     // The second attempt released on time: stopped, clean and the original
     // stop receipt succeeded instead of being interrupted by a fence.
-    assert_eq!(vm_state(&h, vm), 1, "the retry interrupted the on-time stop");
+    assert_eq!(
+        vm_state(&h, vm),
+        1,
+        "the retry interrupted the on-time stop"
+    );
     assert_eq!(unresolved_epoch(&h, vm), None);
-    assert_eq!(ctl.active_release_epoch(vm, false).unwrap(), Some((observed.target.generation, observed.target.epoch)));
+    assert_eq!(
+        ctl.active_release_epoch(vm, false).unwrap(),
+        Some((observed.target.generation, observed.target.epoch))
+    );
     let settled = terminal(&client, &stop).await;
     assert_eq!(settled["state"], "succeeded", "{settled}");
     assert_admission_closed(&h);
@@ -806,7 +1159,10 @@ async fn retry_fence_serialized_with_concurrent_stop_admission_preserves_on_time
                 Ok(())
             },
             |_, receipt| {
-                assert!(receipt.is_some(), "the owner did not receive the concurrently admitted stop");
+                assert!(
+                    receipt.is_some(),
+                    "the owner did not receive the concurrently admitted stop"
+                );
                 ctl.native_store().try_native_transaction(|db| {
                     native::release::commit(db, &observed, receipt, || ctl.native_clock())
                         .map(|_| ())
@@ -863,32 +1219,53 @@ async fn retry_fence_serialized_with_concurrent_stop_admission_preserves_on_time
 async fn teardown_retry_keeps_one_launch_and_is_woken_by_the_reaper() {
     let mut h = windows_harness().await;
     let client = h.client(0).await;
-    let Starting { owner, worker, registration: _registration, observed } = reserved(&h, &client).await;
+    let Starting {
+        owner,
+        worker,
+        registration: _registration,
+        observed,
+    } = reserved(&h, &client).await;
     record_checked_creation(&h, &observed);
-    assert!(owner.commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true).await);
+    assert!(
+        owner
+            .commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true)
+            .await
+    );
     let vm = observed.target.vm;
     let supervisor = h.supervisor();
     let (attempts, settled) = (std::cell::Cell::new(0), std::cell::Cell::new(None));
     let launch = "one owned launch";
     let started = Instant::now();
-    owner.settle_live(
-        supervisor,
-        async || {
-            assert!(!owner.witnessed(), "teardown started before the witness was withdrawn");
-            attempts.set(attempts.get() + 1);
-            if attempts.get() == 1 {
-                // An incomplete release: the periodic reaper wakes the owner
-                // instead of competing for the same generation.
-                assert!(!supervisor.reap_native_run(vm, &mut || panic!("reaper competed")));
-                return None;
-            }
-            Some(launch)
-        },
-        async |proof| { settled.set(Some(proof)); Ok(()) },
-    ).await.unwrap();
+    owner
+        .settle_live(
+            supervisor,
+            async || {
+                assert!(
+                    !owner.witnessed(),
+                    "teardown started before the witness was withdrawn"
+                );
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    // An incomplete release: the periodic reaper wakes the owner
+                    // instead of competing for the same generation.
+                    assert!(!supervisor.reap_native_run(vm, &mut || panic!("reaper competed")));
+                    return None;
+                }
+                Some(launch)
+            },
+            async |proof| {
+                settled.set(Some(proof));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(attempts.get(), 2);
     assert!(std::ptr::eq(settled.get().unwrap(), launch));
-    assert!(started.elapsed() < Duration::from_secs(1), "retry waited instead of waking");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "retry waited instead of waking"
+    );
     let args = json!({"vm_id":hex::encode(vm)});
     let status = call(&client, "vm_get", args).await;
     assert_eq!(status["ready"], false);
@@ -902,9 +1279,18 @@ async fn teardown_retry_keeps_one_launch_and_is_woken_by_the_reaper() {
 async fn reopened_store_has_no_witness_and_reaches_orphan_recovery() {
     let mut h = windows_harness().await;
     let client = h.client(0).await;
-    let Starting { owner, worker, registration, observed } = reserved(&h, &client).await;
+    let Starting {
+        owner,
+        worker,
+        registration,
+        observed,
+    } = reserved(&h, &client).await;
     record_checked_creation(&h, &observed);
-    assert!(owner.commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true).await);
+    assert!(
+        owner
+            .commit_ready(h.supervisor(), &worker, || Some([42; 16]), || true)
+            .await
+    );
     let target = observed.target;
     let args = json!({"vm_id":hex::encode(target.vm)});
     assert_eq!(call(&client, "vm_get", args.clone()).await["ready"], true);
@@ -917,12 +1303,28 @@ async fn reopened_store_has_no_witness_and_reaches_orphan_recovery() {
     assert_eq!(status["ready"], false, "{status}");
     assert!(status.get("native_boot_witness").is_none());
     let supervisor = h.supervisor();
-    assert!(supervisor.native_runs.with_entry(target.vm, |owner| owner.is_none()).unwrap());
+    assert!(
+        supervisor
+            .native_runs
+            .with_entry(target.vm, |owner| owner.is_none())
+            .unwrap()
+    );
     // The unresolved writer epoch stays durable for offline recovery.
-    assert_eq!(unresolved_epoch(&h, target.vm), Some((target.generation, target.epoch)));
-    assert!(!supervisor.controller.native_run_current("alpha", target, true).unwrap());
+    assert_eq!(
+        unresolved_epoch(&h, target.vm),
+        Some((target.generation, target.epoch))
+    );
+    assert!(
+        !supervisor
+            .controller
+            .native_run_current("alpha", target, true)
+            .unwrap()
+    );
     let mut recovered = false;
-    assert!(supervisor.reap_native_run(target.vm, &mut || { recovered = true; true }));
+    assert!(supervisor.reap_native_run(target.vm, &mut || {
+        recovered = true;
+        true
+    }));
     assert!(recovered);
     assert_admission_closed(&h);
     drop(client);

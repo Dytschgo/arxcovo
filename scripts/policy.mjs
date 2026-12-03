@@ -1,4 +1,8 @@
 export const RUST_UBUNTU_RUNNER = 'ubuntu-24.04';
+const WINDOWS_BUILD = 'rust (windows-latest, build)';
+const WINDOWS_CHECKS = 'rust (windows-latest, checks)';
+const WINDOWS_SHARDS = [1, 2].map(shard => `rust (windows-latest, shard ${shard}/2)`);
+const WINDOWS_COVERAGE_STEP = 'Verify Windows nextest execution coverage';
 const MAIN_STALE_SECONDS = 60 * 60;
 
 export function budget(latest, candidate, speed) {
@@ -41,9 +45,9 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       !/^[a-f0-9]{40}$/.test(run.head_sha ?? '') || run.head_sha !== listed.head_sha ||
       (kind !== 'main' && (!Number.isSafeInteger(repositoryId) || repositoryId < 1 || run.head_repository?.id !== repositoryId)) ||
       !Number.isFinite(S) || !Number.isFinite(U) || U - S !== wall.seconds || U - S < 0 || U - S > 604800) return unavailable('run-invalid');
-  if (!payload || ![3, 9].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
+  if (!payload || ![3, 9, 10, 12].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
   if (expectedJobCount && payload.total_count !== expectedJobCount) return unavailable('jobs-invalid');
-  const split = payload.total_count === 9;
+  const split = payload.total_count !== 3;
   const names = new Map((split ? ['rust', 'ui', 'verify'] : ['verify']).flatMap(phase => {
     const gate = split && phase === 'verify';
     return ['ubuntu-latest', 'windows-latest', 'macos-latest'].map(os => {
@@ -52,6 +56,14 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       return [`${phase} (${os})`, { label, gate }];
     });
   }));
+  const sharded = payload.total_count >= 10;
+  const archived = payload.total_count === 12;
+  if (sharded) {
+    names.delete('rust (windows-latest)');
+    for (const name of archived ? [...WINDOWS_SHARDS, WINDOWS_BUILD, WINDOWS_CHECKS] : WINDOWS_SHARDS) {
+      names.set(name, { label: 'windows-latest', gate: false });
+    }
+  }
   const ids = new Set(), intervals = [];
   for (const job of payload.jobs) {
     const expected = names.get(job?.name);
@@ -59,6 +71,11 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
         job.run_id !== run.id || job.run_attempt !== attempt || job.head_sha !== run.head_sha ||
         !Array.isArray(job.labels) || job.labels.length !== 1 || job.labels[0] !== expected.label ||
         job.status !== 'completed' || typeof job.conclusion !== 'string' || !job.conclusion || job.conclusion === 'skipped') return unavailable('jobs-invalid');
+    if (sharded && expected.gate && job.conclusion === 'success') {
+      if (!Array.isArray(job.steps)) return unavailable('jobs-invalid');
+      const checks = job.steps.filter(step => step?.name === WINDOWS_COVERAGE_STEP);
+      if (checks?.length !== 1 || checks[0].status !== 'completed' || checks[0].conclusion !== 'success') return unavailable('jobs-invalid');
+    }
     ids.add(job.id);
     const c = timestamp(job.created_at), s = timestamp(job.started_at), e = timestamp(job.completed_at);
     if (![c, s, e].every(Number.isFinite)) return unavailable('jobs-invalid');
@@ -66,7 +83,7 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
     // creation time while retaining their prior execution timestamps.
     const inherited = attempt > 1 && s < S && s <= e && e <= S && (c <= s || (S <= c && c <= U));
     if (!inherited && !(S <= c && c <= s && s <= e && e <= U)) return unavailable('jobs-invalid');
-    intervals.push({ c, s, e, gate: expected.gate, inherited });
+    intervals.push({ c, s, e, name: job.name, gate: expected.gate, inherited });
   }
   // The trusted split gates depend on both complete matrices. Early creation is
   // ineligible even when execution starts later; dependency waits earn no credit.
@@ -75,6 +92,13 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
     if (intervals.some(({ c, gate, inherited }) => gate && !inherited && c < workersCompleted)) return unavailable('jobs-invalid');
   }
   if (intervals.some(({ inherited }) => inherited)) return unavailable('partial-rerun');
+  let windowsPath = 0;
+  if (archived) {
+    const build = intervals.find(({ name }) => name === WINDOWS_BUILD);
+    const shards = intervals.filter(({ name }) => WINDOWS_SHARDS.includes(name));
+    if (shards.some(({ s }) => s < build.e)) return unavailable('jobs-invalid');
+    windowsPath = build.e - build.s + Math.max(...shards.map(({ s, e }) => e - s));
+  }
   const points = [...new Set([S, U, ...intervals.flatMap(({ c, s, e }) => [c, s, e])])].sort((a, b) => a - b);
   let queueCreditSeconds = 0;
   for (let i = 0; i < points.length - 1; i++) {
@@ -82,7 +106,7 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
     if (intervals.some(({ c, s }) => c <= t && t < s) && !intervals.some(({ s, e }) => s <= t && t < e)) queueCreditSeconds += points[i + 1] - t;
   }
   return { ...wall, metric: 'charged-v1', chargedSeconds: wall.seconds - queueCreditSeconds, queueCreditSeconds,
-    longestJobSeconds: Math.max(...intervals.map(({ s, e }) => e - s)),
+    longestJobSeconds: Math.max(windowsPath, ...intervals.map(({ s, e }) => e - s)),
     credit: run.conclusion === 'success' && payload.jobs.every(job => job.conclusion === 'success') ? 'applied' : 'withheld:not-green',
     jobs: payload.jobs.map(job => ({ id: job.id, name: job.name, conclusion: job.conclusion, created: job.created_at, started: job.started_at, completed: job.completed_at })).sort((a, b) => a.name.localeCompare(b.name)) };
 }

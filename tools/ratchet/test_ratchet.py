@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from collect_ci import (
-    WINDOWS_SKIP_METRIC, attempts, ci_metrics, collect_ci, nearest_rank, runner_interruption,
+    WINDOWS_SKIP_METRIC, attempts, ci_metrics, collect_ci, collect_windows_rust_jobs, nearest_rank, runner_interruption,
     windows_rust_job_metrics,
 )
 from collect_static import count_pedantic, issue_entries, known_issues, pedantic_lints, unsafe_blocks, workspace_code
@@ -270,7 +270,9 @@ class CiTests(unittest.TestCase):
             "run_id": 23, "conclusion": "cancelled", "runner_id": 5,
             "started_at": "2026-11-29T00:00:00+00:00", "completed_at": "bad timestamp", "steps": [{"started_at": "bad"}],
         })
-        values, details = windows_rust_job_metrics(observations)
+        values, details = windows_rust_job_metrics([
+            {"run_id": row["run_id"], "jobs": [row]} for row in observations
+        ])
         self.assertEqual(values["ci_windows_rust_job_p50_s"], 700)
         self.assertEqual(values["ci_windows_rust_job_p90_s"], 1206)
         self.assertEqual(values["ci_windows_rust_job_cancels"], 3)
@@ -281,6 +283,62 @@ class CiTests(unittest.TestCase):
             {"run_id": 23, "reason": "started job has no usable timestamps"},
         ])
         self.assertEqual(details["sample_run_ids"][-3:], [17, 18, 19])
+
+    def test_windows_timing_uses_one_maximum_per_complete_shard_pair(self):
+        def job(shard, seconds, *, conclusion="success", runner=7):
+            return {
+                "name": f"rust (windows-latest, shard {shard}/2)",
+                "conclusion": conclusion,
+                "runner_id": runner,
+                "started_at": self.cutoff.isoformat(),
+                "completed_at": (self.cutoff + timedelta(seconds=seconds)).isoformat(),
+            }
+
+        runs = [
+            [job(1, 610), job(2, 500)],
+            [job(2, 740, conclusion="timed_out"), job(1, 490)],
+            [job(1, 900), job(2, 20, conclusion="cancelled", runner=None)],
+            [job(1, 850)],
+            [job(1, 660), job(2, 710), job(2, 710)],
+            [job(1, 580), job(2, 580) | {"name": "rust (windows-latest)"}],
+        ]
+        rows = [self.run_row(number, self.cutoff) for number in range(1, len(runs) + 1)]
+        with (
+            patch("collect_ci.SAMPLE_SIZE", 2),
+            patch("collect_ci.gh_json", side_effect=list(reversed(runs))),
+        ):
+            values, details = collect_windows_rust_jobs(rows, self.cutoff)
+        self.assertEqual(values, {
+            "ci_windows_rust_job_p50_s": 610,
+            "ci_windows_rust_job_p90_s": 740,
+            "ci_windows_rust_job_cancels": 1,
+        })
+        self.assertEqual(details["sample_run_ids"], [2, 1])
+        self.assertEqual(details["excluded_never_started_count"], 1)
+        self.assertEqual([row["run_id"] for row in details["missing_job_observations"]], [6, 5, 4])
+
+    def test_windows_timing_includes_the_archive_handoff_and_parallel_checks(self):
+        def job(suffix, start, end):
+            return {
+                "name": f"rust (windows-latest, {suffix})", "conclusion": "success", "runner_id": 7,
+                "started_at": (self.cutoff + timedelta(seconds=start)).isoformat(),
+                "completed_at": (self.cutoff + timedelta(seconds=end)).isoformat(),
+            }
+
+        base = [job("build", 10, 310), job("shard 1/2", 330, 610),
+                job("shard 2/2", 350, 620), job("checks", 0, 200)]
+        bad = [*base[:2], job("shard 2/2", 309, 620), base[-1]]
+        slow_checks = [*base[:3], job("checks", 0, 640)]
+        rows = [self.run_row(number, self.cutoff) for number in range(1, 4)]
+        with (
+            patch("collect_ci.SAMPLE_SIZE", 2),
+            patch("collect_ci.gh_json", side_effect=[bad, slow_checks, base]),
+        ):
+            values, details = collect_windows_rust_jobs(rows, self.cutoff)
+        self.assertEqual(values["ci_windows_rust_job_p50_s"], 610)
+        self.assertEqual(values["ci_windows_rust_job_p90_s"], 640)
+        self.assertEqual(details["sample_run_ids"], [2, 1])
+        self.assertIn("before the archive", details["missing_job_observations"][0]["reason"])
 
     def test_missing_anchor_or_seed_is_rejected(self):
         rows = [self.run_row(n, self.cutoff) for n in range(30, 10, -1)]

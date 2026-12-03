@@ -503,13 +503,11 @@ fn reports_errors_without_input_or_io_details() {
     }
 
     let payload = br#"{"type":"Ping","private field":"private script text"}"#;
-    let message_error = match read_frame::<Request>(&mut frame(payload).as_slice()) {
-        Err(error) => error,
-        Ok(_) => panic!("invalid request accepted"),
+    let Err(message_error) = read_frame::<Request>(&mut frame(payload).as_slice()) else {
+        panic!("invalid request accepted");
     };
-    let io_error = match read_frame::<Request>(&mut BrokenReader) {
-        Err(error) => error,
-        Ok(_) => panic!("read unexpectedly succeeded"),
+    let Err(io_error) = read_frame::<Request>(&mut BrokenReader) else {
+        panic!("read unexpectedly succeeded");
     };
 
     assert_eq!(message_error, ProtocolError::InvalidJson);
@@ -994,7 +992,7 @@ mod compose_session {
             (
                 hello_with(|v| {
                     v["capabilities"] =
-                        serde_json::json!(["lifecycle", "logs", "manifest", "secrets"])
+                        serde_json::json!(["lifecycle", "logs", "manifest", "secrets"]);
                 }),
                 ProtocolError::UnsupportedCapability,
             ),
@@ -1003,7 +1001,7 @@ mod compose_session {
                     v["capabilities"]
                         .as_array_mut()
                         .unwrap()
-                        .push("shell".into())
+                        .push("shell".into());
                 }),
                 ProtocolError::UnsupportedCapability,
             ),

@@ -36,6 +36,7 @@ pub(crate) fn wipe_string(text: &mut String) {
 pub struct SecretText(String);
 
 impl SecretText {
+    #[must_use]
     pub fn new(text: String) -> Self {
         Self(text)
     }
@@ -121,6 +122,7 @@ const fn sextet(byte: u8) -> u8 {
 }
 
 /// Encoded length of `len` bytes with padding.
+#[must_use]
 pub const fn base64_len(len: usize) -> usize {
     len.div_ceil(3) * 4
 }
@@ -167,6 +169,7 @@ pub(crate) fn decode_base64(text: &str, max: usize) -> Option<Vec<u8>> {
 }
 
 /// Standard padded Base64, used by host peers and fixtures.
+#[must_use]
 pub fn encode_base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(base64_len(bytes.len()));
     for chunk in bytes.chunks(3) {
@@ -188,6 +191,7 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 }
 
 /// Lowercase hexadecimal SHA-256.
+#[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }

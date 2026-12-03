@@ -21,9 +21,8 @@ use trial::witness::{
     RouteChange, RouteSample, Target, Transport,
 };
 
-#[path = "docker_collector_mailbox_tests.rs"]
-mod mailbox;
-use mailbox::{mailbox_request, publish_mailbox_frame};
+#[path = "mailbox_tests.rs"]
+mod mailbox_tests;
 #[path = "observer_minimal_roundtrip.rs"]
 mod observer_minimal_roundtrip;
 #[path = "observer_roundtrip.rs"]
@@ -1277,19 +1276,28 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         }
     });
 
-    assert!(Detached.plan(&recipe[Endpoint as usize], None).is_err());
-    assert!(Endpoint.plan(&recipe[Detached as usize], None).is_err());
-    assert!(
-        PublicFixture
-            .plan(&recipe[Install as usize], Some(&medium))
-            .is_err()
-    );
-    assert!(Install.plan(&recipe[Install as usize], None).is_err());
-    assert!(
-        Detached
-            .plan(&recipe[Detached as usize], Some(&medium))
-            .is_err()
-    );
+    // Plans need their own phase's recipe and medium, and only the public
+    // fixture phase may carry the fixture trace profile.
+    let fixture = Some((
+        crate::vm::public_egress::EgressMode::Open,
+        SealProfile::OpenMinimal,
+    ));
+    for (phase, on, dependency, profile) in [
+        (Detached, Endpoint, None, None),
+        (Endpoint, Detached, None, None),
+        (PublicFixture, Install, Some(&medium), None),
+        (Install, Install, None, None),
+        (Detached, Detached, Some(&medium), None),
+        (Detached, Detached, None, fixture),
+        (Endpoint, Endpoint, None, fixture),
+        (Install, Install, Some(&medium), fixture),
+    ] {
+        assert!(
+            phase
+                .plan(&recipe[on as usize], dependency, profile)
+                .is_err()
+        );
+    }
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1889,4 +1897,30 @@ fn docker_collector_requires_the_held_port_and_the_suspended_child_as_listener()
     for fault in [Fault::LostHandoff, Fault::ForeignPrelaunchListener] {
         collect(fault);
     }
+}
+
+fn mailbox_request() -> CaptureRequest<'static> {
+    CaptureRequest {
+        run: [61; 16],
+        boot: [62; 16],
+        generation: 1,
+        nonce: [63; 16],
+        route: fixture_route().into(),
+        topology: [64; 32],
+        policy: [65; 32],
+        origin_port: 43112,
+        mode: None,
+        host_port: None,
+        profile_binding: None,
+        targets: &[],
+        issued_ms: 10,
+        cutoff_ms: 5000,
+    }
+}
+
+fn publish_mailbox_frame(path: &LocalPath, name: &str, bytes: &[u8]) {
+    let staging = path.join("observer.tmp").unwrap();
+    let destination = path.join(name).unwrap();
+    std::fs::write(staging.as_str(), bytes).unwrap();
+    std::fs::rename(staging.as_str(), destination.as_str()).unwrap();
 }

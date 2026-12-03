@@ -15,7 +15,7 @@ use super::wire::{HealthState, ServiceState, ServiceView};
 /// The only program the Compose executor starts.
 pub const DOCKER: &str = "/usr/bin/docker";
 /// The complete child environment. The ambient environment is cleared, so no
-/// DOCKER_HOST, DOCKER_CONTEXT, COMPOSE_* or proxy variable is inherited.
+/// `DOCKER_HOST`, `DOCKER_CONTEXT`, COMPOSE_* or proxy variable is inherited.
 pub const ENGINE_ENV: [(&str, &str); 3] = [
     ("HOME", "/var/lib/arx-compose/home"),
     ("LANG", "C"),
@@ -25,9 +25,9 @@ pub const ENGINE_CWD: &str = CWD;
 /// Bytes of stdout kept from a capturing invocation.
 pub const MAX_CAPTURE: usize = 16 * 1024;
 
-pub const PULL_TIMEOUT: Duration = Duration::from_secs(600);
-pub const APPLY_TIMEOUT: Duration = Duration::from_secs(300);
-pub const STOP_TIMEOUT: Duration = Duration::from_secs(120);
+pub const PULL_TIMEOUT: Duration = Duration::from_mins(10);
+pub const APPLY_TIMEOUT: Duration = Duration::from_mins(5);
+pub const STOP_TIMEOUT: Duration = Duration::from_mins(2);
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HEALTH_ATTEMPTS: u32 = 30;
 pub const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
@@ -76,7 +76,7 @@ fn global(args: &[&str]) -> Vec<String> {
         .collect()
 }
 
-fn compose_with_file(project: &str, revision: u64, file: &str, args: &[&str]) -> Vec<String> {
+fn compose_with_file(project: &str, revision: u64, file: &str, command: &[&str]) -> Vec<String> {
     let dir = revision_dir(project, revision);
     let name = compose_project(project);
     let mut argv = global(&[
@@ -93,7 +93,7 @@ fn compose_with_file(project: &str, revision: u64, file: &str, args: &[&str]) ->
         "--env-file",
         "/dev/null",
     ]);
-    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    argv.extend(command.iter().map(|arg| (*arg).to_owned()));
     argv
 }
 
@@ -102,6 +102,7 @@ fn compose(project: &str, revision: u64, args: &[&str]) -> Vec<String> {
     compose_with_file(project, revision, &file, args)
 }
 
+#[must_use]
 pub fn image_inspect(image: &str) -> Invocation {
     Invocation {
         argv: global(&[
@@ -116,6 +117,7 @@ pub fn image_inspect(image: &str) -> Invocation {
     }
 }
 
+#[must_use]
 pub fn image_pull(image: &str) -> Invocation {
     Invocation {
         argv: global(&[
@@ -131,6 +133,7 @@ pub fn image_pull(image: &str) -> Invocation {
     }
 }
 
+#[must_use]
 pub fn volume_list() -> Invocation {
     Invocation {
         argv: global(&["volume", "ls", "--format", "json"]),
@@ -139,6 +142,7 @@ pub fn volume_list() -> Invocation {
     }
 }
 
+#[must_use]
 pub fn volume_label(name: &str) -> Invocation {
     let format = format!("{{{{index .Labels \"{VOLUME_LABEL}\"}}}}");
     Invocation {
@@ -148,6 +152,7 @@ pub fn volume_label(name: &str) -> Invocation {
     }
 }
 
+#[must_use]
 pub fn volume_mountpoint(name: &str) -> Invocation {
     Invocation {
         argv: global(&["volume", "inspect", "--format", "{{.Mountpoint}}", name]),
@@ -156,6 +161,7 @@ pub fn volume_mountpoint(name: &str) -> Invocation {
     }
 }
 
+#[must_use]
 pub fn volume_create(name: &str, token: &str) -> Invocation {
     let label = format!("{VOLUME_LABEL}={token}");
     Invocation {
@@ -167,6 +173,7 @@ pub fn volume_create(name: &str, token: &str) -> Invocation {
     }
 }
 
+#[must_use]
 pub fn compose_up(project: &str, revision: u64) -> Invocation {
     Invocation {
         argv: compose(
@@ -202,11 +209,13 @@ pub fn compose_recreate_file(
     }
 }
 
+#[must_use]
 pub fn compose_recreate(project: &str, revision: u64, services: &[String]) -> Invocation {
     let file = compose_file(project, revision);
     compose_recreate_file(project, revision, &file, services)
 }
 
+#[must_use]
 pub fn compose_stop(project: &str, revision: u64) -> Invocation {
     Invocation {
         argv: compose(project, revision, &["stop"]),
@@ -216,6 +225,7 @@ pub fn compose_stop(project: &str, revision: u64) -> Invocation {
 }
 
 /// Fixed down: no `--volumes`, `--rmi` or `--remove-orphans`.
+#[must_use]
 pub fn compose_down(project: &str, revision: u64) -> Invocation {
     Invocation {
         argv: compose(project, revision, &["down"]),
@@ -225,6 +235,7 @@ pub fn compose_down(project: &str, revision: u64) -> Invocation {
 }
 
 /// Stops one broker-attributed container by its verified hex ID.
+#[must_use]
 pub fn container_stop(id: &str) -> Invocation {
     Invocation {
         argv: global(&["container", "stop", id]),
@@ -235,6 +246,7 @@ pub fn container_stop(id: &str) -> Invocation {
 
 /// Removes one stopped broker-attributed container by its verified hex ID.
 /// Never passes `--volumes`, `-v` or `--force`.
+#[must_use]
 pub fn container_rm(id: &str) -> Invocation {
     Invocation {
         argv: global(&["container", "rm", id]),
@@ -244,6 +256,7 @@ pub fn container_rm(id: &str) -> Invocation {
 }
 
 /// Fixed-field inspection of a container's exact ID and mount table.
+#[must_use]
 pub fn container_inspect_mounts(id: &str) -> Invocation {
     Invocation {
         argv: global(&[
@@ -259,6 +272,7 @@ pub fn container_inspect_mounts(id: &str) -> Invocation {
 }
 
 /// Complete bounded inventory of Docker networks with full IDs and labels.
+#[must_use]
 pub fn network_list() -> Invocation {
     Invocation {
         argv: global(&["network", "ls", "--no-trunc", "--format", "json"]),
@@ -268,6 +282,7 @@ pub fn network_list() -> Invocation {
 }
 
 /// Removes one verified broker-attributed network by its hex ID.
+#[must_use]
 pub fn network_rm(id: &str) -> Invocation {
     Invocation {
         argv: global(&["network", "rm", id]),
@@ -276,6 +291,7 @@ pub fn network_rm(id: &str) -> Invocation {
     }
 }
 
+#[must_use]
 pub fn compose_ps(project: &str, revision: u64) -> Invocation {
     Invocation {
         argv: compose(project, revision, &["ps", "--all", "--format", "json"]),
@@ -449,9 +465,9 @@ pub(crate) fn parse_network_inventory(stdout: &[u8], project: &str) -> NetworkOb
             return NetworkObservation::Unavailable;
         };
         let labels = field("Labels").unwrap_or("");
-        let owner = find_label(labels, PROJECT_LABEL);
+        let project_label = find_label(labels, PROJECT_LABEL);
         let name_matches = name == expected_name;
-        let owner_matches = owner == Some(project);
+        let owner_matches = project_label == Some(project);
         if name_matches {
             if !owner_matches {
                 return NetworkObservation::ForeignConflict;
@@ -541,6 +557,7 @@ pub(crate) fn to_service_views(containers: &[ObservedContainer]) -> Vec<ServiceV
 /// container of `project`, including services retired by a later release.
 /// Containers labelled for another project or without `PROJECT_LABEL` are
 /// ignored.
+#[must_use]
 pub fn parse_ps(stdout: &[u8], project: &str) -> Option<Vec<ServiceView>> {
     parse_ps_attributed(stdout, project).map(|containers| to_service_views(&containers))
 }

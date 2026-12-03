@@ -250,7 +250,7 @@ class Probes(contextlib.ExitStack):
             check(established.send(initial) == len(initial))
             established.settimeout(remaining(end))
             check(established.recv(len(initial) + 1) == initial)
-            retry = b"arx-drift-retry-v1\0" + tag
+            retry = tag + b"arx-drift-retry-v1\0"
             established.settimeout(remaining(end))
             check(established.send(retry) == len(retry))
         return {"result": "DriftStaged", "established_port": established.getsockname()[1],

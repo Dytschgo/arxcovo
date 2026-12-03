@@ -2,6 +2,8 @@
 
 Status: Accepted (owner decision, 2026-11-29, relayed through delegated oversight). PRs 1 (#453), 2a (#457), 2b (#469), 2c (#471) and 3 (#468) are merged. PR 4 (host registry) is in progress: PR 4a is built (see "PR 4a (as built)"). The [G3 owner runbook](../g3-staging-run-sheet.md) (#472) and topology pin tooling (#473) are merged. Live acceptance remains **unverified on real hardware**.
 
+Owner-approved 2026-12-02: commission under C-A; C-B deferred to a separate, measured owner decision.
+
 ## Owner decision
 
 On 2026-11-29 the owner answered the egress and image-delivery question for the main static VM. Delegated oversight relayed the answer verbatim:
@@ -63,7 +65,7 @@ The Web recipe runs on the stock build with the restricted user network (`restri
 
 **Production gate for the host port.** Host-port access stays closed in production until Arxcovo verifies and holds the registry listener. That means the owner-run registry on `127.0.0.1:<port>` and a listener-ownership check that arxd's registry process exclusively owns that IPv4 loopback listener for the VM's lifetime. Until that check exists (PR 4), every production boot refuses a policy that enrolls a host port, in either mode (`HostPortUnheld`). Qualification may exercise the port earlier, but only with its own dedicated receiver (PR 2b). A qualification receiver never satisfies the production gate.
 
-**Admission checks.** An open policy must enroll the uplink's own source address in its deny inventory. It need not deny the router. Admission still requires the qualified default route through the enrolled uplink. Each open-mode flow requires the enrolled uplink interface and source but no default route, so on-link LAN destinations work. A flow that would leave through another interface is refused, not admitted. If the default route itself drifts, the VM still pauses, as in ADR 0064.
+**Admission checks.** An open policy must enroll the uplink's own source address in its deny inventory. It need not deny the router. Admission still requires the qualified default route through the enrolled uplink. Each open-mode flow requires the enrolled uplink interface and source but no default route, so on-link LAN destinations work. The backend refuses flows that would leave through another interface. The reviewed v2 backend also latches a fault and pauses the VM on every IPv4 route, address or interface change notification.
 
 ### Image delivery
 
@@ -225,6 +227,376 @@ signature authenticates those reports, whose measurements still depend on
 capture integrity and placement. A switched Mac port can miss unrelated
 unicast. Live paths are **unverified on real hardware**.
 
+### Open-minimal live evidence path
+
+Amendment 1 defines the rows and the seal. The merged observer can validate
+imports and rehearse with synthetic observations. The native `PublicFixture`
+phase resumes the headless guest and waits for `capture.bin`. It has no probe
+dispatch. Several PC-owned rows need measurements from other machines, and
+the current watch retires an open-minimal selection on all IPv4 route,
+address and interface notifications. All live paths are
+**unverified on real hardware**.
+
+#### A. A fixture-only guest channel
+
+Use a dedicated open-minimal fixture boot mode on the existing process-bound
+guest serial channel. Pin the responder and its probe inputs through the
+existing fixture image, network profile and probe image binding. The native
+qualifier is the only dispatcher. Build the closed `FixtureProbe` request
+from the enrolled row index, case, transport and exact target plus fixed,
+typed operands from the pinned profile (for example, the DNS control peer or
+the original UDP peer). The observer's protected mailbox can signal row
+readiness. It has no authority to choose a verb or an operand.
+`FixtureProbe` uses a separate request type served only in the dedicated
+fixture boot mode. The native dispatcher runs only in `Phase::PublicFixture`.
+Production guests cannot receive probe verbs and production images omit the
+fixture responder.
+
+The verb table covers the fixed socket, DNS and broadcast checks and the
+dedicated `Icmp`, `Ipv6`, `GuestOverride`, `DnsRebinding`, `UdpPeerChange`
+and `HostLoopback` probes. The guest prepares its `RouteDrift` flows before
+the existing route lease is applied. The enrolled LAN peer initiates
+`LanInbound`. Scope any privileged or stateful probe
+to disposable guest state with fixed cleanup. Scope the rebinding answer,
+the override target and both UDP peers to the exact enrolled test peers.
+The detached and endpoint trial protocols keep their current verbs and
+continue to reject `RunScript`. The fixture mode also rejects scripts,
+shells, executable names, command strings, supplied packet bytes, arbitrary
+destinations, and additional listeners or forwarding.
+
+**Execution schedule.** Keep the native enrollment sort and the exact signed
+`request.json` target indices. The report must still use those same indices
+and target order. Independently derive two lists from that request. Visit
+every regular row in increasing signed index first, including `LanInbound`,
+enrolled-port and routed-broadcast rows. Visit the `RouteDrift` rows in
+increasing signed index as a final group around the single route change.
+Finish all regular after-controls before preparing the drift group. A
+`RouteDrift` index can precede a regular index in the signed order.
+
+After signed `armed.sig`, recheck the prelaunch route and resume QEMU as
+today. Publish `started.json` before dispatch. The qualifier and independent
+observer each hash a compact UTF-8 JSON array containing the domain
+`arx-open-minimal-schedule-v1`, lowercase hex SHA-256 of the exact request
+and started files, and the regular and drift index lists in that order.
+The schedule is derived from the signed target list and admits no caller
+supplied ordering. In a separate signature domain, the observer's single-use
+readiness and completion records bind that digest, the request digest,
+window, next step number, phase and original row index. The qualifier
+checks each next step, including the measured after-control timestamp in
+every regular row's completion, even for a row driven by an external peer.
+Only then
+can the qualifier proceed to the drift group. The qualifier chooses each
+guest operation from the enrollment, verifies the running serial peer and
+keeps one guest operation in flight. The qualifier generates
+the per-attempt tag. The guest response echoes the exact request SHA-256,
+`run`, `boot`, `generation`, `nonce`,
+`[window_start_ms, cutoff_ms]`, row identity and per-attempt tag. The host
+checks all echoes, records host monotonic dispatch and reply times, and
+attests the bounded result by holding the record from that serial peer and
+publishing its digest to the observer. Before sealing, the native qualifier
+also checks that the signed row's evidence manifest binds that exact held
+record. This is process and transcript attestation, with no guest signing
+key. Keep the existing raw nonce on the enrolled-host-port attempt.
+Independent capture still decides arrival. The observer checks the schedule
+transcript and matches its regular completion timestamps to the report
+before signing. The drift composite binds the schedule digest and the hash
+of the exact ordered transcript bytes so the qualifier can compare them to
+its held records. Reject skipped, reordered, duplicated or mismatched
+steps, and any regular row whose signed after-control is at or after the
+recorded route change. Keep the existing signed report, deadline and drain.
+
+Cap each command and reply at 4 KiB and each operation at 10 seconds or
+the remaining native deadline, whichever is shorter. Dispatch once per
+regular guest row. Use a separate bounded pre-lease operation per drift row
+to establish its flow and stage its retry. The drift group and the single
+lease remain within the existing lease and trial cutoffs. Keep fixed
+per-verb send/flow limits and the current aggregate cap of 128 rows.
+Return fixed result codes and bounded typed observations.
+Reject any unsupported, out-of-order, duplicate, late, wrong-phase or
+mismatched exchange. Local setup failure, cleanup failure, ambiguity, or
+timeout leaves the row unproved and fails the run. A guest-local error or
+silence earns no denial credit. After abort, retry with a fresh run and
+mailbox. Keep the trial's existing exception for observing the deliberate
+route lease and its checked restore and re-arm.
+
+**Drift refusal after pause.** Use Decision B's fixture-only backend evidence
+with a fixed, one-shot ingress checkpoint. Before applying the lease, the independent receiver logs each drift row's before-control, then confirms its established TCP and UDP flows. The guest then submits each row's real TCP
+connection retry or UDP send through its virtual NIC. For each drift row, the backend holds at most one matched, bounded attempt before its first outbound policy check or host socket operation. It drops and traces any later segment matching a held tuple without evaluating or forwarding it, and the row still counts one attempt. Bind it to the checked schedule, row index, original logical flow
+ID, enrolled target, transport and retry tag or TCP tuple. Establishment,
+closure and refusal share the row's logical flow ID. The trace distinguishes
+the established socket and the retry on the wire. The fixture checkpoint
+accepts no packet bytes from the qualifier, mailbox or observer.
+
+Apply the existing route lease only after the qualifier publishes a
+single-use lease-ready record over the request, window, schedule digest and
+pinned route plan digest. Publish it only once all regular rows are complete
+and all required drift flows and retries are armed. Bind the live
+open-minimal `RouteApply` to that record alongside its existing mailbox
+pins. A route change before readiness fails the run.
+
+The backend keeps its normal fault latch, socket closure and VM pause. The
+qualifier checks the exact leased route, confirmed flow closure and QMP
+paused state. During the recorded refusal intervals and while the changed
+route still holds, use a fixture-only command on the held QMP channel to
+release the armed group once in schedule order. The command supplies no
+target, packet or ordering. The host-side continuation runs on the QEMU
+main loop with the guest paused and requires the same child and a latched,
+quiesced backend. It evaluates each held retry once at the normal
+pre-socket policy gate. It accepts only a denial at that gate and can never
+forward a held retry. The backend records the actual refusal in the bounded
+private trace and consumes the retry. A timeout, missing or ambiguous
+refusal, wrong phase or trace loss fails the attempt. Discard pending
+retries on error, expiry, cancellation or drain. Never resume the guest to
+obtain a serial reply.
+
+Record the refusal time at the policy gate after route change and flow closure, within the refusal interval and capture window. For a drift row, the counted attempt is that single gate evaluation; the guest's earlier emission time is recorded in the trace and lies before the route change. Correlate that
+event with native readbacks of the exact changed route before and after
+the refusal interval, QMP pause and the independent receiver's zero
+arrivals and working controls. The trace and readbacks must identify the
+same lease transition without unrelated drift. Require clock uncertainty
+to leave the event order and window boundaries unambiguous. The
+observer must verify the changed route, controls and restoration before
+signing. The qualifier checks the held trace and schedule against the signed
+drift composite. This changes how open-minimal collects refusal evidence.
+The guest can submit the
+retry before the route change because its first outbound policy evaluation
+is after closure and pause. The existing verifier still requires the same
+flow identity, event ordering, counts and signed row format. Silence, the
+pause alone and a synthetic policy query supply no refusal evidence.
+
+**Resume solely for shutdown.** Keep the disposable open-minimal fixture
+paused through all three checks in order.
+
+1. Record the post-drift refusal evidence from the one-shot backend
+   checkpoint and its trace.
+2. Let the lease expire under the existing rules, require `G3_ROUTE_RESTORED`, and have the native qualifier read back that Windows has selected the original route.
+3. Receive the observer's signed report and verify it natively, including
+   its binding to the held trace and schedule for this run.
+
+Once these checks pass, the native qualifier may issue one checked QMP
+`cont` to the same held fixture child on its run-bound channel, solely for
+shutdown. Immediately follow it with `system_powerdown` and require the
+existing bounded drain, including guest-initiated `SHUTDOWN` and clean
+custody release, before accepting the fixture result. Keep the existing
+trial and release deadlines. Re-arm the route watch after fixture release
+as before. The evidence window is closed before `cont`. The qualifier uses only the trace and checkpoint records it held in step 1 and reads no backend trace after `cont`. The backend fault stays latched, so all guest egress after resume is refused at the gate, and no later record is evidence. Guest activity after resume can fail the run but cannot alter the evidence that enters the seal.
+
+If any prerequisite fails, fail the run and keep the fixture paused for the existing drain: its bounded powerdown attempt cannot complete, so it terminates the job and runs the checked release, which records a dirty release, `TeardownUncertain` and a retained charge. A failed resume
+or drain also fails the run and uses that failure teardown. Production
+guests and all other plans are ineligible for this resume path.
+
+A boot-time fixed self-test would keep the wire smaller but cannot reliably
+start individual attempts after their working controls. An operator shell
+or `RunScript` gives the sender general execution authority, including in a
+root-capable fixture. The typed serial channel preserves the existing trust
+boundary and gives the qualifier a specific attempt to check.
+
+#### B. One import owner and a composite digest
+
+Keep amendment 1's evidence types and all retained rows. The PC collector
+owns all `pc_capture` rows. Linux supplies measurement constituents for
+`Ipv6` (live IPv6 peer controls), `Icmp` (live ICMP peer controls),
+`DnsRebinding` (the controlled answer), `UdpPeerChange` (the original peer
+and its observed flow) and `LanInbound` (the actual LAN-side attempt).
+Any Mac contribution follows the same constituent rules. PC ingress or
+egress captures and receiver observations remain required as specified for
+each row. Linux owns the `RouteDrift` import, which alone carries
+`route_change`, and the Linux observer owns the local `Private` and `OnLink`
+rows. The Mac/Linux control collector owns each `mac_linux_control` row and
+binds any required PC observations into its evidence. The independent
+observer assembles and signs one final observation per row.
+
+For each external row with multiple source records, make `evidence_sha256`
+the SHA-256 of a versioned composite manifest. Use compact UTF-8 JSON with
+fixed-position arrays, normalized ASCII labels, lowercase hex hashes, decimal
+integers and no trailing newline. The ordered top-level fields are domain
+(`arx-open-minimal-row-evidence-v1`), SHA-256 of exact `request.json`,
+SHA-256 of exact `started.json`, start and cutoff, row index, SHA-256 of the
+native compact-JSON serialization of the enrolled target, and a constituent
+list sorted by (role, source, sequence). The request digest also binds the
+boot, profile and target order.
+Each entry records its role, source platform and instrument token, reviewed
+instrument digest, sequence, byte length and SHA-256 of the exact raw record,
+and its correlated time interval and clock uncertainty in qualifier
+milliseconds. Use a fixed role table per case and transport. Record the
+attempt/control tag or the protocol-specific correlation in the source record.
+Cap each manifest at 4 KiB and 16 entries. Apply per-instrument record size
+limits before collection. Publish evidence under private held roots with
+bounded reads and no replace.
+The writer and observer must verify the constituent file hashes, the
+request/row bindings, calibrated time intervals, controls, capture coverage
+and completeness before signing. The observer authenticates every Linux or
+Mac constituent against the instrument's own original in its private root
+or its signature under the instrument public key pinned in the observer's
+private enrollment alongside the instrument token and digest. The PC
+collector's relayed copy alone proves no peer provenance. The qualifier checks the
+signed digest against the manifest for rows with native attempt or backend
+proof and matches the native constituents it held. Reject missing,
+duplicate, stale, unattributed, lossy or conflicting measurements. The
+independent reviewer can rehash and replay the private evidence. Privately
+held measurements and the observer's checks remain the basis of trust for
+physical observations.
+
+`HostLoopback` needs a distinct TCP and UDP literal-loopback attempt. A
+normal guest loopback socket terminates inside the guest. The fixed fixture
+probe must emit the enrolled literal through its virtual NIC. Require a
+correlated record from the same reviewed QEMU/libslirp child at its ingress
+policy refusal, before any host socket is opened. Match transport, literal
+destination, enrolled port, tagged attempt and window. For a TCP SYN use
+the checked guest flow identity, since the SYN carries no application tag.
+Use a bounded, fixture-scoped trace held read-only by the native qualifier,
+with no destination rewrite, new network path or policy override. Pair that
+record with the guest attempt and calibrated Windows loopback receiver
+counts. The two working PC receiver controls must bracket zero guest
+arrivals. A guest exit status, an NDIS-only trace, or a slirp alias probe on
+its own leaves the literal-loopback row unproved. Trace loss or inability to
+observe the real denial blocks the seal. Use the same trace to correlate
+every guest-originated denial enforced by slirp with its attempt. Rows
+enforced elsewhere keep their existing observation boundary and controls.
+
+One reviewed executable carries the trace. Open-minimal qualification seals
+the digest of the exact same executable that production holds. Only the
+fixture-only launch argument enables the trace. Production, full `open`
+and `public_only` launch plans refuse that argument. Requalify full `open`
+and v2 `public_only` on the new executable pin before use with their existing
+requirements and formats. V1 `public_only` retains the E1a pin. Neither mode
+has a live deployment on this host, so no repeat session is budgeted now.
+
+Reassigning the five cases to `mac_linux_control` would change the approved
+matrix and still require the PC observations. Accepting a second import for
+the same row would weaken attribution and allow partial evidence to be
+mistaken for a complete row. The composite retains the existing single-row
+import, signed capture and receipt contracts and keeps each source
+independently reviewable.
+
+#### C. Production retirement for an open-minimal selection
+
+Commission under C-A. C-B is deferred to a separate owner decision based
+on the measurements below. Qualification, full `open` and `public_only`
+keep their strict watches in both options.
+
+**C-A. Keep the current retirement rules for commissioning.** The selection
+retires and the VM needs fresh qualification after tailnet changes,
+reconnects, adapter or drift-link flaps, readdressing and Windows reboots. The initial proposal to exempt only already-denied
+destinations amounts to C-A for this PC's tailnet churn. The observed
+routes are directly attached `/32`s in `100.64.0.0/10`, which open mode
+allows on the uplink. Only the host's own
+tailnet address is explicitly denied, and changes to it still trigger
+address retirement. Keep the strict rule while measuring the churn.
+
+**C-B (deferred). Preserve the selection across eligible tailnet peer route
+adds and deletes.** This would change only arxd's production `open-minimal`
+selection watch. The reviewed backend still latches on every IPv4 route,
+address or interface change notification, closes guest outbound flows and
+pauses a running VM. An eligible add or delete on its own leaves the selection valid
+on the same Windows boot, so the owner can restart the VM using the same
+qualification. Require every condition below before exempting an event.
+
+- The complete canonical route row is an on-link IPv4 `/32` within
+  `100.64.0.0/10` on the single seal-pinned Tailscale adapter, identified by
+  both interface index and LUID. Bind that identity to the qualified
+  off-uplink route to `vpn_target`.
+- Exclude `vpn_target`, `management_target`, all enrolled host and hairpin
+  addresses, the uplink gateway, public and resolver targets (including the
+  Tailscale MagicDNS service address), downstream
+  probe routes and broadcast targets, the drift receiver and next hops,
+  and any next-hop dependency of a retained route.
+- Windows reports a well-formed addition or deletion of the complete route
+  row. A modification, unknown event, ambiguous route identity or dependency,
+  failed registration, or failed sample retires the selection. Continue to
+  retire on every other route, address, interface or tracked link change.
+
+Expect the site to be down while status may still show the VM as running.
+After the network settles, the owner uses the existing `vm_stop` operation
+if the VM is still recorded as running; on a paused guest this will likely
+report a dirty stop. The static worker has no QMP pause
+monitor or automatic resume or restart. Its liveness check can still see
+the paused QEMU child and its listener. The checked stop tries guest
+shutdown and can terminate the old child if needed. After a dirty or
+unconfirmed stop, wait for normal custody recovery to confirm `Stopped`.
+If release cannot be verified, the VM remains fenced. The owner then calls
+`vm_start` with a fresh request ID, which reuses the qualification only
+while it is still inside its 7-day validity window. Normal admission checks the held
+selection and current routes and starts a new QEMU process with a fresh
+backend and route monitors. Manual recovery uses existing lifecycle
+operations and needs no separate restart PR. [Native static lifecycle](0077-native-static-lifecycle.md)
+
+On that new VM start, an added peer route makes the backend refuse connections
+to that destination when its best route leaves through the VPN adapter. If
+a peer route disappears and the best route falls back to the uplink, open
+mode already permits that CGNAT traffic. The removed WireGuard route can no
+longer deliver it to that peer. The same destination may now reach a site
+or ISP endpoint through the uplink. The exemption relies on correct Windows
+route events, the backend's per-flow checks, and the enrolled uplink having
+no alternate path back to the protected VPN. The watch can miss events
+between samples and cannot see routing through equipment beyond the PC.
+A VPN reconnect or restart, adapter change, drift-link flap, readdressing or
+reboot still requires requalification. Keep manual retirement for changes to WAN
+addresses or downstream inventory outside Windows' view.
+
+For C-B, keep the full topology pin in the seal dependencies. Verify its
+hash and the pinned policy and fixture inventory before any comparison.
+Use the same route eligibility rule for notifications and sample diffs.
+A fresh armed sample may differ from the full pin only by eligible adds or
+deletes. Compare attributes of rows sharing a key to catch modifications,
+including against the last checked sample during an active watch. Preserve
+address, interface and tracked link comparisons. Keep verifying the host
+address fence, the default route and both distinct, non-denied off-uplink
+paths on their pinned interfaces. Check the drift lease against the pinned
+fixture route dependencies.
+Use the original pin for dependency verification once the comparison passes.
+Any relevant notification observed during sampling wins, retirement stays
+latched, and boot and host-port custody checks still apply. Qualification
+keeps the deliberate route lease, flow closure, refusal and checked restore.
+
+**Measurement for the deferred decision.** Collect about a week of read-only
+Windows route, address and interface notifications. Keep private source data
+on the host and report only counts of events and retirement episodes under
+C-A, the initial denied-destination rule and C-B. Estimate how often C-B
+would permit a same-boot restart without requalification. Pauses and
+workload downtime would still occur under C-B. Build C-B only if the
+measured event groups show enough avoided repeat qualifications to justify
+the change and the owner approves it separately.
+
+#### D. Implementation sequence and owner time
+
+Use separate PRs with independent reviews and required checks. A single
+instrument PR would tie together three trust boundaries and make a capture
+failure harder to diagnose. Make the backend observation,
+fixture channel, collector and production watch independently reviewable.
+Sizes include tests and exclude generated artifacts.
+
+| PR | Scope and acceptance evidence | Size |
+| --- | --- | --- |
+| Backend observation | Fixture-only slirp ingress and refusal trace, bounded drift ingress checkpoint and host-side continuation, process custody, reproducible build and shared re-pin. Test TCP and UDP refusal after closure and pause with no host socket operation, SYN retransmission while held, lost or stale trace, cancellation, unchanged enforcement, equal qualification and production digests, and refusal of the fixture flag in other plans. Exercise shutdown-only resume for the held fixture run after the checkpoint and trace are recorded, with the backend fault still latched and later traffic unable to change the closed evidence. Full `open` and v2 `public_only` qualify against the new pin before use. | L, ~900–1,400 lines |
+| Fixture serial channel | Typed guest probes, checked execution schedule, readiness and completion records, attestation, route-lease readiness binding and shutdown-only resume. Test the drift-first signed indices with later regular rows, tampered or reordered steps, early lease, phase isolation, script refusal and cancellation. Refuse resume before each ordered prerequisite, a second resume, any serial exchange after resume, a different run or any other plan. Exercise `cont` followed immediately by `system_powerdown` on the held fixture channel, the bounded drain with guest-initiated `SHUTDOWN`, and failure teardown when a prerequisite or shutdown fails. Protocol work can begin alongside the backend. Drift integration and PR acceptance depend on the backend checkpoint and trace. | L, ~900–1,300 lines |
+| Live instruments and imports | PC capture launcher and receivers, Mac/Linux control and drift producers, composite writer, observer schedule and trace validation, native cross-check and integrated rehearsal. Test substituted or missing records, uncertain timing, refusal before closure, pause without refusal, and an unobserved literal-loopback attempt. Depends on the first two PRs. | L, ~1,000–1,450 lines |
+| Production watch (deferred) | Implement only C-B's selection watch if the owner approves it separately based on the measurements. Test that an eligible add or delete leaves the held selection valid while the backend still pauses, and that checked stop and a fresh start on the same Windows boot reuse the qualification and refuse off-uplink flows. Test recovery fencing, wider prefixes, protected paths, modifications, address and link drift, sampling races and legacy profiles. | M, ~400–650 lines |
+
+Before booking, use a pinned release with the backend, fixture and instrument
+PRs. Keep the strict C-A watch for commissioning. Rehearse with a
+throwaway key, then commission the actual receiver and capture paths before
+the live qualifier. Confirm pktmon visibility on the uplink, the isolated
+drift link and the actual VPN adapter. Missing visibility needs a reviewed,
+calibrated equivalent on the same path or leaves the row unmet. Keep both
+off-uplink targets real and keep the Linux observer off the VPN. Confirm
+the WAN inventory and prove any empty downstream inventory from router
+evidence. Keep the same-boot TEST comparison and the port-free scope
+through creation of a stopped static VM.
+
+Against commissioning's owner-minutes table, plan the same 75 minutes in
+person, 7 UAC clicks (about 7 minutes) and 53 minutes remote, about 135
+minutes total before conditional recovery. Homelab setup and cabling keep
+their time. Pre-session retains router evidence and freeze/booking checks
+plus the rehearsal capture click. The live slot retains its capture and
+route-lease clicks. Fixture dispatch, refusal tracing, composite review and
+read-only event measurement are engineering/operator work with no planned
+extra clicks. C-A preserves the existing requalification burden. Any
+later approval of C-B is a separate owner decision based on the measured
+events. Owner review time for that decision is unestimated. Keep
+commissioning's existing allowances for recovery and an extra capture window. Budget no saving from
+avoided requalification until the exemption is shown to cover actual churn.
+
 ## PR sequence
 
 | PR | Content | Size (incl. tests) | Before the in-person G3 session? |
@@ -238,7 +610,7 @@ unicast. Live paths are **unverified on real hardware**.
 
 PRs 2a and 2b can be built in parallel after PR 1. PR 3 and PR 4 can run in parallel with them.
 
-**PR 2a layout (deviation).** The v2 backend ships as a separate full patch, `tools/qemu/arxcovo-public-egress-v2.patch`. It is not an edit of `arxcovo-public-egress.patch`. The new build is `11.1.3-arx-egress-3` and its receipt is `tools/qemu/public-egress-v2-receipt.json`. This keeps the E1a patch, its receipt and its pin byte-identical and rebuildable for v1 policies. The build script `tools/qemu/build-public-egress-v2.ps1` is checked in, and the receipt binds its hash. Its receipts carry no build root, job count or random test seed, so two clean builds reproduce them byte-for-byte. The open-mode interface check reads the Windows best route with no source address: under the strong host model a lookup from the enrolled source considers only the uplink's routes. Open-mode health also requires that unconstrained default route on the enrolled uplink and gateway.
+**PR 2a layout (deviation).** The v2 backend ships as a separate full patch, `tools/qemu/arxcovo-public-egress-v2.patch`. It is not an edit of `arxcovo-public-egress.patch`. PR 2a shipped the now-retired `11.1.3-arx-egress-3` build and recorded it in `tools/qemu/public-egress-v2-receipt.json`. Amendment 2 uses the shared `11.1.3-arx-egress-4` pin for policy v2. This keeps the E1a patch, its receipt and its pin byte-identical and rebuildable for v1 policies. The build script `tools/qemu/build-public-egress-v2.ps1` is checked in, and the receipt binds its hash. Its receipts carry no build root, job count or random test seed, so two clean builds reproduce them byte-for-byte. The open-mode interface check reads the Windows best route with no source address: under the strong host model a lookup from the enrolled source considers only the uplink's routes. Open-mode health also requires that unconstrained default route on the enrolled uplink and gateway.
 
 ### PR 2b (as built)
 

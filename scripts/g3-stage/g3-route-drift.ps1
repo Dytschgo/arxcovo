@@ -246,7 +246,7 @@ function Wait-G3RouteBaseline($Plan,$Ops,[long]$Expires,[long]$RestoreLimit,[str
     if ([long](& $Ops.Tick) -ge $RestoreLimit) { throw 'ERR_G3_ROUTE_RESTORE_LATE' }
 }
 
-function Invoke-G3RouteApply($Plan,$Ops,[string]$Nonce,[string]$Boot,[long]$ApplyNotAfterTick,[long]$DeadlineTick) {
+function Invoke-G3RouteApply($Plan,$Ops,[string]$Nonce,[string]$Boot,[long]$ApplyNotAfterTick,[long]$DeadlineTick,[switch]$Fixture) {
     $restoreLimit = $DeadlineTick - $G3RoutePublishMs
     $leaseMs = 1000L * $Plan.ObserveSeconds
     if ([long](& $Ops.Tick) -ge $ApplyNotAfterTick) { throw 'ERR_G3_ROUTE_LAUNCH_STALE' }
@@ -271,7 +271,11 @@ function Invoke-G3RouteApply($Plan,$Ops,[string]$Nonce,[string]$Boot,[long]$Appl
     $rows = Get-G3RoutePrefixRows $Ops $Plan
     if ($rows.Count -ne 1 -or -not (Test-G3RouteLease $rows[0] $Nonce $digest $leaseMs)) { throw 'ERR_G3_ROUTE_READBACK' }
     Assert-G3RouteSelection $Ops $Plan $Plan.DriftIf $Plan.DriftHop 'ERR_G3_ROUTE_READBACK'
-    & $Ops.Emit 'G3_ROUTE_APPLIED'
+    if ($Fixture) {
+        & $Ops.Emit "G3_ROUTE_APPLIED if=$($Plan.DriftIf) hop=$($Plan.DriftHop) receiver=$($Plan.Receiver)"
+    } else {
+        & $Ops.Emit 'G3_ROUTE_APPLIED'
+    }
 
     $outcome = 'DEADLINE'
     $observeUntil = [Math]::Min($expires,$restoreLimit)
@@ -386,7 +390,7 @@ function Invoke-G3RouteSession($Pins,[string]$Directory,[string]$Volume,[string]
         $ready = Read-G3FixtureLeaseReady $Pins.route.mailbox $Pins.route.requestHash $Pins.route.startedHash $Pins.route.planHash
         if ($ready -cne [string]$Pins.route['readyHash']) { throw 'ERR_G3_ROUTE_LEASE_READY' }
         if ($ready) { Claim-G3FixtureLease $Pins $Directory $Volume $AuthoritySid $ready }
-        Invoke-G3RouteApply $plan $ops $Pins.nonce $boot $Pins.notAfter $deadline
+        Invoke-G3RouteApply $plan $ops $Pins.nonce $boot $Pins.notAfter $deadline -Fixture:([bool]$ready)
     } else {
         $id = $Pins.route.apply
         if ($id -cnotmatch '\A[0-9a-f]{32}\z') { throw 'ERR_G3_ROUTE_ATTRIBUTION' }

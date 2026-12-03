@@ -611,6 +611,10 @@ $omPins.route.readyHash = Hex $omReady
 $result = Complete-Fixture (Start-Fixture $omPins)
 Check ($result.Code -eq 0 -and [IO.File]::Exists($omPins.route.added) -and
     [IO.File]::ReadAllText("$evidenceDir\$(Hex $omReady).lease") -ceq $omPins.nonce) 'open-minimal child claims the readiness record before its lease'
+$omRows = Read-G3LaunchMarkers "$evidenceDir\$($omPins.nonce).markers" $omPins.nonce $attempt $layoutSha256 $userSid $userSid
+$selection = @($omRows | Where-Object { $_.Token -ceq 'G3_ROUTE_APPLIED' })
+Check ($selection.Count -eq 1 -and
+    $selection[0].Detail -ceq "if=$($plan.DriftIf) hop=$($plan.DriftHop) receiver=$($plan.Receiver)") 'open-minimal apply publishes its exact leased route selection'
 $second = RoutePins 'RouteApply'
 $second.route.mailbox = $omMailbox
 $second.route.requestHash = $omRequestHash

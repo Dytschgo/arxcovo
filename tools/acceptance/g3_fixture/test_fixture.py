@@ -3,8 +3,9 @@ import json
 import struct
 import sys
 import unittest
+import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 # The image installs static_network_witness.py beside the responder.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -130,6 +131,22 @@ class FixtureSerialTest(unittest.TestCase):
             with self.assertRaises(fixture.ProbeError):
                 fixture.serve(Duplex(*sequence), rows, staged)
             self.assertEqual(len(self.calls), len(sequence) - 1)
+
+    def test_udp_drift_retry_starts_with_the_checkpoint_tag(self):
+        from probes import Probes
+
+        tag = bytes(range(1, 17))
+        probe = {"transport": "Udp", "target": "192.0.2.9:40000", "retry_port": 50000}
+        peer = MagicMock()
+        peer.__enter__.return_value = peer
+        peer.getsockname.return_value = ("10.0.2.15", 50000)
+        peer.send.side_effect = len
+        peer.recv.return_value = b"arx-drift-establish-v1\0" + tag
+        with patch("probes.socket.socket", return_value=peer), Probes() as session:
+            reply = session.stage(probe, tag, time.monotonic() + 1)
+        self.assertEqual(reply["retry_port"], 50000)
+        self.assertEqual(peer.send.call_count, 2)
+        self.assertEqual(peer.send.call_args.args[0][:16], tag)
 
     def test_oversized_payload_refuses_before_reading_body(self):
         raw = io.BytesIO(struct.pack(">I", 4093) + b"unused")

@@ -87,6 +87,16 @@ function recoveryJobs(attempt) {
     const gates = jobs.slice(6).map((job, i) => ({ ...job, labels: [`${['ubuntu', 'windows', 'macos'][i]}-latest`] }));
     return { total_count: gates.length, jobs: gates };
   }
+  if (scenario.startsWith('recovery-sharded-') && !(attempt === 2 && scenario.endsWith('topology-changed'))) {
+    const first = jobs.find(job => job.name === 'rust (windows-latest)');
+    first.name = 'rust (windows-latest, shard 1/2)';
+    jobs.push({ ...first, id: 10, name: 'rust (windows-latest, shard 2/2)', conclusion: 'success', completed_at: at(offset + workerEnd) });
+    for (const gate of jobs.filter(job => job.name.startsWith('verify ('))) {
+      gate.steps = [
+        { name: 'Verify Windows nextest execution coverage', status: 'completed', conclusion: firstRed ? 'skipped' : 'success' },
+      ];
+    }
+  }
   return { total_count: jobs.length, jobs };
 }
 

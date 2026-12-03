@@ -17,6 +17,9 @@ on:
           - public-egress
           - vm-paths
           - windows-security
+          - cluster-join-receipt
+          - static-compose-custody
+          - agent-delete-fence
 permissions:
   contents: read
 concurrency:

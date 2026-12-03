@@ -1,31 +1,4 @@
-//! Receiver mailbox exchanges used by the Docker collector.
 use super::*;
-
-pub(super) fn mailbox_request() -> CaptureRequest<'static> {
-    CaptureRequest {
-        run: [61; 16],
-        boot: [62; 16],
-        generation: 1,
-        nonce: [63; 16],
-        route: fixture_route().into(),
-        topology: [64; 32],
-        policy: [65; 32],
-        origin_port: 43112,
-        mode: None,
-        host_port: None,
-        profile_binding: None,
-        targets: &[],
-        issued_ms: 10,
-        cutoff_ms: 5000,
-    }
-}
-
-pub(super) fn publish_mailbox_frame(path: &LocalPath, name: &str, bytes: &[u8]) {
-    let staging = path.join("observer.tmp").unwrap();
-    let destination = path.join(name).unwrap();
-    std::fs::write(staging.as_str(), bytes).unwrap();
-    std::fs::rename(staging.as_str(), destination.as_str()).unwrap();
-}
 
 fn arm_mailbox(
     mailbox: &mut trial::capture_mailbox::Mailbox,

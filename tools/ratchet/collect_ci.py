@@ -20,6 +20,12 @@ FIELDS = "{id,run_number,run_attempt,head_sha,status,conclusion,run_started_at,u
 SAMPLE_SIZE = 20
 WINDOWS_SKIP_METRIC = "windows_ci_tests_skipped"
 WINDOWS_SKIP_SAMPLE_SIZE = 5
+WINDOWS_RUST_JOB = "rust (windows-latest)"
+WINDOWS_RUST_SHARDS = tuple(f"rust (windows-latest, shard {index}/2)" for index in (1, 2))
+WINDOWS_RUST_BUILD = "rust (windows-latest, build)"
+WINDOWS_RUST_CHECKS = "rust (windows-latest, checks)"
+WINDOWS_RUST_ARCHIVED = (WINDOWS_RUST_BUILD, *WINDOWS_RUST_SHARDS, WINDOWS_RUST_CHECKS)
+WINDOWS_RUST_SELECT = 'select(.name | startswith("rust (windows-latest"))'
 MAX_JOB_LOG_BYTES = 4 * 1024 * 1024
 JOB_LOG_READ_SIZE = 64 * 1024
 JOB_LOG_SOCKET_TIMEOUT = 15
@@ -379,15 +385,31 @@ def parsed_timestamp(value):
         return None
 
 
+def windows_job_names(jobs):
+    names = {job["name"] for job in jobs}
+    if names == {WINDOWS_RUST_JOB}:
+        return (WINDOWS_RUST_JOB,)
+    if names == set(WINDOWS_RUST_SHARDS):
+        return WINDOWS_RUST_SHARDS
+    if names == set(WINDOWS_RUST_ARCHIVED):
+        return WINDOWS_RUST_ARCHIVED
+    raise ValueError("Incomplete or mixed Windows Rust job layout")
+
+
 def windows_rust_job_observation(run_id):
-    """Return the Windows Rust job record, including zero-step starts/cancels."""
+    """Return one observation per run, including zero-step starts/cancels."""
     jobs = gh_json(
         f"runs/{run_id}/attempts/1/jobs?per_page=100",
-        '[.jobs[] | select(.name == "rust (windows-latest)") | {name,conclusion,runner_id,started_at,completed_at,steps:[.steps[]|{conclusion,started_at}]}]',
+        f'[.jobs[] | {WINDOWS_RUST_SELECT} | '
+        '{name,conclusion,runner_id,started_at,completed_at,steps:[.steps[]|{conclusion,started_at}]}]',
     )
-    if len(jobs) != 1:
-        return {"run_id": run_id, "missing": "Windows Rust job not unique"}
-    return {"run_id": run_id, **jobs[0]}
+    try:
+        names = windows_job_names(jobs)
+        if len(jobs) != len(names):
+            raise ValueError("Windows Rust job not unique")
+    except ValueError as error:
+        return {"run_id": run_id, "missing": str(error)}
+    return {"run_id": run_id, "jobs": jobs}
 
 
 def runner_assigned(row):
@@ -408,23 +430,34 @@ def windows_skip_observation(run_id, attempt):
     jobs = gh_json(
         f"runs/{run_id}/jobs?filter=all&per_page=100",
         '{total_count,listed:(.jobs|length),attempts:([.jobs[].run_attempt]|unique),'
-        'windows:[.jobs[] | select(.name == "rust (windows-latest)") '
-        '| {id,status,run_attempt,runner_id,started_at,steps:[.steps[]|{started_at}]}]}',
+        f'windows:[.jobs[] | {WINDOWS_RUST_SELECT} '
+        '| {id,name,status,run_attempt,runner_id,started_at,steps:[.steps[]|{started_at}]}]}',
     )
     if jobs["total_count"] != jobs["listed"]:
         raise ValueError("Incomplete Windows Rust job history")
     if attempt not in jobs["attempts"]:
         raise ValueError("Requested CI attempt does not exist in the job history")
-    # A failed-jobs-only rerun can reuse the Windows job from a prior attempt.
+    # A failed-jobs-only rerun can reuse either Windows shard independently.
     eligible = [job for job in jobs["windows"] if 0 < job["run_attempt"] <= attempt]
-    latest = max((job["run_attempt"] for job in eligible), default=0)
-    matches = [job for job in eligible if job["run_attempt"] == latest]
-    if len(matches) != 1 or matches[0]["status"] != "completed":
-        raise ValueError("No unique completed Windows Rust job for this attempt")
-    job = matches[0]
-    report = windows_skip_report(gh_job_log(job["id"])) if windows_job_started(job) else None
-    skipped, filesystem = report or (None, None)
-    return {"job_id": job["id"], "job_attempt": latest, "skipped": skipped, "filesystem": filesystem}
+    reports = []
+    for name in windows_job_names(eligible):
+        if name in (WINDOWS_RUST_BUILD, WINDOWS_RUST_CHECKS):
+            continue
+        named = [job for job in eligible if job["name"] == name]
+        latest = max(job["run_attempt"] for job in named)
+        matches = [job for job in named if job["run_attempt"] == latest]
+        if len(matches) != 1 or matches[0]["status"] != "completed":
+            raise ValueError("No unique completed Windows Rust job for this attempt")
+        job = matches[0]
+        report = windows_skip_report(gh_job_log(job["id"])) if windows_job_started(job) else None
+        skipped, filesystem = report or (None, None)
+        reports.append({"job_id": job["id"], "job_attempt": latest, "skipped": skipped, "filesystem": filesystem})
+    if len(reports) == 1:
+        return reports[0]
+    if any(report["skipped"] is None for report in reports):
+        return {"shards": reports, "skipped": None, "filesystem": None}
+    filesystem = "ReFS" if any(report["filesystem"] == "ReFS" for report in reports) else "NTFS"
+    return {"shards": reports, "skipped": sum(report["skipped"] for report in reports), "filesystem": filesystem}
 
 
 def collect_windows_skips(rows):
@@ -456,9 +489,10 @@ def collect_windows_skips(rows):
 
 
 def windows_rust_job_metrics(observations):
-    """Summarize started jobs; zero-step jobs that never acquired a runner are excluded."""
+    """Measure one Windows critical path per run with a complete layout."""
     seconds = []
     cancellations = 0
+    never_started = 0
     missing = []
     run_ids = []
     for row in observations:
@@ -466,32 +500,43 @@ def windows_rust_job_metrics(observations):
         if row.get("missing"):
             missing.append({"run_id": run_id, "reason": row["missing"]})
             continue
-        steps = row.get("steps") or []
-        job_start = parsed_timestamp(row.get("started_at"))
-        if not windows_job_started(row):
-            if (runner_assigned(row) and row.get("started_at")) or any(step.get("started_at") for step in steps):
-                missing.append({"run_id": run_id, "reason": "invalid start timestamp; job excluded as not started"})
-            continue
-        job_end = parsed_timestamp(row.get("completed_at"))
-        if job_start is None or job_end is None:
-            missing.append({"run_id": run_id, "reason": "started job has no usable timestamps"})
-            continue
-        try:
+        jobs = row["jobs"]
+        spans = {}
+        any_never_started = False
+        for job in jobs:
+            steps = job.get("steps") or []
+            if not windows_job_started(job):
+                any_never_started = True
+                if (runner_assigned(job) and job.get("started_at")) or any(step.get("started_at") for step in steps):
+                    missing.append({"run_id": run_id, "reason": "invalid start timestamp; job excluded as not started"})
+                continue
+            job_start = parsed_timestamp(job.get("started_at"))
+            job_end = parsed_timestamp(job.get("completed_at"))
+            if job_start is None or job_end is None:
+                missing.append({"run_id": run_id, "reason": "started job has no usable timestamps"})
+                continue
             elapsed = (job_end - job_start).total_seconds()
             if elapsed < 0:
-                raise ValueError("negative duration")
-        except (ValueError, TypeError, OverflowError):
-            missing.append({"run_id": run_id, "reason": "invalid job timestamps or duration"})
+                missing.append({"run_id": run_id, "reason": "invalid job timestamps or duration"})
+                continue
+            spans[job.get("name")] = (job_start, job_end)
+        never_started += any_never_started
+        if len(spans) != len(jobs):
             continue
-        seconds.append(elapsed)
+        critical = max((end - start).total_seconds() for start, end in spans.values())
+        if WINDOWS_RUST_BUILD in spans:
+            build_start, build_end = spans[WINDOWS_RUST_BUILD]
+            shards = [spans[name] for name in WINDOWS_RUST_SHARDS]
+            if any(start < build_end for start, _ in shards):
+                missing.append({"run_id": run_id, "reason": "Windows shard started before the archive build completed"})
+                continue
+            critical = max(critical, *((end - build_start).total_seconds() for _, end in shards))
+        seconds.append(critical)
         run_ids.append(run_id)
-        cancellations += row["conclusion"] in {"cancelled", "timed_out"}
+        cancellations += sum(job["conclusion"] in {"cancelled", "timed_out"} for job in jobs)
     details = {
         "sample_run_ids": run_ids,
-        "excluded_never_started_count": sum(
-            not row.get("missing") and not windows_job_started(row)
-            for row in observations
-        ),
+        "excluded_never_started_count": never_started,
         "missing_job_observations": missing,
     }
     if len(seconds) < SAMPLE_SIZE:

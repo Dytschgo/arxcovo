@@ -4,6 +4,7 @@ use super::*;
 use crate::vm::{
     Id,
     paths::Artifact,
+    public_egress::{EgressMode, qualification::SealProfile},
     qemu_args::BootRecipe,
     qualification_record::{
         COLLECTOR, Class, Diagnostic, DockerDependencies, DockerOpenNetworkObservation, Hash,
@@ -16,6 +17,7 @@ use arx_guest::docker_trial::{BootMode, Challenge, TrialRequest, TrialResponse};
 use std::io::Write;
 
 pub(super) mod capture_mailbox;
+mod fixture_backend;
 mod fixture_composite;
 pub(in crate::vm::windows::qualification) mod fixture_live;
 mod fixture_operands;
@@ -278,12 +280,16 @@ impl Phase {
         self,
         recipe: &'a BootRecipe<'a>,
         medium: Option<&'a Artifact>,
+        fixture_profile: Option<(EgressMode, SealProfile)>,
     ) -> Result<CommandPlan<'a>, NativeRefusal> {
-        let plan = match (self, medium) {
-            (Self::Install, Some(medium)) => recipe.static_compose_installer(medium),
-            (Self::Detached, None) => recipe.docker_trial_boot(BootMode::Detached),
-            (Self::Endpoint, None) => recipe.docker_trial_boot(BootMode::Endpoint),
-            (Self::PublicFixture, None) => recipe.plan(),
+        let plan = match (self, medium, fixture_profile) {
+            (Self::Install, Some(medium), None) => recipe.static_compose_installer(medium),
+            (Self::Detached, None, None) => recipe.docker_trial_boot(BootMode::Detached),
+            (Self::Endpoint, None, None) => recipe.docker_trial_boot(BootMode::Endpoint),
+            (Self::PublicFixture, None, None) => recipe.plan(),
+            (Self::PublicFixture, None, Some((mode, profile))) => {
+                recipe.open_minimal_fixture(mode, Some(profile))
+            }
             _ => return Err(REFUSED),
         }
         .map_err(|_| REFUSED)?;
@@ -304,7 +310,7 @@ impl Phase {
             return Err(REFUSED);
         }
         recipe
-            .open_minimal_fixture_boot(profile)
+            .open_minimal_fixture_boot(EgressMode::Open, SealProfile::OpenMinimal, profile)
             .map_err(|_| REFUSED)
     }
 
@@ -622,11 +628,15 @@ pub(super) trait Host {
     fn fixture_before_lease(&mut self, _: PeerId, _: u64) -> Result<(), NativeRefusal> {
         Err(NativeRefusal::NetworkFenceUnverified)
     }
-    fn fixture_prepare_retry(
+    fn fixture_arm_drift(
         &mut self,
         _: PeerId,
-        _: arx_guest::fixture_probe::Probe,
-        _: arx_guest::fixture_probe::Attempt,
+        _: Hash,
+        _: &[(
+            arx_guest::fixture_probe::Probe,
+            arx_guest::fixture_probe::Attempt,
+        )],
+        _: u64,
     ) -> Result<(), NativeRefusal> {
         Err(NativeRefusal::NetworkFenceUnverified)
     }
@@ -634,6 +644,8 @@ pub(super) trait Host {
         &mut self,
         _: PeerId,
         _: &fixture_sequence::Attestation,
+        _: Hash,
+        _: u64,
     ) -> Result<fixture_sequence::HeldRetry, NativeRefusal> {
         Err(NativeRefusal::NetworkFenceUnverified)
     }
@@ -641,7 +653,8 @@ pub(super) trait Host {
         &mut self,
         _: PeerId,
         _: &fixture_sequence::ScheduledEvidence,
-        _: u64,
+        _: &CaptureRequest<'_>,
+        _: std::ops::Range<u64>,
     ) -> Result<fixture_live::Refusals, NativeRefusal> {
         Err(NativeRefusal::NetworkFenceUnverified)
     }
@@ -827,9 +840,16 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         let result = (|| {
             let prepared = prepared.as_ref().map_err(|reason| *reason)?;
             let recipe = prepared.recipe();
-            let plan = match (phase, self.host.fixture_plan()) {
-                (Phase::PublicFixture, Some((profile, _))) => phase.fixture_plan(&recipe, profile),
-                _ => phase.plan(&recipe, prepared.dependency_medium()),
+            let fixture_profile = self
+                .receiver_enrollment
+                .capture_profile()
+                .filter(|_| phase == Phase::PublicFixture)
+                .map(|profile| (self.receiver_enrollment.mode(), profile.profile));
+            let plan = match (fixture_profile, self.host.fixture_plan()) {
+                (Some((EgressMode::Open, SealProfile::OpenMinimal)), Some((profile, _))) => {
+                    phase.fixture_plan(&recipe, profile)
+                }
+                _ => phase.plan(&recipe, prepared.dependency_medium(), fixture_profile),
             }?;
             self.custody.bind(ticket, prepared.scope(), &plan)?;
             if matches!(phase, Phase::Install | Phase::Detached) {
@@ -1049,6 +1069,9 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                             boot.started_ms..host.clock().mono_ms,
                             receiver_enrollment.mode(),
                         )?;
+                        if boot.plan.has_refusal_trace() && !cfg!(test) {
+                            return Err(NativeRefusal::NetworkFenceUnverified);
+                        }
                         if let Some(port) = receiver_enrollment.host_port() {
                             host.verify_host_port(port, request.nonce)?;
                         }
