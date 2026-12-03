@@ -165,7 +165,12 @@ red time.
   `crates/arxd/src/vault/mcp.rs` with `cargo test -p arxd --lib vault::` across
   three Windows shards, covering vault MCP tool schemas, `list_activity` audit
   schema extension, dispatch routing, explicit null and unknown-field rejection,
-  argument bounds, and structured reply framing.
+  argument bounds, and structured reply framing. `vault-cursor-fence` measures
+  `crates/arxd/src/vault/read.rs` with `cargo test -p arxd --lib vault::` across
+  three Windows shards, covering bounded vault pagination (`1..=20`, default 20),
+  owner-scoped script, version, and audit queries, row projection, and
+  HMAC-authenticated, domain-separated, owner-bound, constant-time pagination
+  cursors.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside

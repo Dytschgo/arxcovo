@@ -219,6 +219,17 @@ SCOPES = {
                   "and structured reply framing",
         "shards": 3,
     },
+    "vault-cursor-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/vault/read.rs"],
+        "tests": [],
+        "lib_tests": "vault::",
+        "covers": "Vault pagination and cursor fence: bounded page limits (1..=20, "
+                  "default 20), owner-scoped script/version/audit queries, version "
+                  "and audit row projection, and HMAC-authenticated domain-separated "
+                  "owner-bound constant-time pagination cursors",
+        "shards": 3,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
