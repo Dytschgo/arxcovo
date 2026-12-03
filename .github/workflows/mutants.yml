@@ -25,6 +25,7 @@ on:
           - foreground-mcp-delete-fence
           - snapshot-admission-fence
           - vault-mcp-fence
+          - vault-cursor-fence
 permissions:
   contents: read
 concurrency:

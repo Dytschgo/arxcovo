@@ -19,6 +19,8 @@ use std::{
 #[cfg(test)]
 mod mcp_tests;
 #[cfg(test)]
+mod read_tests;
+#[cfg(test)]
 #[path = "../../tests/vault_fixtures/state.rs"]
 mod tests;
 
