@@ -93,11 +93,16 @@ Leave existing VMs, their hypervisor settings and the old Lab Manager untouched.
 
 Live qualification is **unverified on real hardware**.
 
-Use the reviewed policy-v2 bundle from ADR 0087 PR 2a. Add a required
-`topology` object to the pinned fixture network profile, alongside the
-unchanged public TCP and DNS targets. It contains IPv4 `vpn_target` and
-`management_target` addresses whose unconstrained best routes leave through
-other interfaces, and a `downstream_lans` array of
+Enroll the shared policy v2 bundle `11.1.3-arx-egress-4` against the
+reviewed receipts. Complete fresh qualification against that pin before
+using full `open` or v2 `public_only`.
+[Text receipt](../tools/qemu/public-egress-refusal-trace-RECEIPT.txt) ·
+[JSON receipt](../tools/qemu/public-egress-refusal-trace-receipt.json)
+
+Add a required `topology` object to the pinned fixture network profile
+alongside the unchanged public TCP and DNS targets. It contains IPv4
+`vpn_target` and `management_target` addresses whose unconstrained best
+routes leave through other interfaces, and a `downstream_lans` array of
 `{"subnet":"172.20.3.0/24","target":"172.20.3.255:40807"}` entries. Enroll the
 complete downstream broadcast inventory. The owner enumerates every
 downstream subnet from the controlled router's route and downstream gateway
@@ -416,6 +421,11 @@ the parent tree and refuses trees above its 512-node bound. This command
 creates new files and applies protection to that separately prepared copy.
 If an operation fails, stop and leave the copy unenrolled until the owner
 has inspected it.
+
+For `v2`, supply the verified `11.1.3-arx-egress-4` source. The copy
+uses the existing destination name `11.1.3-arx-egress-3-qualification`.
+Verify its contents against the shared receipt.
+[Text receipt](../tools/qemu/public-egress-refusal-trace-RECEIPT.txt)
 
 ```powershell
 $ErrorActionPreference = 'Stop'

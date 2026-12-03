@@ -685,8 +685,12 @@ binary modules by absolute path from the verified installation. It checks the
 elevated split token and enrolled SID before staging.
 It holds the source files against writers and verifies the reviewed source
 inventory digest before creating any destination.
-It stages stock at `D:\ArxcovoG3Stock-<attempt>` and v2 at
+It stages stock at `D:\ArxcovoG3Stock-<attempt>`. For v2, it stages the
+verified `11.1.3-arx-egress-4` source at the existing destination
 `D:\ArxcovoG3V2-<attempt>\11.1.3-arx-egress-3-qualification`.
+Verify that copy against the shared receipt.
+[Text receipt](../tools/qemu/public-egress-refusal-trace-RECEIPT.txt)
+
 The same v2 UAC click creates its fresh parent with the final ACL. An
 existing parent refuses staging. The D: root must prevent other trustees
 from changing root custody or deleting either protected child. The v2

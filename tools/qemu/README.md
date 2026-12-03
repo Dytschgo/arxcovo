@@ -40,7 +40,7 @@ Windows route selection and the socket operation are separate calls.
 
 ## Policy v2 (ADR 0087)
 
-Version 2 first shipped in the `11.1.3-arx-egress-3` build, made from
+Version 2 first shipped in the retired `11.1.3-arx-egress-3` build, made from
 [arxcovo-public-egress-v2.patch](arxcovo-public-egress-v2.patch). It
 still accepts version 1 artifacts and enforces them exactly as the E1a build
 does. The E1a build (`11.1.3-arx-egress-2`, [receipt](public-egress-receipt.json))
@@ -169,10 +169,10 @@ boot, socket binding under traffic, route transitions and actual egress
 ### Policy v2 build
 
 [build-public-egress-v2.ps1](build-public-egress-v2.ps1) is the only
-supported way to build `11.1.3-arx-egress-3`. It needs no elevation. It
-writes only under a new or empty `-Root` on D:, and refuses a root with a
-junction or symbolic link anywhere in its path. `-InstallPath` is just the
-configure prefix, and the script never writes there. The script:
+supported way to build the shared `11.1.3-arx-egress-4` bundle. It needs
+no elevation. It writes only under a new or empty `-Root` on D: and refuses
+a junction or symbolic link anywhere in the root's path. The script uses
+`-InstallPath` as the configure prefix and never writes there. It:
 
 - checks the pinned archives, the QEMU signature, the locked UCRT64
   package versions and the SHA-256 of the full `pacman -Q` inventory;
@@ -181,8 +181,8 @@ configure prefix, and the script never writes there. The script:
 - extracts with [extract-source.py](extract-source.py), which skips the
   archive links and refuses unsafe names, including Windows drive, stream
   and backslash syntax, before writing;
-- applies the v2 patch, then configures with the version 1 arguments plus a
-  build-root prefix map;
+- applies the v2 patch and, with `-RefusalTrace`, the trace patch, then
+  configures with the version 1 arguments plus a build-root prefix map;
 - builds with `SOURCE_DATE_EPOCH=315532800` under the owner RAM and C:
   reserves;
 - runs the libslirp policy harness with a fixed GLib seed;
@@ -195,9 +195,17 @@ plan and result lines; the raw TAP stays in the build logs. Two clean builds
 from distinct roots must produce byte-identical payloads, manifests and
 receipts before their pins are recorded.
 
+Run the coordinator build gate before each clean build.
+
+```powershell
+pwsh -NoProfile -File D:/Temp/arx-coordinator/build-gate.ps1
+```
+
+Once the gate passes, run the build.
+
 ```powershell
 pwsh -NoProfile -File tools/qemu/build-public-egress-v2.ps1 `
-  -Root D:/Temp/<task>/build -Downloads D:/Temp/<task>/downloads -Jobs 4
+  -Root D:/Temp/<task>/build -Downloads D:/Temp/<task>/downloads -Jobs 2 -RefusalTrace
 ```
 
 `-Downloads` holds `qemu-11.1.3.tar.xz` with its `.sig`, the signing key
@@ -208,8 +216,7 @@ MINGW-packages revision whose `mingw-w64-libslirp/PKGBUILD` has the pinned
 recipe digest. The script copies the sidecar into both receipts.
 [public-egress-v2-RECEIPT.txt](public-egress-v2-RECEIPT.txt) and
 [public-egress-v2-receipt.json](public-egress-v2-receipt.json) record the
-original `11.1.3-arx-egress-3` build. The shared build below supplies the
-current policy v2 pin.
+retired `11.1.3-arx-egress-3` build.
 
 The libslirp harness covers the version 2 parser, the open table, address
 capture, per-flow routes and the host-port path without opening a socket.
@@ -220,9 +227,9 @@ under traffic and route drift are **unverified on real hardware**.
 
 `-RefusalTrace` applies [the trace patch](arxcovo-refusal-trace.patch) after
 the policy v2 patch and stages `11.1.3-arx-egress-4` with both patch digests
-and the wire version in its build receipt. Run the coordinator build gate
-before each clean build and use `-Jobs 2` or fewer. Compare every staged
-file and both receipts from distinct roots before recording executable pins.
+and the wire version in its build receipt. Use `-Jobs 2` or fewer. Compare
+every staged file and both receipts from distinct roots before recording
+executable pins.
 
 [The JSON receipt](public-egress-refusal-trace-receipt.json) and
 [text receipt](public-egress-refusal-trace-RECEIPT.txt) record the shared
