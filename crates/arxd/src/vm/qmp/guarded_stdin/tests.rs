@@ -1038,7 +1038,8 @@ enum VerifierCloseAxis {
 /// Regression probe for #532 + #525 combined boundary: if deadline, uptime,
 /// caller liveness, cancellation, or poison closes while a successful route
 /// verifier is running, the post-verifier guard recheck must refuse before
-/// `pipe.write` with zero OS write attempts, zero bytes written, and `Poisoned`.
+/// `pipe.write` with zero OS write attempts (and zero additional OS write
+/// attempts on `Interrupted` retry), zero bytes written, and `Poisoned`.
 #[tokio::test(start_paused = true)]
 async fn guard_closing_during_route_verifier_writes_zero_bytes_and_poisons() {
     use super::write_guarded_pipe_verified;
@@ -1101,5 +1102,73 @@ async fn guard_closing_during_route_verifier_writes_zero_bytes_and_poisons() {
             "{axis:?} closing during verifier wrote {} bytes",
             pipe.written.len()
         );
+    }
+}
+
+/// Regression probe for post-write recheck symmetry: if any guard (both clocks,
+/// caller liveness, cancellation, or poison) closes while the post-write route
+/// verifier is running, `write_guarded_pipe_verified` must return `Poisoned`,
+/// never `Written`.
+#[tokio::test(start_paused = true)]
+async fn guard_closing_during_post_write_route_verifier_returns_poisoned() {
+    use super::write_guarded_pipe_verified;
+
+    let frame = b"{\"execute\":\"cont\",\"id\":2}\r\n";
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(5);
+    let cutoff = TrialCutoff::capture(deadline, 5_000);
+
+    for axis in [
+        VerifierCloseAxis::MonotonicDeadline,
+        VerifierCloseAxis::BootUptime,
+        VerifierCloseAxis::CallerClosed,
+        VerifierCloseAxis::Cancellation,
+        VerifierCloseAxis::Poison,
+    ] {
+        let clocks = MockClocks::new(now, 1_000);
+        let cancel = Shutdown::default();
+        let poisoned = Arc::new(AtomicBool::new(false));
+        let caller_closed = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let verifier_calls = Arc::clone(&calls);
+        let verifier_clocks = Arc::clone(&clocks);
+        let verifier_cancel = cancel.clone();
+        let verifier_poison = Arc::clone(&poisoned);
+        let verifier_closed = Arc::clone(&caller_closed);
+        let verifier = move || {
+            if verifier_calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                match axis {
+                    VerifierCloseAxis::MonotonicDeadline => verifier_clocks.set_tokio(deadline),
+                    VerifierCloseAxis::BootUptime => verifier_clocks.set_uptime(5_000),
+                    VerifierCloseAxis::CallerClosed => {
+                        verifier_closed.store(true, Ordering::Release);
+                    }
+                    VerifierCloseAxis::Cancellation => verifier_cancel.cancel(),
+                    VerifierCloseAxis::Poison => verifier_poison.store(true, Ordering::Release),
+                }
+            }
+            true
+        };
+        let mut pipe = CountingPipe {
+            calls: AtomicUsize::new(0),
+            written: Vec::new(),
+        };
+        let outcome = write_guarded_pipe_verified(
+            &mut pipe,
+            (frame, Some(&verifier)),
+            cutoff,
+            &*clocks,
+            &poisoned,
+            &cancel,
+            || caller_closed.load(Ordering::Acquire),
+        );
+        assert_eq!(
+            outcome,
+            GuardedWriteOutcome::Poisoned,
+            "{axis:?} closing during post-write verifier must poison"
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert_eq!(pipe.calls.load(Ordering::Acquire), 1);
+        assert_eq!(pipe.written, frame);
     }
 }

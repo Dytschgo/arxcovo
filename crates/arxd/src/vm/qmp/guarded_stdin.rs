@@ -14,8 +14,8 @@
 //! synchronous route verifier is attached, it runs next and is followed
 //! immediately by a bounded in-process recheck of the same guard set (with
 //! monotonic time last) before each OS write (including `Interrupted` retries)
-//! and again before acknowledging completion. Any short write immediately
-//! poisons the channel with no continuation write.
+//! and in the same order after the write before acknowledging completion. Any
+//! short write immediately poisons the channel with no continuation write.
 #![cfg_attr(
     not(test),
     allow(
@@ -240,13 +240,15 @@ pub(crate) fn write_guarded_pipe(
 ///    set (uptime, liveness, poison, cancellation, and monotonic clock last),
 ///    so any cutoff expiry, cancellation, caller drop, or poison that closes
 ///    during the route lookup returns `Poisoned` with zero OS write attempts
-///    and zero bytes written.
+///    (and zero additional OS write attempts on `Interrupted` retry) and zero
+///    bytes written.
 /// 4. `pipe.write(bytes)`.
 ///
-/// The same full guard set and optional `verifier` are re-checked after the OS
-/// write before acknowledging completion. Any short write
-/// (`written != bytes.len()`) immediately poisons the channel with no
-/// continuation write.
+/// The post-write check mirrors the pre-write sequence before acknowledging
+/// completion: full guard set, then optional `verifier`, then the full guard
+/// set again (with monotonic last), returning `Poisoned` if any check fails.
+/// Any short write (`written != bytes.len()`) immediately poisons the channel
+/// with no continuation write.
 ///
 /// Residual window: between the route sample (`verifier`) and kernel
 /// `WriteFile`, only the bounded in-process guard recheck (clock reads, atomic
@@ -288,6 +290,18 @@ pub(crate) fn write_guarded_pipe_verified(
         return GuardedWriteOutcome::Poisoned;
     }
     let mut attempted_os_write = false;
+    let guards_closed = || {
+        cutoff
+            .uptime_ms()
+            .is_some_and(|uptime_cutoff| clocks.uptime_ms() >= uptime_cutoff)
+            || caller_closed()
+            || poisoned.load(Ordering::Acquire)
+            // `WorkerShutdown::is_cancelled` acquires a bounded, runtime-internal
+            // watch read lock (writers hold it only for a `send`); keeping the
+            // monotonic deadline check immediately after covers any lock wait.
+            || cancel.is_cancelled()
+            || clocks.tokio_now() >= cutoff.deadline()
+    };
     loop {
         // 1. Sample boot uptime first (when carried) so any caller drop,
         //    poison, or cancellation occurring during `uptime_ms()` is caught
@@ -330,18 +344,12 @@ pub(crate) fn write_guarded_pipe_verified(
         }
         // 3. For a verified fixture resume (`cont`), sample the restored route
         //    and immediately re-verify the full non-blocking guard set (with
-        //    monotonic last among the clocks) before `pipe.write(bytes)` so
-        //    neither route drift during step 1-2 nor cutoff/cancel/poison
-        //    closing during the route lookup can submit a write.
+        //    cancel before monotonic, covering the bounded watch read lock)
+        //    before `pipe.write(bytes)` so neither route drift during step 1-2
+        //    nor cutoff/cancel/poison closing during the route lookup can
+        //    submit a write (or an additional write on `Interrupted` retry).
         if let Some(verify) = verifier
-            && (!verify()
-                || cutoff
-                    .uptime_ms()
-                    .is_some_and(|uptime_cutoff| clocks.uptime_ms() >= uptime_cutoff)
-                || caller_closed()
-                || poisoned.load(Ordering::Acquire)
-                || cancel.is_cancelled()
-                || clocks.tokio_now() >= cutoff.deadline())
+            && (!verify() || guards_closed())
         {
             return GuardedWriteOutcome::Poisoned;
         }
@@ -352,14 +360,14 @@ pub(crate) fn write_guarded_pipe_verified(
             Ok(_) | Err(_) => return GuardedWriteOutcome::Poisoned,
         }
     }
-    if cutoff
-        .uptime_ms()
-        .is_some_and(|uptime_cutoff| clocks.uptime_ms() >= uptime_cutoff)
-        || caller_closed()
-        || poisoned.load(Ordering::Acquire)
-        || cancel.is_cancelled()
-        || clocks.tokio_now() >= cutoff.deadline()
-        || verifier.is_some_and(|verify| !verify())
+    // Mirror the pre-write sequence post-write: full guard set, then optional
+    // verifier, then the full guard set again (monotonic last) so any guard
+    // closing during the post-write route lookup still poisons the channel.
+    if guards_closed() {
+        return GuardedWriteOutcome::Poisoned;
+    }
+    if let Some(verify) = verifier
+        && (!verify() || guards_closed())
     {
         return GuardedWriteOutcome::Poisoned;
     }
@@ -594,12 +602,25 @@ impl GuardedStdin {
         frame: Vec<u8>,
         cutoff: TrialCutoff,
     ) -> oneshot::Receiver<Result<(), GuardedWriteError>> {
+        self.enqueue_write_guarded_verified(frame, cutoff, None)
+    }
+
+    /// Synchronously enqueues a verified `WriteGuarded` into the bounded
+    /// channel so tests can drop the ack receiver deterministically during a
+    /// verifier callback.
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) fn enqueue_write_guarded_verified(
+        &self,
+        frame: Vec<u8>,
+        cutoff: TrialCutoff,
+        verifier: Option<Box<WriteVerifier>>,
+    ) -> oneshot::Receiver<Result<(), GuardedWriteError>> {
         let (ack, reply) = oneshot::channel();
         self.tx
             .try_send(GuardedStdinCmd::WriteGuarded {
                 frame,
                 cutoff,
-                verifier: None,
+                verifier,
                 ack,
             })
             .expect("guarded queue has capacity");

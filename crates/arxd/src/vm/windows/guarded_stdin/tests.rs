@@ -1506,4 +1506,121 @@ fn early_attach_error_poisons_guarded_channel() {
     assert!(stdin.is_poisoned());
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PostWriteVerifierAxis {
+    MonotonicDeadline,
+    BootUptime,
+    Cancellation,
+    Poison,
+    CallerClosed,
+}
+
+/// Regression test on the real `GuardedStdin` worker path: closing any guard
+/// (both clocks, cancel, poison, or caller-closed) during the post-write route
+/// verifier must poison the worker channel and never acknowledge `Ok(())`.
+#[tokio::test]
+async fn guard_closing_during_post_write_verifier_poisons_worker_channel() {
+    let frame = b"{\"execute\":\"cont\",\"id\":2}\r\n";
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(5);
+    let cutoff = TrialCutoff::capture(deadline, 5_000);
+
+    for axis in [
+        PostWriteVerifierAxis::MonotonicDeadline,
+        PostWriteVerifierAxis::BootUptime,
+        PostWriteVerifierAxis::Cancellation,
+        PostWriteVerifierAxis::Poison,
+        PostWriteVerifierAxis::CallerClosed,
+    ] {
+        let clocks = MockClocks::new(now, 1_000);
+        let cancel = Shutdown::default();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let pipe = RecordingPipe {
+            written: Arc::clone(&written),
+            calls: Arc::clone(&write_calls),
+        };
+        let spawned = spawn_fake_worker(
+            pipe,
+            Arc::clone(&clocks),
+            cancel.clone(),
+            written,
+            write_calls,
+        );
+        spawned.stdin.enter_guarded_mode().await.unwrap();
+        let poison_flag = spawned.stdin.poison_flag();
+        let verifier_calls = Arc::new(AtomicUsize::new(0));
+        let ack_slot = Arc::new(Mutex::new(None));
+        let calls_in_verifier = Arc::clone(&verifier_calls);
+        let clocks_in_verifier = Arc::clone(&clocks);
+        let cancel_in_verifier = cancel.clone();
+        let poison_in_verifier = Arc::clone(&poison_flag);
+        let ack_in_verifier = Arc::clone(&ack_slot);
+        let verifier: Box<crate::vm::qmp::guarded_stdin::WriteVerifier> = Box::new(move || {
+            if calls_in_verifier.fetch_add(1, Ordering::AcqRel) == 1 {
+                match axis {
+                    PostWriteVerifierAxis::MonotonicDeadline => {
+                        clocks_in_verifier.set_tokio(deadline);
+                    }
+                    PostWriteVerifierAxis::BootUptime => clocks_in_verifier.set_uptime(5_000),
+                    PostWriteVerifierAxis::Cancellation => cancel_in_verifier.cancel(),
+                    PostWriteVerifierAxis::Poison => {
+                        poison_in_verifier.store(true, Ordering::Release);
+                    }
+                    PostWriteVerifierAxis::CallerClosed => {
+                        drop(ack_in_verifier.lock().expect("ack slot").take());
+                    }
+                }
+            }
+            true
+        });
+
+        if matches!(axis, PostWriteVerifierAxis::CallerClosed) {
+            let (reached_rx, release_tx) = park_before_guarded_write(&spawned.hooks);
+            let reply = spawned.stdin.enqueue_write_guarded_verified(
+                frame.to_vec(),
+                cutoff,
+                Some(verifier),
+            );
+            *ack_slot.lock().expect("ack slot") = Some(reply);
+            let queued = spawned
+                .stdin
+                .enqueue_write_guarded(b"{}\r\n".to_vec(), cutoff);
+            reached_rx
+                .recv_timeout(BOUND)
+                .expect("worker reached write");
+            let _ = release_tx.send(());
+            assert_eq!(queued.await.unwrap(), Err(GuardedWriteError::Poisoned));
+        } else {
+            let result = spawned
+                .stdin
+                .write_guarded_verified(frame.to_vec(), cutoff, Some(verifier))
+                .await;
+            assert_eq!(
+                result,
+                Err(GuardedWriteError::Poisoned),
+                "{axis:?} closing during post-write verifier must return Poisoned"
+            );
+        }
+
+        assert!(
+            spawned.stdin.is_poisoned(),
+            "{axis:?} closing during post-write verifier must poison channel"
+        );
+        assert_eq!(verifier_calls.load(Ordering::Acquire), 2);
+        assert_eq!(spawned.write_calls.load(Ordering::Acquire), 1);
+        assert_eq!(*spawned.written.lock().expect("written"), frame);
+        assert_eq!(
+            spawned
+                .stdin
+                .write_guarded(b"{}\r\n".to_vec(), cutoff)
+                .await,
+            Err(GuardedWriteError::Poisoned)
+        );
+        drop(spawned.writer);
+        drop(spawned.stdin);
+        finish_worker(spawned.handle).await;
+    }
+}
+
 mod drift_tests;
