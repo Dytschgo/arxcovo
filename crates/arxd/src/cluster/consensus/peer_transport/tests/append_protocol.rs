@@ -299,7 +299,7 @@ async fn held_actual_store_mutex_refuses_final_authorization_without_waiting() {
         let _ = locked_tx.send(());
         let _ = unlock_rx.recv_timeout(OBSERVE);
     });
-    let locked = timeout(OBSERVE, locked_rx).await;
+    let lock_acquired = timeout(OBSERVE, locked_rx).await;
     release(&owner, Stage::BeforeDispatch, &hold);
     let finished = observe(&mut rx, Event::Finished(Some(Refusal::Identity))).await;
     let _ = unlock_tx.send(());
@@ -309,7 +309,7 @@ async fn held_actual_store_mutex_refuses_final_authorization_without_waiting() {
     let recovered = reclaimed(&owner);
     assert!(
         reached
-            && matches!(locked, Ok(Ok(())))
+            && matches!(lock_acquired, Ok(Ok(())))
             && locker_joined.is_ok()
             && finished
             && closed.is_ok()

@@ -518,13 +518,15 @@ mod tests {
     }
     #[test]
     fn exact_uniform_observation_and_immutability() {
-        let (s, m, b, p) = fixture();
-        let saved = s.clone();
-        let o = checked(&s, &m, &b, p).unwrap();
-        assert!(o.leader() == m.vote.leader_id && o.membership_id() == id(b.0));
-        assert!(o.membership() == &m.effective.1 && o.applied() == position(2));
-        assert!(finish(o, m.vote.leader_id, &m, &m).is_ok());
-        assert!(s == saved);
+        let (state, sample, blob, peer) = fixture();
+        let saved = state.clone();
+        let observed = checked(&state, &sample, &blob, peer).unwrap();
+        assert!(
+            observed.leader() == sample.vote.leader_id && observed.membership_id() == id(blob.0)
+        );
+        assert!(observed.membership() == &sample.effective.1 && observed.applied() == position(2));
+        assert!(finish(observed, sample.vote.leader_id, &sample, &sample).is_ok());
+        assert!(state == saved);
     }
     #[test]
     fn full_effective_and_committed_identity_and_contents() {

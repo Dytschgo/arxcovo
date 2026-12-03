@@ -391,7 +391,7 @@ mod tests {
     fn expected_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
         let mut b = b"ARXP\x01".to_vec();
         b.extend([kind, 0, 0]);
-        b.extend((payload.len() as u32).to_be_bytes());
+        b.extend(u32::try_from(payload.len()).unwrap().to_be_bytes());
         b.extend([3; 16]);
         b.extend(7u64.to_be_bytes());
         b.extend(9u64.to_be_bytes());
@@ -439,7 +439,7 @@ mod tests {
             m.extend([1, a]);
         }
         let mut membership = vec![3];
-        membership.extend((m.len() as u16).to_be_bytes());
+        membership.extend(u16::try_from(m.len()).unwrap().to_be_bytes());
         membership.extend(m);
         vec![vec![0], found, mint, redeem, remove, membership]
     }
@@ -458,12 +458,12 @@ mod tests {
     fn mixed() -> (AppendEntriesRequest<Arx>, Vec<u8>) {
         let cases = payload_cases();
         let mut payload = prefix();
-        payload.push(cases.len() as u8);
+        payload.push(u8::try_from(cases.len()).unwrap());
         let mut request = heartbeat();
         for (i, bytes) in cases.iter().enumerate() {
             let mut row = expected_position(i as u64);
             row.extend(bytes);
-            payload.extend((row.len() as u16).to_be_bytes());
+            payload.extend(u16::try_from(row.len()).unwrap().to_be_bytes());
             payload.extend(row);
             request.entries.push(Entry {
                 log_id: position(i as u64),
@@ -511,7 +511,7 @@ mod tests {
                 3 => changed.leader_commit = None,
                 4 => changed.entries[0].log_id = position(8),
                 _ => unreachable!(),
-            };
+            }
             let bytes = encode_request(route(), &changed).unwrap();
             assert!(bytes != baseline && same(&changed, &decode_request(&bytes).unwrap().1));
         }
@@ -550,9 +550,9 @@ mod tests {
         assert!(decode_request(&expected_frame(1, &payload)).is_err());
         for (kind, max) in [(1, MAX_REQUEST), (2, MAX_REPLY)] {
             let mut header = expected_frame(kind, &[]);
-            header[8..12].copy_from_slice(&(max as u32).to_be_bytes());
+            header[8..12].copy_from_slice(&u32::try_from(max).unwrap().to_be_bytes());
             assert!(inspect_header(&header).is_ok());
-            header[8..12].copy_from_slice(&((max + 1) as u32).to_be_bytes());
+            header[8..12].copy_from_slice(&u32::try_from(max + 1).unwrap().to_be_bytes());
             assert!(inspect_header(&header).is_err());
             header[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
             assert!(inspect_header(&header).is_err());
@@ -617,7 +617,7 @@ mod tests {
             row.extend(payload);
             let mut bytes = prefix();
             bytes.push(1);
-            bytes.extend((row.len() as u16).to_be_bytes());
+            bytes.extend(u16::try_from(row.len()).unwrap().to_be_bytes());
             bytes.extend(row);
             assert!(decode_request(&expected_frame(1, &bytes)).is_err());
         }
@@ -625,7 +625,7 @@ mod tests {
         row.extend([3, 0, 1, 0]);
         let mut bytes = prefix();
         bytes.push(1);
-        bytes.extend((row.len() as u16).to_be_bytes());
+        bytes.extend(u16::try_from(row.len()).unwrap().to_be_bytes());
         bytes.extend(row);
         assert!(decode_request(&expected_frame(1, &bytes)).is_err());
     }
@@ -698,7 +698,7 @@ mod tests {
                     payload: EntryPayload::Blank,
                 }),
                 _ => unreachable!(),
-            };
+            }
             assert!(encode_request(route(), &altered).is_err());
         }
         assert!(encode_reply(route(), &Ok(Some(invalid))).is_err());

@@ -491,10 +491,8 @@ fn fixture(dir: &std::path::Path, scenario: usize) {
     })
     .unwrap();
     let applied = match scenario {
-        10 => None,
+        10 | 12 | 13 => None,
         11 => Some(1),
-        12 => None,
-        13 => None,
         _ => Some(5),
     };
     let leader = if scenario == 9 { 2 } else { 1 };
@@ -505,22 +503,18 @@ fn fixture(dir: &std::path::Path, scenario: usize) {
         }
     }
     let (start, end, term, node) = match scenario {
-        0 => (0, 5, 2, 1),
+        0 | 3 => (0, 5, 2, 1),
         1 => (0, 5, 0, 1),
         2 => (0, 5, 1, 2),
-        3 => (0, 5, 2, 1),
         4 => (0, 7, 2, 1),
         5 => (0, 7, 0, 1),
         6 => (7, 9, 2, 1),
         7 => (0, 3, 2, 1),
         8 => (0, 3, 1, 2),
-        9 => (0, 5, 1, 1),
-        10 | 11 => (0, 5, 1, 1),
-        12 => (0, 3, 1, 1),
+        9 | 10 | 11 | 14 => (0, 5, 1, 1),
+        12 | 17 => (0, 3, 1, 1),
         13 | 18 => (1, 0, 1, 1),
-        14 => (0, 5, 1, 1),
         15 | 16 => (0, 7, 1, 1),
-        17 => (0, 3, 1, 1),
         _ => unreachable!(),
     };
     let entries = (start..=end)

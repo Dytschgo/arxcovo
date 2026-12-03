@@ -264,7 +264,7 @@ async fn c13_challenge_refusal_is_unspent_and_reserved_failure_is_terminal() {
     };
     // The sender wins reservation before the caller observes its deadline.
     let (started, entered) = oneshot::channel();
-    let build = async {
+    let build_task = async {
         check
             .build_once(async {
                 built += 1;
@@ -274,9 +274,9 @@ async fn c13_challenge_refusal_is_unspent_and_reserved_failure_is_terminal() {
             .await
     };
     {
-        tokio::pin!(build);
+        tokio::pin!(build_task);
         tokio::select! {
-            _ = &mut build => panic!("package construction must be retained"),
+            _ = &mut build_task => panic!("package construction must be retained"),
             result = entered => result.unwrap(),
         }
         assert_eq!(outcome.outcome().await, Outcome::Unknown);

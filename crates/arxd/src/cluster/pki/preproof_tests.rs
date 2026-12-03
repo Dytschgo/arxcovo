@@ -216,9 +216,9 @@ fn genuine_release_and_terminal_gate() {
     assert!(PreproofClient::new(&f.code, &[0; 4097], Arc::new(ProbeTime)).is_err());
     assert!(PreproofClient::new(&f.code, &fixture().root, Arc::new(ProbeTime)).is_err());
 }
-fn attack(f: Fixture, mut s: ServerConnection, list: Vec<u8>) {
+fn attack(f: &Fixture, mut s: ServerConnection, list: &[u8]) {
     let mut c = PreproofClient::new(&f.code, &f.root, Arc::new(ProbeTime)).unwrap();
-    let result = exchange(&mut c, &mut s, &f.code, &list);
+    let result = exchange(&mut c, &mut s, &f.code, list);
     // A mutant must deliver actual proof to this server to break this assertion.
     let received_proof = if result.is_ok() {
         32
@@ -232,15 +232,13 @@ fn attack(f: Fixture, mut s: ServerConnection, list: Vec<u8>) {
 fn adversary_anchor_digest_zero_proof() {
     let f = fixture();
     let s = server(f.attacker.clone(), &f.bad_key);
-    let list = f.bad_list.clone();
-    attack(f, s, list);
+    attack(&f, s, &f.bad_list);
 }
 #[test]
 fn adversary_endpoint_key_zero_proof() {
     let f = fixture();
     let s = server(f.attacker.clone(), &f.bad_key);
-    let list = f.list.clone();
-    attack(f, s, list);
+    attack(&f, s, &f.list);
 }
 struct WrongSigner(Arc<CertifiedKey>);
 impl std::fmt::Debug for WrongSigner {
@@ -275,34 +273,33 @@ fn adversary_certificate_verify_zero_proof() {
     let f = fixture();
     let config = wrong_signer_config(&f);
     let s = ServerConnection::new(Arc::new(config)).unwrap();
-    let list = f.list.clone();
-    attack(f, s, list);
+    attack(&f, s, &f.list);
     super::preproof::SIGNATURE_CALLS
         .with(|n| assert_eq!(n.get(), 1, "reached actual possession verification"));
 }
 
 pub(super) fn prepared() -> (PreproofClient, ServerConnection, JoinCode) {
-    let f = fixture();
-    let mut c = PreproofClient::new(&f.code, &f.root, Arc::new(ProbeTime)).unwrap();
-    let mut s = server(f.good, &f.good_key);
-    let mut d = Driver::new();
-    d.pump(&mut c, &mut s).unwrap();
-    c.query().unwrap();
-    d.pump(&mut c, &mut s).unwrap();
-    assert_eq!(plaintext(&mut s).len(), 32);
-    s.writer().write_all(&f.list).unwrap();
-    d.pump(&mut c, &mut s).unwrap();
-    let mut b = [0; 641];
-    let n = c.read_anchor(&mut b).unwrap();
-    c.accept_anchor(&b[..n]).unwrap();
-    (c, s, f.code)
+    let fixture = fixture();
+    let mut client =
+        PreproofClient::new(&fixture.code, &fixture.root, Arc::new(ProbeTime)).unwrap();
+    let mut server = server(fixture.good, &fixture.good_key);
+    let mut driver = Driver::new();
+    driver.pump(&mut client, &mut server).unwrap();
+    client.query().unwrap();
+    driver.pump(&mut client, &mut server).unwrap();
+    assert_eq!(plaintext(&mut server).len(), 32);
+    server.writer().write_all(&fixture.list).unwrap();
+    driver.pump(&mut client, &mut server).unwrap();
+    let mut buf = [0; 641];
+    let len = client.read_anchor(&mut buf).unwrap();
+    client.accept_anchor(&buf[..len]).unwrap();
+    (client, server, fixture.code)
 }
 #[test]
 fn gate_errors_are_terminal_and_wrong_identity_releases_zero() {
     for f in [fixture_identity([2; 16], 1), fixture_identity([1; 16], 2)] {
         let s = server(f.good.clone(), &f.good_key);
-        let list = f.list.clone();
-        attack(f, s, list);
+        attack(&f, s, &f.list);
     }
     let f = fixture();
     let mut c = test_client();

@@ -138,7 +138,7 @@ impl ClusterCa {
         now_ms: u64,
         validity_s: i64,
     ) -> Self {
-        let nb = (now_ms / 1000) as i64 - 120;
+        let nb = i64::try_from(now_ms / 1000).unwrap() - 120;
         let mut params = CertificateParams::default();
         params.not_before = OffsetDateTime::from_unix_timestamp(nb).unwrap();
         params.not_after = OffsetDateTime::from_unix_timestamp(nb + validity_s).unwrap();

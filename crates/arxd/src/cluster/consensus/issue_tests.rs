@@ -4,6 +4,7 @@ use openraft::type_config::async_runtime::watch::WatchReceiver;
 use rcgen::{CertificateParams, KeyPair};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::timeout;
+use x509_parser::prelude::{FromDer, X509Certificate, X509CertificationRequest};
 const NOW: u64 = 1_000_000;
 struct Clock(AtomicU64);
 impl Clock {
@@ -105,7 +106,6 @@ async fn i1_happy_retry() {
         assert_eq!(first.node.get(), 4);
         assert_eq!(first.node, second.node);
         assert_ne!(first.der, second.der);
-        use x509_parser::prelude::*;
         let (_, request) = X509CertificationRequest::from_der(&der).unwrap();
         let (first_rest, first_cert) = X509Certificate::from_der(&first.der).unwrap();
         let (second_rest, second_cert) = X509Certificate::from_der(&second.der).unwrap();
@@ -287,7 +287,6 @@ async fn i4_leadership_loss() {
             .await
             .unwrap();
         assert_eq!(leaf.node, grant.node());
-        use x509_parser::prelude::*;
         let (rest, cert) = X509Certificate::from_der(&leaf.der).unwrap();
         assert!(rest.is_empty());
         assert_eq!(KeyDigest::of_spki(cert.public_key().raw).unwrap(), digest);
@@ -460,9 +459,10 @@ async fn i6_actual_post_wait_clock() {
             })
             .enumerate()
         {
-            let base = NOW + 12_000_000 + case as u64 * 2_000_000;
-            let code = code(180 + case as u8);
-            c.write(mint(&code, 180 + case as u8, base)).await;
+            let case_u8 = u8::try_from(case).unwrap();
+            let base = NOW + 12_000_000 + u64::from(case_u8) * 2_000_000;
+            let code = code(180 + case_u8);
+            c.write(mint(&code, 180 + case_u8, base)).await;
             let ca = ClusterCa::ephemeral([1; 16], base);
             let clock = FailingClock {
                 calls: AtomicU64::new(0),
@@ -902,7 +902,6 @@ async fn anchored_single_voter_receipt_replay_and_revocation() {
         let replay=n.enroll(&ca,&clock,input(&code,2),&der).await.unwrap();
         assert_eq!(first.node,replay.node);assert_eq!(first.identity_commit,replay.identity_commit);
         assert!(n.sm.as_ref().unwrap().0.lock().unwrap().applied().unwrap().index>first.identity_commit.index);
-        use x509_parser::prelude::*;
         let (_,cert)=X509Certificate::from_der(&replay.der).unwrap();
         let (_,req)=X509CertificationRequest::from_der(&der).unwrap();
         assert_eq!(cert.public_key().raw,req.certification_request_info.subject_pki.raw);

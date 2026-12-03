@@ -842,7 +842,7 @@ fn v7_upgrade_preserves_rows_with_null_dashboard_columns() {
     drop(store);
     let catalog = DashboardCatalog::open(dir.path()).unwrap();
     let vms = catalog.list(None, NOW).unwrap();
-    assert_eq!(vms.len() as i64, before[0]);
+    assert_eq!(i64::try_from(vms.len()).unwrap(), before[0]);
     assert!(
         vms.iter()
             .all(|vm| vm.cpus.is_none() && vm.memory.is_none())
@@ -1292,28 +1292,19 @@ fn v14_rollback_retry_retention_cap_retire_and_bounded_failed_rows() -> Result<(
         assert_eq!(compose::settled_backup_count(db, &target1)?, 0);
 
         // Settle 2 backups on target1.
-        for n in [3u64, 4] {
+        for n in [3u8, 4] {
             let intent = compose::admit_backup(
                 db,
                 "alice",
                 &target1,
-                req_key(n, t),
+                req_key(u64::from(n), t),
                 gen_id,
                 1,
                 t,
                 |_, _| Ok(Ok(())),
             )?
             .unwrap();
-            compose::settle_backup_succeeded(
-                db,
-                &intent,
-                4096,
-                [n as u8; 32],
-                1,
-                [2; 16],
-                [n as u8; 16],
-                t,
-            )?;
+            compose::settle_backup_succeeded(db, &intent, 4096, [n; 32], 1, [2; 16], [n; 16], t)?;
         }
         // Settle-time cap re-check refuses settling a 3rd backup even if a
         // real staging row bypassed admission (kills settle-time cap mutant G1).

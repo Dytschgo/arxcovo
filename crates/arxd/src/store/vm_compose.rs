@@ -1,6 +1,10 @@
 //! Durable host intent, immutable owner enrollment and conservative volume charges.
 use super::{VmStore, count, require_headroom};
-use crate::vm::{Id, compose::*, compose_backup};
+use crate::vm::{
+    Id,
+    compose::{Enrollment, Fault, Intent, Kind, Mutation, ProjectStatus, SecretRef, Target, nonce},
+    compose_backup,
+};
 use anyhow::{Result, ensure};
 use arx_guest::compose::{Desired, MAX_PROJECTS, MAX_VOLUMES, OperationState, OperationView};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -372,8 +376,11 @@ fn enroll_batch(
                 "Compose enrollment requires a committed static VM"
             );
             db.execute("INSERT OR IGNORE INTO vm_compose_projects(vm,project) VALUES(?1,?2)", params![vm, project])?;
-            ensure!(count(db, "SELECT count(*) FROM vm_compose_projects WHERE vm=?1", [vm])? <= MAX_PROJECTS as i64,
-                "Compose project limit");
+            ensure!(
+                count(db, "SELECT count(*) FROM vm_compose_projects WHERE vm=?1", [vm])?
+                    <= i64::try_from(MAX_PROJECTS)?,
+                "Compose project limit"
+            );
             db.execute(
                 "INSERT OR IGNORE INTO vm_compose_releases VALUES(?1,?2,?3,?4,?5)",
                 params![vm, project, release.id, release.digest, release.bytes],
@@ -395,7 +402,8 @@ fn enroll_batch(
                 );
             }
             ensure!(
-                count(db, "SELECT coalesce(sum(charge),0) FROM vm_compose_volumes WHERE vm=?1", [vm])? <= MAX_VOLUMES as i64,
+                count(db, "SELECT coalesce(sum(charge),0) FROM vm_compose_volumes WHERE vm=?1", [vm])?
+                    <= i64::try_from(MAX_VOLUMES)?,
                 "Compose volume limit"
             );
             for secret in &release.secrets {
@@ -1102,7 +1110,6 @@ pub(crate) fn admit_backup(
     // Host pre-reserves host staging capacity against the aggregate cap and reserve.
     match check_disk(db, max_bytes)? {
         Ok(()) => {}
-        Err(crate::vm::Refusal::Disk) => return Ok(Err(BackupFault::Disk)),
         Err(crate::vm::Refusal::UnknownHost) => return Ok(Err(BackupFault::NotReady)),
         Err(_) => return Ok(Err(BackupFault::Disk)),
     }

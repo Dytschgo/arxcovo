@@ -192,7 +192,7 @@ impl Cluster {
                 .and_then(|n| n.raft.as_ref())
                 .map(|r| self.diag.sample(r));
         }
-        self.diag.record(a);
+        self.diag.record(&a);
     }
     pub(super) fn attribute_stop(&self, i: usize, r: ShutdownReport) {
         let mut a = self.diag.attribution(Helper::Stop, Fail::Orphaned, i);
@@ -218,34 +218,34 @@ impl Cluster {
     }
     pub(super) async fn converge(&self) {
         diagnostics_count(&self.diag.helpers.converge_calls);
-        let l = self.leader().await;
-        let (p, b) = self.attributed_read(l).await.unwrap();
+        let leader = self.leader().await;
+        let (applied, snapshot) = self.attributed_read(leader).await.unwrap();
         assert!(
             self.acknowledged
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|a| p.is_some_and(|p| p.index >= a.index))
+                .all(|ack| applied.is_some_and(|pos| pos.index >= ack.index))
         );
-        for (i, n) in self.nodes.iter().enumerate() {
-            let Some(n) = n else { continue };
-            let waited = n
+        for (idx, node) in self.nodes.iter().enumerate() {
+            let Some(node) = node else { continue };
+            let waited = node
                 .raft
                 .as_ref()
                 .unwrap()
                 .wait(Some(Duration::from_secs(5)))
-                .applied_index_at_least(p.map(|p| p.index), "convergence")
+                .applied_index_at_least(applied.map(|pos| pos.index), "convergence")
                 .await;
             if waited.is_err() {
-                self.attribute(self.diag.attribution(Helper::ConvergeWait, Fail::Wait, i));
+                self.attribute(self.diag.attribution(Helper::ConvergeWait, Fail::Wait, idx));
             }
             waited.unwrap();
-            let sm = n.sm.as_ref().unwrap().clone();
-            let expected = b.clone();
+            let sm = node.sm.as_ref().unwrap().clone();
+            let expected = snapshot.clone();
             blocking(move || {
-                let s = sm.0.lock().unwrap();
-                assert_eq!(s.applied(), p);
-                assert_eq!(s.snapshot(), expected);
+                let store = sm.0.lock().unwrap();
+                assert_eq!(store.applied(), applied);
+                assert_eq!(store.snapshot(), expected);
                 Ok(())
             })
             .await
@@ -423,26 +423,26 @@ fn grant(o: Option<Outcome>, n: u64, replay: bool) {
 )]
 async fn t1_follower_offline_enrollment_and_reopen() {
     timeout(Duration::from_secs(45), async {
-        let mut c = Cluster::new(Params::default()).await;
-        let a = code(1);
-        c.write(mint(&a, 1, 1000)).await;
-        let cmd = redeem(&a, 2, 1, 1001);
-        grant(c.write(cmd.clone()).await.1, 4, false);
-        grant(c.write(cmd).await.1, 4, true);
-        let l = c.leader().await;
-        let f = (l + 1) % 3;
-        c.stop(f).await;
+        let mut cluster = Cluster::new(Params::default()).await;
+        let first_code = code(1);
+        cluster.write(mint(&first_code, 1, 1000)).await;
+        let cmd = redeem(&first_code, 2, 1, 1001);
+        grant(cluster.write(cmd.clone()).await.1, 4, false);
+        grant(cluster.write(cmd).await.1, 4, true);
+        let leader = cluster.leader().await;
+        let follower = (leader + 1) % 3;
+        cluster.stop(follower).await;
         assert_eq!(
-            c.write(redeem(&a, 3, 2, 1002)).await.1,
+            cluster.write(redeem(&first_code, 3, 2, 1002)).await.1,
             Some(Outcome::Rejected(Reject::Consumed))
         );
-        let b = code(2);
-        c.write(mint(&b, 4, 1003)).await;
-        let (x, y) = tokio::join!(
-            c.write(redeem(&b, 5, 2, 1004)),
-            c.write(redeem(&b, 6, 3, 1004))
+        let second_code = code(2);
+        cluster.write(mint(&second_code, 4, 1003)).await;
+        let (first_race, second_race) = tokio::join!(
+            cluster.write(redeem(&second_code, 5, 2, 1004)),
+            cluster.write(redeem(&second_code, 6, 3, 1004))
         );
-        let outcomes = [x.1, y.1];
+        let outcomes = [first_race.1, second_race.1];
         assert_eq!(
             outcomes
                 .iter()
@@ -465,28 +465,31 @@ async fn t1_follower_offline_enrollment_and_reopen() {
             5,
             false,
         );
-        let z = code(3);
-        c.write(mint(&z, 7, 1005)).await;
+        let third_code = code(3);
+        cluster.write(mint(&third_code, 7, 1005)).await;
         let wrong = Command::redeem(
             [1; 16],
             [8; 16],
-            z.code_id(),
+            third_code.code_id(),
             &code(4).proof(),
             KeyDigest::of_spki(b"wrong").unwrap(),
-            z.anchor(),
+            third_code.anchor(),
             1006,
         );
         assert_eq!(
-            c.write(wrong).await.1,
+            cluster.write(wrong).await.1,
             Some(Outcome::Rejected(Reject::BadProof))
         );
         assert_eq!(
-            c.write(redeem(&z, 9, 4, 1005 + CODE_TTL_MS)).await.1,
+            cluster
+                .write(redeem(&third_code, 9, 4, 1005 + CODE_TTL_MS))
+                .await
+                .1,
             Some(Outcome::Rejected(Reject::Expired))
         );
-        c.start(f).await;
-        c.converge().await;
-        c.finish().await;
+        cluster.start(follower).await;
+        cluster.converge().await;
+        cluster.finish().await;
     })
     .await
     .unwrap();
@@ -498,72 +501,83 @@ async fn t1_follower_offline_enrollment_and_reopen() {
 )]
 async fn t2_leader_offline_reads_and_unknown_retry() {
     timeout(Duration::from_secs(45), async {
-        let mut c = Cluster::new(Params::default()).await;
-        let a = code(11);
-        let mut ack = vec![c.write(mint(&a, 11, 1000)).await.0];
-        ack.push(c.write(redeem(&a, 12, 1, 1001)).await.0);
-        let old = c.leader().await;
-        c.stop(old).await;
-        let dir = c.dirs[old].path().to_owned();
+        let mut cluster = Cluster::new(Params::default()).await;
+        let first_code = code(11);
+        let mut ack = vec![cluster.write(mint(&first_code, 11, 1000)).await.0];
+        ack.push(cluster.write(redeem(&first_code, 12, 1, 1001)).await.0);
+        let old = cluster.leader().await;
+        cluster.stop(old).await;
+        let dir = cluster.dirs[old].path().to_owned();
         let last = *ack.last().unwrap();
         blocking(move || {
-            let s = StateStore::open(
+            let store = StateStore::open(
                 &dir,
                 Init {
                     cluster: [1; 16],
                     first_free: std::num::NonZeroU64::new(4).unwrap(),
                 },
             )?;
-            assert!(s.applied().unwrap().index >= last.index);
+            assert!(store.applied().unwrap().index >= last.index);
             Ok(())
         })
         .await
         .unwrap();
-        let new = c.leader().await;
-        ack.push(c.write(unknown(13)).await.0);
-        let (p, _) = c.node(new).linearizable_state().await.unwrap();
-        assert!(ack.iter().all(|a| p.unwrap().index >= a.index));
-        c.start(old).await;
-        c.converge().await;
+        let new = cluster.leader().await;
+        ack.push(cluster.write(unknown(13)).await.0);
+        let (applied, _) = cluster.node(new).linearizable_state().await.unwrap();
+        assert!(ack.iter().all(|item| applied.unwrap().index >= item.index));
+        cluster.start(old).await;
+        cluster.converge().await;
         let follower = (new + 1) % 3;
         assert_eq!(
-            c.node(follower).linearizable_state().await,
+            cluster.node(follower).linearizable_state().await,
             Err(ReadError::NotLeader)
         );
-        let b = code(12);
-        c.write(mint(&b, 14, 1002)).await;
-        let unacked = redeem(&b, 15, 2, 1003);
-        for i in 0..3 {
-            if i != new {
-                c.stop(i).await;
+        let second_code = code(12);
+        cluster.write(mint(&second_code, 14, 1002)).await;
+        let unacked = redeem(&second_code, 15, 2, 1003);
+        for idx in 0..3 {
+            if idx != new {
+                cluster.stop(idx).await;
             }
         }
-        let result = timeout(Duration::from_secs(2), c.node(new).propose(unacked.clone())).await;
+        let result = timeout(
+            Duration::from_secs(2),
+            cluster.node(new).propose(unacked.clone()),
+        )
+        .await;
         assert!(matches!(
             result,
             Err(_) | Ok(Err(ProposeError::Unknown | ProposeError::NotLeader(_)))
         ));
-        let read = timeout(Duration::from_secs(3), c.node(new).linearizable_state())
-            .await
-            .unwrap();
+        let read = timeout(
+            Duration::from_secs(3),
+            cluster.node(new).linearizable_state(),
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             read,
             Err(ReadError::NoQuorum | ReadError::NotLeader | ReadError::Unavailable)
         ));
-        c.start((new + 1) % 3).await;
-        let result = c.write(unacked.clone()).await;
+        cluster.start((new + 1) % 3).await;
+        let result = cluster.write(unacked.clone()).await;
         grant(
             result.1.clone(),
             5,
-            matches!(result.1,Some(Outcome::Enrolled(ref g)) if g.replay()),
+            matches!(result.1,Some(Outcome::Enrolled(ref enrolled)) if enrolled.replay()),
         );
-        grant(c.write(unacked).await.1, 5, true);
-        let z = code(13);
-        c.write(mint(&z, 16, 1004)).await;
-        grant(c.write(redeem(&z, 17, 3, 1005)).await.1, 6, false);
-        c.start((new + 2) % 3).await;
-        c.converge().await;
-        c.finish().await;
+        grant(cluster.write(unacked).await.1, 5, true);
+        let third_code = code(13);
+        cluster.write(mint(&third_code, 16, 1004)).await;
+        grant(
+            cluster.write(redeem(&third_code, 17, 3, 1005)).await.1,
+            6,
+            false,
+        );
+        cluster.start((new + 2) % 3).await;
+        cluster.converge().await;
+        cluster.finish().await;
     })
     .await
     .unwrap();
@@ -613,7 +627,7 @@ async fn u6_cancelled_callers_keep_engine_permits_until_resolution() {
                     let metrics = raft.metrics();
                     let m = metrics.borrow_watched();
                     let tail = m.last_log_index.unwrap();
-                    let committed = m.local_committed.map(|p| p.index).unwrap_or(0);
+                    let committed = m.local_committed.map_or(0, |p| p.index);
                     if tail >= base + 64 && tail - committed >= 64 {
                         break;
                     }
@@ -668,10 +682,10 @@ pub(super) fn founders() -> Command {
     use crate::cluster::enrollment::{FoundMembers, NodeId};
     Command::Found {
         cluster: [1; 16],
-        members: FoundMembers::new((1..=3).map(|n| {
+        members: FoundMembers::new((1u8..=3).map(|n| {
             (
-                NodeId::new(n).unwrap(),
-                KeyDigest::of_spki(&[250, n as u8]).unwrap(),
+                NodeId::new(u64::from(n)).unwrap(),
+                KeyDigest::of_spki(&[250, n]).unwrap(),
             )
         }))
         .unwrap(),
@@ -696,10 +710,10 @@ async fn t4_registry_revocation_snapshot_and_prune() {
             ..Params::default()
         })
         .await;
-        let pair = |n| {
+        let pair = |n: u8| {
             (
-                NodeId::new(n).unwrap(),
-                KeyDigest::of_spki(&[250, n as u8]).unwrap(),
+                NodeId::new(u64::from(n)).unwrap(),
+                KeyDigest::of_spki(&[250, n]).unwrap(),
             )
         };
         let found = |pairs| Command::Found {
@@ -716,8 +730,8 @@ async fn t4_registry_revocation_snapshot_and_prune() {
             vec![pair(4)],
         ];
         for pairs in &invalid {
-            let l = c.leader().await;
-            let sm = c.node(l).sm.as_ref().unwrap().clone();
+            let leader = c.leader().await;
+            let sm = c.node(leader).sm.as_ref().unwrap().clone();
             let before = blocking(move || Ok(sm.0.lock().unwrap().state().clone()))
                 .await
                 .unwrap();
@@ -765,15 +779,20 @@ async fn t4_registry_revocation_snapshot_and_prune() {
         let redeem = redeem(&code, 2, 1, 1001);
         grant(c.write(redeem.clone()).await.1, 4, false);
         c.converge().await;
-        let k = KeyDigest::of_spki(&[1]).unwrap();
-        let n = NodeId::new(4).unwrap();
-        for i in 0..3 {
-            assert_eq!(c.node(i).local_authorize([1; 16], n, k).await, Ok(()));
+        let member_key = KeyDigest::of_spki(&[1]).unwrap();
+        let member_node = NodeId::new(4).unwrap();
+        for idx in 0..3 {
+            assert_eq!(
+                c.node(idx)
+                    .local_authorize([1; 16], member_node, member_key)
+                    .await,
+                Ok(())
+            );
         }
-        let l = c.leader().await;
-        let f = (l + 1) % 3;
+        let leader = c.leader().await;
+        let follower = (leader + 1) % 3;
         let stopped = c
-            .node(f)
+            .node(follower)
             .raft
             .as_ref()
             .unwrap()
@@ -781,11 +800,11 @@ async fn t4_registry_revocation_snapshot_and_prune() {
             .borrow_watched()
             .last_applied
             .unwrap();
-        c.stop(f).await;
+        c.stop(follower).await;
         assert_eq!(
             c.write(Command::Remove {
                 cluster: [1; 16],
-                node: n,
+                node: member_node,
                 proposed_at_ms: 1002
             })
             .await
@@ -796,15 +815,15 @@ async fn t4_registry_revocation_snapshot_and_prune() {
             c.write(redeem).await.1,
             Some(Outcome::Rejected(Reject::Revoked))
         );
-        for r in 180..220 {
+        for req in 180..220 {
             assert_eq!(
-                c.write(unknown(r)).await.1,
+                c.write(unknown(req)).await.1,
                 Some(Outcome::Rejected(Reject::UnknownCode))
             );
         }
-        let l = c.leader().await;
+        let leader = c.leader().await;
         let purged = c
-            .node(l)
+            .node(leader)
             .raft
             .as_ref()
             .unwrap()
@@ -818,26 +837,32 @@ async fn t4_registry_revocation_snapshot_and_prune() {
             .purged
             .unwrap();
         assert_eq!(
-            c.router.snapshots_to.lock().unwrap().get(&(f as u64 + 1)),
+            c.router
+                .snapshots_to
+                .lock()
+                .unwrap()
+                .get(&(follower as u64 + 1)),
             None
         );
-        c.start(f).await;
+        c.start(follower).await;
         c.converge().await;
         let snapshots = *c
             .router
             .snapshots_to
             .lock()
             .unwrap()
-            .get(&(f as u64 + 1))
+            .get(&(follower as u64 + 1))
             .unwrap();
         assert!(snapshots >= 1);
         assert_eq!(
-            c.node(f).local_authorize([1; 16], n, k).await,
+            c.node(follower)
+                .local_authorize([1; 16], member_node, member_key)
+                .await,
             Err(PeerRefusal::NotMember)
         );
         for j in 1..=3 {
             assert_eq!(
-                c.node(f)
+                c.node(follower)
                     .local_authorize([1; 16], pair(j).0, pair(j).1)
                     .await,
                 Ok(())
@@ -855,7 +880,9 @@ async fn t4_registry_revocation_snapshot_and_prune() {
         c.converge().await;
         for i in 0..3 {
             assert_eq!(
-                c.node(i).local_authorize([1; 16], n, k).await,
+                c.node(i)
+                    .local_authorize([1; 16], member_node, member_key)
+                    .await,
                 Err(PeerRefusal::NotMember)
             );
             for j in 1..=3 {
@@ -889,7 +916,7 @@ async fn t4_registry_revocation_snapshot_and_prune() {
         c.converge().await;
         eprintln!(
             "T4 follower={} stopped={} purged={} snapshots={} elapsed={:?}",
-            f + 1,
+            follower + 1,
             stopped.index,
             purged.index,
             snapshots,
@@ -1356,14 +1383,14 @@ async fn r6_shutdown_report_store_only() {
 )]
 async fn r6_shutdown_report_normal_and_reaped_panic() {
     timeout(Duration::from_secs(45), async {
-        let mut c = Cluster::new(Params::default()).await;
-        c.converge().await;
+        let mut cluster = Cluster::new(Params::default()).await;
+        cluster.converge().await;
         // Normal shutdown remains Ok and releases actual stores/permits.
-        let l = c.leader().await;
-        c.stop(l).await;
-        let i = (l + 1) % 3;
-        let mut n = report_take_node(&mut c, i);
-        let task = n
+        let leader = cluster.leader().await;
+        cluster.stop(leader).await;
+        let follower = (leader + 1) % 3;
+        let mut node = report_take_node(&mut cluster, follower);
+        let task = node
             .owners
             .lock()
             .unwrap()
@@ -1379,18 +1406,18 @@ async fn r6_shutdown_report_normal_and_reaped_panic() {
         })
         .await
         .unwrap();
-        let Err(Orphaned(r)) = n.shutdown().await else {
+        let Err(Orphaned(report)) = node.shutdown().await else {
             panic!("reaped panic must fail shutdown")
         };
-        eprintln!("R6 reaped panic: {r:?}");
-        assert_eq!(r.first, Phase::Owners);
-        assert_eq!(r.engine, EngineEnd::Joined);
-        assert_eq!(r.owners_done_at_start, 1);
-        assert_eq!(r.owners_panicked, 1);
-        assert_eq!(r.owners_waited, 0);
-        assert_eq!(r.owners_left, 0);
-        report_cleanup(&n).await;
-        c.finish().await;
+        eprintln!("R6 reaped panic: {report:?}");
+        assert_eq!(report.first, Phase::Owners);
+        assert_eq!(report.engine, EngineEnd::Joined);
+        assert_eq!(report.owners_done_at_start, 1);
+        assert_eq!(report.owners_panicked, 1);
+        assert_eq!(report.owners_waited, 0);
+        assert_eq!(report.owners_left, 0);
+        report_cleanup(&node).await;
+        cluster.finish().await;
     })
     .await
     .unwrap();

@@ -1,5 +1,16 @@
 //! Static generations have independent custody roles and no TEST cleanup route.
-use super::*;
+#[cfg(test)]
+use super::VmStore;
+use super::{
+    Action, Completion, Connection, FailureReason, Id, OptionalExtension, Result, ScriptResult,
+    Status, activity, count, ensure, finish, finish_with_script, params,
+};
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+use super::{
+    ArtifactEvidence, ArtifactSlot, FileIdentity, PairSlots, activate, created, evidence_matches,
+    forget_generation, identify, identity_bytes, new_id, plan, require_headroom, sealed_pair,
+    snapshot,
+};
 pub(super) const MIGRATE_V18: &str = "
 CREATE TABLE vm_static_custody (
     generation BLOB PRIMARY KEY REFERENCES vm_generations(id),
@@ -20,7 +31,7 @@ CREATE TRIGGER vm_static_custody_update BEFORE UPDATE ON vm_static_custody
 #[cfg(test)]
 pub(super) const DROP_V18: &str = "DROP TABLE vm_static_custody;";
 
-use crate::vm::static_web::{StaticName, StaticProvenance, StaticState};
+use crate::vm::static_web::{StaticEvent, StaticName, StaticProvenance, StaticState};
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 use crate::vm::{CandidateSlot, CopyFailure};
 
@@ -236,7 +247,6 @@ pub(crate) fn settle_recovery(
         )?;
         return Ok(false);
     }
-    use crate::vm::static_web::StaticEvent;
     let next = StaticState::Recovering
         .settle(StaticEvent::RecoveredStopped)
         .map_err(|_| anyhow::anyhow!("invalid static VM transition"))?;
@@ -351,7 +361,6 @@ pub(super) fn settle_operation(
     let Some((vm, state, action)) = target else {
         return Ok(None);
     };
-    use crate::vm::static_web::StaticEvent;
     ensure!(
         script.is_none() || action == 2,
         "invalid static script settlement"
@@ -860,7 +869,11 @@ fn compose_source_refuses_a_swapped_sealed_pair() -> Result<()> {
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 pub(crate) mod native {
-    use super::*;
+    use super::{
+        ArtifactEvidence, Connection, FileIdentity, Id, OptionalExtension, PairSlots, Result,
+        StaticRecovery, StaticState, begin_recovery, count, ensure, pair_in_state, params,
+        recovery_rows,
+    };
     use crate::store::vm::native::Scope;
 
     pub(crate) fn bind(db: &Connection, scope: Scope) -> Result<()> {

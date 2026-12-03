@@ -52,27 +52,32 @@ async fn rpc_ballot_exact_semantics_over_tls() {
 #[tokio::test]
 async fn rpc_snapshot_exact_blob_and_metadata_over_tls() {
     use openraft::network::NetSnapshot;
-    let f = Fixture::new();
+    let fixture = Fixture::new();
     let spy = rpc_spy(false);
-    let mut receiver = f.owner(2, spy.clone());
+    let mut receiver = fixture.owner(2, spy.clone());
     let address = listening(&mut receiver).await;
-    let mut sender = f.owner(1, Spy::exact(None));
+    let mut sender = fixture.owner(1, Spy::exact(None));
     let mut client = sender.loopback_client(2, address);
-    let v = heartbeat().vote;
-    let s = full_snapshot(&f);
-    let expected = peer_wire::encode_snapshot(route(), v, &s).unwrap();
+    let ballot = heartbeat().vote;
+    let snapshot = full_snapshot(&fixture);
+    let expected = peer_wire::encode_snapshot(route(), ballot, &snapshot).unwrap();
     let result = client
         .full_snapshot(
-            v,
-            s,
+            ballot,
+            snapshot,
             std::future::pending(),
             RPCOption::new(Duration::from_secs(4)),
         )
         .await;
-    let a = sender.close().await;
-    let b = receiver.close().await;
-    assert!(a.is_ok() && b.is_ok() && reclaimed(&sender) && reclaimed(&receiver));
-    assert_eq!(result.unwrap().vote, v);
+    let sender_close = sender.close().await;
+    let receiver_close = receiver.close().await;
+    assert!(
+        sender_close.is_ok()
+            && receiver_close.is_ok()
+            && reclaimed(&sender)
+            && reclaimed(&receiver)
+    );
+    assert_eq!(result.unwrap().vote, ballot);
     assert_eq!(*spy.calls.lock().unwrap(), vec![expected]);
 }
 #[tokio::test]
@@ -154,27 +159,27 @@ async fn rpc_ballot_sender_route_and_final_registry_refusals() {
 #[tokio::test]
 async fn rpc_snapshot_cancellation_and_pending_weak_factory() {
     use openraft::network::{NetSnapshot, NetVote, RaftNetworkFactory};
-    let f = Fixture::new();
+    let fixture = Fixture::new();
     let credentials = Credentials {
-        root: f.root.clone(),
-        leaf: f.client.cert.clone(),
-        key: f.client.private_key(),
+        root: fixture.root.clone(),
+        leaf: fixture.client.cert.clone(),
+        key: fixture.client.private_key(),
         time: Arc::new(pki::FixedTime(1001)),
     };
     let (mut owner, mut factory) = TransportOwner::pending(CLUSTER, node(1), credentials);
     factory.loopback = true;
-    let n = openraft::BasicNode::new("127.0.0.1:43182");
-    let mut c = factory.new_client(2, &n).await;
-    let h = factory.new_heartbeat_client(2, &n).await;
-    let s = factory.new_snapshot_client(2, &n).await;
-    let pending = c
+    let target = openraft::BasicNode::new("127.0.0.1:43182");
+    let mut client = factory.new_client(2, &target).await;
+    let heartbeat_client = factory.new_heartbeat_client(2, &target).await;
+    let snapshot_client = factory.new_snapshot_client(2, &target).await;
+    let pending = client
         .pre_vote(ballot_request(), RPCOption::new(Duration::from_secs(4)))
         .await;
     let cancel = openraft::errors::ReplicationClosed::new("test cancellation");
-    let result = c
+    let result = client
         .full_snapshot(
             heartbeat().vote,
-            full_snapshot(&f),
+            full_snapshot(&fixture),
             std::future::ready(cancel),
             RPCOption::new(Duration::from_secs(4)),
         )
@@ -190,9 +195,10 @@ async fn rpc_snapshot_cancellation_and_pending_weak_factory() {
         Err(openraft::errors::StreamingError::Closed(_))
     ));
     assert_eq!(factory.shared.strong_count(), 0);
-    drop((h, s));
+    drop((heartbeat_client, snapshot_client));
     assert!(
-        c.pre_vote(ballot_request(), RPCOption::new(Duration::from_secs(4)))
+        client
+            .pre_vote(ballot_request(), RPCOption::new(Duration::from_secs(4)))
             .await
             .is_err()
     );
@@ -249,10 +255,10 @@ async fn rpc_snapshot_cancel_owned_future_at_tls_and_reply_phases() {
         assert!(
             matches!(result,Ok(Err(openraft::errors::StreamingError::Closed(ref c))) if *c==expected)
         );
-        if phase != Stage::ReplyRead {
-            assert!(spy.calls.lock().unwrap().is_empty());
-        } else {
+        if phase == Stage::ReplyRead {
             assert_eq!(spy.calls.lock().unwrap().len(), 1);
+        } else {
+            assert!(spy.calls.lock().unwrap().is_empty());
         }
     }
 }
@@ -322,7 +328,7 @@ async fn rpc_attach_once_close_and_observed_dispatch_failure() {
 async fn rpc_snapshot_does_not_hold_heartbeat_client_and_stream_is_sequential() {
     use futures_util::StreamExt;
     use openraft::network::{NetSnapshot, NetStreamAppend, NetTransferLeader};
-    let f = Fixture::new();
+    let fixture = Fixture::new();
     let hold = Arc::new(Semaphore::new(0));
     let (entered, rx) = oneshot::channel();
     let spy = Arc::new(RpcSpy {
@@ -332,12 +338,12 @@ async fn rpc_snapshot_does_not_hold_heartbeat_client_and_stream_is_sequential() 
         snapshot_gate: Some(hold.clone()),
         snapshot_entered: Mutex::new(Some(entered)),
     });
-    let mut receiver = f.owner(2, spy.clone());
+    let mut receiver = fixture.owner(2, spy.clone());
     let address = listening(&mut receiver).await;
-    let mut sender = f.owner(1, Spy::exact(None));
+    let mut sender = fixture.owner(1, Spy::exact(None));
     let mut snapshot_client = sender.loopback_client(2, address);
     let mut heartbeat_client = sender.loopback_client(2, address);
-    let snapshot = full_snapshot(&f);
+    let snapshot = full_snapshot(&fixture);
     let pending = tokio::spawn(async move {
         snapshot_client
             .full_snapshot(
@@ -377,9 +383,14 @@ async fn rpc_snapshot_does_not_hold_heartbeat_client_and_stream_is_sequential() 
         )
         .await;
     let unchanged = sender.shared.connections.available_permits() == before;
-    let a = sender.close().await;
-    let b = receiver.close().await;
-    assert!(a.is_ok() && b.is_ok() && reclaimed(&sender) && reclaimed(&receiver));
+    let sender_close = sender.close().await;
+    let receiver_close = receiver.close().await;
+    assert!(
+        sender_close.is_ok()
+            && receiver_close.is_ok()
+            && reclaimed(&sender)
+            && reclaimed(&receiver)
+    );
     assert!(
         observed
             && matches!(heartbeat_result, Ok(Ok(None)))
@@ -389,22 +400,22 @@ async fn rpc_snapshot_does_not_hold_heartbeat_client_and_stream_is_sequential() 
     );
     assert_eq!(output.len(), 2);
     assert!(matches!(output[0], Ok(Ok(None))));
-    assert!(matches!(output[1],Ok(Ok(Some(p))) if p==log_id(7,1,1)));
+    assert!(matches!(output[1],Ok(Ok(Some(pos))) if pos==log_id(7,1,1)));
     assert_eq!(&spy.calls.lock().unwrap()[2..], expected.as_slice());
     // A protocol conflict terminates the pinned sequential stream after one RPC.
     let spy = Spy::exact(Some(Err(AppendError::Conflict {
         log_id: log_id(1, 1, 0),
         hint: None,
     })));
-    let mut receiver = f.owner(2, spy.clone());
+    let mut receiver = fixture.owner(2, spy.clone());
     let address = listening(&mut receiver).await;
-    let mut sender = f.owner(1, Spy::exact(None));
-    let mut c = sender.loopback_client(2, address);
-    let mut r = heartbeat();
-    r.prev_log_id = Some(log_id(1, 1, 0));
-    let output = match c
+    let mut sender = fixture.owner(1, Spy::exact(None));
+    let mut client = sender.loopback_client(2, address);
+    let mut conflict_req = heartbeat();
+    conflict_req.prev_log_id = Some(log_id(1, 1, 0));
+    let output = match client
         .stream_append(
-            futures_util::stream::iter(vec![r, heartbeat()]),
+            futures_util::stream::iter(vec![conflict_req, heartbeat()]),
             RPCOption::new(Duration::from_secs(4)),
         )
         .await
@@ -412,9 +423,14 @@ async fn rpc_snapshot_does_not_hold_heartbeat_client_and_stream_is_sequential() 
         Ok(stream) => stream.collect::<Vec<_>>().await,
         Err(e) => vec![Err(e)],
     };
-    let a = sender.close().await;
-    let b = receiver.close().await;
-    assert!(a.is_ok() && b.is_ok() && reclaimed(&sender) && reclaimed(&receiver));
+    let sender_close = sender.close().await;
+    let receiver_close = receiver.close().await;
+    assert!(
+        sender_close.is_ok()
+            && receiver_close.is_ok()
+            && reclaimed(&sender)
+            && reclaimed(&receiver)
+    );
     assert_eq!(output.len(), 1);
     assert!(matches!(output[0], Ok(Err(AppendError::Conflict { .. }))));
     assert_eq!(spy.count(), 1);
@@ -495,25 +511,30 @@ async fn recording_call(mut c: AppendClient, method: u8, s: Snapshot) -> bool {
 #[tokio::test]
 async fn rpc_new_methods_reauthorize_target_after_reply() {
     for method in 0..3 {
-        let f = Fixture::new();
+        let fixture = Fixture::new();
         let spy = rpc_spy(false);
-        let mut receiver = f.owner(2, spy.clone());
+        let mut receiver = fixture.owner(2, spy.clone());
         let address = listening(&mut receiver).await;
-        let mut sender = f.owner(1, Spy::exact(None));
+        let mut sender = fixture.owner(1, Spy::exact(None));
         let hold = gate(&sender, Stage::ReplyRead);
         let mut rx = events(&sender);
-        let c = sender.loopback_client(2, address);
-        let s = full_snapshot(&f);
-        let call = tokio::spawn(recording_call(c, method, s));
+        let client = sender.loopback_client(2, address);
+        let snapshot = full_snapshot(&fixture);
+        let call = tokio::spawn(recording_call(client, method, snapshot));
         let reached = observe(&mut rx, Event::Stage(Stage::ReplyRead)).await;
-        let removed = f.remove(2);
+        let removed = fixture.remove(2);
         release(&sender, Stage::ReplyRead, &hold);
         let result = call.await;
-        let a = sender.close().await;
-        let b = receiver.close().await;
+        let sender_close = sender.close().await;
+        let receiver_close = receiver.close().await;
         assert!(reached && removed && matches!(result, Ok(false)));
         assert_eq!(spy.calls.lock().unwrap().len(), 1);
-        assert!(a.is_ok() && b.is_ok() && reclaimed(&sender) && reclaimed(&receiver));
+        assert!(
+            sender_close.is_ok()
+                && receiver_close.is_ok()
+                && reclaimed(&sender)
+                && reclaimed(&receiver)
+        );
     }
 }
 #[tokio::test]
@@ -609,7 +630,7 @@ async fn rpc_mixed_methods_share_established_and_handshake_limits() {
         for i in 0..n {
             calls.push(tokio::spawn(recording_call(
                 sender.loopback_client(2, address),
-                (i % 4) as u8,
+                u8::try_from(i % 4).unwrap(),
                 full_snapshot(&f),
             )));
             reached &= observe(&mut rx, Event::Stage(phase)).await;
@@ -699,13 +720,13 @@ fn independent_snapshot_frame(
     ] {
         body.extend(n.to_be_bytes());
     }
-    body.extend((membership.len() as u16).to_be_bytes());
+    body.extend(u16::try_from(membership.len()).unwrap().to_be_bytes());
     body.extend(membership);
-    body.extend((blob.len() as u16).to_be_bytes());
+    body.extend(u16::try_from(blob.len()).unwrap().to_be_bytes());
     body.extend(blob);
     let mut frame = b"ARXP".to_vec();
     frame.extend([2, 7, 0, 0]);
-    frame.extend((body.len() as u32).to_be_bytes());
+    frame.extend(u32::try_from(body.len()).unwrap().to_be_bytes());
     frame.extend(cluster);
     frame.extend(1u64.to_be_bytes());
     frame.extend(2u64.to_be_bytes());

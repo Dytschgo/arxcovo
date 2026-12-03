@@ -172,10 +172,10 @@ fn canonical_codecs_and_full_payload_semantic_rejections() {
 }
 #[test]
 fn append_preconditions_and_maximal_capacity_are_atomic() {
-    let d = private_temp();
-    let mut s = open(d.path());
-    s.append(&batch(1, 3)).unwrap();
-    let before = s.meta.clone();
+    let dir = private_temp();
+    let mut store = open(dir.path());
+    store.append(&batch(1, 3)).unwrap();
+    let before = store.meta.clone();
     let cases = vec![
         (batch(4, 5), StoreError::OutOfOrder),
         (batch(2, 3), StoreError::OutOfOrder),
@@ -194,48 +194,54 @@ fn append_preconditions_and_maximal_capacity_are_atomic() {
             StoreError::TooLarge,
         ),
     ];
-    for (b, e) in cases {
-        assert_eq!(s.append(&b), Err(e));
-        assert_eq!(s.meta, before);
-        assert_eq!(s.entries(0, u64::MAX, 512).unwrap(), batch(1, 3));
+    for (entries, expected) in cases {
+        assert_eq!(store.append(&entries), Err(expected));
+        assert_eq!(store.meta, before);
+        assert_eq!(store.entries(0, u64::MAX, 512).unwrap(), batch(1, 3));
     }
-    s.append(&[]).unwrap();
-    drop(s);
-    assert_eq!(open(d.path()).meta, before);
+    store.append(&[]).unwrap();
+    drop(store);
+    assert_eq!(open(dir.path()).meta, before);
     let edge = private_temp();
-    let mut s = open(edge.path());
-    let p = pos(i64::MAX as u64);
-    s.append(&[(p, Entry::Blank)]).unwrap();
-    s.truncate_after(Some(p)).unwrap();
+    let mut store = open(edge.path());
+    let edge_pos = pos(i64::MAX as u64);
+    store.append(&[(edge_pos, Entry::Blank)]).unwrap();
+    store.truncate_after(Some(edge_pos)).unwrap();
     assert_eq!(
-        s.entries(p.index, u64::MAX, 1).unwrap(),
-        vec![(p, Entry::Blank)]
+        store.entries(edge_pos.index, u64::MAX, 1).unwrap(),
+        vec![(edge_pos, Entry::Blank)]
     );
-    drop(s);
+    drop(store);
     assert_eq!(open(edge.path()).live(), Ok(1));
-    let d = private_temp();
-    let mut s = open(d.path());
-    let m = Entry::Membership(canonical_membership(16));
-    assert_eq!(encode_row(pos(0), &m).len(), 3672);
+    let dir = private_temp();
+    let mut store = open(dir.path());
+    let membership = Entry::Membership(canonical_membership(16));
+    assert_eq!(encode_row(pos(0), &membership).len(), 3672);
     assert_eq!(MAX_ROW, 4163);
     for start in (0..512).step_by(64) {
-        let b: Vec<_> = (start..start + 64).map(|i| (pos(i), m.clone())).collect();
-        s.append(&b).unwrap();
+        let entries: Vec<_> = (start..start + 64)
+            .map(|i| (pos(i), membership.clone()))
+            .collect();
+        store.append(&entries).unwrap();
     }
-    let before = s.meta.clone();
-    assert_eq!(s.live(), Ok(512));
-    assert_eq!(s.append(&[(pos(512), m.clone())]), Err(StoreError::Full));
-    assert_eq!(s.meta, before);
-    let pages: u64 =
-        s.db.pragma_query_value(None, "page_count", |r| r.get(0))
-            .unwrap();
+    let before = store.meta.clone();
+    assert_eq!(store.live(), Ok(512));
+    assert_eq!(
+        store.append(&[(pos(512), membership.clone())]),
+        Err(StoreError::Full)
+    );
+    assert_eq!(store.meta, before);
+    let pages: u64 = store
+        .db
+        .pragma_query_value(None, "page_count", |r| r.get(0))
+        .unwrap();
     assert!(pages <= 2048);
-    drop(s);
-    let mut s = open(d.path());
+    drop(store);
+    let mut s = open(dir.path());
     assert_eq!(s.meta, before);
     let rows = s.entries(0, u64::MAX, 512).unwrap();
     assert_eq!(rows.len(), 512);
-    assert!(rows.iter().all(|(_, e)| *e == m));
+    assert!(rows.iter().all(|(_, e)| *e == membership));
 }
 #[test]
 fn bounded_ranges_and_corruption_poison() {
@@ -769,7 +775,7 @@ fn four_process_kills_recover_exact_pre_post_and_replay() {
         scan(d.path());
         assert!(Instant::now() < deadline);
     }
-    assert!(started.elapsed() < Duration::from_secs(60));
+    assert!(started.elapsed() < Duration::from_mins(1));
 }
 
 fn durable_bytes(s: &VoteLogStore) -> (Vec<u8>, Vec<(i64, Vec<u8>)>) {
@@ -883,8 +889,8 @@ fn reads_recheck_purged_position_and_exact_tail_id_then_poison() {
 fn registry_rows_match_independent_raw_format_and_bounds() {
     use crate::cluster::enrollment::{Command, FoundMembers, KeyDigest};
     assert_eq!(std::mem::size_of::<ClusterId>(), 16);
-    for count in [0, 1, 16, 17, 64] {
-        let pairs: Vec<_> = (1..=count)
+    for count in [0u8, 1, 16, 17, 64] {
+        let pairs: Vec<_> = (1..=u64::from(count))
             .map(|n| {
                 (
                     NodeId::new(n).unwrap(),
@@ -905,7 +911,7 @@ fn registry_rows_match_independent_raw_format_and_bounds() {
         raw.push(4);
         raw.extend([0xab; 16]);
         raw.extend(123u64.to_be_bytes());
-        raw.push(count as u8);
+        raw.push(count);
         for (n, k) in pairs {
             raw.extend(n.get().to_be_bytes());
             raw.extend(k.as_bytes());
@@ -913,7 +919,7 @@ fn registry_rows_match_independent_raw_format_and_bounds() {
         let digest = Sha256::digest(&raw);
         raw.extend(digest);
         assert_eq!(row, raw);
-        assert_eq!(row.len(), 90 + 40 * count as usize);
+        assert_eq!(row.len(), 90 + 40 * usize::from(count));
         assert_eq!(decode_row(&row), Ok((pos(42), c)));
         for n in 0..row.len() {
             assert_eq!(decode_row(&row[..n]), Err(StoreError::Corrupt));

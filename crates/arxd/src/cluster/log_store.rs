@@ -65,37 +65,42 @@ fn encode_row(p: LogPos, e: &Entry) -> Vec<u8> {
         Entry::Enrollment(c) => codec::encode_command(c, &mut b),
         Entry::Membership(m) => {
             b.push(3);
-            b.extend((m.bytes().len() as u16).to_be_bytes());
+            b.extend(
+                u16::try_from(m.bytes().len())
+                    .expect("membership blob bounded")
+                    .to_be_bytes(),
+            );
             b.extend(m.bytes());
         }
     }
     seal(b)
 }
-fn decode_row(b: &[u8]) -> Result<(LogPos, Entry), StoreError> {
-    let mut r = reader(b, MAX_ROW)?;
-    let magic = r.bytes(8)?;
+fn decode_row(bytes: &[u8]) -> Result<(LogPos, Entry), StoreError> {
+    let mut reader = reader(bytes, MAX_ROW)?;
+    let magic = reader.bytes(8)?;
     if magic == b"ARXLE1\0\0" {
         return Err(StoreError::Unsupported);
     }
     if magic != b"ARXLE2\0\0" {
         return Err(StoreError::Corrupt);
     }
-    let p = valid_pos(get_pos(&mut r)?)?;
-    let e = match r.bytes(1)?[0] {
+    let pos = valid_pos(get_pos(&mut reader)?)?;
+    let entry = match reader.bytes(1)?[0] {
         0 => Entry::Blank,
-        t @ (1 | 2 | 4 | 5 | 6) => Entry::Enrollment(codec::decode_command(t, &mut r)?),
+        tag @ (1 | 2 | 4 | 5 | 6) => Entry::Enrollment(codec::decode_command(tag, &mut reader)?),
         3 => {
-            let n = r.u16()? as usize;
-            let m = MembershipBlob::new(r.bytes(n)?.to_vec())?;
-            super::membership::Membership::decode(m.bytes()).map_err(|_| StoreError::Membership)?;
-            Entry::Membership(m)
+            let len = reader.u16()? as usize;
+            let blob = MembershipBlob::new(reader.bytes(len)?.to_vec())?;
+            super::membership::Membership::decode(blob.bytes())
+                .map_err(|_| StoreError::Membership)?;
+            Entry::Membership(blob)
         }
         _ => return Err(StoreError::Corrupt),
     };
-    if !r.0.is_empty() || encode_row(p, &e) != b {
+    if !reader.0.is_empty() || encode_row(pos, &entry) != bytes {
         return Err(StoreError::Corrupt);
     }
-    Ok((p, e))
+    Ok((pos, entry))
 }
 fn encode_meta(m: &Meta) -> Vec<u8> {
     let mut b = b"ARXLM1\0\0".to_vec();
@@ -363,10 +368,9 @@ impl VoteLogStore {
     /// Returns `StoreError::Poisoned` if the store has been poisoned.
     pub fn live(&self) -> Result<usize, StoreError> {
         self.healthy()?;
-        Ok(self
-            .meta
-            .tail
-            .map_or(0, |(f, l)| (l.index - f + 1) as usize))
+        self.meta.tail.map_or(Ok(0), |(first, last)| {
+            usize::try_from(last.index - first + 1).map_err(|_| StoreError::Corrupt)
+        })
     }
     fn select(
         db: &Connection,
@@ -377,7 +381,10 @@ impl VoteLogStore {
         // SQLite INTEGER cannot represent the exclusive upper bound MAX+1.
         let mut stmt =
             db.prepare("SELECT idx,body FROM log WHERE idx>=?1 AND idx<=?2 ORDER BY idx LIMIT ?3")?;
-        let mut rows = stmt.query(params![start as i64, (end - 1) as i64, limit as i64])?;
+        let start = i64::try_from(start).map_err(|_| StoreError::Corrupt)?;
+        let last = i64::try_from(end - 1).map_err(|_| StoreError::Corrupt)?;
+        let limit = i64::try_from(limit).map_err(|_| StoreError::Corrupt)?;
+        let mut rows = stmt.query(params![start, last, limit])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             let idx: i64 = r.get(0)?;
@@ -388,7 +395,7 @@ impl VoteLogStore {
             }
             let b = raw.to_vec();
             let (p, e) = decode_row(&b)?;
-            if idx < 0 || idx as u64 != p.index {
+            if u64::try_from(idx).ok() != Some(p.index) {
                 return Err(StoreError::Corrupt);
             }
             if out.last().is_some_and(|(prev, _): &(LogPos, Entry)| {
@@ -400,14 +407,14 @@ impl VoteLogStore {
         }
         Ok(out)
     }
-    fn verify(m: &Meta, rows: &[(LogPos, Entry)]) -> Result<(), StoreError> {
-        match (m.tail, rows.first(), rows.last()) {
+    fn verify(meta: &Meta, rows: &[(LogPos, Entry)]) -> Result<(), StoreError> {
+        match (meta.tail, rows.first(), rows.last()) {
             (None, None, None) => Ok(()),
-            (Some((f, l)), Some((a, _)), Some((b, _)))
-                if a.index == f
-                    && *b == l
-                    && rows.len() == (l.index - f + 1) as usize
-                    && m.purged.is_none_or(|p| *a > p) =>
+            (Some((first, last)), Some((head, _)), Some((tail, _)))
+                if head.index == first
+                    && *tail == last
+                    && usize::try_from(last.index - first + 1).ok() == Some(rows.len())
+                    && meta.purged.is_none_or(|purged| *head > purged) =>
             {
                 Ok(())
             }
@@ -462,7 +469,8 @@ impl VoteLogStore {
             return Ok(Vec::new());
         }
         let rows = Self::select(&self.db, start, end, limit)?;
-        if rows.len() != ((end - start) as usize).min(limit)
+        let expected = usize::try_from(end - start).map_or(limit, |span| span.min(limit));
+        if rows.len() != expected
             || rows.first().is_none_or(|(p, _)| p.index != start)
             || rows
                 .iter()
@@ -484,13 +492,13 @@ impl VoteLogStore {
         let result = (|| {
             let tx = self.db.transaction()?;
             if let Some((lo, hi)) = delete {
-                tx.execute(
-                    "DELETE FROM log WHERE idx>=?1 AND idx<=?2",
-                    params![lo as i64, hi as i64],
-                )?;
+                let lo = i64::try_from(lo).map_err(|_| StoreError::TooLarge)?;
+                let hi = i64::try_from(hi).map_err(|_| StoreError::TooLarge)?;
+                tx.execute("DELETE FROM log WHERE idx>=?1 AND idx<=?2", params![lo, hi])?;
             }
             for (p, b) in insert {
-                tx.execute("INSERT INTO log VALUES(?1,?2)", params![p.index as i64, b])?;
+                let idx = i64::try_from(p.index).map_err(|_| StoreError::TooLarge)?;
+                tx.execute("INSERT INTO log VALUES(?1,?2)", params![idx, b])?;
             }
             if tx.execute(
                 "UPDATE meta SET blob=?1 WHERE singleton=1",
@@ -571,8 +579,11 @@ impl VoteLogStore {
         if self.live()? + entries.len() > MAX_LIVE {
             return Err(StoreError::Full);
         }
+        let Some(last) = prev else {
+            return Ok(());
+        };
         let mut m = self.meta.clone();
-        m.tail = Some((m.tail.map_or(entries[0].0.index, |(f, _)| f), prev.unwrap()));
+        m.tail = Some((m.tail.map_or(entries[0].0.index, |(f, _)| f), last));
         self.persist(m, &encoded, None)
     }
     /// Discard retained entries after the given position.

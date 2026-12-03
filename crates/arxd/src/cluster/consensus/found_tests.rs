@@ -1,9 +1,17 @@
 use super::super::super::mem_net::{Factory, MemRouter};
+use super::super::{Applied, Params, RedeemInput, StoredEntry, VoteLogStore};
 use super::*;
 use crate::service::application::tests::private_temp;
-use openraft::type_config::async_runtime::watch::WatchReceiver;
+use openraft::{LogId, Membership, Vote, type_config::async_runtime::watch::WatchReceiver};
 use rcgen::{CertificateParams, KeyPair};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::time::timeout;
 use x509_parser::prelude::*;
 const NOW: u64 = 1_000_000;
@@ -254,15 +262,15 @@ bounded!(f4_registry_restart, async {
 });
 bounded!(f5_joiner_two, async {
     use crate::cluster::enrollment::JoinCode;
-    let d = private_temp();
-    let mut n = start(d.path(), 1, 2).await;
-    let (_, a) = request();
-    let (_, b) = request();
+    let dir = private_temp();
+    let mut node = start(dir.path(), 1, 2).await;
+    let (_, founder_csr) = request();
+    let (_, joiner_csr) = request();
     let ca = ClusterCa::ephemeral([1; 16], NOW);
     let other = ClusterCa::ephemeral([1; 16], NOW);
-    let founder = issue(&n, &ca, &a).await.unwrap();
-    let code = JoinCode::generate([1; 16], ca.fingerprint(), observed_anchor(&n), |b| {
-        b.fill(15);
+    let founder = issue(&node, &ca, &founder_csr).await.unwrap();
+    let code = JoinCode::generate([1; 16], ca.fingerprint(), observed_anchor(&node), |buf| {
+        buf.fill(15);
         Ok::<_, ()>(())
     })
     .unwrap();
@@ -271,7 +279,7 @@ bounded!(f5_joiner_two, async {
         crate::cluster::pki::ca::fingerprint_of(ca.cert_der())
     );
     assert_ne!(code.ca_fingerprint(), other.fingerprint());
-    n.propose(Command::Mint {
+    node.propose(Command::Mint {
         cluster: [1; 16],
         actor: [3; 16],
         request: [4; 16],
@@ -281,7 +289,7 @@ bounded!(f5_joiner_two, async {
     })
     .await
     .unwrap();
-    let joined = n
+    let joined = node
         .enroll(
             &ca,
             &Clock,
@@ -292,18 +300,18 @@ bounded!(f5_joiner_two, async {
                 proof: code.proof(),
                 anchor: code.anchor(),
             },
-            &b,
+            &joiner_csr,
         )
         .await
         .unwrap();
     assert_eq!(joined.node.get(), 2);
-    leaf(&ca, &other, &joined.der, &b, joined.node);
-    let (_, f) = X509Certificate::from_der(&founder.der).unwrap();
-    let (_, j) = X509Certificate::from_der(&joined.der).unwrap();
-    assert_ne!(f.raw_serial(), j.raw_serial());
-    let key = ProvenCsr::parse(&b).unwrap().digest();
+    leaf(&ca, &other, &joined.der, &joiner_csr, joined.node);
+    let (_, founder_cert) = X509Certificate::from_der(&founder.der).unwrap();
+    let (_, joiner_cert) = X509Certificate::from_der(&joined.der).unwrap();
+    assert_ne!(founder_cert.raw_serial(), joiner_cert.raw_serial());
+    let key = ProvenCsr::parse(&joiner_csr).unwrap().digest();
     assert_eq!(
-        n.fresh_read(move |s| {
+        node.fresh_read(move |s| {
             assert_eq!(s.state().next_node_id().get(), 3);
             Ok(s.state()
                 .authorize_peer([1; 16], NodeId::new(2).unwrap(), key))
@@ -313,7 +321,7 @@ bounded!(f5_joiner_two, async {
         .1,
         Ok(())
     );
-    n.shutdown().await.unwrap();
+    node.shutdown().await.unwrap();
 });
 bounded!(f6_adapters, async {
     use openraft::errors::{NotAllowed, NotInMembers};
@@ -336,19 +344,23 @@ bounded!(f6_adapters, async {
     };
     assert!(matches!(
         n.committed_founder(
-            response(2, Outcome::Founded { replay: false }),
+            &response(2, Outcome::Founded { replay: false }),
             [1; 16],
             key
         ),
         Err(FoundError::WrongNode)
     ));
     assert!(matches!(
-        n.committed_founder(response(1, Outcome::Founded { replay: true }), [1; 16], key),
+        n.committed_founder(
+            &response(1, Outcome::Founded { replay: true }),
+            [1; 16],
+            key
+        ),
         Err(FoundError::Rejected(Reject::AlreadyFounded))
     ));
     let grant = super::super::test_ticket(key).grant;
     assert!(matches!(
-        n.committed_founder(response(1, Outcome::Enrolled(grant)), [1; 16], key),
+        n.committed_founder(&response(1, Outcome::Enrolled(grant)), [1; 16], key),
         Err(FoundError::Rejected(Reject::UnknownCode))
     ));
     let t = FounderTicket {
@@ -380,7 +392,7 @@ bounded!(f6_adapters, async {
         Err(FoundError::Rejected(Reject::WrongCluster))
     );
     assert_eq!(
-        init_refusal(RaftError::APIError(InitializeError::NotAllowed(
+        init_refusal(&RaftError::APIError(InitializeError::NotAllowed(
             NotAllowed {
                 last_log_id: None,
                 vote: Vote::new(0, 1)
@@ -389,7 +401,7 @@ bounded!(f6_adapters, async {
         FoundError::AlreadyInitialized
     );
     assert_eq!(
-        init_refusal(RaftError::APIError(InitializeError::NotInMembers(
+        init_refusal(&RaftError::APIError(InitializeError::NotInMembers(
             NotInMembers {
                 node_id: 1,
                 membership: Membership::new(
