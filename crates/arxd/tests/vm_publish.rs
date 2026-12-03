@@ -126,8 +126,7 @@ mod vm {
         assert_eq!(
             yaml,
             format!(
-                "tunnel: '{TUNNEL}'\nwarp-routing:\n  enabled: false\ningress:\n  - hostname: 'api.example.invalid'\n    service: 'https://127.0.0.1:20443'\n    originRequest:\n      originServerName: 'origin.arxcovo.invalid'\n      httpHostHeader: 'api.example.invalid'\n      caPool: '{}'\n      noTLSVerify: false\n  - hostname: 'app.example.invalid'\n    service: 'https://127.0.0.1:20443'\n    originRequest:\n      originServerName: 'origin.arxcovo.invalid'\n      httpHostHeader: 'app.example.invalid'\n      caPool: '{}'\n      noTLSVerify: false\n  - service: http_status:404\n",
-                ca_path, ca_path,
+                "tunnel: '{TUNNEL}'\nwarp-routing:\n  enabled: false\ningress:\n  - hostname: 'api.example.invalid'\n    service: 'https://127.0.0.1:20443'\n    originRequest:\n      originServerName: 'origin.arxcovo.invalid'\n      httpHostHeader: 'api.example.invalid'\n      caPool: '{ca_path}'\n      noTLSVerify: false\n  - hostname: 'app.example.invalid'\n    service: 'https://127.0.0.1:20443'\n    originRequest:\n      originServerName: 'origin.arxcovo.invalid'\n      httpHostHeader: 'app.example.invalid'\n      caPool: '{ca_path}'\n      noTLSVerify: false\n  - service: http_status:404\n",
             )
         );
         let eight: Vec<Hostname> = (0..8)
@@ -776,12 +775,12 @@ mod vm {
             unsafe {
                 let mut token = null_mut();
                 assert_ne!(
-                    OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+                    OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token),
                     0
                 );
                 let token = OwnedHandle::from_raw_handle(token);
                 let mut size = 0;
-                GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &mut size);
+                GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &raw mut size);
                 assert!((1..=4096).contains(&size));
                 let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
                 assert_ne!(
@@ -790,7 +789,7 @@ mod vm {
                         class,
                         buffer.as_mut_ptr().cast(),
                         size,
-                        &mut size
+                        &raw mut size
                     ),
                     0
                 );
@@ -814,7 +813,7 @@ mod vm {
             }
         }
 
-        /// Reads the owner from an opened handle: (equals TokenUser, is Builtin Administrators).
+        /// Reads the owner from an opened handle: (equals `TokenUser`, is Builtin Administrators).
         fn owner_of(path: &Path) -> (bool, bool) {
             let file = fs::OpenOptions::new()
                 .read(true)
@@ -829,11 +828,11 @@ mod vm {
                         file.as_raw_handle(),
                         SE_FILE_OBJECT,
                         OWNER_SECURITY_INFORMATION,
-                        &mut owner,
+                        &raw mut owner,
                         null_mut(),
                         null_mut(),
                         null_mut(),
-                        &mut descriptor,
+                        &raw mut descriptor,
                     ),
                     0
                 );
@@ -847,7 +846,7 @@ mod vm {
             }
         }
 
-        /// (owner equals TokenUser, DACL is protected), read from an opened handle.
+        /// (owner equals `TokenUser`, DACL is protected), read from an opened handle.
         fn custody_of(path: &Path) -> (bool, bool) {
             let file = fs::OpenOptions::new()
                 .read(true)
@@ -862,25 +861,29 @@ mod vm {
                         file.as_raw_handle(),
                         SE_FILE_OBJECT,
                         OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                        &mut owner,
+                        &raw mut owner,
                         null_mut(),
-                        &mut dacl,
+                        &raw mut dacl,
                         null_mut(),
-                        &mut descriptor,
+                        &raw mut descriptor,
                     ),
                     0
                 );
                 let owner_is_user = !owner.is_null() && EqualSid(owner, user_sid(&user)) != 0;
                 let (mut control, mut revision) = (0, 0);
                 let protected = !dacl.is_null()
-                    && GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
+                    && GetSecurityDescriptorControl(
+                        descriptor,
+                        &raw mut control,
+                        &raw mut revision,
+                    ) != 0
                     && control & SE_DACL_PROTECTED != 0;
                 LocalFree(descriptor);
                 (owner_is_user, protected)
             }
         }
 
-        /// Test-only custody witness. Production requires TokenUser on the held parent and
+        /// Test-only custody witness. Production requires `TokenUser` on the held parent and
         /// leaf, so a hosted failure here names ownership instead of a closed custody error.
         fn assert_owned(label: &str, path: &Path) {
             let (user, admins) = owner_of(path);
@@ -902,17 +905,17 @@ mod vm {
             );
         }
 
-        /// A protected TokenUser-only DACL, then TokenUser as owner, independent of the
+        /// A protected TokenUser-only DACL, then `TokenUser` as owner, independent of the
         /// creating token's default owner (Administrators on an elevated hosted runner).
         /// The DACL comes first: the current owner may always write it, and it grants the
-        /// WRITE_OWNER right the owner change needs.
+        /// `WRITE_OWNER` right the owner change needs.
         fn secure(path: &Path) {
             let directory = fs::symlink_metadata(path).unwrap().is_dir();
             unsafe {
                 let user = token_info(TokenUser);
                 let sid = user_sid(&user);
                 let mut sid_text = null_mut();
-                assert_ne!(ConvertSidToStringSidW(sid, &mut sid_text), 0);
+                assert_ne!(ConvertSidToStringSidW(sid, &raw mut sid_text), 0);
                 let length = (0..184).find(|&i| *sid_text.add(i) == 0).unwrap();
                 let sid_string =
                     String::from_utf16(std::slice::from_raw_parts(sid_text, length)).unwrap();
@@ -927,14 +930,19 @@ mod vm {
                     ConvertStringSecurityDescriptorToSecurityDescriptorW(
                         sddl.as_ptr(),
                         1,
-                        &mut descriptor,
+                        &raw mut descriptor,
                         null_mut()
                     ),
                     0
                 );
                 let (mut present, mut defaulted, mut acl) = (0, 0, null_mut());
                 assert_ne!(
-                    GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted),
+                    GetSecurityDescriptorDacl(
+                        descriptor,
+                        &raw mut present,
+                        &raw mut acl,
+                        &raw mut defaulted
+                    ),
                     0
                 );
                 let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -962,8 +970,8 @@ mod vm {
             }
         }
 
-        /// (owner equals TokenUser, DACL protected, ACE count, inherited ACE count), read by
-        /// name with only READ_CONTROL, so it works while a creating handle denies sharing.
+        /// (owner equals `TokenUser`, DACL protected, ACE count, inherited ACE count), read by
+        /// name with only `READ_CONTROL`, so it works while a creating handle denies sharing.
         fn descriptor_of(path: &Path) -> (bool, bool, u16, usize) {
             let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
             let user = token_info(TokenUser);
@@ -974,24 +982,28 @@ mod vm {
                         wide.as_ptr(),
                         SE_FILE_OBJECT,
                         OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                        &mut owner,
+                        &raw mut owner,
                         null_mut(),
-                        &mut dacl,
+                        &raw mut dacl,
                         null_mut(),
-                        &mut descriptor,
+                        &raw mut descriptor,
                     ),
                     0
                 );
                 let owner_is_user = !owner.is_null() && EqualSid(owner, user_sid(&user)) != 0;
                 let (mut control, mut revision) = (0, 0);
                 let protected = !dacl.is_null()
-                    && GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
+                    && GetSecurityDescriptorControl(
+                        descriptor,
+                        &raw mut control,
+                        &raw mut revision,
+                    ) != 0
                     && control & SE_DACL_PROTECTED != 0;
                 let count = if dacl.is_null() { 0 } else { (*dacl).AceCount };
                 let inherited = (0..count)
                     .filter(|&index| {
                         let mut ace = null_mut();
-                        GetAce(dacl, index.into(), &mut ace) != 0
+                        GetAce(dacl, index.into(), &raw mut ace) != 0
                             && (*ace.cast::<ACE_HEADER>()).AceFlags & INHERITED_ACE as u8 != 0
                     })
                     .count();
@@ -1183,7 +1195,15 @@ mod vm {
             let mut output = CRYPT_INTEGER_BLOB::default();
             unsafe {
                 assert_ne!(
-                    CryptProtectData(&input, null(), null(), null(), null(), flags, &mut output,),
+                    CryptProtectData(
+                        &raw const input,
+                        null(),
+                        null(),
+                        null(),
+                        null(),
+                        flags,
+                        &raw mut output,
+                    ),
                     0,
                     "synthetic DPAPI encryption failed"
                 );
@@ -1194,9 +1214,9 @@ mod vm {
             }
         }
 
-        /// The probe root gets TokenUser and a protected DACL first, because the loader checks
+        /// The probe root gets `TokenUser` and a protected DACL first, because the loader checks
         /// the held parent's owner as well as the leaf's. The leaf keeps the creating token's
-        /// default owner. Where that differs from TokenUser, as on an elevated hosted runner,
+        /// default owner. Where that differs from `TokenUser`, as on an elevated hosted runner,
         /// this is the red leg: the DACL passes, the leaf owner differs and the real loader
         /// refuses. Securing the same leaf is the green leg with unchanged path and bytes.
         fn ownership_probe(root: &Path) {
@@ -1232,7 +1252,7 @@ mod vm {
             }
         }
 
-        /// Runs the fixture once in an exact-test child so only that child's TokenOwner changes.
+        /// Runs the fixture once in an exact-test child so only that child's `TokenOwner` changes.
         #[tokio::test]
         async fn connector_publish_unpublish_receipt_and_restart_are_bounded() {
             assert!(
@@ -1240,7 +1260,7 @@ mod vm {
                 "connector fixture must not recurse"
             );
             let output = timeout(
-                Duration::from_secs(120),
+                Duration::from_mins(2),
                 tokio::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -1481,7 +1501,7 @@ mod vm {
             drop(connector);
             let mut code = 0;
             assert_ne!(
-                unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) },
+                unsafe { GetExitCodeProcess(process.as_raw_handle(), &raw mut code) },
                 0
             );
             assert_eq!(
@@ -1699,7 +1719,7 @@ mod vm {
             let process = unsafe { OwnedHandle::from_raw_handle(process) };
             let mut code = 0;
             assert_ne!(
-                unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) },
+                unsafe { GetExitCodeProcess(process.as_raw_handle(), &raw mut code) },
                 0
             );
             assert_ne!(code, 259, "fake connector child is still active");

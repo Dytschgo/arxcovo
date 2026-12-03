@@ -666,7 +666,7 @@ pub(crate) struct NativeLaunch<'a> {
     targets: ReleaseTargets,
     serial: Option<&'a SerialName>,
     _offline: Option<&'a crate::vm::runtime::OfflineLease>,
-    _authority: crate::vm::runtime::LaunchAuthority,
+    authority: crate::vm::runtime::LaunchAuthority,
     memory: usize,
     io: Option<BootIo>,
     live: Option<Box<(PipeQmp, SerialGuest)>>,
@@ -810,7 +810,7 @@ impl<'a> NativeLaunch<'a> {
                     pair,
                     cwd,
                     &plan,
-                )?
+                )?;
             }
             (PlanKind::Inspect | PlanKind::InspectWritable | PlanKind::Mutate, None) => {}
             _ => return Err(reason.into()),
@@ -893,7 +893,7 @@ impl<'a> NativeLaunch<'a> {
             targets,
             serial: boot_inputs.map(QualifiedBoot::serial),
             _offline: offline,
-            _authority: authority,
+            authority,
             memory,
             io: Some(io),
             live: None,
@@ -1282,7 +1282,7 @@ fn hold_plan_inputs(
     deadline: Instant,
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<PathPin>, NativeRefusal> {
-    use ArtifactRole::*;
+    use ArtifactRole::{Data, Qemu, QemuImg};
     let reason = NativeRefusal::PathCustodyUnverified;
     plan.inputs()
         .iter()
@@ -1310,6 +1310,7 @@ fn pair_ids(
     root: &LocalPath,
     pair: PairSlots,
 ) -> Result<[FileIdentity; 2], NativeRefusal> {
+    use crate::vm::runtime::InstallerPhase;
     let reason = NativeRefusal::PathCustodyUnverified;
     let find = |role, slot: ArtifactSlot| {
         let expected = slot_path(root, slot)?;
@@ -1324,7 +1325,6 @@ fn pair_ids(
         }
         artifact.identity().ok_or(reason)
     };
-    use crate::vm::runtime::InstallerPhase;
     let (disk, vars) = match plan.kind() {
         PlanKind::Boot => (ArtifactRole::GuestDisk, ArtifactRole::Vars),
         PlanKind::InstallerBoot(InstallerPhase::WindowsSetup) => (
@@ -1426,8 +1426,8 @@ pub(crate) struct ReleasedGeneration<'a> {
     binding: WorkspaceBinding,
     targets: ReleaseTargets,
     stop_disposition: Option<StopDisposition>,
-    _workspace: WorkspaceCustody<'a>,
-    _held: HeldWriters,
+    workspace: WorkspaceCustody<'a>,
+    held: HeldWriters,
 }
 
 #[derive(Clone)]
@@ -1477,8 +1477,8 @@ impl<'a> ReleasedGeneration<'a> {
             binding,
             targets,
             stop_disposition: None,
-            _workspace: workspace,
-            _held: held,
+            workspace,
+            held,
         })
     }
 

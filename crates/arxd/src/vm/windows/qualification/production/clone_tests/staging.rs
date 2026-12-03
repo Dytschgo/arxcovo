@@ -42,7 +42,7 @@ async fn clone_publishes_only_the_verified_pair_under_the_held_golden() {
         during.set(Some((
             replay(&fx, &golden, 1, TTL).id,
             claims(&fx, admitted.vm),
-        )))
+        )));
     };
     let mut case = Case::new(&fx, &golden, Mode::Clean);
     case.before_vars = &retry;
@@ -733,7 +733,7 @@ async fn the_staged_pair_is_bounded_by_the_admitted_claim() {
                     )?;
                     Ok(())
                 })
-                .unwrap()
+                .unwrap();
         };
         let mut case = Case::new(&fx, &golden, Mode::Clean);
         case.before_settle = &shrink;

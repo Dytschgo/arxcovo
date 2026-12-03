@@ -153,7 +153,7 @@ async fn observes_work_error_and_preserves_reason() {
 fn output_of(stream: tokio::io::DuplexStream) -> PipeOutput {
     PipeOutput {
         stream,
-        failed: Default::default(),
+        failed: std::sync::Arc::default(),
     }
 }
 
@@ -188,7 +188,7 @@ async fn installer_monitors_silent_accelerator_before_dispatch() {
     use crate::vm::runtime::{InstallerBudget, InstallerPhase, InstallerRecipe};
     use tokio::io::AsyncWriteExt;
     let stage = InstallerBudget::start(InstallerRecipe::Ubuntu)
-        .stage(InstallerPhase::UbuntuInstall, Duration::from_secs(60))
+        .stage(InstallerPhase::UbuntuInstall, Duration::from_mins(1))
         .unwrap();
     let (read, mut output) = tokio::io::duplex(2048);
     let (write, _input) = tokio::io::duplex(2048);
@@ -227,7 +227,7 @@ async fn installer_owner_return_after_shutdown_refuses_clean_settlement() {
     use crate::vm::runtime::{InstallerBudget, InstallerPhase, InstallerRecipe};
     use tokio::io::AsyncWriteExt;
     let stage = InstallerBudget::start(InstallerRecipe::Ubuntu)
-        .stage(InstallerPhase::UbuntuInstall, Duration::from_secs(60))
+        .stage(InstallerPhase::UbuntuInstall, Duration::from_mins(1))
         .unwrap();
     let (read, mut output) = tokio::io::duplex(2048);
     let (write, _input) = tokio::io::duplex(2048);
@@ -357,7 +357,7 @@ async fn helper_release_past_the_cutoff_or_failing_host_withholds_output() {
     .await;
     assert_eq!(expired, Err(ChannelError::Timeout));
     assert_eq!(held, "held proof");
-    let (host, _) = accept_after_release(
+    let (host, ()) = accept_after_release(
         Ok::<_, NativeRefusal>(1),
         async {},
         &Shutdown::default(),
@@ -368,7 +368,7 @@ async fn helper_release_past_the_cutoff_or_failing_host_withholds_output() {
     )
     .await;
     assert_eq!(host, Err(NativeRefusal::OwnerActivityUnverified));
-    let (accepted, _) = accept_after_release(
+    let (accepted, ()) = accept_after_release(
         Ok::<_, NativeRefusal>(1),
         async {},
         &Shutdown::default(),
@@ -442,7 +442,7 @@ async fn cutoff_inside_post_release_recheck_withholds_output_and_keeps_proof() {
 #[tokio::test(start_paused = true)]
 async fn stale_post_release_sample_withholds_output_and_keeps_proof() {
     use crate::vm::runtime::FRESHNESS;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     let samples = Cell::new(0);
     let samples_ref = &samples;
     let (result, held) = accept_after_release(
@@ -502,7 +502,7 @@ async fn installer_exit_ready_only_at_the_grace_cutoff_is_late() {
     use crate::vm::runtime::{InstallerBudget, InstallerPhase, InstallerRecipe};
     use tokio::io::AsyncWriteExt;
     let stage = InstallerBudget::start(InstallerRecipe::Ubuntu)
-        .stage(InstallerPhase::UbuntuInstall, Duration::from_secs(60))
+        .stage(InstallerPhase::UbuntuInstall, Duration::from_mins(1))
         .unwrap();
     let (read, mut output) = tokio::io::duplex(2048);
     let (write, _input) = tokio::io::duplex(2048);

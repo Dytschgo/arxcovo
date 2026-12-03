@@ -140,7 +140,7 @@ impl StaticMachine<'_> {
         patched: bool,
         deadline: Instant,
     ) -> Result<[(ArtifactRole, PathPin); 3], NativeRefusal> {
-        use ArtifactRole::*;
+        use ArtifactRole::{Data, FirmwareCode, PublicEgressQemu};
         let recipe = &self.dossier.recipe;
         let stock_firmware = recipe.firmware[0].verified_content.ok_or(PATH)?;
         if !patched {
@@ -436,7 +436,7 @@ impl StaticMachine<'_> {
         slot: ArtifactSlot,
         deadline: Instant,
     ) -> Result<PathPin, NativeRefusal> {
-        use ArtifactRole::*;
+        use ArtifactRole::{QemuImg, Staging};
         let helper = launch::stock_asset(&self.dossier.stock, "qemu-img.exe", 32 << 20, deadline)?;
         let target = workspace.create_slot(slot, ledger)?.into_pin(true)?;
         let image = launch::artifact(QemuImg, &helper)?;
@@ -484,7 +484,7 @@ impl StaticMachine<'_> {
             .map(|port| port.take_for_handoff().ok_or(ENDPOINT))
             .transpose()?;
         let (read, write) = io;
-        let cutoff = Deadline::from_std(deadline).min(Deadline::now() + Duration::from_secs(60));
+        let cutoff = Deadline::from_std(deadline).min(Deadline::now() + Duration::from_mins(1));
         core.check_running(|| self.check(deadline), false)?;
         core.child.resume_checked_with_handoff(
             self.cancel,
@@ -555,7 +555,10 @@ impl StaticMachine<'_> {
         seed: &PathPin,
         deadline: Instant,
     ) -> Result<(), NativeRefusal> {
-        use ArtifactRole::*;
+        use ArtifactRole::{
+            StaticDisk, StaticVars, TestInstallDisk, UbuntuCidata, UbuntuInitrd, UbuntuInstallIso,
+            UbuntuKernel, Vars,
+        };
         let assets = &self.dossier.recipe;
         let loader = self.loader(false, deadline)?;
         let [image, data, firmware] = Self::loader_artifacts(&loader)?;
@@ -624,16 +627,13 @@ impl StaticMachine<'_> {
                 true
             })
             .await;
-        match result {
-            Ok(BootOutcome::InstallerReleased(..)) => {
-                self.release.checked(StopDisposition::CleanRelease);
-                Ok(())
-            }
-            _ => {
-                let disposition = core.stop(None, &Shutdown::default(), || true).await;
-                self.release.checked(disposition);
-                Err(NativeRefusal::InstallerPhaseMismatch)
-            }
+        if let Ok(BootOutcome::InstallerReleased(..)) = result {
+            self.release.checked(StopDisposition::CleanRelease);
+            Ok(())
+        } else {
+            let disposition = core.stop(None, &Shutdown::default(), || true).await;
+            self.release.checked(disposition);
+            Err(NativeRefusal::InstallerPhaseMismatch)
         }
     }
 
@@ -657,7 +657,7 @@ impl StaticMachine<'_> {
         pins: &[PathPin; 2],
         deadline: Instant,
     ) -> Result<(), NativeRefusal> {
-        use ArtifactRole::*;
+        use ArtifactRole::{GuestDisk, StaticDisk, StaticVars, Vars};
         let loader = self.loader(false, deadline)?;
         let [image, data, firmware] = Self::loader_artifacts(&loader)?;
         let compose = recipe == StaticRecipe::Compose;
@@ -1066,7 +1066,7 @@ impl StaticMachine<'_> {
     ) -> Result<StartedStatic<'a>, NativeRefusal> {
         use crate::vm::public_egress::BoundEgress;
         use crate::vm::runtime::publication::Origin;
-        use ArtifactRole::*;
+        use ArtifactRole::{PublicEgressPolicy, StaticDisk, StaticVars};
         use arx_guest::static_origin::{self, Request, Response};
         let (slots, [disk, vars]) = pair;
         let disk_pin = self.private_pin(workspace, slots.disk, disk.identity, true)?;

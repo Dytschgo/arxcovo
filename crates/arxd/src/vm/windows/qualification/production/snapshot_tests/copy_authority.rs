@@ -56,7 +56,6 @@ fn stale_release_refuses_before_any_write_and_again_at_commit() {
 /// staging is created, and every refusal settles through disposal.
 #[test]
 fn swapped_dir_lease_or_pair_and_static_or_swapped_roles_refuse_without_staging() {
-    assert_admission_closed();
     #[derive(Clone, Copy, Debug)]
     enum Swap {
         Directory,
@@ -66,6 +65,7 @@ fn swapped_dir_lease_or_pair_and_static_or_swapped_roles_refuse_without_staging(
         Roles,
         Source,
     }
+    assert_admission_closed();
     for swap in [
         Swap::Directory,
         Swap::Lease,

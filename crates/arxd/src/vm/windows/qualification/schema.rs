@@ -726,7 +726,7 @@ impl<'de> Visitor<'de> for Check<'_> {
             };
         }
         let (item, min, max) = match self.present() {
-            Shape::Bytes(length) => (&Shape::Uint(u8::MAX as u64), *length, *length),
+            Shape::Bytes(length) => (&Shape::Uint(u64::from(u8::MAX)), *length, *length),
             Shape::List(item, max) => (*item, 0, *max),
             Shape::FixedList(item, length) => (*item, *length, *length),
             _ => return reject(),

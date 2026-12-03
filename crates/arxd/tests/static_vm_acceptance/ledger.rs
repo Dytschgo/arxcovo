@@ -60,19 +60,19 @@ pub(super) fn identity(
             && GetFileInformationByHandleEx(
                 handle,
                 FileAttributeTagInfo,
-                (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                (&raw mut tag).cast(),
                 size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
             ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileStandardInfo,
-                (&mut standard as *mut FILE_STANDARD_INFO).cast(),
+                (&raw mut standard).cast(),
                 size_of::<FILE_STANDARD_INFO>() as u32,
             ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileIdInfo,
-                (&mut info as *mut FILE_ID_INFO).cast(),
+                (&raw mut info).cast(),
                 size_of::<FILE_ID_INFO>() as u32,
             ) != 0
     };

@@ -26,13 +26,13 @@ mod tests {
             daemon: image("arxd.exe", b"reviewed daemon fixture"),
             qualifier: image("arx-vm-qualify.exe", b"reviewed qualifier fixture"),
         };
-        let qualifier = local(&release.qualifier.path).unwrap();
+        let qualifier_path = local(&release.qualifier.path).unwrap();
         let evidence = LocalPath::parse(scratch.path().join("evidence").to_str().unwrap()).unwrap();
-        let (qualified, pins) = hold_release(&release, &qualifier, &evidence, false).unwrap();
+        let (qualified, pins) = hold_release(&release, &qualifier_path, &evidence, false).unwrap();
         let daemon = local(&release.daemon.path).unwrap();
         let (deployed, foreground_pins) = hold_release(&release, &daemon, &evidence, true).unwrap();
         assert_eq!(qualified, deployed);
-        assert!(hold_release(&release, &qualifier, &evidence, true).is_err());
+        assert!(hold_release(&release, &qualifier_path, &evidence, true).is_err());
         assert!(
             std::fs::OpenOptions::new()
                 .write(true)
@@ -52,7 +52,7 @@ mod tests {
         drop(pins);
         drop(foreground_pins);
         release.daemon.size += 1;
-        assert!(hold_release(&release, &qualifier, &evidence, false).is_err());
+        assert!(hold_release(&release, &qualifier_path, &evidence, false).is_err());
     }
 
     #[test]
@@ -267,10 +267,10 @@ mod tests {
                 e.lsa[1].user = r"AzureAD\Owner".to_owned();
             }),
             ("truncated WTS name", |e| {
-                e.accounts = [account("Own", "AzureAD"), account("Own", "AzureAD")]
+                e.accounts = [account("Own", "AzureAD"), account("Own", "AzureAD")];
             }),
             ("account name changed", |e| {
-                e.accounts[1] = account("Owner2", "AzureAD")
+                e.accounts[1] = account("Owner2", "AzureAD");
             }),
             ("token incarnation changed", |e| e.token_stable = false),
             ("switched console", |e| e.active_console = 3),
@@ -283,10 +283,10 @@ mod tests {
                 e.wts[1].input = 99;
             }),
             ("WTS clock backwards", |e| {
-                e.wts[1].current = e.wts[0].current - 1
+                e.wts[1].current = e.wts[0].current - 1;
             }),
             ("stale sample", |e| {
-                e.now = e.wts[1].current + LIVE_TICKS + 1
+                e.now = e.wts[1].current + LIVE_TICKS + 1;
             }),
             ("sample from the future", |e| e.now = e.wts[1].current - 1),
             ("remote LSA logon", |e| e.lsa[0].logon_type = 10),
@@ -295,7 +295,7 @@ mod tests {
             ("LSA SID differs", |e| e.lsa[0].owner = false),
             ("LSA record changed", |e| e.lsa[1].logon_time = 151),
             ("LSA names changed between samples", |e| {
-                e.lsa[1].user = "Other".to_owned()
+                e.lsa[1].user = "Other".to_owned();
             }),
             ("LSA logon far from WTS logon", |e| {
                 e.lsa[0].logon_time = 100 + LOGON_SKEW_TICKS + 1;

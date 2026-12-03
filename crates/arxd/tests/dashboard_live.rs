@@ -48,7 +48,7 @@ fn now_ms() -> i64 {
 }
 
 /// Apply owner-only protection to an existing directory: 0700 on Linux; on
-/// Windows TokenUser owns it with a protected, inheritable TokenUser-only DACL.
+/// Windows `TokenUser` owns it with a protected, inheritable TokenUser-only DACL.
 /// Returns whether every step succeeded; it never panics.
 fn try_protect(path: &Path) -> bool {
     #[cfg(unix)]
@@ -103,7 +103,7 @@ mod win {
         pub(super) static IDENTITY_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    /// The current token's TOKEN_USER buffer, or None when it cannot be read.
+    /// The current token's `TOKEN_USER` buffer, or None when it cannot be read.
     /// Never panics, so callers on the launcher's write path can roll back.
     fn token_user() -> Option<Vec<usize>> {
         if IDENTITY_FAULT.get() {
@@ -113,14 +113,19 @@ mod win {
         // first query and outlives every use of the SID inside it.
         unsafe {
             let mut handle = ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) == 0 {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut handle) == 0 {
                 return None;
             }
             let mut len = 0;
-            GetTokenInformation(handle, TokenUser, ptr::null_mut(), 0, &mut len);
+            GetTokenInformation(handle, TokenUser, ptr::null_mut(), 0, &raw mut len);
             let mut buffer = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
-            let ok =
-                GetTokenInformation(handle, TokenUser, buffer.as_mut_ptr().cast(), len, &mut len);
+            let ok = GetTokenInformation(
+                handle,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                len,
+                &raw mut len,
+            );
             CloseHandle(handle);
             (ok != 0 && len != 0).then_some(buffer)
         }
@@ -141,7 +146,7 @@ mod win {
         // that is read within its bound and freed once.
         unsafe {
             let mut text = ptr::null_mut();
-            if ConvertSidToStringSidW(sid, &mut text) == 0 {
+            if ConvertSidToStringSidW(sid, &raw mut text) == 0 {
                 return None;
             }
             let sid_text = (0..184)
@@ -171,7 +176,7 @@ mod win {
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
                 1,
-                &mut descriptor,
+                &raw mut descriptor,
                 ptr::null_mut(),
             ) == 0
             {
@@ -182,14 +187,14 @@ mod win {
                 lpSecurityDescriptor: descriptor,
                 bInheritHandle: 0,
             };
-            let created = CreateDirectoryW(name.as_ptr(), &attributes);
+            let created = CreateDirectoryW(name.as_ptr(), &raw const attributes);
             let error = std::io::Error::last_os_error();
             LocalFree(descriptor);
             if created == 0 { Err(error) } else { Ok(()) }
         }
     }
 
-    /// The owner is TokenUser, SYSTEM or Builtin Administrators.
+    /// The owner is `TokenUser`, SYSTEM or Builtin Administrators.
     pub(super) fn trusted_owner(path: &Path) -> bool {
         let Some(user) = token_user() else {
             return false;
@@ -203,11 +208,11 @@ mod win {
                 name.as_ptr(),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION,
-                &mut owner,
+                &raw mut owner,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 ptr::null_mut(),
-                &mut descriptor,
+                &raw mut descriptor,
             ) != 0
             {
                 return false;
@@ -221,7 +226,7 @@ mod win {
         }
     }
 
-    /// Owner TokenUser and a protected DACL granting TokenUser full control,
+    /// Owner `TokenUser` and a protected DACL granting `TokenUser` full control,
     /// followed by `extra` SDDL ACEs (tests use it to widen access). Returns
     /// whether both the DACL and the owner were applied; never panics.
     pub(super) fn protect(path: &Path, extra: &str) -> bool {
@@ -244,7 +249,7 @@ mod win {
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
                 1,
-                &mut descriptor,
+                &raw mut descriptor,
                 ptr::null_mut(),
             ) == 0
             {
@@ -252,17 +257,21 @@ mod win {
             }
             let (mut present, mut defaulted, mut acl) = (0, 0, ptr::null_mut());
             // DACL first: changing the owner needs the WRITE_OWNER it grants.
-            let dacl =
-                GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted) != 0
-                    && SetNamedSecurityInfoW(
-                        name.as_ptr(),
-                        SE_FILE_OBJECT,
-                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                        ptr::null_mut(),
-                        ptr::null_mut(),
-                        acl,
-                        ptr::null_mut(),
-                    ) == 0;
+            let dacl = GetSecurityDescriptorDacl(
+                descriptor,
+                &raw mut present,
+                &raw mut acl,
+                &raw mut defaulted,
+            ) != 0
+                && SetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    acl,
+                    ptr::null_mut(),
+                ) == 0;
             LocalFree(descriptor);
             dacl && SetNamedSecurityInfoW(
                 name.as_ptr(),
@@ -276,8 +285,8 @@ mod win {
         }
     }
 
-    /// Mirrors arxd's private-state rule: owner is TokenUser and every allow
-    /// ACE names TokenUser, SYSTEM or Builtin Administrators.
+    /// Mirrors arxd's private-state rule: owner is `TokenUser` and every allow
+    /// ACE names `TokenUser`, SYSTEM or Builtin Administrators.
     pub(super) fn is_private(path: &Path) -> bool {
         let Some(user) = token_user() else {
             return false;
@@ -293,11 +302,11 @@ mod win {
                 name.as_ptr(),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
+                &raw mut owner,
                 ptr::null_mut(),
-                &mut acl,
+                &raw mut acl,
                 ptr::null_mut(),
-                &mut descriptor,
+                &raw mut descriptor,
             ) != 0
             {
                 return false;
@@ -306,7 +315,7 @@ mod win {
             if private {
                 for i in 0..(*acl).AceCount {
                     let mut ace = ptr::null_mut();
-                    if GetAce(acl, u32::from(i), &mut ace) == 0 {
+                    if GetAce(acl, u32::from(i), &raw mut ace) == 0 {
                         private = false;
                         break;
                     }
@@ -1375,7 +1384,7 @@ fn leftover_check_refuses_unrelated_or_unconfirmed_paths() {
     let strings = |paths: &[&str]| {
         paths
             .iter()
-            .map(|path| path.to_string())
+            .map(std::string::ToString::to_string)
             .collect::<Vec<_>>()
     };
     let before = vec![entry("."), entry("live-root")];

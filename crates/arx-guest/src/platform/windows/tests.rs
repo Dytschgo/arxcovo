@@ -59,7 +59,7 @@ impl Drop for TestRoot {
 
 /// The production identity derived from the runner's own token: the same
 /// `restrict_token`, request directories, pipe DACL and child verification,
-/// minus the LocalService and SCM checks only an owner host can provide.
+/// minus the `LocalService` and SCM checks only an owner host can provide.
 fn test_profile(work: &Path) -> Profile {
     let source = open_token(unsafe { GetCurrentProcess() }, TOKEN_SOURCE_ACCESS).unwrap();
     let token = restrict_token(&source, &[]).unwrap();

@@ -716,7 +716,7 @@ fn lease_refuses_clock_steps_early_teardown_and_changed_deadline() {
         utc_ms: 100_000,
         monotonic: Instant::now(),
     };
-    let ttl = Duration::from_secs(60);
+    let ttl = Duration::from_mins(1);
     let lease = LeaseClock::new(origin, 160_000, ttl, Duration::from_secs(15)).unwrap();
     assert!(LeaseClock::new(origin, 176_000, ttl, Duration::from_secs(15)).is_err());
     let now = |elapsed, utc_ms| ClockSample {
@@ -764,7 +764,7 @@ fn lease_timing_fixture() -> LeaseClock {
             monotonic: Instant::now(),
         },
         160_000,
-        Duration::from_secs(60),
+        Duration::from_mins(1),
         Duration::from_secs(15),
     )
     .unwrap()

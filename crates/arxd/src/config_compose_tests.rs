@@ -185,7 +185,7 @@ fn held_roots_and_ancestors_deny_competing_directory_writes() {
     let assert_sharing_denied = |open: std::io::Result<fs::File>| {
         assert_eq!(
             open.unwrap_err().raw_os_error(),
-            Some(ERROR_SHARING_VIOLATION as i32)
+            Some(ERROR_SHARING_VIOLATION.cast_signed())
         );
     };
     let parent = roots.state.parent().unwrap();
@@ -420,13 +420,13 @@ fn acquire_fixture(roots: &Roots, profile: &Value) -> Result<StaticComposeCustod
         .map_err(Into::into)
 }
 
-fn expect_static_refusal(roots: &Roots, profile: &Value, reason: StaticComposeAcquireRefusal) {
+fn expect_static_refusal(roots: &Roots, profile: &Value, reason: &StaticComposeAcquireRefusal) {
     let error = acquire_fixture(roots, profile)
         .err()
         .expect("custody must refuse");
     assert_eq!(
         error.downcast_ref::<StaticComposeAcquireRefusal>(),
-        Some(&reason)
+        Some(reason)
     );
     assert_eq!(error.to_string(), "static Compose custody refused");
     assert_eq!(error.chain().count(), 1);
@@ -514,7 +514,7 @@ fn static_compose_custody_refusals_name_failed_root_checks() {
         "root": registry,
         "expected_root": measured(&registry),
     });
-    let expect = |profile: &Value, reason| expect_static_refusal(&roots, profile, reason);
+    let expect = |profile: &Value, reason| expect_static_refusal(&roots, profile, &reason);
     for (pointer, value) in [
         (
             "/test_vms/expected_store/directory_file_id",
@@ -591,7 +591,7 @@ fn static_compose_custody_refusals_name_failed_path_checks() {
 
     let roots = Roots::new();
     let raw = static_profile(&roots);
-    let expect = |profile: &Value, reason| expect_static_refusal(&roots, profile, reason);
+    let expect = |profile: &Value, reason| expect_static_refusal(&roots, profile, &reason);
     let parent = roots.state.parent().unwrap();
     let dossier = parent.join("dossier");
     let junction = parent.join("dossier-link");
@@ -639,7 +639,7 @@ fn static_compose_custody_refusals_name_failed_enrollment_and_seal_checks() {
     let parent = roots.state.parent().unwrap();
     let enrollment_directory = parent.join("enrollment-directory");
     fs::create_dir(&enrollment_directory).unwrap();
-    let expect = |profile: &Value, reason| expect_static_refusal(&roots, profile, reason);
+    let expect = |profile: &Value, reason| expect_static_refusal(&roots, profile, &reason);
     for (field, value, reason) in [
         (
             "seal_sha256",
@@ -759,20 +759,20 @@ fn protect(flags: u32) -> Vec<u8> {
     };
     let mut bytes = CANARY.to_vec();
     let input = CRYPT_INTEGER_BLOB {
-        cbData: bytes.len() as u32,
+        cbData: u32::try_from(bytes.len()).expect("value fits the integer cast"),
         pbData: bytes.as_mut_ptr(),
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
     unsafe {
         assert_ne!(
             CryptProtectData(
-                &input,
+                &raw const input,
                 null(),
                 null(),
                 null(),
                 null(),
                 flags | CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output
+                &raw mut output
             ),
             0
         );

@@ -873,3 +873,125 @@ mod native_glue {
         }
     }
 }
+
+fn bounded(raw: &[&str]) -> Vec<std::ffi::OsString> {
+    crate::collect_bounded_args(raw.iter().copied().map(std::ffi::OsString::from))
+}
+
+#[test]
+fn bounded_arg_collection_preserves_five_arguments() {
+    struct Probe {
+        seen: usize,
+    }
+    impl Iterator for Probe {
+        type Item = std::ffi::OsString;
+        fn next(&mut self) -> Option<Self::Item> {
+            assert!(
+                self.seen < 5,
+                "argument collection read past the fifth argument"
+            );
+            self.seen += 1;
+            Some(std::ffi::OsString::from(self.seen.to_string()))
+        }
+    }
+
+    let args = crate::collect_bounded_args(Probe { seen: 0 });
+    assert_eq!(args.len(), 5);
+    assert_eq!(args[4].as_os_str(), std::ffi::OsStr::new("5"));
+}
+
+#[test]
+fn valid_two_three_and_four_argument_commands_parse() {
+    let init = bounded(&["--init-g3-store", "root"]);
+    assert!(matches!(
+        crate::qualify_invocation(&init),
+        Some(crate::Invocation::InitG3Store(root)) if root.to_str() == Some("root")
+    ));
+
+    let baseline = bounded(&["enrollment", "evidence"]);
+    assert!(matches!(
+        crate::qualify_invocation(&baseline),
+        Some(crate::Invocation::Qualify(
+            "enrollment",
+            "evidence",
+            crate::Mode::Baseline
+        ))
+    ));
+
+    let paused = bounded(&["--paused-trial", "enrollment", "evidence"]);
+    assert!(matches!(
+        crate::qualify_invocation(&paused),
+        Some(crate::Invocation::Qualify(
+            "enrollment",
+            "evidence",
+            crate::Mode::Paused
+        ))
+    ));
+
+    let full_test = bounded(&["--full-test", "enrollment", "evidence"]);
+    assert!(matches!(
+        crate::qualify_invocation(&full_test),
+        Some(crate::Invocation::Qualify(
+            "enrollment",
+            "evidence",
+            crate::Mode::Test(None)
+        ))
+    ));
+
+    let full_docker = bounded(&["--full-docker", "enrollment", "evidence"]);
+    assert!(matches!(
+        crate::qualify_invocation(&full_docker),
+        Some(crate::Invocation::Qualify(
+            "enrollment",
+            "evidence",
+            crate::Mode::Docker(None)
+        ))
+    ));
+
+    let topology = bounded(&["--measure-topology", "policy", "profile", "output"]);
+    assert!(matches!(
+        crate::qualify_invocation(&topology),
+        Some(crate::Invocation::MeasureTopology(
+            "policy", "profile", "output"
+        ))
+    ));
+}
+
+#[test]
+fn trailing_arguments_past_each_command_arity_are_refused() {
+    for raw in [
+        &["--init-g3-store", "root", "extra"][..],
+        &["--measure-topology", "policy", "profile", "output", "extra"][..],
+        &["--paused-trial", "enrollment", "evidence", "extra"][..],
+        &[
+            "--paused-trial",
+            "enrollment",
+            "evidence",
+            "extra1",
+            "extra2",
+        ][..],
+        &["--full-test", "enrollment", "evidence", "extra"][..],
+        &["--full-docker", "enrollment", "evidence", "extra", "extra2"][..],
+        &["enrollment", "evidence", "extra"][..],
+    ] {
+        let args = bounded(raw);
+        assert!(
+            crate::qualify_invocation(&args).is_none(),
+            "{raw:?} was accepted"
+        );
+    }
+
+    // Six arguments whose first four are a real topology command. Truncating
+    // to four would accept it; retaining the fifth refuses it.
+    let overflow = bounded(&[
+        "--measure-topology",
+        "policy",
+        "profile",
+        "output",
+        "extra",
+        "more",
+    ]);
+    assert_eq!(overflow.len(), 5);
+    assert_eq!(overflow[4].as_os_str(), std::ffi::OsStr::new("extra"));
+    assert!(crate::qualify_invocation(&overflow).is_none());
+}
