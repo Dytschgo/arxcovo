@@ -1,4 +1,4 @@
-/// Every file under the state root, including SQLite journal files.
+/// Every file under the state root, including `SQLite` journal files.
 fn state_bytes(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
     let mut files = vec![];
     let mut directories = vec![root.to_path_buf()];

@@ -779,7 +779,7 @@ async fn snapshot_copy_delete_failure_graph_reopen_orphan_expiry_and_sql_retry()
     .await;
     h2.hold_build.notify_one();
     let tpl2 = terminal(&a2, &b2).await["template_id"].clone();
-    let vm_q1 = terminal(
+    let quarantine_a = terminal(
         &a2,
         &call(
             &a2,
@@ -790,8 +790,8 @@ async fn snapshot_copy_delete_failure_graph_reopen_orphan_expiry_and_sql_retry()
     )
     .await["vm_id"]
         .clone();
-    let vm_q1_id = parse_id(vm_q1.as_str().unwrap()).unwrap();
-    let vm_q2 = terminal(
+    let quarantine_a_id = parse_id(quarantine_a.as_str().unwrap()).unwrap();
+    let second_copy = terminal(
         &a2,
         &call(
             &a2,
@@ -802,7 +802,7 @@ async fn snapshot_copy_delete_failure_graph_reopen_orphan_expiry_and_sql_retry()
     )
     .await["vm_id"]
         .clone();
-    let vm_q2_id = parse_id(vm_q2.as_str().unwrap()).unwrap();
+    let second_copy_id = parse_id(second_copy.as_str().unwrap()).unwrap();
     let vm_rep = terminal(
         &a2,
         &call(
@@ -823,7 +823,7 @@ async fn snapshot_copy_delete_failure_graph_reopen_orphan_expiry_and_sql_retry()
             &call(
                 &a2,
                 "vm_snapshot_create",
-                json!({"vm_id":vm_q1,"request_id":key(2354)}),
+                json!({"vm_id":quarantine_a,"request_id":key(2354)}),
             )
             .await,
         )
@@ -837,7 +837,7 @@ async fn snapshot_copy_delete_failure_graph_reopen_orphan_expiry_and_sql_retry()
             &call(
                 &a2,
                 "vm_snapshot_create",
-                json!({"vm_id":vm_q2,"request_id":key(2355)}),
+                json!({"vm_id":second_copy,"request_id":key(2355)}),
             )
             .await,
         )
@@ -885,7 +885,7 @@ async fn snapshot_copy_delete_failure_graph_reopen_orphan_expiry_and_sql_retry()
         .controller
         .store_for_test()
         .transact(|db| {
-            for vm_id in [vm_q1_id, vm_q2_id] {
+            for vm_id in [quarantine_a_id, second_copy_id] {
                 assert_eq!(
                     crate::store::vm::count(
                         db,

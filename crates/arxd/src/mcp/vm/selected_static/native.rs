@@ -185,9 +185,8 @@ impl SelectedStatic {
                             retained: RETAINED,
                             transient: TRANSIENT,
                         };
-                        let runtime = match worker_runtime() {
-                            Ok(runtime) => runtime,
-                            Err(_) => return controller.fail_build(&worker, slots, true),
+                        let Ok(runtime) = worker_runtime() else {
+                            return controller.fail_build(&worker, slots, true);
                         };
                         runtime.block_on(machine.build(
                             controller,
@@ -334,14 +333,11 @@ impl SelectedStatic {
                         let _ = supervisor.controller.static_run_lost(id);
                     },
                     move |supervisor| {
-                        let runtime = match worker_runtime() {
-                            Ok(runtime) => runtime,
-                            Err(_) => {
-                                return supervisor
-                                    .controller
-                                    .finish(&worker, Completion::Failed)
-                                    .map(|_| ());
-                            }
+                        let Ok(runtime) = worker_runtime() else {
+                            return supervisor
+                                .controller
+                                .finish(&worker, Completion::Failed)
+                                .map(|_| ());
                         };
                         runtime.block_on(run_static(
                             supervisor,
@@ -431,15 +427,12 @@ async fn run_static(
 ) -> anyhow::Result<()> {
     let machine = installed(supervisor, egress)?;
     let controller = &supervisor.controller;
-    let (workspace, pair, generation) = match machine.hold_static(principal, vm, recipe) {
-        Ok(held) => held,
-        Err(_) => {
-            return controller
-                .finish(worker, Completion::CleanupUnconfirmed)
-                .map(|_| ());
-        }
+    let Ok((workspace, pair, generation)) = machine.hold_static(principal, vm, recipe) else {
+        return controller
+            .finish(worker, Completion::CleanupUnconfirmed)
+            .map(|_| ());
     };
-    let started = match machine
+    let Ok(started) = machine
         .start(
             &workspace,
             pair,
@@ -449,13 +442,10 @@ async fn run_static(
             worker.deadline(),
         )
         .await
-    {
-        Ok(boot) => boot,
-        Err(_) => {
-            return controller
-                .finish(worker, Completion::CleanupUnconfirmed)
-                .map(|_| ());
-        }
+    else {
+        return controller
+            .finish(worker, Completion::CleanupUnconfirmed)
+            .map(|_| ());
     };
     let boot = started.boot;
     let origin = started.origin;
@@ -508,20 +498,17 @@ async fn run_static(
             Ok(None)
         }
     }.await;
-    let channel = match activated {
-        Ok(channel) => channel,
-        Err(_) => {
-            origin.retired.retire();
-            return boot
-                .stop(async |disposition| {
-                    let settled = controller
-                        .finish(worker, Completion::CleanupUnconfirmed)
-                        .map(|_| ());
-                    machine.release.checked(disposition);
-                    settled
-                })
-                .await;
-        }
+    let Ok(channel) = activated else {
+        origin.retired.retire();
+        return boot
+            .stop(async |disposition| {
+                let settled = controller
+                    .finish(worker, Completion::CleanupUnconfirmed)
+                    .map(|_| ());
+                machine.release.checked(disposition);
+                settled
+            })
+            .await;
     };
     if run.origin.set(origin.clone()).is_err() {
         origin.retired.retire();

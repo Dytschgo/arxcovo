@@ -38,7 +38,7 @@ fn fixture() -> anyhow::Result<(tempfile::TempDir, Controller, Id, Origin)> {
             size: 1,
             sha256: [7; 32],
         },
-        retired: Default::default(),
+        retired: crate::vm::runtime::publication::Retirement::default(),
     };
     Ok((dir, controller, target.vm, origin))
 }
@@ -91,7 +91,7 @@ fn web_start_does_not_enroll_compose_and_refuses_retired_origin_or_route() -> an
     let (start, receipt) = admit(&controller, vm, 1, Operation::Start)?;
     let db = controller.native_store();
     let retired = Origin {
-        retired: Default::default(),
+        retired: crate::vm::runtime::publication::Retirement::default(),
         ..origin.clone()
     };
     retired.retired.retire();

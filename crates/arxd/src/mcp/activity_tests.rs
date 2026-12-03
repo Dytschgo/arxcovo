@@ -276,7 +276,7 @@ async fn activity_id_command_correlation_visibility_and_pagination() {
         json!({"activity_id":true}),
         json!({"activity_id":[]}),
         json!({"activity_id":{}}),
-        json!({"activity_id":9223372036854775808_u64}),
+        json!({"activity_id":9_223_372_036_854_775_808_u64}),
         json!({"activity_id":1,"before_id":2}),
         json!({"activity_id":1,"before_id":null}),
         json!({"activity_id":1,"limit":0}),
@@ -333,7 +333,11 @@ async fn activity_id_command_correlation_visibility_and_pagination() {
             .is_err()
     );
     activity
-        .finish_typed(own_read, Outcome::Succeeded, &Default::default())
+        .finish_typed(
+            own_read,
+            Outcome::Succeeded,
+            &crate::store::Metadata::default(),
+        )
         .unwrap();
     assert!(
         activity

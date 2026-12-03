@@ -122,8 +122,8 @@ async fn released(hold: Option<Arc<Notify>>, cancel: &Shutdown) -> bool {
     if let Some(hold) = hold {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return false,
-            _ = hold.notified() => {}
+            () = cancel.cancelled() => return false,
+            () = hold.notified() => {}
         }
     }
     !cancel.is_cancelled()
@@ -310,6 +310,9 @@ impl FixtureOrigin {
         guest_config: Arc<rustls::ServerConfig>,
         cancel: &Shutdown,
     ) -> std::result::Result<(), FixtureBootFault> {
+        const REQUEST: &[u8] =
+            b"GET /arx-health HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n";
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n";
         let listener = tokio::net::TcpListener::from_std(
             lease
                 .fixture_listener()
@@ -321,9 +324,6 @@ impl FixtureOrigin {
             .map_err(|_| FixtureBootFault::at(FixtureBootStage::PortReservation))?;
         let tls = tokio_rustls::TlsAcceptor::from(guest_config);
         let connector = tokio_rustls::TlsConnector::from(self.client.clone());
-        const REQUEST: &[u8] =
-            b"GET /arx-health HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n";
-        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n";
         let delay = Duration::from_millis(
             self.probe_delay_ms
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -352,7 +352,7 @@ impl FixtureOrigin {
         let exchange = async { tokio::try_join!(host, guest).map(|_| ()) };
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(FixtureBootFault::unstaged()),
+            () = cancel.cancelled() => Err(FixtureBootFault::unstaged()),
             result = tokio::time::timeout(FIXTURE_TLS_DEADLINE, exchange) => match result {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(_)) => Err(FixtureBootFault::at(FixtureBootStage::TlsIo)),
@@ -428,7 +428,7 @@ impl Boot {
                 size: 1,
                 sha256: [1; 32],
             },
-            retired: Default::default(),
+            retired: crate::vm::runtime::publication::Retirement::default(),
         });
         boot.origin = Some(origin);
         Ok(boot)
@@ -486,8 +486,8 @@ impl Boot {
             Ok::<_, crate::vm::qmp::ChannelError>((qmp, channel))
         }
         .await;
-        match started {
-            Ok((qmp, channel)) => Ok(Self {
+        if let Ok((qmp, channel)) = started {
+            Ok(Self {
                 channel,
                 qmp,
                 peer,
@@ -495,12 +495,11 @@ impl Boot {
                 origin: None,
                 publish_origin: None,
                 writer_epoch: [0; 16],
-            }),
-            Err(_) => {
-                peer.await??;
-                guest.await??;
-                anyhow::bail!("fixture boot unconfirmed")
-            }
+            })
+        } else {
+            peer.await??;
+            guest.await??;
+            anyhow::bail!("fixture boot unconfirmed")
         }
     }
 
