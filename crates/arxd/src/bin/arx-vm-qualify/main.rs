@@ -28,57 +28,110 @@ mod tests;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn main() -> std::process::ExitCode {
-    use std::process::ExitCode;
-
-    let args: Vec<_> = std::env::args_os().skip(1).take(4).collect();
-    if let [mode, root] = args.as_slice()
-        && mode == "--init-g3-store"
-    {
-        if root
-            .to_str()
-            .is_some_and(|root| arxd::vm::qualification::initialize_g3_store(root).is_ok())
-        {
-            return ExitCode::SUCCESS;
+    let args = collect_bounded_args(std::env::args_os().skip(1));
+    match qualify_invocation(&args) {
+        Some(Invocation::InitG3Store(root)) => run_g3_store_init(root),
+        Some(Invocation::MeasureTopology(policy, profile, output)) => {
+            run_topology(policy, profile, output)
         }
-        eprintln!("ERR_G3_STORE_INIT");
-        return ExitCode::FAILURE;
+        Some(Invocation::Qualify(enrollment, evidence, mode)) => {
+            run_qualification(enrollment, evidence, mode)
+        }
+        None => refuse_arguments(),
     }
-    if let Some((policy, profile, output)) = parse_topology_args(&args) {
-        return match arxd::vm::qualification::measure_topology(policy, profile, output) {
-            Ok(pin) => {
-                println!("sha256={}\nsize={}", hex::encode(pin.sha256), pin.size);
-                ExitCode::SUCCESS
-            }
-            Err(reason) => {
-                eprintln!("{reason:?}");
-                ExitCode::FAILURE
-            }
-        };
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn run_g3_store_init(root: &std::ffi::OsStr) -> std::process::ExitCode {
+    if root
+        .to_str()
+        .is_some_and(|root| arxd::vm::qualification::initialize_g3_store(root).is_ok())
+    {
+        return std::process::ExitCode::SUCCESS;
     }
-    let Some((enrollment, evidence, mode)) = parse_args(&args) else {
-        eprintln!(concat!(
-            "usage: arx-vm-qualify [--paused-trial | --full-test[=ENROLLMENT_SHA256] | --full-docker[=ENROLLMENT_SHA256]] ENROLLMENT_JSON EMPTY_EVIDENCE_DIRECTORY\n",
-            "       arx-vm-qualify --measure-topology POLICY_FILE FIXTURE_NETWORK_PROFILE_JSON NEW_D_DRIVE_FILE"
-        ));
-        eprintln!("{}", failure_line(&frame::RunError::Input));
-        return ExitCode::FAILURE;
-    };
-    let result = native::run(enrollment, evidence, mode);
+    eprintln!("ERR_G3_STORE_INIT");
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn run_topology(policy: &str, profile: &str, output: &str) -> std::process::ExitCode {
+    match arxd::vm::qualification::measure_topology(policy, profile, output) {
+        Ok(pin) => {
+            println!("sha256={}\nsize={}", hex::encode(pin.sha256), pin.size);
+            std::process::ExitCode::SUCCESS
+        }
+        Err(reason) => {
+            eprintln!("{reason:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn run_qualification(enrollment: &str, evidence: &str, mode: Mode) -> std::process::ExitCode {
     // Only typed, path-free outcomes reach the console.
-    match result {
+    match native::run(enrollment, evidence, mode) {
         Ok(native::Outcome::Complete) => {
             println!("Complete");
-            ExitCode::SUCCESS
+            std::process::ExitCode::SUCCESS
         }
         Ok(native::Outcome::Incomplete) => {
             eprintln!("Incomplete");
-            ExitCode::from(2)
+            std::process::ExitCode::from(2)
         }
         Err(reason) => {
             eprintln!("{}", failure_line(&reason));
-            ExitCode::FAILURE
+            std::process::ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn refuse_arguments() -> std::process::ExitCode {
+    eprintln!(concat!(
+        "usage: arx-vm-qualify [--paused-trial | --full-test[=ENROLLMENT_SHA256] | --full-docker[=ENROLLMENT_SHA256]] ENROLLMENT_JSON EMPTY_EVIDENCE_DIRECTORY\n",
+        "       arx-vm-qualify --measure-topology POLICY_FILE FIXTURE_NETWORK_PROFILE_JSON NEW_D_DRIVE_FILE"
+    ));
+    eprintln!("ERR_INPUT");
+    std::process::ExitCode::FAILURE
+}
+
+/// Commands accept at most four arguments. The fifth is retained so a longer
+/// argument list is refused instead of truncated into a valid command.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+const ARG_LIMIT: usize = 5;
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn collect_bounded_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    args.into_iter().take(ARG_LIMIT).collect()
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+enum Invocation<'a> {
+    InitG3Store(&'a std::ffi::OsStr),
+    MeasureTopology(&'a str, &'a str, &'a str),
+    Qualify(&'a str, &'a str, Mode),
+}
+
+/// `None` is an `ERR_INPUT` refusal: the slice is not an exact command, or it
+/// reached [`ARG_LIMIT`] and therefore contained a trailing argument.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn qualify_invocation(args: &[std::ffi::OsString]) -> Option<Invocation<'_>> {
+    if args.len() >= ARG_LIMIT {
+        return None;
+    }
+    if let [flag, root] = args
+        && flag == "--init-g3-store"
+    {
+        return Some(Invocation::InitG3Store(root));
+    }
+    if let Some((policy, profile, output)) = parse_topology_args(args) {
+        return Some(Invocation::MeasureTopology(policy, profile, output));
+    }
+    let (enrollment, evidence, mode) = parse_args(args)?;
+    Some(Invocation::Qualify(enrollment, evidence, mode))
 }
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]

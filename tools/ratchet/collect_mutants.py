@@ -198,6 +198,16 @@ SCOPES = {
                   "and backup tool names and their typed refusals",
         "shards": 1,
     },
+    "snapshot-admission-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/vm/controller/snapshots.rs"],
+        "tests": [],
+        "lib_tests": "vm::controller::",
+        "covers": "Snapshot admission and delete fence: owned Compose backup refusal, "
+                  "static publication quiesce, custody-uncertain shutdown, active/offline "
+                  "checks, disk reservation, TEST-only native authority, and worker invariants",
+        "shards": 4,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
