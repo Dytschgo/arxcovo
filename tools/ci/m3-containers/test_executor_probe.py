@@ -126,6 +126,53 @@ class ExecutorProbeTests(unittest.TestCase):
             command.return_value = "\n".join([allowed[-1], *unexpected])
             self.assertEqual(probe.journal("arx-a10-fixture", 0), [allowed[-1]])
 
+    def test_live_pid_waits_for_socket_group_and_mode_publication(self):
+        for initial_states in (
+            [(0, 0o700), (probe.DAEMON, 0o700)],
+            [(probe.DAEMON, 0o700)],
+        ):
+            with self.subTest(initial_states=initial_states):
+                states = [*initial_states, (probe.DAEMON, 0o660)]
+                sockets = [SimpleNamespace(st_mode=stat.S_IFSOCK | mode, st_uid=0, st_gid=gid)
+                           for gid, mode in states]
+                data = {"Description": "fixture", "ActiveState": "active", "MainPID": "42"}
+                with patch.object(probe, "properties", return_value=data), \
+                        patch.object(Path, "lstat", side_effect=sockets) as lstat, \
+                        patch.object(probe.time, "monotonic", return_value=0), \
+                        patch.object(probe.time, "sleep") as sleep:
+                    self.assertEqual(probe.live_pid(Path("fixture"), 8), 42)
+                self.assertEqual(lstat.call_count, len(states))
+                self.assertEqual(sleep.call_count, len(initial_states))
+
+    def test_live_pid_refuses_unexpected_socket_metadata(self):
+        data = {"Description": "fixture", "ActiveState": "active", "MainPID": "42"}
+        for mode, uid, gid in (
+            (stat.S_IFREG | 0o700, 0, 0),
+            (stat.S_IFSOCK | 0o700, probe.DAEMON, 0),
+            (stat.S_IFSOCK | 0o700, 0, probe.BUILD),
+            (stat.S_IFSOCK | 0o660, 0, 0),
+            (stat.S_IFSOCK | 0o666, 0, probe.DAEMON),
+        ):
+            metadata = SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=gid)
+            with self.subTest(mode=mode, uid=uid, gid=gid), \
+                    patch.object(probe, "properties", return_value=data), \
+                    patch.object(Path, "lstat", return_value=metadata), \
+                    patch.object(probe.time, "monotonic", side_effect=[0, 8]), \
+                    patch.object(probe.time, "sleep") as sleep:
+                with self.assertRaisesRegex(probe.Refusal, "^endpoint$"):
+                    probe.live_pid(Path("fixture"), 8)
+                sleep.assert_not_called()
+
+    def test_live_pid_times_out_if_root_only_socket_never_becomes_ready(self):
+        data = {"Description": "fixture", "ActiveState": "active", "MainPID": "42"}
+        metadata = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o700, st_uid=0, st_gid=0)
+        with patch.object(probe, "properties", return_value=data), \
+                patch.object(Path, "lstat", return_value=metadata), \
+                patch.object(probe.time, "monotonic", side_effect=[0, 8]), \
+                patch.object(probe.time, "sleep"):
+            with self.assertRaisesRegex(probe.Refusal, "^broker-ready-timeout$"):
+                probe.live_pid(Path("fixture"), 8)
+
     def test_fixture_metadata_emits_only_fixed_roles_and_numeric_facts(self):
         root = Path("/fixture")
         settings = root / "broker/settings.json"
@@ -289,17 +336,20 @@ class ExecutorProbeTests(unittest.TestCase):
             probe.denied(lambda: None)
 
     def exercise(self, failing=None, cleanup_error=False, *, mode="build", missing_drain=False,
-                 preexisting=False, journal_history=None):
+                 preexisting=False, journal_history=None, missing_build_drain=False):
         log = []
         out = io.StringIO()
         accounts = set()
         active_identifier = None
+        starts = 0
 
         def record(label, value=None):
             def observed(*_args, **_kwargs):
                 log.append(label)
                 if failing == label:
                     raise probe.Refusal(label)
+                if failing == "build-endpoint" and label == "ready" and starts == 2:
+                    raise probe.Refusal("endpoint")
                 return value
             return observed
 
@@ -312,20 +362,22 @@ class ExecutorProbeTests(unittest.TestCase):
                 raise probe.Refusal("cleanup-fixture")
 
         def command(args, *_rest, **_kwargs):
-            nonlocal active_identifier
+            nonlocal active_identifier, starts
             if args[0] == "/usr/bin/systemd-run":
+                starts += 1
                 active_identifier = next(arg.split("=", 2)[2] for arg in args
                                          if arg.startswith("--property=SyslogIdentifier="))
                 journal_history.setdefault(active_identifier, []).append("ARX_EXEC_SETUP ready")
             if args[:2] == ["/usr/bin/systemctl", "stop"]:
-                if not missing_drain:
+                if not missing_drain and not (missing_build_drain and starts == 2):
                     journal_history[active_identifier].append("ARX_EXEC_DRAIN confirmed")
                 active_identifier = None
             if args[0] == "/usr/bin/journalctl":
                 self.assertIn("_SYSTEMD_UNIT=arxd.service", args)
                 identifier = next(arg.split("=", 1)[1] for arg in args
                                   if arg.startswith("SYSLOG_IDENTIFIER="))
-                return "\n".join(journal_history.get(identifier, []))
+                # Reproduce the order of the captured --grep output.
+                return "\n".join(reversed(journal_history.get(identifier, [])))
             if args[0] == "/usr/sbin/useradd":
                 accounts.add(args[-1])
             if args[0] == "/usr/sbin/userdel":
@@ -349,7 +401,7 @@ class ExecutorProbeTests(unittest.TestCase):
             "wait_ready": record("ready", 20),
             "peer_controls": record("peer"),
             "stop": probe.stop if missing_drain else stop,
-            "journal": lambda *_: [] if missing_drain else ["ARX_EXEC_DRAIN confirmed"] * log.count("stop"),
+            "journal": lambda *_: [] if missing_drain else ["ARX_EXEC_DRAIN confirmed"],
             "prove_build": record("build"),
             "UNIT": Path("/nonexistent-a10-unit"),
         }
@@ -460,6 +512,37 @@ class ExecutorProbeTests(unittest.TestCase):
         self.assertEqual(records[-1]["first"], "broker-drain")
         self.assertEqual(records[-1]["dispatch_attempts"], 0)
         self.assertEqual(records[-1]["cleanup"], "confirmed")
+
+    def test_cleanup_attributes_drain_even_when_build_readiness_refuses(self):
+        code, _, records = self.exercise("build-endpoint", journal_history={})
+        self.assertEqual(code, 1)
+        self.assertIn({"event": "first", "phase": "build-setup", "category": "endpoint"}, records)
+        self.assertIn({"event": "broker-records", "records": [
+            "ARX_EXEC_DRAIN confirmed", "ARX_EXEC_SETUP ready",
+        ]}, records)
+        self.assertNotIn("drain-unconfirmed", [record["event"] for record in records])
+        self.assertEqual(records[-1]["dispatch_attempts"], 0)
+        self.assertEqual(records[-1]["cleanup"], "confirmed")
+
+    def test_preflight_drain_cannot_confirm_missing_build_drain(self):
+        for failure, expected_first, dispatches in (
+            (None, "broker-drain", 1), ("build-endpoint", "endpoint", 0),
+        ):
+            with self.subTest(failure=failure):
+                code, _, records = self.exercise(failure, journal_history={}, missing_build_drain=True)
+                self.assertEqual(code, 1)
+                self.assertIn({"event": "broker-records", "records": ["ARX_EXEC_SETUP ready"]}, records)
+                self.assertEqual(records[-1]["first"], expected_first)
+                self.assertEqual(records[-1]["dispatch_attempts"], dispatches)
+                if failure:
+                    self.assertIn({"event": "drain-unconfirmed", "category": "broker-drain"}, records)
+
+    def test_drain_refuses_duplicate_confirmations_for_one_invocation(self):
+        messages = ["ARX_EXEC_DRAIN confirmed", "ARX_EXEC_SETUP ready"] * 2
+        with patch.object(probe, "journal", return_value=messages), patch.object(probe, "emit") as emit:
+            with self.assertRaisesRegex(probe.Refusal, "^broker-drain$"):
+                probe.verify_drain("fixture", 0)
+        emit.assert_called_once_with("broker-records", records=messages)
 
     def test_preexisting_fixture_refuses_without_reclaiming_it(self):
         code, calls, records = self.exercise(preexisting=True)
