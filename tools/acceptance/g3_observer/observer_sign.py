@@ -240,14 +240,102 @@ def openssl_verify(raw_pub, msg, signature):
         return result.returncode == 0
 
 
+# Exact CPython OpenSSL filenames beside _ssl. No globs and no PATH search.
+# PCbuild/openssl.props (3.11 through main) leaves x86 and x64 as
+# libcrypto-3.dll and names ARM64 libcrypto-3-arm64.dll. The unsuffixed x64
+# file stays first so a neighboring libcrypto-3-x64.dll cannot replace it.
+# That suffixed name is the upstream OpenSSL Windows x64 filename and is
+# used only when it is the allowlisted file actually present.
+_CPYTHON_CRYPTO_DLLS = frozenset({
+    "libcrypto-3.dll",
+    "libcrypto-3-x64.dll",
+    "libcrypto-3-arm64.dll",
+})
+_CRYPTO_DLL_CANDIDATES = {
+    "amd64": ("libcrypto-3.dll", "libcrypto-3-x64.dll"),
+    "arm64": ("libcrypto-3-arm64.dll",),
+    "x86": ("libcrypto-3.dll",),
+}
+_CRYPTO_REFUSAL = "Windows CPython OpenSSL 3 library is required for in-memory signing"
+_ARCH_REFUSAL = "Windows CPython architecture is not a supported OpenSSL 3 build"
+
+
+def _windows_crypto_arch(machine, pointer_bytes):
+    if type(pointer_bytes) is not int or pointer_bytes not in (4, 8) or not isinstance(machine, str):
+        raise Refused(_ARCH_REFUSAL)
+    normalized = machine.strip().lower().replace("-", "_")
+    if pointer_bytes == 8 and normalized in {"arm64", "aarch64"}:
+        return "arm64"
+    if pointer_bytes == 8 and normalized in {"amd64", "x86_64"}:
+        return "amd64"
+    if pointer_bytes == 4 and normalized in {"x86", "i386", "i686"}:
+        return "x86"
+    raise Refused(_ARCH_REFUSAL)
+
+
+def _windows_crypto_filename(machine, pointer_bytes, present):
+    """Return the allowlisted DLL filename for this process, or refuse."""
+    if not isinstance(present, (set, frozenset, tuple, list)):
+        raise Refused(_CRYPTO_REFUSAL)
+    found = {name for name in present if isinstance(name, str) and name in _CPYTHON_CRYPTO_DLLS}
+    for name in _CRYPTO_DLL_CANDIDATES[_windows_crypto_arch(machine, pointer_bytes)]:
+        if name in found:
+            return name
+    raise Refused(_CRYPTO_REFUSAL)
+
+
+def _same_directory(left, right):
+    return os.path.normcase(os.fspath(left)) == os.path.normcase(os.fspath(right))
+
+
+def _allowlisted_crypto_path(dll_dir, name):
+    """A regular file with an exact allowlisted name inside dll_dir, or None."""
+    if name not in _CPYTHON_CRYPTO_DLLS or Path(name).name != name:
+        return None
+    candidate = dll_dir / name
+    if candidate.name != name or not _same_directory(candidate.parent, dll_dir):
+        return None
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_file() or resolved.name.lower() != name:
+        return None
+    if not _same_directory(resolved.parent, dll_dir):
+        return None
+    return candidate
+
+
+def _windows_crypto_path(ssl_file, machine, pointer_bytes):
+    """Absolute path of the one OpenSSL DLL this process may load."""
+    if not isinstance(ssl_file, (str, os.PathLike)):
+        raise Refused(_CRYPTO_REFUSAL)
+    ssl_path = Path(ssl_file)
+    if not ssl_path.is_absolute():
+        raise Refused(_CRYPTO_REFUSAL)
+    dll_dir = ssl_path.resolve().parent
+    if not dll_dir.is_dir():
+        raise Refused(_CRYPTO_REFUSAL)
+    for name in _CRYPTO_DLL_CANDIDATES[_windows_crypto_arch(machine, pointer_bytes)]:
+        chosen = _allowlisted_crypto_path(dll_dir, name)
+        if chosen is not None and chosen.is_absolute() and chosen.name in _CPYTHON_CRYPTO_DLLS:
+            return chosen
+    raise Refused(_CRYPTO_REFUSAL)
+
+
 def _windows_crypto():
     import _ssl
     import ctypes as c
+    import platform
+    import struct
 
+    path = _windows_crypto_path(getattr(_ssl, "__file__", None), platform.machine(), struct.calcsize("P"))
+    if not path.is_absolute() or path.name not in _CPYTHON_CRYPTO_DLLS:
+        raise Refused(_CRYPTO_REFUSAL)
     try:
-        crypto = c.CDLL(str(Path(_ssl.__file__).with_name("libcrypto-3.dll")))
+        crypto = c.CDLL(str(path))
     except OSError as error:
-        raise Refused("Windows CPython OpenSSL 3 library is required for in-memory signing") from error
+        raise Refused(_CRYPTO_REFUSAL) from error
 
     def bind(name, result, *args):
         function = getattr(crypto, name)
