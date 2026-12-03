@@ -41,9 +41,9 @@ Windows route selection and the socket operation are separate calls.
 ## Policy v2 (ADR 0087)
 
 Version 2 first shipped in the retired `11.1.3-arx-egress-3` build, made from
-[arxcovo-public-egress-v2.patch](arxcovo-public-egress-v2.patch). It
-still accepts version 1 artifacts and enforces them exactly as the E1a build
-does. The E1a build (`11.1.3-arx-egress-2`, [receipt](public-egress-receipt.json))
+[arxcovo-public-egress-v2.patch](arxcovo-public-egress-v2.patch). The
+current `11.1.3-arx-egress-4` build also accepts version 1 artifacts and
+applies the same version 1 policy rules as E1a. The E1a build (`11.1.3-arx-egress-2`, [receipt](public-egress-receipt.json))
 stays pinned for version 1 and refuses version 2.
 
 ```text
