@@ -165,7 +165,7 @@ fn n2_exact_hash_replace_and_conflict_cleanup() {
         b"second"
     );
 }
-/// The Win32 rename wrapper reads FileName to its NUL, so the terminator
+/// The Win32 rename wrapper reads `FileName` to its NUL, so the terminator
 /// must lie inside the declared size for every
 /// allocation residue. Inspects the buffer only; no rename call is made.
 #[test]
@@ -200,7 +200,7 @@ fn rename_info_terminates_name_inside_declared_size() {
             assert_eq!(bytes.get(end..end + 2), Some(&[0u8, 0][..]));
         }
     }
-    residues.sort();
+    residues.sort_unstable();
     assert_eq!(residues, [0, 1, 2, 3]);
 }
 /// Production create and exact-hash replace for every target-length residue.
@@ -233,7 +233,7 @@ fn publish_is_exact_for_every_target_length_residue() {
         names.sort();
         assert_eq!(names, ["arxd.json", "owner.lock"]);
     }
-    residues.sort();
+    residues.sort_unstable();
     assert_eq!(residues, [0, 1, 2, 3]);
 }
 #[test]
@@ -556,7 +556,7 @@ fn n10_synthetic_lsa_only() {
         s.MaximumLength = 30;
         assert_eq!(observed(0, &s, 1), Err(Failure::Io));
         s.MaximumLength = 36;
-        name[0] = b's' as u16;
+        name[0] = u16::from(b's');
         assert_eq!(observed(0, &s, 1), Ok(false));
         s.Buffer = null_mut();
         assert_eq!(observed(0, &s, 1), Err(Failure::Io));

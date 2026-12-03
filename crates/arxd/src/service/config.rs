@@ -1039,7 +1039,7 @@ pub(crate) mod tests {
                             &layout, &context, &previous, None, None, &resolver,
                         );
                         assert_eq!(plan.as_ref().err(), Some(&Error::Rights));
-                        assert_eq!(plan.as_ref().map(|p| p.operations().len()).unwrap_or(0), 0);
+                        assert_eq!(plan.as_ref().map_or(0, |p| p.operations().len()), 0);
                         assert_eq!(resolver.calls.get(), 0);
                         assert_eq!(resolver.revision_calls.get(), 0);
                     } else {
@@ -1457,7 +1457,7 @@ mod request_tests {
             ];
             let req = request(&env, &agents, platform == Platform::Windows);
             let c = ServiceConfig::from_request(&req, &l, &r).unwrap();
-            let expected = serde_json::json!({"schema":"arxd-service/1", "client":{"identity":r.id("client")}, "build_account":{"name":"builder","identity":r.id("builder"),"gid":if platform == Platform::Windows {None} else {Some(1002)}}, "rights":"standard", "workspace":req.workspace, "environment":{"TZ":"UTC","PATH":"tools"}, "limits":{"max_concurrent_runs":1,"memory_bytes":8589934592_u64,"pids":512}, "agents":[{"principal":"second","token_sha256":"b".repeat(64)},{"principal":"first","token_sha256":"a".repeat(64)}],"granted_batch_right":false});
+            let expected = serde_json::json!({"schema":"arxd-service/1", "client":{"identity":r.id("client")}, "build_account":{"name":"builder","identity":r.id("builder"),"gid":if platform == Platform::Windows {None} else {Some(1002)}}, "rights":"standard", "workspace":req.workspace, "environment":{"TZ":"UTC","PATH":"tools"}, "limits":{"max_concurrent_runs":1,"memory_bytes":8_589_934_592_u64,"pids":512}, "agents":[{"principal":"second","token_sha256":"b".repeat(64)},{"principal":"first","token_sha256":"a".repeat(64)}],"granted_batch_right":false});
             let bytes = c.serialized(false).unwrap();
             assert_eq!(
                 serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),

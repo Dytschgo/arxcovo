@@ -401,7 +401,7 @@ impl HostSampler {
                 let target = Arc::clone(&slot);
                 let history = Arc::clone(&task_history);
                 let clock = Arc::clone(&clock);
-                match tokio::task::spawn_blocking(move || {
+                if let Ok(next) = tokio::task::spawn_blocking(move || {
                     publish(
                         &mut probe,
                         &target,
@@ -413,21 +413,20 @@ impl HostSampler {
                 })
                 .await
                 {
-                    Ok(next) => probe = next,
-                    Err(_) => {
-                        // Tokio caught the panic on the blocking pool. Keep the
-                        // static inventory; stop publishing telemetry.
-                        slot.send_modify(|state| {
-                            let inventory = match state {
-                                HostState::Ready(facts) => Some(facts.inventory()),
-                                HostState::Failed(inventory) => inventory.clone(),
-                                HostState::Pending => None,
-                            };
-                            *state = HostState::Failed(inventory);
-                        });
-                        eprintln!("arxd: dashboard host sampler stopped after a refresh failure");
-                        return;
-                    }
+                    probe = next
+                } else {
+                    // Tokio caught the panic on the blocking pool. Keep the
+                    // static inventory; stop publishing telemetry.
+                    slot.send_modify(|state| {
+                        let inventory = match state {
+                            HostState::Ready(facts) => Some(facts.inventory()),
+                            HostState::Failed(inventory) => inventory.clone(),
+                            HostState::Pending => None,
+                        };
+                        *state = HostState::Failed(inventory);
+                    });
+                    eprintln!("arxd: dashboard host sampler stopped after a refresh failure");
+                    return;
                 }
             }
         });

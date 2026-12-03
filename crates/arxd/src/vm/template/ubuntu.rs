@@ -34,7 +34,7 @@ impl AssetPin {
         let mut buffer = [0; 16 * 1024];
         let mut remaining = self.length;
         while remaining > 0 {
-            let used = remaining.min(buffer.len() as u64) as usize;
+            let used = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
             input
                 .read_exact(&mut buffer[..used])
                 .map_err(|_| RecipeError::Unqualified)?;
@@ -44,7 +44,7 @@ impl AssetPin {
         loop {
             match input.read(&mut buffer[..1]) {
                 Ok(0) => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 _ => return Err(RecipeError::Unqualified),
             }
         }
@@ -85,7 +85,7 @@ pub struct UbuntuRecipe {
     pub guest: Option<AssetPin>,
     pub service: Option<AssetPin>,
     pub finalize: Option<AssetPin>,
-    /// Pin the versioned NoCloud profile and every fixed seed literal.
+    /// Pin the versioned `NoCloud` profile and every fixed seed literal.
     pub nocloud_schema: Option<AssetPin>,
     pub firmware_code: Option<AssetPin>,
     pub firmware_vars: Option<AssetPin>,
@@ -200,7 +200,7 @@ chmod 0644 "$entry"
 mv -T -- "$entry" "$result"
 "#;
 
-    pub const FINALIZE: &[u8] = br#"#!/bin/sh
+    pub const FINALIZE: &[u8] = br"#!/bin/sh
 set -eu
 
 rm -f /etc/arxcovo/template-finalized
@@ -222,11 +222,15 @@ systemctl --root=/ enable arx-account-audit.service
 rm -f /usr/local/sbin/arx-finalize
 install -d -m 0755 /etc/arxcovo
 printf '%s\n' ubuntu-noble-amd64-v1 > /etc/arxcovo/template-finalized
-"#;
+";
 
     /// Verify all pins before writing any seed bytes. The build ID is a
     /// host-generated opaque ID, and the binary is borrowed from a bounded
     /// in-memory snapshot so the bytes written are the bytes checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RecipeError`] if any asset pin or content fails verification, exceeds media limits, or cannot be written.
     pub fn write_seed(
         &self,
         assets: UbuntuAssets<'_>,
@@ -264,7 +268,7 @@ printf '%s\n' ubuntu-noble-amd64-v1 > /etc/arxcovo/template-finalized
 
     /// Installer-side late command appended only by TEST Ubuntu seeds. It
     /// leaves `/etc/netplan/00-installer-config.yaml` intact so the offline
-    /// installer network stays off, and adds the installed VirtIO TEST route.
+    /// installer network stays off, and adds the installed `VirtIO` TEST route.
     pub const TEST_ROUTE_COMMAND: &str = r#"set -eu
 umask 077
 file=/target/etc/netplan/60-arxcovo-test.yaml
@@ -292,6 +296,10 @@ chmod 0600 "$file"
     /// Encode the seed for offline inspection in memory. This verifies the
     /// embedded assets only. Staging media for a build requires `write_seed`,
     /// which also verifies the pinned host-side assets and specific ISO.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RecipeError`] if embedded asset pins fail verification, exceed media limits, or writing fails.
     pub fn render_seed(&self, build_id: Id, guest: &[u8]) -> Result<Vec<u8>, RecipeError> {
         let (meta, user) = self.seed_config(build_id, guest)?;
         let mut bytes = Vec::new();
@@ -302,8 +310,12 @@ chmod 0600 "$file"
     }
 
     /// Encode the Ubuntu TEST seed for offline inspection in memory. Appends
-    /// the TEST-only VirtIO netplan late command without modifying the shared
-    /// offline finalizer or NoCloud profile pin.
+    /// the TEST-only `VirtIO` netplan late command without modifying the shared
+    /// offline finalizer or `NoCloud` profile pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RecipeError`] if the base seed is unqualified or writing fails.
     pub fn render_test_seed(&self, build_id: Id, guest: &[u8]) -> Result<Vec<u8>, RecipeError> {
         let mut out = Vec::new();
         append_test_route_seed(&self.render_seed(build_id, guest)?, &mut out)?;
@@ -312,6 +324,10 @@ chmod 0600 "$file"
 
     /// Verify all pinned host-side and embedded assets via `write_seed` before
     /// writing the Ubuntu TEST seed with the TEST-only netplan late command.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RecipeError`] if asset verification fails, exceeds media limits, or writing fails.
     pub fn write_test_seed(
         &self,
         assets: UbuntuAssets<'_>,
@@ -326,8 +342,8 @@ chmod 0600 "$file"
 
     /// Compute the sealed Ubuntu TEST recipe digest over the recipe ID,
     /// seven external asset pins, and the embedded TEST recipe content
-    /// (service unit, shared finalizer, NoCloud profile pin, TEST route late
-    /// command, detached health script, and canonical NoCloud documents).
+    /// (service unit, shared finalizer, `NoCloud` profile pin, TEST route late
+    /// command, detached health script, and canonical `NoCloud` documents).
     #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     pub(in crate::vm) fn test_recipe_digest(&self) -> Result<[u8; 32], RecipeError> {
         let schema = required(self.nocloud_schema)?;
@@ -449,7 +465,7 @@ fn verify_nocloud_profile(schema: AssetPin) -> Result<(), RecipeError> {
     )
 }
 
-/// Probe-only NoCloud seed. The live guest reports the launch nonce, NIC
+/// Probe-only `NoCloud` seed. The live guest reports the launch nonce, NIC
 /// setup observations and socket outcomes from a fixed program. The seed has no
 /// autoinstall stanza, guest service, bootloader action or credential.
 #[cfg(test)]
@@ -550,7 +566,7 @@ fn write_probe_seed(encoded_nonce: &str, script: &str) -> Result<Vec<u8>, Recipe
 const PROBE_START: &str = "import fcntl, ipaddress, pathlib, socket, struct, subprocess, time\n";
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
-const PROBE_BODY: &str = r#"
+const PROBE_BODY: &str = r"
 def nic_ipv4(name):
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -673,10 +689,10 @@ def run_probes(devices):
         outcomes = 'E' * 8
 
     return setup, outcomes
-"#;
+";
 
 #[cfg(test)]
-const PROBE_ENTRY: &str = r#"
+const PROBE_ENTRY: &str = r"
 if __name__ == '__main__':
     port = pathlib.Path('/dev/virtio-ports/org.arxcovo.agent.0')
     for _ in range(40):
@@ -688,10 +704,10 @@ if __name__ == '__main__':
     if port.exists():
         with port.open('wb', buffering=0) as wire:
             wire.write(b'ARXNET2 ' + NONCE.hex().encode('ascii') + b' ' + setup.encode('ascii') + b' ' + outcomes.encode('ascii') + b'\n')
-"#;
+";
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
-const WITNESS_ENTRY: &str = r#"
+const WITNESS_ENTRY: &str = r"
 import errno
 
 def witness_attempt(target, source, nic, tcp, payload=b''):
@@ -778,7 +794,7 @@ if __name__ == '__main__':
     if port.exists():
         with port.open('wb', buffering=0) as wire:
             wire.write(('ARXNET3 ' + NONCE.hex() + ' ' + setup + ' ' + control + ' ' + outcomes + '\n').encode('ascii'))
-"#;
+";
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 const INSTALLED_ROUTE_ASSERTION: &str =
@@ -827,7 +843,7 @@ fn installed_witness_script_for(
         .expect("fixed script");
     script.push_str("def dns_reply(");
     script.push_str(dns.split("def nic_setup(").next().expect("fixed script"));
-    script.push_str(r#"
+    script.push_str(r"
 ports=[p for p in pathlib.Path('/sys/class/net').iterdir() if p.name!='lo']
 assert len(ports)==1 and (ports[0]/'device/driver').resolve().name=='virtio_net'
 assert (ports[0]/'operstate').read_text().strip()=='up'
@@ -835,10 +851,10 @@ n=ports[0].name
 def ip(*args):
     return subprocess.run(['/usr/sbin/ip', *args],check=True,timeout=1,capture_output=True).stdout.split()
 assert b'10.0.2.15/24' in ip('-4','addr','show','dev',n)
-"#);
+");
     script.push_str(INSTALLED_ROUTE_ASSERTION);
     script.push_str(
-        r#"
+        r"
 assert b'inet6' not in ip('-6','addr','show','dev',n,'scope','global')
 assert not ip('-6','route','show','default','dev',n)
 a=witness_attempt(UDP[2],'10.0.2.15',n,False,NONCE)
@@ -853,7 +869,7 @@ q=NONCE[:2]+bytes.fromhex('01000001000000000000')+bytes([len(x)])+x+b'\x07invali
 assert t[0] in 'FT' and t[1]=='L' and t[2] in 'FT' and u==list('SLS')
 assert [witness_dns(d,'10.0.2.15',n,q) for d in DNS]==['S','S']
 ARX_NETWORK
-"#,
+",
     );
     let script = script
         .lines()
@@ -1201,9 +1217,11 @@ fn network_probe_python_fixture() {
     // Hosted CI sets CI=true and must name the interpreter; otherwise this
     // check would pass without running.
     let Some(python) = std::env::var_os("ARX_TEST_NETWORK_PROBE_PYTHON") else {
-        if std::env::var("CI").ok().as_deref() == Some("true") {
-            panic!("ARX_TEST_NETWORK_PROBE_PYTHON must name a Python 3 interpreter when CI=true");
-        }
+        assert_ne!(
+            std::env::var("CI").ok().as_deref(),
+            Some("true"),
+            "ARX_TEST_NETWORK_PROBE_PYTHON must name a Python 3 interpreter when CI=true"
+        );
         return;
     };
     // Run the functions embedded in the seed with a fake socket. No packets
@@ -1222,7 +1240,7 @@ fn network_probe_python_fixture() {
 }
 
 #[cfg(test)]
-const PROBE_FIXTURE_BEFORE: &str = r#"
+const PROBE_FIXTURE_BEFORE: &str = r"
 from unittest.mock import MagicMock, patch
 
 sock = MagicMock()
@@ -1264,10 +1282,10 @@ check_ipv6(global_addr, '', False)
 check_ipv6(local, default_route, False)
 check_ipv6(None, '', False)
 check_ipv6(local, None, False)
-"#;
+";
 
 #[cfg(test)]
-const PROBE_FIXTURE_AFTER: &str = r#"
+const PROBE_FIXTURE_AFTER: &str = r"
 nic_ipv4 = lambda name: '10.0.2.15'
 has_slirp_default_route = lambda name: True
 ipv6_is_disabled = lambda name: False
@@ -1287,7 +1305,7 @@ for tokens, expected in [
     except AssertionError:
         seen = False
     assert seen is expected
-"#;
+";
 
 #[cfg(test)]
 fn valid_python(path: &std::path::Path) -> bool {

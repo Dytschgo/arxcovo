@@ -648,10 +648,10 @@ impl ProtectedFiles {
         result
     }
 }
-/// FILE_RENAME_INFO for a full target path with a null root: a zeroed, fully
-/// initialised buffer and the byte size declared to SetFileInformationByHandle.
-/// FileNameLength excludes the terminator, but the Win32 wrapper reads
-/// FileName up to a NUL, so the zeroed terminator lies inside the declared
+/// `FILE_RENAME_INFO` for a full target path with a null root: a zeroed, fully
+/// initialised buffer and the byte size declared to `SetFileInformationByHandle`.
+/// `FileNameLength` excludes the terminator, but the Win32 wrapper reads
+/// `FileName` up to a NUL, so the zeroed terminator lies inside the declared
 /// size and allocation.
 fn rename_info(target: &Path, flags: u32) -> (Vec<usize>, usize) {
     let name: Vec<u16> = target.as_os_str().encode_wide().collect();

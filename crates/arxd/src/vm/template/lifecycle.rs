@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 const HEALTH_TIMEOUT_S: u32 = 30;
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const INSTALL_TIMEOUT: Duration = Duration::from_hours(1);
 
 enum Seed {
     Ubuntu(Vec<u8>),
@@ -215,8 +215,8 @@ pub(super) trait TemplateRuntime {
     fn link(&mut self, golden: &Golden, slot: LinkedSlot, images: u64) -> Result<Linked, Failure>;
     /// Fresh child, serial endpoint and installed boot with only this pair.
     fn boot_detached(&mut self, pair: &Linked) -> Result<Boot, Failure>;
-    /// ScriptChannel requires verified peer custody and a boot-local v1
-    /// Hello echo advertising script support within GUEST_READY_BUDGET.
+    /// `ScriptChannel` requires verified peer custody and a boot-local v1
+    /// Hello echo advertising script support within `GUEST_READY_BUDGET`.
     fn ready(&mut self, boot: Boot) -> Result<Readiness, Failure>;
     fn health(
         &mut self,

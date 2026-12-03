@@ -242,7 +242,7 @@ fn facts(handle: ClientHandle<'_>) -> io::Result<Facts> {
             let mut entries = Vec::new();
             for i in 0..(*acl).AceCount {
                 let mut entry = ptr::null_mut();
-                bool_result(GetAce(acl, i as u32, &mut entry))?;
+                bool_result(GetAce(acl, u32::from(i), &mut entry))?;
                 let header = &*entry.cast::<ACE_HEADER>();
                 // Unsupported ACEs retain their actual type; never treat a deny
                 // or unknown entry as an allowed recipient.
@@ -472,7 +472,7 @@ pub(super) fn fixture_junction(path: &str, target: &str) -> io::Result<()> {
     let substitute = wide(&format!(r"\??\{target}"));
     let print = wide(target);
     let mut data = Vec::new();
-    data.extend_from_slice(&0xA0000003u32.to_le_bytes());
+    data.extend_from_slice(&0xA000_0003_u32.to_le_bytes());
     data.extend_from_slice(&(8u16 + ((substitute.len() + print.len()) * 2) as u16).to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
     for value in [
@@ -490,7 +490,7 @@ pub(super) fn fixture_junction(path: &str, target: &str) -> io::Result<()> {
     bool_result(unsafe {
         windows_sys::Win32::System::IO::DeviceIoControl(
             handle.as_raw_handle(),
-            0x000900A4,
+            0x0009_00A4,
             data.as_ptr().cast(),
             data.len() as u32,
             ptr::null_mut(),

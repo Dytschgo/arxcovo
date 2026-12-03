@@ -467,7 +467,7 @@ fn failed_static_copy_releases_only_a_proven_untouched_candidate() {
                 let vm = [byte; 16];
                 let operation = Binding {
                     principal: "alice",
-                    key: RequestId::parse(&format!("{:032x}", byte)).unwrap(),
+                    key: RequestId::parse(&format!("{byte:032x}")).unwrap(),
                     subject: Subject::Template([8; 16], [byte; 32]),
                     action: 12,
                 }

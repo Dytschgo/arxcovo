@@ -52,7 +52,7 @@ pub fn status() -> Result<super::owner_query::Status, Error> {
     }
 }
 
-/// Prepare missing protected SQLite prerequisites. Existing files are never
+/// Prepare missing protected `SQLite` prerequisites. Existing files are never
 /// overwritten; schema/host identity initialization remains Activity's transaction.
 /// Install uses the same operation; it may be retried after a partial failure.
 pub fn provision_state() -> Result<(), Error> {

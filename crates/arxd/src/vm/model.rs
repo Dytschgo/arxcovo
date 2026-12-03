@@ -17,6 +17,10 @@ pub struct RequestId {
 impl RequestId {
     /// The first 16 hex digits encode Unix milliseconds. The remaining 16
     /// encode a caller-generated nonce. Retries must reuse the original key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Invalid`] if `value` is not 32 lowercase hex digits or its timestamp is out of range.
     pub fn parse(value: &str) -> Result<Self, Refusal> {
         if value.len() != 32
             || !value
@@ -27,7 +31,8 @@ impl RequestId {
         }
         let mut key = [0; 16];
         hex::decode_to_slice(value, &mut key).map_err(|_| Refusal::Invalid)?;
-        let issued_at_ms = i64::from_be_bytes(key[..8].try_into().expect("fixed timestamp width"));
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = key;
+        let issued_at_ms = i64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
         if !(0..=MAX_UTC_MS).contains(&issued_at_ms) {
             return Err(Refusal::Invalid);
         }
@@ -311,28 +316,25 @@ pub(crate) enum FailureReason {
 }
 
 impl FailureReason {
-    const ALL: [Self; 17] = {
-        use FailureReason::*;
-        [
-            StagingFailed,
-            InstallFailed,
-            InstallTimedOut,
-            BootFailed,
-            HealthFailed,
-            SealFailed,
-            CloneFailed,
-            DirtyStop,
-            ExecutionUnknown,
-            Cancelled,
-            CleanupUnconfirmed,
-            DnsConflict,
-            DnsUnavailable,
-            ConnectorFailed,
-            ConnectorExited,
-            ConnectorUnready,
-            OriginUnavailable,
-        ]
-    };
+    const ALL: [Self; 17] = [
+        Self::StagingFailed,
+        Self::InstallFailed,
+        Self::InstallTimedOut,
+        Self::BootFailed,
+        Self::HealthFailed,
+        Self::SealFailed,
+        Self::CloneFailed,
+        Self::DirtyStop,
+        Self::ExecutionUnknown,
+        Self::Cancelled,
+        Self::CleanupUnconfirmed,
+        Self::DnsConflict,
+        Self::DnsUnavailable,
+        Self::ConnectorFailed,
+        Self::ConnectorExited,
+        Self::ConnectorUnready,
+        Self::OriginUnavailable,
+    ];
 
     pub(crate) fn from_code(code: i64) -> rusqlite::Result<Self> {
         Self::ALL

@@ -322,7 +322,15 @@ fn p9_to_p13_uninstall_conflicts_recovery_and_cas() {
             let (mut s, mut r) = adapters(w.clone());
             let mut req = request(present, state == RightState::Granted && present);
             req.sid = OTHER.into();
-            if state != RightState::None {
+            if state == RightState::None {
+                configure(&req, &mut s, &mut r).unwrap();
+                assert_eq!(
+                    OwnerRecord::decode(s.0.borrow().bytes.as_ref().unwrap())
+                        .unwrap()
+                        .sid,
+                    OTHER
+                );
+            } else {
                 assert_eq!(
                     configure(&req, &mut s, &mut r),
                     Err(if state == RightState::Intent {
@@ -332,14 +340,6 @@ fn p9_to_p13_uninstall_conflicts_recovery_and_cas() {
                     })
                 );
                 assert_eq!(s.0.borrow().calls, ["record"]);
-            } else {
-                configure(&req, &mut s, &mut r).unwrap();
-                assert_eq!(
-                    OwnerRecord::decode(s.0.borrow().bytes.as_ref().unwrap())
-                        .unwrap()
-                        .sid,
-                    OTHER
-                );
             }
             let (mut s, mut r) = adapters(w);
             recover(&mut s, &mut r).unwrap();

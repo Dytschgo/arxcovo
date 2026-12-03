@@ -424,7 +424,7 @@ pub fn owner_plan(l: &Layout, c: &OwnerContext<'_>, action: Action) -> Result<Pl
         transaction_only: l.platform() == Platform::Windows && action == Action::Uninstall,
     })
 }
-/// Windows requires Some(observe_batch(...)) from the locked private session;
+/// Windows requires `Some(observe_batch(...))` from the locked private session;
 /// Unix requires None and has no LSA/provenance dependency. The config mirror
 /// never authorizes ownership. Changing the build pin requires uninstall.
 pub fn configure_plan(
@@ -486,8 +486,8 @@ pub fn configure_plan(
         transaction_only: l.platform() == Platform::Windows,
     })
 }
-/// Windows ignores config/resolver: use owner_plan(Uninstall) without a config,
-/// then uninstall_right under the session lock. Unix retains revalidation.
+/// Windows ignores config/resolver: use `owner_plan(Uninstall)` without a config,
+/// then `uninstall_right` under the session lock. Unix retains revalidation.
 pub fn uninstall_plan(
     l: &Layout,
     c: &OwnerContext<'_>,
@@ -550,7 +550,7 @@ mod tests {
                                     State::Running
                                 } else {
                                     State::Loaded
-                                })
+                                });
                             }
                             "stop" | "bootout" => {
                                 self.query = if self.os == Platform::Linux {
@@ -570,7 +570,7 @@ mod tests {
                         }
                     }
                     Operation::RemoveConstant { path, .. } if path != Path::new(DROPIN_PATH) => {
-                        self.artifact = Artifact::Absent
+                        self.artifact = Artifact::Absent;
                     }
                     _ => {}
                 }

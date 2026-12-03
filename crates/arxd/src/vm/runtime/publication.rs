@@ -573,10 +573,13 @@ enum LocalProcess {
 }
 
 impl LocalProcess {
-    async fn ready(&self, _probe_apps: bool) -> Result<(), Failure> {
+    async fn ready(&self, probe_apps: bool) -> Result<(), Failure> {
         match *self {
             #[cfg(not(any(test, all(windows, target_arch = "x86_64"))))]
-            Self::Closed(never) => match never {},
+            Self::Closed(never) => {
+                let _ = probe_apps;
+                match never {}
+            }
             #[cfg(all(windows, target_arch = "x86_64"))]
             Self::Native(ref connector) => {
                 if !connector.running() {
@@ -586,13 +589,13 @@ impl LocalProcess {
                     return Err(Failure::ConnectorUnready);
                 }
                 connector
-                    .origin_ready(_probe_apps)
+                    .origin_ready(probe_apps)
                     .await
                     .map_err(|_| Failure::OriginUnavailable)
             }
             #[cfg(test)]
             Self::Fixture(ref fake) => {
-                if _probe_apps
+                if probe_apps
                     && fake
                         .upstream_unavailable
                         .load(std::sync::atomic::Ordering::SeqCst)
@@ -613,9 +616,10 @@ impl LocalProcess {
             #[cfg(test)]
             Self::Fixture(ref fake) => {
                 use std::sync::atomic::Ordering::SeqCst;
-                if fake.stop_panic.swap(false, SeqCst) {
-                    panic!("synthetic connector stop panic");
-                }
+                assert!(
+                    !fake.stop_panic.swap(false, SeqCst),
+                    "synthetic connector stop panic"
+                );
                 if fake
                     .stop_failures
                     .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
@@ -766,8 +770,8 @@ impl Start {
                 // As the native start, revocation or shutdown aborts it.
                 tokio::select! {
                     biased;
-                    _ = origin.retired.cancelled() => return Err(Failure::OriginUnavailable),
-                    _ = shutdown.cancelled() => return Err(Failure::OriginUnavailable),
+                    () = origin.retired.cancelled() => return Err(Failure::OriginUnavailable),
+                    () = shutdown.cancelled() => return Err(Failure::OriginUnavailable),
                     held = hold(&fake.start_gate) => held.map_err(|_| Failure::ConnectorFailed)?,
                 }
                 fake.ready()?;
@@ -788,7 +792,7 @@ struct Live {
 }
 
 /// An activation's owner, intent and revocation latch. Kept in memory so
-/// an authenticated owner unpublish revokes it without SQLite, the
+/// an authenticated owner unpublish revokes it without `SQLite`, the
 /// dispatch gate or the effects slot.
 struct Activation {
     generation: u64,
@@ -823,8 +827,8 @@ enum Stop {
 }
 
 /// The publication transition authority. Synchronous and short, never held
-/// across an await or SQLite, so an authenticated unpublish wins without
-/// the effects slot, SQLite or DNS.
+/// across an await or `SQLite`, so an authenticated unpublish wins without
+/// the effects slot, `SQLite` or DNS.
 #[derive(Default)]
 struct Activations {
     /// The latest admitted activation.
@@ -1057,7 +1061,7 @@ pub(crate) enum Drained {
 #[derive(Default)]
 pub(crate) struct Publication {
     effects: Arc<Mutex<()>>,
-    /// Never held across a SQLite call, so a local stop never waits on
+    /// Never held across a `SQLite` call, so a local stop never waits on
     /// the store.
     local: Mutex<Option<Live>>,
     /// The transition authority; see [`Activations`].
@@ -1105,7 +1109,7 @@ pub(crate) struct Publication {
 
 /// Held from the runtime route check through the snapshot commit or abort.
 /// The dispatch gate precedes the effects slot, and registry/local guards
-/// are released before any SQLite operation. Local-origin release for the
+/// are released before any `SQLite` operation. Local-origin release for the
 /// exact active generation and writer epoch is bound independently before
 /// admission and commit.
 pub(crate) struct SnapshotRoute {
@@ -1498,7 +1502,7 @@ impl Publication {
     }
 
     /// Called before VM release. Local Job termination is independent of
-    /// Cloudflare credentials, SQLite writes and outstanding DNS requests.
+    /// Cloudflare credentials, `SQLite` writes and outstanding DNS requests.
     pub(crate) async fn stop_local(&self, vm: Option<Id>) -> bool {
         self.stop_where(|live| vm.is_none_or(|id| live.vm == id))
             .await
@@ -1586,7 +1590,7 @@ pub(crate) struct Fake {
     /// Multi-host mode: tracks per-hostname ownership, conflicts, failures
     /// and call ordering independently.
     pub(crate) multi_host: std::sync::atomic::AtomicBool,
-    /// Owned DNS records per hostname: hostname -> (route_witness, record_id).
+    /// Owned DNS records per hostname: hostname -> (`route_witness`, `record_id`).
     pub(crate) host_records:
         Arc<std::sync::Mutex<std::collections::BTreeMap<String, (String, String)>>>,
     /// Hostnames currently carrying a foreign/conflicting DNS record.
@@ -1665,9 +1669,9 @@ impl Profile {
                         hostname: Hostname::parse(value).unwrap(),
                         project_id: format!("project-{}", index / 4),
                         service: format!("svc-{}", index % 4),
-                        project_slot: (index / 4) as u8,
-                        service_index: (index % 4) as u8,
-                        route_slot: index as u8,
+                        project_slot: u8::try_from(index / 4).unwrap(),
+                        service_index: u8::try_from(index % 4).unwrap(),
+                        route_slot: u8::try_from(index).unwrap(),
                     })
                     .collect()
             },
@@ -1793,9 +1797,10 @@ impl DnsApi for Fake {
                 assert!(!records.contains_key(&name), "repeated POST for {name}");
                 records.insert(name, (witness, id_str));
             }
-            if self.panic_after_post.swap(false, SeqCst) {
-                panic!("synthetic worker panic after a possible POST");
-            }
+            assert!(
+                !self.panic_after_post.swap(false, SeqCst),
+                "synthetic worker panic after a possible POST"
+            );
             hold(&self.post_gate).await?;
             return Ok(id);
         }
@@ -1812,9 +1817,10 @@ impl DnsApi for Fake {
             return std::future::pending().await;
         }
         self.record.store(true, SeqCst);
-        if self.panic_after_post.swap(false, SeqCst) {
-            panic!("synthetic worker panic after a possible POST");
-        }
+        assert!(
+            !self.panic_after_post.swap(false, SeqCst),
+            "synthetic worker panic after a possible POST"
+        );
         hold(&self.post_gate).await?;
         Ok(Self::id())
     }

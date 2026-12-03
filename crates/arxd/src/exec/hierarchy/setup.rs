@@ -7,7 +7,7 @@ use std::{
 };
 
 pub(crate) const PROC_MAGIC: u64 = 0x9fa0;
-pub(crate) const CGROUP_MAGIC: u64 = 0x63677270;
+pub(crate) const CGROUP_MAGIC: u64 = 0x6367_7270;
 const TEXT_MAX: usize = 4096;
 const RECORD_MAX: usize = 512;
 const CHILD_MAX: usize = 64;
@@ -130,7 +130,7 @@ fn trusted<F: CgroupFs + ?Sized>(fs: &F, dir: &F::Dir) -> bool {
         s.uid == 0
             && s.mode & 0o022 == 0
             && s.magic == CGROUP_MAGIC
-            && s.mode & 0o170000 == 0o040000
+            && s.mode & 0o170_000 == 0o040_000
     })
 }
 fn text<F: CgroupFs + ?Sized>(fs: &F, dir: &F::Dir, file: &str) -> Option<String> {

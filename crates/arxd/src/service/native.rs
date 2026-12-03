@@ -346,7 +346,7 @@ pub(crate) fn ensure_endpoint_directory(layout: &Layout) -> Result<Observed, Err
     os::ensure_endpoint_directory(layout)
 }
 /// Service state is provisioned by the owner, never repaired or ACL-relaxed here.
-/// SQLite uses a persistent TRUNCATE journal, so every mutable file can be
+/// `SQLite` uses a persistent TRUNCATE journal, so every mutable file can be
 /// checked before the first write. Retain namespace pins for its entire life.
 pub(crate) fn state_guard(layout: &Layout) -> Result<Vec<Observed>, Error> {
     require_service_identity()?;
@@ -487,7 +487,7 @@ fn bounded_read(file: &mut impl Read) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-/// Reject lexical aliases before the OS sees them. In particular Path::components
+/// Reject lexical aliases before the OS sees them. In particular `Path::components`
 /// normalizes dots, so it must not be used as the validator.
 pub(crate) fn components(path: &Path, windows: bool) -> Result<Vec<String>, Error> {
     let s = path.to_str().ok_or(Error::Layout)?;

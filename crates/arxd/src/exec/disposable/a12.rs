@@ -77,7 +77,7 @@ fn decode(bytes: &[u8], run: &str, source: &str) -> Option<Delivery> {
         && d.workspace.mode == 0o40700
         && d.harness.uid == 0
         && d.harness.gid == 0
-        && d.harness.mode == 0o100700
+        && d.harness.mode == 0o100_700
         && d.harness.nlink == 1
         && (4..=128 * 1024 * 1024).contains(&d.harness.size)
         && hex(&d.harness.sha256, 64)
@@ -97,7 +97,7 @@ fn owned_pins(d: &Delivery, root: &Pin, workspace: &Pin, harness: &Pin, target: 
         && workspace == &d.workspace
         && harness == &d.harness
         && target.uid == 0
-        && target.mode & 0o170000 == 0o100000
+        && target.mode & 0o170_000 == 0o100_000
         && target.mode & 0o6022 == 0
         && target.mode & 0o111 != 0
         && target.nlink == 1
@@ -105,7 +105,7 @@ fn owned_pins(d: &Delivery, root: &Pin, workspace: &Pin, harness: &Pin, target: 
 fn runs_identity(expected: (u64, u64), observed: (u64, u64), mode: u32, uid: u32) -> bool {
     expected.1 > 0
         && expected == observed
-        && mode & 0o170000 == 0o040000
+        && mode & 0o170_000 == 0o040_000
         && mode & 0o022 == 0
         && uid == 0
 }
@@ -117,7 +117,7 @@ fn record_bytes(
     size: u64,
 ) -> Option<Vec<u8>> {
     use std::io::Read;
-    if mode != 0o100600 || uid != 0 || nlink != 1 || size > 4096 {
+    if mode != 0o100_600 || uid != 0 || nlink != 1 || size > 4096 {
         return None;
     }
     let mut bytes = vec![];
@@ -1088,13 +1088,13 @@ fn a12_delivery_schema_and_layout_counterfactuals() {
         assert!(layout(Path::new(wrong)).is_none());
     }
     let pin = |uid, mode| serde_json::json!({"dev":1,"ino":9,"uid":uid,"gid":uid,"mode":mode,"nlink":1,"size":0,"sha256":""});
-    let mut value = serde_json::json!({"version":1,"run":run,"source_sha":"a".repeat(40),"workflow_sha":"a".repeat(40),"uid":1001,"gid":1001,"root":pin(1001,0o40700),"workspace":pin(1001,0o40700),"harness":pin(0,0o100700)});
+    let mut value = serde_json::json!({"version":1,"run":run,"source_sha":"a".repeat(40),"workflow_sha":"a".repeat(40),"uid":1001,"gid":1001,"root":pin(1001,0o40700),"workspace":pin(1001,0o40700),"harness":pin(0,0o100_700)});
     value["harness"]["size"] = 4.into();
     value["harness"]["sha256"] = "b".repeat(64).into();
     let bytes = serde_json::to_vec(&value).unwrap();
     let d = decode(&bytes, "123-1", &"a".repeat(40)).unwrap();
     let target = Pin {
-        mode: 0o100755,
+        mode: 0o100_755,
         ..d.harness.clone()
     };
     assert!(owned_pins(&d, &d.root, &d.workspace, &d.harness, &target));
@@ -1110,7 +1110,7 @@ fn a12_delivery_schema_and_layout_counterfactuals() {
             match field {
                 0 => p.dev += 1,
                 1 => p.ino += 1,
-                2 => p.mode = 0o120777,
+                2 => p.mode = 0o120_777,
                 3 => p.uid += 1,
                 4 => p.gid += 1,
                 5 => p.nlink += 1,
@@ -1169,17 +1169,17 @@ fn a12_delivery_schema_and_layout_counterfactuals() {
 fn a12_actual_reader_and_per_call_refusal() {
     let bytes = b"{}";
     assert_eq!(
-        record_bytes(&bytes[..], 0o100600, 0, 1, 2),
+        record_bytes(&bytes[..], 0o100_600, 0, 1, 2),
         Some(bytes.to_vec())
     );
     for (mode, uid, nlink, size) in [
-        (0o100644, 0, 1, 2),
-        (0o120600, 0, 1, 2),
-        (0o100600, 1, 1, 2),
-        (0o100600, 0, 2, 2),
-        (0o100600, 0, 1, 4097),
-        (0o100600, 0, 1, 1),
-        (0o100600, 0, 1, 3),
+        (0o100_644, 0, 1, 2),
+        (0o120_600, 0, 1, 2),
+        (0o100_600, 1, 1, 2),
+        (0o100_600, 0, 2, 2),
+        (0o100_600, 0, 1, 4097),
+        (0o100_600, 0, 1, 1),
+        (0o100_600, 0, 1, 3),
     ] {
         assert!(record_bytes(&bytes[..], mode, uid, nlink, size).is_none());
     }
@@ -1201,7 +1201,7 @@ fn a12_actual_reader_and_per_call_refusal() {
             Err(std::io::ErrorKind::Other.into())
         }
     }
-    assert!(record_bytes(Broken, 0o100600, 0, 1, 2).is_none());
+    assert!(record_bytes(Broken, 0o100_600, 0, 1, 2).is_none());
 }
 
 #[test]
@@ -1212,7 +1212,7 @@ fn a12_runs_reopen_identity_counterfactuals() {
         ((7, 10), 0o40755, 0),
         ((7, 9), 0o40775, 0),
         ((7, 9), 0o40755, 1001),
-        ((7, 9), 0o100755, 0),
+        ((7, 9), 0o100_755, 0),
     ] {
         assert!(!runs_identity((7, 9), observed, mode, uid));
     }
