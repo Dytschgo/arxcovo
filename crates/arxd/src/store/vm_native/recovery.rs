@@ -109,11 +109,10 @@ pub(crate) fn admit_epoch(db: &Connection, scope: Scope, epoch: Id) -> Result<()
 }
 
 pub(crate) fn requires_release(db: &Connection, kind: CleanupKind) -> Result<bool> {
-    let (vm, activity) = match kind {
-        CleanupKind::Recovery { vm, activity_id } | CleanupKind::Expiry { vm, activity_id } => {
-            (vm, activity_id)
-        }
-        _ => return Ok(false),
+    let (CleanupKind::Recovery { vm, activity_id } | CleanupKind::Expiry { vm, activity_id }) =
+        kind
+    else {
+        return Ok(false);
     };
     Ok(super::count(
         db,
@@ -122,7 +121,7 @@ pub(crate) fn requires_release(db: &Connection, kind: CleanupKind) -> Result<boo
          LEFT JOIN vm_snapshot_release r ON r.generation=g.id
          WHERE v.id=?1 AND v.cleanup_id=?2 AND g.active=1 AND g.static_id IS NULL
            AND r.disposition IS NULL",
-        params![vm, activity],
+        params![vm, activity_id],
     )? != 0)
 }
 

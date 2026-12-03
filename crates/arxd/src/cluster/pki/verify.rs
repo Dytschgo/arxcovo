@@ -122,11 +122,7 @@ impl PeerVerifier {
     pub fn server(self) -> Arc<Self> {
         Arc::new(self)
     }
-    fn bounds(
-        &self,
-        ee: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-    ) -> Result<(), Error> {
+    fn bounds(ee: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>]) -> Result<(), Error> {
         if !intermediates.is_empty() {
             return Err(VerifyRefusal::Intermediates.into());
         }
@@ -156,7 +152,7 @@ impl ServerCertVerifier for PeerVerifier {
         _: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        self.bounds(ee, intermediates)?;
+        Self::bounds(ee, intermediates)?;
         rustls::client::verify_server_cert_signed_by_trust_anchor(
             &ParsedCertificate::try_from(ee)?,
             &self.roots,
@@ -213,7 +209,7 @@ impl ClientCertVerifier for PeerVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        self.bounds(ee, intermediates)?;
+        Self::bounds(ee, intermediates)?;
         self.inner.verify_client_cert(ee, &[], now)?;
         self.authorize(ee, None)?;
         Ok(ClientCertVerified::assertion())

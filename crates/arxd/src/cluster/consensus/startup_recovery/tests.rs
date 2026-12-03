@@ -106,10 +106,11 @@ fn state_bytes(owner: &Owner) -> Vec<(String, Vec<u8>)> {
     rows.sort();
     rows
 }
-pub(super) fn after_creation_result(result: &Result<()>) {
-    if result.is_err() && CREATION_FAULT.with(|s| s.borrow().is_some_and(|(_, panic)| panic)) {
-        panic!("ordinary unwind after recorded first refusal");
-    }
+pub(super) fn after_creation_result(result: Result<()>) {
+    assert!(
+        !(result.is_err() && CREATION_FAULT.with(|s| s.borrow().is_some_and(|(_, panic)| panic))),
+        "ordinary unwind after recorded first refusal"
+    );
 }
 pub(super) fn creation_phase(stage: &str, owner: &Owner) -> Result<()> {
     use crate::cluster::startup_plan::tests::objects;
@@ -122,9 +123,7 @@ pub(super) fn creation_phase(stage: &str, owner: &Owner) -> Result<()> {
         && target == stage
     {
         EFFECT.with(|s| *s.borrow_mut() = state_bytes(owner));
-        if panic && stage == "captured" {
-            panic!("ordinary creation unwind");
-        }
+        assert!(!(panic && stage == "captured"), "ordinary creation unwind");
         return Err(Refusal::Clock);
     }
     Ok(())
@@ -338,14 +337,14 @@ fn handoff_real_stage_failure_sticky_and_unwind() {
             }
         );
         assert!(matches!(prepared.creation, Creation::Failed(first) if first == r));
-        if stage != "staged" {
-            EFFECT.with(|s| assert_eq!(state_bytes(&prepared.owner), *s.borrow()));
-        } else {
+        if stage == "staged" {
             assert_eq!(baseline(&prepared.owner), original);
             assert_eq!(
                 state_bytes(&prepared.owner),
                 crate::cluster::startup_plan::tests::capture_effect()
             );
+        } else {
+            EFFECT.with(|s| assert_eq!(state_bytes(&prepared.owner), *s.borrow()));
         }
         probe_outer(&prepared.owner.plan.state, true);
         drop(staged);
@@ -804,10 +803,13 @@ fn recovery_accepts_wall_behind_floor_within_skew() {
     let l = Layout::new();
     initialized(&l);
     let expected = identity(&l);
-    let wall = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
+    let wall = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
     let floor = wall + crate::cluster::enrollment::SKEW_MS;
     found(&l, &expected, floor);
     let prepared = prepare(l.plan("recover-founder"), Some(&expected), None, false).unwrap();
@@ -1206,10 +1208,13 @@ fn missing_artifact_wrong_binding_and_behind_floor_unchanged() {
         let l = Layout::new();
         initialized(&l);
         let mut expected = identity(&l);
-        let wall = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+        let wall = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
         found(
             &l,
             &expected,

@@ -74,6 +74,10 @@ pub struct Activity {
     _service_pins: Vec<crate::service::native::Observed>,
 }
 impl Activity {
+    /// # Errors
+    ///
+    /// Returns an error if the directory fails path/permission checks, locking
+    /// fails, or the SQLite store cannot be opened or migrated.
     pub fn open(dir: &Path) -> Result<Self> {
         Self::open_inner(dir, Vec::new(), false)
     }
@@ -244,7 +248,10 @@ impl Activity {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
             .map_err(|_| anyhow::anyhow!("discovery unavailable"))?
             + 1;
-        Ok((ticket, now_ms()? as u64))
+        Ok((
+            ticket,
+            u64::try_from(now_ms()?).map_err(|_| anyhow::anyhow!("invalid clock"))?,
+        ))
     }
     pub(crate) fn cache_discovery(&self, observation: (u64, u64), response: &serde_json::Value) {
         if response["outcome"] != "succeeded" {
@@ -292,6 +299,11 @@ impl Activity {
         Ok(())
     }
     /// Application host identity only, unrelated to Raft node IDs or certificates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store lock is unavailable or the identity row is
+    /// missing or malformed.
     pub fn host_id(&self) -> Result<String> {
         let db = self
             .db
@@ -299,6 +311,10 @@ impl Activity {
             .map_err(|_| anyhow::anyhow!("activity unavailable"))?;
         read_host_id(&db)
     }
+    /// # Errors
+    ///
+    /// Returns an error if the tool or principal is invalid or the record cannot
+    /// be persisted.
     pub fn start(&self, principal: &str, tool: &str) -> Result<i64> {
         let tool = Tool::parse(tool)?;
         if matches!(tool, Tool::ServiceStart | Tool::ServiceStop) {
@@ -313,9 +329,17 @@ impl Activity {
         }
         self.start_typed(principal, tool, false, Some(IdentityMode::DedicatedAccount))
     }
+    /// # Errors
+    ///
+    /// Returns an error if the tool or principal is invalid or the record cannot
+    /// be persisted.
     pub fn start_development(&self, principal: &str, tool: &str) -> Result<i64> {
         self.start_execution(principal, tool, IdentityMode::DevelopmentCurrentUser)
     }
+    /// # Errors
+    ///
+    /// Returns an error if the tool or principal is invalid or the record cannot
+    /// be persisted.
     pub fn start_execution(&self, principal: &str, tool: &str, mode: IdentityMode) -> Result<i64> {
         self.start_typed(principal, Tool::parse(tool)?, false, Some(mode))
     }
@@ -335,6 +359,10 @@ impl Activity {
         Self::retain_activity(tx)
     }
     /// Lifecycle records are daemon-only, with a fixed principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lifecycle record cannot be persisted.
     pub fn start_lifecycle(&self, event: Lifecycle) -> Result<i64> {
         self.start_typed(
             "arxd",
@@ -370,11 +398,20 @@ impl Activity {
         tx.commit()?;
         Ok(id)
     }
+    /// # Errors
+    ///
+    /// Returns an error if the outcome is invalid or the activity cannot be
+    /// completed.
     pub fn finish(&self, id: i64, outcome: &str) -> Result<()> {
         self.finish_typed(id, Outcome::parse(outcome)?, &Metadata::default())
     }
     /// Cancellation, timeout and shutdown complete as `Outcome::Failed` with
     /// `StopReason::Cancelled`, `Timeout` or `Shutdown`; never as outcome strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the outcome or metadata is invalid or the activity is
+    /// not in the started state.
     pub fn finish_typed(&self, id: i64, outcome: Outcome, metadata: &Metadata) -> Result<()> {
         if outcome == Outcome::Started {
             anyhow::bail!("invalid completion");
@@ -611,6 +648,11 @@ impl Activity {
     }
 
     /// Caller must use its own committed read id; SQL bounds both rows and values.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the arguments or cursor are invalid or the database
+    /// query fails.
     pub fn list(&self, principal: &str, read_id: i64, args: &ListActivity) -> Result<ActivityPage> {
         self.list_filtered(principal, read_id, args, None)
     }
@@ -818,6 +860,7 @@ pub enum Tool {
     ServiceStop,
 }
 impl Tool {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ListHosts => "list_hosts",
@@ -829,6 +872,9 @@ impl Tool {
             Self::ServiceStop => "service_stop",
         }
     }
+    /// # Errors
+    ///
+    /// Returns an error if `value` is not a recognized tool name.
     pub fn parse(value: &str) -> Result<Self> {
         match value {
             "list_hosts" => Ok(Self::ListHosts),
@@ -858,6 +904,7 @@ pub enum Outcome {
     Interrupted,
 }
 impl Outcome {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Started => "started",
@@ -868,6 +915,9 @@ impl Outcome {
             Self::Interrupted => "interrupted",
         }
     }
+    /// # Errors
+    ///
+    /// Returns an error if `value` is not a recognized outcome name.
     pub fn parse(value: &str) -> Result<Self> {
         match value {
             "started" => Ok(Self::Started),
@@ -904,6 +954,7 @@ pub enum Reason {
     Shutdown,
 }
 impl Reason {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Unavailable => "unavailable",
@@ -943,6 +994,7 @@ pub enum Program {
     Path,
 }
 impl Program {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cargo => "cargo",
@@ -966,6 +1018,7 @@ pub enum Rights {
     Admin,
 }
 impl Rights {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Standard => "standard",
@@ -981,6 +1034,7 @@ pub enum ObservedKind {
     UnixUid,
 }
 impl ObservedKind {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::WindowsSid => "windows_sid",
@@ -998,6 +1052,7 @@ pub enum ObservationPoint {
     Child,
 }
 impl ObservationPoint {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PostSwitch => "post_switch",
@@ -1022,6 +1077,7 @@ pub enum StopReason {
     Failed,
 }
 impl StopReason {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Exited => "exited",
@@ -1045,6 +1101,7 @@ pub enum TreeBoundary {
     ProcessGroup,
 }
 impl TreeBoundary {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::WindowsJob => "windows_job",
@@ -1096,6 +1153,7 @@ pub enum IdentityMode {
     CurrentUser,
 }
 impl IdentityMode {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::DedicatedAccount => "dedicated_account",
@@ -1205,6 +1263,9 @@ fn default_limit() -> u8 {
     20
 }
 impl ListActivity {
+    /// # Errors
+    ///
+    /// Returns an error if `limit` or `before_id` is outside the allowed bounds.
     pub fn validate(&self) -> Result<()> {
         if !(1..=50).contains(&self.limit) || self.before_id.is_some_and(|n| n <= 0) {
             anyhow::bail!("invalid activity arguments");
@@ -1230,7 +1291,7 @@ fn now_ms() -> Result<i64> {
     if n > 253_402_300_799_999 {
         anyhow::bail!("invalid clock");
     }
-    Ok(n as i64)
+    i64::try_from(n).map_err(|_| anyhow::anyhow!("invalid clock"))
 }
 fn check_size(db: &Connection) -> Result<()> {
     let pages: u64 = db.pragma_query_value(None, "page_count", |r| r.get(0))?;

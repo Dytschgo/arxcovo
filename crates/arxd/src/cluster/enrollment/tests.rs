@@ -53,8 +53,8 @@ fn grant(o: Outcome) -> EnrollmentGrant {
         other => panic!("expected grant, got {other:?}"),
     }
 }
-fn reject(s: &mut EnrollmentState, cmd: Command, r: Reject) {
-    assert_eq!(s.apply_test(&cmd), Outcome::Rejected(r));
+fn reject(s: &mut EnrollmentState, cmd: &Command, r: Reject) {
+    assert_eq!(s.apply_test(cmd), Outcome::Rejected(r));
 }
 fn only_time_changed(before: &EnrollmentState, after: &EnrollmentState, time: u64) {
     let mut expected = before.clone();
@@ -127,27 +127,27 @@ fn spki_is_exact_bytes_with_explicit_bounds() {
 #[test]
 fn secret_markers_never_escape_debug_even_after_retry() {
     let marker: [u8; 32] = *b"SYNTHETIC-ONLY-SECRET-MARKER-001";
-    let c = JoinCode::generate(CLUSTER, [2; 32], fixture_anchor(), |bytes: &mut [u8]| {
+    let join_code = JoinCode::generate(CLUSTER, [2; 32], fixture_anchor(), |bytes: &mut [u8]| {
         if bytes.len() == 32 {
             bytes.copy_from_slice(&marker);
         } else {
             bytes.fill(9);
-        };
+        }
         Ok::<_, ()>(())
     })
     .unwrap();
-    let (secret, proof_bytes) = code::privacy_fixture(&c);
-    let proof = c.proof();
-    let mut s = state();
-    let m = s.apply_test(&mint(&c, 1, 0));
-    let r = s.apply_test(&redeem(&c, 2, 4, 1));
-    let retry = s.apply_test(&redeem(&c, 2, 4, 2));
-    let g = grant(r.clone());
+    let (secret, proof_bytes) = code::privacy_fixture(&join_code);
+    let proof = join_code.proof();
+    let mut state = state();
+    let minted = state.apply_test(&mint(&join_code, 1, 0));
+    let redeemed = state.apply_test(&redeem(&join_code, 2, 4, 1));
+    let retry = state.apply_test(&redeem(&join_code, 2, 4, 2));
+    let enrolled = grant(redeemed.clone());
     for output in [
-        format!("{s:?}"),
-        format!("{m:?}{r:?}{retry:?}{g:?}"),
-        format!("{c:?}{proof:?}{secret:?}"),
-        format!("{:?}", redeem(&c, 2, 4, 2)),
+        format!("{state:?}"),
+        format!("{minted:?}{redeemed:?}{retry:?}{enrolled:?}"),
+        format!("{join_code:?}{proof:?}{secret:?}"),
+        format!("{:?}", redeem(&join_code, 2, 4, 2)),
     ] {
         for forbidden in [
             String::from_utf8(marker.to_vec()).unwrap(),
@@ -155,15 +155,18 @@ fn secret_markers_never_escape_debug_even_after_retry() {
             format!("{marker:?}"),
             hex::encode(proof_bytes),
             format!("{proof_bytes:?}"),
-            c.expose_for_owner_transfer(),
+            join_code.expose_for_owner_transfer(),
         ] {
             assert!(!output.contains(&forbidden));
         }
     }
-    assert_eq!(format!("{c:?}"), "<redacted>");
+    assert_eq!(format!("{join_code:?}"), "<redacted>");
     assert_eq!(format!("{secret:?}"), "<redacted>");
     assert_eq!(format!("{proof:?}"), "<redacted>");
-    assert_eq!(s.records[&c.code_id()].verifier, c.verifier());
+    assert_eq!(
+        state.records[&join_code.code_id()].verifier,
+        join_code.verifier()
+    );
 }
 
 #[test]
@@ -191,7 +194,7 @@ fn identity_replay_and_node_ids_survive_pruning() {
         (4, 2, Reject::Consumed, 5),
     ] {
         let before = s.clone();
-        reject(&mut s, redeem(&a, request, k, time), reason);
+        reject(&mut s, &redeem(&a, request, k, time), reason);
         only_time_changed(&before, &s, time);
     }
     assert_eq!(grant(s.apply_test(&redeem(&b, 4, 2, 6))).node(), node(11));
@@ -203,7 +206,7 @@ fn identity_replay_and_node_ids_survive_pruning() {
         Err(IssueRefusal::GrantExpired)
     );
     let prune = CODE_TTL_MS + TOMBSTONE_MS;
-    reject(&mut s, redeem(&a, 3, 1, prune), Reject::UnknownCode);
+    reject(&mut s, &redeem(&a, 3, 1, prune), Reject::UnknownCode);
     assert!(s.records.is_empty());
     let c = code(3);
     s.apply_test(&mint(&c, 3, prune));
@@ -224,19 +227,19 @@ fn first_applier_wins_and_proof_precedes_consumed_or_expired_status() {
             *presented = code(2).verifier();
         }
         let before = s.clone();
-        reject(&mut s, wrong.clone(), Reject::BadProof);
+        reject(&mut s, &wrong, Reject::BadProof);
         only_time_changed(&before, &s, 1);
         let g = grant(s.apply_test(&redeem(&c, 5, winner, 2)));
         assert_eq!(g.key(), key(winner));
-        reject(&mut s, redeem(&c, 5, loser, 3), Reject::KeyConflict);
-        reject(&mut s, wrong, Reject::BadProof);
+        reject(&mut s, &redeem(&c, 5, loser, 3), Reject::KeyConflict);
+        reject(&mut s, &wrong, Reject::BadProof);
         assert_eq!(s.next_node_id, node(11));
         let mut wrong_cluster = redeem(&c, 5, winner, u64::MAX);
         if let Command::Redeem { cluster, .. } = &mut wrong_cluster {
             *cluster = [0; 16];
         }
         let before = s.clone();
-        reject(&mut s, wrong_cluster, Reject::WrongCluster);
+        reject(&mut s, &wrong_cluster, Reject::WrongCluster);
         assert_eq!(s, before);
     }
 }
@@ -253,24 +256,28 @@ fn skew_boundaries_ratchet_and_invalid_times_do_not_mutate() {
     );
     reject(
         &mut base.clone(),
-        redeem(&c, 2, 1, last + 1),
+        &redeem(&c, 2, 1, last + 1),
         Reject::Expired,
     );
     let mut s = base.clone();
-    reject(&mut s, redeem(&code(2), 2, 1, 100_000), Reject::UnknownCode);
+    reject(
+        &mut s,
+        &redeem(&code(2), 2, 1, 100_000),
+        Reject::UnknownCode,
+    );
     let g = grant(s.clone().apply_test(&redeem(&c, 2, 1, 70_000)));
     assert_eq!(g.applied_ms(), 100_000);
     let before = s.clone();
-    reject(&mut s, redeem(&c, 2, 1, 69_999), Reject::ClockBehind);
+    reject(&mut s, &redeem(&c, 2, 1, 69_999), Reject::ClockBehind);
     assert_eq!(s, before);
-    reject(&mut s, redeem(&c, 2, 1, CODE_TTL_MS), Reject::Expired);
+    reject(&mut s, &redeem(&c, 2, 1, CODE_TTL_MS), Reject::Expired);
     let before = s.clone();
-    reject(&mut s, redeem(&c, 2, 1, 100_000), Reject::ClockBehind);
+    reject(&mut s, &redeem(&c, 2, 1, 100_000), Reject::ClockBehind);
     assert_eq!(s, before);
     for time in [MAX_TIME_MS + 1, u64::MAX] {
         for cmd in [mint(&c, 1, time), redeem(&c, 2, 1, time)] {
             let before = s.clone();
-            reject(&mut s, cmd, Reject::TimeOutOfRange);
+            reject(&mut s, &cmd, Reject::TimeOutOfRange);
             assert_eq!(s, before);
         }
     }
@@ -309,15 +316,15 @@ fn mint_order_pending_cap_and_replay_never_extend_expiry() {
             replay: true
         }
     );
-    reject(&mut s, mint(&code(9), 1, 2), Reject::RequestConflict);
+    reject(&mut s, &mint(&code(9), 1, 2), Reject::RequestConflict);
     let mut changed = mint(&code(1), 1, 3);
     if let Command::Mint { verifier, .. } = &mut changed {
         *verifier = code(2).verifier();
     }
-    reject(&mut s, changed, Reject::RequestConflict);
-    reject(&mut s, mint(&code(1), 9, 4), Reject::CodeIdCollision);
+    reject(&mut s, &changed, Reject::RequestConflict);
+    reject(&mut s, &mint(&code(1), 9, 4), Reject::CodeIdCollision);
     let before = s.clone();
-    reject(&mut s, mint(&code(9), 9, 5), Reject::TooManyPending);
+    reject(&mut s, &mint(&code(9), 9, 5), Reject::TooManyPending);
     only_time_changed(&before, &s, 5);
     assert!(matches!(
         s.apply_test(&mint(&code(9), 9, CODE_TTL_MS - 2 * SKEW_MS)),
@@ -326,7 +333,7 @@ fn mint_order_pending_cap_and_replay_never_extend_expiry() {
     assert_eq!(s.records.len(), 9);
     reject(
         &mut s,
-        redeem(&code(1), 10, 1, CODE_TTL_MS + TOMBSTONE_MS),
+        &redeem(&code(1), 10, 1, CODE_TTL_MS + TOMBSTONE_MS),
         Reject::UnknownCode,
     );
 }
@@ -346,7 +353,7 @@ fn retained_cap_only_pruning_frees_records_and_replay_precedes_full() {
         }
     }
     let before = s.clone();
-    reject(&mut s, mint(&code(65), 65, 65), Reject::StateFull);
+    reject(&mut s, &mint(&code(65), 65, 65), Reject::StateFull);
     only_time_changed(&before, &s, 65);
     assert_eq!(s.records.len(), 55);
     assert_eq!(
@@ -357,10 +364,10 @@ fn retained_cap_only_pruning_frees_records_and_replay_precedes_full() {
         }
     );
     assert!(grant(s.apply_test(&redeem(&code(1), 1, 1, 67))).replay());
-    reject(&mut s, mint(&code(65), 1, 68), Reject::RequestConflict);
-    reject(&mut s, mint(&code(1), 65, 69), Reject::CodeIdCollision);
+    reject(&mut s, &mint(&code(65), 1, 68), Reject::RequestConflict);
+    reject(&mut s, &mint(&code(1), 65, 69), Reject::CodeIdCollision);
     let prune = 1 + CODE_TTL_MS + TOMBSTONE_MS;
-    reject(&mut s, mint(&code(65), 65, prune - 1), Reject::StateFull);
+    reject(&mut s, &mint(&code(65), 65, prune - 1), Reject::StateFull);
     assert!(matches!(
         s.apply_test(&mint(&code(65), 65, prune)),
         Outcome::Minted { replay: false, .. }
@@ -384,7 +391,7 @@ fn node_exhaustion_never_issues_max_and_leaves_pending_intact() {
         node(u64::MAX - 1)
     );
     let before = s.clone();
-    reject(&mut s, redeem(&b, 4, 2, 2), Reject::NodeIdsExhausted);
+    reject(&mut s, &redeem(&b, 4, 2, 2), Reject::NodeIdsExhausted);
     only_time_changed(&before, &s, 2);
     assert!(s.records[&b.code_id()].consumed.is_none());
     assert_eq!(
@@ -450,7 +457,7 @@ fn replies_are_generic_and_replicas_deterministic() {
                 JoinerReply::Rejected
             }
         );
-        assert!(!r.to_string().contains("["));
+        assert!(!r.to_string().contains('['));
     }
     assert_eq!(
         Outcome::Minted {
@@ -538,11 +545,15 @@ fn pending_precedes_total_cap_and_rejects_still_prune() {
         }
     }
     assert_eq!(s.records.len(), 55);
-    reject(&mut s, mint(&code(65), 65, 1), Reject::TooManyPending);
+    reject(&mut s, &mint(&code(65), 65, 1), Reject::TooManyPending);
     let prune = CODE_TTL_MS + TOMBSTONE_MS;
     let next = s.next_node_id;
     // A later rejection performs the common pruning step but never allocates.
-    reject(&mut s, redeem(&code(65), 65, 1, prune), Reject::UnknownCode);
+    reject(
+        &mut s,
+        &redeem(&code(65), 65, 1, prune),
+        Reject::UnknownCode,
+    );
     assert!(s.records.is_empty());
     assert_eq!(s.next_node_id, next);
 }
@@ -583,7 +594,7 @@ fn registry_validation_replay_gates_and_authorization() {
             proposed_at_ms: 0,
         },
     ] {
-        reject(&mut s, cmd, Reject::NotFounded);
+        reject(&mut s, &cmd, Reject::NotFounded);
     }
     let invalid = vec![
         vec![],
@@ -591,7 +602,7 @@ fn registry_validation_replay_gates_and_authorization() {
         vec![(node(2), key(2)), (node(1), key(1))],
         vec![(node(1), key(1)), (node(1), key(2))],
         vec![(node(1), key(1)), (node(2), key(1))],
-        (1..=17).map(|n| (node(n), key(n as u8))).collect(),
+        (1u8..=17).map(|n| (node(u64::from(n)), key(n))).collect(),
     ];
     for founded in [false, true] {
         if founded {
@@ -602,7 +613,7 @@ fn registry_validation_replay_gates_and_authorization() {
         }
         for pairs in &invalid {
             let before = s.clone();
-            reject(&mut s, found(pairs.clone()), Reject::BadFounders);
+            reject(&mut s, &found(pairs.clone()), Reject::BadFounders);
             assert_eq!(s, before);
         }
     }
@@ -612,7 +623,7 @@ fn registry_validation_replay_gates_and_authorization() {
     );
     reject(
         &mut s,
-        found(vec![(node(1), key(249))]),
+        &found(vec![(node(1), key(249))]),
         Reject::AlreadyFounded,
     );
     assert_eq!(
@@ -632,13 +643,13 @@ fn registry_validation_replay_gates_and_authorization() {
         node: node(n),
         proposed_at_ms: 0,
     };
-    reject(&mut s, remove(10), Reject::UnknownNode);
-    reject(&mut s, remove(1), Reject::LastMember);
+    reject(&mut s, &remove(10), Reject::UnknownNode);
+    reject(&mut s, &remove(1), Reject::LastMember);
     for (n, k) in [(1, 1), (2, 2)] {
         s.apply_test(&mint(&code(n), n, 0));
-        reject(&mut s, redeem(&code(n), n, 250, 0), Reject::KeyInUse);
+        reject(&mut s, &redeem(&code(n), n, 250, 0), Reject::KeyInUse);
         if n == 2 {
-            reject(&mut s, redeem(&code(n), n, 1, 0), Reject::KeyInUse);
+            reject(&mut s, &redeem(&code(n), n, 1, 0), Reject::KeyInUse);
         }
         grant(s.apply_test(&redeem(&code(n), n, k, 0)));
     }
@@ -655,9 +666,9 @@ fn registry_validation_replay_gates_and_authorization() {
         s.authorize_peer(CLUSTER, node(10), key(1)),
         Err(PeerRefusal::NotMember)
     );
-    reject(&mut s, redeem(&code(1), 1, 1, 0), Reject::Revoked);
+    reject(&mut s, &redeem(&code(1), 1, 1, 0), Reject::Revoked);
     let prune = CODE_TTL_MS + TOMBSTONE_MS;
-    reject(&mut s, redeem(&code(2), 2, 2, prune), Reject::UnknownCode);
+    reject(&mut s, &redeem(&code(2), 2, 2, prune), Reject::UnknownCode);
     assert!(s.records.is_empty());
     assert_eq!(s.authorize_peer(CLUSTER, node(11), key(2)), Ok(()));
 }
@@ -665,7 +676,9 @@ fn registry_validation_replay_gates_and_authorization() {
 fn registry_capacity_rejection_keeps_code_and_counter() {
     let mut s = EnrollmentState::new(CLUSTER, node(17));
     assert_eq!(
-        s.apply_test(&found((1..=16).map(|n| (node(n), key(n as u8))).collect())),
+        s.apply_test(&found(
+            (1u8..=16).map(|n| (node(u64::from(n)), key(n))).collect(),
+        )),
         Outcome::Founded { replay: false }
     );
     let c = JoinCode::generate(
@@ -680,7 +693,7 @@ fn registry_capacity_rejection_keeps_code_and_counter() {
     .unwrap();
     s.apply_test(&mint(&c, 80, 0));
     let before = s.clone();
-    reject(&mut s, redeem(&c, 80, 80, 0), Reject::MembersFull);
+    reject(&mut s, &redeem(&c, 80, 80, 0), Reject::MembersFull);
     assert_eq!(s, before);
     s.apply_test(&Command::Remove {
         cluster: CLUSTER,
@@ -735,7 +748,7 @@ fn registry_commands_preserve_common_time_and_prune_prefix() {
                 }
             };
             let before = s.clone();
-            reject(&mut s, cmd, reason);
+            reject(&mut s, &cmd, reason);
             assert_eq!(s, before);
         }
     }
@@ -744,7 +757,7 @@ fn registry_commands_preserve_common_time_and_prune_prefix() {
     let next = s.next_node_id;
     reject(
         &mut s,
-        Command::Found {
+        &Command::Found {
             cluster: CLUSTER,
             members: FoundMembers::new([]).unwrap(),
             proposed_at_ms: prune,
@@ -757,7 +770,7 @@ fn registry_commands_preserve_common_time_and_prune_prefix() {
     let before = s.clone();
     reject(
         &mut s,
-        Command::Remove {
+        &Command::Remove {
             cluster: CLUSTER,
             node: node(1),
             proposed_at_ms: prune - SKEW_MS - 1,
@@ -769,7 +782,7 @@ fn registry_commands_preserve_common_time_and_prune_prefix() {
 
 #[test]
 fn founder_count_cap_is_independent_of_allocation_and_other_structure() {
-    for count in [17, 64] {
+    for count in [17u8, 64] {
         for already_founded in [false, true] {
             let mut s = EnrollmentState::new(CLUSTER, node(65));
             if already_founded {
@@ -779,7 +792,7 @@ fn founder_count_cap_is_independent_of_allocation_and_other_structure() {
                 );
             }
             let before = s.clone();
-            let pairs = (1..=count).map(|n| (node(n), key(n as u8))).collect();
+            let pairs = (1..=count).map(|n| (node(u64::from(n)), key(n))).collect();
             assert_eq!(
                 s.apply_test(&found(pairs)),
                 Outcome::Rejected(Reject::BadFounders)

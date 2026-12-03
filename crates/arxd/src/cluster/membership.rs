@@ -44,82 +44,85 @@ impl Membership {
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>, MembershipError> {
-        let mut b = vec![1, self.configs().len() as u8];
-        for c in self.configs() {
-            b.push(c.len() as u8);
-            for n in c {
-                b.extend(n.to_be_bytes());
+        let mut bytes = vec![
+            1,
+            u8::try_from(self.configs().len()).map_err(|_| MembershipError)?,
+        ];
+        for config in self.configs() {
+            bytes.push(u8::try_from(config.len()).map_err(|_| MembershipError)?);
+            for node in config {
+                bytes.extend(node.to_be_bytes());
             }
         }
-        b.push(self.nodes().len() as u8);
-        for (n, a) in self.nodes() {
-            b.extend(n.to_be_bytes());
-            b.push(a.len() as u8);
-            b.extend(a.as_bytes());
+        bytes.push(u8::try_from(self.nodes().len()).map_err(|_| MembershipError)?);
+        for (node, addr) in self.nodes() {
+            bytes.extend(node.to_be_bytes());
+            bytes.push(u8::try_from(addr.len()).map_err(|_| MembershipError)?);
+            bytes.extend(addr.as_bytes());
         }
-        if b.len() > 4096 {
+        if bytes.len() > 4096 {
             return Err(MembershipError);
         }
-        Ok(b)
+        Ok(bytes)
     }
 
-    pub(crate) fn decode(b: &[u8]) -> Result<Self, MembershipError> {
-        if b.is_empty() || b.len() > 4096 {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, MembershipError> {
+        if bytes.is_empty() || bytes.len() > 4096 {
             return Err(MembershipError);
         }
-        let mut r = Reader(b);
-        if r.byte()? != 1 {
+        let mut reader = Reader(bytes);
+        if reader.byte()? != 1 {
             return Err(MembershipError);
         }
-        let count = r.byte()?;
+        let count = reader.byte()?;
         if !(1..=2).contains(&count) {
             return Err(MembershipError);
         }
         let mut configs = Vec::new();
         for _ in 0..count {
-            let n = r.byte()?;
-            if !(1..=16).contains(&n) {
+            let voters = reader.byte()?;
+            if !(1..=16).contains(&voters) {
                 return Err(MembershipError);
             }
-            let mut c = BTreeSet::new();
+            let mut config = BTreeSet::new();
             let mut prev = 0;
-            for _ in 0..n {
-                let v = r.u64()?;
-                if v <= prev {
+            for _ in 0..voters {
+                let voter = reader.u64()?;
+                if voter <= prev {
                     return Err(MembershipError);
                 }
-                prev = v;
-                c.insert(v);
+                prev = voter;
+                config.insert(voter);
             }
-            configs.push(c);
+            configs.push(config);
         }
-        let n = r.byte()?;
-        if !(1..=16).contains(&n) {
+        let node_count = reader.byte()?;
+        if !(1..=16).contains(&node_count) {
             return Err(MembershipError);
         }
         let mut nodes = BTreeMap::new();
         let mut prev = 0;
-        for _ in 0..n {
-            let v = r.u64()?;
-            if v <= prev {
+        for _ in 0..node_count {
+            let node_id = reader.u64()?;
+            if node_id <= prev {
                 return Err(MembershipError);
             }
-            prev = v;
-            let len = r.byte()? as usize;
+            prev = node_id;
+            let len = reader.byte()? as usize;
             if !(1..=200).contains(&len) {
                 return Err(MembershipError);
             }
-            let a = std::str::from_utf8(r.take(len)?).map_err(|_| MembershipError)?;
-            if !valid_address(a) {
+            let addr = std::str::from_utf8(reader.take(len)?).map_err(|_| MembershipError)?;
+            if !valid_address(addr) {
                 return Err(MembershipError);
             }
-            nodes.insert(v, a.to_owned());
+            nodes.insert(node_id, addr.to_owned());
         }
-        let m = Self::new(configs, nodes)?;
-        if !r.0.is_empty() || m.encode()? != b {
+        let membership = Self::new(configs, nodes)?;
+        if !reader.0.is_empty() || membership.encode()? != bytes {
             return Err(MembershipError);
         }
-        Ok(m)
+        Ok(membership)
     }
 }
 
@@ -246,7 +249,7 @@ mod tests {
             assert_eq!(Membership::new(configs(&[&[1]]), n), Err(MembershipError));
         }
         for a in [
-            "".to_owned(),
+            String::new(),
             "a".repeat(201),
             "é".to_owned(),
             " ".to_owned(),
@@ -316,7 +319,7 @@ mod tests {
             vec![b'!'],
         ] {
             let mut b = u[..20].to_vec();
-            b.push(payload.len() as u8);
+            b.push(u8::try_from(payload.len()).unwrap());
             b.extend(payload);
             b.extend(&u[22..]);
             bad.push(b);

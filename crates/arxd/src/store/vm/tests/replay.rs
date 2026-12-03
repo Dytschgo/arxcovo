@@ -47,7 +47,7 @@ fn legacy_clone_receipt_survives_vm_id_reuse() {
         // The original is claimed at equality with its expiry.
         let expiry = NOW + 60_000;
         for id in 1..=MAX_TOMBSTONES + 1 {
-            let instance = [id as u8; 16];
+            let instance = [u8::try_from(id).unwrap(); 16];
             if instance != vm {
                 db.execute(
                     "INSERT INTO vm_instances(id,template,principal,expires_ms,state) VALUES(?1,?2,'alice',?3,1)",

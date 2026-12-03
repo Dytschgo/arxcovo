@@ -26,11 +26,11 @@ impl super::super::checked_clock::CheckedClock for Clock {
     }
 }
 async fn enroll(c: &mut Cluster, ca: &ClusterCa, key: &KeyPair, marker: u8) -> IssuedLeaf {
+    use sha2::{Digest, Sha256};
     let code = code(marker);
     c.extra_markers.push(key.serialize_der());
     c.extra_markers.push(ca.private_marker());
 
-    use sha2::{Digest, Sha256};
     let secret = vec![marker.wrapping_add(128); 32];
     let proof = Sha256::new()
         .chain_update(b"arxcovo/join/proof/v1")
@@ -79,43 +79,50 @@ async fn handshake(
 )]
 async fn enrolled_target_binding_revocation_and_stale_acceptance() {
     timeout(Duration::from_secs(45), async {
-        let mut c = Cluster::new(Params::default()).await;
+        let mut cluster = Cluster::new(Params::default()).await;
         let ca = ClusterCa::ephemeral([1; 16], pki::NOW);
         let key = KeyPair::generate().unwrap();
-        let leaf = enroll(&mut c, &ca, &key, 31).await;
+        let leaf = enroll(&mut cluster, &ca, &key, 31).await;
         let key5 = KeyPair::generate().unwrap();
-        let leaf5 = enroll(&mut c, &ca, &key5, 32).await;
+        let leaf5 = enroll(&mut cluster, &ca, &key5, 32).await;
         assert_eq!(leaf.node.get(), 4);
         assert_eq!(leaf5.node.get(), 5);
-        c.converge().await;
-        let l = c.leader().await;
-        let f = (l + 1) % 3;
-        handshake(&ca, &leaf5, &key5, c.node(l).peer_registry(), 5)
+        cluster.converge().await;
+        let leader = cluster.leader().await;
+        let follower = (leader + 1) % 3;
+        handshake(&ca, &leaf5, &key5, cluster.node(leader).peer_registry(), 5)
             .await
             .unwrap();
         assert_eq!(
             pki::refusal(
-                handshake(&ca, &leaf, &key, c.node(l).peer_registry(), 5)
+                handshake(&ca, &leaf, &key, cluster.node(leader).peer_registry(), 5)
                     .await
                     .err()
                     .unwrap()
             ),
             VerifyRefusal::TargetMismatch
         );
-        let (a, b) = handshake(&ca, &leaf, &key, c.node(l).peer_registry(), 4)
-            .await
-            .unwrap();
-        assert_eq!(a.node(), pki::node(4));
-        assert_eq!(b.node(), pki::node(4));
-        c.router.isolated.lock().unwrap().insert(f as u64 + 1);
-        c.write(Command::Remove {
-            cluster: [1; 16],
-            node: leaf.node,
-            proposed_at_ms: pki::NOW,
-        })
-        .await;
-        let index = c
-            .node(l)
+        let (client_peer, server_peer) =
+            handshake(&ca, &leaf, &key, cluster.node(leader).peer_registry(), 4)
+                .await
+                .unwrap();
+        assert_eq!(client_peer.node(), pki::node(4));
+        assert_eq!(server_peer.node(), pki::node(4));
+        cluster
+            .router
+            .isolated
+            .lock()
+            .unwrap()
+            .insert(follower as u64 + 1);
+        cluster
+            .write(Command::Remove {
+                cluster: [1; 16],
+                node: leaf.node,
+                proposed_at_ms: pki::NOW,
+            })
+            .await;
+        let index = cluster
+            .node(leader)
             .raft
             .as_ref()
             .unwrap()
@@ -124,9 +131,10 @@ async fn enrolled_target_binding_revocation_and_stale_acceptance() {
             .last_applied
             .unwrap()
             .index;
-        for i in 0..3 {
-            if i != f {
-                c.node(i)
+        for idx in 0..3 {
+            if idx != follower {
+                cluster
+                    .node(idx)
                     .raft
                     .as_ref()
                     .unwrap()
@@ -136,7 +144,7 @@ async fn enrolled_target_binding_revocation_and_stale_acceptance() {
                     .unwrap();
                 assert_eq!(
                     pki::refusal(
-                        handshake(&ca, &leaf, &key, c.node(i).peer_registry(), 4)
+                        handshake(&ca, &leaf, &key, cluster.node(idx).peer_registry(), 4)
                             .await
                             .err()
                             .unwrap()
@@ -145,21 +153,21 @@ async fn enrolled_target_binding_revocation_and_stale_acceptance() {
                 );
             }
         }
-        handshake(&ca, &leaf, &key, c.node(f).peer_registry(), 4)
+        handshake(&ca, &leaf, &key, cluster.node(follower).peer_registry(), 4)
             .await
             .unwrap();
-        c.router.isolated.lock().unwrap().clear();
-        c.converge().await;
+        cluster.router.isolated.lock().unwrap().clear();
+        cluster.converge().await;
         assert_eq!(
             pki::refusal(
-                handshake(&ca, &leaf, &key, c.node(f).peer_registry(), 4)
+                handshake(&ca, &leaf, &key, cluster.node(follower).peer_registry(), 4)
                     .await
                     .err()
                     .unwrap()
             ),
             VerifyRefusal::NotMember
         );
-        c.finish().await;
+        cluster.finish().await;
     })
     .await
     .unwrap();

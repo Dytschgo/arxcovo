@@ -320,6 +320,8 @@ fn v16_upgrade_preserves_v15_rows_and_infers_no_native_binding() -> Result<()> {
 
 #[test]
 fn workspace_scope_binds_exact_identities_in_order() -> Result<()> {
+    use Presence::{Absent, Present};
+    use WorkspaceLeaf::{Directory, Lease};
     let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     store.transact(|db| {
@@ -401,8 +403,6 @@ fn workspace_scope_binds_exact_identities_in_order() -> Result<()> {
 
         // Unbound intents settle only from an exact observation of the named
         // object. A directory checkpoint survives a lost acknowledgement.
-        use Presence::{Absent, Present};
-        use WorkspaceLeaf::{Directory, Lease};
         let state = |generation: Id| -> Result<String> {
             Ok(db.query_row(
                 "SELECT state FROM vm_native_generations WHERE generation=?1",

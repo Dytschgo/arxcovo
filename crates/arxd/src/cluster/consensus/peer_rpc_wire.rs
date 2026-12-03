@@ -1,7 +1,10 @@
 //! Closed ARXP/v2 syntax. Authentication and dispatch belong to the owner.
 pub(super) use super::peer_wire::{HEADER_LEN, Route, WireError};
 use super::peer_wire::{get_id, get_optional, get_vote, parsed, put_id, put_optional, put_vote};
-use super::*;
+use super::{
+    Arx, LeaderId, Members, MembershipBlob, StateStore, Vote, WireMembership, decode, encode, id,
+    peer_wire,
+};
 use crate::cluster::enrollment::{ClusterId, codec::Reader};
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
@@ -94,7 +97,11 @@ fn frame(route: Route, kind: Kind, payload: &[u8]) -> Result<Vec<u8>, WireError>
     let mut b = Vec::with_capacity(HEADER_LEN + payload.len());
     b.extend(b"ARXP");
     b.extend([2, kind as u8, 0, 0]);
-    b.extend((payload.len() as u32).to_be_bytes());
+    b.extend(
+        u32::try_from(payload.len())
+            .map_err(|_| WireError::Limit)?
+            .to_be_bytes(),
+    );
     b.extend(route.cluster);
     b.extend(route.source.to_be_bytes());
     b.extend(route.target.to_be_bytes());
@@ -230,7 +237,11 @@ fn put_membership(
     if let Some(p) = m.log_id() {
         put_id(b, *p)?;
         let v = encode(m.membership()).map_err(|_| WireError::Limit)?;
-        b.extend((v.bytes().len() as u16).to_be_bytes());
+        b.extend(
+            u16::try_from(v.bytes().len())
+                .map_err(|_| WireError::Limit)?
+                .to_be_bytes(),
+        );
         b.extend(v.bytes());
     } else if m != &StoredMembership::default() {
         return Err(WireError::Malformed);
@@ -289,32 +300,36 @@ pub(super) fn encode_snapshot(
     put_vote(&mut b, v);
     put_optional(&mut b, s.meta.last_log_id)?;
     put_membership(&mut b, &s.meta.last_membership)?;
-    b.extend((s.snapshot.len() as u16).to_be_bytes());
+    b.extend(
+        u16::try_from(s.snapshot.len())
+            .map_err(|_| WireError::Limit)?
+            .to_be_bytes(),
+    );
     b.extend(&s.snapshot);
     frame(route, Kind::SnapshotRequest, &b)
 }
 type DecodedSnapshot = (Route, Vote<LeaderId>, Snapshot<LeaderId, Members, Vec<u8>>);
-pub(super) fn decode_snapshot(b: &[u8]) -> Result<DecodedSnapshot, WireError> {
-    let (route, b) = body(b, Kind::SnapshotRequest)?;
-    let mut r = Reader(b);
-    let v = get_vote(&mut r)?;
-    let last_log_id = get_optional(&mut r)?;
-    let last_membership = get_membership(&mut r)?;
-    let n = parsed(r.u16())? as usize;
-    if n > 16384 {
+pub(super) fn decode_snapshot(bytes: &[u8]) -> Result<DecodedSnapshot, WireError> {
+    let (route, payload) = body(bytes, Kind::SnapshotRequest)?;
+    let mut reader = Reader(payload);
+    let ballot = get_vote(&mut reader)?;
+    let last_log_id = get_optional(&mut reader)?;
+    let last_membership = get_membership(&mut reader)?;
+    let len = parsed(reader.u16())? as usize;
+    if len > 16384 {
         return Err(WireError::Limit);
     }
-    let blob = parsed(r.bytes(n))?.to_vec();
-    end(&r)?;
-    let s = Snapshot {
+    let blob = parsed(reader.bytes(len))?.to_vec();
+    end(&reader)?;
+    let snapshot = Snapshot {
         meta: openraft::SnapshotMeta {
             last_log_id,
             last_membership,
         },
         snapshot: blob,
     };
-    inspect_snapshot(route.cluster, v, &s)?;
-    Ok((route, v, s))
+    inspect_snapshot(route.cluster, ballot, &snapshot)?;
+    Ok((route, ballot, snapshot))
 }
 pub(super) fn encode_snapshot_reply(
     route: Route,
@@ -333,6 +348,7 @@ pub(super) fn decode_snapshot_reply(b: &[u8]) -> Result<(Route, SnapshotResponse
 }
 #[cfg(test)]
 mod tests {
+    use super::super::{LogPos, StoredVote, vote};
     use super::*;
     fn route() -> Route {
         Route {
@@ -344,7 +360,7 @@ mod tests {
     fn literal(k: u8, b: &[u8]) -> Vec<u8> {
         let mut v = b"ARXP\x02".to_vec();
         v.extend([k, 0, 0]);
-        v.extend((b.len() as u32).to_be_bytes());
+        v.extend(u32::try_from(b.len()).unwrap().to_be_bytes());
         v.extend([3; 16]);
         v.extend(7u64.to_be_bytes());
         v.extend(9u64.to_be_bytes());
@@ -481,26 +497,29 @@ mod tests {
 }
 #[cfg(test)]
 mod snapshot_tests {
+    use super::super::{
+        BTreeMap, BTreeSet, BasicNode, Init, LogPos, StoredEntry, StoredVote, vote,
+    };
     use super::*;
     use crate::service::application::tests::private_temp;
     #[test]
     fn snapshot_literal_layout_joint_membership_native_limits_and_binding() {
         let dir = private_temp();
-        let c = [3; 16];
+        let cluster = [3; 16];
         let mut sm = StateStore::open(
             dir.path(),
             Init {
-                cluster: c,
+                cluster,
                 first_free: crate::cluster::enrollment::NodeId::new(1).unwrap(),
             },
         )
         .unwrap();
-        let p = LogPos {
+        let pos = LogPos {
             term: 1,
             leader: 7,
             index: 0,
         };
-        sm.apply(p, &StoredEntry::Blank).unwrap();
+        sm.apply(pos, &StoredEntry::Blank).unwrap();
         let members = Members::new(
             vec![BTreeSet::from([1]), BTreeSet::from([2])],
             BTreeMap::from([
@@ -515,15 +534,15 @@ mod snapshot_tests {
         canonical.push(1);
         canonical.extend(2u64.to_be_bytes());
         canonical.push(3);
-        for (n, a) in [(1u64, b"a:1"), (2, b"b:2"), (3, b"c:3")] {
-            canonical.extend(n.to_be_bytes());
+        for (node_id, addr) in [(1u64, b"a:1"), (2, b"b:2"), (3, b"c:3")] {
+            canonical.extend(node_id.to_be_bytes());
             canonical.push(3);
-            canonical.extend(a);
+            canonical.extend(addr);
         }
         let membership = MembershipBlob::new(canonical.clone()).unwrap();
-        let mp = LogPos { index: 1, ..p };
+        let mp = LogPos { index: 1, ..pos };
         sm.apply(mp, &StoredEntry::Membership(membership)).unwrap();
-        let v = vote(StoredVote {
+        let ballot = vote(StoredVote {
             term: 9,
             node: 7,
             committed: true,
@@ -545,38 +564,38 @@ mod snapshot_tests {
         for n in [1u64, 7, 1] {
             payload.extend(n.to_be_bytes());
         }
-        payload.extend((canonical.len() as u16).to_be_bytes());
+        payload.extend(u16::try_from(canonical.len()).unwrap().to_be_bytes());
         payload.extend(canonical);
-        payload.extend((blob.len() as u16).to_be_bytes());
+        payload.extend(u16::try_from(blob.len()).unwrap().to_be_bytes());
         payload.extend(&blob);
         let rt = Route {
-            cluster: c,
+            cluster,
             source: 7,
             target: 9,
         };
         let mut literal = b"ARXP\x02\x07\0\0".to_vec();
-        literal.extend((payload.len() as u32).to_be_bytes());
-        literal.extend(c);
+        literal.extend(u32::try_from(payload.len()).unwrap().to_be_bytes());
+        literal.extend(cluster);
         literal.extend(7u64.to_be_bytes());
         literal.extend(9u64.to_be_bytes());
         literal.extend(payload);
-        assert_eq!(encode_snapshot(rt, v, &native).unwrap(), literal);
-        let (_, rv, s) = decode_snapshot(&literal).unwrap();
-        assert_eq!(rv, v);
-        assert_eq!(s.meta, native.meta);
-        assert_eq!(s.snapshot, blob);
+        assert_eq!(encode_snapshot(rt, ballot, &native).unwrap(), literal);
+        let (_, rv, snapshot) = decode_snapshot(&literal).unwrap();
+        assert_eq!(rv, ballot);
+        assert_eq!(snapshot.meta, native.meta);
+        assert_eq!(snapshot.snapshot, blob);
         let mut bad = native.clone();
         bad.meta.last_log_id = None;
-        assert!(encode_snapshot(rt, v, &bad).is_err());
+        assert!(encode_snapshot(rt, ballot, &bad).is_err());
         bad = native.clone();
         bad.meta.last_membership = StoredMembership::default();
-        assert!(encode_snapshot(rt, v, &bad).is_err());
+        assert!(encode_snapshot(rt, ballot, &bad).is_err());
         let mut wrong = rt;
         wrong.cluster = [4; 16];
-        assert!(encode_snapshot(wrong, v, &native).is_err());
+        assert!(encode_snapshot(wrong, ballot, &native).is_err());
         assert!(
             inspect_snapshot(
-                c,
+                cluster,
                 vote(StoredVote {
                     term: 0,
                     node: 7,
@@ -589,7 +608,7 @@ mod snapshot_tests {
         for n in [16384, 16385] {
             let mut bad = native.clone();
             bad.snapshot = vec![0; n];
-            assert!(encode_snapshot(rt, v, &bad).is_err());
+            assert!(encode_snapshot(rt, ballot, &bad).is_err());
         }
         let mut invalid_members = Vec::new();
         assert!(

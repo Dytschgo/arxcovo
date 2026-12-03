@@ -120,7 +120,11 @@ fn encode(i: &Image) -> Vec<u8> {
     b.push(u8::from(i.membership.is_some()));
     if let Some((p, m)) = &i.membership {
         put_pos(&mut b, *p);
-        b.extend((m.0.len() as u16).to_be_bytes());
+        b.extend(
+            u16::try_from(m.0.len())
+                .expect("membership blob bounded")
+                .to_be_bytes(),
+        );
         b.extend(&m.0);
     }
     codec::encode(&i.state, &mut b);
@@ -128,55 +132,58 @@ fn encode(i: &Image) -> Vec<u8> {
     b.extend(hash);
     b
 }
-fn decode(b: &[u8]) -> Result<Image, StoreError> {
-    if b.len() > LIMIT || b.len() < 32 {
+fn decode(bytes: &[u8]) -> Result<Image, StoreError> {
+    if bytes.len() > LIMIT || bytes.len() < 32 {
         return Err(StoreError::Corrupt);
     }
-    let (payload, hash) = b.split_at(b.len() - 32);
+    let (payload, hash) = bytes.split_at(bytes.len() - 32);
     if Sha256::digest(payload).as_slice() != hash {
         return Err(StoreError::Corrupt);
     }
-    let mut r = Reader(payload);
-    if r.bytes(8)? != b"ARXSM1\0\0" {
+    let mut reader = Reader(payload);
+    if reader.bytes(8)? != b"ARXSM1\0\0" {
         return Err(StoreError::Corrupt);
     }
-    match r.u16()? {
+    match reader.u16()? {
         3 => {}
         1 | 2 => return Err(StoreError::Unsupported),
         _ => return Err(StoreError::Corrupt),
     }
-    let applied = if r.flag()? {
-        Some(get_pos(&mut r)?)
+    let applied = if reader.flag()? {
+        Some(get_pos(&mut reader)?)
     } else {
         None
     };
-    let membership = if r.flag()? {
-        let p = get_pos(&mut r)?;
-        let len = r.u16()? as usize;
-        let m = MembershipBlob::new(r.bytes(len)?.to_vec())?;
-        super::membership::Membership::decode(m.bytes()).map_err(|_| StoreError::Membership)?;
-        let a = applied.ok_or(StoreError::Corrupt)?;
-        if p.index > a.index || p.term > a.term || (p.index == a.index && p != a) {
+    let membership = if reader.flag()? {
+        let pos = get_pos(&mut reader)?;
+        let len = reader.u16()? as usize;
+        let blob = MembershipBlob::new(reader.bytes(len)?.to_vec())?;
+        super::membership::Membership::decode(blob.bytes()).map_err(|_| StoreError::Membership)?;
+        let applied_pos = applied.ok_or(StoreError::Corrupt)?;
+        if pos.index > applied_pos.index
+            || pos.term > applied_pos.term
+            || (pos.index == applied_pos.index && pos != applied_pos)
+        {
             return Err(StoreError::Corrupt);
         }
-        Some((p, m))
+        Some((pos, blob))
     } else {
         None
     };
-    let state = codec::decode(&mut r)?;
+    let state = codec::decode(&mut reader)?;
     codec::validate_origins(&state, applied)?;
-    if !r.0.is_empty() {
+    if !reader.0.is_empty() {
         return Err(StoreError::Corrupt);
     }
-    let i = Image {
+    let image = Image {
         applied,
         membership,
         state,
     };
-    if encode(&i) != b {
+    if encode(&image) != bytes {
         return Err(StoreError::Corrupt);
     }
-    Ok(i)
+    Ok(image)
 }
 /// Observes completion of preceding field destructors, not SQLite/OS close success.
 #[derive(Clone)]
@@ -292,7 +299,7 @@ pub(super) fn open_db(
 pub(super) fn configure_db(db: &Connection, stem: &str, max_pages: u64) -> Result<(), StoreError> {
     db.busy_timeout(Duration::from_millis(250))?;
     #[cfg(test)]
-    super::bound_open::tests::configure(db, stem)?;
+    super::bound_open::tests::configure(db, stem);
     db.execute_batch(&format!("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=TRUNCATE; PRAGMA locking_mode=NORMAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA temp_store=MEMORY; PRAGMA max_page_count={max_pages};"))?;
     let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
     for (key, max, exact) in [

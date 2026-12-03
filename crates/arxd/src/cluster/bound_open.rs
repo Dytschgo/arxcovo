@@ -109,14 +109,20 @@ fn guard_id(file: &File) -> Result<ObjectId, ()> {
 }
 #[cfg(windows)]
 fn windows_id(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<ObjectId, ()> {
-    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::*};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
+        },
+    };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(());
     }
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe {
         if GetFileType(handle) != FILE_TYPE_DISK
-            || GetFileInformationByHandle(handle, &mut info) == 0
+            || GetFileInformationByHandle(handle, &raw mut info) == 0
         {
             return Err(());
         }
@@ -201,7 +207,7 @@ fn immutable(path: &Path) -> rusqlite::Result<Connection> {
         if b.is_ascii_alphanumeric() || b"/:_- .".contains(&b) && b != b' ' {
             uri.push(b as char);
         } else {
-            uri.push_str(&format!("%{b:02X}"));
+            let _ = std::fmt::Write::write_fmt(&mut uri, format_args!("%{b:02X}"));
         }
     }
     uri.push_str("?mode=ro&immutable=1");
@@ -275,7 +281,7 @@ impl Drop for StoreLock {
 }
 pub(super) struct BoundLease {
     _lock: StoreLock,
-    _guard: File,
+    guard: File,
     _identity: ObjectId,
 }
 pub(super) struct BoundDb {
@@ -529,13 +535,8 @@ impl<'owner> BoundStores<'owner> {
             {
                 return Err(BoundFailure::Unavailable);
             }
-            let value = read(
-                &state.db,
-                &state.lease._guard,
-                &bound.db,
-                &bound.lease._guard,
-            )
-            .map_err(BoundFailure::Init)?;
+            let value = read(&state.db, &state.lease.guard, &bound.db, &bound.lease.guard)
+                .map_err(BoundFailure::Init)?;
             self.owner
                 .inspect_validate()
                 .map_err(BoundFailure::Inspection)?;
@@ -664,7 +665,7 @@ impl<'owner> BoundStores<'owner> {
             dir: self.owner.plan.state.clone(),
             lease: BoundLease {
                 _lock: self.pending.lock.take().unwrap(),
-                _guard: self.pending.guard.take().unwrap(),
+                guard: self.pending.guard.take().unwrap(),
                 _identity: identity,
             },
         });
@@ -744,7 +745,7 @@ impl<'owner> BoundStores<'owner> {
             ] {
                 verify(
                     &mut bound.db,
-                    &bound.lease._guard,
+                    &bound.lease.guard,
                     &bound.dir.join(format!("{}.sqlite3", kind.stem())),
                 )
                 .map_err(|()| BoundFailure::Identity)?;
@@ -862,9 +863,7 @@ pub(super) mod tests {
             if name == "second" || name == "preflight" {
                 probe(&stores.owner.plan.state, "cluster-log", true);
             }
-            if panic {
-                panic!("ordinary injected unwind");
-            }
+            assert!(!panic, "ordinary injected unwind");
             return Err(BoundFailure::Init(StoreError::Sql));
         }
         Ok(())
@@ -876,7 +875,7 @@ pub(super) mod tests {
     pub(in crate::cluster) fn application_sql() {
         SQL.with(|n| n.set(n.get() + 1));
     }
-    pub(in crate::cluster) fn configure(db: &Connection, stem: &str) -> Result<(), StoreError> {
+    pub(in crate::cluster) fn configure(db: &Connection, stem: &str) {
         application_sql();
         if FAULT.with(|f| *f.borrow())
             == Some((
@@ -893,7 +892,6 @@ pub(super) mod tests {
             db.execute_batch("BEGIN")
                 .expect("PRAGMA failure fixture must begin its transaction");
         }
-        Ok(())
     }
     pub(in crate::cluster) fn initialization(
         db: &Connection,
@@ -910,9 +908,7 @@ pub(super) mod tests {
                 if !state {
                     probe(dir, "cluster-log", true);
                 }
-                if panic {
-                    panic!("borrowed initialization unwind");
-                }
+                assert!(!panic, "borrowed initialization unwind");
                 db.execute_batch("SELECT * FROM arxcovo_missing_injected_table")?;
             }
             if point == if state { "state-schema" } else { "log-schema" } {
@@ -1910,7 +1906,7 @@ pub(super) mod tests {
         let error = fs::rename(&p, d.path().join("moved")).unwrap_err();
         assert_eq!(
             error.raw_os_error(),
-            Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32),
+            Some(i32::try_from(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION).unwrap()),
             "{error:?}"
         );
         assert!(verify(&mut db, &f, &p).is_ok());
@@ -1946,7 +1942,7 @@ pub(super) mod tests {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     text.as_ptr(),
                     1,
-                    &mut sd,
+                    &raw mut sd,
                     ptr::null_mut()
                 ),
                 0
@@ -1954,7 +1950,7 @@ pub(super) mod tests {
             let (mut present, mut defaulted) = (0, 0);
             let mut acl = ptr::null_mut();
             assert_ne!(
-                GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted),
+                GetSecurityDescriptorDacl(sd, &raw mut present, &raw mut acl, &raw mut defaulted),
                 0
             );
             let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();

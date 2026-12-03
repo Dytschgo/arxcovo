@@ -456,7 +456,7 @@ fn independent_heartbeat() -> Vec<u8> {
     payload.extend(1u64.to_be_bytes());
     payload.extend([1, 0, 0, 0]);
     let mut bytes = b"ARXP\x02\x01\0\0".to_vec();
-    bytes.extend((payload.len() as u32).to_be_bytes());
+    bytes.extend(u32::try_from(payload.len()).unwrap().to_be_bytes());
     bytes.extend(CLUSTER);
     bytes.extend(1u64.to_be_bytes());
     bytes.extend(2u64.to_be_bytes());
@@ -485,13 +485,12 @@ async fn raw_request(
 async fn join_peer<T>(
     mut peer: tokio::task::JoinHandle<T>,
 ) -> Option<Result<T, tokio::task::JoinError>> {
-    match timeout(OBSERVE, &mut peer).await {
-        Ok(result) => Some(result),
-        Err(_) => {
-            peer.abort();
-            let _ = peer.await;
-            None
-        }
+    if let Ok(result) = timeout(OBSERVE, &mut peer).await {
+        Some(result)
+    } else {
+        peer.abort();
+        let _ = peer.await;
+        None
     }
 }
 

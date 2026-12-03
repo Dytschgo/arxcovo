@@ -50,7 +50,7 @@ fn set_fixture_owner(path: &std::path::Path) {
     let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     unsafe {
         let mut sid = ptr::null_mut();
-        assert_ne!(ConvertStringSidToSidW(text.as_ptr(), &mut sid), 0);
+        assert_ne!(ConvertStringSidToSidW(text.as_ptr(), &raw mut sid), 0);
         let result = SetNamedSecurityInfoW(
             path.as_ptr(),
             SE_FILE_OBJECT,

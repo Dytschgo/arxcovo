@@ -33,12 +33,12 @@ impl super::checked_clock::CheckedClock for Clock {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anchored_preproof_single_voter() {
+    use issue::found::observation::{self, Call, Cleanup};
     let entry = Instant::now();
     let work_deadline = entry + Duration::from_secs(35);
     let cleanup_deadline = entry + Duration::from_secs(40);
     let dir = private_temp();
     let router = Arc::new(MemRouter::default());
-    use issue::found::observation::{self, Call, Cleanup};
     let mut captured = None;
     let mut refusal = None;
     let mut node = None;

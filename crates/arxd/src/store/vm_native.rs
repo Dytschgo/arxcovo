@@ -344,15 +344,15 @@ pub(crate) fn settle_workspace_intent(
     });
     let next = match (state.as_str(), leaf, presence) {
         ("intended", WorkspaceLeaf::Directory, Presence::Absent) => "absent",
-        ("intended", WorkspaceLeaf::Directory, Presence::Present(_)) => "quarantined",
         ("directory", WorkspaceLeaf::Directory, Presence::Present(Some(id)))
             if Some(id) == recorded =>
         {
             "directory"
         }
-        ("directory", WorkspaceLeaf::Directory, _) => "quarantined",
         ("directory", WorkspaceLeaf::Lease, Presence::Absent) => "directory",
-        ("directory", WorkspaceLeaf::Lease, Presence::Present(_)) => "quarantined",
+        ("intended", WorkspaceLeaf::Directory, Presence::Present(_))
+        | ("directory", WorkspaceLeaf::Directory, _)
+        | ("directory", WorkspaceLeaf::Lease, Presence::Present(_)) => "quarantined",
         _ => anyhow::bail!("no unsettled native workspace intent"),
     };
     db.execute(

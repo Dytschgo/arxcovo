@@ -530,7 +530,7 @@ fn windows_identity(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(u
     ensure!(
         unsafe {
             GetFileType(handle) == FILE_TYPE_DISK
-                && GetFileInformationByHandle(handle, &mut info) != 0
+                && GetFileInformationByHandle(handle, &raw mut info) != 0
         },
         "unavailable VM state file identity"
     );
@@ -584,7 +584,7 @@ pub(super) fn windows_file_identity(
             ),
         ] {
             ensure!(
-                GetFileInformationByHandleEx(handle, class, buffer, size as u32) != 0,
+                GetFileInformationByHandleEx(handle, class, buffer, u32::try_from(size)?) != 0,
                 "unavailable VM state file identity"
             );
         }

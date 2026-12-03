@@ -1,4 +1,4 @@
-//! Inbound and outbound OpenRaft exchanges over the peer transport.
+//! Inbound and outbound `OpenRaft` exchanges over the peer transport.
 
 #[cfg(test)]
 use super::AdmissionReply;
@@ -673,12 +673,11 @@ enum Expected {
 }
 impl Request {
     fn kind(&self) -> peer_wire::Kind {
-        use peer_wire::Kind::*;
         match self {
-            Self::Append(_) => AppendRequest,
-            Self::Ballot(_, false) => VoteRequest,
-            Self::Ballot(_, true) => PreVoteRequest,
-            Self::Snapshot(..) => SnapshotRequest,
+            Self::Append(_) => peer_wire::Kind::AppendRequest,
+            Self::Ballot(_, false) => peer_wire::Kind::VoteRequest,
+            Self::Ballot(_, true) => peer_wire::Kind::PreVoteRequest,
+            Self::Snapshot(..) => peer_wire::Kind::SnapshotRequest,
         }
     }
     fn expected(&self) -> Expected {
@@ -721,12 +720,17 @@ impl Request {
     fn decode(b: &[u8]) -> Result<Self, Refusal> {
         let h = peer_wire::inspect_header(b.get(..44).ok_or(Refusal::Frame)?)
             .map_err(|_| Refusal::Frame)?;
-        use peer_wire::Kind::*;
         match h.kind {
-            AppendRequest => peer_wire::decode_request(b).map(|(_, r)| Self::Append(r)),
-            VoteRequest | PreVoteRequest => peer_wire::decode_vote(b, h.kind)
-                .map(|(_, r)| Self::Ballot(r, h.kind == PreVoteRequest)),
-            SnapshotRequest => peer_wire::decode_snapshot(b).map(|(_, v, s)| Self::Snapshot(v, s)),
+            peer_wire::Kind::AppendRequest => {
+                peer_wire::decode_request(b).map(|(_, r)| Self::Append(r))
+            }
+            peer_wire::Kind::VoteRequest | peer_wire::Kind::PreVoteRequest => {
+                peer_wire::decode_vote(b, h.kind)
+                    .map(|(_, r)| Self::Ballot(r, h.kind == peer_wire::Kind::PreVoteRequest))
+            }
+            peer_wire::Kind::SnapshotRequest => {
+                peer_wire::decode_snapshot(b).map(|(_, v, s)| Self::Snapshot(v, s))
+            }
             _ => return Err(Refusal::Frame),
         }
         .map_err(|_| Refusal::Frame)
@@ -750,37 +754,43 @@ impl Reply {
         .map_err(|_| Refusal::Frame)
     }
     fn decode(b: &[u8], k: peer_wire::Kind) -> Result<Self, Refusal> {
-        use peer_wire::Kind::*;
         match k {
-            AppendReply => peer_wire::decode_reply(b).map(|(_, r)| Self::Append(r)),
-            VoteReply | PreVoteReply => {
-                peer_wire::decode_vote_reply(b, k).map(|(_, r)| Self::Ballot(r, k == PreVoteReply))
+            peer_wire::Kind::AppendReply => {
+                peer_wire::decode_reply(b).map(|(_, r)| Self::Append(r))
             }
-            SnapshotReply => peer_wire::decode_snapshot_reply(b).map(|(_, r)| Self::Snapshot(r)),
+            peer_wire::Kind::VoteReply | peer_wire::Kind::PreVoteReply => {
+                peer_wire::decode_vote_reply(b, k)
+                    .map(|(_, r)| Self::Ballot(r, k == peer_wire::Kind::PreVoteReply))
+            }
+            peer_wire::Kind::SnapshotReply => {
+                peer_wire::decode_snapshot_reply(b).map(|(_, r)| Self::Snapshot(r))
+            }
             _ => return Err(Refusal::Frame),
         }
         .map_err(|_| Refusal::Frame)
     }
 }
 impl Expected {
-    fn check(&self, r: &Reply) -> Result<(), Refusal> {
-        let valid = match (self, r) {
-            (Self::Append(l, p, v), Reply::Append(r)) => return reply_shape(*l, *p, *v, r),
-            (Self::Ballot(v, l, p), Reply::Ballot(r, q)) => {
-                p == q
-                    && (!r.vote_granted
-                        || (r.last_log_id <= *l
-                            && if *p {
+    fn check(&self, reply: &Reply) -> Result<(), Refusal> {
+        let valid = match (self, reply) {
+            (Self::Append(last, prev, vote), Reply::Append(resp)) => {
+                return reply_shape(*last, *prev, *vote, resp);
+            }
+            (Self::Ballot(vote, last, pre), Reply::Ballot(resp, resp_pre)) => {
+                pre == resp_pre
+                    && (!resp.vote_granted
+                        || (resp.last_log_id <= *last
+                            && if *pre {
                                 matches!(
-                                    r.vote.partial_cmp(v),
+                                    resp.vote.partial_cmp(vote),
                                     Some(Ordering::Less | Ordering::Equal)
                                 )
                             } else {
-                                r.vote == *v
+                                resp.vote == *vote
                             }))
             }
-            (Self::Snapshot(v), Reply::Snapshot(r)) => matches!(
-                r.vote.partial_cmp(v),
+            (Self::Snapshot(vote), Reply::Snapshot(resp)) => matches!(
+                resp.vote.partial_cmp(vote),
                 Some(Ordering::Equal | Ordering::Greater)
             ),
             _ => false,

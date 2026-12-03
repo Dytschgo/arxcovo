@@ -39,10 +39,17 @@ pub(super) fn payload(kind: Kind, key: &[u8], cert: &[u8]) -> Result<Vec<u8>, Er
     {
         return Err(Error::Corrupt);
     }
-    let mut bytes = (key.len() as u32).to_be_bytes().to_vec();
+    let mut bytes = u32::try_from(key.len())
+        .map_err(|_| Error::Corrupt)?
+        .to_be_bytes()
+        .to_vec();
     bytes.extend_from_slice(key);
     if kind == Kind::Ca {
-        bytes.extend_from_slice(&(cert.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(
+            &u32::try_from(cert.len())
+                .map_err(|_| Error::Corrupt)?
+                .to_be_bytes(),
+        );
         bytes.extend_from_slice(cert);
     }
     Ok(bytes)
@@ -62,7 +69,7 @@ pub(super) fn parts(kind: Kind, bytes: &[u8]) -> Result<(&[u8], &[u8]), Error> {
             }
             Ok((key, &bytes[8 + k..]))
         }
-        _ => Err(Error::Corrupt),
+        Kind::Member => Err(Error::Corrupt),
     }
 }
 pub(super) fn header(ctx: Context, nonce: [u8; 12], len: usize) -> Result<Vec<u8>, Error> {
@@ -77,7 +84,9 @@ pub(super) fn header(ctx: Context, nonce: [u8; 12], len: usize) -> Result<Vec<u8
         &ctx.root,
         &ctx.spki,
         &nonce,
-        &(len as u32).to_be_bytes(),
+        &u32::try_from(len)
+            .map_err(|_| Error::Corrupt)?
+            .to_be_bytes(),
     ]
     .concat())
 }

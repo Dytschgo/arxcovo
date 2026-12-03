@@ -250,6 +250,11 @@ async fn wait_for_node_bounded<'a, N, R>(
     on_locked: impl FnOnce(tokio::sync::MutexGuard<'a, N>, std::sync::MutexGuard<'_, bool>) -> R,
     on_busy: impl FnOnce(),
 ) -> Option<R> {
+    enum Attempt<R> {
+        Done(R),
+        Busy,
+        StopOrExpired,
+    }
     let retry_until = peer_registry::store_wait_deadline(Some(deadline));
     let mut on_locked = Some(on_locked);
     loop {
@@ -258,11 +263,6 @@ async fn wait_for_node_bounded<'a, N, R>(
         // Register the stop waiter before checking `closed` so a concurrent
         // `stop()` cannot miss the wakeup between the check and `select!`.
         stopped.as_mut().enable();
-        enum Attempt<R> {
-            Done(R),
-            Busy,
-            StopOrExpired,
-        }
         let attempt = {
             let open = gate.lock_open()?;
             if Instant::now() >= retry_until {
@@ -557,13 +557,13 @@ impl Controller {
             _ => false,
         };
         if reobserve {
-            (raft, observed) = match self
+            let Ok(next) = self
                 .preproposal_read(node, deadline, |node| observe(node, None))
                 .await
-            {
-                Ok(observed) => observed,
-                Err(_) => return self.refuse_observation(AdmissionReadError::ViewChanged),
+            else {
+                return self.refuse_observation(AdmissionReadError::ViewChanged);
             };
+            (raft, observed) = next;
         }
         let (leader, membership, tail) = match observed {
             Ok(AdmissionObservation::Answer(reply)) => return reply,

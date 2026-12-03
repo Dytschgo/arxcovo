@@ -1,5 +1,5 @@
 //! Private publication intent and independent DNS evidence.
-use super::*;
+use super::{Connection, FailureReason, Id, OptionalExtension, Result, Status, ensure, params};
 
 pub(super) const MIGRATE_V10: &str = "CREATE TABLE activity_v10 (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

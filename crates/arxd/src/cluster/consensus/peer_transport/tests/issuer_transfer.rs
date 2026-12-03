@@ -38,11 +38,12 @@ async fn issuer_channel_uses_mutual_tls13_exporters_bound_to_session_and_challen
                     .unwrap();
                 assert!(cluster == CLUSTER && (peer, *key.as_bytes()) == claim.receiver);
                 std::array::from_fn::<_, 2, _>(|i| {
+                    let byte = u8::try_from(i).unwrap();
                     connection
                         .export_keying_material(
                             [0; 32],
                             ISSUER_EXPORTER_LABEL,
-                            Some(&claim.transcript(&[i as u8; 32])),
+                            Some(&claim.transcript(&[byte; 32])),
                         )
                         .unwrap()
                 })
@@ -64,11 +65,12 @@ async fn issuer_channel_uses_mutual_tls13_exporters_bound_to_session_and_challen
                     .unwrap();
                 assert!(cluster == CLUSTER && (peer, *key.as_bytes()) == claim.sender);
                 std::array::from_fn::<_, 2, _>(|i| {
+                    let byte = u8::try_from(i).unwrap();
                     connection
                         .export_keying_material(
                             [0; 32],
                             ISSUER_EXPORTER_LABEL,
-                            Some(&claim.transcript(&[i as u8; 32])),
+                            Some(&claim.transcript(&[byte; 32])),
                         )
                         .unwrap()
                 })

@@ -122,10 +122,8 @@ fn healthy_progress_keeps_initial_baseline_over_many_samples() {
 fn trusted_utc_skew_can_move_between_both_endpoints() {
     let truth: u64 = 1_000_000;
     let progress = 100_000;
-    for (initial_error, final_error) in [
-        (-(SKEW_MS as i64), SKEW_MS as i64),
-        (SKEW_MS as i64, -(SKEW_MS as i64)),
-    ] {
+    let skew = i64::try_from(SKEW_MS).unwrap();
+    for (initial_error, final_error) in [(-skew, skew), (skew, -skew)] {
         let base_wall = truth.checked_add_signed(initial_error).unwrap();
         let end_wall = (truth + progress).checked_add_signed(final_error).unwrap();
         let clock = HostClock::new(base_wall);

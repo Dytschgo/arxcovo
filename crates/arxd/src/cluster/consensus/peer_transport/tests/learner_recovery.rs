@@ -150,18 +150,17 @@ fn learner_evidence_root(
 ) -> Result<std::path::PathBuf, &'static str> {
     // Local commands set TMP/TEMP on D:. Hosted runners use their private temp.
     // Never fall back after a malformed explicit root.
-    let root = match requested {
-        Some(root) => std::path::PathBuf::from(root),
-        None => {
-            let temp = std::env::temp_dir()
-                .canonicalize()
-                .map_err(|_| "observer temp root")?;
-            tempfile::Builder::new()
-                .prefix("arx-m3-evidence-")
-                .tempdir_in(temp)
-                .map_err(|_| "observer private directory")?
-                .keep()
-        }
+    let root = if let Some(root) = requested {
+        std::path::PathBuf::from(root)
+    } else {
+        let temp = std::env::temp_dir()
+            .canonicalize()
+            .map_err(|_| "observer temp root")?;
+        tempfile::Builder::new()
+            .prefix("arx-m3-evidence-")
+            .tempdir_in(temp)
+            .map_err(|_| "observer private directory")?
+            .keep()
     };
     if !root.is_absolute() || !root.is_dir() {
         return Err("unsafe observer root");
@@ -400,14 +399,13 @@ async fn learner_once(case: u8) -> Result<(), &'static str> {
             async move { ConsensusNode::start(2, &rdir, init, Params::default(), rf).await },
         );
     // Preserve sole startup handle on observation expiry. Never abort/drop/retry it.
-    let (startup_observed, started) = match timeout(OBSERVE, &mut startup).await {
-        Ok(r) => (true, r),
-        Err(_) => {
-            evidence.startup = Some("observation expired; startup worker retained");
-            evidence.fail("startup observation expired");
-            evidence.checkpoint(case);
-            (false, startup.await)
-        }
+    let (startup_observed, started) = if let Ok(r) = timeout(OBSERVE, &mut startup).await {
+        (true, r)
+    } else {
+        evidence.startup = Some("observation expired; startup worker retained");
+        evidence.fail("startup observation expired");
+        evidence.checkpoint(case);
+        (false, startup.await)
     };
     evidence.startup = Some(if startup_observed {
         "observed"
@@ -450,16 +448,13 @@ async fn learner_once(case: u8) -> Result<(), &'static str> {
                         }
                         Ok(())
                     });
-                let result = match timeout(OBSERVE, &mut reopen).await {
-                    Ok(r) => {
-                        evidence.readback_observed = Some(true);
-                        r
-                    }
-                    Err(_) => {
-                        evidence.readback_observed = Some(false);
-                        evidence.checkpoint(case);
-                        reopen.await
-                    }
+                let result = if let Ok(r) = timeout(OBSERVE, &mut reopen).await {
+                    evidence.readback_observed = Some(true);
+                    r
+                } else {
+                    evidence.readback_observed = Some(false);
+                    evidence.checkpoint(case);
+                    reopen.await
                 };
                 evidence.readback = Some(result.unwrap_or(Err("fatal readback worker join")));
                 evidence.checkpoint(case);
@@ -828,14 +823,13 @@ async fn learner_once(case: u8) -> Result<(), &'static str> {
         let result = receiver_result.and(sender_result.map(|_| ()));
         Ok::<_, &'static str>((result, releases))
     });
-    let (readback_observed, reopened) = match timeout(OBSERVE, &mut readback).await {
-        Ok(r) => (true, r),
-        Err(_) => {
-            evidence.readback_observed = Some(false);
-            evidence.fail("readback observation expired; worker retained");
-            evidence.checkpoint(case);
-            (false, readback.await)
-        }
+    let (readback_observed, reopened) = if let Ok(r) = timeout(OBSERVE, &mut readback).await {
+        (true, r)
+    } else {
+        evidence.readback_observed = Some(false);
+        evidence.fail("readback observation expired; worker retained");
+        evidence.checkpoint(case);
+        (false, readback.await)
     };
     let reopened = match reopened.unwrap_or(Err("readback worker join")) {
         Ok((result, releases)) => {
@@ -943,9 +937,7 @@ async fn rpc_setup_error_and_panic_preserve_cleanup_evidence() {
             let bound = socket.local_addr().unwrap();
             address = Some(bound);
             reservations += 1;
-            if panic {
-                panic!("controlled setup panic, no Engine");
-            }
+            assert!(!panic, "controlled setup panic, no Engine");
             // A genuine second reservation failure after a store and socket exist.
             TcpListener::bind(bound)
                 .await
@@ -965,9 +957,10 @@ async fn rpc_setup_error_and_panic_preserve_cleanup_evidence() {
         // Independent safe cleanup observations; never start or retry an Engine.
         let rebound = TcpListener::bind(address.unwrap()).await;
         let reopened = StateStore::open(dir.path(), init).unwrap();
-        let released = reopened.released();
+        let reopen_release = reopened.released();
         drop(reopened);
-        let cleanup = rebound.is_ok() && released.is_set() && releases.iter().all(Released::is_set);
+        let cleanup =
+            rebound.is_ok() && reopen_release.is_set() && releases.iter().all(Released::is_set);
         drop(rebound);
         assert!(cleanup);
         assert_eq!(result, Err(expected));
@@ -1036,8 +1029,9 @@ async fn rpc_supervisor_survives_observer_cancellation() {
     let owned = Arc::new(());
     let weak = Arc::downgrade(&owned);
     let worker: LearnerWorker = Arc::new(tokio::sync::Mutex::new(tokio::spawn(async move {
-        let _owned = owned;
+        let keep = owned;
         released.await.map_err(|_| "release lost")?;
+        drop(keep);
         Ok(())
     })));
     let observer = tokio::spawn(observe_learner_worker(worker.clone()));

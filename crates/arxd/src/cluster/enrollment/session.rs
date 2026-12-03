@@ -153,8 +153,8 @@ struct Continuation {
 }
 
 impl Continuation {
-    fn accept(self, body: Vec<u8>) -> Result<Redeem, Refused> {
-        let request = field(&body, 0);
+    fn accept(self, body: &[u8]) -> Result<Redeem, Refused> {
+        let request = field(body, 0);
         if request == [0; 16]
             || Query::parse(&body[16..]) != self.query
             || &body[48..80] != self.anchor.as_bytes()
@@ -166,8 +166,8 @@ impl Continuation {
             request,
             query: self.query,
             anchor: self.anchor,
-            proof: field(&body, 96),
-            csr: der_field(&body, 128)?.to_vec(),
+            proof: field(body, 96),
+            csr: der_field(body, 128)?.to_vec(),
         })
     }
 }
@@ -778,7 +778,7 @@ async fn serve(
     })
     .await?;
     let request = before_work(&control, deadline, async {
-        let request = continuation.accept(read_frame(&mut socket, Kind::Redeem).await?)?;
+        let request = continuation.accept(&read_frame(&mut socket, Kind::Redeem).await?)?;
         clean_end(&mut socket).await?;
         Ok(request)
     })
@@ -953,7 +953,7 @@ mod wire_proof_tests {
                 anchor: code.anchor(),
                 challenge,
             }
-            .accept(frame[HEADER..].to_vec())
+            .accept(&frame[HEADER..])
             .unwrap()
             .into_issuer();
             // The same reduction used by enroll() before it proposes Redeem.

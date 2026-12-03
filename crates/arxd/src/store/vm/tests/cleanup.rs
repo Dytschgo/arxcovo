@@ -524,6 +524,7 @@ fn failed_static_copy_releases_only_a_proven_untouched_candidate() {
 
 #[test]
 fn tombstone_correlation_requires_the_attributed_expiry_receipt() {
+    type Case<'a> = (u8, Id, &'a str, i64, &'a str, Option<bool>);
     let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW).unwrap();
     store
@@ -545,7 +546,6 @@ fn tombstone_correlation_requires_the_attributed_expiry_receipt() {
                 )?;
                 Ok(())
             };
-            type Case<'a> = (u8, Id, &'a str, i64, &'a str, Option<bool>);
             // Attributed receipts keep their correlation, including a
             // legacy receipt without proof. Mismatched VM, owner or
             // action yields no correlation and no label.
