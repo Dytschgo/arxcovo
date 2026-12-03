@@ -23,6 +23,10 @@ BACKUP_PINS = {
     BACKUP: "a14278f4fbcaa3ebbb5a18a9428561cf8f619ed189344e2aa0f5bedac7d94440",
     OWNER: "0445a424f08a48b05868fc79620a492a5018486ca26200ad48eee4ccbab8f867",
 }
+VAULT_FILES = "crates/arxd/src/vault/files.rs"
+VAULT_FILES_PIN = {
+    VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
+}
 
 
 def mutation_labels(path, functions, lines=None):
@@ -228,6 +232,30 @@ SCOPES = {
                   "default 20), owner-scoped script/version/audit queries, version "
                   "and audit row projection, and HMAC-authenticated domain-separated "
                   "owner-bound constant-time pagination cursors",
+        "shards": 3,
+    },
+    "vault-files-fence": {
+        "package": "arxd",
+        "files": [VAULT_FILES],
+        "tests": [],
+        "lib_tests": "vault::",
+        "platform": WINDOWS,
+        "source_pins": VAULT_FILES_PIN,
+        # Exclude cfg(unix) blocks inside options (line 83), identity (line 100),
+        # and sqlite_identity (lines 203-204) on the Windows sweep; the file pin
+        # refuses any source edit until these ranges are re-reviewed.
+        "include_re": "|".join([
+            mutation_labels(
+                VAULT_FILES,
+                "open|open_bound|open_sqlite|check_file|verify_path|windows_identity",
+            ),
+            mutation_labels(VAULT_FILES, "options", (76, 92)),
+            mutation_labels(VAULT_FILES, "identity", (111,)),
+            mutation_labels(VAULT_FILES, "sqlite_identity", (145,)),
+        ]),
+        "covers": "Vault file custody fence: private state directory and lock binding, "
+                  "sidecar refusal (-wal/-shm), nofollow/reparse-safe opens, single-link "
+                  "Windows file identity, and SQLite main-database handle qualification",
         "shards": 3,
     },
 }

@@ -997,6 +997,41 @@ class MutationTests(unittest.TestCase):
                         matrix(scope, root=root)
                 fixture.write_bytes(original)
 
+    def test_vault_files_fence_excludes_unix_lines_and_pins_source(self):
+        scope = "vault-files-fence"
+        (path,) = SCOPES[scope]["files"]
+        check_inactive(SCOPES[scope])
+        self.assertEqual(pin_report(SCOPES[scope]), [f"{path}: file sha256 {SCOPES[scope]['source_pins'][path]} pinned"])
+        admitted = [
+            {"package": "arxd", "file": path, "name": f"{path}:{label}"}
+            for label in (
+                "48:13: replace | with & in open_sqlite",
+                "61:21: replace match guard err.kind() == std::io::ErrorKind::NotFound with true in check_file",
+                "67:5: replace verify_path -> Result<()> with Ok(())",
+                "76:5: replace options -> fs::OpenOptions with Default::default()",
+                "92:41: replace | with & in options",
+                "111:5: replace identity -> Result<(u64, u64)> with Ok((0, 0))",
+                "138:41: replace << with >> in windows_identity",
+                "145:5: replace sqlite_identity -> Result<(u64, u64)> with Ok((0, 0))",
+            )
+        ]
+        self.assertEqual(collect_mutants.read_mutant_list(scope, admitted), [row["name"] for row in admitted])
+        for label in (
+            "83:44: replace | with & in options",
+            "100:5: replace identity -> Result<(u64, u64)> with Ok((0, 0))",
+            "203:41: replace << with >> in sqlite_identity",
+            "204:48: replace | with & in sqlite_identity",
+        ):
+            with self.subTest(excluded=label), self.assertRaisesRegex(ValueError, "outside scope"):
+                collect_mutants.read_mutant_list(scope, [{"package": "arxd", "file": path, "name": f"{path}:{label}"}])
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            fixture = root / path
+            fixture.parent.mkdir(parents=True, exist_ok=True)
+            fixture.write_bytes(b"\n" + (ROOT / path).read_bytes())
+            with self.assertRaisesRegex(ValueError, "re-review platform ranges"):
+                matrix(scope, root=root)
+
     def test_the_reviewed_source_keeps_every_exclusion_pinned(self):
         spec = SCOPES["public-egress"]
         (path,) = spec["files"]

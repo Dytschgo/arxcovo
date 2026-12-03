@@ -26,6 +26,7 @@ on:
           - snapshot-admission-fence
           - vault-mcp-fence
           - vault-cursor-fence
+          - vault-files-fence
 permissions:
   contents: read
 concurrency:

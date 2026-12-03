@@ -170,7 +170,12 @@ red time.
   three Windows shards, covering bounded vault pagination (`1..=20`, default 20),
   owner-scoped script, version, and audit queries, row projection, and
   HMAC-authenticated, domain-separated, owner-bound, constant-time pagination
-  cursors.
+  cursors. `vault-files-fence` measures `crates/arxd/src/vault/files.rs` with
+  `cargo test -p arxd --lib vault::` across three Windows shards, pinning the
+  source file to exclude `cfg(unix)` blocks in `options`, `identity`, and
+  `sqlite_identity` while covering private directory and lock binding, sidecar
+  refusal (`-wal`/`-shm`), reparse-safe opens, single-link Windows file
+  identity, and SQLite main-database handle qualification.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
