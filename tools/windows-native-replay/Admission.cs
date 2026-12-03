@@ -26,7 +26,10 @@ internal sealed class Admission : IDisposable {
     readonly HeldFiles held;
     readonly List<Pin> pins;
     static readonly string[] sourceNames={
-        "crates/arxd/src/development/windows.rs", "Cargo.lock", "rust-toolchain.toml",
+        "crates/arxd/src/development/windows.rs",
+        "crates/arxd/src/development/windows/diag.rs",
+        "crates/arxd/src/development/windows/native_replay.rs",
+        "Cargo.lock", "rust-toolchain.toml",
         "tools/windows-native-replay/child/Cargo.toml", "tools/windows-native-replay/child/Cargo.lock",
         "tools/windows-native-replay/child/src/main.rs", "tools/windows-native-replay/Invoke-BoundedReplay.ps1",
         "tools/windows-native-replay/Controller.cs", "tools/windows-native-replay/HeldFiles.cs",
