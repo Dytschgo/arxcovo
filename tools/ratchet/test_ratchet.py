@@ -906,7 +906,7 @@ class MutationTests(unittest.TestCase):
         scope = "compose-backup-custody"
         managed, owner = SCOPES[scope]["files"]
         inventory = list_argv(scope)
-        argv = mutants_argv(scope, "out", shard="0/12")
+        argv = mutants_argv(scope, "out", shard=f"0/{SCOPES[scope]['shards']}")
         self.assertEqual(inventory[inventory.index("--file"):], argv[argv.index("--file"):argv.index("--shard")])
         self.assertIn("--cargo-test-arg=vm::compose_backup::", argv)
 
@@ -952,6 +952,18 @@ class MutationTests(unittest.TestCase):
             plan = matrix(name)
             self.assertEqual({row["runner"] for row in plan["shards"]["include"]}, {runner})
             self.assertEqual(plan["scopes"]["include"][0]["platform"], target)
+
+    def test_both_compose_custody_scopes_admit_the_driver_write_gates(self):
+        for scope in ("compose-backup-custody", "compose-backup-custody-unix"):
+            path = SCOPES[scope]["files"][0]
+            for location in ("1451:16", "1742:44"):
+                with self.subTest(scope=scope, location=location):
+                    name = f"{path}:{location}: delete ! in BackupHost::drive"
+                    record = {"package": "arxd", "file": path, "name": name}
+                    self.assertEqual(collect_mutants.read_mutant_list(scope, [record]), [name])
+            deadline = f"{path}:1459:43: replace + with - in BackupHost::drive"
+            with self.assertRaisesRegex(ValueError, "outside scope"):
+                collect_mutants.read_mutant_list(scope, [{"package": "arxd", "file": path, "name": deadline}])
 
     def test_linux_cargo_quotes_the_libtest_filter_in_its_status_line(self):
         scope = SCOPES["compose-backup-custody-unix"]

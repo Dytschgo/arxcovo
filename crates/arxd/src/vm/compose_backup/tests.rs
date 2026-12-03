@@ -2,6 +2,9 @@ use super::*;
 use anyhow::Context;
 use std::ffi::OsString;
 
+#[path = "drive_tests.rs"]
+mod drive_tests;
+
 #[test]
 fn backup_retirement_cli_checks_arguments_before_opening_state() -> Result<()> {
     let fixture = tempfile::tempdir()?;

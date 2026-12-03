@@ -152,7 +152,9 @@ red time.
   vm::compose_backup::`. The Windows scope includes the shared custody
   logic. Its `compose-backup-custody-unix` companion measures the Unix
   implementations on Linux, including descriptor-relative opens and the
-  interrupted cleanup slot. The two scopes pin the source files because
+  interrupted cleanup slot. Both scopes measure the host driver's ledger
+  namespace binding and its final capacity check before staging. The two
+  scopes pin the source files because
   cargo-mutants uses the same labels for platform variants. The two
   delete-fence scopes cover agent dispatch.
 
