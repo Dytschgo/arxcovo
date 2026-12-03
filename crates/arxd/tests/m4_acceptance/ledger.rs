@@ -121,19 +121,19 @@ fn identity(handle: windows_sys::Win32::Foundation::HANDLE, directory: bool) -> 
             && GetFileInformationByHandleEx(
                 handle,
                 FileAttributeTagInfo,
-                (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                (&raw mut tag).cast(),
                 size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
             ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileStandardInfo,
-                (&mut standard as *mut FILE_STANDARD_INFO).cast(),
+                (&raw mut standard).cast(),
                 size_of::<FILE_STANDARD_INFO>() as u32,
             ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileIdInfo,
-                (&mut id as *mut FILE_ID_INFO).cast(),
+                (&raw mut id).cast(),
                 size_of::<FILE_ID_INFO>() as u32,
             ) != 0
     };
@@ -171,7 +171,7 @@ fn nt_open_relative(
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: parent.as_raw_handle(),
-        ObjectName: &object,
+        ObjectName: &raw const object,
         Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         SecurityDescriptor: null(),
         SecurityQualityOfService: null(),
@@ -183,10 +183,10 @@ fn nt_open_relative(
     // The name buffer, attributes and parent handle outlive this call.
     let status = unsafe {
         NtCreateFile(
-            &mut handle,
+            &raw mut handle,
             access,
-            &attributes,
-            &mut status_block,
+            &raw const attributes,
+            &raw mut status_block,
             null(),
             FILE_ATTRIBUTE_NORMAL,
             share,
@@ -311,7 +311,7 @@ fn has_exact_leaf(file: &File, name: &str) -> bool {
 fn current_user_sid_buffer() -> Result<Vec<usize>> {
     let mut raw_token: HANDLE = null_mut();
     check(
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } != 0
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw_token) } != 0
             && !raw_token.is_null()
             && raw_token != INVALID_HANDLE_VALUE,
         "owner_token",
@@ -320,7 +320,13 @@ fn current_user_sid_buffer() -> Result<Vec<usize>> {
     let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
     let mut needed = 0u32;
     unsafe {
-        GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut needed);
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            null_mut(),
+            0,
+            &raw mut needed,
+        );
     }
     check(needed > 0 && needed <= 65_536, "owner_token")?;
     let words = (needed as usize).div_ceil(size_of::<usize>());
@@ -333,7 +339,7 @@ fn current_user_sid_buffer() -> Result<Vec<usize>> {
                 TokenUser,
                 buffer.as_mut_ptr().cast(),
                 (buffer.len() * size_of::<usize>()) as u32,
-                &mut written,
+                &raw mut written,
             )
         } != 0
             && written as usize >= size_of::<TOKEN_USER>(),
@@ -359,11 +365,11 @@ fn held_private(file: &File, owner: PSID) -> bool {
             file.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut actual_owner,
+            &raw mut actual_owner,
             null_mut(),
-            &mut dacl,
+            &raw mut dacl,
             null_mut(),
-            &mut descriptor,
+            &raw mut descriptor,
         )
     };
     if status != 0 {
@@ -382,7 +388,7 @@ unsafe fn private_descriptor(actual_owner: PSID, dacl: *const ACL, owner: PSID) 
             && !dacl.is_null()
             && (0..u32::from((*dacl).AceCount)).all(|index| {
                 let mut ace = null_mut();
-                if GetAce(dacl, index, &mut ace) == 0 {
+                if GetAce(dacl, index, &raw mut ace) == 0 {
                     return false;
                 }
                 let header = &*ace.cast::<ACE_HEADER>();
@@ -432,19 +438,19 @@ fn verify_native_lease(
         GetFileInformationByHandleEx(
             handle,
             FileAttributeTagInfo,
-            (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            (&raw mut tag).cast(),
             size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
         ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileStandardInfo,
-                (&mut standard as *mut FILE_STANDARD_INFO).cast(),
+                (&raw mut standard).cast(),
                 size_of::<FILE_STANDARD_INFO>() as u32,
             ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileIdInfo,
-                (&mut id as *mut FILE_ID_INFO).cast(),
+                (&raw mut id).cast(),
                 size_of::<FILE_ID_INFO>() as u32,
             ) != 0
     };
@@ -930,7 +936,7 @@ impl Ledger {
                     GetFileInformationByHandleEx(
                         file.as_raw_handle(),
                         FileStandardInfo,
-                        (&mut standard as *mut FILE_STANDARD_INFO).cast(),
+                        (&raw mut standard).cast(),
                         size_of::<FILE_STANDARD_INFO>() as u32,
                     )
                 } != 0,
@@ -1000,28 +1006,28 @@ impl Ledger {
         let gen_name = hex::encode(generation);
         let root = self.root_handle()?;
         let _ = identity(root.as_raw_handle(), true)?;
-        match safe(probe_relative(root, &gen_name), "retired_directory")? {
-            None => Ok(true),
-            Some(_) => {
-                if let Ok(dir) = nt_open_relative(
-                    root,
-                    &gen_name,
-                    FILE_GENERIC_READ | READ_CONTROL,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    FILE_DIRECTORY_FILE,
-                ) {
-                    if matches!(probe_relative(&dir, GENERATION_LEASE), Ok(Some(_))) {
-                        return Err(Failure::Check("retired_lease_still_present"));
-                    }
-                    for leaf in pair {
-                        let leaf_name = format!("{}-{}", leaf.role, hex::encode(leaf.key));
-                        if matches!(probe_relative(&dir, &leaf_name), Ok(Some(_))) {
-                            return Err(Failure::Check("retired_media_still_present"));
-                        }
+        let retired = safe(probe_relative(root, &gen_name), "retired_directory")?;
+        if retired.is_none() {
+            Ok(true)
+        } else {
+            if let Ok(dir) = nt_open_relative(
+                root,
+                &gen_name,
+                FILE_GENERIC_READ | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_DIRECTORY_FILE,
+            ) {
+                if matches!(probe_relative(&dir, GENERATION_LEASE), Ok(Some(_))) {
+                    return Err(Failure::Check("retired_lease_still_present"));
+                }
+                for leaf in pair {
+                    let leaf_name = format!("{}-{}", leaf.role, hex::encode(leaf.key));
+                    if matches!(probe_relative(&dir, &leaf_name), Ok(Some(_))) {
+                        return Err(Failure::Check("retired_media_still_present"));
                     }
                 }
-                Err(Failure::Check("retired_directory_still_present"))
             }
+            Err(Failure::Check("retired_directory_still_present"))
         }
     }
 

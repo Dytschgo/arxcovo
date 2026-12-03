@@ -1061,52 +1061,49 @@ impl ComposeService {
         if project.id() != project_id {
             return reject(id, RejectCode::ProjectMismatch);
         }
-        let (slot, prior) = match inner.state.projects.get(&project_id) {
-            Some(record) => {
-                let newest = [&record.committed, &record.pending]
-                    .into_iter()
-                    .flatten()
-                    .map(|revision| revision.revision)
-                    .chain(record.last_rendered)
-                    .max();
-                if newest.is_some_and(|newest| revision <= newest) {
-                    return reject(id, RejectCode::RevisionNotNewer);
-                }
-                let prior = record.committed.as_ref().map(|committed| {
-                    (
-                        Project::validate(committed.manifest.clone())
-                            .expect("state manifests are validated at load"),
-                        committed.revision,
-                        record.desired,
-                        committed.secret_bindings.clone(),
-                    )
+        let (slot, prior) = if let Some(record) = inner.state.projects.get(&project_id) {
+            let newest = [&record.committed, &record.pending]
+                .into_iter()
+                .flatten()
+                .map(|revision| revision.revision)
+                .chain(record.last_rendered)
+                .max();
+            if newest.is_some_and(|newest| revision <= newest) {
+                return reject(id, RejectCode::RevisionNotNewer);
+            }
+            let prior = record.committed.as_ref().map(|committed| {
+                (
+                    Project::validate(committed.manifest.clone())
+                        .expect("state manifests are validated at load"),
+                    committed.revision,
+                    record.desired,
+                    committed.secret_bindings.clone(),
+                )
+            });
+            (record.slot, prior)
+        } else {
+            if inner.state.projects.len() >= MAX_PROJECTS {
+                return reject(id, RejectCode::ProjectLimit);
+            }
+            let used: Vec<u8> = inner.state.projects.values().map(|r| r.slot).collect();
+            let slot = inner
+                .private_routes
+                .iter()
+                .find(|route| route.project_id == project_id)
+                .map(|route| route.project_slot)
+                .or_else(|| {
+                    (0..MAX_PROJECTS as u8).find(|slot| {
+                        !used.contains(slot)
+                            && inner
+                                .private_routes
+                                .iter()
+                                .all(|route| route.project_slot != *slot)
+                    })
                 });
-                (record.slot, prior)
-            }
-            None => {
-                if inner.state.projects.len() >= MAX_PROJECTS {
-                    return reject(id, RejectCode::ProjectLimit);
-                }
-                let used: Vec<u8> = inner.state.projects.values().map(|r| r.slot).collect();
-                let slot = inner
-                    .private_routes
-                    .iter()
-                    .find(|route| route.project_id == project_id)
-                    .map(|route| route.project_slot)
-                    .or_else(|| {
-                        (0..MAX_PROJECTS as u8).find(|slot| {
-                            !used.contains(slot)
-                                && inner
-                                    .private_routes
-                                    .iter()
-                                    .all(|route| route.project_slot != *slot)
-                        })
-                    });
-                let Some(slot) = slot.filter(|slot| !used.contains(slot)) else {
-                    return reject(id, RejectCode::ProjectLimit);
-                };
-                (slot, None)
-            }
+            let Some(slot) = slot.filter(|slot| !used.contains(slot)) else {
+                return reject(id, RejectCode::ProjectLimit);
+            };
+            (slot, None)
         };
         if inner.private_routes.iter().any(|route| {
             route.project_id == project_id

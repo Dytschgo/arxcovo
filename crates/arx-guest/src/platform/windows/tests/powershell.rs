@@ -484,21 +484,21 @@ fn object_access(
     let mut owner = null_mut();
     let mut defaulted = 0;
     // SAFETY: the owner pointer refers into the retained descriptor.
-    unsafe { GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted) };
+    unsafe { GetSecurityDescriptorOwner(descriptor.0, &raw mut owner, &raw mut defaulted) };
     let mut aces = Vec::new();
     if let Ok(acl) = descriptor.dacl() {
         // SAFETY: the ACL is retained by `descriptor`; ACE index below AceCount.
         let count = unsafe { (*acl).AceCount };
         for index in 0..u32::from(count).min(8) {
             let mut ace = null_mut();
-            if unsafe { GetAce(acl, index, &mut ace) } == 0 {
+            if unsafe { GetAce(acl, index, &raw mut ace) } == 0 {
                 break;
             }
             let header = unsafe { &*ace.cast::<ACE_HEADER>() };
             let kind = u32::from(header.AceType);
             if kind == ACCESS_ALLOWED_ACE_TYPE || kind == ACCESS_DENIED_ACE_TYPE {
                 let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-                let sid = (&ace.SidStart as *const u32).cast_mut().cast();
+                let sid = (&raw const ace.SidStart).cast_mut().cast();
                 aces.push(format!(
                     "{}:{}:{:#x}",
                     if kind == ACCESS_ALLOWED_ACE_TYPE {
@@ -562,8 +562,15 @@ fn open_key_for_security(key: &str) -> io::Result<DiagnosticKey> {
     let name = wide(key);
     let mut raw = null_mut();
     // SAFETY: fixed HKLM subkey, READ_CONTROL only.
-    let error =
-        unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, name.as_ptr(), 0, READ_CONTROL, &mut raw) };
+    let error = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            name.as_ptr(),
+            0,
+            READ_CONTROL,
+            &raw mut raw,
+        )
+    };
     if error != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(error as i32));
     }

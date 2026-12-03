@@ -342,10 +342,10 @@ fn qemu_11_1_create_headers_are_accepted_and_bounded() {
         ("lazy refcounts", |h| h[87] |= 1),
         ("autoclear bitmaps", |h| h[95] |= 1),
         ("external data file extension", |h| {
-            h[112..116].copy_from_slice(&0x4441_5441u32.to_be_bytes())
+            h[112..116].copy_from_slice(&0x4441_5441u32.to_be_bytes());
         }),
         ("extension beyond the cluster", |h| {
-            h[116..120].copy_from_slice(&0x0010_0000u32.to_be_bytes())
+            h[116..120].copy_from_slice(&0x0010_0000u32.to_be_bytes());
         }),
         ("unexpected backing reference", |h| {
             h[8..16].copy_from_slice(&600u64.to_be_bytes());
@@ -900,7 +900,7 @@ async fn installer_deadline_clips_startup_progress_and_later_stages() {
     let zero = Instant::now();
     let ubuntu = InstallerBudget::start(InstallerRecipe::Ubuntu);
     let windows = InstallerBudget::start(InstallerRecipe::Windows);
-    let hour = Duration::from_secs(3600);
+    let hour = Duration::from_hours(1);
     let setup = InstallerPhase::WindowsSetup;
     assert_eq!(ubuntu.clip(Duration::MAX), zero + hour);
     assert!(ubuntu.stage(setup, hour).is_none());
@@ -1013,7 +1013,7 @@ async fn installer_stop_without_shutdown_and_windows_idle_are_bounded_and_cancel
         qmp.observe_installer_shutdown(&cancel).await,
         Err(ChannelError::Timeout)
     );
-    assert_eq!(start.elapsed(), Duration::from_secs(3600));
+    assert_eq!(start.elapsed(), Duration::from_hours(1));
 
     let (mut qmp, _peer) = installer_qmp(stage, &cancel, vec![]).await;
     let mut observe = Box::pin(qmp.observe_installer_shutdown(&cancel));
@@ -1299,8 +1299,8 @@ async fn guest_requires_current_echo_support_and_matching_request_id() {
     }
 }
 
-/// OVMF's VirtioSerialDxe opens the port before Linux and drops the Hello it
-/// takes at ExitBootServices. A close pauses retries; the next open gets a
+/// OVMF's `VirtioSerialDxe` opens the port before Linux and drops the Hello it
+/// takes at `ExitBootServices`. A close pauses retries; the next open gets a
 /// fresh challenge.
 #[tokio::test(start_paused = true)]
 async fn firmware_consumes_a_hello_and_the_next_open_gets_a_fresh_one() {

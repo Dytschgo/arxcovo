@@ -115,14 +115,14 @@ fn system_paths() -> io::Result<(PathBuf, PathBuf)> {
 fn open_token(process: HANDLE, access: u32) -> io::Result<OwnedHandle> {
     let mut raw = null_mut();
     // SAFETY: initialized output for the token of a live process.
-    succeeded(unsafe { OpenProcessToken(process, access, &mut raw) })?;
+    succeeded(unsafe { OpenProcessToken(process, access, &raw mut raw) })?;
     handle(raw)
 }
 
 fn token_buffer(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<usize>> {
     let mut bytes = 0;
     // SAFETY: size query followed by an aligned bounded token information buffer.
-    unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &mut bytes) };
+    unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &raw mut bytes) };
     must(bytes != 0 && bytes <= 65536)?;
     let mut buffer = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
     succeeded(unsafe {
@@ -131,7 +131,7 @@ fn token_buffer(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Resu
             class,
             buffer.as_mut_ptr().cast(),
             bytes,
-            &mut bytes,
+            &raw mut bytes,
         )
     })?;
     Ok(buffer)
@@ -145,9 +145,9 @@ fn token_dword(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Resul
         GetTokenInformation(
             token.as_raw_handle(),
             class,
-            (&mut value as *mut u32).cast(),
+            (&raw mut value).cast(),
             size_of::<u32>() as u32,
-            &mut bytes,
+            &raw mut bytes,
         )
     })?;
     Ok(value)
@@ -158,7 +158,7 @@ fn sid(kind: WELL_KNOWN_SID_TYPE) -> io::Result<[u32; 17]> {
     let mut bytes = size_of_val(&buffer) as u32;
     // SAFETY: aligned SECURITY_MAX_SID_SIZE output, no domain needed.
     succeeded(unsafe {
-        CreateWellKnownSid(kind, null_mut(), buffer.as_mut_ptr().cast(), &mut bytes)
+        CreateWellKnownSid(kind, null_mut(), buffer.as_mut_ptr().cast(), &raw mut bytes)
     })?;
     Ok(buffer)
 }
@@ -176,10 +176,10 @@ fn service_sid() -> io::Result<[u32; 17]> {
             null(),
             name.as_ptr(),
             buffer.as_mut_ptr().cast(),
-            &mut bytes,
+            &raw mut bytes,
             domain.as_mut_ptr(),
-            &mut domain_len,
-            &mut use_type,
+            &raw mut domain_len,
+            &raw mut use_type,
         )
     })?;
     Ok(buffer)
@@ -233,7 +233,7 @@ fn integrity_rid(token: &OwnedHandle) -> io::Result<u32> {
     Ok(unsafe { *GetSidSubAuthority(sid, 0) })
 }
 
-/// SCM starts LocalService processes at System integrity. Medium or High would
+/// SCM starts `LocalService` processes at System integrity. Medium or High would
 /// mean the binary is not running as the provisioned built-in service.
 fn authority_integrity_ok(rid: u32) -> bool {
     rid == SECURITY_MANDATORY_SYSTEM_RID as u32
@@ -262,7 +262,7 @@ fn only_privileges(token: &OwnedHandle, names: &[&str]) -> io::Result<()> {
         let name = wide(name);
         let mut luid = LUID::default();
         // SAFETY: terminated local privilege name and writable LUID.
-        succeeded(unsafe { LookupPrivilegeValueW(null(), name.as_ptr(), &mut luid) })?;
+        succeeded(unsafe { LookupPrivilegeValueW(null(), name.as_ptr(), &raw mut luid) })?;
         allowed.push(luid);
     }
     let buffer = token_buffer(token, TokenPrivileges)?;
@@ -276,7 +276,7 @@ fn only_privileges(token: &OwnedHandle, names: &[&str]) -> io::Result<()> {
 fn sid_string(sid: PSID) -> io::Result<String> {
     let mut raw = null_mut();
     // SAFETY: valid SID from a live token or SID buffer; Windows allocates the string.
-    succeeded(unsafe { ConvertSidToStringSidW(sid, &mut raw) })?;
+    succeeded(unsafe { ConvertSidToStringSidW(sid, &raw mut raw) })?;
     // SAFETY: Windows returned a NUL-terminated LocalAlloc string.
     let text = unsafe {
         let len = (0..256).position(|i| *raw.add(i) == 0);
@@ -325,7 +325,7 @@ fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
     for index in 0..2 {
         let mut ace = null_mut();
         // SAFETY: index is below the checked ACE count of this retained ACL.
-        succeeded(unsafe { GetAce(acl, index, &mut ace) })?;
+        succeeded(unsafe { GetAce(acl, index, &raw mut ace) })?;
         let header = unsafe { &*ace.cast::<ACE_HEADER>() };
         must(
             u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
@@ -333,7 +333,7 @@ fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
                 && usize::from(header.AceSize) >= offset_of!(ACCESS_ALLOWED_ACE, SidStart) + 12,
         )?;
         let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-        let sid = (&ace.SidStart as *const u32).cast_mut().cast();
+        let sid = (&raw const ace.SidStart).cast_mut().cast();
         must(ace.Mask == GENERIC_ALL && unsafe { IsValidSid(sid) } != 0)?;
         let text = sid_string(sid)?;
         let slot = if text == "S-1-5-18" {
@@ -351,7 +351,7 @@ fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
 fn no_thread_token(thread: HANDLE) -> io::Result<()> {
     let mut raw = null_mut();
     // SAFETY: initialized output for a live thread, including a pseudo handle.
-    let result = unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &mut raw) };
+    let result = unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &raw mut raw) };
     if result != 0 {
         drop(handle(raw)?);
         return Err(refused());
@@ -375,9 +375,9 @@ fn no_linked_token(token: &OwnedHandle) -> io::Result<()> {
         GetTokenInformation(
             token.as_raw_handle(),
             TokenLinkedToken,
-            (&mut raw as *mut HANDLE).cast(),
+            (&raw mut raw).cast(),
             size_of::<HANDLE>() as u32,
-            &mut bytes,
+            &raw mut bytes,
         )
     };
     if result != 0 {
@@ -387,7 +387,7 @@ fn no_linked_token(token: &OwnedHandle) -> io::Result<()> {
     Ok(())
 }
 
-/// Groups that become deny-only in every script token. CreateRestrictedToken
+/// Groups that become deny-only in every script token. `CreateRestrictedToken`
 /// ignores entries the source token does not contain.
 const DENY_ONLY_GROUPS: [WELL_KNOWN_SID_TYPE; 4] = [
     WinBuiltinAdministratorsSid,
@@ -399,7 +399,7 @@ const DENY_ONLY_GROUPS: [WELL_KNOWN_SID_TYPE; 4] = [
 /// ADR 0059 script identity: a Low-integrity primary token derived from the
 /// caller's token, with sensitive groups deny-only, every privilege deleted and
 /// an explicit default DACL. There are no restricting SIDs: the designed
-/// WRITE_RESTRICTED profile cannot start the PowerShell CLR (0x80070005).
+/// `WRITE_RESTRICTED` profile cannot start the PowerShell CLR (0x80070005).
 fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedHandle> {
     let mut groups = Vec::with_capacity(DENY_ONLY_GROUPS.len());
     for kind in DENY_ONLY_GROUPS {
@@ -428,7 +428,7 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
             delete.as_ptr(),
             0,
             null(),
-            &mut raw,
+            &raw mut raw,
         )
     })?;
     let token = handle(raw)?;
@@ -448,7 +448,7 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
         SetTokenInformation(
             token.as_raw_handle(),
             TokenIntegrityLevel,
-            (&label as *const TOKEN_MANDATORY_LABEL).cast(),
+            (&raw const label).cast(),
             (size_of_val(&label) + size_of_val(&low)) as u32,
         )
     })?;
@@ -465,7 +465,7 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
         SetTokenInformation(
             token.as_raw_handle(),
             TokenOwner,
-            (&owner as *const TOKEN_OWNER).cast(),
+            (&raw const owner).cast(),
             size_of_val(&owner) as u32,
         )
     })?;
@@ -478,7 +478,7 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
         SetTokenInformation(
             token.as_raw_handle(),
             TokenDefaultDacl,
-            (&default as *const TOKEN_DEFAULT_DACL).cast(),
+            (&raw const default).cast(),
             size_of_val(&default) as u32,
         )
     })?;
@@ -533,7 +533,7 @@ impl Descriptor {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
                 SDDL_REVISION_1,
-                &mut value,
+                &raw mut value,
                 null_mut(),
             )
         })?;
@@ -556,7 +556,7 @@ impl Descriptor {
                 null_mut(),
                 null_mut(),
                 null_mut(),
-                &mut value,
+                &raw mut value,
             )
         };
         if error == ERROR_SUCCESS {
@@ -572,7 +572,7 @@ impl Descriptor {
         let mut defaulted = 0;
         // SAFETY: the returned ACL points into the retained descriptor.
         succeeded(unsafe {
-            GetSecurityDescriptorDacl(self.0, &mut present, &mut acl, &mut defaulted)
+            GetSecurityDescriptorDacl(self.0, &raw mut present, &raw mut acl, &raw mut defaulted)
         })?;
         must(present != 0 && !acl.is_null())?;
         Ok(acl)
@@ -582,7 +582,9 @@ impl Descriptor {
         let mut owner = null_mut();
         let mut defaulted = 0;
         // SAFETY: owner SID references the retained descriptor.
-        succeeded(unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut defaulted) })?;
+        succeeded(unsafe {
+            GetSecurityDescriptorOwner(self.0, &raw mut owner, &raw mut defaulted)
+        })?;
         must(
             !owner.is_null()
                 && (unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } != 0
@@ -596,11 +598,11 @@ impl Descriptor {
         let mut defaulted = 0;
         // SAFETY: retained descriptor contains the file's requested label information.
         succeeded(unsafe {
-            GetSecurityDescriptorSacl(self.0, &mut present, &mut acl, &mut defaulted)
+            GetSecurityDescriptorSacl(self.0, &raw mut present, &raw mut acl, &raw mut defaulted)
         })?;
         must(present != 0 && !acl.is_null() && unsafe { (*acl).AceCount } == 1)?;
         let mut ace = null_mut();
-        succeeded(unsafe { GetAce(acl, 0, &mut ace) })?;
+        succeeded(unsafe { GetAce(acl, 0, &raw mut ace) })?;
         // SAFETY: ACE has at least the common header. Check type and size before reading its SID.
         let header = unsafe { &*ace.cast::<ACE_HEADER>() };
         must(
@@ -609,7 +611,7 @@ impl Descriptor {
                     >= offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart) + 12,
         )?;
         let ace = unsafe { &*ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>() };
-        let sid = (&ace.SidStart as *const u32).cast_mut().cast();
+        let sid = (&raw const ace.SidStart).cast_mut().cast();
         must(
             unsafe { IsValidSid(sid) } != 0
                 && unsafe {
@@ -631,11 +633,11 @@ impl Descriptor {
                 self.0,
                 token.as_raw_handle(),
                 MAXIMUM_ALLOWED,
-                &mapping,
+                &raw const mapping,
                 privileges.as_mut_ptr().cast(),
-                &mut bytes,
-                &mut granted,
-                &mut access,
+                &raw mut bytes,
+                &raw mut granted,
+                &raw mut access,
             )
         })?;
         Ok(if access != 0 { granted } else { 0 })
@@ -652,7 +654,7 @@ fn impersonation_token(token: &OwnedHandle) -> io::Result<OwnedHandle> {
             null(),
             SecurityImpersonation,
             TokenImpersonation,
-            &mut raw,
+            &raw mut raw,
         )
     })?;
     handle(raw)
@@ -748,7 +750,7 @@ fn checked_file(path: &Path, directory: bool) -> io::Result<OwnedHandle> {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
             FileAttributeTagInfo,
-            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            (&raw mut info).cast(),
             size_of_val(&info) as u32,
         )
     })?;
@@ -820,7 +822,7 @@ impl Workspace {
         };
         let name = wide_path(&path).map_err(|_| CreateError::Failed)?;
         // SAFETY: fixed absolute path below the verified root and a valid descriptor.
-        succeeded(unsafe { CreateDirectoryW(name.as_ptr(), &attributes) })
+        succeeded(unsafe { CreateDirectoryW(name.as_ptr(), &raw const attributes) })
             .map_err(|_| CreateError::Failed)?;
         let verified = checked_file(&path, true).and_then(|directory| {
             Descriptor::object(
@@ -913,7 +915,7 @@ fn check_scm(token: &OwnedHandle, installed: &Path) -> io::Result<()> {
             service.0,
             config.as_mut_ptr().cast(),
             size_of_val(&config) as u32,
-            &mut needed,
+            &raw mut needed,
         )
     })?;
     let config_data = unsafe { &*config.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() };
@@ -932,9 +934,9 @@ fn check_scm(token: &OwnedHandle, installed: &Path) -> io::Result<()> {
         QueryServiceConfig2W(
             service.0,
             SERVICE_CONFIG_SERVICE_SID_INFO,
-            (&mut sid_type as *mut SERVICE_SID_INFO).cast(),
+            (&raw mut sid_type).cast(),
             size_of_val(&sid_type) as u32,
-            &mut needed,
+            &raw mut needed,
         )
     })?;
     must(sid_type.dwServiceSidType == SERVICE_SID_TYPE_UNRESTRICTED)?;
@@ -1172,7 +1174,7 @@ impl Job {
             SetInformationJobObject(
                 job.0.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                (&raw const limits).cast(),
                 size_of_val(&limits) as u32,
             )
         })?;
@@ -1187,7 +1189,7 @@ impl Job {
             QueryInformationJobObject(
                 self.0.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
-                (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                (&raw mut limits).cast(),
                 size_of_val(&limits) as u32,
                 null_mut(),
             )
@@ -1204,7 +1206,11 @@ impl Job {
         let mut member = 0;
         // SAFETY: both identities are held by live handles, with BOOL output storage.
         succeeded(unsafe {
-            IsProcessInJob(process.as_raw_handle(), self.0.as_raw_handle(), &mut member)
+            IsProcessInJob(
+                process.as_raw_handle(),
+                self.0.as_raw_handle(),
+                &raw mut member,
+            )
         })?;
         Ok(member != 0)
     }
@@ -1216,7 +1222,7 @@ impl Job {
             QueryInformationJobObject(
                 self.0.as_raw_handle(),
                 JobObjectBasicAccountingInformation,
-                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                (&raw mut accounting).cast(),
                 size_of_val(&accounting) as u32,
                 null_mut(),
             )
@@ -1234,12 +1240,12 @@ impl Attributes {
     fn new() -> io::Result<Self> {
         let mut size = 0;
         // SAFETY: initial size query with null output by API contract.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) };
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &raw mut size) };
         must(size > 0 && size <= 65536)?;
         let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
         let list = buffer.as_mut_ptr().cast();
         // SAFETY: aligned storage meeting the exact size query.
-        succeeded(unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut size) })?;
+        succeeded(unsafe { InitializeProcThreadAttributeList(list, 2, 0, &raw mut size) })?;
         Ok(Self {
             _buffer: buffer,
             list,
@@ -1359,8 +1365,8 @@ fn create_suspended(
                 flags,
                 command.env.as_ptr().cast(),
                 command.cwd.as_ptr(),
-                &start.StartupInfo,
-                &mut out,
+                &raw const start.StartupInfo,
+                &raw mut out,
             ),
             #[cfg(test)]
             Identity::TestCurrent => CreateProcessW(
@@ -1372,8 +1378,8 @@ fn create_suspended(
                 flags,
                 command.env.as_ptr().cast(),
                 command.cwd.as_ptr(),
-                &start.StartupInfo,
-                &mut out,
+                &raw const start.StartupInfo,
+                &raw mut out,
             ),
         }
     };
@@ -1411,7 +1417,7 @@ fn null_output() -> io::Result<OwnedHandle> {
 }
 
 /// Private stdin pipe. Only `client` (the service SID in production, never the
-/// LocalService owner shared by other services) may open the client end, and
+/// `LocalService` owner shared by other services) may open the client end, and
 /// the connected client must be this process.
 fn stdin_pipe(capacity: u32, client: &[u32; 17]) -> io::Result<(OwnedHandle, OwnedHandle)> {
     static SERIAL: AtomicU32 = AtomicU32::new(0);
@@ -1436,7 +1442,7 @@ fn stdin_pipe(capacity: u32, client: &[u32; 17]) -> io::Result<(OwnedHandle, Own
             0,
             capacity,
             0,
-            &reader_security,
+            &raw const reader_security,
         )
     })?;
     let writer = handle(unsafe {
@@ -1457,7 +1463,7 @@ fn stdin_pipe(capacity: u32, client: &[u32; 17]) -> io::Result<(OwnedHandle, Own
     }
     let mut pid = 0;
     // SAFETY: connected server handle and initialized output.
-    succeeded(unsafe { GetNamedPipeClientProcessId(reader.as_raw_handle(), &mut pid) })?;
+    succeeded(unsafe { GetNamedPipeClientProcessId(reader.as_raw_handle(), &raw mut pid) })?;
     must(pid == unsafe { GetCurrentProcessId() })?;
     Ok((reader, writer))
 }
@@ -1607,7 +1613,7 @@ fn finish(
 fn exit_code(process: &OwnedHandle) -> io::Result<u32> {
     let mut code = 0;
     // SAFETY: caller observed signal on this exact process handle before requesting the code.
-    succeeded(unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) })?;
+    succeeded(unsafe { GetExitCodeProcess(process.as_raw_handle(), &raw mut code) })?;
     Ok(code)
 }
 

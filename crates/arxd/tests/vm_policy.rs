@@ -100,11 +100,11 @@ fn protect(path: &Path) {
     unsafe {
         let mut token = ptr::null_mut();
         assert_ne!(
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token),
             0
         );
         let mut bytes = 0;
-        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut bytes);
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut bytes);
         let mut data = vec![0usize; (bytes as usize).div_ceil(std::mem::size_of::<usize>())];
         assert_ne!(
             GetTokenInformation(
@@ -112,14 +112,14 @@ fn protect(path: &Path) {
                 TokenUser,
                 data.as_mut_ptr().cast(),
                 bytes,
-                &mut bytes
+                &raw mut bytes
             ),
             0
         );
         CloseHandle(token);
         let user = (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid;
         let mut text = ptr::null_mut();
-        assert_ne!(ConvertSidToStringSidW(user, &mut text), 0);
+        assert_ne!(ConvertSidToStringSidW(user, &raw mut text), 0);
         let len = (0..184).find(|&i| *text.add(i) == 0).unwrap();
         let sid = String::from_utf16(std::slice::from_raw_parts(text, len)).unwrap();
         LocalFree(text.cast());
@@ -133,14 +133,19 @@ fn protect(path: &Path) {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
                 1,
-                &mut descriptor,
+                &raw mut descriptor,
                 ptr::null_mut(),
             ),
             0
         );
         let (mut present, mut defaulted, mut acl) = (0, 0, ptr::null_mut());
         assert_ne!(
-            GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted),
+            GetSecurityDescriptorDacl(
+                descriptor,
+                &raw mut present,
+                &raw mut acl,
+                &raw mut defaulted
+            ),
             0
         );
         let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
