@@ -251,7 +251,11 @@ def cargo_status(label, payload):
 
 CARGO_FRESH = cargo_status("Fresh", rf"{PACKAGE_NAME} v{SEMVER}(?: \([^\x00-\x1f\x7f]+\))?")
 CARGO_FINISHED = cargo_status("Finished", rf"`test` profile \[[a-z+ ]+\] target\(s\) in {ELAPSED_SECONDS}")
-CARGO_RUNNING = cargo_status("Running", rf"`[^`\x00-\x1f\x7f]+ ({LIB_TESTS.pattern})`")
+# Cargo prints the module filter without quotes on Windows and with single
+# quotes on Linux. Require a matched pair when it quotes the filter.
+CARGO_RUNNING = cargo_status(
+    "Running", rf"`[^`\x00-\x1f\x7f]+ (?P<quote>')?(?P<filter>{LIB_TESTS.pattern})(?(quote)')`",
+)
 
 
 def scope_spec(scope):
@@ -525,7 +529,7 @@ def baseline_tests(spec, log):
     running_command = CARGO_RUNNING.fullmatch(executable)
     result = LIBTEST_RESULT.fullmatch(result_line)
     cases = [LIBTEST_CASE.fullmatch(line) for line in case_lines]
-    if (not CARGO_FINISHED.fullmatch(finished) or not running_command or running_command[1] != lib_tests
+    if (not CARGO_FINISHED.fullmatch(finished) or not running_command or running_command["filter"] != lib_tests
             or not LIBTEST_RUNNING.fullmatch(running_line) or not result or None in cases
             or any((setup_gap, totals_gap, libtest_gap, marker_gap))):
         raise ValueError("Baseline log must hold exactly one passing library test run")

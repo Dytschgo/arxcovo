@@ -953,6 +953,19 @@ class MutationTests(unittest.TestCase):
             self.assertEqual({row["runner"] for row in plan["shards"]["include"]}, {runner})
             self.assertEqual(plan["scopes"]["include"][0]["platform"], target)
 
+    def test_linux_cargo_quotes_the_libtest_filter_in_its_status_line(self):
+        scope = SCOPES["compose-backup-custody-unix"]
+        passed = "vm::compose_backup::tests::custody_fixture"
+        log = lib_log(passed, test_filter=scope["lib_tests"])
+        windows_status = b"`D:\\a\\target\\debug\\deps\\arxd-0123456789abcdef.exe vm::compose_backup::`"
+        linux_status = b"`/tmp/mutants/target/debug/deps/arxd-0123456789abcdef 'vm::compose_backup::'`"
+        self.assertEqual(baseline_tests(scope, log.replace(windows_status, linux_status)), [passed])
+        for bad in (linux_status.replace(b"::'`", b"::`"),
+                    linux_status.replace(b" 'vm", b" vm"),
+                    linux_status.replace(b"::'`", b"::' --ignored`")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "exactly one passing"):
+                baseline_tests(scope, log.replace(windows_status, bad))
+
     def test_compose_custody_refuses_source_changes_under_either_platform_range(self):
         windows = "compose-backup-custody"
         unix = "compose-backup-custody-unix"

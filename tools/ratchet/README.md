@@ -227,8 +227,8 @@ red time.
   `workflow_dispatch` with an optional `scope` input, not required) runs the
   same command for every scope, in the shard count `SCOPES` gives it (six for
   `vm-policy`, `vm-paths` and `windows-security`, ten for `cluster-join-receipt`,
-  twelve for `public-egress`), on
-  `windows-latest`, and uploads
+  twelve for `public-egress`). Scopes run on `windows-latest` by default,
+  and `compose-backup-custody-unix` runs on `ubuntu-24.04`. The workflow uploads
   one `mutation-summary-<scope>` per scope. `collect_mutants.py matrix`
   turns `SCOPES` into the workflow's shard and summary matrices.
 - **Flakes.** `collect_flakes.py` reads a nightly `flake-sweep.json`
