@@ -1,4 +1,5 @@
 //! Foreground-only VM tools. This module is selected after local authentication.
+mod delete_fence;
 mod forwarded;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native_run;
@@ -1702,28 +1703,8 @@ impl VmInventory {
         if matches!(name, "run_command" | "discover_tools") {
             return self.refuse(HOST_REFUSAL_ACTION, None, HOST_EXECUTION_DISABLED);
         }
-        if matches!(
-            name,
-            "static_vm_delete" | "vm_delete" | "backup_delete" | "vm_backup_delete"
-        ) {
-            return self.refuse(
-                HOST_REFUSAL_ACTION,
-                None,
-                Refusal::StaticDeleteForbidden.into(),
-            );
-        }
-        if matches!(
-            name,
-            "compose_backup_delete"
-                | "compose_volume_delete"
-                | "compose_project_delete"
-                | "compose_backup_restore"
-        ) {
-            return self.refuse(
-                HOST_REFUSAL_ACTION,
-                None,
-                Refusal::StaticBackupDeleteForbidden.into(),
-            );
+        if let Some(reason) = delete_fence::refusal(name) {
+            return self.refuse(HOST_REFUSAL_ACTION, None, reason.into());
         }
         let Some(tool) = ToolName::ALL.into_iter().find(|tool| tool.name() == name) else {
             // One uncorrelated refusal under the fixed non-VM action. The
