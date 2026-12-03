@@ -191,10 +191,10 @@ struct AssetDigest {
 }
 
 impl QualifiedWorkspace {
-    fn hold<'a>(
-        &'a self,
+    fn hold(
+        &self,
         generation: u64,
-    ) -> Result<(WorkspaceCustody<'a>, QualifierPlanPermit), NativeRefusal> {
+    ) -> Result<(WorkspaceCustody<'_>, QualifierPlanPermit), NativeRefusal> {
         let custody = WorkspaceCustody::new(self.run, generation, &self.root, &self.charge)?;
         Ok((
             custody,
@@ -217,7 +217,7 @@ struct HeldRecipeScope<'a> {
 
 impl<'a> HeldRecipeScope<'a> {
     fn from_baseline(baseline: &'a Baseline) -> Self {
-        let held = &baseline._held;
+        let held = &baseline.held;
         Self {
             full_test: held.full_test,
             run: baseline.run(),
@@ -268,7 +268,7 @@ impl<'a> QualifierLaunch<'a> {
             inputs,
             |inputs| {
                 let (core, (read, write), ()) = CheckedLaunchCore::hold_checked(
-                    &baseline._held.token,
+                    &baseline.held.token,
                     inputs,
                     |_| Ok((refresh()?, ())),
                     || Ok(()),
@@ -290,7 +290,7 @@ impl QualifiedWorkspace {
     fn claim(baseline: &Baseline, label: &str, peak: u64) -> Result<Self, NativeRefusal> {
         use std::io::Write;
         let reason = NativeRefusal::DiskCeilingUnverified;
-        let root = &baseline._held.scope.as_ref().ok_or(reason)?.recipe.root;
+        let root = &baseline.held.scope.as_ref().ok_or(reason)?.recipe.root;
         inventory::binding(root)?;
         recipe_live(baseline, peak, 0)?;
         let mut charge =
@@ -305,7 +305,7 @@ impl QualifiedWorkspace {
             .map_err(|_| reason)?;
         let workspace = PathPin::pin(&path, true, true, true).map_err(|_| reason)?;
         if workspace.identity.volume != root.identity.volume
-            || !sink::held_private(&workspace.leaf, baseline._held.token.account.0)
+            || !sink::held_private(&workspace.leaf, baseline.held.token.account.0)
         {
             return Err(NativeRefusal::PathCustodyUnverified);
         }
@@ -338,17 +338,17 @@ impl QualifiedWorkspace {
 }
 
 fn recipe_live(baseline: &Baseline, peak: u64, allocated: u64) -> Result<Instant, NativeRefusal> {
+    use super::capacity::{MountManager, held_free, still_bound};
     let reason = NativeRefusal::DiskCeilingUnverified;
     let captured = baseline.paused_live()?;
-    let held = &baseline._held;
+    let held = &baseline.held;
     let scope = held.scope.as_ref().ok_or(reason)?;
     scope.verify_backings(&held.backing)?;
-    use super::capacity::{MountManager, held_free, still_bound};
     let free = held_free(&scope.recipe.root.leaf)?;
     let outer = held_free(&held.volumes[1].root)?;
     let trial = match &baseline.observations().limits {
         Taken::Observed(observed) => &observed.result,
-        _ => return Err(reason),
+        Taken::Refused { .. } => return Err(reason),
     };
     if free.total != scope.recipe.limits.inner_total_bytes
         || peak > scope.recipe.limits.disk_budget_bytes
@@ -768,7 +768,7 @@ impl RecipeCommands<'_> {
                 Ok(active
                     .core
                     .boot(
-                        Some((&self.baseline._held.token, &serial)),
+                        Some((&self.baseline.held.token, &serial)),
                         io,
                         self.cancel,
                         || self.live(),
@@ -785,7 +785,7 @@ impl RecipeCommands<'_> {
                 drop(guest);
                 let released = active
                     .core
-                    .stop(tested.as_ref().ok().map(|_| qmp), self.cancel, || true)
+                    .stop(tested.as_ref().ok().map(|()| qmp), self.cancel, || true)
                     .await;
                 if released != StopDisposition::CleanRelease {
                     return Err(reason);
@@ -815,10 +815,10 @@ impl RecipeCommands<'_> {
             self.live()?;
             tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => return Err(NativeRefusal::InstallerDeadlineExpired),
-                _ = tokio::time::sleep_until(self.deadline) => return Err(NativeRefusal::InstallerDeadlineExpired),
+                () = self.cancel.cancelled() => return Err(NativeRefusal::InstallerDeadlineExpired),
+                () = tokio::time::sleep_until(self.deadline) => return Err(NativeRefusal::InstallerDeadlineExpired),
                 value = &mut operation => return value,
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
         }
     }
@@ -886,9 +886,9 @@ pub(super) async fn run_ubuntu(
 
     const DISK: u64 = 24 * GIB;
     const PEAK: u64 = 51 * GIB;
-    const LIMIT: Duration = Duration::from_secs(65 * 60);
+    const LIMIT: Duration = Duration::from_mins(65);
     let reason = NativeRefusal::InstallerPhaseUnavailable;
-    let held = &baseline._held;
+    let held = &baseline.held;
     if !held.full_test {
         return Err(NativeRefusal::QualificationMissing);
     }
@@ -1495,7 +1495,7 @@ pub(super) fn revalidate_assets(held: &Held) -> Result<(), Invalidation> {
     .into_iter()
     .chain(windows.driver_files.iter().flatten());
     let release = held
-        ._release
+        .release
         .as_ref()
         .ok_or(Invalidation::Indeterminate(reason))?;
     for (pin, expected) in assets.map(|asset| (&asset.pin, asset.expected)).chain(

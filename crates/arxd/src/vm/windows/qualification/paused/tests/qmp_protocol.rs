@@ -196,7 +196,7 @@ async fn child_exit_at_either_accelerator_liveness_gate_names_the_gate_and_snaps
             reader_override: RefCell::new(Some(Box::new(client))),
             query_accelerator: true,
             capture_refusal: true,
-            pre_stop_exit: Some(3221225477),
+            pre_stop_exit: Some(3_221_225_477),
             child_exit_at: Some(gate),
             ..Fake::default()
         };
@@ -217,7 +217,7 @@ async fn child_exit_at_either_accelerator_liveness_gate_names_the_gate_and_snaps
             result.snapshot,
             Some(PausedSnapshot {
                 child: PausedChildState::Exited {
-                    status: Some(3221225477)
+                    status: Some(3_221_225_477)
                 },
                 dispatch: Some(PausedDispatchState::Idle),
             })

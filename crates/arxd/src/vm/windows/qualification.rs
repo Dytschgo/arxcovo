@@ -351,7 +351,7 @@ pub struct Preflight {
 ///         observations: p,
 ///         origin: std::time::Instant::now(),
 ///         evidence: todo!(),
-///         _held: todo!(),
+///         held: todo!(),
 ///     }
 /// }
 /// ```
@@ -422,13 +422,13 @@ pub struct Baseline {
     observations: Preflight,
     origin: Instant,
     evidence: sink::EvidenceDir,
-    _held: Held,
+    held: Held,
 }
 
 struct Held {
     bundle: Option<inventory::Bundle>,
-    _source: PathPin,
-    _release: Option<[PathPin; 2]>,
+    source: PathPin,
+    release: Option<[PathPin; 2]>,
     scope: Option<test::Scope>,
     network: Option<test::NetworkInputs>,
     windows_setup_vars: Result<launch::HeldAsset, NativeRefusal>,
@@ -455,15 +455,22 @@ impl Baseline {
         self.evidence.boot_anchor()
     }
 
+    /// # Errors
+    /// Returns [`NativeRefusal`] when the held baseline is not a full test
+    /// or recipe projection is refused.
     pub fn recipe_projection(&self) -> Result<RecipeProjection, NativeRefusal> {
-        if !self._held.full_test {
+        if !self.held.full_test {
             return Err(NativeRefusal::QualificationMissing);
         }
-        launch::project_recipes(&self._held, self.run(), self.scope())
+        launch::project_recipes(&self.held, self.run(), self.scope())
     }
 
     /// A settled full-TEST chain stays borrowed against its exact held
     /// baseline, release and recipe projection through the marker rename.
+    ///
+    /// # Errors
+    /// Returns [`SinkError`] when the held chain, live sample, or publication
+    /// does not match this baseline.
     pub fn publish_test_completion(
         &self,
         bundle: &crate::vm::qualification_record::SealBundle,
@@ -474,7 +481,7 @@ impl Baseline {
         projection: &RecipeProjection,
     ) -> Result<(), SinkError> {
         use crate::vm::qualification_record::Measured;
-        let held = &self._held;
+        let held = &self.held;
         if !held.full_test
             || dependencies.aggregate_backing_cap_bytes
                 != self.observations.aggregate_backing_cap_bytes
@@ -557,18 +564,24 @@ impl Baseline {
             })
     }
 
+    /// # Errors
+    /// Returns [`NativeRefusal`] when the Ubuntu recipe probe is refused.
     pub async fn run_ubuntu_recipe(&self, cancel: &Shutdown) -> Result<RecipeProbe, NativeRefusal> {
         launch::run_ubuntu(self, cancel).await
     }
 
+    /// # Errors
+    /// Returns [`NativeRefusal`] when the Ubuntu guest asset was not held.
     pub fn ubuntu_guest_ready(&self) -> Result<(), NativeRefusal> {
-        self._held
+        self.held
             .ubuntu_guest
             .as_ref()
             .map(|_| ())
             .map_err(|reason| *reason)
     }
 
+    /// # Errors
+    /// Returns [`NativeRefusal`] when the Windows recipe probe is refused.
     pub async fn run_windows_recipe(
         &self,
         cancel: &Shutdown,
@@ -576,12 +589,15 @@ impl Baseline {
         launch::run_windows(self, cancel).await
     }
 
+    /// # Errors
+    /// Returns [`NativeRefusal`] when the Windows setup vars or recipe were
+    /// not held.
     pub fn windows_recipe_ready(&self) -> Result<(), NativeRefusal> {
-        self._held
+        self.held
             .windows_setup_vars
             .as_ref()
             .map_err(|reason| *reason)?;
-        self._held
+        self.held
             .windows_recipe
             .as_ref()
             .map(|_| ())
@@ -596,36 +612,55 @@ impl Baseline {
     /// ```compile_fail,E0423
     /// let permit = arxd::vm::qualification::PausedTrialPermit(());
     /// ```
+    ///
+    /// # Errors
+    /// Returns [`NativeRefusal`] when the paused trial cannot be prepared.
     pub fn prepare_paused_trial(&self) -> Result<PausedTrialPermit<'_>, NativeRefusal> {
         PausedTrialPermit::prepare(self)
     }
 
     /// Check live owner activity before dispatching the paused operation.
+    ///
+    /// # Errors
+    /// Returns [`NativeRefusal`] when the console is not idle or the paused
+    /// baseline is not enrolled.
     pub fn paused_live(&self) -> Result<Instant, NativeRefusal> {
-        require_paused(self._held.paused || self._held.full_test)?;
+        require_paused(self.held.paused || self.held.full_test)?;
         let captured = Instant::now();
-        if !self._held.current_console_idle()? {
+        if !self.held.current_console_idle()? {
             return Err(NativeRefusal::OwnerActivityUnverified);
         }
         Ok(captured)
     }
 
+    /// # Errors
+    /// Returns [`NativeRefusal`] when the firmware probe cannot be prepared.
     pub fn prepare_firmware_probe(&self) -> Result<FirmwareProbePermit<'_>, NativeRefusal> {
         FirmwareProbePermit::prepare(self)
     }
 
+    /// # Errors
+    /// Returns [`NativeRefusal`] when the supervisor-loss probe cannot be
+    /// prepared.
     pub fn prepare_supervisor_loss(&self) -> Result<SupervisorLossPermit<'_>, NativeRefusal> {
         SupervisorLossPermit::prepare(self)
     }
 
+    /// # Errors
+    /// Returns [`NativeRefusal`] when the capacity probe cannot be prepared.
     pub fn prepare_capacity_probe(&self) -> Result<CapacityProbePermit<'_>, NativeRefusal> {
         CapacityProbePermit::prepare(self)
     }
 
+    /// # Errors
+    /// Returns [`NativeRefusal`] when the reserve-activity probe cannot be
+    /// prepared.
     pub fn prepare_reserve_activity(&self) -> Result<ReserveActivityPermit<'_>, NativeRefusal> {
         ReserveActivityPermit::prepare(self)
     }
 
+    /// # Errors
+    /// Returns [`NativeRefusal`] when the network probe cannot be prepared.
     pub fn prepare_network_probe(&self) -> Result<NetworkProbePermit<'_>, NativeRefusal> {
         NetworkProbePermit::prepare(self)
     }
@@ -656,6 +691,9 @@ impl Baseline {
     /// `dependencies`) and the record chain itself, commits every file
     /// through a temporary entry, and writes the summary last. It returns the
     /// record files it could not commit, which the summary lists.
+    ///
+    /// # Errors
+    /// Returns [`SinkError`] when the diagnostic publication is refused.
     pub fn publish<C, D, St, R, B>(
         &self,
         class: &C,
@@ -804,6 +842,9 @@ pub fn stock_capacity<H>(
 /// Inspect only the explicitly enrolled roots, the current token and console,
 /// aggregate counters and the exact stock payload. Behavioral trials are
 /// later stages with their own collectors.
+///
+/// # Errors
+/// Returns [`NativeRefusal`] when enrollment, custody, or host checks fail.
 pub fn preflight(enrollment_file: &str, evidence_dir: &str) -> Result<Baseline, NativeRefusal> {
     preflight_with(
         &capacity::MountManager,
@@ -822,6 +863,9 @@ fn require_paused(paused: bool) -> Result<(), NativeRefusal> {
 }
 
 /// Preflight for the explicit paused-trial entry point in the owner runner.
+///
+/// # Errors
+/// Returns [`NativeRefusal`] when the paused enrollment or host checks fail.
 pub fn preflight_paused(enrollment: &str, evidence: &str) -> Result<Baseline, NativeRefusal> {
     preflight_with(
         &capacity::MountManager,
@@ -835,7 +879,11 @@ pub fn preflight_paused(enrollment: &str, evidence: &str) -> Result<Baseline, Na
 
 /// Run the explicit owner-local Docker qualifier. Only a complete sealed
 /// run returns true. Keep the synchronous collector outside any caller's
-/// Tokio runtime, including its serial and HTTPS block_on calls.
+/// Tokio runtime, including its serial and HTTPS `block_on` calls.
+///
+/// # Errors
+/// Returns [`crate::vm::qualification_record::RunError`] when the Docker
+/// qualifier cannot run or the sealed result is refused.
 pub fn qualify_docker(
     enrollment: &str,
     evidence: &str,
@@ -919,7 +967,7 @@ fn preflight_with(
     full_test: bool,
     enrollment_pin: Option<[u8; 32]>,
 ) -> Result<Baseline, NativeRefusal> {
-    let (observations, origin, _held, mut evidence) = collect_preflight(
+    let (observations, origin, held, mut evidence) = collect_preflight(
         names,
         enrollment_file,
         evidence_dir,
@@ -932,8 +980,8 @@ fn preflight_with(
     Ok(Baseline {
         observations,
         origin,
-        _held,
         evidence,
+        held,
     })
 }
 
@@ -1241,8 +1289,8 @@ fn collect_preflight<E>(
         origin,
         Held {
             bundle: bundle_pins,
-            _source: source,
-            _release: release_pins,
+            source,
+            release: release_pins,
             scope: test_scope,
             network,
             windows_setup_vars,

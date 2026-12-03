@@ -316,7 +316,7 @@ mod tests {
 
     #[tokio::test]
     async fn each_health_phase_transmits_its_own_probe_and_stops_once() {
-        let soon = Instant::now() + Duration::from_secs(600);
+        let soon = Instant::now() + Duration::from_mins(10);
         assert!(HealthPhase::Readiness.validation());
         assert!(!HealthPhase::Verification.validation());
         for (recipe, phase, expected) in [
@@ -355,7 +355,7 @@ mod tests {
 
     #[tokio::test]
     async fn refused_selection_terminal_status_and_cutoff_stop_without_release() {
-        let soon = Instant::now() + Duration::from_secs(600);
+        let soon = Instant::now() + Duration::from_mins(10);
         // Ubuntu has no readiness probe, and nothing is transmitted.
         let sent = RefCell::new(Vec::new());
         let stops = Cell::new(0);
@@ -432,7 +432,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_boot_or_transport_is_already_settled_by_the_session() {
-        let soon = Instant::now() + Duration::from_secs(600);
+        let soon = Instant::now() + Duration::from_mins(10);
         let sent = RefCell::new(Vec::new());
         let stops = Cell::new(0);
         let unbooted = Guest {
@@ -469,7 +469,7 @@ mod tests {
 
     #[tokio::test]
     async fn substituted_probe_bytes_timeout_or_scope_are_never_transmitted() {
-        let soon = Instant::now() + Duration::from_secs(600);
+        let soon = Instant::now() + Duration::from_mins(10);
         let substitutions: [fn(String) -> (String, u32); 2] = [
             |script| (format!("{script}\nStop-Computer -Force"), SCRIPT_TIMEOUT),
             |script| (script, SCRIPT_TIMEOUT + 1),

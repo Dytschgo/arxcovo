@@ -502,23 +502,20 @@ impl Host for Fake {
         let stdout: Self::Reader = if let Some(reader) = self.reader_override.borrow_mut().take() {
             reader
         } else {
-            match &self.replies {
-                Some(replies) => {
-                    let replies = Cursor::new(replies.as_bytes().to_vec());
-                    if let Some(delay) = self.greeting_delay {
-                        Box::new(DelayedGreeting {
-                            delay: Box::pin(tokio::time::sleep(delay)),
-                            replies,
-                        })
-                    } else {
-                        Box::new(replies)
-                    }
+            if let Some(replies) = &self.replies {
+                let replies = Cursor::new(replies.as_bytes().to_vec());
+                if let Some(delay) = self.greeting_delay {
+                    Box::new(DelayedGreeting {
+                        delay: Box::pin(tokio::time::sleep(delay)),
+                        replies,
+                    })
+                } else {
+                    Box::new(replies)
                 }
-                None => {
-                    let (read, write) = tokio::io::duplex(64);
-                    *self.peer_hold.borrow_mut() = Some(write);
-                    Box::new(read)
-                }
+            } else {
+                let (read, write) = tokio::io::duplex(64);
+                *self.peer_hold.borrow_mut() = Some(write);
+                Box::new(read)
             }
         };
         let dispatch = Arc::new(DispatchGate::default());

@@ -170,6 +170,7 @@ fn boot_plan_refuses_self_consistently_repinned_recipe_inputs() {
 
 #[test]
 fn stage_requires_exact_reservation_and_preserves_the_staged_identity() {
+    use std::os::windows::fs::OpenOptionsExt;
     let fixture = Fixture::new();
     let slots = fixture.builds[0];
     let recorder = fixture.recorder(slots.seed.generation);
@@ -245,7 +246,6 @@ fn stage_requires_exact_reservation_and_preserves_the_staged_identity() {
     // Authorization precedes the durable intent.
     assert!(recorder.log.borrow().is_empty());
     assert!(!std::path::Path::new(path.as_str()).exists());
-    use std::os::windows::fs::OpenOptionsExt;
 
     let checked_writer = std::cell::Cell::new(false);
     let check = || {
