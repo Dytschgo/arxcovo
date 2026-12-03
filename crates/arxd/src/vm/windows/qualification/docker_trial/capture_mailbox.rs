@@ -3,8 +3,8 @@ use super::*;
 use std::ops::Range;
 
 const NETWORK: NativeRefusal = NativeRefusal::NetworkFenceUnverified;
-const ARM_WAIT: Duration = Duration::from_secs(120);
-const CAPTURE_WAIT: Duration = Duration::from_secs(900);
+const ARM_WAIT: Duration = Duration::from_mins(2);
+const CAPTURE_WAIT: Duration = Duration::from_mins(15);
 const POLL: Duration = Duration::from_millis(50);
 
 pub(in crate::vm::windows::qualification) struct Mailbox {
@@ -105,6 +105,13 @@ impl Mailbox {
         request: &CaptureRequest<'_>,
         window: Range<u64>,
     ) -> Result<Vec<u8>, NativeRefusal> {
+        #[derive(Serialize)]
+        struct Started {
+            request_sha256: Hash,
+            origin_uptime_ms: u64,
+            window_start_ms: u64,
+            cutoff_ms: u64,
+        }
         let encoded = serde_json::to_vec(request).map_err(|_| NETWORK)?;
         let challenge = digest(&encoded);
         if self.armed.take() != Some(challenge)
@@ -113,13 +120,6 @@ impl Mailbox {
             || window.start >= window.end
         {
             return Err(NETWORK);
-        }
-        #[derive(Serialize)]
-        struct Started {
-            request_sha256: Hash,
-            origin_uptime_ms: u64,
-            window_start_ms: u64,
-            cutoff_ms: u64,
         }
         let started = serde_json::to_vec(&Started {
             request_sha256: challenge,

@@ -56,7 +56,7 @@ impl LocalSid {
     pub(super) fn parse(text: &str) -> io::Result<Self> {
         let mut sid = null_mut();
         // The returned SID is owned by the caller and uses LocalFree.
-        succeeded(unsafe { ConvertStringSidToSidW(wide(text).as_ptr(), &mut sid) })?;
+        succeeded(unsafe { ConvertStringSidToSidW(wide(text).as_ptr(), &raw mut sid) })?;
         Ok(Self(sid))
     }
 }
@@ -103,7 +103,11 @@ impl TokenMode {
     }
 
     pub(super) fn accepts_groups(self, entries: &[SID_AND_ATTRIBUTES]) -> bool {
-        use windows_sys::Win32::System::SystemServices::*;
+        use windows_sys::Win32::System::SystemServices::{
+            SE_GROUP_ENABLED, SE_GROUP_ENABLED_BY_DEFAULT, SE_GROUP_INTEGRITY,
+            SE_GROUP_INTEGRITY_ENABLED, SE_GROUP_LOGON_ID, SE_GROUP_MANDATORY, SE_GROUP_OWNER,
+            SE_GROUP_USE_FOR_DENY_ONLY,
+        };
         let allowed = (SE_GROUP_MANDATORY
             | SE_GROUP_ENABLED_BY_DEFAULT
             | SE_GROUP_ENABLED
@@ -111,7 +115,8 @@ impl TokenMode {
             | SE_GROUP_USE_FOR_DENY_ONLY
             | SE_GROUP_INTEGRITY
             | SE_GROUP_INTEGRITY_ENABLED
-            | SE_GROUP_LOGON_ID) as u32;
+            | SE_GROUP_LOGON_ID)
+            .cast_unsigned();
         entries.iter().all(|entry| {
             // These group SIDs come from the bounded token information query.
             let (admin, hyperv, system) = unsafe {
@@ -125,15 +130,15 @@ impl TokenMode {
                 && (self == Self::Dedicated || entry.Attributes & !allowed == 0)
                 && (!(admin || hyperv)
                     || (self == Self::CurrentUser
-                        && entry.Attributes & SE_GROUP_USE_FOR_DENY_ONLY as u32 != 0
+                        && entry.Attributes & SE_GROUP_USE_FOR_DENY_ONLY.cast_unsigned() != 0
                         && entry.Attributes
-                            & (SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT) as u32
+                            & (SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT).cast_unsigned()
                             == 0))
         })
     }
 }
 
-/// The documented TokenGroups layout, bounded by its backing buffer.
+/// The documented `TokenGroups` layout, bounded by its backing buffer.
 pub(super) fn token_entries(groups: &[usize]) -> io::Result<&[SID_AND_ATTRIBUTES]> {
     let offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
     if size_of_val(groups) < offset {
@@ -226,7 +231,7 @@ pub(super) fn require_unimpersonated() -> io::Result<()> {
 
 pub(super) fn require_unimpersonated_typed() -> Result<(), TokenCheckError> {
     let mut impersonation = null_mut();
-    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut impersonation) } != 0 {
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut impersonation) } != 0 {
         drop(unsafe { owned(impersonation) }.map_err(TokenCheckError::Io)?);
         return Err(TokenCheckError::Mismatch(
             "impersonation is outside the VM token policy",
@@ -248,7 +253,7 @@ pub(super) fn token_identity(
 }
 
 /// The read-only console witness can query the anchored owner token while
-/// another session is active. Every effect gate uses token_identity above.
+/// another session is active. Every effect gate uses `token_identity` above.
 pub(super) fn inspect_token_identity(
     token: &OwnedHandle,
     account: &LocalSid,
@@ -271,7 +276,8 @@ pub(super) fn inspect_token_identity_typed(
     let integrity = token_data(token, TokenIntegrityLevel).map_err(TokenCheckError::Io)?;
     let elevation = token_data(token, TokenElevation).map_err(TokenCheckError::Io)?;
     let elevation_kind = token_data(token, TokenElevationType).map_err(TokenCheckError::Io)?;
-    let session = token_data(token, TokenSessionId).map_err(TokenCheckError::Io)?[0] as u32;
+    let session = u32::try_from(token_data(token, TokenSessionId).map_err(TokenCheckError::Io)?[0])
+        .map_err(|error| TokenCheckError::Io(io::Error::other(error)))?;
     let stats = token_data(token, TokenStatistics).map_err(TokenCheckError::Io)?;
     let groups = token_data(token, TokenGroups).map_err(TokenCheckError::Io)?;
     let logon = token_data(token, TokenLogonSid).map_err(TokenCheckError::Io)?;
@@ -302,7 +308,9 @@ pub(super) fn inspect_token_identity_typed(
             || EqualSid(actual_user, account.0) == 0
             || IsWellKnownSid(integrity, WinMediumLabelSid) == 0
             || elevation[0] != 0
-            || !mode.accepts_elevation(elevation_kind[0] as i32)
+            || !i32::try_from(elevation_kind[0])
+                .ok()
+                .is_some_and(|kind| mode.accepts_elevation(kind))
             || session == 0
             || stats.TokenType != TokenPrimary
             || (IsTokenRestricted(token.as_raw_handle()) != 0) != restricted
@@ -312,7 +320,9 @@ pub(super) fn inspect_token_identity_typed(
             return Err(TokenCheckError::Mismatch("unqualified VM token"));
         }
         let mut data = null_mut();
-        if LsaGetLogonSessionData(&stats.AuthenticationId, &mut data) != 0 || data.is_null() {
+        if LsaGetLogonSessionData(&raw const stats.AuthenticationId, &raw mut data) != 0
+            || data.is_null()
+        {
             return Err(TokenCheckError::Io(io::Error::other(
                 "unavailable logon session",
             )));
@@ -362,10 +372,15 @@ pub(super) fn verify_privileges_typed(
     };
     for entry in entries {
         let mut name = [0u16; 64];
-        let mut size = name.len() as u32;
+        let mut size = u32::try_from(name.len()).expect("privilege name buffer fits in u32");
         // Resolve only a local privilege ID into the fixed buffer.
         succeeded(unsafe {
-            LookupPrivilegeNameW(null(), &entry.Luid, name.as_mut_ptr(), &mut size)
+            LookupPrivilegeNameW(
+                null(),
+                &raw const entry.Luid,
+                name.as_mut_ptr(),
+                &raw mut size,
+            )
         })
         .map_err(TokenCheckError::Io)?;
         let name = String::from_utf16(&name[..size as usize])
@@ -433,7 +448,7 @@ impl VmToken {
         let stats = token_data(&token, TokenStatistics).unwrap();
         let authentication =
             unsafe { (*stats.as_ptr().cast::<TOKEN_STATISTICS>()).AuthenticationId };
-        let session = token_data(&token, TokenSessionId).unwrap()[0] as u32;
+        let session = u32::try_from(token_data(&token, TokenSessionId).unwrap()[0]).unwrap();
         Self {
             token,
             account: LocalSid::parse(&user).unwrap(),
@@ -470,8 +485,8 @@ impl VmToken {
                 0,
                 null(),
                 1,
-                &restricting,
-                &mut token,
+                &raw const restricting,
+                &raw mut token,
             )
         })?;
         // CreateRestrictedToken transferred ownership.
@@ -507,7 +522,9 @@ impl VmToken {
                 }
                 std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize)
             };
-            hash.update([sid.len() as u8]);
+            let sid_len =
+                u8::try_from(sid.len()).map_err(|_| io::Error::other("invalid profile SID"))?;
+            hash.update([sid_len]);
             hash.update(sid);
         }
         let luid = self.identity.authentication;
@@ -515,7 +532,9 @@ impl VmToken {
         hash.update(luid.HighPart.to_le_bytes());
         hash.update(self.identity.session.to_le_bytes());
         for (sid, flags) in &self.groups {
-            hash.update([sid.len() as u8]);
+            let sid_len =
+                u8::try_from(sid.len()).map_err(|_| io::Error::other("invalid profile SID"))?;
+            hash.update([sid_len]);
             hash.update(sid);
             hash.update(flags.to_le_bytes());
         }
@@ -584,7 +603,7 @@ impl VmToken {
         unsafe {
             succeeded(InitializeAcl(
                 acl,
-                size_of_val(&acl_storage) as u32,
+                u32::try_from(size_of_val(&acl_storage)).expect("ACL storage size fits in u32"),
                 ACL_REVISION,
             ))?;
             for entry in self.entries() {
@@ -600,7 +619,7 @@ impl VmToken {
                 self.token.as_raw_handle(),
                 TokenDefaultDacl,
                 std::ptr::from_ref(&info).cast(),
-                size_of_val(&info) as u32,
+                u32::try_from(size_of_val(&info)).expect("TOKEN_DEFAULT_DACL size fits in u32"),
             ))
         }
     }
@@ -651,7 +670,13 @@ pub(super) fn wts_session(id: u32) -> Option<WTSINFOEX_LEVEL1_W> {
     let mut size = 0;
     // Only the local host and typed session info are queried.
     let ok = unsafe {
-        WTSQuerySessionInformationW(null_mut(), id, WTSSessionInfoEx, &mut buffer.0, &mut size)
+        WTSQuerySessionInformationW(
+            null_mut(),
+            id,
+            WTSSessionInfoEx,
+            &raw mut buffer.0,
+            &raw mut size,
+        )
     };
     if ok == 0 || buffer.0.is_null() || (size as usize) < size_of::<WTSINFOEXW>() {
         return None;
@@ -668,13 +693,13 @@ pub(super) fn wts_session(id: u32) -> Option<WTSINFOEX_LEVEL1_W> {
 pub(super) fn wts_owner_idle(owner: &LocalSid) -> Result<bool, NativeRefusal> {
     let reason = NativeRefusal::OwnerActivityUnverified;
     let mut computer = [0u16; 64];
-    let mut len = computer.len() as u32;
+    let mut len = u32::try_from(computer.len()).expect("computer name buffer fits in u32");
     let mut buffer = WtsBuffer(null_mut());
     let mut count = 0;
     // Resolve the local SAM name and enumerate local WTS sessions only.
     unsafe {
-        if GetComputerNameExW(ComputerNameNetBIOS, computer.as_mut_ptr(), &mut len) == 0
-            || WTSEnumerateSessionsW(null_mut(), 0, 1, &mut buffer.0, &mut count) == 0
+        if GetComputerNameExW(ComputerNameNetBIOS, computer.as_mut_ptr(), &raw mut len) == 0
+            || WTSEnumerateSessionsW(null_mut(), 0, 1, &raw mut buffer.0, &raw mut count) == 0
             || buffer.0.is_null()
             || !(1..=128).contains(&count)
         {
@@ -697,9 +722,10 @@ pub(super) fn wts_owner_idle(owner: &LocalSid) -> Result<bool, NativeRefusal> {
             continue;
         }
         let mut sid = [0usize; 16];
-        let mut sid_size = size_of_val(&sid) as u32;
+        let mut sid_size = u32::try_from(size_of_val(&sid)).expect("SID buffer size fits in u32");
         let mut domain = [0u16; 64];
-        let mut domain_size = domain.len() as u32;
+        let mut domain_size =
+            u32::try_from(domain.len()).expect("domain name buffer length fits in u32");
         let mut kind = 0;
         // The account string is explicitly qualified by the verified local SAM.
         let matches = unsafe {
@@ -707,10 +733,10 @@ pub(super) fn wts_owner_idle(owner: &LocalSid) -> Result<bool, NativeRefusal> {
                 null(),
                 wide(format!("{computer}\\{user}")).as_ptr(),
                 sid.as_mut_ptr().cast(),
-                &mut sid_size,
+                &raw mut sid_size,
                 domain.as_mut_ptr(),
-                &mut domain_size,
-                &mut kind,
+                &raw mut domain_size,
+                &raw mut kind,
             ) == 0
                 || kind != SidTypeUser
                 || !wts_text(&domain).is_some_and(|name| name.eq_ignore_ascii_case(&computer))
@@ -730,15 +756,16 @@ pub(super) fn wts_owner_idle(owner: &LocalSid) -> Result<bool, NativeRefusal> {
             || sample.DomainName != current.DomainName
             || sample.UserName != current.UserName
             || current.SessionState != WTSActive
-            || current.SessionFlags != WTS_SESSIONSTATE_UNLOCK as i32
+            || current.SessionFlags != WTS_SESSIONSTATE_UNLOCK.cast_signed()
             || current.LastInputTime < current.LogonTime
         {
             return Err(reason);
         }
         let mut time = FILETIME::default();
         // WTS and FILETIME are both in 100 ns units.
-        unsafe { GetSystemTimeAsFileTime(&mut time) };
-        let now = ((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)) as i64;
+        unsafe { GetSystemTimeAsFileTime(&raw mut time) };
+        let now =
+            ((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)).cast_signed();
         if now
             .checked_sub(current.CurrentTime)
             .is_none_or(|age| !(0..=50_000_000).contains(&age))
@@ -770,7 +797,7 @@ impl VmToken {
         unsafe {
             succeeded(InitializeAcl(
                 acl,
-                size_of_val(&acl_storage) as u32,
+                u32::try_from(size_of_val(&acl_storage)).expect("ACL storage size fits in u32"),
                 ACL_REVISION,
             ))?;
             succeeded(AddAccessDeniedAce(
@@ -800,7 +827,8 @@ impl VmToken {
             ))?;
         }
         let attrs = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+                .expect("SECURITY_ATTRIBUTES size fits in u32"),
             lpSecurityDescriptor: ptr_of(&mut descriptor),
             bInheritHandle: 0,
         };

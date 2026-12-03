@@ -105,6 +105,11 @@ pub struct Agent {
 }
 
 impl Config {
+    /// # Errors
+    ///
+    /// The configuration file is missing, unreadable, too large, not private,
+    /// or not valid configuration. Execution settings are refused when they
+    /// are invalid or overlap the configuration directory.
     pub fn load(path: &Path) -> Result<Self> {
         let value = serde_json::from_slice(&config_bytes(path)?)
             .map_err(|_| anyhow::anyhow!("invalid configuration"))?;
@@ -137,7 +142,13 @@ impl Config {
         Ok(value)
     }
     /// Foreground execution is Windows-only, never with HTTP, and its workspace
-    /// is disjoint from private state. Config::load also checks the config dir.
+    /// is disjoint from private state. `Config::load` also checks the config dir.
+    ///
+    /// # Errors
+    ///
+    /// Execution settings conflict with development execution, are used off
+    /// Windows, with an HTTP listener, or without a local endpoint. Either
+    /// settings block is invalid, or its workspace overlaps the state directory.
     pub fn validate_development(&self) -> Result<()> {
         if let Some(execution) = &self.execution_settings {
             if self.development_execution.is_some()
@@ -159,6 +170,12 @@ impl Config {
         }
         Ok(())
     }
+    /// # Errors
+    ///
+    /// Development settings, the local endpoint, or the dashboard are invalid.
+    /// The listener is not loopback, the agent list is empty or oversized, a
+    /// principal or token hash is invalid, or the state directory is missing
+    /// or not private.
     pub fn validate(&self) -> Result<()> {
         self.validate_development()?;
         if let Some(endpoint) = &self.local {
@@ -202,6 +219,7 @@ impl Config {
         crate::security::private(&self.state_dir)?;
         Ok(())
     }
+    #[must_use]
     pub fn authenticate(&self, token: &str) -> Option<String> {
         // Provision 32 random bytes as 64 lowercase hex characters. Never accept passwords.
         if token.len() != 64
@@ -246,7 +264,7 @@ pub struct VmForeground {
     pub(crate) custody: std::sync::Arc<VmCustody>,
 }
 
-/// The independently enrolled Windows volume name and FILE_ID_INFO.
+/// The independently enrolled Windows volume name and `FILE_ID_INFO`.
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpectedVmStore {
@@ -367,6 +385,11 @@ impl ExpectedVmStore {
 
 /// Prepare a private, bounded copy for the owner acceptance client. The
 /// caller holds the original config and its parent while writing the copy.
+///
+/// # Errors
+///
+/// The path, its parent, or the enrolled store identity is refused, or the
+/// file is not a valid VM configuration.
 #[cfg(windows)]
 pub fn pinned_vm_config(path: &Path, expected: &ExpectedVmStore) -> Result<Vec<u8>> {
     pinned_config(path, expected, None)
@@ -707,7 +730,7 @@ impl VmCustody {
         Ok(Self {
             configured_state: root.to_owned(),
             state: RootPin::acquire(root)?,
-            lost: Default::default(),
+            lost: crate::service::Shutdown::default(),
             secret: None,
             static_inputs: None,
         })
@@ -871,15 +894,23 @@ pub struct PinnedStaticVmConfig {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 impl PinnedStaticVmConfig {
+    #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
+    /// # Errors
+    ///
+    /// Held store or Compose custody no longer matches its enrollment.
     pub fn verify(&self) -> Result<()> {
         self.custody.verify()
     }
 }
 
+/// # Errors
+///
+/// The config file, enrolled store, or Compose secret root is refused, or the
+/// file is not valid VM configuration.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn pinned_static_vm_config(
     path: &Path,
@@ -902,12 +933,20 @@ pub struct EnrolledVmStore {
 
 #[cfg(windows)]
 impl EnrolledVmStore {
+    /// # Errors
+    ///
+    /// The root is not an acceptable VM path, or it does not match the
+    /// enrolled store identity.
     pub fn open(root: &Path, expected: &ExpectedVmStore) -> Result<Self> {
         let configured = vm_path(root).map_err(|_| VmStoreIdentityRefusal)?;
         let pin = RootPin::acquire_enrolled(&configured, expected)?;
         Ok(Self { configured, pin })
     }
 
+    /// # Errors
+    ///
+    /// The held enrollment no longer matches the configured root before or
+    /// after `action`.
     pub fn read<T>(&self, action: impl FnOnce(&Path) -> T) -> Result<T> {
         self.read_from(|| self.configured.as_path(), action)
     }
@@ -925,6 +964,11 @@ impl EnrolledVmStore {
 }
 
 /// A single synchronous acceptance read batch.
+///
+/// # Errors
+///
+/// Opening the enrolled store fails, or the held identity changes around the
+/// read.
 #[cfg(windows)]
 pub fn with_enrolled_vm_store<T>(
     root: &Path,
@@ -948,7 +992,7 @@ fn full_directory_identity(file: &std::fs::File) -> Result<crate::vm::paths::Fil
                 file.as_raw_handle(),
                 FileIdInfo,
                 std::ptr::from_mut(&mut id).cast(),
-                size_of_val(&id) as u32,
+                u32::try_from(size_of_val(&id)).expect("value fits the integer cast"),
             )
         } != 0,
         VmStoreIdentityRefusal
@@ -968,7 +1012,7 @@ pub(crate) fn held_volume_path(file: &std::fs::File) -> Result<PathBuf> {
         GetFinalPathNameByHandleW(
             file.as_raw_handle(),
             output.as_mut_ptr(),
-            output.len() as u32,
+            u32::try_from(output.len()).expect("value fits the integer cast"),
             VOLUME_NAME_GUID,
         )
     } as usize;
@@ -1065,7 +1109,7 @@ fn directory_identity(file: &std::fs::File) -> Result<(u64, u64)> {
     anyhow::ensure!(
         unsafe {
             GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK
-                && GetFileInformationByHandle(file.as_raw_handle(), &mut info) != 0
+                && GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) != 0
         },
         "VM state identity unavailable"
     );
@@ -1183,8 +1227,8 @@ mod static_compose_profile_tests {
     }
 
     fn combined_route_profile(
-        private: Vec<serde_json::Value>,
-        public: Vec<serde_json::Value>,
+        private: &[serde_json::Value],
+        public: &[serde_json::Value],
     ) -> TestVms {
         let hostnames: Vec<_> = public.iter().map(|route| &route["hostname"]).collect();
         let profile: TestVms = serde_json::from_value(json!({
@@ -1244,7 +1288,7 @@ mod static_compose_profile_tests {
         profile
     }
 
-    fn assert_combined_route_refusal(profile: TestVms, expected: RoutingError) {
+    fn assert_combined_route_refusal(profile: &TestVms, expected: RoutingError) {
         let endpoint = crate::local::Endpoint {
             address: "unused".into(),
             client_identity: "unused".into(),
@@ -1261,14 +1305,14 @@ mod static_compose_profile_tests {
 
     #[test]
     fn config_accepts_disjoint_static_route_bindings() {
-        combined_route_profile(vec![route(1, 1)], vec![route(0, 0)])
+        combined_route_profile(&[route(1, 1)], &[route(0, 0)])
             .validate_route_bindings()
             .unwrap();
     }
 
     #[test]
     fn config_accepts_identical_static_route_bindings() {
-        combined_route_profile(vec![route(0, 0)], vec![route(0, 0)])
+        combined_route_profile(&[route(0, 0)], &[route(0, 0)])
             .validate_route_bindings()
             .unwrap();
     }
@@ -1276,7 +1320,7 @@ mod static_compose_profile_tests {
     #[test]
     fn config_refuses_conflicting_static_route_bindings() {
         assert_combined_route_refusal(
-            combined_route_profile(vec![route(0, 0)], vec![route(0, 1)]),
+            &combined_route_profile(&[route(0, 0)], &[route(0, 1)]),
             RoutingError::UnsortedOrDuplicateHostname,
         );
     }
@@ -1286,16 +1330,16 @@ mod static_compose_profile_tests {
         let mut public = route(1, 1);
         public["route_slot"] = json!(0);
         assert_combined_route_refusal(
-            combined_route_profile(vec![route(0, 0)], vec![public]),
+            &combined_route_profile(&[route(0, 0)], &[public]),
             RoutingError::DuplicateRouteSlot,
         );
     }
 
     #[test]
     fn config_refuses_combined_static_route_table_overflow() {
-        let private = (0..MAX_ROUTES).map(|slot| route(slot, slot)).collect();
+        let private: Vec<_> = (0..MAX_ROUTES).map(|slot| route(slot, slot)).collect();
         assert_combined_route_refusal(
-            combined_route_profile(private, vec![route(MAX_ROUTES, 0)]),
+            &combined_route_profile(&private, &[route(MAX_ROUTES, 0)]),
             RoutingError::TooManyRoutes,
         );
     }
@@ -1424,6 +1468,10 @@ pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl ForegroundConfig {
+    /// # Errors
+    ///
+    /// The file is not readable private configuration. Inventory JSON is
+    /// invalid, or a VM configuration fails path, owner, or custody checks.
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = config_bytes(path)?;
         let value = crate::local::check_json(&bytes)
@@ -1479,7 +1527,7 @@ impl TestVms {
     }
 
     /// Hold the state directory and any Compose secret directory before
-    /// composition can open SQLite or write release enrollments.
+    /// composition can open `SQLite` or write release enrollments.
     fn validate(
         &self,
         root: &Path,
@@ -1639,7 +1687,7 @@ impl TestVms {
         let custody = VmCustody {
             configured_state,
             state: pin,
-            lost: Default::default(),
+            lost: crate::service::Shutdown::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             secret,
             #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1794,6 +1842,11 @@ fn overlaps(first: &Path, second: &Path) -> bool {
 /// This is a point-in-time check of the path. Callers that rely on it must hold the
 /// relevant directory or file handles open (without delete/write sharing) for as long as
 /// they depend on the result; otherwise the path can be swapped after the check.
+///
+/// # Errors
+///
+/// `checked_path` refuses the path, the owner check fails, or the path is
+/// not a private file or directory.
 #[cfg(windows)]
 pub fn checked_owner_private_path(path: &Path) -> Result<()> {
     checked_path(path)?;
@@ -1801,6 +1854,10 @@ pub fn checked_owner_private_path(path: &Path) -> Result<()> {
     crate::security::private(path)
 }
 
+/// # Errors
+///
+/// The path is not an absolute local-disk path, contains `.` or `..`, names
+/// an alternate stream, or a component is a link or cannot be stated.
 pub fn checked_path(path: &Path) -> Result<()> {
     if !path.is_absolute()
         || !path.components().any(|c| matches!(c, Component::RootDir))
@@ -1864,7 +1921,7 @@ mod runtime_provenance_tests;
 #[cfg(all(test, windows))]
 mod tests {
     /// Mirrors PR16 8c3856a: a disk prefix is skipped only once a physical
-    /// RootDir follows, so bare verbatim drives are refused, never accepted
+    /// `RootDir` follows, so bare verbatim drives are refused, never accepted
     /// without filesystem inspection.
     #[test]
     fn rooted_prefix_skip_requires_physical_root() {

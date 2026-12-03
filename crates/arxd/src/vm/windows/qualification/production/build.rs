@@ -43,7 +43,7 @@ impl BuildSeal<'_> {
         // inside the seal transaction.
         let held =
             self.pair.evidence.iter().all(|file| {
-                self.release._held.1.iter().any(|guard| {
+                self.release.held.1.iter().any(|guard| {
                     file_identity(guard, false).is_ok_and(|(id, _)| id == file.identity)
                 })
             });
@@ -55,9 +55,9 @@ impl BuildSeal<'_> {
                     self.pair.evidence.map(|file| file.identity)
                 )
                 && self.release.stop_disposition == Some(StopDisposition::CleanRelease)
-                && self.release._held.1.len() == 2
+                && self.release.held.1.len() == 2
                 && held
-                && self.release._workspace.verify().is_ok(),
+                && self.release.workspace.verify().is_ok(),
             "invalid held native build seal"
         );
         Ok((custody::scope(binding), self.pair.evidence))
@@ -67,11 +67,11 @@ impl BuildSeal<'_> {
 impl ReleasedGeneration<'_> {
     /// Keep the release's owned pins and exclusions, borrowing the workspace
     /// directly so the launch plan can go out of scope.
-    fn for_build<'w>(
+    fn for_build(
         self,
-        workspace: &'w ProductionWorkspace,
+        workspace: &ProductionWorkspace,
         pair: StartPair,
-    ) -> Result<ReleasedGeneration<'w>, Q> {
+    ) -> Result<ReleasedGeneration<'_>, Q> {
         if !self.matches(
             workspace.binding(),
             pair.slots,
@@ -84,14 +84,14 @@ impl ReleasedGeneration<'_> {
             binding: self.binding,
             targets: self.targets,
             stop_disposition: self.stop_disposition,
-            _workspace: WorkspaceCustody::production(&workspace.root, &workspace.lease)?,
-            _held: (
+            workspace: WorkspaceCustody::production(&workspace.root, &workspace.lease)?,
+            held: (
                 vec![
                     workspace.pin_slot(pair.slots.disk, pair.evidence[0].identity, false)?,
                     workspace.pin_slot(pair.slots.vars, pair.evidence[1].identity, false)?,
                 ]
                 .into(),
-                self._held.1,
+                self.held.1,
             ),
         })
     }
@@ -112,7 +112,7 @@ impl ReleasedGeneration<'_> {
         {
             return Err(PATH);
         }
-        self._workspace.verify()?;
+        self.workspace.verify()?;
         let mut remaining = limit;
         for ((slot, evidence), max) in [pair.slots.disk, pair.slots.vars]
             .into_iter()
@@ -121,7 +121,7 @@ impl ReleasedGeneration<'_> {
         {
             let _named = workspace.pin_slot(slot, evidence.identity, false)?;
             let guard = self
-                ._held
+                .held
                 .1
                 .iter()
                 .find(|guard| {

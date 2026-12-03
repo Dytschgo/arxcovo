@@ -72,11 +72,16 @@ impl Pseudoconsole {
         // and a successful CreateProcessW returns two handles owned by this caller.
         unsafe {
             let mut bytes = 0;
-            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes);
+            InitializeProcThreadAttributeList(null_mut(), 1, 0, &raw mut bytes);
             assert_ne!(bytes, 0);
             let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
             let pointer = storage.as_mut_ptr().cast();
-            ok(InitializeProcThreadAttributeList(pointer, 1, 0, &mut bytes));
+            ok(InitializeProcThreadAttributeList(
+                pointer,
+                1,
+                0,
+                &raw mut bytes,
+            ));
             let attributes = ProcessAttributes {
                 pointer,
                 _storage: storage,
@@ -106,8 +111,8 @@ impl Pseudoconsole {
                 EXTENDED_STARTUPINFO_PRESENT | flags,
                 null(),
                 null(),
-                &startup.StartupInfo,
-                &mut child,
+                &raw const startup.StartupInfo,
+                &raw mut child,
             ));
             drop(OwnedHandle::from_raw_handle(child.hThread));
             OwnedHandle::from_raw_handle(child.hProcess)
@@ -128,7 +133,7 @@ fn provision_with_console_input(state: &Path, input_bytes: &[u8], flags: u32) ->
             input.as_raw_handle(),
             screen.as_raw_handle(),
             0,
-            &mut console,
+            &raw mut console,
         )
     };
     assert_eq!(result, 0, "CreatePseudoConsole failed");
@@ -181,7 +186,7 @@ fn provision_with_console_input(state: &Path, input_bytes: &[u8], flags: u32) ->
     );
     let mut status = 0;
     // SAFETY: the child handle is live and status has writable storage.
-    ok(unsafe { GetExitCodeProcess(child.0.as_raw_handle(), &mut status) });
+    ok(unsafe { GetExitCodeProcess(child.0.as_raw_handle(), &raw mut status) });
     (status, String::from_utf8(captured).unwrap())
 }
 

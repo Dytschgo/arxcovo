@@ -119,7 +119,7 @@ impl Witnesses {
                     let (mut peer, _) = tokio::select! {
                         biased;
                         accept = stream.accept() => accept?,
-                        _ = stop.cancelled() => return Ok(()),
+                        () = stop.cancelled() => return Ok(()),
                     };
                     if armed.load(Ordering::Acquire) {
                         record(&receipts, role)?;
@@ -191,7 +191,7 @@ impl Witnesses {
                 let (size, source) = tokio::select! {
                     biased;
                     datagram = socket.recv_from(&mut buffer) => datagram?,
-                    _ = stop.cancelled() => return Ok(()),
+                    () = stop.cancelled() => return Ok(()),
                 };
                 let received = &buffer[..size];
                 if armed.load(Ordering::Acquire) {
@@ -303,6 +303,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(held.settle().await.unwrap(), 0b1001010);
+        assert_eq!(held.settle().await.unwrap(), 0b100_1010);
     }
 }

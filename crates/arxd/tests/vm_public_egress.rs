@@ -1483,13 +1483,13 @@ fn the_patched_manifest_is_a_separate_config_pin_that_stays_refused() {
         (
             "unknown manifest",
             Box::new(|v| {
-                v["public_egress"]["manifest"] = json!("qemu-11.1.4-arx-public-egress-windows-x64")
+                v["public_egress"]["manifest"] = json!("qemu-11.1.4-arx-public-egress-windows-x64");
             }),
         ),
         (
             "dll slot",
             Box::new(|v| {
-                v["public_egress"]["slirp"] = json!({"length": 1, "sha256": "a4".repeat(32)})
+                v["public_egress"]["slirp"] = json!({"length": 1, "sha256": "a4".repeat(32)});
             }),
         ),
         (
@@ -1549,30 +1549,36 @@ mod win {
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
 
-    /// TokenUser owner and a protected DACL with one explicit,
-    /// non-inheritable TokenUser FullControl entry.
+    /// `TokenUser` owner and a protected DACL with one explicit,
+    /// non-inheritable `TokenUser` `FullControl` entry.
     pub(super) fn protect(path: &Path) {
         set_dacl(path, "(A;;FA;;;{u})", true);
     }
 
-    /// TokenUser owner and the DACL `aces`, where `{u}` names TokenUser.
+    /// `TokenUser` owner and the DACL `aces`, where `{u}` names `TokenUser`.
     pub(super) fn set_dacl(path: &Path, aces: &str, protected: bool) {
         // Test-only Win32 calls on owned buffers that outlive each use.
         unsafe {
             let mut token = ptr::null_mut();
             assert_ne!(
-                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token),
                 0
             );
             let mut len = 0;
-            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut len);
+            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut len);
             let mut user = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
-            let ok = GetTokenInformation(token, TokenUser, user.as_mut_ptr().cast(), len, &mut len);
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                user.as_mut_ptr().cast(),
+                len,
+                &raw mut len,
+            );
             CloseHandle(token);
             assert_ne!(ok, 0);
             let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
             let mut text = ptr::null_mut();
-            assert_ne!(ConvertSidToStringSidW(sid, &mut text), 0);
+            assert_ne!(ConvertSidToStringSidW(sid, &raw mut text), 0);
             let n = (0..184).find(|i| *text.add(*i) == 0).unwrap();
             let sid_text = String::from_utf16(std::slice::from_raw_parts(text, n)).unwrap();
             LocalFree(text.cast());
@@ -1585,14 +1591,19 @@ mod win {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     sddl.as_ptr(),
                     1,
-                    &mut descriptor,
+                    &raw mut descriptor,
                     ptr::null_mut()
                 ),
                 0
             );
             let (mut present, mut defaulted, mut acl) = (0, 0, ptr::null_mut());
             assert_ne!(
-                GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted),
+                GetSecurityDescriptorDacl(
+                    descriptor,
+                    &raw mut present,
+                    &raw mut acl,
+                    &raw mut defaulted
+                ),
                 0
             );
             let protection = if protected {

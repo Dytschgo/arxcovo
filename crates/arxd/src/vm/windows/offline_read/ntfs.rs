@@ -7,6 +7,8 @@ use super::{
 };
 
 const SECTOR: u64 = 512;
+const SECTOR_LEN: usize = 512;
+const SECTOR_U16: u16 = 512;
 const BASIC_DATA: [u8; 16] = [
     0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7,
 ];
@@ -19,6 +21,7 @@ const REF_MASK: u64 = (1 << 48) - 1;
 const VOLUME_RECORD: u64 = 3;
 const ROOT: u64 = 5;
 const RECORD_BATCH: u64 = 65_536;
+const RECORD_BATCH_LEN: usize = 65_536;
 const LIST: u32 = 0x20;
 const FILE_NAME: u32 = 0x30;
 const VOLUME_INFORMATION: u32 = 0x70;
@@ -33,6 +36,51 @@ const I30_NAME: [u8; 8] = [b'$', 0, b'I', 0, b'3', 0, b'0', 0];
 struct Region {
     start: u64,
     len: u64,
+}
+
+struct GptPrimary {
+    last: u64,
+    size: usize,
+    first: u64,
+    end: u64,
+    count: usize,
+    stride: usize,
+    entries_crc: u32,
+    entries_sectors: u64,
+    disk_guid: [u8; 16],
+}
+
+fn verify_backup_gpt_header(disk: &mut impl Disk, primary: &GptPrimary) -> Result<u64> {
+    // Validate the backup GPT header at the final LBA and require identical
+    // partition entries, refusing torn or inconsistent GPT copies.
+    let mut backup = fixed_at::<512>(disk, primary.last * SECTOR)?;
+    let backup_size = le32(&backup, 12)? as usize;
+    let backup_entries_lba = le64(&backup, 72)?;
+    if &backup[..8] != b"EFI PART"
+        || le32(&backup, 8)? != 0x0001_0000
+        || backup_size != primary.size
+        || le32(&backup, 20)? != 0
+        || le64(&backup, 24)? != primary.last
+        || le64(&backup, 32)? != 1
+        || le64(&backup, 40)? != primary.first
+        || le64(&backup, 48)? != primary.end
+        || backup[56..72] != primary.disk_guid
+        || le32(&backup, 80)? as usize != primary.count
+        || le32(&backup, 84)? as usize != primary.stride
+        || le32(&backup, 88)? != primary.entries_crc
+        || backup_entries_lba <= primary.end
+        || backup_entries_lba
+            .checked_add(primary.entries_sectors)
+            .is_none_or(|tail| tail > primary.last)
+    {
+        return Err(Invalid);
+    }
+    let backup_stored = le32(&backup, 16)?;
+    backup[16..20].fill(0);
+    if crc32(&backup[..backup_size]) != backup_stored {
+        return Err(Invalid);
+    }
+    Ok(backup_entries_lba)
 }
 
 fn partition(disk: &mut impl Disk) -> Result<Region> {
@@ -69,40 +117,26 @@ fn partition(disk: &mut impl Disk) -> Result<Region> {
         return Err(Invalid);
     }
     let stored = le32(&head, 16)?;
-    let disk_guid = head[56..72].to_vec();
+    let mut disk_guid = [0u8; 16];
+    disk_guid.copy_from_slice(&head[56..72]);
     head[16..20].fill(0);
     if crc32(&head[..size]) != stored {
         return Err(Invalid);
     }
-    // Validate the backup GPT header at the final LBA and require identical
-    // partition entries, refusing torn or inconsistent GPT copies.
-    let mut backup = fixed_at::<512>(disk, last * SECTOR)?;
-    let backup_size = le32(&backup, 12)? as usize;
-    let backup_entries_lba = le64(&backup, 72)?;
-    if &backup[..8] != b"EFI PART"
-        || le32(&backup, 8)? != 0x0001_0000
-        || backup_size != size
-        || le32(&backup, 20)? != 0
-        || le64(&backup, 24)? != last
-        || le64(&backup, 32)? != 1
-        || le64(&backup, 40)? != first
-        || le64(&backup, 48)? != end
-        || backup[56..72] != disk_guid[..]
-        || le32(&backup, 80)? as usize != count
-        || le32(&backup, 84)? as usize != stride
-        || le32(&backup, 88)? != entries_crc
-        || backup_entries_lba <= end
-        || backup_entries_lba
-            .checked_add(entries_sectors)
-            .is_none_or(|tail| tail > last)
-    {
-        return Err(Invalid);
-    }
-    let backup_stored = le32(&backup, 16)?;
-    backup[16..20].fill(0);
-    if crc32(&backup[..backup_size]) != backup_stored {
-        return Err(Invalid);
-    }
+    let backup_entries_lba = verify_backup_gpt_header(
+        disk,
+        &GptPrimary {
+            last,
+            size,
+            first,
+            end,
+            count,
+            stride,
+            entries_crc,
+            entries_sectors,
+            disk_guid,
+        },
+    )?;
 
     disk.budget_mut().reserve_heap(count * stride * 2)?;
     let mut entries = vec![0; count * stride];
@@ -164,6 +198,14 @@ struct Volume {
     mft_start: u64,
 }
 
+#[derive(Clone, Copy)]
+struct ExpectedChild<'a> {
+    parent_ref: u64,
+    child_ref: u64,
+    wanted: &'a str,
+    expect_folder: bool,
+}
+
 impl Volume {
     fn read(disk: &mut impl Disk) -> Result<Self> {
         let mut region = partition(disk)?;
@@ -172,7 +214,7 @@ impl Volume {
         let clusters = u64::from(boot[13]);
         if &boot[3..11] != b"NTFS    "
             || boot[510..] != [0x55, 0xaa]
-            || le16(&boot, 11)? != SECTOR as u16
+            || le16(&boot, 11)? != SECTOR_U16
             || !clusters.is_power_of_two()
             || clusters > 128
             || sectors == 0
@@ -182,9 +224,9 @@ impl Volume {
         }
         region.len = sectors * SECTOR;
         let cluster = clusters * SECTOR;
-        let record_size = boot[64] as i8;
+        let record_size = boot[64].cast_signed();
         let record = if record_size > 0 {
-            record_size as u64 * cluster
+            u64::from(record_size.unsigned_abs()) * cluster
         } else {
             1u64.checked_shl(u32::from(record_size.unsigned_abs()))
                 .ok_or(Invalid)?
@@ -197,7 +239,7 @@ impl Volume {
         Ok(Self {
             region,
             cluster,
-            record: record as usize,
+            record: usize::try_from(record).map_err(|_| Invalid)?,
             mft_start,
         })
     }
@@ -291,7 +333,7 @@ impl Volume {
             }
             let n = little(bytes(item, at, n_len)?, false);
             at += n_len;
-            let delta = little(bytes(item, at, n_off)?, true) as i64;
+            let delta = little(bytes(item, at, n_off)?, true).cast_signed();
             at += n_off;
             let len = n
                 .checked_mul(self.cluster)
@@ -311,7 +353,7 @@ impl Volume {
         Err(Invalid)
     }
 
-    fn read_stream(&self, disk: &mut impl Disk, stream: Data) -> Result<Vec<u8>> {
+    fn read_stream(disk: &mut impl Disk, stream: Data) -> Result<Vec<u8>> {
         match stream {
             Data::Resident(bytes) => {
                 disk.budget_mut().reserve_heap(bytes.len())?;
@@ -433,7 +475,7 @@ impl Volume {
                 if !runs.size.is_multiple_of(block_size as u64) {
                     return Err(Invalid);
                 }
-                let bm = self.read_stream(disk, bm_stream)?;
+                let bm = Self::read_stream(disk, bm_stream)?;
                 let block_count = runs.size / block_size as u64;
                 if block_count > MAX_INDEX_BLOCKS as u64 {
                     return Err(Invalid);
@@ -446,7 +488,7 @@ impl Volume {
                         continue;
                     }
                     runs.read(disk, index * block_size as u64, &mut block)?;
-                    let node = fixup_record(&mut block, b"INDX")?;
+                    let node = fixup_record(&mut block, *b"INDX")?;
                     // VCN stored at offset 16 must match block's VCN.
                     let expected_vcn = if block_size as u64 >= self.cluster {
                         index * (block_size as u64 / self.cluster)
@@ -470,6 +512,32 @@ impl Volume {
         }
 
         let child_ref = found.ok_or(Invalid)?;
+        self.verify_child_record(
+            disk,
+            mft,
+            mft_bitmap,
+            ExpectedChild {
+                parent_ref,
+                child_ref,
+                wanted,
+                expect_folder,
+            },
+        )
+    }
+
+    fn verify_child_record(
+        &self,
+        disk: &mut impl Disk,
+        mft: &Runs,
+        mft_bitmap: &[u8],
+        expected: ExpectedChild<'_>,
+    ) -> Result<u64> {
+        let ExpectedChild {
+            parent_ref,
+            child_ref,
+            wanted,
+            expect_folder,
+        } = expected;
         let child_num = child_ref & REF_MASK;
         if child_ref == parent_ref || !bitmap_allocated(mft_bitmap, child_num) {
             return Err(Invalid);
@@ -516,11 +584,11 @@ impl Volume {
         mft: &Runs,
         protected_refs: &BTreeSet<u64>,
     ) -> Result<()> {
-        disk.budget_mut().reserve_heap(RECORD_BATCH as usize)?;
-        let mut blocks = vec![0; RECORD_BATCH as usize];
+        disk.budget_mut().reserve_heap(RECORD_BATCH_LEN)?;
+        let mut blocks = vec![0; RECORD_BATCH_LEN];
         let mut offset = 0;
         while offset < mft.size {
-            let size = RECORD_BATCH.min(mft.size - offset) as usize;
+            let size = usize::try_from(RECORD_BATCH.min(mft.size - offset)).map_err(|_| Invalid)?;
             let block = &mut blocks[..size];
             mft.read(disk, offset, block)?;
             for record in block.chunks_exact_mut(self.record) {
@@ -556,7 +624,7 @@ impl Volume {
         let mft_bitmap_stream = self
             .named_stream(record, BITMAP, &[], MAX_MFT_BITMAP)?
             .ok_or(Invalid)?;
-        let mft_bitmap = self.read_stream(disk, mft_bitmap_stream)?;
+        let mft_bitmap = Self::read_stream(disk, mft_bitmap_stream)?;
         self.verify_clean_volume(disk, &mft, &mft_bitmap)?;
 
         if !bitmap_allocated(&mft_bitmap, ROOT) {
@@ -603,7 +671,7 @@ impl Volume {
             return Err(Invalid);
         }
         let stream = self.data(record, limit)?;
-        self.read_stream(disk, stream)
+        Self::read_stream(disk, stream)
     }
 }
 
@@ -687,18 +755,18 @@ fn reference(record: &[u8], number: u64) -> Result<u64> {
     Ok((u64::from(sequence) << 48) | number)
 }
 
-fn fixup_record<'a>(record: &'a mut [u8], magic: &[u8; 4]) -> Result<&'a [u8]> {
+fn fixup_record(record: &mut [u8], magic: [u8; 4]) -> Result<&[u8]> {
     if bytes(record, 0, 4)? != magic {
         return Err(Invalid);
     }
     let usa = usize::from(le16(record, 4)?);
     let count = usize::from(le16(record, 6)?);
-    if usa < 24 || count != record.len() / SECTOR as usize + 1 || usa + count * 2 > record.len() {
+    if usa < 24 || count != record.len() / SECTOR_LEN + 1 || usa + count * 2 > record.len() {
         return Err(Invalid);
     }
     let sequence = le16(record, usa)?.to_le_bytes();
     for i in 1..count {
-        let end = i * SECTOR as usize;
+        let end = i * SECTOR_LEN;
         if record[end - 2..end] != sequence {
             return Err(Invalid);
         }
@@ -724,7 +792,7 @@ fn file_record(record: &mut [u8]) -> Result<Option<&[u8]>> {
     let attrs = usize::from(le16(record, 20)?);
     let used = le32(record, 24)? as usize;
     if usa < 42
-        || count != record.len() / SECTOR as usize + 1
+        || count != record.len() / SECTOR_LEN + 1
         || usa + count * 2 > attrs
         || attrs >= used
         || used > record.len()
@@ -732,7 +800,7 @@ fn file_record(record: &mut [u8]) -> Result<Option<&[u8]>> {
     {
         return Err(Invalid);
     }
-    let _ = fixup_record(record, b"FILE")?;
+    let _ = fixup_record(record, *b"FILE")?;
     Ok(Some(&record[..used]))
 }
 
@@ -779,12 +847,14 @@ impl Runs {
                 .ok_or(Invalid)?;
             let segment = &self.segments[index];
             let inside = at - segment.logical;
-            let size = segment
+            let remaining = segment
                 .len
                 .checked_sub(inside)
                 .filter(|&n| n > 0)
-                .ok_or(Invalid)?
-                .min(out.len() as u64) as usize;
+                .ok_or(Invalid)?;
+            let size = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(out.len());
             let (chunk, rest) = out.split_at_mut(size);
             disk.read_at(segment.physical + inside, chunk)?;
             at += size as u64;

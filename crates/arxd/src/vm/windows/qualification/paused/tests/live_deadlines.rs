@@ -33,7 +33,7 @@ async fn stalled_peer_is_bounded_and_pressure_is_sampled_while_waiting() {
 async fn live_pressure_and_freshness_gate_creation_resume_and_prelaunch() {
     let mut before_claim = Fake {
         live_override: Some((0, |sample| {
-            sample.limits.outer_caller_free_bytes = OUTER_FLOOR
+            sample.limits.outer_caller_free_bytes = OUTER_FLOOR;
         })),
         ..Fake::default()
     };
@@ -52,7 +52,7 @@ async fn live_pressure_and_freshness_gate_creation_resume_and_prelaunch() {
 
     let mut before_resume = Fake {
         live_override: Some((3, |sample| {
-            sample.captured -= FRESHNESS + Duration::from_millis(1)
+            sample.captured -= FRESHNESS + Duration::from_millis(1);
         })),
         ..Fake::default()
     };

@@ -44,9 +44,9 @@ mod private_fixture;
 
 const RPC: Duration = Duration::from_secs(15);
 const TICK: Duration = Duration::from_secs(2);
-const VM_WORK: Duration = Duration::from_secs(600);
-const COMPOSE_WORK: Duration = Duration::from_secs(900);
-const BACKUP_WORK: Duration = Duration::from_secs(660);
+const VM_WORK: Duration = Duration::from_mins(10);
+const COMPOSE_WORK: Duration = Duration::from_mins(15);
+const BACKUP_WORK: Duration = Duration::from_mins(11);
 
 #[derive(Deserialize)]
 struct Foreground {

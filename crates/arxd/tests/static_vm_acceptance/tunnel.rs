@@ -185,7 +185,7 @@ async fn observe(dir: &Path, phase: &'static str, reference: &Value) -> Result<S
     let response_path = dir.join(format!("{phase}-response.json"));
     let response = poll(
         "independent_public_witness",
-        Duration::from_secs(900),
+        Duration::from_mins(15),
         TICK,
         || async {
             match response_path.symlink_metadata() {

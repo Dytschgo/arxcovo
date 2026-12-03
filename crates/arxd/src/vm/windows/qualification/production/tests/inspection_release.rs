@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn inspection_spawn_skips_writer_origin_and_keeps_the_preparation_fence() {
     crate::vm::test_issuer::tests::assert_admission_closed();
-    let ready = Instant::now() + Duration::from_secs(60);
+    let ready = Instant::now() + Duration::from_mins(1);
     let expired = Instant::now() - Duration::from_secs(1);
     let skip_writer = || panic!("a read-only inspection must not record a writer origin");
     assert_eq!(

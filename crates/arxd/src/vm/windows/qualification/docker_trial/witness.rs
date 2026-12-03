@@ -39,7 +39,7 @@ pub(super) fn route(
         || boot
             .argv()
             .public_egress_policy()
-            .and_then(|artifact| artifact.identity())
+            .and_then(crate::vm::paths::Artifact::identity)
             != Some(sample.policy_identity)
         || digest(&sample.policy_bytes) != dependencies.policy
         || sample.topology != dependencies.topology
