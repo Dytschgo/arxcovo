@@ -16,7 +16,7 @@ async fn enrolled_multi(
     let compose_recipe = h
         .supervisor()
         .static_selection()
-        .map(|selected| selected.recipe());
+        .map(super::selected_static::SelectedStatic::recipe);
     let recipe = compose_recipe.map_or(WEB_RECIPE_ID, |recipe| recipe.recipe_id);
     if let Some(selected) = compose_recipe {
         let catalog = call(client, "vm_catalog", json!({})).await;

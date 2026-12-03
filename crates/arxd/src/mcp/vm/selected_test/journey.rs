@@ -327,7 +327,7 @@ fn inventory(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<
 /// The private state root, created after the process's default owner is the
 /// token user, as in the service. Every later object, from the vault to each
 /// generation workspace, is then owned as production custody expects, also
-/// on an elevated runner whose TokenOwner is Administrators.
+/// on an elevated runner whose `TokenOwner` is Administrators.
 fn fixture_root() -> tempfile::TempDir {
     FixtureQualification::create_as_token_user();
     crate::service::application::tests::private_temp()

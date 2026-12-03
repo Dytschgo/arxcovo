@@ -475,8 +475,8 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
         .clone();
 
     let create1 = json!({"vm_id":vm1,"request_id":key(2103),"name":"Alpha-1"});
-    let created1 = call(&a, "vm_snapshot_create", create1.clone()).await;
-    let snap1 = terminal(&a, &created1).await["snapshot_id"].clone();
+    let create_receipt = call(&a, "vm_snapshot_create", create1.clone()).await;
+    let snap1 = terminal(&a, &create_receipt).await["snapshot_id"].clone();
     let created2 = call(
         &a,
         "vm_snapshot_create",
@@ -755,12 +755,12 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
     );
 
     // Prune >128 audit rows, reopen, and verify accepted replay survives.
-    let created1_op = parse_id(created1["operation_id"].as_str().unwrap()).unwrap();
-    let created1_activity: i64 = store
+    let create_receipt_op = parse_id(create_receipt["operation_id"].as_str().unwrap()).unwrap();
+    let create_receipt_activity: i64 = store
         .transact(|db| {
             let activity_id: i64 = db.query_row(
                 "SELECT activity_id FROM vm_operations WHERE operation_id=?1",
-                [created1_op],
+                [create_receipt_op],
                 |row| row.get(0),
             )?;
             for i in 0..135 {
@@ -780,14 +780,17 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
             Ok(activity_id)
         })
         .unwrap();
-    assert!(created1_activity > 0);
+    assert!(create_receipt_activity > 0);
     drop(a);
     drop(b);
     h.shutdown().await.unwrap();
     let mut h = h.reopen(|fixture| fixture.snapshot_test_media = true).await;
     let a = h.client(0).await;
-    assert_eq!(call(&a, "vm_snapshot_create", create1).await, created1);
-    let op_after = operation(&a, &created1).await;
+    assert_eq!(
+        call(&a, "vm_snapshot_create", create1).await,
+        create_receipt
+    );
+    let op_after = operation(&a, &create_receipt).await;
     assert_eq!(op_after["state"], "succeeded");
     assert_eq!(op_after["snapshot_id"], snap1);
     assert_eq!(
