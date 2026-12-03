@@ -1,11 +1,14 @@
 // These FOUR tests compile in this assignment and MUST NOT execute before
 // independent exact-source review. No founder, initialize, election or retry.
+
+use crate::cluster::state_store::Released;
+
 fn seed_learner(
     dir: &std::path::Path,
     f: &Fixture,
     m: &super::super::MembershipBlob,
     tail: Option<LogPos>,
-    releases: &mut Vec<crate::cluster::state_store::Released>,
+    releases: &mut Vec<Released>,
 ) -> Result<Vec<u8>, &'static str> {
     use super::super::VoteLogStore;
     let init = Init {
@@ -37,7 +40,7 @@ fn seed_learner(
     let mut rows = vec![(l0, e), (l1, StoredEntry::Membership(m.clone()))];
     if let Some(p) = tail {
         sm.apply(p, &StoredEntry::Blank).map_err(|_| "seed tail")?;
-        rows.push((p, StoredEntry::Blank))
+        rows.push((p, StoredEntry::Blank));
     }
     let snapshot = sm.snapshot();
     let sr = sm.released();
@@ -102,13 +105,13 @@ fn finish_learner_setup<T>(
     evidence: &mut LearnerEvidence,
     attempt: SetupAttempt<T>,
     reservations: usize,
-    releases: &[crate::cluster::state_store::Released],
+    releases: &[Released],
 ) -> Result<T, &'static str> {
     let result = attempt.unwrap_or(Err("setup panic; unregistered cleanup unconfirmed"));
     evidence.setup = Some(SetupEvidence {
         outcome: result.as_ref().map(|_| ()).map_err(|e| *e),
         dropped_reservations: result.is_err().then_some(reservations),
-        registered_store_releases: releases.iter().map(|r| r.is_set()).collect(),
+        registered_store_releases: releases.iter().map(Released::is_set).collect(),
         reopen: if result.is_err() {
             "not attempted: seed may be partial; reopen unconfirmed"
         } else {
@@ -133,7 +136,7 @@ fn finish_learner_setup<T>(
             let setup = evidence.setup.as_mut().unwrap();
             setup.outcome = Err(reason);
             setup.dropped_reservations = Some(reservations);
-            setup.registered_store_releases = releases.iter().map(|r| r.is_set()).collect();
+            setup.registered_store_releases = releases.iter().map(Released::is_set).collect();
             setup.reopen = "not attempted: evidence failed; reopen unconfirmed";
             setup.unregistered_resources = "setup owners dropped before Engine startup";
             evidence.checkpoint(case);
@@ -727,10 +730,10 @@ async fn learner_once(case: u8) -> Result<(), &'static str> {
                     index: 2,
                 },
                 StoredEntry::Blank,
-            ))
+            ));
         }
         if case == 3 {
-            rows.clear()
+            rows.clear();
         }
         rows
     };
@@ -876,19 +879,19 @@ async fn learner_once(case: u8) -> Result<(), &'static str> {
 }
 #[tokio::test]
 async fn rpc_learner_p_once() {
-    assert_eq!(supervised_learner_once(0).await, Ok(()))
+    assert_eq!(supervised_learner_once(0).await, Ok(()));
 }
 #[tokio::test]
 async fn rpc_learner_v_once() {
-    assert_eq!(supervised_learner_once(1).await, Ok(()))
+    assert_eq!(supervised_learner_once(1).await, Ok(()));
 }
 #[tokio::test]
 async fn rpc_learner_a_once() {
-    assert_eq!(supervised_learner_once(2).await, Ok(()))
+    assert_eq!(supervised_learner_once(2).await, Ok(()));
 }
 #[tokio::test]
 async fn rpc_learner_s_once() {
-    assert_eq!(supervised_learner_once(3).await, Ok(()))
+    assert_eq!(supervised_learner_once(3).await, Ok(()));
 }
 
 #[test]
@@ -964,7 +967,7 @@ async fn rpc_setup_error_and_panic_preserve_cleanup_evidence() {
         let reopened = StateStore::open(dir.path(), init).unwrap();
         let released = reopened.released();
         drop(reopened);
-        let cleanup = rebound.is_ok() && released.is_set() && releases.iter().all(|r| r.is_set());
+        let cleanup = rebound.is_ok() && released.is_set() && releases.iter().all(Released::is_set);
         drop(rebound);
         assert!(cleanup);
         assert_eq!(result, Err(expected));

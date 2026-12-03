@@ -483,7 +483,7 @@ fn synthetic_tls() -> (Vec<u8>, Vec<u8>, KeyPair) {
     let ca_key = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::default();
     ca.not_before = time::OffsetDateTime::from_unix_timestamp(0).unwrap();
-    ca.not_after = time::OffsetDateTime::from_unix_timestamp(100000).unwrap();
+    ca.not_after = time::OffsetDateTime::from_unix_timestamp(100_000).unwrap();
     ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
     ca.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
     let root = ca.self_signed(&ca_key).unwrap().der().to_vec();
@@ -491,7 +491,7 @@ fn synthetic_tls() -> (Vec<u8>, Vec<u8>, KeyPair) {
     let key = KeyPair::generate().unwrap();
     let mut leaf = CertificateParams::default();
     leaf.not_before = time::OffsetDateTime::from_unix_timestamp(0).unwrap();
-    leaf.not_after = time::OffsetDateTime::from_unix_timestamp(100000).unwrap();
+    leaf.not_after = time::OffsetDateTime::from_unix_timestamp(100_000).unwrap();
     leaf.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
     leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     leaf.subject_alt_names = vec![rcgen::SanType::URI(

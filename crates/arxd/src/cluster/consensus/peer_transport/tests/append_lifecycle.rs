@@ -700,7 +700,7 @@ async fn cancelled_close_retains_aborted_outbound_task_until_join() {
         let (socket, _) = listener.accept().await?;
         let mut stream = TlsAcceptor::from(config)
             .accept_with(socket, |connection| {
-                connection.set_buffer_limit(Some(65536))
+                connection.set_buffer_limit(Some(65536));
             })
             .await?;
         let tls13 = stream.get_ref().1.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);

@@ -298,6 +298,13 @@ impl VoteLogStore {
             release,
         }
     }
+    /// Open or initialize the local log for this cluster.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` if opening, locking, or checking private storage
+    /// fails, a database operation fails, or the retained log is invalid, unsupported,
+    /// or belongs to another cluster.
     pub fn open(dir: &Path, cluster: ClusterId) -> Result<Self, StoreError> {
         let (lock, mut db) = open_db(dir, "cluster-log", 2048)?;
         let initialized = Self::initialize_db(&mut db, dir, cluster)?;
@@ -328,10 +335,20 @@ impl VoteLogStore {
         }
         r
     }
+    /// Return the retained vote, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Poisoned` if the store has been poisoned.
     pub fn vote(&self) -> Result<Option<StoredVote>, StoreError> {
         self.healthy()?;
         Ok(self.meta.vote)
     }
+    /// Return the last purged and last known positions.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Poisoned` if the store has been poisoned.
     pub fn log_state(&self) -> Result<LogState, StoreError> {
         self.healthy()?;
         Ok(LogState {
@@ -339,6 +356,11 @@ impl VoteLogStore {
             last: self.meta.tail.map(|(_, p)| p).or(self.meta.purged),
         })
     }
+    /// Return the number of retained log entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Poisoned` if the store has been poisoned.
     pub fn live(&self) -> Result<usize, StoreError> {
         self.healthy()?;
         Ok(self
@@ -392,6 +414,13 @@ impl VoteLogStore {
             _ => Err(StoreError::Corrupt),
         }
     }
+    /// Read up to `limit` retained entries within the requested index range.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` if the store is poisoned, the limit is out of range,
+    /// or reading or validating the requested rows fails. A read or validation
+    /// failure poisons the store.
     pub fn entries(
         &mut self,
         start: u64,
@@ -486,6 +515,12 @@ impl VoteLogStore {
         self.meta = m;
         Ok(())
     }
+    /// Persist a vote, accepting an identical vote as a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` if the store is poisoned, the vote regresses, or
+    /// the database update fails.
     pub fn save_vote(&mut self, v: StoredVote) -> Result<(), StoreError> {
         self.healthy()?;
         if self.meta.vote.is_some_and(|old| v < old) {
@@ -498,6 +533,13 @@ impl VoteLogStore {
         m.vote = Some(v);
         self.persist(m, &[], None)
     }
+    /// Append entries to the retained log.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` if the store is poisoned, the batch, an index, or a
+    /// row exceeds its bound, the entries are out of order, membership is
+    /// invalid, the log is full, or the database update fails.
     pub fn append(&mut self, entries: &[(LogPos, Entry)]) -> Result<(), StoreError> {
         self.healthy()?;
         if entries.len() > MAX_APPEND {
@@ -533,6 +575,13 @@ impl VoteLogStore {
         m.tail = Some((m.tail.map_or(entries[0].0.index, |(f, _)| f), prev.unwrap()));
         self.persist(m, &encoded, None)
     }
+    /// Discard retained entries after the given position.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` if the store is poisoned, the index is too large,
+    /// the request crosses the purged boundary or conflicts with the log,
+    /// or reading, validating, or updating the database fails.
     pub fn truncate_after(&mut self, id: Option<LogPos>) -> Result<(), StoreError> {
         self.healthy()?;
         let mut m = self.meta.clone();
@@ -577,6 +626,12 @@ impl VoteLogStore {
         self.persist(m, &[], Some((a.index + 1, i64::MAX as u64)))
     }
     /// Caller must durably apply/install through id before purging (future adapter duty).
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` if the store is poisoned, the index is too large,
+    /// the position regresses or conflicts with the log, or reading, validating,
+    /// or updating the database fails.
     pub fn purge(&mut self, id: LogPos) -> Result<(), StoreError> {
         self.healthy()?;
         if id.index > i64::MAX as u64 {

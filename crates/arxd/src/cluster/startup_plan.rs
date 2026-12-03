@@ -150,7 +150,7 @@ fn options(directory: bool) -> OpenOptions {
     {
         use std::os::windows::fs::OpenOptionsExt;
         o.share_mode(3)
-            .custom_flags(0x00200000 | if directory { 0x02000000 } else { 0 });
+            .custom_flags(0x0020_0000 | if directory { 0x0200_0000 } else { 0 });
     }
     #[cfg(unix)]
     {
@@ -947,7 +947,7 @@ pub(in crate::cluster) mod tests {
         CAPTURE_EFFECT.with(|s| s.borrow().clone())
     }
     pub(super) fn capture_stage(count: usize, owner: &Owner) -> Result<()> {
-        if count == 2 && CAPTURE_FAIL.with(|s| s.get()) {
+        if count == 2 && CAPTURE_FAIL.with(std::cell::Cell::get) {
             let mut rows = fs::read_dir(&owner.plan.state)
                 .unwrap()
                 .map(|e| {
