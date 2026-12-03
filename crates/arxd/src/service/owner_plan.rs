@@ -127,6 +127,13 @@ pub struct OwnerContext<'a> {
     pub running_binary: &'a Path,
 }
 pub trait OsManager {
+    /// # Errors
+    ///
+    /// Returns [`Error`] when the native manager refuses the operation. Unix apply
+    /// can return [`Error::OwnerRequired`], [`Error::NativeAdapterMissing`],
+    /// [`Error::Manager`], [`Error::Permissions`], [`Error::Layout`], [`Error::Config`],
+    /// [`Error::Rights`], [`Error::Identity`], [`Error::Workspace`], [`Error::Active`],
+    /// [`Error::NotInstalled`], and [`Error::Foreign`].
     fn apply(&mut self, operation: &Operation) -> Result<(), Error>;
 }
 impl Plan {
@@ -138,6 +145,11 @@ impl Plan {
         &self.operations
     }
     /// Stops on the first error. No automatic rollback/takeover after partial failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NativeAdapterMissing`] for a transaction-only plan, or any
+    /// [`Error`] from [`OsManager::apply`].
     pub fn execute(&self, manager: &mut impl OsManager) -> Result<(), Error> {
         if self.transaction_only {
             return Err(Error::NativeAdapterMissing);
@@ -347,6 +359,9 @@ fn unix_plan(l: &Layout, action: Action) -> Result<Plan, Error> {
         transaction_only: false,
     })
 }
+/// # Errors
+///
+/// Returns [`Error`] when the caller is not authorized or the platform operations cannot be built.
 pub fn owner_plan(l: &Layout, c: &OwnerContext<'_>, action: Action) -> Result<Plan, Error> {
     authorize(
         l,
@@ -427,6 +442,13 @@ pub fn owner_plan(l: &Layout, c: &OwnerContext<'_>, action: Action) -> Result<Pl
 /// Windows requires `Some(observe_batch(...))` from the locked private session;
 /// Unix requires None and has no LSA/provenance dependency. The config mirror
 /// never authorizes ownership. Changing the build pin requires uninstall.
+///
+/// # Errors
+///
+/// Returns [`Error::OwnerRequired`] or [`Error::Layout`] when the caller is not
+/// authorized, and [`Error::Config`], [`Error::Rights`], [`Error::Identity`], or
+/// [`Error::Workspace`] when revalidation or serialization of the new or previous
+/// config fails.
 pub fn configure_plan(
     l: &Layout,
     c: &OwnerContext<'_>,
@@ -488,6 +510,12 @@ pub fn configure_plan(
 }
 /// Windows ignores config/resolver: use `owner_plan(Uninstall)` without a config,
 /// then `uninstall_right` under the session lock. Unix retains revalidation.
+///
+/// # Errors
+///
+/// On non-Windows, [`ServiceConfig::revalidate`] returns [`Error::Config`],
+/// [`Error::Rights`], [`Error::Identity`], or [`Error::Workspace`]. [`owner_plan`]
+/// then returns [`Error::OwnerRequired`] or [`Error::Layout`].
 pub fn uninstall_plan(
     l: &Layout,
     c: &OwnerContext<'_>,

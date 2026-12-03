@@ -58,6 +58,10 @@ async fn fence(State(state): State<Boundary>, mut req: Request, next: Next) -> R
         .await
 }
 /// Bind only after validated explicit configuration. No default external listener.
+///
+/// # Errors
+///
+/// Returns an error when HTTP is disabled or the loopback listener cannot be bound.
 pub async fn bind(config: Arc<Config>) -> anyhow::Result<TcpListener> {
     config.validate()?;
     let address = config

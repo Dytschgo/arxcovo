@@ -106,8 +106,8 @@ fn synthetic_base_and_all_config2() {
 }
 #[test]
 fn constant_mirrors() {
-    assert_eq!(CREATE_BOOT, SERVICE_DEMAND_START);
     use windows_sys::Win32::Foundation::*;
+    assert_eq!(CREATE_BOOT, SERVICE_DEMAND_START);
     for (a, b) in [
         (TYPE, SERVICE_WIN32_OWN_PROCESS),
         (START_AUTO, SERVICE_AUTO_START),

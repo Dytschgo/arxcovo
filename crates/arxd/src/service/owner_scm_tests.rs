@@ -176,9 +176,9 @@ fn writes() -> Vec<String> {
 fn seq(prefix: &[&str], middle: Vec<String>, suffix: &[&str]) -> Vec<String> {
     prefix
         .iter()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .chain(middle)
-        .chain(suffix.iter().map(|s| s.to_string()))
+        .chain(suffix.iter().map(std::string::ToString::to_string))
         .collect()
 }
 #[test]

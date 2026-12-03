@@ -661,8 +661,6 @@ fn impersonation_token(token: &OwnedHandle) -> io::Result<OwnedHandle> {
 }
 
 fn as_restricted<T>(token: &OwnedHandle, check: impl FnOnce() -> T) -> io::Result<T> {
-    // SAFETY: this dedicated worker owns its impersonation scope.
-    succeeded(unsafe { SetThreadToken(null(), token.as_raw_handle()) })?;
     struct Revert;
     impl Drop for Revert {
         fn drop(&mut self) {
@@ -672,6 +670,8 @@ fn as_restricted<T>(token: &OwnedHandle, check: impl FnOnce() -> T) -> io::Resul
             }
         }
     }
+    // SAFETY: this dedicated worker owns its impersonation scope.
+    succeeded(unsafe { SetThreadToken(null(), token.as_raw_handle()) })?;
     let _revert = Revert;
     Ok(check())
 }

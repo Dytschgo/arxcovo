@@ -210,7 +210,7 @@ pub(crate) fn pipe_server(
     unsafe { options.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) }
 }
 
-/// Set a WinSock integer option before a Tokio TCP socket is bound.
+/// Set a `WinSock` integer option before a Tokio TCP socket is bound.
 pub(crate) fn socket_option(
     socket: &tokio::net::TcpSocket,
     option: i32,

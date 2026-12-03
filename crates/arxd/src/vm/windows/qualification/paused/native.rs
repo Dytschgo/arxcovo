@@ -496,22 +496,19 @@ impl<'a> CapacityProbePermit<'a> {
             let slot = Slot::claim(root, host.baseline.run())?;
             Ok((SlotGuard::new(slot), denials))
         })();
-        let (trial_guard, denial_checks) = match ready {
-            Ok(pair) => pair,
-            Err(_) => {
-                return CapacityProbe {
-                    accepted: false,
-                    refusal: Some(reason),
-                    release: StopDisposition::DirtyRelease,
-                    trial_allocated_bytes: 0,
-                    recipe_allocated_bytes: 0,
-                    denial_checks: 0,
-                    overlap_excluded: false,
-                    aggregate_cap_checked: false,
-                    trial_released: false,
-                    recipe_released: false,
-                };
-            }
+        let Ok((trial_guard, denial_checks)) = ready else {
+            return CapacityProbe {
+                accepted: false,
+                refusal: Some(reason),
+                release: StopDisposition::DirtyRelease,
+                trial_allocated_bytes: 0,
+                recipe_allocated_bytes: 0,
+                denial_checks: 0,
+                overlap_excluded: false,
+                aggregate_cap_checked: false,
+                trial_released: false,
+                recipe_released: false,
+            };
         };
 
         let mut trial_file = None;
@@ -1154,11 +1151,11 @@ impl<'a> NetworkProbePermit<'a> {
         if !host_dns_servers().is_ok_and(|resolvers| source.witnesses.valid(&resolvers)) {
             return absent(reason);
         }
-        let (witnesses, targets) =
-            match super::super::network::Witnesses::prepare(&source.witnesses, nonce).await {
-                Ok(ready) => ready,
-                Err(_) => return absent(reason),
-            };
+        let Ok((witnesses, targets)) =
+            super::super::network::Witnesses::prepare(&source.witnesses, nonce).await
+        else {
+            return absent(reason);
+        };
         let slot = match Slot::claim_named(&trial.leaf, baseline.run(), CHARGE) {
             Ok(slot) => SlotGuard::new(slot),
             Err(reason) => {
@@ -1236,9 +1233,7 @@ impl<'a> NetworkProbePermit<'a> {
         let receipts = witnesses.settle().await;
         // Retain the seed charge on ANY ambiguous creation, open, release or
         // removal (including when create_hidden succeeded before identity/write failed).
-        let seed_removed = if !seed_created {
-            true
-        } else {
+        let seed_removed = if seed_created {
             identity.is_some_and(|id| sink::discard_owned(&trial.leaf, SEED, id).is_ok())
                 && listing_bounded(
                     &trial.leaf,
@@ -1250,6 +1245,8 @@ impl<'a> NetworkProbePermit<'a> {
                         .iter()
                         .any(|(name, _)| name.eq_ignore_ascii_case(SEED))
                 })
+        } else {
+            true
         };
         let release = if observed.release != StopDisposition::ChargedQuarantine
             && seed_removed

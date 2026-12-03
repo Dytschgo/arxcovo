@@ -413,7 +413,7 @@ impl HostSampler {
                 })
                 .await
                 {
-                    probe = next
+                    probe = next;
                 } else {
                     // Tokio caught the panic on the blocking pool. Keep the
                     // static inventory; stop publishing telemetry.

@@ -282,7 +282,7 @@ mod win {
                         && (header.AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8
                             != 0)
                             == directory
-                        && allow.Mask == 0x1f01ff
+                        && allow.Mask == 0x001f_01ff
                         && EqualSid(sid, user_sid(&user)) != 0
                 };
             LocalFree(descriptor);

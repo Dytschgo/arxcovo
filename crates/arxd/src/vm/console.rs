@@ -48,6 +48,10 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// # Errors
+    ///
+    /// Returns [`CaptureError::Fault`] when the bytes are not one bounded PNG with a
+    /// single IHDR and at least one non-empty IDAT.
     pub fn from_png(bytes: Bytes) -> Result<Self, CaptureError> {
         let invalid = CaptureError::Fault;
         if bytes.len() > MAX_PNG || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -108,12 +112,22 @@ impl Frame {
 /// reparse points at open, and reconciles ambiguous leaves after QMP faults.
 pub trait CaptureArtifact: Send + 'static {
     fn path(&self) -> &Path;
+    /// # Errors
+    ///
+    /// Returns an I/O error when the pinned capture leaf cannot be opened.
     fn open_verified(&self) -> std::io::Result<Box<dyn Read>>;
+    /// # Errors
+    ///
+    /// Returns an I/O error when the pinned capture leaf cannot be removed.
     fn remove_verified(self) -> std::io::Result<()>;
 }
 
 /// Run on the QMP owner. A viewer disconnect must allow this request to
 /// finish, including its bounded QMP deadline and correlated file cleanup.
+///
+/// # Errors
+///
+/// Returns [`CaptureError::Fault`] when the path, QMP screendump, or PNG read cannot be proven.
 pub async fn capture<R, W>(
     qmp: &mut Qmp<R, W>,
     artifact: impl CaptureArtifact,

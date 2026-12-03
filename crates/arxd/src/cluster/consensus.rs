@@ -362,7 +362,7 @@ impl ConsensusNode {
                 return Err(ProposeError::Stopped);
             }
             while owners.set.try_join_next().is_some() {}
-            let Some(raft) = self.raft.as_ref().cloned() else {
+            let Some(raft) = self.raft.clone() else {
                 #[cfg(test)]
                 observation::mark(
                     &obs,
@@ -535,7 +535,7 @@ impl ConsensusNode {
                 return Err(ReadError::Unavailable);
             }
             while owners.set.try_join_next().is_some() {}
-            let Some(raft) = self.raft.as_ref().cloned() else {
+            let Some(raft) = self.raft.clone() else {
                 #[cfg(test)]
                 observation::mark(
                     &obs,
@@ -544,7 +544,7 @@ impl ConsensusNode {
                 );
                 return Err(ReadError::Unavailable);
             };
-            let Some(sm) = self.sm.as_ref().cloned() else {
+            let Some(sm) = self.sm.clone() else {
                 #[cfg(test)]
                 observation::mark(
                     &obs,

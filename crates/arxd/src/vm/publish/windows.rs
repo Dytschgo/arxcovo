@@ -138,12 +138,12 @@ fn open_object(path: &Path, directory: bool) -> io::Result<File> {
     Ok(file)
 }
 
-/// A word-aligned TOKEN_USER buffer for the current process token.
+/// A word-aligned `TOKEN_USER` buffer for the current process token.
 fn token_user() -> io::Result<Vec<usize>> {
     token_data(&current_process_token(TOKEN_QUERY)?, TokenUser)
 }
 
-/// Creates `path` exclusively with TokenUser as owner and a protected DACL
+/// Creates `path` exclusively with `TokenUser` as owner and a protected DACL
 /// granting only that user, in the creation call itself, so no instant exists
 /// with inherited permissions or the token's default owner.
 pub(in crate::vm) fn create_private(path: &Path) -> io::Result<File> {

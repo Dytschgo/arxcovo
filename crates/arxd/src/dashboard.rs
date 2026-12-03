@@ -130,6 +130,11 @@ impl Dashboard {
 }
 
 impl Listener {
+    /// # Errors
+    ///
+    /// Returns an error when dashboard assets cannot be loaded from `config.dist`,
+    /// the credential verifier cannot be loaded from `state_dir`, or the VM catalog
+    /// cannot be opened when `config.vm_state` is set.
     pub fn router(
         &self,
         config: &DashboardConfig,

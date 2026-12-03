@@ -376,9 +376,7 @@ pub fn main(args: &[OsString]) -> i32 {
     {
         return cluster_control::run(args);
     }
-    let cmd = if let Ok(c) = parse(args) {
-        c
-    } else {
+    let Ok(cmd) = parse(args) else {
         eprintln!("arxd: usage");
         return 2;
     };

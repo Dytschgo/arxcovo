@@ -390,6 +390,7 @@ async fn sdk_initialize_inventory_activity_restart_and_secrets() {
 }
 #[tokio::test]
 async fn http_boundary_denies_before_sdk_without_activity() {
+    use tokio::io::AsyncWriteExt;
     let dir = private_dir();
     let (cfg, token) = config(dir.path());
     let (url, task) = server(cfg).await;
@@ -435,7 +436,6 @@ async fn http_boundary_denies_before_sdk_without_activity() {
     );
     // Streaming body has no Content-Length; limit must apply while reading.
     let (mut tx, rx) = tokio::io::duplex(16384);
-    use tokio::io::AsyncWriteExt;
     tokio::spawn(async move {
         tx.write_all(&[b'x'; 8193]).await.unwrap();
     });
@@ -777,13 +777,13 @@ fn inherit_only_shared_acl_refuses_before_creating_activity_files() {
 #[cfg(windows)]
 #[test]
 fn inherited_shared_acl_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    // A broadly granted ACE is deliberately applied to this disposable fixture only.
     use std::{os::windows::ffi::OsStrExt, ptr};
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::{Authorization::*, *},
     };
+    let dir = tempfile::tempdir().unwrap();
+    // A broadly granted ACE is deliberately applied to this disposable fixture only.
     unsafe {
         let name: Vec<u16> = dir
             .path()
@@ -1639,9 +1639,7 @@ async fn configured_daemon_binary_serves_local_only() {
         "daemon exited after readiness disconnect: {}",
         child_diagnostic(&mut child).await
     );
-    let peer = if let Ok(peer) = tokio::spawn(async move { stdio_peer(&file).await }).await {
-        peer
-    } else {
+    let Ok(peer) = tokio::spawn(async move { stdio_peer(&file).await }).await else {
         let status = child.try_wait().unwrap();
         if status.is_none() {
             child.kill().await.unwrap();

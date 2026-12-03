@@ -574,13 +574,12 @@ fn prepare_run_with(
         }
     }
     (hooks.after_root_ready)();
-    let dir = match tempfile::Builder::new()
+    let Ok(dir) = tempfile::Builder::new()
         .prefix(RUN_PREFIX)
         .rand_bytes(16)
         .tempdir_in(root)
-    {
-        Ok(dir) => dir,
-        Err(_) => return Err(undo("cannot create the run directory", None)),
+    else {
+        return Err(undo("cannot create the run directory", None));
     };
     // The root's inheritable owner-only DACL (or tempfile's 0700) already
     // applies; re-apply (owner included) and verify before any use.

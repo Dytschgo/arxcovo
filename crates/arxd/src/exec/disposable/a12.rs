@@ -1167,6 +1167,12 @@ fn a12_delivery_schema_and_layout_counterfactuals() {
 
 #[test]
 fn a12_actual_reader_and_per_call_refusal() {
+    struct Broken;
+    impl std::io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::Other.into())
+        }
+    }
     let bytes = b"{}";
     assert_eq!(
         record_bytes(&bytes[..], 0o100_600, 0, 1, 2),
@@ -1195,12 +1201,6 @@ fn a12_actual_reader_and_per_call_refusal() {
         assert_eq!(result.is_ok(), valid);
     }
     assert_eq!(called.get(), 2, "failed revalidation cannot call Runner");
-    struct Broken;
-    impl std::io::Read for Broken {
-        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::ErrorKind::Other.into())
-        }
-    }
     assert!(record_bytes(Broken, 0o100_600, 0, 1, 2).is_none());
 }
 

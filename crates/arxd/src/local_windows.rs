@@ -199,7 +199,7 @@ pub async fn connect(config: &ClientConfig) -> Result<NamedPipeClient> {
         let handle = loop {
             let handle = CreateFileW(
                 wide.as_ptr(),
-                0x12019b,
+                0x0012_019b,
                 0,
                 ptr::null(),
                 OPEN_EXISTING,
@@ -257,6 +257,9 @@ pub struct ForegroundBridge {
 }
 
 impl ForegroundBridge {
+    /// # Errors
+    ///
+    /// Returns an error when the connected pipe bridge fails.
     pub async fn forward(self, io: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
         let (input, output) = tokio::io::split(io);
         bridge_connected(self.pipe, self.config, input, output).await
@@ -265,6 +268,10 @@ impl ForegroundBridge {
 
 /// Open one owner-checked connection and bind it to the spawned foreground.
 /// The caller must retain its child process handle for the whole session.
+///
+/// # Errors
+///
+/// Returns [`ForegroundBridgeError`] when the address, pipe, or server process does not match.
 pub async fn bind_foreground_bridge(
     config: LoadedClient,
     expected_address: &str,
