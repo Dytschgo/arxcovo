@@ -146,6 +146,18 @@ red time.
   trusted history and the root certificate. All production items in this file
   are compiled on Windows, so the scope needs no platform exclusions.
 
+  `compose-backup-custody` measures the owner retirement and managed
+  namespace custody functions in `vm/compose_backup_owner.rs` and
+  `vm/compose_backup.rs`, judged by `cargo test -p arxd --lib
+  vm::compose_backup::`. The Windows scope includes the shared custody
+  logic. Its `compose-backup-custody-unix` companion measures the Unix
+  implementations on Linux, including descriptor-relative opens and the
+  interrupted cleanup slot. Both scopes measure the host driver's ledger
+  namespace binding, enrolled byte cap, and final capacity check before
+  staging. Both scopes pin the source files because cargo-mutants uses the
+  same labels for platform variants. The two delete-fence scopes cover agent
+  dispatch.
+
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
   items compiled for another platform than the x86_64 Windows sweep
@@ -217,8 +229,8 @@ red time.
   `workflow_dispatch` with an optional `scope` input, not required) runs the
   same command for every scope, in the shard count `SCOPES` gives it (six for
   `vm-policy`, `vm-paths` and `windows-security`, ten for `cluster-join-receipt`,
-  twelve for `public-egress`), on
-  `windows-latest`, and uploads
+  twelve for `public-egress`). Scopes run on `windows-latest` by default,
+  and `compose-backup-custody-unix` runs on `ubuntu-24.04`. The workflow uploads
   one `mutation-summary-<scope>` per scope. `collect_mutants.py matrix`
   turns `SCOPES` into the workflow's shard and summary matrices.
 - **Flakes.** `collect_flakes.py` reads a nightly `flake-sweep.json`

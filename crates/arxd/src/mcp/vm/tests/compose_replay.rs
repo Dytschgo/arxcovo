@@ -1002,7 +1002,7 @@ async fn compose_secret_replay_proves_only_known_exact_delivery() {
     }
 }
 
-async fn fake_compose_hello(peer: &mut tokio::io::DuplexStream, boot: u64) {
+pub(crate) async fn fake_compose_hello(peer: &mut tokio::io::DuplexStream, boot: u64) {
     use arx_guest::compose::{ComposeRequest as Req, ComposeResponse as Resp};
     let Req::ComposeHello {
         version,
@@ -1028,7 +1028,7 @@ async fn fake_compose_hello(peer: &mut tokio::io::DuplexStream, boot: u64) {
     .await;
 }
 
-async fn fake_compose_read(
+pub(crate) async fn fake_compose_read(
     peer: &mut tokio::io::DuplexStream,
 ) -> arx_guest::compose::ComposeRequest {
     use tokio::io::AsyncReadExt;
@@ -1042,7 +1042,7 @@ async fn fake_compose_read(
         .unwrap()
 }
 
-async fn fake_compose_reply(
+pub(crate) async fn fake_compose_reply(
     peer: &mut tokio::io::DuplexStream,
     reply: arx_guest::compose::ComposeResponse,
 ) {

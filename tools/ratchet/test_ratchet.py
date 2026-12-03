@@ -902,6 +902,101 @@ class MutationTests(unittest.TestCase):
             with self.subTest(kept=name):
                 self.assertFalse(pattern.search(name))
 
+    def test_compose_backup_custody_scope_filters_both_run_and_recorded_mutants(self):
+        scope = "compose-backup-custody"
+        managed, owner = SCOPES[scope]["files"]
+        inventory = list_argv(scope)
+        argv = mutants_argv(scope, "out", shard=f"0/{SCOPES[scope]['shards']}")
+        self.assertEqual(inventory[inventory.index("--file"):], argv[argv.index("--file"):argv.index("--shard")])
+        self.assertIn("--cargo-test-arg=vm::compose_backup::", argv)
+
+        admitted = [
+            {"package": "arxd", "file": file, "name": f"{file}:{label}"}
+            for file, label in [
+                (managed, "960:5: replace check_no_reparse -> Result<()> with Ok(())"),
+                (managed, "650:9: replace <impl BackupHold for LocalBackupHold>::finish_committed with ()"),
+                (managed, "724:23: replace && with || in <impl BackupCustody for ManagedBackupDir>::cleanup_partial_staging"),
+                (owner, "43:19: replace match guard list == \"--list\" with true in parse"),
+                (owner, "217:12: delete ! in retire"),
+            ]
+        ]
+        self.assertEqual(collect_mutants.read_mutant_list(scope, admitted), [row["name"] for row in admitted])
+        for file, label in [
+            (managed, "87:9: replace BackupOpStatus::parse -> rusqlite::Result<Self> with Ok(Default::default())"),
+            (owner, "290:38: replace | with & in open_at"),
+            (owner, "97:21: delete match arm (_, _, Some(_), _) in run"),
+        ]:
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "outside scope"):
+                record = {"package": "arxd", "file": file, "name": f"{file}:{label}"}
+                collect_mutants.read_mutant_list(scope, [record])
+
+    def test_compose_custody_platform_variants_run_on_their_native_hosts(self):
+        windows = "compose-backup-custody"
+        unix = "compose-backup-custody-unix"
+        managed, owner = SCOPES[windows]["files"]
+        cases = [
+            (windows, unix, managed, "1088:70: replace != with == in remove_verified"),
+            (windows, unix, owner, "303:36: replace == with != in absent"),
+            (unix, windows, managed, "1169:13: replace && with || in remove_verified"),
+            (unix, windows, owner, "290:19: replace | with & in open_at"),
+            (unix, windows, owner, "322:11: replace == with != in absent::missing"),
+        ]
+        for admitted, refused, file, label in cases:
+            with self.subTest(label=label):
+                row = {"package": "arxd", "file": file, "name": f"{file}:{label}"}
+                self.assertEqual(collect_mutants.read_mutant_list(admitted, [row]), [row["name"]])
+                with self.assertRaisesRegex(ValueError, "outside scope"):
+                    collect_mutants.read_mutant_list(refused, [row])
+        for name, runner, target in [(windows, "windows-latest", PLATFORM),
+                                     (unix, "ubuntu-24.04", "x86_64-unknown-linux-gnu")]:
+            plan = matrix(name)
+            self.assertEqual({row["runner"] for row in plan["shards"]["include"]}, {runner})
+            self.assertEqual(plan["scopes"]["include"][0]["platform"], target)
+
+    def test_both_compose_custody_scopes_admit_the_driver_write_gates(self):
+        for scope in ("compose-backup-custody", "compose-backup-custody-unix"):
+            path = SCOPES[scope]["files"][0]
+            for label in ("1451:16: delete !", "1713:36: replace > with >=", "1742:44: delete !"):
+                with self.subTest(scope=scope, label=label):
+                    name = f"{path}:{label} in BackupHost::drive"
+                    record = {"package": "arxd", "file": path, "name": name}
+                    self.assertEqual(collect_mutants.read_mutant_list(scope, [record]), [name])
+            deadline = f"{path}:1459:43: replace + with - in BackupHost::drive"
+            with self.assertRaisesRegex(ValueError, "outside scope"):
+                collect_mutants.read_mutant_list(scope, [{"package": "arxd", "file": path, "name": deadline}])
+
+    def test_linux_cargo_quotes_the_libtest_filter_in_its_status_line(self):
+        scope = SCOPES["compose-backup-custody-unix"]
+        passed = "vm::compose_backup::tests::custody_fixture"
+        log = lib_log(passed, test_filter=scope["lib_tests"])
+        windows_status = b"`D:\\a\\target\\debug\\deps\\arxd-0123456789abcdef.exe vm::compose_backup::`"
+        linux_status = b"`/tmp/mutants/target/debug/deps/arxd-0123456789abcdef 'vm::compose_backup::'`"
+        self.assertEqual(baseline_tests(scope, log.replace(windows_status, linux_status)), [passed])
+        for bad in (linux_status.replace(b"::'`", b"::`"),
+                    linux_status.replace(b" 'vm", b" vm"),
+                    linux_status.replace(b"::'`", b"::' --ignored`")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "exactly one passing"):
+                baseline_tests(scope, log.replace(windows_status, bad))
+
+    def test_compose_custody_refuses_source_changes_under_either_platform_range(self):
+        windows = "compose-backup-custody"
+        unix = "compose-backup-custody-unix"
+        paths = SCOPES[windows]["files"]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for path in paths:
+                fixture = root / path
+                fixture.parent.mkdir(parents=True, exist_ok=True)
+                fixture.write_bytes((ROOT / path).read_bytes())
+            for path in paths:
+                fixture = root / path
+                original = fixture.read_bytes()
+                fixture.write_bytes(b"\n" + original)
+                for scope in (windows, unix):
+                    with self.subTest(path=path, scope=scope), self.assertRaisesRegex(ValueError, "re-review platform ranges"):
+                        matrix(scope, root=root)
+                fixture.write_bytes(original)
+
     def test_the_reviewed_source_keeps_every_exclusion_pinned(self):
         spec = SCOPES["public-egress"]
         (path,) = spec["files"]
@@ -1137,7 +1232,8 @@ class MutationTests(unittest.TestCase):
         self.assertEqual([row["scope"] for row in plan["scopes"]["include"]], sorted(SCOPES))
         self.assertEqual(len(plan["shards"]["include"]), sum(spec["shards"] for spec in SCOPES.values()))
         single = matrix("public-egress")
-        self.assertEqual(single["scopes"], {"include": [{"scope": "public-egress", "shards": 12}]})
+        self.assertEqual(single["scopes"], {"include": [{"scope": "public-egress", "shards": 12,
+                                                        "platform": PLATFORM}]})
         self.assertEqual([(row["shard"], row["shards"]) for row in single["shards"]["include"]],
                          [(index, 12) for index in range(12)])
         self.assertTrue(all(1 <= spec["shards"] <= 32 for spec in SCOPES.values()))
