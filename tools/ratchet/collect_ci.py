@@ -22,6 +22,9 @@ WINDOWS_SKIP_METRIC = "windows_ci_tests_skipped"
 WINDOWS_SKIP_SAMPLE_SIZE = 5
 WINDOWS_RUST_JOB = "rust (windows-latest)"
 WINDOWS_RUST_SHARDS = tuple(f"rust (windows-latest, shard {index}/2)" for index in (1, 2))
+WINDOWS_RUST_BUILD = "rust (windows-latest, build)"
+WINDOWS_RUST_CHECKS = "rust (windows-latest, checks)"
+WINDOWS_RUST_ARCHIVED = (WINDOWS_RUST_BUILD, *WINDOWS_RUST_SHARDS, WINDOWS_RUST_CHECKS)
 WINDOWS_RUST_SELECT = 'select(.name | startswith("rust (windows-latest"))'
 MAX_JOB_LOG_BYTES = 4 * 1024 * 1024
 JOB_LOG_READ_SIZE = 64 * 1024
@@ -388,6 +391,8 @@ def windows_job_names(jobs):
         return (WINDOWS_RUST_JOB,)
     if names == set(WINDOWS_RUST_SHARDS):
         return WINDOWS_RUST_SHARDS
+    if names == set(WINDOWS_RUST_ARCHIVED):
+        return WINDOWS_RUST_ARCHIVED
     raise ValueError("Incomplete or mixed Windows Rust job layout")
 
 
@@ -436,6 +441,8 @@ def windows_skip_observation(run_id, attempt):
     eligible = [job for job in jobs["windows"] if 0 < job["run_attempt"] <= attempt]
     reports = []
     for name in windows_job_names(eligible):
+        if name in (WINDOWS_RUST_BUILD, WINDOWS_RUST_CHECKS):
+            continue
         named = [job for job in eligible if job["name"] == name]
         latest = max(job["run_attempt"] for job in named)
         matches = [job for job in named if job["run_attempt"] == latest]
@@ -482,7 +489,7 @@ def collect_windows_skips(rows):
 
 
 def windows_rust_job_metrics(observations):
-    """Take the slowest shard per run, excluding incomplete pairs."""
+    """Measure one Windows critical path per run with a complete layout."""
     seconds = []
     cancellations = 0
     never_started = 0
@@ -494,7 +501,7 @@ def windows_rust_job_metrics(observations):
             missing.append({"run_id": run_id, "reason": row["missing"]})
             continue
         jobs = row["jobs"]
-        durations = []
+        spans = {}
         any_never_started = False
         for job in jobs:
             steps = job.get("steps") or []
@@ -512,11 +519,19 @@ def windows_rust_job_metrics(observations):
             if elapsed < 0:
                 missing.append({"run_id": run_id, "reason": "invalid job timestamps or duration"})
                 continue
-            durations.append(elapsed)
+            spans[job.get("name")] = (job_start, job_end)
         never_started += any_never_started
-        if len(durations) != len(jobs):
+        if len(spans) != len(jobs):
             continue
-        seconds.append(max(durations))
+        critical = max((end - start).total_seconds() for start, end in spans.values())
+        if WINDOWS_RUST_BUILD in spans:
+            build_start, build_end = spans[WINDOWS_RUST_BUILD]
+            shards = [spans[name] for name in WINDOWS_RUST_SHARDS]
+            if any(start < build_end for start, _ in shards):
+                missing.append({"run_id": run_id, "reason": "Windows shard started before the archive build completed"})
+                continue
+            critical = max(critical, *((end - build_start).total_seconds() for _, end in shards))
+        seconds.append(critical)
         run_ids.append(run_id)
         cancellations += sum(job["conclusion"] in {"cancelled", "timed_out"} for job in jobs)
     details = {

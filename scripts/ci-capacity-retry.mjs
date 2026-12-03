@@ -8,6 +8,7 @@ const shardedJobNames = new Set([
   ...[...jobNames].filter(name => name !== 'rust (windows-latest)'),
   'rust (windows-latest, shard 1/2)', 'rust (windows-latest, shard 2/2)',
 ]);
+const archivedJobNames = new Set([...shardedJobNames, 'rust (windows-latest, build)', 'rust (windows-latest, checks)']);
 const macWorkers = new Set(['rust (macos-latest)', 'ui (macos-latest)']);
 const acquisitionError = 'The job was not acquired by Runner of type hosted even after multiple attempts';
 const gateTitle = 'verify-needs';
@@ -55,8 +56,9 @@ function gateCandidate(job, sharded) {
 
 function classifyCapacityJobs(result) {
   const { jobs, total_count: total } = result;
-  const sharded = total === shardedJobNames.size;
-  const expected = sharded ? shardedJobNames : jobNames;
+  const archived = total === archivedJobNames.size;
+  const sharded = archived || total === shardedJobNames.size;
+  const expected = archived ? archivedJobNames : sharded ? shardedJobNames : jobNames;
   if (total !== expected.size || !Array.isArray(jobs) || jobs.length !== total) return;
 
   const seenNames = new Set();
@@ -81,8 +83,9 @@ function classifyCapacityJobs(result) {
   // its matrix as abandoned in needs.<job>.result (CI run 46854247845).
   const dependencyResults = worker => capacity.has(`${worker} (macos-latest)`)
     ? ['cancelled', 'abandoned'] : ['success'];
+  const windows = archived ? ' windows_build=success windows_test=success' : '';
   const gateMessages = dependencyResults('rust').flatMap(rust =>
-    dependencyResults('ui').map(ui => `dependency results: rust=${rust} ui=${ui}`));
+    dependencyResults('ui').map(ui => `dependency results: rust=${rust} ui=${ui}${windows}`));
   const ids = [...capacity.keys()].sort().map(name => capacity.get(name));
   return { ids, gates, gateMessages };
 }
