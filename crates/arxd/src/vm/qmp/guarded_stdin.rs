@@ -10,11 +10,12 @@
 //! In guarded mode, each queued complete frame carries its absolute
 //! `TrialCutoff` (both Tokio monotonic time and boot uptime where available),
 //! and the stdin worker checks boot uptime, caller liveness, poison,
-//! cancellation, and monotonic time (last among the clock checks), followed by
-//! any synchronous route verifier as the final check immediately before each
-//! OS write (including `Interrupted` retries) and again before acknowledging
-//! completion. Any short write immediately poisons the channel with no
-//! continuation write.
+//! cancellation, and monotonic time (last among the clock checks); when a
+//! synchronous route verifier is attached, it runs next and is followed
+//! immediately by a bounded in-process recheck of the same guard set (with
+//! monotonic time last) before each OS write (including `Interrupted` retries)
+//! and again before acknowledging completion. Any short write immediately
+//! poisons the channel with no continuation write.
 #![cfg_attr(
     not(test),
     allow(
@@ -227,30 +228,36 @@ pub(crate) fn write_guarded_pipe(
     )
 }
 
-/// Writes one complete, bounded frame directly to `pipe`, checking:
-/// 1. boot uptime (when carried),
-/// 2. caller liveness (`caller_closed`),
-/// 3. shared poison flag,
-/// 4. cancellation (`cancel.is_cancelled()`),
-/// 5. monotonic clock (`clocks.tokio_now()`, last among the clock checks),
-/// 6. optional synchronous route verifier (`verifier`, last immediately before
-///    `pipe.write(bytes)` with no other work between them).
+/// Writes one complete, bounded frame directly to `pipe`, enforcing this exact
+/// pre-write sequence before EACH OS write (including `Interrupted` retries):
+/// 1. Full guard set: boot uptime (when carried), caller liveness
+///    (`caller_closed`), shared poison flag, cancellation
+///    (`cancel.is_cancelled()`), and monotonic clock (`clocks.tokio_now()`,
+///    last among the clock checks).
+/// 2. Optional synchronous route verifier (`verifier`, e.g. non-blocking
+///    `GetBestRoute2` for fixture `cont`).
+/// 3. When `verifier` is present, a second non-blocking pass of the full guard
+///    set (uptime, liveness, poison, cancellation, and monotonic clock last),
+///    so any cutoff expiry, cancellation, caller drop, or poison that closes
+///    during the route lookup returns `Poisoned` with zero OS write attempts
+///    and zero bytes written.
+/// 4. `pipe.write(bytes)`.
 ///
-/// These checks run immediately before EACH OS write (including `Interrupted`
-/// retries) and again before acknowledging completion.
+/// The same full guard set and optional `verifier` are re-checked after the OS
+/// write before acknowledging completion. Any short write
+/// (`written != bytes.len()`) immediately poisons the channel with no
+/// continuation write.
 ///
-/// Any short write (`written != bytes.len()`) immediately poisons the channel
-/// with no continuation write.
-///
-/// Residual user-space deschedule window: no user-space code can make the
-/// final route/clock read and kernel `WriteFile` one atomic step, so an OS
-/// thread deschedule between them can submit at most this single
-/// already-validated frame after a clock expiry or route drift. That residual
-/// window is fail-safe on both sides:
-/// - Host side: the post-write recheck (including `verifier` and both clocks)
-///   returns `Poisoned`, refusing retries, `system_powerdown`, and any
-///   subsequent command and forcing checked Job termination (`DirtyRelease` /
-///   `TeardownUncertain` with charge retained).
+/// Residual window: between the route sample (`verifier`) and kernel
+/// `WriteFile`, only the bounded in-process guard recheck (clock reads, atomic
+/// loads, caller-closed check, and watch state read — no allocation or I/O)
+/// and any OS thread deschedule can intervene. An expiry or route drift inside
+/// that residual window can submit at most this single already-validated frame,
+/// and remains fail-safe on both sides:
+/// - Host side: the post-write recheck (both clocks, liveness, poison,
+///   cancellation, and `verifier`) returns `Poisoned`, refusing retries,
+///   `system_powerdown`, and any subsequent command and forcing checked Job
+///   termination (`DirtyRelease` / `TeardownUncertain` with charge retained).
 /// - Backend side (ADR 0087, #523): in `tools/qemu/arxcovo-public-egress-v2.patch`,
 ///   `arm_monitors` registers `NotifyRouteChange2`,
 ///   `NotifyUnicastIpAddressChange`, and `NotifyIpInterfaceChange`, whose
@@ -258,11 +265,14 @@ pub(crate) fn write_guarded_pipe(
 ///   unconditionally latch `policy->faulted = true`, causing `arx_poll` to
 ///   quiesce all guest flows and call `net_slirp_arx_fault` ->
 ///   `qemu_system_vmstop_request(RUN_STATE_PAUSED)`. In
-///   `tools/qemu/arxcovo-refusal-trace.patch`, shutdown-only resume runs only
-///   after `arx_fault_quiesced(slirp)` is already true; `policy->faulted` is
-///   never cleared across resume, so `arx_allows`, `arx_check_peer`, and
-///   `arx_bind` refuse every subsequent guest packet with zero host socket
-///   operations and the closed trace snapshot stays immutable. QEMU-side cutoff
+///   `tools/qemu/arxcovo-refusal-trace.patch` (around line 1430),
+///   shutdown-only resume runs only after `arx_fault_quiesced(slirp)` is
+///   already true and the host has already saved its closed evidence;
+///   `policy->faulted` stays latched across resume so `arx_allows`,
+///   `arx_check_peer`, and `arx_bind` refuse every subsequent guest packet
+///   with zero host socket operations. Later denials append refusal records to
+///   the backend trace while preserving the previously captured prefix
+///   unchanged, leaving the host's saved evidence unaffected. QEMU-side cutoff
 ///   enforcement is noted as possible future hardening.
 pub(crate) fn write_guarded_pipe_verified(
     pipe: &mut impl std::io::Write,
@@ -291,8 +301,7 @@ pub(crate) fn write_guarded_pipe_verified(
                 GuardedWriteOutcome::ExpiredBeforeWrite
             };
         }
-        // 2. Check caller liveness, poison, and cancellation (note:
-        //    the cancellation check reads a watch lock), then sample the
+        // 2. Check caller liveness, poison, and cancellation, then sample the
         //    monotonic cutoff LAST among the clock checks (and immediately
         //    before `pipe.write(bytes)` when no route verifier is attached).
         if caller_closed() {
@@ -320,10 +329,20 @@ pub(crate) fn write_guarded_pipe_verified(
             };
         }
         // 3. For a verified fixture resume (`cont`), sample the restored route
-        //    LAST immediately before `pipe.write(bytes)` (and before any
-        //    `Interrupted` retry), with zero allocation, locking, or other
-        //    work between this sample and the OS write.
-        if verifier.is_some_and(|verify| !verify()) {
+        //    and immediately re-verify the full non-blocking guard set (with
+        //    monotonic last among the clocks) before `pipe.write(bytes)` so
+        //    neither route drift during step 1-2 nor cutoff/cancel/poison
+        //    closing during the route lookup can submit a write.
+        if let Some(verify) = verifier
+            && (!verify()
+                || cutoff
+                    .uptime_ms()
+                    .is_some_and(|uptime_cutoff| clocks.uptime_ms() >= uptime_cutoff)
+                || caller_closed()
+                || poisoned.load(Ordering::Acquire)
+                || cancel.is_cancelled()
+                || clocks.tokio_now() >= cutoff.deadline())
+        {
             return GuardedWriteOutcome::Poisoned;
         }
         attempted_os_write = true;

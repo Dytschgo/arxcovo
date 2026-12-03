@@ -1025,3 +1025,81 @@ async fn route_drift_post_write_on_retry_and_in_worker_poisons_channel() {
     );
     worker.await.unwrap();
 }
+
+#[derive(Clone, Copy, Debug)]
+enum VerifierCloseAxis {
+    MonotonicDeadline,
+    BootUptime,
+    CallerClosed,
+    Cancellation,
+    Poison,
+}
+
+/// Regression probe for #532 + #525 combined boundary: if deadline, uptime,
+/// caller liveness, cancellation, or poison closes while a successful route
+/// verifier is running, the post-verifier guard recheck must refuse before
+/// `pipe.write` with zero OS write attempts, zero bytes written, and `Poisoned`.
+#[tokio::test(start_paused = true)]
+async fn guard_closing_during_route_verifier_writes_zero_bytes_and_poisons() {
+    use super::write_guarded_pipe_verified;
+
+    let frame = b"{\"execute\":\"cont\",\"id\":2}\r\n";
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(5);
+    let cutoff = TrialCutoff::capture(deadline, 5_000);
+
+    for axis in [
+        VerifierCloseAxis::MonotonicDeadline,
+        VerifierCloseAxis::BootUptime,
+        VerifierCloseAxis::CallerClosed,
+        VerifierCloseAxis::Cancellation,
+        VerifierCloseAxis::Poison,
+    ] {
+        let clocks = MockClocks::new(now, 1_000);
+        let cancel = Shutdown::default();
+        let poisoned = Arc::new(AtomicBool::new(false));
+        let caller_closed = Arc::new(AtomicBool::new(false));
+        let verifier_clocks = Arc::clone(&clocks);
+        let verifier_cancel = cancel.clone();
+        let verifier_poison = Arc::clone(&poisoned);
+        let verifier_closed = Arc::clone(&caller_closed);
+        let verifier = move || {
+            match axis {
+                VerifierCloseAxis::MonotonicDeadline => verifier_clocks.set_tokio(deadline),
+                VerifierCloseAxis::BootUptime => verifier_clocks.set_uptime(5_000),
+                VerifierCloseAxis::CallerClosed => verifier_closed.store(true, Ordering::Release),
+                VerifierCloseAxis::Cancellation => verifier_cancel.cancel(),
+                VerifierCloseAxis::Poison => verifier_poison.store(true, Ordering::Release),
+            }
+            true
+        };
+        let mut pipe = CountingPipe {
+            calls: AtomicUsize::new(0),
+            written: Vec::new(),
+        };
+        let outcome = write_guarded_pipe_verified(
+            &mut pipe,
+            (frame, Some(&verifier)),
+            cutoff,
+            &*clocks,
+            &poisoned,
+            &cancel,
+            || caller_closed.load(Ordering::Acquire),
+        );
+        assert_eq!(
+            outcome,
+            GuardedWriteOutcome::Poisoned,
+            "{axis:?} closing during verifier must poison"
+        );
+        assert_eq!(
+            pipe.calls.load(Ordering::Acquire),
+            0,
+            "{axis:?} closing during verifier must attempt zero OS writes"
+        );
+        assert!(
+            pipe.written.is_empty(),
+            "{axis:?} closing during verifier wrote {} bytes",
+            pipe.written.len()
+        );
+    }
+}

@@ -354,8 +354,10 @@ pub(in crate::vm::windows::qualification) fn best_route2_with_host_prefix(
     let mut route = MIB_IPFORWARD_ROW2::default();
     let mut best_source = SOCKADDR_INET::default();
     let mut luid = NET_LUID_LH::default();
-    // `destination`, `route`, `best_source`, and `luid` point to initialized
-    // stack storage; `source_ptr` is null or points to `source_addr`.
+    // SAFETY: `destination`, `route`, `best_source`, and `luid` point to
+    // initialized stack storage; `source_ptr` is null or points to live
+    // `source_addr`. Both IP Helper APIs write only into the provided out
+    // pointers before returning.
     if unsafe {
         GetBestRoute2(
             std::ptr::null(),
@@ -370,7 +372,11 @@ pub(in crate::vm::windows::qualification) fn best_route2_with_host_prefix(
     } {
         return Err(NETWORK);
     }
-    parse_best_route2(source, target, &route, best_source, unsafe { luid.Value })
+    // SAFETY: `NET_LUID_LH` is a `#[repr(C)]` union of `Value: u64` and
+    // bitfield `Info`, and `ConvertInterfaceIndexToLuid` succeeded above and
+    // initialized `luid`.
+    let converted_luid = unsafe { luid.Value };
+    parse_best_route2(source, target, &route, best_source, converted_luid)
 }
 
 fn parse_best_route2(
@@ -383,6 +389,8 @@ fn parse_best_route2(
     let selected_source = ipv4(best_source)?;
     let prefix = ipv4(route.DestinationPrefix.Prefix)?;
     let gateway = ipv4(route.NextHop)?;
+    // SAFETY: `NET_LUID_LH` is a `#[repr(C)]` union whose `Value: u64` view is
+    // valid for any initialized `MIB_IPFORWARD_ROW2` returned by `GetBestRoute2`.
     let interface_luid = unsafe { route.InterfaceLuid.Value };
     if route.InterfaceIndex == 0
         || interface_luid == 0
