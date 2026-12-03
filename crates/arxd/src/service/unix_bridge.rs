@@ -636,13 +636,13 @@ impl StartupDomain {
                     }
                     match setup(&location, &stop) {
                         exec::hierarchy::setup::SetupOutcome::Ready(_) if !stop.is_cancelled() => {
-                            state.set_ready();
+                            state.set_ready()
                         }
                         exec::hierarchy::setup::SetupOutcome::Ready(_) => {
-                            state.fail(Cause::Stopped);
+                            state.fail(Cause::Stopped)
                         }
                         exec::hierarchy::setup::SetupOutcome::Unavailable(f) => {
-                            state.fail(f.into());
+                            state.fail(f.into())
                         }
                     }
                     state.check().is_ok()

@@ -139,7 +139,7 @@ fn domain(
     + 'static,
 ) -> AdmissionDomain {
     let mut v = fixture();
-    v["limits"]["memory_bytes"] = json!(16_777_216);
+    v["limits"]["memory_bytes"] = json!(16777216);
     v["limits"]["max_concurrent_runs"] = json!(limit);
     let c = parse(v, &FakeResolver::default()).unwrap();
     AdmissionDomain::new(

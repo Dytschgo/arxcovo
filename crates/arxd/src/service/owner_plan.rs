@@ -424,7 +424,7 @@ pub fn owner_plan(l: &Layout, c: &OwnerContext<'_>, action: Action) -> Result<Pl
         transaction_only: l.platform() == Platform::Windows && action == Action::Uninstall,
     })
 }
-/// Windows requires `Some(observe_batch`(...)) from the locked private session;
+/// Windows requires `Some(observe_batch(...))` from the locked private session;
 /// Unix requires None and has no LSA/provenance dependency. The config mirror
 /// never authorizes ownership. Changing the build pin requires uninstall.
 pub fn configure_plan(
