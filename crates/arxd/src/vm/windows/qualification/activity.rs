@@ -77,7 +77,7 @@ impl LocalSample {
 pub(super) fn local_sample(owner_session: u32) -> Option<LocalSample> {
     let before = boot::uptime();
     let mut session = 0;
-    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } == 0
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &raw mut session) } == 0
         || session != owner_session
         || unsafe { WTSGetActiveConsoleSessionId() } != session
     {
@@ -91,8 +91,8 @@ pub(super) fn local_sample(owner_session: u32) -> Option<LocalSample> {
             null_mut(),
             WTS_CURRENT_SESSION,
             WTSClientProtocolType,
-            &mut protocol.0,
-            &mut size,
+            &raw mut protocol.0,
+            &raw mut size,
         )
     } == 0
         || protocol.0.is_null()
@@ -107,7 +107,7 @@ pub(super) fn local_sample(owner_session: u32) -> Option<LocalSample> {
     };
     let sampled = {
         let _host_station = super::super::desktop::host_station().ok()?;
-        unsafe { GetLastInputInfo(&mut input) }
+        unsafe { GetLastInputInfo(&raw mut input) }
     };
     if sampled == 0 || unsafe { WTSGetActiveConsoleSessionId() } != session {
         return None;

@@ -29,7 +29,7 @@ pub fn validate_identity(value: &str) -> Result<()> {
     unsafe {
         let mut sid = ptr::null_mut();
         let wide: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
-        if ConvertStringSidToSidW(wide.as_ptr(), &mut sid) == 0 {
+        if ConvertStringSidToSidW(wide.as_ptr(), &raw mut sid) == 0 {
             bail!("invalid SID");
         }
         LocalFree(sid);
@@ -51,7 +51,7 @@ pub fn validate_address(value: &str) -> Result<()> {
 pub(crate) unsafe fn sid_text(sid: *mut c_void) -> Result<String> {
     unsafe {
         let mut text = ptr::null_mut();
-        if ConvertSidToStringSidW(sid, &mut text) == 0 {
+        if ConvertSidToStringSidW(sid, &raw mut text) == 0 {
             bail!("identity unavailable");
         }
         let mut len = 0;
@@ -66,13 +66,19 @@ pub(crate) unsafe fn sid_text(sid: *mut c_void) -> Result<String> {
 pub fn current_identity() -> Result<String> {
     unsafe {
         let mut token = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 {
             bail!("identity unavailable");
         }
         let mut size = 0;
-        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut size);
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut size);
         let mut data = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-        let ok = GetTokenInformation(token, TokenUser, data.as_mut_ptr().cast(), size, &mut size);
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            data.as_mut_ptr().cast(),
+            size,
+            &raw mut size,
+        );
         CloseHandle(token);
         if ok == 0 {
             bail!("identity unavailable");
@@ -89,11 +95,11 @@ pub fn owned(path: &Path) -> Result<()> {
             wide.as_ptr(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION,
-            &mut owner,
+            &raw mut owner,
             ptr::null_mut(),
             ptr::null_mut(),
             ptr::null_mut(),
-            &mut sd,
+            &raw mut sd,
         ) != 0
         {
             bail!("owner unavailable");
@@ -216,11 +222,11 @@ pub async fn connect(config: &ClientConfig) -> Result<NamedPipeClient> {
             stream.as_raw_handle(),
             SE_KERNEL_OBJECT,
             OWNER_SECURITY_INFORMATION,
-            &mut owner,
+            &raw mut owner,
             ptr::null_mut(),
             ptr::null_mut(),
             ptr::null_mut(),
-            &mut sd,
+            &raw mut sd,
         );
         if status != 0 {
             bail!("endpoint identity unavailable");
@@ -276,7 +282,7 @@ pub async fn bind_foreground_bridge(
 pub(crate) fn kernel_server_pid(pipe: &NamedPipeClient) -> Option<u32> {
     let mut pid = 0;
     // The client owns this live pipe handle and the output is one writable DWORD.
-    (unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } != 0).then_some(pid)
+    (unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &raw mut pid) } != 0).then_some(pid)
 }
 
 async fn bind_foreground_pipe(

@@ -943,7 +943,7 @@ mod tests {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     text.as_ptr(),
                     1,
-                    &mut sd,
+                    &raw mut sd,
                     ptr::null_mut()
                 ),
                 0
@@ -951,7 +951,7 @@ mod tests {
             let (mut present, mut defaulted) = (0, 0);
             let mut acl = ptr::null_mut();
             assert_ne!(
-                GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted),
+                GetSecurityDescriptorDacl(sd, &raw mut present, &raw mut acl, &raw mut defaulted),
                 0
             );
             let path: Vec<u16> = dir

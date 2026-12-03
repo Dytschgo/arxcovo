@@ -69,7 +69,7 @@ pub(crate) fn token_data(
 ) -> io::Result<Vec<usize>> {
     let mut size = 0;
     // The first query supplies the needed allocation size.
-    unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &mut size) };
+    unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &raw mut size) };
     if size == 0 || size > 65_536 {
         return Err(io::Error::other("unavailable token information"));
     }
@@ -81,7 +81,7 @@ pub(crate) fn token_data(
             class,
             result.as_mut_ptr().cast(),
             size,
-            &mut size,
+            &raw mut size,
         )
     })?;
     Ok(result)
@@ -90,7 +90,7 @@ pub(crate) fn token_data(
 pub(crate) fn process_token(process: HANDLE, access: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
     let mut token = null_mut();
     // Request only the access needed at the current trust boundary.
-    succeeded(unsafe { OpenProcessToken(process, access, &mut token) })?;
+    succeeded(unsafe { OpenProcessToken(process, access, &raw mut token) })?;
     // OpenProcessToken transferred a new handle.
     unsafe { owned(token) }
 }
@@ -251,14 +251,14 @@ impl Attributes {
     pub(crate) fn new(count: u32) -> io::Result<Self> {
         let mut bytes = 0;
         // The first call obtains the required size.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes) };
+        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &raw mut bytes) };
         if bytes == 0 || bytes > 65_536 {
             return Err(io::Error::other("invalid attribute list size"));
         }
         let mut storage = vec![0; bytes.div_ceil(size_of::<usize>())];
         // The heap allocation is aligned and lives until DeleteProcThreadAttributeList.
         succeeded(unsafe {
-            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut bytes)
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &raw mut bytes)
         })?;
         Ok(Self {
             storage,

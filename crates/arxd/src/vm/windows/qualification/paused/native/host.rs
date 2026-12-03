@@ -32,7 +32,13 @@ impl JobWatch {
         use windows_sys::Win32::System::IO::GetQueuedCompletionStatus;
         let (mut message, mut key, mut pid) = (0, 0, null_mut());
         let ok = unsafe {
-            GetQueuedCompletionStatus(self.0.as_raw_handle(), &mut message, &mut key, &mut pid, 0)
+            GetQueuedCompletionStatus(
+                self.0.as_raw_handle(),
+                &raw mut message,
+                &raw mut key,
+                &raw mut pid,
+                0,
+            )
         };
         if ok == 0 {
             let error = io::Error::last_os_error();
@@ -680,7 +686,7 @@ impl<'a> Host for Windows<'a> {
         let child = state.child.as_ref().ok_or(reason)?;
         let pid = child.verify_live().map_err(|_| reason)?;
         let mut flags = 0;
-        if unsafe { GetHandleInformation(child.job.0.as_raw_handle(), &mut flags) } == 0
+        if unsafe { GetHandleInformation(child.job.0.as_raw_handle(), &raw mut flags) } == 0
             || flags & HANDLE_FLAG_INHERIT != 0
             || !matches!(child.job.active(), Ok(1))
         {
@@ -735,8 +741,9 @@ impl<'a> Host for Windows<'a> {
                 Ok(false) => PausedChildState::Live,
                 Ok(true) => {
                     let mut status = 0;
-                    let observed =
-                        unsafe { GetExitCodeProcess(child.process.as_raw_handle(), &mut status) };
+                    let observed = unsafe {
+                        GetExitCodeProcess(child.process.as_raw_handle(), &raw mut status)
+                    };
                     PausedChildState::Exited {
                         status: (observed != 0).then_some(status),
                     }

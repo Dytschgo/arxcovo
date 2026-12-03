@@ -587,7 +587,7 @@ fn unsafe_directory(path: &Path, text: &str) {
         lpSecurityDescriptor: sd.as_ptr(),
         bInheritHandle: 0,
     };
-    assert_ne!(unsafe { CreateDirectoryW(name.as_ptr(), &sa) }, 0);
+    assert_ne!(unsafe { CreateDirectoryW(name.as_ptr(), &raw const sa) }, 0);
 }
 #[test]
 fn i5_acl_and_directory_types_refuse() {

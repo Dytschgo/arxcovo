@@ -56,7 +56,7 @@ fn current_user_sid() -> (Vec<usize>, String) {
     let data = token_data(&token, TokenUser).unwrap();
     let sid = unsafe { (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     let mut text = null_mut();
-    assert_ne!(unsafe { ConvertSidToStringSidW(sid, &mut text) }, 0);
+    assert_ne!(unsafe { ConvertSidToStringSidW(sid, &raw mut text) }, 0);
     let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
     let string = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) }).unwrap();
     unsafe { LocalFree(text.cast()) };
@@ -76,7 +76,7 @@ pub(super) fn create_dir_sddl(parent: &Path, name: &str, sddl: &str) -> LocalPat
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 wide_sddl.as_ptr(),
                 1,
-                &mut descriptor,
+                &raw mut descriptor,
                 null_mut(),
             )
         },
@@ -87,7 +87,7 @@ pub(super) fn create_dir_sddl(parent: &Path, name: &str, sddl: &str) -> LocalPat
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let ok = unsafe { CreateDirectoryW(wide(&path).as_ptr(), &attributes) };
+    let ok = unsafe { CreateDirectoryW(wide(&path).as_ptr(), &raw const attributes) };
     unsafe { LocalFree(descriptor) };
     assert_ne!(ok, 0, "{}", io::Error::last_os_error());
     LocalPath::parse(path.to_str().unwrap()).unwrap()
@@ -102,7 +102,7 @@ fn create_file_sddl(parent: &LocalPath, name: &str, sddl: &str) -> LocalPath {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 wide_sddl.as_ptr(),
                 1,
-                &mut descriptor,
+                &raw mut descriptor,
                 null_mut(),
             )
         },
@@ -118,7 +118,7 @@ fn create_file_sddl(parent: &LocalPath, name: &str, sddl: &str) -> LocalPath {
             wide(path.as_str()).as_ptr(),
             FILE_GENERIC_WRITE,
             FILE_SHARE_READ,
-            &attributes,
+            &raw const attributes,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
             null_mut(),
