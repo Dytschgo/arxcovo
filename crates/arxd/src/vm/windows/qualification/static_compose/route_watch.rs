@@ -63,7 +63,7 @@ impl Notification {
         register: impl FnOnce(*const c_void, *mut HANDLE) -> u32,
     ) -> Result<Self, NativeRefusal> {
         let mut handle = null_mut();
-        if register(Arc::as_ptr(context).cast(), &mut handle) != 0 || handle.is_null() {
+        if register(Arc::as_ptr(context).cast(), &raw mut handle) != 0 || handle.is_null() {
             return Err(NETWORK);
         }
         Ok(Self {
@@ -262,7 +262,7 @@ struct Table<T>(NonNull<T>);
 impl<T> Table<T> {
     fn read(load: impl FnOnce(*mut *mut T) -> u32) -> Result<Self, NativeRefusal> {
         let mut table = null_mut();
-        if load(&mut table) != 0 {
+        if load(&raw mut table) != 0 {
             return Err(NETWORK);
         }
         NonNull::new(table).map(Self).ok_or(NETWORK)
@@ -314,9 +314,9 @@ pub(in crate::vm::windows::qualification) fn best_route_with_host_prefix(
         GetBestRoute(
             u32::from_ne_bytes(target.octets()),
             u32::from_ne_bytes(source.octets()),
-            &mut route,
+            &raw mut route,
         ) != 0
-            || ConvertInterfaceIndexToLuid(route.dwForwardIfIndex, &mut luid) != 0
+            || ConvertInterfaceIndexToLuid(route.dwForwardIfIndex, &raw mut luid) != 0
     } {
         return Err(NETWORK);
     }
@@ -983,20 +983,20 @@ mod tests {
             ..Default::default()
         };
         unsafe {
-            route_changed(pointer, &route, 0);
-            interface_changed(pointer, &interface, 0);
+            route_changed(pointer, &raw const route, 0);
+            interface_changed(pointer, &raw const interface, 0);
         }
         assert!(!context.changed.load(Ordering::Acquire));
 
         for (destination, prefix) in [([0; 4], 0), ([192, 168, 2, 0], 24), ([11, 0, 0, 0], 24)] {
             route.DestinationPrefix.Prefix = sockaddr(destination);
             route.DestinationPrefix.PrefixLength = prefix;
-            unsafe { route_changed(pointer, &route, 0) };
+            unsafe { route_changed(pointer, &raw const route, 0) };
             assert!(context.changed.swap(false, Ordering::AcqRel));
         }
         route.DestinationPrefix.Prefix = sockaddr([192, 168, 50, 0]);
         route.InterfaceIndex = 7;
-        unsafe { route_changed(pointer, &route, 0) };
+        unsafe { route_changed(pointer, &raw const route, 0) };
         assert!(context.changed.load(Ordering::Acquire));
     }
 

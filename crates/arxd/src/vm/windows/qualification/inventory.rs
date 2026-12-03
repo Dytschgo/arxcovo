@@ -169,7 +169,7 @@ pub(in crate::vm::windows) fn safe_dll_search() -> bool {
             RRF_RT_REG_DWORD,
             null_mut(),
             ptr_of(&mut value),
-            &mut size,
+            &raw mut size,
         )
     };
     // Safe DLL search is on by default. An explicit value must enable it.
@@ -256,11 +256,11 @@ fn protected_object(dir: &File, owner: Option<PSID>) -> bool {
             dir.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut actual_owner,
+            &raw mut actual_owner,
             null_mut(),
-            &mut dacl,
+            &raw mut dacl,
             null_mut(),
-            &mut descriptor,
+            &raw mut descriptor,
         )
     };
     if status != ERROR_SUCCESS {
@@ -290,7 +290,7 @@ unsafe fn protected_descriptor(actual_owner: PSID, dacl: *const ACL, owner: Opti
             && (*dacl).AceCount <= 64
             && (0..u32::from((*dacl).AceCount)).all(|index| {
                 let mut ace = null_mut();
-                if GetAce(dacl, index, &mut ace) == 0 {
+                if GetAce(dacl, index, &raw mut ace) == 0 {
                     return false;
                 }
                 let header = &*ace.cast::<ACE_HEADER>();
@@ -729,7 +729,7 @@ pub(super) mod tests {
                     ConvertStringSecurityDescriptorToSecurityDescriptorW(
                         wide(sddl).as_ptr(),
                         1,
-                        &mut descriptor,
+                        &raw mut descriptor,
                         null_mut(),
                     )
                 })
@@ -741,7 +741,12 @@ pub(super) mod tests {
                 let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut());
                 // SAFETY: self owns the converted descriptor and all outputs are writable.
                 succeeded(unsafe {
-                    GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted)
+                    GetSecurityDescriptorDacl(
+                        self.0,
+                        &raw mut present,
+                        &raw mut dacl,
+                        &raw mut defaulted,
+                    )
                 })
                 .unwrap();
                 dacl
@@ -865,7 +870,7 @@ pub(super) mod tests {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     wide(policy).as_ptr(),
                     1,
-                    &mut descriptor,
+                    &raw mut descriptor,
                     null_mut(),
                 )
             })
@@ -876,7 +881,7 @@ pub(super) mod tests {
                 bInheritHandle: 0,
             };
             let path = root.path().join(name);
-            let created = unsafe { CreateDirectoryW(wide(&path).as_ptr(), &attributes) };
+            let created = unsafe { CreateDirectoryW(wide(&path).as_ptr(), &raw const attributes) };
             unsafe { LocalFree(descriptor) };
             succeeded(created).unwrap();
             let held = open_directory(path.to_str().unwrap()).unwrap();

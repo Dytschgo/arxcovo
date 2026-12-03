@@ -825,7 +825,7 @@ fn held_file_is_noninheritable_and_existing_private_parent_unchanged() {
                     unsafe {
                         windows_sys::Win32::Foundation::GetHandleInformation(
                             f.as_raw_handle(),
-                            &mut flags,
+                            &raw mut flags,
                         )
                     } != 0,
                     "handle flags acquired"

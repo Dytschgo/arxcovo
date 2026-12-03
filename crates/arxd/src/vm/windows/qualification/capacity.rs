@@ -98,7 +98,7 @@ pub(super) fn held_free(dir: &File) -> Result<Free, NativeRefusal> {
     let result = unsafe {
         NtQueryVolumeInformationFile(
             dir.as_raw_handle(),
-            &mut status,
+            &raw mut status,
             ptr_of(&mut info),
             size_of_val(&info) as u32,
             FileFsFullSizeInformation,
@@ -369,12 +369,12 @@ pub(super) fn fixed_vhd(
     // Information access only, no parents, against the held object's name.
     let status = unsafe {
         OpenVirtualDisk(
-            &storage_type,
+            &raw const storage_type,
             wide(&path).as_ptr(),
             VIRTUAL_DISK_ACCESS_GET_INFO,
             OPEN_VIRTUAL_DISK_FLAG_NO_PARENTS,
-            &parameters,
-            &mut handle,
+            &raw const parameters,
+            &raw mut handle,
         )
     };
     if status != ERROR_SUCCESS {
@@ -391,7 +391,7 @@ pub(super) fn fixed_vhd(
     let status = unsafe {
         GetVirtualDiskPhysicalPath(
             handle.as_raw_handle(),
-            &mut physical_bytes,
+            &raw mut physical_bytes,
             physical.as_mut_ptr(),
         )
     };
@@ -423,7 +423,12 @@ fn vhd_info(
     };
     let mut bytes = size_of_val(&value) as u32;
     let status = unsafe {
-        GetVirtualDiskInformation(handle.as_raw_handle(), &mut bytes, &mut value, null_mut())
+        GetVirtualDiskInformation(
+            handle.as_raw_handle(),
+            &raw mut bytes,
+            &raw mut value,
+            null_mut(),
+        )
     };
     (status == ERROR_SUCCESS && value.Version == version).then_some(value)
 }
@@ -517,7 +522,7 @@ pub(super) fn volume_extent(
             0,
             ptr_of(&mut extents),
             size_of_val(&extents) as u32,
-            &mut written,
+            &raw mut written,
             null_mut(),
         )
     };

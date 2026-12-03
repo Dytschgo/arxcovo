@@ -193,7 +193,7 @@ pub(in crate::vm::windows::qualification) fn default_owner_sid() -> (Vec<usize>,
     let data = token_data(&token, TokenOwner).unwrap();
     let sid = unsafe { (*data.as_ptr().cast::<TOKEN_OWNER>()).Owner };
     let mut text = std::ptr::null_mut();
-    assert_ne!(unsafe { ConvertSidToStringSidW(sid, &mut text) }, 0);
+    assert_ne!(unsafe { ConvertSidToStringSidW(sid, &raw mut text) }, 0);
     let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
     let string = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) }).unwrap();
     unsafe { LocalFree(text.cast()) };

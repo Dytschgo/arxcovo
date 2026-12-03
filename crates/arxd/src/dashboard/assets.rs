@@ -244,7 +244,7 @@ fn check(file: &File, directory: bool) -> Result<(u64, u64)> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: file keeps the borrowed handle open; info is writable storage.
         ensure!(
-            unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0,
+            unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } != 0,
             "invalid dashboard asset handle"
         );
         ensure!(

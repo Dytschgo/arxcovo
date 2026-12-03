@@ -42,7 +42,7 @@ fn sid_string(p: PSID) -> Result<String, Error> {
             return Err(Error::Identity);
         }
         let mut out = null_mut();
-        if ConvertSidToStringSidW(p, &mut out) == 0 {
+        if ConvertSidToStringSidW(p, &raw mut out) == 0 {
             return Err(Error::Identity);
         }
         let _guard = Local(out.cast());
@@ -86,10 +86,10 @@ fn lookup(name: &str) -> Result<(Vec<u32>, SID_NAME_USE), Error> {
             null(),
             name.as_ptr(),
             sid.as_mut_ptr().cast(),
-            &mut bytes,
+            &raw mut bytes,
             domain.as_mut_ptr(),
-            &mut chars,
-            &mut kind,
+            &raw mut chars,
+            &raw mut kind,
         )
     } == 0
     {
@@ -102,7 +102,7 @@ pub fn account(value: &str) -> Result<Account, Error> {
     // exact same SID. Domain and service accounts cannot pass that comparison.
     let (sid, kind) = if value.starts_with("S-") {
         let mut p = null_mut();
-        if unsafe { ConvertStringSidToSidW(wide(value).as_ptr(), &mut p) } == 0 {
+        if unsafe { ConvertStringSidToSidW(wide(value).as_ptr(), &raw mut p) } == 0 {
             return Err(Error::Identity);
         }
         let _guard = Local(p);
@@ -116,10 +116,10 @@ pub fn account(value: &str) -> Result<Account, Error> {
                 null(),
                 p,
                 name.as_mut_ptr(),
-                &mut n,
+                &raw mut n,
                 domain.as_mut_ptr(),
-                &mut d,
-                &mut kind,
+                &raw mut d,
+                &raw mut kind,
             )
         } == 0
         {
@@ -151,7 +151,7 @@ pub fn account(value: &str) -> Result<Account, Error> {
     }
     let user = wide(&name);
     let mut p = null_mut();
-    let status = unsafe { NetUserGetInfo(null(), user.as_ptr(), 23, &mut p) };
+    let status = unsafe { NetUserGetInfo(null(), user.as_ptr(), 23, &raw mut p) };
     let _guard = Net(p);
     if status != 0 || p.is_null() {
         return Err(Error::Identity);
@@ -169,10 +169,10 @@ pub fn account(value: &str) -> Result<Account, Error> {
             user.as_ptr(),
             0,
             LG_INCLUDE_INDIRECT,
-            &mut p,
+            &raw mut p,
             65536,
-            &mut read,
-            &mut total,
+            &raw mut read,
+            &raw mut total,
         )
     };
     let _groups = Net(p);
@@ -206,11 +206,11 @@ pub fn protection(file: &File) -> Result<Protection, Error> {
             file.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
+            &raw mut owner,
             null_mut(),
-            &mut acl,
+            &raw mut acl,
             null_mut(),
-            &mut sd,
+            &raw mut sd,
         ) != 0
         {
             return Err(Error::Permissions);
@@ -226,15 +226,16 @@ pub(crate) fn descriptor_protection(sd: PSECURITY_DESCRIPTOR) -> Result<Protecti
         let mut defaulted = 0;
         let mut present = 0;
         if IsValidSecurityDescriptor(sd) == 0
-            || GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) == 0
-            || GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted) == 0
+            || GetSecurityDescriptorOwner(sd, &raw mut owner, &raw mut defaulted) == 0
+            || GetSecurityDescriptorDacl(sd, &raw mut present, &raw mut acl, &raw mut defaulted)
+                == 0
         {
             return Err(Error::Permissions);
         }
         let owner = sid_string(owner).map_err(|_| Error::Permissions)?;
         let mut control = 0;
         let mut rev = 0;
-        if GetSecurityDescriptorControl(sd, &mut control, &mut rev) == 0 {
+        if GetSecurityDescriptorControl(sd, &raw mut control, &raw mut rev) == 0 {
             return Err(Error::Permissions);
         }
         let mut aces = Vec::new();
@@ -243,7 +244,7 @@ pub(crate) fn descriptor_protection(sd: PSECURITY_DESCRIPTOR) -> Result<Protecti
             if IsValidAcl(acl) == 0
                 || GetAclInformation(
                     acl,
-                    (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                    (&raw mut info).cast(),
                     std::mem::size_of_val(&info) as u32,
                     AclSizeInformation,
                 ) == 0
@@ -254,7 +255,7 @@ pub(crate) fn descriptor_protection(sd: PSECURITY_DESCRIPTOR) -> Result<Protecti
             }
             for i in 0..info.AceCount {
                 let mut p = null_mut();
-                if GetAce(acl, i, &mut p) == 0 {
+                if GetAce(acl, i, &raw mut p) == 0 {
                     return Err(Error::Permissions);
                 }
                 let h = &*p.cast::<ACE_HEADER>();
@@ -264,7 +265,7 @@ pub(crate) fn descriptor_protection(sd: PSECURITY_DESCRIPTOR) -> Result<Protecti
                             return Err(Error::Permissions);
                         }
                         let a = &*p.cast::<ACCESS_ALLOWED_ACE>();
-                        let sid = (&a.SidStart as *const u32) as PSID;
+                        let sid = (&raw const a.SidStart) as PSID;
                         if IsValidSid(sid) == 0 || 8 + GetLengthSid(sid) > u32::from(h.AceSize) {
                             return Err(Error::Permissions);
                         }
@@ -353,7 +354,7 @@ fn open_impl(
         }
         let file = unsafe { File::from_raw_handle(h) };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        if unsafe { GetFileInformationByHandle(h, &mut info) } == 0
+        if unsafe { GetFileInformationByHandle(h, &raw mut info) } == 0
             || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
             || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != (!leaf || directory)
             || (leaf && !directory && info.nNumberOfLinks != 1)
@@ -431,12 +432,12 @@ mod tests {
                 OpenProcessToken(
                     GetCurrentProcess(),
                     TOKEN_QUERY | TOKEN_DUPLICATE,
-                    &mut primary
+                    &raw mut primary
                 ),
                 0
             );
             let mut token = null_mut();
-            let duplicated = DuplicateToken(primary, SecurityImpersonation, &mut token);
+            let duplicated = DuplicateToken(primary, SecurityImpersonation, &raw mut token);
             CloseHandle(primary);
             assert_ne!(duplicated, 0);
             // Entirely in-memory descriptors: no ACL or owner changes on disk.
@@ -453,7 +454,7 @@ mod tests {
                     ConvertStringSecurityDescriptorToSecurityDescriptorW(
                         wide(&format!("O:SYG:SYD:{ace}")).as_ptr(),
                         SDDL_REVISION_1,
-                        &mut sd,
+                        &raw mut sd,
                         null_mut()
                     ),
                     0
@@ -487,11 +488,11 @@ mod tests {
                             sd,
                             token,
                             desired,
-                            &mapping,
-                            &mut privileges,
-                            &mut size,
-                            &mut granted,
-                            &mut status
+                            &raw const mapping,
+                            &raw mut privileges,
+                            &raw mut size,
+                            &raw mut granted,
+                            &raw mut status
                         ),
                         0
                     );
@@ -510,13 +511,18 @@ mod tests {
         unsafe {
             let mut token = null_mut();
             assert_ne!(
-                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token),
                 0
             );
             let mut buf = vec![0u64; 1024];
             let mut needed = 0;
-            let ok =
-                GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), 8192, &mut needed);
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                8192,
+                &raw mut needed,
+            );
             CloseHandle(token);
             assert_ne!(ok, 0);
             let user = &*buf.as_ptr().cast::<TOKEN_USER>();
@@ -531,15 +537,15 @@ mod tests {
                     null(),
                     user.User.Sid,
                     name.as_mut_ptr(),
-                    &mut n,
+                    &raw mut n,
                     domain.as_mut_ptr(),
-                    &mut d,
-                    &mut kind
+                    &raw mut d,
+                    &raw mut kind
                 ),
                 0
             );
             let mut local = null_mut();
-            let status = NetUserGetInfo(null(), name.as_ptr(), 23, &mut local);
+            let status = NetUserGetInfo(null(), name.as_ptr(), 23, &raw mut local);
             let _guard = Net(local);
             if status == 0 && !local.is_null() {
                 let info = &*local.cast::<USER_INFO_23>();

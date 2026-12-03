@@ -130,7 +130,7 @@ fn open_object(path: &Path, directory: bool) -> io::Result<File> {
     }
     if !directory {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        ok(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) })?;
+        ok(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) })?;
         if info.nNumberOfLinks != 1 {
             return Err(refuse());
         }
@@ -151,7 +151,7 @@ pub(in crate::vm) fn create_private(path: &Path) -> io::Result<File> {
     // The SID lives in `user`, which outlives every use below.
     let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     let mut text = null_mut();
-    ok(unsafe { ConvertSidToStringSidW(sid, &mut text) })?;
+    ok(unsafe { ConvertSidToStringSidW(sid, &raw mut text) })?;
     // SDDL SID strings are short and NUL-terminated.
     let length = (0..256).find(|&index| unsafe { *text.add(index) } == 0);
     let sid_text = length.map(|length| {
@@ -165,7 +165,7 @@ pub(in crate::vm) fn create_private(path: &Path) -> io::Result<File> {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
             SDDL_REVISION_1,
-            &mut descriptor,
+            &raw mut descriptor,
             null_mut(),
         )
     })?;
@@ -179,7 +179,7 @@ pub(in crate::vm) fn create_private(path: &Path) -> io::Result<File> {
             wide(path.as_os_str()).as_ptr(),
             FILE_GENERIC_WRITE | DELETE,
             0,
-            &attributes,
+            &raw const attributes,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             null_mut(),
@@ -218,7 +218,7 @@ pub(in crate::vm) fn delete_on_close(file: &File) -> io::Result<()> {
             SetFileInformationByHandle(
                 file.as_raw_handle(),
                 FileDispositionInfoEx,
-                (&extended as *const FILE_DISPOSITION_INFO_EX).cast(),
+                (&raw const extended).cast(),
                 size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
             )
         })
@@ -230,7 +230,7 @@ pub(in crate::vm) fn delete_on_close(file: &File) -> io::Result<()> {
                 SetFileInformationByHandle(
                     file.as_raw_handle(),
                     FileDispositionInfo,
-                    (&classic as *const FILE_DISPOSITION_INFO).cast(),
+                    (&raw const classic).cast(),
                     size_of::<FILE_DISPOSITION_INFO>() as u32,
                 )
             })
@@ -254,11 +254,11 @@ fn require_owner(file: &File) -> io::Result<()> {
             file.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION,
-            &mut owner,
+            &raw mut owner,
             null_mut(),
             null_mut(),
             null_mut(),
-            &mut descriptor,
+            &raw mut descriptor,
         )
     };
     if status != 0 {
@@ -298,7 +298,7 @@ impl Process {
                 windows_sys::w!("NUL"),
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
-                &security,
+                &raw const security,
                 OPEN_EXISTING,
                 0,
                 null_mut(),
@@ -344,8 +344,8 @@ impl Process {
                 flags,
                 env.as_ptr().cast(),
                 cwd.as_ptr(),
-                &startup.StartupInfo,
-                &mut info,
+                &raw const startup.StartupInfo,
+                &raw mut info,
             )
         };
         ok(status)?;
@@ -372,7 +372,7 @@ impl Process {
             QueryInformationJobObject(
                 self.job.as_raw_handle(),
                 JobObjectBasicAccountingInformation,
-                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                (&raw mut info).cast(),
                 size_of_val(&info) as u32,
                 null_mut(),
             )
@@ -396,13 +396,13 @@ impl Process {
     pub(super) fn owns_peer(&self, server: u16, client: u16) -> bool {
         // TCP_TABLE_OWNER_PID_ALL includes both the loopback listener and accepted connections.
         let mut size = 0;
-        unsafe { GetExtendedTcpTable(null_mut(), &mut size, 0, 2, 5, 0) };
+        unsafe { GetExtendedTcpTable(null_mut(), &raw mut size, 0, 2, 5, 0) };
         if !(4..=1024 * 1024).contains(&size) {
             return false;
         }
         let mut data = vec![0u32; (size as usize).div_ceil(4)];
         let status =
-            unsafe { GetExtendedTcpTable(data.as_mut_ptr().cast(), &mut size, 0, 2, 5, 0) };
+            unsafe { GetExtendedTcpTable(data.as_mut_ptr().cast(), &raw mut size, 0, 2, 5, 0) };
         let Some(rows) = data[1..].get(..(data[0] as usize).saturating_mul(6)) else {
             return false;
         };
