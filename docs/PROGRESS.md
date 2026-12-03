@@ -1,5 +1,44 @@
 # Arxcovo progress
 
+## Ratchet batch 12 (2026-12-03)
+
+*The last merged PR at this checkpoint was [#575](https://github.com/Dytschgo/arxcovo/pull/575) at `9ac57d3b` (04:10Z). The first main CI run was in progress at verification. [Main CI 47033299162](https://github.com/Dytschgo/arxcovo/actions/runs/47033299162)*
+
+### Merges
+
+Batch 11 [#564](https://github.com/Dytschgo/arxcovo/pull/564) merged at 00:32Z as `f45d7cd0`. The eleven merges below follow it in main order. Builder and review are Sol 6.2 high unless stated. Review verdicts carried to the merge heads.
+
+| PR and main SHA | Purpose and outcome | Builder | Review |
+| --- | --- | --- | --- |
+| [#523](https://github.com/Dytschgo/arxcovo/pull/523) `4093fcb3` | Added open-minimal backend observation and the drift checkpoint. QEMU egress-4 was re-pinned after two reproducible bundle builds with all 136 payload files identical (139 files including the manifest and both receipts) and a receipt. | Gemini 4 Neon fixes, then Sol 6.2 high receipt builder | Sol 6.2 high PASS, then delta PASS after a docs pointer fix |
+| [#566](https://github.com/Dytschgo/arxcovo/pull/566) `376c73b4` | Split the Linux guest platform: 3,542 lines to a maximum of 1,175; workspace files over 2,000 lines fell from 12 to 11. Review failed only on the PR-body test count (24, not 23); coordinator Claude Opus 5.5 high corrected the body. | Sol 6.2 high | Sol 6.2 high; PR-body count corrected |
+| [#567](https://github.com/Dytschgo/arxcovo/pull/567) `9fbc0d48` | Reduced pedantic warnings in the `arxd` cluster from 3,850 to 3,686. | Sol 6.2 high | Sol 6.2 high PASS |
+| [#568](https://github.com/Dytschgo/arxcovo/pull/568) `e509d71b` | Split Windows development test support; the largest file fell from 3,438 to 1,594 lines. | Sol 6.2 high | Sol 6.2 high PASS |
+| [#569](https://github.com/Dytschgo/arxcovo/pull/569) `2c536945` | Scoped the foreground MCP VM delete-fence mutation and extracted a pure classifier. The first review caught that the table test missed an added refused name and did not assert that handlers were skipped. | Sol 6.2 high | Sol 6.2 high delta PASS |
+| [#570](https://github.com/Dytschgo/arxcovo/pull/570) `27a8c93c` | Split VM runtime publication: 3,612 lines to a maximum of 1,911, with the same 408 tests and the over-2,000 count falling to 9. | Sol 6.2 high | Sol 6.2 high PASS |
+| [#571](https://github.com/Dytschgo/arxcovo/pull/571) `64b39ab6` | Split bound-store fixtures and Unix owner tests. `bound_open` fell from 2,049 to 1,976 lines, `owner_unix` from 2,048 to 1,795; the over-2,000 count fell from 9 to 7, with the same 38 tests. | Sol 6.2 high | Sol 6.2 high PASS |
+| [#574](https://github.com/Dytschgo/arxcovo/pull/574) `7b6cc8da` | Extracted the Compose backup custody tests: 2,216 lines to 1,989 and the over-2,000 count from 7 to 6. Review failed only on the stale-base ratchet; after the main merge the hosted ratchet showed 7 to 6 and review carried. | Sol 6.2 high | Sol 6.2 high, stale-base-only finding carried after merge |
+| [#572](https://github.com/Dytschgo/arxcovo/pull/572) `a44bc330` | Split peer transport exchange and issuer channel: 3,178 lines to 1,854, 915 and 448; the over-2,000 count fell from 6 to 5. | Sol 6.2 high | Sol 6.2 high PASS, stale-base-only finding |
+| [#573](https://github.com/Dytschgo/arxcovo/pull/573) `3ab3bba1` | Split foreground MCP VM modules: `mcp/vm.rs` went from 20,238 to 1,241 lines and 25 new files were added, the largest 1,661 lines; the over-2,000 count fell from 5 to 4. First review found the B2 snapshot coverage guard needed the external test module. Delta review found that a local macro could shadow a literal `include!`; the fix uses `::std::include!`. | Sol 6.2 high | Sol 6.2 high delta PASS |
+| [#575](https://github.com/Dytschgo/arxcovo/pull/575) `9ac57d3b` | Fixed the A10 CI harness race: the probe could read the executor socket after bind but before group and mode publication (root:root `0700` to daemon group `0660`). It now waits up to 8 s and requires exact final metadata; each broker start receives a journal identifier. This explains the A10 endpoint failures on #563 and #570 and on main at `a44bc330` (run 47027235810, attempt 1; green on rerun). | Sol 6.2 high | Sol 6.2 high PASS |
+
+### Lane C experiments
+
+- #565's macOS build-once experiment closed with `kept=false`. The macOS Rust samples were 433, 478 and 305 s, median 433 s against a ≤360 s keep rule; the baseline median was 402 s. Variance dominated. [PR #565](https://github.com/Dytschgo/arxcovo/pull/565) · [Hosted samples 47004789483](https://github.com/Dytschgo/arxcovo/actions/runs/47004789483)
+
+### Metrics on main `9ac57d3b`
+
+- Rust files over 2,000 lines: 4 — `crates/arxd/src/vm/windows.rs`, `crates/arxd/src/vm/windows/qualification/paused/native.rs`, `crates/arxd/src/vm/windows/qualification/launch.rs` and `crates/arxd/src/vm/windows/qualification.rs`.
+- Pedantic warnings: 3,686. Unsafe blocks: 1,536.
+
+### Open work and acceptance gates
+
+- **#525 (G3 fixture serial channel, draft).** Rebuilt on #523. The Sol rebuild builder exhausted its three attempts on route-check ordering and a blocking lookup. A new Gemini 4 Neon builder took over under the owner fallback rule (“use neon if all fails or astra”), replaced the lookup with non-blocking `GetBestRoute2` and fixed the pre-write guard order. Its third and last attempt is in progress on the post-write recheck. The coordinator ruled that a bounded Tokio watch read lock in the cancel check is acceptable under the #532 standard, provided the monotonic deadline check follows it. [Backend #523](https://github.com/Dytschgo/arxcovo/pull/523) · [Fixture #525](https://github.com/Dytschgo/arxcovo/pull/525) · [Standard #532](https://github.com/Dytschgo/arxcovo/pull/532)
+- **#576 (Compose backup custody mutation scope).** The first review found the scope too narrow, including that it left out `remove_verified` and `absent`. The scope is being widened. [Mutation scope #576](https://github.com/Dytschgo/arxcovo/pull/576)
+- **Round 9 Lane D.** Splits of `paused/native.rs`, `launch.rs` and `qualification.rs` are in progress. `vm/windows.rs` waits for #525.
+- **Owner input.** The L2 sudo step is staged and remains on hold pending the owner's go-ahead. L1 waits for an observer key holder decision (the previously planned Mac or the PC fallback) and the owner's “SSH yes/no” decision. The sshd S1 draft is parked. ADR 0090 in #555 and the owner-present G2 service smoke session also wait on the owner. [Proposal #555](https://github.com/Dytschgo/arxcovo/pull/555) · [G2 prep #520](https://github.com/Dytschgo/arxcovo/pull/520) · [G2 evidence #524](https://github.com/Dytschgo/arxcovo/pull/524)
+- The live G2 and G3 paths, live M4 Steps 3–5, live M5, static VM operation, Cloudflare Tunnel publishing and live homelab observer deployment remain **unverified on real hardware**.
+
 ## Ratchet batch 11 (2026-12-03)
 
 *The last merged PR at this checkpoint was [#557](https://github.com/Dytschgo/arxcovo/pull/557) at `185df05f` (00:12Z). Its final PR CI passed on `79e2a013`. The first main run on `185df05f` was in progress at verification. [Final PR CI 46998960801](https://github.com/Dytschgo/arxcovo/actions/runs/46998960801) · [Main CI 47001358799](https://github.com/Dytschgo/arxcovo/actions/runs/47001358799)*
