@@ -159,7 +159,7 @@ impl Host {
                 app.start_discovery();
                 result = tokio::select! {
                     biased;
-                    _ = request.cancelled() => Ok(()),
+                    () = request.cancelled() => Ok(()),
                     returned = app.serve() => match returned {
                         Ok(()) if !request.is_cancelled() => Err(ExitCode::Endpoint),
                         returned => returned,
@@ -227,7 +227,7 @@ async fn pending<F: Future<Output = Result<(), ExitCode>>, R: Reporter>(
     loop {
         tokio::select! {
             biased;
-            _ = request.cancelled() => return reporting,
+            () = request.cancelled() => return reporting,
             result = &mut future => { retain(&mut reporting, result); return reporting; },
             // A reporting error must not discard drain/audit futures. Finish
             // cleanup within its deadline, then return the reporting failure.

@@ -31,7 +31,7 @@ BEGIN
 END;
 ";
 
-/// Store v14 migration: protected Compose SQLite backups (ADR 0070, leg E4).
+/// Store v14 migration: protected Compose `SQLite` backups (ADR 0070, leg E4).
 pub(super) const MIGRATE_V14: &str = "
 CREATE TABLE activity_v14 (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -901,7 +901,7 @@ pub(super) fn uses_key(db: &Connection, principal: &str, key: Id) -> Result<bool
     )? != 0)
 }
 
-/// Owner-only enrollment of a project's fixed SQLite backup target (volume slot,
+/// Owner-only enrollment of a project's fixed `SQLite` backup target (volume slot,
 /// database basename, and per-backup size cap). Never exposed to agents.
 pub(crate) fn enroll_backup_target(
     db: &Connection,
@@ -1455,7 +1455,7 @@ pub(crate) fn terminal_backup_on_boot(
 /// Releases the charge of a `partial_uncertain` backup ONLY when presented with
 /// a `PartialCleanupProof` constructed by attributed custody after confirming
 /// removal of the staging leaf and any never-settled leaf. Settled backups are
-/// unaffected and guarded by SQLite immutability triggers.
+/// unaffected and guarded by `SQLite` immutability triggers.
 pub(crate) fn reconcile_partial_backup(
     db: &Connection,
     proof: compose_backup::PartialCleanupProof,

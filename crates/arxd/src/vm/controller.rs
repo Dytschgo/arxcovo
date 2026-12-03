@@ -260,6 +260,11 @@ impl<C: Clock> VmController<C> {
         }
     }
 
+    /// Open the VM controller state store under `vm_state_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store cannot be opened or the clock reading is invalid.
     pub fn open(vm_state_root: &Path, policy: VmPolicy, clock: C) -> Result<Self> {
         let store = VmStore::open(vm_state_root, utc(clock.now())?)?;
         Ok(Self {
@@ -273,6 +278,11 @@ impl<C: Clock> VmController<C> {
         })
     }
 
+    /// Admit or refuse a VM lifecycle request against host policy and store state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the admission gate lock is poisoned or the store transaction fails.
     pub fn admit(
         &self,
         request: Request<'_>,
@@ -408,6 +418,11 @@ impl<C: Clock> VmController<C> {
         }))
     }
 
+    /// Settle a pending operation without an explicit failure cause.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the worker handle is invalid or the store transaction fails.
     pub fn finish(&self, operation: &PendingOperation, completion: Completion) -> Result<Status> {
         self.finish_with_cause(operation, completion, None)
     }
@@ -1131,6 +1146,10 @@ impl<C: Clock> VmController<C> {
     }
 
     /// Record an already sealed template and its retained bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the admission gate lock is poisoned or the store transaction fails.
     pub fn seal_template(
         &self,
         template: SealedTemplate,
@@ -1194,6 +1213,10 @@ impl<C: Clock> VmController<C> {
     /// Extend relative to the current UTC time. A due or claimed instance
     /// cannot be revived through extension. An admitted retry returns the
     /// expiry recorded by the original request, even when its TTL changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the admission gate lock is poisoned or the store transaction fails.
     pub fn extend_lease(
         &self,
         principal: &str,
@@ -1275,6 +1298,10 @@ impl<C: Clock> VmController<C> {
     }
 
     /// Seal fresh admission while letting workers settle and callers replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the admission gate lock is poisoned.
     pub fn close_admission(&self) -> Result<()> {
         let mut gate = self
             .gate
@@ -1286,6 +1313,10 @@ impl<C: Clock> VmController<C> {
 
     /// Called after the supervisor has joined the runner and drained workers.
     /// Mark residual metadata interrupted without invalidating a live worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if admission has not been closed, locks are poisoned, or recovery fails.
     pub fn recover_after_drain(&self) -> Result<()> {
         let _sweep = self
             .sweeps

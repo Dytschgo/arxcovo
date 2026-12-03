@@ -103,9 +103,9 @@ pub(crate) fn classify_entry(name: &[u8], d_type: u8, mode: Option<Result<u32, (
     }
     let kind = match d_type {
         0 => match mode {
-            Some(Ok(m)) => match m & 0o170000 {
-                0o040000 => 4,
-                0o100000 => 8,
+            Some(Ok(m)) => match m & 0o170_000 {
+                0o040_000 => 4,
+                0o100_000 => 8,
                 _ => 255,
             },
             _ => 255,
@@ -591,22 +591,22 @@ mod tests {
         );
         for dt in [10, 2, 6, 1, 12, 255] {
             for name in [b"arx-1-2".as_slice(), b"cgroup.events"] {
-                assert_eq!(classify_entry(name, dt, Some(Ok(0o040700))), Refused);
+                assert_eq!(classify_entry(name, dt, Some(Ok(0o040_700))), Refused);
             }
         }
-        assert_eq!(classify_entry(b"arx-1-2", 0, Some(Ok(0o040700))), Child);
+        assert_eq!(classify_entry(b"arx-1-2", 0, Some(Ok(0o040_700))), Child);
         assert_eq!(
-            classify_entry(b"cgroup.events", 0, Some(Ok(0o100600))),
+            classify_entry(b"cgroup.events", 0, Some(Ok(0o100_600))),
             Control
         );
         for mode in [
             None,
             Some(Err(())),
-            Some(Ok(0o120777)),
-            Some(Ok(0o020600)),
-            Some(Ok(0o140600)),
-            Some(Ok(0o060600)),
-            Some(Ok(0o010600)),
+            Some(Ok(0o120_777)),
+            Some(Ok(0o020_600)),
+            Some(Ok(0o140_600)),
+            Some(Ok(0o060_600)),
+            Some(Ok(0o010_600)),
             Some(Ok(0)),
         ] {
             assert_eq!(classify_entry(b"cgroup.events", 0, mode), Refused);

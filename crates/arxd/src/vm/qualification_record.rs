@@ -50,10 +50,12 @@ pub const RAM_RESERVE: u64 = 16 * GIB;
 pub const JOB_MEMORY_BYTES: u64 = 2 * GIB;
 pub const JOB_CPU_RATE: u32 = 2500;
 
+#[must_use]
 pub fn digest(bytes: &[u8]) -> Hash {
     Sha256::digest(bytes).into()
 }
 
+#[must_use]
 pub fn stock_manifest() -> Hash {
     let mut bytes = [0; 32];
     hex::decode_to_slice(STOCK_MANIFEST_SHA256, &mut bytes).expect("fixed manifest pin");
@@ -187,6 +189,7 @@ const DOCKER: [Stage; 19] = [
 ];
 
 /// The one closed order for each network class.
+#[must_use]
 pub fn stages(class: Class) -> &'static [Stage] {
     match class {
         Class::Test => &TEST,
@@ -195,11 +198,13 @@ pub fn stages(class: Class) -> &'static [Stage] {
     }
 }
 
+#[must_use]
 pub fn position(class: Class, stage: Stage) -> Option<usize> {
     stages(class).iter().position(|s| *s == stage)
 }
 
 impl Stage {
+    #[must_use]
     pub fn kind(self) -> StageKind {
         match self {
             Self::Inputs
@@ -215,6 +220,7 @@ impl Stage {
     }
 
     /// Explicit confinement bounds for host and network effect stages.
+    #[must_use]
     pub fn confinement(self) -> Option<EffectPlan> {
         match self {
             Self::SuspendedChild
@@ -241,6 +247,7 @@ impl Stage {
         }
     }
 
+    #[must_use]
     pub fn file(self) -> FileKind {
         match self {
             Self::Inputs => FileKind::Inputs,
@@ -289,6 +296,7 @@ impl EffectPlan {
         network: false,
     };
 
+    #[must_use]
     pub fn within(self, limit: Self) -> bool {
         (self.paused || !limit.paused)
             && self.disks <= limit.disks
@@ -348,11 +356,13 @@ impl FileKind {
         Self::Cleanup,
     ];
 
+    #[must_use]
     pub fn required(self, class: Class) -> bool {
         stages(class).iter().any(|stage| stage.file() == self)
     }
 
     /// The serialized name is the file name.
+    #[must_use]
     pub fn name(self) -> String {
         serde_json::to_value(self)
             .ok()
@@ -648,6 +658,7 @@ pub struct TestRecipes {
 }
 
 impl TestRecipes {
+    #[must_use]
     pub fn key(self) -> Hash {
         digest(&serde_json::to_vec(&("arx-vm-test-recipes-v1", self)).expect("fixed recipe pair"))
     }
@@ -869,6 +880,7 @@ impl Stage {
 }
 
 impl Observation {
+    #[must_use]
     pub fn validates(&self, stage: Stage, origin: Origin) -> bool {
         use Observation as O;
         match (stage, self) {
@@ -1066,9 +1078,6 @@ impl Observation {
                     && *quit_clean_eof
                     && *clean_release
             }
-            // Older diagnostics can be decoded, but their socket-error counts
-            // carry no evidence that the restricted backend denied a packet.
-            (Stage::RestrictedTestNetwork, O::RestrictedNetworkLive { .. }) => false,
             (
                 Stage::RestrictedTestNetwork,
                 O::RestrictedNetworkWitness {
@@ -1251,6 +1260,7 @@ impl Observation {
                     && *witnessed == stage
                     && matches!(stage.kind(), StageKind::Store | StageKind::Effect)
             }
+            // Older RestrictedNetworkLive diagnostics and unmatched pairs fail closed.
             _ => false,
         }
     }
@@ -1312,6 +1322,7 @@ pub enum StageResult {
 }
 
 impl StageResult {
+    #[must_use]
     pub fn passes(&self, stage: Stage, origin: Origin) -> bool {
         matches!(self, Self::Passed(observation) if observation.validates(stage, origin))
     }
@@ -1338,6 +1349,7 @@ pub struct Binding {
 }
 
 impl Binding {
+    #[must_use]
     pub fn issued_on_boot(self, marker: Hash) -> Option<Instant2> {
         if marker == [0; 32] || self.boot.marker != marker || self.issued_mono_ms > MAX_TRIAL_MS {
             return None;
@@ -1348,6 +1360,7 @@ impl Binding {
         })
     }
 
+    #[must_use]
     pub fn live_at(self, now_utc: u64, dependencies: Hash) -> bool {
         self.scope != [0; 32]
             && self.release == release_for(self.aggregate_backing_cap_bytes)
@@ -1369,6 +1382,7 @@ pub struct BootAnchor {
 }
 
 impl BootAnchor {
+    #[must_use]
     pub fn on_boot(self, instant: Instant2) -> Option<Instant2> {
         Some(Instant2 {
             utc: instant.utc,
@@ -1382,6 +1396,7 @@ impl BootAnchor {
 /// builds sharing those values share a release, so the exact reviewed
 /// artifact is a separate `artifact` dependency, which stays unmeasured
 /// until 7c binds the owner-selected reviewed digest.
+#[must_use]
 pub fn release() -> Hash {
     release_for(AggregateBackingCap::M4)
 }
@@ -1395,6 +1410,7 @@ pub struct Instant2 {
 
 /// Elapsed UTC must track elapsed monotonic time, so a rollback or jump
 /// inside an otherwise valid interval closes the run.
+#[must_use]
 pub fn clocks_agree(start: Instant2, now: Instant2) -> bool {
     let (Some(utc), Some(mono)) = (
         now.utc
@@ -1504,11 +1520,13 @@ pub struct Dependencies {
 }
 
 impl Dependencies {
+    #[must_use]
     pub fn key(&self, scope: Hash) -> Hash {
         digest(&serde_json::to_vec(&(scope, self)).expect("plain data serializes"))
     }
 
     /// Names of the dependencies that no reviewed collector measures.
+    #[must_use]
     pub fn unmeasured(&self) -> Vec<&'static str> {
         [
             ("artifact", self.artifact.is_measured()),
@@ -1527,6 +1545,7 @@ impl Dependencies {
         .collect()
     }
 
+    #[must_use]
     pub fn complete(&self) -> bool {
         self.release == release_for(self.aggregate_backing_cap_bytes)
             && self.policy == PolicyDependency::CURRENT
@@ -1654,7 +1673,7 @@ pub fn read_bounded(mut file: impl Read, declared: u64) -> Result<Vec<u8>, RunEr
     if declared == 0 || declared > RECORD_LIMIT as u64 {
         return Err(RunError::Encoding);
     }
-    let mut bytes = Vec::with_capacity(declared as usize);
+    let mut bytes = Vec::with_capacity(usize::try_from(declared).map_err(|_| RunError::Encoding)?);
     (&mut file)
         .take(declared + 1)
         .read_to_end(&mut bytes)

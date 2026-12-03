@@ -57,6 +57,11 @@ pub struct UbuntuComposeRecipe<'a> {
 }
 
 impl<'a> UbuntuComposeRecipe<'a> {
+    /// Qualify an Ubuntu Compose recipe against its expected closure pin and offline verifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecipeError::Unqualified`] if the closure receipt mismatches or offline verification fails.
     pub fn qualify(
         web: &'a UbuntuWebRecipe<'a>,
         closure: &'a Closure<'a>,
@@ -74,12 +79,17 @@ impl<'a> UbuntuComposeRecipe<'a> {
         })
     }
 
+    #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }
 
     /// Produce the seven-file seed for inspection. A future activation
     /// adapter must also verify custody of the ISO, seed and dependency medium.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RecipeError`] if the base seed is invalid or writing the extended ISO fails.
     pub fn render_seed(&self, build: Id, guest: &[u8]) -> Result<Vec<u8>, RecipeError> {
         let base = self.web.render_seed(build, guest)?;
         let mut files = cidata_files(&base).ok_or(RecipeError::Unqualified)?;
@@ -102,6 +112,7 @@ impl<'a> UbuntuComposeRecipe<'a> {
         Ok(seed)
     }
 
+    #[must_use]
     pub fn detached_health(&self) -> String {
         let mut script = self.web.detached_health();
         script.push_str(DETACHED_COMPOSE);
@@ -112,6 +123,10 @@ impl<'a> UbuntuComposeRecipe<'a> {
     /// Verify the bounded read-only medium supplied by the custodied reader
     /// before it is attached for install. Detached verification requires its
     /// removal and disk-only boot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecipeError::Unqualified`] if reading fails or the size/SHA-256 does not match the pinned medium.
     pub fn verify_medium(&self, medium: impl Read) -> Result<(), RecipeError> {
         let pin = self.closure.medium;
         let mut limited = medium.take(pin.size + 1);
@@ -125,6 +140,11 @@ impl<'a> UbuntuComposeRecipe<'a> {
 }
 
 impl Closure<'_> {
+    /// Compute the canonical closure receipt pin bound to `web_digest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecipeError::Unqualified`] if package bounds, fingerprints, or artifact pins are invalid.
     pub fn receipt(&self, web_digest: [u8; 32]) -> Result<ArtifactPin, RecipeError> {
         use std::fmt::Write as _;
         if !(4..=32).contains(&self.packages.len()) || self.docker_fingerprint == [0; 20] {

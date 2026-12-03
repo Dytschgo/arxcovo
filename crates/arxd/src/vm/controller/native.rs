@@ -148,7 +148,7 @@ impl<C: Clock> VmController<C> {
                     .ok_or_else(|| anyhow::anyhow!("invalid TEST start"))?
                     .operation;
                 store::native::recovery::admit_epoch(db, scope, epoch)?;
-                worker.deadline = clock.monotonic + Duration::from_secs(360);
+                worker.deadline = clock.monotonic + Duration::from_mins(6);
                 return Ok((decision, active));
             }
             Ok((decision, None))
@@ -327,7 +327,7 @@ impl<C: Clock> VmController<C> {
                    WHERE w.generation=g.id AND w.epoch=r.epoch AND w.boot IS NOT NULL))
                AND NOT EXISTS(SELECT 1 FROM vm_operations s WHERE s.vm=v.id AND s.action=4 AND s.status=0)",
             params![target.vm, target.generation, target.epoch, principal, now,
-                if running { 2 } else { 1 }, if running { 1 } else { 0 }],
+                if running { 2 } else { 1 }, i32::from(running)],
         )? == 1)
     }
 
@@ -472,7 +472,7 @@ impl<C: Clock> VmController<C> {
                 db,
                 target.vm,
                 operation.receipt.activity_id,
-                clock.monotonic + Duration::from_secs(120),
+                clock.monotonic + Duration::from_mins(2),
             )?;
             store::require_headroom(db)?;
             Ok(Ok((operation.id, OwnedStop::Pending(stamp))))

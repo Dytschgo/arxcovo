@@ -241,7 +241,7 @@ async fn late_successful_drain_leaves_a_separate_stop_audit_budget() {
 #[tokio::test(start_paused = true)]
 async fn stop_audit_timeout_is_bounded_and_never_reports_clean() {
     let mut app = FakeApp {
-        audit_duration: Some(Duration::from_secs(60)),
+        audit_duration: Some(Duration::from_mins(1)),
         ..Default::default()
     };
     let before = tokio::time::Instant::now();

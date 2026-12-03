@@ -105,7 +105,7 @@ fn app(
     let count = allocations.clone();
     let setup_seam = seam.clone();
     let mut value = fixture();
-    value["limits"]["memory_bytes"] = json!(16777216);
+    value["limits"]["memory_bytes"] = json!(16_777_216);
     value["limits"]["max_concurrent_runs"] = json!(2);
     let config = parse(value, &FakeResolver::default()).unwrap();
     let location = wiring_location(Ok(exec::hierarchy::setup::ProcFile {
@@ -398,7 +398,7 @@ async fn w5_overlapping_discoveries_keep_later_start() {
         Ok(r)
     });
     let mut v = fixture();
-    v["limits"]["memory_bytes"] = json!(16777216);
+    v["limits"]["memory_bytes"] = json!(16_777_216);
     v["limits"]["max_concurrent_runs"] = json!(2);
     let c = parse(v, &FakeResolver::default()).unwrap();
     let e = Execution::unix_bridge_for_test(Arc::new(b), &c);
@@ -563,7 +563,7 @@ fn w8_production_and_domain_source_pins() {
 async fn w2_nonstandard_and_hardening_fail_before_ready() {
     let mut v = fixture();
     v["rights"] = json!("admin");
-    v["limits"]["memory_bytes"] = json!(16777216);
+    v["limits"]["memory_bytes"] = json!(16_777_216);
     let c = parse(
         v,
         &FakeResolver {

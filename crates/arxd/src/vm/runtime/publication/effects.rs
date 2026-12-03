@@ -51,9 +51,9 @@ impl Linked {
         let retired = retired.clone();
         let task = tokio::spawn(async move {
             tokio::select! {
-                _ = first.cancelled() => {}
-                _ = second.cancelled() => {}
-                _ = retired.cancelled() => {}
+                () = first.cancelled() => {}
+                () = second.cancelled() => {}
+                () = retired.cancelled() => {}
             }
             linked.cancel();
         });
@@ -234,9 +234,9 @@ impl Publication {
         for (_, route) in &routes {
             tokio::select! {
                 biased;
-                _ = revoked.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
-                _ = origin.retired.cancelled() => return Err((Failure::OriginUnavailable, Evidence::Unknown)),
-                _ = shutdown.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
+                () = revoked.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
+                () = origin.retired.cancelled() => return Err((Failure::OriginUnavailable, Evidence::Unknown)),
+                () = shutdown.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
                 result = prepared.dns.preflight(route) => result.map_err(map)?,
             }
         }
@@ -257,8 +257,8 @@ impl Publication {
                 );
                 tokio::select! {
                     biased;
-                    _ = origin.retired.cancelled() => return Err((Failure::OriginUnavailable, Evidence::Unknown)),
-                    _ = stop.0.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
+                    () = origin.retired.cancelled() => return Err((Failure::OriginUnavailable, Evidence::Unknown)),
+                    () = stop.0.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
                     result = install => result.map_err(|_| (Failure::OriginUnavailable,Evidence::Unknown))?,
                 }
             }
@@ -344,15 +344,15 @@ impl Publication {
                 generation,
                 origin,
                 shutdown,
-                possibly: Default::default(),
+                possibly: std::sync::atomic::AtomicBool::default(),
             };
             let submission = Submission::with(&permit);
             let id = tokio::select! {
                 biased;
-                _ = origin.retired.cancelled() => Err(None),
-                _ = shutdown.cancelled() => Err(None),
+                () = origin.retired.cancelled() => Err(None),
+                () = shutdown.cancelled() => Err(None),
                 // Owner revocation abandons the POST only while it is unsent.
-                _ = async {
+                () = async {
                     revoked.cancelled().await;
                     if submission.sent() == Sent::Possibly {
                         std::future::pending::<()>().await;
@@ -411,8 +411,8 @@ impl Publication {
             }
             tokio::select! {
                 biased;
-                _ = origin.retired.cancelled() => return Err((Failure::OriginUnavailable, Evidence::Unknown)),
-                _ = shutdown.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
+                () = origin.retired.cancelled() => return Err((Failure::OriginUnavailable, Evidence::Unknown)),
+                () = shutdown.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
                 result = prepared.dns.verify(route, &id) => result.map_err(map)?,
             }
             controller
