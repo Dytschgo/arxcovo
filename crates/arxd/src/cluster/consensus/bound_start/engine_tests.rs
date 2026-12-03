@@ -254,7 +254,7 @@ async fn bound_start_real_engine_start_close() {
             if job.changed.receiver_count() != 0 {
                 return Err("observer remained attached at the Engine boundary");
             }
-            release_startup.send(()).map_err(|_| "startup release")?;
+            release_startup.send(()).map_err(|()| "startup release")?;
             // The job signals completion after publishing its state and joining the worker.
             job.startup_finished.notified().await;
             let node = {

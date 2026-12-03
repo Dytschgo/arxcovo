@@ -296,7 +296,7 @@ impl AdmissionScript {
                             .expect("one scripted observation"),
                     ))
                 },
-                |_, lag| async move {
+                |(), lag| async move {
                     assert!(
                         node.try_lock().is_ok(),
                         "release retained node before waiting"
@@ -884,7 +884,7 @@ async fn admission_paths_refuse_already_expired_deadline_without_locking_node() 
             &node,
             &gate,
             expired,
-            |_, _| registered = true,
+            |(), _| registered = true,
             || reg_busy = true,
         ));
         assert_eq!(

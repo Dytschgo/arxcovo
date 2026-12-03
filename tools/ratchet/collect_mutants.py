@@ -41,7 +41,7 @@ SCOPES = {
         # through its closing brace, and `file_sha256` pins the whole file.
         # `check_inactive` refuses a sweep when a pinned item or any other
         # byte of the file moves (README: re-pinning exclusions).
-        "file_sha256": "87138f446d98524be8463511f3fb281b1a2b8ef6ba18916001baaee14b2cb46d",
+        "file_sha256": "155a7005f86bd5d9de8f129d36cd68dc402bf640e409bd3a675575390b346348",
         "inactive_items": [
             {"lines": [1401, 1405], "excludes": [1404],
              "sha256": "45733e58c6d2a957131548dd47c3e3c6c6575450ed6bd1cc0305ac09bd2a45a0"},

@@ -626,7 +626,7 @@ impl PreproofClient {
         self.phase = Phase::Queried;
         Ok(())
     }
-    /// Read into caller storage; plaintext is untrusted until accept_anchor.
+    /// Read into caller storage; plaintext is untrusted until `accept_anchor`.
     pub(in crate::cluster) fn read_anchor(&mut self, buffer: &mut [u8]) -> Result<usize, Refused> {
         if self.phase != Phase::Queried || buffer.len() > 641 {
             return self.fail();
