@@ -121,6 +121,15 @@ SCOPES = {
                   "static VM and backup delete refusal, and dispatch reply framing",
         "shards": 2,
     },
+    "foreground-mcp-delete-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/mcp/vm/delete_fence.rs"],
+        "tests": [],
+        "lib_tests": "mcp::vm::tests::",
+        "covers": "Foreground MCP dispatch classification of owner-only static VM "
+                  "and backup tool names and their typed refusals",
+        "shards": 1,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {

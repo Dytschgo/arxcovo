@@ -1,4 +1,5 @@
 //! Foreground-only VM tools. This module is selected after local authentication.
+mod delete_fence;
 mod forwarded;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native_run;
@@ -1702,28 +1703,8 @@ impl VmInventory {
         if matches!(name, "run_command" | "discover_tools") {
             return self.refuse(HOST_REFUSAL_ACTION, None, HOST_EXECUTION_DISABLED);
         }
-        if matches!(
-            name,
-            "static_vm_delete" | "vm_delete" | "backup_delete" | "vm_backup_delete"
-        ) {
-            return self.refuse(
-                HOST_REFUSAL_ACTION,
-                None,
-                Refusal::StaticDeleteForbidden.into(),
-            );
-        }
-        if matches!(
-            name,
-            "compose_backup_delete"
-                | "compose_volume_delete"
-                | "compose_project_delete"
-                | "compose_backup_restore"
-        ) {
-            return self.refuse(
-                HOST_REFUSAL_ACTION,
-                None,
-                Refusal::StaticBackupDeleteForbidden.into(),
-            );
+        if let Some(reason) = delete_fence::refusal(name) {
+            return self.refuse(HOST_REFUSAL_ACTION, None, reason.into());
         }
         let Some(tool) = ToolName::ALL.into_iter().find(|tool| tool.name() == name) else {
             // One uncorrelated refusal under the fixed non-VM action. The
@@ -6403,6 +6384,96 @@ pub(crate) mod tests {
                 .expect("reaper turn did not complete")
                 .expect("reaper exited before completing the turn");
         }
+    }
+
+    const PROTECTED_DELETE_NAMES: [([&str; 4], &str, Refusal); 2] = [
+        (
+            [
+                "static_vm_delete",
+                "vm_delete",
+                "backup_delete",
+                "vm_backup_delete",
+            ],
+            "static_delete_forbidden",
+            Refusal::StaticDeleteForbidden,
+        ),
+        (
+            [
+                "compose_backup_delete",
+                "compose_volume_delete",
+                "compose_project_delete",
+                "compose_backup_restore",
+            ],
+            "static_backup_delete_forbidden",
+            Refusal::StaticBackupDeleteForbidden,
+        ),
+    ];
+
+    #[test]
+    fn foreground_delete_fence_refuses_only_protected_names() {
+        let registered = ToolName::ALL
+            .into_iter()
+            .map(ToolName::name)
+            .map(std::borrow::Cow::Borrowed)
+            .chain(crate::vault::mcp::tools().map(|tool| tool.name));
+        for name in registered {
+            assert_eq!(delete_fence::refusal(&name), None, "registered tool {name}");
+        }
+        for (names, _, code) in PROTECTED_DELETE_NAMES {
+            for name in names {
+                assert_eq!(
+                    delete_fence::refusal(name),
+                    Some(code),
+                    "protected tool {name}"
+                );
+                assert_eq!(delete_fence::refusal(&name.to_ascii_uppercase()), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn foreground_delete_fence_keeps_exact_refusals_and_leaves_shared_tools_routable() {
+        let mut h = Harness::start(false, false).await;
+        let agent = h.client(0).await;
+        for (names, reason, _) in PROTECTED_DELETE_NAMES {
+            for name in names {
+                let reply = call(&agent, name, json!({"vm_id":false})).await;
+                assert_eq!(reply, json!({"ok":false,"reason":reason}), "{name}");
+            }
+        }
+        let audit = h.audit();
+        assert_eq!(audit.len(), 8);
+        assert!(audit.iter().all(|row| row.action == HOST_REFUSAL_ACTION
+            && row.vm.is_none()
+            && row.operation.is_none()));
+        for (names, _, code) in PROTECTED_DELETE_NAMES {
+            assert_eq!(
+                audit
+                    .iter()
+                    .filter(|row| row.reason == Some(code as i64))
+                    .count(),
+                names.len()
+            );
+        }
+
+        assert_eq!(call(&agent, "static_vm_list", json!({})).await["ok"], true);
+        for (name, args, reason) in [
+            ("compose_backup", json!({}), "invalid"),
+            (
+                "vm_snapshot_delete",
+                json!({"vm_id":"01".repeat(16),"snapshot_id":"02".repeat(16),"request_id":key(6000)}),
+                "not_found",
+            ),
+            ("compose_backup_remove", json!({}), "unknown_tool"),
+        ] {
+            assert_eq!(
+                call(&agent, name, args).await,
+                json!({"ok":false,"reason":reason}),
+                "{name}"
+            );
+        }
+        drop(agent);
+        h.shutdown().await.unwrap();
     }
 
     /// Every file under the state root, including SQLite journal files.
@@ -17167,7 +17238,8 @@ pub(crate) mod tests {
         boot: u64,
         mut payloads: std::collections::VecDeque<(Vec<u8>, String)>,
         releases: Arc<AtomicU64>,
-    ) {
+        return_after_last_release: bool,
+    ) -> DuplexStream {
         use arx_guest::compose::{
             ComposeRequest as Req, ComposeResponse as Resp, OperationKind, OperationStage,
             OperationState, OperationView, RejectCode, encode_base64,
@@ -17296,10 +17368,14 @@ pub(crate) mod tests {
                         },
                     )
                     .await;
+                    if return_after_last_release && payloads.is_empty() {
+                        break;
+                    }
                 }
                 _ => panic!("unexpected compose request"),
             }
         }
+        peer
     }
 
     fn admit_test_backup(
@@ -17898,6 +17974,7 @@ pub(crate) mod tests {
             boot,
             [(payload, digest)].into(),
             releases.clone(),
+            false,
         ));
         let lost = admit_test_backup(&h, &target, 5911);
         backup
@@ -18048,6 +18125,7 @@ pub(crate) mod tests {
             5801,
             [payload.clone(), payload].into(),
             Arc::new(AtomicU64::new(0)),
+            false,
         ));
         let supervisor = h.supervisor();
         let store = supervisor.controller.compose_store();
@@ -18218,6 +18296,7 @@ pub(crate) mod tests {
             ]
             .into(),
             releases_seen.clone(),
+            true,
         ));
         let store = h.supervisor().controller.compose_store();
         let disk_before = store
@@ -18341,20 +18420,53 @@ pub(crate) mod tests {
         let refused3 = call(&a, "compose_backup", req3).await;
         assert_eq!(refused3["reason"], "backup_limit", "{refused3}");
 
-        // Agent delete-authority refusals: MCP surface + SQLite immutability triggers.
-        for tool in [
-            "compose_backup_delete",
-            "compose_volume_delete",
-            "compose_project_delete",
-            "compose_backup_restore",
-        ] {
-            let r = call(&a, tool, json!({"vm_id": vm, "backup_id": b1["backup_id"]})).await;
-            assert_eq!(r["reason"], "static_backup_delete_forbidden", "{tool}: {r}");
+        // Take over the live guest peer so unexpected handler traffic stays observable.
+        let mut peer = tokio::time::timeout(Duration::from_secs(2), guest_task)
+            .await
+            .expect("backup fixture did not return its guest peer")
+            .unwrap();
+        let backup_state = || {
+            let records = store
+                .transact(|tx| crate::store::vm::compose::list_project_backups(tx, &target))
+                .unwrap();
+            let files =
+                [b1_id, b2_id].map(|id| fs::read(managed.settled_path(id).unwrap()).unwrap());
+            (records, files)
+        };
+        let effect_counts = || {
+            read_state(&h)
+                .query_row(
+                    "SELECT (SELECT count(*) FROM vm_operations),
+                            (SELECT count(*) FROM vm_compose_operations),
+                            (SELECT count(*) FROM vm_compose_backup_ops)",
+                    [],
+                    |row| Ok([row.get::<_, u64>(0)?, row.get(1)?, row.get(2)?]),
+                )
+                .unwrap()
+        };
+        let vm_args = json!({"vm_id": vm});
+        let vm_before = call(&a, "static_vm_get", vm_args.clone()).await;
+        assert_eq!(vm_before["ok"], true);
+        let backups_before = backup_state();
+        assert_eq!(backups_before.0.len(), 2);
+        let effects_before = effect_counts();
+        for (names, reason, _) in PROTECTED_DELETE_NAMES {
+            for name in names {
+                let args = json!({
+                    "vm_id": vm,
+                    "project_id": "calm-life",
+                    "volume": "data",
+                    "backup_id": b1["backup_id"],
+                    "request_id": key(5150),
+                });
+                let reply = call(&a, name, args).await;
+                assert_eq!(reply, json!({"ok":false,"reason":reason}), "{name}");
+                assert_no_queued_frame(&mut peer).await;
+            }
         }
-        for tool in ["backup_delete", "vm_backup_delete", "static_vm_delete"] {
-            let r = call(&a, tool, json!({"vm_id": vm})).await;
-            assert_eq!(r["reason"], "static_delete_forbidden", "{tool}: {r}");
-        }
+        assert_eq!(call(&a, "static_vm_get", vm_args).await, vm_before);
+        assert_eq!(backup_state(), backups_before);
+        assert_eq!(effect_counts(), effects_before);
         for tool in ["backup-retire", "backup_retire", "compose_backup_retire"] {
             let r = call(&a, tool, json!({"vm_id": vm, "backup_id": b1["backup_id"]})).await;
             assert_eq!(r["reason"], "unknown_tool", "{tool}: {r}");
@@ -18481,7 +18593,7 @@ pub(crate) mod tests {
         );
 
         drop(a);
-        guest_task.abort();
+        drop(peer);
         h.shutdown().await.unwrap();
     }
 
