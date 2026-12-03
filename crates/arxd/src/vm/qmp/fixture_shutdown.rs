@@ -52,13 +52,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
                 .await?;
             let reply = stream.await_reply(id, &mut events).await?;
             check()?;
-            empty(reply)?;
+            empty(&reply)?;
             check()?;
             let reply = stream
                 .command_guarded(&guarded, cutoff, Command::Powerdown, &mut events)
                 .await?;
             check()?;
-            empty(reply)?;
+            empty(&reply)?;
             while !events.guest_shutdown {
                 let record = stream.record().await?;
                 check()?;
