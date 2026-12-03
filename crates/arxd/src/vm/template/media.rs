@@ -3,10 +3,12 @@
 use std::io::{self, Write};
 
 const SECTOR: usize = 2048;
+const SECTOR_U16: u16 = 2048;
+const SECTOR_U32: u32 = 2048;
 const PRIMARY: u32 = 16;
 const PRIMARY_ROOT: u32 = 23;
 const JOLIET_ROOT: u32 = 24;
-const MAX_SECTORS: u32 = (64 * 1024 * 1024 / SECTOR) as u32;
+const MAX_SECTORS: u32 = 64 * 1024 * 1024 / SECTOR_U32;
 pub(super) const MAX_GUEST: usize = 32 * 1024 * 1024;
 const ZERO: [u8; SECTOR] = [0; SECTOR];
 
@@ -189,7 +191,7 @@ fn file_extents<const N: usize>(lengths: [usize; N]) -> Option<([Extent; N], u32
             return None;
         }
         *extent = Extent { sector, length };
-        sector = sector.checked_add(length.div_ceil(SECTOR as u32))?;
+        sector = sector.checked_add(length.div_ceil(SECTOR_U32))?;
     }
     (sector <= MAX_SECTORS).then_some((extents, sector))
 }
@@ -206,13 +208,13 @@ fn both_u32(buf: &mut [u8], value: u32) {
 
 fn record(buf: &mut [u8], extent: Extent, name: &[u8], directory: bool) -> usize {
     let length = (33 + name.len()).next_multiple_of(2);
-    buf[0] = length as u8;
+    buf[0] = u8::try_from(length).expect("ISO9660 record fits u8");
     both_u32(&mut buf[2..10], extent.sector);
     both_u32(&mut buf[10..18], extent.length);
     buf[18..25].copy_from_slice(&[100, 1, 1, 0, 0, 0, 0]); // 2000-01-01 UTC
     buf[25] = if directory { 2 } else { 0 };
     both_u16(&mut buf[28..32], 1);
-    buf[32] = name.len() as u8;
+    buf[32] = u8::try_from(name.len()).expect("ISO9660 name fits u8");
     buf[33..33 + name.len()].copy_from_slice(name);
     length
 }
@@ -220,7 +222,7 @@ fn record(buf: &mut [u8], extent: Extent, name: &[u8], directory: bool) -> usize
 fn root_extent(sector: u32) -> Extent {
     Extent {
         sector,
-        length: SECTOR as u32,
+        length: SECTOR_U32,
     }
 }
 
@@ -266,7 +268,7 @@ fn descriptor(joliet: bool, sectors: u32, label: &str) -> [u8; SECTOR] {
     both_u32(&mut block[80..88], sectors);
     both_u16(&mut block[120..124], 1);
     both_u16(&mut block[124..128], 1);
-    both_u16(&mut block[128..132], SECTOR as u16);
+    both_u16(&mut block[128..132], SECTOR_U16);
     both_u32(&mut block[132..140], 10);
     block[140..144].copy_from_slice(&path.to_le_bytes());
     block[148..152].copy_from_slice(&(path + 1).to_be_bytes());

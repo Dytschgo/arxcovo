@@ -259,7 +259,6 @@ pub(super) fn release(
             pending_release
                 && runtime.with_orphan_fence(work, &mut || now() < finish_by && orphan(finish_by))
         }
-        Quiesced::Unconfirmed => false,
         Quiesced::OwnedTestJob
             if matches!(
                 work.kind,
@@ -274,7 +273,7 @@ pub(super) fn release(
                     && now() < finish_by
                     && runtime.force_reap(work, finish_by) != StopDisposition::ChargedQuarantine)
         }
-        Quiesced::OwnedTestJob => false,
+        Quiesced::Unconfirmed | Quiesced::OwnedTestJob => false,
     };
     (released && now() < finish_by, finish_by)
 }
@@ -534,7 +533,7 @@ pub(crate) mod fixture {
         ensure!(
             unsafe {
                 GetFileType(handle) == FILE_TYPE_DISK
-                    && GetFileInformationByHandle(handle, &mut info) != 0
+                    && GetFileInformationByHandle(handle, std::ptr::from_mut(&mut info)) != 0
             },
             "invalid fixture handle"
         );

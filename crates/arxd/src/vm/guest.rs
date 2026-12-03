@@ -16,7 +16,7 @@ use tokio::{
 /// Absolute budget, from the accepted startup `cont`, for the guest service
 /// to answer a challenge issued in this boot. Fixed: no recipe, profile or
 /// caller can extend it.
-pub const GUEST_READY_BUDGET: Duration = Duration::from_secs(180);
+pub const GUEST_READY_BUDGET: Duration = Duration::from_mins(3);
 
 /// Once the first byte of a response arrives, the rest of that frame must
 /// arrive within this bound, inside any outer deadline.
@@ -61,6 +61,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> GuestChannel<T> {
     /// in this boot, or a malformed or oversized frame, refuses. At most
     /// `MAX_CHALLENGES` are issued, no write happens at or after the fixed
     /// `GUEST_READY_BUDGET`, and there is no serial reconnect.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] if readiness times out, is cancelled, exceeds challenge bounds, or receives an invalid reply.
     pub async fn ready<R, W>(
         mut transport: T,
         qmp: &mut Qmp<R, W>,
@@ -135,6 +139,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> GuestChannel<T> {
         })
     }
 
+    /// Send a ping frame and wait for the matching pong reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] if the channel is closed, cancelled, times out, or receives an unexpected reply.
     pub async fn ping(&mut self, cancel: &Shutdown) -> Result<(), ChannelError> {
         let id = self.next_id;
         let (transport, response) = self.request(cancel, Request::Ping { id }, 5).await?;
@@ -145,6 +154,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> GuestChannel<T> {
         Ok(())
     }
 
+    /// Execute a guest script with `timeout_s` and return its typed exit status.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] if validation fails, the exchange times out or is cancelled, or the reply is invalid.
     pub async fn run_script(
         &mut self,
         cancel: &Shutdown,
@@ -272,13 +286,16 @@ impl Inbound {
             let mut chunk = [0; 4096];
             let count = match self.started {
                 // Silence before a frame starts is bounded by the caller.
-                None => transport.read(&mut chunk).await.map_err(read_error)?,
+                None => transport
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|error| read_error(&error))?,
                 Some(started) => {
                     let frame_by = started + FRAME_BOUND;
                     let count = timeout_at(frame_by, transport.read(&mut chunk))
                         .await
                         .map_err(|_| ChannelError::Timeout)?
-                        .map_err(read_error)?;
+                        .map_err(|error| read_error(&error))?;
                     if Instant::now() >= frame_by {
                         return Err(ChannelError::Timeout);
                     }
@@ -294,7 +311,7 @@ impl Inbound {
     }
 }
 
-fn read_error(error: std::io::Error) -> ChannelError {
+fn read_error(error: &std::io::Error) -> ChannelError {
     if error.kind() == std::io::ErrorKind::UnexpectedEof {
         ChannelError::Eof
     } else {
@@ -325,12 +342,23 @@ trait ComposeTransport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ComposeTransport for T {}
 
 impl ComposeChannel {
+    /// Negotiate a Compose guest channel bound to `generation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] if `generation` is zero, negotiation times out or is cancelled, or the handshake reply is invalid.
     pub async fn negotiate(
         transport: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         generation: u64,
         cancel: &Shutdown,
     ) -> Result<Self, ChannelError> {
-        Self::negotiate_bound(transport, generation, cancel, Default::default()).await
+        Self::negotiate_bound(
+            transport,
+            generation,
+            cancel,
+            crate::vm::runtime::publication::Retirement::default(),
+        )
+        .await
     }
 
     pub(crate) async fn negotiate_bound(
@@ -399,6 +427,7 @@ impl ComposeChannel {
         }
     }
 
+    #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -431,7 +460,7 @@ impl ComposeChannel {
     ) -> Result<arx_guest::compose::ComposeResponse, ChannelError> {
         tokio::select! {
             biased;
-            _ = self.retired.token().cancelled() => Err(ChannelError::Closed),
+            () = self.retired.token().cancelled() => Err(ChannelError::Closed),
             result = self.exchange_open(cancel, deadline, request) => result,
         }
     }
@@ -442,7 +471,12 @@ impl ComposeChannel {
         deadline: Instant,
         request: impl FnOnce(u32) -> arx_guest::compose::ComposeRequest,
     ) -> Result<arx_guest::compose::ComposeResponse, ChannelError> {
-        use arx_guest::compose::ComposeResponse::*;
+        use arx_guest::compose::ComposeResponse::{
+            ComposeBackupData, ComposeBackupOccupied, ComposeBackupReady, ComposeBackupReleased,
+            ComposeHelloAck, ComposeLogPage, ComposeOperationState, ComposeProjectStatus,
+            ComposeRejected, ComposeReleaseStaged, ComposeRoutesInstalled, ComposeSecretAccepted,
+            ComposeStageProgress,
+        };
         use std::sync::atomic::Ordering;
 
         struct CloseOnDrop<'a>(&'a std::sync::atomic::AtomicBool, bool);
@@ -506,9 +540,10 @@ async fn send_compose(
     let mut frame = Zeroizing::new(vec![0u8; 4 + MAX_FRAME]);
     let mut writer = std::io::Cursor::new(&mut frame[4..]);
     serde_json::to_writer(&mut writer, &request).map_err(|_| ChannelError::Invalid)?;
-    let len = writer.position() as usize;
+    let len = usize::try_from(writer.position()).map_err(|_| ChannelError::Invalid)?;
+    let len_u32 = u32::try_from(len).map_err(|_| ChannelError::Invalid)?;
     drop(request);
-    frame[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    frame[..4].copy_from_slice(&len_u32.to_be_bytes());
     transport
         .write_all(&frame[..4 + len])
         .await
@@ -590,7 +625,7 @@ pub(super) mod network_probe {
                 1 | 4 => *code == b'L',
                 _ => *code == b'S',
             })
-            .count() as u8;
+            .fold(0u8, |count, _| count + 1);
         let [nic_ready, ipv4_lease, default_route, no_ipv6_egress_route] = flags.map(|b| b == b'1');
         let outcomes = codes.map(|code| match code {
             b'R' => ProbeOutcome::Reachable,

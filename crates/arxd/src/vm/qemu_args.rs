@@ -17,12 +17,18 @@ pub const NETWORK: &str = "user,id=arxnet0,restrict=on,ipv6=off";
 pub struct SerialName(String);
 
 impl SerialName {
+    /// Generate a random serial pipe basename for a VM boot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`getrandom::Error`] if OS randomness fails.
     pub fn generate() -> Result<Self, getrandom::Error> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce)?;
         Ok(Self(format!("arxcovo-guest-{}", hex::encode(nonce))))
     }
 
+    #[must_use]
     pub fn basename(&self) -> &str {
         &self.0
     }
@@ -171,14 +177,17 @@ pub struct CommandPlan<'a> {
 }
 
 impl<'a> CommandPlan<'a> {
+    #[must_use]
     pub fn image(&self) -> &'a LocalPath {
         self.image
     }
 
+    #[must_use]
     pub fn args(&self) -> &[String] {
         &self.args
     }
 
+    #[must_use]
     pub fn kind(&self) -> PlanKind {
         match self.binding {
             Binding::Boot => PlanKind::Boot,
@@ -210,6 +219,7 @@ impl<'a> CommandPlan<'a> {
             )
     }
 
+    #[must_use]
     pub fn static_origin_lease(&self) -> Option<&OriginPortLease> {
         match &self.binding {
             Binding::StaticWeb(lease) | Binding::PublicEgress { lease, .. } => Some(lease),
@@ -218,6 +228,7 @@ impl<'a> CommandPlan<'a> {
     }
 
     /// The custodied policy artifact named in a public-egress plan's argv.
+    #[must_use]
     pub fn public_egress_policy(&self) -> Option<&'a Artifact> {
         match self.binding {
             Binding::PublicEgress { policy, .. } => Some(policy),
@@ -226,6 +237,7 @@ impl<'a> CommandPlan<'a> {
     }
 
     /// The held patched executable a public-egress plan launches.
+    #[must_use]
     pub fn public_egress_image(&self) -> Option<&'a Artifact> {
         match self.binding {
             Binding::PublicEgress { image, .. } => Some(image),
@@ -239,6 +251,7 @@ impl<'a> CommandPlan<'a> {
 
     /// Present exactly for writable-image plans; the launcher keeps it
     /// borrowed for the whole helper launch.
+    #[must_use]
     pub fn offline_lease(&self) -> Option<&'a OfflineLease> {
         match self.binding {
             Binding::Offline { lease, .. } => Some(lease),
@@ -260,6 +273,7 @@ impl<'a> CommandPlan<'a> {
         &self.inputs
     }
 
+    #[must_use]
     pub fn installer_artifacts(&self) -> &[InstallerArtifact<'a>] {
         match &self.binding {
             Binding::Installer(_, artifacts) | Binding::StaticComposeInstaller(artifacts) => {
@@ -409,18 +423,22 @@ impl<'a> SnapshotInfo<'a> {
         })
     }
 
+    #[must_use]
     pub fn disk(&self) -> &'a Artifact {
         self.disk
     }
 
+    #[must_use]
     pub fn path(&self) -> &'a LocalPath {
         self.path
     }
 
+    #[must_use]
     pub fn golden(&self) -> Option<&'a Artifact> {
         self.golden
     }
 
+    #[must_use]
     pub fn args(&self) -> &[String] {
         &self.args
     }
@@ -547,6 +565,10 @@ impl BootRecipe<'_> {
     /// Refuses with `InvalidPath` on any role, size or qcow2 metadata
     /// violation. The disk may reference only the approved golden, the golden
     /// must be unbacked, and neither may name an external data file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidPath`] if any artifact role, resource bound, or qcow2 header check fails.
     pub fn plan(&self) -> Result<CommandPlan<'_>, InvalidPath> {
         self.plan_with_medium(None)
     }
@@ -573,6 +595,10 @@ impl BootRecipe<'_> {
 
     /// Build the restricted install argv for a qualified static Compose
     /// recipe. The separate native checked-create edge remains closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidPath`] if the boot purpose is not an Ubuntu install, `medium` is unpinned/out of bounds, or recipe planning fails.
     pub fn static_compose_installer<'a>(
         &'a self,
         medium: &'a Artifact,
@@ -685,7 +711,12 @@ impl BootRecipe<'_> {
         &'a self,
         medium: Option<&'a Artifact>,
     ) -> Result<CommandPlan<'a>, InvalidPath> {
-        use ArtifactRole::*;
+        use ArtifactRole::{
+            ComposeDependencyMedium, Data, FirmwareCode, Golden, GuestDisk, PublicEgressPolicy,
+            PublicEgressQemu, Qemu, StaticDisk, StaticVars, TestInstallDisk, UbuntuCidata,
+            UbuntuInitrd, UbuntuInstallIso, UbuntuKernel, Vars, WindowsAnswerSeed,
+            WindowsDriverMedium, WindowsInstallIso, WindowsSetupVars,
+        };
         if !(1..=4).contains(&self.vcpus) || !(256..=8192).contains(&self.ram_mib) {
             return Err(InvalidPath);
         }
@@ -938,7 +969,10 @@ impl BootRecipe<'_> {
         args: &mut Vec<String>,
         artifacts: &mut Vec<InstallerArtifact<'a>>,
     ) -> Result<(), InvalidPath> {
-        use ArtifactRole::*;
+        use ArtifactRole::{
+            UbuntuCidata, UbuntuInitrd, UbuntuInstallIso, UbuntuKernel, WindowsAnswerSeed,
+            WindowsDriverMedium, WindowsInstallIso,
+        };
         match self.boot {
             BootPurpose::UbuntuInstall {
                 iso,
@@ -1334,7 +1368,7 @@ mod tests {
         if let Some(backing) = backing {
             let at = 512;
             header[8..16].copy_from_slice(&(at as u64).to_be_bytes());
-            header[16..20].copy_from_slice(&(backing.len() as u32).to_be_bytes());
+            header[16..20].copy_from_slice(&u32::try_from(backing.len()).unwrap().to_be_bytes());
             header[at..at + backing.len()].copy_from_slice(backing.as_bytes());
             // Backing-format extension "qcow2", then the end marker.
             header[112..116].copy_from_slice(&0xe279_2acau32.to_be_bytes());
@@ -1354,7 +1388,7 @@ mod tests {
         let disk = artifact(GuestDisk, "D:/recipe/run/disk.qcow2");
         let golden = artifact(Golden, "D:/recipe/golden.qcow2");
         let backed = header(Some(golden.path_for(Golden).unwrap().as_str()));
-        let plain = header(None);
+        let plain_header = header(None);
         let serial = SerialName::generate().unwrap();
         let recipe = BootRecipe {
             image: &image,
@@ -1364,7 +1398,7 @@ mod tests {
             disk: &disk,
             disk_header: &backed,
             backing: Some(&golden),
-            backing_header: Some(&plain),
+            backing_header: Some(&plain_header),
             serial: &serial,
             boot: BootPurpose::Installed,
             ram_mib: 1024,
