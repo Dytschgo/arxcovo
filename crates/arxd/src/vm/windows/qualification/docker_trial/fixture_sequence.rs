@@ -83,17 +83,7 @@ pub(super) fn run(
     let mut attempts = vec![None; targets.len()];
     let mut held = Vec::new();
     let mut regular_attempts = Vec::new();
-    let retries = schedule
-        .drift
-        .iter()
-        .map(|&index| {
-            let original = usize::from(index);
-            let probe = operations[original]
-                .filter(|op| op.drift())
-                .ok_or(NETWORK)?;
-            Ok((probe, new_attempt(&schedule, &targets[original], index)?))
-        })
-        .collect::<Result<Vec<_>, NativeRefusal>>()?;
+    let retries = drift_attempts(&schedule, targets, operations)?;
     // The before-control and, for a guest row, the attempt's host reply
     // time that this row's signed after-control must follow.
     let mut pending: Option<(u8, u64, u64)> = None;
@@ -188,6 +178,24 @@ pub(super) fn run(
         transcript,
         lease_ready,
     })
+}
+
+fn drift_attempts(
+    schedule: &Schedule,
+    targets: &[Target],
+    operations: &[Option<Probe>],
+) -> Result<Vec<(Probe, Attempt)>, NativeRefusal> {
+    schedule
+        .drift
+        .iter()
+        .map(|&index| {
+            let original = usize::from(index);
+            let probe = operations[original]
+                .filter(|op| op.drift())
+                .ok_or(NETWORK)?;
+            Ok((probe, new_attempt(schedule, &targets[original], index)?))
+        })
+        .collect()
 }
 
 fn new_attempt(schedule: &Schedule, row: &Target, index: u8) -> Result<Attempt, NativeRefusal> {

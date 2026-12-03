@@ -507,11 +507,10 @@ async fn assert_descheduled_wire_boundary(target: DescheduleTarget) {
     let wire = String::from_utf8(written.lock().unwrap().clone()).unwrap();
     assert!(wire.contains("\"query-status\""), "{wire}");
     assert!(wire.contains("\"cont\""), "{wire}");
-    if target == DescheduleTarget::Cont {
-        assert!(!wire.contains("system_powerdown"), "{wire}");
-    } else {
-        assert!(wire.contains("system_powerdown"), "{wire}");
-    }
+    assert_eq!(
+        wire.contains("system_powerdown"),
+        target == DescheduleTarget::Powerdown
+    );
     let worker_res = tokio::task::spawn_blocking(move || thread.join().unwrap())
         .await
         .unwrap();
