@@ -545,3 +545,501 @@ fn managed_backup_dir_enforces_size_exclusive_leaf_held_handle_and_restore_disjo
             .unwrap()
     );
 }
+
+#[cfg(target_os = "linux")]
+fn assert_fd_has_cloexec(target: &Path) -> Result<()> {
+    let want = fs::canonicalize(target)?;
+    let cloexec = u32::try_from(libc::O_CLOEXEC)?;
+    let mut found = false;
+    for entry in fs::read_dir("/proc/self/fd")? {
+        let entry = entry?;
+        let Ok(link) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        if link == want {
+            let info = fs::read_to_string(Path::new("/proc/self/fdinfo").join(entry.file_name()))?;
+            let flags_line = info
+                .lines()
+                .find_map(|line| line.strip_prefix("flags:"))
+                .context("missing flags line in /proc/self/fdinfo")?;
+            let flags = u32::from_str_radix(flags_line.trim(), 8)?;
+            assert_ne!(
+                flags & cloexec,
+                0,
+                "expected O_CLOEXEC on open descriptor for {}",
+                want.display()
+            );
+            found = true;
+        }
+    }
+    assert!(found, "expected an open descriptor for {}", want.display());
+    Ok(())
+}
+
+#[test]
+fn custody_namespace_id_and_abort_cleanup_verify_staging_custody() -> Result<()> {
+    let root = crate::mcp::vm::tests::backup_fixture_root();
+    let other_root = crate::mcp::vm::tests::backup_fixture_root();
+    let state = tempfile::tempdir()?;
+    let managed = ManagedBackupDir::new(root.path(), state.path(), None)?;
+    let other = ManagedBackupDir::new(other_root.path(), state.path(), None)?;
+
+    let namespace_id = BackupCustody::namespace_id(&managed)
+        .context("managed backup directory must report its namespace ID")?;
+    let other_id = BackupCustody::namespace_id(&other)
+        .context("distinct backup directory must report its namespace ID")?;
+    assert_eq!(namespace_id, managed.namespace.id);
+    assert_ne!(namespace_id, Id::default());
+    assert_ne!(namespace_id, other_id);
+
+    let op_clean = [0x71; 16];
+    let mut writer = managed.begin_staging(op_clean)?;
+    assert_eq!(writer.witness().directory_id, namespace_id);
+    writer.write_chunk(b"aborted staging payload")?;
+    let clean_path = managed.staging_path(op_clean)?;
+    let dup = managed
+        .begin_staging(op_clean)
+        .err()
+        .expect("duplicate exclusive staging open must fail");
+    assert_eq!(
+        dup.downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::AlreadyExists)
+    );
+    #[cfg(target_os = "linux")]
+    assert_fd_has_cloexec(&clean_path)?;
+    assert!(writer.abort_and_cleanup()?);
+    assert!(!clean_path.exists());
+
+    let op_blocked = [0x72; 16];
+    let mut blocked_writer = managed.begin_staging(op_blocked)?;
+    blocked_writer.write_chunk(b"blocked staging payload")?;
+    let blocked_path = managed.staging_path(op_blocked)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&blocked_path)?;
+        assert!(!blocked_writer.abort_and_cleanup()?);
+        drop(held);
+        assert_eq!(fs::read(&blocked_path)?, b"blocked staging payload");
+    }
+    #[cfg(unix)]
+    {
+        let saved = blocked_path.with_extension("saved");
+        fs::rename(&blocked_path, &saved)?;
+        fs::write(&blocked_path, b"foreign staging replacement")?;
+        assert!(!blocked_writer.abort_and_cleanup()?);
+        assert_eq!(fs::read(&blocked_path)?, b"foreign staging replacement");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn custody_remove_verified_refuses_non_symlink_reparse_leaf_even_with_matching_identity()
+-> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::Command;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    };
+
+    let root = crate::mcp::vm::tests::backup_fixture_root();
+    let state = tempfile::tempdir()?;
+    let managed = ManagedBackupDir::new(root.path(), state.path(), None)?;
+    let leaf = managed.staging_dir.join("reparse-leaf.part");
+
+    // Bind an AF_UNIX socket inside staging_dir and exit without disposing so
+    // the NTFS IO_REPARSE_TAG_AF_UNIX reparse point remains on disk. Its Rust
+    // Metadata has is_file() == true while is_reparse(&meta) == true, isolating
+    // `!meta.is_file() || is_reparse(&meta)` with a matching file identity.
+    let status = Command::new("pwsh")
+        .current_dir(&managed.staging_dir)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$s = [System.Net.Sockets.Socket]::new([System.Net.Sockets.AddressFamily]::Unix, [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Unspecified); $s.Bind([System.Net.Sockets.UnixDomainSocketEndPoint]::new('reparse-leaf.part')); [Environment]::Exit(0)",
+        ])
+        .status()
+        .context("failed to launch pwsh to create AF_UNIX reparse point fixture")?;
+    assert!(status.success(), "pwsh AF_UNIX fixture creation failed");
+
+    let inspect = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&leaf)?;
+    let meta = inspect.metadata()?;
+    assert!(meta.is_file(), "AF_UNIX leaf must report is_file() == true");
+    assert!(
+        is_reparse(&meta),
+        "AF_UNIX leaf must carry reparse attribute"
+    );
+    let witness = HostFileWitness {
+        identity: file_identity(&inspect)?,
+        directory_id: managed.namespace.id,
+    };
+    drop(inspect);
+
+    assert!(!remove_verified(
+        &managed.namespace.staging,
+        &leaf,
+        witness,
+        || panic!("reparse leaf must be rejected before after_verify"),
+    )?);
+    assert!(
+        fs::symlink_metadata(&leaf).is_ok(),
+        "refused reparse leaf must remain intact"
+    );
+    fs::remove_file(&leaf)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn custody_remove_verified_checks_type_identity_and_symlinks_before_rename() -> Result<()> {
+    let root = crate::mcp::vm::tests::backup_fixture_root();
+    let state = tempfile::tempdir()?;
+    let managed = ManagedBackupDir::new(root.path(), state.path(), None)?;
+    let dir = &managed.namespace.staging;
+
+    // 1. Foreign regular file must be rejected before after_verify/rename.
+    let op = [0x62; 16];
+    let mut writer = managed.begin_staging(op)?;
+    writer.write_chunk(b"attributed leaf")?;
+    let witness = writer.witness();
+    drop(writer);
+    let path = managed.staging_path(op)?;
+    let saved = path.with_extension("saved");
+    fs::rename(&path, &saved)?;
+    fs::write(&path, b"foreign regular")?;
+    assert!(!remove_verified(dir, &path, witness, || {
+        panic!("foreign regular leaf must fail pre-rename check");
+    })?);
+    assert_eq!(fs::read(&path)?, b"foreign regular");
+
+    // 2. Directory leaf with matching identity must be rejected before rename.
+    let dir_leaf = managed.staging_dir.join("dir-leaf.part");
+    fs::create_dir(&dir_leaf)?;
+    let dir_handle = directory_handle(&dir_leaf)?;
+    let dir_witness = HostFileWitness {
+        identity: file_identity(&dir_handle)?,
+        directory_id: managed.namespace.id,
+    };
+    drop(dir_handle);
+    assert!(!remove_verified(dir, &dir_leaf, dir_witness, || {
+        panic!("directory leaf must fail pre-rename check");
+    })?);
+    assert!(fs::symlink_metadata(&dir_leaf)?.is_dir());
+
+    // 3. Symlink leaf pointing to the attributed file triggers ELOOP (non-NotFound),
+    // must return Ok(false) without following the symlink or calling after_verify.
+    fs::remove_file(&path)?;
+    std::os::unix::fs::symlink(&saved, &path)?;
+    assert!(!remove_verified(dir, &path, witness, || {
+        panic!("symlink leaf must not pass verification");
+    })?);
+    assert!(fs::symlink_metadata(&path)?.file_type().is_symlink());
+    assert_eq!(fs::read(&saved)?, b"attributed leaf");
+
+    // 4. Symlink inside the interrupted cleanup slot must be rejected by O_NOFOLLOW.
+    let op_slot = [0x64; 16];
+    let slot_path = managed.staging_path(op_slot)?;
+    let slot = managed
+        .staging_dir
+        .join(format!(".cleanup-{}.part", hex::encode(op_slot)));
+    fs::create_dir(&slot)?;
+    let slot_leaf = slot.join("leaf");
+    std::os::unix::fs::symlink(&saved, &slot_leaf)?;
+    assert!(
+        remove_verified(dir, &slot_path, witness, || {
+            panic!("cleanup-slot symlink must not reach after_verify");
+        })
+        .is_err()
+    );
+    assert!(fs::symlink_metadata(&slot_leaf)?.file_type().is_symlink());
+    assert_eq!(fs::read(&saved)?, b"attributed leaf");
+
+    // 5. Verified removal holds an O_CLOEXEC descriptor across after_verify.
+    fs::remove_file(&path)?;
+    fs::rename(&saved, &path)?;
+    assert!(remove_verified(dir, &path, witness, || {
+        #[cfg(target_os = "linux")]
+        assert_fd_has_cloexec(&path).unwrap();
+    })?);
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn custody_remove_verified_unlinks_restored_replacement_from_cleanup_slot() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = crate::mcp::vm::tests::backup_fixture_root();
+    let state = tempfile::tempdir()?;
+    let managed = ManagedBackupDir::new(root.path(), state.path(), None)?;
+    let op = [0x63; 16];
+    let mut writer = managed.begin_staging(op)?;
+    writer.write_chunk(b"original leaf")?;
+    let witness = writer.witness();
+    drop(writer);
+    let leaf = managed.staging_path(op)?;
+    let saved = leaf.with_extension("saved");
+    let slot_leaf = managed
+        .staging_dir
+        .join(format!(".cleanup-{}.part", hex::encode(op)))
+        .join("leaf");
+
+    let removed = remove_verified(&managed.namespace.staging, &leaf, witness, || {
+        fs::rename(&leaf, &saved).unwrap();
+        fs::write(&leaf, b"replacement").unwrap();
+    })?;
+    assert!(!removed);
+    assert_eq!(fs::read(&leaf)?, b"replacement");
+    assert!(
+        fs::symlink_metadata(&slot_leaf).is_err(),
+        "restored replacement must be unlinked from the cleanup slot"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&leaf)?.nlink(),
+        1,
+        "restored replacement must not keep a duplicate hard link in the cleanup slot"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_retire_cli_with_pty(
+    test_name: &str,
+    state: &Path,
+    root: &Path,
+    backup_id: Id,
+) -> Result<(i32, String)> {
+    use std::process::Command;
+
+    let exe = std::env::current_exe()?;
+    let id_hex = hex::encode(backup_id);
+    let output = Command::new("python3")
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            "import os, pty, subprocess, sys\n\
+             exe, test_name = sys.argv[1], sys.argv[2]\n\
+             master, slave = pty.openpty()\n\
+             os.write(master, (os.environ['ARX_HELPER_ID'] + '\\n').encode('ascii'))\n\
+             proc = subprocess.Popen(\n\
+                 [exe, '--exact', test_name, '--nocapture', '--test-threads=1'],\n\
+                 stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE,\n\
+             )\n\
+             os.close(slave)\n\
+             _, err = proc.communicate(timeout=15)\n\
+             os.close(master)\n\
+             sys.stderr.buffer.write(err)\n\
+             sys.exit(proc.returncode)\n",
+        ])
+        .arg(&exe)
+        .arg(test_name)
+        .env("ARX_BACKUP_RETIRE_CLI_HELPER", "1")
+        .env("ARX_HELPER_STATE", fs::canonicalize(state)?)
+        .env("ARX_HELPER_ROOT", fs::canonicalize(root)?)
+        .env("ARX_HELPER_ID", &id_hex)
+        .output()
+        .context("failed to invoke python3 PTY helper for backup_retire_cli")?;
+    Ok((
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+#[cfg(unix)]
+fn maybe_run_retire_cli_helper() -> Result<()> {
+    if std::env::var_os("ARX_BACKUP_RETIRE_CLI_HELPER").is_some() {
+        let state = std::env::var_os("ARX_HELPER_STATE").context("missing ARX_HELPER_STATE")?;
+        let root = std::env::var_os("ARX_HELPER_ROOT").context("missing ARX_HELPER_ROOT")?;
+        let id = std::env::var_os("ARX_HELPER_ID").context("missing ARX_HELPER_ID")?;
+        let args = vec![
+            OsString::from("--state-dir"),
+            state,
+            OsString::from("--backup-root"),
+            root,
+            OsString::from("--backup-id"),
+            id,
+        ];
+        std::process::exit(backup_retire_cli(&args));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn custody_owner_retire_cli_refuses_non_directory_cleanup_slot() -> Result<()> {
+    use crate::store::vm::{VmStore, backup_owner_fixture, disk_bytes};
+
+    const NOW: i64 = 1_800_000_000_000;
+    const TEST_NAME: &str =
+        "vm::compose_backup::tests::custody_owner_retire_cli_refuses_non_directory_cleanup_slot";
+
+    maybe_run_retire_cli_helper()?;
+
+    // Regular file occupying `.cleanup-<op>.part` causes ENOTDIR (non-NotFound)
+    // in owner::absent; must be refused rather than treated as proven absence.
+    let (state, db, target, generation) = backup_owner_fixture()?;
+    let root = crate::mcp::vm::tests::backup_fixture_root();
+    let custody = ManagedBackupDir::open(root.path(), state.path(), None, false)?;
+    let intent = db
+        .transact(|tx| {
+            store::admit_backup(
+                tx,
+                "alice",
+                &target,
+                crate::vm::RequestId {
+                    key: [0x81; 16],
+                    issued_at_ms: NOW,
+                },
+                generation,
+                1,
+                NOW,
+                |_, _| Ok(Ok(())),
+            )
+        })?
+        .expect("fixture backup must be admitted");
+    db.transact(|tx| {
+        assert!(store::bind_backup_namespace(
+            tx,
+            intent.backup_id,
+            custody.namespace.id
+        )?);
+        store::settle_backup_failed(tx, &intent, "simulated_crash", true, false, NOW)
+    })?;
+    let charge_before =
+        db.read_backup_owner(|db| disk_bytes(db)?.context("fixture charge unavailable"))?;
+    let blocking_slot = root
+        .path()
+        .join("staging")
+        .join(format!(".cleanup-{}.part", hex::encode(intent.id)));
+    fs::write(&blocking_slot, b"not a directory")?;
+    drop(custody);
+    drop(db);
+
+    let (code, stderr) =
+        run_retire_cli_with_pty(TEST_NAME, state.path(), root.path(), intent.backup_id)?;
+    assert_eq!(
+        code, 1,
+        "non-directory cleanup slot must be refused: {stderr}"
+    );
+    assert!(
+        stderr.contains("cannot inspect backup cleanup slot"),
+        "expected cleanup-slot inspection error, got: {stderr}"
+    );
+    let check_db = VmStore::open_for_backup_owner(state.path(), false)?;
+    let charge_after_refusal =
+        check_db.read_backup_owner(|db| disk_bytes(db)?.context("fixture charge unavailable"))?;
+    let row = check_db
+        .read_backup_owner(|db| store::owner_backups(db, Some(intent.backup_id)))?
+        .pop()
+        .context("missing backup row")?;
+    assert_eq!(row.finished_ms, None);
+    assert_eq!(charge_after_refusal, charge_before);
+    drop(check_db);
+
+    // Control: removing the non-directory slot allows the same PTY CLI command to retire it.
+    fs::remove_file(&blocking_slot)?;
+    let (ok_code, ok_stderr) =
+        run_retire_cli_with_pty(TEST_NAME, state.path(), root.path(), intent.backup_id)?;
+    assert_eq!(ok_code, 0, "control retirement must succeed: {ok_stderr}");
+    let verify_db = VmStore::open_for_backup_owner(state.path(), false)?;
+    let retired = verify_db
+        .read_backup_owner(|db| store::owner_backups(db, Some(intent.backup_id)))?
+        .pop()
+        .context("missing retired backup row")?;
+    assert!(retired.finished_ms.is_some());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn custody_owner_retire_cli_refuses_symlink_settled_leaf() -> Result<()> {
+    use crate::store::vm::{VmStore, backup_owner_fixture};
+
+    const NOW: i64 = 1_800_000_000_000;
+    const TEST_NAME: &str =
+        "vm::compose_backup::tests::custody_owner_retire_cli_refuses_symlink_settled_leaf";
+
+    maybe_run_retire_cli_helper()?;
+
+    // Settled leaf replaced with a symlink to the attributed file must be
+    // refused by O_NOFOLLOW in owner::open_at before confirmation or ledger updates.
+    let (state, db, target, generation) = backup_owner_fixture()?;
+    let root = crate::mcp::vm::tests::backup_fixture_root();
+    let custody = ManagedBackupDir::open(root.path(), state.path(), None, false)?;
+    let intent = db
+        .transact(|tx| {
+            store::admit_backup(
+                tx,
+                "alice",
+                &target,
+                crate::vm::RequestId {
+                    key: [0x82; 16],
+                    issued_at_ms: NOW,
+                },
+                generation,
+                1,
+                NOW,
+                |_, _| Ok(Ok(())),
+            )
+        })?
+        .expect("settled fixture backup must be admitted");
+    let bytes = b"settled backup bytes";
+    let mut writer = custody.begin_staging(intent.id)?;
+    let witness = writer.witness();
+    writer.write_chunk(bytes)?;
+    drop(writer);
+    let settled_path = custody.settled_path(intent.backup_id)?;
+    fs::hard_link(custody.staging_path(intent.id)?, &settled_path)?;
+    db.transact(|tx| {
+        store::settle_backup_succeeded(
+            tx,
+            &intent,
+            u64::try_from(bytes.len())?,
+            Sha256::digest(bytes).into(),
+            witness.identity.volume,
+            witness.directory_id,
+            witness.identity.file,
+            NOW,
+        )
+    })?;
+    let saved_settled = settled_path.with_extension("saved");
+    fs::rename(&settled_path, &saved_settled)?;
+    std::os::unix::fs::symlink(&saved_settled, &settled_path)?;
+    drop(custody);
+    drop(db);
+
+    let (code, stderr) =
+        run_retire_cli_with_pty(TEST_NAME, state.path(), root.path(), intent.backup_id)?;
+    assert_eq!(code, 1, "symlink settled leaf must be refused: {stderr}");
+    assert!(
+        stderr.contains("settled backup leaf unavailable"),
+        "expected O_NOFOLLOW open_leaf refusal, got: {stderr}"
+    );
+    let check_db = VmStore::open_for_backup_owner(state.path(), false)?;
+    let row = check_db
+        .read_backup_owner(|db| store::owner_backups(db, Some(intent.backup_id)))?
+        .pop()
+        .context("missing settled backup row")?;
+    assert_eq!(row.started_ms, None);
+    assert_eq!(row.finished_ms, None);
+    assert!(
+        fs::symlink_metadata(&settled_path)?
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&saved_settled)?, bytes);
+    Ok(())
+}

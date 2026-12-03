@@ -10,7 +10,12 @@ fn safe_entry() -> bool {
 }
 fn shim(tail: Vec<String>) -> RunSpec {
     let mut s = spec();
-    s.arguments = vec!["exec-child".into(), "path".into(), "x".into(), "".into()];
+    s.arguments = vec![
+        "exec-child".into(),
+        "path".into(),
+        "x".into(),
+        String::new(),
+    ];
     s.arguments.extend(tail);
     s
 }
@@ -138,7 +143,7 @@ fn l2_exact_prefix_and_tail_bounds() {
         (1, "other".into()),
         (2, "a".repeat(4097)),
         (3, "a".repeat(4097)),
-        (2, "".into()),
+        (2, String::new()),
     ] {
         let mut s = shim(vec![]);
         s.arguments[index] = value;

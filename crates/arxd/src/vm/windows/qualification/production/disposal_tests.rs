@@ -647,7 +647,7 @@ fn t69_t70_t71_ordinary_sweep_resumes_after_every_unlink_and_reopen() {
     }
 }
 
-/// T70 (>128 disposals): prove progress is durable in SQLite with no volatile
+/// T70 (>128 disposals): prove progress is durable in `SQLite` with no volatile
 /// receipt cap by interrupting and resuming >128 distinct slots across reopens.
 #[test]
 fn t70_more_than_128_disposals_converge_without_volatile_cache() {
@@ -1250,6 +1250,7 @@ fn arm_restart(fixture: &SweepFixture, vm: Id, pair: PairSlots, boot: Option<Has
 
 #[test]
 fn orphan_restart_releases_without_selection_and_retains_the_exact_pair() {
+    use crate::vm::selection_epoch::{Invalidation, Sample, SelectionEpoch};
     let mut fx = SweepFixture::new_with_store(true);
     let (vm, slots, evidence) = fx.active_clone(61);
     let epoch = arm_restart(&fx, vm, slots, Some(boot::marker().unwrap()));
@@ -1266,7 +1267,6 @@ fn orphan_restart_releases_without_selection_and_retains_the_exact_pair() {
     };
     // A selected effect can fail a temporary live probe while the
     // independent offline path still settles the interrupted epoch.
-    use crate::vm::selection_epoch::{Invalidation, Sample, SelectionEpoch};
     let reading = fx.clock.now();
     let sample = Sample {
         captured: reading.monotonic,

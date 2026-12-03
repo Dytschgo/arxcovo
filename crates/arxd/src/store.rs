@@ -1137,7 +1137,9 @@ pub(crate) fn observed_id_valid(kind: ObservedKind, id: &str) -> bool {
                 let parts: Vec<_> = s.split('-').collect();
                 (2..=16).contains(&parts.len())
                     && decimal(parts[0])
-                    && parts[0].parse::<u64>().is_ok_and(|n| n <= 281474976710655)
+                    && parts[0]
+                        .parse::<u64>()
+                        .is_ok_and(|n| n <= 281_474_976_710_655)
                     && parts[1..]
                         .iter()
                         .all(|p| decimal(p) && p.parse::<u32>().is_ok())
@@ -1167,7 +1169,7 @@ impl ActivityRow {
             || [self.started_at_ms, self.finished_at_ms]
                 .into_iter()
                 .flatten()
-                .any(|n| !(0..=253402300799999).contains(&n))
+                .any(|n| !(0..=253_402_300_799_999).contains(&n))
         {
             anyhow::bail!("invalid activity record");
         }
@@ -1225,7 +1227,7 @@ fn now_ms() -> Result<i64> {
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    if n > 253402300799999 {
+    if n > 253_402_300_799_999 {
         anyhow::bail!("invalid clock");
     }
     Ok(n as i64)
@@ -1241,7 +1243,7 @@ fn check_size(db: &Connection) -> Result<()> {
 fn sql_value(v: &serde_json::Value) -> Result<rusqlite::types::Value> {
     Ok(match v {
         serde_json::Value::Null => rusqlite::types::Value::Null,
-        serde_json::Value::Bool(b) => (*b as i64).into(),
+        serde_json::Value::Bool(b) => i64::from(*b).into(),
         serde_json::Value::Number(n) => n
             .as_i64()
             .ok_or_else(|| anyhow::anyhow!("invalid metadata"))?
@@ -1269,7 +1271,7 @@ const FIELDS: &[(&str, &str)] = &[
     ("cleanup_confirmed", "integer"),
 ];
 fn schema() -> String {
-    r#"CREATE TABLE activity(
+    r"CREATE TABLE activity(
     id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id>0),
     principal TEXT NOT NULL CHECK(typeof(principal)='text' AND length(CAST(principal AS BLOB)) BETWEEN 1 AND 64 AND principal NOT GLOB '*[^a-zA-Z0-9_-]*'),
     actor_kind TEXT NOT NULL CHECK(actor_kind IN ('agent','daemon','owner')
@@ -1296,7 +1298,7 @@ fn schema() -> String {
     started_at_ms INTEGER CHECK(started_at_ms IS NULL OR (typeof(started_at_ms)='integer' AND started_at_ms BETWEEN 0 AND 253402300799999)),
     finished_at_ms INTEGER CHECK(finished_at_ms IS NULL OR (typeof(finished_at_ms)='integer' AND finished_at_ms BETWEEN 0 AND 253402300799999)),CHECK(observed_id IS NULL OR (observed_kind IS NOT NULL AND ((observed_kind='unix_uid' AND observed_id NOT GLOB '*[^0-9]*' AND CAST(observed_id AS INTEGER)<=4294967295) OR (observed_kind='windows_sid' AND observed_id GLOB 'S-1-*-*' AND json_valid('['||replace(substr(observed_id,5),'-',',')||']'))))));
 CREATE INDEX activity_visibility ON activity(principal,
-    actor_kind,id);"#.into()
+    actor_kind,id);".into()
 }
 
 fn validate_columns(db: &Connection) -> Result<()> {

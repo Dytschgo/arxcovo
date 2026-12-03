@@ -79,12 +79,12 @@ fn clone_pair(fixture: &Fixture) -> Result<(ProductionWorkspace, PairSlots, [Fil
     Ok((ws, slots, evidence.map(|file| file.identity)))
 }
 
-pub(super) fn proof<'a>(
-    ws: &'a ProductionWorkspace,
+pub(super) fn proof(
+    ws: &ProductionWorkspace,
     slots: PairSlots,
     ids: [FileIdentity; 2],
     disposition: StopDisposition,
-) -> ReleasedGeneration<'a> {
+) -> ReleasedGeneration<'_> {
     let pins: std::sync::Arc<[PathPin]> = [
         ws.pin_slot(slots.disk, ids[0], true).unwrap(),
         ws.pin_slot(slots.vars, ids[1], true).unwrap(),
@@ -482,7 +482,7 @@ fn test_release_rejects_overcharge_wrong_role_and_wrong_lease() -> Result<()> {
         edited(observed, |o| o.pins[0].pin.size = CHARGE - vars + 1),
         edited(observed, |o| o.slots.disk.role = "verification_overlay"),
         edited(observed, |o| {
-            std::mem::swap(&mut o.slots.disk, &mut o.slots.vars)
+            std::mem::swap(&mut o.slots.disk, &mut o.slots.vars);
         }),
         edited(observed, |o| o.scope.lease.file = [0xee; 16]),
     ] {
@@ -527,7 +527,7 @@ fn test_release_rejects_conflicting_pin_bytes_under_the_same_disposition() -> Re
     // The same disposition with different content for one leaf is refused,
     // while an exact replay is accepted without change.
     let conflicting = edited(observed, |o| {
-        o.pins[1].pin.sha256 = crate::vm::qualification_record::digest(BEFORE)
+        o.pins[1].pin.sha256 = crate::vm::qualification_record::digest(BEFORE);
     });
     assert!(!conflicting.clean);
     let error = commit_observed(&fixture, &conflicting, None).unwrap_err();

@@ -10,7 +10,7 @@ fn trusted<F: CgroupFs>(fs: &F, dir: &F::Dir) -> FsResult<()> {
         s.uid == 0
             && s.mode & 0o022 == 0
             && s.magic == CGROUP_MAGIC
-            && s.mode & 0o170000 == 0o040000,
+            && s.mode & 0o170_000 == 0o040_000,
     )
 }
 fn text<F: CgroupFs>(fs: &F, dir: &F::Dir, file: &str) -> FsResult<String> {
@@ -305,7 +305,7 @@ fn refusal_never_accepts_residue_or_wrong_evidence() {
                 2 => {
                     fs.0.borrow_mut()
                         .faults
-                        .push((op("rmdir", runs, b"arx-0-0"), FsError::Busy))
+                        .push((op("rmdir", runs, b"arx-0-0"), FsError::Busy));
                 }
                 3 => {
                     fs.0.borrow_mut().nodes[runs]
@@ -343,7 +343,7 @@ fn refusal_never_accepts_residue_or_wrong_evidence() {
     fs.no_mutation();
 }
 
-/// Existing StartupDomain tests observe Pending at each janitor/S9 operation.
+/// Existing `StartupDomain` tests observe Pending at each janitor/S9 operation.
 pub(crate) fn startup(
     location: &parse::Location,
     token: &Cancellation,

@@ -1,5 +1,5 @@
 //! Pure Windows owner provenance engine. No native adapter or activation.
-//! Authority is supplied only by a private OwnerStore session holding the owner
+//! Authority is supplied only by a private `OwnerStore` session holding the owner
 //! lock. Parsing or the configuration mirror does not establish provenance.
 use super::{
     config::{MAX_CONFIG_BYTES, Resolver, ServiceConfig},
