@@ -347,7 +347,7 @@ mod tests {
         let user = current_user().unwrap();
         let mut text = null_mut();
         assert_ne!(
-            unsafe { ConvertSidToStringSidW(user_sid(&user), &mut text) },
+            unsafe { ConvertSidToStringSidW(user_sid(&user), &raw mut text) },
             0
         );
         let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
@@ -360,7 +360,7 @@ mod tests {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     sddl.as_ptr(),
                     1,
-                    &mut descriptor,
+                    &raw mut descriptor,
                     null_mut(),
                 )
             },
@@ -377,7 +377,7 @@ mod tests {
                 wide(&path).as_ptr(),
                 FILE_GENERIC_WRITE,
                 0,
-                &attributes,
+                &raw const attributes,
                 CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL,
                 null_mut(),

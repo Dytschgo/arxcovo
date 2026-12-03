@@ -517,7 +517,7 @@ mod windows_console {
                     self.0,
                     buffer.as_mut_ptr().cast(),
                     buffer.len() as u32,
-                    &mut units,
+                    &raw mut units,
                     &raw mut control,
                 )
             } != 0;
@@ -784,7 +784,7 @@ mod windows_console {
         let handle = io::stdin().as_raw_handle();
         let mut original = 0;
         // SAFETY: stdin is borrowed and original is writable storage.
-        if unsafe { GetConsoleMode(handle, &mut original) } == 0 {
+        if unsafe { GetConsoleMode(handle, &raw mut original) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let flusher = flusher(&Win32, handle, || {

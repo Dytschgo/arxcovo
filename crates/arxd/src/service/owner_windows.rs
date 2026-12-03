@@ -139,7 +139,7 @@ fn open_failure(error: std::io::Error) -> Failure {
 
 pub(super) fn structural(f: &File, directory: bool) -> Result<(), Failure> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &raw mut info) } == 0
         || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
         || (!directory && info.nNumberOfLinks != 1)
@@ -154,7 +154,7 @@ pub(super) fn identity(f: &File) -> Result<(u64, [u8; 16]), Failure> {
         GetFileInformationByHandleEx(
             f.as_raw_handle(),
             FileIdInfo,
-            (&mut id as *mut FILE_ID_INFO).cast(),
+            (&raw mut id).cast(),
             std::mem::size_of_val(&id) as u32,
         )
     } == 0
@@ -191,7 +191,7 @@ fn discard(f: &File) -> Result<(), Failure> {
         SetFileInformationByHandle(
             f.as_raw_handle(),
             FileDispositionInfoEx,
-            (&flags as *const u32).cast(),
+            (&raw const flags).cast(),
             4,
         )
     } == 0
@@ -721,7 +721,7 @@ impl OwnerStore for WindowsOwnerStore {
 fn owner_required() -> Result<(), Error> {
     unsafe {
         let mut t = null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t) == 0 {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut t) == 0 {
             return Err(Error::OwnerRequired);
         }
         let mut e = TOKEN_ELEVATION::default();
@@ -729,9 +729,9 @@ fn owner_required() -> Result<(), Error> {
         let ok = GetTokenInformation(
             t,
             TokenElevation,
-            (&mut e as *mut TOKEN_ELEVATION).cast(),
+            (&raw mut e).cast(),
             std::mem::size_of_val(&e) as u32,
-            &mut len,
+            &raw mut len,
         );
         CloseHandle(t);
         let mut sid = [0u32; 17];
@@ -743,9 +743,9 @@ fn owner_required() -> Result<(), Error> {
                 WinBuiltinAdministratorsSid,
                 null_mut(),
                 sid.as_mut_ptr().cast(),
-                &mut size,
+                &raw mut size,
             ) == 0
-            || CheckTokenMembership(null_mut(), sid.as_mut_ptr().cast(), &mut enabled) == 0
+            || CheckTokenMembership(null_mut(), sid.as_mut_ptr().cast(), &raw mut enabled) == 0
             || enabled == 0
         {
             return Err(Error::OwnerRequired);
@@ -759,7 +759,7 @@ pub(super) fn enable_restore() -> Result<(), Error> {
         if OpenProcessToken(
             GetCurrentProcess(),
             TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
-            &mut t,
+            &raw mut t,
         ) == 0
         {
             return Err(Error::OwnerRequired);
@@ -771,11 +771,12 @@ pub(super) fn enable_restore() -> Result<(), Error> {
         let found = LookupPrivilegeValueW(
             null(),
             wide("SeRestorePrivilege").as_ptr(),
-            &mut p.Privileges[0].Luid,
+            &raw mut p.Privileges[0].Luid,
         );
         p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
         SetLastError(0);
-        let ok = found != 0 && AdjustTokenPrivileges(t, 0, &p, 0, null_mut(), null_mut()) != 0;
+        let ok =
+            found != 0 && AdjustTokenPrivileges(t, 0, &raw const p, 0, null_mut(), null_mut()) != 0;
         let error = GetLastError();
         CloseHandle(t);
         if !ok || error != 0 {
@@ -830,9 +831,9 @@ fn policy(mutate: bool) -> Result<Lsa, Failure> {
     if unsafe {
         LsaOpenPolicy(
             null(),
-            &attrs,
+            &raw const attrs,
             (POLICY_LOOKUP_NAMES | if mutate { POLICY_CREATE_ACCOUNT } else { 0 }) as u32,
-            &mut h,
+            &raw mut h,
         )
     } != 0
     {

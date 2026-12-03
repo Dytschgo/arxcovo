@@ -30,7 +30,7 @@ fn start_refusal_observes_the_already_locked_pair_through_the_consumer() {
             |_| panic!("tried to reacquire the already locked lease"),
             |observed| {
                 let observed = observed.expect("held observation");
-                assert!(std::ptr::eq(observed.workspace(), &ws));
+                assert!(std::ptr::eq(observed.workspace(), &raw const ws));
                 assert_eq!(observed.pair(), Some(active));
                 assert!(acquire(binding).is_err());
                 let released = observed.release.expect("unchanged, exclusive pair");
@@ -55,7 +55,7 @@ fn start_refusal_observes_the_already_locked_pair_through_the_consumer() {
             |_| panic!("tried to reacquire the already locked lease"),
             |observed| {
                 let held = observed.expect("retain held workspace even without clean release");
-                assert!(std::ptr::eq(held.workspace, &ws));
+                assert!(std::ptr::eq(held.workspace, &raw const ws));
                 assert!(held.release().is_none());
             },
         );

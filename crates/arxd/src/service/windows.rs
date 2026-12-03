@@ -225,19 +225,25 @@ pub fn set_current_token_owner() -> Result<(), ExitCode> {
         if OpenProcessToken(
             GetCurrentProcess(),
             TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
-            &mut token,
+            &raw mut token,
         ) == 0
         {
             return Err(ExitCode::Permissions);
         }
         let result = (|| {
             let mut size = 0;
-            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut size);
+            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut size);
             if size == 0 {
                 return Err(ExitCode::Permissions);
             }
             let mut data = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-            if GetTokenInformation(token, TokenUser, data.as_mut_ptr().cast(), size, &mut size) == 0
+            if GetTokenInformation(
+                token,
+                TokenUser,
+                data.as_mut_ptr().cast(),
+                size,
+                &raw mut size,
+            ) == 0
             {
                 return Err(ExitCode::Permissions);
             }
@@ -248,7 +254,7 @@ pub fn set_current_token_owner() -> Result<(), ExitCode> {
             if SetTokenInformation(
                 token,
                 TokenOwner,
-                (&owner as *const TOKEN_OWNER).cast(),
+                (&raw const owner).cast(),
                 size_of::<TOKEN_OWNER>() as u32,
             ) == 0
             {
@@ -368,11 +374,11 @@ mod owner_tests {
         unsafe {
             let mut token = ptr::null_mut();
             assert_ne!(
-                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token),
                 0
             );
             let mut size = 0;
-            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut size);
+            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut size);
             let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
             assert_ne!(
                 GetTokenInformation(
@@ -380,7 +386,7 @@ mod owner_tests {
                     TokenUser,
                     buffer.as_mut_ptr().cast(),
                     size,
-                    &mut size
+                    &raw mut size
                 ),
                 0
             );
@@ -394,11 +400,11 @@ mod owner_tests {
                         wide.as_ptr(),
                         SE_FILE_OBJECT,
                         OWNER_SECURITY_INFORMATION,
-                        &mut owner,
+                        &raw mut owner,
                         ptr::null_mut(),
                         ptr::null_mut(),
                         ptr::null_mut(),
-                        &mut descriptor
+                        &raw mut descriptor
                     ),
                     0
                 );

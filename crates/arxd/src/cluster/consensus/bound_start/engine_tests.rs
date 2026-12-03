@@ -32,7 +32,7 @@ fn file_id(file: &File) -> Option<FileId> {
     };
 
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    (unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0
+    (unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } != 0
         && info.dwFileAttributes & 0x410 == 0
         && info.nNumberOfLinks == 1)
         .then_some((

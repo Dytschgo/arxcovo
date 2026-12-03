@@ -248,7 +248,7 @@ fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf, Error> {
     use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};
     unsafe {
         let mut p = std::ptr::null_mut();
-        if SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) < 0 || p.is_null() {
+        if SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &raw mut p) < 0 || p.is_null() {
             return Err(Error::Layout);
         }
         let mut len = 0;

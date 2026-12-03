@@ -285,7 +285,7 @@ impl ScmCalls for NativeScm {
                 self.service(),
                 b.0.as_mut_ptr().cast(),
                 8192,
-                &mut needed,
+                &raw mut needed,
             ))
             .map_err(|e| Fault::Win32(e.0))?;
         }
@@ -300,7 +300,7 @@ impl ScmCalls for NativeScm {
                 level(l),
                 b.0.as_mut_ptr(),
                 8192,
-                &mut needed,
+                &raw mut needed,
             ))
             .map_err(|e| Fault::Win32(e.0))?;
         }
@@ -313,9 +313,9 @@ impl ScmCalls for NativeScm {
             success(QueryServiceStatusEx(
                 self.service(),
                 SC_STATUS_PROCESS_INFO,
-                (&mut s as *mut SERVICE_STATUS_PROCESS).cast(),
+                (&raw mut s).cast(),
                 size_of::<SERVICE_STATUS_PROCESS>() as u32,
-                &mut needed,
+                &raw mut needed,
             ))
             .map_err(|e| Fault::Win32(e.0))?;
         }
@@ -352,41 +352,25 @@ impl ScmCalls for NativeScm {
                     let d = SERVICE_DELAYED_AUTO_START_INFO {
                         fDelayedAutostart: *x as i32,
                     };
-                    success(ChangeServiceConfig2W(
-                        s,
-                        l,
-                        (&d as *const SERVICE_DELAYED_AUTO_START_INFO).cast(),
-                    ))
+                    success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
                 }
                 Config2::Sid(x) => {
                     let d = SERVICE_SID_INFO {
                         dwServiceSidType: *x,
                     };
-                    success(ChangeServiceConfig2W(
-                        s,
-                        l,
-                        (&d as *const SERVICE_SID_INFO).cast(),
-                    ))
+                    success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
                 }
                 Config2::Preshutdown(x) => {
                     let d = SERVICE_PRESHUTDOWN_INFO {
                         dwPreshutdownTimeout: *x,
                     };
-                    success(ChangeServiceConfig2W(
-                        s,
-                        l,
-                        (&d as *const SERVICE_PRESHUTDOWN_INFO).cast(),
-                    ))
+                    success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
                 }
                 Config2::NonCrash(x) => {
                     let d = SERVICE_FAILURE_ACTIONS_FLAG {
                         fFailureActionsOnNonCrashFailures: *x as i32,
                     };
-                    success(ChangeServiceConfig2W(
-                        s,
-                        l,
-                        (&d as *const SERVICE_FAILURE_ACTIONS_FLAG).cast(),
-                    ))
+                    success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
                 }
                 Config2::Privileges(values) => {
                     let mut words = vec![];
@@ -398,11 +382,7 @@ impl ScmCalls for NativeScm {
                     let d = SERVICE_REQUIRED_PRIVILEGES_INFOW {
                         pmszRequiredPrivileges: words.as_mut_ptr(),
                     };
-                    success(ChangeServiceConfig2W(
-                        s,
-                        l,
-                        (&d as *const SERVICE_REQUIRED_PRIVILEGES_INFOW).cast(),
-                    ))
+                    success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
                 }
                 Config2::Failure {
                     reset,
@@ -428,11 +408,7 @@ impl ScmCalls for NativeScm {
                         cActions: actions.len() as u32,
                         lpsaActions: actions.as_mut_ptr(),
                     };
-                    success(ChangeServiceConfig2W(
-                        s,
-                        l,
-                        (&d as *const SERVICE_FAILURE_ACTIONSW).cast(),
-                    ))
+                    success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
                 }
             }
         }
@@ -442,7 +418,13 @@ impl ScmCalls for NativeScm {
     }
     fn control_stop(&mut self) -> Result<(), Win32> {
         let mut s = unsafe { std::mem::zeroed() };
-        unsafe { success(ControlService(self.service(), SERVICE_CONTROL_STOP, &mut s)) }
+        unsafe {
+            success(ControlService(
+                self.service(),
+                SERVICE_CONTROL_STOP,
+                &raw mut s,
+            ))
+        }
     }
     fn delete(&mut self) -> Result<(), Win32> {
         unsafe { success(DeleteService(self.service())) }

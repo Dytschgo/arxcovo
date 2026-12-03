@@ -75,19 +75,19 @@ pub(crate) fn set_owner_private(path: &std::path::Path) {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
                 1,
-                &mut sd,
+                &raw mut sd,
                 ptr::null_mut()
             ),
             0
         );
         let (mut owner, mut owner_defaulted) = (ptr::null_mut(), 0);
         assert_ne!(
-            GetSecurityDescriptorOwner(sd, &mut owner, &mut owner_defaulted),
+            GetSecurityDescriptorOwner(sd, &raw mut owner, &raw mut owner_defaulted),
             0
         );
         let (mut present, mut defaulted, mut acl) = (0, 0, ptr::null_mut());
         assert_ne!(
-            GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted),
+            GetSecurityDescriptorDacl(sd, &raw mut present, &raw mut acl, &raw mut defaulted),
             0
         );
         let result = SetNamedSecurityInfoW(

@@ -40,7 +40,7 @@ unsafe fn sid_text(sid: PSID) -> io::Result<String> {
             return Err(fail());
         }
         let mut text = ptr::null_mut();
-        bool_result(ConvertSidToStringSidW(sid, &mut text))?;
+        bool_result(ConvertSidToStringSidW(sid, &raw mut text))?;
         let _guard = Local(text.cast());
         let mut n = 0;
         while n < 184 && *text.add(n) != 0 {
@@ -54,7 +54,7 @@ unsafe fn sid_text(sid: PSID) -> io::Result<String> {
 }
 fn token() -> io::Result<OwnedHandle> {
     let mut raw = ptr::null_mut();
-    bool_result(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) })?;
+    bool_result(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw) })?;
     Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 fn user(token: &OwnedHandle) -> io::Result<String> {
@@ -65,7 +65,7 @@ fn user(token: &OwnedHandle) -> io::Result<String> {
             TokenUser,
             ptr::null_mut(),
             0,
-            &mut size,
+            &raw mut size,
         );
         if size == 0 || size > 65536 {
             return Err(fail());
@@ -76,7 +76,7 @@ fn user(token: &OwnedHandle) -> io::Result<String> {
             TokenUser,
             data.as_mut_ptr().cast(),
             size,
-            &mut size,
+            &raw mut size,
         ))?;
         sid_text((*data.as_ptr().cast::<TOKEN_USER>()).User.Sid)
     }
@@ -96,7 +96,7 @@ pub(super) fn elevated() -> Result<bool, ClientError> {
                 TokenElevation,
                 elevation.as_mut_ptr().cast(),
                 size_of::<TOKEN_ELEVATION>() as u32,
-                &mut len,
+                &raw mut len,
             )
         })?;
         if len as usize != size_of::<TOKEN_ELEVATION>() {
@@ -116,7 +116,7 @@ impl Descriptor {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
                 1,
-                &mut sd,
+                &raw mut sd,
                 ptr::null_mut(),
             )
         })?;
@@ -217,11 +217,11 @@ fn facts(handle: ClientHandle<'_>) -> io::Result<Facts> {
             handle.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
+            &raw mut owner,
             ptr::null_mut(),
-            &mut acl,
+            &raw mut acl,
             ptr::null_mut(),
-            &mut sd,
+            &raw mut sd,
         );
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status as i32));
@@ -232,9 +232,9 @@ fn facts(handle: ClientHandle<'_>) -> io::Result<Facts> {
         let mut defaulted = 0;
         bool_result(GetSecurityDescriptorDacl(
             sd,
-            &mut present,
-            &mut acl,
-            &mut defaulted,
+            &raw mut present,
+            &raw mut acl,
+            &raw mut defaulted,
         ))?;
         let dacl = if present == 0 || acl.is_null() {
             None
@@ -242,7 +242,7 @@ fn facts(handle: ClientHandle<'_>) -> io::Result<Facts> {
             let mut entries = Vec::new();
             for i in 0..(*acl).AceCount {
                 let mut entry = ptr::null_mut();
-                bool_result(GetAce(acl, u32::from(i), &mut entry))?;
+                bool_result(GetAce(acl, u32::from(i), &raw mut entry))?;
                 let header = &*entry.cast::<ACE_HEADER>();
                 // Unsupported ACEs retain their actual type; never treat a deny
                 // or unknown entry as an allowed recipient.
@@ -444,7 +444,7 @@ pub(super) fn fixture_public_parent(path: &str) -> io::Result<()> {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             wide(&format!("O:{u}D:P(A;OICI;FA;;;{u})(A;OICI;FR;;;WD)")).as_ptr(),
             1,
-            &mut raw,
+            &raw mut raw,
             ptr::null_mut(),
         )
     })?;
@@ -495,7 +495,7 @@ pub(super) fn fixture_junction(path: &str, target: &str) -> io::Result<()> {
             data.len() as u32,
             ptr::null_mut(),
             0,
-            &mut returned,
+            &raw mut returned,
             ptr::null_mut(),
         )
     })
@@ -519,7 +519,7 @@ pub(super) fn fixture_negative_parent(path: &str, null_dacl: bool) -> io::Result
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             wide(&format!("O:{u}{dacl}")).as_ptr(),
             1,
-            &mut raw,
+            &raw mut raw,
             ptr::null_mut(),
         )
     })?;

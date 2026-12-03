@@ -269,7 +269,7 @@ fn directory(path: &Path, policy: &ProtectionPolicy, share: u32) -> Result<File,
         lpSecurityDescriptor: sd.as_ptr(),
         bInheritHandle: 0,
     };
-    let made = unsafe { CreateDirectoryW(name.as_ptr(), &sa) } != 0;
+    let made = unsafe { CreateDirectoryW(name.as_ptr(), &raw const sa) } != 0;
     if !made && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
         return Err(Failure::Io.into());
     }
