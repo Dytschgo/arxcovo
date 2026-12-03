@@ -1,5 +1,46 @@
 # Arxcovo progress
 
+## Ratchet batch 13 (2026-12-03)
+
+*The last merged PR at this checkpoint was [#584](https://github.com/Dytschgo/arxcovo/pull/584) at `e330beb6` (13:05Z), bringing `rust_files_over_2000_lines` to 0 (`unsafe_blocks` 1,534, `clippy_pedantic_warnings` 3,534). Main CI on `e330beb6` was in progress at snapshot time. [Main CI 47112176193](https://github.com/Dytschgo/arxcovo/actions/runs/47112176193)*
+
+### Coordinator handover and routing (2026-12-03)
+
+- **Owner routing update (2026-12-03, active):** Coordination handed over from Claude Opus 5.5 high to Gemini 4 Neon high (via `antigravity`). All new subagents, including sentinel work, use `antigravity/gemini-4-neon` (`thought_level` high) and `cursor/grok-4.7` (`reasoning_effort` high, `fastMode: false`) only. No new Sol, Astra, Opus, Fable, Muse, Luna, or Claude subagents. Provider-block fallback is Neon ↔ Grok (if both are blocked, stop and report to the babysitter). Every PR still requires an independent reviewer separate from its builder; Grok is authorized for authoritative `agent-review` on product code (recorded as an owner substitution). `AGENTS.md` reconciles the historical 2026-12-01 note (Sol fast mode / Astra normal speed) while keeping `No fast mode or priority tier.` binding under active Grok/Neon routing.
+
+### Merges
+
+Batch 12 [#577](https://github.com/Dytschgo/arxcovo/pull/577) merged at 04:59Z as `cc6bfbab`. The nine merges below follow it in main order. Review verdicts carried to the merge heads.
+
+| PR and main SHA | Purpose and outcome | Builder | Review |
+| --- | --- | --- | --- |
+| [#578](https://github.com/Dytschgo/arxcovo/pull/578) `9ee18a39` | Split `paused/native.rs` (`2,867 → 1,371/891/608` lines); `rust_files_over_2000_lines` fell `4 → 3`; `unsafe_blocks` 1,536, `clippy_pedantic_warnings` 3,686; all 62 paused tests and 2,604 nextest identities matched. [Main CI 47043098297](https://github.com/Dytschgo/arxcovo/actions/runs/47043098297) green. | Sol 6.2 high | Sol 6.2 high PASS (carried from `6f139a5b`) |
+| [#579](https://github.com/Dytschgo/arxcovo/pull/579) `35d80e65` | Extracted `qualification.rs` tests (`2,273 → 1,858 + 417` lines); `rust_files_over_2000_lines` fell `3 → 2`; `unsafe_blocks` 1,536, `clippy_pedantic_warnings` 3,686; all 14 affected tests and 2,604 nextest identities matched. [Main CI 47046572495](https://github.com/Dytschgo/arxcovo/actions/runs/47046572495) green. | Sol 6.2 high | Sol 6.2 high PASS (carried from `acda3920`) |
+| [#580](https://github.com/Dytschgo/arxcovo/pull/580) `74d458c4` | Split `launch.rs` (`2,691 → 1,561/692/447` lines); `rust_files_over_2000_lines` fell `2 → 1`; `unsafe_blocks` 1,536, `clippy_pedantic_warnings` 3,686; all 9 launch tests and 2,604 nextest identities matched. [Main CI 47048036695](https://github.com/Dytschgo/arxcovo/actions/runs/47048036695) green. | Sol 6.2 high | Sol 6.2 high PASS (carried from `19de0358`) |
+| [#525](https://github.com/Dytschgo/arxcovo/pull/525) `d29391c2` | Added G3 fixture serial channel for open-minimal live evidence; `unsafe_blocks` fell `1,536 → 1,534`. Live G3 path remains **unverified on real hardware**. [Main CI 47056403518](https://github.com/Dytschgo/arxcovo/actions/runs/47056403518) green. | Sol rebuild builder (3/3 exhausted), Gemini 4 Neon (3/3 exhausted), then Astra 6.2 high (unsafe-block fix, 1 counted) | Sol 6.2 high narrow re-review PASS (carried from `5a7d55de`) |
+| [#581](https://github.com/Dytschgo/arxcovo/pull/581) `3a200d69` | Extracted `vm/windows.rs` tests Part 1 (`6,835 → 4,496` lines; 6 test files, max 650 lines); 40/40 nextest and 250/250 NTFS filter entries identical; `unsafe_blocks` 1,534, `clippy_pedantic_warnings` 3,686. [Main CI 47075664655](https://github.com/Dytschgo/arxcovo/actions/runs/47075664655) green. | Gemini 4 Neon high | Grok 4.7 high PASS `b83a0baa` (owner 2026-12-03 substitution) |
+| [#576](https://github.com/Dytschgo/arxcovo/pull/576) `02ea4bc2` | Registered and raised Compose backup custody mutation scopes: Windows `50.00% (46/92) → 85.87% (79/92)` ([run 47061334163](https://github.com/Dytschgo/arxcovo/actions/runs/47061334163)), Linux `46.43% (39/84) → 58.33% (49/84)` ([run 47061341786](https://github.com/Dytschgo/arxcovo/actions/runs/47061341786)), 0 timeouts, 0 regressed kills, production files byte-identical; temporary control branch `t3/compose-backup-custody-byte-cap-control` deleted. [Main CI 47078676717](https://github.com/Dytschgo/arxcovo/actions/runs/47078676717) green. | Sol 6.2 high (2 counted failures; attempt 3 `a6999303` interrupted mid-run by provider cyber filter after pushing and dispatching sweeps; coordinator verified raw shard reproduction and updated PR body) | Gemini 4 Neon high PASS `47a3d072` (carried from `a6999303`) |
+| [#583](https://github.com/Dytschgo/arxcovo/pull/583) `c52f78a6` | Reduced `clippy_pedantic_warnings` in `arxd/src/mcp/` (`3,686 → 3,535`, −151 across 28 files; 165/165 MCP tests passed; `unsafe_blocks` 1,534). [Main CI 47080735043](https://github.com/Dytschgo/arxcovo/actions/runs/47080735043) green. | Grok 4.7 high | Gemini 4 Neon high PASS `4323f3a1` (carried from `2eb0820b`) |
+| [#582](https://github.com/Dytschgo/arxcovo/pull/582) `ef28680c` | Hardened B2 snapshot guard against `::std` shadowing (`extern crate ... as std` and Cargo `std` dependency; `65,510 <= 65,536` `GUARD_SOURCE_CAP`). [Main CI 47083155876](https://github.com/Dytschgo/arxcovo/actions/runs/47083155876) green. | Gemini 4 Neon high | Grok 4.7 high PASS `67b602cc` (owner 2026-12-03 substitution; carried from `2207c112`) |
+| [#584](https://github.com/Dytschgo/arxcovo/pull/584) `e330beb6` | Split `vm/windows.rs` production code Part 2 (`4,496 → 1,656` + 5 submodules, max 809 lines); **`rust_files_over_2000_lines` `1 → 0`**, `clippy_pedantic_warnings` `3,535 → 3,534`, `unsafe_blocks` 1,534; 488/488 nextest and 250/250 NTFS filter entries identical. [Main CI 47112176193](https://github.com/Dytschgo/arxcovo/actions/runs/47112176193) in progress at checkpoint. | Gemini 4 Neon high | Grok 4.7 high PASS `2ff27509` (owner 2026-12-03 substitution; carried from `1e8d6f46`) |
+
+### Lane B diagnosis
+
+- **Windows Playwright sign-in title timeout (`dashboard.spec.ts:27`, `kept: false`, no PR).** Gemini 4 Neon high audited the app and Vite paths. Failed hosted Windows UI job [143748061574](https://github.com/Dytschgo/arxcovo/actions/runs/46960830822/job/143748061574) logged 3× polls in 5,000 ms (vs 14× on idle, delayed, or aborted pages), proving a single-sighting hosted Windows cold-start renderer/CDP stall while worker 1 ran 23 Node tests. Local lint, 310 unit tests, 20× repeat, and 5× cold-Vite runs had 0 flakes. No timeout-bump PR was opened.
+
+### Metrics on main `e330beb6`
+
+- Rust files over 2,000 lines: **0** (down from 32 at baseline).
+- Clippy pedantic warnings: **3,534** (down from 4,049 at baseline).
+- Unsafe blocks: **1,534** (down from 1,545 at baseline).
+
+### Open work and acceptance gates
+
+- **Queued reviewed PRs:** [#587](https://github.com/Dytschgo/arxcovo/pull/587) (−244 pedantic warnings in non-Windows `arxd/src/vm/`, Grok PASS `a6193de3`), [#585](https://github.com/Dytschgo/arxcovo/pull/585) (−145 pedantic warnings in `arxd` core daemon modules, Grok tally 1/3 after S2b pin revert, Neon delta PASS `b86846a6`), [#588](https://github.com/Dytschgo/arxcovo/pull/588) (−157 pedantic warnings in `config`/`development`, Neon delta PASS `1c4baf8c`), and [#586](https://github.com/Dytschgo/arxcovo/pull/586) (Lane E `#576` survivor kills: Windows 91.30% 84/92, Linux 75.00% 63/84; Grok review `9c494a20` passed code/scores and coordinator fixed PR body wording).
+- **Homelab observer packet:** Re-pin needed after [#556](https://github.com/Dytschgo/arxcovo/pull/556) and [#563](https://github.com/Dytschgo/arxcovo/pull/563) before live deployment.
+- **Owner input (unchanged):** Sentinel L2 sudo step staged on hold pending owner "ready", L1 waiting on SSH yes/no and observer key holder decision, [#555](https://github.com/Dytschgo/arxcovo/pull/555) ADR 0090, [#487](https://github.com/Dytschgo/arxcovo/pull/487) parked, and the owner-present G2 service smoke session ([G2 prep #520](https://github.com/Dytschgo/arxcovo/pull/520) · [G2 evidence #524](https://github.com/Dytschgo/arxcovo/pull/524)).
+- Live G2, G3, M4 Steps 3–5, M5, static VM operation, Cloudflare Tunnel publishing, and live homelab observer deployment remain **unverified on real hardware**.
+
 ## Ratchet batch 12 (2026-12-03)
 
 *The last merged PR at this checkpoint was [#575](https://github.com/Dytschgo/arxcovo/pull/575) at `9ac57d3b` (04:10Z). The first main CI run was in progress at verification. [Main CI 47033299162](https://github.com/Dytschgo/arxcovo/actions/runs/47033299162)*
