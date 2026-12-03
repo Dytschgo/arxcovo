@@ -192,7 +192,7 @@ impl LiveLaunch for ScriptLaunch {
         if self.control.hold_pings.load(Ordering::SeqCst) {
             self.control.ping_hold.mark_entered();
             tokio::select! {
-                _ = cancel.cancelled() => return Err(refused),
+                () = cancel.cancelled() => return Err(refused),
                 () = self.control.ping_hold.wait_release() => {}
             }
         }
@@ -390,7 +390,7 @@ async fn script_run(h: &Harness, client: &Client, number: u64) -> ScriptRun {
     let (launch, cleanup) = prepare_script_launch(&supervisor).await;
     let alive = launch.alive.clone();
     let control = launch.control.clone();
-    let pings = launch.pings.clone();
+    let ping_count = launch.pings.clone();
     let teardown = launch.teardown.clone();
     let finished = Arc::new(AtomicBool::new(false));
     let worker_finished = finished.clone();
@@ -435,7 +435,7 @@ async fn script_run(h: &Harness, client: &Client, number: u64) -> ScriptRun {
                             .settle_with(
                                 supervisor,
                                 || Ok(()),
-                                |_, receipt| {
+                                |(), receipt| {
                                     supervisor.controller.native_store().try_native_transaction(
                                         |db| {
                                             native::release::commit(db, &proof, receipt, || {
@@ -462,7 +462,7 @@ async fn script_run(h: &Harness, client: &Client, number: u64) -> ScriptRun {
             !teardown.has_entered() && !finished.load(Ordering::SeqCst),
             "the worker entered teardown before its first ping"
         );
-        pings.load(Ordering::SeqCst) >= 1
+        ping_count.load(Ordering::SeqCst) >= 1
     })
     .await;
     let owner = supervisor
@@ -524,10 +524,10 @@ fn ledger_contains(h: &Harness, needle: &[u8]) -> bool {
                 let mut rows = statement.query([])?;
                 while let Some(row) = rows.next()? {
                     for column in 0..columns {
-                        let bytes = match row.get_ref(column)? {
-                            rusqlite::types::ValueRef::Text(bytes)
-                            | rusqlite::types::ValueRef::Blob(bytes) => bytes,
-                            _ => continue,
+                        let (rusqlite::types::ValueRef::Text(bytes)
+                        | rusqlite::types::ValueRef::Blob(bytes)) = row.get_ref(column)?
+                        else {
+                            continue;
                         };
                         if bytes.windows(needle.len()).any(|window| window == needle) {
                             return Ok(true);

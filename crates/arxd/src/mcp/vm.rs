@@ -218,7 +218,20 @@ fn refusal_from_wire(reason: &str) -> Option<Refusal> {
 }
 
 const REFUSAL_CODES: [Refusal; 53] = {
-    use Refusal::*;
+    use Refusal::{
+        BackupLimit, Busy, CleanupUnconfirmed, ComposeRecoveryRequired, Cpu, Disabled, Disk,
+        DiskCeilingUnverified, DistributionUnverified, Expired, GuestEndpointUnverified,
+        HostExecutionDisabled, IdentityUnverified, InstallerDeadlineExpired,
+        InstallerPhaseMismatch, InstallerPhaseUnavailable, InstanceLimit, Invalid, InvalidCursor,
+        JobUnverified, KeyCollision, NameUnavailable, NetworkFenceUnverified, NotFound, NotReady,
+        OwnerActive, OwnerActivityUnverified, PathCustodyUnverified, PendingFull,
+        PublicSitesDisabled, PublishCleanupPending, PublishCredentialMissing,
+        PublishTargetMismatch, QmpUnverified, QualificationMissing, Ram, RecipeUnqualified,
+        ReplayFull, ReservesUnverified, Shutdown, SnapshotLimit, SnapshotOfflineRequired,
+        SnapshotPublishNotQuiesced, StaleKey, StateHeadroom, StateUnavailable,
+        StaticBackupDeleteForbidden, StaticDeleteForbidden, TemplateLimit, UnknownHost,
+        UnknownTool, UnsupportedPlatform, WhpxUnverified,
+    };
     [
         Invalid,
         StaleKey,
@@ -283,7 +296,13 @@ impl From<Refusal> for Fault {
 }
 
 fn native_reason(reason: NativeRefusal) -> &'static str {
-    use NativeRefusal::*;
+    use NativeRefusal::{
+        Disabled, DiskCeilingUnverified, DistributionUnverified, GuestEndpointUnverified,
+        IdentityUnverified, InstallerDeadlineExpired, InstallerPhaseMismatch,
+        InstallerPhaseUnavailable, JobUnverified, NetworkFenceUnverified, OwnerActivityUnverified,
+        PathCustodyUnverified, QmpUnverified, QualificationMissing, ReservesUnverified,
+        UnsupportedPlatform, WhpxUnverified,
+    };
     match reason {
         Disabled => "disabled",
         UnsupportedPlatform => "unsupported_platform",
@@ -702,7 +721,7 @@ impl ToolName {
 
     fn schema(self) -> Tool {
         let id = json!({"type":"string","pattern":"^[0-9a-f]{32}$"});
-        let ttl = json!({"type":"integer","minimum":60,"maximum":2592000});
+        let ttl = json!({"type":"integer","minimum":60,"maximum":2_592_000});
         let project = json!({"type":"string","pattern":"^[a-z](?:[a-z0-9-]{0,22}[a-z0-9])?$"});
         let (description, properties, required): (_, _, &[&str]) = match self {
             Self::ComposeDeploy => (

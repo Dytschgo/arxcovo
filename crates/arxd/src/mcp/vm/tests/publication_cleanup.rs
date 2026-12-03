@@ -798,8 +798,8 @@ async fn owner_revocation_is_authorized_generation_scoped_and_never_replayed() {
     // A failed stop stays retryable with one obligation per generation:
     // a duplicate request coalesces while it runs, and the next request
     // after the failure retries it.
-    let published = call(&a, "publish_site", args(1712)).await;
-    assert_eq!(terminal(&a, &published).await["state"], "succeeded");
+    let live_site = call(&a, "publish_site", args(1712)).await;
+    assert_eq!(terminal(&a, &live_site).await["state"], "succeeded");
     fake.stop_failures.store(1, SeqCst);
     let (stop, stop_entered, release_stop) = gate();
     *h.supervisor().publisher.stop_gate.lock().unwrap() = Some(stop);
@@ -840,8 +840,8 @@ async fn owner_revocation_is_authorized_generation_scoped_and_never_replayed() {
     let first = call(&a, "unpublish_site", args(1714)).await;
     assert_eq!(terminal(&a, &first).await["state"], "succeeded");
     // Generation n+1 is live.
-    let published = call(&a, "publish_site", args(1715)).await;
-    assert_eq!(terminal(&a, &published).await["state"], "succeeded");
+    let next_site = call(&a, "publish_site", args(1715)).await;
+    assert_eq!(terminal(&a, &next_site).await["state"], "succeeded");
     assert!(fake.local.load(SeqCst));
     let (starts, receipts) = (fake.starts.load(SeqCst), unpublishes(&h));
     // Replaying the old unpublish returns its receipt and admits nothing.
@@ -1332,7 +1332,7 @@ async fn an_orphaned_residue_receipt_stays_unconfirmed() {
 }
 
 /// A residue publish whose worker cleanup fails before its terminal
-/// receipt write (here the `revoking` checkpoint). Once SQLite recovers,
+/// receipt write (here the `revoking` checkpoint). Once `SQLite` recovers,
 /// the reaper or the final drain releases the intent and settles the
 /// orphaned receipt, which stays unconfirmed on both paths.
 #[tokio::test]

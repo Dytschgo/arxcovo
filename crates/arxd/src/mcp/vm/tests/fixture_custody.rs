@@ -256,7 +256,7 @@ mod custody {
         ensure!(
             unsafe {
                 GetFileType(handle) == FILE_TYPE_DISK
-                    && GetFileInformationByHandle(handle, &mut info) != 0
+                    && GetFileInformationByHandle(handle, &raw mut info) != 0
             },
             "invalid fixture handle"
         );
@@ -277,9 +277,9 @@ mod custody {
     /// exclusive, so no other open can intervene before close.
     #[cfg(windows)]
     pub(super) fn dispose(held: &Held) -> Result<()> {
-        let file = &held.file;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::*;
+        let file = &held.file;
         let info = FILE_DISPOSITION_INFO { DeleteFile: true };
         // The borrowed handle remains open for the synchronous call.
         ensure!(
@@ -287,7 +287,7 @@ mod custody {
                 SetFileInformationByHandle(
                     file.as_raw_handle(),
                     FileDispositionInfo,
-                    (&info as *const FILE_DISPOSITION_INFO).cast(),
+                    (&raw const info).cast(),
                     std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
                 )
             } != 0,
@@ -389,15 +389,16 @@ fn protect_fixture(path: &Path, directory: bool) -> Result<()> {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
                 1,
-                &mut sd,
+                &raw mut sd,
                 ptr::null_mut()
             ) != 0,
             "static fixture descriptor"
         );
         let (mut present, mut defaulted) = (0, 0);
         let (mut owner, mut dacl) = (ptr::null_mut(), ptr::null_mut());
-        let read = GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) != 0
-            && GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) != 0;
+        let read = GetSecurityDescriptorOwner(sd, &raw mut owner, &raw mut defaulted) != 0
+            && GetSecurityDescriptorDacl(sd, &raw mut present, &raw mut dacl, &raw mut defaulted)
+                != 0;
         let set = read
             && SetNamedSecurityInfoW(
                 path_wide.as_ptr(),
@@ -417,18 +418,18 @@ fn protect_fixture(path: &Path, directory: bool) -> Result<()> {
                 path_wide.as_ptr(),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut checked_owner,
+                &raw mut checked_owner,
                 ptr::null_mut(),
-                &mut checked_dacl,
+                &raw mut checked_dacl,
                 ptr::null_mut(),
-                &mut checked,
+                &raw mut checked,
             ) == 0;
         let (mut control, mut revision) = (0, 0);
         let exact = fetched
             && !checked_owner.is_null()
             && !checked_dacl.is_null()
             && EqualSid(owner, checked_owner) != 0
-            && GetSecurityDescriptorControl(checked, &mut control, &mut revision) != 0
+            && GetSecurityDescriptorControl(checked, &raw mut control, &raw mut revision) != 0
             && control & SE_DACL_PROTECTED != 0
             && (*checked_dacl).AceCount == 1;
         if !checked.is_null() {
@@ -555,7 +556,7 @@ impl snapshot::CopyCustody for FixtureCopy<'_> {
     ) -> Result<(), snapshot::Refusal> {
         use std::io::{Read, Seek, SeekFrom};
         let index = usize::from(role == snapshot::FileRole::Vars);
-        let file = &mut self.files(side)[index];
+        let file = &mut *self.files(side)[index];
         file.seek(SeekFrom::Start(offset))
             .and_then(|_| file.read_exact(bytes))
             .map_err(|_| snapshot::Refusal::Io)
@@ -594,7 +595,7 @@ impl snapshot::CopyCustody for FixtureCopy<'_> {
             return Err(snapshot::Refusal::Pin);
         }
         file.rewind()
-            .and_then(|_| file.read_exact(header))
+            .and_then(|()| file.read_exact(header))
             .map_err(|_| snapshot::Refusal::Io)
     }
 
@@ -748,7 +749,7 @@ async fn copy_fixture_snapshot_inner(
     };
     let active_virtual = qcow2_virtual_size(&mut active[0].file)?;
     let source_virtual = match source.as_mut() {
-        Some(held) => qcow2_virtual_size(&mut held[0].file)?,
+        Some(opened) => qcow2_virtual_size(&mut opened[0].file)?,
         None => active_virtual,
     };
     let map_leaf = |slot: ArtifactSlot, proof: ArtifactEvidence| Leaf {
@@ -832,9 +833,9 @@ async fn copy_fixture_snapshot_inner(
         entered.notify_one();
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => anyhow::bail!("fixture snapshot cancelled"),
-            _ = vm_cancel.cancelled() => anyhow::bail!("fixture snapshot lease cancelled"),
-            _ = release.notified() => {}
+            () = cancel.cancelled() => anyhow::bail!("fixture snapshot cancelled"),
+            () = vm_cancel.cancelled() => anyhow::bail!("fixture snapshot lease cancelled"),
+            () = release.notified() => {}
         }
     }
     let mut create = |index: usize, slot: ArtifactSlot, directory| {
@@ -874,9 +875,9 @@ async fn copy_fixture_snapshot_inner(
         entered.notify_one();
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => anyhow::bail!("fixture snapshot cancelled"),
-            _ = vm_cancel.cancelled() => anyhow::bail!("fixture snapshot lease cancelled"),
-            _ = release.notified() => {}
+            () = cancel.cancelled() => anyhow::bail!("fixture snapshot cancelled"),
+            () = vm_cancel.cancelled() => anyhow::bail!("fixture snapshot lease cancelled"),
+            () = release.notified() => {}
         }
     }
     let mut custody = FixtureCopy {

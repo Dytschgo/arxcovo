@@ -85,12 +85,13 @@ async fn authenticated_windows_fixture_build_and_clone_keep_guest_kind() {
 #[tokio::test]
 async fn real_local_sdk_sqlite_journey() {
     // Hang guard only; the journey's step-level assertions are what matter.
-    tokio::time::timeout(Duration::from_secs(120), journey())
+    tokio::time::timeout(Duration::from_mins(2), journey())
         .await
         .unwrap();
 }
 
 async fn journey() {
+    const EXPECTED_TOOL_COUNT: usize = 18 + 4 + 7;
     let mut h = Harness::start(false, false).await;
     let a = h.client(0).await;
     let b = h.client(1).await;
@@ -100,7 +101,6 @@ async fn journey() {
         .iter()
         .map(|tool| tool.name.as_ref())
         .collect::<Vec<_>>();
-    const EXPECTED_TOOL_COUNT: usize = 18 + 4 + 7;
     assert_eq!(names.len(), EXPECTED_TOOL_COUNT);
     assert_eq!(names, ToolName::ALL.map(ToolName::name));
     for (tool_name, required, optional) in [
@@ -327,10 +327,10 @@ async fn journey() {
             "state":"pending","stage":"staging","recipe_id":recipe})
     );
     h.hold_build.notify_one();
-    let built = terminal(&a, &build).await;
-    let template = built["template_id"].clone();
+    let build_result = terminal(&a, &build).await;
+    let template = build_result["template_id"].clone();
     assert_eq!(
-        built,
+        build_result,
         json!({"ok":true,"operation_id":build["operation_id"],"action":"template_build",
             "state":"succeeded","cleanup":"confirmed","recipe_id":recipe,"template_id":template})
     );
@@ -388,9 +388,9 @@ async fn journey() {
         page["entries"][0]["vm_id"].clone(),
         rest["entries"][0]["vm_id"].clone(),
     ];
-    seen.sort_by_key(|id| id.to_string());
+    seen.sort_by_key(std::string::ToString::to_string);
     let mut expected = [vm.clone(), other_vm.clone()];
-    expected.sort_by_key(|id| id.to_string());
+    expected.sort_by_key(std::string::ToString::to_string);
     assert_eq!(seen, expected);
     assert!(rest.get("next_cursor").is_none());
     assert_eq!(
