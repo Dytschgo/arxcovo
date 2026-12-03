@@ -5,7 +5,9 @@
 //! handing it to the executor worker when one runs. `drain` closes admission
 //! with one atomic operation on the same counter, so once it observes zero, no
 //! admitted handler remains and none can be admitted later.
-use super::*;
+#[cfg(test)]
+use super::{Acknowledge, AtomicBool, BTreeMap, IdentityMode, Limits, Mode, PathBuf, Settings};
+use super::{Arc, Execution, Ordering};
 
 /// High bit of `Execution::pending`: admission is closed. Low bits: live tickets.
 const CLOSED: usize = !(usize::MAX >> 1);
@@ -153,7 +155,7 @@ impl Execution {
                 workspace: PathBuf::from("C:\\workspace"),
                 environment: BTreeMap::from([("PATH".into(), "C:\\tools".into())]),
                 limits: Limits {
-                    memory_bytes: 16777216,
+                    memory_bytes: 16_777_216,
                     pids: 8,
                 },
             },
