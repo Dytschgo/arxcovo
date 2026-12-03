@@ -699,6 +699,7 @@ async fn guarded_stdin_handle_tracks_mode_poison_and_frame_bounds() {
             frame,
             cutoff: got,
             ack,
+            ..
         }) = queue.rx.recv().await
         else {
             panic!("expected WriteGuarded");
@@ -754,4 +755,420 @@ async fn guarded_stdin_handle_tracks_mode_poison_and_frame_bounds() {
         stdin.write_guarded(b"{}\r\n".to_vec(), cutoff).await,
         Err(GuardedWriteError::Poisoned)
     );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DriftPhase {
+    Uptime,
+    Liveness,
+    Cancel,
+    Monotonic,
+}
+
+struct DriftClock {
+    now: Instant,
+    uptime: u64,
+    phase: DriftPhase,
+    restored: Arc<AtomicBool>,
+}
+
+impl ClockSource for DriftClock {
+    fn tokio_now(&self) -> Instant {
+        if matches!(self.phase, DriftPhase::Monotonic) {
+            self.restored.store(false, Ordering::Release);
+        }
+        self.now
+    }
+
+    fn uptime_ms(&self) -> u64 {
+        if matches!(self.phase, DriftPhase::Uptime) {
+            self.restored.store(false, Ordering::Release);
+        }
+        self.uptime
+    }
+}
+
+struct DriftCancel {
+    phase: DriftPhase,
+    restored: Arc<AtomicBool>,
+}
+
+impl super::PipeCancellation for DriftCancel {
+    fn is_cancelled(&self) -> bool {
+        if matches!(self.phase, DriftPhase::Cancel) {
+            self.restored.store(false, Ordering::Release);
+        }
+        false
+    }
+}
+
+struct DriftDuringWritePipe {
+    restored: Arc<AtomicBool>,
+    written: Vec<u8>,
+}
+
+impl Write for DriftDuringWritePipe {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.written.extend_from_slice(data);
+        self.restored.store(false, Ordering::Release);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct DriftInterruptedPipe {
+    restored: Arc<AtomicBool>,
+    calls: AtomicUsize,
+}
+
+impl Write for DriftInterruptedPipe {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        self.restored.store(false, Ordering::Release);
+        Err(io::ErrorKind::Interrupted.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Regression probe for Blocker 1: route drift injected during ANY earlier
+/// pre-write check (uptime, caller liveness, cancellation, or monotonic clock)
+/// must be caught by the final route sample immediately before `pipe.write`,
+/// yielding zero bytes written, zero OS write calls, and `Poisoned`.
+#[tokio::test(start_paused = true)]
+async fn route_drift_during_any_earlier_check_writes_zero_bytes_and_poisons() {
+    use super::write_guarded_pipe_verified;
+
+    let frame = b"{\"execute\":\"cont\",\"id\":2}\r\n";
+    let now = Instant::now();
+    let cutoff = TrialCutoff::capture(now + Duration::from_secs(5), 5_000);
+
+    for phase in [
+        DriftPhase::Uptime,
+        DriftPhase::Liveness,
+        DriftPhase::Cancel,
+        DriftPhase::Monotonic,
+    ] {
+        let restored = Arc::new(AtomicBool::new(true));
+        let clocks = DriftClock {
+            now,
+            uptime: 1_000,
+            phase,
+            restored: Arc::clone(&restored),
+        };
+        let cancel = DriftCancel {
+            phase,
+            restored: Arc::clone(&restored),
+        };
+        let poisoned = AtomicBool::new(false);
+        let liveness_restored = Arc::clone(&restored);
+        let verifier_restored = Arc::clone(&restored);
+        let verifier = move || verifier_restored.load(Ordering::Acquire);
+        let mut pipe = CountingPipe {
+            calls: AtomicUsize::new(0),
+            written: Vec::new(),
+        };
+        let outcome = write_guarded_pipe_verified(
+            &mut pipe,
+            (frame, Some(&verifier)),
+            cutoff,
+            &clocks,
+            &poisoned,
+            &cancel,
+            || {
+                if matches!(phase, DriftPhase::Liveness) {
+                    liveness_restored.store(false, Ordering::Release);
+                }
+                false
+            },
+        );
+        assert_eq!(
+            outcome,
+            GuardedWriteOutcome::Poisoned,
+            "route drift during {phase:?} must poison"
+        );
+        assert_eq!(
+            pipe.calls.load(Ordering::Acquire),
+            0,
+            "route drift during {phase:?} must not invoke pipe.write"
+        );
+        assert!(
+            pipe.written.is_empty(),
+            "route drift during {phase:?} wrote {} stale bytes",
+            pipe.written.len()
+        );
+    }
+}
+
+/// Route drift in the residual window (during `pipe.write`), across an
+/// `Interrupted` retry, or via `GuardedStdin::write_guarded_verified` must
+/// poison the channel and reject subsequent writes.
+#[tokio::test(start_paused = true)]
+async fn route_drift_post_write_on_retry_and_in_worker_poisons_channel() {
+    use super::write_guarded_pipe_verified;
+
+    let frame = b"{\"execute\":\"cont\",\"id\":2}\r\n";
+    let now = Instant::now();
+    let cutoff = TrialCutoff::capture(now + Duration::from_secs(5), 5_000);
+    let clocks = MockClocks::new(now, 1_000);
+    let cancel = Shutdown::default();
+    let poisoned = AtomicBool::new(false);
+
+    let restored = Arc::new(AtomicBool::new(true));
+    let verifier_restored = Arc::clone(&restored);
+    let verifier = move || verifier_restored.load(Ordering::Acquire);
+    let mut mid_write_pipe = DriftDuringWritePipe {
+        restored,
+        written: Vec::new(),
+    };
+    assert_eq!(
+        write_guarded_pipe_verified(
+            &mut mid_write_pipe,
+            (frame, Some(&verifier)),
+            cutoff,
+            &*clocks,
+            &poisoned,
+            &cancel,
+            || false,
+        ),
+        GuardedWriteOutcome::Poisoned
+    );
+    assert_eq!(mid_write_pipe.written, frame);
+
+    let retry_restored = Arc::new(AtomicBool::new(true));
+    let retry_verifier_restored = Arc::clone(&retry_restored);
+    let retry_verifier = move || retry_verifier_restored.load(Ordering::Acquire);
+    let mut interrupted_pipe = DriftInterruptedPipe {
+        restored: retry_restored,
+        calls: AtomicUsize::new(0),
+    };
+    assert_eq!(
+        write_guarded_pipe_verified(
+            &mut interrupted_pipe,
+            (frame, Some(&retry_verifier)),
+            cutoff,
+            &*clocks,
+            &poisoned,
+            &cancel,
+            || false,
+        ),
+        GuardedWriteOutcome::Poisoned
+    );
+    assert_eq!(interrupted_pipe.calls.load(Ordering::Acquire), 1);
+
+    let drift_flag = Arc::new(AtomicBool::new(true));
+    let worker_clocks = Arc::new(DriftClock {
+        now,
+        uptime: 1_000,
+        phase: DriftPhase::Uptime,
+        restored: Arc::clone(&drift_flag),
+    });
+    let (stdin, mut queue) = GuardedStdinQueue::pair(worker_clocks);
+    let pipe_calls = Arc::new(AtomicUsize::new(0));
+    let worker_calls = Arc::clone(&pipe_calls);
+    let worker_cancel = Shutdown::default();
+    let worker = tokio::spawn(async move {
+        let Some(GuardedStdinCmd::EnterGuarded { ack }) = queue.rx.recv().await else {
+            panic!("expected EnterGuarded");
+        };
+        let _ = ack.send(Ok(()));
+        let Some(GuardedStdinCmd::WriteGuarded {
+            frame,
+            cutoff,
+            verifier,
+            ack,
+        }) = queue.rx.recv().await
+        else {
+            panic!("expected WriteGuarded");
+        };
+        let mut pipe = CountingPipe {
+            calls: AtomicUsize::new(0),
+            written: Vec::new(),
+        };
+        let outcome = write_guarded_pipe_verified(
+            &mut pipe,
+            (&frame, verifier.as_deref()),
+            cutoff,
+            &*queue.clocks,
+            &queue.poisoned,
+            &worker_cancel,
+            || ack.is_closed(),
+        );
+        worker_calls.store(pipe.calls.load(Ordering::Acquire), Ordering::Release);
+        assert_eq!(outcome, GuardedWriteOutcome::Poisoned);
+        assert!(pipe.written.is_empty());
+        queue.poisoned.store(true, Ordering::Release);
+        let _ = ack.send(Err(GuardedWriteError::Poisoned));
+    });
+    stdin.enter_guarded_mode().await.unwrap();
+    let check_flag = Arc::clone(&drift_flag);
+    assert_eq!(
+        stdin
+            .write_guarded_verified(
+                frame.to_vec(),
+                cutoff,
+                Some(Box::new(move || check_flag.load(Ordering::Acquire))),
+            )
+            .await,
+        Err(GuardedWriteError::Poisoned)
+    );
+    assert!(stdin.is_poisoned());
+    assert_eq!(pipe_calls.load(Ordering::Acquire), 0);
+    assert_eq!(
+        stdin.write_guarded(b"{}\r\n".to_vec(), cutoff).await,
+        Err(GuardedWriteError::Poisoned)
+    );
+    worker.await.unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum VerifierCloseAxis {
+    MonotonicDeadline,
+    BootUptime,
+    CallerClosed,
+    Cancellation,
+    Poison,
+}
+
+/// Regression probe for #532 + #525 combined boundary: if deadline, uptime,
+/// caller liveness, cancellation, or poison closes while a successful route
+/// verifier is running, the post-verifier guard recheck must refuse before
+/// `pipe.write` with zero OS write attempts (and zero additional OS write
+/// attempts on `Interrupted` retry), zero bytes written, and `Poisoned`.
+#[tokio::test(start_paused = true)]
+async fn guard_closing_during_route_verifier_writes_zero_bytes_and_poisons() {
+    use super::write_guarded_pipe_verified;
+
+    let frame = b"{\"execute\":\"cont\",\"id\":2}\r\n";
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(5);
+    let cutoff = TrialCutoff::capture(deadline, 5_000);
+
+    for axis in [
+        VerifierCloseAxis::MonotonicDeadline,
+        VerifierCloseAxis::BootUptime,
+        VerifierCloseAxis::CallerClosed,
+        VerifierCloseAxis::Cancellation,
+        VerifierCloseAxis::Poison,
+    ] {
+        let clocks = MockClocks::new(now, 1_000);
+        let cancel = Shutdown::default();
+        let poisoned = Arc::new(AtomicBool::new(false));
+        let caller_closed = Arc::new(AtomicBool::new(false));
+        let verifier_clocks = Arc::clone(&clocks);
+        let verifier_cancel = cancel.clone();
+        let verifier_poison = Arc::clone(&poisoned);
+        let verifier_closed = Arc::clone(&caller_closed);
+        let verifier = move || {
+            match axis {
+                VerifierCloseAxis::MonotonicDeadline => verifier_clocks.set_tokio(deadline),
+                VerifierCloseAxis::BootUptime => verifier_clocks.set_uptime(5_000),
+                VerifierCloseAxis::CallerClosed => verifier_closed.store(true, Ordering::Release),
+                VerifierCloseAxis::Cancellation => verifier_cancel.cancel(),
+                VerifierCloseAxis::Poison => verifier_poison.store(true, Ordering::Release),
+            }
+            true
+        };
+        let mut pipe = CountingPipe {
+            calls: AtomicUsize::new(0),
+            written: Vec::new(),
+        };
+        let outcome = write_guarded_pipe_verified(
+            &mut pipe,
+            (frame, Some(&verifier)),
+            cutoff,
+            &*clocks,
+            &poisoned,
+            &cancel,
+            || caller_closed.load(Ordering::Acquire),
+        );
+        assert_eq!(
+            outcome,
+            GuardedWriteOutcome::Poisoned,
+            "{axis:?} closing during verifier must poison"
+        );
+        assert_eq!(
+            pipe.calls.load(Ordering::Acquire),
+            0,
+            "{axis:?} closing during verifier must attempt zero OS writes"
+        );
+        assert!(
+            pipe.written.is_empty(),
+            "{axis:?} closing during verifier wrote {} bytes",
+            pipe.written.len()
+        );
+    }
+}
+
+/// Regression probe for post-write recheck symmetry: if any guard (both clocks,
+/// caller liveness, cancellation, or poison) closes while the post-write route
+/// verifier is running, `write_guarded_pipe_verified` must return `Poisoned`,
+/// never `Written`.
+#[tokio::test(start_paused = true)]
+async fn guard_closing_during_post_write_route_verifier_returns_poisoned() {
+    use super::write_guarded_pipe_verified;
+
+    let frame = b"{\"execute\":\"cont\",\"id\":2}\r\n";
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(5);
+    let cutoff = TrialCutoff::capture(deadline, 5_000);
+
+    for axis in [
+        VerifierCloseAxis::MonotonicDeadline,
+        VerifierCloseAxis::BootUptime,
+        VerifierCloseAxis::CallerClosed,
+        VerifierCloseAxis::Cancellation,
+        VerifierCloseAxis::Poison,
+    ] {
+        let clocks = MockClocks::new(now, 1_000);
+        let cancel = Shutdown::default();
+        let poisoned = Arc::new(AtomicBool::new(false));
+        let caller_closed = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let verifier_calls = Arc::clone(&calls);
+        let verifier_clocks = Arc::clone(&clocks);
+        let verifier_cancel = cancel.clone();
+        let verifier_poison = Arc::clone(&poisoned);
+        let verifier_closed = Arc::clone(&caller_closed);
+        let verifier = move || {
+            if verifier_calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                match axis {
+                    VerifierCloseAxis::MonotonicDeadline => verifier_clocks.set_tokio(deadline),
+                    VerifierCloseAxis::BootUptime => verifier_clocks.set_uptime(5_000),
+                    VerifierCloseAxis::CallerClosed => {
+                        verifier_closed.store(true, Ordering::Release);
+                    }
+                    VerifierCloseAxis::Cancellation => verifier_cancel.cancel(),
+                    VerifierCloseAxis::Poison => verifier_poison.store(true, Ordering::Release),
+                }
+            }
+            true
+        };
+        let mut pipe = CountingPipe {
+            calls: AtomicUsize::new(0),
+            written: Vec::new(),
+        };
+        let outcome = write_guarded_pipe_verified(
+            &mut pipe,
+            (frame, Some(&verifier)),
+            cutoff,
+            &*clocks,
+            &poisoned,
+            &cancel,
+            || caller_closed.load(Ordering::Acquire),
+        );
+        assert_eq!(
+            outcome,
+            GuardedWriteOutcome::Poisoned,
+            "{axis:?} closing during post-write verifier must poison"
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert_eq!(pipe.calls.load(Ordering::Acquire), 1);
+        assert_eq!(pipe.written, frame);
+    }
 }

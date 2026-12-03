@@ -240,6 +240,14 @@ fn check_binding_with(
 }
 
 pub(super) fn protected_directory(dir: &File, owner: PSID) -> bool {
+    protected_object(dir, Some(owner))
+}
+
+pub(super) fn protected_system_object(file: &File) -> bool {
+    protected_object(file, None)
+}
+
+fn protected_object(dir: &File, owner: Option<PSID>) -> bool {
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     let (mut actual_owner, mut dacl, mut descriptor) = (null_mut(), null_mut(), null_mut());
     // The descriptor backs the returned SID and DACL until LocalFree.
@@ -266,7 +274,7 @@ pub(super) fn protected_directory(dir: &File, owner: PSID) -> bool {
 
 /// All non-null pointers are backed by a live Windows security descriptor
 /// or by the enrolled account SID.
-unsafe fn protected_descriptor(actual_owner: PSID, dacl: *const ACL, owner: PSID) -> bool {
+unsafe fn protected_descriptor(actual_owner: PSID, dacl: *const ACL, owner: Option<PSID>) -> bool {
     // Untrusted principals cannot change the DACL, delete children or add
     // entries. The verified CurrentUser token and its child have no enabled
     // administrators group. Same-account tampering is outside this boundary.
@@ -277,7 +285,8 @@ unsafe fn protected_descriptor(actual_owner: PSID, dacl: *const ACL, owner: PSID
     unsafe {
         !dacl.is_null()
             && !actual_owner.is_null()
-            && (EqualSid(actual_owner, owner) != 0 || trusted_writer(actual_owner))
+            && (owner.is_some_and(|owner| EqualSid(actual_owner, owner) != 0)
+                || trusted_writer(actual_owner))
             && (*dacl).AceCount <= 64
             && (0..u32::from((*dacl).AceCount)).all(|index| {
                 let mut ace = null_mut();
@@ -694,39 +703,72 @@ pub(super) mod tests {
         "D:P(A;OICI;GRGX;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
     pub(in crate::vm::windows::qualification) const WRITABLE: &str = "D:P(A;OICI;GA;;;WD)";
 
-    struct Descriptor(PSECURITY_DESCRIPTOR);
+    mod acl_fixture {
+        use super::*;
 
-    impl Descriptor {
-        fn from_sddl(sddl: &str) -> Self {
-            use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-            let mut descriptor = null_mut();
-            succeeded(unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    wide(sddl).as_ptr(),
-                    1,
-                    &mut descriptor,
-                    null_mut(),
-                )
-            })
-            .unwrap();
-            Self(descriptor)
+        pub(super) struct Sid {
+            allocation: LocalSid,
         }
 
-        fn dacl(&self) -> *mut ACL {
-            let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut());
-            succeeded(unsafe {
-                GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted)
-            })
-            .unwrap();
-            dacl
+        impl Sid {
+            pub(super) fn parse(text: &str) -> Self {
+                Self {
+                    allocation: canonical_sid(text).unwrap(),
+                }
+            }
+        }
+
+        pub(super) struct Descriptor(PSECURITY_DESCRIPTOR);
+
+        impl Descriptor {
+            pub(super) fn from_sddl(sddl: &str) -> Self {
+                use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+                let mut descriptor = null_mut();
+                // SAFETY: The terminated SDDL and writable output live through the call.
+                succeeded(unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        wide(sddl).as_ptr(),
+                        1,
+                        &mut descriptor,
+                        null_mut(),
+                    )
+                })
+                .unwrap();
+                Self(descriptor)
+            }
+
+            pub(super) fn dacl(&self) -> *mut ACL {
+                let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut());
+                // SAFETY: self owns the converted descriptor and all outputs are writable.
+                succeeded(unsafe {
+                    GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted)
+                })
+                .unwrap();
+                dacl
+            }
+
+            pub(super) fn is_protected(&self, actual_owner: &Sid, enrolled_owner: &Sid) -> bool {
+                // SAFETY: Each Sid owns its canonical_sid allocation. A non-null DACL
+                // points into self's converted descriptor. All three borrows stay live.
+                unsafe {
+                    protected_descriptor(
+                        actual_owner.allocation.0,
+                        self.dacl(),
+                        Some(enrolled_owner.allocation.0),
+                    )
+                }
+            }
+        }
+
+        impl Drop for Descriptor {
+            fn drop(&mut self) {
+                // SAFETY: from_sddl transferred this LocalAlloc allocation to self.
+                unsafe { LocalFree(self.0) };
+            }
         }
     }
 
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            unsafe { LocalFree(self.0) };
-        }
-    }
+    use acl_fixture::{Descriptor, Sid};
 
     pub(in crate::vm::windows::qualification) fn set_dacl(path: &Path, sddl: &str) {
         use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
@@ -749,28 +791,28 @@ pub(super) mod tests {
 
     #[test]
     fn directory_policy_requires_an_enrolled_or_system_owner() {
-        let owner = canonical_sid("S-1-5-21-1-2-3-1001").unwrap();
-        let foreign = canonical_sid("S-1-5-21-1-2-3-1002").unwrap();
-        let system = canonical_sid("S-1-5-18").unwrap();
+        let owner = Sid::parse("S-1-5-21-1-2-3-1001");
+        let foreign = Sid::parse("S-1-5-21-1-2-3-1002");
+        let system = Sid::parse("S-1-5-18");
         let acl = Descriptor::from_sddl(READ_ONLY);
-        assert!(unsafe { protected_descriptor(owner.0, acl.dacl(), owner.0) });
-        assert!(unsafe { protected_descriptor(system.0, acl.dacl(), owner.0) });
-        assert!(!unsafe { protected_descriptor(foreign.0, acl.dacl(), owner.0) });
+        assert!(acl.is_protected(&owner, &owner));
+        assert!(acl.is_protected(&system, &owner));
+        assert!(!acl.is_protected(&foreign, &owner));
     }
 
     #[test]
     fn directory_policy_refuses_unknown_ace_types() {
-        let owner = canonical_sid("S-1-5-21-1-2-3-1001").unwrap();
+        let owner = Sid::parse("S-1-5-21-1-2-3-1001");
         let acl = Descriptor::from_sddl(
             "D:P(OD;;GW;a5140930-5512-42d8-aa70-7d472a726228;;WD)(A;;GRGX;;;WD)",
         );
-        assert!(!unsafe { protected_descriptor(owner.0, acl.dacl(), owner.0) });
+        assert!(!acl.is_protected(&owner, &owner));
     }
 
     #[test]
     fn directory_policy_refuses_own_sid_writes_inherit_only_writes_and_null_dacl() {
         let raw = "S-1-5-21-1-2-3-1001";
-        let owner = canonical_sid(raw).unwrap();
+        let owner = Sid::parse(raw);
         for sddl in [
             format!("D:P(A;;GRGX;;;WD)(A;;GW;;;{raw})"),
             "D:P(A;;GRGX;;;WD)(A;OICIIO;GA;;;CO)".to_owned(),
@@ -778,10 +820,7 @@ pub(super) mod tests {
             "D:NO_ACCESS_CONTROL".to_owned(),
         ] {
             let acl = Descriptor::from_sddl(&sddl);
-            assert!(
-                !unsafe { protected_descriptor(owner.0, acl.dacl(), owner.0) },
-                "{sddl}"
-            );
+            assert!(!acl.is_protected(&owner, &owner), "{sddl}");
         }
     }
 

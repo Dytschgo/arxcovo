@@ -93,6 +93,40 @@ public static class ArxG3RouteClock {
 '@
 }
 
+# Native request and timing JSON is unambiguous: no object may repeat a key
+# (compared ignoring case), and the request and each target admit only their
+# native fields.
+function Assert-G3UniqueJson([Text.Json.JsonElement]$Element) {
+    if ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($prop in $Element.EnumerateObject()) {
+            if (-not $names.Add($prop.Name)) { throw 'duplicate' }
+            Assert-G3UniqueJson $prop.Value
+        }
+    } elseif ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
+        foreach ($item in $Element.EnumerateArray()) { Assert-G3UniqueJson $item }
+    }
+}
+
+function Assert-G3CaptureRequestShape([Text.Json.JsonElement]$Root) {
+    if ($Root.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'shape' }
+    Assert-G3UniqueJson $Root
+    $fields = @('run','boot','generation','nonce','route','topology','policy','origin_port','mode',
+        'host_port','profile','fixture_binding','targets','issued_ms','cutoff_ms')
+    foreach ($prop in $Root.EnumerateObject()) {
+        if ($prop.Name -cnotin $fields) { throw 'shape' }
+    }
+    $targets = [Text.Json.JsonElement]::new()
+    if (-not $Root.TryGetProperty('targets',[ref]$targets)) { return }
+    if ($targets.ValueKind -ne [Text.Json.JsonValueKind]::Array) { throw 'shape' }
+    foreach ($target in $targets.EnumerateArray()) {
+        if ($target.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'shape' }
+        foreach ($prop in $target.EnumerateObject()) {
+            if ($prop.Name -cnotin @('case','transport','identity','destination','evidence_type')) { throw 'shape' }
+        }
+    }
+}
+
 function Get-G3CaptureDeadlineTick([byte[]]$Started,[byte[]]$Request,[string]$RequestSha256,[string]$StartedSha256,[long]$NowTick) {
     if ($RequestSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
         (Get-G3RouteSha256 $Request) -cne $RequestSha256) { throw 'ERR_G3_ROUTE_CAPTURE_REQUEST' }
@@ -109,10 +143,8 @@ function Get-G3CaptureDeadlineTick([byte[]]$Started,[byte[]]$Request,[string]$Re
             if ($prop.Name -cnotin @('request_sha256','origin_uptime_ms','window_start_ms','cutoff_ms') -or
                 -not $timingKeys.Add($prop.Name)) { throw 'shape' }
         }
-        $captureKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($prop in $capture.RootElement.EnumerateObject()) {
-            if (-not $captureKeys.Add($prop.Name)) { throw 'shape' }
-        }
+        Assert-G3UniqueJson $timing.RootElement
+        Assert-G3CaptureRequestShape $capture.RootElement
         $root = $timing.RootElement
         $digest = [Collections.Generic.List[byte]]::new()
         foreach ($item in $root.GetProperty('request_sha256').EnumerateArray()) { $digest.Add($item.GetByte()) }
@@ -214,7 +246,7 @@ function Wait-G3RouteBaseline($Plan,$Ops,[long]$Expires,[long]$RestoreLimit,[str
     if ([long](& $Ops.Tick) -ge $RestoreLimit) { throw 'ERR_G3_ROUTE_RESTORE_LATE' }
 }
 
-function Invoke-G3RouteApply($Plan,$Ops,[string]$Nonce,[string]$Boot,[long]$ApplyNotAfterTick,[long]$DeadlineTick) {
+function Invoke-G3RouteApply($Plan,$Ops,[string]$Nonce,[string]$Boot,[long]$ApplyNotAfterTick,[long]$DeadlineTick,[switch]$Fixture) {
     $restoreLimit = $DeadlineTick - $G3RoutePublishMs
     $leaseMs = 1000L * $Plan.ObserveSeconds
     if ([long](& $Ops.Tick) -ge $ApplyNotAfterTick) { throw 'ERR_G3_ROUTE_LAUNCH_STALE' }
@@ -239,7 +271,11 @@ function Invoke-G3RouteApply($Plan,$Ops,[string]$Nonce,[string]$Boot,[long]$Appl
     $rows = Get-G3RoutePrefixRows $Ops $Plan
     if ($rows.Count -ne 1 -or -not (Test-G3RouteLease $rows[0] $Nonce $digest $leaseMs)) { throw 'ERR_G3_ROUTE_READBACK' }
     Assert-G3RouteSelection $Ops $Plan $Plan.DriftIf $Plan.DriftHop 'ERR_G3_ROUTE_READBACK'
-    & $Ops.Emit 'G3_ROUTE_APPLIED'
+    if ($Fixture) {
+        & $Ops.Emit "G3_ROUTE_APPLIED if=$($Plan.DriftIf) hop=$($Plan.DriftHop) receiver=$($Plan.Receiver)"
+    } else {
+        & $Ops.Emit 'G3_ROUTE_APPLIED'
+    }
 
     $outcome = 'DEADLINE'
     $observeUntil = [Math]::Min($expires,$restoreLimit)
@@ -351,7 +387,10 @@ function Invoke-G3RouteSession($Pins,[string]$Directory,[string]$Volume,[string]
     if ($now -ge $Pins.notAfter) { throw 'ERR_G3_LAUNCH_STALE' }
     if ($Pins.action -ceq 'RouteApply') {
         $deadline = Read-G3RouteDeadline $Pins.route.mailbox $Pins.route.requestHash $Pins.route.startedHash $now
-        Invoke-G3RouteApply $plan $ops $Pins.nonce $boot $Pins.notAfter $deadline
+        $ready = Read-G3FixtureLeaseReady $Pins.route.mailbox $Pins.route.requestHash $Pins.route.startedHash $Pins.route.planHash
+        if ($ready -cne [string]$Pins.route['readyHash']) { throw 'ERR_G3_ROUTE_LEASE_READY' }
+        if ($ready) { Claim-G3FixtureLease $Pins $Directory $Volume $AuthoritySid $ready }
+        Invoke-G3RouteApply $plan $ops $Pins.nonce $boot $Pins.notAfter $deadline -Fixture:([bool]$ready)
     } else {
         $id = $Pins.route.apply
         if ($id -cnotmatch '\A[0-9a-f]{32}\z') { throw 'ERR_G3_ROUTE_ATTRIBUTION' }
@@ -369,4 +408,66 @@ function Invoke-G3RouteSession($Pins,[string]$Directory,[string]$Volume,[string]
         } finally { $receipt.Dispose() }
         Write-Host 'G3_ROUTE_ABSENT'
     }
+}
+
+function Read-G3FixtureLeaseReady([string]$Mailbox,[string]$RequestHash,[string]$StartedHash,[string]$PlanHash) {
+    # Full-profile requests carry no profile and need no readiness record.
+    # Open-minimal requests must present the exact single-use record that the
+    # native qualifier publishes after all regular rows and drift retries.
+    $request = Read-G3RouteFile "$Mailbox\request.json" 1048576
+    $started = Read-G3RouteFile "$Mailbox\started.json" 4096
+    if ((Get-G3RouteSha256 $request) -cne $RequestHash -or (Get-G3RouteSha256 $started) -cne $StartedHash) {
+        throw 'ERR_G3_ROUTE_LEASE_READY'
+    }
+    $utf8 = [Text.UTF8Encoding]::new($false,$true)
+    $capture = $null
+    $timing = $null
+    $regular = [Collections.Generic.List[int]]::new()
+    $drift = [Collections.Generic.List[int]]::new()
+    try {
+        $capture = [Text.Json.JsonDocument]::Parse($utf8.GetString($request))
+        $root = $capture.RootElement
+        Assert-G3CaptureRequestShape $root
+        $profileValue = [Text.Json.JsonElement]::new()
+        if (-not $root.TryGetProperty('profile',[ref]$profileValue)) { return '' }
+        if ($profileValue.ValueKind -ne [Text.Json.JsonValueKind]::String -or
+            $profileValue.GetString() -cne 'open-minimal') { throw 'shape' }
+        $index = 0
+        foreach ($target in $root.GetProperty('targets').EnumerateArray()) {
+            if ($target.GetProperty('case').GetString() -ceq 'RouteDrift') { $drift.Add($index) } else { $regular.Add($index) }
+            $index++
+        }
+        $timing = [Text.Json.JsonDocument]::Parse($utf8.GetString($started))
+        Assert-G3UniqueJson $timing.RootElement
+        $windowStart = $timing.RootElement.GetProperty('window_start_ms').GetUInt64()
+        $cutoff = $timing.RootElement.GetProperty('cutoff_ms').GetUInt64()
+    } catch { throw 'ERR_G3_ROUTE_LEASE_READY' }
+    finally {
+        if ($null -ne $capture) { $capture.Dispose() }
+        if ($null -ne $timing) { $timing.Dispose() }
+    }
+    if ($index -lt 1 -or $index -gt 128 -or $drift.Count -eq 0 -or $PlanHash -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw 'ERR_G3_ROUTE_LEASE_READY'
+    }
+    $schedule = '["arx-open-minimal-schedule-v1","{0}","{1}",[{2}],[{3}]]' -f $RequestHash, $StartedHash,
+        ($regular -join ','), ($drift -join ',')
+    $expected = '{{"request":"{0}","started":"{1}","schedule":"{2}","window":[{3},{4}],"route_plan":"{5}"}}' -f $RequestHash,
+        $StartedHash, (Get-G3RouteSha256 $utf8.GetBytes($schedule)), $windowStart, $cutoff, $PlanHash
+    try { $ready = Read-G3RouteFile "$Mailbox\lease-ready.json" 4096 } catch { throw 'ERR_G3_ROUTE_LEASE_READY' }
+    if (-not [Linq.Enumerable]::SequenceEqual([byte[]]$ready,[byte[]]$utf8.GetBytes($expected))) { throw 'ERR_G3_ROUTE_LEASE_READY' }
+    Get-G3RouteSha256 $ready
+}
+
+function Claim-G3FixtureLease($Pins,[string]$Directory,[string]$Volume,[string]$AuthoritySid,[string]$ReadyHash) {
+    if ($ReadyHash -cnotmatch '\A[0-9a-f]{64}\z') { throw 'ERR_G3_ROUTE_LEASE_READY' }
+    $leaf = "$ReadyHash.lease"
+    $acl = New-G3LaunchAcl $Pins.owner $AuthoritySid
+    $claim = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new("$Directory\$leaf"),
+        'CreateNew','Read,Write','None',4096,'None',$acl)
+    try {
+        Assert-G3LaunchFacts $claim.SafeFileHandle "$Volume$($Directory.Substring(3))\$leaf"
+        Assert-G3LaunchAcl ([ArxG3StorageNative]::QueryHeldSecurityDescriptor($claim.SafeFileHandle)) $Pins.owner $AuthoritySid
+        $claim.Write([Text.Encoding]::ASCII.GetBytes($Pins.nonce))
+        $claim.Flush($true)
+    } finally { $claim.Dispose() }
 }

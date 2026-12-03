@@ -58,6 +58,11 @@ fn be32(record: &[u8], at: usize) -> u32 {
 }
 
 impl RefusalTrace {
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(in crate::vm) fn fixture_test_decode(value: Value) -> Result<Self, ChannelError> {
+        Self::decode(value)
+    }
+
     fn decode(value: Value) -> Result<Self, ChannelError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -130,6 +135,11 @@ impl RefusalTrace {
         Ok(Self { records, schedule })
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(in crate::vm) fn records(&self) -> impl Iterator<Item = TraceRecord<'_>> {
+        self.records.chunks_exact(RECORD_BYTES).map(TraceRecord)
+    }
+
     pub(in crate::vm) fn is_empty(&self) -> bool {
         self.as_ref().is_empty()
     }
@@ -152,15 +162,73 @@ fn timestamp(record: &[u8]) -> u64 {
     u64::from_be_bytes(record[8..16].try_into().expect("record width"))
 }
 
+/// One validated record and its original bytes for evidence hashing.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(in crate::vm) struct TraceRecord<'a>(&'a [u8]);
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl<'a> TraceRecord<'a> {
+    pub(in crate::vm) fn bytes(&self) -> &'a [u8] {
+        self.0
+    }
+
+    pub(in crate::vm) fn uptime(&self) -> u64 {
+        timestamp(self.0)
+    }
+
+    pub(in crate::vm) fn site(&self) -> u8 {
+        self.0[0]
+    }
+
+    pub(in crate::vm) fn held(&self) -> bool {
+        self.site() == HELD
+    }
+
+    pub(in crate::vm) fn binding(&self) -> Option<(u32, u32)> {
+        let row = be32(self.0, 84);
+        (row != UNBOUND).then(|| (row, be32(self.0, 88)))
+    }
+
+    pub(in crate::vm) fn refusal(&self) -> bool {
+        self.site() < HELD
+    }
+
+    pub(in crate::vm) fn protocol(&self) -> u8 {
+        self.0[2]
+    }
+
+    pub(in crate::vm) fn target(&self) -> (std::net::IpAddr, u16) {
+        let ip = if self.0[1] == 4 {
+            std::net::IpAddr::V4(Ipv4Addr::from(be32(self.0, 32)))
+        } else {
+            let addr: [u8; 16] = self.0[32..48].try_into().expect("address width");
+            std::net::IpAddr::V6(addr.into())
+        };
+        (
+            ip,
+            u16::from_be_bytes(self.0[50..52].try_into().expect("port width")),
+        )
+    }
+
+    pub(in crate::vm) fn same_packet(&self, other: &Self) -> bool {
+        self.0[1..4] == other.0[1..4] && self.0[16..84] == other.0[16..84]
+    }
+
+    pub(in crate::vm) fn correlation(&self) -> &[u8] {
+        &self.0[52..84]
+    }
+
+    pub(in crate::vm) fn tcp_syn(&self) -> bool {
+        self.0[3] & 0x17 == 2
+    }
+
+    pub(in crate::vm) fn source_port(&self) -> u16 {
+        u16::from_be_bytes(self.0[48..50].try_into().expect("port width"))
+    }
+}
+
 /// How the backend recognizes one drift row's retry on the wire.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the fixture channel PR dispatches the drift group"
-    )
-)]
 pub(in crate::vm) enum DriftRetry {
     /// A TCP connection retry: a SYN from this guest source port.
     Tcp { source_port: NonZeroU16 },
@@ -186,13 +254,6 @@ pub(in crate::vm) struct DriftHold {
 pub(in crate::vm) struct DriftArm(Value);
 
 impl DriftArm {
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "the fixture channel PR dispatches the drift group"
-        )
-    )]
     pub(in crate::vm) fn new(
         schedule: [u8; DIGEST_BYTES],
         holds: &[DriftHold],
@@ -301,6 +362,44 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         result
     }
 
+    /// A guarded status sample while the lease and backend fault settle.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(in crate::vm) async fn fixture_paused(
+        &mut self,
+        cancel: &Shutdown,
+        cutoff: TrialCutoff,
+    ) -> Result<bool, ChannelError> {
+        if !self.started || self.installer.is_some() {
+            return Err(ChannelError::Unexpected);
+        }
+        let guarded = self.guarded.as_ref().ok_or(ChannelError::Unexpected)?;
+        let mut abort = super::PoisonOnGuardedAbort::new(guarded);
+        let mut stream = self.stream.take().ok_or(ChannelError::Closed)?;
+        let check = || Self::guarded_entry_open(guarded, cancel, cutoff);
+        let status: Status = bounded(cancel, cutoff.deadline(), async {
+            check()?;
+            let mut events = Events::default();
+            let reply = stream
+                .command_guarded(guarded, cutoff, Command::Status, &mut events)
+                .await?;
+            if events.guest_shutdown {
+                return Err(ChannelError::Unexpected);
+            }
+            serde_json::from_value(reply).map_err(|_| ChannelError::Invalid)
+        })
+        .await?;
+        let paused = match (status.running, status.status) {
+            (false, RunStatus::Paused) => true,
+            (true, RunStatus::Running) => false,
+            _ => return Err(ChannelError::Unexpected),
+        };
+        check()?;
+        abort.complete();
+        drop(abort);
+        self.stream = Some(stream);
+        Ok(paused)
+    }
+
     /// The sealed fixture caller supplies its native cutoff and holds the
     /// process while reading this snapshot. Before startup `cont`, the initial
     /// empty check runs on the startup channel; after `cont`, it requires
@@ -346,13 +445,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     /// Arms the single-use drift checkpoint over the guarded stdin channel
     /// before the guest submits its retries. The backend refuses it once its
     /// fault has latched.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "the fixture channel PR dispatches the drift group"
-        )
-    )]
     pub(in crate::vm) async fn drift_arm(
         &mut self,
         cancel: &Shutdown,
@@ -389,13 +481,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     /// resumes the guest. The release is single shot: with the guest not
     /// paused it is still sent, so the backend consumes and discards the
     /// group, and the call is refused.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "the fixture channel PR dispatches the drift group"
-        )
-    )]
     pub(in crate::vm) async fn drift_release(
         &mut self,
         cancel: &Shutdown,

@@ -452,6 +452,8 @@ test('Rust retains every native, Python and package validation with exact comman
           python3 tools/ci/observe_dns.py`,
     `name: Check static acceptance observers with fake transports
         run: python -I -B -m unittest discover -s tools/acceptance -p 'test_static_witness.py'`,
+    `name: Check the open-minimal fixture responder without a guest
+        run: python -I -B -m unittest discover -s tools/acceptance/g3_fixture -v`,
     `name: Test the G3 observer receiver and mailbox relay
         if: runner.os == 'Linux'
         shell: pwsh

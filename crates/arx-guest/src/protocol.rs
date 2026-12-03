@@ -242,7 +242,14 @@ struct WireTags {
 /// Returns a [`ProtocolError`] for transport errors, invalid framing, or
 /// a payload that fails decoding or message validation.
 pub fn read_frame<M: Message>(reader: &mut impl Read) -> Result<Option<M>, ProtocolError> {
-    match read_payload(reader)? {
+    read_bounded_frame(reader, MAX_FRAME)
+}
+
+pub(crate) fn read_bounded_frame<M: Message>(
+    reader: &mut impl Read,
+    max: usize,
+) -> Result<Option<M>, ProtocolError> {
+    match read_bounded_payload(reader, max)? {
         Some(payload) => decode(payload.json()).map(Some),
         None => Ok(None),
     }
@@ -267,6 +274,13 @@ impl Drop for Payload {
 
 /// Reads one frame's payload and checks its framing, UTF-8 and object shape.
 pub(crate) fn read_payload(reader: &mut impl Read) -> Result<Option<Payload>, ProtocolError> {
+    read_bounded_payload(reader, MAX_FRAME)
+}
+
+fn read_bounded_payload(
+    reader: &mut impl Read,
+    max: usize,
+) -> Result<Option<Payload>, ProtocolError> {
     let mut prefix = [0; 4];
     if read_retrying_interrupts(reader, &mut prefix[..1])? == 0 {
         return Ok(None);
@@ -274,7 +288,7 @@ pub(crate) fn read_payload(reader: &mut impl Read) -> Result<Option<Payload>, Pr
     read_remaining(reader, &mut prefix[1..], ProtocolError::TruncatedPrefix)?;
 
     let len = u32::from_be_bytes(prefix) as usize;
-    if !(1..=MAX_FRAME).contains(&len) {
+    if !(1..=max).contains(&len) {
         return Err(ProtocolError::InvalidFrameLength);
     }
     let mut payload = Payload(vec![0; len]);
@@ -344,10 +358,17 @@ fn read_remaining(
 /// Returns a [`ProtocolError`] if validation or bounded serialization fails,
 /// or if the frame cannot be written and flushed.
 pub fn write_frame<M: Message>(writer: &mut impl Write, message: &M) -> Result<(), ProtocolError> {
+    write_bounded_frame(writer, message, &mut [0; MAX_FRAME])
+}
+
+pub(crate) fn write_bounded_frame<M: Message>(
+    writer: &mut impl Write,
+    message: &M,
+    payload: &mut [u8],
+) -> Result<(), ProtocolError> {
     message.validate()?;
     // Cap serialization before writing the frame prefix to the transport.
-    let mut payload = [0; MAX_FRAME];
-    let mut cursor = Cursor::new(payload.as_mut_slice());
+    let mut cursor = Cursor::new(&mut *payload);
     serde_json::to_writer(&mut cursor, message).map_err(|error| {
         if error.is_io() {
             ProtocolError::InvalidFrameLength

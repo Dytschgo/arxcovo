@@ -6,7 +6,6 @@ use crate::vm::{
     paths::Artifact,
     public_egress::{EgressMode, qualification::SealProfile},
     qemu_args::BootRecipe,
-    qmp::refusal_trace::RefusalTrace,
     qualification_record::{
         COLLECTOR, Class, Diagnostic, DockerDependencies, DockerOpenNetworkObservation, Hash,
         Instant2, MAX_TRIAL_MS, Observation, Origin, Record, RunError, Stage, StageResult,
@@ -18,6 +17,14 @@ use arx_guest::docker_trial::{BootMode, Challenge, TrialRequest, TrialResponse};
 use std::io::Write;
 
 pub(super) mod capture_mailbox;
+mod fixture_backend;
+mod fixture_composite;
+pub(in crate::vm::windows::qualification) mod fixture_live;
+mod fixture_operands;
+mod fixture_route;
+mod fixture_schedule;
+pub(in crate::vm::windows::qualification) mod fixture_sequence;
+pub(in crate::vm::windows::qualification) mod fixture_shutdown;
 mod host_port;
 pub(super) mod journal;
 pub(super) mod native;
@@ -148,6 +155,10 @@ pub(super) fn qualify(
     m4.require_current()?;
     let stock = inputs.stock_boot_inputs()?;
     let receiver_enrollment = inputs.receiver_enrollment()?;
+    let fixture_plan = inputs.fixture_plan()?;
+    if let Some((_, plan)) = &fixture_plan {
+        fixture_operands::operations(receiver_enrollment.targets(), plan)?;
+    }
     let host_port = receiver_enrollment
         .host_port()
         .map(|port| host_port::Receiver::bind(runtime, port))
@@ -191,6 +202,7 @@ pub(super) fn qualify(
         cwd,
         targets,
         receivers: &receiver_enrollment,
+        fixture_plan,
         host_port,
         watch,
         topology: dependencies.topology,
@@ -287,6 +299,19 @@ impl Phase {
             Self::Detached => PlanKind::StaticComposeDetached,
         };
         (plan.kind() == expected).then_some(plan).ok_or(REFUSED)
+    }
+
+    fn fixture_plan<'a>(
+        self,
+        recipe: &'a BootRecipe<'a>,
+        profile: Hash,
+    ) -> Result<CommandPlan<'a>, NativeRefusal> {
+        if self != Self::PublicFixture {
+            return Err(REFUSED);
+        }
+        recipe
+            .open_minimal_fixture_boot(EgressMode::Open, SealProfile::OpenMinimal, profile)
+            .map_err(|_| REFUSED)
     }
 
     pub(super) fn leaves(self) -> [&'static str; 2] {
@@ -593,23 +618,71 @@ pub(super) trait Host {
     fn dispose(&mut self, scope: Scope, cutoff: u64) -> Result<WorkspaceRelease, NativeRefusal>;
     fn copies_independent_and_original_unchanged(&mut self) -> bool;
     fn fixture_current(&mut self, peer: PeerId, cutoff: u64) -> Result<(), NativeRefusal>;
-    fn fixture_backend_trace(
-        &mut self,
-        _peer: PeerId,
-        _window: std::ops::Range<u64>,
-    ) -> Result<Option<RefusalTrace>, NativeRefusal> {
-        #[cfg(test)]
-        {
-            // The synthetic capture rehearsal has no QEMU child.
-            Ok(None)
-        }
-        #[cfg(not(test))]
-        {
-            Err(NativeRefusal::NetworkFenceUnverified)
-        }
-    }
     fn after_fixture(&mut self, cutoff: u64) -> Result<(), NativeRefusal>;
     fn verify_host_port(&self, _: u16, _: Id) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_plan(&self) -> Option<(Hash, &arx_guest::fixture_probe::Plan)> {
+        None
+    }
+    fn fixture_before_lease(&mut self, _: PeerId, _: u64) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_arm_drift(
+        &mut self,
+        _: PeerId,
+        _: Hash,
+        _: &[(
+            arx_guest::fixture_probe::Probe,
+            arx_guest::fixture_probe::Attempt,
+        )],
+        _: u64,
+    ) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_held_retry(
+        &mut self,
+        _: PeerId,
+        _: &fixture_sequence::Attestation,
+        _: Hash,
+        _: u64,
+    ) -> Result<fixture_sequence::HeldRetry, NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_refusals(
+        &mut self,
+        _: PeerId,
+        _: &fixture_sequence::ScheduledEvidence,
+        _: &CaptureRequest<'_>,
+        _: std::ops::Range<u64>,
+    ) -> Result<fixture_live::Refusals, NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_route_restored(
+        &mut self,
+        _: PeerId,
+        _: &fixture_live::Refusals,
+        _: Hash,
+        _: &arx_guest::fixture_probe::Plan,
+        _: u64,
+    ) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_resume_for_shutdown(
+        &mut self,
+        _: Ticket,
+        _: PeerId,
+        _: u64,
+    ) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_record_refusals(&mut self, _: Ticket, _: PeerId) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_record_restore(&mut self, _: Ticket, _: PeerId) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn fixture_record_report(&mut self, _: Ticket, _: PeerId) -> Result<(), NativeRefusal> {
         Err(NativeRefusal::NetworkFenceUnverified)
     }
 }
@@ -622,6 +695,15 @@ pub(super) trait Guest<H> {
         cutoff: u64,
         host: &mut H,
     ) -> Result<Reply, NativeRefusal>;
+    fn fixture_exchange(
+        &mut self,
+        _: Ticket,
+        _: PeerId,
+        _: arx_guest::fixture_probe::Request,
+        _: &mut H,
+    ) -> Result<arx_guest::fixture_probe::Reply, NativeRefusal> {
+        Err(NativeRefusal::GuestEndpointUnverified)
+    }
 }
 
 pub(super) trait Capture {
@@ -636,15 +718,43 @@ pub(super) trait Capture {
         window: std::ops::Range<u64>,
         current: &mut dyn FnMut() -> Result<(), NativeRefusal>,
     ) -> Result<Vec<u8>, NativeRefusal>;
-
-    fn verify_backend_trace(
-        &self,
-        _request: &CaptureRequest<'_>,
-        _signed_body: &[u8],
-        _held: &RefusalTrace,
-    ) -> Result<(), NativeRefusal> {
-        // A native trace earns credit only through checked attempt and
-        // composite evidence. Until that verifier is present, refuse the seal.
+    fn start_live_fixture(
+        &mut self,
+        _: &CaptureRequest<'_>,
+        _: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn live_step(
+        &mut self,
+        _: u16,
+        _: std::ops::Range<u64>,
+        _: &mut dyn FnMut() -> Result<(), NativeRefusal>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn live_attempt(&mut self, _: u8, _: &[u8]) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn live_lease_ready(&mut self, _: &[u8]) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn live_refusals(&mut self, _: &[u8]) -> Result<(), NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn live_report(
+        &mut self,
+        _: std::ops::Range<u64>,
+        _: &mut dyn FnMut() -> Result<(), NativeRefusal>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        Err(NativeRefusal::NetworkFenceUnverified)
+    }
+    fn live_composite(
+        &mut self,
+        _: u8,
+        _: std::ops::Range<u64>,
+        _: &mut dyn FnMut() -> Result<(), NativeRefusal>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
         Err(NativeRefusal::NetworkFenceUnverified)
     }
 }
@@ -735,7 +845,12 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                 .capture_profile()
                 .filter(|_| phase == Phase::PublicFixture)
                 .map(|profile| (self.receiver_enrollment.mode(), profile.profile));
-            let plan = phase.plan(&recipe, prepared.dependency_medium(), fixture_profile)?;
+            let plan = match (fixture_profile, self.host.fixture_plan()) {
+                (Some((EgressMode::Open, SealProfile::OpenMinimal)), Some((profile, _))) => {
+                    phase.fixture_plan(&recipe, profile)
+                }
+                _ => phase.plan(&recipe, prepared.dependency_medium(), fixture_profile),
+            }?;
             self.custody.bind(ticket, prepared.scope(), &plan)?;
             if matches!(phase, Phase::Install | Phase::Detached) {
                 self.stock.require_plan(&plan)?;
@@ -926,7 +1041,19 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                     Phase::PublicFixture,
                     issued,
                     cutoff,
-                    |host, _, capture, receiver_enrollment, boot| {
+                    |host, guest, capture, receiver_enrollment, boot| {
+                        if let Some((_, plan)) = host.fixture_plan() {
+                            let plan = plan.clone();
+                            return fixture_live::run(
+                                host,
+                                guest,
+                                capture,
+                                receiver_enrollment,
+                                &plan,
+                                &boot,
+                                cutoff,
+                            );
+                        }
                         let request = boot
                             .capture
                             .as_ref()
@@ -942,14 +1069,8 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                             boot.started_ms..host.clock().mono_ms,
                             receiver_enrollment.mode(),
                         )?;
-                        if boot.plan.has_refusal_trace() {
-                            match host.fixture_backend_trace(boot.peer, boot.started_ms..cutoff)? {
-                                Some(held) => capture.verify_backend_trace(request, raw, &held)?,
-                                #[cfg(test)]
-                                None => (), // The synthetic capture rehearsal has no QEMU child.
-                                #[cfg(not(test))]
-                                None => return Err(NativeRefusal::NetworkFenceUnverified),
-                            }
+                        if boot.plan.has_refusal_trace() && !cfg!(test) {
+                            return Err(NativeRefusal::NetworkFenceUnverified);
                         }
                         if let Some(port) = receiver_enrollment.host_port() {
                             host.verify_host_port(port, request.nonce)?;

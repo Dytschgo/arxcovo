@@ -479,6 +479,21 @@ impl<R, W> Qmp<R, W> {
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) fn for_fixture_test(reader: R, writer: W) -> Self {
+        Self {
+            stream: Some(Stream {
+                reader: BufReader::new(reader),
+                writer,
+                next_id: 1,
+                pending: Vec::new(),
+            }),
+            started: true,
+            installer: None,
+            guarded: None,
+        }
+    }
+
     pub(super) async fn screendump(&mut self, filename: &str) -> Result<(), ChannelError> {
         if self.installer.is_some() {
             return Err(ChannelError::Unexpected);
@@ -815,18 +830,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         cancel: &Shutdown,
         cutoff: guarded_stdin::TrialCutoff,
     ) -> Result<(), ChannelError> {
-        struct PoisonOnAbort<'a> {
-            guarded: &'a guarded_stdin::GuardedStdin,
-            entered: bool,
-        }
-        impl Drop for PoisonOnAbort<'_> {
-            fn drop(&mut self) {
-                if !self.entered {
-                    self.guarded.poison();
-                }
-            }
-        }
-
         if !self.started || self.installer.is_some() || self.guarded.is_some() {
             guarded.poison();
             self.stream = None;
@@ -838,10 +841,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         };
         let deadline = cutoff.deadline();
         let result = {
-            let mut abort = PoisonOnAbort {
-                guarded: &guarded,
-                entered: false,
-            };
+            let mut abort = PoisonOnGuardedAbort::new(&guarded);
             let result = bounded(cancel, deadline, async {
                 Self::guarded_entry_open(&guarded, cancel, cutoff)?;
                 guarded
@@ -858,7 +858,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
                     // entry and restoring the stream.
                     let commit = Self::guarded_entry_open(&guarded, cancel, cutoff);
                     if commit.is_ok() {
-                        abort.entered = true;
+                        abort.complete();
                     }
                     commit
                 }
@@ -1240,3 +1240,39 @@ mod quit_tests {
         }
     }
 }
+
+/// Latch poison if a guarded operation is dropped or leaves incomplete evidence.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+struct PoisonOnGuardedAbort<'a> {
+    stdin: &'a guarded_stdin::GuardedStdin,
+    complete: bool,
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+impl<'a> PoisonOnGuardedAbort<'a> {
+    fn new(stdin: &'a guarded_stdin::GuardedStdin) -> Self {
+        Self {
+            stdin,
+            complete: false,
+        }
+    }
+
+    fn complete(&mut self) {
+        self.complete = true;
+    }
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+impl Drop for PoisonOnGuardedAbort<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.stdin.poison();
+        }
+    }
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+mod fixture_shutdown;
+
+#[cfg(test)]
+mod fixture_shutdown_tests;

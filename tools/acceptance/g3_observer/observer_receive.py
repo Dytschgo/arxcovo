@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import ipaddress
 import json
+import re
 import secrets
 import selectors
 import socket
@@ -301,6 +302,11 @@ def read_step(run, sequence):
 def collect(run, key, pub, plan):
     arm_deadline = deadline_from_file(run / "request.json", ARM_SECONDS)
     request_raw, request = load_request(run)
+    # A live open-minimal report may be signed only after the observer checks
+    # the signed schedule transcript and authenticates every peer constituent.
+    # Both arrive with the live-instruments PR; until then refuse before arming.
+    need(request.get("profile") != MINIMAL,
+         "open-minimal live signing needs the schedule transcript cross-check and peer authentication")
     assignments = local_targets(plan, request)
     rows = {index: Row(request["targets"][index]) for index in assignments}
     tags = run_tags(request_raw, assignments)
@@ -379,7 +385,12 @@ def main():
             run = wait_for_run(args.root, args.wait)
             collect(run, args.key, args.pub, plan)
         elif args.command == "tags":
-            for entry in strict_json(read_bounded(args.run / "tags.json", 16 * 1024, "tags"), "tags"):
+            entries = strict_json(read_bounded(args.run / "tags.json", 16 * 1024, "tags"), "tags")
+            need(isinstance(entries, list) and all(
+                isinstance(entry, list) and len(entry) >= 2 and is_int(entry[0], 127)
+                and all(isinstance(tag, str) and re.fullmatch("(?:[0-9a-f]{2}){1,128}", tag) for tag in entry[1:])
+                for entry in entries), "tags.json entries")
+            for entry in entries:
                 print(*entry)
         else:
             directory(args.run)
