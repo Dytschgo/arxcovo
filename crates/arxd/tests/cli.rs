@@ -95,3 +95,28 @@ fn owner_worker_requires_exact_arguments_and_a_live_pipe() {
         Some(if cfg!(windows) { 4 } else { 2 })
     );
 }
+
+/// Outside Windows x64 the binary only reports `UnsupportedPlatform`, so the
+/// refusal is checked where `main` parses arguments.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn arx_vm_qualify_refuses_trailing_arguments() {
+    let bin = env!("CARGO_BIN_EXE_arx-vm-qualify");
+    for args in [
+        &["--measure-topology", "a", "b", "c", "extra"][..],
+        &["--paused-trial", "a", "b", "extra1", "extra2"][..],
+        &["--init-g3-store", "root", "extra"][..],
+        &["enrollment", "evidence", "extra"][..],
+        &["--full-test", "enrollment", "evidence", "extra"][..],
+        &["--full-docker", "enrollment", "evidence", "extra", "extra2"][..],
+    ] {
+        let output = std::process::Command::new(bin)
+            .args(args)
+            .output()
+            .expect("spawn arx-vm-qualify");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+        assert!(stderr.contains("ERR_INPUT"), "{args:?} stderr:\n{stderr}");
+    }
+}
