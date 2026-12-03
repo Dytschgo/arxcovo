@@ -15,6 +15,72 @@ SUMMARY_SCHEMA = 1
 MAX_OUTCOMES_BYTES = 32 * 1024 * 1024
 MAX_SUMMARY_BYTES = 1024 * 1024
 MAX_SHARDS = 32
+WINDOWS = "x86_64-pc-windows-msvc"
+LINUX = "x86_64-unknown-linux-gnu"
+BACKUP = "crates/arxd/src/vm/compose_backup.rs"
+OWNER = "crates/arxd/src/vm/compose_backup_owner.rs"
+BACKUP_PINS = {
+    BACKUP: "a14278f4fbcaa3ebbb5a18a9428561cf8f619ed189344e2aa0f5bedac7d94440",
+    OWNER: "0445a424f08a48b05868fc79620a492a5018486ca26200ad48eee4ccbab8f867",
+}
+
+
+def mutation_labels(path, functions, lines=None):
+    """Select full cargo-mutants labels, including expression and function-body replacements."""
+    location = "[0-9]+" if lines is None else "(?:" + "|".join(map(str, lines)) + ")"
+    names = "|".join(re.escape(name) for name in functions.split("|"))
+    return rf"^{re.escape(path)}:{location}:[0-9]+: (?:replace |.* in )(?:{names})(?: -> .*| with .*|$)"
+
+
+def backup_scope(platform, shards):
+    # Measure shared functions on Windows and host-specific implementations on
+    # their respective hosts. The file pins bind these ranges to the reviewed cfgs.
+    if platform == WINDOWS:
+        filters = [
+            mutation_labels(BACKUP, "ManagedBackupDir::open|ManagedBackupDir::staging_path|"
+                            "ManagedBackupDir::settled_path|staging_leaf_path|settled_leaf_path|"
+                            "ensure_disjoint_roots|private_subdir|check_no_reparse|remove_attributed_file|"
+                            "BackupNamespace::open|BackupHost::set_custody|BackupHost::reconcile_partials|"
+                            "<impl BackupCustody for ManagedBackupDir>::begin_staging|"
+                            "<impl BackupCustody for ManagedBackupDir>::namespace_id|"
+                            "<impl BackupCustody for ManagedBackupDir>::cleanup_partial_staging|"
+                            "<impl BackupHold for LocalBackupHold>::finish_committed|"
+                            "<impl StagingWriter for LocalStagingWriter>::finish_and_publish|"
+                            "<impl StagingWriter for LocalStagingWriter>::abort_and_cleanup"),
+            mutation_labels(BACKUP, "directory_handle", (561, 568, 569)),
+            mutation_labels(BACKUP, "is_reparse", range(970, 983)),
+            mutation_labels(BACKUP, "BackupNamespace::link", range(614, 617)),
+            mutation_labels(BACKUP, "open_exclusive_private|open_readonly_no_reparse", range(1007, 1063)),
+            mutation_labels(BACKUP, "remove_verified", range(1070, 1102)),
+            mutation_labels(BACKUP, "file_identity", range(1231, 1250)),
+            mutation_labels(OWNER, "OwnerRetirementProof::backup_id|parse|backup_retire_cli|"
+                            "require_authority|confirm|retire|now_ms"),
+            mutation_labels(OWNER, "run", (79,)),
+            mutation_labels(OWNER, "pinned_leaf|open_leaf|absent", (*range(238, 265), *range(273, 276),
+                                                                    *range(300, 307))),
+        ]
+    else:
+        filters = [
+            mutation_labels(BACKUP, "directory_handle", (574,)),
+            mutation_labels(BACKUP, "BackupNamespace::link|leaf_name", range(586, 612)),
+            mutation_labels(BACKUP, "open_exclusive_private", range(989, 1006)),
+            mutation_labels(BACKUP, "remove_verified", range(1104, 1205)),
+            mutation_labels(BACKUP, "file_identity", range(1211, 1226)),
+            mutation_labels(OWNER, "pinned_leaf|open_leaf|open_at|absent|absent::missing",
+                            (*range(266, 272), *range(278, 299), *range(309, 344))),
+        ]
+    # Exercise the ledger namespace decision, enrolled metadata byte cap,
+    # and final capacity gate independently on both hosts.
+    filters.append(mutation_labels(BACKUP, "BackupHost::drive", (1451, 1713, 1742)))
+    return {
+        "package": "arxd", "files": [BACKUP, OWNER], "tests": [],
+        "lib_tests": "vm::compose_backup::", "shards": shards, "platform": platform,
+        "source_pins": BACKUP_PINS, "include_re": "|".join(filters),
+        "covers": "Compose backup custody: owner authority, namespace binding, "
+                  "byte cap and capacity before staging, and attributable deletion",
+    }
+
+
 # A scope is a fixed set of mutated files and the tests that judge them:
 # integration test targets (`tests`), or, for code only the package's own unit
 # tests reach, one library test filter (`lib_tests`, with `tests` empty).
@@ -112,6 +178,8 @@ SCOPES = {
                   "held-directory disjointness, enrollment isolation and revalidation",
         "shards": 3,
     },
+    "compose-backup-custody": backup_scope(WINDOWS, 13),
+    "compose-backup-custody-unix": backup_scope(LINUX, 12),
     "agent-delete-fence": {
         "package": "arxd",
         "files": ["crates/arxd/src/mcp/vm/forwarded.rs"],
@@ -187,7 +255,11 @@ def cargo_status(label, payload):
 
 CARGO_FRESH = cargo_status("Fresh", rf"{PACKAGE_NAME} v{SEMVER}(?: \([^\x00-\x1f\x7f]+\))?")
 CARGO_FINISHED = cargo_status("Finished", rf"`test` profile \[[a-z+ ]+\] target\(s\) in {ELAPSED_SECONDS}")
-CARGO_RUNNING = cargo_status("Running", rf"`[^`\x00-\x1f\x7f]+ ({LIB_TESTS.pattern})`")
+# Cargo prints the module filter without quotes on Windows and with single
+# quotes on Linux. Require a matched pair when it quotes the filter.
+CARGO_RUNNING = cargo_status(
+    "Running", rf"`[^`\x00-\x1f\x7f]+ (?P<quote>')?(?P<filter>{LIB_TESTS.pattern})(?(quote)')`",
+)
 
 
 def scope_spec(scope):
@@ -212,8 +284,10 @@ def judge(spec):
 
 
 def scope_filters(spec):
-    """The mutated files and the inactive-line exclusion; the sweep and the listing share them."""
+    """The source and label filters shared by the sweep and the listing."""
     argv = [arg for path in spec["files"] for arg in ("--file", path)]
+    if "include_re" in spec:
+        argv += ["--re", spec["include_re"]]
     if inactive_lines(spec):
         (path,) = spec["files"]
         lines = "|".join(str(line) for line in inactive_lines(spec))
@@ -294,6 +368,9 @@ def check_item(source, item):
 
 def check_inactive(spec, root=ROOT):
     """Refuse a sweep unless each excluded line is in its reviewed item and the whole file matches."""
+    for path, digest in spec.get("source_pins", {}).items():
+        if file_digest((Path(root) / path).read_bytes()) != digest:
+            raise ValueError(f"{path}: file digest differs from its reviewed bytes; re-review platform ranges")
     items = spec.get("inactive_items", ())
     if not items:
         return
@@ -310,6 +387,13 @@ def check_inactive(spec, root=ROOT):
 
 def pin_report(spec, root=ROOT):
     """The whole-file digest, then each item's lines, current digest and state, for a human re-pin."""
+    if "source_pins" in spec:
+        report = []
+        for path, expected in spec["source_pins"].items():
+            digest = file_digest((Path(root) / path).read_bytes())
+            state = "pinned" if digest == expected else "REFUSED: re-review platform ranges"
+            report.append(f"{path}: file sha256 {digest} {state}")
+        return report
     items = spec.get("inactive_items", ())
     if not items:
         return []
@@ -339,9 +423,11 @@ def matrix(scope, root=ROOT):
     for name in scopes:
         check_inactive(scope_spec(name), root)
     return {
-        "shards": {"include": [{"scope": name, "shard": index, "shards": SCOPES[name]["shards"]}
+        "shards": {"include": [{"scope": name, "shard": index, "shards": SCOPES[name]["shards"],
+                                 "runner": "ubuntu-24.04" if SCOPES[name].get("platform") == LINUX else "windows-latest"}
                                for name in scopes for index in range(SCOPES[name]["shards"])]},
-        "scopes": {"include": [{"scope": name, "shards": SCOPES[name]["shards"]} for name in scopes]},
+        "scopes": {"include": [{"scope": name, "shards": SCOPES[name]["shards"],
+                                 "platform": SCOPES[name].get("platform", WINDOWS)} for name in scopes]},
     }
 
 
@@ -447,7 +533,7 @@ def baseline_tests(spec, log):
     running_command = CARGO_RUNNING.fullmatch(executable)
     result = LIBTEST_RESULT.fullmatch(result_line)
     cases = [LIBTEST_CASE.fullmatch(line) for line in case_lines]
-    if (not CARGO_FINISHED.fullmatch(finished) or not running_command or running_command[1] != lib_tests
+    if (not CARGO_FINISHED.fullmatch(finished) or not running_command or running_command["filter"] != lib_tests
             or not LIBTEST_RUNNING.fullmatch(running_line) or not result or None in cases
             or any((setup_gap, totals_gap, libtest_gap, marker_gap))):
         raise ValueError("Baseline log must hold exactly one passing library test run")
@@ -472,10 +558,11 @@ def count(value, name):
 
 
 def in_scope(spec, mutant):
-    """A mutant record (listed or tested) belongs to the scope's package and files."""
+    """A mutant record (listed or tested) belongs to the scope's package, files and labels."""
     name, path = mutant.get("name"), mutant.get("file")
     return (mutant.get("package") == spec["package"] and path in spec["files"]
-            and type(name) is str and name.startswith(f"{path}:"))
+            and type(name) is str and name.startswith(f"{path}:")
+            and ("include_re" not in spec or re.search(spec["include_re"], name) is not None))
 
 
 def read_mutant_list(scope, document):
@@ -640,6 +727,8 @@ def summarize(scope, shards, mutant_lists, *, commit, platform, baseline_logs=No
         raise ValueError("Commit must be a full lowercase SHA-1")
     if not TARGET.fullmatch(platform):
         raise ValueError("Platform must be a Rust target triple")
+    if spec.get("platform", platform) != platform:
+        raise ValueError("Platform differs from the mutation scope target")
     if not mutant_lists:
         raise ValueError("Expected the scope's mutant list")
     listed = read_mutant_list(scope, mutant_lists[0])
@@ -706,6 +795,8 @@ def read_summary(document):
         raise ValueError("Mutation summary command differs from its scope definition")
     if not SHA.fullmatch(str(document.get("commit"))) or not TARGET.fullmatch(str(document.get("platform"))):
         raise ValueError("Mutation summary needs a full commit SHA and a target triple")
+    if spec.get("platform", document["platform"]) != document["platform"]:
+        raise ValueError("Platform differs from the mutation scope target")
     totals = {key: count(document.get(key), key) for key in COUNTS}
     if count(document.get("total"), "total") != sum(totals.values()):
         raise ValueError("Mutation summary total disagrees with its counts")
@@ -720,7 +811,13 @@ def read_summary(document):
 
 
 def run(scope, output, jobs, shard):
-    check_inactive(scope_spec(scope))
+    spec = scope_spec(scope)
+    check_inactive(spec)
+    if "platform" in spec:
+        host = subprocess.run(["rustc", "--version", "--verbose"], cwd=ROOT, capture_output=True,
+                              check=True, timeout=60).stdout.decode().splitlines()
+        if f"host: {spec['platform']}" not in host:
+            raise ValueError(f"Scope {scope} requires the {spec['platform']} toolchain")
     version = subprocess.run(["cargo", "mutants", "--version"], cwd=ROOT, capture_output=True,
                              check=True, timeout=60).stdout.decode().split()
     if version[-1:] != [CARGO_MUTANTS_VERSION]:
