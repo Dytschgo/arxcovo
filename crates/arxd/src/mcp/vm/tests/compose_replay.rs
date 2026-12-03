@@ -84,6 +84,17 @@ async fn compose_retirement(cleanup: Option<(bool, bool)>) {
         })
         .await;
     }
+    fn db_status_revision(
+        store: &crate::store::vm::VmStore,
+        target: &compose::Target,
+    ) -> Option<u64> {
+        store
+            .transact(|db| db::status(db, "alpha", target))
+            .unwrap()
+            .unwrap()
+            .revision
+    }
+
     let mut h = Harness::start_with_web(false, false, true).await;
     let a = h.client(0).await;
     let (vm, _) = enrolled(&h, &a, 3000).await;
@@ -407,16 +418,6 @@ async fn compose_retirement(cleanup: Option<(bool, bool)>) {
     second.await.unwrap();
     drop(a);
     h.shutdown().await.unwrap();
-    fn db_status_revision(
-        store: &crate::store::vm::VmStore,
-        target: &compose::Target,
-    ) -> Option<u64> {
-        store
-            .transact(|db| db::status(db, "alpha", target))
-            .unwrap()
-            .unwrap()
-            .revision
-    }
 }
 
 #[tokio::test]
@@ -448,45 +449,6 @@ async fn first_deploy_residue(restart: Option<bool>, down: bool) {
         })
         .await;
     }
-    let mut h = Harness::start_with_web(false, false, true).await;
-    let a = h.client(0).await;
-    let (vm, _) = enrolled(&h, &a, 4000).await;
-    let vm_id = parse_id(vm.as_str().unwrap()).unwrap();
-    let store = h.supervisor().controller.compose_store();
-    let rel_id = [0x61_u8; 16];
-    let release: compose::ReleaseInput = serde_json::from_value(json!({
-        "vm_id": vm,
-        "release_id": hex::encode(rel_id),
-        "manifest": {
-            "schema": g::MANIFEST_SCHEMA,
-            "project_id": PROJECT,
-            "volumes": [],
-            "secrets": [],
-            "services": [{
-                "name": "api",
-                "image": format!("example.invalid/api@sha256:{}", hex::encode([0x61_u8; 32])),
-                "platform": g::PLATFORM,
-                "uid": 10001,
-                "gid": 10001,
-                "read_only_rootfs": true,
-                "environment": [],
-                "mounts": [],
-                "secrets": [],
-                "limits": {"cpu_millis": 500, "memory_mib": 512, "pids": 32}
-            }]
-        }
-    }))
-    .unwrap();
-    let enrolled_rel = release.enroll().unwrap();
-    let target = enrolled_rel.target.clone();
-    db::enroll(store, &[enrolled_rel]).unwrap();
-    let generation = store
-        .transact(|tx| db::boot(tx, "alpha", &target))
-        .unwrap()
-        .unwrap();
-    let boot = 11_u64;
-    let (host, mut peer) = tokio::io::duplex(65536);
-
     fn project(desired: g::Desired, residue: bool, revision: Option<u64>) -> g::ProjectView {
         g::ProjectView {
             project_id: PROJECT.into(),
@@ -597,6 +559,46 @@ async fn first_deploy_residue(restart: Option<bool>, down: bool) {
             },
         )
     }
+
+    let mut h = Harness::start_with_web(false, false, true).await;
+    let a = h.client(0).await;
+    let (vm, _) = enrolled(&h, &a, 4000).await;
+    let vm_id = parse_id(vm.as_str().unwrap()).unwrap();
+    let store = h.supervisor().controller.compose_store();
+    let rel_id = [0x61_u8; 16];
+    let release: compose::ReleaseInput = serde_json::from_value(json!({
+        "vm_id": vm,
+        "release_id": hex::encode(rel_id),
+        "manifest": {
+            "schema": g::MANIFEST_SCHEMA,
+            "project_id": PROJECT,
+            "volumes": [],
+            "secrets": [],
+            "services": [{
+                "name": "api",
+                "image": format!("example.invalid/api@sha256:{}", hex::encode([0x61_u8; 32])),
+                "platform": g::PLATFORM,
+                "uid": 10001,
+                "gid": 10001,
+                "read_only_rootfs": true,
+                "environment": [],
+                "mounts": [],
+                "secrets": [],
+                "limits": {"cpu_millis": 500, "memory_mib": 512, "pids": 32}
+            }]
+        }
+    }))
+    .unwrap();
+    let enrolled_rel = release.enroll().unwrap();
+    let target = enrolled_rel.target.clone();
+    db::enroll(store, &[enrolled_rel]).unwrap();
+    let generation = store
+        .transact(|tx| db::boot(tx, "alpha", &target))
+        .unwrap()
+        .unwrap();
+    let boot = 11_u64;
+    let (host, mut peer) = tokio::io::duplex(65536);
+
     let first = tokio::spawn(async move {
         fake_compose_hello(&mut peer, boot).await;
         let key = unknown(&mut peer).await;

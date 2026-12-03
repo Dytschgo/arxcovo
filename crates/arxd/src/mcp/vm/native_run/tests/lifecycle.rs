@@ -28,7 +28,7 @@ async fn reserved(h: &Harness, client: &Client) -> Starting {
     else {
         panic!("scoped start refused")
     };
-    assert!(worker.deadline() >= before + Duration::from_secs(360));
+    assert!(worker.deadline() >= before + Duration::from_mins(6));
     let target = Target {
         vm,
         generation: scope.generation,
@@ -278,9 +278,9 @@ async fn unsuccessful_start_commit_and_expired_or_replaced_epochs_cannot_project
         .as_i64()
         .unwrap();
     h.now.store(expires, Ordering::SeqCst);
-    let expired = call(&client, "vm_get", args.clone()).await;
-    assert_eq!(expired["ready"], false);
-    assert!(expired.get("native_boot_witness").is_none());
+    let after_expiry = call(&client, "vm_get", args.clone()).await;
+    assert_eq!(after_expiry["ready"], false);
+    assert!(after_expiry.get("native_boot_witness").is_none());
     assert!(owner.stop_signalled());
     // Moving the clock backward cannot resurrect an already withdrawn proof.
     h.now.store(expires - 1, Ordering::SeqCst);
@@ -1006,7 +1006,7 @@ async fn release_after_owner_stop_carries_the_receipt_without_fencing() {
         .settle_with(
             h.supervisor(),
             || Ok(()),
-            |_, stop| {
+            |(), stop| {
                 commits.borrow_mut().push(stop.is_some());
                 Ok(())
             },
@@ -1064,7 +1064,7 @@ async fn retryable_release_rollback_keeps_the_on_time_stop_and_its_receipt() {
         .settle_with(
             h.supervisor(),
             || Ok(()),
-            |_, receipt| {
+            |(), receipt| {
                 attempts.set(attempts.get() + 1);
                 assert!(receipt.is_some(), "the owner lost its stop receipt");
                 let committed = ctl.native_store().try_native_transaction(|db| {
@@ -1158,7 +1158,7 @@ async fn retry_fence_serialized_with_concurrent_stop_admission_preserves_on_time
                 }
                 Ok(())
             },
-            |_, receipt| {
+            |(), receipt| {
                 assert!(
                     receipt.is_some(),
                     "the owner did not receive the concurrently admitted stop"

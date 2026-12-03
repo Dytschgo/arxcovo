@@ -367,7 +367,7 @@ async fn compose_backup_wal_end_to_end_restore_retention_cap_and_delete_authorit
     let mut h = Harness::start_with_web(false, false, true).await;
     let a = h.client(0).await;
     let max_bytes = 2 * 1024 * 1024;
-    let (vm, vm_id, generation, target, _backup_dir, managed) =
+    let (vm, vm_id, generation, target, backup_dir, managed) =
         setup_compose_backup_project(&h, &a, 5100, max_bytes).await;
     let fixture_src = tempfile::tempdir().unwrap();
     let (bytes1, digest1) = make_wal_sqlite_bytes(
@@ -447,7 +447,7 @@ async fn compose_backup_wal_end_to_end_restore_retention_cap_and_delete_authorit
     let mut sha1 = [0u8; 32];
     hex::decode_to_slice(&digest1, &mut sha1).unwrap();
     // Restore target inside backup root is refused.
-    let nested_in_backup = _backup_dir.path().join("nested-restore");
+    let nested_in_backup = backup_dir.path().join("nested-restore");
     fs::create_dir_all(&nested_in_backup).unwrap();
     assert!(
         managed
@@ -655,7 +655,7 @@ async fn compose_backup_wal_end_to_end_restore_retention_cap_and_delete_authorit
         f.host.capacity = Some(Capacity {
             free_bytes: 0,
             managed_bytes: 0,
-        })
+        });
     });
     let pressure = call(
         &a,

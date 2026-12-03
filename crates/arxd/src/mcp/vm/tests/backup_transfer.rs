@@ -6,21 +6,6 @@ async fn compose_backup_serial_digest_cap_sequence_query_retry_cancel_and_uncert
     };
     use arx_guest::compose_backup::{BACKUP_CHUNK_BYTES, chunk_count};
 
-    let mut h = Harness::start_with_web(false, false, true).await;
-    let a = h.client(0).await;
-    let max_bytes = 256 * 1024;
-    let (vm, vm_id, generation, target, _backup_dir, _managed) =
-        setup_compose_backup_project(&h, &a, 5200, max_bytes).await;
-    let fixture_src = tempfile::tempdir().unwrap();
-    let (good_bytes, good_digest) = make_wal_sqlite_bytes(
-        fixture_src.path(),
-        "serial",
-        &[("row", 1), ("row2", 2)],
-        24 * 1024,
-    );
-    assert!(good_bytes.len() > BACKUP_CHUNK_BYTES);
-    let store = h.supervisor().controller.compose_store();
-
     // Helper to attach a one-shot custom fake serial handler on a given boot.
     async fn attach_peer(
         h: &Harness,
@@ -57,6 +42,21 @@ async fn compose_backup_serial_digest_cap_sequence_query_retry_cancel_and_uncert
             .unwrap();
         task
     }
+
+    let mut h = Harness::start_with_web(false, false, true).await;
+    let a = h.client(0).await;
+    let max_bytes = 256 * 1024;
+    let (vm, vm_id, generation, target, _backup_dir, _managed) =
+        setup_compose_backup_project(&h, &a, 5200, max_bytes).await;
+    let fixture_src = tempfile::tempdir().unwrap();
+    let (good_bytes, good_digest) = make_wal_sqlite_bytes(
+        fixture_src.path(),
+        "serial",
+        &[("row", 1), ("row2", 2)],
+        24 * 1024,
+    );
+    assert!(good_bytes.len() > BACKUP_CHUNK_BYTES);
+    let store = h.supervisor().controller.compose_store();
 
     // Case 1: Digest mismatch (tampered chunk bytes) -> fails & cleans staging.
     let b1 = good_bytes.clone();
@@ -1050,20 +1050,6 @@ async fn compose_backup_cancel_mid_transfer_and_shared_channel_liveness() {
     };
     use arx_guest::compose_backup::{BACKUP_CHUNK_BYTES, chunk_count};
 
-    // 1. Mid-transfer shutdown cancels cleanly, cleans staging, and attempts
-    // guest release (no backup_id returned).
-    let mut h = Harness::start_with_web(false, false, true).await;
-    let a = h.client(0).await;
-    let max_bytes = 256 * 1024;
-    let (vm, vm_id, generation, _target, _backup_dir, managed) =
-        setup_compose_backup_project(&h, &a, 5400, max_bytes).await;
-    let fixture_src = tempfile::tempdir().unwrap();
-    let (good_bytes, good_digest) =
-        make_wal_sqlite_bytes(fixture_src.path(), "cancel", &[("row", 1)], 24 * 1024);
-    let store = h.supervisor().controller.compose_store();
-
-    // Trigger shutdown deterministically right after chunk 0 writes to real
-    // host staging so the wire channel stays open for best-effort release.
     struct CancelAfterFirstChunkCustody {
         inner: Arc<compose_backup::ManagedBackupDir>,
         cancel: crate::service::Shutdown,
@@ -1120,6 +1106,21 @@ async fn compose_backup_cancel_mid_transfer_and_shared_channel_liveness() {
                 .cleanup_partial_staging(operation_id, backup_id, expected)
         }
     }
+
+    // 1. Mid-transfer shutdown cancels cleanly, cleans staging, and attempts
+    // guest release (no backup_id returned).
+    let mut h = Harness::start_with_web(false, false, true).await;
+    let a = h.client(0).await;
+    let max_bytes = 256 * 1024;
+    let (vm, vm_id, generation, _target, _backup_dir, managed) =
+        setup_compose_backup_project(&h, &a, 5400, max_bytes).await;
+    let fixture_src = tempfile::tempdir().unwrap();
+    let (good_bytes, good_digest) =
+        make_wal_sqlite_bytes(fixture_src.path(), "cancel", &[("row", 1)], 24 * 1024);
+    let store = h.supervisor().controller.compose_store();
+
+    // Trigger shutdown deterministically right after chunk 0 writes to real
+    // host staging so the wire channel stays open for best-effort release.
     *h.supervisor().compose_backup.custody.lock().unwrap() =
         Some(Arc::new(CancelAfterFirstChunkCustody {
             inner: managed,
@@ -1244,7 +1245,7 @@ async fn compose_backup_cancel_mid_transfer_and_shared_channel_liveness() {
     // another project still works (M1).
     let mut h2 = Harness::start_with_web(false, false, true).await;
     let a2 = h2.client(0).await;
-    let (vm2, vm2_id, gen2, _target2, _bdir2, _m2) =
+    let (vm2, second_vm_id, gen2, _target2, _bdir2, _m2) =
         setup_compose_backup_project(&h2, &a2, 5500, max_bytes).await;
     let store2 = h2.supervisor().controller.compose_store();
     let other_rel = [0x62u8; 16];
@@ -1280,7 +1281,7 @@ async fn compose_backup_cancel_mid_transfer_and_shared_channel_liveness() {
                 "UPDATE vm_compose_projects SET desired='started', last_revision=1, committed=1,
                      committed_release=?3, rendered_revision=1, rendered_release=?3, settled_generation=?4
                      WHERE vm=?1 AND project='other-app'",
-                rusqlite::params![vm2_id, "other-app", other_rel, gen2],
+                rusqlite::params![second_vm_id, "other-app", other_rel, gen2],
             )?;
             Ok(())
         })
@@ -1289,7 +1290,7 @@ async fn compose_backup_cancel_mid_transfer_and_shared_channel_liveness() {
     let (host_io2, mut peer2) = tokio::io::duplex(256 * 1024);
     let in_flight_gate = Arc::new(tokio::sync::Notify::new());
     let gate_peer = in_flight_gate.clone();
-    let peer2_task = tokio::spawn(async move {
+    let second_peer = tokio::spawn(async move {
         fake_compose_hello(&mut peer2, 5501).await;
         let Req::ComposeStatus { id, project_id } = fake_compose_read(&mut peer2).await else {
             panic!("expected status probe")
@@ -1417,18 +1418,22 @@ async fn compose_backup_cancel_mid_transfer_and_shared_channel_liveness() {
     );
 
     store2
-        .transact(|tx| crate::store::vm::compose::register_boot(tx, vm2_id, gen2, 5501))
+        .transact(|tx| crate::store::vm::compose::register_boot(tx, second_vm_id, gen2, 5501))
         .unwrap();
     h2.supervisor()
         .compose_backup
         .attach(
-            vm2_id,
+            second_vm_id,
             compose_backup::BackupSession::new(gen2, ch_backup.shared()),
         )
         .unwrap();
     h2.supervisor()
         .compose
-        .attach(store2, vm2_id, compose::Session::new(gen2, ch_lifecycle))
+        .attach(
+            store2,
+            second_vm_id,
+            compose::Session::new(gen2, ch_lifecycle),
+        )
         .unwrap();
 
     *h2.supervisor().compose_backup.timeouts.lock().unwrap() = compose_backup::BackupTimeouts {
@@ -1474,7 +1479,7 @@ async fn compose_backup_cancel_mid_transfer_and_shared_channel_liveness() {
             "alpha",
             RequestId::parse(&key(5510)).unwrap().key,
             &pending.target,
-            host.session(vm2_id).unwrap(),
+            host.session(second_vm_id).unwrap(),
             &h2.supervisor().cancel,
         )
         .await;
@@ -1511,7 +1516,7 @@ async fn compose_backup_cancel_mid_transfer_and_shared_channel_liveness() {
     }
 
     drop(a2);
-    peer2_task.abort();
+    second_peer.abort();
     h2.shutdown().await.unwrap();
 }
 

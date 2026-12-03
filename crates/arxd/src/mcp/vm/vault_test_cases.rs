@@ -304,7 +304,7 @@ async fn vault_tester_gets_next_turn_ahead_of_periodic_backlog() {
     stall.release_and_join().await;
     let passed = tokio::select! {
         biased;
-        _ = second.entered() => panic!("ordinary backlog started another item before vault custody"),
+        () = second.entered() => panic!("ordinary backlog started another item before vault custody"),
         result = vault_result(&client, &version) => result,
     };
     assert!(sweep.await.unwrap().unwrap());
@@ -356,7 +356,7 @@ async fn vault_tester_drain_joins_pending_guest_and_vault_settlement() {
     h.interrupt.take().unwrap().send(()).unwrap();
     teardown.entered().await;
     tokio::select! {
-        _ = recovery.entered() => panic!("recovery started before the vault job settled"),
+        () = recovery.entered() => panic!("recovery started before the vault job settled"),
         result = &mut server => panic!("foreground returned before the vault job settled: {result:?}"),
         result = tokio::time::timeout(Duration::from_secs(3), observed) => result.unwrap().unwrap(),
     }

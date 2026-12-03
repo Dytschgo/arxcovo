@@ -92,7 +92,10 @@ impl<T> Registration<T> {
     /// reservation's own drop removes the entry, so it cannot be refused.
     #[allow(dead_code, reason = "TEST producers are installed in later chunks")]
     pub(super) fn install(&self, value: T) -> Outcome<()> {
-        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match entries.get_mut(&self.subject) {
             Some(entry) if Arc::ptr_eq(&entry.owner, &self.owner) => {
                 entry.value = Some(value);
@@ -106,7 +109,10 @@ impl<T> Registration<T> {
 impl<T> Drop for Registration<T> {
     fn drop(&mut self) {
         let removed = {
-            let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match entries.entry(self.subject) {
                 Entry::Occupied(entry) if Arc::ptr_eq(&entry.get().owner, &self.owner) => {
                     Some(entry.remove())

@@ -15,7 +15,7 @@ use std::{
 const DAEMON: &str = "arxd"; // Reserved by the TEST VM profile loader.
 const LEASE_SECONDS: u64 = 600;
 const SCRIPT_SECONDS: u32 = 30;
-const JOB_BUDGET: Duration = Duration::from_secs(480);
+const JOB_BUDGET: Duration = Duration::from_mins(8);
 const WORKER_SETTLE_BUDGET: Duration = Duration::from_secs(15);
 // One ordinary cleanup item is bounded to four seconds.
 const ACQUISITION_BUDGET: Duration = Duration::from_secs(6);
@@ -46,7 +46,7 @@ impl VaultTester for Tester {
                     inventory: VmInventory {
                         supervisor,
                         principal: DAEMON.into(),
-                        closed: Default::default(),
+                        closed: Arc::default(),
                     },
                     deadline: Instant::now() + JOB_BUDGET,
                     clone_operation: None,
@@ -164,6 +164,7 @@ struct Run {
 
 impl Run {
     fn exercise(&mut self, job: &TestJob) -> Option<ScriptOutcome> {
+        use crate::vm::ScriptResult;
         let vm = self.inventory.supervisor.clone();
         let (recipe_index, guest) = match job.os() {
             ScriptOs::Ubuntu => (0, Guest::UbuntuX86_64),
@@ -191,7 +192,6 @@ impl Run {
             Work::Script(job.content().into(), SCRIPT_SECONDS),
         )?;
         let result = self.wait(script)?;
-        use crate::vm::ScriptResult;
         Some(match result.script? {
             ScriptResult::Exited(0) if result.state != Status::Succeeded => return None,
             ScriptResult::Exited(exit_code) => ScriptOutcome::Exited { exit_code },

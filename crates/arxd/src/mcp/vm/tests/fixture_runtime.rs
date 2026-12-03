@@ -371,7 +371,10 @@ impl Fixture {
     pub(super) fn web_ready(&self, vm: Id) -> bool {
         let live = self.live.lock().unwrap();
         match live.boots.get(&vm) {
-            Some(Slot::Idle(boot)) => boot.origin.as_ref().is_some_and(|claim| claim.verify()),
+            Some(Slot::Idle(boot)) => boot
+                .origin
+                .as_ref()
+                .is_some_and(crate::vm::static_web::OriginPortLease::verify),
             Some(Slot::Exchanging) => live.static_instances.contains_key(&vm),
             None => false,
         }
@@ -379,7 +382,7 @@ impl Fixture {
 
     pub(super) fn reaper(&self) -> FixtureReaper {
         FixtureReaper {
-            after_selection: Default::default(),
+            after_selection: Arc::default(),
             live: self.live.clone(),
             live_changed: self.live_changed.clone(),
             handle: self.handle.clone(),
@@ -482,7 +485,7 @@ impl Fixture {
             let fault = self.snapshot_fault.take();
             let skip_map_update = self.skip_restore_map_update;
             self.snapshot_jobs.spawn(async move {
-                let _working = working;
+                let working_guard = working;
                 let copied = copy_fixture_snapshot(
                     &artifacts,
                     &controller,
@@ -498,7 +501,7 @@ impl Fixture {
                 .await;
                 match copied {
                     Ok(pair) if work.action == 6 && !skip_map_update => {
-                        let mut live = _working.0.lock().unwrap();
+                        let mut live = working_guard.0.lock().unwrap();
                         if work.is_static {
                             if let Some((current, _)) = live.static_instances.get_mut(&vm) {
                                 *current = pair;
@@ -856,18 +859,20 @@ impl Fixture {
                                     .get(&origin_generation)
                                     .cloned()
                             })
-                            .map(Ok)
-                            .unwrap_or_else(|| {
-                                let origin = Arc::new(FixtureOrigin::with_probe_delay(
-                                    origin_generation,
-                                    self.probe_delay_ms.clone(),
-                                )?);
-                                self.origins
-                                    .lock()
-                                    .unwrap()
-                                    .insert(origin_generation, origin.clone());
-                                Ok::<_, anyhow::Error>(origin)
-                            })
+                            .map_or_else(
+                                || {
+                                    let origin = Arc::new(FixtureOrigin::with_probe_delay(
+                                        origin_generation,
+                                        self.probe_delay_ms.clone(),
+                                    )?);
+                                    self.origins
+                                        .lock()
+                                        .unwrap()
+                                        .insert(origin_generation, origin.clone());
+                                    Ok::<_, anyhow::Error>(origin)
+                                },
+                                Ok,
+                            )
                             .map_err(|_| STATE_UNAVAILABLE)?;
                         registry
                             .static_instances
@@ -915,23 +920,20 @@ impl Fixture {
                 let writer_epoch = operation_id;
                 self.jobs.spawn(async move {
                     let _working = working;
-                    let boot = match static_pair {
-                        Some((pair, identity)) => {
-                            Boot::start_static(&artifacts, pair, &identity, &cancel).await
-                        }
-                        None => {
-                            let verified = test_pair
-                                .map(|(slots, [disk, vars])| {
-                                    artifacts.verify(slots.disk, disk)?;
-                                    artifacts.verify(slots.vars, vars)
-                                })
-                                .transpose();
-                            match verified {
-                                Ok(_) => Boot::start(&cancel).await.map_err(|_| {
-                                    FixtureBootFault::at(FixtureBootStage::QmpGuestReadiness)
-                                }),
-                                Err(_) => Err(FixtureBootFault::at(FixtureBootStage::ArtifactHold)),
-                            }
+                    let boot = if let Some((pair, identity)) = static_pair {
+                        Boot::start_static(&artifacts, pair, &identity, &cancel).await
+                    } else {
+                        let verified = test_pair
+                            .map(|(slots, [disk, vars])| {
+                                artifacts.verify(slots.disk, disk)?;
+                                artifacts.verify(slots.vars, vars)
+                            })
+                            .transpose();
+                        match verified {
+                            Ok(_) => Boot::start(&cancel).await.map_err(|_| {
+                                FixtureBootFault::at(FixtureBootStage::QmpGuestReadiness)
+                            }),
+                            Err(_) => Err(FixtureBootFault::at(FixtureBootStage::ArtifactHold)),
                         }
                     };
                     match boot {
@@ -1125,28 +1127,25 @@ impl Fixture {
                     let result = result.and_then(|(status, code)| guest_result(status, code));
                     // A trustworthy result that won settlement returns the
                     // exchange slot; anything else retires the boot.
-                    let retired = match result {
-                        Some(result) => {
-                            let mut registry = live.lock().unwrap();
-                            let status = controller.finish_script(&worker, result)?;
-                            if matches!(status, Status::Succeeded | Status::Failed) {
-                                registry.boots.insert(vm, Slot::Idle(Box::new(boot)));
-                                None
-                            } else {
-                                registry.boots.remove(&vm);
-                                Some(boot)
-                            }
-                        }
-                        None => {
-                            // The guest result was lost: execution unknown.
-                            live.lock().unwrap().boots.remove(&vm);
-                            controller.finish_with_cause(
-                                &worker,
-                                Completion::CleanupUnconfirmed,
-                                Some(FailureReason::ExecutionUnknown),
-                            )?;
+                    let retired = if let Some(result) = result {
+                        let mut registry = live.lock().unwrap();
+                        let status = controller.finish_script(&worker, result)?;
+                        if matches!(status, Status::Succeeded | Status::Failed) {
+                            registry.boots.insert(vm, Slot::Idle(Box::new(boot)));
+                            None
+                        } else {
+                            registry.boots.remove(&vm);
                             Some(boot)
                         }
+                    } else {
+                        // The guest result was lost: execution unknown.
+                        live.lock().unwrap().boots.remove(&vm);
+                        controller.finish_with_cause(
+                            &worker,
+                            Completion::CleanupUnconfirmed,
+                            Some(FailureReason::ExecutionUnknown),
+                        )?;
+                        Some(boot)
                     };
                     if let Some(boot) = retired {
                         if let Some(origin) = &boot.publish_origin {
