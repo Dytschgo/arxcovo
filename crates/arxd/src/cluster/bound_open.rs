@@ -30,7 +30,7 @@ struct ObjectId(u64, u64);
 #[cfg(any(unix, test))]
 fn initial() -> IdentityAbi {
     IdentityAbi {
-        magic: 0x41525849,
+        magic: 0x4152_5849,
         abi_version: 1,
         struct_bytes: 80,
         status: u32::MAX,
@@ -55,7 +55,7 @@ fn words(lo: u32, hi: u32) -> u64 {
 #[cfg(any(unix, test))]
 fn decode(rc: i32, a: &IdentityAbi, kind: u32) -> Result<ObjectId, ()> {
     if rc != ffi::SQLITE_OK
-        || a.magic != 0x41525849
+        || a.magic != 0x4152_5849
         || a.abi_version != 1
         || a.struct_bytes != 80
         || a.status != 0
@@ -65,7 +65,7 @@ fn decode(rc: i32, a: &IdentityAbi, kind: u32) -> Result<ObjectId, ()> {
         || a.flags != 0
         || a.reserved != [0; 6]
         || words(a.nlink_lo, a.nlink_hi) != 1
-        || a.mode & 0o170000 != 0o100000
+        || a.mode & 0o170_000 != 0o100_000
         || a.mode & 0o077 != 0
     {
         return Err(());
@@ -79,7 +79,7 @@ fn decode(rc: i32, a: &IdentityAbi, kind: u32) -> Result<ObjectId, ()> {
 fn qualify(db: &mut Connection) -> Result<(), ()> {
     // Exclusive borrow encloses all public SQLite handle operations. No callbacks/SQL.
     unsafe {
-        if ffi::sqlite3_libversion_number() != 3050002
+        if ffi::sqlite3_libversion_number() != 3_050_002
             || CStr::from_ptr(ffi::sqlite3_sourceid()).to_bytes() != b"2025-06-28 14:00:48 2af157d77fb1304a74176eaee7fbc7c7e932d946bf25325e9c26c91db19e3079"
             || ffi::sqlite3_arxcovo_bound_abi_v1() != 1
             || ffi::sqlite3_arxcovo_qualify_main_v1(db.handle()) != ffi::SQLITE_OK {
@@ -446,7 +446,7 @@ impl<'owner> BoundStores<'owner> {
         match stores.owner.bound_attempt {
             BoundAttempt::Failed(f) => stores.failure = Some(f),
             BoundAttempt::Begun | BoundAttempt::Complete => {
-                stores.failure = Some(BoundFailure::Unavailable)
+                stores.failure = Some(BoundFailure::Unavailable);
             }
             BoundAttempt::Ready if !valid => stores.fail(BoundFailure::Intent),
             BoundAttempt::Ready => {}
@@ -657,7 +657,7 @@ impl<'owner> BoundStores<'owner> {
             self.pending.guard.as_ref().unwrap(),
             &path,
         )
-        .map_err(|_| BoundFailure::Identity)?;
+        .map_err(|()| BoundFailure::Identity)?;
         self.validate_open_layout(readonly)?;
         self.pending.bound = Some(BoundDb {
             db: self.pending.db.take().unwrap(),
@@ -747,7 +747,7 @@ impl<'owner> BoundStores<'owner> {
                     &bound.lease._guard,
                     &bound.dir.join(format!("{}.sqlite3", kind.stem())),
                 )
-                .map_err(|_| BoundFailure::Identity)?;
+                .map_err(|()| BoundFailure::Identity)?;
             }
             self.owner
                 .inspect_validate()
@@ -836,7 +836,7 @@ impl<'owner> BoundStores<'owner> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use std::fs;
+    use std::{cell::Cell, fs};
     thread_local! { static FAULT: std::cell::RefCell<Option<(&'static str, bool)>> = const {std::cell::RefCell::new(None)}; }
     fn probe(dir: &Path, stem: &str, held: bool) {
         let file = fs::OpenOptions::new()
@@ -867,7 +867,7 @@ pub(super) mod tests {
         Ok(())
     }
     thread_local! {
-        static SQL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static SQL: Cell<usize> = const { Cell::new(0) };
         static REACHED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     pub(in crate::cluster) fn application_sql() {
@@ -1012,7 +1012,7 @@ pub(super) mod tests {
             });
             let mut stores = BoundStores::acquire(&mut owner, BoundIntent::Inspect(init().cluster));
             FAULT.with(|f| *f.borrow_mut() = None);
-            assert_eq!(SQL.with(|n| n.get()), 0);
+            assert_eq!(SQL.with(Cell::get), 0);
             if fault == "healthy" {
                 assert_eq!(stores.status(), Ok(()));
                 assert_eq!(stores.opens.len(), 2);
@@ -1036,7 +1036,7 @@ pub(super) mod tests {
                         Ok(())
                     })
                     .unwrap();
-                assert_eq!(SQL.with(|n| n.get()), 2);
+                assert_eq!(SQL.with(Cell::get), 2);
             } else {
                 let expected = match fault {
                     "log-open" => BoundFailure::Open(StoreError::Sql),
@@ -1120,7 +1120,7 @@ pub(super) mod tests {
                         super::super::startup_plan::Refusal::Layout
                     ))
                 );
-                assert_eq!(SQL.with(|n| n.get()), 0);
+                assert_eq!(SQL.with(Cell::get), 0);
                 drop(stores);
                 assert_eq!(l.snapshot(), before);
             }
@@ -1244,13 +1244,13 @@ pub(super) mod tests {
 
                     SQL.with(|n| n.set(0));
                     PAIR_MUTATION.with(|p| {
-                        *p.borrow_mut() = (change == "pair-grow").then_some(path.clone())
+                        *p.borrow_mut() = (change == "pair-grow").then_some(path.clone());
                     });
                     let mut stores =
                         BoundStores::acquire(&mut owner, BoundIntent::Inspect(init().cluster));
                     FAULT.with(|f| *f.borrow_mut() = None);
                     PAIR_MUTATION.with(|p| *p.borrow_mut() = None);
-                    assert_eq!(SQL.with(|n| n.get()), 0);
+                    assert_eq!(SQL.with(Cell::get), 0);
                     if change == "grow" || change == "pair-grow" {
                         assert_eq!(
                             stores.status(),
@@ -1496,7 +1496,7 @@ pub(super) mod tests {
                 assert_eq!(stores.state.is_some(), both);
             }
         }
-        let sql = SQL.with(|n| n.get());
+        let sql = SQL.with(Cell::get);
         drop(stores);
         probe(&owner.plan.state, "cluster-owner", true);
         probe(&owner.plan.state, "cluster-state", false);
@@ -1513,7 +1513,7 @@ pub(super) mod tests {
             before,
             super::super::startup_plan::tests::objects(&owner.plan.state)
         );
-        assert_eq!(SQL.with(|n| n.get()), sql);
+        assert_eq!(SQL.with(Cell::get), sql);
         sql
     }
     fn sqlite_open_path_for_witness(dir: &Path) -> PathBuf {
@@ -1620,7 +1620,7 @@ pub(super) mod tests {
                 &mut owner,
                 BoundIntent::Fresh(init()),
                 |_| Ok(()),
-                |_, _, _| Ok(()),
+                |(), _, _| Ok(()),
             );
             FAULT.with(|f| *f.borrow_mut() = None);
             assert!(observed.is_none());
@@ -1634,7 +1634,7 @@ pub(super) mod tests {
                 &mut owner,
                 BoundIntent::Fresh(init()),
                 |_| -> Result<(), BoundFailure> { panic!("must not retry") },
-                |_, _, _| Ok(()),
+                |(), _, _| Ok(()),
             );
             assert_eq!(retry.failure, first);
             assert!(retry.take_pair().is_err());
@@ -1838,7 +1838,7 @@ pub(super) mod tests {
         valid.status = 0;
         valid.vfs_kind = 1;
         valid.nlink_lo = 1;
-        valid.mode = 0o100600;
+        valid.mode = 0o100_600;
         assert_eq!(decode(0, &valid, 1), Ok(ObjectId(0, 0)));
         for index in 0..14 {
             let mut b = valid;
@@ -1855,14 +1855,14 @@ pub(super) mod tests {
                 9 => b.flags = 1,
                 10 => b.reserved[5] = 1,
                 11 => b.nlink_lo = 2,
-                12 => b.mode = 0o040700,
-                _ => b.mode = 0o100644,
+                12 => b.mode = 0o040_700,
+                _ => b.mode = 0o100_644,
             }
             assert!(decode(0, &b, 1).is_err(), "field {index}");
         }
         assert!(decode(ffi::SQLITE_NOTFOUND, &valid, 1).is_err());
         assert!(decode(0, &valid, 0).is_err());
-        assert_eq!(words(u32::MAX, 0x80000000), 0x80000000ffffffff);
+        assert_eq!(words(u32::MAX, 0x8000_0000), 0x8000_0000_ffff_ffff);
     }
     #[test]
     fn stable_actual_connection_identity() {
@@ -1928,7 +1928,7 @@ pub(super) mod tests {
             ffi::sqlite3_file_control(
                 db.handle(),
                 c"main".as_ptr(),
-                0x41525832,
+                0x4152_5832,
                 std::ptr::from_mut(&mut a).cast(),
             )
         };

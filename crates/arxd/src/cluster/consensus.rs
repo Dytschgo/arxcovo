@@ -1,4 +1,4 @@
-//! Real OpenRaft boundary over durable local stores; no production ingress.
+//! Real `OpenRaft` boundary over durable local stores; no production ingress.
 #![allow(dead_code)]
 use super::{
     enrollment::{Command, Outcome},

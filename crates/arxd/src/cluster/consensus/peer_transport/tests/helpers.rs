@@ -523,7 +523,7 @@ impl AppendDispatch for RpcSpy {
             &r,
         );
         if let Ok(b) = bytes {
-            self.calls.lock().unwrap().push(b)
+            self.calls.lock().unwrap().push(b);
         }
         let reply = BallotReply {
             vote: if pre {

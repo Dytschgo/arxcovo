@@ -201,7 +201,7 @@ fn fresh_join_cannot_construct_stores_without_retained_publication() {
         &mut owner,
         BoundIntent::PublishedJoin(init()),
         |_| Ok(()),
-        |_, _, _| Ok(()),
+        |(), _, _| Ok(()),
     );
     assert!(ready.is_none());
     assert_eq!(stores.io_counts(), (0, 0));
