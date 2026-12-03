@@ -242,10 +242,14 @@ def live_pid(root, deadline):
             except FileNotFoundError:
                 pass
             else:
-                require(stat.S_ISSOCK(mode.st_mode) and (mode.st_uid, mode.st_gid) == (0, DAEMON),
-                        "endpoint")
-                if stat.S_IMODE(mode.st_mode) == 0o660:
+                require(stat.S_ISSOCK(mode.st_mode) and mode.st_uid == 0, "endpoint")
+                permissions = stat.S_IMODE(mode.st_mode)
+                if (mode.st_gid, permissions) == (DAEMON, 0o660):
                     return pid
+                # bind under UMask=0077 creates a root-only socket. The broker
+                # sets its group before granting that group access with chmod.
+                require(permissions == 0o700 and mode.st_gid in (0, DAEMON),
+                        "endpoint")
         require(data["ActiveState"] in {"activating", "active"}, "broker-start")
         time.sleep(0.05)
     raise Refusal("broker-ready-timeout")
@@ -638,7 +642,7 @@ def fixture_metadata(root):
              mode=f"{stat.S_IMODE(metadata.st_mode):04o}", **facts)
 
 
-def start(root, deadline, *, journal_identifier=None):
+def start(root, deadline, *, journal_identifier):
     require(properties(deadline)["LoadState"] == "not-found" and not UNIT.exists(), "unit-collision")
     command(start_argv(root, journal_identifier=journal_identifier), deadline, "unit-start")
 
@@ -655,9 +659,9 @@ def stop(root, deadline, close_requested):
     require(not UNIT.exists() and not os.path.lexists(root / "control/executor.sock"), "unit-residue")
 
 
-def verify_drain(identifier, deadline, expected_drain, *, report=False):
+def verify_drain(identifier, deadline, *, report=False):
     messages = journal(identifier, deadline)
-    confirmed = messages.count("ARX_EXEC_DRAIN confirmed") == expected_drain
+    confirmed = messages.count("ARX_EXEC_DRAIN confirmed") == 1
     if report or not confirmed:
         emit("broker-records", records=messages)
     require(confirmed, "broker-drain")
@@ -707,7 +711,8 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
     receipt = provenance(tuple(receipt.get(field, "") for field in PROVENANCE_FIELDS))
     require(mode in MODES, "qualification-mode")
     emit("provenance", mode=mode, **receipt)
-    phase, owned, created, state, stop_expected = "stage", [], False, False, 0
+    phase, owned, created = "stage", [], False
+    journal_identifier = None
     close_requested = []
     first, cleanup, identity_probes, daemon_probe_attempts, dispatch_attempts = None, "not-started", 0, 0, 0
 
@@ -742,14 +747,12 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
             role(name, uid, report=True)
         stage_tree(root, stage, copy, deadline, mode)
         fixture_metadata(root)
-        # The fixture path is reused in the sweep, and its old journal records
-        # outlive teardown. Both broker starts share only this run's identifier.
+        # The fixture and unit name are reused, and journal records outlive
+        # teardown. Give each broker invocation its own drain evidence.
         journal_identifier = f"arx-a10-{uuid.uuid4().hex}"
         phase = "preflight-setup"
-        state = True
         start(root, deadline, journal_identifier=journal_identifier)
         wait_ready(root, deadline)
-        stop_expected = 1
         phase = "preflight-identity"
         identity_probes += 1
         output = command(account_argv(BUILD) + ["/usr/bin/python3", "-I", "-B", root / "tools/cargo", "--identity", root],
@@ -764,17 +767,16 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
         peer_controls(root, deadline, probe_peer)
         phase = "preflight-drain"
         stop(root, deadline, close_requested)
-        state = False
-        verify_drain(journal_identifier, deadline, stop_expected)
+        stopped_identifier, journal_identifier = journal_identifier, None
+        verify_drain(stopped_identifier, deadline)
         close_requested.clear()
         emit("preflight", setup="ready", drain="confirmed", identity_probes=identity_probes,
              daemon_identity_probes=daemon_probe_attempts, runner_dispatches=0, consensus_invocations=0)
         if mode == "build":
             phase = "build-setup"
-            state = True
+            journal_identifier = f"arx-a10-{uuid.uuid4().hex}"
             start(root, deadline, journal_identifier=journal_identifier)
             pid = wait_ready(root, deadline)
-            stop_expected = 2
             phase = "single-build"
             dispatch_attempts = 1
             prove_build(root, pid, deadline)
@@ -784,10 +786,10 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
     finally:
         try:
             end = time.monotonic() + CLEANUP
-            if state:
+            if journal_identifier is not None:
                 stop(root, end, close_requested)
                 try:
-                    verify_drain(journal_identifier, end, stop_expected, report=first is not None)
+                    verify_drain(journal_identifier, end, report=first is not None)
                 except (Refusal, OSError, subprocess.SubprocessError, UnicodeError, ValueError) as error:
                     # A stopped unit can be reclaimed even if its graceful drain
                     # was not proved. The missing evidence still fails the probe.
