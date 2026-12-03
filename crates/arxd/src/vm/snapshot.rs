@@ -535,9 +535,10 @@ pub trait CopyCustody {
     /// # Errors
     ///
     /// Returns [`Refusal::Cancelled`] or [`Refusal::Deadline`] from the budget,
-    /// [`Refusal::Inspection`] when the path is not a held disk, [`Refusal::Identity`]
-    /// when the named identity disagrees, or [`Refusal::Custody`] when the slot
-    /// cannot be re-pinned.
+    /// [`Refusal::Inspection`] when the path is not a held disk or the helper
+    /// inspection fails, [`Refusal::Identity`] when the named identity disagrees,
+    /// [`Refusal::Io`] when file identity verification fails, or [`Refusal::Custody`]
+    /// when the slot cannot be re-pinned.
     fn inspect(
         &mut self,
         info: &SnapshotInfo<'_>,

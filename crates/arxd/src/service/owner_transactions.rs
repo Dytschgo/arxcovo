@@ -369,7 +369,8 @@ impl std::fmt::Display for RightReport {
 ///
 /// Returns [`Failure::RecoveryRequired`] when an unrecovered [`RightState::Intent`]
 /// is still recorded. A failed revoke returns [`Failure::Io`]. Reading or
-/// replacing the record propagates that call's [`Failure`].
+/// replacing the record, or observing the right via [`BatchRight::observe`],
+/// propagates that call's [`Failure`].
 pub fn uninstall_right(
     s: &mut impl OwnerStore,
     r: &mut impl BatchRight,

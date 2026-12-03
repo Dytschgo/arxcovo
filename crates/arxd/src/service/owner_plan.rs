@@ -133,7 +133,7 @@ pub trait OsManager {
     /// can return [`Error::OwnerRequired`], [`Error::NativeAdapterMissing`],
     /// [`Error::Manager`], [`Error::Permissions`], [`Error::Layout`], [`Error::Config`],
     /// [`Error::Rights`], [`Error::Identity`], [`Error::Workspace`], [`Error::Active`],
-    /// and [`Error::NotInstalled`].
+    /// [`Error::NotInstalled`], and [`Error::Foreign`].
     fn apply(&mut self, operation: &Operation) -> Result<(), Error>;
 }
 impl Plan {
@@ -446,9 +446,9 @@ pub fn owner_plan(l: &Layout, c: &OwnerContext<'_>, action: Action) -> Result<Pl
 /// # Errors
 ///
 /// Returns [`Error::OwnerRequired`] or [`Error::Layout`] when the caller is not
-/// authorized, and [`Error::Config`], [`Error::Rights`], [`Error::Identity`],
-/// [`Error::AccountMissing`], or [`Error::Workspace`] when revalidation or
-/// serialization of the new or previous config fails.
+/// authorized, and [`Error::Config`], [`Error::Rights`], [`Error::Identity`], or
+/// [`Error::Workspace`] when revalidation or serialization of the new or previous
+/// config fails.
 pub fn configure_plan(
     l: &Layout,
     c: &OwnerContext<'_>,
@@ -514,9 +514,8 @@ pub fn configure_plan(
 /// # Errors
 ///
 /// On non-Windows, [`ServiceConfig::revalidate`] returns [`Error::Config`],
-/// [`Error::Rights`], [`Error::Identity`], [`Error::AccountMissing`], or
-/// [`Error::Workspace`]. [`owner_plan`] then returns [`Error::OwnerRequired`] or
-/// [`Error::Layout`].
+/// [`Error::Rights`], [`Error::Identity`], or [`Error::Workspace`]. [`owner_plan`]
+/// then returns [`Error::OwnerRequired`] or [`Error::Layout`].
 pub fn uninstall_plan(
     l: &Layout,
     c: &OwnerContext<'_>,

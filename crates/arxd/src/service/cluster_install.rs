@@ -274,7 +274,7 @@ fn ids_valid(ids: &Ids) -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`InstallError::Argument`] or [`InstallError::Account`] when the request cannot be rendered.
+/// Returns [`InstallError::Argument`], [`InstallError::Account`], or [`InstallError::Io`] when the request cannot be rendered.
 pub fn document(
     r: &Request,
     ids: &Ids,

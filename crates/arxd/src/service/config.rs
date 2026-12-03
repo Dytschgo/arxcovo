@@ -416,7 +416,7 @@ impl ServiceConfig {
     }
     /// # Errors
     ///
-    /// Returns [`Error::Config`], [`Error::Rights`], [`Error::Identity`], [`Error::AccountMissing`], or [`Error::Workspace`] when the stored config no longer validates.
+    /// Returns [`Error::Config`], [`Error::Rights`], [`Error::Identity`], or [`Error::Workspace`] when the stored config no longer validates.
     pub fn revalidate(&self, layout: &Layout, resolver: &impl Resolver) -> Result<(), Error> {
         self.validate(layout, resolver)?;
         if self.revisions != revisions(&self.wire, resolver)? {
@@ -449,7 +449,7 @@ impl ServiceConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Config`], [`Error::Rights`], [`Error::Identity`], [`Error::AccountMissing`], or [`Error::Workspace`] when the stored bytes are refused.
+    /// Returns [`Error::Config`], [`Error::Rights`], [`Error::Identity`], or [`Error::Workspace`] when the stored bytes are refused.
     pub fn parse_inventory(
         bytes: &[u8],
         layout: &Layout,

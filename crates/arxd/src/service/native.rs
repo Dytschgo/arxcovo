@@ -310,9 +310,8 @@ pub(super) fn read_fixture_tree(
 /// # Errors
 ///
 /// Returns [`Error::Layout`] or [`Error::Permissions`] when the pinned files cannot
-/// be opened, and [`Error::Config`], [`Error::Rights`], [`Error::Identity`],
-/// [`Error::AccountMissing`], or [`Error::Workspace`] when
-/// [`ServiceConfig::parse_inventory`] refuses the bytes.
+/// be opened, and [`Error::Config`], [`Error::Rights`], [`Error::Identity`], or
+/// [`Error::Workspace`] when [`ServiceConfig::parse_inventory`] refuses the bytes.
 pub fn read_config(layout: &Layout) -> Result<ServiceConfig, Error> {
     read_config_with(layout, &NativeResolver, || {
         if layout.platform() != os::PLATFORM {

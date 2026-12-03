@@ -97,7 +97,7 @@ impl Query {
     }
     /// # Errors
     ///
-    /// Returns [`Error::Layout`] on Windows, [`Error::Active`] or [`Error::NotInstalled`] when the expectation fails, or [`Error::Manager`] when unload is refused.
+    /// Returns [`Error::Foreign`] when a foreign unit or artifact is present, [`Error::Layout`] on Windows, [`Error::Active`] or [`Error::NotInstalled`] when the expectation fails, or [`Error::Manager`] when the state is unknown or unload is refused.
     pub fn expect(
         self,
         expectation: Expect,
@@ -122,7 +122,7 @@ impl Query {
     }
     /// # Errors
     ///
-    /// Returns [`Error::Manager`] when `primary` is not safe for this gate.
+    /// Returns [`Error::Foreign`] or [`Error::Manager`] when `primary` or the manager state is not safe for this gate.
     pub fn gate(self, gate: Gate, primary: Artifact) -> Result<bool, Error> {
         self.safe(primary)?;
         Ok(match gate {
@@ -149,7 +149,7 @@ impl Query {
     }
     /// # Errors
     ///
-    /// Returns [`Error::Manager`] when the unit state is not a known status.
+    /// Returns [`Error::Foreign`] when a foreign unit or artifact is present, or [`Error::Manager`] when the unit state is not a known status.
     pub fn linux_status(self, primary: Artifact) -> Result<Status, Error> {
         self.safe(primary)?;
         match (primary, self) {
