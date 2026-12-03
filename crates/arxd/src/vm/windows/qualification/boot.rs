@@ -26,7 +26,7 @@ pub(super) fn marker() -> Result<[u8; 32], NativeRefusal> {
     let mut length = 0;
     let bytes = buffer.as_mut_ptr().cast::<u8>();
     // The aligned, initialized output buffer and return length outlive the call.
-    let status = unsafe { query(GetCurrentProcess(), CLASS, bytes, capacity, &mut length) };
+    let status = unsafe { query(GetCurrentProcess(), CLASS, bytes, capacity, &raw mut length) };
     if status != 0 || !(HEADER_BYTES..=capacity).contains(&length) {
         return Err(reason);
     }

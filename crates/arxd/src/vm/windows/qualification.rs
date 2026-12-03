@@ -1343,7 +1343,7 @@ fn empty_job() -> Result<(), NativeRefusal> {
     let mut flags = 0;
     // Query only our own empty, unnamed Job. Assignment, nesting and
     // supervisor loss are later stages and cannot be inferred here.
-    if unsafe { GetHandleInformation(job.0.as_raw_handle(), &mut flags) } == 0
+    if unsafe { GetHandleInformation(job.0.as_raw_handle(), &raw mut flags) } == 0
         || flags & HANDLE_FLAG_INHERIT != 0
         || !matches!(job.active(), Ok(0))
     {
@@ -1395,7 +1395,7 @@ fn canonical_sid(raw: &str) -> Result<LocalSid, NativeRefusal> {
     let sid = LocalSid::parse(raw).map_err(|_| reason)?;
     let mut output = null_mut();
     // The OS round trip rejects aliases and noncanonical SID spellings.
-    if unsafe { ConvertSidToStringSidW(sid.0, &mut output) } == 0 || output.is_null() {
+    if unsafe { ConvertSidToStringSidW(sid.0, &raw mut output) } == 0 || output.is_null() {
         return Err(reason);
     }
     let expected = wide(raw);
@@ -1436,7 +1436,7 @@ fn platform() -> Result<u32, NativeRefusal> {
     };
     // The extended buffer is selected by its size. Check the actual machine
     // separately so an emulated process does not qualify an ARM64 host.
-    if unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, &mut machine) } == 0
+    if unsafe { IsWow64Process2(GetCurrentProcess(), &raw mut process, &raw mut machine) } == 0
         || process != IMAGE_FILE_MACHINE_UNKNOWN
         || machine != IMAGE_FILE_MACHINE_AMD64
         || unsafe { RtlGetVersion(ptr_of(&mut version).cast()) } != 0
@@ -1466,7 +1466,7 @@ fn windows_revision() -> Result<u32, NativeRefusal> {
             RRF_RT_REG_DWORD,
             null_mut(),
             ptr_of(&mut value),
-            &mut size,
+            &raw mut size,
         )
     };
     if status != ERROR_SUCCESS || size != 4 {
@@ -1490,7 +1490,7 @@ fn machine_guid() -> Result<[u8; 16], NativeRefusal> {
             RRF_RT_REG_SZ,
             null_mut(),
             value.as_mut_ptr().cast(),
-            &mut size,
+            &raw mut size,
         )
     };
     // Thirty-six UTF-16 units and the terminator.
@@ -1530,7 +1530,7 @@ fn hypervisor_present() -> Result<bool, NativeRefusal> {
                 0,
                 ptr_of(&mut value),
                 size_of_val(&value) as u32,
-                &mut written,
+                &raw mut written,
             )
         };
         match (status, written, value) {
@@ -1695,7 +1695,7 @@ fn lsa_text(text: &LSA_UNICODE_STRING) -> String {
 fn lsa_logon(luid: &LUID, owner: PSID) -> Option<LsaLogon> {
     let mut data = null_mut();
     // The LSA allocates the record; it is released below.
-    if unsafe { LsaGetLogonSessionData(luid, &mut data) } < 0 || data.is_null() {
+    if unsafe { LsaGetLogonSessionData(luid, &raw mut data) } < 0 || data.is_null() {
         return None;
     }
     // A successful call returned one complete record.
@@ -1748,7 +1748,7 @@ fn console_evidence(
         && now_identity.authentication.HighPart == luid.HighPart
         && unsafe { EqualSid(now_identity.logon_sid(), token.identity.logon_sid()) } != 0;
     let mut time = FILETIME::default();
-    unsafe { GetSystemTimeAsFileTime(&mut time) };
+    unsafe { GetSystemTimeAsFileTime(&raw mut time) };
     let now = ((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)) as i64;
     Ok(ConsoleEvidence {
         token_session: session,

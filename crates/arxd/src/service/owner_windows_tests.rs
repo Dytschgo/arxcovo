@@ -42,11 +42,16 @@ fn prepare(dir: &Path) -> ProtectionPolicy {
         let (mut owner, mut acl) = (null_mut(), null_mut());
         let (mut present, mut defaulted) = (0, 0);
         assert_ne!(
-            GetSecurityDescriptorOwner(sd.as_ptr(), &mut owner, &mut defaulted),
+            GetSecurityDescriptorOwner(sd.as_ptr(), &raw mut owner, &raw mut defaulted),
             0
         );
         assert_ne!(
-            GetSecurityDescriptorDacl(sd.as_ptr(), &mut present, &mut acl, &mut defaulted),
+            GetSecurityDescriptorDacl(
+                sd.as_ptr(),
+                &raw mut present,
+                &raw mut acl,
+                &raw mut defaulted
+            ),
             0
         );
         let mut path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -515,7 +520,7 @@ fn n9_exact_system_descriptor_and_default_owner() {
     let mut owner = null_mut();
     let mut defaulted = 0;
     assert_ne!(
-        unsafe { GetSecurityDescriptorOwner(sd.as_ptr(), &mut owner, &mut defaulted) },
+        unsafe { GetSecurityDescriptorOwner(sd.as_ptr(), &raw mut owner, &raw mut defaulted) },
         0
     );
     assert_eq!(defaulted, 0);
@@ -540,26 +545,26 @@ fn n10_synthetic_lsa_only() {
             MaximumLength: 36,
             Buffer: name.as_mut_ptr(),
         };
-        assert_eq!(observed(0, &s, 1), Ok(true));
+        assert_eq!(observed(0, &raw const s, 1), Ok(true));
         let malformed = LSA_UNICODE_STRING {
             Length: 1,
             MaximumLength: 2,
             Buffer: name.as_mut_ptr(),
         };
         assert_eq!(observed(0, [s, malformed].as_ptr(), 2), Err(Failure::Io));
-        assert_eq!(observed(0, &s, 65), Err(Failure::Io));
+        assert_eq!(observed(0, &raw const s, 65), Err(Failure::Io));
         s.Length = 31;
-        assert_eq!(observed(0, &s, 1), Err(Failure::Io));
+        assert_eq!(observed(0, &raw const s, 1), Err(Failure::Io));
         s.Length = 130;
-        assert_eq!(observed(0, &s, 1), Err(Failure::Io));
+        assert_eq!(observed(0, &raw const s, 1), Err(Failure::Io));
         s.Length = 34;
         s.MaximumLength = 30;
-        assert_eq!(observed(0, &s, 1), Err(Failure::Io));
+        assert_eq!(observed(0, &raw const s, 1), Err(Failure::Io));
         s.MaximumLength = 36;
         name[0] = u16::from(b's');
-        assert_eq!(observed(0, &s, 1), Ok(false));
+        assert_eq!(observed(0, &raw const s, 1), Ok(false));
         s.Buffer = null_mut();
-        assert_eq!(observed(0, &s, 1), Err(Failure::Io));
+        assert_eq!(observed(0, &raw const s, 1), Err(Failure::Io));
     }
 }
 
@@ -1188,7 +1193,14 @@ pub(in crate::service) fn unprotect_install_fixture(temp: &tempfile::TempDir) {
     let sd = descriptor(&format!("O:{who}D:(A;;FA;;;{who})")).unwrap();
     let (mut acl, mut present, mut defaulted) = (null_mut(), 0, 0);
     assert_ne!(
-        unsafe { GetSecurityDescriptorDacl(sd.as_ptr(), &mut present, &mut acl, &mut defaulted) },
+        unsafe {
+            GetSecurityDescriptorDacl(
+                sd.as_ptr(),
+                &raw mut present,
+                &raw mut acl,
+                &raw mut defaulted,
+            )
+        },
         0
     );
     assert_eq!(

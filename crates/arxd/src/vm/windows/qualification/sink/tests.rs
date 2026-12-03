@@ -15,7 +15,7 @@ fn user() -> (Vec<usize>, String) {
     let mut text = null_mut();
     assert_ne!(
         unsafe {
-            windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &mut text)
+            windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &raw mut text)
         },
         0
     );
@@ -39,7 +39,7 @@ fn directory(parent: &Path, name: &str, sddl: &str) -> LocalPath {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 wide_sddl.as_ptr(),
                 1,
-                &mut descriptor,
+                &raw mut descriptor,
                 null_mut(),
             )
         },
@@ -50,7 +50,7 @@ fn directory(parent: &Path, name: &str, sddl: &str) -> LocalPath {
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let ok = unsafe { CreateDirectoryW(wide(&path).as_ptr(), &attributes) };
+    let ok = unsafe { CreateDirectoryW(wide(&path).as_ptr(), &raw const attributes) };
     unsafe { LocalFree(descriptor) };
     assert_ne!(ok, 0, "{}", io::Error::last_os_error());
     LocalPath::parse(path.to_str().unwrap()).unwrap()
@@ -1276,7 +1276,7 @@ fn the_descriptor_decision_checks_owner_and_every_grant() {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     wide_sddl.as_ptr(),
                     1,
-                    &mut descriptor,
+                    &raw mut descriptor,
                     null_mut(),
                 )
             },
@@ -1286,11 +1286,16 @@ fn the_descriptor_decision_checks_owner_and_every_grant() {
         let (mut owner, mut defaulted, mut present, mut dacl) = (null_mut(), 0, 0, null_mut());
         unsafe {
             assert_ne!(
-                GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted),
+                GetSecurityDescriptorOwner(descriptor, &raw mut owner, &raw mut defaulted),
                 0
             );
             assert_ne!(
-                GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted),
+                GetSecurityDescriptorDacl(
+                    descriptor,
+                    &raw mut present,
+                    &raw mut dacl,
+                    &raw mut defaulted
+                ),
                 0
             );
         }

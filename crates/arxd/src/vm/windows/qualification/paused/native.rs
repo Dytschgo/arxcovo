@@ -1330,13 +1330,13 @@ pub(in crate::vm::windows::qualification) fn cpu_scope() -> Result<u32, ReserveC
     check_cpu_scope(
         || {
             let mut in_job = 0;
-            (unsafe { IsProcessInJob(process, null_mut(), &mut in_job) } != 0)
+            (unsafe { IsProcessInJob(process, null_mut(), &raw mut in_job) } != 0)
                 .then_some(in_job != 0)
         },
         || unsafe { GetActiveProcessorGroupCount() },
         || {
             let (mut current, mut system) = (0, 0);
-            (unsafe { GetProcessAffinityMask(process, &mut current, &mut system) } != 0)
+            (unsafe { GetProcessAffinityMask(process, &raw mut current, &raw mut system) } != 0)
                 .then_some(current)
         },
     )

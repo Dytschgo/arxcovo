@@ -946,7 +946,7 @@ fn nt_open(
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: dir.as_raw_handle(),
-        ObjectName: &object,
+        ObjectName: &raw const object,
         Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         SecurityDescriptor: null(),
         SecurityQualityOfService: null(),
@@ -957,10 +957,10 @@ fn nt_open(
     // The name buffer, attributes and parent handle outlive this call.
     let status = unsafe {
         NtCreateFile(
-            &mut handle,
+            &raw mut handle,
             access,
-            &attributes,
-            &mut status_block,
+            &raw const attributes,
+            &raw mut status_block,
             null(),
             attributes_on_create,
             share,
@@ -1000,7 +1000,7 @@ pub(crate) fn rename_within(file: &File, dir: &File, name: &str) -> io::Result<(
         );
         NtSetInformationFile(
             file.as_raw_handle(),
-            &mut status_block,
+            &raw mut status_block,
             info.cast(),
             size as u32,
             FileRenameInformation,
@@ -1066,11 +1066,11 @@ fn held_acl(file: &File, owner: PSID, protected: bool) -> bool {
             file.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut actual_owner,
+            &raw mut actual_owner,
             null_mut(),
-            &mut dacl,
+            &raw mut dacl,
             null_mut(),
-            &mut descriptor,
+            &raw mut descriptor,
         )
     };
     if status != 0 {
@@ -1082,7 +1082,8 @@ fn held_acl(file: &File, owner: PSID, protected: bool) -> bool {
         let mut revision = 0;
         private_descriptor(actual_owner, dacl, owner)
             && (!protected
-                || (GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
+                || (GetSecurityDescriptorControl(descriptor, &raw mut control, &raw mut revision)
+                    != 0
                     && control & SE_DACL_PROTECTED != 0))
     };
     unsafe { LocalFree(descriptor) };
@@ -1098,7 +1099,7 @@ unsafe fn private_descriptor(actual_owner: PSID, dacl: *const ACL, owner: PSID) 
             && !dacl.is_null()
             && (0..u32::from((*dacl).AceCount)).all(|index| {
                 let mut ace = null_mut();
-                if GetAce(dacl, index, &mut ace) == 0 {
+                if GetAce(dacl, index, &raw mut ace) == 0 {
                     return false;
                 }
                 let header = &*ace.cast::<ACE_HEADER>();
