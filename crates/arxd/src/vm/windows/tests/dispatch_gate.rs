@@ -12,14 +12,14 @@ pub(super) fn queued(pipe: &OwnedHandle) -> u32 {
             null_mut(),
             0,
             null_mut(),
-            &mut available,
+            &raw mut available,
             null_mut(),
         )
     };
     if ok == 0 {
         assert_eq!(
             io::Error::last_os_error().raw_os_error(),
-            Some(ERROR_BROKEN_PIPE as i32)
+            Some(ERROR_BROKEN_PIPE.cast_signed())
         );
         return 0;
     }
@@ -39,13 +39,13 @@ fn gated(now: std::time::Instant) -> Gated {
     let (child, parent) = fixture_stdio();
     let gate = std::sync::Arc::new(DispatchGate::default());
     *gate.test.clock.lock().unwrap() = Some(now);
-    let (_read, write, workers) = start_stdio(parent, gate.clone()).unwrap();
+    let (read, write, workers) = start_stdio(parent, gate.clone()).unwrap();
     Gated {
         child,
         gate,
         write,
         workers,
-        _read,
+        _read: read,
     }
 }
 
@@ -127,13 +127,15 @@ fn a_worker_waiting_for_dispatch_rechecks_the_deadline_after_the_lock() {
     let short_window = Duration::from_millis(10);
     for (captured, deadline, decision, allowed) in [
         (
-            now - FRESHNESS + short_window,
+            now.checked_sub(FRESHNESS).unwrap() + short_window,
             now + FRESHNESS,
-            now + short_window - Duration::from_millis(1),
+            (now + short_window)
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
             true,
         ),
         (
-            now - FRESHNESS + short_window,
+            now.checked_sub(FRESHNESS).unwrap() + short_window,
             now + FRESHNESS,
             now + short_window,
             false,
@@ -311,7 +313,12 @@ async fn an_acknowledged_cont_written_in_time_is_accepted() {
         "boot decided before the worker finished its write"
     );
     // Completed one tick before the deadline.
-    set_clock(&io.gate, base + FRESHNESS - Duration::from_nanos(1));
+    set_clock(
+        &io.gate,
+        (base + FRESHNESS)
+            .checked_sub(Duration::from_nanos(1))
+            .unwrap(),
+    );
     release.send(()).unwrap();
     assert_eq!(boot.await, Ok(()));
     assert_eq!(io.gate.current(), Dispatch::Idle);

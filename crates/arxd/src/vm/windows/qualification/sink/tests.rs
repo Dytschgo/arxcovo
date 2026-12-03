@@ -1114,7 +1114,7 @@ fn only_the_sinks_own_debris_is_removed_before_a_claim() {
     let root = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
     let (owner, _) = user();
     let put = |dir: &LocalPath, name: &str| {
-        std::fs::write(format!(r"{}\{name}", dir.as_str()), b"x").unwrap()
+        std::fs::write(format!(r"{}\{name}", dir.as_str()), b"x").unwrap();
     };
     let claim = |dir: &LocalPath| {
         EvidenceDir::claim(

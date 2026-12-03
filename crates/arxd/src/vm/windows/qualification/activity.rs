@@ -418,7 +418,7 @@ mod tests {
     fn zero_wts_owner_input_refuses_ambiguous_or_invalid_evidence() {
         let cases: [Mutation; 10] = [
             ("wrong process session", |e| {
-                e.local_input.as_mut().unwrap().session += 1
+                e.local_input.as_mut().unwrap().session += 1;
             }),
             ("mixed inputs", |e| e.wts[1].input = e.wts[1].logon),
             ("non-owner", |e| e.lsa[0].owner = false),
@@ -427,10 +427,10 @@ mod tests {
             ("account ambiguous", |e| e.accounts[1] = None),
             ("stale WTS", |e| e.now += LIVE_TICKS + 1),
             ("stale local capture", |e| {
-                e.local_input.as_mut().unwrap().after += LIVE_MS + 1
+                e.local_input.as_mut().unwrap().after += LIVE_MS + 1;
             }),
             ("future input", |e| {
-                e.local_input.as_mut().unwrap().tick = 1_001
+                e.local_input.as_mut().unwrap().tick = 1_001;
             }),
             ("changed logon", |e| {
                 for wts in &mut e.wts {

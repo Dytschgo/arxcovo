@@ -66,7 +66,7 @@ impl<'a> Hive<'a> {
             let mut at = start + 32;
             while at < end {
                 budget.spend_step(1)?;
-                let signed = le32(bins, at)? as i32;
+                let signed = le32(bins, at)?.cast_signed();
                 let size = signed.unsigned_abs() as usize;
                 if size < 8 || !size.is_multiple_of(8) || size > end - at {
                     return Err(Invalid);
@@ -89,7 +89,7 @@ impl<'a> Hive<'a> {
         if !at.is_multiple_of(8) || self.allocated.get(at / 8) != Some(&true) {
             return Err(Invalid);
         }
-        let size = (le32(self.bins, at)? as i32).unsigned_abs() as usize;
+        let size = le32(self.bins, at)?.cast_signed().unsigned_abs() as usize;
         bytes(self.bins, at + 4, size - 4)
     }
 

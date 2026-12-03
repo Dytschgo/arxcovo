@@ -115,7 +115,7 @@ impl ForegroundQualification {
     }
 
     /// Called by the tracked blocking worker. The inspector drives its helper
-    /// via Handle::block_on, so the caller must not enter an async task here.
+    /// via `Handle::block_on`, so the caller must not enter an async task here.
     #[allow(clippy::too_many_arguments, reason = "one admitted snapshot's wiring")]
     pub(crate) fn snapshot_test<S: SelectedSource, C: crate::vm::Clock>(
         &self,

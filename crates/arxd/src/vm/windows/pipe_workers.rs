@@ -421,7 +421,7 @@ pub(super) fn start_output(
             let result = executor.block_on(async {
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => Ok(()),
+                    () = cancel.cancelled() => Ok(()),
                     result = output.write_all(&bytes[..count]) => result,
                 }
             });
@@ -586,7 +586,7 @@ pub(super) fn attach_stdio_with_guarded(
                 let count = runtime.block_on(async {
                     tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => Ok(0),
+                        () = cancel.cancelled() => Ok(0),
                         result = input.read(&mut bytes) => result,
                     }
                 })?;

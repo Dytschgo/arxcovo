@@ -24,8 +24,8 @@ fn raw_read(handle: HANDLE, bytes: &mut [u8]) -> io::Result<usize> {
         ReadFile(
             handle,
             bytes.as_mut_ptr(),
-            bytes.len() as u32,
-            &mut count,
+            u32::try_from(bytes.len()).map_err(io::Error::other)?,
+            &raw mut count,
             null_mut(),
         )
     })?;
@@ -38,8 +38,8 @@ fn raw_write(handle: HANDLE, bytes: &[u8]) {
         WriteFile(
             handle,
             bytes.as_ptr(),
-            bytes.len() as u32,
-            &mut count,
+            u32::try_from(bytes.len()).unwrap(),
+            &raw mut count,
             null_mut(),
         )
     })
@@ -137,7 +137,7 @@ fn inherited(process: &OwnedHandle, expected: HANDLE) -> Result<bool, i32> {
             process.as_raw_handle(),
             expected,
             parent,
-            &mut duplicate,
+            &raw mut duplicate,
             0,
             0,
             DUPLICATE_SAME_ACCESS,
@@ -150,6 +150,240 @@ fn inherited(process: &OwnedHandle, expected: HANDLE) -> Result<bool, i32> {
 struct ConcurrentSync<'a> {
     before_create: &'a std::sync::Barrier,
     before_resume: &'a std::sync::Barrier,
+}
+
+fn build_scenario_environment(
+    mode: &str,
+    probe_bundle: bool,
+    image: &Path,
+    root: &str,
+) -> Vec<u16> {
+    let mut environment = Vec::new();
+    if probe_bundle {
+        environment.extend(wide("ARX_QMP_FIXTURE_PROBE_BUNDLE=1"));
+    }
+    environment.extend(wide(format!("ARX_QMP_STDIO_FIXTURE={mode}")));
+    let loader = LocalPath::parse(image.parent().unwrap().to_str().unwrap()).unwrap();
+    environment.extend(launch_environment(&loader, &LocalPath::parse(root).unwrap()).unwrap());
+    environment
+}
+
+async fn assert_refused_console_start(
+    reader: &mut BufReader<PipeOutput>,
+    results: &std::sync::Arc<std::sync::Mutex<Vec<ReadResult>>>,
+    child: Child,
+    workers: WorkerSet,
+    exists: Option<impl Fn() -> bool>,
+) {
+    let eof = tokio::time::timeout(LIMIT, reader.read_u8())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(eof.kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(
+        results.lock().unwrap().first(),
+        Some(&ReadResult::Error(ERROR_BROKEN_PIPE.cast_signed()))
+    );
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    child.reap(deadline).await.unwrap();
+    assert_eq!(child.exit_code(), Ok(0xC000_0142)); // STATUS_DLL_INIT_FAILED
+    workers.join(deadline).await.unwrap();
+    drop(child);
+    if let Some(exists) = exists {
+        assert!(!exists(), "desktop survived refused startup");
+    }
+}
+
+struct ScenarioLabel<'a> {
+    has_peer: bool,
+    restricted: bool,
+    mode: &'a str,
+}
+
+async fn assert_scenario_preamble_and_stderr(
+    label: ScenarioLabel<'_>,
+    reader: &mut BufReader<PipeOutput>,
+    results: &std::sync::Arc<std::sync::Mutex<Vec<ReadResult>>>,
+    child: &Child,
+    error: OwnedHandle,
+    workers: &mut WorkerSet,
+) {
+    let ScenarioLabel {
+        has_peer,
+        restricted,
+        mode,
+    } = label;
+    // Libtest starts with a blank line and test count. The observer samples
+    // from the first real ReadFile; the QMP assertions begin after the preamble.
+    if !has_peer {
+        let mut line = String::new();
+        tokio::time::timeout(LIMIT, async {
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), "");
+            line.clear();
+            let count = reader.read_line(&mut line).await.unwrap();
+            assert_ne!(
+                count,
+                0,
+                "startup EOF; restricted={restricted} mode={mode} raw={:?} live={} status={:?}",
+                results.lock().unwrap(),
+                child.verify_live().is_ok(),
+                child.exit_code(),
+            );
+            assert_eq!(line.trim(), "running 1 test");
+        })
+        .await
+        .unwrap();
+    }
+    let (mut stderr, stderr_worker) = start_output(
+        File::from(error),
+        WorkerShutdown::from(&workers.cancel),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    workers.workers.push(stderr_worker);
+    let mut marker = [0; STDERR.len()];
+    let error_marker = tokio::time::timeout(LIMIT, stderr.read_exact(&mut marker))
+        .await
+        .unwrap();
+    assert!(
+        error_marker.is_ok(),
+        "fixture missed stderr marker; restricted={restricted} mode={mode} raw={:?} live={} exited={} exit_code={:?}",
+        results.lock().unwrap(),
+        child.verify_live().is_ok(),
+        child.exited().unwrap(),
+        child.exit_code()
+    );
+    assert_eq!(marker.as_slice(), STDERR);
+}
+
+async fn run_scenario_mode(
+    mode: &str,
+    input_handle: HANDLE,
+    reader: &mut BufReader<PipeOutput>,
+    results: &std::sync::Arc<std::sync::Mutex<Vec<ReadResult>>>,
+) {
+    match mode {
+        "greet" | "zero" => {
+            let mut greeting = vec![0; GREETING.len()];
+            let greeting_read = tokio::time::timeout(LIMIT, reader.read_exact(&mut greeting)).await;
+            if let Err(failure) = greeting_read.unwrap() {
+                panic!(
+                    "fixture greeting failed ({mode}): {failure:?}; raw={:?}",
+                    results.lock().unwrap()
+                );
+            }
+            assert_eq!(greeting, GREETING);
+            raw_write(input_handle, CAPABILITIES);
+            let mut ack = vec![0; ACK.len()];
+            tokio::time::timeout(LIMIT, reader.read_exact(&mut ack))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ack, ACK);
+        }
+        "close" => {
+            let (writer, mut received) = tokio::io::duplex(64);
+            let mut observed = None;
+            let error = tokio::time::timeout(
+                LIMIT,
+                Qmp::handshake_diagnosed(
+                    reader,
+                    writer,
+                    &Shutdown::default(),
+                    || panic!("capabilities reached"),
+                    |check| observed = Some(check),
+                ),
+            )
+            .await
+            .unwrap()
+            .err();
+            assert_eq!(error, Some(ChannelError::Eof));
+            assert!(matches!(
+                observed,
+                Some(crate::vm::qualification_record::PausedCheck::QmpChannel {
+                    step: crate::vm::qualification_record::PausedQmpStep::Greeting,
+                    error: ChannelError::Eof,
+                })
+            ));
+            assert_eq!(
+                received.read_u8().await.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+            assert_eq!(
+                results.lock().unwrap().last(),
+                Some(&ReadResult::Error(ERROR_BROKEN_PIPE.cast_signed()))
+            );
+        }
+        "silent" => {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), reader.fill_buf())
+                    .await
+                    .is_err()
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn build_scenario_launch<'a>(
+    token: Option<&'a VmToken>,
+    console: ConsoleProbe,
+    local: &'a LocalPath,
+    image: &'a Path,
+    args: &'a [String],
+) -> Launch<'a> {
+    if let Some(token) =
+        token.filter(|_| matches!(console, ConsoleProbe::Detached | ConsoleProbe::Bcrypt))
+    {
+        Launch::Paused {
+            token,
+            image: local,
+            args,
+        }
+    } else {
+        Launch::ContainedFixture {
+            image,
+            args,
+            legacy_console: console == ConsoleProbe::Legacy,
+            token,
+            interactive: console == ConsoleProbe::Interactive,
+        }
+    }
+}
+
+async fn finish_scenario_child(
+    mode: &str,
+    restricted: bool,
+    input_handle: HANDLE,
+    results: &std::sync::Arc<std::sync::Mutex<Vec<ReadResult>>>,
+    child: Child,
+    workers: WorkerSet,
+    exists: Option<impl Fn() -> bool>,
+) {
+    {
+        let reads = results.lock().unwrap();
+        match mode {
+            "close" => assert_eq!(
+                reads.first(),
+                Some(&ReadResult::Error(ERROR_BROKEN_PIPE.cast_signed()))
+            ),
+            "silent" => assert!(reads.is_empty()),
+            _ => assert!(matches!(reads.first(), Some(ReadResult::Bytes(1..)))),
+        }
+        if restricted {
+            println!("mode={mode} observed_reads={reads:?}");
+        }
+    }
+    raw_write(input_handle, RELEASE);
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    child.reap(deadline).await.unwrap();
+    assert_eq!(child.exit_code(), Ok(0));
+    workers.join(deadline).await.unwrap();
+    drop(child);
+    if let Some(exists) = exists {
+        assert!(!exists(), "desktop survived Job and channel settlement");
+    }
 }
 
 async fn scenario(
@@ -171,14 +405,8 @@ async fn scenario(
             .map(str::to_owned)
             .to_vec()
     };
-    let mut environment = Vec::new();
-    if probe_bundle {
-        environment.extend(wide("ARX_QMP_FIXTURE_PROBE_BUNDLE=1"));
-    }
-    environment.extend(wide(format!("ARX_QMP_STDIO_FIXTURE={mode}")));
     let (_scratch, root) = fixture_root();
-    let loader = LocalPath::parse(image.parent().unwrap().to_str().unwrap()).unwrap();
-    environment.extend(launch_environment(&loader, &LocalPath::parse(&root).unwrap()).unwrap());
+    let environment = build_scenario_environment(mode, probe_bundle, image, &root);
     let (child_io, parent_io) = match token {
         Some(token) => token.stdio().unwrap(),
         None => fixture_stdio(),
@@ -189,23 +417,7 @@ async fn scenario(
         error,
     } = parent_io;
     let job = Job::with_process_limit(512 << 20, None, Some(1)).unwrap();
-    let launch = if let Some(token) =
-        token.filter(|_| matches!(console, ConsoleProbe::Detached | ConsoleProbe::Bcrypt))
-    {
-        Launch::Paused {
-            token,
-            image: &local,
-            args: &args,
-        }
-    } else {
-        Launch::ContainedFixture {
-            image,
-            args: &args,
-            legacy_console: console == ConsoleProbe::Legacy,
-            token,
-            interactive: console == ConsoleProbe::Interactive,
-        }
-    };
+    let launch = build_scenario_launch(token, console, &local, image, &args);
     if let Some(sync) = &concurrent {
         // Align both OS threads immediately before create_suspended so their
         // LaunchDesktop::new calls genuinely contend on the daemon-wide mutex.
@@ -221,7 +433,7 @@ async fn scenario(
     .unwrap_or_else(|failure| panic!("fixture launch restricted={restricted}: {failure:?}"));
     let child_handles = child_io.handles().map(|handle| inherited(&process, handle));
     let desktop_name = desktop.as_ref().map(|lease| lease.path.clone());
-    let exists = desktop.as_ref().map(|lease| lease.closure_probe());
+    let exists = desktop.as_ref().map(desktop::LaunchDesktop::closure_probe);
     if let Some(exists) = &exists {
         assert!(exists(), "held desktop missing before resume");
     }
@@ -250,7 +462,7 @@ async fn scenario(
         tokio::runtime::Handle::current(),
     )
     .unwrap();
-    let workers = WorkerSet {
+    let mut workers = WorkerSet {
         cancel,
         workers: vec![worker],
         release: WorkerRelease::Ordinary,
@@ -269,156 +481,37 @@ async fn scenario(
         .unwrap();
 
     if console.refuses_start() {
-        let eof = tokio::time::timeout(LIMIT, reader.read_u8())
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(eof.kind(), io::ErrorKind::UnexpectedEof);
-        assert_eq!(
-            results.lock().unwrap().first(),
-            Some(&ReadResult::Error(ERROR_BROKEN_PIPE as i32))
-        );
-        let deadline = tokio::time::Instant::now() + LIMIT;
-        child.reap(deadline).await.unwrap();
-        assert_eq!(child.exit_code(), Ok(0xC000_0142)); // STATUS_DLL_INIT_FAILED
-        workers.join(deadline).await.unwrap();
-        drop(child);
-        if let Some(exists) = exists {
-            assert!(!exists(), "desktop survived refused startup");
-        }
+        assert_refused_console_start(&mut reader, &results, child, workers, exists).await;
         return None;
     }
 
-    // Libtest starts with a blank line and test count. The observer samples
-    // from the first real ReadFile; the QMP assertions begin after the preamble.
-    if peer.is_none() {
-        let mut line = String::new();
-        tokio::time::timeout(LIMIT, async {
-            reader.read_line(&mut line).await.unwrap();
-            assert_eq!(line.trim(), "");
-            line.clear();
-            let count = reader.read_line(&mut line).await.unwrap();
-            assert_ne!(
-                count,
-                0,
-                "startup EOF; restricted={restricted} mode={mode} raw={:?} live={} status={:?}",
-                results.lock().unwrap(),
-                child.verify_live().is_ok(),
-                child.exit_code(),
-            );
-            assert_eq!(line.trim(), "running 1 test");
-        })
-        .await
-        .unwrap();
-    }
-    let (mut stderr, stderr_worker) = start_output(
-        File::from(error),
-        WorkerShutdown::from(&workers.cancel),
-        tokio::runtime::Handle::current(),
+    assert_scenario_preamble_and_stderr(
+        ScenarioLabel {
+            has_peer: peer.is_some(),
+            restricted,
+            mode,
+        },
+        &mut reader,
+        &results,
+        &child,
+        error,
+        &mut workers,
     )
-    .unwrap();
-    let mut workers = workers;
-    workers.workers.push(stderr_worker);
-    let mut marker = [0; STDERR.len()];
-    let error_marker = tokio::time::timeout(LIMIT, stderr.read_exact(&mut marker))
-        .await
-        .unwrap();
-    assert!(
-        error_marker.is_ok(),
-        "fixture missed stderr marker; restricted={restricted} mode={mode} raw={:?} live={} exited={} exit_code={:?}",
-        results.lock().unwrap(),
-        child.verify_live().is_ok(),
-        child.exited().unwrap(),
-        child.exit_code()
-    );
-    assert_eq!(marker.as_slice(), STDERR);
+    .await;
 
     let input_handle = input.as_raw_handle();
-    match mode {
-        "greet" | "zero" => {
-            let mut greeting = vec![0; GREETING.len()];
-            let greeting_read = tokio::time::timeout(LIMIT, reader.read_exact(&mut greeting)).await;
-            if let Err(failure) = greeting_read.unwrap() {
-                panic!(
-                    "fixture greeting failed ({mode}): {failure:?}; raw={:?}",
-                    results.lock().unwrap()
-                );
-            }
-            assert_eq!(greeting, GREETING);
-            raw_write(input_handle, CAPABILITIES);
-            let mut ack = vec![0; ACK.len()];
-            tokio::time::timeout(LIMIT, reader.read_exact(&mut ack))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(ack, ACK);
-        }
-        "close" => {
-            let (writer, mut received) = tokio::io::duplex(64);
-            let mut observed = None;
-            let error = tokio::time::timeout(
-                LIMIT,
-                Qmp::handshake_diagnosed(
-                    &mut reader,
-                    writer,
-                    &Shutdown::default(),
-                    || panic!("capabilities reached"),
-                    |check| observed = Some(check),
-                ),
-            )
-            .await
-            .unwrap()
-            .err();
-            assert_eq!(error, Some(ChannelError::Eof));
-            assert!(matches!(
-                observed,
-                Some(crate::vm::qualification_record::PausedCheck::QmpChannel {
-                    step: crate::vm::qualification_record::PausedQmpStep::Greeting,
-                    error: ChannelError::Eof,
-                })
-            ));
-            assert_eq!(
-                received.read_u8().await.unwrap_err().kind(),
-                io::ErrorKind::UnexpectedEof
-            );
-            assert_eq!(
-                results.lock().unwrap().last(),
-                Some(&ReadResult::Error(ERROR_BROKEN_PIPE as i32))
-            );
-        }
-        "silent" => {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), reader.fill_buf())
-                    .await
-                    .is_err()
-            );
-        }
-        _ => unreachable!(),
-    }
+    run_scenario_mode(mode, input_handle, &mut reader, &results).await;
     assert_eq!(child.verify_live().unwrap(), pid);
-    {
-        let reads = results.lock().unwrap();
-        match mode {
-            "close" => assert_eq!(
-                reads.first(),
-                Some(&ReadResult::Error(ERROR_BROKEN_PIPE as i32))
-            ),
-            "silent" => assert!(reads.is_empty()),
-            _ => assert!(matches!(reads.first(), Some(ReadResult::Bytes(1..)))),
-        }
-        if restricted {
-            println!("mode={mode} observed_reads={reads:?}");
-        }
-    }
-    raw_write(input_handle, RELEASE);
-    let deadline = tokio::time::Instant::now() + LIMIT;
-    child.reap(deadline).await.unwrap();
-    assert_eq!(child.exit_code(), Ok(0));
-    workers.join(deadline).await.unwrap();
-    drop(child);
-    if let Some(exists) = exists {
-        assert!(!exists(), "desktop survived Job and channel settlement");
-    }
+    finish_scenario_child(
+        mode,
+        restricted,
+        input_handle,
+        &results,
+        child,
+        workers,
+        exists,
+    )
+    .await;
     desktop_name
 }
 
@@ -544,60 +637,20 @@ fn copy_fixture_dlls(dir: &Path) -> bool {
 }
 
 #[cfg(target_env = "msvc")]
-#[tokio::test]
-async fn restricted_launch_stdout_discriminates_greeting_close_and_null_write() {
-    // The unrestricted fixture also runs on hosted runners without an owner token.
-    scenario("greet", None, ConsoleProbe::Detached, None, false, None).await;
-    let (_, sid) = current_user();
-    let account = LocalSid::parse(&sid).unwrap();
-    let token = match VmToken::derive_current_user(account) {
-        Ok(token) => token,
-        Err(error) if std::env::var_os("ARX_REQUIRE_RESTRICTED_STDIO_FIXTURE").is_none() => {
-            println!("SKIP restricted stdio diagnostic: {error}");
-            return;
-        }
-        Err(error) => panic!("restricted stdio diagnostic requires the owner login: {error}"),
-    };
-    // Inspect an existing logon station without creating one ahead of the
-    // launcher; if it already exists, hold it across every launch and assert
-    // its owner and DACL never change.
-    let mut station_witness = desktop::StationWitness::open_existing(&token).unwrap();
-    let mut station_before = station_witness.as_ref().map(|witness| {
-        let (name, flags) = witness.identity().unwrap();
-        assert_eq!(flags & 1, 0, "logon station is visible"); // WSF_VISIBLE
-        assert!(!name.eq_ignore_ascii_case("WinSta0"));
-        (name, witness.security().unwrap())
-    });
-    let (root, _) = fixture_root();
-    let image = build_peer(root.path(), Peer::Qemu);
-    let bundled = copy_fixture_dlls(root.path());
-    for control in [ConsoleProbe::Legacy, ConsoleProbe::Interactive] {
-        scenario("greet", Some(&token), control, Some(&image), bundled, None).await;
-    }
-    for mode in ["greet", "close", "silent", "zero"] {
-        scenario(
-            mode,
-            Some(&token),
-            ConsoleProbe::Detached,
-            Some(&image),
-            bundled,
-            None,
-        )
-        .await;
-        if station_witness.is_none() {
-            let witness = desktop::StationWitness::open_existing(&token)
-                .unwrap()
-                .expect("launcher did not create logon station");
-            let (name, flags) = witness.identity().unwrap();
-            assert_eq!(flags & 1, 0, "logon station is visible"); // WSF_VISIBLE
-            assert!(!name.eq_ignore_ascii_case("WinSta0"));
-            station_before = Some((name, witness.security().unwrap()));
-            station_witness = Some(witness);
-        }
-    }
-    let (station_name, station_security) =
-        station_before.expect("verified logon station witness must exist after launch");
+fn verify_station_witness_identity(witness: &desktop::StationWitness) -> (String, String) {
+    let (name, flags) = witness.identity().unwrap();
+    assert_eq!(flags & 1, 0, "logon station is visible"); // WSF_VISIBLE
+    assert!(!name.eq_ignore_ascii_case("WinSta0"));
+    (name, witness.security().unwrap())
+}
 
+#[cfg(target_env = "msvc")]
+fn assert_concurrent_detached_launches(
+    token: &VmToken,
+    image: &Path,
+    bundled: bool,
+    station_name: &str,
+) {
     let station = {
         let _lock = desktop::host_station().unwrap();
         unsafe { GetProcessWindowStation() }
@@ -613,9 +666,9 @@ async fn restricted_launch_stdout_discriminates_greeting_close_and_null_write() 
                     .unwrap();
                 runtime.block_on(scenario(
                     "greet",
-                    Some(&token),
+                    Some(token),
                     ConsoleProbe::Detached,
-                    Some(&image),
+                    Some(image),
                     bundled,
                     Some(ConcurrentSync {
                         before_create: &before_create,
@@ -648,6 +701,58 @@ async fn restricted_launch_stdout_discriminates_greeting_close_and_null_write() 
             "child desktop is not on the verified logon station"
         );
     }
+}
+
+#[cfg(target_env = "msvc")]
+#[tokio::test]
+async fn restricted_launch_stdout_discriminates_greeting_close_and_null_write() {
+    // The unrestricted fixture also runs on hosted runners without an owner token.
+    scenario("greet", None, ConsoleProbe::Detached, None, false, None).await;
+    let (_, sid) = current_user();
+    let account = LocalSid::parse(&sid).unwrap();
+    let token = match VmToken::derive_current_user(account) {
+        Ok(token) => token,
+        Err(error) if std::env::var_os("ARX_REQUIRE_RESTRICTED_STDIO_FIXTURE").is_none() => {
+            println!("SKIP restricted stdio diagnostic: {error}");
+            return;
+        }
+        Err(error) => panic!("restricted stdio diagnostic requires the owner login: {error}"),
+    };
+    // Inspect an existing logon station without creating one ahead of the
+    // launcher; if it already exists, hold it across every launch and assert
+    // its owner and DACL never change.
+    let mut station_witness = desktop::StationWitness::open_existing(&token).unwrap();
+    let mut station_before = station_witness
+        .as_ref()
+        .map(verify_station_witness_identity);
+    let (root, _) = fixture_root();
+    let image = build_peer(root.path(), Peer::Qemu);
+    let bundled = copy_fixture_dlls(root.path());
+    for control in [ConsoleProbe::Legacy, ConsoleProbe::Interactive] {
+        scenario("greet", Some(&token), control, Some(&image), bundled, None).await;
+    }
+    for mode in ["greet", "close", "silent", "zero"] {
+        scenario(
+            mode,
+            Some(&token),
+            ConsoleProbe::Detached,
+            Some(&image),
+            bundled,
+            None,
+        )
+        .await;
+        if station_witness.is_none() {
+            let witness = desktop::StationWitness::open_existing(&token)
+                .unwrap()
+                .expect("launcher did not create logon station");
+            station_before = Some(verify_station_witness_identity(&witness));
+            station_witness = Some(witness);
+        }
+    }
+    let (station_name, station_security) =
+        station_before.expect("verified logon station witness must exist after launch");
+
+    assert_concurrent_detached_launches(&token, &image, bundled, &station_name);
     for (peer, case) in [
         (Peer::Kernel32, ConsoleProbe::Detached),
         (Peer::User32, ConsoleProbe::Detached),
