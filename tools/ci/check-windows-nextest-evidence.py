@@ -10,11 +10,12 @@ import tempfile
 import unicodedata
 import xml.etree.ElementTree as ET
 import zlib
-from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED
 
 
 MAX_BYTES = 4 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 5 * MAX_BYTES
+MAX_ENTRIES = 8
 MAX_NAME_BYTES = 1024
 MAX_EXTRA_BYTES = 4096
 VOLUMES = ("scratch", "ntfs")
@@ -34,7 +35,8 @@ FLAG_DEFLATE_OPTION = (1 << 1) | (1 << 2)
 FLAG_DATA_DESCRIPTOR = 1 << 3
 FLAG_STRONG_ENCRYPTION = 1 << 6
 FLAG_UTF8 = 1 << 11
-ENCRYPTION_FLAGS = FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTION
+FLAG_CENTRAL_DIRECTORY_ENCRYPTION = 1 << 13
+ENCRYPTION_FLAGS = FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTION | FLAG_CENTRAL_DIRECTORY_ENCRYPTION
 
 
 def read_evidence(path):
@@ -220,15 +222,18 @@ def descriptor_length(data, offset, crc, comp_size, uncomp_size, limit):
 
 
 def inflate_member(payload, size):
+    if not 0 < size <= MAX_BYTES:
+        raise ValueError("Invalid Windows nextest ZIP member size")
     decompressor = zlib.decompressobj(wbits=-15)
     try:
         output = decompressor.decompress(payload, MAX_BYTES + 1)
-        output += decompressor.flush()
     except zlib.error:
         raise ValueError("Windows nextest ZIP DEFLATE stream did not terminate") from None
-    if not decompressor.eof or decompressor.unused_data or decompressor.unconsumed_tail:
+    # flush() would inflate unconsumed_tail with no cap. A finished raw stream has already
+    # set eof; refuse anything that still has compressed input or grew past the member cap.
+    if len(output) > MAX_BYTES or decompressor.unconsumed_tail or not decompressor.eof or decompressor.unused_data:
         raise ValueError("Windows nextest ZIP DEFLATE stream did not terminate")
-    if len(output) != size or len(output) > MAX_BYTES:
+    if len(output) != size:
         raise ValueError("Invalid Windows nextest ZIP member length")
     return output
 
@@ -245,17 +250,112 @@ def read_archive_bytes(path):
     return data
 
 
+def validate_member(data, cd_offset, cd_end, offset, budget):
+    """Validate one central-directory entry and return its verified bytes."""
+    if offset + 46 > cd_end or data[offset:offset + 4] != CD_SIG:
+        raise ValueError("truncated Windows nextest ZIP central directory")
+    (
+        _cd_sig, _made, _need, cd_flags, cd_method, _time, _date, cd_crc, cd_comp, cd_uncomp,
+        name_len, extra_len, comment_len, disk_start, _internal, external_attr, local_offset,
+    ) = struct.unpack_from("<4sHHHHHHIIIHHHHHII", data, offset)
+    header = offset + 46
+    name_end = need(data, header, name_len, "central directory name")
+    extra_end = need(data, name_end, extra_len, "central directory extra field")
+    comment_end = need(data, extra_end, comment_len, "central directory comment")
+    if comment_end > cd_end or name_len > MAX_NAME_BYTES or extra_len > MAX_EXTRA_BYTES:
+        raise ValueError("truncated Windows nextest ZIP central directory")
+    cd_name = data[header:name_end]
+    cd_extra = data[name_end:extra_end]
+    if disk_start == ZIP64_COUNT or local_offset == ZIP64_SENTINEL or cd_comp == ZIP64_SENTINEL or cd_uncomp == ZIP64_SENTINEL:
+        raise ValueError("Unsupported ZIP64 Windows nextest ZIP")
+    if disk_start != 0:
+        raise ValueError("Windows nextest ZIP metadata mismatch")
+    if local_offset > cd_offset or local_offset + 30 > cd_offset:
+        raise ValueError("truncated Windows nextest ZIP local header")
+    if data[local_offset:local_offset + 4] != LFH_SIG:
+        raise ValueError("Windows nextest ZIP metadata mismatch")
+    (
+        _lfh_sig, _lfh_need, lfh_flags, lfh_method, _lfh_time, _lfh_date, lfh_crc, lfh_comp, lfh_uncomp,
+        lfh_name_len, lfh_extra_len,
+    ) = struct.unpack_from("<4sHHHHHIIIHH", data, local_offset)
+    lfh_name_end = need(data, local_offset + 30, lfh_name_len, "local header name")
+    data_start = need(data, lfh_name_end, lfh_extra_len, "local header extra field")
+    if lfh_name_len > MAX_NAME_BYTES or lfh_extra_len > MAX_EXTRA_BYTES or data_start > cd_offset:
+        raise ValueError("truncated Windows nextest ZIP local header")
+    lfh_name = data[local_offset + 30:lfh_name_end]
+    lfh_extra = data[lfh_name_end:data_start]
+    if (lfh_flags | cd_flags) & ENCRYPTION_FLAGS:
+        raise ValueError("Encrypted Windows nextest ZIP member")
+    if lfh_method != cd_method:
+        raise ValueError("Windows nextest ZIP metadata mismatch")
+    if cd_method not in (ZIP_STORED, ZIP_DEFLATED):
+        raise ValueError("Unsupported Windows nextest ZIP compression")
+    if lfh_flags != cd_flags:
+        raise ValueError("Windows nextest ZIP metadata mismatch")
+    allowed_flags = FLAG_DATA_DESCRIPTOR | FLAG_UTF8
+    if cd_method == ZIP_DEFLATED:
+        allowed_flags |= FLAG_DEFLATE_OPTION
+    if cd_flags & ~allowed_flags:
+        raise ValueError("Unsupported Windows nextest ZIP flag")
+    if lfh_name != cd_name:
+        raise ValueError("Windows nextest ZIP metadata mismatch")
+    parse_extra(cd_extra)
+    parse_extra(lfh_extra)
+    name = decode_member_name(cd_name, cd_flags)
+    if stat.S_ISDIR(external_attr >> 16) or external_attr & 0x10:
+        raise ValueError("Unexpected Windows nextest ZIP member name or directory")
+    # 0xFFFFFFFF is a legal CRC-32. It is a ZIP64 sentinel only for sizes and offsets.
+    if lfh_comp == ZIP64_SENTINEL or lfh_uncomp == ZIP64_SENTINEL:
+        raise ValueError("Unsupported ZIP64 Windows nextest ZIP")
+    if not 0 < cd_uncomp <= MAX_BYTES or not 0 < cd_comp <= MAX_ARCHIVE_BYTES or cd_uncomp > budget:
+        raise ValueError("Invalid Windows nextest ZIP member size")
+    if cd_flags & FLAG_DATA_DESCRIPTOR:
+        if any(value not in (0, real) for value, real in (
+            (lfh_crc, cd_crc), (lfh_comp, cd_comp), (lfh_uncomp, cd_uncomp),
+        )):
+            raise ValueError("Windows nextest ZIP metadata mismatch")
+        payload_end = need(data, data_start, cd_comp, "compressed data")
+        if payload_end > cd_offset:
+            raise ValueError("truncated Windows nextest ZIP compressed data")
+        if payload_end + 12 > cd_offset:
+            raise ValueError("truncated Windows nextest ZIP data descriptor")
+        desc_len = descriptor_length(data, payload_end, cd_crc, cd_comp, cd_uncomp, cd_offset)
+    else:
+        if (lfh_crc, lfh_comp, lfh_uncomp) != (cd_crc, cd_comp, cd_uncomp):
+            raise ValueError("Windows nextest ZIP metadata mismatch")
+        payload_end = need(data, data_start, cd_comp, "compressed data")
+        if payload_end > cd_offset:
+            raise ValueError("truncated Windows nextest ZIP compressed data")
+        desc_len = 0
+    if payload_end + desc_len > cd_offset:
+        raise ValueError("truncated Windows nextest ZIP data descriptor")
+    payload = data[data_start:payload_end]
+    if cd_method == ZIP_STORED:
+        if cd_comp != cd_uncomp:
+            raise ValueError("Windows nextest ZIP metadata mismatch")
+        output = payload
+    else:
+        output = inflate_member(payload, cd_uncomp)
+    if zlib.crc32(output) & 0xFFFFFFFF != cd_crc:
+        raise ValueError("Windows nextest ZIP metadata mismatch")
+    return comment_end, cd_name, name, output, (local_offset, payload_end + desc_len)
+
+
 def validate_zip(data):
-    """Reject malformed, aliased, encrypted, or non-terminating evidence ZIPs."""
+    """Return verified member bytes from one fail-closed parse of an evidence ZIP."""
     eocd_start = locate_eocd(data)
     (
-        _signature, disk, cd_disk, disk_entries, total_entries, cd_size, cd_offset, _comment_len,
+        _signature, disk, cd_disk, disk_entries, total_entries, cd_size, cd_offset, comment_len,
     ) = struct.unpack_from("<4sHHHHIIH", data, eocd_start)
     if (disk == ZIP64_COUNT or cd_disk == ZIP64_COUNT or disk_entries == ZIP64_COUNT
             or total_entries == ZIP64_COUNT or cd_size == ZIP64_SENTINEL or cd_offset == ZIP64_SENTINEL):
         raise ValueError("Unsupported ZIP64 Windows nextest ZIP")
+    if comment_len != 0:
+        raise ValueError("Windows nextest ZIP comment")
     if disk != 0 or cd_disk != 0 or disk_entries != total_entries or total_entries == 0:
         raise ValueError("Windows nextest ZIP metadata mismatch")
+    if total_entries > MAX_ENTRIES:
+        raise ValueError("Unexpected or duplicate Windows nextest ZIP member")
     cd_end = cd_offset + cd_size
     if cd_end != eocd_start:
         gap_start = cd_end if 0 <= cd_end < eocd_start else eocd_start
@@ -267,95 +367,12 @@ def validate_zip(data):
     offset = cd_offset
     members = []
     spans = []
+    budget = MAX_ARCHIVE_BYTES
     for _entry in range(total_entries):
-        if offset + 46 > cd_end or data[offset:offset + 4] != CD_SIG:
-            raise ValueError("truncated Windows nextest ZIP central directory")
-        (
-            _cd_sig, _made, _need, cd_flags, cd_method, _time, _date, cd_crc, cd_comp, cd_uncomp,
-            name_len, extra_len, comment_len, disk_start, _internal, external_attr, local_offset,
-        ) = struct.unpack_from("<4sHHHHHHIIIHHHHHII", data, offset)
-        offset += 46
-        name_end = need(data, offset, name_len, "central directory name")
-        extra_end = need(data, name_end, extra_len, "central directory extra field")
-        comment_end = need(data, extra_end, comment_len, "central directory comment")
-        if comment_end > cd_end or name_len > MAX_NAME_BYTES or extra_len > MAX_EXTRA_BYTES:
-            raise ValueError("truncated Windows nextest ZIP central directory")
-        cd_name = data[offset:name_end]
-        cd_extra = data[name_end:extra_end]
-        offset = comment_end
-        if disk_start == ZIP64_COUNT or local_offset == ZIP64_SENTINEL or cd_comp == ZIP64_SENTINEL or cd_uncomp == ZIP64_SENTINEL:
-            raise ValueError("Unsupported ZIP64 Windows nextest ZIP")
-        if disk_start != 0:
-            raise ValueError("Windows nextest ZIP metadata mismatch")
-        if local_offset > cd_offset or local_offset + 30 > cd_offset:
-            raise ValueError("truncated Windows nextest ZIP local header")
-        if data[local_offset:local_offset + 4] != LFH_SIG:
-            raise ValueError("Windows nextest ZIP metadata mismatch")
-        (
-            _lfh_sig, _lfh_need, lfh_flags, lfh_method, _lfh_time, _lfh_date, lfh_crc, lfh_comp, lfh_uncomp,
-            lfh_name_len, lfh_extra_len,
-        ) = struct.unpack_from("<4sHHHHHIIIHH", data, local_offset)
-        lfh_name_end = need(data, local_offset + 30, lfh_name_len, "local header name")
-        data_start = need(data, lfh_name_end, lfh_extra_len, "local header extra field")
-        if lfh_name_len > MAX_NAME_BYTES or lfh_extra_len > MAX_EXTRA_BYTES or data_start > cd_offset:
-            raise ValueError("truncated Windows nextest ZIP local header")
-        lfh_name = data[local_offset + 30:lfh_name_end]
-        lfh_extra = data[lfh_name_end:data_start]
-        if (lfh_flags | cd_flags) & ENCRYPTION_FLAGS:
-            raise ValueError("Encrypted Windows nextest ZIP member")
-        if lfh_method != cd_method:
-            raise ValueError("Windows nextest ZIP metadata mismatch")
-        if cd_method not in (ZIP_STORED, ZIP_DEFLATED):
-            raise ValueError("Unsupported Windows nextest ZIP compression")
-        if lfh_flags != cd_flags:
-            raise ValueError("Windows nextest ZIP metadata mismatch")
-        allowed_flags = FLAG_DATA_DESCRIPTOR | FLAG_UTF8
-        if cd_method == ZIP_DEFLATED:
-            allowed_flags |= FLAG_DEFLATE_OPTION
-        if cd_flags & ~allowed_flags:
-            raise ValueError("Unsupported Windows nextest ZIP flag")
-        if lfh_name != cd_name:
-            raise ValueError("Windows nextest ZIP metadata mismatch")
-        parse_extra(cd_extra)
-        parse_extra(lfh_extra)
-        name = decode_member_name(cd_name, cd_flags)
-        if stat.S_ISDIR(external_attr >> 16) or external_attr & 0x10:
-            raise ValueError("Unexpected Windows nextest ZIP member name or directory")
-        if lfh_crc == ZIP64_SENTINEL or lfh_comp == ZIP64_SENTINEL or lfh_uncomp == ZIP64_SENTINEL:
-            raise ValueError("Unsupported ZIP64 Windows nextest ZIP")
-        if not 0 < cd_uncomp <= MAX_BYTES or not 0 < cd_comp <= MAX_ARCHIVE_BYTES:
-            raise ValueError("Invalid Windows nextest ZIP member size")
-        if cd_flags & FLAG_DATA_DESCRIPTOR:
-            if any(value not in (0, real) for value, real in (
-                (lfh_crc, cd_crc), (lfh_comp, cd_comp), (lfh_uncomp, cd_uncomp),
-            )):
-                raise ValueError("Windows nextest ZIP metadata mismatch")
-            payload_end = need(data, data_start, cd_comp, "compressed data")
-            if payload_end > cd_offset:
-                raise ValueError("truncated Windows nextest ZIP compressed data")
-            if payload_end + 12 > cd_offset:
-                raise ValueError("truncated Windows nextest ZIP data descriptor")
-            desc_len = descriptor_length(data, payload_end, cd_crc, cd_comp, cd_uncomp, cd_offset)
-        else:
-            if (lfh_crc, lfh_comp, lfh_uncomp) != (cd_crc, cd_comp, cd_uncomp):
-                raise ValueError("Windows nextest ZIP metadata mismatch")
-            payload_end = need(data, data_start, cd_comp, "compressed data")
-            if payload_end > cd_offset:
-                raise ValueError("truncated Windows nextest ZIP compressed data")
-            desc_len = 0
-        if payload_end + desc_len > cd_offset:
-            raise ValueError("truncated Windows nextest ZIP data descriptor")
-        payload = data[data_start:payload_end]
-        if cd_method == ZIP_STORED:
-            if cd_comp != cd_uncomp:
-                raise ValueError("Windows nextest ZIP metadata mismatch")
-            output = payload
-        else:
-            output = inflate_member(payload, cd_uncomp)
-        if zlib.crc32(output) & 0xFFFFFFFF != cd_crc:
-            raise ValueError("Windows nextest ZIP metadata mismatch")
-        members.append((cd_name, name))
-        spans.append((local_offset, payload_end + desc_len))
+        offset, name_bytes, name, output, span = validate_member(data, cd_offset, cd_end, offset, budget)
+        budget -= len(output)
+        members.append((name_bytes, name, output))
+        spans.append(span)
     if offset != cd_end:
         raise ValueError("truncated Windows nextest ZIP central directory")
     cursor = 0
@@ -367,9 +384,10 @@ def validate_zip(data):
         cursor = finish
     if cursor != cd_offset:
         raise ValueError("Windows nextest ZIP metadata mismatch")
+    files = {}
     seen_exact = set()
     seen_alias = set()
-    for name_bytes, name in members:
+    for name_bytes, name, output in members:
         if name_bytes in seen_exact:
             raise ValueError("Unexpected or duplicate Windows nextest ZIP member")
         key = alias_key(name)
@@ -377,6 +395,8 @@ def validate_zip(data):
             raise ValueError("Windows nextest ZIP member name alias")
         seen_exact.add(name_bytes)
         seen_alias.add(key)
+        files[name] = output
+    return files
 
 
 def verify_archives(root, run_id, sha, attempt):
@@ -387,29 +407,13 @@ def verify_archives(root, run_id, sha, attempt):
     with tempfile.TemporaryDirectory(dir=root) as temp:
         extracted = Path(temp)
         for name in names:
-            archive_path = root / f"{name}.zip"
-            validate_zip(read_archive_bytes(archive_path))
-            with ZipFile(archive_path) as archive:
-                members = archive.infolist()
-                # orig_filename retains the full name even when zipfile normalizes filename.
-                if len(members) != len(expected) or {entry.orig_filename for entry in members} != expected:
-                    raise ValueError("Unexpected or duplicate Windows nextest ZIP member")
-                for entry in members:
-                    if (entry.filename != entry.orig_filename or entry.is_dir()
-                            or stat.S_ISDIR(entry.external_attr >> 16) or entry.external_attr & 0x10):
-                        raise ValueError("Unexpected Windows nextest ZIP member name or directory")
-                    if entry.compress_type not in (ZIP_STORED, ZIP_DEFLATED):
-                        raise ValueError("Unsupported Windows nextest ZIP compression")
-                    if not 0 < entry.file_size <= MAX_BYTES:
-                        raise ValueError("Invalid Windows nextest ZIP member size")
-                directory = extracted / name
-                directory.mkdir()
-                for entry in members:
-                    with archive.open(entry) as member:
-                        data = member.read(MAX_BYTES + 1)
-                    if len(data) != entry.file_size:
-                        raise ValueError("Invalid Windows nextest ZIP member length")
-                    (directory / entry.orig_filename).write_bytes(data)
+            files = validate_zip(read_archive_bytes(root / f"{name}.zip"))
+            if set(files) != expected:
+                raise ValueError("Unexpected or duplicate Windows nextest ZIP member")
+            directory = extracted / name
+            directory.mkdir()
+            for member_name, payload in files.items():
+                (directory / member_name).write_bytes(payload)
         return verify(extracted, run_id, sha, attempt)
 
 

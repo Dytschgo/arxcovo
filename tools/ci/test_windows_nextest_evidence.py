@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 import zlib
-from zipfile import BadZipFile, ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, ZipFile, ZipInfo
+from zipfile import BadZipFile, ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, ZipFile
 
 
 verifier = runpy.run_path(str(Path(__file__).with_name("check-windows-nextest-evidence.py")))
@@ -180,12 +180,9 @@ class WindowsNextestZipTests(unittest.TestCase):
                 self.verify()
 
     def test_nul_suffixed_original_name_fails_closed(self):
-        with ZipFile(self.first_zip) as archive:
-            members = archive.infolist()
-        # Model the central directory as decoded by zipfile, before any member is opened.
-        members = [ZipInfo("inventory.tsv\0") if entry.filename == "inventory.tsv" else entry for entry in members]
-        with patch.object(ZipFile, "infolist", return_value=members):
-            self.assert_rejected_before_open("Unexpected or duplicate")
+        self.first_zip.write_bytes(pack_zip([{"name": b"inventory.tsv\x00", "data": b"one"}]))
+        with self.assertRaisesRegex(ValueError, "member path"):
+            self.verify()
 
     def test_extra_member_fails_closed(self):
         with ZipFile(self.first_zip, "a") as archive:
@@ -199,11 +196,12 @@ class WindowsNextestZipTests(unittest.TestCase):
 
     def test_directory_attributes_fail_closed(self):
         for attributes in (0x10, 0o040755 << 16):
-            with self.subTest(attributes=attributes), ZipFile(self.first_zip) as archive:
-                members = archive.infolist()
-                members[-1].external_attr = attributes
-                with patch.object(ZipFile, "infolist", return_value=members):
-                    self.assert_rejected_before_open("directory")
+            with self.subTest(attributes=attributes):
+                self.first_zip.write_bytes(pack_zip([{
+                    "name": b"evidence.json", "data": b"one", "external_attr": attributes,
+                }]))
+                with self.assertRaisesRegex(ValueError, "directory"):
+                    self.verify()
 
     def test_unsupported_compression_fails_closed(self):
         for method in (ZIP_BZIP2, ZIP_LZMA):
@@ -366,6 +364,7 @@ class WindowsNextestZipHardeningTests(unittest.TestCase):
             {"lfh_method": ZIP_STORED, "cd_method": ZIP_DEFLATED, "method": ZIP_STORED},
             {"lfh_flags": 0, "cd_flags": 0x0800, "flags": 0},
             {"cd_crc": (zlib.crc32(data) ^ 1) & 0xFFFFFFFF},
+            {"crc": (zlib.crc32(data) ^ 1) & 0xFFFFFFFF},
             {"cd_uncomp_size": len(data) + 1},
             {"flags": 0x0008, "method": ZIP_DEFLATED, "desc_crc": 1},
             {"flags": 0x0008, "method": ZIP_STORED, "lfh_crc": 1, "lfh_comp_size": 1, "lfh_uncomp_size": 1},
@@ -411,6 +410,8 @@ class WindowsNextestZipHardeningTests(unittest.TestCase):
             {"lfh_flags": 0, "cd_flags": 0x0040},
             {"lfh_flags": 0x0040, "cd_flags": 0x0008, "flags": 0},
             {"flags": 0x0009, "method": ZIP_DEFLATED},
+            {"flags": 1 << 13},
+            {"lfh_flags": 0, "cd_flags": 1 << 13, "flags": 0},
         )
         for overrides in cases:
             with self.subTest(overrides=sorted(overrides)):
@@ -495,4 +496,67 @@ class WindowsNextestZipHardeningTests(unittest.TestCase):
     def test_reserved_general_purpose_bit_fails_closed(self):
         self.install(pack_zip([{"name": b"evidence.json", "data": b"one", "flags": 0x0010}]))
         with self.assertRaisesRegex(ValueError, "Unsupported Windows nextest ZIP flag"):
+            self.verify()
+
+    def test_eocd_comment_smuggling_fails_closed(self):
+        inner_members = []
+        for spec in self.evidence_members("1"):
+            raw = spec["data"]
+            inner_members.append({
+                "name": spec["name"],
+                "data": raw,
+                "method": ZIP_DEFLATED,
+                "payload": raw_deflate(raw) + b"SMUGGLED_GARBAGE_AFTER_DEFLATE_EOF",
+                "lfh_flags": 0x0010,
+                "cd_flags": 0,
+                "flags": 0,
+            })
+        comment = pack_zip(inner_members) + b"X"
+        decoy = pack_zip([{"name": b"decoy.txt", "data": b"clean"}])
+        eocd = bytearray(decoy[-22:])
+        eocd[20:22] = struct.pack("<H", len(comment))
+        self.install(decoy[:-22] + bytes(eocd) + comment)
+        with self.assertRaisesRegex(ValueError, "comment"):
+            self.verify()
+
+    def test_deflate_zip_bomb_fails_closed_without_expanding(self):
+        declared = b"\x00" * 1024
+        payload = raw_deflate(b"\x00" * (16 * 1024 * 1024 + 1))
+        self.install(pack_zip([{
+            "name": b"evidence.json",
+            "data": declared,
+            "method": ZIP_DEFLATED,
+            "payload": payload,
+            "uncomp_size": len(declared),
+            "crc": zlib.crc32(declared) & 0xFFFFFFFF,
+        }]))
+        with self.assertRaisesRegex(ValueError, "DEFLATE"):
+            self.verify()
+
+    def test_crc_ffffffff_is_not_zip64(self):
+        payload = b"\xff\xff\xff\xff"
+        self.assertEqual(zlib.crc32(payload) & 0xFFFFFFFF, 0xFFFFFFFF)
+        for method in (ZIP_STORED, ZIP_DEFLATED):
+            with self.subTest(method=method):
+                files = verifier["validate_zip"](pack_zip([{
+                    "name": b"evidence.json", "data": payload, "method": method,
+                }]))
+                self.assertEqual(files, {"evidence.json": payload})
+
+    def test_entry_count_and_decompressed_total_are_bounded(self):
+        tiny = [{"name": f"file-{index}.txt".encode("ascii"), "data": b"x"} for index in range(verifier["MAX_ENTRIES"] + 1)]
+        self.install(pack_zip(tiny))
+        with self.assertRaisesRegex(ValueError, "Unexpected or duplicate"):
+            self.verify()
+        chunk = b"\x00" * verifier["MAX_BYTES"]
+        compressed = raw_deflate(chunk)
+        full = [{
+            "name": f"part-{index}.bin".encode("ascii"),
+            "data": chunk,
+            "method": ZIP_DEFLATED,
+            "payload": compressed,
+        } for index in range(verifier["MAX_ARCHIVE_BYTES"] // verifier["MAX_BYTES"])]
+        full.append({"name": b"tail.txt", "data": b"x"})
+        self.install(pack_zip(full))
+        with self.assertRaisesRegex(ValueError, "member size"):
             self.verify()
