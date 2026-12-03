@@ -328,7 +328,9 @@ fn spawn_buf_guarded_worker(
                         break;
                     }
                 }
-                GuardedStdinCmd::WriteGuarded { frame, cutoff, ack } => {
+                GuardedStdinCmd::WriteGuarded {
+                    frame, cutoff, ack, ..
+                } => {
                     if !in_guarded || queue.poisoned.load(Ordering::Acquire) {
                         queue.poisoned.store(true, Ordering::Release);
                         let _ = ack.send(Err(GuardedWriteError::Poisoned));
@@ -762,7 +764,9 @@ async fn guarded_pipe_pair(
                         break;
                     }
                 }
-                GuardedStdinCmd::WriteGuarded { frame, cutoff, ack } => {
+                GuardedStdinCmd::WriteGuarded {
+                    frame, cutoff, ack, ..
+                } => {
                     if !in_guarded || queue.poisoned.load(Ordering::Acquire) {
                         queue.poisoned.store(true, Ordering::Release);
                         let _ = ack.send(Err(GuardedWriteError::Poisoned));

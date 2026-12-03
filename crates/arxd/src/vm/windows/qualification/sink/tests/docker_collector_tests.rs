@@ -16,6 +16,7 @@ use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use trial::fixture_shutdown::tests::{FixtureDrainCase, run_fixture_drain_probe};
 use trial::witness::{
     self, CaptureRequest, Case, Counts, Drift, FlowEvent, Listener, ReceiverEnrollment, Receivers,
     RouteChange, RouteSample, Target, Transport,
@@ -115,7 +116,7 @@ enum Fault {
     WrongOriginGeneration,
     ReplayedBoot,
     PausedFixturePrerequisite,
-    DescheduledLateFixtureWrite,
+    FixtureDrain(FixtureDrainCase),
     Sink,
     StoredRow(StoredRowFault),
 }
@@ -400,7 +401,7 @@ impl<'a> trial::Host for Host<'a> {
             trial::Phase::PublicFixture
                 if matches!(
                     self.fault,
-                    Fault::PausedFixturePrerequisite | Fault::DescheduledLateFixtureWrite
+                    Fault::PausedFixturePrerequisite | Fault::FixtureDrain(_)
                 ) =>
             {
                 assert_eq!(
@@ -508,9 +509,9 @@ impl<'a> trial::Host for Host<'a> {
             }
         }
         if ticket.phase == trial::Phase::PublicFixture
-            && self.fault == Fault::DescheduledLateFixtureWrite
+            && let Fault::FixtureDrain(case) = self.fault
         {
-            trial::fixture_shutdown::tests::run_descheduled_fixture_drain_probe()?;
+            run_fixture_drain_probe(case)?;
         }
         Ok(trial::Release {
             peer: peer(ticket.phase, self.fault),
@@ -562,7 +563,7 @@ impl<'a> trial::Host for Host<'a> {
             });
         matches!(
             self.fault,
-            Fault::PausedFixturePrerequisite | Fault::DescheduledLateFixtureWrite
+            Fault::PausedFixturePrerequisite | Fault::FixtureDrain(_)
         )
         .then(|| ([92; 32], &*PLAN))
     }
@@ -1395,7 +1396,7 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             | Fault::WrongStockDataIdentity
             | Fault::WrongStockFirmware
             | Fault::PausedFixturePrerequisite
-            | Fault::DescheduledLateFixtureWrite
+            | Fault::FixtureDrain(_)
     ) || pre_cont_refusal
         || inventory_refusal;
     let complete = matches!(fault, Fault::None | Fault::RoundedDrain)
@@ -1515,12 +1516,12 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         trace.live_fixture,
         matches!(
             fault,
-            Fault::PausedFixturePrerequisite | Fault::DescheduledLateFixtureWrite
+            Fault::PausedFixturePrerequisite | Fault::FixtureDrain(_)
         )
     );
     if matches!(
         fault,
-        Fault::PausedFixturePrerequisite | Fault::DescheduledLateFixtureWrite
+        Fault::PausedFixturePrerequisite | Fault::FixtureDrain(_)
     ) {
         assert_eq!(trace.launched, [PublicFixture]);
         assert_eq!(trace.continued, [PublicFixture]);
@@ -1650,9 +1651,19 @@ fn open_minimal_fixture_failure_keeps_it_paused_for_a_dirty_release_and_retained
 }
 
 #[test]
+fn open_minimal_fixture_route_change_during_status_retains_charge_in_collector() {
+    collect_profile(
+        Fault::FixtureDrain(FixtureDrainCase::RouteChangedDuringStatus),
+        true,
+        true,
+        Some(SealProfile::OpenMinimal),
+    );
+}
+
+#[test]
 fn open_minimal_descheduled_late_write_poisons_and_retains_charge_in_collector() {
     collect_profile(
-        Fault::DescheduledLateFixtureWrite,
+        Fault::FixtureDrain(FixtureDrainCase::LateWrite),
         true,
         true,
         Some(SealProfile::OpenMinimal),

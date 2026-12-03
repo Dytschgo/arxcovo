@@ -699,6 +699,7 @@ async fn guarded_stdin_handle_tracks_mode_poison_and_frame_bounds() {
             frame,
             cutoff: got,
             ack,
+            ..
         }) = queue.rx.recv().await
         else {
             panic!("expected WriteGuarded");

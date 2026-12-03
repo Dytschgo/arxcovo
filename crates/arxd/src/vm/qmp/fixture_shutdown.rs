@@ -17,6 +17,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         mut self,
         cancel: &Shutdown,
         trial: TrialCutoff,
+        verify_restored: impl Fn() -> bool + Send + 'static,
     ) -> Result<(), ChannelError> {
         let guarded = self.guarded.take().ok_or(ChannelError::Unexpected)?;
         let mut abort = PoisonOnGuardedAbort::new(&guarded);
@@ -38,14 +39,26 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             if status.running || status.status != RunStatus::Paused || events.guest_shutdown {
                 return Err(ChannelError::Unexpected);
             }
-            for command in [Command::Continue, Command::Powerdown] {
-                check()?;
-                let reply = stream
-                    .command_guarded(&guarded, cutoff, command, &mut events)
-                    .await?;
-                check()?;
-                empty(reply)?;
-            }
+            // Only a paused reply can dispatch cont. The guarded worker
+            // performs the synchronous route check at the actual write edge.
+            check()?;
+            let (id, request) = stream.prepare_command(&Command::Continue)?;
+            guarded
+                .write_guarded_verified(
+                    request.into_bytes(),
+                    cutoff,
+                    Some(Box::new(verify_restored)),
+                )
+                .await?;
+            let reply = stream.await_reply(id, &mut events).await?;
+            check()?;
+            empty(reply)?;
+            check()?;
+            let reply = stream
+                .command_guarded(&guarded, cutoff, Command::Powerdown, &mut events)
+                .await?;
+            check()?;
+            empty(reply)?;
             while !events.guest_shutdown {
                 let record = stream.record().await?;
                 check()?;

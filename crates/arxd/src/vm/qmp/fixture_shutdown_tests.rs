@@ -2,7 +2,7 @@ use super::{
     ChannelError, POWERDOWN, Qmp, Stream,
     guarded_stdin::{
         ClockSource, GuardedStdin, GuardedStdinCmd, GuardedStdinQueue, GuardedWriteError,
-        GuardedWriteOutcome, TrialCutoff, write_guarded_pipe,
+        GuardedWriteOutcome, TrialCutoff, write_guarded_pipe_verified,
     },
 };
 use crate::service::Shutdown;
@@ -147,15 +147,20 @@ fn fake_fixture_channel(clocks: Arc<dyn ClockSource>, cancel: Shutdown) -> FakeF
                     entered = true;
                     let _ = ack.send(Ok(()));
                 }
-                GuardedStdinCmd::WriteGuarded { frame, cutoff, ack } => {
+                GuardedStdinCmd::WriteGuarded {
+                    frame,
+                    cutoff,
+                    verifier,
+                    ack,
+                } => {
                     if !entered {
                         poisoned.store(true, Ordering::Release);
                         let _ = ack.send(Err(GuardedWriteError::Poisoned));
                         break;
                     }
-                    match write_guarded_pipe(
+                    match write_guarded_pipe_verified(
                         &mut pipe,
-                        &frame,
+                        (&frame, verifier.as_deref()),
                         cutoff,
                         &*clocks,
                         &poisoned,
@@ -255,8 +260,10 @@ async fn fixture_resume_sends_cont_then_powerdown_and_requires_guest_shutdown() 
                 assert_eq!(recv_frame(&mut fixture.peer_in).await, None);
             }
         };
-        let ((), shutdown) =
-            tokio::join!(simulate, qmp.resume_for_fixture_shutdown(&cancel, trial));
+        let ((), shutdown) = tokio::join!(
+            simulate,
+            qmp.resume_for_fixture_shutdown(&cancel, trial, || true)
+        );
         let _ = fixture.worker.await;
         assert_eq!(
             shutdown,
@@ -286,7 +293,10 @@ async fn fixture_resume_never_sends_cont_after_the_trial_cutoff() {
             .await;
         assert_eq!(recv_frame(&mut fixture.peer_in).await, None);
     };
-    let ((), resumed) = tokio::join!(simulate, qmp.resume_for_fixture_shutdown(&cancel, trial));
+    let ((), resumed) = tokio::join!(
+        simulate,
+        qmp.resume_for_fixture_shutdown(&cancel, trial, || true)
+    );
     let _ = fixture.worker.await;
     assert_eq!(resumed, Err(ChannelError::Timeout));
     let wire = String::from_utf8(fixture.written.lock().unwrap().clone()).unwrap();
@@ -325,7 +335,10 @@ async fn a_cont_reply_ready_with_the_cutoff_leads_to_no_powerdown_write() {
             .await;
         assert_eq!(recv_frame(&mut fixture.peer_in).await, None);
     };
-    let ((), resumed) = tokio::join!(simulate, qmp.resume_for_fixture_shutdown(&cancel, trial));
+    let ((), resumed) = tokio::join!(
+        simulate,
+        qmp.resume_for_fixture_shutdown(&cancel, trial, || true)
+    );
     let _ = fixture.worker.await;
     assert_eq!(resumed, Err(ChannelError::Timeout));
     let wire = String::from_utf8(fixture.written.lock().unwrap().clone()).unwrap();
@@ -426,7 +439,10 @@ async fn run_ready_at_case(stage: ReadyAt, clock_kind: ExpireClock) {
             )
             .await;
     };
-    let ((), resumed) = tokio::join!(simulate, qmp.resume_for_fixture_shutdown(&cancel, trial));
+    let ((), resumed) = tokio::join!(
+        simulate,
+        qmp.resume_for_fixture_shutdown(&cancel, trial, || true)
+    );
     let _ = fixture.worker.await;
     let wire = String::from_utf8(fixture.written.lock().unwrap().clone()).unwrap();
     match stage {
@@ -642,12 +658,18 @@ async fn qmp_fixture_resume_stops_on_poisoned_short_interrupted_or_late_write() 
                 return;
             };
             let _ = ack.send(Ok(()));
-            let Some(GuardedStdinCmd::WriteGuarded { frame, cutoff, ack }) = rx.recv().await else {
+            let Some(GuardedStdinCmd::WriteGuarded {
+                frame,
+                cutoff,
+                verifier,
+                ack,
+            }) = rx.recv().await
+            else {
                 return;
             };
-            let outcome = write_guarded_pipe(
+            let outcome = write_guarded_pipe_verified(
                 &mut pipe,
-                &frame,
+                (&frame, verifier.as_deref()),
                 cutoff,
                 &*clocks,
                 &poisoned,
@@ -673,7 +695,9 @@ async fn qmp_fixture_resume_stops_on_poisoned_short_interrupted_or_late_write() 
         qmp.enter_guarded_mode(stdin, &cancel, cutoff)
             .await
             .unwrap();
-        let result = qmp.resume_for_fixture_shutdown(&cancel, cutoff).await;
+        let result = qmp
+            .resume_for_fixture_shutdown(&cancel, cutoff, || true)
+            .await;
         assert_eq!(result, Err(ChannelError::Io));
         assert!(poisoned.load(Ordering::Acquire));
         assert_eq!(calls.load(Ordering::Acquire), 1);
@@ -704,7 +728,8 @@ async fn fixture_resume_refuses_an_unguarded_qmp_channel_before_any_write() {
     };
     let cutoff = TrialCutoff::monotonic(Instant::now() + POWERDOWN);
     assert_eq!(
-        qmp.resume_for_fixture_shutdown(&cancel, cutoff).await,
+        qmp.resume_for_fixture_shutdown(&cancel, cutoff, || true)
+            .await,
         Err(ChannelError::Unexpected)
     );
     let mut bytes = Vec::new();
@@ -724,7 +749,11 @@ async fn dropping_fixture_resume_after_guarded_write_poisons_the_worker() {
         .enter_guarded_mode(fixture.stdin, &cancel, cutoff)
         .await
         .unwrap();
-    let mut operation = Box::pin(fixture.qmp.resume_for_fixture_shutdown(&cancel, cutoff));
+    let mut operation = Box::pin(
+        fixture
+            .qmp
+            .resume_for_fixture_shutdown(&cancel, cutoff, || true),
+    );
     tokio::select! {
         biased;
         _ = &mut operation => panic!("resume settled before the peer replied"),
@@ -736,4 +765,48 @@ async fn dropping_fixture_resume_after_guarded_write_poisons_the_worker() {
     assert!(poison.load(Ordering::Acquire));
     assert_eq!(recv_frame(&mut fixture.peer_in).await, None);
     fixture.worker.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixture_route_change_during_status_writes_only_the_status_frame() {
+    let cancel = Shutdown::default();
+    let restored = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let clocks = PausedClocks::new(100);
+    let mut fixture = fake_fixture_channel(clocks, cancel.clone());
+    let cutoff = TrialCutoff::monotonic(Instant::now() + POWERDOWN);
+    let poisoned = fixture.stdin.poison_flag();
+    fixture
+        .qmp
+        .enter_guarded_mode(fixture.stdin, &cancel, cutoff)
+        .await
+        .unwrap();
+
+    let route_at_write = Arc::clone(&restored);
+    let (result, ()) = tokio::join!(
+        fixture
+            .qmp
+            .resume_for_fixture_shutdown(&cancel, cutoff, move || {
+                route_at_write.load(Ordering::Acquire)
+            }),
+        async {
+            assert_eq!(
+                recv_frame(&mut fixture.peer_in).await.as_deref(),
+                Some("{\"execute\":\"query-status\",\"id\":1}\r\n")
+            );
+            restored.store(false, Ordering::Release);
+            fixture
+                .peer_out
+                .write_all(b"{\"return\":{\"status\":\"paused\",\"running\":false},\"id\":1}\r\n")
+                .await
+                .unwrap();
+            assert!(recv_frame(&mut fixture.peer_in).await.is_none());
+        }
+    );
+    fixture.worker.await.unwrap();
+    assert_eq!(result, Err(ChannelError::Io));
+    assert!(poisoned.load(Ordering::Acquire));
+    assert_eq!(
+        *fixture.written.lock().unwrap(),
+        b"{\"execute\":\"query-status\",\"id\":1}\r\n"
+    );
 }

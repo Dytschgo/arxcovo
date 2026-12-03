@@ -12,7 +12,7 @@ use crate::{
             ChannelError, Qmp,
             guarded_stdin::{
                 ClockSource, GuardedStdin, GuardedStdinCmd, GuardedStdinQueue, GuardedWriteError,
-                GuardedWriteOutcome, PipeCancellation, TrialCutoff, write_guarded_pipe,
+                GuardedWriteOutcome, PipeCancellation, TrialCutoff, write_guarded_pipe_verified,
             },
         },
         runtime::{InstallerFailureReason, NativeRefusal},
@@ -436,7 +436,12 @@ fn step_guarded<P: io::Write>(state: &mut GuardedState<'_, P>) -> WorkerMode {
             }
             WorkerMode::Guarded
         }
-        GuardedStdinCmd::WriteGuarded { frame, cutoff, ack } => {
+        GuardedStdinCmd::WriteGuarded {
+            frame,
+            cutoff,
+            verifier,
+            ack,
+        } => {
             if state.poisoned.load(Ordering::Acquire) {
                 let _ = ack.send(Err(GuardedWriteError::Poisoned));
                 reject_queued(state.rx, GuardedWriteError::Poisoned);
@@ -445,9 +450,9 @@ fn step_guarded<P: io::Write>(state: &mut GuardedState<'_, P>) -> WorkerMode {
             #[cfg(test)]
             state.hooks.on_before_guarded_write();
             state.unwind.in_flight = true;
-            let outcome = write_guarded_pipe(
+            let outcome = write_guarded_pipe_verified(
                 state.pipe,
-                &frame,
+                (&frame, verifier.as_deref()),
                 cutoff,
                 state.clocks,
                 state.poisoned,
@@ -571,9 +576,9 @@ pub(super) fn run_guarded_stdin_worker<P: io::Write>(
 /// Constructed BEFORE entering `monitor_running` or awaiting `cont`, and stays
 /// ARMED until `finish()` is called AFTER `monitor_running` has accepted the
 /// launch past its terminal `observe()` and `check()`. Any refusal,
-/// cancellation, timeout, or dropped future — before polling, after the `cont`
+/// cancellation, timeout, or dropped future â€” before polling, after the `cont`
 /// reply while awaiting `DispatchGate::settle`, during `enter_guarded_mode`, or
-/// at the outer monitor's terminal check — immediately poisons `GuardedStdin`
+/// at the outer monitor's terminal check â€” immediately poisons `GuardedStdin`
 /// before closing `Qmp`'s stream.
 pub(super) struct GuardedContHandoff<R, W> {
     qmp: Option<Qmp<R, W>>,

@@ -272,7 +272,7 @@ pub(super) fn assert_journal(path: &LocalPath, fault: Fault, retained: bool) {
         !retained || complete_despite_error,
         "{fault:?}"
     );
-    if fault == Fault::DescheduledLateFixtureWrite {
+    if matches!(fault, Fault::FixtureDrain(_)) {
         assert_eq!(replay, trial::journal::Settlement::Retained(None));
     }
 }

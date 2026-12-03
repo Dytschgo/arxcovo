@@ -324,7 +324,9 @@ async fn qmp_resume_drives_windows_guarded_worker_and_poisons_to_dirty_release()
     qmp.enter_guarded_mode(stdin, &cancel, cutoff)
         .await
         .unwrap();
-    let result = qmp.resume_for_fixture_shutdown(&cancel, cutoff).await;
+    let result = qmp
+        .resume_for_fixture_shutdown(&cancel, cutoff, || true)
+        .await;
     assert_eq!(result, Err(ChannelError::Io));
     assert!(poisoned.load(Ordering::Acquire));
     assert_eq!(calls.load(Ordering::Acquire), 1);
@@ -499,7 +501,7 @@ async fn assert_descheduled_wire_boundary(target: DescheduleTarget) {
     qmp.enter_guarded_mode(stdin, &cancel, bounds.qmp_dispatch)
         .await
         .unwrap();
-    let shutdown = execute_fixture_resume(qmp, &cancel, trial, bounds, &*clocks).await;
+    let shutdown = execute_fixture_resume(qmp, &cancel, trial, bounds, &*clocks, || true).await;
     assert!(!shutdown);
     assert!(poisoned.load(Ordering::Acquire));
     assert_eq!(*write_uptime_at_target.lock().unwrap(), Some(cutoff_ms));
@@ -671,8 +673,49 @@ async fn spawn_live_guarded_sleeper(
     })
 }
 
-async fn run_descheduled_live_fixture_drain_case(
-    target: DescheduleTarget,
+#[derive(Clone, Copy)]
+enum LiveDrainFault {
+    LateWrite(DescheduleTarget),
+    RouteChangedDuringStatus,
+}
+
+struct FixtureStatusReply {
+    replies: std::io::Cursor<&'static [u8]>,
+    route_to_change: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl FixtureStatusReply {
+    fn new(route_to_change: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Self {
+        let replies = concat!(
+            "{\"return\":{\"status\":\"paused\",\"running\":false},\"id\":1}\r\n",
+            "{\"return\":{},\"id\":2}\r\n",
+            "{\"return\":{},\"id\":3}\r\n",
+            "{\"event\":\"SHUTDOWN\",\"data\":{\"guest\":true,\"reason\":\"guest-shutdown\"}}\r\n",
+        );
+        Self {
+            replies: std::io::Cursor::new(replies.as_bytes()),
+            route_to_change,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for FixtureStatusReply {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // QMP only starts reading after the real worker acknowledges the
+        // status write. Invalidate the route before exposing its paused reply.
+        if let Some(route) = self.route_to_change.take() {
+            route.store(false, std::sync::atomic::Ordering::Release);
+        }
+        tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut self.replies), cx, buffer)
+    }
+}
+
+async fn run_live_fixture_drain_case(
+    fault: LiveDrainFault,
     claim_shutdown_on_finalize: bool,
 ) -> Option<Result<(), NativeRefusal>> {
     use super::super::native::{
@@ -683,10 +726,12 @@ async fn run_descheduled_live_fixture_drain_case(
         vm::{qmp::Qmp, windows::StopDisposition},
     };
     use std::{
-        sync::{Arc, atomic::Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         time::Duration,
     };
-    use tokio::io::AsyncWriteExt;
 
     let now = Deadline::now();
     let trial = TrialCutoff::capture(now + Duration::from_secs(1), 5_000);
@@ -695,31 +740,39 @@ async fn run_descheduled_live_fixture_drain_case(
     let bounds = drain_bounds(trial, fresh_release, now);
     assert_eq!(bounds.qmp_dispatch, trial);
 
-    let target_write = match target {
-        DescheduleTarget::Cont => 2,
-        DescheduleTarget::Powerdown => 3,
+    let late_write = match fault {
+        LiveDrainFault::LateWrite(DescheduleTarget::Cont) => Some(2),
+        LiveDrainFault::LateWrite(DescheduleTarget::Powerdown) => Some(3),
+        LiveDrainFault::RouteChangedDuringStatus => None,
     };
-    let mut live = spawn_live_guarded_sleeper(now, bounds.qmp_dispatch, target_write).await?;
-
-    let (mut qmp_stdout_tx, qmp_stdout_rx) = tokio::io::duplex(4096);
-    let replies = concat!(
-        "{\"return\":{\"status\":\"paused\",\"running\":false},\"id\":1}\r\n",
-        "{\"return\":{},\"id\":2}\r\n",
-        "{\"return\":{},\"id\":3}\r\n",
-        "{\"event\":\"SHUTDOWN\",\"data\":{\"guest\":true,\"reason\":\"guest-shutdown\"}}\r\n",
-    );
-    qmp_stdout_tx.write_all(replies.as_bytes()).await.unwrap();
+    let mut live =
+        spawn_live_guarded_sleeper(now, bounds.qmp_dispatch, late_write.unwrap_or(usize::MAX))
+            .await?;
+    let restored = Arc::new(AtomicBool::new(true));
+    let peer = FixtureStatusReply::new(late_write.is_none().then(|| Arc::clone(&restored)));
+    assert!(restored.load(Ordering::Acquire));
     let cancel = Shutdown::default();
-    let mut qmp = Qmp::for_fixture_test(qmp_stdout_rx, live.write);
+    let mut qmp = Qmp::for_fixture_test(peer, live.write);
     let poisoned = live.stdin.poison_flag();
     qmp.enter_guarded_mode(live.stdin, &cancel, bounds.qmp_dispatch)
         .await
         .unwrap();
-    let shutdown = execute_fixture_resume(qmp, &cancel, trial, bounds, &*live.clocks).await;
+    let shutdown = execute_fixture_resume(qmp, &cancel, trial, bounds, &*live.clocks, {
+        let restored = Arc::clone(&restored);
+        move || restored.load(Ordering::Acquire)
+    })
+    .await;
     assert!(!shutdown);
     assert!(poisoned.load(Ordering::Acquire));
-    assert!(live.clocks.expired.load(Ordering::Acquire));
-    assert_eq!(live.guarded_writes.load(Ordering::Acquire), target_write);
+    assert_eq!(
+        live.clocks.expired.load(Ordering::Acquire),
+        late_write.is_some()
+    );
+    assert_eq!(restored.load(Ordering::Acquire), late_write.is_some());
+    assert_eq!(
+        live.guarded_writes.load(Ordering::Acquire),
+        late_write.unwrap_or(2)
+    );
     assert!(
         !live.child.exited().unwrap(),
         "live sleeper must stay alive until production finalize_drain terminates its Job"
@@ -750,7 +803,7 @@ async fn run_descheduled_live_fixture_drain_case(
     .await;
 
     assert_eq!(release, StopDisposition::DirtyRelease);
-    assert!(!within_trial);
+    assert_eq!(within_trial, late_write.is_none());
     assert!(
         live.child.exited().unwrap(),
         "production finalize_drain must terminate the live child on poison"
@@ -786,7 +839,8 @@ async fn descheduled_write_at_cutoff_poisons_terminates_live_child_through_final
         (DescheduleTarget::Powerdown, false),
         (DescheduleTarget::Cont, true),
     ] {
-        let Some(outcome) = run_descheduled_live_fixture_drain_case(target, claim_shutdown).await
+        let Some(outcome) =
+            run_live_fixture_drain_case(LiveDrainFault::LateWrite(target), claim_shutdown).await
         else {
             report_nested_job_skip();
             return;
@@ -795,21 +849,39 @@ async fn descheduled_write_at_cutoff_poisons_terminates_live_child_through_final
     }
 }
 
-/// Synchronous entry point for `docker_collector_tests` to drive the live
-/// `fixture_sleeper` child + real guarded worker + QMP fixture resume +
-/// production `native::finalize_drain_child` inside `Host::drain`.
-pub(in crate::vm::windows::qualification) fn run_descheduled_fixture_drain_probe()
--> Result<(), NativeRefusal> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixture_route_change_during_status_runs_checked_failure_drain() {
+    let Some(outcome) =
+        run_live_fixture_drain_case(LiveDrainFault::RouteChangedDuringStatus, false).await
+    else {
+        report_nested_job_skip();
+        return;
+    };
+    assert_eq!(outcome, Err(NativeRefusal::JobUnverified));
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::vm::windows::qualification) enum FixtureDrainCase {
+    LateWrite,
+    RouteChangedDuringStatus,
+}
+
+/// Run the actual guarded worker and checked Job drain inside the collector's
+/// synthetic host. The caller verifies the persisted diagnostic and charge.
+pub(in crate::vm::windows::qualification) fn run_fixture_drain_probe(
+    case: FixtureDrainCase,
+) -> Result<(), NativeRefusal> {
+    let fault = match case {
+        FixtureDrainCase::LateWrite => LiveDrainFault::LateWrite(DescheduleTarget::Cont),
+        FixtureDrainCase::RouteChangedDuringStatus => LiveDrainFault::RouteChangedDuringStatus,
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_time()
         .build()
         .expect("probe runtime");
     runtime
-        .block_on(run_descheduled_live_fixture_drain_case(
-            DescheduleTarget::Cont,
-            false,
-        ))
+        .block_on(run_live_fixture_drain_case(fault, false))
         .unwrap_or_else(|| {
             report_nested_job_skip();
             Err(NativeRefusal::JobUnverified)

@@ -171,6 +171,9 @@ pub(crate) enum GuardedWriteError {
     Poisoned,
 }
 
+/// Synchronous custody check run on the pipe worker before dispatch.
+pub(crate) type WriteVerifier = dyn Fn() -> bool + Send;
+
 /// Ordered commands accepted by the guarded stdin worker.
 pub(crate) enum GuardedStdinCmd {
     /// Accounts for any earlier unguarded writes and permanently disables
@@ -183,6 +186,7 @@ pub(crate) enum GuardedStdinCmd {
     WriteGuarded {
         frame: Vec<u8>,
         cutoff: TrialCutoff,
+        verifier: Option<Box<WriteVerifier>>,
         ack: oneshot::Sender<Result<(), GuardedWriteError>>,
     },
 }
@@ -201,6 +205,27 @@ pub(crate) enum GuardedWriteOutcome {
     Poisoned,
 }
 
+#[cfg(test)]
+pub(crate) fn write_guarded_pipe(
+    pipe: &mut impl std::io::Write,
+    bytes: &[u8],
+    cutoff: TrialCutoff,
+    clocks: &dyn ClockSource,
+    poisoned: &AtomicBool,
+    cancel: &impl PipeCancellation,
+    caller_closed: impl Fn() -> bool,
+) -> GuardedWriteOutcome {
+    write_guarded_pipe_verified(
+        pipe,
+        (bytes, None),
+        cutoff,
+        clocks,
+        poisoned,
+        cancel,
+        caller_closed,
+    )
+}
+
 /// Writes one complete, bounded frame directly to `pipe`, checking poison,
 /// cancellation, caller liveness, and every carried clock (with the monotonic
 /// clock sampled LAST) immediately before EACH OS write (including
@@ -217,20 +242,27 @@ pub(crate) enum GuardedWriteOutcome {
 /// subsequent command and forcing checked Job termination (`DirtyRelease` /
 /// `TeardownUncertain` with charge retained). QEMU-side cutoff enforcement is
 /// noted as possible future hardening.
-pub(crate) fn write_guarded_pipe(
+pub(crate) fn write_guarded_pipe_verified(
     pipe: &mut impl std::io::Write,
-    bytes: &[u8],
+    frame: (&[u8], Option<&WriteVerifier>),
     cutoff: TrialCutoff,
     clocks: &dyn ClockSource,
     poisoned: &AtomicBool,
     cancel: &impl PipeCancellation,
     caller_closed: impl Fn() -> bool,
 ) -> GuardedWriteOutcome {
+    let (bytes, verifier) = frame;
     if bytes.is_empty() || bytes.len() > MAX_GUARDED_FRAME_BYTES {
         return GuardedWriteOutcome::Poisoned;
     }
     let mut attempted_os_write = false;
     loop {
+        // A fixture resume samples its restored route on the worker itself.
+        // Revalidate on an interrupted retry as well. The usual terminal
+        // checks below catch expiry or cancellation during this readback.
+        if verifier.is_some_and(|verify| !verify()) {
+            return GuardedWriteOutcome::Poisoned;
+        }
         // 1. Sample boot uptime first (when carried) so any caller drop,
         //    poison, or cancellation occurring during `uptime_ms()` is caught
         //    before `pipe.write(bytes)`.
@@ -415,6 +447,15 @@ impl GuardedStdin {
         frame: Vec<u8>,
         cutoff: TrialCutoff,
     ) -> Result<(), GuardedWriteError> {
+        self.write_guarded_verified(frame, cutoff, None).await
+    }
+
+    pub(crate) async fn write_guarded_verified(
+        &self,
+        frame: Vec<u8>,
+        cutoff: TrialCutoff,
+        verifier: Option<Box<WriteVerifier>>,
+    ) -> Result<(), GuardedWriteError> {
         if self.is_poisoned() {
             return Err(GuardedWriteError::Poisoned);
         }
@@ -434,7 +475,12 @@ impl GuardedStdin {
             poisoned: &self.poisoned,
             consumed: false,
         };
-        permit.send(GuardedStdinCmd::WriteGuarded { frame, cutoff, ack });
+        permit.send(GuardedStdinCmd::WriteGuarded {
+            frame,
+            cutoff,
+            verifier,
+            ack,
+        });
         match reply.await {
             Ok(Ok(())) => {
                 if self.is_poisoned() {
@@ -508,7 +554,12 @@ impl GuardedStdin {
     ) -> oneshot::Receiver<Result<(), GuardedWriteError>> {
         let (ack, reply) = oneshot::channel();
         self.tx
-            .try_send(GuardedStdinCmd::WriteGuarded { frame, cutoff, ack })
+            .try_send(GuardedStdinCmd::WriteGuarded {
+                frame,
+                cutoff,
+                verifier: None,
+                ack,
+            })
             .expect("guarded queue has capacity");
         reply
     }

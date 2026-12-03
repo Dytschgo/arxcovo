@@ -1112,7 +1112,7 @@ impl<'a> Host for PhaseHost<'a> {
                 .core
                 .check_running(|| self.env.live(cutoff, false), false)
         })?;
-        verify_restored_route(plan, active.fixture_route)?;
+        verify_restored_route(fixture_route::receiver(plan)?, active.fixture_route)?;
         self.fixture_current(peer, cutoff)
     }
 
@@ -1149,7 +1149,7 @@ impl<'a> Host for PhaseHost<'a> {
             .as_mut()
             .ok_or(NETWORK)?
             .consume(ticket, peer, trial, || {
-                verify_restored_route(plan, baseline)?;
+                verify_restored_route(fixture_route::receiver(plan)?, baseline)?;
                 let uptime = boot::uptime();
                 if env.cancel.is_cancelled() || !trial.open(Deadline::now(), uptime) {
                     return Err(NETWORK);
@@ -1312,11 +1312,16 @@ impl<'a> Host for PhaseHost<'a> {
         let env = &self.env;
         let clocks =
             crate::vm::windows::guarded_stdin::SystemClocks::new(env.runtime.handle().clone());
+        let restored_receiver = env
+            .fixture_plan
+            .as_ref()
+            .and_then(|(_, plan)| fixture_route::receiver(plan).ok());
         let (release, within_trial) = env.runtime.block_on(drain_active(
             &mut active,
             env.cancel,
             release_cutoff,
             &clocks,
+            restored_receiver,
         ));
         let peer = active.peer;
         drop(active);
@@ -1376,10 +1381,10 @@ impl<'a> Host for PhaseHost<'a> {
 }
 
 fn verify_restored_route(
-    plan: &arx_guest::fixture_probe::Plan,
+    receiver: std::net::Ipv4Addr,
     baseline: Option<witness::ObservedRoute>,
 ) -> Result<(), NativeRefusal> {
-    let route = fixture_route::selected(fixture_route::receiver(plan)?)?;
+    let route = fixture_route::selected(receiver)?;
     (baseline == Some(route)).then_some(()).ok_or(NETWORK)
 }
 
@@ -1390,6 +1395,7 @@ async fn drain_active(
     cancel: &Shutdown,
     release_cutoff: fixture_shutdown::TrialCutoff,
     clocks: &dyn crate::vm::qmp::guarded_stdin::ClockSource,
+    restored_receiver: Option<std::net::Ipv4Addr>,
 ) -> (StopDisposition, bool) {
     use fixture_shutdown::DrainPath;
     let deadline = release_cutoff.deadline();
@@ -1433,9 +1439,18 @@ async fn drain_active(
         // Job, joined workers, or writer exclusion yields `ChargedQuarantine`.
         // In every poisoned case the drain refuses clean release
         // (`TeardownUncertain`) and retains the charge.
-        (DrainPath::FixtureResume, Some(qmp)) => match (trial, bounds) {
-            (Some(trial), Some(bounds)) => {
-                fixture_shutdown::execute_fixture_resume(qmp, cancel, trial, bounds, clocks).await
+        (DrainPath::FixtureResume, Some(qmp)) => match (trial, bounds, restored_receiver) {
+            (Some(trial), Some(bounds), Some(receiver)) => {
+                let baseline = active.fixture_route;
+                fixture_shutdown::execute_fixture_resume(
+                    qmp,
+                    cancel,
+                    trial,
+                    bounds,
+                    clocks,
+                    move || verify_restored_route(receiver, baseline).is_ok(),
+                )
+                .await
             }
             _ => false,
         },

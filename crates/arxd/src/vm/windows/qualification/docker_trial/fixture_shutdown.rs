@@ -198,12 +198,13 @@ pub(super) async fn execute_fixture_resume<R, W>(
     trial: TrialCutoff,
     bounds: DrainBounds,
     clocks: &dyn crate::vm::qmp::guarded_stdin::ClockSource,
+    verify_restored: impl Fn() -> bool + Send + 'static,
 ) -> bool
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    qmp.resume_for_fixture_shutdown(cancel, bounds.qmp_dispatch)
+    qmp.resume_for_fixture_shutdown(cancel, bounds.qmp_dispatch, verify_restored)
         .await
         .is_ok()
         && trial.is_open(clocks)
