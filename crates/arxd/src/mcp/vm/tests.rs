@@ -78,30 +78,30 @@ const FIXTURE_TLS_DEADLINE: Duration = Duration::from_secs(10);
 /// Other fixture operations keep the two-second guard in [`terminal`].
 const FIXTURE_START_GUARD: Duration = Duration::from_secs(15);
 
-// These fragments share the foreground fixture and keep the existing libtest names.
-include!("tests/fixture_custody.rs");
-include!("tests/fixture_runtime.rs");
-include!("tests/fixture_guest.rs");
-include!("tests/harness.rs");
-include!("tests/delete_fence.rs");
-include!("tests/publication_admission.rs");
-include!("tests/snapshot_replay.rs");
-include!("tests/snapshot_lifecycle.rs");
-include!("tests/snapshot_protection.rs");
-include!("tests/teardown.rs");
-include!("tests/compose_journey.rs");
-include!("tests/compose_replay.rs");
-include!("tests/publication_cleanup.rs");
-include!("tests/static_lifecycle.rs");
-include!("tests/foreground_journey.rs");
-include!("tests/publication_multihost.rs");
-include!("tests/backup_admission.rs");
-include!("tests/backup_settlement.rs");
-include!("tests/backup_transfer.rs");
+// These fragments preserve libtest names. The absolute path prevents macro shadowing.
+::std::include!("tests/fixture_custody.rs");
+::std::include!("tests/fixture_runtime.rs");
+::std::include!("tests/fixture_guest.rs");
+::std::include!("tests/harness.rs");
+::std::include!("tests/delete_fence.rs");
+::std::include!("tests/publication_admission.rs");
+::std::include!("tests/snapshot_replay.rs");
+::std::include!("tests/snapshot_lifecycle.rs");
+::std::include!("tests/snapshot_protection.rs");
+::std::include!("tests/teardown.rs");
+::std::include!("tests/compose_journey.rs");
+::std::include!("tests/compose_replay.rs");
+::std::include!("tests/publication_cleanup.rs");
+::std::include!("tests/static_lifecycle.rs");
+::std::include!("tests/foreground_journey.rs");
+::std::include!("tests/publication_multihost.rs");
+::std::include!("tests/backup_admission.rs");
+::std::include!("tests/backup_settlement.rs");
+::std::include!("tests/backup_transfer.rs");
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native_run_tests {
-    include!("native_run/tests.rs");
+    ::std::include!("native_run/tests.rs");
 }
 
-include!("vault_test_cases.rs");
+::std::include!("vault_test_cases.rs");

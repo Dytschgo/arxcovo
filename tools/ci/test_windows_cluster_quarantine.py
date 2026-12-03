@@ -739,19 +739,18 @@ class HeavyServiceGroupTests(unittest.TestCase):
                     assert_heavy_service_group(mutant)
 
 
-# Kept in this module because the existing static CI step selects this file.
 B2_TEST = "b2_snapshot_barrier_races_busy_unpublish_pending_removal_and_old_origin"
 B2_TEST_ATTR = "#[tokio::test]"
 B2_VM = Path("crates/arxd/src/mcp/vm.rs")
 B2_TESTS = B2_VM.with_suffix("") / "tests.rs"
 B2_DECL = "pub(crate) mod tests;"
-B2_FRAGMENT = r'include!\("((?:tests/[a-z_]+|vault_test_cases)\.rs)"\);'
-# Keep the audited counts across the tests module and its same-scope fragments.
+B2_FRAGMENT = r'::std::include!\("((?:tests/[a-z_]+|vault_test_cases)\.rs)"\);'
+# Audited cfg and ignore counts across the fragments.
 B2_TOKENS = (24, 0)
 
 
 def _strip_block_comments(text):
-    # Join tokens split by a block comment. Also count raw tokens separately.
+    # Join tokens split by comments.
     return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
 
 
@@ -760,7 +759,6 @@ def _norm(text):
 
 
 def _b2_items(source, pattern):
-    """Yield the attributes and spelling of matching items in the current scope."""
     masked = _mask_comments(source)
     for item in re.finditer(pattern, masked, re.M):
         start = item.start()
@@ -774,10 +772,10 @@ def _read_b2_source(path):
     for part in path.parts:
         current /= part
         if current.is_symlink() or getattr(current.lstat(), "st_file_attributes", 0) & 0x400:
-            raise AssertionError(f"unsafe B2 source path: {path}")
-    limit = 1024 * 1024
+            raise AssertionError(f"unsafe B2 path: {path}")
+    limit = 1 << 20
     if not current.is_file():
-        raise AssertionError(f"expected a B2 source file: {path}")
+        raise AssertionError(f"not a file: {path}")
     with current.open("rb") as source:
         data = source.read(limit + 1)
     if len(data) > limit:
@@ -795,10 +793,11 @@ def assert_b2_runs_on_all_platforms(read_source):
 
     tests = read_source(B2_TESTS)
     parts = {B2_TESTS: tests}
-    for attrs, line in _b2_items(tests, r"^[ \t]*include\s*!.*$"):
+    # ::std prevents local macros and imports from shadowing include!.
+    for attrs, line in _b2_items(tests, r"^[ \t]*(?:::std::)?include\s*!.*$"):
         include = re.fullmatch(B2_FRAGMENT, line.strip())
         if not include or _norm(_mask_comments(attrs)):
-            raise AssertionError("expected an unconditional literal test fragment include")
+            raise AssertionError("expected unconditional ::std::include! of a test fragment")
         fragment = B2_TESTS.parent / include[1]
         if fragment in parts:
             raise AssertionError("duplicate test fragment include")
@@ -834,7 +833,8 @@ class B2SnapshotBarrierCoverageTests(unittest.TestCase):
         signature = "async fn " + B2_TEST + "("
         target = B2_TEST_ATTR + "\n" + signature
         other = "async fn stale_copy_cleanup_preserves_committed_static_point_and_active_media("
-        include = 'include!("tests/snapshot_protection.rs");'
+        include = '::std::include!("tests/snapshot_protection.rs");'
+        gate = "#[cfg(not(windows))]\n"
         start = sources[frag].index(target)
         end = sources[frag].index("\n\n" + B2_TEST_ATTR + "\n" + other, start)
         test = sources[frag][start:end]
@@ -845,23 +845,29 @@ class B2SnapshotBarrierCoverageTests(unittest.TestCase):
             ("test attribute commented out", frag, target, "// " + target),
             ("nested test", frag, test, "mod nested {\n" + test + "\n}"),
             ("macOS gate restored", frag, target, '#[cfg_attr(target_os = "macos", ignore)]\n' + target),
-            ("cfg on test", frag, target, "#[cfg(not(windows))]\n" + target),
+            ("cfg on test", frag, target, gate + target),
             ("comment cfg on test", frag, target, "#[/* gate */ cfg(not(windows))]\n" + target),
             ("raw cfg on test", frag, target, "#[r#cfg(not(windows))]\n" + target),
-            ("cfg on neighbor", frag, other, "#[cfg(not(windows))]\n" + other),
+            ("cfg on neighbor", frag, other, gate + other),
             ("comment cfg on neighbor", frag, other, "#[/* gate */ cfg(not(windows))]\n" + other),
             ("neighbor ignore", frag, other, "#[ignore]\n" + other),
             ("comment split ignore", frag, other, "#[ig/**/nore]\n" + other),
-            ("cfg on module", B2_VM, B2_DECL, "#[cfg(not(windows))]\n" + B2_DECL),
+            ("cfg on module", B2_VM, B2_DECL, gate + B2_DECL),
             ("redirected module", B2_VM, B2_DECL, '#[path = "other.rs"]\n' + B2_DECL),
             ("inner cfg on module", B2_TESTS, "use super::", "#![cfg(not(windows))]\nuse super::"),
             ("macro cfg", B2_TESTS, include,
              "macro_rules! hide { ($i:item) => { #[cfg(not(windows))] $i }; }\n" + include),
             ("removed include", B2_TESTS, include, "// " + include),
-            ("gated include", B2_TESTS, include, "#[cfg(not(windows))]\n" + include),
+            ("gated include", B2_TESTS, include, gate + include),
             ("nested include", B2_TESTS, include, "mod nested {\n" + include + "\n}"),
-            ("unsafe include", B2_TESTS, include, 'include!("../snapshot_protection.rs");'),
+            ("unsafe include", B2_TESTS, include, '::std::include!("../snapshot_protection.rs");'),
         ]
+        redirect = ('macro_rules! include { ("tests/snapshot_protection.rs") => '
+                    '{ ::std::include!("tests/snapshot_protection_filtered.rs"); }; '
+                    '($path:literal) => { ::std::include!($path); }; }')
+        for shadow in (redirect, 'use helper::redirect as include;', 'use helper::include;',
+                       '#[macro_use] mod helper;', '#[macro_use] extern crate helper;'):
+            cases.append((shadow, B2_TESTS, include, shadow + '\n' + include.removeprefix('::std::')))
         for label, path, old, new in cases:
             with self.subTest(mutant=label):
                 mutant = sources[path].replace(old, new, 1)
