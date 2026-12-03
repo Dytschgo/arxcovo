@@ -95,7 +95,7 @@ fn reviewed_e1a_build_requires_the_exact_executable_and_receipt_pins() {
     assert_eq!(stock_receipt.qualify(), Err(EgressRefusal::BinaryStock));
 }
 
-/// ADR 0087 PR 2a: the reviewed v2 build qualifies for policy v2 by its own
+/// ADR 0087 amendment 2: the shared build qualifies for policy v2 by its own
 /// executable and receipt. A pin that mixes the two reviewed builds selects
 /// neither, and each build keeps its own held inventory.
 #[test]
@@ -143,19 +143,22 @@ fn reviewed_builds_qualify_only_their_own_pins_and_policy_versions() {
     assert!(b.payload_count > 0 && b.qemu.size > 0 && b.receipt.size > 0);
 }
 
-/// The checked-in v2 receipt, patch and build scripts are the ones the
-/// pinned PR 2a build came from, and the Rust pins repeat its payload pins.
+/// The trace receipt binds the shared build's inputs and payload pins.
 #[test]
-fn shipped_v2_receipt_binds_the_modes_build_pins() {
+fn shipped_trace_receipt_binds_the_modes_build_pins() {
     const RECEIPT: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tools/qemu/public-egress-v2-receipt.json"
+        "/../../tools/qemu/public-egress-refusal-trace-receipt.json"
     ));
     const PATCH: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tools/qemu/arxcovo-public-egress-v2.patch"
     ));
-    const SCRIPT: &[u8] = include_bytes!(concat!(
+    const TRACE_PATCH: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/arxcovo-refusal-trace.patch"
+    ));
+    const BUILD_SCRIPT: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tools/qemu/build-public-egress-v2.ps1"
     ));
@@ -171,6 +174,10 @@ fn shipped_v2_receipt_binds_the_modes_build_pins() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../tools/qemu/arxcovo-public-egress.patch"
     ));
+    const RETIRED_RECEIPT: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/qemu/public-egress-v2-receipt.json"
+    ));
     let receipt: serde_json::Value = serde_json::from_slice(RECEIPT).unwrap();
     let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
     let pin = |record: &serde_json::Value| ArtifactPin {
@@ -180,22 +187,30 @@ fn shipped_v2_receipt_binds_the_modes_build_pins() {
             .try_into()
             .unwrap(),
     };
-    let named = |hash: &str, size: &str| {
+    let named = |receipt: &serde_json::Value, hash: &str, size: &str| {
         pin(&serde_json::json!({"size": receipt[size], "sha256": receipt[hash]}))
     };
     let build = MODES_EGRESS_BUILD;
-    assert_eq!(receipt["build"], "11.1.3-arx-egress-3");
+    assert_eq!(receipt["build"], "11.1.3-arx-egress-4");
     assert_eq!(receipt["manifest_id"], EGRESS_MANIFEST);
     assert_eq!(receipt["max_policy_version"], build.max_policy_version);
     assert_eq!(receipt["patch_sha256"], sha(PATCH));
-    assert_eq!(receipt["build_script_sha256"], sha(SCRIPT));
+    assert_eq!(receipt["refusal_trace"]["wire_version"], 2);
+    assert_eq!(receipt["refusal_trace"]["patch_sha256"], sha(TRACE_PATCH));
+    assert_eq!(receipt["build_script_sha256"], sha(BUILD_SCRIPT));
     assert_eq!(receipt["extract_script_sha256"], sha(EXTRACT));
     assert_eq!(pin(&receipt["qemu_system"]), build.qemu);
     assert_eq!(pin(&receipt["qemu_img"]), build.qemu_img);
     assert_eq!(pin(&receipt["firmware_code"]), build.firmware_code);
     assert_eq!(pin(&receipt["firmware_vars"]), build.firmware_vars);
-    assert_eq!(named("receipt_sha256", "receipt_size"), build.receipt);
-    assert_eq!(named("manifest_sha256", "manifest_size"), build.manifest);
+    assert_eq!(
+        named(&receipt, "receipt_sha256", "receipt_size"),
+        build.receipt
+    );
+    assert_eq!(
+        named(&receipt, "manifest_sha256", "manifest_size"),
+        build.manifest
+    );
     assert_eq!(receipt["payload_file_count"], build.payload_count);
     // The pinned receipt reproduces across build roots: no root, job count
     // or random harness seed.
@@ -209,13 +224,19 @@ fn shipped_v2_receipt_binds_the_modes_build_pins() {
     );
     assert!(!String::from_utf8_lossy(RECEIPT).contains("D:/Temp"));
     assert_eq!(receipt["test_seed"], "R02S00000000000000000000000000000000");
-    // The E1a receipt and patch are unchanged by PR 2a.
     let e1a: serde_json::Value = serde_json::from_slice(E1A_RECEIPT).unwrap();
     assert_eq!(e1a["patch_sha256"], sha(E1A_PATCH));
     assert_eq!(
         e1a["receipt_sha256"],
         hex::encode(E1A_EGRESS_BUILD.receipt.sha256)
     );
+
+    let retired: serde_json::Value = serde_json::from_slice(RETIRED_RECEIPT).unwrap();
+    let retired_pin = EgressBinaryPin {
+        qemu: pin(&retired["qemu_system"]),
+        receipt: named(&retired, "receipt_sha256", "receipt_size"),
+    };
+    assert_eq!(retired_pin.qualify(), Err(EgressRefusal::BinaryUnqualified));
 }
 
 /// The MSYS2 MINGW-packages revision whose `mingw-w64-libslirp/PKGBUILD`
@@ -234,11 +255,11 @@ const MODES_RECIPE_SHA256: &str =
 fn v2_receipts_record_exactly_the_pinned_recipe_revision() {
     const RECEIPT_TEXT: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tools/qemu/public-egress-v2-RECEIPT.txt"
+        "/../../tools/qemu/public-egress-refusal-trace-RECEIPT.txt"
     ));
     const RECEIPT_JSON: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tools/qemu/public-egress-v2-receipt.json"
+        "/../../tools/qemu/public-egress-refusal-trace-receipt.json"
     ));
     const SIDECAR: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -410,6 +431,16 @@ fn admission_binds_the_held_objects_to_the_exact_plan_inputs() {
     assert_eq!(
         admit_against(&plan, evidence, &reviewed).map(QualifiedEgressBinary::pin),
         Ok(configured)
+    );
+    let fixture = sealed
+        .open_minimal_fixture(
+            EgressMode::Open,
+            Some(qualification::SealProfile::OpenMinimal),
+        )
+        .unwrap();
+    assert_eq!(
+        admit_against(&fixture, evidence, &reviewed),
+        Err(EgressRefusal::PlanMismatch)
     );
     assert_eq!(
         admit(&plan, evidence),
@@ -930,7 +961,7 @@ fn only_a_v2_build_supports_a_v2_policy() {
     assert_eq!(
         versions,
         [POLICY_VERSION, POLICY_VERSION_MODES],
-        "E1a stays v1; only the PR 2a build implements v2"
+        "E1a stays v1 and the shared build supports v2"
     );
 }
 

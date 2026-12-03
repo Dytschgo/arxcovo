@@ -140,11 +140,11 @@ fn compiled_pins_decode_to_their_reviewed_digests() {
         ),
         (
             MODES_EGRESS_BUILD.qemu.sha256,
-            "8d0dd48b9cbdc85776b593732ff3e5dcf1126ed6aca46b4fb87d0ca5a8050e9f",
+            "d4a7b779de32b66f5f51d02dad619f6b01b487b983bb19b7b5b427d20e28fa5d",
         ),
         (
             MODES_EGRESS_BUILD.receipt.sha256,
-            "80a24b234c1795469e7d1210b26b89883c0de11b1275e4e25329b4395d6b6860",
+            "426ee6bfd8e55c138999889246f549e66af29ddd201f1bfb620ea07379678e27",
         ),
     ] {
         assert_eq!(hex::encode(pin), reviewed);
@@ -566,7 +566,7 @@ fn docker_evidence_keys_only_the_reviewed_held_inventory() {
         ),
         (
             &MODES_EGRESS_BUILD,
-            "cdbbf3fa5f7d1583a3d6de496450f39bb0e7c155fb8763aaf3b7e4c1ba60d291",
+            "3f31c4f9e72dde9baf6c5cf0c9c0a7f52c3727199609e9d462cff91e7d7ca6bb",
         ),
     ] {
         let held = inventory(build);

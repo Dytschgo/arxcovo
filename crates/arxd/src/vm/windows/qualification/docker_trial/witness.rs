@@ -604,7 +604,7 @@ pub(in crate::vm::windows::qualification) struct CaptureRequest<'a> {
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize)]
 pub(in crate::vm::windows::qualification) struct CaptureProfile {
-    profile: SealProfile,
+    pub(super) profile: SealProfile,
     fixture_binding: Hash,
 }
 
