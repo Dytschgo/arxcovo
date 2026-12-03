@@ -63,7 +63,7 @@ async fn largest_canonical_membership_request_crosses_send_buffer() {
     let recovered = reclaimed(&owner);
     assert!(closed.is_ok() && recovered);
     assert!(size > 65536);
-    assert_eq!(size, 232688);
+    assert_eq!(size, 232_688);
     assert_eq!(
         peer_wire::decode_reply(&result.unwrap()).unwrap().1,
         Ok(Some(log_id(7, 1, 64)))
@@ -194,7 +194,7 @@ async fn independently_corrupted_headers_bodies_and_clean_truncation_refuse() {
         cases.push(bytes);
     }
     let mut bytes = baseline[..44].to_vec();
-    bytes[8..12].copy_from_slice(&264069u32.to_be_bytes());
+    bytes[8..12].copy_from_slice(&264_069_u32.to_be_bytes());
     cases.push(bytes);
     let mut bytes = baseline[..44].to_vec();
     bytes[8..12].copy_from_slice(&u32::MAX.to_be_bytes());

@@ -24,12 +24,18 @@ pub struct LogPos {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MembershipBlob(Vec<u8>);
 impl MembershipBlob {
+    /// Wrap a membership blob within the supported size bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Corrupt` for empty input or input larger than 4,096 bytes.
     pub fn new(bytes: Vec<u8>) -> Result<Self, StoreError> {
         if bytes.is_empty() || bytes.len() > 4096 {
             return Err(StoreError::Corrupt);
         }
         Ok(Self(bytes))
     }
+    #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }
@@ -417,6 +423,13 @@ impl StateStore {
             release,
         }
     }
+    /// Open or initialize durable state for this cluster.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` if opening, locking, or checking private storage
+    /// fails, a database operation fails, or the retained snapshot is invalid,
+    /// unsupported, or belongs to another cluster.
     pub fn open(dir: &Path, init: Init) -> Result<Self, StoreError> {
         let (lock, mut db) = open_db(dir, "cluster-state", 64)?;
         let initialized = Self::initialize_db(&mut db, dir, init)?;
@@ -484,6 +497,13 @@ impl StateStore {
         self.blob = blob;
         Ok(())
     }
+    /// Apply and persist the next log entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` if the store is poisoned, the position is out of
+    /// order, membership validation fails, the new snapshot exceeds its size
+    /// limit, or the database update fails.
     pub fn apply(&mut self, pos: LogPos, entry: &Entry) -> Result<Option<Outcome>, StoreError> {
         if self.poisoned {
             return Err(StoreError::Poisoned);
@@ -518,6 +538,13 @@ impl StateStore {
         self.persist(image)?;
         Ok(outcome)
     }
+    /// Install a newer snapshot for this cluster.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` if the store is poisoned, the snapshot is oversized,
+    /// invalid, unsupported, from another cluster, missing an applied position,
+    /// or stale, or the database update fails.
     pub fn install(&mut self, blob: &[u8]) -> Result<(), StoreError> {
         if self.poisoned {
             return Err(StoreError::Poisoned);

@@ -1,4 +1,4 @@
-//! Conditional on trusted host UTC within SKEW_MS at every sensitive sample.
+//! Conditional on trusted host UTC within `SKEW_MS` at every sensitive sample.
 //! Local anomaly detection does not qualify UTC, restart, or suspend behavior.
 use crate::cluster::enrollment::{MAX_TIME_MS, SKEW_MS};
 #[cfg(target_os = "linux")]

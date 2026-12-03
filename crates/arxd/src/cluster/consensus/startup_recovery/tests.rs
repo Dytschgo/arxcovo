@@ -4,6 +4,7 @@ use crate::cluster::{
     join_receipt::{Origin, tests::fixture},
     startup_plan::tests::{Layout, guards},
 };
+use std::cell::Cell;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -13,9 +14,9 @@ mod process_history;
 
 thread_local! {
     static SCHEMA_PROBE: std::cell::RefCell<Option<Arc<AtomicUsize>>> = const { std::cell::RefCell::new(None) };
-    static MUTABLE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static PROBE_CONNECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static INTEGRITY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MUTABLE_OPENS: Cell<usize> = const { Cell::new(0) };
+    static PROBE_CONNECTIONS: Cell<usize> = const { Cell::new(0) };
+    static INTEGRITY_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 pub(super) fn mark_mutable_open() {
     MUTABLE_OPENS.with(|n| n.set(n.get() + 1));
@@ -531,7 +532,7 @@ fn handoff_capture_negatives_preserve_baseline() {
                 if fixture_remove(&target) {
                     match case {
                         "hardlink" => {
-                            std::fs::hard_link(dir.join("cluster-log.sqlite3"), &target).unwrap()
+                            std::fs::hard_link(dir.join("cluster-log.sqlite3"), &target).unwrap();
                         }
                         "symlink" => {
                             #[cfg(unix)]
@@ -858,7 +859,7 @@ fn actual_floor_current_binding_reopen_and_owner_drop() {
     let l = Layout::new();
     initialized(&l);
     let expected = identity(&l);
-    found(&l, &expected, 123456);
+    found(&l, &expected, 123_456);
     let before = l.snapshot();
     for _ in 0..2 {
         let p = prepare(l.plan("recover-founder"), Some(&expected), None, false).unwrap();
@@ -870,7 +871,7 @@ fn actual_floor_current_binding_reopen_and_owner_drop() {
                 membership,
                 clock,
             } => {
-                assert_eq!(*floor, 123456);
+                assert_eq!(*floor, 123_456);
                 assert!(*sample >= *floor);
                 assert_eq!(*applied, Some(expected.origin.position()));
                 assert!(membership.is_none());
@@ -913,7 +914,7 @@ fn inspection_preserves_ownership_and_layout_refusals() {
             inspect_pair(&mut owner, [1; 16]),
             Err(Refusal::Ownership)
         ));
-        assert_eq!(PROBE_CONNECTIONS.with(|n| n.get()), 0);
+        assert_eq!(PROBE_CONNECTIONS.with(Cell::get), 0);
         assert_eq!(l.snapshot(), before);
     }
     let l = Layout::new();
@@ -926,7 +927,7 @@ fn inspection_preserves_ownership_and_layout_refusals() {
         inspect_pair(&mut owner, [1; 16]),
         Err(Refusal::Layout)
     ));
-    assert_eq!(PROBE_CONNECTIONS.with(|n| n.get()), 0);
+    assert_eq!(PROBE_CONNECTIONS.with(Cell::get), 0);
     assert_eq!(l.snapshot(), before);
 }
 #[test]
@@ -936,7 +937,7 @@ fn bound_inspection_accepts_original_zero_sidecars_without_changes() {
             let l = Layout::new();
             initialized(&l);
             let expected = identity(&l);
-            found(&l, &expected, 123456);
+            found(&l, &expected, 123_456);
             l.write(&format!("state/{stem}.sqlite3{suffix}"), b"");
             let before = l.snapshot();
             let mut owner = Owner::acquire(l.plan("recover-founder")).unwrap();
@@ -947,10 +948,10 @@ fn bound_inspection_accepts_original_zero_sidecars_without_changes() {
             assert!(state.membership.is_none());
             assert_eq!(
                 snapshot_state(&state.snapshot).unwrap().committed_ms(),
-                123456
+                123_456
             );
             validate_preflight(state.applied, &log).unwrap();
-            assert_eq!(MUTABLE_OPENS.with(|n| n.get()), 0);
+            assert_eq!(MUTABLE_OPENS.with(Cell::get), 0);
             assert_eq!(guards(&owner), original);
             assert_eq!(l.snapshot(), before);
             probe_outer(&owner.plan.state, true);
@@ -969,7 +970,7 @@ fn zero_wal_prepare_legacy_readback_characterization() {
         let l = Layout::new();
         initialized(&l);
         let expected = identity(&l);
-        found(&l, &expected, 123456);
+        found(&l, &expected, 123_456);
         l.write(&format!("state/{stem}.sqlite3-wal"), b"");
         let before = l.snapshot();
         let result = prepare(l.plan("recover-founder"), Some(&expected), None, false);
@@ -1004,7 +1005,7 @@ fn zero_wal_prepare_legacy_readback_characterization() {
         if let Ok(prepared) = result {
             assert!(matches!(
                 prepared.observation,
-                Observation::Recovered { floor: 123456, .. }
+                Observation::Recovered { floor: 123_456, .. }
             ));
         }
     }
@@ -1158,7 +1159,7 @@ fn existing_invalid_pairs_refuse_unchanged() {
             "journal" => l.write("state/cluster-state.sqlite3-journal", b"pending"),
             "shm" => l.write("state/cluster-state.sqlite3-shm", b""),
             "no-owner" => {
-                std::fs::remove_file(l.root.path().join("state/cluster-owner.lock")).unwrap()
+                std::fs::remove_file(l.root.path().join("state/cluster-owner.lock")).unwrap();
             }
             _ => std::fs::remove_file(l.root.path().join("state/cluster-state.lock")).unwrap(),
         }
@@ -1259,12 +1260,12 @@ fn unsupported_schema_refuses_without_evaluating_check() {
         let result = inspect_pair(&mut owner, [1; 16]);
         assert!(matches!(result, Err(Refusal::Store)));
         assert_eq!(
-            PROBE_CONNECTIONS.with(|n| n.get()),
+            PROBE_CONNECTIONS.with(Cell::get),
             if stem == "cluster-state" { 1 } else { 2 },
             "must reach read-only SQLite inspection"
         );
         assert_eq!(
-            INTEGRITY_CALLS.with(|n| n.get()),
+            INTEGRITY_CALLS.with(Cell::get),
             0,
             "unsupported schema reached integrity traversal"
         );
@@ -1309,7 +1310,7 @@ fn oversized_applied_index_refuses_before_mutable_open() {
     ));
     assert_eq!(l.snapshot(), before);
     assert_eq!(
-        MUTABLE_OPENS.with(|n| n.get()),
+        MUTABLE_OPENS.with(Cell::get),
         0,
         "invalid applied index reached mutable store opener"
     );
@@ -1317,7 +1318,7 @@ fn oversized_applied_index_refuses_before_mutable_open() {
 type PhaseHook = Box<dyn FnMut(&'static str, &Owner)>;
 thread_local! {
     static PHASE: std::cell::RefCell<Option<PhaseHook>> = const { std::cell::RefCell::new(None) };
-    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SCANNED: Cell<usize> = const { Cell::new(0) };
 }
 pub(super) fn phase(stage: &'static str, owner: &Owner) {
     PHASE.with(|h| {
@@ -1455,7 +1456,7 @@ fn validator_512_boundary_and_513_overflow_sentinel() {
     let before = l.snapshot();
     SCANNED.with(|n| n.set(0));
     assert!(matches!(inspect_log(&dir, [1; 16]), Err(Refusal::Store)));
-    assert_eq!(SCANNED.with(|n| n.get()), 513, "sentinel must be reached");
+    assert_eq!(SCANNED.with(Cell::get), 513, "sentinel must be reached");
     assert_eq!(l.snapshot(), before);
     assert!(matches!(
         VoteLogStore::open(&dir, [1; 16]),
@@ -1608,7 +1609,7 @@ fn retained_identity_interstage_replacement_observations() {
                 assert_eq!(snapshot, before, "identical entries and bytes after hook");
                 probe_outer(&owner.plan.state, true);
                 *hook_observation.borrow_mut() = Some((replaced, snapshot));
-            }))
+            }));
         });
         let reset = ResetPhase;
         let count = Arc::new(AtomicUsize::new(0));
@@ -1664,15 +1665,11 @@ fn retained_identity_interstage_replacement_observations() {
         // The enabled schema witness precedes application PRAGMAs; the
         // healthy/later-stage counts qualify the early zero-query oracle.
         let inspected = usize::from(!replaced || stage != "before-inspection");
+        assert_eq!(PROBE_CONNECTIONS.with(Cell::get), inspected * 2, "{stage}");
+        assert_eq!(INTEGRITY_CALLS.with(Cell::get), inspected * 2, "{stage}");
+        assert_eq!(SCANNED.with(Cell::get), inspected, "{stage}");
         assert_eq!(
-            PROBE_CONNECTIONS.with(|n| n.get()),
-            inspected * 2,
-            "{stage}"
-        );
-        assert_eq!(INTEGRITY_CALLS.with(|n| n.get()), inspected * 2, "{stage}");
-        assert_eq!(SCANNED.with(|n| n.get()), inspected, "{stage}");
-        assert_eq!(
-            MUTABLE_OPENS.with(|n| n.get()),
+            MUTABLE_OPENS.with(Cell::get),
             usize::from(!replaced || stage == "before-publication"),
             "{stage}"
         );

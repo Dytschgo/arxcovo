@@ -129,9 +129,9 @@ fn secret_markers_never_escape_debug_even_after_retry() {
     let marker: [u8; 32] = *b"SYNTHETIC-ONLY-SECRET-MARKER-001";
     let c = JoinCode::generate(CLUSTER, [2; 32], fixture_anchor(), |bytes: &mut [u8]| {
         if bytes.len() == 32 {
-            bytes.copy_from_slice(&marker)
+            bytes.copy_from_slice(&marker);
         } else {
-            bytes.fill(9)
+            bytes.fill(9);
         };
         Ok::<_, ()>(())
     })

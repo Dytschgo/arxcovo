@@ -46,7 +46,7 @@ impl fmt::Debug for JoinCode {
     }
 }
 impl RedeemProof {
-    /// Wraps a client-supplied bearer proof. The existing enroll() path reduces
+    /// Wraps a client-supplied bearer proof. The existing `enroll()` path reduces
     /// this proof to a verifier and checks it against the committed Mint verifier.
     #[cfg(any(test, target_os = "linux"))]
     pub(super) fn from_wire(bytes: [u8; 32]) -> Self {
@@ -61,6 +61,7 @@ impl CodeVerifier {
     pub(super) fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
+    #[must_use]
     pub fn of_proof(proof: &RedeemProof) -> Self {
         Self(
             Sha256::new()
@@ -75,7 +76,11 @@ impl CodeVerifier {
     }
 }
 impl JoinCode {
-    /// The caller supplies randomness (production adapter: getrandom::fill).
+    /// The caller supplies randomness (production adapter: `getrandom::fill`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `CodeError::Rng` if the caller cannot fill either random buffer.
     pub fn generate<E>(
         cluster: ClusterId,
         ca_fp: CaFingerprint,
@@ -94,18 +99,23 @@ impl JoinCode {
             anchor,
         })
     }
+    #[must_use]
     pub fn cluster(&self) -> ClusterId {
         self.cluster
     }
+    #[must_use]
     pub fn code_id(&self) -> CodeId {
         self.code
     }
+    #[must_use]
     pub fn ca_fingerprint(&self) -> CaFingerprint {
         self.ca_fp
     }
+    #[must_use]
     pub fn anchor(&self) -> JoinAnchor {
         self.anchor
     }
+    #[must_use]
     pub fn proof(&self) -> RedeemProof {
         RedeemProof(
             Sha256::new()
@@ -118,10 +128,12 @@ impl JoinCode {
                 .into(),
         )
     }
+    #[must_use]
     pub fn verifier(&self) -> CodeVerifier {
         CodeVerifier::of_proof(&self.proof())
     }
     /// Sensitive plaintext for owner transfer only. Never log or return through MCP.
+    #[must_use]
     pub fn expose_for_owner_transfer(&self) -> String {
         let mut raw = [0; 132];
         raw[..16].copy_from_slice(&self.cluster);
@@ -133,6 +145,12 @@ impl JoinCode {
         raw[128..].copy_from_slice(&check);
         format!("arxj2-{}", hex::encode(raw))
     }
+    /// Parse a join code from its transfer text.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CodeError::Malformed` if the input is too long or its prefix,
+    /// hexadecimal payload, or checksum is invalid.
     pub fn parse(text: &str) -> Result<Self, CodeError> {
         if text.len() > MAX_CODE_TEXT {
             return Err(CodeError::Malformed);

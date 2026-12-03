@@ -36,6 +36,7 @@ pub const MAX_TIME_MS: u64 = 253_402_300_799_999;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JoinAnchor([u8; 32]);
 impl JoinAnchor {
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -44,12 +45,17 @@ impl JoinAnchor {
 pub struct KeyDigest([u8; 32]);
 impl KeyDigest {
     /// Hash exact caller-canonical SPKI DER bytes; does not parse or verify possession.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CodeError::Malformed` for empty input or input larger than `MAX_SPKI`.
     pub fn of_spki(bytes: &[u8]) -> Result<Self, CodeError> {
         if bytes.is_empty() || bytes.len() > MAX_SPKI {
             return Err(CodeError::Malformed);
         }
         Ok(Self(Sha256::digest(bytes).into()))
     }
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -67,8 +73,8 @@ pub enum Command {
         node: NodeId,
         proposed_at_ms: u64,
     },
-    /// Propose only from a fresh in-memory JoinCode::generate value. Retry that
-    /// value only before first_proposal + CODE_TTL_MS - 4*SKEW_MS, then discard.
+    /// Propose only from a fresh in-memory `JoinCode::generate` value. Retry that
+    /// value only before `first_proposal + CODE_TTL_MS - 4 * SKEW_MS`, then discard.
     /// Never re-propose a Mint decoded from storage/wire or accept a peer verifier.
     Mint {
         cluster: ClusterId,
@@ -92,6 +98,7 @@ impl Command {
     /// Reduce the bearer proof before proposing or forwarding. Future ingress must accept
     /// proofs only, never client verifiers. Committed members have trusted cluster authority;
     /// apply's verifier comparison is consistency checking, not member authentication.
+    #[must_use]
     pub fn redeem(
         cluster: ClusterId,
         request: RequestId,
@@ -238,7 +245,7 @@ impl std::fmt::Display for IssueRefusal {
     }
 }
 /// Only apply constructs grants. This is NOT proof of consensus commit: local clones can apply.
-/// A future trusted adapter must use durably quorum-committed entries, sign only for key(),
+/// A future trusted adapter must use durably quorum-committed entries, sign only for `key()`,
 /// and freshly check before signing AND before release/persistence. Never cache a guard pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnrollmentGrant {
@@ -254,36 +261,53 @@ pub struct EnrollmentGrant {
     replay: bool,
 }
 impl EnrollmentGrant {
+    #[must_use]
     pub fn cluster(&self) -> ClusterId {
         self.cluster
     }
+    #[must_use]
     pub fn node(&self) -> NodeId {
         self.node
     }
+    #[must_use]
     pub fn key(&self) -> KeyDigest {
         self.key
     }
+    #[must_use]
     pub fn request(&self) -> RequestId {
         self.request
     }
+    #[must_use]
     pub fn code_expires_ms(&self) -> u64 {
         self.code_expires_ms
     }
+    #[must_use]
     pub fn anchor(&self) -> JoinAnchor {
         self.anchor
     }
+    #[must_use]
     pub fn origin(&self) -> LogPos {
         self.origin
     }
+    #[must_use]
     pub fn original_applied_ms(&self) -> u64 {
         self.original_applied_ms
     }
+    #[must_use]
     pub fn applied_ms(&self) -> u64 {
         self.applied_ms
     }
+    #[must_use]
     pub fn replay(&self) -> bool {
         self.replay
     }
+    /// Check the signer time against the grant window.
+    ///
+    /// # Errors
+    ///
+    /// Returns `IssueRefusal::SignerClockBehind` if the signer time plus one
+    /// skew allowance precedes the apply time. Returns `IssueRefusal::GrantExpired` if
+    /// the signer time plus two allowances reaches the code expiry or overflows.
     pub fn check_issuable(&self, signer_now_ms: u64) -> Result<(), IssueRefusal> {
         if signer_now_ms
             .checked_add(SKEW_MS)
@@ -315,6 +339,7 @@ pub enum JoinerReply {
     Rejected,
 }
 impl Outcome {
+    #[must_use]
     pub fn joiner_reply(&self) -> JoinerReply {
         match self {
             Self::Enrolled(grant) => JoinerReply::Enrolled { node: grant.node },
@@ -350,6 +375,7 @@ pub struct EnrollmentState {
     records: BTreeMap<CodeId, CodeRecord>,
 }
 impl EnrollmentState {
+    #[must_use]
     pub fn new(cluster: ClusterId, first_free: NodeId) -> Self {
         Self {
             cluster,
@@ -394,6 +420,11 @@ impl EnrollmentState {
         mint_digest(mint, pos, record.expires_ms)
     }
     /// Check the retained consumption, independently of local membership.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Reject` if the cluster is wrong, the record or its consumption
+    /// is missing, or the grant differs from retained data or has invalid apply times.
     pub fn check_grant(&self, grant: &EnrollmentGrant, code: &CodeId) -> Result<(), Reject> {
         if grant.cluster != self.cluster {
             return Err(Reject::WrongCluster);
