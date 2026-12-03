@@ -204,7 +204,7 @@ pub(super) async fn finish_release_held_checked<T: Send + 'static>(
     };
     let verified = tokio::select! {
         biased;
-        _ = sleep_until(deadline) => {
+        () = sleep_until(deadline) => {
             rx.close();
             worker.cancel_io();
             None

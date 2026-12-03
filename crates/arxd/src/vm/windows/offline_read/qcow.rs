@@ -9,6 +9,7 @@ use super::{Budget, Invalid, Result, be16, be32, be64, range};
 
 const SHIFT: u32 = 16;
 const CLUSTER: u64 = 1 << SHIFT;
+const CLUSTER_LEN: usize = 1 << SHIFT;
 const TABLE_ENTRIES: u64 = CLUSTER / 8;
 const REFCOUNT_ENTRIES_PER_BLOCK: u64 = CLUSTER / 2;
 const OFFSET: u64 = ((1 << 56) - 1) & !(CLUSTER - 1);
@@ -36,8 +37,8 @@ impl<R: Read + Seek> Layer<R> {
         if !(CLUSTER..=MAX_DISK).contains(&physical) {
             return Err(Invalid);
         }
-        budget.reserve_heap(CLUSTER as usize)?;
-        let mut header = vec![0; CLUSTER as usize];
+        budget.reserve_heap(CLUSTER_LEN)?;
+        let mut header = vec![0; CLUSTER_LEN];
         read_file(&mut input, budget, 0, &mut header)?;
         let virtual_size = inspect_header(&header, backing).map_err(|_| Invalid)?;
         // Also refuse compression and require 16-bit refcounts (order 4).
@@ -62,7 +63,7 @@ impl<R: Read + Seek> Layer<R> {
         budget.reserve_heap(l1_byte_len)?;
         let mut l1_bytes = vec![0; l1_byte_len];
         read_file(&mut input, budget, l1_offset, &mut l1_bytes)?;
-        let mut l1 = Vec::with_capacity(l1_count as usize);
+        let mut l1 = Vec::with_capacity(usize::try_from(l1_count).map_err(|_| Invalid)?);
         for chunk in l1_bytes.chunks_exact(8) {
             budget.spend_step(1)?;
             let pointer = be64(chunk, 0)?;
@@ -74,8 +75,8 @@ impl<R: Read + Seek> Layer<R> {
             add_metadata(&mut metadata, at, physical)?;
             l1.push(Some(at));
         }
-        budget.reserve_heap(CLUSTER as usize)?;
-        let mut refcounts = vec![0; CLUSTER as usize];
+        budget.reserve_heap(CLUSTER_LEN)?;
+        let mut refcounts = vec![0; CLUSTER_LEN];
         read_file(&mut input, budget, refcount_offset, &mut refcounts)?;
         // A refcount block covers CLUSTER/2 host clusters for 16-bit entries.
         let used = physical.div_ceil(CLUSTER * REFCOUNT_ENTRIES_PER_BLOCK);
@@ -237,7 +238,9 @@ impl<R: Read + Seek> Disk for Image<R> {
         while !out.is_empty() {
             // Count sparse and explicitly zeroed clusters in the same budget
             // as file reads, even if no backing file operation is needed.
-            let size = (CLUSTER - (at & (CLUSTER - 1))).min(out.len() as u64) as usize;
+            let within_cluster =
+                usize::try_from(CLUSTER - (at & (CLUSTER - 1))).map_err(|_| Invalid)?;
+            let size = within_cluster.min(out.len());
             self.budget.spend_io(size)?;
             let (head, rest) = out.split_at_mut(size);
             if !self.top.read_cluster(&mut self.budget, at, head)? {

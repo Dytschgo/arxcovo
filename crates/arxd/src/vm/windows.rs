@@ -127,9 +127,9 @@ fn disk_free(root: &LocalPath) -> Result<(u64, u64), NativeRefusal> {
     let result = unsafe {
         GetDiskFreeSpaceExW(
             wide(root.as_str()).as_ptr(),
-            &mut available,
-            &mut total,
-            &mut free,
+            &raw mut available,
+            &raw mut total,
+            &raw mut free,
         )
     };
     drop(pin);
@@ -146,13 +146,13 @@ fn verify_image(
 ) -> Result<(), NativeRefusal> {
     let reason = NativeRefusal::DistributionUnverified;
     let mut name = [0u16; 512];
-    let mut size = name.len() as u32;
+    let mut size = u32::try_from(name.len()).expect("process image path buffer fits in u32");
     succeeded(unsafe {
         QueryFullProcessImageNameW(
             child.process.as_raw_handle(),
             0,
             name.as_mut_ptr(),
-            &mut size,
+            &raw mut size,
         )
     })
     .map_err(|_| reason)?;
@@ -220,6 +220,7 @@ fn host_dns_servers() -> io::Result<Vec<std::net::IpAddr>> {
         dns_server_list: IpAddrString,
     }
 
+    type GetNetworkParamsFn = unsafe extern "system" fn(*mut u8, *mut u32) -> u32;
     const MAX_BUF: usize = 64 * 1024;
     const ERROR_BUFFER_OVERFLOW: u32 = 111;
 
@@ -236,27 +237,27 @@ fn host_dns_servers() -> io::Result<Vec<std::net::IpAddr>> {
     let result = (|| {
         let entry = unsafe { GetProcAddress(lib, c"GetNetworkParams".as_ptr().cast()) }
             .ok_or_else(|| io::Error::other("GetNetworkParams unavailable"))?;
-        type GetNetworkParamsFn = unsafe extern "system" fn(*mut u8, *mut u32) -> u32;
         let query: GetNetworkParamsFn = unsafe { std::mem::transmute(entry) };
-        let mut size = size_of::<FixedInfoHeader>() as u32;
+        let mut size =
+            u32::try_from(size_of::<FixedInfoHeader>()).expect("FixedInfoHeader size fits in u32");
         let mut buf = vec![0u8; size as usize];
-        let mut status = unsafe { query(buf.as_mut_ptr(), &mut size) };
+        let mut status = unsafe { query(buf.as_mut_ptr(), &raw mut size) };
         if status == ERROR_BUFFER_OVERFLOW {
             let needed = size as usize;
             if needed < size_of::<FixedInfoHeader>() || needed > MAX_BUF {
                 return Err(io::Error::other("GetNetworkParams buffer out of bounds"));
             }
             buf.resize(needed, 0);
-            status = unsafe { query(buf.as_mut_ptr(), &mut size) };
+            status = unsafe { query(buf.as_mut_ptr(), &raw mut size) };
         }
         if status != ERROR_SUCCESS || buf.len() < size_of::<FixedInfoHeader>() {
-            return Err(io::Error::from_raw_os_error(status as i32));
+            return Err(io::Error::from_raw_os_error(status.cast_signed()));
         }
         let base = buf.as_ptr() as usize;
         let end = base + buf.len();
         let mut out = Vec::new();
         let header = unsafe { &*buf.as_ptr().cast::<FixedInfoHeader>() };
-        let mut current: *const IpAddrString = &header.dns_server_list;
+        let mut current: *const IpAddrString = &raw const header.dns_server_list;
         for _ in 0..32 {
             if current.is_null() {
                 break;
@@ -336,6 +337,62 @@ impl StockLaunch<'_> {
         Ok(())
     }
 
+    fn verify_disk_headers(
+        golden: Option<&PathPin>,
+        images: &[&PathPin],
+        docker: bool,
+    ) -> Result<(), NativeRefusal> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let custody = NativeRefusal::PathCustodyUnverified;
+        let inspect = |pin: &PathPin, backing: Option<&LocalPath>| {
+            let mut file = &pin.leaf;
+            let mut header = vec![0; super::qemu_img::CLUSTER];
+            file.seek(SeekFrom::Start(0))
+                .and_then(|_| file.read_exact(&mut header))
+                .map_err(|_| custody)?;
+            super::qemu_img::inspect_header(&header, backing).map_err(|_| custody)
+        };
+        let golden_size = golden.map(|pin| inspect(pin, None)).transpose()?;
+        for disk in images {
+            let size = inspect(disk, golden.map(|pin| &pin.path))?;
+            if (docker && size != 32 << 30) || golden_size.is_some_and(|expected| size != expected)
+            {
+                return Err(custody);
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_bundle_binary(
+        bundle: &qualification::inventory::Bundle,
+        plan: &CommandPlan<'_>,
+        role: ArtifactRole,
+        artifact: &super::paths::Artifact,
+        path: &LocalPath,
+        pin: &PathPin,
+    ) -> Result<(), NativeRefusal> {
+        let custody = NativeRefusal::PathCustodyUnverified;
+        let leaf = if role == ArtifactRole::QemuImg {
+            "qemu-img.exe"
+        } else {
+            "qemu-system-x86_64.exe"
+        };
+        let expected = bundle.root.path.join(leaf).map_err(|_| custody)?;
+        if path != &expected
+            || path != plan.image()
+            || pin.identity != bundle.identity(leaf)?
+            || pin.mutable
+            || (role == ArtifactRole::PublicEgressQemu
+                && (artifact.identity() != Some(pin.identity)
+                    || artifact.pin().is_none()
+                    || artifact.pin() != pin.verified_content))
+        {
+            return Err(NativeRefusal::DistributionUnverified);
+        }
+        Ok(())
+    }
+
     fn verify_inputs(
         bundle: &qualification::inventory::Bundle,
         cwd: &LocalPath,
@@ -344,9 +401,7 @@ impl StockLaunch<'_> {
         workspace: &WorkspaceCustody<'_>,
         docker: bool,
     ) -> Result<Vec<usize>, NativeRefusal> {
-        use ArtifactRole::*;
         use qualification::inventory::binding;
-        use std::io::{Read, Seek, SeekFrom};
 
         let custody = NativeRefusal::PathCustodyUnverified;
         workspace.verify()?;
@@ -375,26 +430,12 @@ impl StockLaunch<'_> {
             identities.push(pin.identity);
             binding(pin)?;
             match role {
-                Qemu | PublicEgressQemu | QemuImg if role != PublicEgressQemu || docker => {
-                    let leaf = if role != QemuImg {
-                        "qemu-system-x86_64.exe"
-                    } else {
-                        "qemu-img.exe"
-                    };
-                    let expected = bundle.root.path.join(leaf).map_err(|_| custody)?;
-                    if path != &expected
-                        || path != plan.image()
-                        || pin.identity != bundle.identity(leaf)?
-                        || pin.mutable
-                        || (role == PublicEgressQemu
-                            && (artifact.identity() != Some(pin.identity)
-                                || artifact.pin().is_none()
-                                || artifact.pin() != pin.verified_content))
-                    {
-                        return Err(NativeRefusal::DistributionUnverified);
-                    }
+                ArtifactRole::Qemu | ArtifactRole::PublicEgressQemu | ArtifactRole::QemuImg
+                    if role != ArtifactRole::PublicEgressQemu || docker =>
+                {
+                    Self::verify_bundle_binary(bundle, plan, role, artifact, path, pin)?;
                 }
-                Data => {
+                ArtifactRole::Data => {
                     let expected = bundle.root.path.join("share").map_err(|_| custody)?;
                     if path != &expected
                         || pin.identity != bundle.directory_identity("share")?
@@ -403,10 +444,15 @@ impl StockLaunch<'_> {
                         return Err(NativeRefusal::DistributionUnverified);
                     }
                 }
-                PublicEgressQemu | PublicEgressPolicy | StaticDisk | StaticVars if !docker => {
+                ArtifactRole::PublicEgressQemu
+                | ArtifactRole::PublicEgressPolicy
+                | ArtifactRole::StaticDisk
+                | ArtifactRole::StaticVars
+                    if !docker =>
+                {
                     return Err(NativeRefusal::NetworkFenceUnverified);
                 }
-                Scratch | Dll => {
+                ArtifactRole::Scratch | ArtifactRole::Dll => {
                     return Err(NativeRefusal::NetworkFenceUnverified);
                 }
                 _ => {
@@ -428,10 +474,15 @@ impl StockLaunch<'_> {
                         return Err(custody);
                     }
                     match role {
-                        Golden => golden = Some(pin),
-                        GuestDisk | TestInstallDisk | StaticDisk | SnapshotDisk
-                        | SnapshotStagingDisk => images.push(pin),
-                        Staging if !pin.leaf.metadata().is_ok_and(|m| m.len() == 0) => {
+                        ArtifactRole::Golden => golden = Some(pin),
+                        ArtifactRole::GuestDisk
+                        | ArtifactRole::TestInstallDisk
+                        | ArtifactRole::StaticDisk
+                        | ArtifactRole::SnapshotDisk
+                        | ArtifactRole::SnapshotStagingDisk => images.push(pin),
+                        ArtifactRole::Staging
+                            if !pin.leaf.metadata().is_ok_and(|m| m.len() == 0) =>
+                        {
                             return Err(custody);
                         }
                         _ => {}
@@ -439,24 +490,14 @@ impl StockLaunch<'_> {
                 }
             }
         }
-        let inspect = |pin: &PathPin, backing: Option<&LocalPath>| {
-            let mut file = &pin.leaf;
-            let mut header = vec![0; super::qemu_img::CLUSTER];
-            file.seek(SeekFrom::Start(0))
-                .and_then(|_| file.read_exact(&mut header))
-                .map_err(|_| custody)?;
-            super::qemu_img::inspect_header(&header, backing).map_err(|_| custody)
-        };
-        let golden_size = golden.map(|pin| inspect(pin, None)).transpose()?;
-        for disk in images {
-            let size = inspect(disk, golden.map(|pin| &pin.path))?;
-            if (docker && size != 32 << 30) || golden_size.is_some_and(|expected| size != expected)
-            {
-                return Err(custody);
-            }
-        }
+        Self::verify_disk_headers(golden, &images, docker)?;
         Ok(writers)
     }
+}
+
+struct InstallerBindings {
+    finalization: Option<(super::PairSlots, [usize; 2])>,
+    setup_vars: Option<(usize, ArtifactPin)>,
 }
 
 struct LaunchInputs<'a, 'plan> {
@@ -620,22 +661,14 @@ impl<'a> CheckedLaunchCore<'a> {
         Self::hold_checked_with_guarded_stdin(token, inputs, refresh, before_spawn, docker, None)
     }
 
-    fn hold_checked_with_guarded_stdin<T>(
-        token: &'a VmToken,
-        inputs: LaunchInputs<'a, '_>,
-        refresh: impl FnOnce(&CommandPlan<'_>) -> Result<(std::time::Instant, T), NativeRefusal>,
-        before_spawn: impl FnOnce() -> Result<(), NativeRefusal>,
+    fn validate_launch_policy(
+        kind: PlanKind,
+        installer: Option<InstallerStage>,
         docker: bool,
-        guarded_stdin: Option<super::qmp::guarded_stdin::GuardedStdinQueue>,
-    ) -> Result<(Self, BootIo, T), HoldRefusal> {
-        let mut early_poison = PoisonOnEarlyAttach(
-            guarded_stdin
-                .as_ref()
-                .map(|queue| std::sync::Arc::clone(&queue.poisoned)),
-        );
-        let kind = inputs.plan.kind();
-        if guarded_stdin.is_some() && (!docker || kind != PlanKind::PublicEgressBoot) {
-            return Err(NativeRefusal::NetworkFenceUnverified.into());
+        has_guarded_stdin: bool,
+    ) -> Result<(), NativeRefusal> {
+        if has_guarded_stdin && (!docker || kind != PlanKind::PublicEgressBoot) {
+            return Err(NativeRefusal::NetworkFenceUnverified);
         }
         // ADR 0064: a public-egress plan also stays closed until its patched
         // build, policy custody and route evidence have native qualification.
@@ -647,48 +680,43 @@ impl<'a> CheckedLaunchCore<'a> {
                 | PlanKind::StaticComposeDetached
         ) && !docker
         {
-            return Err(NativeRefusal::NetworkFenceUnverified.into());
+            return Err(NativeRefusal::NetworkFenceUnverified);
         }
-        match (kind, inputs.installer) {
+        match (kind, installer) {
             (PlanKind::InstallerBoot(phase), Some(stage))
                 if phase == stage.phase() && tokio::time::Instant::now() >= stage.deadline() =>
             {
-                return Err(NativeRefusal::InstallerDeadlineExpired.into());
+                Err(NativeRefusal::InstallerDeadlineExpired)
             }
-            (PlanKind::InstallerBoot(phase), Some(stage)) if phase == stage.phase() => {}
+            (PlanKind::InstallerBoot(phase), Some(stage)) if phase == stage.phase() => Ok(()),
             (PlanKind::StaticComposeInstaller, Some(stage))
                 if stage.phase() == super::runtime::InstallerPhase::UbuntuInstall
-                    && tokio::time::Instant::now() < stage.deadline() => {}
-            (PlanKind::InstallerBoot(_) | PlanKind::StaticComposeInstaller, _) | (_, Some(_)) => {
-                return Err(NativeRefusal::InstallerPhaseMismatch.into());
+                    && tokio::time::Instant::now() < stage.deadline() =>
+            {
+                Ok(())
             }
-            _ => {}
+            (PlanKind::InstallerBoot(_) | PlanKind::StaticComposeInstaller, _) | (_, Some(_)) => {
+                Err(NativeRefusal::InstallerPhaseMismatch)
+            }
+            _ => Ok(()),
         }
-        let stock = StockLaunch {
-            bundle: inputs.bundle,
-            token,
-            cwd: PathPin::open(inputs.cwd, true, false)?,
-        };
-        let writers = StockLaunch::verify_inputs(
-            stock.bundle,
-            &stock.cwd.path,
-            &inputs.plan,
-            &inputs.pins,
-            &inputs.workspace,
-            docker,
-        )?;
+    }
+
+    fn resolve_installer_bindings(
+        kind: PlanKind,
+        plan: &CommandPlan<'_>,
+        pins: &[PathPin],
+        finalization_slots: Option<super::PairSlots>,
+    ) -> Result<InstallerBindings, NativeRefusal> {
         use super::runtime::InstallerPhase;
-        let finalization = match (kind, inputs.finalization_slots) {
+
+        let finalization = match (kind, finalization_slots) {
             (PlanKind::InstallerBoot(InstallerPhase::WindowsFinalize), Some(slots)) => {
                 let index = |role| {
-                    inputs
-                        .plan
-                        .installer_artifacts()
+                    plan.installer_artifacts()
                         .iter()
                         .find(|input| input.role == role)
-                        .and_then(|input| {
-                            inputs.pins.iter().position(|pin| pin.path == *input.path)
-                        })
+                        .and_then(|input| pins.iter().position(|pin| pin.path == *input.path))
                         .ok_or(NativeRefusal::PathCustodyUnverified)
                 };
                 Some((
@@ -700,13 +728,13 @@ impl<'a> CheckedLaunchCore<'a> {
                 ))
             }
             (PlanKind::InstallerBoot(InstallerPhase::WindowsFinalize), None) | (_, Some(_)) => {
-                return Err(NativeRefusal::InstallerPhaseMismatch.into());
+                return Err(NativeRefusal::InstallerPhaseMismatch);
             }
             (_, None) => None,
         };
         let mut setup_vars = None;
-        for expected in inputs.plan.installer_artifacts() {
-            let (index, setup_digest) = bind_installer_pin(expected, &inputs.pins)?;
+        for expected in plan.installer_artifacts() {
+            let (index, setup_digest) = bind_installer_pin(expected, pins)?;
             if let Some(digest) = setup_digest {
                 setup_vars = Some((index, digest));
             }
@@ -725,32 +753,68 @@ impl<'a> CheckedLaunchCore<'a> {
             } else {
                 ArtifactRole::Vars
             };
-            if let Some((_, vars)) = inputs
-                .plan
-                .inputs()
-                .iter()
-                .find(|(role, _)| *role == vars_role)
+            if let Some((_, vars)) = plan.inputs().iter().find(|(role, _)| *role == vars_role)
                 && let Some(digest) = vars.pin()
             {
                 let path = vars
                     .path_for(vars_role)
                     .map_err(|_| NativeRefusal::PathCustodyUnverified)?;
-                let index = inputs
-                    .pins
+                let index = pins
                     .iter()
                     .position(|pin| &pin.path == path)
                     .ok_or(NativeRefusal::PathCustodyUnverified)?;
                 setup_vars = Some((index, digest));
             }
         }
-        let gate = std::sync::Arc::new(DispatchGate::default());
-        let (stdio, parent) = token.stdio().map_err(|_| NativeRefusal::QmpUnverified)?;
-        let job = Job::with_process_limit(inputs.memory, Some(inputs.cpu_rate), Some(1))
+        Ok(InstallerBindings {
+            finalization,
+            setup_vars,
+        })
+    }
+
+    fn verify_spawned_child(
+        child: &Child,
+        kind: PlanKind,
+        bundle: &qualification::inventory::Bundle,
+        plan_image: &LocalPath,
+        token: &VmToken,
+        memory: usize,
+        cpu_rate: u32,
+    ) -> Result<(), NativeRefusal> {
+        child
+            .verify_live()
             .map_err(|_| NativeRefusal::JobUnverified)?;
-        let environment = qualification::inventory::restricted_environment(inputs.cwd)?;
-        let setup_vars_handoff = setup_vars
-            .map(|(index, digest)| guard_setup_vars(&inputs.pins[index], digest))
-            .transpose()?;
+        let program = if matches!(
+            kind,
+            PlanKind::Boot
+                | PlanKind::StaticWebBoot
+                | PlanKind::InstallerBoot(_)
+                | PlanKind::PublicEgressBoot
+                | PlanKind::StaticComposeInstaller
+                | PlanKind::StaticComposeDetached
+        ) {
+            "qemu-system-x86_64.exe"
+        } else {
+            "qemu-img.exe"
+        };
+        let expected_image = bundle.identity(program)?;
+        verify_image(child, plan_image, expected_image)?;
+        verify_child_policy(child, token)?;
+        child
+            .job
+            .verify_limits(memory, Some(cpu_rate), Some(1))
+            .map_err(|_| NativeRefusal::JobUnverified)
+    }
+
+    fn spawn_at_create_edge<T>(
+        stock: &StockLaunch<'_>,
+        inputs: &LaunchInputs<'_, '_>,
+        environment: &[u16],
+        job: Job,
+        stdio: Stdio,
+        refresh: impl FnOnce(&CommandPlan<'_>) -> Result<(std::time::Instant, T), NativeRefusal>,
+        before_spawn: impl FnOnce() -> Result<(), NativeRefusal>,
+    ) -> Result<(Child, T), HoldRefusal> {
         if inputs
             .installer
             .is_some_and(|stage| tokio::time::Instant::now() >= stage.deadline())
@@ -772,42 +836,85 @@ impl<'a> CheckedLaunchCore<'a> {
             NativeRefusal::ReservesUnverified,
         )?;
         let child = spawn(
-            Launch::Restricted {
-                token,
+            &Launch::Restricted {
+                token: stock.token,
                 plan: &inputs.plan,
             },
             Path::new(inputs.cwd.as_str()),
-            &environment,
+            environment,
             job,
             stdio,
         )
         .map_err(HoldRefusal::from_spawn)?;
-        let (child, workers, (read, write)) = attach_checked_child(
+        Ok((child, authority))
+    }
+
+    fn hold_checked_with_guarded_stdin<T>(
+        token: &'a VmToken,
+        inputs: LaunchInputs<'a, '_>,
+        refresh: impl FnOnce(&CommandPlan<'_>) -> Result<(std::time::Instant, T), NativeRefusal>,
+        before_spawn: impl FnOnce() -> Result<(), NativeRefusal>,
+        docker: bool,
+        guarded_stdin: Option<super::qmp::guarded_stdin::GuardedStdinQueue>,
+    ) -> Result<(Self, BootIo, T), HoldRefusal> {
+        let mut early_poison = PoisonOnEarlyAttach(
+            guarded_stdin
+                .as_ref()
+                .map(|queue| std::sync::Arc::clone(&queue.poisoned)),
+        );
+        let kind = inputs.plan.kind();
+        Self::validate_launch_policy(kind, inputs.installer, docker, guarded_stdin.is_some())?;
+        let stock = StockLaunch {
+            bundle: inputs.bundle,
+            token,
+            cwd: PathPin::open(inputs.cwd, true, false)?,
+        };
+        let writers = StockLaunch::verify_inputs(
+            stock.bundle,
+            &stock.cwd.path,
+            &inputs.plan,
+            &inputs.pins,
+            &inputs.workspace,
+            docker,
+        )?;
+        let InstallerBindings {
+            finalization,
+            setup_vars,
+        } = Self::resolve_installer_bindings(
+            kind,
+            &inputs.plan,
+            &inputs.pins,
+            inputs.finalization_slots,
+        )?;
+        let gate = std::sync::Arc::new(DispatchGate::default());
+        let (stdio, parent) = token.stdio().map_err(|_| NativeRefusal::QmpUnverified)?;
+        let job = Job::with_process_limit(inputs.memory, Some(inputs.cpu_rate), Some(1))
+            .map_err(|_| NativeRefusal::JobUnverified)?;
+        let environment = qualification::inventory::restricted_environment(inputs.cwd)?;
+        let setup_vars_handoff = setup_vars
+            .map(|(index, digest)| guard_setup_vars(&inputs.pins[index], digest))
+            .transpose()?;
+        let (child, authority) = Self::spawn_at_create_edge(
+            &stock,
+            &inputs,
+            &environment,
+            job,
+            stdio,
+            refresh,
+            before_spawn,
+        )?;
+        let (child, workers, boot_io) = attach_checked_child(
             child,
             |child| {
-                child
-                    .verify_live()
-                    .map_err(|_| NativeRefusal::JobUnverified)?;
-                let program = if matches!(
+                Self::verify_spawned_child(
+                    child,
                     kind,
-                    PlanKind::Boot
-                        | PlanKind::StaticWebBoot
-                        | PlanKind::InstallerBoot(_)
-                        | PlanKind::PublicEgressBoot
-                        | PlanKind::StaticComposeInstaller
-                        | PlanKind::StaticComposeDetached
-                ) {
-                    "qemu-system-x86_64.exe"
-                } else {
-                    "qemu-img.exe"
-                };
-                let expected_image = inputs.bundle.identity(program)?;
-                verify_image(child, inputs.plan.image(), expected_image)?;
-                verify_child_policy(child, token)?;
-                child
-                    .job
-                    .verify_limits(inputs.memory, Some(inputs.cpu_rate), Some(1))
-                    .map_err(|_| NativeRefusal::JobUnverified)
+                    inputs.bundle,
+                    inputs.plan.image(),
+                    token,
+                    inputs.memory,
+                    inputs.cpu_rate,
+                )
             },
             |workers| {
                 attach_stdio_with_guarded(parent, gate.clone(), guarded_stdin, workers)
@@ -834,7 +941,7 @@ impl<'a> CheckedLaunchCore<'a> {
                 kind,
                 installer: inputs.installer,
             },
-            (read, write),
+            boot_io,
             authority,
         ))
     }
@@ -876,9 +983,9 @@ async fn monitor_running<T, E>(
             check()?;
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => break Err(interrupted(ChannelError::Cancelled)),
-                _ = tokio::time::sleep_until(deadline) => break Err(interrupted(ChannelError::Timeout)),
-                _ = tokio::time::sleep(LIVE_POLL) => {
+                () = cancel.cancelled() => break Err(interrupted(ChannelError::Cancelled)),
+                () = tokio::time::sleep_until(deadline) => break Err(interrupted(ChannelError::Timeout)),
+                () = tokio::time::sleep(LIVE_POLL) => {
                     if let Err(error) = observe() {
                         break Err(error);
                     }
@@ -1203,9 +1310,8 @@ impl CheckedLaunchCore<'_> {
         revalidate: impl FnMut() -> Result<std::time::Instant, NativeRefusal>,
         verify_release: impl FnOnce() -> bool + Send + 'static,
     ) -> Result<BootOutcome, BootFailure> {
-        let cutoff = tokio::time::Instant::now()
-            + Duration::from_secs(60)
-            + super::guest::GUEST_READY_BUDGET;
+        let cutoff =
+            tokio::time::Instant::now() + Duration::from_mins(1) + super::guest::GUEST_READY_BUDGET;
         self.boot_until(
             endpoint.map(|(token, serial)| (token, serial, cutoff)),
             io,
@@ -1282,7 +1388,7 @@ impl CheckedLaunchCore<'_> {
         .await
         .map_err(BootFailure::Native)?;
         // The guest-ready phase started at the accepted `cont`.
-        let guest = monitor_running(
+        let guest = Box::pin(monitor_running(
             async {
                 GuestChannel::ready(pipe, &mut qmp, cancel)
                     .await
@@ -1292,7 +1398,7 @@ impl CheckedLaunchCore<'_> {
             cancel,
             ready_by,
             |_| NativeRefusal::GuestEndpointUnverified,
-        )
+        ))
         .await
         .map_err(BootFailure::Native)?;
         Ok(BootOutcome::Installed(Box::new((qmp, guest))))
@@ -1337,8 +1443,8 @@ impl CheckedLaunchCore<'_> {
         if let Some(deadline) = cutoff {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(InstallerFailureReason::Cancelled),
-                _ = tokio::time::sleep_until(deadline) => return Err(InstallerFailureReason::Timeout),
+                () = cancel.cancelled() => return Err(InstallerFailureReason::Cancelled),
+                () = tokio::time::sleep_until(deadline) => return Err(InstallerFailureReason::Timeout),
                 result = self.gate.settle(grace) => result,
             }
         } else {
@@ -1428,8 +1534,8 @@ impl CheckedLaunchCore<'_> {
             loop {
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled(), if result.is_ok() => result = Err(Failure::Cancelled),
-                    _ = tokio::time::sleep(LIVE_POLL), if result.is_ok() => {
+                    () = cancel.cancelled(), if result.is_ok() => result = Err(Failure::Cancelled),
+                    () = tokio::time::sleep(LIVE_POLL), if result.is_ok() => {
                         result = revalidate().map(|_| ()).map_err(Failure::Native);
                     }
                     proof = &mut release => break proof,
@@ -1484,45 +1590,41 @@ impl CheckedLaunchCore<'_> {
         cancel: &Shutdown,
         verify_release: impl FnOnce() -> bool + Send + 'static,
     ) -> (StopDisposition, Option<HeldWriters>) {
-        let (guest_shutdown, clean_process_exit) = match self.shutdown_observed {
-            Some(_) => {
-                if self.guarded_stdin_poisoned() {
-                    self.shutdown_observed = Some((false, false));
-                }
-                let job_empty = matches!(self.child.job.active(), Ok(0));
-                let (workers, job) = (&self.workers, &self.child.job);
-                match retry_shutdown_observation(&mut self.shutdown_observed, job_empty, || {
-                    workers.stop();
-                    job.terminate()
-                }) {
-                    Some(observed) => observed,
-                    None => return (StopDisposition::ChargedQuarantine, None),
-                }
+        let (guest_shutdown, clean_process_exit) = if self.shutdown_observed.is_some() {
+            if self.guarded_stdin_poisoned() {
+                self.shutdown_observed = Some((false, false));
             }
-            None => {
-                let guest_shutdown = if self.guarded_stdin_poisoned() {
-                    false
-                } else {
-                    match qmp {
-                        Some(qmp) => qmp.powerdown(cancel).await.is_ok(),
-                        None => false,
-                    }
-                };
-                let grace = tokio::time::Instant::now() + Duration::from_secs(2);
-                let clean_process_exit = if guest_shutdown && self.child.reap(grace).await.is_ok() {
-                    self.child.exit_code() == Ok(0)
-                } else {
-                    self.workers.stop();
-                    if !matches!(self.child.job.active(), Ok(0))
-                        && self.child.job.terminate().is_err()
-                    {
-                        return (StopDisposition::ChargedQuarantine, None);
-                    }
-                    false
-                };
-                self.shutdown_observed = Some((guest_shutdown, clean_process_exit));
-                (guest_shutdown, clean_process_exit)
+            let job_empty = matches!(self.child.job.active(), Ok(0));
+            let (workers, job) = (&self.workers, &self.child.job);
+            match retry_shutdown_observation(&mut self.shutdown_observed, job_empty, || {
+                workers.stop();
+                job.terminate()
+            }) {
+                Some(observed) => observed,
+                None => return (StopDisposition::ChargedQuarantine, None),
             }
+        } else {
+            let guest_shutdown = if self.guarded_stdin_poisoned() {
+                false
+            } else {
+                match qmp {
+                    Some(qmp) => qmp.powerdown(cancel).await.is_ok(),
+                    None => false,
+                }
+            };
+            let grace = tokio::time::Instant::now() + Duration::from_secs(2);
+            let clean_process_exit = if guest_shutdown && self.child.reap(grace).await.is_ok() {
+                self.child.exit_code() == Ok(0)
+            } else {
+                self.workers.stop();
+                if !matches!(self.child.job.active(), Ok(0)) && self.child.job.terminate().is_err()
+                {
+                    return (StopDisposition::ChargedQuarantine, None);
+                }
+                false
+            };
+            self.shutdown_observed = Some((guest_shutdown, clean_process_exit));
+            (guest_shutdown, clean_process_exit)
         };
         self.release_evidence_held(
             guest_shutdown,
@@ -1575,7 +1677,7 @@ impl CheckedLaunchCore<'_> {
 /// The installed setup phase (resume through accepted `cont`) never outlives
 /// 60 seconds or the start's own cutoff.
 fn setup_cutoff(boot_by: tokio::time::Instant, now: tokio::time::Instant) -> tokio::time::Instant {
-    boot_by.min(now + Duration::from_secs(60))
+    boot_by.min(now + Duration::from_mins(1))
 }
 
 /// The guest-ready phase starts at the accepted `cont` and never outlives
@@ -1590,7 +1692,12 @@ fn guest_ready_cutoff(
 fn launch_environment(loader: &LocalPath, scratch: &LocalPath) -> io::Result<Vec<u16>> {
     let mut root = [0u16; 260];
     // Use the system directory API instead of an inherited environment value.
-    let size = unsafe { GetSystemWindowsDirectoryW(root.as_mut_ptr(), root.len() as u32) } as usize;
+    let size = unsafe {
+        GetSystemWindowsDirectoryW(
+            root.as_mut_ptr(),
+            u32::try_from(root.len()).expect("system directory buffer fits in u32"),
+        )
+    } as usize;
     if size == 0 || size >= root.len() {
         return Err(io::Error::other("unavailable system root"));
     }

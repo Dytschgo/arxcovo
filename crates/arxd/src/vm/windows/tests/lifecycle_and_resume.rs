@@ -2,11 +2,11 @@
 fn installed_boot_phases_clamp_to_their_own_budgets_and_the_start_cutoff() {
     let now = tokio::time::Instant::now();
     let tick = Duration::from_nanos(1);
-    let setup = Duration::from_secs(60);
+    let setup = Duration::from_mins(1);
     let ready = crate::vm::guest::GUEST_READY_BUDGET;
-    assert_eq!(ready, Duration::from_secs(180));
+    assert_eq!(ready, Duration::from_mins(3));
     // A distant start cutoff leaves each phase its own budget.
-    let distant = now + Duration::from_secs(360);
+    let distant = now + Duration::from_mins(6);
     assert_eq!(setup_cutoff(distant, now), now + setup);
     assert_eq!(guest_ready_cutoff(distant, now), now + ready);
     // One tick either side of each nested budget.
@@ -28,10 +28,7 @@ async fn guest_ready_cutoff_counts_the_terminal_sample_after_accepted_cont() {
     let accepted = std::cell::Cell::new(None);
     let samples = std::cell::Cell::new(0_u32);
     let now = tokio::time::Instant::now();
-    let (setup_by, boot_by) = (
-        now + Duration::from_secs(60),
-        now + Duration::from_secs(360),
-    );
+    let (setup_by, boot_by) = (now + Duration::from_mins(1), now + Duration::from_mins(6));
     let lag = Duration::from_millis(200);
     let ((), ready_by) = monitor_setup(
         async {
@@ -158,7 +155,9 @@ async fn native_stdout_read_failure_reaches_qmp_as_io_and_peer_close_as_eof() {
 
     for (end, expected) in [
         (
-            Some(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32)),
+            Some(io::Error::from_raw_os_error(
+                ERROR_ACCESS_DENIED.cast_signed(),
+            )),
             ChannelError::Io,
         ),
         // A closed peer end is the ordinary end of the child's output.
@@ -192,7 +191,7 @@ async fn native_stdout_read_failure_reaches_qmp_as_io_and_peer_close_as_eof() {
         if failed {
             assert_eq!(
                 joined.unwrap_err().raw_os_error(),
-                Some(ERROR_ACCESS_DENIED as i32)
+                Some(ERROR_ACCESS_DENIED.cast_signed())
             );
         }
     }
@@ -214,7 +213,7 @@ async fn docker_trial_listener_belongs_to_the_held_fixture_child() {
         return;
     };
     let pid = child.verify_live().unwrap();
-    let (mut read, mut write, workers) = start_stdio(stdio, Default::default()).unwrap();
+    let (mut read, mut write, workers) = start_stdio(stdio, std::sync::Arc::default()).unwrap();
     let reservation = lease.take_for_handoff().unwrap();
     assert!(lease.take_for_handoff().is_none());
     assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, lease_port)).is_err());
@@ -246,18 +245,18 @@ async fn docker_trial_listener_belongs_to_the_held_fixture_child() {
 #[tokio::test]
 async fn creation_time_job_holds_child_and_excludes_other_inheritable_handles() {
     let attrs = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap(),
         lpSecurityDescriptor: null_mut(),
         bInheritHandle: 1,
     };
     // A separate inheritable event is deliberately absent from the handle list.
-    let probe = unsafe { owned(CreateEventW(&attrs, 1, 0, null())) }.unwrap();
+    let probe = unsafe { owned(CreateEventW(&raw const attrs, 1, 0, null())) }.unwrap();
     let Some((mut child, stdio)) = fixture_launch(probe.as_raw_handle() as usize) else {
         return;
     };
     let pid = child.verify_live().unwrap();
     assert_eq!(child.job.active().unwrap(), 1);
-    let (mut read, mut write, workers) = start_stdio(stdio, Default::default()).unwrap();
+    let (mut read, mut write, workers) = start_stdio(stdio, std::sync::Arc::default()).unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(30), read.read_u8())
             .await
@@ -280,7 +279,7 @@ async fn losing_the_sole_job_handle_reaps_the_owned_process() {
         return;
     };
     let process = child.process.try_clone().unwrap();
-    let (mut read, _write, workers) = start_stdio(stdio, Default::default()).unwrap();
+    let (mut read, _write, workers) = start_stdio(stdio, std::sync::Arc::default()).unwrap();
     child.resume().unwrap();
     ready(&mut read).await;
     assert!(!wait(&process, 0).unwrap());
@@ -382,7 +381,7 @@ async fn wrong_pipe_server_is_refused_before_any_exchange_and_cancel_is_bounded(
         "O:{user}D:P(D;;FA;;;NU)(A;;FA;;;{user})(A;;FA;;;SY)"
     ));
     let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap(),
         lpSecurityDescriptor: descriptor.0,
         bInheritHandle: 0,
     };
@@ -398,7 +397,7 @@ async fn wrong_pipe_server_is_refused_before_any_exchange_and_cancel_is_bounded(
             4096,
             4096,
             0,
-            &attributes,
+            &raw const attributes,
         ))
     }
     .unwrap();
@@ -434,7 +433,7 @@ async fn resume_rechecks_resources_immediately_before_releasing_the_thread() {
     let Some((mut child, stdio)) = fixture_launch(0) else {
         return;
     };
-    let (mut read, mut write, workers) = start_stdio(stdio, Default::default()).unwrap();
+    let (mut read, mut write, workers) = start_stdio(stdio, std::sync::Arc::default()).unwrap();
     let mut calls = 0;
     let fresh = Shutdown::default();
     let refused = child.resume_checked(&fresh, &mut || {
@@ -479,7 +478,7 @@ async fn resume_refuses_once_the_effect_cutoff_or_cancellation_lands_during_reva
     let Some((mut child, stdio)) = fixture_launch(0) else {
         return;
     };
-    let (mut read, mut write, workers) = start_stdio(stdio, Default::default()).unwrap();
+    let (mut read, mut write, workers) = start_stdio(stdio, std::sync::Arc::default()).unwrap();
     let fresh = Shutdown::default();
     // The cutoff is still ahead when resume starts and is reached while
     // the otherwise valid sample runs; the thread must stay suspended.
@@ -532,7 +531,7 @@ async fn resume_refuses_when_cancellation_or_the_cutoff_lands_during_the_handoff
     let Some((mut child, stdio)) = fixture_launch(0) else {
         return;
     };
-    let (mut read, mut write, workers) = start_stdio(stdio, Default::default()).unwrap();
+    let (mut read, mut write, workers) = start_stdio(stdio, std::sync::Arc::default()).unwrap();
     let mut samples = 0;
     let mut handoffs = 0;
     // Cancellation arrives inside the handoff, after the post-sample guard
@@ -643,7 +642,7 @@ fn attribute_values_outlive_the_list_on_a_creation_error() {
         assert_eq!(failure.stage, SpawnStage::Create);
         assert_eq!(
             failure.error.raw_os_error(),
-            Some(ERROR_FILE_NOT_FOUND as i32)
+            Some(ERROR_FILE_NOT_FOUND.cast_signed())
         );
     }
     assert_eq!(job.active().unwrap(), 0);
