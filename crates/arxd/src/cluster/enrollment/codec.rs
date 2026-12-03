@@ -1,5 +1,9 @@
 //! Canonical bounded state section. SHA is corruption detection, never authentication.
-use super::*;
+use super::{
+    BTreeMap, CODE_TTL_MS, ClusterId, CodeId, CodeRecord, CodeVerifier, Command, Consumption,
+    EnrollmentState, FoundMembers, JoinAnchor, KeyDigest, LogPos, MAX_FOUND_WIRE, MAX_MEMBERS,
+    MAX_PENDING, MAX_RECORDS, MAX_TIME_MS, NodeId, SKEW_MS, TOMBSTONE_MS,
+};
 use crate::cluster::state_store::StoreError;
 use std::collections::BTreeSet;
 
@@ -37,7 +41,11 @@ pub(crate) fn encode(s: &EnrollmentState, b: &mut Vec<u8>) {
     b.extend(s.cluster);
     b.extend(s.next_node_id.get().to_be_bytes());
     b.extend(s.committed_ms.to_be_bytes());
-    b.extend((s.records.len() as u16).to_be_bytes());
+    b.extend(
+        u16::try_from(s.records.len())
+            .expect("enrollment records bounded")
+            .to_be_bytes(),
+    );
     for (id, r) in &s.records {
         b.extend(id);
         b.extend(r.actor);
@@ -55,7 +63,7 @@ pub(crate) fn encode(s: &EnrollmentState, b: &mut Vec<u8>) {
         }
     }
     b.push(u8::from(s.founded));
-    b.push(s.members.len() as u8);
+    b.push(u8::try_from(s.members.len()).expect("enrollment members bounded"));
     for (n, k) in &s.members {
         b.extend(n.get().to_be_bytes());
         b.extend(k.0);
@@ -192,7 +200,7 @@ pub(crate) fn encode_command(c: &Command, b: &mut Vec<u8>) {
             b.push(4);
             b.extend(cluster);
             b.extend(proposed_at_ms.to_be_bytes());
-            b.push(members.as_slice().len() as u8);
+            b.push(u8::try_from(members.as_slice().len()).expect("found members bounded"));
             for (n, k) in members.as_slice() {
                 b.extend(n.get().to_be_bytes());
                 b.extend(k.0);

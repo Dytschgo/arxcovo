@@ -12,30 +12,30 @@ fn retained_fixture() -> (bool, bool, bool, bool) {
     let key = KeyPair::generate().unwrap();
     let expected = KeyDigest::of_spki(&key.subject_public_key_info()).unwrap();
     let der = leaf(&ca, &key);
-    let (c, s) = connections(&ca, &der, &key, registry(&key), node(4), 1001);
+    let (client, server) = connections(&ca, &der, &key, registry(&key), node(4), 1001);
     let incomplete = matches!(
-        AuthenticatedPeer::from_client(&c),
+        AuthenticatedPeer::from_client(&client),
         Err(VerifyRefusal::Incomplete)
     ) && matches!(
-        AuthenticatedPeer::from_server(&s),
+        AuthenticatedPeer::from_server(&server),
         Err(VerifyRefusal::Incomplete)
     );
-    let (c, s) = complete(c, s).unwrap();
-    let a = AuthenticatedPeer::from_client(&c)
+    let (client, server) = complete(client, server).unwrap();
+    let client_id = AuthenticatedPeer::from_client(&client)
         .unwrap()
         .authenticated_identity();
-    let b = AuthenticatedPeer::from_server(&s)
+    let server_id = AuthenticatedPeer::from_server(&server)
         .unwrap()
         .authenticated_identity();
-    let cluster = [a, b]
+    let cluster = [client_id, server_id]
         .iter()
         .all(|id| matches!(id, Ok((cluster, _, _)) if *cluster == [1; 16]));
-    let nodes = [a, b]
+    let nodes = [client_id, server_id]
         .iter()
-        .all(|id| matches!(id, Ok((_, n, _)) if *n == node(4)));
-    let keys = [a, b]
+        .all(|id| matches!(id, Ok((_, id_node, _)) if *id_node == node(4)));
+    let keys = [client_id, server_id]
         .iter()
-        .all(|id| matches!(id, Ok((_, _, k)) if *k == expected));
+        .all(|id| matches!(id, Ok((_, _, id_key)) if *id_key == expected));
     (cluster, nodes, keys, incomplete)
 }
 

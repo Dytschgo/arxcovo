@@ -426,7 +426,7 @@ pub(crate) fn operation_status(
             |row| {
                 let action: i64 = row.get(0)?;
                 let state = Status::from_code(row.get(1)?)?;
-                let (action, stage) = match action {
+                let (action, phase) = match action {
                     1 => ("create", Some("cloning")),
                     2 => ("run_script", Some("executing")),
                     3 => ("start", Some("booting")),
@@ -457,7 +457,7 @@ pub(crate) fn operation_status(
                     id: operation,
                     action,
                     state,
-                    stage: stage.filter(|_| state == Status::Pending),
+                    stage: phase.filter(|_| state == Status::Pending),
                     cleanup,
                     vm: row.get(2)?,
                     recipe: row.get(3)?,

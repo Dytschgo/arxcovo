@@ -37,7 +37,11 @@ fn frame(route: Route, method: u8, body: &[u8]) -> Vec<u8> {
     bytes.extend(route.cluster);
     bytes.extend(route.source.to_be_bytes());
     bytes.extend(route.target.to_be_bytes());
-    bytes.extend((body.len() as u16).to_be_bytes());
+    bytes.extend(
+        u16::try_from(body.len())
+            .expect("peer control frame bounded")
+            .to_be_bytes(),
+    );
     bytes.extend(body);
     bytes
 }
@@ -230,7 +234,11 @@ pub(super) mod issuer {
             .await
             .map_err(|_| Refusal::Frame)?;
         stream
-            .write_all(&(ciphertext.len() as u16).to_be_bytes())
+            .write_all(
+                &u16::try_from(ciphertext.len())
+                    .map_err(|_| Refusal::Frame)?
+                    .to_be_bytes(),
+            )
             .await
             .map_err(|_| Refusal::Frame)?;
         stream

@@ -1,4 +1,8 @@
 //! Durable non-engine ownership proofs, plus one separately inventoried hosted engine proof.
+use super::super::{
+    Command, EngineEnd, Init, LogPos, MembershipBlob, Outcome, Params, SmAdapter, StateStore,
+    StoredEntry, VoteLogStore, issue,
+};
 use super::*;
 use crate::cluster::{
     enrollment::{BoundVoters, FoundMembers, JoinCode, KeyDigest, NodeId},
@@ -9,13 +13,17 @@ use crate::cluster::{
     state_store::release_pair,
 };
 use crate::service::application::tests::private_temp;
+use openraft::BasicNode;
 use rcgen::{CertificateParams, KeyPair, PublicKeyData};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     io::{Read, Write},
-    sync::{LazyLock, atomic::Ordering},
+    path::Path,
+    sync::{Arc, LazyLock, Mutex, Weak, atomic::Ordering},
+    time::Duration,
 };
-use tokio::task::AbortHandle;
+use tokio::{sync::Semaphore, task::AbortHandle};
 
 static HANDLES: LazyLock<Mutex<BTreeMap<usize, Vec<AbortHandle>>>> = LazyLock::new(Mutex::default);
 pub(super) fn record_owner(n: &ConsensusNode, handle: AbortHandle) {
@@ -286,11 +294,6 @@ async fn checked_clock_refusal_has_no_submission_and_malformed_has_no_sample() {
 
 #[tokio::test]
 async fn owned_query_dropped_callers_and_read_admission() {
-    let dir = private_temp();
-    let key = KeyDigest::of_spki(b"founder").unwrap();
-    let c = code(key, [2; 32]);
-    let q = query(&c);
-    let mut n = durable(dir.path(), key, &c, false);
     struct CountClock(std::sync::atomic::AtomicUsize);
     impl issue::SignerClock for CountClock {
         fn now_ms(&self) -> u64 {
@@ -303,6 +306,11 @@ async fn owned_query_dropped_callers_and_read_admission() {
             Ok(issue::SignerClock::now_ms(self))
         }
     }
+    let dir = private_temp();
+    let key = KeyDigest::of_spki(b"founder").unwrap();
+    let c = code(key, [2; 32]);
+    let q = query(&c);
+    let mut n = durable(dir.path(), key, &c, false);
     let clock = CountClock(std::sync::atomic::AtomicUsize::new(0));
     assert_eq!(n.anchor_query(&q, &clock).await.unwrap(), canonical(key));
     joined(&n).await;
@@ -396,11 +404,6 @@ async fn owned_query_timeout_shutdown_retains_submitted_resources() {
 
 #[tokio::test]
 async fn owned_query_bounds_poison_and_no_submission() {
-    let dir = private_temp();
-    let key = KeyDigest::of_spki(b"founder").unwrap();
-    let c = code(key, [2; 32]);
-    let q = query(&c);
-    let mut n = durable(dir.path(), key, &c, false);
     struct NeverClock;
     impl issue::SignerClock for NeverClock {
         fn now_ms(&self) -> u64 {
@@ -412,17 +415,6 @@ async fn owned_query_bounds_poison_and_no_submission() {
             Ok(issue::SignerClock::now_ms(self))
         }
     }
-    for len in [0, 31, 33, 4096] {
-        assert_eq!(
-            n.anchor_query(&vec![0; len], &NeverClock).await,
-            Err(AnchorQueryError::Refused)
-        );
-    }
-    let mut cancelled = Box::pin(n.anchor_query(&q, &Clock));
-    assert!(futures_util::poll!(cancelled.as_mut()).is_pending());
-    drop(cancelled);
-    joined(&n).await;
-    assert_eq!(n.read_blocking.load(Ordering::SeqCst), 0);
     struct SlowClock;
     impl issue::SignerClock for SlowClock {
         fn now_ms(&self) -> u64 {
@@ -435,6 +427,22 @@ async fn owned_query_bounds_poison_and_no_submission() {
             Ok(issue::SignerClock::now_ms(self))
         }
     }
+    let dir = private_temp();
+    let key = KeyDigest::of_spki(b"founder").unwrap();
+    let c = code(key, [2; 32]);
+    let q = query(&c);
+    let mut n = durable(dir.path(), key, &c, false);
+    for len in [0, 31, 33, 4096] {
+        assert_eq!(
+            n.anchor_query(&vec![0; len], &NeverClock).await,
+            Err(AnchorQueryError::Refused)
+        );
+    }
+    let mut cancelled = Box::pin(n.anchor_query(&q, &Clock));
+    assert!(futures_util::poll!(cancelled.as_mut()).is_pending());
+    drop(cancelled);
+    joined(&n).await;
+    assert_eq!(n.read_blocking.load(Ordering::SeqCst), 0);
     assert_eq!(
         n.anchor_query(&q, &SlowClock).await,
         Err(AnchorQueryError::Unavailable)
@@ -475,7 +483,7 @@ fn plaintext(s: &mut rustls::ServerConnection) -> Vec<u8> {
     let count = match s.reader().read(&mut bytes) {
         Ok(n) => n,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
-        Err(_) => panic!("unexpected plaintext error"),
+        Err(err) => panic!("unexpected plaintext error: {err}"),
     };
     bytes[..count].to_vec()
 }
@@ -555,12 +563,12 @@ use super::super::{
 use crate::cluster::pki::ca::ClusterCa;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn owned_anchor_query_single_voter() {
+    use issue::found::observation::{self, Call, Cleanup};
     let entry = Instant::now();
     let work_deadline = entry + Duration::from_secs(35);
     let cleanup_deadline = entry + Duration::from_secs(40);
     let dir = private_temp();
     let router = Arc::new(MemRouter::default());
-    use issue::found::observation::{self, Call, Cleanup};
     let mut captured = None;
     let mut refusal = None;
     let mut node = None;

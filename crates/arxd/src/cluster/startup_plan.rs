@@ -126,7 +126,7 @@ fn object(file: &File) -> Result<ObjectId> {
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
         return Err(Refusal::Unavailable);
     }
     if info.dwFileAttributes & 0x400 != 0
@@ -135,8 +135,8 @@ fn object(file: &File) -> Result<ObjectId> {
         return Err(Refusal::Layout);
     }
     Ok(ObjectId(
-        info.dwVolumeSerialNumber as u64,
-        (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64,
+        u64::from(info.dwVolumeSerialNumber),
+        u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
     ))
 }
 #[cfg(not(any(unix, windows)))]
@@ -187,7 +187,7 @@ impl Guard {
         if len > max {
             return Err(Refusal::Identity);
         }
-        let mut bytes = vec![0; len as usize];
+        let mut bytes = vec![0; usize::try_from(len).map_err(|_| Refusal::Identity)?];
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
@@ -533,7 +533,7 @@ impl Owner {
             lock,
             entries,
             published_join: false,
-            publication: Default::default(),
+            publication: super::issuance_publication::Attempt::default(),
             bound_attempt: super::bound_open::BoundAttempt::Ready,
         };
         owner.recheck()?;

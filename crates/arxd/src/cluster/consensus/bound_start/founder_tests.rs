@@ -44,7 +44,10 @@ fn founder_clock_latches_each_site_including_raw_success_at_four() {
                 assert_eq!(gate.now_ms(), if i < refused_at { i } else { u64::MAX });
             }
             assert!(gate.seal("raw success").is_err());
-            assert_eq!(clock.0.lock().unwrap().len(), (5 - refused_at) as usize);
+            assert_eq!(
+                clock.0.lock().unwrap().len(),
+                usize::try_from(5 - refused_at).unwrap()
+            );
         }
     }
 }

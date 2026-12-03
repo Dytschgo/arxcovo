@@ -1,5 +1,5 @@
 //! Durable bindings; authorization observes local apply only, with unbounded staleness.
-use super::*;
+use super::{ClusterId, EnrollmentState, KeyDigest, NodeId, Outcome, Reject};
 pub const MAX_MEMBERS: usize = 16;
 pub const MAX_FOUND_WIRE: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +131,7 @@ impl EnrollmentState {
 
 #[cfg(test)]
 mod startup_floor_tests {
+    use super::super::{Command, LogPos};
     use super::*;
     #[test]
     fn committed_floor_reads_actual_apply_without_mutation() {

@@ -177,7 +177,7 @@ fn test_join_code(f: &Fixture) -> JoinCode {
 fn wire(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut bytes = b"ARXE\x01".to_vec();
     bytes.push(kind);
-    bytes.extend((body.len() as u16).to_be_bytes());
+    bytes.extend(u16::try_from(body.len()).unwrap().to_be_bytes());
     bytes.extend(body);
     bytes
 }
@@ -200,7 +200,7 @@ fn redeem_wire(code: &JoinCode, challenge: &[u8], csr: &[u8]) -> Vec<u8> {
             code.anchor().as_bytes(),
             challenge,
             code.proof().bytes(),
-            &(csr.len() as u16).to_be_bytes(),
+            &u16::try_from(csr.len()).unwrap().to_be_bytes(),
             csr,
         ]
         .concat(),
@@ -282,9 +282,9 @@ async fn one_connection_retains_canonical_list_and_dispatches_max_csr_once() {
     within(async {
         let mut f = fixture();
         f.list[0] = 16;
-        for node in 2u64..=16 {
-            f.list.extend(node.to_be_bytes());
-            f.list.extend([node as u8; 32]);
+        for node in 2u8..=16 {
+            f.list.extend(u64::from(node).to_be_bytes());
+            f.list.extend([node; 32]);
         }
         assert_eq!(f.list.len(), 641);
         f.code = test_join_code(&f);
@@ -371,6 +371,21 @@ async fn same_endpoint_reconnect_cannot_reuse_captured_redeem() {
 
 #[tokio::test]
 async fn ingress_refuses_invalid_headers_and_bodies_before_dispatch() {
+    enum Mutation {
+        Oversize,
+        Truncated,
+        Cluster,
+        Code,
+        Anchor,
+        Challenge,
+        ZeroRequest,
+        WrongCsrLength,
+        TrailingBody,
+        DuplicateQuery,
+        DuplicateRedeem,
+        Trailing,
+        Unclean,
+    }
     within(async {
         let f = fixture();
         let backend = synthetic(&f);
@@ -394,63 +409,47 @@ async fn ingress_refuses_invalid_headers_and_bodies_before_dispatch() {
         }
         assert_eq!(observed.anchors.load(SeqCst), 0);
 
-        enum Mutation {
-            Oversize,
-            Truncated,
-            Cluster,
-            Code,
-            Anchor,
-            Challenge,
-            ZeroRequest,
-            WrongCsrLength,
-            TrailingBody,
-            DuplicateQuery,
-            DuplicateRedeem,
-            Trailing,
-            Unclean,
-        }
-        use Mutation::*;
         for mutation in [
-            Oversize,
-            Truncated,
-            Cluster,
-            Code,
-            Anchor,
-            Challenge,
-            ZeroRequest,
-            WrongCsrLength,
-            TrailingBody,
-            DuplicateQuery,
-            DuplicateRedeem,
-            Trailing,
-            Unclean,
+            Mutation::Oversize,
+            Mutation::Truncated,
+            Mutation::Cluster,
+            Mutation::Code,
+            Mutation::Anchor,
+            Mutation::Challenge,
+            Mutation::ZeroRequest,
+            Mutation::WrongCsrLength,
+            Mutation::TrailingBody,
+            Mutation::DuplicateQuery,
+            Mutation::DuplicateRedeem,
+            Mutation::Trailing,
+            Mutation::Unclean,
         ] {
             let mut tls = raw_connect(&connector, addr).await;
             let challenge = query_raw(&mut tls, &f).await;
             let mut redeem = redeem_wire(&f.code, &challenge, &csr);
             match mutation {
-                Oversize => redeem = b"ARXE\x01\x03\x10\x83".to_vec(), // 4227
-                Truncated => {
+                Mutation::Oversize => redeem = b"ARXE\x01\x03\x10\x83".to_vec(), // 4227
+                Mutation::Truncated => {
                     redeem.pop();
                 }
-                Cluster => redeem[24] ^= 1,
-                Code => redeem[40] ^= 1,
-                Anchor => redeem[56] ^= 1,
-                Challenge => redeem[88] ^= 1,
-                ZeroRequest => redeem[8..24].fill(0),
-                WrongCsrLength => redeem[136..138].fill(0),
-                TrailingBody => {
-                    let new_len = (redeem.len() - 7) as u16;
+                Mutation::Cluster => redeem[24] ^= 1,
+                Mutation::Code => redeem[40] ^= 1,
+                Mutation::Anchor => redeem[56] ^= 1,
+                Mutation::Challenge => redeem[88] ^= 1,
+                Mutation::ZeroRequest => redeem[8..24].fill(0),
+                Mutation::WrongCsrLength => redeem[136..138].fill(0),
+                Mutation::TrailingBody => {
+                    let new_len = u16::try_from(redeem.len() - 7).unwrap();
                     redeem[6..8].copy_from_slice(&new_len.to_be_bytes());
                     redeem.push(0);
                 }
-                DuplicateQuery => redeem = query.clone(),
-                DuplicateRedeem => redeem.extend_from_within(..),
-                Trailing => redeem.push(0),
-                Unclean => {}
+                Mutation::DuplicateQuery => redeem = query.clone(),
+                Mutation::DuplicateRedeem => redeem.extend_from_within(..),
+                Mutation::Trailing => redeem.push(0),
+                Mutation::Unclean => {}
             }
             tls.write_all(&redeem).await.unwrap();
-            if matches!(mutation, Unclean) {
+            if matches!(mutation, Mutation::Unclean) {
                 tls.flush().await.unwrap();
                 tls.get_mut().0.shutdown().await.unwrap();
             } else {
@@ -1131,7 +1130,10 @@ async fn late_redeem_and_close_before_clean_end_do_not_admit_dispatch() {
         } else {
             // The socket still has time to read, but the work budget no longer fits.
             tokio::time::pause();
-            tokio::time::advance(SOCKET_BUDGET - WORK_BUDGET + Duration::from_secs(1)).await;
+            tokio::time::advance(
+                SOCKET_BUDGET.checked_sub(WORK_BUDGET).unwrap() + Duration::from_secs(1),
+            )
+            .await;
             tokio::time::resume();
             within(async {
                 tls.write_all(&redeem).await.unwrap();

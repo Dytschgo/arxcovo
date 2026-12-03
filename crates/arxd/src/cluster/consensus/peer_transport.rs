@@ -551,9 +551,8 @@ impl TransportOwner {
                 if let Some(trace) = &trace {
                     trace.inbound(_peer, "accepted", None);
                 }
-                let mut state = match shared.state.lock() {
-                    Ok(state) => state,
-                    Err(_) => return,
+                let Ok(mut state) = shared.state.lock() else {
+                    return;
                 };
                 let admitted = shared.admission(&mut state);
                 let join_errors = if state.closed {

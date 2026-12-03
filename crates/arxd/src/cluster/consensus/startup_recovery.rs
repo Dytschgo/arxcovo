@@ -82,7 +82,7 @@ impl Prepared {
                     self.creation = Creation::Failed(r);
                 }
                 #[cfg(test)]
-                tests::after_creation_result(&result);
+                tests::after_creation_result(result);
                 result
             }));
             let refusal = match outcome {
@@ -1115,29 +1115,32 @@ fn inspect_log_connection(
         return Err(StoreError::Corrupt);
     }
     let raw = row.get_ref(1)?;
-    let b = raw.as_blob().map_err(|_| StoreError::Corrupt)?;
-    let mut r = reader(b, 256)?;
-    if r.bytes(8)? != b"ARXLM1\0\0" || r.u16()? != 2 || r.array::<16>()? != cluster {
+    let blob = raw.as_blob().map_err(|_| StoreError::Corrupt)?;
+    let mut meta_reader = reader(blob, 256)?;
+    if meta_reader.bytes(8)? != b"ARXLM1\0\0"
+        || meta_reader.u16()? != 2
+        || meta_reader.array::<16>()? != cluster
+    {
         return Err(StoreError::Corrupt);
     }
-    let has_vote = r.flag()?;
+    let has_vote = meta_reader.flag()?;
     let mut canonical = b"ARXLM1\0\0".to_vec();
     canonical.extend(2u16.to_be_bytes());
     canonical.extend(cluster);
     canonical.push(u8::from(has_vote));
     if has_vote {
-        canonical.extend(r.u64()?.to_be_bytes());
-        canonical.extend(r.u64()?.to_be_bytes());
-        canonical.push(u8::from(r.flag()?));
+        canonical.extend(meta_reader.u64()?.to_be_bytes());
+        canonical.extend(meta_reader.u64()?.to_be_bytes());
+        canonical.push(u8::from(meta_reader.flag()?));
     }
-    let purged = if r.flag()? {
-        Some(position(&mut r)?)
+    let purged = if meta_reader.flag()? {
+        Some(position(&mut meta_reader)?)
     } else {
         None
     };
-    let tail = if r.flag()? {
-        let first = r.u64()?;
-        let last = position(&mut r)?;
+    let tail = if meta_reader.flag()? {
+        let first = meta_reader.u64()?;
+        let last = position(&mut meta_reader)?;
         if first > last.index
             || last.index - first >= MAX_LIVE as u64
             || purged.is_some_and(|p| p.index.checked_add(1) != Some(first) || last <= p)
@@ -1149,15 +1152,18 @@ fn inspect_log_connection(
         None
     };
     canonical.push(u8::from(purged.is_some()));
-    if let Some(p) = purged {
-        put_pos(&mut canonical, p);
+    if let Some(pos) = purged {
+        put_pos(&mut canonical, pos);
     }
     canonical.push(u8::from(tail.is_some()));
     if let Some((first, last)) = tail {
         canonical.extend(first.to_be_bytes());
         put_pos(&mut canonical, last);
     }
-    if !r.0.is_empty() || canonical.as_slice() != &b[..b.len() - 32] || rows.next()?.is_some() {
+    if !meta_reader.0.is_empty()
+        || canonical.as_slice() != &blob[..blob.len() - 32]
+        || rows.next()?.is_some()
+    {
         return Err(StoreError::Corrupt);
     }
     let mut stmt = db.prepare("SELECT idx,body FROM log ORDER BY idx LIMIT 513")?;
@@ -1171,55 +1177,61 @@ fn inspect_log_connection(
         }
         let index: i64 = row.get(0)?;
         let raw = row.get_ref(1)?;
-        let b = raw.as_blob().map_err(|_| StoreError::Corrupt)?;
-        let mut r = reader(b, 4163)?;
-        if r.bytes(8)? != b"ARXLE2\0\0" {
+        let entry_blob = raw.as_blob().map_err(|_| StoreError::Corrupt)?;
+        let mut row_reader = reader(entry_blob, 4163)?;
+        if row_reader.bytes(8)? != b"ARXLE2\0\0" {
             return Err(StoreError::Corrupt);
         }
-        let p = position(&mut r)?;
-        if index < 0
-            || index as u64 != p.index
+        let pos = position(&mut row_reader)?;
+        if u64::try_from(index).ok() != Some(pos.index)
             || positions.last().is_some_and(|prev: &LogPos| {
-                prev.index.checked_add(1) != Some(p.index) || *prev >= p
+                prev.index.checked_add(1) != Some(pos.index) || *prev >= pos
             })
         {
             return Err(StoreError::Corrupt);
         }
-        let entry = match r.bytes(1)?[0] {
+        let entry = match row_reader.bytes(1)?[0] {
             0 => Entry::Blank,
-            t @ (1 | 2 | 4 | 5 | 6) => Entry::Enrollment(codec::decode_command(t, &mut r)?),
+            tag @ (1 | 2 | 4 | 5 | 6) => {
+                Entry::Enrollment(codec::decode_command(tag, &mut row_reader)?)
+            }
             3 => {
-                let n = r.u16()? as usize;
-                let m = MembershipBlob::new(r.bytes(n)?.to_vec())?;
-                crate::cluster::membership::Membership::decode(m.bytes())
+                let len = row_reader.u16()? as usize;
+                let membership = MembershipBlob::new(row_reader.bytes(len)?.to_vec())?;
+                crate::cluster::membership::Membership::decode(membership.bytes())
                     .map_err(|_| StoreError::Membership)?;
-                Entry::Membership(m)
+                Entry::Membership(membership)
             }
             _ => return Err(StoreError::Corrupt),
         };
         let mut canonical = b"ARXLE2\0\0".to_vec();
-        put_pos(&mut canonical, p);
+        put_pos(&mut canonical, pos);
         match entry {
             Entry::Blank => canonical.push(0),
-            Entry::Enrollment(c) => codec::encode_command(&c, &mut canonical),
-            Entry::Membership(m) => {
+            Entry::Enrollment(cmd) => codec::encode_command(&cmd, &mut canonical),
+            Entry::Membership(membership) => {
                 canonical.push(3);
-                canonical.extend((m.bytes().len() as u16).to_be_bytes());
-                canonical.extend(m.bytes());
+                canonical.extend(
+                    u16::try_from(membership.bytes().len())
+                        .map_err(|_| StoreError::Corrupt)?
+                        .to_be_bytes(),
+                );
+                canonical.extend(membership.bytes());
             }
         }
-        if !r.0.is_empty() || canonical.as_slice() != &b[..b.len() - 32] {
+        if !row_reader.0.is_empty() || canonical.as_slice() != &entry_blob[..entry_blob.len() - 32]
+        {
             return Err(StoreError::Corrupt);
         }
-        positions.push(p);
+        positions.push(pos);
     }
     match (tail, positions.first(), positions.last()) {
         (None, None, None) => {}
-        (Some((f, l)), Some(a), Some(b))
-            if a.index == f
-                && *b == l
-                && positions.len() == (l.index - f + 1) as usize
-                && purged.is_none_or(|p| *a > p) => {}
+        (Some((first, last)), Some(head), Some(end))
+            if head.index == first
+                && *end == last
+                && usize::try_from(last.index - first + 1).ok() == Some(positions.len())
+                && purged.is_none_or(|pos| *head > pos) => {}
         _ => return Err(StoreError::Corrupt),
     }
     Ok(LogInspection {

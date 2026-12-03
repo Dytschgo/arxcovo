@@ -1,5 +1,8 @@
 //! Canonical borrowed voter observation; not a pending-code authorization query.
-use super::*;
+use super::{
+    ClusterId, CodeId, Digest, EnrollmentState, JoinAnchor, KeyDigest, MAX_TIME_MS, Membership,
+    NodeId, Reject, SKEW_MS, Sha256,
+};
 
 /// Uniform refusal; eligibility details are deliberately not exposed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +45,7 @@ impl EnrollmentState {
 
 #[cfg(test)]
 mod pending_query_tables {
+    use super::super::{Command, JoinCode, LogPos, Outcome};
     use super::*;
     fn fixture() -> (EnrollmentState, Membership, JoinCode) {
         let mut s = EnrollmentState::new([1; 16], NodeId::new(2).unwrap());
@@ -161,8 +165,8 @@ mod pending_query_tables {
     #[test]
     fn pending_query_canonical_max_and_overflow() {
         let (mut s, _, c) = fixture();
-        s.members = (1..=16)
-            .map(|i| (NodeId::new(i).unwrap(), KeyDigest([i as u8; 32])))
+        s.members = (1u8..=16)
+            .map(|i| (NodeId::new(u64::from(i)).unwrap(), KeyDigest([i; 32])))
             .collect();
         let m = Membership::new(
             vec![(1..=16).collect()],
@@ -170,9 +174,9 @@ mod pending_query_tables {
         )
         .unwrap();
         let mut expected = vec![16];
-        for i in 1u64..=16 {
-            expected.extend(i.to_be_bytes());
-            expected.extend([i as u8; 32]);
+        for i in 1u8..=16 {
+            expected.extend(u64::from(i).to_be_bytes());
+            expected.extend([i; 32]);
         }
         assert_eq!(
             s.pending_voters([1; 16], c.code_id(), 1_000_000, Some(&m))
@@ -250,7 +254,7 @@ impl BoundVoters {
     }
     pub(in crate::cluster) fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(1 + 40 * self.0.len());
-        bytes.push(self.0.len() as u8);
+        bytes.push(u8::try_from(self.0.len()).expect("bound voters bounded to 16"));
         for (node, key) in &self.0 {
             bytes.extend(node.get().to_be_bytes());
             bytes.extend(key.as_bytes());
@@ -261,7 +265,7 @@ impl BoundVoters {
         let mut hash = Sha256::new()
             .chain_update(b"arxcovo/join/anchor/v1")
             .chain_update(cluster)
-            .chain_update([self.0.len() as u8]);
+            .chain_update([u8::try_from(self.0.len()).expect("bound voters bounded to 16")]);
         for (node, key) in &self.0 {
             hash = hash
                 .chain_update(node.get().to_be_bytes())

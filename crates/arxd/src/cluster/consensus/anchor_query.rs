@@ -1,5 +1,8 @@
 //! Advisory local applied-state hint. Query identifiers confer no authority.
-use super::*;
+use super::{
+    ConsensusNode, Instant, READ_BUDGET, WireMembership, blocking, checked_clock, oneshot,
+    timeout_at,
+};
 use crate::cluster::enrollment::{ClusterId, CodeId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,12 +44,9 @@ impl ConsensusNode {
             .clone()
             .try_acquire_owned()
             .map_err(|_| AnchorQueryError::Busy)?;
-        let read_unit = match self.read_permits.clone().try_acquire_owned() {
-            Ok(unit) => unit,
-            Err(_) => {
-                drop(issue_unit);
-                return Err(AnchorQueryError::Busy);
-            }
+        let Ok(read_unit) = self.read_permits.clone().try_acquire_owned() else {
+            drop(issue_unit);
+            return Err(AnchorQueryError::Busy);
         };
         let (tx, rx) = oneshot::channel();
         {

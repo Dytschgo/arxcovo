@@ -1,5 +1,10 @@
 //! Single-voter bootstrap. No CA custody or production constructor.
-use super::*;
+use super::{
+    Arx, BTreeMap, BasicNode, ClusterCa, ClusterId, Command, ConsensusNode, CsrError, ISSUE_BUDGET,
+    Init, Instant, IssueError, IssuedLeaf, KeyDigest, LeaderId, LeafSubject, LogPos, NodeId,
+    Outcome, PeerRefusal, ProposeError, ProvenCsr, RaftError, ReadError, Reject, SignerClock,
+    StoreError, blocking, oneshot, sealed, timeout_at,
+};
 use crate::cluster::enrollment::{FoundMembers, codec};
 use openraft::errors::InitializeError;
 pub const FOUNDER: NodeId = match NodeId::new(1) {
@@ -86,12 +91,12 @@ struct Pre {
     applied: bool,
     membership: bool,
 }
-fn init_refusal(e: RaftError<Arx, InitializeError<Arx>>) -> FoundError {
+fn init_refusal(e: &RaftError<Arx, InitializeError<Arx>>) -> FoundError {
     #[cfg(test)]
     if observation::active() {
         observation::phase_reply(
             10,
-            match &e {
+            match e {
                 RaftError::APIError(InitializeError::NotAllowed(_)) => {
                     observation::Reason::InitNotAllowed
                 }
@@ -240,7 +245,6 @@ pub(in crate::cluster::consensus) mod observation {
                     let b = cell.borrow();
                     let mut text =
                         format!("[DEBUG-F6-OBS] overflow={} count={}", b.overflow, b.len);
-                    use std::fmt::Write;
                     for e in b.events[..b.len].iter().flatten() {
                         let _ = write!(
                             text,
@@ -540,7 +544,7 @@ pub(in crate::cluster::consensus) mod observation {
         });
     }
     fn pack(us: u128, reason: Reason) -> u64 {
-        (((us > MAX_US) as u64) << 56) | (((us.min(MAX_US) as u64) + 1) << 8) | reason as u64
+        (u64::from(us > MAX_US) << 56) | (((us.min(MAX_US) as u64) + 1) << 8) | reason as u64
     }
     pub(in crate::cluster::consensus) fn mark(h: &Option<Handle>, edge: Edge, reason: Reason) {
         if let Some(h) = h {
@@ -608,7 +612,7 @@ pub(in crate::cluster::consensus) mod observation {
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()
                 .and_then(|d| u64::try_from(d.as_millis()).ok()),
-            elapsed_us: start.elapsed().as_micros().min(u64::MAX as u128) as u64,
+            elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
         }
     }
     pub(in crate::cluster::consensus) struct Snapshot {
@@ -771,8 +775,8 @@ pub(in crate::cluster::consensus) mod observation {
             let _ = write!(
                 out,
                 "\nelapsed_us={} remaining_us={} phase={} edge={} result={} pending={}",
-                e.elapsed_us.min(u64::MAX as u128),
-                e.remaining_us.min(u64::MAX as u128),
+                e.elapsed_us.min(u128::from(u64::MAX)),
+                e.remaining_us.min(u128::from(u64::MAX)),
                 e.phase,
                 e.edge,
                 e.result,
@@ -1073,7 +1077,7 @@ pub(in crate::cluster::consensus) mod observation {
             assert_eq!(pack(0, Reason::Ok), 256 | Reason::Ok as u64);
             assert_eq!(
                 (pack(MAX_US, Reason::Ok) >> 8) & ((1u64 << 48) - 1),
-                MAX_US as u64 + 1
+                u64::try_from(MAX_US).unwrap() + 1
             );
             assert_eq!(pack(MAX_US, Reason::Ok) >> 56, 0);
             assert_eq!(pack(MAX_US + 1, Reason::Ok) >> 56, 1);
@@ -1198,19 +1202,15 @@ impl ConsensusNode {
                 return Err(FoundError::Unavailable);
             }
             while owners.set.try_join_next().is_some() {}
-            let sm = match self.sm.as_ref() {
-                Some(value) => value,
-                None => {
-                    #[cfg(test)]
-                    observation::mark(
-                        &obs,
-                        observation::Edge::OwnersGate,
-                        observation::Reason::MissingStore,
-                    );
-                    return Err(FoundError::Unavailable);
-                }
-            }
-            .clone();
+            let Some(sm) = self.sm.as_ref().cloned() else {
+                #[cfg(test)]
+                observation::mark(
+                    &obs,
+                    observation::Edge::OwnersGate,
+                    observation::Reason::MissingStore,
+                );
+                return Err(FoundError::Unavailable);
+            };
             #[cfg(test)]
             let owner_obs = obs.clone();
             owners.set.spawn(async move {
@@ -1298,7 +1298,7 @@ impl ConsensusNode {
     }
     fn committed_founder(
         &self,
-        resp: openraft::raft::ClientWriteResponse<Arx>,
+        resp: &openraft::raft::ClientWriteResponse<Arx>,
         cluster: ClusterId,
         key: KeyDigest,
     ) -> Result<FounderTicket, FoundError> {
@@ -1365,20 +1365,17 @@ impl ConsensusNode {
             if !ca.leaf_fits(clock.now_ms()) {
                 return Err(FoundError::CaExpiring);
             }
-            let raft = match self.raft.as_ref() {
-                Some(value) => value,
-                None => {
-                    #[cfg(test)]
-                    observation::caller(observation::Reason::MissingRaft);
-                    return Err(FoundError::Unavailable);
-                }
+            let Some(raft) = self.raft.as_ref() else {
+                #[cfg(test)]
+                observation::caller(observation::Reason::MissingRaft);
+                return Err(FoundError::Unavailable);
             };
             found_phase!(
                 deadline,
                 "initialize",
                 raft.initialize(BTreeMap::from([(1, addr)]))
                     .await
-                    .map_err(init_refusal)
+                    .map_err(|e| init_refusal(&e))
             )?;
             found_phase!(
                 deadline,
@@ -1415,7 +1412,7 @@ impl ConsensusNode {
                     _ => FoundError::Unavailable,
                 })
             )?;
-            let ticket = self.committed_founder(resp, pre.cluster, csr.digest())?;
+            let ticket = self.committed_founder(&resp, pre.cluster, csr.digest())?;
             found_phase!(deadline, "guard1", self.founder_guard(&ticket).await)?;
             let pre_now = clock.now_ms();
             if pre_now < t0 {

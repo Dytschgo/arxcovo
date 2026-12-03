@@ -223,11 +223,12 @@ fn signature_algorithm_parameters_are_refused() {
     let n = body.len();
     let mut out = vec![0x30u8];
     if n < 0x80 {
-        out.push(n as u8);
+        out.push(u8::try_from(n).unwrap());
     } else if n < 0x100 {
-        out.extend([0x81, n as u8]);
+        out.extend([0x81, u8::try_from(n).unwrap()]);
     } else {
-        out.extend([0x82, (n >> 8) as u8, n as u8]);
+        let [hi, lo] = u16::try_from(n).unwrap().to_be_bytes();
+        out.extend([0x82, hi, lo]);
     }
     out.extend(body);
     let r = ProvenCsr::parse(&out);

@@ -266,34 +266,34 @@ fn sql_fault_poison_preserves_memory_and_disk() {
 }
 #[test]
 fn recovery_preserves_time_dedup_pruning_and_node_counter() {
-    let d = private_temp();
-    let mut s = open(d.path());
-    base(&mut s);
-    let a = s.apply(pos(2), &redeem(5, 2 * SKEW_MS)).unwrap();
-    drop(s);
-    let mut s = open(d.path());
-    let retry = s.apply(pos(3), &redeem(5, 2 * SKEW_MS)).unwrap();
-    let (Some(Outcome::Enrolled(a)), Some(Outcome::Enrolled(b))) = (a, retry) else {
+    let dir = private_temp();
+    let mut store = open(dir.path());
+    base(&mut store);
+    let first = store.apply(pos(2), &redeem(5, 2 * SKEW_MS)).unwrap();
+    drop(store);
+    let mut store = open(dir.path());
+    let retry = store.apply(pos(3), &redeem(5, 2 * SKEW_MS)).unwrap();
+    let (Some(Outcome::Enrolled(first)), Some(Outcome::Enrolled(second))) = (first, retry) else {
         panic!("grant expected")
     };
-    assert_eq!(a.node(), b.node());
-    assert!(b.replay());
+    assert_eq!(first.node(), second.node());
+    assert!(second.replay());
     assert_eq!(
-        s.apply(pos(4), &mint(6, 0)).unwrap(),
+        store.apply(pos(4), &mint(6, 0)).unwrap(),
         Some(Outcome::Rejected(Reject::ClockBehind))
     );
     let prune = CODE_TTL_MS + TOMBSTONE_MS;
     assert_eq!(
-        s.apply(pos(5), &redeem(5, prune)).unwrap(),
+        store.apply(pos(5), &redeem(5, prune)).unwrap(),
         Some(Outcome::Rejected(Reject::UnknownCode))
     );
-    drop(s);
-    let mut s = open(d.path());
-    s.apply(pos(6), &mint(7, prune)).unwrap();
-    let Some(Outcome::Enrolled(g)) = s.apply(pos(7), &redeem(7, prune)).unwrap() else {
+    drop(store);
+    let mut store = open(dir.path());
+    store.apply(pos(6), &mint(7, prune)).unwrap();
+    let Some(Outcome::Enrolled(grant)) = store.apply(pos(7), &redeem(7, prune)).unwrap() else {
         panic!("grant expected")
     };
-    assert_eq!(g.node().get(), 11);
+    assert_eq!(grant.node().get(), 11);
 }
 #[test]
 fn install_and_replica_determinism() {
@@ -544,7 +544,7 @@ fn four_process_kills_recover_exact_reference_and_next_index() {
         );
         assert!(Instant::now() < deadline, "child budget: {mode}");
     }
-    assert!(started.elapsed() < Duration::from_secs(60));
+    assert!(started.elapsed() < Duration::from_mins(1));
 }
 
 #[test]
@@ -678,7 +678,7 @@ fn maximum_v3_image_and_registry_semantics_with_recomputed_checksums() {
     put_pos(&mut b, pos(1));
     b.push(1);
     put_pos(&mut b, pos(0));
-    b.extend((membership.len() as u16).to_be_bytes());
+    b.extend(u16::try_from(membership.len()).unwrap().to_be_bytes());
     b.extend(membership);
     b.extend([1; 16]);
     let next = b.len();
@@ -812,37 +812,38 @@ pub(in crate::cluster) fn fixture_anchor() -> enrollment::JoinAnchor {
 
 #[test]
 fn authoritative_anchor_change_is_inert_before_consume() {
-    let d = private_temp();
-    let mut s = open(d.path());
-    base(&mut s);
-    let original = s.snapshot();
-    let a = s.image.clone();
-    let b = crate::cluster::membership::Membership::new(
+    let dir = private_temp();
+    let mut store = open(dir.path());
+    base(&mut store);
+    let original = store.snapshot();
+    let initial_image = store.image.clone();
+    let joint = crate::cluster::membership::Membership::new(
         vec![[1].into(), [1].into()],
         [(1, "mem:1".to_owned())].into(),
     )
     .unwrap();
-    s.apply(
-        pos(2),
-        &Entry::Membership(MembershipBlob::new(b.encode().unwrap()).unwrap()),
-    )
-    .unwrap();
-    let before = s.image.state.clone();
+    store
+        .apply(
+            pos(2),
+            &Entry::Membership(MembershipBlob::new(joint.encode().unwrap()).unwrap()),
+        )
+        .unwrap();
+    let before = store.image.state.clone();
     assert_eq!(
-        s.apply(pos(3), &redeem(5, 1000)).unwrap(),
+        store.apply(pos(3), &redeem(5, 1000)).unwrap(),
         Some(Outcome::Rejected(Reject::AnchorChanged))
     );
-    assert_eq!(s.image.state, before);
-    assert_eq!(s.applied(), Some(pos(3)));
+    assert_eq!(store.image.state, before);
+    assert_eq!(store.applied(), Some(pos(3)));
     let control = private_temp();
-    let mut c = open(control.path());
-    c.install(&original).unwrap();
-    assert_eq!(c.image, a);
+    let mut replica = open(control.path());
+    replica.install(&original).unwrap();
+    assert_eq!(replica.image, initial_image);
     assert!(matches!(
-        c.apply(pos(2), &redeem(5, 1000)).unwrap(),
+        replica.apply(pos(2), &redeem(5, 1000)).unwrap(),
         Some(Outcome::Enrolled(_))
     ));
-    for m in [
+    for membership in [
         None,
         Some(
             crate::cluster::membership::Membership::new(
@@ -857,7 +858,7 @@ fn authoritative_anchor_change_is_inert_before_consume() {
             unreachable!()
         };
         assert_eq!(
-            state.apply(&command, pos(3), m.as_ref()),
+            state.apply(&command, pos(3), membership.as_ref()),
             Outcome::Rejected(Reject::AnchorChanged)
         );
         assert_eq!(state, before);

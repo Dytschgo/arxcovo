@@ -362,19 +362,15 @@ impl ConsensusNode {
                 return Err(ProposeError::Stopped);
             }
             while owners.set.try_join_next().is_some() {}
-            let raft = match self.raft.as_ref() {
-                Some(value) => value,
-                None => {
-                    #[cfg(test)]
-                    observation::mark(
-                        &obs,
-                        observation::Edge::OwnersGate,
-                        observation::Reason::MissingRaft,
-                    );
-                    return Err(ProposeError::Stopped);
-                }
-            }
-            .clone();
+            let Some(raft) = self.raft.as_ref().cloned() else {
+                #[cfg(test)]
+                observation::mark(
+                    &obs,
+                    observation::Edge::OwnersGate,
+                    observation::Reason::MissingRaft,
+                );
+                return Err(ProposeError::Stopped);
+            };
             #[cfg(test)]
             let owner_obs = obs.clone();
             owners.set.spawn(async move {
@@ -392,63 +388,60 @@ impl ConsensusNode {
                     observation::Edge::Submission,
                     observation::Reason::Pending,
                 );
-                let result = match raft.client_write_ff(cmd, Some(responder)).await {
-                    Err(_) => {
-                        #[cfg(test)]
-                        observation::mark(
-                            &owner_obs,
-                            observation::Edge::SubmissionReply,
-                            observation::Reason::SubmitError,
-                        );
-                        Err(ProposeError::Unknown)
-                    }
-                    Ok(()) => {
-                        #[cfg(test)]
-                        observation::mark(
-                            &owner_obs,
-                            observation::Edge::SubmissionReply,
-                            observation::Reason::Ok,
-                        );
-                        match reply.await {
-                            Ok(Ok(r)) => {
-                                #[cfg(test)]
-                                observation::mark(
-                                    &owner_obs,
-                                    observation::Edge::EngineReply,
-                                    observation::Reason::Ok,
-                                );
-                                Ok(r)
-                            }
-                            Ok(Err(ClientWriteError::ForwardToLeader(f))) => {
-                                #[cfg(test)]
-                                observation::mark(
-                                    &owner_obs,
-                                    observation::Edge::EngineReply,
-                                    observation::Reason::Forward,
-                                );
-                                Err(ProposeError::NotLeader(f.leader_id))
-                            }
+                let result = if raft.client_write_ff(cmd, Some(responder)).await.is_ok() {
+                    #[cfg(test)]
+                    observation::mark(
+                        &owner_obs,
+                        observation::Edge::SubmissionReply,
+                        observation::Reason::Ok,
+                    );
+                    match reply.await {
+                        Ok(Ok(r)) => {
                             #[cfg(test)]
-                            Ok(Err(_)) => {
-                                #[cfg(test)]
-                                observation::mark(
-                                    &owner_obs,
-                                    observation::Edge::EngineReply,
-                                    observation::Reason::ReplyError,
-                                );
-                                Err(ProposeError::Unknown)
-                            }
-                            _ => {
-                                #[cfg(test)]
-                                observation::mark(
-                                    &owner_obs,
-                                    observation::Edge::EngineReply,
-                                    observation::Reason::ReceiverClosed,
-                                );
-                                Err(ProposeError::Unknown)
-                            }
+                            observation::mark(
+                                &owner_obs,
+                                observation::Edge::EngineReply,
+                                observation::Reason::Ok,
+                            );
+                            Ok(r)
+                        }
+                        Ok(Err(ClientWriteError::ForwardToLeader(f))) => {
+                            #[cfg(test)]
+                            observation::mark(
+                                &owner_obs,
+                                observation::Edge::EngineReply,
+                                observation::Reason::Forward,
+                            );
+                            Err(ProposeError::NotLeader(f.leader_id))
+                        }
+                        #[cfg(test)]
+                        Ok(Err(_)) => {
+                            #[cfg(test)]
+                            observation::mark(
+                                &owner_obs,
+                                observation::Edge::EngineReply,
+                                observation::Reason::ReplyError,
+                            );
+                            Err(ProposeError::Unknown)
+                        }
+                        _ => {
+                            #[cfg(test)]
+                            observation::mark(
+                                &owner_obs,
+                                observation::Edge::EngineReply,
+                                observation::Reason::ReceiverClosed,
+                            );
+                            Err(ProposeError::Unknown)
                         }
                     }
+                } else {
+                    #[cfg(test)]
+                    observation::mark(
+                        &owner_obs,
+                        observation::Edge::SubmissionReply,
+                        observation::Reason::SubmitError,
+                    );
+                    Err(ProposeError::Unknown)
                 };
                 drop(permit);
                 #[cfg(test)]
@@ -542,32 +535,24 @@ impl ConsensusNode {
                 return Err(ReadError::Unavailable);
             }
             while owners.set.try_join_next().is_some() {}
-            let raft = match self.raft.as_ref() {
-                Some(value) => value,
-                None => {
-                    #[cfg(test)]
-                    observation::mark(
-                        &obs,
-                        observation::Edge::OwnersGate,
-                        observation::Reason::MissingRaft,
-                    );
-                    return Err(ReadError::Unavailable);
-                }
-            }
-            .clone();
-            let sm = match self.sm.as_ref() {
-                Some(value) => value,
-                None => {
-                    #[cfg(test)]
-                    observation::mark(
-                        &obs,
-                        observation::Edge::OwnersGate,
-                        observation::Reason::MissingStore,
-                    );
-                    return Err(ReadError::Unavailable);
-                }
-            }
-            .clone();
+            let Some(raft) = self.raft.as_ref().cloned() else {
+                #[cfg(test)]
+                observation::mark(
+                    &obs,
+                    observation::Edge::OwnersGate,
+                    observation::Reason::MissingRaft,
+                );
+                return Err(ReadError::Unavailable);
+            };
+            let Some(sm) = self.sm.as_ref().cloned() else {
+                #[cfg(test)]
+                observation::mark(
+                    &obs,
+                    observation::Edge::OwnersGate,
+                    observation::Reason::MissingStore,
+                );
+                return Err(ReadError::Unavailable);
+            };
             #[cfg(test)]
             let read_blocking = self.read_blocking.clone();
             #[cfg(test)]
@@ -795,8 +780,8 @@ impl ConsensusNode {
     pub async fn shutdown(&mut self) -> Result<(), Orphaned> {
         let start = Instant::now();
         let deadline = start + Duration::from_secs(5);
-        let elapsed = || start.elapsed().as_millis().min(u16::MAX as u128) as u16;
-        let count = |n: usize| n.min(64 + READ_PERMITS) as u8;
+        let elapsed = || u16::try_from(start.elapsed().as_millis()).unwrap_or(u16::MAX);
+        let count = |n: usize| u8::try_from(n.min(64 + READ_PERMITS)).unwrap();
         let mut report = ShutdownReport {
             first: Phase::Lock,
             engine: EngineEnd::Absent,

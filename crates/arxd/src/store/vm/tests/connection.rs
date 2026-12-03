@@ -226,7 +226,9 @@ fn substituted_sqlite_main_refuses_before_reconciliation() {
             let error = fs::rename(path, &parked).unwrap_err();
             assert_eq!(
                 error.raw_os_error(),
-                Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+                Some(
+                    i32::try_from(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION).unwrap()
+                )
             );
             open_sqlite(&other_path)
         }

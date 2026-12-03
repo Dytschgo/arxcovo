@@ -1,5 +1,9 @@
 //! Private schema and settlement for offline VM snapshots.
-use super::*;
+use super::{
+    CleanupArtifact, CleanupKind, CleanupWork, Connection, FileIdentity, Id, MAX_CALLER_PENDING,
+    OptionalExtension, Refusal, Result, Status, count, finish, forget_generation, identity_bytes,
+    params, publish, static_vm,
+};
 use crate::vm::{
     snapshot::{MANUAL_STATIC_POINTS, POINTS_PER_HOST, POINTS_PER_VM},
     static_web::StaticState,
@@ -649,8 +653,9 @@ pub(super) fn cleanup_work(
             let identified = leaf.directory.is_some() && leaf.identity.is_some();
             match authority.phase.as_str() {
                 "expiry" | "delete" if state == "sealed" && identified => artifacts.push(leaf),
-                "retire" if state == "pending_disposal" && identified => artifacts.push(leaf),
-                "abandoned" if state == "pending_disposal" && identified => artifacts.push(leaf),
+                "retire" | "abandoned" if state == "pending_disposal" && identified => {
+                    artifacts.push(leaf);
+                }
                 "abandoned"
                     if state == "planned"
                         && leaf.directory.is_none()
@@ -907,7 +912,10 @@ pub(crate) use read_pair::{Active, Pair, active};
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 mod read_pair {
-    use super::*;
+    use super::super::{
+        ArtifactEvidence, ArtifactSlot, Connection, FileIdentity, Id, OptionalExtension, PairSlots,
+        Result, ensure, evidence_matches, identity_bytes, params, static_vm,
+    };
 
     pub(crate) type Pair = (PairSlots, [ArtifactEvidence; 2]);
 
@@ -1084,8 +1092,14 @@ pub(crate) use effects::*;
     allow(dead_code, reason = "the closed TEST installation lands in 7c 16")
 )]
 mod effects {
+    use super::super::{
+        ArtifactEvidence, ArtifactSlot, Binding, Connection, FailureReason, FileIdentity, Id,
+        OperationRef, OptionalExtension, PairSlots, Result, Status, activate, count, ensure,
+        evidence_matches, finish, finish_with_script, identify, new_id, params, plan,
+        require_headroom,
+    };
     use super::read_pair::{pair, roles};
-    use super::*;
+    use super::{Active, Pair, active, initial_release, point_counts, route_quiescent};
     use crate::vm::{
         DiskClaim,
         runtime::publication::SnapshotRoute,

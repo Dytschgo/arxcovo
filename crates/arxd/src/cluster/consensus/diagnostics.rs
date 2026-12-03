@@ -45,7 +45,7 @@ fn sat(a: &AtomicU32) {
     let _ = a.fetch_update(Relaxed, Relaxed, |v| v.checked_add(1));
 }
 fn ms(d: Duration) -> u32 {
-    d.as_millis().min(u32::MAX as u128) as u32
+    u32::try_from(d.as_millis()).unwrap_or(u32::MAX)
 }
 /// Latency buckets <10, <50, <200, <1000, >=1000 ms plus maximum.
 #[derive(Default)]
@@ -116,7 +116,7 @@ impl Sample {
             ack_ms: m
                 .last_quorum_acked
                 .as_ref()
-                .map(|a| (**a).elapsed().as_millis().min(u64::MAX as u128) as u64),
+                .map(|a| u64::try_from((**a).elapsed().as_millis()).unwrap_or(u64::MAX)),
         }
     }
     fn render(&self, out: &mut String) {
@@ -277,7 +277,7 @@ pub(super) fn started(store: usize, submitted: Instant, apply: bool) {
     s.queue.record(submitted.elapsed());
     let d = s.apply_delay_ms.load(Relaxed);
     if apply && d > 0 {
-        std::thread::sleep(Duration::from_millis(d as u64));
+        std::thread::sleep(Duration::from_millis(u64::from(d)));
     }
 }
 
@@ -414,7 +414,7 @@ impl Diag {
     pub fn new() -> Self {
         Self {
             t0: Instant::now(),
-            nodes: std::array::from_fn(|i| Arc::new(NodeStats::new(i as u8 + 1))),
+            nodes: std::array::from_fn(|i| Arc::new(NodeStats::new(u8::try_from(i).unwrap() + 1))),
             lag: Arc::default(),
             helpers: Helpers::default(),
             first: Mutex::new(None),
@@ -477,7 +477,7 @@ impl Diag {
     pub fn leader_polls(&self, polls: u32) {
         let h = &self.helpers;
         sat(&h.leader_calls);
-        h.leader_polls.fetch_add(polls as u64, Relaxed);
+        h.leader_polls.fetch_add(u64::from(polls), Relaxed);
         h.leader_polls_max.fetch_max(polls, Relaxed);
     }
     pub fn write_retries(&self, retries: u32) {
@@ -493,7 +493,7 @@ impl Diag {
             helper,
             fail,
             t_ms: self.t_ms(),
-            node: node.min(254) as u8 + 1,
+            node: u8::try_from(node).unwrap_or(254).min(254) + 1,
             polls: 0,
             retries: 0,
             read: None,
@@ -502,10 +502,10 @@ impl Diag {
         }
     }
     /// First recorded failure wins; later ones are consequences.
-    pub fn record(&self, a: Attribution) {
+    pub fn record(&self, a: &Attribution) {
         let mut f = self.first.lock().unwrap_or_else(PoisonError::into_inner);
         if f.is_none() {
-            *f = Some(a);
+            *f = Some(*a);
         }
     }
     pub fn recorded(&self) -> Option<Attribution> {
@@ -553,10 +553,10 @@ impl Diag {
     }
     /// One line for passing runs.
     pub fn summary(&self) -> String {
-        let mut s = String::from("[DIAG-3n] pass");
-        let (lag, q, o) = self.maxima();
+        let mut line = String::from("[DIAG-3n] pass");
+        let (lag, queue_max, op_max) = self.maxima();
         let _ = write!(
-            s,
+            line,
             " t={} lag={}@{} over={} ticks={}",
             self.t_ms(),
             lag,
@@ -564,44 +564,46 @@ impl Diag {
             self.lag.over.load(Relaxed),
             self.lag.ticks.load(Relaxed)
         );
-        for n in &self.nodes {
-            let _ = write!(s, " n{}", n.node);
-            match peek(&n.ring, |r| (r.term_changes, r.leader_changes, r.seen)) {
+        for node in &self.nodes {
+            let _ = write!(line, " n{}", node.node);
+            match peek(&node.ring, |ring| {
+                (ring.term_changes, ring.leader_changes, ring.seen)
+            }) {
                 Some((t, l, seen)) => {
-                    let _ = write!(s, " term={t} ldr={l} seen={seen}");
+                    let _ = write!(line, " term={t} ldr={l} seen={seen}");
                 }
-                None => s.push_str(" ring=busy"),
+                None => line.push_str(" ring=busy"),
             }
-            let _ = write!(s, " high={}", n.high_total());
+            let _ = write!(line, " high={}", node.high_total());
         }
         let maxes: Vec<String> = OPS
             .iter()
             .map(|op| {
-                let m = self.nodes.iter().map(|n| n.op(*op).max_ms()).max();
-                format!("{op:?}={}", m.unwrap_or(0))
+                let max_ms = self.nodes.iter().map(|node| node.op(*op).max_ms()).max();
+                format!("{op:?}={}", max_ms.unwrap_or(0))
             })
             .collect();
-        let h = &self.helpers;
+        let helpers = &self.helpers;
         let _ = write!(
-            s,
+            line,
             " max {} queue={} leader={}:{}:{} write={}:{}:{} cand={:?}",
             maxes.join(","),
-            q,
-            h.leader_calls.load(Relaxed),
-            h.leader_polls.load(Relaxed),
-            h.leader_polls_max.load(Relaxed),
-            h.write_calls.load(Relaxed),
-            h.write_retries.load(Relaxed),
-            h.write_retries_max.load(Relaxed),
-            classify(lag, q, o)
+            queue_max,
+            helpers.leader_calls.load(Relaxed),
+            helpers.leader_polls.load(Relaxed),
+            helpers.leader_polls_max.load(Relaxed),
+            helpers.write_calls.load(Relaxed),
+            helpers.write_retries.load(Relaxed),
+            helpers.write_retries_max.load(Relaxed),
+            classify(lag, queue_max, op_max)
         );
-        s.truncate(OUT_MAX);
-        s
+        line.truncate(OUT_MAX);
+        line
     }
     /// Bounded failure dump. Nonblocking: held locks render as `busy`.
     pub fn render(&self) -> String {
         let mut out = Out::default();
-        let (lag, q, o) = self.maxima();
+        let (lag, queue_max, op_max) = self.maxima();
         out.line(format_args!(
             "[DIAG-3n] v1 fail t={} lag={}@{} over={} ticks={} cand={:?}",
             self.t_ms(),
@@ -609,108 +611,116 @@ impl Diag {
             self.lag.worst_at_ms.load(Relaxed),
             self.lag.over.load(Relaxed),
             self.lag.ticks.load(Relaxed),
-            classify(lag, q, o)
+            classify(lag, queue_max, op_max)
         ));
         match self.lag.events.try_lock() {
-            Ok(e) => out.line(format_args!(
+            Ok(events) => out.line(format_args!(
                 "[DIAG-3n] lagev {:?}",
-                e.iter().rev().take(8).collect::<Vec<_>>()
+                events.iter().rev().take(8).collect::<Vec<_>>()
             )),
             Err(_) => out.line(format_args!("[DIAG-3n] lagev busy")),
         }
-        let h = &self.helpers;
+        let helpers = &self.helpers;
         out.line(format_args!(
             "[DIAG-3n] helpers leader={}:{}:{} write={}:{}:{} converge={} stop={}",
-            h.leader_calls.load(Relaxed),
-            h.leader_polls.load(Relaxed),
-            h.leader_polls_max.load(Relaxed),
-            h.write_calls.load(Relaxed),
-            h.write_retries.load(Relaxed),
-            h.write_retries_max.load(Relaxed),
-            h.converge_calls.load(Relaxed),
-            h.stops.load(Relaxed)
+            helpers.leader_calls.load(Relaxed),
+            helpers.leader_polls.load(Relaxed),
+            helpers.leader_polls_max.load(Relaxed),
+            helpers.write_calls.load(Relaxed),
+            helpers.write_retries.load(Relaxed),
+            helpers.write_retries_max.load(Relaxed),
+            helpers.converge_calls.load(Relaxed),
+            helpers.stops.load(Relaxed)
         ));
-        match peek(&self.first, |a| *a) {
+        match peek(&self.first, |attr| *attr) {
             None => out.line(format_args!("[DIAG-3n] attr busy")),
             Some(None) => out.line(format_args!("[DIAG-3n] attr none")),
-            Some(Some(a)) => {
+            Some(Some(attr)) => {
                 out.line(format_args!(
                     "[DIAG-3n] attr helper={:?} fail={:?} node={} t={} polls={} retries={}",
-                    a.helper, a.fail, a.node, a.t_ms, a.polls, a.retries
+                    attr.helper, attr.fail, attr.node, attr.t_ms, attr.polls, attr.retries
                 ));
-                if let Some((b, f, c)) = a.read {
-                    let mut s = String::new();
-                    s.push_str("[DIAG-3n] s3 before=");
-                    b.render(&mut s);
-                    s.push_str(" after=");
-                    f.render(&mut s);
-                    let _ = write!(s, " class={c:?}");
-                    out.line(format_args!("{s}"));
+                if let Some((before, after, c)) = attr.read {
+                    let mut line = String::new();
+                    line.push_str("[DIAG-3n] s3 before=");
+                    before.render(&mut line);
+                    line.push_str(" after=");
+                    after.render(&mut line);
+                    let _ = write!(line, " class={c:?}");
+                    out.line(format_args!("{line}"));
                 }
-                if let Some(r) = a.report {
+                if let Some(r) = attr.report {
                     out.line(format_args!("[DIAG-3n] report {r:?}"));
                 }
-                let mut s = String::from("[DIAG-3n] at");
-                for (i, x) in a.at.iter().enumerate() {
-                    let _ = write!(s, " n{}=", i + 1);
-                    match x {
-                        Some(x) => x.render(&mut s),
-                        None => s.push('-'),
+                let mut line = String::from("[DIAG-3n] at");
+                for (idx, sample) in attr.at.iter().enumerate() {
+                    let _ = write!(line, " n{}=", idx + 1);
+                    match sample {
+                        Some(sample) => sample.render(&mut line),
+                        None => line.push('-'),
                     }
                 }
-                out.line(format_args!("{s}"));
+                out.line(format_args!("{line}"));
             }
         }
-        for n in &self.nodes {
-            let mut s = format!("[DIAG-3n] n{} ops", n.node);
+        for node in &self.nodes {
+            let mut line = format!("[DIAG-3n] n{} ops", node.node);
             for op in OPS {
-                let _ = write!(s, " {op:?}=");
-                n.op(op).render(&mut s);
+                let _ = write!(line, " {op:?}=");
+                node.op(op).render(&mut line);
             }
-            s.push_str(" queue=");
-            n.queue.render(&mut s);
-            let _ = write!(s, " delay={}", n.apply_delay_ms.load(Relaxed));
-            match peek(&n.ring, |r| {
+            line.push_str(" queue=");
+            node.queue.render(&mut line);
+            let _ = write!(line, " delay={}", node.apply_delay_ms.load(Relaxed));
+            match peek(&node.ring, |ring| {
                 (
-                    r.seen,
-                    r.overwritten,
-                    r.term_changes,
-                    r.leader_changes,
-                    r.state_changes,
+                    ring.seen,
+                    ring.overwritten,
+                    ring.term_changes,
+                    ring.leader_changes,
+                    ring.state_changes,
                 )
             }) {
-                Some((a, b, c, d, e)) => {
-                    let _ = write!(s, " seen={a} ovw={b} term={c} ldr={d} st={e}");
+                Some((seen, overwritten, terms, leaders, states)) => {
+                    let _ = write!(
+                        line,
+                        " seen={a} ovw={b} term={c} ldr={d} st={e}",
+                        a = seen,
+                        b = overwritten,
+                        c = terms,
+                        d = leaders,
+                        e = states
+                    );
                 }
-                None => s.push_str(" ring=busy"),
+                None => line.push_str(" ring=busy"),
             }
-            out.line(format_args!("{s}"));
+            out.line(format_args!("{line}"));
         }
         // Remaining budget split across rings, newest samples first.
-        for (k, n) in self.nodes.iter().enumerate() {
-            let budget = OUT_MAX.saturating_sub(TAIL + out.s.len()) / (3 - k);
-            let mut s = format!("[DIAG-3n] n{} ring", n.node);
-            let full = peek(&n.ring, |r| {
+        for (idx, node) in self.nodes.iter().enumerate() {
+            let budget = OUT_MAX.saturating_sub(TAIL + out.s.len()) / (3 - idx);
+            let mut line = format!("[DIAG-3n] n{} ring", node.node);
+            let full = peek(&node.ring, |ring| {
                 let mut full = true;
-                for x in r.buf.iter().rev() {
-                    let mut e = String::from(" ");
-                    x.render(&mut e);
-                    if s.len() + e.len() + 1 > budget {
+                for sample in ring.buf.iter().rev() {
+                    let mut entry = String::from(" ");
+                    sample.render(&mut entry);
+                    if line.len() + entry.len() + 1 > budget {
                         full = false;
                         break;
                     }
-                    s.push_str(&e);
+                    line.push_str(&entry);
                 }
                 full
             });
             match full {
-                None => s.push_str(" busy"),
+                None => line.push_str(" busy"),
                 Some(false) => out.trunc = true,
                 Some(true) => {}
             }
-            out.line(format_args!("{s}"));
+            out.line(format_args!("{line}"));
         }
-        let trunc = out.trunc as u8;
+        let trunc = u8::from(out.trunc);
         let end = format!("[DIAG-3n] end bytes={} trunc={trunc}\n", out.s.len());
         out.s.push_str(&end);
         out.s.truncate(OUT_MAX);
@@ -827,14 +837,14 @@ mod tests {
         for i in 0..300u32 {
             r.push(sample(
                 i,
-                (i / 100) as u64,
+                u64::from(i / 100),
                 if i % 100 == 0 { b'C' } else { b'L' },
                 1,
             ));
         }
         assert_eq!(r.len(), RING);
         assert_eq!(r.seen, 300);
-        assert_eq!(r.overwritten, 300 - RING as u32);
+        assert_eq!(r.overwritten, 300 - u32::try_from(RING).unwrap());
         assert_eq!(r.term_changes, 2);
         assert_eq!(r.state_changes, 5);
         assert_eq!(r.leader_changes, 0);
@@ -845,7 +855,7 @@ mod tests {
         let d = diag();
         for n in &d.nodes {
             let mut r = n.ring.lock().unwrap();
-            for i in 0..(RING as u32 + 7) {
+            for i in 0..(u32::try_from(RING).unwrap() + 7) {
                 r.push(sample(u32::MAX - i, u64::MAX, b'F', u64::MAX));
             }
             for op in OPS {
@@ -856,7 +866,7 @@ mod tests {
         let s = sample(1, 2, b'L', 2);
         a.read = Some((s, s, S3::SameTermCandidate));
         a.at = [Some(s); 3];
-        d.record(a);
+        d.record(&a);
         let out = d.render();
         assert!(out.len() <= OUT_MAX, "{}", out.len());
         assert!(out.ends_with("trunc=1\n"));
@@ -918,7 +928,10 @@ mod tests {
     fn registry_attributes_spans_only_to_registered_stores() {
         let d = diag();
         let (a, b) = (Box::new(0u8), Box::new(0u8));
-        let (ka, kb) = (&*a as *const u8 as usize, &*b as *const u8 as usize);
+        let (ka, kb) = (
+            std::ptr::from_ref(&*a) as usize,
+            std::ptr::from_ref(&*b) as usize,
+        );
         register(ka, &d.nodes[2]);
         drop(span(ka, Op::Apply));
         drop(span(kb, Op::Apply));
@@ -987,65 +1000,68 @@ mod controls {
         const DELAY_MS: u32 = 250;
         const QUEUED: u8 = 40;
         timeout(Duration::from_secs(45), async {
-            let mut c = Cluster::new(Params {
+            let mut cluster = Cluster::new(Params {
                 election_min: 3000,
                 election_max: 6000,
                 ..Params::default()
             })
             .await;
-            c.converge().await;
-            let l = c.leader().await;
-            let stats = c.diag.nodes[l].clone();
+            cluster.converge().await;
+            let leader = cluster.leader().await;
+            let stats = cluster.diag.nodes[leader].clone();
             let high0 = stats.op(Op::Apply).high();
-            let raft = c.node(l).raft.as_ref().unwrap().clone();
+            let raft = cluster.node(leader).raft.as_ref().unwrap().clone();
             let base = raft.metrics().borrow_watched().last_log_index.unwrap();
             stats.apply_delay_ms.store(DELAY_MS, Relaxed);
             let mut callers = JoinSet::new();
-            for r in 0..QUEUED {
-                let node = c.node(l).clone();
-                callers.spawn(async move { node.propose(unknown(r)).await });
+            for req in 0..QUEUED {
+                let node = cluster.node(leader).clone();
+                callers.spawn(async move { node.propose(unknown(req)).await });
             }
-            let m = raft
+            let metrics = raft
                 .wait(Some(Duration::from_secs(5)))
                 .metrics(
-                    |m| m.local_committed.is_some_and(|p| p.index >= base + QUEUED as u64),
+                    |m| {
+                        m.local_committed
+                            .is_some_and(|p| p.index >= base + u64::from(QUEUED))
+                    },
                     "control proposals committed",
                 )
                 .await
                 .unwrap();
-            let backlog = base + QUEUED as u64 - m.last_applied.map_or(0, |p| p.index);
+            let backlog = base + u64::from(QUEUED) - metrics.last_applied.map_or(0, |p| p.index);
             callers.abort_all();
             while callers.join_next().await.is_some() {}
             drop(raft);
             // The control must really exceed the unchanged 5 s budget, with margin.
-            assert!(backlog * DELAY_MS as u64 >= 6000, "backlog={backlog}");
-            let mut n = report_take_node(&mut c, l);
+            assert!(backlog * u64::from(DELAY_MS) >= 6000, "backlog={backlog}");
+            let mut node = report_take_node(&mut cluster, leader);
             let start = Instant::now();
-            let result = timeout(Duration::from_millis(5500), n.shutdown())
+            let result = timeout(Duration::from_millis(5500), node.shutdown())
                 .await
                 .unwrap();
             let elapsed = start.elapsed();
             // Let the real worker drain before any assertion can panic.
             stats.apply_delay_ms.store(0, Relaxed);
-            report_cleanup(&n).await;
-            let Err(Orphaned(r)) = result else {
+            report_cleanup(&node).await;
+            let Err(Orphaned(report)) = result else {
                 panic!("queued apply backlog must fail shutdown: {result:?}")
             };
-            c.attribute_stop(l, r);
-            let a = c.diag.recorded().unwrap();
+            cluster.attribute_stop(leader, report);
+            let attr = cluster.diag.recorded().unwrap();
             let high = stats.op(Op::Apply).high() - high0;
-            let lag = c.diag.lag.max_since(0);
+            let lag = cluster.diag.lag.max_since(0);
             let cand = classify(lag, 0, if high > 0 { HIGH_MS } else { 0 });
             eprintln!(
-                "D1 S4 control: delay_ms={DELAY_MS} queued={QUEUED} backlog={backlog} apply_high={high} lag={lag} cand={cand:?} elapsed={elapsed:?} report={r:?}"
+                "D1 S4 control: delay_ms={DELAY_MS} queued={QUEUED} backlog={backlog} apply_high={high} lag={lag} cand={cand:?} elapsed={elapsed:?} report={report:?}"
             );
-            assert_eq!((a.helper, a.fail), (Helper::Stop, Fail::Orphaned));
-            assert_eq!(r.first, Phase::Owners);
-            assert!(r.owners_left >= 1, "{r:?}");
+            assert_eq!((attr.helper, attr.fail), (Helper::Stop, Fail::Orphaned));
+            assert_eq!(report.first, Phase::Owners);
+            assert!(report.owners_left >= 1, "{report:?}");
             assert!(high >= 1);
             assert!(matches!(cand, Candidate::Store | Candidate::Both));
-            assert!(c.diag.render().contains("first: Owners"));
-            c.finish().await;
+            assert!(cluster.diag.render().contains("first: Owners"));
+            cluster.finish().await;
         })
         .await
         .unwrap();
@@ -1083,7 +1099,10 @@ mod controls {
             );
             assert!(result.is_err(), "stale leader read must fail: {result:?}");
             let a = a.unwrap();
-            assert_eq!((a.helper, a.node), (Helper::Converge, old as u8 + 1));
+            assert_eq!(
+                (a.helper, a.node),
+                (Helper::Converge, u8::try_from(old).unwrap() + 1)
+            );
             assert_eq!(a.read.unwrap().2, S3::Churn);
             assert!(c.diag.render().contains("class=Churn"));
             // The deposed node may still publish Leader metrics; converge only after

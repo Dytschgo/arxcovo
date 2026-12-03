@@ -241,7 +241,7 @@ fn tls_signature_checks_both_sides_and_tls12_refusal() {
     let message = b"TLS handshake signature test";
     let signature = key.sign(message).unwrap();
     let mut encoded = vec![4, 3];
-    encoded.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+    encoded.extend_from_slice(&u16::try_from(signature.len()).unwrap().to_be_bytes());
     encoded.extend_from_slice(&signature);
     let good = rustls::DigitallySignedStruct::read(&mut Reader::init(&encoded)).unwrap();
     ServerCertVerifier::verify_tls13_signature(&v, message, &der, &good).unwrap();

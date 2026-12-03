@@ -6,10 +6,10 @@ fn fixture(s: &str) -> Vec<u8> {
 fn context(kind: Kind) -> Context {
     Context {
         kind,
-        install: std::array::from_fn(|i| i as u8),
-        cluster: std::array::from_fn(|i| i as u8 + 16),
-        root: std::array::from_fn(|i| i as u8 + 32),
-        spki: std::array::from_fn(|i| i as u8 + 64),
+        install: std::array::from_fn(|i| u8::try_from(i).unwrap()),
+        cluster: std::array::from_fn(|i| u8::try_from(i).unwrap() + 16),
+        root: std::array::from_fn(|i| u8::try_from(i).unwrap() + 32),
+        spki: std::array::from_fn(|i| u8::try_from(i).unwrap() + 64),
     }
 }
 const I1: &str = "4152584354583031 01 000102030405060708090a0b0c0d0e0f";
@@ -46,17 +46,17 @@ fn literal_i_p_e_r_z_fixtures() {
         codec::parts(Kind::Ca, &fixture("00000001 30 00000001 31")).unwrap(),
         (&[0x30][..], &[0x31][..])
     );
-    for (kind, literal, len) in [(Kind::Member, E1, 5), (Kind::Ca, E2, 10)] {
+    for (kind, literal, len) in [(Kind::Member, E1, 5u8), (Kind::Ca, E2, 10)] {
         let bytes = fixture(literal);
-        let nonce = std::array::from_fn(|i| i as u8 + 96);
+        let nonce = std::array::from_fn(|i| u8::try_from(i).unwrap() + 96);
         assert_eq!(codec::frame(&bytes).unwrap(), (context(kind), nonce));
-        let mut encoded = codec::header(context(kind), nonce, len).unwrap();
-        encoded.extend((0..len).map(|i| 0xa0 + i as u8));
+        let mut encoded = codec::header(context(kind), nonce, usize::from(len)).unwrap();
+        encoded.extend((0..len).map(|i| 0xa0 + i));
         encoded.extend(0xb0..=0xbf);
         assert_eq!(encoded, bytes);
         assert_eq!(
-            &bytes[122..122 + len],
-            &(0..len).map(|i| 0xa0 + i as u8).collect::<Vec<_>>()
+            &bytes[122..122 + usize::from(len)],
+            &(0..len).map(|i| 0xa0 + i).collect::<Vec<_>>()
         );
         assert!(codec::open(&[0; 32], context(kind), &bytes).is_err());
     }
