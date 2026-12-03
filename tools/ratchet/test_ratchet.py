@@ -953,6 +953,25 @@ class MutationTests(unittest.TestCase):
             self.assertEqual({row["runner"] for row in plan["shards"]["include"]}, {runner})
             self.assertEqual(plan["scopes"]["include"][0]["platform"], target)
 
+    def test_compose_custody_refuses_source_changes_under_either_platform_range(self):
+        windows = "compose-backup-custody"
+        unix = "compose-backup-custody-unix"
+        paths = SCOPES[windows]["files"]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for path in paths:
+                fixture = root / path
+                fixture.parent.mkdir(parents=True, exist_ok=True)
+                fixture.write_bytes((ROOT / path).read_bytes())
+            for path in paths:
+                fixture = root / path
+                original = fixture.read_bytes()
+                fixture.write_bytes(b"\n" + original)
+                for scope in (windows, unix):
+                    with self.subTest(path=path, scope=scope), self.assertRaisesRegex(ValueError, "re-review platform ranges"):
+                        matrix(scope, root=root)
+                fixture.write_bytes(original)
+
     def test_the_reviewed_source_keeps_every_exclusion_pinned(self):
         spec = SCOPES["public-egress"]
         (path,) = spec["files"]
