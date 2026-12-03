@@ -153,10 +153,10 @@ red time.
   logic. Its `compose-backup-custody-unix` companion measures the Unix
   implementations on Linux, including descriptor-relative opens and the
   interrupted cleanup slot. Both scopes measure the host driver's ledger
-  namespace binding and its final capacity check before staging. The two
-  scopes pin the source files because
-  cargo-mutants uses the same labels for platform variants. The two
-  delete-fence scopes cover agent dispatch.
+  namespace binding, enrolled byte cap, and final capacity check before
+  staging. Both scopes pin the source files because cargo-mutants uses the
+  same labels for platform variants. The two delete-fence scopes cover agent
+  dispatch.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside

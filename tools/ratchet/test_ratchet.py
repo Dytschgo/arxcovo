@@ -956,9 +956,9 @@ class MutationTests(unittest.TestCase):
     def test_both_compose_custody_scopes_admit_the_driver_write_gates(self):
         for scope in ("compose-backup-custody", "compose-backup-custody-unix"):
             path = SCOPES[scope]["files"][0]
-            for location in ("1451:16", "1742:44"):
-                with self.subTest(scope=scope, location=location):
-                    name = f"{path}:{location}: delete ! in BackupHost::drive"
+            for label in ("1451:16: delete !", "1713:36: replace > with >=", "1742:44: delete !"):
+                with self.subTest(scope=scope, label=label):
+                    name = f"{path}:{label} in BackupHost::drive"
                     record = {"package": "arxd", "file": path, "name": name}
                     self.assertEqual(collect_mutants.read_mutant_list(scope, [record]), [name])
             deadline = f"{path}:1459:43: replace + with - in BackupHost::drive"

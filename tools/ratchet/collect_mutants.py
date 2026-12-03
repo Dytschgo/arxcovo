@@ -69,15 +69,15 @@ def backup_scope(platform, shards):
             mutation_labels(OWNER, "pinned_leaf|open_leaf|open_at|absent|absent::missing",
                             (*range(266, 272), *range(278, 299), *range(309, 344))),
         ]
-    # Exercise the ledger namespace decision and the final capacity gate
-    # independently on both hosts, immediately before guest I/O and staging.
-    filters.append(mutation_labels(BACKUP, "BackupHost::drive", (1451, 1742)))
+    # Exercise the ledger namespace decision, enrolled metadata byte cap,
+    # and final capacity gate independently on both hosts.
+    filters.append(mutation_labels(BACKUP, "BackupHost::drive", (1451, 1713, 1742)))
     return {
         "package": "arxd", "files": [BACKUP, OWNER], "tests": [],
         "lib_tests": "vm::compose_backup::", "shards": shards, "platform": platform,
         "source_pins": BACKUP_PINS, "include_re": "|".join(filters),
         "covers": "Compose backup custody: owner authority, namespace binding, "
-                  "capacity before staging and attributable deletion",
+                  "byte cap and capacity before staging, and attributable deletion",
     }
 
 
@@ -179,7 +179,7 @@ SCOPES = {
         "shards": 3,
     },
     "compose-backup-custody": backup_scope(WINDOWS, 13),
-    "compose-backup-custody-unix": backup_scope(LINUX, 11),
+    "compose-backup-custody-unix": backup_scope(LINUX, 12),
     "agent-delete-fence": {
         "package": "arxd",
         "files": ["crates/arxd/src/mcp/vm/forwarded.rs"],

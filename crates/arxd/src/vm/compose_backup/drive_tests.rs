@@ -117,6 +117,19 @@ impl Fixture {
         );
         Ok(())
     }
+
+    fn assert_clean_refusal(&self, replay: &BackupIntent, reason: &str) -> Result<()> {
+        assert_eq!(replay.failure.as_deref(), Some(reason));
+        assert_eq!(replay.backup_state, BackupRecordState::Cleaned);
+        assert_eq!(replay.host_staging_charge, 0);
+        assert_eq!(replay.retained_charge, 0);
+        let db = self.controller.compose_store();
+        assert!(
+            db.transact(|tx| store::list_partial_uncertain_backups(tx))?
+                .is_empty()
+        );
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -171,11 +184,11 @@ async fn namespace_binding_refusal_stops_before_guest_or_staging_io() -> Result<
     fixture.assert_no_backup_files()
 }
 
-async fn return_metadata_and_change_capacity(
+async fn return_backup_metadata(
     mut peer: DuplexStream,
     intent: &BackupIntent,
-    capacity: &AtomicBool,
-    available: bool,
+    total_bytes: u64,
+    before_reply: impl FnOnce(),
 ) {
     fake_compose_hello(&mut peer, intent.boot).await;
     let op = hex::encode(intent.id);
@@ -201,10 +214,10 @@ async fn return_metadata_and_change_capacity(
     )
     .await;
     let Req::ComposeBackupMeta { id, operation_id } = fake_compose_read(&mut peer).await else {
-        panic!("expected metadata request before changing capacity");
+        panic!("expected backup metadata request");
     };
     assert_eq!(operation_id, op);
-    capacity.store(available, Ordering::SeqCst);
+    before_reply();
     fake_compose_reply(
         &mut peer,
         Resp::ComposeBackupReady {
@@ -212,8 +225,8 @@ async fn return_metadata_and_change_capacity(
             operation_id,
             project_id: intent.target.project.clone(),
             revision: intent.revision,
-            total_bytes: 64,
-            chunks: 1,
+            total_bytes,
+            chunks: chunk_count(total_bytes).expect("fixture size must have a chunk count"),
             digest: "a".repeat(64),
         },
     )
@@ -254,12 +267,9 @@ async fn capacity_recheck_refuses_before_opening_staging_and_releases_the_charge
         })?;
 
         let (transport, peer) = tokio::io::duplex(4096);
-        let guest = return_metadata_and_change_capacity(
-            peer,
-            &fixture.intent,
-            &capacity,
-            capacity_available,
-        );
+        let guest = return_backup_metadata(peer, &fixture.intent, 64, || {
+            capacity.store(capacity_available, Ordering::SeqCst);
+        });
         let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(fixture.drive(&host, transport), guest)
         })
@@ -278,15 +288,50 @@ async fn capacity_recheck_refuses_before_opening_staging_and_releases_the_charge
                 Some("host_staging_create_failed")
             );
         } else {
+            fixture.assert_clean_refusal(&replay, "backup_capacity_unavailable")?;
+        }
+        fixture.assert_no_backup_files()?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn enrolled_byte_cap_refuses_oversized_metadata_before_opening_staging() -> Result<()> {
+    for oversized in [true, false] {
+        let fixture = Fixture::new()?;
+        let db = fixture.controller.compose_store();
+        db.transact(|tx| store::mark_backup_sent(tx, fixture.intent.id))?;
+        let mut host = BackupHost::default();
+        host.install_native(db, fixture.probe.clone(), || {
+            Some(Capacity {
+                free_bytes: u64::MAX,
+                managed_bytes: 0,
+            })
+        })?;
+        let total_bytes = fixture.intent.max_bytes + u64::from(oversized);
+        assert!(
+            total_bytes <= MAX_BACKUP_BYTES,
+            "the absolute cap must allow this fixture"
+        );
+        let (transport, peer) = tokio::io::duplex(4096);
+        let guest = return_backup_metadata(peer, &fixture.intent, total_bytes, || {});
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(fixture.drive(&host, transport), guest)
+        })
+        .await?;
+        let replay = result?;
+        assert_eq!(replay.status, BackupOpStatus::Failed);
+        assert_eq!(
+            fixture.probe.opens.load(Ordering::Relaxed),
+            usize::from(!oversized)
+        );
+        assert!(!replay.has_staging_witness);
+        if oversized {
+            fixture.assert_clean_refusal(&replay, "invalid_backup_metadata")?;
+        } else {
             assert_eq!(
                 replay.failure.as_deref(),
-                Some("backup_capacity_unavailable")
-            );
-            assert_eq!(replay.backup_state, BackupRecordState::Cleaned);
-            assert_eq!(replay.host_staging_charge, 0);
-            assert!(
-                db.transact(|tx| store::list_partial_uncertain_backups(tx))?
-                    .is_empty()
+                Some("host_staging_create_failed")
             );
         }
         fixture.assert_no_backup_files()?;
