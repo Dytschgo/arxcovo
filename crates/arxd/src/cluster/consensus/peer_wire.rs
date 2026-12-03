@@ -6,7 +6,7 @@ use openraft::raft::{AppendEntriesRequest, AppendError, AppendResult};
 
 pub(super) const HEADER_LEN: usize = 44;
 const MAX_ENTRY: usize = 4123;
-const MAX_REQUEST: usize = 264068;
+const MAX_REQUEST: usize = 264_068;
 const MAX_REPLY: usize = 26;
 const MAX_FRAME: usize = HEADER_LEN + MAX_REQUEST;
 

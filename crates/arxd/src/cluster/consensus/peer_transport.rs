@@ -1256,7 +1256,7 @@ async fn outbound(
     }
     let stream = TlsConnector::from(config)
         .connect_with(name.map_err(|_| Refusal::Tls)?, socket, |c| {
-            c.set_buffer_limit(Some(SEND_BUFFER))
+            c.set_buffer_limit(Some(SEND_BUFFER));
         })
         .await;
     #[cfg(all(test, target_os = "linux"))]
@@ -1268,7 +1268,7 @@ async fn outbound(
     }
     let mut stream = stream.map_err(|_| Refusal::Tls)?;
     let peer = AuthenticatedPeer::from_client(stream.get_ref().1)
-        .and_then(|peer| peer.authenticated_identity())
+        .and_then(AuthenticatedPeer::authenticated_identity)
         .map_err(|_| Refusal::Identity)?;
     #[cfg(test)]
     stage(shared, Stage::BeforeClientAuthorization).await;
@@ -2615,7 +2615,7 @@ async fn outbound_admission(
         .await
         .map_err(|_| Refusal::Tls)?;
     let peer = AuthenticatedPeer::from_client(stream.get_ref().1)
-        .and_then(|peer| peer.authenticated_identity())
+        .and_then(AuthenticatedPeer::authenticated_identity)
         .map_err(|_| Refusal::Identity)?;
     drop(handshake);
     let route = peer_wire::Route {
@@ -3080,7 +3080,7 @@ mod issuer_channel {
             .await
             .map_err(|_| Refusal::Tls)?;
         let peer = AuthenticatedPeer::from_client(stream.get_ref().1)
-            .and_then(|peer| peer.authenticated_identity())
+            .and_then(AuthenticatedPeer::authenticated_identity)
             .map_err(|_| Refusal::Identity)?;
         drop(handshake);
         if (peer.0, peer.1, *peer.2.as_bytes())

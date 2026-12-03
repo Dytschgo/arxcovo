@@ -159,7 +159,7 @@ impl Cluster {
                     }
                     Err(ProposeError::NotLeader(_)) => {
                         retries = retries.saturating_add(1);
-                        tokio::task::yield_now().await
+                        tokio::task::yield_now().await;
                     }
                     e => {
                         let fail = match e {

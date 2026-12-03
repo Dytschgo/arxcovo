@@ -217,7 +217,7 @@ impl RaftLogStorage<Arx> for LogAdapter {
                         // callback. Release this worker's ownership (including the
                         // file lock if it is last) before publishing completion.
                         drop(store);
-                        guard.finish(&r.as_ref().map(|_| ()).map_err(|e| err(*e)));
+                        guard.finish(&r.map_err(err));
                         #[cfg(test)]
                         pause_append_completion(store_id);
                         r

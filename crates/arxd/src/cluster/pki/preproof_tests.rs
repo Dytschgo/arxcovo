@@ -157,7 +157,7 @@ pub(in crate::cluster) fn fixture_identity(cluster: [u8; 16], node: u64) -> Fixt
     let key = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::default();
     ca.not_before = time::OffsetDateTime::from_unix_timestamp(0).unwrap();
-    ca.not_after = time::OffsetDateTime::from_unix_timestamp(100000).unwrap();
+    ca.not_after = time::OffsetDateTime::from_unix_timestamp(100_000).unwrap();
     ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
     ca.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
     let root = ca.self_signed(&key).unwrap().der().to_vec();
@@ -167,7 +167,7 @@ pub(in crate::cluster) fn fixture_identity(cluster: [u8; 16], node: u64) -> Fixt
     let sign = |key: &KeyPair| {
         let mut p = CertificateParams::default();
         p.not_before = time::OffsetDateTime::from_unix_timestamp(0).unwrap();
-        p.not_after = time::OffsetDateTime::from_unix_timestamp(100000).unwrap();
+        p.not_after = time::OffsetDateTime::from_unix_timestamp(100_000).unwrap();
         p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         p.subject_alt_names = vec![rcgen::SanType::URI(

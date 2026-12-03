@@ -7,6 +7,11 @@ pub struct FoundMembers(Vec<(NodeId, KeyDigest)>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FoundTooLarge;
 impl FoundMembers {
+    /// Collect the founder bindings within the wire limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `FoundTooLarge` if more than `MAX_FOUND_WIRE` pairs are supplied.
     pub fn new(
         pairs: impl IntoIterator<Item = (NodeId, KeyDigest)>,
     ) -> Result<Self, FoundTooLarge> {
@@ -19,6 +24,7 @@ impl FoundMembers {
         }
         Ok(Self(members))
     }
+    #[must_use]
     pub fn as_slice(&self) -> &[(NodeId, KeyDigest)] {
         &self.0
     }
@@ -50,6 +56,11 @@ impl EnrollmentState {
     }
 
     /// Local applied state only. Insufficient for production control/execution under isolation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PeerRefusal` if the cluster differs, the node is absent, or
+    /// the key does not match the local binding.
     pub fn authorize_peer(
         &self,
         cluster: ClusterId,

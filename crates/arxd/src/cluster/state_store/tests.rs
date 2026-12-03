@@ -148,7 +148,7 @@ fn canonical_roundtrip_and_semantic_decoder_rejections() {
     corrupt(&b, |x| set64(x, start + 16, 0));
     corrupt(&b, |x| set64(x, start + 24, enrollment::MAX_TIME_MS + 1));
     corrupt(&b, |x| {
-        x[start + 32..start + 34].copy_from_slice(&65u16.to_be_bytes())
+        x[start + 32..start + 34].copy_from_slice(&65u16.to_be_bytes());
     });
     let first = start + 34;
     let second = first + 209;
@@ -962,7 +962,7 @@ fn anchor_boundary_variants_and_durable_inertness() {
                             .unwrap(),
                     )
                     .unwrap(),
-                ))
+                ));
             }
         }
         let before = s.image.state.clone();
