@@ -154,6 +154,10 @@ impl std::fmt::Display for InvalidVmProfile {
 impl std::error::Error for InvalidVmProfile {}
 
 impl VmRuntimeProfile {
+    /// # Errors
+    ///
+    /// The bytes exceed 16 KiB, are not the validated profile shape, or name
+    /// a path the profile grammar refuses.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > 16_384 {
             bail!("VM profile too large");
@@ -182,6 +186,7 @@ impl VmRuntimeProfile {
         self.0.validate_paths()
     }
 
+    #[must_use]
     pub fn enabled(&self) -> bool {
         self.0.enabled
     }
@@ -199,6 +204,7 @@ impl VmRuntimeProfile {
             .checked(&self.0.owner_sid)
     }
 
+    #[must_use]
     pub fn manifest_id(&self) -> &'static str {
         match self.0.manifest {
             VmManifest::Qemu1113WindowsX64 => "qemu-11.1.3-windows-x64",
@@ -206,6 +212,7 @@ impl VmRuntimeProfile {
     }
 
     /// The patched build's manifest identifier, when one is configured.
+    #[must_use]
     pub fn public_egress_manifest_id(&self) -> Option<&'static str> {
         self.0
             .public_egress
@@ -219,11 +226,13 @@ impl VmRuntimeProfile {
 
     /// The configured patched-binary pin. Present is not qualified: admission
     /// still requires a reviewed receipt.
+    #[must_use]
     pub fn public_egress_binary(&self) -> Option<crate::vm::public_egress::EgressBinaryPin> {
         self.0.public_egress.as_ref()?.binary()
     }
 
     /// The enrolled policy artifact's pin.
+    #[must_use]
     pub fn public_egress_policy_pin(&self) -> Option<crate::vm::paths::ArtifactPin> {
         self.0.public_egress.as_ref()?.policy()
     }

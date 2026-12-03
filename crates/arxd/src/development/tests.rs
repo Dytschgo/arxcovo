@@ -15,7 +15,7 @@ fn settings() -> Settings {
         workspace: PathBuf::from("C:\\workspace"),
         environment: BTreeMap::from([("PATH".into(), "C:\\tools".into())]),
         limits: Limits {
-            memory_bytes: 16777216,
+            memory_bytes: 16_777_216,
             pids: 8,
         },
     }
@@ -130,7 +130,7 @@ fn redaction_terminates_when_a_label_contains_its_needle() {
 fn worst_case_actual_sdk_execution_json_fits_response_bound() {
     use rmcp::model::*;
     for ch in ['\0', '"', '\\', '\u{fffd}', '\n'] {
-        let s = bounded_text(ch.to_string().repeat(24576), 8192);
+        let s = bounded_text(&ch.to_string().repeat(24576), 8192);
         let r = ResultData {
             execution_mode: MODE,
             claim: CLAIM,
@@ -211,7 +211,7 @@ fn development_configuration_classification() {
             "acknowledge": "shares_owner_user_files_and_credentials",
             "workspace": workspace,
             "environment": {"PATH": tools, "SystemRoot": "C:\\Windows"},
-            "limits": {"memory_bytes": 16777216, "pids": 1}
+            "limits": {"memory_bytes": 16_777_216, "pids": 1}
         }
     });
     let parse = |v: &serde_json::Value| serde_json::from_value::<crate::config::Config>(v.clone());
@@ -288,11 +288,11 @@ fn development_configuration_classification() {
         ),
         (
             "/development_execution/limits/memory_bytes",
-            serde_json::json!(16777215),
+            serde_json::json!(16_777_215),
         ),
         (
             "/development_execution/limits/memory_bytes",
-            serde_json::json!(68719476737u64),
+            serde_json::json!(68_719_476_737_u64),
         ),
         ("/development_execution/limits/pids", serde_json::json!(0)),
         (

@@ -315,7 +315,7 @@ mod native_replay {
             Some(0),
             Some(0),
             true,
-            Some(4294967295)
+            Some(4_294_967_295)
         ),
         row!(
             "exit_code",
@@ -422,14 +422,6 @@ mod native_replay {
         out: &Handle,
         err: &Handle,
     ) -> std::result::Result<Option<Writers>, Reason> {
-        let fill = FIXTURE.with(|s| {
-            let s = s.borrow();
-            s.active.then_some(s.fill).flatten()
-        });
-        let Some(fill) = fill else { return Ok(None) };
-        if fill == Fill::Empty {
-            return Ok(None);
-        }
         fn duplicate(h: &Handle) -> std::result::Result<Handle, Reason> {
             unsafe {
                 let mut copy = null_mut();
@@ -438,7 +430,7 @@ mod native_replay {
                     GetCurrentProcess(),
                     h.0,
                     GetCurrentProcess(),
-                    &mut copy,
+                    &raw mut copy,
                     0,
                     0,
                     DUPLICATE_SAME_ACCESS,
@@ -448,6 +440,14 @@ mod native_replay {
                 }
                 Ok(Handle(copy))
             }
+        }
+        let fill = FIXTURE.with(|s| {
+            let s = s.borrow();
+            s.active.then_some(s.fill).flatten()
+        });
+        let Some(fill) = fill else { return Ok(None) };
+        if fill == Fill::Empty {
+            return Ok(None);
         }
         Ok(Some(Writers {
             out: duplicate(out)?,
@@ -468,7 +468,7 @@ mod native_replay {
         }
         for h in [&w.out, &w.err] {
             let mut n = 0;
-            if unsafe { WriteFile(h.0, b"X".as_ptr(), 1, &mut n, null_mut()) } == 0 || n != 1 {
+            if unsafe { WriteFile(h.0, b"X".as_ptr(), 1, &raw mut n, null_mut()) } == 0 || n != 1 {
                 return Err(Reason::ExecutionFailed);
             }
         }
@@ -511,8 +511,8 @@ mod native_replay {
             let queried = QueryInformationJobObject(
                 job.0.0,
                 JobObjectBasicAccountingInformation,
-                (&mut a as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                size_of_val(&a) as u32,
+                (&raw mut a).cast(),
+                u32::try_from(size_of_val(&a)).expect("value fits the integer cast"),
                 null_mut(),
             ) != 0;
             exited && queried && a.ActiveProcesses == 0
@@ -545,7 +545,7 @@ mod native_replay {
         assert_eq!(settings.limits.pids, 16);
         assert_eq!(settings.limits.memory_bytes, 512 * 1024 * 1024);
         let exe = bin.join("cargo.exe");
-        let _pins = pin(&exe).expect("fixture pins");
+        let pins = pin(&exe).expect("fixture pins");
         let entries = std::fs::read_dir(&bin)
             .expect("fixture directory")
             .take(2)
@@ -569,7 +569,7 @@ mod native_replay {
             "helper hash"
         );
         assert_eq!(resolve(settings, "cargo").expect("fixture resolve").0, exe);
-        (Execution::build(settings.clone(), false), _pins)
+        (Execution::build(settings.clone(), false), pins)
     }
     fn matches_failure(row: Row, reason: Reason, o: diag::Observation) -> bool {
         let Some(r) = o.record else { return false };
@@ -591,7 +591,7 @@ mod native_replay {
     fn frame(index: u32, begin: bool, observed: [u32; 7]) -> [u8; 40] {
         let mut bytes = [0; 40];
         let fields = [
-            0x32585241,
+            0x3258_5241,
             index,
             u32::from(begin),
             observed[0],
@@ -629,7 +629,7 @@ mod native_replay {
                 assert_ne!(handle.0, GetStdHandle(STD_ERROR_HANDLE));
                 assert_eq!(GetFileType(handle.0), FILE_TYPE_PIPE);
                 let mut flags = 0;
-                assert_ne!(GetHandleInformation(handle.0, &mut flags), 0);
+                assert_ne!(GetHandleInformation(handle.0, &raw mut flags), 0);
                 assert_ne!(flags & HANDLE_FLAG_INHERIT, 0);
                 // Before any run_inner/helper launch: never inherit to grandchildren.
                 assert_ne!(SetHandleInformation(handle.0, HANDLE_FLAG_INHERIT, 0), 0);
@@ -640,7 +640,7 @@ mod native_replay {
     impl FrameWrite for NativeWriter {
         fn write_frame(&mut self, bytes: &[u8; 40]) -> Option<u32> {
             let mut written = 0;
-            (unsafe { WriteFile(self.0.0, bytes.as_ptr(), 40, &mut written, null_mut()) } != 0)
+            (unsafe { WriteFile(self.0.0, bytes.as_ptr(), 40, &raw mut written, null_mut()) } != 0)
                 .then_some(written)
         }
     }
@@ -752,7 +752,7 @@ mod native_replay {
                 channel,
                 settings,
                 hash,
-                matrix_index(i as u32),
+                matrix_index(u32::try_from(i).expect("value fits the integer cast")),
                 Some(row),
                 row.fill,
                 Some((row.stage, 55)),
@@ -771,7 +771,7 @@ mod native_replay {
                 channel,
                 settings,
                 hash,
-                matrix_index(28 + i as u32),
+                matrix_index(28 + u32::try_from(i).expect("value fits the integer cast")),
                 None,
                 fill,
                 Some((stage, 109)),
@@ -854,6 +854,18 @@ mod native_replay {
         use super::*;
         #[test]
         fn producer_bytes_have_independent_literal_oracle() {
+            struct MockWriter {
+                bytes: Vec<u8>,
+                result: Option<u32>,
+                calls: usize,
+            }
+            impl FrameWrite for MockWriter {
+                fn write_frame(&mut self, bytes: &[u8; 40]) -> Option<u32> {
+                    self.calls += 1;
+                    self.bytes.extend_from_slice(bytes);
+                    self.result
+                }
+            }
             let begin = frame(0, true, [0, 0, 0, 1, 0, 0, 0]);
             assert_eq!(
                 begin,
@@ -870,18 +882,6 @@ mod native_replay {
                     0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0
                 ]
             );
-            struct MockWriter {
-                bytes: Vec<u8>,
-                result: Option<u32>,
-                calls: usize,
-            }
-            impl FrameWrite for MockWriter {
-                fn write_frame(&mut self, bytes: &[u8; 40]) -> Option<u32> {
-                    self.calls += 1;
-                    self.bytes.extend_from_slice(bytes);
-                    self.result
-                }
-            }
             let mut channel = Telemetry {
                 writer: MockWriter {
                     bytes: vec![],
@@ -914,7 +914,7 @@ mod native_replay {
         #[test]
         fn counters_survive_invocation_and_scope_clears_even_on_unwind() {
             assert!(diag::empty());
-            let (_, o) = diag::observe(|| {
+            let ((), o) = diag::observe(|| {
                 diag::arm(Stage::Resume, 55);
                 let _i = diag::Invocation::enter();
                 assert_eq!(diag::stage(Stage::Wait), None);
@@ -924,7 +924,7 @@ mod native_replay {
             });
             assert_eq!((o.create_calls, o.resume_calls, o.consumed), (1, 0, 1));
             assert!(diag::empty());
-            let (_, captured) = diag::observe(|| {
+            let ((), captured) = diag::observe(|| {
                 diag::arm(Stage::AttrSize, 55);
                 let _i = diag::Invocation::enter();
                 assert_eq!(diag::stage(Stage::AttrSize), Some(55));
@@ -933,7 +933,7 @@ mod native_replay {
             let r = captured.record.unwrap();
             assert_eq!((r.pass, r.out, r.err), (None, None, None));
             assert!(!r.valid);
-            let (_, o) = diag::observe(|| {
+            let ((), o) = diag::observe(|| {
                 diag::arm(Stage::LoopOutPeek, 109);
                 let _i = diag::Invocation::enter();
                 let error = diag::stage(Stage::LoopOutPeek).unwrap();
