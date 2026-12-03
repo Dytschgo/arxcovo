@@ -451,8 +451,8 @@ mod tests {
             let fixture = Self {
                 bundle,
                 fixture,
-                cwd,
                 pin,
+                cwd,
                 user,
             };
             for path in [

@@ -81,7 +81,7 @@ pub(super) fn windows_witness_script(nonce: [u8; 16], targets: &WitnessTargets) 
     )
     .expect("String write");
     probes.push_str("if (!(Probe '10.0.2.3' 53 $false $dns $false)) {exit 1}\n");
-    script.push_str(r#"
+    script.push_str(r"
 $n=@(Get-NetAdapter | Where-Object Status -eq 'Up')
 if ($n.Count -ne 1) {exit 1}
 $i=$n[0].ifIndex
@@ -119,18 +119,18 @@ function Probe($ip,$port,$tcp,$data,$v6) {
         }
     } finally {$s.Dispose()}
 }
-"#);
+");
     // Evaluate SendTo before checking the address-family expectation.
     script = script.replace(
         "return (!$v6 -and $s.SendTo($data,$to) -eq $data.Length)",
         "$sent=$s.SendTo($data,$to)\n            return (!$v6 -and $sent -eq $data.Length)",
     );
     script.push_str(&probes);
-    script.push_str(r#"
+    script.push_str(r"
 $neighbor=@(Get-NetNeighbor -InterfaceIndex $i -IPAddress '10.0.2.2' | Where-Object State -eq 'Reachable')
 if ($neighbor.Count -ne 1) {exit 1}
 exit 0
-"#);
+");
     script
 }
 
@@ -147,9 +147,9 @@ pub(in super::super) async fn run_windows(
     const DISK: u64 = 40 * GIB;
     // One candidate and one verification overlay at a time.
     const PEAK: u64 = 83 * GIB;
-    const LIMIT: Duration = Duration::from_secs(3 * 60 * 60);
+    const LIMIT: Duration = Duration::from_hours(3);
     let reason = NativeRefusal::InstallerPhaseUnavailable;
-    let held = &baseline._held;
+    let held = &baseline.held;
     if !held.full_test {
         return Err(NativeRefusal::QualificationMissing);
     }
@@ -375,7 +375,7 @@ pub(in super::super) async fn run_windows(
                             let script = format!("$identityKind={kind}\n{WINDOWS_IDENTITY}");
                             match guest.run_script(&signal, script, 30).await {
                                 Ok((ScriptStatus::Exited, Some(value @ 1..=0x4000_0000))) => {
-                                    *fingerprint = value
+                                    *fingerprint = value;
                                 }
                                 _ => return Err(NativeRefusal::GuestEndpointUnverified),
                             }

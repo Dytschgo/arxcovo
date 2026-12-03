@@ -149,7 +149,7 @@ fn launch_permit_fence_requires_issuer_minted_authority_and_non_echoed_target() 
     }
 
     // Type-level fence assertions: these fail to compile if LaunchPermit::consume
-    // drops LaunchAuthority or if NativeLaunch drops its `_authority` field.
+    // drops LaunchAuthority or if NativeLaunch drops its `authority` field.
     fn assert_consume_returns_authority<P: LaunchPermit>(
         permit: P,
         target: LaunchTarget<'_, '_>,
@@ -159,7 +159,7 @@ fn launch_permit_fence_requires_issuer_minted_authority_and_non_echoed_target() 
     fn assert_launch_retains_authority(
         launch: NativeLaunch<'_>,
     ) -> crate::vm::runtime::LaunchAuthority {
-        launch._authority
+        launch.authority
     }
     let _ = assert_launch_retains_authority;
 

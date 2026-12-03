@@ -240,8 +240,8 @@ fn targeted_vault_release_and_simultaneous_ordinary_sweep_converge() {
             let fenced = std::sync::atomic::AtomicBool::new(false);
             let mut turn = fx.ctl().prioritize_vault_sweep(
                 vault,
-                Duration::from_secs(3_600),
-                Duration::from_secs(3_600),
+                Duration::from_hours(1),
+                Duration::from_hours(1),
             );
             for _ in 0..4_000 {
                 if let Some(result) = fx
@@ -279,6 +279,7 @@ fn targeted_vault_release_and_simultaneous_ordinary_sweep_converge() {
 
 #[test]
 fn test_delete_disposes_one_point_and_static_backup_delete_is_refused() {
+    use crate::vm::static_web::{StaticName, StaticProvenance};
     assert_admission_closed();
     let fx = SweepFixture::new();
     let source = FakeSource::new(Instant::now());
@@ -303,7 +304,6 @@ fn test_delete_disposes_one_point_and_static_backup_delete_is_refused() {
     assert_eq!(disk_bytes(&fx), baseline);
     assert_exact_inventory(&fx, &[golden.slots, active(&fx, vm).pair.0]);
 
-    use crate::vm::static_web::{StaticName, StaticProvenance};
     let static_vm = [0x67; 16];
     let backup = [0x68; 16];
     let slots = fx

@@ -612,26 +612,26 @@ mod tests {
                 s.backing_allocated = DISK_CEILING + 1;
             }),
             ("physical below virtual", |s| {
-                s.vhd_physical = s.vhd_virtual - 1
+                s.vhd_physical = s.vhd_virtual - 1;
             }),
             ("sector", |s| s.sector = 1024),
             ("negative extent start", |s| s.extent_start = -1),
             ("extent beyond virtual", |s| {
-                s.extent_start = (2 * GIB) as i64
+                s.extent_start = (2 * GIB) as i64;
             }),
             ("zero inner total", |s| s.inner.total = 0),
             ("inner caller over free", |s| {
-                s.inner.caller = s.inner.total_free + 1
+                s.inner.caller = s.inner.total_free + 1;
             }),
             ("inner free over total", |s| {
-                s.inner.total_free = s.inner.total + 1
+                s.inner.total_free = s.inner.total + 1;
             }),
             ("inner total over extent", |s| s.inner.total = 99 * GIB + 1),
             ("outer caller over free", |s| {
-                s.outer.caller = s.outer.total_free + 1
+                s.outer.caller = s.outer.total_free + 1;
             }),
             ("outer free over total", |s| {
-                s.outer.total_free = s.outer.total + 1
+                s.outer.total_free = s.outer.total + 1;
             }),
             ("caller floor", |s| s.outer.caller = OUTER_FLOOR - 1),
             ("total free below the floor, hence caller too", |s| {
@@ -639,10 +639,10 @@ mod tests {
                 s.outer.caller = OUTER_FLOOR - 1;
             }),
             ("backing shorter than virtual", |s| {
-                s.backing_length = s.vhd_virtual - 1
+                s.backing_length = s.vhd_virtual - 1;
             }),
             ("backing not fully allocated", |s| {
-                s.backing_allocated = s.backing_length - 1
+                s.backing_allocated = s.backing_length - 1;
             }),
         ];
         for (name, mutate) in cases {

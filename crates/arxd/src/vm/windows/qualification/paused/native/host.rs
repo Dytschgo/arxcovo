@@ -76,7 +76,7 @@ impl JobWatch {
                 Some(_) => return Err(io::Error::other("unexpected Job loss notice")),
                 None => {
                     tokio::time::sleep_until(deadline.min(Tick::now() + Duration::from_millis(10)))
-                        .await
+                        .await;
                 }
             }
             exited |= wait(process, 0)?;
@@ -97,7 +97,7 @@ struct Prepared<'a> {
 
 impl<'a> Prepared<'a> {
     fn new(baseline: &'a Baseline) -> Result<Self, NativeRefusal> {
-        let held = &baseline._held;
+        let held = &baseline.held;
         let reason = NativeRefusal::DistributionUnverified;
         require_paused(held.paused || held.full_test)?;
         let bundle = held.bundle.as_ref().ok_or(reason)?;
@@ -179,7 +179,7 @@ struct ChildState {
     stop_done: Option<StopProtocol>,
     watch: Option<JobWatch>,
     lost: Option<(OwnedHandle, u32, Option<desktop::LaunchDesktop>)>,
-    _unconfirmed: Option<(Job, PartialChild)>,
+    unconfirmed: Option<(Job, PartialChild)>,
     parent: Option<Stdio>,
     workers: Option<WorkerSet>,
     dispatch: Option<Arc<DispatchGate>>,
@@ -233,7 +233,7 @@ impl Windows<'_> {
     fn launch_gate(&self) -> LaunchGate<'_> {
         LaunchGate {
             cwd: &self.cwd,
-            owner: self.baseline._held.token.account.0,
+            owner: self.baseline.held.token.account.0,
         }
     }
 
@@ -264,7 +264,7 @@ impl Windows<'_> {
             return Ok(());
         }
         let reason = NativeRefusal::DistributionUnverified;
-        let network = self.baseline._held.network.as_ref().ok_or(reason)?;
+        let network = self.baseline.held.network.as_ref().ok_or(reason)?;
         for (pin, (expected_path, expected_id, expected_size)) in
             network.media.iter().zip(opens.media.iter())
         {
@@ -279,7 +279,7 @@ impl Windows<'_> {
         if let Some((seed_path, seed_id, seed_size)) = opens.media.get(3) {
             let seed_pin = super::super::capacity::walk(
                 &super::super::capacity::MountManager,
-                &self.baseline._held.volumes[0],
+                &self.baseline.held.volumes[0],
                 seed_path,
                 false,
                 false,
@@ -295,7 +295,7 @@ impl Windows<'_> {
     fn live_limits(&self) -> Result<Limits, NativeRefusal> {
         use super::super::capacity::{MountManager, held_free, still_bound};
 
-        let held = &self.baseline._held;
+        let held = &self.baseline.held;
         if let Some(scope) = &held.scope {
             scope.verify_backings(&held.backing)?;
         }
@@ -345,7 +345,7 @@ impl<'a> Host for Windows<'a> {
         let mut media = Vec::new();
         match &plan.purpose {
             LaunchPurpose::Firmware(firmware) => {
-                if !self.baseline._held.full_test
+                if !self.baseline.held.full_test
                     || *firmware.code != expected_data.join(CODE).map_err(|_| reason)?
                     || *firmware.vars != expected_data.join(VARS).map_err(|_| reason)?
                 {
@@ -355,7 +355,7 @@ impl<'a> Host for Windows<'a> {
                 self.bundle.identity("share/edk2-i386-vars.fd")?;
             }
             LaunchPurpose::Network(network) => {
-                if !self.baseline._held.full_test
+                if !self.baseline.held.full_test
                     || *network.code != expected_data.join(CODE).map_err(|_| reason)?
                     || *network.vars != expected_data.join(VARS).map_err(|_| reason)?
                 {
@@ -370,7 +370,7 @@ impl<'a> Host for Windows<'a> {
                 self.bundle.identity("share/edk2-i386-vars.fd")?;
             }
             LaunchPurpose::SupervisorLoss | LaunchPurpose::ControlledFault(_) => {
-                if !self.baseline._held.full_test {
+                if !self.baseline.held.full_test {
                     return Err(NativeRefusal::QualificationMissing);
                 }
             }
@@ -394,7 +394,7 @@ impl<'a> Host for Windows<'a> {
         let captured = Tick::now();
         // Capture the checked two-sample WTS/LSA observation once so any armed
         // WtsAmbiguity fault records original facts from this exact observation.
-        let held = &self.baseline._held;
+        let held = &self.baseline.held;
         let (mut console, input) = held
             .activity
             .capture(&held.token, activity::View::Admission)?;
@@ -464,7 +464,7 @@ impl<'a> Host for Windows<'a> {
     }
 
     fn claim(&mut self, _: &Live, _: JobEnvelope) -> Result<Slot, NativeRefusal> {
-        Slot::claim(&self.baseline._held.trial.leaf, self.baseline.run())
+        Slot::claim(&self.baseline.held.trial.leaf, self.baseline.run())
     }
 
     async fn confirm_claim(&self, slot: &Slot) -> Result<(), NativeRefusal> {
@@ -480,7 +480,7 @@ impl<'a> Host for Windows<'a> {
         plan: &PausedPlan<'_>,
         opens: &Opens<'a>,
     ) -> Result<(), Failure> {
-        let token = &self.baseline._held.token;
+        let token = &self.baseline.held.token;
         let (stdio, parent) = token
             .stdio()
             .map_err(|_| Failure::Paused(PausedCheck::PrepareStdio))?;
@@ -528,7 +528,7 @@ impl<'a> Host for Windows<'a> {
                     error.stage == SpawnStage::Verify || !matches!(job.active(), Ok(0));
                 if let Some(partial) = error.partial {
                     let _ = job.terminate();
-                    state._unconfirmed = Some((job, partial));
+                    state.unconfirmed = Some((job, partial));
                 }
                 return Err(NativeRefusal::JobUnverified.into());
             }
@@ -553,7 +553,7 @@ impl<'a> Host for Windows<'a> {
     ) -> Result<Pipes<Self::Reader, Self::Writer>, Failure> {
         let mut state = slot.state.borrow_mut();
         let child = state.child.as_ref().ok_or(NativeRefusal::JobUnverified)?;
-        verify_child_policy(child, &self.baseline._held.token)?;
+        verify_child_policy(child, &self.baseline.held.token)?;
         // Independently observe effective Job limits after process assignment.
         child
             .job
@@ -620,7 +620,7 @@ impl<'a> Host for Windows<'a> {
             .child
             .clone()
             .ok_or(NativeRefusal::GuestEndpointUnverified)?;
-        let token = &self.baseline._held.token;
+        let token = &self.baseline.held.token;
         connect_serial(
             name,
             &child,
@@ -709,10 +709,10 @@ impl<'a> Host for Windows<'a> {
             Ok(Child {
                 job,
                 process,
-                _desktop,
+                _desktop: desktop,
                 ..
             }) => {
-                state.lost = Some((process, pid, _desktop));
+                state.lost = Some((process, pid, desktop));
                 drop(job);
                 Ok(())
             }
@@ -776,7 +776,7 @@ impl<'a> Host for Windows<'a> {
         // Diskless: the charge is the only writable file and its original
         // exclusive create handle never leaves the slot.
         self.bundle.check(deadline.into_std()).is_ok()
-            && inventory::binding(&self.baseline._held.trial).is_ok()
+            && inventory::binding(&self.baseline.held.trial).is_ok()
     }
 
     fn settle(&mut self, slot: Slot, disposition: StopDisposition) -> StopDisposition {

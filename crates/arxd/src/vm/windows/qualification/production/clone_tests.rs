@@ -328,12 +328,12 @@ struct FixtureOverlay<'f, 'i> {
     before_consume: &'f dyn Fn(),
 }
 
-pub(in crate::vm::windows::qualification::production) fn held_release<'a>(
-    workspace: &'a ProductionWorkspace,
+pub(in crate::vm::windows::qualification::production) fn held_release(
+    workspace: &ProductionWorkspace,
     slot: ArtifactSlot,
     identity: FileIdentity,
     inputs: Vec<(ArtifactRole, FileIdentity)>,
-) -> ReleasedGeneration<'a> {
+) -> ReleasedGeneration<'_> {
     let pin = workspace.pin_slot(slot, identity, true).unwrap();
     let guard = pin.reopen_without_writer().unwrap();
     ReleasedGeneration::checked(
