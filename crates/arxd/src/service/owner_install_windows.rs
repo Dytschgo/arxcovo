@@ -215,7 +215,7 @@ fn verify_installed_dashboard(
     Ok(())
 }
 
-/// The only installer OPEN_EXISTING entry. Validate the mask before any native
+/// The only installer `OPEN_EXISTING` entry. Validate the mask before any native
 /// call, including when the object is absent. Restore never grants write access.
 fn existing(path: &Path, access: u32, share: u32) -> Result<Option<File>, Failure> {
     if access & !READ_ONLY != 0 {

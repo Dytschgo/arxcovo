@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 const TEXT_LIMIT: usize = 128 * 1024;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_secs(30);
-const INACTIVE: Duration = Duration::from_secs(60);
+const INACTIVE: Duration = Duration::from_mins(1);
 const PROTOCOL: Close = Close {
     code: 1002,
     reason: "invalid stream message",
@@ -281,13 +281,13 @@ async fn serve(state: Dashboard, connection: Connection, id: String, socket: Web
                 None,
             );
         }
-        pending::<()>().await
+        pending::<()>().await;
     };
     tokio::select! {
         biased;
-        _ = writer(&stream, sink) => {}
-        _ = reader => {}
-        _ = session_clock(&stream) => {}
+        () = writer(&stream, sink) => {}
+        () = reader => {}
+        () = session_clock(&stream) => {}
     }
 }
 
@@ -345,7 +345,7 @@ async fn session_clock(stream: &Stream) {
         if let Some(deadline) = stream.deadline() {
             tokio::select! {
                 _ = revision.changed() => {}
-                _ = sleep_until(Instant::from_std(deadline)) => {}
+                () = sleep_until(Instant::from_std(deadline)) => {}
             }
         } else {
             pending::<()>().await;

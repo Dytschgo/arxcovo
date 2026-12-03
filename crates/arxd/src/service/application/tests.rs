@@ -1385,7 +1385,7 @@ impl rmcp::ServerHandler for HttpPrincipal {
         request: rmcp::model::CallToolRequestParams,
         mut context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-        let (mut parts, _) = axum::http::Request::new(()).into_parts();
+        let (mut parts, ()) = axum::http::Request::new(()).into_parts();
         parts
             .extensions
             .insert(crate::mcp::Principal("fixture-agent".into()));
@@ -1660,7 +1660,7 @@ async fn dedicated_report_mcp_privacy_in_memory() {
                             if released { json!(SID_A) } else { Value::Null }
                         ),
                         "list_hosts" => {
-                            assert_eq!(value["hosts"][0]["last_observed_identity"], Value::Null)
+                            assert_eq!(value["hosts"][0]["last_observed_identity"], Value::Null);
                         }
                         _ => unreachable!(),
                     }

@@ -1157,7 +1157,7 @@ async fn a_release_that_stays_unconfirmed_stops_launching() {
 async fn session_change_prompts_live_rechecks_with_and_without_a_worker() {
     let fake = Fake::owner_in(2);
     let mut timing = fast();
-    timing.heartbeat = Duration::from_secs(60);
+    timing.heartbeat = Duration::from_mins(1);
     let (broker, mut state) = Broker::new(fake.clone(), OWNER.into(), timing);
     let hints = Arc::new(tokio::sync::Notify::new());
     let supervisor = Supervisor::spawn_with_session_changes(broker, state.clone(), hints.clone());

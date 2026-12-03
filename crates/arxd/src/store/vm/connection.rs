@@ -615,7 +615,7 @@ fn qualify_sqlite_main(db: &mut Connection) -> Result<*mut ffi::sqlite3> {
     let handle = unsafe { db.handle() };
     ensure!(
         unsafe {
-            ffi::sqlite3_libversion_number() == 3050002
+            ffi::sqlite3_libversion_number() == 3_050_002
                 && CStr::from_ptr(ffi::sqlite3_sourceid()).to_bytes() == b"2025-06-28 14:00:48 2af157d77fb1304a74176eaee7fbc7c7e932d946bf25325e9c26c91db19e3079"
                 && ffi::sqlite3_arxcovo_bound_abi_v1() == 1
                 && ffi::sqlite3_arxcovo_qualify_main_v1(handle) == ffi::SQLITE_OK
@@ -721,7 +721,7 @@ pub(crate) fn headroom(db: &Connection) -> Result<bool> {
 }
 
 /// Contention that a later attempt can clear: the in-process connection
-/// is held, or SQLite reports BUSY or LOCKED after its bounded wait.
+/// is held, or `SQLite` reports BUSY or LOCKED after its bounded wait.
 pub(crate) fn contended(error: &anyhow::Error) -> bool {
     error.downcast_ref::<LiveAccess>() == Some(&LiveAccess::Contended)
         || matches!(

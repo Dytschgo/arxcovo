@@ -268,7 +268,7 @@ fn retained_structure<F: CgroupFs>(fs: &F, runs: &F::Dir, leaf: &F::Dir) -> bool
         if !fs.stat(dir).is_ok_and(|s| {
             s.uid == 0
                 && s.mode & 0o022 == 0
-                && s.mode & 0o170000 == 0o040000
+                && s.mode & 0o170_000 == 0o040_000
                 && s.magic == CGROUP_MAGIC
         }) {
             return false;
@@ -371,7 +371,7 @@ pub(crate) fn finish_observed<F: CgroupFs>(
             let st = fs.stat(dir)?;
             if st.uid != 0
                 || st.mode & 0o022 != 0
-                || st.mode & 0o170000 != 0o040000
+                || st.mode & 0o170_000 != 0o040_000
                 || st.magic != CGROUP_MAGIC
             {
                 return Err(FsError::Refused);
@@ -685,7 +685,7 @@ fn omitted_s7_observes_real_setup_timeout_without_reap_or_removal() {
                     runs_created: false,
                     unit_written: true,
                     runs_written: true,
-                }))
+                }));
             }
             4 => observation.accepted = true,
             5 => omitted.attempts.set(0),

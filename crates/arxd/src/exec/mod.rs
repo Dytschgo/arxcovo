@@ -323,7 +323,7 @@ fn validate_spec(s: &RunSpec) -> Result<(), ExecError> {
         return Err(ExecError::Invalid("argv bounds"));
     }
     if s.timeout < Duration::from_millis(10)
-        || s.timeout > Duration::from_secs(3600)
+        || s.timeout > Duration::from_hours(1)
         || !(2..=1024 * 1024).contains(&s.output_bytes)
     {
         return Err(ExecError::Invalid("timeout/output bounds"));
