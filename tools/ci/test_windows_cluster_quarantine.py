@@ -741,12 +741,20 @@ class HeavyServiceGroupTests(unittest.TestCase):
 
 B2_TEST = "b2_snapshot_barrier_races_busy_unpublish_pending_removal_and_old_origin"
 B2_TEST_ATTR = "#[tokio::test]"
+B2_LIB = Path("crates/arxd/src/lib.rs")
+B2_MANIFEST = Path("crates/arxd/Cargo.toml")
 B2_VM = Path("crates/arxd/src/mcp/vm.rs")
 B2_TESTS = B2_VM.with_suffix("") / "tests.rs"
 B2_DECL = "pub(crate) mod tests;"
 B2_FRAGMENT = r'::std::include!\("((?:tests/[a-z_]+|vault_test_cases)\.rs)"\);'
 # Audited cfg and ignore counts across the fragments.
 B2_TOKENS = (24, 0)
+B2_DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies")
+_B2_EXTERN_STD = re.compile(
+    r"\bextern\s+crate\s+(?:r#)?\w+\s+as\s+(?:r#)?std\b"
+    r"|\bextern\s+crate\s+(?:r#)?std\s*;"
+    r"|\bextern\s+crate\b[^;]*\$"
+)
 
 
 def _strip_block_comments(text):
@@ -756,6 +764,40 @@ def _strip_block_comments(text):
 
 def _norm(text):
     return re.sub(r"\s+", "", text)
+
+
+def _assert_no_std_extern_crate(source):
+    for join_block in (False, True):
+        if _B2_EXTERN_STD.search(_mask_comments(source, join_block=join_block)):
+            raise AssertionError("crate root must not shadow ::std via extern crate")
+
+
+def _assert_no_std_dependency(source):
+    import tomllib
+    try:
+        manifest = tomllib.loads(source)
+    except tomllib.TOMLDecodeError as exc:
+        raise AssertionError(f"invalid Cargo.toml: {exc}") from exc
+    pkg = manifest.get("package")
+    if not isinstance(pkg, dict) or pkg.get("name") == "std" or pkg.get("edition") in (None, "2015"):
+        raise AssertionError("arxd package name/edition cannot shadow ::std")
+    lib = manifest.get("lib")
+    if lib is not None and (
+        not isinstance(lib, dict) or lib.get("name") == "std" or lib.get("path") not in (None, "src/lib.rs")
+    ):
+        raise AssertionError("arxd [lib] cannot redirect crate root or shadow ::std")
+    tables = [manifest[k] for k in B2_DEP_TABLES if k in manifest]
+    target = manifest.get("target")
+    if target is not None:
+        if not isinstance(target, dict):
+            raise AssertionError("arxd [target] must be a table")
+        for entry in target.values():
+            if not isinstance(entry, dict):
+                raise AssertionError("arxd [target.*] must be a table")
+            tables.extend(entry[k] for k in B2_DEP_TABLES if k in entry)
+    for table in tables:
+        if not isinstance(table, dict) or "std" in table:
+            raise AssertionError("arxd Cargo.toml defines a std dependency")
 
 
 def _b2_items(source, pattern):
@@ -784,6 +826,9 @@ def _read_b2_source(path):
 
 
 def assert_b2_runs_on_all_platforms(read_source):
+    _assert_no_std_extern_crate(read_source(B2_LIB))
+    _assert_no_std_dependency(read_source(B2_MANIFEST))
+
     vm = read_source(B2_VM)
     if "#[path" in vm or "#[path" in _strip_block_comments(vm):
         raise AssertionError("vm.rs path attribute would redirect the tests module")
@@ -875,100 +920,154 @@ class B2SnapshotBarrierCoverageTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     assert_b2_runs_on_all_platforms({**sources, path: mutant}.__getitem__)
 
+        lib_src, man_src = sources[B2_LIB], sources[B2_MANIFEST]
+        for snippet in (
+            "extern crate foo as std;",
+            "pub extern crate foo as std;",
+            "pub(crate) extern crate foo as std;",
+            "#[cfg(test)]\nextern crate foo as std;",
+            "#[cfg(not(windows))] pub extern crate foo as std;",
+            "extern crate self as std;",
+            "extern crate std;",
+            "extern crate r#std;",
+            "extern crate foo as r#std;",
+            "extern crate r#foo as r#std;",
+            "extern\n\tcrate\n  foo\n  as\n  std\n;",
+            "extern/*a*/crate/*b*/foo/*c*/as/*d*/std;",
+            "extern /* a */ crate /* b */ foo /* c */ as /* d */ r#std;",
+            "extern // a\ncrate // b\nfoo // c\nas // d\nstd;",
+            "ex/**/tern crate foo as std;",
+            "extern crate foo as s/**/td;",
+            "extern crate foo as r#s/**/td;",
+            '/* outer /* inner */ " */\nextern crate foo as std;',
+            "const Q: char = '\"';\nextern crate foo as std;",
+            'const S: &str = r#"""#;\nextern crate foo as std;',
+            "macro_rules! a { () => { extern crate foo as std; }; }",
+            "macro_rules! a { ($n:ident) => { extern crate foo as $n; }; }",
+            "/* unterminated",
+            'const S: &str = "unterminated;',
+        ):
+            with self.subTest(mutant=snippet):
+                with self.assertRaises(AssertionError):
+                    assert_b2_runs_on_all_platforms({**sources, B2_LIB: f"{lib_src}\n{snippet}\n"}.__getitem__)
+        ins = lambda hdr, line: man_src.replace(hdr + "\n", f"{hdr}\n{line}\n", 1)
+        man_mutants = (
+            ins("[dependencies]", 'std = "1"'),
+            ins("[dev-dependencies]", 'std = "1"'),
+            ins("[target.'cfg(windows)'.dependencies]", 'std = "1"'),
+            ins("[dependencies]", '"std" = { package = "foo", version = "1" }'),
+            ins("[dependencies]", "'std' = { package = \"foo\", version = \"1\" }"),
+            ins("[dependencies]", '"\\u0073td" = "1"'),
+            ins("[dependencies]", "std.workspace = true"),
+            'dependencies.std = "1"\n[package]\nname = "arxd"\nedition.workspace = true\n',
+            'build-dependencies.std = "1"\n' + man_src,
+            "[dependencies\n",
+            man_src.replace('name = "arxd"', 'name = "std"', 1),
+            man_src.replace("edition.workspace = true", 'edition = "2015"', 1),
+            *(f"{man_src}\n{tail}\n" for tail in (
+                '[build-dependencies]\nstd = "1"',
+                '[dev_dependencies]\nstd = "1"',
+                '[build_dependencies]\nstd = "1"',
+                "[target.'cfg(windows)'.dev-dependencies]\nstd = \"1\"",
+                "[target.'cfg(windows)'.build-dependencies]\nstd = \"1\"",
+                "[target.'cfg(all())']\ndependencies.std = \"1\"",
+                '[dependencies.std]\npackage = "foo"\nversion = "1"',
+                '[lib]\npath = "src/other.rs"',
+                '[lib]\nname = "std"',
+            )),
+        )
+        for mutant in man_mutants:
+            with self.subTest(mutant=mutant[:60]):
+                self.assertNotEqual(mutant, man_src)
+                with self.assertRaises(AssertionError):
+                    assert_b2_runs_on_all_platforms({**sources, B2_MANIFEST: mutant}.__getitem__)
+        for path, variant in (
+            (B2_LIB, lib_src + "\n// extern crate foo as std;\n/* extern crate foo as std; */\n"),
+            (B2_LIB, lib_src + '\nconst _N: &str = "extern crate foo as std;";\nextern crate alloc;\n'),
+            (B2_MANIFEST, man_src + '\n[lib]\npath = "src/lib.rs"\n'),
+        ):
+            assert_b2_runs_on_all_platforms({**sources, path: variant}.__getitem__)
+
 
 # The C11 case must run wherever the Linux-only hosted module is compiled.
 C11_TEST = "retained_joiners_promote_and_reconcile"
 C11_OLD_GATE = (
-    "#[cfg_attr(\n"
-    '    target_os = "linux",\n'
-    '    ignore = "intermittent Linux C11 retained-joiners refusal: docs/ROADMAP.md Known issues"\n'
-    ")]\n"
+    '#[cfg_attr(\n    target_os = "linux",\n'
+    '    ignore = "intermittent Linux C11 retained-joiners refusal: docs/ROADMAP.md Known issues"\n)]\n'
 )
-C11_MODULE = (
-    "crates/arxd/src/cluster/consensus/bound_start/enrollment_ingress/hosted/"
-    "promotion_campaign.rs"
-)
-C11_PARENT = "crates/arxd/src/cluster/consensus/bound_start/enrollment_ingress.rs"
-C11_HOSTED_DECL = '#[cfg(all(test, target_os = "linux"))]\nmod hosted {'
-C11_PROMO_DECL = "    mod promotion_campaign;"
 C11_LIB = "crates/arxd/src/lib.rs"
 C11_CLUSTER = "crates/arxd/src/cluster.rs"
 C11_CONSENSUS = "crates/arxd/src/cluster/consensus.rs"
 C11_BOUND = "crates/arxd/src/cluster/consensus/bound_start.rs"
+C11_PARENT = "crates/arxd/src/cluster/consensus/bound_start/enrollment_ingress.rs"
+C11_MODULE = "crates/arxd/src/cluster/consensus/bound_start/enrollment_ingress/hosted/promotion_campaign.rs"
+C11_HOSTED_DECL = '#[cfg(all(test, target_os = "linux"))]\nmod hosted {'
+C11_PROMO_DECL = "    mod promotion_campaign;"
 C11_ENROLL_DECL = '#[cfg(target_os = "linux")]\nmod enrollment_ingress;'
-# Whole-file cfg/ignore counts, also required after block-comment removal.
-# The declaration and attribute pins keep the Linux test discoverable.
-C11_INNER_NONE = ()
 C11_INNER_ALLOW = ("#![allow(dead_code)]",)
 C11_FILES = (
-    # path, raw cfg, raw ignore, whitespace-normalized inner attributes
-    (C11_LIB, 1, 0, C11_INNER_NONE),
-    (C11_CLUSTER, 2, 0, C11_INNER_NONE),
+    (C11_LIB, 1, 0, ()),
+    (C11_CLUSTER, 2, 0, ()),
     (C11_CONSENSUS, 63, 0, C11_INNER_ALLOW),
     (C11_BOUND, 106, 0, C11_INNER_ALLOW),
-    (C11_PARENT, 14, 0, C11_INNER_NONE),
-    (C11_MODULE, 0, 0, C11_INNER_NONE),
+    (C11_PARENT, 14, 0, ()),
+    (C11_MODULE, 0, 0, ()),
 )
-# Attribute block directly above the active `mod` line, whitespace-normalized,
-# comments included. The hosted gate is this pin, not a separate substring.
-C11_BLOCK_CLUSTER = ""
-C11_BLOCK_CONSENSUS = ""
-C11_BLOCK_BOUND = ""
-C11_BLOCK_ENROLL = '#[cfg(target_os="linux")]'
-C11_BLOCK_HOSTED = '#[cfg(all(test,target_os="linux"))]'
-C11_BLOCK_PROMOTION = ""
 C11_TEST_ATTR = '#[tokio::test(flavor = "current_thread")]'
 C11_BLOCK_TEST = _norm(C11_TEST_ATTR)
-# Normalized active declaration. Promotion must stay `;` so an inline `{`
-# module cannot replace the file. A same-line attribute fails the line match.
-C11_LINE_CLUSTER = "pubmodcluster;"
-C11_LINE_CONSENSUS = "pubmodconsensus;"
-C11_LINE_BOUND = "modbound_start;"
-C11_LINE_ENROLL = "modenrollment_ingress;"
-C11_LINE_HOSTED = "modhosted{"
-C11_LINE_PROMOTION = "modpromotion_campaign;"
 C11_DECLS = (
-    (C11_LIB, "cluster", C11_BLOCK_CLUSTER, C11_LINE_CLUSTER),
-    (C11_CLUSTER, "consensus", C11_BLOCK_CONSENSUS, C11_LINE_CONSENSUS),
-    (C11_CONSENSUS, "bound_start", C11_BLOCK_BOUND, C11_LINE_BOUND),
-    (C11_BOUND, "enrollment_ingress", C11_BLOCK_ENROLL, C11_LINE_ENROLL),
-    (C11_PARENT, "hosted", C11_BLOCK_HOSTED, C11_LINE_HOSTED),
-    (C11_PARENT, "promotion_campaign", C11_BLOCK_PROMOTION, C11_LINE_PROMOTION),
+    (C11_LIB, "cluster", "", "pubmodcluster;"),
+    (C11_CLUSTER, "consensus", "", "pubmodconsensus;"),
+    (C11_CONSENSUS, "bound_start", "", "modbound_start;"),
+    (C11_BOUND, "enrollment_ingress", '#[cfg(target_os="linux")]', "modenrollment_ingress;"),
+    (C11_PARENT, "hosted", '#[cfg(all(test,target_os="linux"))]', "modhosted{"),
+    (C11_PARENT, "promotion_campaign", "", "modpromotion_campaign;"),
 )
-_C11_MOD_LINE = re.compile(
-    r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod %s\s*(?:;|\{)\s*$"
-)
+_C11_MOD_LINE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod %s\s*(?:;|\{)\s*$")
 
 
-def _mask_comments(source):
-    """Blank comments and string bodies. Indexes and newlines stay put.
-
-    A `;` or `mod` line inside `//` or `/* */` must not end an attribute
-    block or count as a declaration. The compared block is still the raw text.
-    """
-    out = []
-    i = 0
-    n = len(source)
+def _mask_comments(source, *, join_block=False):
+    """Blank comments and literals. Indexes and newlines stay put unless join_block."""
+    out, i, n = [], 0, len(source)
     while i < n:
-        c = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
+        c, nxt = source[i], source[i + 1 : i + 2]
         if c == "/" and nxt == "/":
             while i < n and source[i] != "\n":
                 out.append(" ")
                 i += 1
         elif c == "/" and nxt == "*":
-            out.append(" ")
-            out.append(" ")
-            i += 2
-            while i < n and not (
-                source[i] == "*" and i + 1 < n and source[i + 1] == "/"
-            ):
-                out.append("\n" if source[i] == "\n" else " ")
+            depth, start, i = 1, i, i + 2
+            while i < n and depth:
+                two = source[i : i + 2]
+                if two == "/*":
+                    depth, i = depth + 1, i + 2
+                elif two == "*/":
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            if depth:
+                raise AssertionError("unterminated block comment")
+            if not join_block:
+                out.extend("\n" if ch == "\n" else " " for ch in source[start:i])
+        elif c == "r" and (
+            i == 0 or not (source[i - 1] == "_" or source[i - 1].isalnum())
+            or (source[i - 1] in "bc" and (i == 1 or not (source[i - 2] == "_" or source[i - 2].isalnum())))
+        ):
+            j = i + 1
+            while j < n and source[j] == "#":
+                j += 1
+            if j < n and source[j] == '"':
+                closing = '"' + "#" * (j - i - 1)
+                end = source.find(closing, j + 1)
+                if end < 0:
+                    raise AssertionError("unterminated raw string")
+                out.append(source[i : j + 1])
+                out.extend("\n" if ch == "\n" else " " for ch in source[j + 1 : end])
+                out.append(closing)
+                i = end + len(closing)
+            else:
+                out.append(c)
                 i += 1
-            if i < n:
-                out.append(" ")
-                out.append(" ")
-                i += 2
         elif c == '"':
             out.append('"')
             i += 1
@@ -976,16 +1075,30 @@ def _mask_comments(source):
                 if source[i] == "\\":
                     out.append(" ")
                     i += 1
-                    if i < n:
-                        out.append("\n" if source[i] == "\n" else " ")
-                        i += 1
-                    continue
-                if source[i] == '"':
+                    if i >= n:
+                        raise AssertionError("unterminated string")
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+                elif source[i] == '"':
                     out.append('"')
                     i += 1
                     break
-                out.append("\n" if source[i] == "\n" else " ")
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+            else:
+                raise AssertionError("unterminated string")
+        elif c == "'" and i + 1 < n and source[i + 1] == "\\":
+            start, i = i, i + 3
+            while i < n and source[i] not in "'\n":
                 i += 1
+            if i >= n or source[i] != "'":
+                raise AssertionError("unterminated char literal")
+            out.append("'" + " " * (i - start - 1) + "'")
+            i += 1
+        elif c == "'" and i + 2 < n and source[i + 1] not in "'\n" and source[i + 2] == "'":
+            out.append("' '")
+            i += 3
         else:
             out.append(c)
             i += 1
@@ -993,7 +1106,6 @@ def _mask_comments(source):
 
 
 def _attribute_cut(masked):
-    """Start of the trailing attribute, doc-comment, comment, and blank block."""
     i = len(masked)
     while i > 0:
         j = i - 1
@@ -1003,13 +1115,9 @@ def _attribute_cut(masked):
             return 0
         if masked[j] != "]":
             return j + 1
-        depth = 1
-        k = j - 1
+        depth, k = 1, j - 1
         while k >= 0 and depth:
-            if masked[k] == "]":
-                depth += 1
-            elif masked[k] == "[":
-                depth -= 1
+            depth += (masked[k] == "]") - (masked[k] == "[")
             k -= 1
         if depth:
             return j + 1
@@ -1027,9 +1135,7 @@ def _attribute_cut(masked):
 
 
 def _bracket_end(masked, open_at):
-    depth = 0
-    i = open_at
-    n = len(masked)
+    depth, i, n = 0, open_at, len(masked)
     while i < n:
         if masked[i] == "[":
             depth += 1
@@ -1042,9 +1148,7 @@ def _bracket_end(masked, open_at):
 
 
 def _inner_attributes(source, masked):
-    found = []
-    i = 0
-    n = len(masked)
+    found, i, n = [], 0, len(masked)
     while i < n:
         if masked[i] != "#":
             i += 1
@@ -1071,281 +1175,93 @@ def _inner_attributes(source, masked):
 
 def _reject_c11_counts(path, source, cfg, ignore):
     stripped = _strip_block_comments(source)
-    raw_cfg = source.count("cfg")
-    raw_ignore = source.count("ignore")
-    strip_cfg = stripped.count("cfg")
-    strip_ignore = stripped.count("ignore")
-    if (raw_cfg, raw_ignore, strip_cfg, strip_ignore) != (cfg, ignore, cfg, ignore):
-        raise AssertionError(
-            f"{path}: cfg/ignore raw {raw_cfg}/{raw_ignore} "
-            f"block-stripped {strip_cfg}/{strip_ignore}, "
-            f"expected raw {cfg}/{ignore} block-stripped {cfg}/{ignore}"
-        )
-    raw_path = source.count("#[path")
-    strip_path = stripped.count("#[path")
-    if (raw_path, strip_path) != (0, 0):
-        raise AssertionError(
-            f"{path}: #[path raw {raw_path} block-stripped {strip_path}, "
-            "expected raw 0 block-stripped 0"
-        )
+    if (source.count("cfg"), source.count("ignore"), stripped.count("cfg"), stripped.count("ignore")) != (cfg, ignore, cfg, ignore):
+        raise AssertionError(f"{path}: cfg/ignore count drifted")
+    if (source.count("#[path"), stripped.count("#[path")) != (0, 0):
+        raise AssertionError(f"{path}: #[path attribute forbidden")
 
 
 def _reject_c11_decl(path, source, masked, name, block, line):
     pattern = re.compile(_C11_MOD_LINE.pattern % re.escape(name))
-    raw_lines = source.split("\n")
-    masked_lines = masked.split("\n")
+    raw_lines, masked_lines = source.split("\n"), masked.split("\n")
     hits = [i for i, item in enumerate(masked_lines) if pattern.match(item)]
-    if len(hits) != 1:
-        raise AssertionError(
-            f"{path}: mod {name} expected 1 active declaration, found {len(hits)}"
-        )
-    actual_line = _norm(masked_lines[hits[0]])
-    if actual_line != line:
-        raise AssertionError(
-            f"{path}: mod {name} declaration expected {line!r} actual {actual_line!r}"
-        )
+    if len(hits) != 1 or _norm(masked_lines[hits[0]]) != line:
+        raise AssertionError(f"{path}: mod {name} declaration drifted")
     prefix = "\n".join(raw_lines[: hits[0]])
-    masked_prefix = "\n".join(masked_lines[: hits[0]])
-    actual_block = _norm(prefix[_attribute_cut(masked_prefix) :])
-    if actual_block != block:
-        raise AssertionError(
-            f"{path}: mod {name} attribute block expected {block!r} "
-            f"actual {actual_block!r}"
-        )
+    if _norm(prefix[_attribute_cut("\n".join(masked_lines[: hits[0]])) :]) != block:
+        raise AssertionError(f"{path}: mod {name} attribute block drifted")
 
 
 def assert_c11_runs_on_linux(files):
-    expected = {path for path, *_rest in C11_FILES}
-    if set(files) != expected:
-        raise AssertionError(
-            f"module chain files expected {sorted(expected)} actual {sorted(files)}"
-        )
+    if set(files) != {path for path, *_ in C11_FILES}:
+        raise AssertionError("module chain files drifted")
     masked = {}
     for path, cfg, ignore, inners in C11_FILES:
         source = files[path]
         _reject_c11_counts(path, source, cfg, ignore)
         masked[path] = _mask_comments(source)
-        actual_inners = _inner_attributes(source, masked[path])
-        if actual_inners != inners:
-            raise AssertionError(
-                f"{path}: inner attributes expected {inners!r} actual {actual_inners!r}"
-            )
+        if _inner_attributes(source, masked[path]) != inners:
+            raise AssertionError(f"{path}: inner attributes drifted")
     for path, name, block, line in C11_DECLS:
         _reject_c11_decl(path, files[path], masked[path], name, block, line)
     module = files[C11_MODULE]
-    # Keep the runtime and active test attribute that make the handoff safe.
-    fn_line = re.compile(r"^[ \t]*async fn " + C11_TEST + r"\(", re.M)
-    starts = [m.start() for m in fn_line.finditer(masked[C11_MODULE])]
-    if len(starts) != 1:
-        raise AssertionError(
-            f"{C11_MODULE}: async fn {C11_TEST} expected 1 active definition, "
-            f"found {len(starts)}"
-        )
-    cut = _attribute_cut(masked[C11_MODULE][: starts[0]])
-    actual_block = _norm(module[cut : starts[0]])
-    if actual_block != C11_BLOCK_TEST:
-        raise AssertionError(
-            f"{C11_MODULE}: {C11_TEST} attribute block expected {C11_BLOCK_TEST!r} "
-            f"actual {actual_block!r}"
-        )
+    starts = [m.start() for m in re.finditer(r"^[ \t]*async fn " + C11_TEST + r"\(", masked[C11_MODULE], re.M)]
+    if len(starts) != 1 or _norm(module[_attribute_cut(masked[C11_MODULE][: starts[0]]) : starts[0]]) != C11_BLOCK_TEST:
+        raise AssertionError(f"{C11_MODULE}: {C11_TEST} definition or attribute drifted")
 
 
 def _c11_sources():
-    return {path: (ROOT / path).read_text(encoding="utf-8") for path, *_rest in C11_FILES}
-
-
-def _c11_with(files, path, text):
-    changed = dict(files)
-    changed[path] = text
-    return changed
+    return {path: (ROOT / path).read_text(encoding="utf-8") for path, *_ in C11_FILES}
 
 
 class C11LinuxCoverageTests(unittest.TestCase):
     def test_c11_retained_joiners_runs_on_linux(self):
         files = _c11_sources()
         assert_c11_runs_on_linux(files)
-        module = files[C11_MODULE]
-        parent = files[C11_PARENT]
-        bound = files[C11_BOUND]
-        other = "async fn close_learner("
-        target = C11_TEST_ATTR + "\n"
-        mutants = {
-            "former gate restored": (C11_MODULE, module.replace(target, target + C11_OLD_GATE, 1)),
-            "unconditional ignore": (C11_MODULE, module.replace(target, target + "#[ignore]\n", 1)),
-            "renamed function": (
-                C11_MODULE,
-                module.replace("async fn " + C11_TEST + "(", "async fn renamed(", 1),
-            ),
-            "ignore on neighbor": (C11_MODULE, module.replace(other, "#[ignore]\n" + other, 1)),
-            "cfg on target function": (
-                C11_MODULE, module.replace(target, '#[cfg(not(target_os="linux"))]\n' + target, 1)
-            ),
-            "cfg on neighbor": (
-                C11_MODULE, module.replace(other, '#[cfg(not(target_os="linux"))]\n' + other, 1)
-            ),
-            "inner cfg on test module": (C11_MODULE, "#![cfg(not(windows))]\n" + module),
-            "comment cfg on target": (
-                C11_MODULE,
-                module.replace(
-                    target,
-                    "#[/* Fixture limitation */ cfg(not(target_os = \"windows\"))] "
-                    "// Platform restriction\n" + target,
-                    1,
-                ),
-            ),
-            "comment cfg on neighbor": (
-                C11_MODULE,
-                module.replace(
-                    other,
-                    "#[/* Fixture limitation */ cfg(not(target_os = \"windows\"))]\n" + other,
-                    1,
-                ),
-            ),
-            "raw cfg identifier": (
-                C11_MODULE,
-                module.replace(
-                    target, "#[r#cfg(not(target_os = \"windows\"))] // raw\n" + target, 1
-                ),
-            ),
-            "macro generated cfg": (
-                C11_MODULE,
-                "macro_rules! hide { ($item:item) => { "
-                "#[cfg(not(target_os = \"windows\"))] $item }; }\n" + module,
-            ),
-            "comment split ignore": (
-                C11_MODULE, module.replace(other, "#[ig/**/nore]\n" + other, 1)
-            ),
-            "path on promotion module": (
-                C11_PARENT,
-                parent.replace(
-                    C11_PROMO_DECL, '    #[path = "other.rs"]\n' + C11_PROMO_DECL, 1
-                ),
-            ),
-            "comment split path": (
-                C11_PARENT,
-                parent.replace(
-                    C11_PROMO_DECL, '    #[pa/**/th = "other.rs"]\n' + C11_PROMO_DECL, 1
-                ),
-            ),
-            "hosted predicate unix": (
-                C11_PARENT,
-                parent.replace(C11_HOSTED_DECL, '#[cfg(all(test, unix))]\nmod hosted {', 1),
-            ),
-            "cfg on promotion declaration": (
-                C11_PARENT,
-                parent.replace(C11_PROMO_DECL, "    #[cfg(unix)]\n" + C11_PROMO_DECL, 1),
-            ),
-            "comment cfg on hosted declaration": (
-                C11_PARENT,
-                parent.replace(
-                    C11_HOSTED_DECL,
-                    "#[/* cfg */ cfg(all(test, target_os = \"linux\"))]\nmod hosted {",
-                    1,
-                ),
-            ),
-            # Reviewer reproducer: a semicolon in the trailing comment used to
-            # end the declaration region before this cfg.
-            "comment semicolon cfg before promotion module": (
-                C11_PARENT,
-                parent.replace(
-                    C11_PROMO_DECL,
-                    "    #[cfg(any())] // Fixture is disabled;\n" + C11_PROMO_DECL,
-                    1,
-                ),
-            ),
-            "comment semicolon cfg before hosted module": (
-                C11_PARENT,
-                parent.replace(
-                    C11_HOSTED_DECL,
-                    "#[cfg(any())] // Fixture is disabled;\n" + C11_HOSTED_DECL,
-                    1,
-                ),
-            ),
-            "cfg on enrollment parent file": (
-                C11_BOUND,
-                bound.replace(
-                    C11_ENROLL_DECL,
-                    "#[cfg(any())] // Fixture is disabled;\n" + C11_ENROLL_DECL,
-                    1,
-                ),
-            ),
-            # Review 2. Dropping the redundant durable_join cfg keeps the count
-            # at 14 while `#[cfg(any())]` removes promotion_campaign on Linux.
-            "count-preserving cfg swap before promotion module": (
-                C11_PARENT,
-                parent.replace(
-                    "    #[cfg(test)]\n    mod durable_join_campaign;",
-                    "    mod durable_join_campaign;",
-                    1,
-                ).replace(
-                    C11_PROMO_DECL,
-                    "    #[cfg(any())] // Fixture is disabled;\n" + C11_PROMO_DECL,
-                    1,
-                ),
-            ),
-            "commented-out promotion module": (
-                C11_PARENT,
-                parent.replace(C11_PROMO_DECL, "//" + C11_PROMO_DECL, 1),
-            ),
-            # Review 3: without its test attribute the case leaves discovery.
-            "commented-out test attribute": (
-                C11_MODULE, module.replace(target, "// " + target, 1)
-            ),
-            "removed test attribute": (
-                C11_MODULE,
-                module.replace(target, "", 1),
-            ),
-            "block-commented test attribute": (
-                C11_MODULE,
-                module.replace(
-                    target,
-                    "/* " + C11_TEST_ATTR + " */\n",
-                    1,
-                ),
-            ),
-            "different test attribute": (
-                C11_MODULE,
-                module.replace(
-                    target, '#[tokio::test(flavor = "multi_thread")]\n', 1
-                ),
-            ),
-            "same-line cfg on promotion module": (
-                C11_PARENT,
-                parent.replace(
-                    "    #[cfg(test)]\n    mod durable_join_campaign;",
-                    "    mod durable_join_campaign;",
-                    1,
-                ).replace(
-                    C11_PROMO_DECL,
-                    "    #[cfg(any())] mod promotion_campaign;",
-                    1,
-                ),
-            ),
-            "count-preserving inner cfg on enrollment file": (
-                C11_PARENT,
-                "#![cfg(any())]\n"
-                + parent.replace(
-                    "    #[cfg(test)]\n    mod durable_join_campaign;",
-                    "    mod durable_join_campaign;",
-                    1,
-                ),
-            ),
-            "doc comment hides promotion module": (
-                C11_PARENT,
-                parent.replace(C11_PROMO_DECL, "///" + C11_PROMO_DECL, 1),
-            ),
-            "block comment hides promotion module": (
-                C11_PARENT,
-                parent.replace(
-                    C11_PROMO_DECL, "/*\n" + C11_PROMO_DECL + "\n*/", 1
-                ),
-            ),
-        }
-        for label, (path, text) in mutants.items():
-            with self.subTest(mutant=label):
+        m, p, b = files[C11_MODULE], files[C11_PARENT], files[C11_BOUND]
+        o, t = "async fn close_learner(", C11_TEST_ATTR + "\n"
+        dis = "#[cfg(any())] // Fixture is disabled;\n"
+        nlx = '#[cfg(not(target_os="linux"))]\n'
+        nw = 'not(target_os = "windows")'
+        pd, hd, ed = C11_PROMO_DECL, C11_HOSTED_DECL, C11_ENROLL_DECL
+        drop = p.replace("    #[cfg(test)]\n    mod durable_join_campaign;", "    mod durable_join_campaign;", 1)
+        mutants = (
+            (C11_MODULE, m.replace(t, t + C11_OLD_GATE, 1)),
+            (C11_MODULE, m.replace(t, t + "#[ignore]\n", 1)),
+            (C11_MODULE, m.replace("async fn " + C11_TEST + "(", "async fn renamed(", 1)),
+            (C11_MODULE, m.replace(o, "#[ignore]\n" + o, 1)),
+            (C11_MODULE, m.replace(t, nlx + t, 1)),
+            (C11_MODULE, m.replace(o, nlx + o, 1)),
+            (C11_MODULE, "#![cfg(not(windows))]\n" + m),
+            (C11_MODULE, m.replace(t, f"#[/* Fixture limitation */ cfg({nw})] // Platform restriction\n" + t, 1)),
+            (C11_MODULE, m.replace(o, f"#[/* Fixture limitation */ cfg({nw})]\n" + o, 1)),
+            (C11_MODULE, m.replace(t, f"#[r#cfg({nw})] // raw\n" + t, 1)),
+            (C11_MODULE, f"macro_rules! hide {{ ($item:item) => {{ #[cfg({nw})] $item }}; }}\n" + m),
+            (C11_MODULE, m.replace(o, "#[ig/**/nore]\n" + o, 1)),
+            (C11_PARENT, p.replace(pd, '    #[path = "other.rs"]\n' + pd, 1)),
+            (C11_PARENT, p.replace(pd, '    #[pa/**/th = "other.rs"]\n' + pd, 1)),
+            (C11_PARENT, p.replace(hd, '#[cfg(all(test, unix))]\nmod hosted {', 1)),
+            (C11_PARENT, p.replace(pd, "    #[cfg(unix)]\n" + pd, 1)),
+            (C11_PARENT, p.replace(hd, '#[/* cfg */ cfg(all(test, target_os = "linux"))]\nmod hosted {', 1)),
+            (C11_PARENT, p.replace(pd, "    " + dis + pd, 1)),
+            (C11_PARENT, p.replace(hd, dis + hd, 1)),
+            (C11_BOUND, b.replace(ed, dis + ed, 1)),
+            (C11_PARENT, drop.replace(pd, "    " + dis + pd, 1)),
+            (C11_PARENT, p.replace(pd, "//" + pd, 1)),
+            (C11_MODULE, m.replace(t, "// " + t, 1)),
+            (C11_MODULE, m.replace(t, "", 1)),
+            (C11_MODULE, m.replace(t, f"/* {C11_TEST_ATTR} */\n", 1)),
+            (C11_MODULE, m.replace(t, '#[tokio::test(flavor = "multi_thread")]\n', 1)),
+            (C11_PARENT, drop.replace(pd, "    #[cfg(any())] mod promotion_campaign;", 1)),
+            (C11_PARENT, "#![cfg(any())]\n" + drop),
+            (C11_PARENT, p.replace(pd, "///" + pd, 1)),
+            (C11_PARENT, p.replace(pd, f"/*\n{pd}\n*/", 1)),
+        )
+        for idx, (path, text) in enumerate(mutants):
+            with self.subTest(mutant=idx):
                 self.assertNotEqual(text, files[path])
                 with self.assertRaises(AssertionError):
-                    assert_c11_runs_on_linux(_c11_with(files, path, text))
+                    assert_c11_runs_on_linux({**files, path: text})
 
 
 if __name__ == "__main__":
