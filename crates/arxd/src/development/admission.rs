@@ -6,7 +6,9 @@
 //! with one atomic operation on the same counter, so once it observes zero, no
 //! admitted handler remains and none can be admitted later.
 #[cfg(test)]
-use super::{Acknowledge, AtomicBool, BTreeMap, IdentityMode, Limits, Mode, PathBuf, Settings};
+use super::AtomicBool;
+#[cfg(all(test, windows))]
+use super::{Acknowledge, BTreeMap, IdentityMode, Limits, Mode, PathBuf, Settings};
 use super::{Arc, Execution, Ordering};
 
 /// High bit of `Execution::pending`: admission is closed. Low bits: live tickets.
