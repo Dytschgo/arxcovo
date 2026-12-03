@@ -4,8 +4,12 @@ import re
 from pathlib import Path
 
 root = Path(__file__).absolute().parents[2]
-s = (root / "crates/arxd/src/development/windows.rs").read_text(encoding="utf-8")
-native = s.split("mod native_replay {", 1)[1].split("pub(crate) mod tests", 1)[0]
+development = root / "crates/arxd/src/development"
+windows = (development / "windows.rs").read_text(encoding="utf-8")
+diagnostics = (development / "windows/diag.rs").read_text(encoding="utf-8")
+replay = (development / "windows/native_replay.rs").read_text(encoding="utf-8")
+s = "\n".join((windows, diagnostics, replay))
+native = replay.split("mod native_replay {", 1)[1]
 native, pure = native.split("    mod pure {", 1)
 # Strip comments so explanatory mentions of registration do not count as code.
 code = re.sub(r"//[^\n]*", "", native)
