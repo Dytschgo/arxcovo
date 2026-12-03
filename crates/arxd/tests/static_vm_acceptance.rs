@@ -984,9 +984,9 @@ fn verify_if_range(
     Ok(())
 }
 
-/// Offline restore of a settled SQLite backup into a disposable target
+/// Offline restore of a settled `SQLite` backup into a disposable target
 /// directory without mutating the settled source file, verifying both the
-/// backup integrity report and the presence of the synthetic SQLite event.
+/// backup integrity report and the presence of the synthetic `SQLite` event.
 fn verify_backup_restore_event(
     settled_path: &Path,
     expected_sha256: &str,

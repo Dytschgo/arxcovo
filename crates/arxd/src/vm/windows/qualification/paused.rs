@@ -925,9 +925,9 @@ impl<'a> LivePoll<'a> {
         loop {
             tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => return Err(Failure::Cancelled),
-                _ = &mut cutoff_alarm => return Err(Failure::Timeout),
-                _ = tokio::time::sleep_until(self.observation.get().deadline()) => {
+                () = self.cancel.cancelled() => return Err(Failure::Cancelled),
+                () = &mut cutoff_alarm => return Err(Failure::Timeout),
+                () = tokio::time::sleep_until(self.observation.get().deadline()) => {
                     self.require_fresh()?;
                 }
                 result = poll_fn(|cx| self.poll(|reason| reason, |_| action.as_mut().poll(cx))) => {

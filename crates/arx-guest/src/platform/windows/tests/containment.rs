@@ -344,7 +344,7 @@ fn run_restricted_fixture(
     })
 }
 
-/// The production spawn path: CreateProcessAsUserW with the script token,
+/// The production spawn path: `CreateProcessAsUserW` with the script token,
 /// the creation-time Job and child-token verification before resume. A
 /// missing default DACL fails here with 0xC0000142. No skip: an unsupported
 /// runner fails this test.

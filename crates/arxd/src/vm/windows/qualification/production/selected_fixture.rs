@@ -35,7 +35,7 @@ impl FixtureQualification {
     /// and `NativeRecovery` expect that owner. An elevated runner otherwise
     /// stamps new objects with its default owner, Administrators, and each
     /// check then refuses the workspace. The call is a no-op where
-    /// TokenOwner is already TokenUser. nextest runs each test in its own
+    /// `TokenOwner` is already `TokenUser`. nextest runs each test in its own
     /// process, so the change never reaches another test.
     pub(crate) fn create_as_token_user() {
         crate::service::windows::set_current_token_owner().expect("TokenOwner = TokenUser");

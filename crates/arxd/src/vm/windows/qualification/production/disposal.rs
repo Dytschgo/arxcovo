@@ -607,15 +607,12 @@ impl<'a> NativeDisposal<'a> {
 
         if disposal == GenerationDisposal::Lease {
             check_deadline(deadline)?;
-            let dir = match held_dir.take() {
-                Some(dir) => {
-                    self.verify_generation_dir(&dir, gen_scope, &gen_name)?;
-                    dir
-                }
-                None => {
-                    self.ledger.intend_lease_disposal(auth, gen_scope)?;
-                    self.open_verified_generation_dir(gen_scope, &gen_name)?
-                }
+            let dir = if let Some(dir) = held_dir.take() {
+                self.verify_generation_dir(&dir, gen_scope, &gen_name)?;
+                dir
+            } else {
+                self.ledger.intend_lease_disposal(auth, gen_scope)?;
+                self.open_verified_generation_dir(gen_scope, &gen_name)?
             };
             self.remove_exact_lease(&dir, gen_scope, deadline)?;
             verify_dir_empty(&dir, deadline)?;

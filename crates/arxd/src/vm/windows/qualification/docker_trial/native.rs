@@ -165,7 +165,7 @@ impl<'a> Assets<'a> {
     }
 
     fn loader(&self, phase: Phase) -> [(ArtifactRole, &PathPin); 3] {
-        use ArtifactRole::*;
+        use ArtifactRole::{Data, FirmwareCode, PublicEgressQemu};
         if matches!(phase, Phase::PublicFixture | Phase::Endpoint) {
             let [image, data, firmware] = &self.patched;
             [
@@ -560,7 +560,7 @@ fn prove_before_guest(
     Ok(())
 }
 
-impl<'a> Host for PhaseHost<'a> {
+impl Host for PhaseHost<'_> {
     type Prepared = Media;
 
     fn clock(&self) -> Instant2 {
@@ -612,7 +612,10 @@ impl<'a> Host for PhaseHost<'a> {
     }
 
     fn stage(&mut self, ticket: Ticket, cutoff: u64) -> Result<Media, NativeRefusal> {
-        use ArtifactRole::*;
+        use ArtifactRole::{
+            PublicEgressPolicy, StaticDisk, StaticVars, UbuntuCidata, UbuntuInitrd,
+            UbuntuInstallIso, UbuntuKernel,
+        };
         if self.active.is_some() || self.staged.is_some() || self.env.scope != ticket.scope {
             return Err(REFUSED);
         }
@@ -874,9 +877,7 @@ impl<'a> Host for PhaseHost<'a> {
             return Err(ENDPOINT);
         }
         let (read, write) = active.io.take().ok_or(QMP)?;
-        let setup = env
-            .by(cutoff)
-            .min(Deadline::now() + Duration::from_secs(60));
+        let setup = env.by(cutoff).min(Deadline::now() + Duration::from_mins(1));
         active
             .core
             .check_running(|| env.live(cutoff, true), false)?;
@@ -949,7 +950,7 @@ impl<'a> Host for PhaseHost<'a> {
         let port = active.origin_port;
         let trial_cutoff = env.cutoff(cutoff);
         let deadline = trial_cutoff.deadline();
-        let dispatch_by = deadline.min(Deadline::now() + Duration::from_secs(60));
+        let dispatch_by = deadline.min(Deadline::now() + Duration::from_mins(1));
         if active.refusal_trace {
             let qmp = active.qmp.take().ok_or(QMP)?;
             let guarded = active.guarded_stdin.take().ok_or(NETWORK)?;

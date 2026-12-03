@@ -48,7 +48,7 @@ fn diagnostic_snapshot() {
     diag::enrich(|r| unsafe {
         // Entry elapsed time remains missing: no added success-path clock API call.
         let mut count = 0;
-        if GetProcessHandleCount(GetCurrentProcess(), &mut count) != 0 {
+        if GetProcessHandleCount(GetCurrentProcess(), &raw mut count) != 0 {
             r.handles = Some(count);
         }
         if process != 0 {
@@ -57,7 +57,7 @@ fn diagnostic_snapshot() {
                 r.child_wait = Some(wait);
             }
             let mut code = 0;
-            if GetExitCodeProcess(process as HANDLE, &mut code) != 0 {
+            if GetExitCodeProcess(process as HANDLE, &raw mut code) != 0 {
                 r.child_code = Some(code);
             }
         }
@@ -66,8 +66,8 @@ fn diagnostic_snapshot() {
             if QueryInformationJobObject(
                 job as HANDLE,
                 JobObjectBasicAccountingInformation,
-                (&mut a as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                size_of_val(&a) as u32,
+                (&raw mut a).cast(),
+                u32::try_from(size_of_val(&a)).expect("value fits the integer cast"),
                 null_mut(),
             ) != 0
             {
@@ -79,8 +79,8 @@ fn diagnostic_snapshot() {
             if QueryInformationJobObject(
                 job as HANDLE,
                 JobObjectLimitViolationInformation,
-                (&mut v as *mut JOBOBJECT_LIMIT_VIOLATION_INFORMATION).cast(),
-                size_of_val(&v) as u32,
+                (&raw mut v).cast(),
+                u32::try_from(size_of_val(&v)).expect("value fits the integer cast"),
                 null_mut(),
             ) != 0
             {
@@ -103,7 +103,12 @@ fn run_ok(
 }
 
 include!("windows/diag.rs");
-use super::*;
+#[cfg(test)]
+use super::{Acknowledge, BTreeMap, Mode, Outcome, outcome};
+use super::{
+    Cancellation, Execution, Limits, Ordering, Path, PathBuf, Reason, Request, ResultData,
+    Settings, StopReason, bounded_text, environment, quote, redact,
+};
 use std::{
     ffi::c_void,
     mem::{size_of, zeroed},
@@ -112,10 +117,54 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::*,
-    Security::*,
-    Storage::FileSystem::*,
-    System::{JobObjects::*, Pipes::*, Threading::*},
+    Foundation::{
+        CloseHandle, ERROR_BROKEN_PIPE, GENERIC_READ, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
+    Security::{
+        GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+        IsWellKnownSid, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, TOKEN_ELEVATION,
+        TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+        TokenElevation, TokenGroups, TokenIntegrityLevel, TokenSessionId, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalServiceSid, WinLocalSystemSid, WinNetworkServiceSid,
+        WinServiceSid,
+    },
+    Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+    },
+    System::{
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+            JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicAccountingInformation, JobObjectBasicUIRestrictions,
+            JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+            TerminateJobObject,
+        },
+        Pipes::{CreatePipe, PeekNamedPipe},
+        Threading::{
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+            GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+            WaitForSingleObject,
+        },
+    },
+};
+#[cfg(test)]
+use windows_sys::Win32::{
+    Foundation::{
+        CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
+        ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, GetHandleInformation, LocalFree, WAIT_FAILED,
+    },
+    Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_PIPE, GetFileType, SYNCHRONIZE, WriteFile},
+    System::{
+        JobObjects::{JOBOBJECT_LIMIT_VIOLATION_INFORMATION, JobObjectLimitViolationInformation},
+        Threading::{CreateEventW, GetProcessHandleCount, OpenEventW},
+    },
 };
 struct Handle(HANDLE);
 impl Drop for Handle {
@@ -164,7 +213,7 @@ unsafe fn info(
 ) -> std::result::Result<Vec<usize>, Reason> {
     unsafe {
         let mut len = 0;
-        GetTokenInformation(token, class, null_mut(), 0, &mut len);
+        GetTokenInformation(token, class, null_mut(), 0, &raw mut len);
         if len == 0 || len > 65536 {
             return Err(Reason::PreflightFailed);
         }
@@ -175,7 +224,7 @@ unsafe fn info(
             class,
             buf.as_mut_ptr().cast(),
             len,
-            &mut len,
+            &raw mut len,
         ))?;
         Ok(buf)
     }
@@ -196,7 +245,7 @@ fn facts(process: HANDLE) -> std::result::Result<Facts, Reason> {
     unsafe {
         let mut token = null_mut();
         stage!(diag::operation(diag::Op::TokenOpen));
-        ok(OpenProcessToken(process, TOKEN_QUERY, &mut token))?;
+        ok(OpenProcessToken(process, TOKEN_QUERY, &raw mut token))?;
         let token = Handle(token);
         let u = info(token.0, TokenUser)?;
         let user = sid_bytes((*(u.as_ptr().cast::<TOKEN_USER>())).User.Sid)?;
@@ -213,7 +262,7 @@ fn facts(process: HANDLE) -> std::result::Result<Facts, Reason> {
         if count == 0 {
             return Err(Reason::PreflightFailed);
         }
-        let integrity = *GetSidSubAuthority(sid, (count - 1) as u32);
+        let integrity = *GetSidSubAuthority(sid, u32::from(count - 1));
         let g = info(token.0, TokenGroups)?;
         let groups = &*g.as_ptr().cast::<TOKEN_GROUPS>();
         let count = groups.GroupCount as usize;
@@ -258,16 +307,16 @@ pub(super) fn preflight() -> std::result::Result<(), Reason> {
 pub(super) fn profile() -> Option<String> {
     unsafe {
         let mut token = null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 {
             return None;
         }
         let token = Handle(token);
         let mut buf = [0u16; 1024];
-        let mut n = buf.len() as u32;
+        let mut n = u32::try_from(buf.len()).expect("value fits the integer cast");
         if windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW(
             token.0,
             buf.as_mut_ptr(),
-            &mut n,
+            &raw mut n,
         ) == 0
         {
             return None;
@@ -354,8 +403,8 @@ impl Job {
             ok(SetInformationJobObject(
                 h,
                 JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of_val(&limits) as u32,
+                (&raw const limits).cast(),
+                u32::try_from(size_of_val(&limits)).expect("value fits the integer cast"),
             ))?;
             let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
                 UIRestrictionsClass: 0xff, /* all eight UI limits */
@@ -364,8 +413,8 @@ impl Job {
             ok(SetInformationJobObject(
                 h,
                 JobObjectBasicUIRestrictions,
-                (&ui as *const JOBOBJECT_BASIC_UI_RESTRICTIONS).cast(),
-                size_of_val(&ui) as u32,
+                (&raw const ui).cast(),
+                u32::try_from(size_of_val(&ui)).expect("value fits the integer cast"),
             ))?;
             Ok(job)
         }
@@ -381,8 +430,8 @@ impl Job {
                 if QueryInformationJobObject(
                     self.0.0,
                     JobObjectBasicAccountingInformation,
-                    (&mut a as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                    size_of_val(&a) as u32,
+                    (&raw mut a).cast(),
+                    u32::try_from(size_of_val(&a)).expect("value fits the integer cast"),
                     null_mut(),
                 ) == 0
                 {
@@ -402,13 +451,14 @@ impl Job {
 fn pipe() -> std::result::Result<(Handle, Handle), Reason> {
     unsafe {
         let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+                .expect("value fits the integer cast"),
             lpSecurityDescriptor: null_mut(),
             bInheritHandle: 1,
         };
         let (mut r, mut w) = (null_mut(), null_mut());
         stage!(diag::operation(diag::Op::PipeCreate));
-        ok(CreatePipe(&mut r, &mut w, &sa, 0))?;
+        ok(CreatePipe(&raw mut r, &raw mut w, &raw const sa, 0))?;
         let r = Handle(r);
         let w = Handle(w);
         stage!(diag::operation(diag::Op::PipeNoinherit));
@@ -450,7 +500,7 @@ fn drain(h: HANDLE, c: &mut Captured, limit: usize) -> std::result::Result<bool,
             if let Some(error) = diag::stage(diag::operation(diag::Op::Peek)) {
                 return Err(error);
             }
-            if PeekNamedPipe(h, null_mut(), 0, null_mut(), &mut available, null_mut()) == 0 {
+            if PeekNamedPipe(h, null_mut(), 0, null_mut(), &raw mut available, null_mut()) == 0 {
                 Err(GetLastError())
             } else {
                 Ok(available)
@@ -462,14 +512,16 @@ fn drain(h: HANDLE, c: &mut Captured, limit: usize) -> std::result::Result<bool,
             if let Some(error) = diag::stage(diag::operation(diag::Op::Read)) {
                 return Err(error);
             }
-            if ReadFile(h, b.as_mut_ptr(), available, &mut n, null_mut()) == 0 {
+            if ReadFile(h, b.as_mut_ptr(), available, &raw mut n, null_mut()) == 0 {
                 Err(GetLastError())
             } else {
                 Ok(n)
             }
         },
-        |_error| {
-            diagnostic!(diag::failure(|| _error, true, None, diagnostic_snapshot));
+        |error| {
+            diagnostic!(diag::failure(|| error, true, None, diagnostic_snapshot));
+            #[cfg(not(test))]
+            let _ = error;
         },
     )
 }
@@ -579,7 +631,8 @@ fn run_inner(
     let job = Job::new(&settings.limits)?;
     unsafe {
         let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+                .expect("value fits the integer cast"),
             lpSecurityDescriptor: null_mut(),
             bInheritHandle: 1,
         };
@@ -588,7 +641,7 @@ fn run_inner(
             wide(std::ffi::OsStr::new("NUL")).as_ptr(),
             GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &sa,
+            &raw const sa,
             OPEN_EXISTING,
             0,
             null_mut(),
@@ -600,7 +653,7 @@ fn run_inner(
         let mut handles = [nul.0, out_w.0, err_w.0];
         let mut size = 0;
         stage!(diag::Stage::AttrSize);
-        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+        InitializeProcThreadAttributeList(null_mut(), 1, 0, &raw mut size);
         if size == 0 || size > 65536 {
             diagnostic!(diagnostic_failure(false, None));
             return Err(Reason::ExecutionFailed);
@@ -611,7 +664,7 @@ fn run_inner(
             buf.as_mut_ptr().cast(),
             1,
             0,
-            &mut size,
+            &raw mut size,
         ))?;
         let mut attributes = Attributes { buf };
         stage!(diag::Stage::AttrUpdate);
@@ -628,7 +681,8 @@ fn run_inner(
         #[cfg(test)]
         let mut replay_writers = native_replay::retain_if_active(&out_w, &err_w)?;
         let mut startup: STARTUPINFOEXW = zeroed();
-        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.cb =
+            u32::try_from(size_of::<STARTUPINFOEXW>()).expect("value fits the integer cast");
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         startup.StartupInfo.hStdInput = nul.0;
         startup.StartupInfo.hStdOutput = out_w.0;
@@ -638,7 +692,7 @@ fn run_inner(
         let env = environment(settings);
         stage!(diag::Stage::CreateProcess);
         #[cfg(test)]
-        if let Some(hook) = BEFORE_CREATE.with(|hook| hook.take()) {
+        if let Some(hook) = BEFORE_CREATE.with(std::cell::RefCell::take) {
             hook();
         }
         if cancel.is_cancelled() {
@@ -671,8 +725,8 @@ fn run_inner(
                 | EXTENDED_STARTUPINFO_PRESENT,
             env.as_ptr().cast::<c_void>(),
             wide(cwd.as_os_str()).as_ptr(),
-            &startup.StartupInfo,
-            &mut pi,
+            &raw const startup.StartupInfo,
+            &raw mut pi,
         ))?;
         let process = Handle(pi.hProcess);
         let thread = Handle(pi.hThread);
@@ -695,7 +749,7 @@ fn run_inner(
             }
             stage!(diag::Stage::Resume);
             #[cfg(test)]
-            if let Some(release) = BEFORE_RESUME.with(|hook| hook.take()) {
+            if let Some(release) = BEFORE_RESUME.with(std::cell::RefCell::take) {
                 release();
             }
             let mut reason = if cancel.is_cancelled() {
@@ -756,7 +810,7 @@ fn run_inner(
             }
             let mut code = 0;
             stage!(diag::Stage::ExitCode);
-            ok(GetExitCodeProcess(process.0, &mut code))?;
+            ok(GetExitCodeProcess(process.0, &raw mut code))?;
             let cleanup = job.stop();
             diagnostic!(native_replay::stop_result(cleanup));
             if !cleanup {
@@ -767,18 +821,20 @@ fn run_inner(
                 native_replay::Fill::Final
             )?);
             // Bounded final read: pipes cannot hold us open, even if a handle escaped.
-            for _pass in 0..32 {
+            for pass in 0..32 {
+                #[cfg(not(test))]
+                let _ = pass;
                 let overflow = drain_at!(
                     FinalOut,
                     stdout.total,
                     stderr.total,
-                    Some(_pass),
+                    Some(pass),
                     drain(out_r.0, &mut stdout, r.output_bytes)
                 )? | drain_at!(
                     FinalErr,
                     stdout.total,
                     stderr.total,
-                    Some(_pass),
+                    Some(pass),
                     drain(err_r.0, &mut stderr, r.output_bytes)
                 )?;
                 if overflow && reason == StopReason::Exited {
@@ -792,24 +848,18 @@ fn run_inner(
                 dedicated: false,
                 stop_reason: reason,
                 exit_code: if reason == StopReason::Exited {
-                    Some(code as i32)
+                    Some(code.cast_signed())
                 } else {
                     None
                 },
                 cleanup_confirmed: true,
                 matches_current_user: true,
                 stdout: bounded_text(
-                    redact(
-                        String::from_utf8_lossy(&stdout.bytes).into_owned(),
-                        settings,
-                    ),
+                    &redact(&String::from_utf8_lossy(&stdout.bytes), settings),
                     r.output_bytes,
                 ),
                 stderr: bounded_text(
-                    redact(
-                        String::from_utf8_lossy(&stderr.bytes).into_owned(),
-                        settings,
-                    ),
+                    &redact(&String::from_utf8_lossy(&stderr.bytes), settings),
                     r.output_bytes,
                 ),
                 stdout_dropped_bytes: stdout.dropped(r.output_bytes),
@@ -817,10 +867,14 @@ fn run_inner(
             })
         })();
         if result.is_err() {
-            let _replay_terminate = TerminateProcess(process.0, 1);
-            diagnostic!(native_replay::terminate_result(_replay_terminate != 0));
-            let _replay_stop = job.stop();
-            diagnostic!(native_replay::stop_result(_replay_stop));
+            let replay_terminate = TerminateProcess(process.0, 1);
+            diagnostic!(native_replay::terminate_result(replay_terminate != 0));
+            #[cfg(not(test))]
+            let _ = replay_terminate;
+            let replay_stop = job.stop();
+            diagnostic!(native_replay::stop_result(replay_stop));
+            #[cfg(not(test))]
+            let _ = replay_stop;
             execution.quarantined.store(true, Ordering::Release);
         }
         diagnostic!(native_replay::cleanup(&process, &job));
@@ -991,9 +1045,13 @@ pub(crate) mod tests {
             ];
             let line = args.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ");
             let mut count = 0;
-            let ptr = CommandLineToArgvW(wide(std::ffi::OsStr::new(&line)).as_ptr(), &mut count);
+            let ptr =
+                CommandLineToArgvW(wide(std::ffi::OsStr::new(&line)).as_ptr(), &raw mut count);
             assert!(!ptr.is_null());
-            assert_eq!(count, args.len() as i32);
+            assert_eq!(
+                count,
+                i32::try_from(args.len()).expect("value fits the integer cast")
+            );
             for (i, a) in args.iter().enumerate() {
                 let p = *ptr.add(i);
                 let mut n = 0;
@@ -1061,12 +1119,12 @@ pub(crate) mod tests {
                         .map(|v| v as HANDLE)
                         .find(|&h| {
                             let (mut flags, mut copy) = (0, null_mut());
-                            GetHandleInformation(h, &mut flags) != 0
+                            GetHandleInformation(h, &raw mut flags) != 0
                                 && if DuplicateHandle(
                                     GetCurrentProcess(),
                                     h,
                                     GetCurrentProcess(),
-                                    &mut copy,
+                                    &raw mut copy,
                                     0,
                                     0,
                                     DUPLICATE_SAME_ACCESS,
@@ -1086,7 +1144,7 @@ pub(crate) mod tests {
                 if std::env::var_os("ARX_UNIT_REUSE").is_some() {
                     let mut flags = 0;
                     for _ in 0..4096 {
-                        if GetHandleInformation(sentinel, &mut flags) != 0 {
+                        if GetHandleInformation(sentinel, &raw mut flags) != 0 {
                             break;
                         }
                         let event = Handle(CreateEventW(null(), 1, 0, null()));
@@ -1094,7 +1152,7 @@ pub(crate) mod tests {
                         held.push(event);
                     }
                     assert_ne!(
-                        GetHandleInformation(sentinel, &mut flags),
+                        GetHandleInformation(sentinel, &raw mut flags),
                         0,
                         "reuse fixture did not occupy slot"
                     );
@@ -1106,7 +1164,7 @@ pub(crate) mod tests {
                     GetCurrentProcess(),
                     sentinel,
                     GetCurrentProcess(),
-                    &mut candidate,
+                    &raw mut candidate,
                     0,
                     0,
                     DUPLICATE_SAME_ACCESS,
@@ -1407,7 +1465,7 @@ pub(crate) mod tests {
         unsafe {
             let mut token = null_mut();
             assert_ne!(
-                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token),
                 0
             );
             let token = Handle(token);
@@ -1417,9 +1475,9 @@ pub(crate) mod tests {
                 GetTokenInformation(
                     token.0,
                     TokenElevation,
-                    (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-                    size_of_val(&elevation) as u32,
-                    &mut n
+                    (&raw mut elevation).cast(),
+                    u32::try_from(size_of_val(&elevation)).expect("value fits the integer cast"),
+                    &raw mut n
                 ),
                 0
             );
@@ -1573,7 +1631,10 @@ pub(crate) mod tests {
         drop(dir);
         let mut before = 0;
         unsafe {
-            assert_ne!(GetProcessHandleCount(GetCurrentProcess(), &mut before), 0);
+            assert_ne!(
+                GetProcessHandleCount(GetCurrentProcess(), &raw mut before),
+                0
+            );
         }
         for index in 0..8 {
             let (_dir, e, r) = fixture("overflow");
@@ -1584,7 +1645,10 @@ pub(crate) mod tests {
         }
         let mut after = 0;
         unsafe {
-            assert_ne!(GetProcessHandleCount(GetCurrentProcess(), &mut after), 0);
+            assert_ne!(
+                GetProcessHandleCount(GetCurrentProcess(), &raw mut after),
+                0
+            );
         }
         assert!(
             after <= before + 4,

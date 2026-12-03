@@ -8,7 +8,7 @@ use std::io::Read;
 #[path = "checks.rs"]
 mod checks;
 
-const VAULT_BUDGET: Duration = Duration::from_secs(720);
+const VAULT_BUDGET: Duration = Duration::from_mins(12);
 
 fn map_fail(fail: checks::Fail) -> Failure {
     match fail {
@@ -58,7 +58,7 @@ pub(super) fn require_qualification(catalog: &Value, plan: &Plan) -> Result<Stri
         .as_deref()
         .ok_or(Failure::Check("qualification_required"))?;
     checks::qualification(catalog, pin, recipes(plan))
-        .map(|digest| digest.to_owned())
+        .map(std::borrow::ToOwned::to_owned)
         .map_err(map_fail)
 }
 

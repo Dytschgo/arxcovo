@@ -164,9 +164,9 @@ pub(super) fn read_policy_value(hive: Hive, key: &str, value: &str) -> PolicyVal
             key.as_ptr(),
             value.as_ptr(),
             RRF_RT_ANY | RRF_NOEXPAND,
-            &mut kind,
+            &raw mut kind,
             null_mut(),
-            &mut size,
+            &raw mut size,
         )
     };
     match found {
@@ -185,8 +185,8 @@ pub(super) fn read_policy_value(hive: Hive, key: &str, value: &str) -> PolicyVal
             value.as_ptr(),
             RRF_RT_REG_DWORD,
             null_mut(),
-            (&mut data as *mut u32).cast(),
-            &mut size,
+            (&raw mut data).cast(),
+            &raw mut size,
         )
     };
     if read == ERROR_SUCCESS {

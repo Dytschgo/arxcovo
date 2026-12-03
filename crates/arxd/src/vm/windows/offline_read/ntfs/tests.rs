@@ -38,9 +38,9 @@ fn put_be64(out: &mut [u8], at: usize, value: u64) {
 }
 
 fn cell(hive: &mut [u8], at: usize, value: &[u8]) {
-    let size = (value.len() + 4).next_multiple_of(8);
+    let size = i32::try_from((value.len() + 4).next_multiple_of(8)).unwrap();
     let start = 4096 + at;
-    put_le32(hive, start, (-(size as i32)) as u32);
+    put_le32(hive, start, (-size).cast_unsigned());
     hive[start + 4..start + 4 + value.len()].copy_from_slice(value);
 }
 
@@ -79,18 +79,18 @@ fn hive() -> Vec<u8> {
         node[..2].copy_from_slice(b"nk");
         put_le16(&mut node, 2, 0x20);
         if index != 0 {
-            put_le32(&mut node, 16, (at - 128) as u32);
+            put_le32(&mut node, 16, u32::try_from(at - 128).unwrap());
         }
-        put_le16(&mut node, 72, name.len() as u16);
+        put_le16(&mut node, 72, u16::try_from(name.len()).unwrap());
         node[76..76 + name.len()].copy_from_slice(name.as_bytes());
         if index < 5 {
             put_le32(&mut node, 20, 1);
             let mut list = [0; 8];
             list[..2].copy_from_slice(b"li");
             put_le16(&mut list, 2, 1);
-            put_le32(&mut list, 4, (at + 128) as u32);
+            put_le32(&mut list, 4, u32::try_from(at + 128).unwrap());
             let off = 800 + index * 16;
-            put_le32(&mut node, 28, off as u32);
+            put_le32(&mut node, 28, u32::try_from(off).unwrap());
             cell(&mut hive, off, &list);
         } else {
             put_le32(&mut node, 36, 1);
@@ -103,7 +103,11 @@ fn hive() -> Vec<u8> {
     let mut value = [0; 32];
     value[..2].copy_from_slice(b"vk");
     put_le16(&mut value, 2, 10);
-    put_le32(&mut value, 4, (REG_KEY.len() as u32 + 1) * 2);
+    put_le32(
+        &mut value,
+        4,
+        (u32::try_from(REG_KEY.len()).unwrap() + 1) * 2,
+    );
     put_le32(&mut value, 8, 928);
     put_le32(&mut value, 12, 1);
     put_le16(&mut value, 16, 1);
@@ -116,7 +120,7 @@ fn hive() -> Vec<u8> {
         .collect();
     cell(&mut hive, 928, &text);
     let end = 928 + (text.len() + 4).next_multiple_of(8);
-    put_le32(&mut hive, 4096 + end, (4096 - end) as u32);
+    put_le32(&mut hive, 4096 + end, u32::try_from(4096 - end).unwrap());
     hive
 }
 
@@ -126,19 +130,19 @@ fn resident_named(kind: u32, attr_name: &[u8], value: &[u8]) -> Vec<u8> {
     let len = (value_offset + value.len()).next_multiple_of(8);
     let mut attr = vec![0; len];
     put_le32(&mut attr, 0, kind);
-    put_le32(&mut attr, 4, len as u32);
-    attr[9] = (attr_name.len() / 2) as u8;
+    put_le32(&mut attr, 4, u32::try_from(len).unwrap());
+    attr[9] = u8::try_from(attr_name.len() / 2).unwrap();
     put_le16(
         &mut attr,
         10,
         if attr_name.is_empty() {
             0
         } else {
-            name_offset as u16
+            u16::try_from(name_offset).unwrap()
         },
     );
-    put_le32(&mut attr, 16, value.len() as u32);
-    put_le16(&mut attr, 20, value_offset as u16);
+    put_le32(&mut attr, 16, u32::try_from(value.len()).unwrap());
+    put_le16(&mut attr, 20, u16::try_from(value_offset).unwrap());
     if !attr_name.is_empty() {
         attr[name_offset..name_offset + attr_name.len()].copy_from_slice(attr_name);
     }
@@ -161,26 +165,26 @@ fn extent_runs(kind: u32, attr_name: &[u8], runs: &[(u8, u8)]) -> Vec<u8> {
         prev_lcn = i64::from(start);
         encoded.push(0x11);
         encoded.push(count);
-        encoded.push(delta as i8 as u8);
+        encoded.push(i8::try_from(delta).unwrap().cast_unsigned());
     }
     encoded.push(0);
     let len = (runs_offset + encoded.len()).next_multiple_of(8);
     let mut attr = vec![0; len];
     put_le32(&mut attr, 0, kind);
-    put_le32(&mut attr, 4, len as u32);
+    put_le32(&mut attr, 4, u32::try_from(len).unwrap());
     attr[8] = 1;
-    attr[9] = (attr_name.len() / 2) as u8;
+    attr[9] = u8::try_from(attr_name.len() / 2).unwrap();
     put_le16(
         &mut attr,
         10,
         if attr_name.is_empty() {
             0
         } else {
-            name_offset as u16
+            u16::try_from(name_offset).unwrap()
         },
     );
     put_le64(&mut attr, 24, total_clusters - 1);
-    put_le16(&mut attr, 32, runs_offset as u16);
+    put_le16(&mut attr, 32, u16::try_from(runs_offset).unwrap());
     for at in [40, 48, 56] {
         put_le64(&mut attr, at, total_clusters * 4096);
     }
@@ -198,7 +202,7 @@ fn extent(start: u8, clusters: u8) -> Vec<u8> {
 fn filename_bytes(parent: u64, name: &str) -> Vec<u8> {
     let mut filename = vec![0; 66 + name.len() * 2];
     put_le64(&mut filename, 0, (1 << 48) | parent);
-    filename[64] = name.len() as u8;
+    filename[64] = u8::try_from(name.len()).unwrap();
     filename[65] = 1;
     for (index, unit) in name.encode_utf16().enumerate() {
         put_le16(&mut filename, 66 + 2 * index, unit);
@@ -223,8 +227,8 @@ fn index_root_i30(parent: u64, children: &[(u64, &str)]) -> Vec<u8> {
         let entry_len = (16 + key.len()).next_multiple_of(8);
         let mut entry = vec![0u8; entry_len];
         put_le64(&mut entry, 0, (1 << 48) | child_num);
-        put_le16(&mut entry, 8, entry_len as u16);
-        put_le16(&mut entry, 10, key.len() as u16);
+        put_le16(&mut entry, 8, u16::try_from(entry_len).unwrap());
+        put_le16(&mut entry, 10, u16::try_from(key.len()).unwrap());
         entry[16..16 + key.len()].copy_from_slice(&key);
         body.extend_from_slice(&entry);
     }
@@ -233,7 +237,7 @@ fn index_root_i30(parent: u64, children: &[(u64, &str)]) -> Vec<u8> {
     put_le16(&mut end, 8, 16);
     put_le32(&mut end, 12, 0x02);
     body.extend_from_slice(&end);
-    let used = (body.len() - 16) as u32;
+    let used = u32::try_from(body.len() - 16).unwrap();
     put_le32(&mut body, 20, used);
     put_le32(&mut body, 24, used);
     resident_named(INDEX_ROOT, &I30_NAME, &body)
@@ -263,7 +267,7 @@ fn record_at(backing: &mut [u8], byte_offset: usize, folder: bool, attrs: &[Vec<
         at += attr.len();
     }
     put_le32(record, at, u32::MAX);
-    put_le32(record, 24, (at + 4) as u32);
+    put_le32(record, 24, u32::try_from(at + 4).unwrap());
     for end in [512, 1024] {
         put_le16(record, end - 2, 0x12ab);
     }
@@ -273,13 +277,9 @@ fn record(backing: &mut [u8], number: usize, folder: bool, attrs: &[Vec<u8>]) {
     record_at(backing, MFT + number * 1024, folder, attrs);
 }
 
-fn raw_image() -> Vec<u8> {
-    let mut raw = vec![0; 4 * CLUSTER];
-    let last = raw.len() as u64 / 512 - 1;
-    let backup_entries_lba = last - 1;
-    let end_usable = last - 2;
+fn write_gpt_layout(raw: &mut [u8], last: u64, backup_entries_lba: u64, end_usable: u64) {
     raw[450] = 0xee;
-    put_le32(&mut raw, 454, 1);
+    put_le32(raw, 454, 1);
     raw[510..512].copy_from_slice(&[0x55, 0xaa]);
     let mut entries_copy = [0u8; 128];
     entries_copy[..16].copy_from_slice(&BASIC_DATA);
@@ -287,45 +287,48 @@ fn raw_image() -> Vec<u8> {
     put_le64(&mut entries_copy, 32, 64);
     put_le64(&mut entries_copy, 40, end_usable);
     raw[1024..1152].copy_from_slice(&entries_copy);
-    let backup_entries_at = (backup_entries_lba * 512) as usize;
+    let backup_entries_at = usize::try_from(backup_entries_lba * 512).unwrap();
     raw[backup_entries_at..backup_entries_at + 128].copy_from_slice(&entries_copy);
     let entries_sum = crc32(&entries_copy);
     let disk_guid = [0x33u8; 16];
 
-    let gpt = &mut raw[512..1024];
-    gpt[..8].copy_from_slice(b"EFI PART");
-    put_le32(gpt, 8, 0x0001_0000);
-    put_le32(gpt, 12, 92);
-    for (at, value) in [(24, 1), (32, last), (40, 34), (48, end_usable), (72, 2)] {
-        put_le64(gpt, at, value);
-    }
-    gpt[56..72].copy_from_slice(&disk_guid);
-    put_le32(gpt, 80, 1);
-    put_le32(gpt, 84, 128);
-    put_le32(gpt, 88, entries_sum);
-    let check = crc32(&gpt[..92]);
-    put_le32(gpt, 16, check);
-
-    let backup_at = (last * 512) as usize;
-    let backup = &mut raw[backup_at..backup_at + 512];
-    backup[..8].copy_from_slice(b"EFI PART");
-    put_le32(backup, 8, 0x0001_0000);
-    put_le32(backup, 12, 92);
-    for (at, value) in [
-        (24, last),
-        (32, 1),
-        (40, 34),
-        (48, end_usable),
-        (72, backup_entries_lba),
+    for (offset, header_lba, alt_lba, entries_lba) in [
+        (512usize, 1u64, last, 2u64),
+        (
+            usize::try_from(last * 512).unwrap(),
+            last,
+            1u64,
+            backup_entries_lba,
+        ),
     ] {
-        put_le64(backup, at, value);
+        let header = &mut raw[offset..offset + 512];
+        header[..8].copy_from_slice(b"EFI PART");
+        put_le32(header, 8, 0x0001_0000);
+        put_le32(header, 12, 92);
+        for (at, value) in [
+            (24, header_lba),
+            (32, alt_lba),
+            (40, 34),
+            (48, end_usable),
+            (72, entries_lba),
+        ] {
+            put_le64(header, at, value);
+        }
+        header[56..72].copy_from_slice(&disk_guid);
+        put_le32(header, 80, 1);
+        put_le32(header, 84, 128);
+        put_le32(header, 88, entries_sum);
+        let check = crc32(&header[..92]);
+        put_le32(header, 16, check);
     }
-    backup[56..72].copy_from_slice(&disk_guid);
-    put_le32(backup, 80, 1);
-    put_le32(backup, 84, 128);
-    put_le32(backup, 88, entries_sum);
-    let backup_check = crc32(&backup[..92]);
-    put_le32(backup, 16, backup_check);
+}
+
+fn raw_image() -> Vec<u8> {
+    let mut raw = vec![0; 4 * CLUSTER];
+    let last = raw.len() as u64 / 512 - 1;
+    let backup_entries_lba = last - 1;
+    let end_usable = last - 2;
+    write_gpt_layout(&mut raw, last, backup_entries_lba, end_usable);
 
     let boot = &mut raw[START..START + 512];
     boot[3..11].copy_from_slice(b"NTFS    ");
@@ -334,7 +337,7 @@ fn raw_image() -> Vec<u8> {
     boot[13] = 8;
     put_le64(boot, 40, end_usable - 64 + 1);
     put_le64(boot, 48, 4);
-    boot[64] = (-10i8) as u8;
+    boot[64] = (-10i8).cast_unsigned();
 
     // Allocate records 0..16 in $MFT $BITMAP.
     let mft_bm = [0xffu8; 4];
@@ -418,7 +421,7 @@ fn qcow(raw: &[u8], backing: Option<&str>) -> Vec<u8> {
     }
     if let Some(path) = backing {
         put_be64(&mut disk, 8, 128);
-        put_be32(&mut disk, 16, path.len() as u32);
+        put_be32(&mut disk, 16, u32::try_from(path.len()).unwrap());
         put_be32(&mut disk, 104, 0xe279_2aca);
         put_be32(&mut disk, 108, 5);
         disk[112..117].copy_from_slice(b"qcow2");
@@ -540,7 +543,7 @@ fn hash_reader_refuses_a_byte_beyond_the_budget() {
 
 #[test]
 fn data_cluster_cannot_read_a_refcounted_metadata_cluster() {
-    let mut disk = qcow(&[7; CLUSTER], None);
+    let mut disk = qcow(&vec![7; CLUSTER], None);
     put_be64(&mut disk, 4 * CLUSTER, 3 * CLUSTER as u64);
     let mut image = Image::open(
         Cursor::new(disk),
@@ -555,7 +558,11 @@ fn data_cluster_cannot_read_a_refcounted_metadata_cluster() {
 fn free_cell_must_end_inside_its_hive_bin() {
     let mut raw = raw_image();
     let end = 928 + (REG_KEY.encode_utf16().count() * 2 + 6).next_multiple_of(8);
-    put_le32(&mut raw, HIVE + 4096 + end, (4096 - end + 8) as u32);
+    put_le32(
+        &mut raw,
+        HIVE + 4096 + end,
+        u32::try_from(4096 - end + 8).unwrap(),
+    );
     assert_eq!(inspect(qcow(&raw, None)), Err(Invalid));
 }
 
@@ -617,12 +624,12 @@ fn malformed_offsets_tables_and_lengths_refuse_without_panicking() {
         assert_eq!(inspect(bad), Err(Invalid));
     }
     for (at, value) in [
-        (512 + 80, u32::MAX),                 // oversized GPT directory
-        (MFT + 56 + 40, u32::MAX),            // MFT allocation outside volume
-        (MFT + 5 * 1024 + 510, u32::MAX),     // torn NTFS fixup
-        (HIVE + 4096 + 800 + 8, 32),          // key refers to its parent
-        (HIVE + 4096 + 928, i32::MIN as u32), // overflow cell size
-        (HIVE + 4096 + 888 + 12, u32::MAX),   // value data offset out of bounds
+        (512 + 80, u32::MAX),                          // oversized GPT directory
+        (MFT + 56 + 40, u32::MAX),                     // MFT allocation outside volume
+        (MFT + 5 * 1024 + 510, u32::MAX),              // torn NTFS fixup
+        (HIVE + 4096 + 800 + 8, 32),                   // key refers to its parent
+        (HIVE + 4096 + 928, i32::MIN.cast_unsigned()), // overflow cell size
+        (HIVE + 4096 + 888 + 12, u32::MAX),            // value data offset out of bounds
     ] {
         let mut bad = raw.clone();
         put_le32(&mut bad, at, value);
@@ -632,7 +639,7 @@ fn malformed_offsets_tables_and_lengths_refuse_without_panicking() {
 
 #[test]
 fn a_partial_host_cluster_refuses_even_a_read_inside_its_existing_prefix() {
-    let raw = [1u8; CLUSTER];
+    let raw = vec![1u8; CLUSTER];
     let mut file = qcow(&raw, None);
     file.truncate(file.len() - 1);
     let mut image = Image::open(
@@ -749,7 +756,7 @@ fn fragmented_mft_reads_and_budget_limits_refuse_exhaustion() {
     assert_eq!(
         inspect_with(
             valid.clone(),
-            Budget::new(Instant::now() - Duration::from_secs(1))
+            Budget::new(Instant::now().checked_sub(Duration::from_secs(1)).unwrap())
         ),
         Err(Invalid)
     );

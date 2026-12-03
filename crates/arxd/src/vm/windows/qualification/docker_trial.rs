@@ -1212,6 +1212,15 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
     }
 
     pub(super) fn run(mut self) -> Result<Outcome, RunError> {
+        #[derive(Serialize)]
+        struct Summary {
+            blocked_at: Option<Stage>,
+            unattempted: Vec<Stage>,
+            unmeasured: [&'static str; 0],
+            dispatched_effects: u16,
+            charge_retained: bool,
+            late: Option<Diagnostic>,
+        }
         if self.custody.scope.run != self.evidence.run()
             || self.custody.scope.evidence != self.evidence.scope()
             || self.stock.inventory != self.dependencies.stock_inventory
@@ -1329,15 +1338,6 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                 finished_ms: row.finished_ms,
             })
             .collect();
-        #[derive(Serialize)]
-        struct Summary {
-            blocked_at: Option<Stage>,
-            unattempted: Vec<Stage>,
-            unmeasured: [&'static str; 0],
-            dispatched_effects: u16,
-            charge_retained: bool,
-            late: Option<Diagnostic>,
-        }
         let summary = Summary {
             blocked_at: rows
                 .iter()

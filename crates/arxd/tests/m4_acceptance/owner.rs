@@ -55,8 +55,8 @@ mod private_fixture;
 
 const RPC: Duration = Duration::from_secs(15);
 const TICK: Duration = Duration::from_secs(2);
-const VM_WORK: Duration = Duration::from_secs(360);
-const EXPIRY_GRACE: Duration = Duration::from_secs(180);
+const VM_WORK: Duration = Duration::from_mins(6);
+const EXPIRY_GRACE: Duration = Duration::from_mins(3);
 const UBUNTU_TTL: i64 = 1_800;
 const WINDOWS_TTL: i64 = 2_400;
 const SCRIPT_TIMEOUT: u64 = 30;

@@ -93,7 +93,7 @@ impl Status {
             dwWaitHint: hint,
         };
         // SAFETY: this handle is the live registration and status is initialized.
-        unsafe { SetServiceStatus(self.handle, &status) != 0 }
+        unsafe { SetServiceStatus(self.handle, &raw const status) != 0 }
     }
 }
 
@@ -332,7 +332,7 @@ fn discover_once(stop: &OwnedHandle, deadline: Instant) -> Result<Discovery, &'s
         };
         // SAFETY: initialized, correctly sized interface output for this set.
         if unsafe {
-            SetupDiEnumDeviceInterfaces(devices.0, null(), &PORT_GUID, index, &mut interface)
+            SetupDiEnumDeviceInterfaces(devices.0, null(), &PORT_GUID, index, &raw mut interface)
         } == 0
         {
             return if unsafe { GetLastError() } == ERROR_NO_MORE_ITEMS {
@@ -353,10 +353,10 @@ fn discover_once(stop: &OwnedHandle, deadline: Instant) -> Result<Discovery, &'s
         if unsafe {
             SetupDiGetDeviceInterfaceDetailW(
                 devices.0,
-                &interface,
+                &raw const interface,
                 detail.as_mut_ptr().cast(),
                 size_of_val(&detail) as u32,
-                &mut used,
+                &raw mut used,
                 null_mut(),
             )
         } == 0

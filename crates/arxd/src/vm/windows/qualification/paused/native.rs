@@ -132,14 +132,14 @@ impl<'a> FirmwareProbePermit<'a> {
     pub(in crate::vm::windows::qualification) fn prepare(
         baseline: &'a Baseline,
     ) -> Result<Self, NativeRefusal> {
-        if !baseline._held.full_test {
+        if !baseline.held.full_test {
             return Err(NativeRefusal::QualificationMissing);
         }
         Prepared::new(baseline).map(Self)
     }
 
     /// Pass only for the fixed SEC marker, bounded prelaunch quiet check,
-    /// bounded QMP exchange and independently confirmed CleanRelease.
+    /// bounded QMP exchange and independently confirmed `CleanRelease`.
     pub async fn run(self, cancel: &Shutdown) -> FirmwareProbe {
         let Prepared {
             mut host,
@@ -247,7 +247,7 @@ impl<'a> SupervisorLossPermit<'a> {
     pub(in crate::vm::windows::qualification) fn prepare(
         baseline: &'a Baseline,
     ) -> Result<Self, NativeRefusal> {
-        if !baseline._held.full_test {
+        if !baseline.held.full_test {
             return Err(NativeRefusal::QualificationMissing);
         }
         Prepared::new(baseline).map(Self)
@@ -443,7 +443,7 @@ impl<'a> CapacityProbePermit<'a> {
     pub(in crate::vm::windows::qualification) fn prepare(
         baseline: &'a Baseline,
     ) -> Result<Self, NativeRefusal> {
-        if !baseline._held.full_test || baseline._held.scope.is_none() {
+        if !baseline.held.full_test || baseline.held.scope.is_none() {
             return Err(NativeRefusal::QualificationMissing);
         }
         Prepared::new(baseline).map(Self)
@@ -457,8 +457,8 @@ impl<'a> CapacityProbePermit<'a> {
         let host = self.0.host;
         let cutoff = Tick::now() + Duration::from_secs(15);
         let reason = NativeRefusal::DiskCeilingUnverified;
-        let root = &host.baseline._held.trial.leaf;
-        let Some(scope) = host.baseline._held.scope.as_ref() else {
+        let root = &host.baseline.held.trial.leaf;
+        let Some(scope) = host.baseline.held.scope.as_ref() else {
             return CapacityProbe {
                 accepted: false,
                 refusal: Some(NativeRefusal::QualificationMissing),
@@ -712,7 +712,7 @@ impl<'a> ReserveActivityPermit<'a> {
     pub(in crate::vm::windows::qualification) fn prepare(
         baseline: &'a Baseline,
     ) -> Result<Self, NativeRefusal> {
-        if !baseline._held.full_test || baseline._held.witness_session.is_none() {
+        if !baseline.held.full_test || baseline.held.witness_session.is_none() {
             return Err(NativeRefusal::QualificationMissing);
         }
         Prepared::new(baseline).map(Self)
@@ -762,7 +762,7 @@ impl<'a> ReserveActivityPermit<'a> {
         }
         let witness = host
             .baseline
-            ._held
+            .held
             .witness_session
             .as_ref()
             .expect("prepare requires witness_session");
@@ -1054,10 +1054,10 @@ async fn observe_console_transitions(
     witness: &WtsAccount,
     cancel: &Shutdown,
 ) -> Option<[u64; 5]> {
-    let initial = capture_transition_snapshot(&baseline._held).ok()?;
+    let initial = capture_transition_snapshot(&baseline.held).ok()?;
     let mut machine = ConsoleWitnessMachine::begin(witness.clone(), &initial).ok()?;
     let mut output = [0; 5];
-    let deadline = Tick::now() + Duration::from_secs(20 * 60);
+    let deadline = Tick::now() + Duration::from_mins(20);
     let prompts = [
         "Console witness: make one new input in the unlocked owner session.",
         "Console witness: lock the owner session.",
@@ -1074,7 +1074,7 @@ async fn observe_console_transitions(
             eprintln!("{}", prompts[phase]);
             prompted = Some(phase);
         }
-        let snapshot = capture_transition_snapshot(&baseline._held).ok()?;
+        let snapshot = capture_transition_snapshot(&baseline.held).ok()?;
         match machine.step(&snapshot) {
             ConsoleStep::Pending => {}
             ConsoleStep::PhaseMatched(done) => {
@@ -1085,8 +1085,8 @@ async fn observe_console_transitions(
         }
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return None,
-            _ = tokio::time::sleep_until((Tick::now() + Duration::from_millis(250)).min(deadline)) => {}
+            () = cancel.cancelled() => return None,
+            () = tokio::time::sleep_until((Tick::now() + Duration::from_millis(250)).min(deadline)) => {}
         }
     }
 }
@@ -1105,13 +1105,14 @@ impl<'a> NetworkProbePermit<'a> {
     pub(in crate::vm::windows::qualification) fn prepare(
         baseline: &'a Baseline,
     ) -> Result<Self, NativeRefusal> {
-        if !baseline._held.full_test || baseline._held.network.is_none() {
+        if !baseline.held.full_test || baseline.held.network.is_none() {
             return Err(NativeRefusal::NetworkFenceUnverified);
         }
         Prepared::new(baseline).map(Self)
     }
 
     pub async fn run(self, cancel: &Shutdown) -> NetworkProbe {
+        use crate::vm::qualification_record::{Observation, Origin, Stage};
         const SEED: &str = ".arx-network-cidata.iso";
         const CHARGE: &str = ".arx-network-seed-charge";
         const MAX_SEED: u64 = 64 * 1024;
@@ -1122,7 +1123,7 @@ impl<'a> NetworkProbePermit<'a> {
             bios,
         } = self.0;
         let baseline = host.baseline;
-        let trial = &baseline._held.trial;
+        let trial = &baseline.held.trial;
         let reason = NativeRefusal::NetworkFenceUnverified;
         let envelope = JobEnvelope::NETWORK_LIVE;
         let mut nonce = [0; 16];
@@ -1133,7 +1134,7 @@ impl<'a> NetworkProbePermit<'a> {
         };
         let setup = (|| {
             getrandom::fill(&mut nonce).map_err(|_| reason)?;
-            let source = baseline._held.network.as_ref().ok_or(reason)?;
+            let source = baseline.held.network.as_ref().ok_or(reason)?;
             let code = data.join(CODE).map_err(|_| reason)?;
             let vars = data.join(VARS).map_err(|_| reason)?;
             let path = trial.path.join(SEED).map_err(|_| reason)?;
@@ -1149,7 +1150,7 @@ impl<'a> NetworkProbePermit<'a> {
             Ok(setup) => setup,
             Err(reason) => return absent(reason),
         };
-        let deadline = Tick::now() + Duration::from_secs(240);
+        let deadline = Tick::now() + Duration::from_mins(4);
         if !host_dns_servers().is_ok_and(|resolvers| source.witnesses.valid(&resolvers)) {
             return absent(reason);
         }
@@ -1184,7 +1185,7 @@ impl<'a> NetworkProbePermit<'a> {
             drop(file);
             let mut seed = super::super::capacity::walk(
                 &super::super::capacity::MountManager,
-                &baseline._held.volumes[0],
+                &baseline.held.volumes[0],
                 &path,
                 false,
                 false,
@@ -1270,7 +1271,6 @@ impl<'a> NetworkProbePermit<'a> {
                 release,
             )
         });
-        use crate::vm::qualification_record::{Observation, Origin, Stage};
         let accepted = host
             .network_report
             .get()

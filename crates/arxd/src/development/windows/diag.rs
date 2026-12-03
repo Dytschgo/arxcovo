@@ -511,8 +511,8 @@ mod diag {
                 .flat_map(|(_, v)| v.iter().copied())
                 .collect();
             let mut actual = labels.to_vec();
-            expected.sort();
-            actual.sort();
+            expected.sort_unstable();
+            actual.sort_unstable();
             actual == expected
         }
         #[test]
@@ -588,7 +588,7 @@ mod diag {
             );
             assert_eq!(create_calls(), 0);
             assert!(record().is_none());
-            let (_, next) = observe(|| {
+            let ((), next) = observe(|| {
                 let _run = Invocation::enter();
             });
             assert_eq!(next.create_calls, 0);
