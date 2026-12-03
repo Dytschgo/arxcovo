@@ -28,6 +28,7 @@ import ipaddress
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -41,7 +42,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from observer_files import (
-    Refused, directory, need, publish_noreplace, read_bounded, read_private_key, require_time, write_private_key,
+    Refused, directory, need, ordinary, publish_noreplace, read_bounded, read_private_key, require_time,
+    write_private_key,
 )
 
 ARM_SECONDS = 120
@@ -246,6 +248,8 @@ def openssl_verify(raw_pub, msg, signature):
 # file stays first so a neighboring libcrypto-3-x64.dll cannot replace it.
 # That suffixed name is the upstream OpenSSL Windows x64 filename and is
 # used only when it is the allowlisted file actually present.
+# The build tag is sysconfig.get_platform(), not platform.machine(): the
+# latter reports the host CPU and mis-labels WoW64 and x64-on-ARM64.
 _CPYTHON_CRYPTO_DLLS = frozenset({
     "libcrypto-3.dll",
     "libcrypto-3-x64.dll",
@@ -256,69 +260,81 @@ _CRYPTO_DLL_CANDIDATES = {
     "arm64": ("libcrypto-3-arm64.dll",),
     "x86": ("libcrypto-3.dll",),
 }
+_PROCESS_BUILD = {
+    "win-amd64": ("amd64", 8),
+    "win-arm64": ("arm64", 8),
+    "win32": ("x86", 4),
+}
 _CRYPTO_REFUSAL = "Windows CPython OpenSSL 3 library is required for in-memory signing"
 _ARCH_REFUSAL = "Windows CPython architecture is not a supported OpenSSL 3 build"
 
 
-def _windows_crypto_arch(machine, pointer_bytes):
-    if type(pointer_bytes) is not int or pointer_bytes not in (4, 8) or not isinstance(machine, str):
+def _windows_crypto_arch(platform_tag, pointer_bytes):
+    """Map a CPython build tag and pointer width to an allowlisted DLL family."""
+    if type(pointer_bytes) is not int or not isinstance(platform_tag, str):
         raise Refused(_ARCH_REFUSAL)
-    normalized = machine.strip().lower().replace("-", "_")
-    if pointer_bytes == 8 and normalized in {"arm64", "aarch64"}:
-        return "arm64"
-    if pointer_bytes == 8 and normalized in {"amd64", "x86_64"}:
-        return "amd64"
-    if pointer_bytes == 4 and normalized in {"x86", "i386", "i686"}:
-        return "x86"
-    raise Refused(_ARCH_REFUSAL)
-
-
-def _windows_crypto_filename(machine, pointer_bytes, present):
-    """Return the allowlisted DLL filename for this process, or refuse."""
-    if not isinstance(present, (set, frozenset, tuple, list)):
-        raise Refused(_CRYPTO_REFUSAL)
-    found = {name for name in present if isinstance(name, str) and name in _CPYTHON_CRYPTO_DLLS}
-    for name in _CRYPTO_DLL_CANDIDATES[_windows_crypto_arch(machine, pointer_bytes)]:
-        if name in found:
-            return name
-    raise Refused(_CRYPTO_REFUSAL)
+    build = _PROCESS_BUILD.get(platform_tag.strip().lower())
+    if build is None or build[1] != pointer_bytes:
+        raise Refused(_ARCH_REFUSAL)
+    return build[0]
 
 
 def _same_directory(left, right):
     return os.path.normcase(os.fspath(left)) == os.path.normcase(os.fspath(right))
 
 
-def _allowlisted_crypto_path(dll_dir, name):
-    """A regular file with an exact allowlisted name inside dll_dir, or None."""
-    if name not in _CPYTHON_CRYPTO_DLLS or Path(name).name != name:
+def _canonical_directory(path):
+    try:
+        resolved = Path(path).resolve(strict=True)
+    except (OSError, ValueError):
         return None
-    candidate = dll_dir / name
-    if candidate.name != name or not _same_directory(candidate.parent, dll_dir):
+    if not resolved.is_dir():
+        return None
+    return resolved
+
+
+def _allowlisted_crypto_path(dll_dir, name):
+    """Canonical path of one allowlisted DLL inside dll_dir, or None."""
+    if name not in _CPYTHON_CRYPTO_DLLS:
+        return None
+    canonical = _canonical_directory(dll_dir)
+    if canonical is None:
+        return None
+    candidate = canonical / name
+    try:
+        info = candidate.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or not ordinary(info):
         return None
     try:
         resolved = candidate.resolve(strict=True)
-    except OSError:
+    except (OSError, ValueError):
         return None
-    if not resolved.is_file() or resolved.name.lower() != name:
-        return None
-    if not _same_directory(resolved.parent, dll_dir):
+    if resolved.name.lower() != name or not _same_directory(resolved.parent, canonical):
         return None
     return candidate
 
 
-def _windows_crypto_path(ssl_file, machine, pointer_bytes):
+def _windows_crypto_path(ssl_file, platform_tag, pointer_bytes):
     """Absolute path of the one OpenSSL DLL this process may load."""
+    arch = _windows_crypto_arch(platform_tag, pointer_bytes)
     if not isinstance(ssl_file, (str, os.PathLike)):
         raise Refused(_CRYPTO_REFUSAL)
-    ssl_path = Path(ssl_file)
-    if not ssl_path.is_absolute():
+    try:
+        ssl_path = Path(ssl_file)
+        if not ssl_path.is_absolute():
+            raise Refused(_CRYPTO_REFUSAL)
+        dll_dir = _canonical_directory(ssl_path.resolve(strict=True).parent)
+    except Refused:
+        raise
+    except (OSError, ValueError):
+        raise Refused(_CRYPTO_REFUSAL) from None
+    if dll_dir is None:
         raise Refused(_CRYPTO_REFUSAL)
-    dll_dir = ssl_path.resolve().parent
-    if not dll_dir.is_dir():
-        raise Refused(_CRYPTO_REFUSAL)
-    for name in _CRYPTO_DLL_CANDIDATES[_windows_crypto_arch(machine, pointer_bytes)]:
+    for name in _CRYPTO_DLL_CANDIDATES[arch]:
         chosen = _allowlisted_crypto_path(dll_dir, name)
-        if chosen is not None and chosen.is_absolute() and chosen.name in _CPYTHON_CRYPTO_DLLS:
+        if chosen is not None:
             return chosen
     raise Refused(_CRYPTO_REFUSAL)
 
@@ -326,10 +342,10 @@ def _windows_crypto_path(ssl_file, machine, pointer_bytes):
 def _windows_crypto():
     import _ssl
     import ctypes as c
-    import platform
     import struct
+    import sysconfig
 
-    path = _windows_crypto_path(getattr(_ssl, "__file__", None), platform.machine(), struct.calcsize("P"))
+    path = _windows_crypto_path(getattr(_ssl, "__file__", None), sysconfig.get_platform(), struct.calcsize("P"))
     if not path.is_absolute() or path.name not in _CPYTHON_CRYPTO_DLLS:
         raise Refused(_CRYPTO_REFUSAL)
     try:

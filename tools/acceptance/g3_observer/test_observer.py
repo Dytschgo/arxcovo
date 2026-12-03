@@ -1,10 +1,12 @@
 """Synthetic tests for the off-host receiver, signer, forced command, and relay."""
 
+import ctypes
 import hashlib
 import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -446,67 +448,87 @@ class RelayTests(unittest.TestCase):
         self.assertEqual((self.mailbox / "armed.sig").read_bytes(), b"existing")
 
 
+def _windows_short_path(path):
+    """A distinct Windows 8.3 alias, or None when the volume has no short name."""
+    if os.name != "nt":
+        return None
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetShortPathNameW(os.fspath(path), buffer, len(buffer))
+    if length == 0 or length >= len(buffer):
+        return None
+    short = buffer.value
+    canonical = os.path.normcase(os.fspath(Path(path).resolve(strict=True)))
+    if os.path.normcase(short) == canonical:
+        return None
+    return short
+
+
 class WindowsCryptoDllTests(unittest.TestCase):
-    def test_arm64_selects_only_libcrypto_3_arm64(self):
-        present = {
-            "libcrypto-3.dll", "libcrypto-3-x64.dll", "libcrypto-3-arm64.dll", "libcrypto-3-evil.dll",
-        }
-        for machine in ("ARM64", "aarch64", " arm64 "):
-            with self.subTest(machine=machine):
-                self.assertEqual(observer_sign._windows_crypto_filename(machine, 8, present), "libcrypto-3-arm64.dll")
-        for missing in (
-            set(),
-            {"libcrypto-3.dll"},
-            {"libcrypto-3-x64.dll"},
-            {"libcrypto-3-evil.dll"},
-            {"libcrypto-3-arm64.dll "},
-            {"LIBCRYPTO-3-ARM64.DLL"},
-            {r"..\libcrypto-3-arm64.dll"},
-            {"libcrypto-3*.dll"},
-            {"libcrypto-3-arm64.dll.exe"},
-        ):
-            with self.subTest(missing=sorted(missing)):
-                with self.assertRaisesRegex(Refused, "OpenSSL 3 library"):
-                    observer_sign._windows_crypto_filename("ARM64", 8, missing)
-        for bad in ("libcrypto-3-arm64.dll", {"libcrypto-3-arm64.dll": True}, None):
-            with self.subTest(bad=type(bad).__name__):
-                with self.assertRaisesRegex(Refused, "OpenSSL 3 library"):
-                    observer_sign._windows_crypto_filename("ARM64", 8, bad)
-
-    def test_x64_keeps_the_unsuffixed_dll_and_accepts_the_x64_suffix(self):
-        both = {"libcrypto-3-x64.dll", "libcrypto-3.dll", "libcrypto-3-arm64.dll", "libcrypto-3-evil.dll"}
-        self.assertEqual(observer_sign._windows_crypto_filename("AMD64", 8, both), "libcrypto-3.dll")
-        self.assertEqual(observer_sign._windows_crypto_filename("x86_64", 8, {"libcrypto-3.dll"}), "libcrypto-3.dll")
-        self.assertEqual(
-            observer_sign._windows_crypto_filename("AMD64", 8, {"libcrypto-3-x64.dll"}), "libcrypto-3-x64.dll")
-        with self.assertRaisesRegex(Refused, "OpenSSL 3 library"):
-            observer_sign._windows_crypto_filename("AMD64", 8, {"libcrypto-3-arm64.dll", "libcrypto-3-evil.dll"})
-
-    def test_x86_selects_the_unsuffixed_dll_only(self):
-        present = {"libcrypto-3.dll", "libcrypto-3-x64.dll", "libcrypto-3-arm64.dll"}
-        for machine in ("x86", "i386", "i686"):
-            with self.subTest(machine=machine):
-                self.assertEqual(observer_sign._windows_crypto_filename(machine, 4, present), "libcrypto-3.dll")
-        with self.assertRaisesRegex(Refused, "OpenSSL 3 library"):
-            observer_sign._windows_crypto_filename("x86", 4, {"libcrypto-3-x64.dll", "libcrypto-3-arm64.dll"})
-
-    def test_unknown_architectures_are_refused(self):
-        present = {"libcrypto-3.dll", "libcrypto-3-x64.dll", "libcrypto-3-arm64.dll"}
-        cases = (
-            ("ARM", 4), ("ia64", 8), ("AMD64", 4), ("ARM64", 4), ("x86", 8),
-            ("", 8), (None, 8), ("ARM64", True), ("ARM64", 16),
-        )
-        for machine, pointer in cases:
-            with self.subTest(machine=machine, pointer=pointer):
-                with self.assertRaisesRegex(Refused, "not a supported OpenSSL 3 build"):
-                    observer_sign._windows_crypto_filename(machine, pointer, present)
-
-    def _load(self, dll_dir, machine, pointer, filename, extras=()):
+    def _plant(self, folder, filename, extras=()):
+        dll_dir = Path(folder)
         ssl = dll_dir / "_ssl.pyd"
         ssl.write_bytes(b"x")
         (dll_dir / filename).write_bytes(b"MZ")
         for extra in extras:
-            (dll_dir / extra).write_bytes(b"MZ")
+            target = dll_dir / extra
+            if not target.exists():
+                target.write_bytes(b"MZ")
+        return ssl
+
+    def test_process_build_selects_its_own_crypto_dll(self):
+        # Host CPU tags such as AMD64/ARM64 are not build tags. WoW64 is win32,
+        # and x64 Python emulated on ARM64 is win-amd64, so neither loads the
+        # ARM64 DLL just because platform.machine() says ARM64.
+        cases = (
+            ("win-arm64", 8, "libcrypto-3-arm64.dll", ("libcrypto-3.dll", "libcrypto-3-x64.dll", "libcrypto-3-evil.dll")),
+            ("Win-ARM64", 8, "libcrypto-3-arm64.dll", ("libcrypto-3.dll",)),
+            ("win-amd64", 8, "libcrypto-3.dll", ("libcrypto-3-x64.dll", "libcrypto-3-arm64.dll", "libcrypto-3-evil.dll")),
+            ("WIN-AMD64", 8, "libcrypto-3-x64.dll", ("libcrypto-3-arm64.dll", "libcrypto-3-evil.dll")),
+            ("win32", 4, "libcrypto-3.dll", ("libcrypto-3-x64.dll", "libcrypto-3-arm64.dll", "libcrypto-3-evil.dll")),
+        )
+        for tag, pointer, filename, extras in cases:
+            with self.subTest(tag=tag, filename=filename):
+                with tempfile.TemporaryDirectory() as folder:
+                    ssl = self._plant(folder, filename, extras)
+                    chosen = observer_sign._windows_crypto_path(ssl, tag, pointer)
+                    self.assertEqual(chosen.name, filename)
+                    self.assertEqual(chosen.parent, Path(folder).resolve(strict=True))
+                    self.assertNotEqual(chosen.name, "libcrypto-3-evil.dll")
+
+    def test_missing_and_unknown_dll_names_are_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            dll_dir = Path(folder)
+            ssl = dll_dir / "_ssl.pyd"
+            ssl.write_bytes(b"x")
+            for name in ("libcrypto-3-evil.dll", "libcrypto-3-arm64.dll.exe", "libcrypto-3.dll.bak"):
+                (dll_dir / name).write_bytes(b"MZ")
+            (dll_dir / "libcrypto-3-arm64.dll").mkdir()
+            for tag, pointer in (("win-arm64", 8), ("win-amd64", 8), ("win32", 4)):
+                with self.subTest(tag=tag):
+                    with self.assertRaisesRegex(Refused, "OpenSSL 3 library"):
+                        observer_sign._windows_crypto_path(ssl, tag, pointer)
+        with self.assertRaisesRegex(Refused, "OpenSSL 3 library"):
+            observer_sign._windows_crypto_path("DLLs/_ssl.pyd", "win-arm64", 8)
+        with self.assertRaisesRegex(Refused, "OpenSSL 3 library"):
+            observer_sign._windows_crypto_path("C:\\missing\x00ssl.pyd", "win-amd64", 8)
+        with tempfile.TemporaryDirectory() as folder:
+            missing = Path(folder).resolve(strict=True) / "_ssl.pyd"
+            with self.assertRaisesRegex(Refused, "OpenSSL 3 library"):
+                observer_sign._windows_crypto_path(missing, "win-amd64", 8)
+
+    def test_mismatched_process_builds_are_refused(self):
+        cases = (
+            ("win-amd64", 4), ("win-arm64", 4), ("win32", 8), ("win-arm32", 4),
+            ("AMD64", 4), ("AMD64", 8), ("ARM64", 4), ("ARM64", 8), ("x86", 4),
+            ("linux-x86_64", 8), ("", 8), (None, 8), ("win-arm64", True), ("win-arm64", 16),
+        )
+        for tag, pointer in cases:
+            with self.subTest(tag=tag, pointer=pointer):
+                with self.assertRaisesRegex(Refused, "not a supported OpenSSL 3 build"):
+                    observer_sign._windows_crypto_arch(tag, pointer)
+
+    def _load(self, dll_dir, platform_tag, pointer, filename, extras=()):
+        ssl = self._plant(dll_dir, filename, extras)
         loaded = {}
 
         def fake_cdll(path):
@@ -516,51 +538,69 @@ class WindowsCryptoDllTests(unittest.TestCase):
         fake_ssl = types.ModuleType("_ssl")
         fake_ssl.__file__ = str(ssl)
         with (mock.patch.dict(sys.modules, {"_ssl": fake_ssl}),
-              mock.patch("platform.machine", return_value=machine),
+              mock.patch("sysconfig.get_platform", return_value=platform_tag),
               mock.patch("struct.calcsize", return_value=pointer),
               mock.patch("ctypes.CDLL", side_effect=fake_cdll)):
             observer_sign._windows_crypto()
         return Path(loaded["path"])
 
-    def test_loader_uses_the_absolute_allowlisted_path_beside_ssl(self):
+    def test_loader_uses_the_canonical_allowlisted_path_beside_ssl(self):
         cases = (
-            ("ARM64", 8, "libcrypto-3-arm64.dll", ("libcrypto-3.dll", "libcrypto-3-x64.dll", "libcrypto-3-evil.dll")),
-            ("AMD64", 8, "libcrypto-3.dll", ("libcrypto-3-x64.dll", "libcrypto-3-arm64.dll", "libcrypto-3-evil.dll")),
-            ("AMD64", 8, "libcrypto-3-x64.dll", ("libcrypto-3-evil.dll", "libcrypto-3-arm64.dll")),
-            ("x86", 4, "libcrypto-3.dll", ("libcrypto-3-x64.dll", "libcrypto-3-arm64.dll", "libcrypto-3-evil.dll")),
+            ("win-arm64", 8, "libcrypto-3-arm64.dll", ("libcrypto-3.dll", "libcrypto-3-x64.dll", "libcrypto-3-evil.dll")),
+            ("win-amd64", 8, "libcrypto-3.dll", ("libcrypto-3-x64.dll", "libcrypto-3-arm64.dll", "libcrypto-3-evil.dll")),
+            ("win-amd64", 8, "libcrypto-3-x64.dll", ("libcrypto-3-evil.dll", "libcrypto-3-arm64.dll")),
+            ("win32", 4, "libcrypto-3.dll", ("libcrypto-3-x64.dll", "libcrypto-3-arm64.dll", "libcrypto-3-evil.dll")),
         )
-        for machine, pointer, filename, extras in cases:
-            with self.subTest(machine=machine, filename=filename):
+        for tag, pointer, filename, extras in cases:
+            with self.subTest(tag=tag, filename=filename):
                 with tempfile.TemporaryDirectory() as folder:
-                    chosen = self._load(Path(folder), machine, pointer, filename, extras)
+                    chosen = self._load(Path(folder), tag, pointer, filename, extras)
                     self.assertEqual(chosen.name, filename)
                     self.assertTrue(chosen.is_absolute())
-                    self.assertEqual(chosen.parent, Path(folder))
+                    self.assertEqual(chosen.parent, Path(folder).resolve(strict=True))
                     self.assertNotEqual(chosen.name, "libcrypto-3-evil.dll")
 
-    def test_unknown_or_non_file_dll_is_not_loaded(self):
+    def test_unknown_dll_is_not_loaded(self):
         with tempfile.TemporaryDirectory() as folder:
             dll_dir = Path(folder)
             ssl = dll_dir / "_ssl.pyd"
             ssl.write_bytes(b"x")
             (dll_dir / "libcrypto-3-evil.dll").write_bytes(b"MZ")
-            (dll_dir / "libcrypto-3-arm64.dll").mkdir()
             called = []
             fake_ssl = types.ModuleType("_ssl")
             fake_ssl.__file__ = str(ssl)
             with (mock.patch.dict(sys.modules, {"_ssl": fake_ssl}),
-                  mock.patch("platform.machine", return_value="ARM64"),
+                  mock.patch("sysconfig.get_platform", return_value="win-arm64"),
                   mock.patch("struct.calcsize", return_value=8),
                   mock.patch("ctypes.CDLL", side_effect=called.append)):
                 with self.assertRaisesRegex(Refused, "OpenSSL 3 library"):
                     observer_sign._windows_crypto()
             self.assertEqual(called, [])
-        with self.assertRaisesRegex(Refused, "OpenSSL 3 library"):
-            observer_sign._windows_crypto_path("DLLs/_ssl.pyd", "ARM64", 8)
+
+    def test_noncanonical_dll_directory_resolves_before_the_name_check(self):
+        with tempfile.TemporaryDirectory() as folder:
+            dll_dir = Path(folder).resolve(strict=True) / "DLLs"
+            dll_dir.mkdir()
+            (dll_dir / "libcrypto-3-arm64.dll").write_bytes(b"MZ")
+            (dll_dir / "libcrypto-3.dll").write_bytes(b"MZ")
+            aliased = dll_dir.parent / "DLLs" / ".." / "DLLs"
+            self.assertNotEqual(os.path.normcase(str(aliased)), os.path.normcase(str(dll_dir)))
+            chosen = observer_sign._allowlisted_crypto_path(aliased, "libcrypto-3-arm64.dll")
+            self.assertEqual(chosen, dll_dir / "libcrypto-3-arm64.dll")
+            ssl = aliased / "_ssl.pyd"
+            ssl.write_bytes(b"x")
+            loaded = observer_sign._windows_crypto_path(ssl, "win-arm64", 8)
+            self.assertEqual(loaded, dll_dir / "libcrypto-3-arm64.dll")
+            short = _windows_short_path(dll_dir)
+            if short is not None:
+                with self.subTest(short=short):
+                    short_ssl = Path(short) / "_ssl.pyd"
+                    short_choice = observer_sign._windows_crypto_path(short_ssl, "win-amd64", 8)
+                    self.assertEqual(short_choice, dll_dir / "libcrypto-3.dll")
 
     def test_a_dll_that_resolves_outside_the_ssl_directory_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve(strict=True)
             dll_dir = root / "DLLs"
             outside = root / "outside"
             dll_dir.mkdir()
@@ -572,34 +612,70 @@ class WindowsCryptoDllTests(unittest.TestCase):
             real_resolve = Path.resolve
 
             def redirect(path, *args, **kwargs):
-                if path == planted:
-                    return escaped
-                return real_resolve(path, *args, **kwargs)
+                resolved = real_resolve(path, *args, **kwargs)
+                planted_resolved = real_resolve(planted)
+                if os.path.normcase(str(resolved)) == os.path.normcase(str(planted_resolved)):
+                    return real_resolve(escaped)
+                return resolved
 
+            aliased = dll_dir / ".." / "DLLs"
             with mock.patch.object(Path, "resolve", redirect):
-                self.assertIsNone(observer_sign._allowlisted_crypto_path(dll_dir, "libcrypto-3-arm64.dll"))
-            ssl = dll_dir / "_ssl.pyd"
+                self.assertIsNone(observer_sign._allowlisted_crypto_path(aliased, "libcrypto-3-arm64.dll"))
+            ssl = aliased / "_ssl.pyd"
             ssl.write_bytes(b"x")
             with mock.patch.object(Path, "resolve", redirect):
                 with self.assertRaisesRegex(Refused, "OpenSSL 3 library"):
-                    observer_sign._windows_crypto_path(ssl, "ARM64", 8)
+                    observer_sign._windows_crypto_path(ssl, "win-arm64", 8)
+
+    def test_reparse_point_on_the_dll_entry_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            dll_dir = Path(folder).resolve(strict=True)
+            planted = dll_dir / "libcrypto-3-arm64.dll"
+            planted.write_bytes(b"MZ")
+            real_lstat = Path.lstat
+
+            def lstat(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                if Path(path).name.lower() == planted.name:
+                    return type("Stat", (), {
+                        "st_mode": stat.S_IFREG,
+                        "st_file_attributes": stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                    })()
+                return info
+
+            with mock.patch.object(Path, "lstat", lstat):
+                self.assertIsNone(observer_sign._allowlisted_crypto_path(dll_dir, planted.name))
+            outside = dll_dir / "outside"
+            outside.mkdir()
+            target = outside / "libcrypto-3.dll"
+            target.write_bytes(b"MZ")
+            link = dll_dir / "libcrypto-3.dll"
+            try:
+                link.symlink_to(target)
+            except OSError:
+                return
+            self.assertIsNone(observer_sign._allowlisted_crypto_path(dll_dir, "libcrypto-3.dll"))
 
     @unittest.skipUnless(os.name == "nt", "Windows CPython DLL directory")
     def test_this_process_finds_the_shipped_crypto_dll(self):
         import _ssl
-        import platform
         import struct
+        import sysconfig
 
-        pointer = struct.calcsize("P")
-        chosen = observer_sign._windows_crypto_path(_ssl.__file__, platform.machine(), pointer)
-        dll_dir = Path(_ssl.__file__).resolve().parent
-        present = {name for name in observer_sign._CPYTHON_CRYPTO_DLLS if (dll_dir / name).is_file()}
-        self.assertEqual(chosen.name, observer_sign._windows_crypto_filename(platform.machine(), pointer, present))
+        dll_dir = Path(_ssl.__file__).resolve(strict=True).parent
+        platform_tag = sysconfig.get_platform().strip().lower()
+        if platform_tag == "win-arm64":
+            expected = "libcrypto-3-arm64.dll"
+        elif platform_tag == "win32":
+            expected = "libcrypto-3.dll"
+        elif platform_tag == "win-amd64":
+            expected = "libcrypto-3.dll" if (dll_dir / "libcrypto-3.dll").is_file() else "libcrypto-3-x64.dll"
+        else:
+            self.fail(f"unexpected CPython platform {platform_tag}")
+        chosen = observer_sign._windows_crypto_path(_ssl.__file__, platform_tag, struct.calcsize("P"))
+        self.assertEqual(chosen.name, expected)
         self.assertTrue(chosen.is_file())
         self.assertEqual(chosen.parent, dll_dir)
-        self.assertNotIn("*", chosen.name)
-        if platform.machine().lower() in {"amd64", "x86_64"} and "libcrypto-3-x64.dll" not in present:
-            self.assertEqual(chosen.name, "libcrypto-3.dll")
 
 
 if __name__ == "__main__":
