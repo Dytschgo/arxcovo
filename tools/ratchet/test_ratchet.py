@@ -906,7 +906,7 @@ class MutationTests(unittest.TestCase):
         scope = "compose-backup-custody"
         managed, owner = SCOPES[scope]["files"]
         inventory = list_argv(scope)
-        argv = mutants_argv(scope, "out", shard="0/6")
+        argv = mutants_argv(scope, "out", shard="0/12")
         self.assertEqual(inventory[inventory.index("--file"):], argv[argv.index("--file"):argv.index("--shard")])
         self.assertIn("--cargo-test-arg=vm::compose_backup::", argv)
 
@@ -914,6 +914,7 @@ class MutationTests(unittest.TestCase):
             {"package": "arxd", "file": file, "name": f"{file}:{label}"}
             for file, label in [
                 (managed, "960:5: replace check_no_reparse -> Result<()> with Ok(())"),
+                (managed, "650:9: replace <impl BackupHold for LocalBackupHold>::finish_committed with ()"),
                 (managed, "724:23: replace && with || in <impl BackupCustody for ManagedBackupDir>::cleanup_partial_staging"),
                 (owner, "43:19: replace match guard list == \"--list\" with true in parse"),
                 (owner, "217:12: delete ! in retire"),
@@ -928,6 +929,29 @@ class MutationTests(unittest.TestCase):
             with self.subTest(label=label), self.assertRaisesRegex(ValueError, "outside scope"):
                 record = {"package": "arxd", "file": file, "name": f"{file}:{label}"}
                 collect_mutants.read_mutant_list(scope, [record])
+
+    def test_compose_custody_platform_variants_run_on_their_native_hosts(self):
+        windows = "compose-backup-custody"
+        unix = "compose-backup-custody-unix"
+        managed, owner = SCOPES[windows]["files"]
+        cases = [
+            (windows, unix, managed, "1088:70: replace != with == in remove_verified"),
+            (windows, unix, owner, "303:36: replace == with != in absent"),
+            (unix, windows, managed, "1169:13: replace && with || in remove_verified"),
+            (unix, windows, owner, "290:19: replace | with & in open_at"),
+            (unix, windows, owner, "322:11: replace == with != in absent::missing"),
+        ]
+        for admitted, refused, file, label in cases:
+            with self.subTest(label=label):
+                row = {"package": "arxd", "file": file, "name": f"{file}:{label}"}
+                self.assertEqual(collect_mutants.read_mutant_list(admitted, [row]), [row["name"]])
+                with self.assertRaisesRegex(ValueError, "outside scope"):
+                    collect_mutants.read_mutant_list(refused, [row])
+        for name, runner, target in [(windows, "windows-latest", PLATFORM),
+                                     (unix, "ubuntu-24.04", "x86_64-unknown-linux-gnu")]:
+            plan = matrix(name)
+            self.assertEqual({row["runner"] for row in plan["shards"]["include"]}, {runner})
+            self.assertEqual(plan["scopes"]["include"][0]["platform"], target)
 
     def test_the_reviewed_source_keeps_every_exclusion_pinned(self):
         spec = SCOPES["public-egress"]
@@ -1164,7 +1188,8 @@ class MutationTests(unittest.TestCase):
         self.assertEqual([row["scope"] for row in plan["scopes"]["include"]], sorted(SCOPES))
         self.assertEqual(len(plan["shards"]["include"]), sum(spec["shards"] for spec in SCOPES.values()))
         single = matrix("public-egress")
-        self.assertEqual(single["scopes"], {"include": [{"scope": "public-egress", "shards": 12}]})
+        self.assertEqual(single["scopes"], {"include": [{"scope": "public-egress", "shards": 12,
+                                                        "platform": PLATFORM}]})
         self.assertEqual([(row["shard"], row["shards"]) for row in single["shards"]["include"]],
                          [(index, 12) for index in range(12)])
         self.assertTrue(all(1 <= spec["shards"] <= 32 for spec in SCOPES.values()))

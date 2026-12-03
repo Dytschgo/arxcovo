@@ -129,6 +129,7 @@ fn custody_refuses_linked_namespaces_and_leaves_the_targets_untouched() -> Resul
     }
     let sentinel = target.join("keep");
     fs::write(&sentinel, b"outside the backup root")?;
+    assert!(directory_handle(&linked).is_err());
 
     let error = ManagedBackupDir::new(root.path(), state.path(), None)
         .err()
@@ -187,6 +188,134 @@ fn custody_cleanup_requires_a_witness_from_the_current_namespace() -> Result<()>
         assert_eq!(fs::read(&staging)?, contents);
         assert_eq!(fs::read(&settled)?, contents);
     }
+    Ok(())
+}
+
+#[test]
+fn custody_reconciliation_retains_charge_until_both_leaves_are_gone() -> Result<()> {
+    use crate::store::vm::{backup_owner_fixture, disk_bytes};
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    let (state, db, target, generation) = backup_owner_fixture()?;
+    let root = crate::mcp::vm::tests::backup_fixture_root();
+    let managed = Arc::new(ManagedBackupDir::new(root.path(), state.path(), None)?);
+    let charge = || db.transact(|tx| disk_bytes(tx)?.context("fixture charge unavailable"));
+    let before = charge()?;
+    let intent = db
+        .transact(|tx| {
+            store::admit_backup(
+                tx,
+                "alice",
+                &target,
+                crate::vm::RequestId {
+                    key: [3; 16],
+                    issued_at_ms: NOW,
+                },
+                generation,
+                1,
+                NOW,
+                |_, _| Ok(Ok(())),
+            )
+        })?
+        .expect("first backup must be admitted");
+    let writer = managed.begin_staging(intent.id)?;
+    let witness = writer.witness();
+    drop(writer);
+    db.transact(|tx| {
+        store::record_backup_staging_identity(
+            tx,
+            intent.backup_id,
+            witness.identity.volume,
+            witness.directory_id,
+            witness.identity.file,
+        )?;
+        store::settle_backup_failed(tx, &intent, "fixture_interruption", true, false, NOW)
+    })?;
+
+    let staging = managed.staging_path(intent.id)?;
+    let settled = managed.settled_path(intent.backup_id)?;
+    let saved = staging.with_extension("original");
+    fs::hard_link(&staging, &saved)?;
+    fs::write(&settled, b"foreign identity")?;
+    let retained = charge()?;
+    assert!(retained > before);
+    let host = BackupHost::default();
+    assert_eq!(host.set_custody(&db, managed.clone())?, 0);
+    assert_eq!(charge()?, retained);
+    assert!(!staging.exists());
+    assert_eq!(fs::read(&settled)?, b"foreign identity");
+
+    fs::remove_file(&settled)?;
+    fs::rename(&saved, &settled)?;
+    assert_eq!(host.reconcile_partials(&db)?, 1);
+    assert_eq!(charge()?, before);
+    assert!(!settled.exists());
+    assert_eq!(host.reconcile_partials(&db)?, 0);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn custody_cleanup_distinguishes_a_held_leaf_from_an_absent_leaf() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = crate::mcp::vm::tests::backup_fixture_root();
+    let state = tempfile::tempdir()?;
+    let managed = ManagedBackupDir::new(root.path(), state.path(), None)?;
+    let _second_staging_handle = directory_handle(&managed.staging_dir)?;
+    let operation = [0x51; 16];
+    let mut writer = managed.begin_staging(operation)?;
+    writer.write_chunk(b"held backup leaf")?;
+    let witness = writer.witness();
+    drop(writer);
+    let path = managed.staging_path(operation)?;
+    let held = OpenOptions::new().read(true).share_mode(0).open(&path)?;
+    let directory = &managed.namespace.staging;
+    assert!(!remove_verified(directory, &path, witness, || panic!(
+        "held leaf verified"
+    ))?);
+    drop(held);
+    assert_eq!(fs::read(&path)?, b"held backup leaf");
+    assert!(remove_verified(directory, &path, witness, || {})?);
+    assert!(remove_verified(directory, &path, witness, || panic!(
+        "absent leaf verified"
+    ))?);
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn custody_cleanup_preserves_a_foreign_leaf_in_the_interrupted_cleanup_slot() -> Result<()> {
+    let root = crate::mcp::vm::tests::backup_fixture_root();
+    let state = tempfile::tempdir()?;
+    let managed = ManagedBackupDir::new(root.path(), state.path(), None)?;
+    let operation = [0x61; 16];
+    let mut writer = managed.begin_staging(operation)?;
+    writer.write_chunk(b"attributed backup leaf")?;
+    let witness = writer.witness();
+    drop(writer);
+    let path = managed.staging_path(operation)?;
+    let slot = managed
+        .staging_dir
+        .join(format!(".cleanup-{}.part", hex::encode(operation)));
+    fs::create_dir(&slot)?;
+    let isolated = slot.join("leaf");
+    fs::write(&isolated, b"foreign backup leaf")?;
+    let directory = &managed.namespace.staging;
+    assert!(!remove_verified(directory, &path, witness, || panic!(
+        "foreign leaf verified"
+    ))?);
+    assert_eq!(fs::read(&isolated)?, b"foreign backup leaf");
+    assert_eq!(fs::read(&path)?, b"attributed backup leaf");
+
+    fs::rename(&path, &isolated)?;
+    assert!(remove_verified(directory, &path, witness, || panic!(
+        "source path was empty"
+    ))?);
+    assert!(!path.exists());
+    assert!(!slot.exists());
     Ok(())
 }
 
