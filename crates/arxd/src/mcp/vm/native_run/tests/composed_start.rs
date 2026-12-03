@@ -145,7 +145,7 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
     let qmp = tokio::spawn(qmp_peer(peer_qmp));
     let guest = tokio::spawn(guest_peer(peer_guest));
     let alive = Arc::new(AtomicBool::new(true));
-    let (booted, pings) = (
+    let (booted, ping_count) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicUsize::new(0)),
     );
@@ -161,7 +161,7 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
     let launch = FixtureLaunch {
         alive: alive.clone(),
         booted: booted.clone(),
-        pings: pings.clone(),
+        pings: ping_count.clone(),
         qmp: BufReader::new(launch_qmp),
         guest: BufReader::new(launch_guest),
         teardown: teardown.clone(),
@@ -214,7 +214,7 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
                             .settle_with(
                                 supervisor,
                                 || Ok(()),
-                                |_, receipt| {
+                                |(), receipt| {
                                     supervisor.controller.native_store().try_native_transaction(
                                         |db| {
                                             native::release::commit(db, &proof, receipt, || {
@@ -256,7 +256,7 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
     // Ready after the validated handshake and one ping. The wait reads only
     // atomics while boot, commit and the ping sample the store.
     eventually("a successful ping", || {
-        if pings.load(Ordering::SeqCst) >= 1 {
+        if ping_count.load(Ordering::SeqCst) >= 1 {
             return true;
         }
         assert!(

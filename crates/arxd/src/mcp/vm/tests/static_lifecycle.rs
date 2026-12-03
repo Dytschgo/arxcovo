@@ -924,18 +924,15 @@ fn candidate_disposal_survives_a_replacement_after_verification() {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect::<std::collections::BTreeSet<_>>()
     };
-    match replacement {
-        Some(replacement) => {
-            assert!(result.is_err());
-            // The replacement is back in its slot and the original kept.
-            artifacts.verify(slot, replacement).unwrap();
-            assert_eq!(fs::read(&moved).unwrap(), b"static leaf");
-            assert!(!names().iter().any(|name| name.starts_with(".arx-dispose-")));
-        }
-        None => {
-            result.unwrap();
-            assert!(!path.exists());
-        }
+    if let Some(replacement) = replacement {
+        assert!(result.is_err());
+        // The replacement is back in its slot and the original kept.
+        artifacts.verify(slot, replacement).unwrap();
+        assert_eq!(fs::read(&moved).unwrap(), b"static leaf");
+        assert!(!names().iter().any(|name| name.starts_with(".arx-dispose-")));
+    } else {
+        result.unwrap();
+        assert!(!path.exists());
     }
 }
 
