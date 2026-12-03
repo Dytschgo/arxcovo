@@ -48,7 +48,7 @@ fn save(path: &Path, body: impl AsRef<[u8]>) {
     assert_private(path, false);
 }
 
-/// Create an owner-private fixture directory (0700, or TokenUser owner with
+/// Create an owner-private fixture directory (0700, or `TokenUser` owner with
 /// a protected, inheritable TokenUser-only DACL).
 fn private_dir(path: &Path) {
     #[cfg(unix)]
@@ -135,13 +135,14 @@ mod win {
         unsafe {
             let mut handle = ptr::null_mut();
             assert_ne!(
-                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle),
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut handle),
                 0
             );
             let mut len = 0;
-            GetTokenInformation(handle, class, ptr::null_mut(), 0, &mut len);
+            GetTokenInformation(handle, class, ptr::null_mut(), 0, &raw mut len);
             let mut buffer = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
-            let ok = GetTokenInformation(handle, class, buffer.as_mut_ptr().cast(), len, &mut len);
+            let ok =
+                GetTokenInformation(handle, class, buffer.as_mut_ptr().cast(), len, &raw mut len);
             CloseHandle(handle);
             assert_ne!(ok, 0);
             buffer
@@ -157,7 +158,7 @@ mod win {
         let user = token_info(TokenUser);
         unsafe {
             let mut text = ptr::null_mut();
-            assert_ne!(ConvertSidToStringSidW(user_sid(&user), &mut text), 0);
+            assert_ne!(ConvertSidToStringSidW(user_sid(&user), &raw mut text), 0);
             let len = (0..184).find(|i| *text.add(*i) == 0).unwrap();
             let sid = String::from_utf16(std::slice::from_raw_parts(text, len)).unwrap();
             LocalFree(text.cast());
@@ -165,7 +166,7 @@ mod win {
         }
     }
 
-    /// Whether new objects already default to TokenUser as their owner.
+    /// Whether new objects already default to `TokenUser` as their owner.
     pub(super) fn token_owner_is_user() -> bool {
         let user = token_info(TokenUser);
         let owner = token_info(TokenOwner);
@@ -177,8 +178,8 @@ mod win {
         }
     }
 
-    /// TokenUser owns the object, with a protected DACL that grants only
-    /// TokenUser (inheritably on directories). Both fields are set on this
+    /// `TokenUser` owns the object, with a protected DACL that grants only
+    /// `TokenUser` (inheritably on directories). Both fields are set on this
     /// exact object; inheritance from the parent supplies neither.
     pub(super) fn protect(path: &Path, directory: bool) {
         let user = token_info(TokenUser);
@@ -193,14 +194,19 @@ mod win {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     sddl.as_ptr(),
                     1,
-                    &mut descriptor,
+                    &raw mut descriptor,
                     ptr::null_mut()
                 ),
                 0
             );
             let (mut present, mut defaulted, mut acl) = (0, 0, ptr::null_mut());
             assert_ne!(
-                GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted),
+                GetSecurityDescriptorDacl(
+                    descriptor,
+                    &raw mut present,
+                    &raw mut acl,
+                    &raw mut defaulted
+                ),
                 0
             );
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -231,8 +237,8 @@ mod win {
         }
     }
 
-    /// (owner equals TokenUser, DACL is protected with exactly one TokenUser
-    /// FullControl grant), read from an opened handle without following links.
+    /// (owner equals `TokenUser`, DACL is protected with exactly one `TokenUser`
+    /// `FullControl` grant), read from an opened handle without following links.
     pub(super) fn inspect(path: &Path, directory: bool) -> (bool, bool) {
         use std::os::windows::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new()
@@ -249,24 +255,24 @@ mod win {
                     file.as_raw_handle(),
                     SE_FILE_OBJECT,
                     OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                    &mut owner,
+                    &raw mut owner,
                     ptr::null_mut(),
-                    &mut dacl,
+                    &raw mut dacl,
                     ptr::null_mut(),
-                    &mut descriptor,
+                    &raw mut descriptor,
                 ),
                 0
             );
             let owner_is_user = !owner.is_null() && EqualSid(owner, user_sid(&user)) != 0;
             let (mut control, mut revision) = (0, 0);
-            let protected = GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)
-                != 0
-                && control & SE_DACL_PROTECTED != 0;
+            let protected =
+                GetSecurityDescriptorControl(descriptor, &raw mut control, &raw mut revision) != 0
+                    && control & SE_DACL_PROTECTED != 0;
             let mut ace = ptr::null_mut();
             let private = protected
                 && !dacl.is_null()
                 && (*dacl.cast::<ACL>()).AceCount == 1
-                && GetAce(dacl, 0, &mut ace) != 0
+                && GetAce(dacl, 0, &raw mut ace) != 0
                 && {
                     let header = &*ace.cast::<ACE_HEADER>();
                     let allow = &*ace.cast::<ACCESS_ALLOWED_ACE>();
@@ -725,7 +731,7 @@ async fn foreground_profile_boundaries() {
 
 /// The pre-fix fixture wrote files under the private root's inherited DACL,
 /// leaving their owner to the token default. Where that default is not
-/// TokenUser (elevated hosted runners), this is the red leg: the DACL passes
+/// `TokenUser` (elevated hosted runners), this is the red leg: the DACL passes
 /// and the real loader refuses the owner. `save` then fixes only the owner
 /// and DACL of the same path and bytes.
 #[cfg(windows)]

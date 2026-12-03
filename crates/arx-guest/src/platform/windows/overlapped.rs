@@ -117,7 +117,8 @@ pub(super) fn transfer(
     let mut count = 0;
     // SAFETY: the operation completed synchronously or its private event
     // signaled; the raw OVERLAPPED pointer is still the submitted one.
-    let result = succeeded(unsafe { GetOverlappedResult(device, io.overlapped, &mut count, 0) });
+    let result =
+        succeeded(unsafe { GetOverlappedResult(device, io.overlapped, &raw mut count, 0) });
     // SAFETY: completion was observed above, so the kernel is done with both.
     let mut bytes = unsafe { io.reclaim() };
     result.map_err(TransferError::Os)?;
