@@ -1,5 +1,20 @@
 use super::*;
 
+impl<C: Clock> VmController<C> {
+    /// Retain an already-open fixture store so restart recovery cannot retire its boot.
+    pub(crate) fn for_backup_test(store: VmStore, clock: C) -> Self {
+        Self {
+            store: Arc::new(store),
+            policy: VmPolicy::default(),
+            clock,
+            gate: Mutex::default(),
+            sweeps: Mutex::default(),
+            schedule: Mutex::default(),
+            worker_binding: Arc::new(()),
+        }
+    }
+}
+
 struct PollClock(Mutex<ClockReading>);
 
 impl Clock for PollClock {

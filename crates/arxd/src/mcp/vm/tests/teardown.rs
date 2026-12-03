@@ -3,7 +3,7 @@ async fn stalled_boot_join_keeps_later_expiry_turns_unconfirmed() {
     use crate::vm::{reaper::CleanupKind, runtime::ReaperRuntime};
     for force in [false, true] {
         let root = crate::service::application::tests::private_temp();
-        let fixture = Fixture::new(root.path(), Default::default());
+        let fixture = Fixture::new(root.path(), Arc::default());
         let vm = [7; 16];
         let mut boot = Boot::start(&Shutdown::default()).await.unwrap();
         // A running blocking task cannot be aborted. Hold this join across
@@ -202,8 +202,8 @@ async fn running_test_expiry_force_reaps_without_disposing_media_then_reconciles
             })
             .unwrap()
     };
-    let snap1_paths = snap_paths(&snap1);
-    let snap2_paths = snap_paths(&snap2);
+    let first_snapshot_paths = snap_paths(&snap1);
+    let second_snapshot_paths = snap_paths(&snap2);
     let golden_paths: [std::path::PathBuf; 2] = {
         let tpl_id = parse_id(ubu_tpl.as_str().unwrap()).unwrap();
         h.supervisor()
@@ -237,8 +237,8 @@ async fn running_test_expiry_force_reaps_without_disposing_media_then_reconciles
     h.sweep().await;
     assert!(!h.fixture(|f| f.ready(vm_run_id)));
     assert!(active_paths.iter().all(|p| p.exists()));
-    let s1_alive = snap1_paths.iter().all(|p| p.exists());
-    let s2_alive = snap2_paths.iter().all(|p| p.exists());
+    let s1_alive = first_snapshot_paths.iter().all(|p| p.exists());
+    let s2_alive = second_snapshot_paths.iter().all(|p| p.exists());
     assert_ne!(s1_alive, s2_alive, "exactly one snapshot pair disposed");
     assert_eq!(
         h.supervisor()
@@ -252,8 +252,8 @@ async fn running_test_expiry_force_reaps_without_disposing_media_then_reconciles
     // Sweep 2: disposes the second non-active snapshot pair; active still kept.
     h.sweep().await;
     assert!(active_paths.iter().all(|p| p.exists()));
-    assert!(snap1_paths.iter().all(|p| !p.exists()));
-    assert!(snap2_paths.iter().all(|p| !p.exists()));
+    assert!(first_snapshot_paths.iter().all(|p| !p.exists()));
+    assert!(second_snapshot_paths.iter().all(|p| !p.exists()));
     assert_eq!(
         h.supervisor()
             .controller
@@ -556,7 +556,7 @@ impl Watchdog {
 }
 
 /// With a single Tokio worker, a dispatch stalled inside the gate (as on
-/// a stuck SQLite write) or a stalled periodic reaper turn must not stop
+/// a stuck `SQLite` write) or a stalled periodic reaper turn must not stop
 /// the teardown deadlines: the result is `server-drain-unconfirmed`
 /// while the stall is still held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -606,26 +606,20 @@ async fn one_worker_stalled_dispatch_or_reaper_turn_cannot_hold_shutdown() {
             },
             Duration::from_millis(200),
         ));
-        let call = match &ticks {
-            Some(ticks) => {
-                ticks.send(None).unwrap();
-                None
-            }
-            None => {
-                let stream =
-                    local::connect_vm_fixture(&endpoint.address, &endpoint.client_identity, &token)
-                        .await
-                        .unwrap();
-                let (read, write) = split(stream);
-                let client: Client =
-                    ().serve(AsyncRwTransport::new_client(read, write))
-                        .await
-                        .unwrap();
-                Some(tokio::spawn(async move {
-                    let _ = client.call_tool(request("vm_catalog", json!({}))).await;
-                    client
-                }))
-            }
+        let call = if let Some(ticks) = &ticks {
+            ticks.send(None).unwrap();
+            None
+        } else {
+            let stream =
+                local::connect_vm_fixture(&endpoint.address, &endpoint.client_identity, &token)
+                    .await
+                    .unwrap();
+            let (read, write) = split(stream);
+            let client: Client = ().serve(AsyncRwTransport::new_client(read, write)).await.unwrap();
+            Some(tokio::spawn(async move {
+                let _ = client.call_tool(request("vm_catalog", json!({}))).await;
+                client
+            }))
         };
         stall.entered().await;
         interrupt.send(()).unwrap();

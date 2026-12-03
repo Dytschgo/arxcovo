@@ -27,7 +27,7 @@ use tokio::{runtime::Runtime, sync::Notify};
 
 const PATH: NativeRefusal = NativeRefusal::PathCustodyUnverified;
 const REFUSED: NativeRefusal = NativeRefusal::QualificationMissing;
-const SETUP_AND_READY: Duration = Duration::from_secs(60).saturating_add(guest::GUEST_READY_BUDGET);
+const SETUP_AND_READY: Duration = Duration::from_mins(1).saturating_add(guest::GUEST_READY_BUDGET);
 const OBSERVE: Duration = Duration::from_secs(20);
 /// Short backoff while a concurrent dispatch, such as a `vm_get` poll, holds
 /// the foreground gate at the moment a validated boot is ready to commit.
@@ -65,7 +65,10 @@ impl BlockingBarrier {
     fn pause(&self) {
         self.entered.store(true, Ordering::SeqCst);
         self.entered_signal.notify_waiters();
-        let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        let mut released = self
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !*released {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -74,7 +77,7 @@ impl BlockingBarrier {
             let (next, _) = self
                 .release_signal
                 .wait_timeout(released, remaining)
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             released = next;
         }
     }
@@ -89,7 +92,10 @@ impl BlockingBarrier {
     }
 
     pub(super) fn release(&self) {
-        let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        let mut released = self
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *released = true;
         self.release_signal.notify_all();
     }
@@ -200,7 +206,7 @@ impl Run {
             retry: Notify::new(),
             scripts: Notify::new(),
             #[cfg(test)]
-            settled: Default::default(),
+            settled: std::sync::atomic::AtomicUsize::default(),
             #[cfg(test)]
             stop_handoff_barrier: Mutex::default(),
             #[cfg(test)]
@@ -1080,15 +1086,15 @@ impl Run {
                 let receipt_deadline = self.receipt_deadline();
                 tokio::select! {
                     biased;
-                    _ = supervisor.cancel.cancelled() => break,
-                    _ = self.cancel.cancelled() => break,
-                    _ = async {
+                    () = supervisor.cancel.cancelled() => break,
+                    () = self.cancel.cancelled() => break,
+                    () = async {
                         match receipt_deadline {
                             Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
                             None => std::future::pending().await,
                         }
                     } => {}
-                    _ = self.scripts.notified() => {}
+                    () = self.scripts.notified() => {}
                     _ = ping.tick() => {}
                 }
                 if self.retry_receipts(supervisor) == ReceiptDisposition::Withdrawn {
@@ -1151,7 +1157,7 @@ impl Run {
             generation,
             writer_epoch: Some(epoch),
         };
-        let authority = match authorize
+        let Ok(authority) = authorize
             .authorize(&worker, target, &script, timeout_s, &self.cancel)
             .and_then(|authority| {
                 if authority.names(generation, epoch, &script, timeout_s) {
@@ -1159,28 +1165,24 @@ impl Run {
                 } else {
                     Err(REFUSED)
                 }
-            }) {
-            Ok(authority) => authority,
-            Err(_) => {
-                // No exchange was authorized. An unavailable ledger read
-                // cannot establish that this run lost its writer.
-                let lost = revoked()
-                    || self.cancel.is_cancelled()
-                    || supervisor.cancel.is_cancelled()
-                    || matches!(
-                        supervisor.controller.native_run_current(
-                            &self.principal,
-                            self.target,
-                            true
-                        ),
-                        Ok(false)
-                    );
-                if lost {
-                    self.withdraw();
-                }
-                let disposition = self.settle_script(supervisor, worker, Settlement::Cancelled);
-                return !lost && disposition == ReceiptDisposition::Verified;
+            })
+        else {
+            // No exchange was authorized. An unavailable ledger read
+            // cannot establish that this run lost its writer.
+            let lost = revoked()
+                || self.cancel.is_cancelled()
+                || supervisor.cancel.is_cancelled()
+                || matches!(
+                    supervisor
+                        .controller
+                        .native_run_current(&self.principal, self.target, true),
+                    Ok(false)
+                );
+            if lost {
+                self.withdraw();
             }
+            let disposition = self.settle_script(supervisor, worker, Settlement::Cancelled);
+            return !lost && disposition == ReceiptDisposition::Verified;
         };
         let result = {
             let exchange =
@@ -1206,22 +1208,19 @@ impl Run {
         } else {
             None
         };
-        match result {
-            Some(result) => {
-                self.settle_script(supervisor, worker, Settlement::Guest(result))
-                    == ReceiptDisposition::Verified
-            }
-            None => {
-                // Withdraw at loss detection, before the receipt or teardown.
-                self.withdraw();
-                let settlement = if self.stop_requested() {
-                    Settlement::Stopped
-                } else {
-                    Settlement::Lost
-                };
-                self.settle_script(supervisor, worker, settlement);
-                false
-            }
+        if let Some(result) = result {
+            self.settle_script(supervisor, worker, Settlement::Guest(result))
+                == ReceiptDisposition::Verified
+        } else {
+            // Withdraw at loss detection, before the receipt or teardown.
+            self.withdraw();
+            let settlement = if self.stop_requested() {
+                Settlement::Stopped
+            } else {
+                Settlement::Lost
+            };
+            self.settle_script(supervisor, worker, settlement);
+            false
         }
     }
 
@@ -1273,8 +1272,8 @@ impl Run {
 
     async fn interrupted(&self, supervisor: &Supervisor) {
         tokio::select! {
-            _ = self.cancel.cancelled() => {}
-            _ = supervisor.cancel.cancelled() => {}
+            () = self.cancel.cancelled() => {}
+            () = supervisor.cancel.cancelled() => {}
         }
         tokio::time::sleep(SCRIPT_INTERRUPT).await;
     }
@@ -1308,9 +1307,9 @@ impl Run {
         while self.receipt_deadline().is_some() {
             tokio::select! {
                 biased;
-                _ = supervisor.cancel.cancelled() => return Ok(()),
-                _ = self.retry.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                () = supervisor.cancel.cancelled() => return Ok(()),
+                () = self.retry.notified() => {}
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
             self.retry_receipts(supervisor);
         }
@@ -1405,10 +1404,10 @@ impl Run {
         while supervisor.controller.fence_native_run(self.target).is_err() {
             tokio::select! {
                 biased;
-                _ = supervisor.cancel.cancelled() => {
+                () = supervisor.cancel.cancelled() => {
                     return self.fence_after_drain(supervisor, fence_cutoff()).await;
                 }
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
         }
         Ok(())
@@ -1530,9 +1529,9 @@ impl Run {
         }
         tokio::select! {
             biased;
-            _ = supervisor.cancel.cancelled() => false,
-            _ = self.retry.notified() => true,
-            _ = tokio::time::sleep(Duration::from_secs(1)) => true,
+            () = supervisor.cancel.cancelled() => false,
+            () = self.retry.notified() => true,
+            () = tokio::time::sleep(Duration::from_secs(1)) => true,
         }
     }
 }

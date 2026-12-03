@@ -19,6 +19,8 @@ on:
           - windows-security
           - cluster-join-receipt
           - static-compose-custody
+          - compose-backup-custody
+          - compose-backup-custody-unix
           - agent-delete-fence
           - foreground-mcp-delete-fence
 permissions:
@@ -50,8 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.shards) }}
-    # The local baseline was measured on Windows MSVC; keep the same target.
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -139,6 +140,7 @@ jobs:
         env:
           SCOPE: ${{ matrix.scope }}
           SHARD_COUNT: ${{ matrix.shards }}
+          PLATFORM: ${{ matrix.platform }}
           SHARDS: ${{ runner.temp }}/shards
           OUT: ${{ runner.temp }}/mutation-summary.json
           JUDGE: ${{ steps.judge.outputs.kind }}
@@ -157,7 +159,7 @@ jobs:
             fi
           done
           python3 -I -B tools/ratchet/collect_mutants.py summarize --scope "$SCOPE" \
-            --commit "$GITHUB_SHA" --platform x86_64-pc-windows-msvc "${args[@]}" > "$OUT"
+            --commit "$GITHUB_SHA" --platform "$PLATFORM" "${args[@]}" > "$OUT"
           {
             echo "### Mutation score (scope $SCOPE)"
             echo '```json'

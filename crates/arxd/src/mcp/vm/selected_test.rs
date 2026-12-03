@@ -538,7 +538,7 @@ impl Gate {
         );
     }
 
-    /// The inspector uses Handle::block_on to run the checked helper. Use
+    /// The inspector uses `Handle::block_on` to run the checked helper. Use
     /// the live foreground runtime's I/O and timer drivers, and execute the
     /// copy itself on the tracked blocking pool.
     fn spawn_test_snapshot(

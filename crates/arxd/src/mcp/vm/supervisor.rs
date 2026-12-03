@@ -144,25 +144,25 @@ impl Supervisor {
                 closed: false,
                 allow_agent_public_sites: false,
                 publish_profile: None,
-                publish_jobs: Default::default(),
-                compose_jobs: Default::default(),
-                test_workers: Default::default(),
-                compose_active: Default::default(),
+                publish_jobs: tokio::task::JoinSet::default(),
+                compose_jobs: tokio::task::JoinSet::default(),
+                test_workers: super::owned_worker::TestWorkers::default(),
+                compose_active: Arc::default(),
                 #[cfg(test)]
                 fixture: None,
                 #[cfg(test)]
                 drained: None,
             }),
             #[cfg(all(windows, target_arch = "x86_64"))]
-            native_runs: Default::default(),
+            native_runs: super::owned_worker::Registry::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             selected_test: None,
             #[cfg(all(windows, target_arch = "x86_64"))]
-            test_staging: Default::default(),
+            test_staging: super::owned_worker::Registry::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
-            test_generations: Default::default(),
+            test_generations: crate::vm::qualification::GenerationGuards::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
-            native_scripts: Default::default(),
+            native_scripts: std::sync::OnceLock::default(),
             fenced: AtomicBool::new(false),
             forced_release: AtomicBool::new(false),
             cancel: Shutdown::default(),
@@ -176,7 +176,7 @@ impl Supervisor {
             ],
             selected_static: None,
             #[cfg(all(windows, target_arch = "x86_64"))]
-            static_runs: Default::default(),
+            static_runs: super::owned_worker::Registry::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             static_private_routes: None,
             #[cfg(all(windows, target_arch = "x86_64"))]
@@ -186,19 +186,19 @@ impl Supervisor {
             publisher: Publication::default(),
             compose: compose::Host::default(),
             compose_backup: compose_backup::BackupHost::default(),
-            vault: Default::default(),
-            vault_jobs: Default::default(),
+            vault: std::sync::OnceLock::default(),
+            vault_jobs: Mutex::default(),
             #[cfg(test)]
-            vault_cleanup_waiting: Default::default(),
+            vault_cleanup_waiting: Mutex::default(),
             #[cfg(test)]
-            stall_vault_teardown: Default::default(),
+            stall_vault_teardown: Mutex::default(),
             #[cfg(test)]
-            stall_vault_acquisition: Default::default(),
+            stall_vault_acquisition: Mutex::default(),
             #[cfg(test)]
-            vault_drain_waiting: Default::default(),
+            vault_drain_waiting: Mutex::default(),
             stops: Mutex::default(),
             #[cfg(test)]
-            stops_spawned: Default::default(),
+            stops_spawned: std::sync::atomic::AtomicUsize::default(),
             #[cfg(test)]
             drain_first_pass: Mutex::new(None),
             #[cfg(test)]
@@ -206,7 +206,7 @@ impl Supervisor {
             #[cfg(test)]
             hold: Mutex::new(None),
             #[cfg(test)]
-            closed_connections: Default::default(),
+            closed_connections: std::sync::atomic::AtomicUsize::default(),
             custody: None,
             #[cfg(test)]
             stall_recovery: Mutex::new(None),
@@ -283,7 +283,7 @@ impl Supervisor {
 
     /// The close barrier: fence, then close foreground admission, then
     /// controller admission. The same gate covers request cancellation
-    /// sampling and the complete SQLite commit and worker registration, so
+    /// sampling and the complete `SQLite` commit and worker registration, so
     /// once this returns every admitted operation is tracked.
     pub(crate) fn close(&self) {
         self.fence();
@@ -302,13 +302,12 @@ impl Supervisor {
         self.fence();
         let supervisor = self.clone();
         let mut task = tokio::task::spawn_blocking(move || supervisor.close());
-        match tokio::time::timeout(bound, &mut task).await {
-            Ok(result) => Ok(result?),
-            Err(_) => {
-                // Cancels the close only if it has not started.
-                task.abort();
-                anyhow::bail!("VM admission close unconfirmed")
-            }
+        if let Ok(result) = tokio::time::timeout(bound, &mut task).await {
+            Ok(result?)
+        } else {
+            // Cancels the close only if it has not started.
+            task.abort();
+            anyhow::bail!("VM admission close unconfirmed")
         }
     }
 
@@ -358,14 +357,14 @@ impl Supervisor {
     /// The supervised periodic reaper; the caller cancels and joins it.
     ///
     /// Each turn is the same bounded sweep as the startup sweep, run on the
-    /// blocking pool so controller locks and SQLite never occupy the
+    /// blocking pool so controller locks and `SQLite` never occupy the
     /// scheduler that drives the teardown deadlines. A turn in progress is
     /// awaited before this returns, so the caller's bounded join covers it;
     /// on expiry the drain is unconfirmed while the turn finishes detached.
     pub(crate) async fn run_reaper(self: &Arc<Self>, stop: &Shutdown) -> anyhow::Result<()> {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => return Ok(()),
+            () = stop.cancelled() => return Ok(()),
             _ = self.publication_turn() => {}
         }
         #[cfg(test)]
@@ -384,14 +383,14 @@ impl Supervisor {
         loop {
             tokio::select! {
                 biased;
-                _ = stop.cancelled() => return Ok(()),
+                () = stop.cancelled() => return Ok(()),
                 more = ticks.next_tick() => {
                     if !more {
                         return Ok(());
                     }
                     tokio::select! {
                         biased;
-                        _ = stop.cancelled() => return Ok(()),
+                        () = stop.cancelled() => return Ok(()),
                         _ = self.publication_turn() => {}
                     }
                     let supervisor = self.clone();
@@ -565,13 +564,12 @@ impl Supervisor {
             );
             Ok(())
         });
-        match tokio::time::timeout_at(deadline, &mut task).await {
-            Ok(result) => result?,
-            Err(_) => {
-                // Cancels the recovery only if it has not started.
-                task.abort();
-                Err(unconfirmed())
-            }
+        if let Ok(result) = tokio::time::timeout_at(deadline, &mut task).await {
+            result?
+        } else {
+            // Cancels the recovery only if it has not started.
+            task.abort();
+            Err(unconfirmed())
         }
     }
 }
