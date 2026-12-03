@@ -57,7 +57,7 @@ class FixtureSerialTest(unittest.TestCase):
 
     def execute(self, probe, tag, nonce, deadline):
         self.calls.append((probe, tag, nonce, deadline))
-        return {"result": "Emitted", "source_port": 42301}
+        return {"result": "TcpEmitted", "source_port": 42301, "sequence": 19}
 
     def test_boot_pin_rejects_normal_or_modified_profile_before_opening_serial(self):
         for mode in [b"endpoint-v2", b"detached-v1", b"open-minimal-fixture-v1:" + b"0" * 64]:
@@ -73,7 +73,7 @@ class FixtureSerialTest(unittest.TestCase):
             fixture.serve(stream, self.rows, self.execute)
         stream.output.seek(0)
         expected = {"type": "FixtureAttempt", "attempt": BASE["attempt"],
-                    "outcome": {"result": "Emitted", "source_port": 42301}}
+                    "outcome": {"result": "TcpEmitted", "source_port": 42301, "sequence": 19}}
         self.assertEqual(fixture.read_message(stream.output), expected)
         self.assertEqual(len(self.calls), 1)
 
@@ -120,17 +120,61 @@ class FixtureSerialTest(unittest.TestCase):
             self.calls.append(probe["verb"])
             if probe["verb"] == "Drift":
                 return {"result": "DriftStaged", "established_port": 50000, "retry_port": 50000}
-            return {"result": "Emitted", "source_port": 42301}
+            return {"result": "TcpEmitted", "source_port": 42301, "sequence": 19}
 
         ordered = Duplex(request(1, BASE["probe"]), request(0, drift), request(2, drift))
         fixture.serve(ordered, rows, staged)
         self.assertEqual(self.calls, ["Socket", "Drift", "Drift"])
-        for sequence in [(request(0, drift), request(1, BASE["probe"])),
-                         (request(1, BASE["probe"]), request(2, drift), request(0, drift))]:
+        for sequence, completed in [
+            ((request(0, drift), request(1, BASE["probe"])), []),
+            ((request(1, BASE["probe"]), request(2, drift), request(0, drift)), ["Socket"]),
+        ]:
             self.calls = []
             with self.assertRaises(fixture.ProbeError):
                 fixture.serve(Duplex(*sequence), rows, staged)
-            self.assertEqual(len(self.calls), len(sequence) - 1)
+            self.assertEqual(self.calls, completed)
+
+    def test_skipping_an_enrolled_regular_row_refuses_before_dispatch(self):
+        second = copy_request()
+        second["attempt"]["index"] = 1
+        with self.assertRaises(fixture.ProbeError):
+            fixture.serve(Duplex(second), self.rows, self.execute)
+        self.assertEqual(self.calls, [])
+
+    def test_kernel_tcp_result_carries_the_outgoing_syn_sequence(self):
+        from probes import SOURCE, attempt_socket
+
+        outgoing = 4
+        address = ("eth0", 0x0800, outgoing)
+        target = ("192.0.2.2", 40000)
+
+        def syn(source_port, sequence, flags=2):
+            ip = bytearray(20)
+            ip[0], ip[9] = 0x45, 6
+            ip[12:20] = SOURCE.packed + bytes([192, 0, 2, 2])
+            return bytes(ip) + struct.pack(">HHIIBBHHH", source_port, target[1],
+                                          sequence, 0, 80, flags, 1, 0, 0)
+
+        connection, packets = MagicMock(), MagicMock()
+        connection.__enter__.return_value = connection
+        connection.getsockname.return_value = (str(SOURCE), 42000)
+        connection.connect.side_effect = TimeoutError
+        packets.__enter__.return_value = packets
+        packets.recvfrom.side_effect = [
+            (syn(42000, 11), ("eth0", 0x0800, 0)),
+            (syn(42001, 12), address),
+            (syn(42000, 13, flags=16), address),
+            (syn(42000, 19), address),
+        ]
+        with patch("probes.socket.AF_PACKET", 17, create=True), patch(
+            "probes.socket.PACKET_OUTGOING", outgoing, create=True
+        ), patch("probes.socket.if_nameindex", return_value=[(1, "lo"), (2, "eth0")]), patch(
+            "probes.socket.socket", side_effect=[connection, packets]
+        ):
+            result = attempt_socket(target, "Tcp", bytes(16), time.monotonic() + 1)
+        self.assertEqual(result, {"result": "TcpEmitted", "source_port": 42000, "sequence": 19})
+        connection.connect.assert_called_once_with(target)
+        packets.bind.assert_called_once_with(("eth0", 3))
 
     def test_udp_drift_retry_starts_with_the_checkpoint_tag(self):
         from probes import Probes

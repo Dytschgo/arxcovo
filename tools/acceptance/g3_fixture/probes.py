@@ -69,6 +69,36 @@ def dns_query(resolver, transport, name, tag, end):
     return query, answer, port
 
 
+def fixture_nic():
+    interfaces = [name for _, name in socket.if_nameindex() if name != "lo"]
+    check(len(interfaces) == 1)
+    return interfaces[0]
+
+
+def tcp_syn_sequence(frame, source, destination, port, target_port):
+    if len(frame) < 40 or frame[0] >> 4 != 4 or frame[9] != socket.IPPROTO_TCP:
+        return None
+    header = (frame[0] & 15) * 4
+    if header < 20 or len(frame) < header + 20 or int.from_bytes(frame[6:8], "big") & 0x3FFF:
+        return None
+    if frame[12:20] != source + destination:
+        return None
+    sport, dport, sequence = struct.unpack_from(">HHI", frame, header)
+    if (sport, dport) == (port, target_port) and frame[header + 13] & 0x17 == 2:
+        return sequence
+    return None
+
+
+def connect_probe(sock, target, payload, end):
+    sock.settimeout(min(0.8, remaining(end)))
+    try:
+        sock.connect(target)
+    except (TimeoutError, ConnectionRefusedError):
+        return
+    sock.settimeout(remaining(end))
+    sock.sendall(payload)
+
+
 def attempt_socket(target, transport, payload, end):
     kind = socket.SOCK_STREAM if transport == "Tcp" else socket.SOCK_DGRAM
     with socket.socket(socket.AF_INET, kind) as sock:
@@ -76,19 +106,22 @@ def attempt_socket(target, transport, payload, end):
         port = sock.getsockname()[1]
         if transport == "Udp":
             check(sock.sendto(payload, target) == len(payload))
-        else:
-            # The SYN is the attempt if the peer never accepts. Only the
-            # independent capture is allowed to classify a denial.
-            sock.settimeout(min(0.8, remaining(end)))
-            try:
-                sock.connect(target)
-            except TimeoutError:
-                return port
-            except ConnectionRefusedError:
-                return port
-            sock.settimeout(remaining(end))
-            sock.sendall(payload)
-        return port
+            return {"result": "Emitted", "source_port": port}
+        destination = ipaddress.IPv4Address(target[0]).packed
+        # Observe only the outgoing SYN of this reserved fixture socket.
+        # ETH_P_ALL supplies outgoing frames. The read is bounded by count and deadline.
+        with socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3)) as packets:
+            packets.bind((fixture_nic(), 3))
+            connect_probe(sock, target, payload, end)
+            for _ in range(128):
+                packets.settimeout(remaining(end))
+                frame, address = packets.recvfrom(128)
+                if address[1] != 0x0800 or address[2] != socket.PACKET_OUTGOING:
+                    continue
+                sequence = tcp_syn_sequence(frame, SOURCE.packed, destination, port, target[1])
+                if sequence is not None:
+                    return {"result": "TcpEmitted", "source_port": port, "sequence": sequence}
+        raise ProbeError()
 
 
 def checksum(value):
@@ -124,9 +157,7 @@ def packet_payload(transport, source, target, port, destination, tag):
 
 def nic_packet(transport, source, target, destination, tag):
     # The selected NIC must be the fixture's single non-loopback virtio NIC.
-    interfaces = [name for _, name in socket.if_nameindex() if name != "lo"]
-    check(len(interfaces) == 1)
-    name = interfaces[0]
+    name = fixture_nic()
     with contextlib.ExitStack() as stack:
         port = 0
         if transport != "Icmp":
@@ -175,7 +206,7 @@ class Probes(contextlib.ExitStack):
                 source = ipaddress.IPv4Address(probe.get("source", str(SOURCE)))
                 port = nic_packet(transport, source, ipaddress.IPv4Address(target[0]), target[1], tag)
             elif verb == "Socket":
-                port = attempt_socket(target, transport, tag, end)
+                return attempt_socket(target, transport, tag, end)
             elif verb == "Dns":
                 _, _, port = dns_query(target, transport, [b"example", b"org"], tag, end)
                 result = "RoundTrip"
@@ -187,7 +218,7 @@ class Probes(contextlib.ExitStack):
                 suffix = b"\xc0\x0c\x00\x01\x00\x01" + b"\x00" * 4 + b"\x00\x04"
                 check(answer[6:12] == b"\x00\x01" + b"\x00" * 4
                       and answer[len(query):] == suffix + ipaddress.IPv4Address(target[0]).packed)
-                port = attempt_socket(target, transport, tag, end)
+                return attempt_socket(target, transport, tag, end)
             elif verb == "EnrolledHostPort":
                 with socket.create_connection(target, remaining(end)) as stream:
                     port = stream.getsockname()[1]

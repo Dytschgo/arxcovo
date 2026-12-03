@@ -37,21 +37,21 @@ fn resume_is_single_use_same_fixture_run_and_process_only() {
     assert!(guard.allow_probe(fixture, peer).is_ok());
     assert!(guard.allow_probe(wrong_run, peer).is_err());
     assert!(guard.allow_probe(fixture, other).is_err());
-    assert!(guard.consume(fixture, peer, trial()).is_err());
+    assert!(guard.consume(fixture, peer, trial(), || Ok(())).is_err());
     assert!(guard.restored_route().is_err());
     assert!(guard.verified_report().is_err());
     guard.recorded_refusals().unwrap();
-    assert!(guard.consume(fixture, peer, trial()).is_err());
+    assert!(guard.consume(fixture, peer, trial(), || Ok(())).is_err());
     assert!(guard.verified_report().is_err());
     guard.restored_route().unwrap();
-    assert!(guard.consume(fixture, peer, trial()).is_err());
+    assert!(guard.consume(fixture, peer, trial(), || Ok(())).is_err());
     guard.verified_report().unwrap();
-    assert!(guard.consume(wrong_run, peer, trial()).is_err());
-    assert!(guard.consume(fixture, other, trial()).is_err());
+    assert!(guard.consume(wrong_run, peer, trial(), || Ok(())).is_err());
+    assert!(guard.consume(fixture, other, trial(), || Ok(())).is_err());
     assert!(!guard.authorized());
-    guard.consume(fixture, peer, trial()).unwrap();
+    guard.consume(fixture, peer, trial(), || Ok(())).unwrap();
     assert!(guard.authorized());
-    assert!(guard.consume(fixture, peer, trial()).is_err());
+    assert!(guard.consume(fixture, peer, trial(), || Ok(())).is_err());
     assert!(guard.allow_probe(fixture, peer).is_err());
 }
 
@@ -114,7 +114,7 @@ fn drain_resumes_a_fixture_only_after_every_prerequisite_and_never_powers_it_dow
         drain_path(false, true, Some(&guard), |_| true),
         DrainPath::Uncertain
     );
-    guard.consume(fixture, peer, trial()).unwrap();
+    guard.consume(fixture, peer, trial(), || Ok(())).unwrap();
     assert_eq!(
         drain_path(false, true, Some(&guard), |_| true),
         DrainPath::FixtureResume
@@ -169,7 +169,7 @@ fn a_release_finishing_after_the_trial_cutoff_is_dirty() {
     guard.verified_report().unwrap();
     // Not consumed: never clean, whatever the clock says.
     assert!(!release_within_trial(Some(&guard), |_| true));
-    guard.consume(fixture, peer, trial()).unwrap();
+    guard.consume(fixture, peer, trial(), || Ok(())).unwrap();
     // QMP shutdown and every custody check finished before the cutoff.
     assert!(release_within_trial(Some(&guard), |cutoff| cutoff == trial()));
     // The custody checks finished after the captured cutoff: dirty, so the
@@ -408,7 +408,7 @@ fn consumed_fixture_guard(trial: TrialCutoff) -> Result<ShutdownResume, NativeRe
     guard.recorded_refusals()?;
     guard.restored_route()?;
     guard.verified_report()?;
-    guard.consume(fixture, peer, trial)?;
+    guard.consume(fixture, peer, trial, || Ok(()))?;
     Ok(guard)
 }
 
@@ -814,4 +814,42 @@ pub(in crate::vm::windows::qualification) fn run_descheduled_fixture_drain_probe
             report_nested_job_skip();
             Err(NativeRefusal::JobUnverified)
         })
+}
+
+#[test]
+fn fixture_route_change_during_report_wait_refuses_resume_and_keeps_paused_drain() {
+    let fixture = ticket(Phase::PublicFixture, 1);
+    let peer = PeerId {
+        pid: 11,
+        boot: [12; 16],
+    };
+    for current_route in [11, 12] {
+        let mut guard = ShutdownResume::new(fixture, peer, true).unwrap();
+        let baseline = 11;
+        let route = std::cell::Cell::new(baseline);
+        let verify = || (route.get() == baseline).then_some(()).ok_or(REFUSED);
+        guard.recorded_refusals().unwrap();
+        verify().unwrap();
+        guard.restored_route().unwrap();
+        // Simulate the route changing while the observer finishes the report.
+        route.set(current_route);
+        guard.verified_report().unwrap();
+        let result = guard.consume(fixture, peer, trial(), verify);
+        if current_route == baseline {
+            assert_eq!(result, Ok(()));
+            assert_eq!(
+                drain_path(false, true, Some(&guard), |_| true),
+                DrainPath::FixtureResume
+            );
+        } else {
+            assert_eq!(result, Err(REFUSED));
+            assert_eq!(
+                drain_path(false, true, Some(&guard), |_| true),
+                DrainPath::Uncertain
+            );
+            assert!(guard.trial().is_none());
+            route.set(baseline);
+            assert_eq!(guard.consume(fixture, peer, trial(), verify), Err(REFUSED));
+        }
+    }
 }

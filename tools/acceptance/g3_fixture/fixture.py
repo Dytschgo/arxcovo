@@ -91,26 +91,18 @@ def message(raw):
 
 
 def serve(stream, rows, operation):
-    seen = set()
+    order = iter(sorted(rows, key=lambda index: (rows[index]["probe"]["verb"] == "Drift", index)))
     session = None
-    last_regular = last_drift = -1
     while (raw := read_message(stream)) is not None:
         attempt, probe, tag, nonce, budget = message(raw)
         index = attempt["index"]
-        row = rows.get(index)
-        require(row is not None and row["row_sha256"] == attempt["row_sha256"]
-                and row["probe"] == probe and index not in seen)
+        require(index == next(order, None))
+        row = rows[index]
+        require(row["row_sha256"] == attempt["row_sha256"] and row["probe"] == probe)
         binding = attempt["binding"]
         if session is None:
             session = binding
         require(binding == session)
-        if probe["verb"] == "Drift":
-            require(last_drift < index)
-            last_drift = index
-        else:
-            require(last_drift == -1 and last_regular < index)
-            last_regular = index
-        seen.add(index)
         deadline = time.monotonic() + budget / 1000
         outcome = operation(probe, tag, nonce, deadline)
         require(time.monotonic() < deadline)

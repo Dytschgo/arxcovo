@@ -58,6 +58,11 @@ fn be32(record: &[u8], at: usize) -> u32 {
 }
 
 impl RefusalTrace {
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(in crate::vm) fn fixture_test_decode(value: Value) -> Result<Self, ChannelError> {
+        Self::decode(value)
+    }
+
     fn decode(value: Value) -> Result<Self, ChannelError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -207,6 +212,14 @@ impl<'a> TraceRecord<'a> {
 
     pub(in crate::vm) fn same_packet(&self, other: &Self) -> bool {
         self.0[1..4] == other.0[1..4] && self.0[16..84] == other.0[16..84]
+    }
+
+    pub(in crate::vm) fn correlation(&self) -> &[u8] {
+        &self.0[52..84]
+    }
+
+    pub(in crate::vm) fn tcp_syn(&self) -> bool {
+        self.0[3] & 0x17 == 2
     }
 
     pub(in crate::vm) fn source_port(&self) -> u16 {

@@ -133,6 +133,24 @@ fn outcomes_must_match_the_requested_verb() {
     };
     assert!(!socket.matches(ResultCode::Emitted { source_port: 0 }));
     assert!(!socket.matches(staged(40_001)));
+    let outcome = ResultCode::TcpEmitted {
+        source_port: 7,
+        sequence: 19,
+    };
+    assert!(!socket.matches(outcome));
+    let kernel_tcp = Probe::Socket {
+        transport: Transport::Tcp,
+        target,
+    };
+    assert!(kernel_tcp.matches(outcome));
+    assert!(!kernel_tcp.matches(ResultCode::Emitted { source_port: 7 }));
+    assert!(
+        !Probe::HostLoopback {
+            transport: Transport::Tcp,
+            target
+        }
+        .matches(outcome)
+    );
 }
 
 #[test]
@@ -187,7 +205,10 @@ fn plans_refuse_duplicate_rows_zero_pins_and_unscoped_operands() {
 fn replies_must_echo_a_valid_attempt() {
     let reply = Reply::FixtureAttempt {
         attempt: attempt(),
-        outcome: ResultCode::Emitted { source_port: 7 },
+        outcome: ResultCode::TcpEmitted {
+            source_port: 7,
+            sequence: 19,
+        },
     };
     let mut encoded = Vec::new();
     write_frame(&mut encoded, &reply).unwrap();
@@ -199,7 +220,10 @@ fn replies_must_echo_a_valid_attempt() {
     replayed.tag = replayed.binding.nonce;
     let forged = Reply::FixtureAttempt {
         attempt: replayed,
-        outcome: ResultCode::Emitted { source_port: 7 },
+        outcome: ResultCode::TcpEmitted {
+            source_port: 7,
+            sequence: 19,
+        },
     };
     assert!(write_frame(&mut Vec::new(), &forged).is_err());
 }

@@ -154,7 +154,15 @@ impl super::super::fixture_sequence::Channel for Fake {
             }
         } else {
             self.calls.push("guest");
-            wire::ResultCode::Emitted { source_port: 45001 }
+            let tcp = wire::ResultCode::TcpEmitted {
+                source_port: 45001,
+                sequence: 7,
+            };
+            if probe.matches(tcp) {
+                tcp
+            } else {
+                wire::ResultCode::Emitted { source_port: 45001 }
+            }
         };
         if self.fault == Some(FakeFault::TamperTarget) {
             attempt.row_sha256 = [111; 32];

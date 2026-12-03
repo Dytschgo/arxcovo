@@ -1112,10 +1112,7 @@ impl<'a> Host for PhaseHost<'a> {
                 .core
                 .check_running(|| self.env.live(cutoff, false), false)
         })?;
-        let route = fixture_route::selected(fixture_route::receiver(plan)?)?;
-        if active.fixture_route != Some(route) {
-            return Err(NETWORK);
-        }
+        verify_restored_route(plan, active.fixture_route)?;
         self.fixture_current(peer, cutoff)
     }
 
@@ -1142,13 +1139,23 @@ impl<'a> Host for PhaseHost<'a> {
         // uptime); the drain carries it intact to QMP, the guarded stdin
         // worker, and native custody checks.
         let trial = self.env.cutoff(cutoff);
-        let _guard = self.env.runtime.enter();
-        let uptime = boot::uptime();
-        if !trial.open(Deadline::now(), uptime) {
-            return Err(NETWORK);
-        }
-        self.fixture_shutdown(ticket, peer)?
-            .consume(ticket, peer, trial)
+        let env = &self.env;
+        let _guard = env.runtime.enter();
+        let plan = &env.fixture_plan.as_ref().ok_or(NETWORK)?.1;
+        let active = self.active.as_mut().ok_or(NETWORK)?;
+        let baseline = active.fixture_route;
+        active
+            .fixture_shutdown
+            .as_mut()
+            .ok_or(NETWORK)?
+            .consume(ticket, peer, trial, || {
+                verify_restored_route(plan, baseline)?;
+                let uptime = boot::uptime();
+                if env.cancel.is_cancelled() || !trial.open(Deadline::now(), uptime) {
+                    return Err(NETWORK);
+                }
+                Ok(())
+            })
     }
 
     fn verify_host_port(&self, port: u16, nonce: Id) -> Result<(), NativeRefusal> {
@@ -1366,6 +1373,14 @@ impl<'a> Host for PhaseHost<'a> {
                     })
             })
     }
+}
+
+fn verify_restored_route(
+    plan: &arx_guest::fixture_probe::Plan,
+    baseline: Option<witness::ObservedRoute>,
+) -> Result<(), NativeRefusal> {
+    let route = fixture_route::selected(fixture_route::receiver(plan)?)?;
+    (baseline == Some(route)).then_some(()).ok_or(NETWORK)
 }
 
 pub(super) struct Serial;

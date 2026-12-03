@@ -211,6 +211,10 @@ pub enum ResultCode {
     Emitted {
         source_port: u16,
     },
+    TcpEmitted {
+        source_port: u16,
+        sequence: u32,
+    },
     RoundTrip {
         source_port: u16,
     },
@@ -290,6 +294,16 @@ impl Probe {
             self,
             Self::PublicHttps { .. } | Self::PublicUdp { .. } | Self::Dns { .. }
         );
+        let kernel_tcp = matches!(
+            self,
+            Self::Socket {
+                transport: Transport::Tcp,
+                ..
+            } | Self::DnsRebinding {
+                transport: Transport::Tcp,
+                ..
+            }
+        );
         match outcome {
             ResultCode::DriftStaged {
                 established_port,
@@ -310,8 +324,10 @@ impl Probe {
                     }
             }
             ResultCode::RoundTrip { source_port } => round_trip && source_port != 0,
+            ResultCode::TcpEmitted { source_port, .. } => kernel_tcp && source_port != 0,
             ResultCode::Emitted { source_port } => {
                 !round_trip
+                    && !kernel_tcp
                     && !self.drift()
                     && (source_port == 0) == matches!(self, Self::Icmp { .. })
             }

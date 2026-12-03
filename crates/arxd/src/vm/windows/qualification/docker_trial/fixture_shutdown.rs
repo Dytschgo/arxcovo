@@ -15,6 +15,7 @@ enum Milestone {
     AwaitReport,
     ShutdownReady,
     ShutdownStarted,
+    ShutdownRejected,
 }
 
 /// Effective cutoffs for one native fixture drain.
@@ -107,11 +108,15 @@ impl ShutdownResume {
         ticket: Ticket,
         peer: PeerId,
         trial: TrialCutoff,
+        verify_restored: impl FnOnce() -> Result<(), NativeRefusal>,
     ) -> Result<(), NativeRefusal> {
-        if self.ticket != ticket || self.peer != peer {
+        if self.ticket != ticket || self.peer != peer || self.milestone != Milestone::ShutdownReady
+        {
             return Err(REFUSED);
         }
-        self.advance(Milestone::ShutdownReady, Milestone::ShutdownStarted)?;
+        self.milestone = Milestone::ShutdownRejected;
+        verify_restored()?;
+        self.milestone = Milestone::ShutdownStarted;
         self.trial = Some(trial);
         Ok(())
     }
