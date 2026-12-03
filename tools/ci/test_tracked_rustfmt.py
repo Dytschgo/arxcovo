@@ -1,9 +1,12 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
+import os
 from pathlib import Path
 import runpy
+import stat
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -11,18 +14,48 @@ from unittest.mock import Mock, patch
 checker = runpy.run_path(str(Path(__file__).with_name("check-tracked-rustfmt.py")))
 
 
+@contextmanager
+def isolated_git_config():
+    """Rebuild GIT_CONFIG_* without empty values so local git accepts the environment."""
+    prefix = "GIT_CONFIG_"
+    saved = {key: os.environ[key] for key in list(os.environ) if key.startswith(prefix)}
+    try:
+        for key in saved:
+            del os.environ[key]
+        count_text = saved.get("GIT_CONFIG_COUNT", "")
+        count = int(count_text) if count_text.isdigit() else 0
+        pairs = []
+        for index in range(count):
+            key = saved.get(f"GIT_CONFIG_KEY_{index}")
+            value = saved.get(f"GIT_CONFIG_VALUE_{index}")
+            if key and value:
+                pairs.append((key, value))
+        if pairs:
+            os.environ["GIT_CONFIG_COUNT"] = str(len(pairs))
+            for index, (key, value) in enumerate(pairs):
+                os.environ[f"GIT_CONFIG_KEY_{index}"] = key
+                os.environ[f"GIT_CONFIG_VALUE_{index}"] = value
+        yield
+    finally:
+        for key in list(os.environ):
+            if key.startswith(prefix):
+                del os.environ[key]
+        os.environ.update(saved)
+
+
 class TrackedRustfmtTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(isolated_git_config())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.write("Cargo.toml", '[workspace]\nresolver = "3"\nmembers = ["crates/demo"]\n')
         self.write_manifest("2024")
         self.write("crates/demo/src/lib.rs", "pub fn demo() {}\n")
         subprocess.run(["git", "init", "--quiet"], cwd=self.root, check=True)
         self.enterContext(patch("pathlib.Path.cwd", return_value=self.root))
-        run = subprocess.run
+        self.real_run = subprocess.run
         self.rustfmt = Mock()
         self.enterContext(patch("subprocess.run", side_effect=lambda args, **kwargs: (
-            self.rustfmt(args, **kwargs) if args[0] == "rustfmt" else run(args, **kwargs)
+            self.rustfmt(args, **kwargs) if args[0] == "rustfmt" else self.real_run(args, **kwargs)
         )))
         self.enterContext(redirect_stdout(io.StringIO()))
         self.stderr = self.enterContext(redirect_stderr(io.StringIO()))
@@ -37,6 +70,16 @@ class TrackedRustfmtTest(unittest.TestCase):
 
     def stage(self):
         subprocess.run(["git", "-c", "core.autocrlf=false", "add", "--all"], cwd=self.root, check=True)
+
+    def stage_paths(self, *paths):
+        subprocess.run(
+            ["git", "-c", "core.autocrlf=false", "add", "--", *paths],
+            cwd=self.root, check=True,
+        )
+
+    def formatted_files(self):
+        command = self.rustfmt.call_args[0][0]
+        return command[len(checker["RUSTFMT"]):]
 
     def test_tracked_fragment_is_checked_and_rustfmt_failure_propagates(self):
         name = "crates/fixtures/deep/nested fragment.rs"
@@ -72,3 +115,183 @@ class TrackedRustfmtTest(unittest.TestCase):
         prefix = checker["RUSTFMT"]
         limit = len(subprocess.list2cmdline([*prefix, *files])) - 1
         self.assertEqual(list(checker["windows_batches"](files, limit)), [[files[0]], [files[1]]])
+
+    def test_unformatted_non_rs_fragment_fails_rustfmt_and_formatted_passes(self):
+        self.write("crates/demo/src/lib.rs", 'include!("frag.inc");\n')
+        self.write("crates/demo/src/frag.inc", "pub fn   drifted( ) {}\n")
+        self.stage()
+
+        def run_rustfmt(args, **kwargs):
+            completed = self.real_run(
+                args, cwd=kwargs.get("cwd"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            if completed.returncode not in (0, 1):
+                raise AssertionError(completed.stderr.decode("utf-8", "replace"))
+            return completed
+
+        self.rustfmt.side_effect = run_rustfmt
+        self.assertEqual(checker["main"](), 1)
+        self.write("crates/demo/src/frag.inc", "pub fn drifted() {}\n")
+        self.assertEqual(checker["main"](), 0)
+        expected = ["crates/demo/src/frag.inc", "crates/demo/src/lib.rs"]
+        for call in self.rustfmt.call_args_list:
+            self.assertEqual(call.args[0][len(checker["RUSTFMT"]):], expected)
+
+    def test_qualified_nested_and_cyclic_includes_are_deduped(self):
+        self.write("crates/demo/src/lib.rs", "\n".join([
+            'std::include!("chain.inc");',
+            '::std::include!("brace.inc");',
+            'core::include!["note.txt"];',
+            '::core::include!{"wide.inc"}',
+            "",
+        ]))
+        self.write("crates/demo/src/chain.inc", 'include!("leaf.part");\ninclude!("chain.inc");\n')
+        self.write("crates/demo/src/leaf.part", 'include!("chain.inc");\ninclude!("lib.rs");\npub fn leaf() {}\n')
+        self.write("crates/demo/src/brace.inc", "pub fn brace() {}\n")
+        self.write("crates/demo/src/note.txt", "pub fn note() {}\n")
+        self.write("crates/demo/src/wide.inc", "pub fn wide() {}\n")
+        self.stage()
+        self.rustfmt.return_value.returncode = 0
+        self.assertEqual(checker["main"](), 0)
+        self.assertEqual(self.formatted_files(), sorted([
+            "crates/demo/src/lib.rs",
+            "crates/demo/src/chain.inc",
+            "crates/demo/src/leaf.part",
+            "crates/demo/src/brace.inc",
+            "crates/demo/src/note.txt",
+            "crates/demo/src/wide.inc",
+        ]))
+
+    def test_manifest_concat_and_relative_paths_are_resolved(self):
+        self.write("crates/demo/src/lib.rs", "\n".join([
+            'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/frag.inc"));',
+            'include!(concat!("nested/", "piece.inc"));',
+            'include!(r"sub/foo.txt");',
+            'include!("../../../root-frag.inc");',
+            "",
+        ]))
+        self.write("crates/demo/src/frag.inc", "pub fn manifest() {}\n")
+        self.write("crates/demo/src/nested/piece.inc", "pub fn piece() {}\n")
+        self.write("crates/demo/src/sub/foo.txt", "pub fn foo() {}\n")
+        self.write("root-frag.inc", "pub fn root_fragment() {}\n")
+        self.stage()
+        self.rustfmt.return_value.returncode = 0
+        self.assertEqual(checker["main"](), 0)
+        self.assertEqual(self.formatted_files(), sorted([
+            "crates/demo/src/lib.rs",
+            "crates/demo/src/frag.inc",
+            "crates/demo/src/nested/piece.inc",
+            "crates/demo/src/sub/foo.txt",
+            "root-frag.inc",
+        ]))
+
+    def test_non_code_include_text_and_foreign_macros_are_ignored(self):
+        self.write("crates/demo/src/data.txt", "not rust\n")
+        self.write("crates/demo/src/data.bin", "not rust\n")
+        self.write("crates/demo/src/lib.rs", "\n".join([
+            "pub fn demo() {}",
+            '// include!("fake.inc")',
+            "/* /* include!(\"fake.inc\") */ */",
+            'let _text = "include!(\\"fake.inc\\")";',
+            'let _raw = r#"include!("fake.inc")"#;',
+            'let _bytes = b"include!(\\"fake.inc\\")";',
+            'let _cstr = c"include!(\\"fake.inc\\")";',
+            'let _raw_bytes = br#"include!("fake.inc")"#;',
+            'include_str!("data.txt");',
+            'include_bytes!("data.bin");',
+            'include!(concat!(env!("OUT_DIR"), "/gen.rs"));',
+            'helper::include!("missing.inc");',
+            "",
+        ]))
+        self.stage()
+        self.rustfmt.return_value.returncode = 0
+        self.assertEqual(checker["main"](), 0)
+        self.rustfmt.assert_called_once_with(
+            [*checker["RUSTFMT"], "crates/demo/src/lib.rs"], cwd=self.root,
+        )
+
+    def test_missing_and_untracked_include_fragments_are_refused(self):
+        self.write("crates/demo/src/lib.rs", 'include!("missing.inc");\n')
+        self.stage()
+        self.assertEqual(checker["main"](), 1)
+        self.assertIn(
+            "include fragment is not a Git-tracked file: crates/demo/src/missing.inc",
+            self.stderr.getvalue(),
+        )
+        self.rustfmt.assert_not_called()
+
+        self.stderr.truncate(0)
+        self.stderr.seek(0)
+        self.write("crates/demo/src/lib.rs", 'include!("local.inc");\n')
+        self.write("crates/demo/src/local.inc", "pub fn local() {}\n")
+        self.stage_paths("crates/demo/src/lib.rs")
+        self.assertEqual(checker["main"](), 1)
+        self.assertIn(
+            "include fragment is not a Git-tracked file: crates/demo/src/local.inc",
+            self.stderr.getvalue(),
+        )
+        self.rustfmt.assert_not_called()
+
+    def test_untracked_rs_include_is_left_to_the_tracked_listing(self):
+        self.write("crates/demo/src/lib.rs", 'include!("extra.rs");\n')
+        self.write("crates/demo/src/extra.rs", "pub fn   drifted( ) {}\n")
+        self.stage_paths("Cargo.toml", "crates/demo/Cargo.toml", "crates/demo/src/lib.rs")
+        self.rustfmt.return_value.returncode = 0
+        self.assertEqual(checker["main"](), 0)
+        self.rustfmt.assert_called_once_with(
+            [*checker["RUSTFMT"], "crates/demo/src/lib.rs"], cwd=self.root,
+        )
+
+    def test_include_path_escaping_the_repository_is_refused(self):
+        outside = self.root.parent / "secret.inc"
+        outside.write_text("pub fn secret() {}\n", encoding="utf-8")
+        self.addCleanup(outside.unlink, missing_ok=True)
+        self.write("top.rs", 'include!(concat!("../", "secret.inc"));\n')
+        self.stage()
+        self.assertEqual(checker["main"](), 1)
+        self.assertIn("include path escapes the repository", self.stderr.getvalue())
+        self.rustfmt.assert_not_called()
+
+    def test_symlink_or_reparse_include_fragment_is_refused(self):
+        self.write("crates/demo/src/lib.rs", 'include!("frag.inc");\n')
+        self.write("crates/demo/src/payload.inc", "pub fn payload() {}\n")
+        link = self.root / "crates/demo/src/frag.inc"
+        try:
+            link.symlink_to("payload.inc")
+        except OSError:
+            self.write("crates/demo/src/frag.inc", "pub fn payload() {}\n")
+            real_lstat = Path.lstat
+            reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+            def lstat(path):
+                info = real_lstat(path)
+                if path.name != "frag.inc":
+                    return info
+                return SimpleNamespace(
+                    st_mode=stat.S_IFLNK | 0o777,
+                    st_file_attributes=getattr(info, "st_file_attributes", 0) | reparse,
+                )
+
+            self.enterContext(patch.object(Path, "lstat", lstat))
+        self.stage()
+        self.rustfmt.return_value.returncode = 0
+        self.assertEqual(checker["main"](), 1)
+        self.assertIn("symlink or reparse point", self.stderr.getvalue())
+        self.rustfmt.assert_not_called()
+
+    def test_empty_git_config_values_are_removed_before_git_runs(self):
+        os.environ["GIT_CONFIG_COUNT"] = "2"
+        os.environ["GIT_CONFIG_KEY_0"] = "core.autocrlf"
+        os.environ["GIT_CONFIG_VALUE_0"] = ""
+        os.environ["GIT_CONFIG_KEY_1"] = "core.ignorecase"
+        os.environ["GIT_CONFIG_VALUE_1"] = "true"
+        with isolated_git_config():
+            self.assertEqual(os.environ["GIT_CONFIG_COUNT"], "1")
+            self.assertEqual(os.environ["GIT_CONFIG_KEY_0"], "core.ignorecase")
+            self.assertEqual(os.environ["GIT_CONFIG_VALUE_0"], "true")
+            self.assertNotIn("GIT_CONFIG_KEY_1", os.environ)
+            completed = subprocess.run(
+                ["git", "rev-parse", "--is-inside-work-tree"],
+                cwd=self.root, check=True, stdout=subprocess.PIPE,
+            )
+        self.assertEqual(completed.stdout.strip(), b"true")
