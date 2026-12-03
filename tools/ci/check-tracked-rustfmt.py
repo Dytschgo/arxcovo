@@ -4,7 +4,8 @@ Literal `include!` targets with another extension are invisible to the `*.rs`
 listing. Those fragments are checked too when they are tracked regular files.
 `env!("OUT_DIR")` and `vendor/**` stay out of the gate. A literal non-`.rs`
 path that escapes the checkout, is not tracked, or is not a regular file fails
-closed.
+closed. A non-literal invocation such as `include!(my_macro!())` fails closed
+too, so a dynamic path cannot skip the gate.
 """
 
 from collections import namedtuple
@@ -16,9 +17,11 @@ import re
 import stat
 import subprocess
 import sys
+import tomllib
 
 
 EDITION = "2024"
+SOURCE_LIMIT = 16 * 1024 * 1024
 # All files are passed explicitly. Do not follow modules into untracked or vendored files.
 RUSTFMT = ["rustfmt", "--edition", EDITION, "--check", "--config", "skip_children=true", "--"]
 OPENERS = {"(": ")", "[": "]", "{": "}"}
@@ -73,11 +76,16 @@ def source_guard(root):
             raise ValueError(f"Rust source path crosses a symlink or reparse point: {path}")
         return metadata.st_mode
 
-    def guard(name):
+    def guard(name, *, directory=False):
         path = Path(name)
         for parent in reversed(path.parents):
             check_path(parent)
-        if not stat.S_ISREG(check_path(path)):
+        mode = check_path(path)
+        if directory:
+            if not stat.S_ISDIR(mode):
+                raise ValueError(f"include path crosses a non-directory: {name}")
+            return
+        if not stat.S_ISREG(mode):
             raise ValueError(f"tracked Rust source must be a regular file: {name}")
 
     return guard
@@ -129,6 +137,7 @@ def included_fragments(root, files, tracked, guard):
                 root, source, literal,
                 None if located is None else located[0],
                 None if located is None else located[1],
+                guard,
             )
             if relative == "vendor" or relative.startswith("vendor/"):
                 continue
@@ -145,18 +154,33 @@ def included_fragments(root, files, tracked, guard):
     return extras
 
 
+def read_bounded(path, label):
+    with path.open("rb") as source:
+        data = source.read(SOURCE_LIMIT + 1)
+    if len(data) > SOURCE_LIMIT:
+        raise ValueError(f"{label} exceeds the {SOURCE_LIMIT} byte read limit")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{label} is not UTF-8") from error
+
+
 def package_manifest(root, source, guard):
     for directory in Path(source).parents:
         manifest = Path("Cargo.toml") if directory == Path(".") else directory / "Cargo.toml"
         full = root / manifest
-        if not full.is_symlink() and not full.is_file():
-            continue
-        guard(manifest.as_posix())
         try:
-            text = full.read_text(encoding="utf-8-sig")
-        except UnicodeDecodeError as error:
-            raise ValueError(f"package manifest is not UTF-8: {manifest.as_posix()}") from error
-        if re.search(r"(?m)^\s*\[package\]\s*(?:#.*)?$", text):
+            full.lstat()
+        except FileNotFoundError:
+            continue
+        label = manifest.as_posix()
+        guard(label)
+        text = read_bounded(full, label)
+        try:
+            parsed = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as error:
+            raise ValueError(f"package manifest is not valid TOML: {label}") from error
+        if isinstance(parsed.get("package"), dict):
             relative = "." if directory == Path(".") else directory.as_posix()
             absolute = os.path.normpath(os.fspath(root if relative == "." else root / directory))
             return absolute, relative
@@ -165,10 +189,7 @@ def package_manifest(root, source, guard):
 
 def read_rust(root, name, guard):
     guard(name)
-    try:
-        return (root / name).read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError as error:
-        raise ValueError(f"Rust source is not UTF-8: {name}") from error
+    return read_bounded(root / name, name)
 
 
 def ident_name(text):
@@ -193,7 +214,7 @@ def unescape_rust(body, name):
         if escaped in "\n\r":
             if escaped == "\r" and index < len(body) and body[index] == "\n":
                 index += 1
-            while index < len(body) and body[index] in " \t":
+            while index < len(body) and body[index] in " \t\n\r":
                 index += 1
             continue
         if escaped == "x":
@@ -204,12 +225,21 @@ def unescape_rust(body, name):
             index += 2
             continue
         if escaped == "u":
-            end = body.find("}", index + 1)
-            digits = "" if end < 0 or index >= len(body) or body[index] != "{" else body[index + 1:end]
-            if not digits or len(digits) > 6 or any(char not in "0123456789abcdefABCDEF_" for char in digits):
+            if index >= len(body) or body[index] != "{":
                 raise ValueError(f"bad unicode escape in {name}")
-            code = int(digits.replace("_", ""), 16)
-            if code > 0x10FFFF:
+            end = body.find("}", index + 1)
+            digits = body[index + 1:end] if end >= 0 else ""
+            hex_digits = digits.replace("_", "")
+            if (
+                end < 0 or not digits or digits[0] == "_" or not hex_digits or len(hex_digits) > 6
+                or any(char not in "0123456789abcdefABCDEF_" for char in digits)
+            ):
+                raise ValueError(f"bad unicode escape in {name}")
+            try:
+                code = int(hex_digits, 16)
+            except ValueError:
+                raise ValueError(f"bad unicode escape in {name}") from None
+            if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
                 raise ValueError(f"bad unicode escape in {name}")
             output.append(chr(code))
             index = end + 1
@@ -250,7 +280,7 @@ def rust_tokens(text, name):
         if token["line"] or token["space"] or token["char"]:
             continue
         if token["quoted"]:
-            tokens.append(Token("string", unescape_rust(token["quoted"][1:-1], name)))
+            tokens.append(Token("quoted", token["quoted"][1:-1]))
             continue
         if token["ident"]:
             tokens.append(Token("ident", token["ident"]))
@@ -287,9 +317,13 @@ def take_delimited(tokens, index, name):
     raise ValueError(f"unterminated delimiter in {name}")
 
 
-def include_at(tokens, index):
+def path_macro_at(tokens, index, expected):
+    """True when tokens[index] is an allowed `expected!` path.
+
+    The path is bare, `std::`, `::std::`, `core::`, or `::core::`.
+    """
     token = tokens[index]
-    if token.kind != "ident" or ident_name(token.text) != "include":
+    if token.kind != "ident" or ident_name(token.text) != expected:
         return False
     if index + 1 >= len(tokens) or tokens[index + 1].kind != "punct" or tokens[index + 1].text != "!":
         return False
@@ -314,6 +348,10 @@ def include_at(tokens, index):
         if before.kind == "ident" or (before.kind == "punct" and before.text == "::"):
             return False
     return True
+
+
+def include_at(tokens, index):
+    return path_macro_at(tokens, index, "include")
 
 
 def split_args(tokens, name):
@@ -345,28 +383,52 @@ def split_args(tokens, name):
     return parts
 
 
+def string_value(token, name):
+    if token.kind == "string":
+        return token.text
+    if token.kind == "quoted":
+        return unescape_rust(token.text, name)
+    return None
+
+
 def macro_call(tokens, name):
-    if len(tokens) < 3 or tokens[0].kind != "ident" or tokens[1].kind != "punct" or tokens[1].text != "!":
+    found = None
+    for index, token in enumerate(tokens):
+        if token.kind != "ident":
+            continue
+        callee = ident_name(token.text)
+        if callee in {"env", "concat"} and path_macro_at(tokens, index, callee):
+            found = index
+            break
+    if found not in {0, 2, 3}:
         return None
-    opened = take_delimited(tokens, 2, name)
+    opened = take_delimited(tokens, found + 2, name)
     if opened is None or opened[1] != len(tokens) - 1:
         return None
-    return ident_name(tokens[0].text), opened[0]
+    return ident_name(tokens[found].text), opened[0]
 
 
 def eval_expr(tokens, name, manifest_dir):
-    if len(tokens) == 1 and tokens[0].kind == "string":
-        return tokens[0].text
+    if len(tokens) == 1:
+        value = string_value(tokens[0], name)
+        if value is not None:
+            return value
     called = macro_call(tokens, name)
     if called is None:
         return None
     callee, inner = called
     if callee == "env":
-        if len(inner) != 1 or inner[0].kind != "string":
+        args = split_args(inner, name)
+        if not args or len(args) > 2 or len(args[0]) != 1:
             return None
-        if inner[0].text == "OUT_DIR":
+        key = string_value(args[0][0], name)
+        if key is None:
+            return None
+        if len(args) == 2 and (len(args[1]) != 1 or string_value(args[1][0], name) is None):
+            return None
+        if key == "OUT_DIR":
             return _SKIP
-        if inner[0].text == "CARGO_MANIFEST_DIR":
+        if key == "CARGO_MANIFEST_DIR":
             return manifest_dir()
         return None
     if callee == "concat":
@@ -414,7 +476,7 @@ def is_absolute(literal):
     return len(literal) >= 2 and literal[1] == ":"
 
 
-def lexical_path(base_parts, literal, source):
+def lexical_path(base_parts, literal, source, guard):
     parts = list(base_parts)
     for part in Path(literal).parts:
         if part in ("", "."):
@@ -422,6 +484,7 @@ def lexical_path(base_parts, literal, source):
         if part == "..":
             if not parts:
                 raise ValueError(f"include path escapes the repository: {source} includes {literal}")
+            guard("/".join(parts), directory=True)
             parts.pop()
             continue
         if part in {"/", "\\"} or ":" in part:
@@ -432,28 +495,38 @@ def lexical_path(base_parts, literal, source):
     return "/".join(parts)
 
 
-def repo_relative(root, source, literal, manifest_abs, manifest_rel):
+def absolute_suffix(root, literal, source):
+    """Repo-relative remainder of an absolute literal, without collapsing `..`."""
+    root_text = os.path.normpath(os.fspath(root))
+    text = literal.replace("/", "\\") if os.name == "nt" else literal.replace("\\", "/")
+    separator = "\\" if os.name == "nt" else "/"
+    folded_root = root_text.casefold()
+    folded = text.casefold()
+    if folded != folded_root and not folded.startswith(folded_root + separator):
+        raise ValueError(f"include path escapes the repository: {source} includes {literal}")
+    remainder = text[len(root_text):].lstrip("/\\")
+    if not remainder:
+        raise ValueError(f"include path escapes the repository: {source} includes {literal}")
+    return remainder
+
+
+def repo_relative(root, source, literal, manifest_abs, manifest_rel, guard):
     if manifest_abs:
         for separator in ("/", "\\"):
             prefix = manifest_abs + separator
             if literal.startswith(prefix):
+                suffix = literal[len(prefix):].lstrip("/\\")
+                if not suffix:
+                    raise ValueError(f"include path escapes the repository: {source} includes {literal}")
                 base = [] if manifest_rel in (None, ".") else manifest_rel.split("/")
-                return lexical_path(base, literal[len(prefix):], source)
+                return lexical_path(base, suffix, source, guard)
         if literal == manifest_abs:
             raise ValueError(f"include path escapes the repository: {source} includes {literal}")
     if is_absolute(literal):
-        full = Path(os.path.normpath(literal))
-        base = Path(os.path.normpath(os.fspath(root)))
-        try:
-            relative = full.relative_to(base)
-        except ValueError:
-            raise ValueError(f"include path escapes the repository: {source} includes {literal}") from None
-        if not relative.parts or ".." in relative.parts:
-            raise ValueError(f"include path escapes the repository: {source} includes {literal}")
-        return relative.as_posix()
+        return lexical_path([], absolute_suffix(root, literal, source), source, guard)
     parent = Path(source).parent
     base = [] if parent == Path(".") else list(parent.parts)
-    return lexical_path(base, literal, source)
+    return lexical_path(base, literal, source, guard)
 
 
 def windows_batches(files, limit=30_000):

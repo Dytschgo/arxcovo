@@ -295,3 +295,173 @@ class TrackedRustfmtTest(unittest.TestCase):
                 cwd=self.root, check=True, stdout=subprocess.PIPE,
             )
         self.assertEqual(completed.stdout.strip(), b"true")
+
+    def mark_reparse(self, name):
+        real_lstat = Path.lstat
+        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+        def lstat(path):
+            info = real_lstat(path)
+            if path.name != name:
+                return info
+            return SimpleNamespace(
+                st_mode=stat.S_IFLNK | 0o777,
+                st_file_attributes=getattr(info, "st_file_attributes", 0) | reparse,
+            )
+
+        self.enterContext(patch.object(Path, "lstat", lstat))
+
+    def test_lifetimes_chars_and_raw_c_strings_do_not_hide_include(self):
+        self.write("crates/demo/src/lib.rs", r"""
+fn demo<'a, 'b: 'a>(value: &'a &'b str) -> &'static str {
+    'a: loop { break 'a; }
+    let _quote = '"';
+    let _slash = '\\';
+    let _tick = '\'';
+    let _hex = '\x22';
+    let _uni = '\u{22}';
+    let _byte = b'"';
+    let _raw_c = cr#"include!("fake.inc")"#;
+    include!("frag.inc");
+    value
+}
+""")
+        self.write("crates/demo/src/frag.inc", "pub fn frag() {}\n")
+        self.stage()
+        self.rustfmt.return_value.returncode = 0
+        self.assertEqual(checker["main"](), 0)
+        self.assertEqual(self.formatted_files(), [
+            "crates/demo/src/frag.inc", "crates/demo/src/lib.rs",
+        ])
+
+    def test_qualified_env_and_concat_accept_commas_messages_and_double_slash(self):
+        names = [
+            "from-std-env.inc",
+            "from-root-std-env.inc",
+            "from-core-env.inc",
+            "from-root-core-env.inc",
+            "from-std-concat.inc",
+            "from-root-std-concat.inc",
+            "from-core-concat.inc",
+            "from-root-core-concat.inc",
+        ]
+        self.write("crates/demo/src/lib.rs", "\n".join([
+            'include!(concat!(std::env!("CARGO_MANIFEST_DIR"), "/src/from-std-env.inc"));',
+            'include!(concat!(::std::env!("CARGO_MANIFEST_DIR"), "/src/from-root-std-env.inc"));',
+            'include!(concat!(core::env!("CARGO_MANIFEST_DIR",), "/src/from-core-env.inc"));',
+            'include!(concat!(::core::env!("CARGO_MANIFEST_DIR", "manifest"), "/src/from-root-core-env.inc"));',
+            'include!(std::concat!(env!("CARGO_MANIFEST_DIR"), "/src/from-std-concat.inc"));',
+            'include!(::std::concat!(env!("CARGO_MANIFEST_DIR"), "/src/from-root-std-concat.inc"));',
+            'include!(core::concat!(env!("CARGO_MANIFEST_DIR"), "//src/from-core-concat.inc"));',
+            'include!(::core::concat!(env!("CARGO_MANIFEST_DIR"), "//src/from-root-core-concat.inc"));',
+            'include!(concat!(std::env!("OUT_DIR"), "/gen.rs"));',
+            'include!(concat!(core::env!("OUT_DIR", "missing OUT_DIR"), "/gen.rs"));',
+            'include!(concat!(::std::env!("OUT_DIR",), "/gen.rs"));',
+            'include!(concat!(::core::env!("OUT_DIR", "missing"), "/also.rs"));',
+            "",
+        ]))
+        for name in names:
+            self.write(f"crates/demo/src/{name}", "pub fn fragment() {}\n")
+        self.stage()
+        self.rustfmt.return_value.returncode = 0
+        self.assertEqual(checker["main"](), 0)
+        self.assertEqual(self.formatted_files(), sorted(
+            ["crates/demo/src/lib.rs", *(f"crates/demo/src/{name}" for name in names)]
+        ))
+
+    def test_string_escapes_are_lazy_and_continuations_skip_blank_lines(self):
+        self.write("crates/demo/src/lib.rs", "\n".join([
+            r'let _letter = "\u{0000_41}";',
+            r'let _bad = "\u{____}";',
+            'include!("sub\\\n\n    /real.inc");',
+            r'include!("nested\u{0000_2f}leaf.inc");',
+            "",
+        ]))
+        self.write("crates/demo/src/sub/real.inc", "pub fn real() {}\n")
+        self.write("crates/demo/src/nested/leaf.inc", "pub fn leaf() {}\n")
+        self.stage()
+        self.rustfmt.return_value.returncode = 0
+        self.assertEqual(checker["main"](), 0)
+        self.assertEqual(self.formatted_files(), sorted([
+            "crates/demo/src/lib.rs",
+            "crates/demo/src/sub/real.inc",
+            "crates/demo/src/nested/leaf.inc",
+        ]))
+
+        self.stderr.truncate(0)
+        self.stderr.seek(0)
+        self.rustfmt.reset_mock()
+        for source in (r'include!("\u{____}");', r'include!("\u{D800}");'):
+            self.write("crates/demo/src/lib.rs", source + "\n")
+            self.assertEqual(checker["main"](), 1, source)
+            self.assertIn("bad unicode escape", self.stderr.getvalue())
+            self.rustfmt.assert_not_called()
+            self.stderr.truncate(0)
+            self.stderr.seek(0)
+
+    def test_parent_reparse_is_refused_before_dotdot_collapse(self):
+        self.write("crates/demo/src/lib.rs", 'include!("linkdir/../frag.inc");\n')
+        self.write("crates/demo/src/frag.inc", "pub fn frag() {}\n")
+        link = self.root / "crates/demo/src/linkdir"
+        try:
+            link.symlink_to(self.root / "crates" / "demo", target_is_directory=True)
+        except OSError:
+            link.mkdir()
+            self.mark_reparse("linkdir")
+        self.stage()
+        self.rustfmt.return_value.returncode = 0
+        self.assertEqual(checker["main"](), 1)
+        self.assertIn("symlink or reparse point", self.stderr.getvalue())
+        self.rustfmt.assert_not_called()
+
+    def test_reparse_package_manifest_is_refused(self):
+        self.write("crates/demo/src/lib.rs", 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/frag.inc"));\n')
+        self.write("crates/demo/src/frag.inc", "pub fn frag() {}\n")
+        self.stage()
+        self.mark_reparse("Cargo.toml")
+        self.rustfmt.return_value.returncode = 0
+        self.assertEqual(checker["main"](), 1)
+        self.assertIn("symlink or reparse point", self.stderr.getvalue())
+        self.rustfmt.assert_not_called()
+
+    def test_absolute_drive_unc_nul_and_dynamic_includes_are_refused(self):
+        samples = (
+            ('include!("/etc/passwd");\n', "escapes the repository"),
+            ('include!(r"C:\\Windows\\system32\\frag.inc");\n', "escapes the repository"),
+            ('include!(r"\\\\server\\share\\frag.inc");\n', "escapes the repository"),
+            ('include!("C:foo.inc");\n', "escapes the repository"),
+            ('include!("bad\\0.inc");\n', "control character"),
+            ('include!(concat!(env!("CARGO_MANIFEST_DIR"), "//"));\n', "escapes the repository"),
+            ("include!(my_macro!());\n", "unresolved include!"),
+        )
+        self.write("crates/demo/src/lib.rs", samples[0][0])
+        self.stage()
+        for source, message in samples:
+            self.stderr.truncate(0)
+            self.stderr.seek(0)
+            self.rustfmt.reset_mock()
+            self.write("crates/demo/src/lib.rs", source)
+            self.assertEqual(checker["main"](), 1, source)
+            self.assertIn(message, self.stderr.getvalue())
+            self.rustfmt.assert_not_called()
+
+    def test_source_and_manifest_reads_are_bounded(self):
+        self.write("crates/demo/src/huge.rs", "a" * (checker["SOURCE_LIMIT"] + 1))
+        self.stage()
+        self.assertEqual(checker["main"](), 1)
+        self.assertIn("exceeds the", self.stderr.getvalue())
+        self.assertIn("byte read limit", self.stderr.getvalue())
+        self.rustfmt.assert_not_called()
+
+        self.stderr.truncate(0)
+        self.stderr.seek(0)
+        self.rustfmt.reset_mock()
+        self.write("crates/demo/src/lib.rs", 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/frag.inc"));\n')
+        self.write("crates/demo/src/frag.inc", "pub fn frag() {}\n")
+        self.write("crates/demo/src/huge.rs", "pub fn huge() {}\n")
+        header = '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n'
+        self.write("crates/demo/Cargo.toml", header + (" " * (checker["SOURCE_LIMIT"] + 1 - len(header))))
+        self.stage()
+        self.assertEqual(checker["main"](), 1)
+        self.assertIn("Cargo.toml exceeds the", self.stderr.getvalue())
+        self.rustfmt.assert_not_called()
