@@ -1614,6 +1614,8 @@ impl<C: Clock> VmController<C> {
 }
 
 #[cfg(test)]
+mod snapshot_tests;
+#[cfg(test)]
 mod static_compose_tests;
 #[cfg(test)]
 mod tests;
