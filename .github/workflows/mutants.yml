@@ -20,6 +20,7 @@ on:
           - cluster-join-receipt
           - static-compose-custody
           - agent-delete-fence
+          - foreground-mcp-delete-fence
 permissions:
   contents: read
 concurrency:
