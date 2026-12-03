@@ -4,7 +4,7 @@ use super::{
     inventory, local, open_relative, read_bounded, static_compose, witness,
 };
 use arx_guest::fixture_probe::{Plan, Probe};
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::Ipv4Addr;
 
 const NETWORK: NativeRefusal = NativeRefusal::NetworkFenceUnverified;
 
@@ -30,26 +30,36 @@ pub(super) fn selected(receiver: Ipv4Addr) -> Result<witness::ObservedRoute, Nat
 fn selected_with_prefix(
     receiver: Ipv4Addr,
 ) -> Result<(witness::ObservedRoute, bool), NativeRefusal> {
-    use static_compose::route_watch::best_route_with_host_prefix;
+    selected_with_prefix_using(
+        receiver,
+        static_compose::route_watch::best_route2_with_host_prefix,
+    )
+}
 
-    let (unconstrained, initial_prefix) =
-        best_route_with_host_prefix(Ipv4Addr::UNSPECIFIED, receiver)?;
-    // Connecting UDP selects a source address without emitting a packet.
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| NETWORK)?;
-    socket.connect((receiver, 9)).map_err(|_| NETWORK)?;
-    let std::net::SocketAddr::V4(local) = socket.local_addr().map_err(|_| NETWORK)? else {
+fn selected_with_prefix_using(
+    receiver: Ipv4Addr,
+    mut query: impl FnMut(
+        Option<Ipv4Addr>,
+        Ipv4Addr,
+    )
+        -> Result<(crate::vm::public_egress::RouteObservation, bool), NativeRefusal>,
+) -> Result<(witness::ObservedRoute, bool), NativeRefusal> {
+    if receiver.is_unspecified() {
         return Err(NETWORK);
-    };
-    let (constrained, prefix) = best_route_with_host_prefix(*local.ip(), receiver)?;
-    let (reread, latest_prefix) = best_route_with_host_prefix(Ipv4Addr::UNSPECIFIED, receiver)?;
+    }
+    // Non-blocking IP Helper `GetBestRoute2` queries select both the route and
+    // source address in-kernel without opening a Winsock socket or performing
+    // network I/O. Cross-check unconstrained -> source-constrained ->
+    // unconstrained so any mid-read drift or source/interface mismatch fails
+    // closed.
+    let (unconstrained, initial_prefix) = query(None, receiver)?;
+    let (constrained, prefix) = query(Some(unconstrained.source), receiver)?;
+    let (reread, latest_prefix) = query(None, receiver)?;
     if unconstrained != reread
+        || constrained != reread
         || initial_prefix != prefix
         || prefix != latest_prefix
-        || local.ip().is_unspecified()
-        || constrained.interface_index != reread.interface_index
-        || constrained.interface_luid != reread.interface_luid
-        || constrained.gateway != reread.gateway
-        || constrained.default_route != reread.default_route
+        || constrained.source.is_unspecified()
     {
         return Err(NETWORK);
     }
@@ -287,4 +297,152 @@ fn tick(field: Option<&str>, prefix: &str) -> Result<u64, NativeRefusal> {
         .and_then(|value| value.strip_prefix(prefix))
         .and_then(|value| value.parse().ok())
         .ok_or(NETWORK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::public_egress::RouteObservation;
+    use std::cell::Cell;
+
+    fn sample_route(interface_index: u32, source: Ipv4Addr, gateway: Ipv4Addr) -> RouteObservation {
+        RouteObservation {
+            interface_index,
+            interface_luid: u64::from(interface_index) * 100,
+            source,
+            gateway,
+            default_route: true,
+        }
+    }
+
+    #[test]
+    fn selected_with_prefix_using_fails_closed_on_error_and_mid_read_drift() {
+        let receiver = Ipv4Addr::new(198, 51, 100, 7);
+        let baseline = sample_route(7, Ipv4Addr::new(10, 8, 0, 4), Ipv4Addr::new(10, 8, 0, 1));
+        let drifted = sample_route(9, Ipv4Addr::new(10, 9, 0, 4), Ipv4Addr::new(10, 9, 0, 1));
+
+        // Unspecified destination fails closed without querying.
+        assert!(
+            selected_with_prefix_using(Ipv4Addr::UNSPECIFIED, |_, _| {
+                panic!("unspecified destination must not query")
+            }) == Err(NETWORK)
+        );
+
+        // Steady route succeeds and passes the selected source on call 2.
+        let step = Cell::new(0u8);
+        let result = selected_with_prefix_using(receiver, |source, target| {
+            assert_eq!(target, receiver);
+            let idx = step.get();
+            step.set(idx + 1);
+            match idx {
+                0 | 2 => assert_eq!(source, None),
+                1 => assert_eq!(source, Some(baseline.source)),
+                _ => panic!("unexpected call {idx}"),
+            }
+            Ok((baseline, false))
+        });
+        assert!(result == Ok((baseline.into(), false)));
+        assert_eq!(step.get(), 3);
+
+        // Any error on call 0, 1, or 2 fails closed.
+        for fail_at in 0u8..3 {
+            let calls = Cell::new(0u8);
+            assert!(
+                selected_with_prefix_using(receiver, |_, _| {
+                    let idx = calls.get();
+                    calls.set(idx + 1);
+                    if idx == fail_at {
+                        Err(NETWORK)
+                    } else {
+                        Ok((baseline, false))
+                    }
+                }) == Err(NETWORK)
+            );
+        }
+
+        // Route drift between unconstrained, constrained, and reread fails closed.
+        for drift_at in 1u8..3 {
+            let calls = Cell::new(0u8);
+            assert!(
+                selected_with_prefix_using(receiver, |_, _| {
+                    let idx = calls.get();
+                    calls.set(idx + 1);
+                    Ok((if idx == drift_at { drifted } else { baseline }, false))
+                }) == Err(NETWORK)
+            );
+        }
+
+        // Host-prefix mismatch across reads fails closed.
+        let calls = Cell::new(0u8);
+        assert!(
+            selected_with_prefix_using(receiver, |_, _| {
+                let idx = calls.get();
+                calls.set(idx + 1);
+                Ok((baseline, idx == 1))
+            }) == Err(NETWORK)
+        );
+
+        // Unspecified source address fails closed.
+        let bad_source = sample_route(7, Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(10, 8, 0, 1));
+        assert!(
+            selected_with_prefix_using(receiver, |_, _| Ok((bad_source, false))) == Err(NETWORK)
+        );
+    }
+
+    #[test]
+    fn get_best_route2_lookup_matches_expected_windows_interface() {
+        // Loopback (`127.0.0.1`) always has an active Windows route without
+        // touching host network configuration. Cross-check `GetBestRoute2`
+        // against `GetBestRoute` + `ConvertInterfaceIndexToLuid`.
+        let (expected_loopback, expected_host_prefix) =
+            static_compose::route_watch::best_route_with_host_prefix(
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::LOCALHOST,
+            )
+            .expect("Windows loopback route must exist");
+        let Ok((observed_loopback, host_prefix)) = selected_with_prefix(Ipv4Addr::LOCALHOST) else {
+            panic!("GetBestRoute2 loopback lookup failed");
+        };
+        assert_eq!(
+            observed_loopback.interface_index,
+            expected_loopback.interface_index
+        );
+        assert_eq!(
+            observed_loopback.interface_luid,
+            expected_loopback.interface_luid
+        );
+        assert_ne!(observed_loopback.interface_index, 0);
+        assert_ne!(observed_loopback.interface_luid, 0);
+        assert_eq!(observed_loopback.source, Ipv4Addr::LOCALHOST);
+        assert!(!observed_loopback.default_route);
+        assert_eq!(host_prefix, expected_host_prefix);
+
+        // If this host has a default IPv4 route, verify `GetBestRoute2` agrees
+        // with the unconstrained IPv4 best-route lookup on interface, LUID,
+        // gateway, and default-route flag with a non-unspecified source.
+        let public_probe = Ipv4Addr::new(1, 1, 1, 1);
+        if let Ok((expected_public, expected_public_host_prefix)) =
+            static_compose::route_watch::best_route_with_host_prefix(
+                Ipv4Addr::UNSPECIFIED,
+                public_probe,
+            )
+        {
+            let Ok((observed_public, public_host_prefix)) = selected_with_prefix(public_probe)
+            else {
+                panic!("GetBestRoute2 public route lookup failed");
+            };
+            assert_eq!(
+                observed_public.interface_index,
+                expected_public.interface_index
+            );
+            assert_eq!(
+                observed_public.interface_luid,
+                expected_public.interface_luid
+            );
+            assert_eq!(observed_public.gateway, expected_public.gateway);
+            assert_eq!(observed_public.default_route, expected_public.default_route);
+            assert_eq!(public_host_prefix, expected_public_host_prefix);
+            assert!(!observed_public.source.is_unspecified());
+        }
+    }
 }

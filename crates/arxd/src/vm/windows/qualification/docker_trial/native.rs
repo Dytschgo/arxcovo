@@ -1384,7 +1384,15 @@ fn verify_restored_route(
     receiver: std::net::Ipv4Addr,
     baseline: Option<witness::ObservedRoute>,
 ) -> Result<(), NativeRefusal> {
-    let route = fixture_route::selected(receiver)?;
+    verify_restored_route_with(receiver, baseline, fixture_route::selected)
+}
+
+pub(super) fn verify_restored_route_with(
+    receiver: std::net::Ipv4Addr,
+    baseline: Option<witness::ObservedRoute>,
+    select: impl FnOnce(std::net::Ipv4Addr) -> Result<witness::ObservedRoute, NativeRefusal>,
+) -> Result<(), NativeRefusal> {
+    let route = select(receiver)?;
     (baseline == Some(route)).then_some(()).ok_or(NETWORK)
 }
 

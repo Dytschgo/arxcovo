@@ -576,9 +576,9 @@ pub(super) fn run_guarded_stdin_worker<P: io::Write>(
 /// Constructed BEFORE entering `monitor_running` or awaiting `cont`, and stays
 /// ARMED until `finish()` is called AFTER `monitor_running` has accepted the
 /// launch past its terminal `observe()` and `check()`. Any refusal,
-/// cancellation, timeout, or dropped future â€” before polling, after the `cont`
+/// cancellation, timeout, or dropped future — before polling, after the `cont`
 /// reply while awaiting `DispatchGate::settle`, during `enter_guarded_mode`, or
-/// at the outer monitor's terminal check â€” immediately poisons `GuardedStdin`
+/// at the outer monitor's terminal check — immediately poisons `GuardedStdin`
 /// before closing `Qmp`'s stream.
 pub(super) struct GuardedContHandoff<R, W> {
     qmp: Option<Qmp<R, W>>,

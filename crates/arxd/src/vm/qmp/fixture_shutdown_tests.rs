@@ -810,3 +810,50 @@ async fn fixture_route_change_during_status_writes_only_the_status_frame() {
         b"{\"execute\":\"query-status\",\"id\":1}\r\n"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn fixture_route_verifier_failure_writes_no_cont_and_poisons_channel() {
+    for failure in ["lookup_error", "route_mismatch"] {
+        let cancel = Shutdown::default();
+        let clocks = PausedClocks::new(100);
+        let mut fixture = fake_fixture_channel(clocks, cancel.clone());
+        let cutoff = TrialCutoff::monotonic(Instant::now() + POWERDOWN);
+        let poisoned = fixture.stdin.poison_flag();
+        fixture
+            .qmp
+            .enter_guarded_mode(fixture.stdin, &cancel, cutoff)
+            .await
+            .unwrap();
+
+        let (result, ()) = tokio::join!(
+            fixture
+                .qmp
+                .resume_for_fixture_shutdown(&cancel, cutoff, move || {
+                    let result: Result<(), &str> = Err(failure);
+                    result.is_ok()
+                }),
+            async {
+                assert_eq!(
+                    recv_frame(&mut fixture.peer_in).await.as_deref(),
+                    Some("{\"execute\":\"query-status\",\"id\":1}\r\n")
+                );
+                fixture
+                    .peer_out
+                    .write_all(
+                        b"{\"return\":{\"status\":\"paused\",\"running\":false},\"id\":1}\r\n",
+                    )
+                    .await
+                    .unwrap();
+                assert!(recv_frame(&mut fixture.peer_in).await.is_none());
+            }
+        );
+        fixture.worker.await.unwrap();
+        assert_eq!(result, Err(ChannelError::Io), "{failure}");
+        assert!(poisoned.load(Ordering::Acquire), "{failure}");
+        let wire = String::from_utf8(fixture.written.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            wire, "{\"execute\":\"query-status\",\"id\":1}\r\n",
+            "{failure}"
+        );
+    }
+}

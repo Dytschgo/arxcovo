@@ -925,3 +925,105 @@ fn fixture_route_change_during_report_wait_refuses_resume_and_keeps_paused_drain
         }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum RouteVerifierFailure {
+    LookupError,
+    Mismatch,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixture_route_verifier_error_and_mismatch_refuse_cont_and_run_paused_teardown() {
+    use super::super::native::{
+        DrainFinalizeSpec, DrainFinalizeTarget, drain_release_outcome, finalize_drain_child,
+        verify_restored_route_with,
+    };
+    use super::super::witness::ObservedRoute;
+    use crate::{
+        service::Shutdown,
+        vm::{qmp::Qmp, windows::StopDisposition},
+    };
+    use std::{net::Ipv4Addr, sync::atomic::Ordering, time::Duration};
+
+    let receiver = Ipv4Addr::new(198, 51, 100, 7);
+    let baseline = ObservedRoute {
+        interface_index: 7,
+        interface_luid: 700,
+        source: Ipv4Addr::new(10, 8, 0, 4),
+        gateway: Ipv4Addr::new(10, 8, 0, 1),
+        default_route: true,
+    };
+    let drifted = ObservedRoute {
+        interface_index: 9,
+        interface_luid: 900,
+        source: Ipv4Addr::new(10, 9, 0, 4),
+        gateway: Ipv4Addr::new(10, 9, 0, 1),
+        default_route: false,
+    };
+
+    for failure in [
+        RouteVerifierFailure::LookupError,
+        RouteVerifierFailure::Mismatch,
+    ] {
+        let now = Deadline::now();
+        let trial = TrialCutoff::capture(now + Duration::from_secs(1), 5_000);
+        let fresh_release = TrialCutoff::capture(now + Duration::from_secs(5), 30_000);
+        let guard = consumed_fixture_guard(trial).unwrap();
+        let bounds = drain_bounds(trial, fresh_release, now);
+        let Some(mut live) = spawn_live_guarded_sleeper(now, bounds.qmp_dispatch, usize::MAX).await
+        else {
+            report_nested_job_skip();
+            return;
+        };
+        let cancel = Shutdown::default();
+        let mut qmp = Qmp::for_fixture_test(FixtureStatusReply::new(None), live.write);
+        let poisoned = live.stdin.poison_flag();
+        qmp.enter_guarded_mode(live.stdin, &cancel, bounds.qmp_dispatch)
+            .await
+            .unwrap();
+        let shutdown =
+            execute_fixture_resume(qmp, &cancel, trial, bounds, &*live.clocks, move || {
+                verify_restored_route_with(receiver, Some(baseline), |_| match failure {
+                    RouteVerifierFailure::LookupError => Err(REFUSED),
+                    RouteVerifierFailure::Mismatch => Ok(drifted),
+                })
+                .is_ok()
+            })
+            .await;
+        assert!(!shutdown, "{failure:?} must refuse fixture resume");
+        assert!(poisoned.load(Ordering::Acquire), "{failure:?} must poison");
+        assert_eq!(live.guarded_writes.load(Ordering::Acquire), 2);
+        assert!(!live.child.exited().unwrap());
+
+        drop(live.read);
+        let mut workers_ended = None;
+        let (release, within_trial) = finalize_drain_child(
+            DrainFinalizeTarget {
+                child: &mut live.child,
+                workers: &mut live.workers,
+                workers_ended: &mut workers_ended,
+                guarded_poisoned: Some(&live.poisoned),
+                fixture_shutdown: Some(&guard),
+            },
+            DrainFinalizeSpec {
+                shutdown,
+                trial: Some(trial),
+                bounds: Some(bounds),
+                release_cutoff: fresh_release,
+                clocks: &*live.clocks,
+            },
+            || Ok((std::sync::Arc::new([]), Vec::new())),
+            || true,
+        )
+        .await;
+        assert_eq!(release, StopDisposition::DirtyRelease);
+        assert!(within_trial);
+        assert!(live.child.exited().unwrap());
+        assert_eq!(live.child.job.active().unwrap(), 0);
+        assert!(workers_ended.is_some());
+        assert_eq!(
+            drain_release_outcome(release, within_trial),
+            Err(NativeRefusal::JobUnverified)
+        );
+    }
+}
