@@ -674,14 +674,16 @@ HEAVY_FILTER = (
 
 C15_FILTER = ('test(=cluster::consensus::bound_start::enrollment_ingress::hosted::'
               'clock_reuse_campaign::retained_issuer_replays_exact_request_and_refuses_controlled_expiry)')
+MACOS_STOCK_FILTER = ('binary_id(=arxd) & '
+                      'test(=service::native::stock_directory_observations::fixed_system_directory_observations)')
 
 
 def assert_heavy_service_group(source):
     import tomllib
     # Exact semantic shape forbids retries, timeout/fail-fast/default-slot changes,
     # widened platform scope, extra overrides and accidental extra membership.
-    # Amendment A14 admits the Linux C15 success-output override. The Windows
-    # CI profile adds a JUnit receipt and inherits all execution settings.
+    # The Linux C15 and macOS stock-directory overrides affect log output.
+    # The Windows CI profile adds a JUnit receipt and inherits execution settings.
     assert tomllib.loads(source) == {
         'test-groups': {'windows-heavy-service': {'max-threads': 2}},
         'profile': {'default': {'overrides': [{
@@ -691,6 +693,10 @@ def assert_heavy_service_group(source):
         }, {
             'platform': 'cfg(target_os = "linux")',
             'filter': C15_FILTER,
+            'success-output': 'final',
+        }, {
+            'platform': 'cfg(target_os = "macos")',
+            'filter': MACOS_STOCK_FILTER,
             'success-output': 'final',
         }]}, 'windows-ci': {'junit': {
             'path': 'junit.xml',
@@ -728,6 +734,9 @@ class HeavyServiceGroupTests(unittest.TestCase):
                            'success-output = "final"\nthreads-required = 2'),
             source.replace('cfg(target_os = "linux")', 'cfg(unix)'),
             source.replace(C15_FILTER, 'test(clock_reuse_campaign)'),
+            source.replace('cfg(target_os = "macos")', 'cfg(unix)'),
+            source.replace(MACOS_STOCK_FILTER, 'binary_id(=arxd)'),
+            source + '\n[profile.default]\ndefault-filter = "binary_id(=arxd)"\n',
         ]
         filters = HEAVY_FILTER.split(' | ')
         for item in filters:

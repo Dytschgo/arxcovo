@@ -15,6 +15,12 @@ platform = 'cfg(target_os = "linux")'
 filter = 'test(=cluster::consensus::bound_start::enrollment_ingress::hosted::clock_reuse_campaign::retained_issuer_replays_exact_request_and_refuses_controlled_expiry)'
 success-output = "final"
 
+# Keep the stock-directory transcript in the hosted log from the workspace suite.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'binary_id(=arxd) & test(=service::native::stock_directory_observations::fixed_system_directory_observations)'
+success-output = "final"
+
 # Inherit the default test configuration and capture identities from each CI run.
 [profile.windows-ci.junit]
 path = "junit.xml"

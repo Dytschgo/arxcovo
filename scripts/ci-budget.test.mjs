@@ -48,6 +48,18 @@ test('first-attempt timing defeats a faster candidate listing', () => {
   assert.equal(result.posts.at(-1).state, 'failure');
 });
 
+test('the speed exception requires the macOS Clippy step to pass on the candidate', () => {
+  const green = evaluate('archived-macos-green');
+  assert.equal(green.error, null);
+  assert.equal(green.posts.at(-1).state, 'success');
+  assert.match(green.posts.at(-1).description, /ci-speed reduction 600s\/500s$/);
+
+  const skipped = evaluate('archived-macos-clippy-skipped');
+  assert.equal(skipped.error, null);
+  assert.equal(skipped.posts.at(-1).state, 'failure');
+  assert.match(skipped.posts.at(-1).description, /over 900s/);
+});
+
 test('main measures the green first attempt despite a faster rerun', () => {
   const result = evaluate('recovery-green-first');
   assert.equal(result.error, null);

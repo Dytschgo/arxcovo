@@ -3,6 +3,10 @@ const WINDOWS_BUILD = 'rust (windows-latest, build)';
 const WINDOWS_CHECKS = 'rust (windows-latest, checks)';
 const WINDOWS_SHARDS = [1, 2].map(shard => `rust (windows-latest, shard ${shard}/2)`);
 const WINDOWS_COVERAGE_STEP = 'Verify Windows nextest execution coverage';
+const MACOS_RUST = 'rust (macos-latest)';
+const MACOS_PROOF_STEP = 'Verify pinned SQLite binding build';
+const MACOS_TEST_STEP = 'Preflight loader environment and run workspace tests';
+const MACOS_LINT_STEPS = ['Preflight loader environment and lint Rust', 'Preflight loader environment and lint macOS Rust'];
 const MAIN_STALE_SECONDS = 60 * 60;
 
 export function budget(latest, candidate, speed) {
@@ -31,6 +35,20 @@ export function unfinishedMainRun(run, now = Date.now()) {
   const blocked = !Number.isFinite(age) || age < 0 ? 'invalid-main-run-timestamp'
     : age >= MAIN_STALE_SECONDS ? 'stale-main-run' : null;
   return { runId: run.id, attempt: run.run_attempt, pending: true, blocked };
+}
+
+function stepPassed(steps, name) {
+  const matches = steps.filter(step => step?.name === name);
+  return matches.length === 1 && matches[0].status === 'completed' && matches[0].conclusion === 'success';
+}
+
+function macosRustPassed(steps) {
+  if (!Array.isArray(steps) || !stepPassed(steps, MACOS_PROOF_STEP) || !stepPassed(steps, MACOS_TEST_STEP)) return false;
+  // The archived Windows layout spans both placements of macOS Clippy.
+  const lint = steps.filter(step => MACOS_LINT_STEPS.includes(step?.name));
+  return new Set(lint.map(step => step.name)).size === lint.length &&
+    lint.every(step => step.status === 'completed' && ['success', 'skipped'].includes(step.conclusion)) &&
+    lint.filter(step => step.conclusion === 'success').length === 1;
 }
 
 // All validation precedes the sweep. Metadata defects on green runs retain the wall rule.
@@ -72,10 +90,9 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
         !Array.isArray(job.labels) || job.labels.length !== 1 || job.labels[0] !== expected.label ||
         job.status !== 'completed' || typeof job.conclusion !== 'string' || !job.conclusion || job.conclusion === 'skipped') return unavailable('jobs-invalid');
     if (sharded && expected.gate && job.conclusion === 'success') {
-      if (!Array.isArray(job.steps)) return unavailable('jobs-invalid');
-      const checks = job.steps.filter(step => step?.name === WINDOWS_COVERAGE_STEP);
-      if (checks?.length !== 1 || checks[0].status !== 'completed' || checks[0].conclusion !== 'success') return unavailable('jobs-invalid');
+      if (!Array.isArray(job.steps) || !stepPassed(job.steps, WINDOWS_COVERAGE_STEP)) return unavailable('jobs-invalid');
     }
+    if (archived && job.name === MACOS_RUST && job.conclusion === 'success' && !macosRustPassed(job.steps)) return unavailable('jobs-invalid');
     ids.add(job.id);
     const c = timestamp(job.created_at), s = timestamp(job.started_at), e = timestamp(job.completed_at);
     if (![c, s, e].every(Number.isFinite)) return unavailable('jobs-invalid');

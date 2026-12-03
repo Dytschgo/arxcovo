@@ -100,6 +100,30 @@ function recoveryJobs(attempt) {
   return { total_count: jobs.length, jobs };
 }
 
+function archivedMacosCandidate(gates) {
+  const step = (name, conclusion = 'success') => ({ name, status: 'completed', conclusion });
+  const macosSteps = [
+    step('Verify pinned SQLite binding build'),
+    step('Preflight loader environment and lint Rust', 'skipped'),
+    step('Preflight loader environment and run workspace tests'),
+    step('Preflight loader environment and lint macOS Rust', scenario.endsWith('skipped') ? 'skipped' : 'success'),
+  ];
+  const worker = (id, name, label, end, start = 0) => ({
+    ...gates[0], id, name, labels: [label], created_at: at(start), started_at: at(start), completed_at: at(end),
+  });
+  return [
+    ...gates.map(gate => ({ ...gate, labels: ['ubuntu-latest'], created_at: at(500), started_at: at(500),
+      steps: [step('Verify Windows nextest execution coverage')] })),
+    worker(4, 'rust (ubuntu-latest)', 'ubuntu-24.04', 500),
+    { ...worker(5, 'rust (macos-latest)', 'macos-latest', 450), steps: macosSteps },
+    worker(6, 'rust (windows-latest, checks)', 'windows-latest', 120),
+    worker(7, 'rust (windows-latest, build)', 'windows-latest', 200),
+    worker(8, 'rust (windows-latest, shard 1/2)', 'windows-latest', 450, 210),
+    worker(9, 'rust (windows-latest, shard 2/2)', 'windows-latest', 430, 210),
+    ...['ubuntu-latest', 'windows-latest', 'macos-latest'].map((os, index) => worker(10 + index, `ui (${os})`, os, 150)),
+  ];
+}
+
 function response(path, args) {
   if (path === 'pulls?state=open&per_page=100') return [pr];
   if (path === 'pulls/1') {
@@ -140,6 +164,10 @@ function response(path, args) {
     const seconds = id === 20 ? (mainSeconds) : (scenario === 'slow-first-attempt' ? 1300 : 600);
     const r = run(id, seconds);
     const jobs = ['ubuntu', 'windows', 'macos'].map((os, i) => ({id: i+1, run_id: id, run_attempt: scenario === 'attempt2-jobs' ? 2 : 1, head_sha: head, name: `verify (${os}-latest)`, labels: [`${os}-latest`], status: 'completed', conclusion: 'success', created_at: r.run_started_at, started_at: r.run_started_at, completed_at: r.updated_at}));
+    if (id === 11 && scenario.startsWith('archived-macos-')) {
+      const archived = archivedMacosCandidate(jobs);
+      return { total_count: archived.length, jobs: archived };
+    }
     return {total_count: scenario === 'partial-jobs' ? 101 : 3, jobs, ...(scenario === 'oversized-jobs' ? {padding:'x'.repeat(9*1024*1024)} : {})};
   }
   if (path === 'actions/workflows/ci.yml/runs?event=pull_request&status=completed&per_page=100') {

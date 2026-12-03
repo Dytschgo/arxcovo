@@ -94,7 +94,7 @@ test('the ten-job budget includes both Windows Rust shards and requires all thre
   assertSplitInvalid(data, 'missing second shard cannot pass as historical nine-job CI');
 });
 
-test('the archive layout includes the build and both shards on the Windows execution path', () => {
+function archivedSample() {
   const data = splitSample(Array(6).fill([0, 200, 530]), Array(3).fill([850, 860, 870]));
   const first = data.jobs.jobs.find(job => job.name === 'rust (windows-latest)');
   const build = { ...first, id: 11, name: 'rust (windows-latest, build)', completed_at: iso(450) };
@@ -106,6 +106,18 @@ test('the archive layout includes the build and both shards on the Windows execu
   for (const gate of data.jobs.jobs.filter(job => job.name.startsWith('verify ('))) {
     gate.steps = [{ name: 'Verify Windows nextest execution coverage', status: 'completed', conclusion: 'success' }];
   }
+  data.jobs.jobs.find(job => job.name === 'rust (macos-latest)').steps = [
+    'Verify pinned SQLite binding build',
+    'Preflight loader environment and run workspace tests',
+    'Preflight loader environment and lint Rust',
+  ].map(name => ({ name, status: 'completed', conclusion: 'success' }));
+  return data;
+}
+
+test('the archive layout includes the build and both shards on the Windows execution path', () => {
+  const data = archivedSample();
+  const build = data.jobs.jobs.find(job => job.name === 'rust (windows-latest, build)');
+  const checks = data.jobs.jobs.find(job => job.name === 'rust (windows-latest, checks)');
   const result = measure(data);
   assert.deepEqual([result.credit, result.longestJobSeconds], ['applied', 600]);
   build.completed_at = iso(501);
@@ -113,6 +125,30 @@ test('the archive layout includes the build and both shards on the Windows execu
   build.completed_at = iso(450);
   checks.name = 'rust (windows-latest, unexpected)';
   assertSplitInvalid(data, 'missing independent Windows checks job');
+});
+
+test('the archive layout requires SQLite proof, full macOS tests and exactly one successful Clippy placement', () => {
+  const data = archivedSample();
+  const macos = data.jobs.jobs.find(job => job.name === 'rust (macos-latest)');
+  const [proof, tests, oldLint] = macos.steps;
+  const macLint = { ...oldLint, name: 'Preflight loader environment and lint macOS Rust' };
+  const skippedLint = { ...oldLint, conclusion: 'skipped' };
+  assert.equal(measure(data).credit, 'applied', 'historical placement');
+  macos.steps = [proof, tests, skippedLint, macLint];
+  assert.equal(measure(data).credit, 'applied', 'current placement');
+  for (const steps of [
+    undefined,
+    [{ ...proof, conclusion: 'skipped' }, tests, skippedLint, macLint],
+    [proof, proof, tests, skippedLint, macLint],
+    [proof, skippedLint, macLint],
+    [proof, { ...tests, status: 'in_progress' }, skippedLint, macLint],
+    [proof, tests, skippedLint],
+    [proof, tests, oldLint, macLint],
+    [proof, tests, skippedLint, skippedLint, macLint],
+  ]) {
+    macos.steps = steps;
+    assertSplitInvalid(data, JSON.stringify(steps));
+  }
 });
 
 test('early-created nine-job gates are invalid and retain the original 900-second wall rule', () => {

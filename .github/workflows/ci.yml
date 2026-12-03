@@ -126,8 +126,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo check --workspace --all-targets --locked --message-format=json > $messages
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($IsMacOS) {
+            # Nextest emits Cargo's JSON lines followed by its binary inventory.
+            # Keep both from this one build so the proof covers the binaries we run.
+            $listing = Join-Path $proofRoot 'nextest-build.jsonl'
+            $binaries = Join-Path $proofRoot 'binaries-metadata.json'
+            cargo nextest list --workspace --locked --list-type binaries-only --message-format json --cargo-message-format json > $listing
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ((Get-Item -LiteralPath $listing).Length -gt 20000000) { throw 'Nextest build output exceeds the proof size bound' }
+            $records = @(Get-Content -LiteralPath $listing)
+            if ($records.Count -lt 2) { throw 'Incomplete macOS nextest build output' }
+            $finish = $records[-2] | ConvertFrom-Json -AsHashtable
+            $inventory = $records[-1] | ConvertFrom-Json -AsHashtable
+            if ($finish.reason -cne 'build-finished' -or $finish.success -ne $true -or
+                !$inventory['rust-build-meta'] -or !$inventory['rust-binaries']) {
+              throw 'Expected a successful Cargo build and macOS nextest binary inventory'
+            }
+            $records[0..($records.Count - 2)] | Set-Content -LiteralPath $messages -Encoding utf8
+            $records[-1] | Set-Content -LiteralPath $binaries -Encoding utf8 -NoNewline
+          } else {
+            cargo check --workspace --all-targets --locked --message-format=json > $messages
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           python -I -B scripts/check-bound-sqlite.py --metadata $metadata --build-messages $messages --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-FileHash -Algorithm SHA256 -LiteralPath $metadata,$messages | Format-List
@@ -138,7 +158,7 @@ jobs:
           cargo --version --verbose
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preflight loader environment and lint Rust
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         shell: pwsh
         run: |
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
@@ -154,14 +174,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --workspace --all-targets --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Read-only macOS stock-directory observations
-        if: runner.os == 'macOS'
-        shell: pwsh
-        run: |
-          python -I -B scripts/check-bound-sqlite.py --check-loader-env
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p arxd --locked --lib service::native::stock_directory_observations::fixed_system_directory_observations -- --exact --nocapture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preflight loader environment and run workspace tests
         if: runner.os != 'Windows'
         shell: pwsh
@@ -173,10 +185,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:ARX_TEST_NETWORK_PROBE_PYTHON = $python
           Write-Output "ARX_TEST_NETWORK_PROBE_PYTHON=$python"
-          cargo nextest run --workspace --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($IsLinux) {
-            $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+          $proofRoot = Join-Path $env:RUNNER_TEMP 'arx-bound-sqlite'
+          if ($IsMacOS) {
+            $metadata = Join-Path $proofRoot 'metadata.json'
+            $binaries = Join-Path $proofRoot 'binaries-metadata.json'
+            cargo nextest run --cargo-metadata $metadata --binaries-metadata $binaries --no-tests fail
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            cargo nextest run --workspace --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $messages = Join-Path $proofRoot 'build-messages.jsonl'
             $linkMessages = Join-Path $proofRoot 'arxd-build-messages.jsonl'
             $targetDir = $env:CARGO_TARGET_DIR.TrimEnd('/')
@@ -203,6 +220,14 @@ jobs:
             }
             $receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $proofRoot 'arxd-receipt.json') -Encoding ascii -NoNewline
           }
+      - name: Preflight loader environment and lint macOS Rust
+        if: runner.os == 'macOS'
+        shell: pwsh
+        run: |
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Hosted distinct-UID custody qualification
         if: runner.os == 'Linux'
         shell: bash
