@@ -57,6 +57,22 @@ VHDX_REFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS + VHDX_SETUP + BOTH_PARTIT
 VHDX_NTFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS.replace("ReFS", "NTFS") + BOTH_PARTITIONS + JOB_END
 JOB_LOG_URL = "https://api.github.com/repos/Dytschgo/arxcovo/actions/jobs/81/logs"
 STORAGE_URL = "https://productionresultssa4.blob.core.windows.net/log?sig=fixture-signature"
+REDIRECT_HEAD = b"HTTP/1.1 302 Found\r\nLocation: " + STORAGE_URL.encode() + b"\r\n"
+STORAGE_HEAD = b"HTTP/1.1 200 OK\r\n"
+JOB_LOG_FRAMING = (
+    ("chunked", b"Transfer-Encoding: chunked\r\n", b"0\r\n\r\n",
+     "Unexpected Transfer-Encoding for Windows Rust job log"),
+    ("conflicting length", b"Content-Length: 1\r\nContent-Length: 2\r\n", b"x",
+     "Expected exactly one Windows Rust job log Content-Length"),
+    ("invalid length", b"Content-Length: -1\r\n", b"",
+     "Invalid Windows Rust job log Content-Length"),
+    ("oversized length", f"Content-Length: {MAX_JOB_LOG_BYTES + 1}\r\n".encode(), b"",
+     "Windows Rust job log exceeds the read limit"),
+    ("truncated body", b"Content-Length: 100\r\n", b"short",
+     "Incomplete Windows Rust job log body"),
+)
+WIRE_LOG = b"ok"
+WIRE_LOG_RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
 
 
 def signed_redirect(location=STORAGE_URL):
@@ -77,6 +93,25 @@ def wire_response(headers, body):
 
 def log_response(body):
     return wire_response(f"Content-Length: {len(body)}\r\n".encode(), body)
+
+
+def stage_job_log_wire(stack, replies, stub_read=True):
+    """Serve scripted hop replies on socket pairs. Returns remaining sockets and the read mock."""
+    sockets = []
+    for reply in replies:
+        client, server = socket.socketpair()
+        sockets.append(stack.enter_context(client))
+        stack.enter_context(server)
+        server.sendall(reply)
+        server.shutdown(socket.SHUT_WR)
+
+    def connect(connection):
+        connection.sock = sockets.pop(0)
+
+    stack.enter_context(patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "no_proxy": "*"}))
+    stack.enter_context(patch("http.client.HTTPSConnection.connect", connect))
+    read = stack.enter_context(patch.object(HTTPResponse, "read")) if stub_read else None
+    return sockets, read
 
 
 class WindowsSkipTests(unittest.TestCase):
@@ -259,27 +294,13 @@ class WindowsSkipTests(unittest.TestCase):
             self.assertTrue(response.closed)
 
     def test_wire_header_syntax_is_checked_on_both_connections(self):
-        redirect = b"HTTP/1.1 302 Found\r\nLocation: " + STORAGE_URL.encode() + b"\r\n"
         storage = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
         for field in (b"Missing colon\r\n", b"X-Note: first\r\n second\r\n", b"X-Note:\r\n\tsecond\r\n"):
             for hop in (0, 1):
                 with self.subTest(field=field, hop=hop), ExitStack() as stack:
-                    replies = [redirect, storage][:hop + 1]
+                    replies = [REDIRECT_HEAD, storage][:hop + 1]
                     replies[hop] += field
-                    sockets = []
-                    for reply in replies:
-                        client, server = socket.socketpair()
-                        sockets.append(stack.enter_context(client))
-                        stack.enter_context(server)
-                        server.sendall(reply + b"\r\n")
-                        server.shutdown(socket.SHUT_WR)
-
-                    def connect(connection):
-                        connection.sock = sockets.pop(0)
-
-                    stack.enter_context(patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "no_proxy": "*"}))
-                    stack.enter_context(patch("http.client.HTTPSConnection.connect", connect))
-                    read = stack.enter_context(patch.object(HTTPResponse, "read"))
+                    sockets, read = stage_job_log_wire(stack, [reply + b"\r\n" for reply in replies])
                     with self.assertRaises(JobLogFetchError) as failure:
                         fetch_job_log(81)
                     operation = "Download Windows Rust job log" if hop else "Request Windows Rust job log URL"
@@ -288,45 +309,23 @@ class WindowsSkipTests(unittest.TestCase):
                     read.assert_not_called()
 
     def test_malformed_header_outranks_framing_on_both_wire_hops(self):
-        # Hop 1 does not check framing, so these bytes alone would open the signed log.
-        redirect = b"HTTP/1.1 302 Found\r\nLocation: " + STORAGE_URL.encode() + b"\r\n"
-        storage = b"HTTP/1.1 200 OK\r\n"
+        # hop 0 is the redirect and does not check framing, so these bytes alone open the signed log.
         malformed = (
             ("missing colon", b"Missing colon\r\n"),
             ("invalid name", b"Bad Name: value\r\n"),
             ("obs-fold", b"X-Note: first\r\n second\r\n"),
             ("obs-fold tab", b"X-Note:\r\n\tsecond\r\n"),
-            ("control byte", b"X-Note: bad\rvalue\r\n"),
-        )
-        framing = (
-            ("chunked", b"Transfer-Encoding: chunked\r\n", b"0\r\n\r\n"),
-            ("conflicting length", b"Content-Length: 1\r\nContent-Length: 2\r\n", b"x"),
-            ("invalid length", b"Content-Length: -1\r\n", b""),
-            ("oversized length", f"Content-Length: {MAX_JOB_LOG_BYTES + 1}\r\n".encode(), b""),
-            ("truncated body", b"Content-Length: 100\r\n", b"short"),
+            ("bare cr", b"X-Note: bad\rvalue\r\n"),
         )
         for header_name, header in malformed:
-            for framing_name, framing_headers, body in framing:
+            for framing_name, framing_headers, body, _message in JOB_LOG_FRAMING:
                 for hop in (0, 1):
                     with self.subTest(header=header_name, framing=framing_name, hop=hop), ExitStack() as stack:
-                        status = redirect if hop == 0 else storage
+                        status = REDIRECT_HEAD if hop == 0 else STORAGE_HEAD
                         replies = [status + framing_headers + header + b"\r\n" + body]
                         if hop == 1:
-                            replies.insert(0, redirect + b"\r\n")
-                        sockets = []
-                        for reply in replies:
-                            client, server = socket.socketpair()
-                            sockets.append(stack.enter_context(client))
-                            stack.enter_context(server)
-                            server.sendall(reply)
-                            server.shutdown(socket.SHUT_WR)
-
-                        def connect(connection):
-                            connection.sock = sockets.pop(0)
-
-                        stack.enter_context(patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "no_proxy": "*"}))
-                        stack.enter_context(patch("http.client.HTTPSConnection.connect", connect))
-                        read = stack.enter_context(patch.object(HTTPResponse, "read"))
+                            replies.insert(0, REDIRECT_HEAD + b"\r\n")
+                        sockets, read = stage_job_log_wire(stack, replies)
                         with self.assertRaises(JobLogFetchError) as failure:
                             fetch_job_log(81)
                         operation = "Download Windows Rust job log" if hop else "Request Windows Rust job log URL"
@@ -334,6 +333,26 @@ class WindowsSkipTests(unittest.TestCase):
                         self.assertIsNone(failure.exception.status)
                         self.assertFalse(sockets)
                         read.assert_not_called()
+
+    def test_framing_only_wire_follows_the_redirect_and_rejects_the_log(self):
+        for framing_name, framing_headers, body, message in JOB_LOG_FRAMING:
+            framed = framing_headers + b"\r\n" + body
+            with self.subTest(framing=framing_name, hop=0), ExitStack() as stack:
+                sockets, _read = stage_job_log_wire(
+                    stack, [REDIRECT_HEAD + framed, WIRE_LOG_RESPONSE], stub_read=False)
+                self.assertEqual(fetch_job_log(81), WIRE_LOG)
+                self.assertFalse(sockets)
+            stub_read = framing_name != "truncated body"
+            with self.subTest(framing=framing_name, hop=1), ExitStack() as stack:
+                sockets, read = stage_job_log_wire(
+                    stack, [REDIRECT_HEAD + b"\r\n", STORAGE_HEAD + framed], stub_read=stub_read)
+                with self.assertRaises(JobLogFetchError) as failure:
+                    fetch_job_log(81)
+                self.assertEqual(failure.exception.status, 200)
+                self.assertEqual(str(failure.exception), f"{message} (HTTP 200)")
+                self.assertFalse(sockets)
+                if stub_read:
+                    read.assert_not_called()
 
     def test_log_download_reads_exact_length_in_bounded_blocks(self):
         body = VHDX_REFS_LOG.encode()
