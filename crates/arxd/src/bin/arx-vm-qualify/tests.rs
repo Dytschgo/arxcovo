@@ -873,3 +873,241 @@ mod native_glue {
         }
     }
 }
+
+fn bounded(raw: &[&str]) -> Vec<std::ffi::OsString> {
+    crate::collect_bounded_args(raw.iter().copied().map(std::ffi::OsString::from))
+}
+
+#[test]
+fn bounded_arg_collection_preserves_five_arguments() {
+    struct Probe {
+        seen: usize,
+    }
+    impl Iterator for Probe {
+        type Item = std::ffi::OsString;
+        fn next(&mut self) -> Option<Self::Item> {
+            assert!(
+                self.seen < 5,
+                "argument collection read past the fifth argument"
+            );
+            self.seen += 1;
+            Some(std::ffi::OsString::from(self.seen.to_string()))
+        }
+    }
+
+    let args = crate::collect_bounded_args(Probe { seen: 0 });
+    assert_eq!(args.len(), 5);
+    assert_eq!(args[4].as_os_str(), std::ffi::OsStr::new("5"));
+}
+
+#[test]
+fn valid_two_three_and_four_argument_commands_parse() {
+    let init = bounded(&["--init-g3-store", "root"]);
+    assert!(matches!(
+        crate::qualify_invocation(&init),
+        Some(crate::Invocation::InitG3Store(root)) if root.to_str() == Some("root")
+    ));
+
+    let baseline = bounded(&["enrollment", "evidence"]);
+    assert!(matches!(
+        crate::qualify_invocation(&baseline),
+        Some(crate::Invocation::Qualify(
+            "enrollment",
+            "evidence",
+            crate::Mode::Baseline
+        ))
+    ));
+
+    let paused = bounded(&["--paused-trial", "enrollment", "evidence"]);
+    assert!(matches!(
+        crate::qualify_invocation(&paused),
+        Some(crate::Invocation::Qualify(
+            "enrollment",
+            "evidence",
+            crate::Mode::Paused
+        ))
+    ));
+
+    let full_test = bounded(&["--full-test", "enrollment", "evidence"]);
+    assert!(matches!(
+        crate::qualify_invocation(&full_test),
+        Some(crate::Invocation::Qualify(
+            "enrollment",
+            "evidence",
+            crate::Mode::Test(None)
+        ))
+    ));
+
+    let full_docker = bounded(&["--full-docker", "enrollment", "evidence"]);
+    assert!(matches!(
+        crate::qualify_invocation(&full_docker),
+        Some(crate::Invocation::Qualify(
+            "enrollment",
+            "evidence",
+            crate::Mode::Docker(None)
+        ))
+    ));
+
+    let topology = bounded(&["--measure-topology", "policy", "profile", "output"]);
+    assert!(matches!(
+        crate::qualify_invocation(&topology),
+        Some(crate::Invocation::MeasureTopology(
+            "policy", "profile", "output"
+        ))
+    ));
+}
+
+#[test]
+fn trailing_arguments_past_each_command_arity_are_refused() {
+    for raw in [
+        &["--init-g3-store", "root", "extra"][..],
+        &["--measure-topology", "policy", "profile", "output", "extra"][..],
+        &["--paused-trial", "enrollment", "evidence", "extra"][..],
+        &[
+            "--paused-trial",
+            "enrollment",
+            "evidence",
+            "extra1",
+            "extra2",
+        ][..],
+        &["--full-test", "enrollment", "evidence", "extra"][..],
+        &["--full-docker", "enrollment", "evidence", "extra", "extra2"][..],
+        &["enrollment", "evidence", "extra"][..],
+    ] {
+        let args = bounded(raw);
+        assert!(
+            crate::qualify_invocation(&args).is_none(),
+            "{raw:?} was accepted"
+        );
+    }
+
+    // Six arguments whose first four are a real topology command. Truncating
+    // to four would accept it; retaining the fifth refuses it.
+    let overflow = bounded(&[
+        "--measure-topology",
+        "policy",
+        "profile",
+        "output",
+        "extra",
+        "more",
+    ]);
+    assert_eq!(overflow.len(), 5);
+    assert_eq!(overflow[4].as_os_str(), std::ffi::OsStr::new("extra"));
+    assert!(crate::qualify_invocation(&overflow).is_none());
+}
+
+/// `cargo test --bin` does not set `CARGO_BIN_EXE_*` (that variable exists only
+/// for integration tests). Prefer a binary this Cargo invocation already
+/// uplifted; otherwise build just this bin into a side target directory.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn qualify_binary() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_arx-vm-qualify") {
+        let path = std::path::PathBuf::from(path);
+        if binary_matches_main(&path) {
+            return path;
+        }
+    }
+    let uplifted = uplifted_qualify_binary();
+    if binary_matches_main(&uplifted) {
+        return uplifted;
+    }
+    build_qualify_binary()
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn uplifted_qualify_binary() -> std::path::PathBuf {
+    let mut path = std::env::current_exe().expect("current_exe");
+    path.pop();
+    if path.file_name().is_some_and(|name| name == "deps") {
+        path.pop();
+    }
+    path.push("arx-vm-qualify.exe");
+    path
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn binary_matches_main(binary: &std::path::Path) -> bool {
+    let Ok(built) = binary.metadata().and_then(|meta| meta.modified()) else {
+        return false;
+    };
+    let main_rs =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/arx-vm-qualify/main.rs");
+    main_rs
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|edited| built >= edited)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn build_qualify_binary() -> std::path::PathBuf {
+    let release = std::env::current_exe().is_ok_and(|path| {
+        path.components()
+            .any(|component| component.as_os_str() == "release")
+    });
+    let side = std::env::temp_dir().join("arx-vm-qualify-spawn");
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root");
+    let mut command = std::process::Command::new(env!("CARGO"));
+    command
+        .current_dir(workspace)
+        .args([
+            "build",
+            "-p",
+            "arxd",
+            "--bin",
+            "arx-vm-qualify",
+            "--locked",
+            "--offline",
+        ])
+        .env("CARGO_TARGET_DIR", &side)
+        .env("TMP", std::env::temp_dir())
+        .env("TEMP", std::env::temp_dir())
+        .env_remove("CARGO_MAKEFLAGS")
+        .env_remove("MAKEFLAGS")
+        .env_remove("MFLAGS");
+    if release {
+        command.arg("--release");
+    }
+    let output = command
+        .output()
+        .expect("spawn cargo build for arx-vm-qualify");
+    assert!(
+        output.status.success(),
+        "cargo build --bin arx-vm-qualify failed\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let binary = side
+        .join(if release { "release" } else { "debug" })
+        .join("arx-vm-qualify.exe");
+    assert!(
+        binary.is_file(),
+        "built binary missing at {}",
+        binary.display()
+    );
+    binary
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn the_binary_refuses_a_fifth_argument() {
+    let bin = qualify_binary();
+    assert!(
+        bin.is_file(),
+        "arx-vm-qualify binary not found at {}",
+        bin.display()
+    );
+    for args in [
+        ["--measure-topology", "a", "b", "c", "extra"],
+        ["--paused-trial", "a", "b", "extra1", "extra2"],
+    ] {
+        let output = std::process::Command::new(&bin)
+            .args(args)
+            .output()
+            .expect("spawn arx-vm-qualify");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+        assert!(stderr.contains("ERR_INPUT"), "{args:?} stderr:\n{stderr}");
+    }
+}
