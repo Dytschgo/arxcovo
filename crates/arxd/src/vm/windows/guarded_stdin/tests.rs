@@ -1505,3 +1505,5 @@ fn early_attach_error_poisons_guarded_channel() {
     );
     assert!(stdin.is_poisoned());
 }
+
+mod drift_tests;

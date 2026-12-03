@@ -31,6 +31,8 @@ impl SerialName {
 /// The patched backend's netdev option that names the custodied policy.
 /// Stock QEMU does not know it (ADR 0064).
 pub const PUBLIC_EGRESS_OPTION: &str = "arx-public-egress";
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+pub(super) const REFUSAL_TRACE_OPTION: &str = "-arx-refusal-trace";
 /// The fixed public-egress user network before its policy and forward.
 pub const PUBLIC_EGRESS_NETWORK: &str =
     "user,id=arxnet0,restrict=off,ipv4=on,ipv6=off,net=10.0.2.0/24,host=10.0.2.2,dns=10.0.2.3";
@@ -137,6 +139,7 @@ enum Binding<'a> {
         lease: &'a OriginPortLease,
         policy: &'a Artifact,
         image: &'a Artifact,
+        trace: bool,
     },
     Installer(InstallerPhase, Vec<InstallerArtifact<'a>>),
     StaticComposeInstaller(Vec<InstallerArtifact<'a>>),
@@ -228,6 +231,10 @@ impl<'a> CommandPlan<'a> {
             Binding::PublicEgress { image, .. } => Some(image),
             _ => None,
         }
+    }
+
+    pub(super) fn has_refusal_trace(&self) -> bool {
+        matches!(self.binding, Binding::PublicEgress { trace: true, .. })
     }
 
     /// Present exactly for writable-image plans; the launcher keeps it
@@ -544,6 +551,26 @@ impl BootRecipe<'_> {
         self.plan_with_medium(None)
     }
 
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    pub(super) fn open_minimal_fixture(
+        &self,
+        mode: super::public_egress::EgressMode,
+        profile: Option<super::public_egress::qualification::SealProfile>,
+    ) -> Result<CommandPlan<'_>, InvalidPath> {
+        use super::public_egress::{EgressMode, qualification::SealProfile};
+
+        if (mode, profile) != (EgressMode::Open, Some(SealProfile::OpenMinimal)) {
+            return Err(InvalidPath);
+        }
+        let mut plan = self.plan()?;
+        let Binding::PublicEgress { trace, .. } = &mut plan.binding else {
+            return Err(InvalidPath);
+        };
+        *trace = true;
+        plan.args.push(REFUSAL_TRACE_OPTION.into());
+        Ok(plan)
+    }
+
     /// Build the restricted install argv for a qualified static Compose
     /// recipe. The separate native checked-create edge remains closed.
     pub fn static_compose_installer<'a>(
@@ -800,6 +827,7 @@ impl BootRecipe<'_> {
                     lease,
                     policy,
                     image: self.image,
+                    trace: false,
                 },
             },
             Some(phase) => {
@@ -1015,6 +1043,9 @@ mod tests {
 
     #[test]
     fn static_compose_media_is_read_only_and_confined_to_install() {
+        use crate::vm::public_egress::{
+            EgressMode, MODES_EGRESS_BUILD, qualification::SealProfile,
+        };
         use ArtifactRole::*;
         let pinned = |role, name, value| {
             artifact(role, &format!("D:/trial/{name}"))
@@ -1070,6 +1101,7 @@ mod tests {
         assert!(recipe.static_compose_installer(&colliding).is_err());
         let plan = recipe.static_compose_installer(&medium).unwrap();
         assert_eq!(plan.kind(), PlanKind::StaticComposeInstaller);
+        assert!(plan.args().iter().all(|arg| arg != REFUSAL_TRACE_OPTION));
         assert!(plan.args().iter().any(|arg| arg == NETWORK));
         assert!(!plan.args().iter().any(|arg| arg.contains("hostfwd")));
         let block: Value = plan
@@ -1093,6 +1125,13 @@ mod tests {
         recipe.boot = BootPurpose::DetachedStaticCompose;
         let plan = recipe.plan().unwrap();
         assert_eq!(plan.kind(), PlanKind::StaticComposeDetached);
+        assert!(plan.args().iter().all(|arg| arg != REFUSAL_TRACE_OPTION));
+        let profile = Some(SealProfile::OpenMinimal);
+        assert!(
+            recipe
+                .open_minimal_fixture(EgressMode::Open, profile)
+                .is_err()
+        );
         assert!(plan.args().iter().any(|arg| arg == NETWORK));
         assert!(!plan.args().iter().any(|arg| arg.contains("hostfwd")));
         assert!(
@@ -1113,7 +1152,8 @@ mod tests {
 
         let lease = OriginPortLease::acquire().unwrap();
         let policy = pinned(PublicEgressPolicy, "policy.txt", 11);
-        let patched = pinned(PublicEgressQemu, "qemu-patched.exe", 12);
+        let patched =
+            pinned(PublicEgressQemu, "qemu-patched.exe", 12).with_pin(MODES_EGRESS_BUILD.qemu);
         recipe.boot = BootPurpose::InstalledStaticWeb(&lease, StaticNetwork::PublicEgress(&policy));
         recipe.image = &patched;
         assert!(recipe.plan().is_err());
@@ -1126,13 +1166,54 @@ mod tests {
         recipe.disk_header = &undersized;
         assert!(recipe.plan().is_err());
         recipe.disk_header = qualified_header;
-        assert_eq!(recipe.plan().unwrap().kind(), PlanKind::PublicEgressBoot);
+        let standard = recipe.plan().unwrap();
+        assert_eq!(standard.kind(), PlanKind::PublicEgressBoot);
+        assert!(
+            standard
+                .args()
+                .iter()
+                .all(|arg| arg != REFUSAL_TRACE_OPTION)
+        );
+        let fixture = recipe
+            .open_minimal_fixture(EgressMode::Open, profile)
+            .unwrap();
+        assert!(fixture.has_refusal_trace());
+        assert_eq!(
+            fixture.args().split_last(),
+            Some((&REFUSAL_TRACE_OPTION.to_owned(), standard.args()))
+        );
+        assert_eq!(fixture.image(), standard.image());
+        assert_eq!(
+            fixture.public_egress_image().unwrap().pin(),
+            standard.public_egress_image().unwrap().pin()
+        );
+        assert!(recipe.open_minimal_fixture(EgressMode::Open, None).is_err());
+        assert!(
+            recipe
+                .open_minimal_fixture(EgressMode::PublicOnly, profile)
+                .is_err()
+        );
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
             let resolver = "8.8.8.8".parse().unwrap();
             assert!(recipe.provision_static([0; 16], Some(resolver)).is_err());
             assert!(recipe.provision_static([1; 16], None).is_err());
             let production = recipe.provision_static([1; 16], Some(resolver)).unwrap();
+            assert!(
+                production
+                    .args()
+                    .iter()
+                    .all(|arg| arg != REFUSAL_TRACE_OPTION)
+            );
+            let endpoint = recipe
+                .docker_trial_boot(arx_guest::docker_trial::BootMode::Endpoint)
+                .unwrap();
+            assert!(
+                endpoint
+                    .args()
+                    .iter()
+                    .all(|arg| arg != REFUSAL_TRACE_OPTION)
+            );
             let expected = format!(
                 "name={},string={}:8.8.8.8",
                 arx_guest::static_origin::FW_CFG,
@@ -1157,7 +1238,19 @@ mod tests {
         recipe.image = &image;
         recipe.ram_mib = 1024;
         recipe.disk_header = &undersized;
-        assert_eq!(recipe.plan().unwrap().kind(), PlanKind::StaticWebBoot);
+        let restricted = recipe.plan().unwrap();
+        assert_eq!(restricted.kind(), PlanKind::StaticWebBoot);
+        assert!(
+            restricted
+                .args()
+                .iter()
+                .all(|arg| arg != REFUSAL_TRACE_OPTION)
+        );
+        assert!(
+            recipe
+                .open_minimal_fixture(EgressMode::Open, profile)
+                .is_err()
+        );
     }
 
     /// An 11.1.x `QCowHeader` (112 bytes, `block/qcow2.h`) with the optional
