@@ -1,6 +1,8 @@
 #Requires -Version 7.4
 param([hashtable]$LaunchSpec)
 
+$G3RouteSelectionDetail = 'if=[1-9][0-9]{0,9} hop=[0-9]{1,3}(?:\.[0-9]{1,3}){3} receiver=[0-9]{1,3}(?:\.[0-9]{1,3}){3}'
+
 function Test-G3LaunchElevated {
     [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -177,11 +179,15 @@ function Read-G3LaunchMarkers([string]$Path,[string]$LaunchId,[string]$Attempt,[
         ProcessId = [int]$started.Groups['pid'].Value; StartTicks = [long]$started.Groups['start'].Value
         Action = $started.Groups['action'].Value })
     for ($i = 1; $i -lt $lines.Count - 1; $i++) {
-        $m = [regex]::Match($lines[$i], "\A$stamp (?<token>G3_[A-Za-z0-9_]+)(?: (?<detail>expiry=$($stamp.Replace('\.[0-9]{3}', ''))|plan=[0-9a-f]{64} boot=[0-9a-f]{8} created=[0-9]{1,19} expires=[0-9]{1,19} row=[0-9a-f]{64}|OK|ERR_[A-Z0-9_]+))?\z")
+        $m = [regex]::Match($lines[$i], "\A$stamp (?<token>G3_[A-Za-z0-9_]+)(?: (?<detail>expiry=$($stamp.Replace('\.[0-9]{3}', ''))|plan=[0-9a-f]{64} boot=[0-9a-f]{8} created=[0-9]{1,19} expires=[0-9]{1,19} row=[0-9a-f]{64}|$G3RouteSelectionDetail|OK|ERR_[A-Z0-9_]+))?\z")
         if (-not $m.Success -or $m.Groups['token'].Value -ceq 'G3_LAUNCH_STARTED' -or $rows[-1].Token -ceq 'G3_LAUNCH_EXIT') {
             throw 'ERR_G3_MARKER_SCHEMA'
         }
         $detail = $m.Groups['detail'].Value
+        if ($detail.StartsWith('if=') -and
+            ($m.Groups['token'].Value -cne 'G3_ROUTE_APPLIED' -or $rows[0].Action -cne 'RouteApply')) {
+            throw 'ERR_G3_MARKER_SCHEMA'
+        }
         if ($m.Groups['token'].Value -ceq 'G3_LAUNCH_EXIT' -and $detail -cnotmatch '\A(?:OK|ERR_[A-Z0-9_]+)\z') {
             throw 'ERR_G3_MARKER_SCHEMA'
         }
@@ -240,7 +246,9 @@ function Invoke-G3ElevatedSession($Pins,[string]$Directory,[string]$Volume,[stri
                 & $payload *>&1 | ForEach-Object {
                     $line = [string]$_
                     [Console]::Out.WriteLine($line)
-                    if ($line -cmatch '\AG3_(?!LAUNCH_)[A-Za-z0-9_]+(?: expiry=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z| plan=[0-9a-f]{64} boot=[0-9a-f]{8} created=[0-9]{1,19} expires=[0-9]{1,19} row=[0-9a-f]{64})?\z') {
+                    $selection = $Pins.action -ceq 'RouteApply' -and
+                        $line -cmatch "\AG3_ROUTE_APPLIED $G3RouteSelectionDetail\z"
+                    if ($selection -or $line -cmatch '\AG3_(?!LAUNCH_)[A-Za-z0-9_]+(?: expiry=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z| plan=[0-9a-f]{64} boot=[0-9a-f]{8} created=[0-9]{1,19} expires=[0-9]{1,19} row=[0-9a-f]{64})?\z') {
                         Write-G3LaunchMarker $markers $line
                     }
                 }

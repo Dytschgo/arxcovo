@@ -1,0 +1,14 @@
+[Unit]
+Description=Arxcovo disposable open-minimal fixture responder
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/sys/firmware/qemu_fw_cfg/by_name/opt/arxcovo/open-minimal-fixture/raw
+
+[Service]
+Type=simple
+User=root
+Environment=PYTHONNOUSERSITE=1
+ExecStart=/usr/bin/python3 -B /opt/arxcovo/g3-fixture/fixture.py
+
+[Install]
+WantedBy=multi-user.target

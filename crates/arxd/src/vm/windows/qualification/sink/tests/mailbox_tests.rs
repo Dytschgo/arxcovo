@@ -173,3 +173,29 @@ fn docker_receiver_mailbox_exchanges_private_bounded_frames() {
     );
     assert!(Mailbox::open(&path, sid(&owner), &[], boot::uptime(), cancel).is_err());
 }
+
+// Until the live observer publishes signed schedule steps, a live fixture
+// run refuses at the bounded cutoff instead of waiting for step-000.bin.
+#[test]
+fn live_schedule_without_a_published_step_refuses_at_its_cutoff() {
+    use trial::Capture;
+    use trial::capture_mailbox::Mailbox;
+
+    crate::service::windows::set_current_token_owner().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, path) = private_dir(dir.path(), "receiver-mailbox");
+    let origin = boot::uptime();
+    let mut mailbox = Mailbox::open(&path, sid(&owner), &[], origin, Shutdown::default()).unwrap();
+    let began = std::time::Instant::now();
+    let mut polls = 0;
+    assert_eq!(
+        mailbox.live_step(0, 0..300, &mut || {
+            polls += 1;
+            Ok(())
+        }),
+        Err(NativeRefusal::NetworkFenceUnverified)
+    );
+    assert!(polls >= 1);
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert!(!std::path::Path::new(path.join("step-000.bin").unwrap().as_str()).exists());
+}

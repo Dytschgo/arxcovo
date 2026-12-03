@@ -12,7 +12,7 @@ use crate::{
             ChannelError, Qmp,
             guarded_stdin::{
                 ClockSource, GuardedStdin, GuardedStdinCmd, GuardedStdinQueue, GuardedWriteError,
-                GuardedWriteOutcome, PipeCancellation, TrialCutoff, write_guarded_pipe,
+                GuardedWriteOutcome, PipeCancellation, TrialCutoff, write_guarded_pipe_verified,
             },
         },
         runtime::{InstallerFailureReason, NativeRefusal},
@@ -436,7 +436,12 @@ fn step_guarded<P: io::Write>(state: &mut GuardedState<'_, P>) -> WorkerMode {
             }
             WorkerMode::Guarded
         }
-        GuardedStdinCmd::WriteGuarded { frame, cutoff, ack } => {
+        GuardedStdinCmd::WriteGuarded {
+            frame,
+            cutoff,
+            verifier,
+            ack,
+        } => {
             if state.poisoned.load(Ordering::Acquire) {
                 let _ = ack.send(Err(GuardedWriteError::Poisoned));
                 reject_queued(state.rx, GuardedWriteError::Poisoned);
@@ -445,9 +450,9 @@ fn step_guarded<P: io::Write>(state: &mut GuardedState<'_, P>) -> WorkerMode {
             #[cfg(test)]
             state.hooks.on_before_guarded_write();
             state.unwind.in_flight = true;
-            let outcome = write_guarded_pipe(
+            let outcome = write_guarded_pipe_verified(
                 state.pipe,
-                &frame,
+                (&frame, verifier.as_deref()),
                 cutoff,
                 state.clocks,
                 state.poisoned,

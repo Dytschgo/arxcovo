@@ -99,6 +99,38 @@ impl Mailbox {
             }
         }
     }
+
+    fn publish_started(
+        &mut self,
+        request: &CaptureRequest<'_>,
+        window: Range<u64>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        let encoded = serde_json::to_vec(request).map_err(|_| NETWORK)?;
+        let challenge = digest(&encoded);
+        if self.armed.take() != Some(challenge)
+            || window.start < request.issued_ms
+            || window.end != request.cutoff_ms
+            || window.start >= window.end
+        {
+            return Err(NETWORK);
+        }
+        #[derive(Serialize)]
+        struct Started {
+            request_sha256: Hash,
+            origin_uptime_ms: u64,
+            window_start_ms: u64,
+            cutoff_ms: u64,
+        }
+        let started = serde_json::to_vec(&Started {
+            request_sha256: challenge,
+            origin_uptime_ms: self.origin_ms,
+            window_start_ms: window.start,
+            cutoff_ms: window.end,
+        })
+        .map_err(|_| NETWORK)?;
+        self.write(".started.tmp", "started.json", &started)?;
+        Ok(started)
+    }
 }
 
 impl Capture for Mailbox {
@@ -128,30 +160,7 @@ impl Capture for Mailbox {
         window: Range<u64>,
         current: &mut dyn FnMut() -> Result<(), NativeRefusal>,
     ) -> Result<Vec<u8>, NativeRefusal> {
-        let encoded = serde_json::to_vec(request).map_err(|_| NETWORK)?;
-        let challenge = digest(&encoded);
-        if self.armed.take() != Some(challenge)
-            || window.start < request.issued_ms
-            || window.end != request.cutoff_ms
-            || window.start >= window.end
-        {
-            return Err(NETWORK);
-        }
-        #[derive(Serialize)]
-        struct Started {
-            request_sha256: Hash,
-            origin_uptime_ms: u64,
-            window_start_ms: u64,
-            cutoff_ms: u64,
-        }
-        let started = serde_json::to_vec(&Started {
-            request_sha256: challenge,
-            origin_uptime_ms: self.origin_ms,
-            window_start_ms: window.start,
-            cutoff_ms: window.end,
-        })
-        .map_err(|_| NETWORK)?;
-        self.write(".started.tmp", "started.json", &started)?;
+        self.publish_started(request, window.clone())?;
         self.reply(
             "capture.bin",
             (64 + witness::MAX_CAPTURE_BYTES) as u64,
@@ -159,5 +168,91 @@ impl Capture for Mailbox {
             CAPTURE_WAIT,
             current,
         )
+    }
+
+    fn start_live_fixture(
+        &mut self,
+        request: &CaptureRequest<'_>,
+        window: Range<u64>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        self.publish_started(request, window)
+    }
+
+    fn live_step(
+        &mut self,
+        step: u16,
+        window: Range<u64>,
+        current: &mut dyn FnMut() -> Result<(), NativeRefusal>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        self.live_reply(
+            &format!("step-{step:03}.bin"),
+            fixture_schedule::STEP_MAX,
+            window,
+            current,
+        )
+    }
+
+    fn live_attempt(&mut self, row: u8, record: &[u8]) -> Result<(), NativeRefusal> {
+        if record.len() > 4096 {
+            return Err(NETWORK);
+        }
+        self.write(
+            &format!(".attempt-{row:03}.tmp"),
+            &format!("attempt-{row:03}.json"),
+            record,
+        )
+    }
+
+    fn live_lease_ready(&mut self, record: &[u8]) -> Result<(), NativeRefusal> {
+        if record.len() > 4096 {
+            return Err(NETWORK);
+        }
+        self.write(".lease-ready.tmp", "lease-ready.json", record)
+    }
+
+    fn live_refusals(&mut self, raw: &[u8]) -> Result<(), NativeRefusal> {
+        if !(1..=65_536).contains(&raw.len()) {
+            return Err(NETWORK);
+        }
+        self.write(".refusals.tmp", "refusals.json", raw)
+    }
+
+    fn live_report(
+        &mut self,
+        window: Range<u64>,
+        current: &mut dyn FnMut() -> Result<(), NativeRefusal>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        self.live_reply(
+            "capture.bin",
+            (64 + witness::MAX_CAPTURE_BYTES) as u64,
+            window,
+            current,
+        )
+    }
+
+    fn live_composite(
+        &mut self,
+        row: u8,
+        window: Range<u64>,
+        current: &mut dyn FnMut() -> Result<(), NativeRefusal>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        self.live_reply(&format!("row-{row:03}.json"), 4096, window, current)
+    }
+}
+
+impl Mailbox {
+    fn live_reply(
+        &self,
+        name: &str,
+        max: u64,
+        window: Range<u64>,
+        current: &mut dyn FnMut() -> Result<(), NativeRefusal>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        let end = window.end.min(
+            window
+                .start
+                .saturating_add(u64::try_from(CAPTURE_WAIT.as_millis()).unwrap_or(u64::MAX)),
+        );
+        self.reply(name, max, end, CAPTURE_WAIT, current)
     }
 }

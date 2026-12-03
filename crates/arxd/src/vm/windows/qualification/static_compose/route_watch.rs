@@ -294,7 +294,18 @@ fn ipv4(addr: SOCKADDR_INET) -> Result<Ipv4Addr, NativeRefusal> {
         .into())
 }
 
-fn best_route(source: Ipv4Addr, target: Ipv4Addr) -> Result<RouteObservation, NativeRefusal> {
+pub(in crate::vm::windows::qualification) fn best_route(
+    source: Ipv4Addr,
+    target: Ipv4Addr,
+) -> Result<RouteObservation, NativeRefusal> {
+    best_route_with_host_prefix(source, target).map(|(route, _)| route)
+}
+
+/// Also reports whether Windows selected the exact /32 for this target.
+pub(in crate::vm::windows::qualification) fn best_route_with_host_prefix(
+    source: Ipv4Addr,
+    target: Ipv4Addr,
+) -> Result<(RouteObservation, bool), NativeRefusal> {
     let mut route = MIB_IPFORWARDROW::default();
     let mut luid = NET_LUID_LH::default();
     // Both outputs point to initialized storage. Match the address byte
@@ -309,13 +320,96 @@ fn best_route(source: Ipv4Addr, target: Ipv4Addr) -> Result<RouteObservation, Na
     } {
         return Err(NETWORK);
     }
-    Ok(RouteObservation {
+    let observation = RouteObservation {
         interface_index: route.dwForwardIfIndex,
         interface_luid: unsafe { luid.Value },
         source,
         gateway: route.dwForwardNextHop.to_ne_bytes().into(),
         default_route: route.dwForwardDest == 0 && route.dwForwardMask == 0,
-    })
+    };
+    let host_prefix =
+        route.dwForwardMask == u32::MAX && route.dwForwardDest.to_ne_bytes() == target.octets();
+    Ok((observation, host_prefix))
+}
+
+fn sockaddr_ipv4(address: Ipv4Addr) -> SOCKADDR_INET {
+    let mut addr = SOCKADDR_INET::default();
+    addr.Ipv4.sin_family = AF_INET;
+    addr.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(address.octets());
+    addr
+}
+
+fn luid_value(luid: NET_LUID_LH) -> u64 {
+    // SAFETY: Both Value and the Info bitfield span one u64 without padding,
+    // so either initialized union field supplies all bits of a valid u64.
+    unsafe { luid.Value }
+}
+
+/// Non-blocking IP Helper route and source lookup (`GetBestRoute2`) with zero
+/// Winsock socket creation or network I/O. Also reports whether Windows
+/// selected the exact `/32` host route for `target`.
+pub(in crate::vm::windows::qualification) fn best_route2_with_host_prefix(
+    source: Option<Ipv4Addr>,
+    target: Ipv4Addr,
+) -> Result<(RouteObservation, bool), NativeRefusal> {
+    let source_addr = source.map(sockaddr_ipv4);
+    let source_ptr = source_addr
+        .as_ref()
+        .map_or(std::ptr::null(), std::ptr::from_ref);
+    let destination = sockaddr_ipv4(target);
+    let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut best_source = SOCKADDR_INET::default();
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: `destination`, `route`, `best_source`, and `luid` point to
+    // initialized stack storage; `source_ptr` is null or points to live
+    // `source_addr`. Both IP Helper APIs write only into the provided out
+    // pointers before returning.
+    if unsafe {
+        GetBestRoute2(
+            std::ptr::null(),
+            0,
+            source_ptr,
+            &raw const destination,
+            0,
+            &raw mut route,
+            &raw mut best_source,
+        ) != 0
+            || ConvertInterfaceIndexToLuid(route.InterfaceIndex, &raw mut luid) != 0
+    } {
+        return Err(NETWORK);
+    }
+    let converted_luid = luid_value(luid);
+    parse_best_route2(source, target, &route, best_source, converted_luid)
+}
+
+fn parse_best_route2(
+    expected_source: Option<Ipv4Addr>,
+    target: Ipv4Addr,
+    route: &MIB_IPFORWARD_ROW2,
+    best_source: SOCKADDR_INET,
+    converted_luid: u64,
+) -> Result<(RouteObservation, bool), NativeRefusal> {
+    let selected_source = ipv4(best_source)?;
+    let prefix = ipv4(route.DestinationPrefix.Prefix)?;
+    let gateway = ipv4(route.NextHop)?;
+    let interface_luid = luid_value(route.InterfaceLuid);
+    if route.InterfaceIndex == 0
+        || interface_luid == 0
+        || interface_luid != converted_luid
+        || selected_source.is_unspecified()
+        || expected_source.is_some_and(|expected| expected != selected_source)
+    {
+        return Err(NETWORK);
+    }
+    let observation = RouteObservation {
+        interface_index: route.InterfaceIndex,
+        interface_luid,
+        source: selected_source,
+        gateway,
+        default_route: prefix.is_unspecified() && route.DestinationPrefix.PrefixLength == 0,
+    };
+    let host_prefix = route.DestinationPrefix.PrefixLength == 32 && prefix == target;
+    Ok((observation, host_prefix))
 }
 
 fn covers_prefix(
@@ -939,6 +1033,86 @@ mod tests {
         );
         assert_eq!(
             sample_while_current::<()>(&changed, || panic!("unknown topology retried")),
+            Err(NETWORK)
+        );
+    }
+
+    #[test]
+    fn parse_best_route2_enforces_identity_source_and_prefix_rules() {
+        let target = Ipv4Addr::new(198, 51, 100, 7);
+        let source = Ipv4Addr::new(10, 8, 0, 4);
+        let gateway = Ipv4Addr::new(10, 8, 0, 1);
+
+        let mut row = MIB_IPFORWARD_ROW2 {
+            InterfaceIndex: 7,
+            ..Default::default()
+        };
+        row.InterfaceLuid.Value = 8;
+        row.DestinationPrefix.Prefix = sockaddr_ipv4(Ipv4Addr::UNSPECIFIED);
+        row.DestinationPrefix.PrefixLength = 0;
+        row.NextHop = sockaddr_ipv4(gateway);
+        let best_source = sockaddr_ipv4(source);
+
+        let (obs, host_prefix) = parse_best_route2(None, target, &row, best_source, 8).unwrap();
+        assert_eq!(
+            obs,
+            RouteObservation {
+                interface_index: 7,
+                interface_luid: 8,
+                source,
+                gateway,
+                default_route: true,
+            }
+        );
+        assert!(!host_prefix);
+        assert_eq!(
+            parse_best_route2(Some(source), target, &row, best_source, 8),
+            Ok((obs, false))
+        );
+
+        // Exact /32 host prefix is distinguished from default and broader prefixes.
+        let mut host_row = row;
+        host_row.DestinationPrefix.Prefix = sockaddr_ipv4(target);
+        host_row.DestinationPrefix.PrefixLength = 32;
+        let (host_obs, is_host) =
+            parse_best_route2(Some(source), target, &host_row, best_source, 8).unwrap();
+        assert!(!host_obs.default_route);
+        assert!(is_host);
+
+        // Fail closed on zero interface index, zero/mismatched LUID, unspecified
+        // or mismatched source, or non-IPv4 family.
+        let mut bad_if = row;
+        bad_if.InterfaceIndex = 0;
+        assert_eq!(
+            parse_best_route2(None, target, &bad_if, best_source, 8),
+            Err(NETWORK)
+        );
+        let mut bad_luid = row;
+        bad_luid.InterfaceLuid.Value = 0;
+        assert_eq!(
+            parse_best_route2(None, target, &bad_luid, best_source, 0),
+            Err(NETWORK)
+        );
+        assert_eq!(
+            parse_best_route2(None, target, &row, best_source, 9),
+            Err(NETWORK)
+        );
+        assert_eq!(
+            parse_best_route2(None, target, &row, sockaddr_ipv4(Ipv4Addr::UNSPECIFIED), 8),
+            Err(NETWORK)
+        );
+        assert_eq!(
+            parse_best_route2(
+                Some(Ipv4Addr::new(10, 8, 0, 5)),
+                target,
+                &row,
+                best_source,
+                8
+            ),
+            Err(NETWORK)
+        );
+        assert_eq!(
+            parse_best_route2(None, target, &row, SOCKADDR_INET::default(), 8),
             Err(NETWORK)
         );
     }

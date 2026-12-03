@@ -9,11 +9,13 @@
 //!
 //! In guarded mode, each queued complete frame carries its absolute
 //! `TrialCutoff` (both Tokio monotonic time and boot uptime where available),
-//! and the stdin worker checks poison, cancellation, caller liveness, and all
-//! carried clocks (with the monotonic clock sampled LAST) immediately before
-//! each OS write (including `Interrupted` retries) and again before
-//! acknowledging completion. Any short write immediately poisons the channel
-//! with no continuation write.
+//! and the stdin worker checks boot uptime, caller liveness, poison,
+//! cancellation, and monotonic time (last among the clock checks); when a
+//! synchronous route verifier is attached, it runs next and is followed
+//! immediately by a bounded in-process recheck of the same guard set (with
+//! monotonic time last) before each OS write (including `Interrupted` retries)
+//! and in the same order after the write before acknowledging completion. Any
+//! short write immediately poisons the channel with no continuation write.
 #![cfg_attr(
     not(test),
     allow(
@@ -171,6 +173,9 @@ pub(crate) enum GuardedWriteError {
     Poisoned,
 }
 
+/// Synchronous custody check run on the pipe worker before dispatch.
+pub(crate) type WriteVerifier = dyn Fn() -> bool + Send;
+
 /// Ordered commands accepted by the guarded stdin worker.
 pub(crate) enum GuardedStdinCmd {
     /// Accounts for any earlier unguarded writes and permanently disables
@@ -183,6 +188,7 @@ pub(crate) enum GuardedStdinCmd {
     WriteGuarded {
         frame: Vec<u8>,
         cutoff: TrialCutoff,
+        verifier: Option<Box<WriteVerifier>>,
         ack: oneshot::Sender<Result<(), GuardedWriteError>>,
     },
 }
@@ -201,22 +207,7 @@ pub(crate) enum GuardedWriteOutcome {
     Poisoned,
 }
 
-/// Writes one complete, bounded frame directly to `pipe`, checking poison,
-/// cancellation, caller liveness, and every carried clock (with the monotonic
-/// clock sampled LAST) immediately before EACH OS write (including
-/// `Interrupted` retries) and again before acknowledging completion.
-///
-/// Any short write (`written != bytes.len()`) immediately poisons the channel
-/// with no continuation write.
-///
-/// Residual user-space deschedule window: no user-space code can make the
-/// final monotonic read and `WriteFile` one atomic step, so an OS thread
-/// deschedule between them can submit at most this single already-validated
-/// frame at or after the cutoff. The post-write recheck makes that residual
-/// window provably fail-safe: it returns `Poisoned`, refusing retries and any
-/// subsequent command and forcing checked Job termination (`DirtyRelease` /
-/// `TeardownUncertain` with charge retained). QEMU-side cutoff enforcement is
-/// noted as possible future hardening.
+#[cfg(test)]
 pub(crate) fn write_guarded_pipe(
     pipe: &mut impl std::io::Write,
     bytes: &[u8],
@@ -226,10 +217,91 @@ pub(crate) fn write_guarded_pipe(
     cancel: &impl PipeCancellation,
     caller_closed: impl Fn() -> bool,
 ) -> GuardedWriteOutcome {
+    write_guarded_pipe_verified(
+        pipe,
+        (bytes, None),
+        cutoff,
+        clocks,
+        poisoned,
+        cancel,
+        caller_closed,
+    )
+}
+
+/// Writes one complete, bounded frame directly to `pipe`, enforcing this exact
+/// pre-write sequence before EACH OS write (including `Interrupted` retries):
+/// 1. Full guard set: boot uptime (when carried), caller liveness
+///    (`caller_closed`), shared poison flag, cancellation
+///    (`cancel.is_cancelled()`), and monotonic clock (`clocks.tokio_now()`,
+///    last among the clock checks).
+/// 2. Optional synchronous route verifier (`verifier`, e.g. non-blocking
+///    `GetBestRoute2` for fixture `cont`).
+/// 3. When `verifier` is present, a second non-blocking pass of the full guard
+///    set (uptime, liveness, poison, cancellation, and monotonic clock last),
+///    so any cutoff expiry, cancellation, caller drop, or poison that closes
+///    during the route lookup returns `Poisoned` with zero OS write attempts
+///    (and zero additional OS write attempts on `Interrupted` retry) and zero
+///    bytes written.
+/// 4. `pipe.write(bytes)`.
+///
+/// The post-write check mirrors the pre-write sequence before acknowledging
+/// completion: full guard set, then optional `verifier`, then the full guard
+/// set again (with monotonic last), returning `Poisoned` if any check fails.
+/// Any short write (`written != bytes.len()`) immediately poisons the channel
+/// with no continuation write.
+///
+/// Residual window: between the route sample (`verifier`) and kernel
+/// `WriteFile`, only the bounded in-process guard recheck (clock reads, atomic
+/// loads, caller-closed check, and watch state read — no allocation or I/O)
+/// and any OS thread deschedule can intervene. An expiry or route drift inside
+/// that residual window can submit at most this single already-validated frame,
+/// and remains fail-safe on both sides:
+/// - Host side: the post-write recheck (both clocks, liveness, poison,
+///   cancellation, and `verifier`) returns `Poisoned`, refusing retries,
+///   `system_powerdown`, and any subsequent command and forcing checked Job
+///   termination (`DirtyRelease` / `TeardownUncertain` with charge retained).
+/// - Backend side (ADR 0087, #523): in `tools/qemu/arxcovo-public-egress-v2.patch`,
+///   `arm_monitors` registers `NotifyRouteChange2`,
+///   `NotifyUnicastIpAddressChange`, and `NotifyIpInterfaceChange`, whose
+///   callbacks (`route_changed`, `address_changed`, `interface_changed`)
+///   unconditionally latch `policy->faulted = true`, causing `arx_poll` to
+///   quiesce all guest flows and call `net_slirp_arx_fault` ->
+///   `qemu_system_vmstop_request(RUN_STATE_PAUSED)`. In
+///   `tools/qemu/arxcovo-refusal-trace.patch` (around line 1430),
+///   shutdown-only resume runs only after `arx_fault_quiesced(slirp)` is
+///   already true and the host has already saved its closed evidence;
+///   `policy->faulted` stays latched across resume so `arx_allows`,
+///   `arx_check_peer`, and `arx_bind` refuse every subsequent guest packet
+///   with zero host socket operations. Later denials append refusal records to
+///   the backend trace while preserving the previously captured prefix
+///   unchanged, leaving the host's saved evidence unaffected. QEMU-side cutoff
+///   enforcement is noted as possible future hardening.
+pub(crate) fn write_guarded_pipe_verified(
+    pipe: &mut impl std::io::Write,
+    frame: (&[u8], Option<&WriteVerifier>),
+    cutoff: TrialCutoff,
+    clocks: &dyn ClockSource,
+    poisoned: &AtomicBool,
+    cancel: &impl PipeCancellation,
+    caller_closed: impl Fn() -> bool,
+) -> GuardedWriteOutcome {
+    let (bytes, verifier) = frame;
     if bytes.is_empty() || bytes.len() > MAX_GUARDED_FRAME_BYTES {
         return GuardedWriteOutcome::Poisoned;
     }
     let mut attempted_os_write = false;
+    let guards_closed = || {
+        cutoff
+            .uptime_ms()
+            .is_some_and(|uptime_cutoff| clocks.uptime_ms() >= uptime_cutoff)
+            || caller_closed()
+            || poisoned.load(Ordering::Acquire)
+            // `WorkerShutdown::is_cancelled` acquires a bounded, runtime-internal
+            // watch read lock (writers hold it only for a `send`); keeping the
+            // monotonic deadline check immediately after covers any lock wait.
+            || cancel.is_cancelled()
+            || clocks.tokio_now() >= cutoff.deadline()
+    };
     loop {
         // 1. Sample boot uptime first (when carried) so any caller drop,
         //    poison, or cancellation occurring during `uptime_ms()` is caught
@@ -243,11 +315,9 @@ pub(crate) fn write_guarded_pipe(
                 GuardedWriteOutcome::ExpiredBeforeWrite
             };
         }
-        // 2. Check caller liveness, poison, and cancellation (note:
-        //    the cancellation check reads a watch lock),
-        //    then sample the monotonic cutoff LAST immediately before
-        //    `pipe.write(bytes)` with zero allocation, locking, or logging
-        //    between that final monotonic sample and the OS write.
+        // 2. Check caller liveness, poison, and cancellation, then sample the
+        //    monotonic cutoff LAST among the clock checks (and immediately
+        //    before `pipe.write(bytes)` when no route verifier is attached).
         if caller_closed() {
             return if attempted_os_write {
                 GuardedWriteOutcome::Poisoned
@@ -272,6 +342,17 @@ pub(crate) fn write_guarded_pipe(
                 GuardedWriteOutcome::ExpiredBeforeWrite
             };
         }
+        // 3. For a verified fixture resume (`cont`), sample the restored route
+        //    and immediately re-verify the full non-blocking guard set (with
+        //    cancel before monotonic, covering the bounded watch read lock)
+        //    before `pipe.write(bytes)` so neither route drift during step 1-2
+        //    nor cutoff/cancel/poison closing during the route lookup can
+        //    submit a write (or an additional write on `Interrupted` retry).
+        if let Some(verify) = verifier
+            && (!verify() || guards_closed())
+        {
+            return GuardedWriteOutcome::Poisoned;
+        }
         attempted_os_write = true;
         match pipe.write(bytes) {
             Ok(written) if written == bytes.len() => break,
@@ -279,13 +360,14 @@ pub(crate) fn write_guarded_pipe(
             Ok(_) | Err(_) => return GuardedWriteOutcome::Poisoned,
         }
     }
-    if cutoff
-        .uptime_ms()
-        .is_some_and(|uptime_cutoff| clocks.uptime_ms() >= uptime_cutoff)
-        || caller_closed()
-        || poisoned.load(Ordering::Acquire)
-        || cancel.is_cancelled()
-        || clocks.tokio_now() >= cutoff.deadline()
+    // Mirror the pre-write sequence post-write: full guard set, then optional
+    // verifier, then the full guard set again (monotonic last) so any guard
+    // closing during the post-write route lookup still poisons the channel.
+    if guards_closed() {
+        return GuardedWriteOutcome::Poisoned;
+    }
+    if let Some(verify) = verifier
+        && (!verify() || guards_closed())
     {
         return GuardedWriteOutcome::Poisoned;
     }
@@ -415,6 +497,15 @@ impl GuardedStdin {
         frame: Vec<u8>,
         cutoff: TrialCutoff,
     ) -> Result<(), GuardedWriteError> {
+        self.write_guarded_verified(frame, cutoff, None).await
+    }
+
+    pub(crate) async fn write_guarded_verified(
+        &self,
+        frame: Vec<u8>,
+        cutoff: TrialCutoff,
+        verifier: Option<Box<WriteVerifier>>,
+    ) -> Result<(), GuardedWriteError> {
         if self.is_poisoned() {
             return Err(GuardedWriteError::Poisoned);
         }
@@ -434,7 +525,12 @@ impl GuardedStdin {
             poisoned: &self.poisoned,
             consumed: false,
         };
-        permit.send(GuardedStdinCmd::WriteGuarded { frame, cutoff, ack });
+        permit.send(GuardedStdinCmd::WriteGuarded {
+            frame,
+            cutoff,
+            verifier,
+            ack,
+        });
         match reply.await {
             Ok(Ok(())) => {
                 if self.is_poisoned() {
@@ -468,7 +564,7 @@ impl GuardedStdin {
 
     /// Clones the shared poison latch so a handoff guard can latch poison even
     /// after transferring `GuardedStdin` ownership into guarded entry.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     pub(crate) fn poison_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.poisoned)
     }
@@ -506,9 +602,27 @@ impl GuardedStdin {
         frame: Vec<u8>,
         cutoff: TrialCutoff,
     ) -> oneshot::Receiver<Result<(), GuardedWriteError>> {
+        self.enqueue_write_guarded_verified(frame, cutoff, None)
+    }
+
+    /// Synchronously enqueues a verified `WriteGuarded` into the bounded
+    /// channel so tests can drop the ack receiver deterministically during a
+    /// verifier callback.
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) fn enqueue_write_guarded_verified(
+        &self,
+        frame: Vec<u8>,
+        cutoff: TrialCutoff,
+        verifier: Option<Box<WriteVerifier>>,
+    ) -> oneshot::Receiver<Result<(), GuardedWriteError>> {
         let (ack, reply) = oneshot::channel();
         self.tx
-            .try_send(GuardedStdinCmd::WriteGuarded { frame, cutoff, ack })
+            .try_send(GuardedStdinCmd::WriteGuarded {
+                frame,
+                cutoff,
+                verifier,
+                ack,
+            })
             .expect("guarded queue has capacity");
         reply
     }

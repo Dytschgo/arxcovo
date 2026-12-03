@@ -16,6 +16,7 @@ use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use trial::fixture_shutdown::tests::{FixtureDrainCase, run_fixture_drain_probe};
 use trial::witness::{
     self, CaptureRequest, Case, Counts, Drift, FlowEvent, Listener, ReceiverEnrollment, Receivers,
     RouteChange, RouteSample, Target, Transport,
@@ -114,6 +115,8 @@ enum Fault {
     WrongOriginName,
     WrongOriginGeneration,
     ReplayedBoot,
+    PausedFixturePrerequisite,
+    FixtureDrain(FixtureDrainCase),
     Sink,
     StoredRow(StoredRowFault),
 }
@@ -129,6 +132,7 @@ struct Trace {
     socket: Option<std::net::TcpListener>,
     drained: Vec<trial::Phase>,
     disposed: bool,
+    live_fixture: bool,
 }
 
 struct Host<'a> {
@@ -392,6 +396,23 @@ impl<'a> trial::Host for Host<'a> {
                 cfg,
                 [format!("name={},string={}", wire::FW_CFG, wire::ENDPOINT)]
             ),
+            // Only the open-minimal fixture boot carries the fixture-only
+            // mode, pinned to the enrolled network profile digest.
+            trial::Phase::PublicFixture
+                if matches!(
+                    self.fault,
+                    Fault::PausedFixturePrerequisite | Fault::FixtureDrain(_)
+                ) =>
+            {
+                assert_eq!(
+                    cfg,
+                    [format!(
+                        "name=opt/arxcovo/open-minimal-fixture,string={}:{}",
+                        arx_guest::fixture_probe::BOOT_MODE,
+                        "5c".repeat(32)
+                    )]
+                );
+            }
             _ => assert!(cfg.is_empty()),
         }
         if self.fault == Fault::UnknownCreate && ticket.phase == trial::Phase::Install {
@@ -487,14 +508,23 @@ impl<'a> trial::Host for Host<'a> {
                 _ => {}
             }
         }
+        if ticket.phase == trial::Phase::PublicFixture
+            && let Fault::FixtureDrain(case) = self.fault
+        {
+            run_fixture_drain_probe(case)?;
+        }
         Ok(trial::Release {
             peer: peer(ticket.phase, self.fault),
             process_exited: true,
             empty_job: true,
             workers_joined: true,
             writers_excluded: true,
+            // A paused fixture without the shutdown-only resume cannot
+            // complete its powerdown, so the checked release is dirty.
             clean_guest_shutdown: self.trace.borrow().continued.contains(&ticket.phase)
-                && (self.fault != Fault::Dirty || ticket.phase != trial::Phase::Install),
+                && (self.fault != Fault::Dirty || ticket.phase != trial::Phase::Install)
+                && (self.fault != Fault::PausedFixturePrerequisite
+                    || ticket.phase != trial::Phase::PublicFixture),
         })
     }
 
@@ -522,6 +552,20 @@ impl<'a> trial::Host for Host<'a> {
 
     fn fixture_current(&mut self, _: trial::PeerId, _: u64) -> Result<(), NativeRefusal> {
         Ok(())
+    }
+
+    fn fixture_plan(&self) -> Option<(Hash, &arx_guest::fixture_probe::Plan)> {
+        static PLAN: std::sync::LazyLock<arx_guest::fixture_probe::Plan> =
+            std::sync::LazyLock::new(|| arx_guest::fixture_probe::Plan {
+                route_plan_sha256: [91; 32],
+                route_attempt: "0123456789abcdef".to_owned(),
+                rows: Vec::new(),
+            });
+        matches!(
+            self.fault,
+            Fault::PausedFixturePrerequisite | Fault::FixtureDrain(_)
+        )
+        .then(|| ([92; 32], &*PLAN))
     }
 
     fn verify_host_port(&self, port: u16, nonce: Id) -> Result<(), NativeRefusal> {
@@ -684,6 +728,18 @@ impl trial::Capture for Capture<'_> {
             _ => request.fixture_sign(b"armed", &[], self.fault == Fault::ForeignArm),
         };
         Ok(signature)
+    }
+
+    fn start_live_fixture(
+        &mut self,
+        _: &CaptureRequest<'_>,
+        _: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, NativeRefusal> {
+        let mut trace = self.trace.borrow_mut();
+        assert_eq!(trace.continued.last(), Some(&trial::Phase::PublicFixture));
+        trace.live_fixture = true;
+        // A failed prerequisite leaves the fixture paused for the drain.
+        Err(NativeRefusal::NetworkFenceUnverified)
     }
 
     fn fixture(
@@ -1339,6 +1395,8 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             | Fault::WrongStockData
             | Fault::WrongStockDataIdentity
             | Fault::WrongStockFirmware
+            | Fault::PausedFixturePrerequisite
+            | Fault::FixtureDrain(_)
     ) || pre_cont_refusal
         || inventory_refusal;
     let complete = matches!(fault, Fault::None | Fault::RoundedDrain)
@@ -1454,6 +1512,25 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
     assert_eq!(result, Ok(trial::Outcome::Incomplete), "{fault:?}");
     let incomplete = value(&output, "incomplete.json");
     assert_eq!(incomplete["charge_retained"], retained);
+    assert_eq!(
+        trace.live_fixture,
+        matches!(
+            fault,
+            Fault::PausedFixturePrerequisite | Fault::FixtureDrain(_)
+        )
+    );
+    if matches!(
+        fault,
+        Fault::PausedFixturePrerequisite | Fault::FixtureDrain(_)
+    ) {
+        assert_eq!(trace.launched, [PublicFixture]);
+        assert_eq!(trace.continued, [PublicFixture]);
+        assert_eq!(
+            value(&output, "network-public-ipv4.json")[0]["result"],
+            serde_json::to_value(StageResult::Failed(records::Diagnostic::TeardownUncertain))
+                .unwrap()
+        );
+    }
     let late = fault.lateness();
     assert_eq!(incomplete["late"].as_str(), late);
     if fault.publication_refused() {
@@ -1561,6 +1638,36 @@ fn open_minimal_round_trips_signed_capture_and_refuses_missing_denial_controls()
     ] {
         collect_profile(fault, true, true, Some(SealProfile::OpenMinimal));
     }
+}
+
+#[test]
+fn open_minimal_fixture_failure_keeps_it_paused_for_a_dirty_release_and_retained_charge() {
+    collect_profile(
+        Fault::PausedFixturePrerequisite,
+        true,
+        true,
+        Some(SealProfile::OpenMinimal),
+    );
+}
+
+#[test]
+fn open_minimal_fixture_route_change_during_status_retains_charge_in_collector() {
+    collect_profile(
+        Fault::FixtureDrain(FixtureDrainCase::RouteChangedDuringStatus),
+        true,
+        true,
+        Some(SealProfile::OpenMinimal),
+    );
+}
+
+#[test]
+fn open_minimal_descheduled_late_write_poisons_and_retains_charge_in_collector() {
+    collect_profile(
+        Fault::FixtureDrain(FixtureDrainCase::LateWrite),
+        true,
+        true,
+        Some(SealProfile::OpenMinimal),
+    );
 }
 
 #[test]

@@ -221,6 +221,10 @@ struct ReceiverManifest {
 }
 
 impl ReceiverEnrollment {
+    pub(super) fn signer(&self) -> Hash {
+        self.signer
+    }
+
     pub(in crate::vm::windows::qualification) fn from_manifest(
         bytes: &[u8],
         fixture_inputs: [Hash; 3],
@@ -605,7 +609,7 @@ pub(in crate::vm::windows::qualification) struct CaptureRequest<'a> {
 #[derive(Clone, Copy, Eq, PartialEq, Serialize)]
 pub(in crate::vm::windows::qualification) struct CaptureProfile {
     pub(super) profile: SealProfile,
-    fixture_binding: Hash,
+    pub(super) fixture_binding: Hash,
 }
 
 impl CaptureRequest<'_> {

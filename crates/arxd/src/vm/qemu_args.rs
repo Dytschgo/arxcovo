@@ -613,6 +613,33 @@ impl BootRecipe<'_> {
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(super) fn open_minimal_fixture_boot(
+        &self,
+        mode: super::public_egress::EgressMode,
+        seal: super::public_egress::qualification::SealProfile,
+        profile: [u8; 32],
+    ) -> Result<CommandPlan<'_>, InvalidPath> {
+        if profile == [0; 32]
+            || !matches!(
+                self.boot,
+                BootPurpose::InstalledStaticWeb(_, StaticNetwork::PublicEgress(_))
+            )
+        {
+            return Err(InvalidPath);
+        }
+        let mut plan = self.open_minimal_fixture(mode, Some(seal))?;
+        plan.args.extend([
+            "-fw_cfg".into(),
+            format!(
+                "name=opt/arxcovo/open-minimal-fixture,string={}:{}",
+                arx_guest::fixture_probe::BOOT_MODE,
+                hex::encode(profile),
+            ),
+        ]);
+        Ok(plan)
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(super) fn provision_static(
         &self,
         generation: super::Id,
@@ -1232,9 +1259,51 @@ mod tests {
                     .any(|arg| arg == "virtio-net-pci,netdev=arxnet0,mac=52:54:00:12:34:56")
             );
             assert!(!recipe.plan().unwrap().args().contains(&expected));
+
+            // Only the public-egress fixture boot carries the fixture mode,
+            // pinned to the exact network profile digest.
+            assert!(
+                recipe
+                    .open_minimal_fixture_boot(EgressMode::Open, SealProfile::OpenMinimal, [0; 32])
+                    .is_err()
+            );
+            let fixture = recipe
+                .open_minimal_fixture_boot(EgressMode::Open, SealProfile::OpenMinimal, [0xab; 32])
+                .unwrap();
+            let mode = format!(
+                "name=opt/arxcovo/open-minimal-fixture,string={}:{}",
+                arx_guest::fixture_probe::BOOT_MODE,
+                "ab".repeat(32)
+            );
+            let modes = |args: &[String]| {
+                args.iter()
+                    .filter(|arg| arg.contains("open-minimal-fixture"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(modes(fixture.args()), [mode]);
+            assert!(fixture.has_refusal_trace());
+            assert!(
+                recipe
+                    .open_minimal_fixture_boot(
+                        EgressMode::PublicOnly,
+                        SealProfile::OpenMinimal,
+                        [0xab; 32]
+                    )
+                    .is_err()
+            );
+
+            assert!(modes(production.args()).is_empty());
+            assert!(modes(recipe.plan().unwrap().args()).is_empty());
         }
 
         recipe.boot = BootPurpose::InstalledStaticWeb(&lease, StaticNetwork::RestrictedOrigin);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert!(
+            recipe
+                .open_minimal_fixture_boot(EgressMode::Open, SealProfile::OpenMinimal, [0xab; 32])
+                .is_err()
+        );
         recipe.image = &image;
         recipe.ram_mib = 1024;
         recipe.disk_header = &undersized;
