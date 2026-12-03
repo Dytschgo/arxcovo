@@ -161,7 +161,11 @@ red time.
   vm::controller::` across four Windows shards, covering snapshot delete-fence
   refusal of owned Compose backups, static publication quiesce, custody
   shutdown, active/offline and disk reservation gates, TEST-only native effect
-  authority, and snapshot worker invariants.
+  authority, and snapshot worker invariants. `vault-mcp-fence` measures
+  `crates/arxd/src/vault/mcp.rs` with `cargo test -p arxd --lib vault::` across
+  three Windows shards, covering vault MCP tool schemas, `list_activity` audit
+  schema extension, dispatch routing, explicit null and unknown-field rejection,
+  argument bounds, and structured reply framing.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
