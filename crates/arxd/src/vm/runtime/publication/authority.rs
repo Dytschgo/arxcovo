@@ -35,7 +35,7 @@ fn permit<'a>(
         generation,
         origin,
         shutdown,
-        possibly: Default::default(),
+        possibly: std::sync::atomic::AtomicBool::default(),
     }
 }
 

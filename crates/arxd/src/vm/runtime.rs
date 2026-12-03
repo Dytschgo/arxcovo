@@ -147,6 +147,7 @@ pub struct CandidateRuntime<'a> {
 }
 
 impl<'a> CandidateRuntime<'a> {
+    #[must_use]
     pub fn new(profile: Option<&'a VmRuntimeProfile>) -> Self {
         Self { profile }
     }
@@ -163,12 +164,16 @@ impl<'a> CandidateRuntime<'a> {
     }
 
     /// A fixture copy receipt has no offline launch or native file authority.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`NativeRefusal::QualificationMissing`] until native custody is qualified.
     pub fn snapshot_lease(&self) -> Result<OfflineLease, NativeRefusal> {
         Err(NativeRefusal::QualificationMissing)
     }
 
     /// Refuse before the private lifecycle can stage anything. Native launch
-    /// independently requires an operation-bound LaunchAuthority.
+    /// independently requires an operation-bound `LaunchAuthority`.
     #[allow(
         dead_code,
         reason = "The private lifecycle has no production entry point yet"
@@ -179,6 +184,10 @@ impl<'a> CandidateRuntime<'a> {
 
     /// The callback is the first boundary for external effects. Even a valid
     /// portable admission is insufficient to reach it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`NativeRefusal`] when the runtime capability is not qualified.
     pub fn dispatch<T>(
         &self,
         _operation: NativeMutation,
@@ -208,8 +217,17 @@ pub struct QualificationEvidence {
 }
 
 impl QualificationEvidence {
+    /// Verify every required qualification evidence flag is present.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first unverified [`NativeRefusal`] reason in fixed check order.
     pub fn check(&self) -> Result<(), NativeRefusal> {
-        use NativeRefusal::*;
+        use NativeRefusal::{
+            DiskCeilingUnverified, DistributionUnverified, GuestEndpointUnverified,
+            IdentityUnverified, JobUnverified, NetworkFenceUnverified, OwnerActivityUnverified,
+            PathCustodyUnverified, QmpUnverified, ReservesUnverified, WhpxUnverified,
+        };
         [
             (self.identity, IdentityUnverified),
             (self.distribution, DistributionUnverified),
@@ -232,6 +250,11 @@ impl QualificationEvidence {
 /// Maximum age of a host observation used to admit or start work.
 pub const FRESHNESS: Duration = Duration::from_secs(5);
 
+/// Verify that `captured` is not in the future and no older than [`FRESHNESS`] relative to `now`.
+///
+/// # Errors
+///
+/// Returns `missing` if `captured` is after `now` or older than [`FRESHNESS`].
 pub fn fresh_observation(
     captured: Instant,
     now: Instant,
@@ -244,6 +267,10 @@ pub fn fresh_observation(
 }
 
 /// Remaining headroom on the fixed volume and its host backing are independent.
+///
+/// # Errors
+///
+/// Returns [`NativeRefusal::DiskCeilingUnverified`] if disk bounds are invalid or overflow.
 pub fn capacity(
     allocated: u64,
     inner_free: u64,
@@ -334,6 +361,7 @@ pub enum InstallerPhase {
 }
 
 impl InstallerPhase {
+    #[must_use]
     pub fn recipe(self) -> InstallerRecipe {
         match self {
             Self::UbuntuInstall => InstallerRecipe::Ubuntu,
@@ -350,10 +378,11 @@ pub struct InstallerBudget {
 }
 
 impl InstallerBudget {
+    #[must_use]
     pub fn start(recipe: InstallerRecipe) -> Self {
         let maximum = match recipe {
-            InstallerRecipe::Ubuntu => Duration::from_secs(60 * 60),
-            InstallerRecipe::Windows => Duration::from_secs(3 * 60 * 60),
+            InstallerRecipe::Ubuntu => Duration::from_hours(1),
+            InstallerRecipe::Windows => Duration::from_hours(3),
         };
         Self {
             recipe,
@@ -362,6 +391,7 @@ impl InstallerBudget {
     }
 
     /// Also used to clip installed-mode health and verification operations.
+    #[must_use]
     pub fn clip(&self, limit: Duration) -> tokio::time::Instant {
         let now = tokio::time::Instant::now();
         if now >= self.deadline {
@@ -371,6 +401,7 @@ impl InstallerBudget {
         }
     }
 
+    #[must_use]
     pub fn stage(&self, phase: InstallerPhase, limit: Duration) -> Option<InstallerStage> {
         (self.recipe == phase.recipe()).then(|| InstallerStage {
             phase,
@@ -386,15 +417,21 @@ pub struct InstallerStage {
 }
 
 impl InstallerStage {
+    #[must_use]
     pub fn phase(self) -> InstallerPhase {
         self.phase
     }
 
+    #[must_use]
     pub fn deadline(self) -> tokio::time::Instant {
         self.deadline
     }
 
     /// Resolve a phase only after teardown has produced its release evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`InstallerFailure`] if the phase failed, was cancelled, timed out, or lacked a clean release.
     pub fn complete(
         self,
         result: Result<(), InstallerFailureReason>,
@@ -460,6 +497,7 @@ impl StopEvidence {
         self.process_exited && self.job_empty && self.workers_joined
     }
 
+    #[must_use]
     pub fn disposition(&self) -> StopDisposition {
         if !(self.process_exited
             && self.job_empty
@@ -540,7 +578,7 @@ impl OfflineLease {
     }
 }
 
-pub const SNAPSHOT_COPY_MAXIMUM: Duration = Duration::from_secs(15 * 60);
+pub const SNAPSHOT_COPY_MAXIMUM: Duration = Duration::from_mins(15);
 
 /// A copy may shorten the controller's admission deadline. Each blocking
 /// custody call receives this same deadline, including during inspection.

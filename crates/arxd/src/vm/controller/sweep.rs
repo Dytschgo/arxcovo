@@ -87,16 +87,29 @@ pub(crate) enum VaultTestCleanup {
 
 impl<C: Clock> VmController<C> {
     /// Newly won claims only. Existing claims remain separately recoverable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the clock reading is invalid or the store transaction fails.
     pub fn claim_expired(&self) -> Result<Vec<ExpiryClaim>> {
         self.store
             .transact(|db| store::expiry_claims(db, utc(self.clock.now())?))
     }
 
+    /// List outstanding expiry cleanup intents from the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store transaction fails.
     pub fn expiry_intents(&self) -> Result<Vec<ExpiryClaim>> {
         self.store.transact(|db| store::expiry_intents(db))
     }
 
     /// Legacy metadata settlement. Durable artifacts require reaper custody.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the claim is invalid, durable artifacts remain, or the store transaction fails.
     pub fn finish_expiry(&self, claim: ExpiryClaim, result: CleanupResult) -> Result<()> {
         self.store.transact(|db| {
             let now = utc(self.clock.now())?;
@@ -123,6 +136,10 @@ impl<C: Clock> VmController<C> {
     }
 
     /// Short-lived, owner-scoped confirmation of an expired instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `principal` is invalid or the store transaction fails.
     pub fn expired_status(&self, principal: &str, vm: Id) -> Result<Option<ExpiredVm>> {
         validate_principal(principal)?;
         self.store.transact(|db| {
@@ -133,10 +150,19 @@ impl<C: Clock> VmController<C> {
 
     /// Interrupted instance work stays fenced and charged until a reaper
     /// confirms process release and removal of transient artifacts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store transaction fails.
     pub fn recovery_intents(&self) -> Result<Vec<RecoveryClaim>> {
         self.store.transact(|db| store::recovery_intents(db))
     }
 
+    /// Settle a legacy recovery claim after cleanup completes or fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the claim is invalid, durable artifacts remain, or the store transaction fails.
     pub fn finish_recovery(&self, claim: RecoveryClaim, result: CleanupResult) -> Result<()> {
         self.store.transact(|db| {
             let vm = claim.vm;
@@ -166,12 +192,20 @@ impl<C: Clock> VmController<C> {
 
     /// Run once after open, under the store's supervisor lock, before the
     /// foreground exposes tools. Returns false if the turn could not start.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if locks are poisoned or store cleanup queries fail.
     pub fn sweep_once(&self, runtime: &CandidateRuntime<'_>) -> Result<bool> {
         self.sweep_with(runtime, &ClosedCustody)
     }
 
     /// Run periodic turns after the startup sweep. The caller owns the task
     /// and joins it during drain. UTC is sampled inside each claim transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reaper loop encounters a fatal error.
     pub async fn run_reaper(
         &self,
         runtime: &CandidateRuntime<'_>,
@@ -192,7 +226,7 @@ impl<C: Clock> VmController<C> {
         loop {
             tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => return Ok(()),
+                () = shutdown.cancelled() => return Ok(()),
                 more = ticks.next_tick() => {
                     if !more {
                         return Ok(());
@@ -268,17 +302,18 @@ impl<C: Clock> VmController<C> {
                 uncertain = true;
                 continue;
             }
-            match self.reconcile_cleanup(&mut sweeps, &work, runtime, custody, None) {
-                Ok(confirmed) => uncertain |= !confirmed,
-                Err(_) => {
-                    // A failing check or claim fails closed for this item only:
-                    // its transaction rolled back before any disposal, its
-                    // claim stays durable and backs off, and custody stays
-                    // uncertain. Later items still get this turn.
-                    tracing::warn!(target: "arxd::vm::controller", "VM reaper item check failed; claim kept for retry");
-                    sweeps.settle(&work, self.clock.now().monotonic, false);
-                    uncertain = true;
-                }
+            if let Ok(confirmed) =
+                self.reconcile_cleanup(&mut sweeps, &work, runtime, custody, None)
+            {
+                uncertain |= !confirmed;
+            } else {
+                // A failing check or claim fails closed for this item only:
+                // its transaction rolled back before any disposal, its
+                // claim stays durable and backs off, and custody stays
+                // uncertain. Later items still get this turn.
+                tracing::warn!(target: "arxd::vm::controller", "VM reaper item check failed; claim kept for retry");
+                sweeps.settle(&work, self.clock.now().monotonic, false);
+                uncertain = true;
             }
             if reserved {
                 self.schedule.lock().unwrap().ordinary_owed = false;
@@ -481,15 +516,12 @@ impl<C: Clock> VmController<C> {
             return Ok(false);
         }
         let outcome = reaper::dispose(work, custody, released, finish_by, now);
-        let confirmed = match self
+        let Ok(confirmed) = self
             .store
             .transact(|db| store::settle_cleanup(db, work, utc(self.clock.now())?, outcome))
-        {
-            Ok(confirmed) => confirmed,
-            Err(_) => {
-                sweeps.settle(work, self.clock.now().monotonic, false);
-                return Ok(false);
-            }
+        else {
+            sweeps.settle(work, self.clock.now().monotonic, false);
+            return Ok(false);
         };
         if work.release_only && outcome.released {
             sweeps.clear_retry(work.kind);

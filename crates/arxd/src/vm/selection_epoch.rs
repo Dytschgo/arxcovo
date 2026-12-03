@@ -32,7 +32,7 @@ const REASON: NativeRefusal = NativeRefusal::QualificationMissing;
 /// Why a refresh refused the current effect.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Invalidation {
-    /// Store contention, SQLite BUSY or LOCKED, a late sample or a temporary
+    /// Store contention, `SQLite` BUSY or LOCKED, a late sample or a temporary
     /// WTS or reserve refusal. The epoch survives.
     Transient(NativeRefusal),
     /// Poison, an unknown failure or a missing observation. The effect is
@@ -413,7 +413,7 @@ mod tests {
             Err(Transient(REASON))
         );
         let mut early = sample;
-        early.captured = Instant::now() + Duration::from_secs(60);
+        early.captured = Instant::now() + Duration::from_mins(1);
         assert_eq!(
             epoch.refresh(|| Ok(early), Instant::now),
             Err(Indeterminate(REASON))
