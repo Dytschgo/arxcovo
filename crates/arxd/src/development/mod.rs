@@ -96,6 +96,10 @@ impl WindowsSettings {
             limits: self.limits.clone(),
         }
     }
+    /// # Errors
+    ///
+    /// The account selection is not an explicit current-user or dedicated
+    /// account, or the derived settings fail `Settings::validate`.
     pub fn validate(&self) -> anyhow::Result<()> {
         match (self.mode, self.account.as_deref()) {
             (WindowsMode::CurrentUser, None) => {}
@@ -112,6 +116,10 @@ impl WindowsSettings {
         }
         self.backend_settings().validate()
     }
+    /// # Errors
+    ///
+    /// The workspace or `path` fails `checked_path`, or the canonical
+    /// workspace overlaps the canonical path.
     pub fn disjoint(&self, path: &Path) -> anyhow::Result<()> {
         crate::config::checked_path(&self.workspace)?;
         crate::config::checked_path(path)?;
@@ -121,11 +129,15 @@ impl WindowsSettings {
     }
 }
 impl Settings {
+    /// # Errors
+    ///
+    /// The workspace is missing or not a bounded development directory, the
+    /// environment is not the allowed set, or a `PATH` entry is not a directory.
     pub fn validate(&self) -> anyhow::Result<()> {
         crate::config::checked_path(&self.workspace)?;
         if !self.workspace.is_dir()
             || self.workspace.parent().is_none()
-            || !(16777216..=68719476736).contains(&self.limits.memory_bytes)
+            || !(16_777_216..=68_719_476_736).contains(&self.limits.memory_bytes)
             || !(1..=1024).contains(&self.limits.pids)
         {
             anyhow::bail!("invalid development configuration");
@@ -146,6 +158,9 @@ impl Settings {
         }
         Ok(())
     }
+    /// # Errors
+    ///
+    /// The workspace and `path` are the same directory or one contains the other.
     pub fn disjoint(&self, path: &Path) -> anyhow::Result<()> {
         let a = self
             .workspace
@@ -221,7 +236,7 @@ pub struct Execution {
     hold: Option<Arc<Hold>>,
     #[cfg(all(test, windows))]
     policy_fixture: bool,
-    /// Test-only fault: perturbs the in-memory daemon TokenUser copy so the
+    /// Test-only fault: perturbs the in-memory daemon `TokenUser` copy so the
     /// pre-resume child comparison must fail.
     #[cfg(all(test, windows))]
     tamper_identity: AtomicBool,
@@ -249,6 +264,13 @@ type Work = (serde_json::Value, Outcome, Metadata);
 #[cfg(test)]
 type Probe = dyn Fn(&Request, &Cancellation) -> Result<ResultData, Reason> + Send + Sync;
 impl Execution {
+    /// # Errors
+    ///
+    /// The settings are invalid, or this process is not Windows.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the freshly built execution is not uniquely owned.
     pub fn from_windows(settings: WindowsSettings) -> anyhow::Result<Arc<Self>> {
         settings.validate()?;
         if !cfg!(windows) {
@@ -287,6 +309,10 @@ impl Execution {
         m.identity_mode = Some(self.identity_mode);
         m
     }
+    /// # Errors
+    ///
+    /// The settings are invalid, the Windows preflight refuses the token, or
+    /// this process is not Windows.
     pub fn new(settings: Settings) -> anyhow::Result<Arc<Self>> {
         settings.validate()?;
         #[cfg(windows)]
@@ -298,7 +324,9 @@ impl Execution {
             Ok(Arc::new(Self::build(settings, false)))
         }
     }
-    fn build(settings: Settings, _fixture: bool) -> Self {
+    fn build(settings: Settings, fixture: bool) -> Self {
+        #[cfg(not(all(test, windows)))]
+        let _ = fixture;
         Self {
             identity_mode: IdentityMode::DevelopmentCurrentUser,
             #[cfg(test)]
@@ -306,7 +334,7 @@ impl Execution {
             #[cfg(test)]
             hold: None,
             #[cfg(all(test, windows))]
-            policy_fixture: _fixture,
+            policy_fixture: fixture,
             #[cfg(all(test, windows))]
             tamper_identity: AtomicBool::new(false),
             settings,
@@ -318,7 +346,7 @@ impl Execution {
         }
     }
     /// Unit-test-only constructor: skips the token *policy* (hosted runners are
-    /// elevated) but keeps the child TokenUser comparison, Job and all bounds.
+    /// elevated) but keeps the child `TokenUser` comparison, Job and all bounds.
     /// It does not exist in any non-test build, so no binary or config reaches it.
     #[cfg(test)]
     pub(crate) fn policy_fixture(settings: Settings) -> Self {
@@ -430,6 +458,11 @@ impl Execution {
     /// handler's admission through the terminal commit of started row `id`, so
     /// dropping the returned future (SDK cancellation, even before its first
     /// poll) cancels the child but still completes the row exactly once.
+    ///
+    /// # Errors
+    ///
+    /// The future yields the admitted run's refusal. Dropping it still
+    /// completes the activity row.
     pub fn dispatch_admitted(
         self: &Arc<Self>,
         mut admission: Admission,
@@ -583,6 +616,7 @@ impl Execution {
         }
     }
 }
+#[must_use]
 pub fn metadata(
     request: Option<&Request>,
     result: Option<&ResultData>,
@@ -594,7 +628,7 @@ pub fn metadata(
         ..Default::default()
     };
     if let Some(r) = request {
-        m.argc = Some(r.args.len().min(128) as u16);
+        m.argc = Some(u16::try_from(r.args.len().min(128)).expect("value fits the integer cast"));
         m.program = serde_json::from_value(serde_json::json!(r.tool)).ok();
     }
     if let Some(r) = result {
@@ -609,6 +643,7 @@ pub fn metadata(
     }
     m
 }
+#[must_use]
 pub fn outcome(r: &ResultData) -> Outcome {
     if r.stop_reason == StopReason::Exited && r.exit_code == Some(0) {
         Outcome::Succeeded
@@ -616,6 +651,7 @@ pub fn outcome(r: &ResultData) -> Outcome {
         Outcome::Failed
     }
 }
+#[must_use]
 pub fn quote(s: &str) -> String {
     let mut out = String::from("\"");
     let mut slashes = 0;
@@ -636,7 +672,8 @@ pub fn quote(s: &str) -> String {
     out.push('"');
     out
 }
-/// CreateProcessW requires the block sorted case-insensitively by name.
+/// `CreateProcessW` requires the block sorted case-insensitively by name.
+#[must_use]
 pub fn environment(settings: &Settings) -> Vec<u16> {
     let mut pairs = settings.environment.iter().collect::<Vec<_>>();
     pairs.sort_by_key(|(k, _)| k.to_uppercase());
@@ -649,7 +686,7 @@ pub fn environment(settings: &Settings) -> Vec<u16> {
     v
 }
 #[cfg(windows)]
-fn redact(text: String, settings: &Settings) -> String {
+fn redact(text: &str, settings: &Settings) -> String {
     let mut pairs = vec![(
         settings.workspace.to_string_lossy().into_owned(),
         "<workspace>",
@@ -675,7 +712,7 @@ fn redact(text: String, settings: &Settings) -> String {
             pairs.push((v, label));
         }
     }
-    redact_with(&text, pairs)
+    redact_with(text, pairs)
 }
 /// Longest needle first; ASCII case-insensitive with either slash. A single
 /// forward scan per needle, so a label that contains its needle (a user named
@@ -736,7 +773,7 @@ mod tests;
 
 // Budget the inner JSON string, so the SDK's outer text JSON still fits 64 KiB.
 #[cfg(any(windows, test))]
-fn bounded_text(text: String, budget: usize) -> String {
+fn bounded_text(text: &str, budget: usize) -> String {
     let mut used = 0;
     text.chars()
         .take_while(|c| {

@@ -321,7 +321,7 @@ pub(crate) fn check_windows_ancestor(p: &Protection) -> Result<(), Error> {
     // DELETE, WRITE_DAC, WRITE_OWNER, DELETE_CHILD and GENERIC_ALL.
     // Directory creation/EA/attributes (including GENERIC_WRITE) cannot
     // replace the protected existing child. Every ancestor is nonempty.
-    const CONTROL: u32 = 0x10000000 | 0x000d0040;
+    const CONTROL: u32 = 0x1000_0000 | 0x000d_0040;
     if *dacl_present
         && windows_trusted(owner)
         && aces.iter().all(|ace| match ace {
@@ -397,7 +397,8 @@ pub fn check_protection(
                         && aces.iter().all(|a| match a {
                             Ace::Deny => true,
                             Ace::Allow { sid, mask, .. } => {
-                                mask & (0x10000000 | 0x40000000 | 0x000d0156) == 0 || trusted(sid)
+                                mask & (0x1000_0000 | 0x4000_0000 | 0x000d_0156) == 0
+                                    || trusted(sid)
                             }
                             Ace::Unsupported => false,
                         })
@@ -487,12 +488,12 @@ mod tests {
                 inherit_only,
             }],
         };
-        for mask in [0, 2, 4, 6, 0x116, 0x40000000, 0x1200a9] {
+        for mask in [0, 2, 4, 6, 0x116, 0x4000_0000, 0x1200a9] {
             assert!(check_windows_ancestor(&fixture(mask, false)).is_ok());
         }
         // Separate rights, not only FULL_CONTROL: each confers control or
         // modification authority beyond creating a new sibling.
-        for mask in [0x40, 0x10000, 0x40000, 0x80000, 0x10000000] {
+        for mask in [0x40, 0x10000, 0x40000, 0x80000, 0x1000_0000] {
             assert_eq!(
                 check_windows_ancestor(&fixture(mask, false)),
                 Err(Error::Permissions)
@@ -585,7 +586,7 @@ mod tests {
             dacl_present: true,
             aces: vec![Ace::Allow {
                 sid: "S-1-1-0".into(),
-                mask: 0x40000000,
+                mask: 0x4000_0000,
                 inherit_only: true,
             }],
         };

@@ -27,7 +27,7 @@ pub(crate) fn vm_supervisor_identity() -> Result<String> {
 }
 
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
-pub const FRAME_TIMEOUT: Duration = Duration::from_secs(300);
+pub const FRAME_TIMEOUT: Duration = Duration::from_mins(5);
 // A 4 KiB vault script can occupy 24 KiB when each byte is JSON-escaped.
 // The rest is headroom for the JSON-RPC envelope and its terminating newline.
 pub const FRAME_LIMIT: usize = 32 * 1024;
@@ -182,7 +182,7 @@ impl Acceptor for TripAcceptor {
     async fn accept(&mut self) -> Result<Option<Self::Stream>> {
         tokio::select! {
             biased;
-            _ = self.trip.notified() => bail!("listener failed"),
+            () = self.trip.notified() => bail!("listener failed"),
             stream = self.inner.accept() => stream,
         }
     }
@@ -341,12 +341,11 @@ pub(crate) async fn serve_vm_profile_within(
             continue;
         }
         // Each remaining task is joined exactly once, within its bound.
-        match tokio::time::timeout(bound, &mut *task).await {
-            Ok(result) => failures.extend(joined_task(result, category).err()),
-            Err(_) => {
-                task.abort();
-                drained = false;
-            }
+        if let Ok(result) = tokio::time::timeout(bound, &mut *task).await {
+            failures.extend(joined_task(result, category).err())
+        } else {
+            task.abort();
+            drained = false;
         }
     }
     let origin = match origin {
@@ -479,7 +478,7 @@ async fn run_listener_with(
         while tasks.try_join_next().is_some() {}
         tokio::select! {
             biased;
-            _ = stop.cancelled() => break Ok(()),
+            () = stop.cancelled() => break Ok(()),
             stream = listener.accept() => {
                 let stream = match stream {
                     Ok(stream) => stream,
@@ -624,7 +623,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     Ok(())
 }
 
-/// No credential bytes are written until connect() has verified kernel identity.
+/// No credential bytes are written until `connect()` has verified kernel identity.
 pub async fn bridge(config: LoadedClient) -> Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(profile) = config.delegated {

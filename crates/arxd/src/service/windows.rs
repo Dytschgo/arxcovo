@@ -208,7 +208,7 @@ pub fn run() -> ExitCode {
     }
 }
 
-/// Called on ServiceMain's runtime with the fixed application adapter.
+/// Called on `ServiceMain`'s runtime with the fixed application adapter.
 /// Calling outside the dispatcher cannot start an application.
 pub async fn run_application<A: super::Application>(app: &mut A) -> ExitCode {
     let Some(context) = CONTEXT.get() else {
@@ -217,8 +217,8 @@ pub async fn run_application<A: super::Application>(app: &mut A) -> ExitCode {
     super::Host::run(app, context.request.clone(), &mut &*context).await
 }
 
-/// SetTokenOwner = TokenUser on the current process only. The allocation is
-/// word-aligned because TOKEN_USER contains a SID pointer.
+/// `SetTokenOwner` = `TokenUser` on the current process only. The allocation is
+/// word-aligned because `TOKEN_USER` contains a SID pointer.
 pub fn set_current_token_owner() -> Result<(), ExitCode> {
     unsafe {
         let mut token = ptr::null_mut();

@@ -1,4 +1,4 @@
-//! Bind the retained state file and SQLite's actual main file before any SQL.
+//! Bind the retained state file and `SQLite`'s actual main file before any SQL.
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags, ffi};
 use std::{fs, path::Path};
@@ -145,7 +145,7 @@ fn sqlite_identity(db: &mut Connection) -> Result<(u64, u64)> {
     let handle = unsafe { db.handle() };
     ensure!(
         unsafe {
-            ffi::sqlite3_libversion_number() == 3050002
+            ffi::sqlite3_libversion_number() == 3_050_002
                 && std::ffi::CStr::from_ptr(ffi::sqlite3_sourceid()).to_bytes()
                     == b"2025-06-28 14:00:48 2af157d77fb1304a74176eaee7fbc7c7e932d946bf25325e9c26c91db19e3079"
                 && ffi::sqlite3_arxcovo_bound_abi_v1() == 1

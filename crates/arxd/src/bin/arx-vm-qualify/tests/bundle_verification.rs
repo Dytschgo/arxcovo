@@ -420,21 +420,21 @@ fn every_dependency_participates_in_the_invalidation_key() {
                 windows_build: 26_200,
                 windows_revision: 4_000,
                 machine: [14; 16],
-            })
+            });
         }),
         ("host revision", |d| {
             d.host = Measured::Measured(HostDependency {
                 windows_build: 26_100,
                 windows_revision: 4_001,
                 machine: [14; 16],
-            })
+            });
         }),
         ("host machine", |d| {
             d.host = Measured::Measured(HostDependency {
                 windows_build: 26_100,
                 windows_revision: 4_000,
                 machine: [0; 16],
-            })
+            });
         }),
         ("store", |d| {
             if let Measured::Measured(store) = &mut d.store {
@@ -442,24 +442,24 @@ fn every_dependency_participates_in_the_invalidation_key() {
             }
         }),
         ("owner profile", |d| {
-            d.owner_profile = Measured::Measured([0; 32])
+            d.owner_profile = Measured::Measured([0; 32]);
         }),
         ("distribution", |d| {
             d.distribution = Measured::Measured(DistributionDependency {
                 receipt: [0; 32],
                 manifest: stock_manifest(),
-            })
+            });
         }),
         ("install media", |d| {
-            d.install_media = Measured::Measured([0; 32])
+            d.install_media = Measured::Measured([0; 32]);
         }),
         ("recipes", |d| d.recipes = Measured::Measured([0; 32])),
         ("firmware", |d| d.firmware = Measured::Measured([0; 32])),
         ("guest protocol", |d| {
-            d.guest_protocol = Measured::Measured(2)
+            d.guest_protocol = Measured::Measured(2);
         }),
         ("network topology", |d| {
-            d.network_topology = Measured::Measured([0; 32])
+            d.network_topology = Measured::Measured([0; 32]);
         }),
         ("policy", |d| d.policy.outer_floor_bytes += 1),
     ];

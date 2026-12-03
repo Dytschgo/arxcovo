@@ -59,20 +59,20 @@ pub(super) fn revision(r: &Record, admin: bool) -> String {
     format!("{}:{}:{}:{}:{}", r.name, r.uid, r.gid, r.uuid, admin)
 }
 pub(super) fn unique(n: isize) -> Result<(), Error> {
-    if n != 1 { Err(Error::Identity) } else { Ok(()) }
+    if n == 1 { Ok(()) } else { Err(Error::Identity) }
 }
 pub(super) fn record_type(actual: &str, expected: &str) -> Result<(), Error> {
-    if actual != expected {
-        Err(Error::Identity)
-    } else {
+    if actual == expected {
         Ok(())
+    } else {
+        Err(Error::Identity)
     }
 }
 pub(super) fn count(n: isize, max: isize) -> Result<isize, Error> {
-    if !(0..=max).contains(&n) {
-        Err(Error::Identity)
-    } else {
+    if (0..=max).contains(&n) {
         Ok(n)
+    } else {
+        Err(Error::Identity)
     }
 }
 pub(super) fn membership(value: bool, error: bool) -> Result<bool, Error> {
@@ -163,7 +163,7 @@ mod tests {
                 "name" => r.name = value.into(),
                 "shell" => r.shell = value.into(),
                 _ => r.uuid = value.into(),
-            };
+            }
             assert!(classify(&r, "501").is_err());
         }
         let mut r = fixture();

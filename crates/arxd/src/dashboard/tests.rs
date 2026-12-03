@@ -52,7 +52,7 @@ pub(crate) fn private_dir(path: &std::path::Path) {
     crate::security::private(path).unwrap();
 }
 
-/// Makes the current token user (TokenUser) the owner of a fixture object
+/// Makes the current token user (`TokenUser`) the owner of a fixture object
 /// with a protected owner-only DACL. Elevated runners otherwise default new
 /// objects to an Administrators owner, which the private-file check refuses.
 #[cfg(windows)]
@@ -389,14 +389,14 @@ async fn login_rotates_cookie_and_csrf_and_logout_revokes() {
 async fn expiry_is_idle_and_absolute() {
     let f = Fixture::new();
     let (idle, _) = f.login(None).await;
-    f.clock.advance(Duration::from_secs(12 * 60 * 60));
+    f.clock.advance(Duration::from_hours(12));
     assert_eq!(f.get("/api/v1/session", &idle).await.status(), 401);
     let (absolute, _) = f.login(None).await;
     for _ in 0..15 {
-        f.clock.advance(Duration::from_secs(11 * 60 * 60));
+        f.clock.advance(Duration::from_hours(11));
         assert_eq!(f.get("/api/v1/session", &absolute).await.status(), 200);
     }
-    f.clock.advance(Duration::from_secs(3 * 60 * 60));
+    f.clock.advance(Duration::from_hours(3));
     assert_eq!(f.get("/api/v1/session", &absolute).await.status(), 401);
 }
 
@@ -1188,7 +1188,7 @@ async fn bounded<T>(what: &str, future: impl std::future::Future<Output = T>) ->
         .unwrap_or_else(|_| panic!("{what} did not finish within the bound"))
 }
 
-/// The v1 host contract covers Windows and Linux on x86_64 and arm64; the
+/// The v1 host contract covers Windows and Linux on `x86_64` and arm64; the
 /// reader answers other platforms (macOS CI) with the unavailable envelope.
 fn host_supported() -> bool {
     matches!(std::env::consts::OS, "windows" | "linux")

@@ -514,7 +514,7 @@ async fn expired_tickets_and_old_idle_callbacks_cannot_change_authority() {
     stream.queue([message(json!({"type":"ready"}))]);
     assert!(matches!(stream.commit(), Some(Write::Message(..))));
     assert_eq!(stream.deadline(), Some(renewed));
-    f.clock.advance(Duration::from_secs(12 * 3600));
+    f.clock.advance(Duration::from_hours(12));
     assert!(matches!(expired.redeem(&id, &proof, ORIGIN), Err(close) if close.code == 4401));
     assert!(matches!(stream.commit(), Some(Write::Close(close, _)) if close.code == 4401));
 }
@@ -1284,7 +1284,7 @@ async fn running_command_ends_on_session_expiry_or_shutdown_despite_traffic() {
         if case == "absolute" {
             // Keep the session idle-fresh over HTTP until 3 h of its 7 d remain.
             for _ in 0..15 {
-                f.clock.advance(Duration::from_secs(11 * 3600));
+                f.clock.advance(Duration::from_hours(11));
                 let renewal = f
                     .send(
                         f.request(Method::GET, "/api/v1/session", None)
@@ -1321,9 +1321,9 @@ async fn running_command_ends_on_session_expiry_or_shutdown_despite_traffic() {
         match case {
             // The jump also passes the 4 h terminal lifetime; the session
             // check runs first, so the stream still ends with 4401.
-            "idle" => f.clock.advance(Duration::from_secs(12 * 3600)),
+            "idle" => f.clock.advance(Duration::from_hours(12)),
             // Within both the terminal lifetime and the idle window.
-            "absolute" => f.clock.advance(Duration::from_secs(3 * 3600)),
+            "absolute" => f.clock.advance(Duration::from_hours(3)),
             _ => {
                 let sessions = f.sessions.clone();
                 let clock = f.clock.clone();

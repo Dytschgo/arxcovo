@@ -1476,7 +1476,7 @@ mod effects {
     }
 
     /// Durable pre-create attempt boundary: marks the planned leaf as `created`
-    /// (with NULL file_id) before any exclusive filesystem creation occurs, so
+    /// (with NULL `file_id`) before any exclusive filesystem creation occurs, so
     /// restart or expiry can distinguish never-attempted slots from attempted
     /// slots whose identity write was lost.
     pub(crate) fn begin_leaf_create(

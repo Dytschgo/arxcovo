@@ -53,7 +53,7 @@ impl Fixture {
                 utc_ms: NOW,
                 monotonic: Instant::now(),
             })),
-            next_sample: Default::default(),
+            next_sample: Arc::default(),
         };
         let ctl = VmController::open(root.path(), VmPolicy::default(), clock.clone()).unwrap();
         let custody = FixtureCustody::open(root.path()).unwrap();
@@ -130,7 +130,7 @@ impl Fixture {
 
     fn clone(
         &self,
-        golden: (Id, PairSlots, [ArtifactEvidence; 2]),
+        golden: &(Id, PairSlots, [ArtifactEvidence; 2]),
         number: u8,
         publish: bool,
     ) -> (Id, PairSlots) {
@@ -163,10 +163,10 @@ impl Fixture {
 
     fn admit_clone(
         &self,
-        golden: (Id, PairSlots, [ArtifactEvidence; 2]),
+        golden: &(Id, PairSlots, [ArtifactEvidence; 2]),
         number: u8,
     ) -> Result<CloneAdmission, Refusal> {
-        let (template, pair, proof) = golden;
+        let (template, pair, proof) = *golden;
         let request = Request {
             principal: OWNER,
             request_id: key(NOW, number),
@@ -184,7 +184,7 @@ impl Fixture {
 
     fn reserve_clone(
         &self,
-        golden: (Id, PairSlots, [ArtifactEvidence; 2]),
+        golden: &(Id, PairSlots, [ArtifactEvidence; 2]),
         number: u8,
     ) -> (Id, PairSlots, PendingOperation) {
         let CloneAdmission::Fresh(vm, slots, worker, _) = self.admit_clone(golden, number).unwrap()
@@ -643,7 +643,7 @@ fn vault_backoff_survives_omission_from_ordinary_batch() {
 #[test]
 fn review_unconfirmed_sweep_settles_the_losing_receipt_once() {
     let f = Fixture::new();
-    let (vm, slots) = f.clone(f.build(1, true), 2, true);
+    let (vm, slots) = f.clone(&f.build(1, true), 2, true);
     let start = f.worker(vm, 3, Operation::Start);
     f.ctl.finish(&start, Completion::Succeeded).unwrap();
     let stop = f.worker(vm, 4, Operation::Stop);
@@ -690,7 +690,7 @@ fn review_unconfirmed_sweep_settles_the_losing_receipt_once() {
 #[test]
 fn review_renamed_file_keeps_the_charge_and_survives_retry() {
     let f = Fixture::new();
-    let (vm, slots) = f.clone(f.build(1, true), 2, true);
+    let (vm, slots) = f.clone(&f.build(1, true), 2, true);
     let original = f.custody.path(slots.disk.role, slots.disk.key);
     let sibling = f.root.path().join("unmanaged");
     fs::create_dir(&sibling).unwrap();
@@ -716,7 +716,7 @@ fn review_renamed_file_keeps_the_charge_and_survives_retry() {
 #[test]
 fn review_sweep_claims_due_creating_clone_before_worker_returns() {
     let f = Fixture::new();
-    let (vm, slots, worker) = f.reserve_clone(f.build(1, true), 2);
+    let (vm, slots, worker) = f.reserve_clone(&f.build(1, true), 2);
     let proof = f.stage_clone(slots);
     f.clock.set(NOW + 61_000, 1);
     assert!(f.clock.now().monotonic < worker.deadline());
@@ -750,7 +750,7 @@ fn review_sweep_claims_due_creating_clone_before_worker_returns() {
 #[test]
 fn review_due_clone_cannot_publish_without_a_sweep() {
     let f = Fixture::new();
-    let (vm, slots, worker) = f.reserve_clone(f.build(1, true), 2);
+    let (vm, slots, worker) = f.reserve_clone(&f.build(1, true), 2);
     let proof = f.stage_clone(slots);
     f.clock.set(NOW + 60_000, 1);
     assert!(f.clock.now().monotonic < worker.deadline());
@@ -773,16 +773,16 @@ fn review_due_clone_cannot_publish_without_a_sweep() {
 fn review_failed_clone_fences_fresh_admission_without_a_tick() {
     let f = Fixture::new();
     let golden = f.build(1, true);
-    let (_, slots, worker) = f.reserve_clone(golden, 2);
+    let (_, slots, worker) = f.reserve_clone(&golden, 2);
     assert_eq!(
         f.ctl.finish_linked_clone(&worker, slots, None).unwrap(),
         Status::Interrupted
     );
     assert!(matches!(
-        f.admit_clone(golden, 2),
+        f.admit_clone(&golden, 2),
         Ok(CloneAdmission::Existing(_))
     ));
-    assert!(matches!(f.admit_clone(golden, 3), Err(Refusal::Shutdown)));
+    assert!(matches!(f.admit_clone(&golden, 3), Err(Refusal::Shutdown)));
     assert_eq!(f.count("SELECT count(*) FROM vm_disk_claims"), 1);
 }
 
@@ -790,7 +790,7 @@ fn review_failed_clone_fences_fresh_admission_without_a_tick() {
 fn review_sealed_build_reuse_checks_staging_fence_before_verifying() {
     let f = Fixture::new();
     let golden = f.build(1, true);
-    let (_, slots, worker) = f.reserve_clone(golden, 2);
+    let (_, slots, worker) = f.reserve_clone(&golden, 2);
     assert_eq!(
         f.ctl.finish_linked_clone(&worker, slots, None).unwrap(),
         Status::Interrupted
@@ -832,7 +832,7 @@ fn review_sealed_build_reuse_checks_staging_fence_before_verifying() {
 #[test]
 fn review_failed_staging_refusals_distinguish_the_live_lease() {
     let f = Fixture::new();
-    let (vm, slots, worker) = f.reserve_clone(f.build(1, true), 2);
+    let (vm, slots, worker) = f.reserve_clone(&f.build(1, true), 2);
     assert_eq!(
         f.ctl.finish_linked_clone(&worker, slots, None).unwrap(),
         Status::Interrupted
@@ -863,7 +863,7 @@ fn review_failed_staging_refusals_distinguish_the_live_lease() {
 fn restart_sweep_releases_failed_build_and_clone_without_expiring_them() {
     let f = Fixture::new();
     let golden = f.build(1, true);
-    let (leased, leased_pair) = f.clone(golden, 2, true);
+    let (leased, leased_pair) = f.clone(&golden, 2, true);
     let (_, build_pair, _) = f.build(4, false);
     let f = f.reopen();
     let seen = Mutex::new(Vec::new());
@@ -876,7 +876,7 @@ fn restart_sweep_releases_failed_build_and_clone_without_expiring_them() {
         f.count("SELECT count(*) FROM vm_build_intents WHERE state<>'sealed'"),
         0
     );
-    let (failed, failed_pair) = f.clone(golden, 3, false);
+    let (failed, failed_pair) = f.clone(&golden, 3, false);
     f.clock.set(NOW + 61_000, 0);
     let f = f.reopen();
     f.sweep(&runtime);
@@ -907,7 +907,7 @@ fn restart_sweep_releases_failed_build_and_clone_without_expiring_them() {
 fn reaper_proof_failure_keeps_charge_until_monotonic_retry() {
     let f = Fixture::new();
     let golden = f.build(1, true);
-    let (vm, pair) = f.clone(golden, 2, true);
+    let (vm, pair) = f.clone(&golden, 2, true);
     let protected = ["static-disk", "backup", "input.iso", "disk-unmanaged"];
     for name in protected {
         fs::write(f.root.path().join(name), b"protected").unwrap();
@@ -974,8 +974,8 @@ fn expiry_joins_workers_before_removal_and_fences_late_script_and_stop() {
         Operation::Stop,
     ];
     for (index, operation) in operations.into_iter().enumerate() {
-        let number = 2 + 3 * index as u8;
-        let (vm, pair) = f.clone(golden, number, true);
+        let number = 2 + 3 * u8::try_from(index).unwrap();
+        let (vm, pair) = f.clone(&golden, number, true);
         let start = f.worker(vm, number + 1, Operation::Start);
         f.ctl.finish(&start, Completion::Succeeded).unwrap();
         let is_script = matches!(operation, Operation::Script { .. });
@@ -1024,7 +1024,7 @@ impl ReaperTick for Ticks<'_> {
 async fn periodic_ticks_claim_only_after_utc_moves_forward() {
     let f = Fixture::new();
     let golden = f.build(1, true);
-    let (vm, pair) = f.clone(golden, 2, true);
+    let (vm, pair) = f.clone(&golden, 2, true);
     let runtime = Runtime::new(|work| {
         assert_eq!(f.clock.now().utc_ms, NOW + 100_000);
         offline(work)
@@ -1058,7 +1058,7 @@ async fn periodic_ticks_claim_only_after_utc_moves_forward() {
 fn competing_sweep_skips_while_worker_is_joining() {
     let f = Fixture::new();
     let golden = f.build(1, true);
-    let (vm, pair) = f.clone(golden, 2, true);
+    let (vm, pair) = f.clone(&golden, 2, true);
     f.clock.set(NOW + 60_000, 0);
     let entered = Barrier::new(2);
     let resume = Barrier::new(2);
@@ -1085,7 +1085,7 @@ fn competing_sweep_skips_while_worker_is_joining() {
 fn close_allows_pending_worker_settlement_before_final_recovery() {
     let f = Fixture::new();
     let golden = f.build(1, true);
-    let (vm, pair) = f.clone(golden, 2, true);
+    let (vm, pair) = f.clone(&golden, 2, true);
     let start = f.worker(vm, 3, Operation::Start);
     f.ctl.close_admission().unwrap();
     assert!(f.ctl.recovery_intents().unwrap().is_empty());
@@ -1114,7 +1114,7 @@ fn crash_before_snapshot_identity_preserves_each_leafs_charge_and_custody() {
     for disk_state in ["planned", "identified", "unknown"] {
         let f = Fixture::new();
         let golden = f.build(1, true);
-        let (vm, _) = f.clone(golden, 2, true);
+        let (vm, _) = f.clone(&golden, 2, true);
         let bytes = |f: &Fixture| {
             f.ctl
                 .reaper_test_store()
@@ -1225,7 +1225,7 @@ fn claimed_orphan_copy_cannot_publish_even_when_disposal_fails() {
         }
     }
     let f = Fixture::new();
-    let (vm, _) = f.clone(f.build(1, true), 2, true);
+    let (vm, _) = f.clone(&f.build(1, true), 2, true);
     let (work, worker, op) = f
         .ctl
         .admit_snapshot(
@@ -1300,7 +1300,7 @@ fn snapshot_copying(f: &Fixture, activity: i64) -> i64 {
 #[test]
 fn staged_leaf_state_change_after_selection_aborts_the_claim_without_effect() {
     let f = Fixture::new();
-    let (vm, _) = f.clone(f.build(1, true), 2, true);
+    let (vm, _) = f.clone(&f.build(1, true), 2, true);
     let (work, worker, op) = admit_create(&f, vm, 10);
     let slots = work.candidate.unwrap();
     // Both staged leaves are `created` with recorded identities: eligible
@@ -1366,8 +1366,8 @@ fn staged_leaf_state_change_after_selection_aborts_the_claim_without_effect() {
 fn a_failing_item_check_keeps_its_claim_and_the_sweep_continues() {
     let f = Fixture::new();
     let golden = f.build(1, true);
-    let (first_vm, _) = f.clone(golden, 2, true);
-    let (second_vm, _) = f.clone(golden, 3, true);
+    let (first_vm, _) = f.clone(&golden, 2, true);
+    let (second_vm, _) = f.clone(&golden, 3, true);
     let orphan = |vm, number| {
         let (work, worker, op) = admit_create(&f, vm, number);
         f.stage_snapshot(&work, &worker);
@@ -1453,7 +1453,7 @@ fn a_failing_item_check_keeps_its_claim_and_the_sweep_continues() {
 #[test]
 fn snapshot_restore_waiting_for_sql_writer_cannot_publish_after_deadline() {
     let f = Fixture::new();
-    let (vm, active) = f.clone(f.build(1, true), 2, true);
+    let (vm, active) = f.clone(&f.build(1, true), 2, true);
     let admit = |nonce, request| {
         f.ctl
             .admit_snapshot(
@@ -1463,7 +1463,7 @@ fn snapshot_restore_waiting_for_sql_writer_cannot_publish_after_deadline() {
                 match request {
                     snapshot::Request::Create(_) => Action::Snapshot,
                     snapshot::Request::Restore(_) => Action::Restore,
-                    _ => unreachable!(),
+                    snapshot::Request::Delete(_) => unreachable!(),
                 } as i64,
                 &request,
                 None,
@@ -1539,7 +1539,7 @@ fn snapshot_restore_waiting_for_sql_writer_cannot_publish_after_deadline() {
 fn snapshot_retire_sql_settlement_failure_keeps_claim_armed_and_retries_after_backoff() {
     let f = Fixture::new();
     let golden = f.build(1, true);
-    let (vm, active_slots) = f.clone(golden, 2, true);
+    let (vm, active_slots) = f.clone(&golden, 2, true);
     let stage_copy = |work: &store::snapshot::Work, worker: &PendingOperation| {
         let proof = f.stage_snapshot(work, worker);
         f.ctl

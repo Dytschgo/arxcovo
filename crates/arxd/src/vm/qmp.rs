@@ -22,7 +22,7 @@ const MAX_EVENTS: u8 = 64;
 const SETUP: Duration = Duration::from_secs(10);
 const POWERDOWN: Duration = Duration::from_secs(30);
 const INSTALLER_STOP_GRACE: Duration = Duration::from_secs(2);
-const SETUP_PROGRESS: Duration = Duration::from_secs(60 * 60);
+const SETUP_PROGRESS: Duration = Duration::from_hours(1);
 const MAX_SETUP_RESETS: u8 = 16;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -59,7 +59,7 @@ pub(super) async fn bounded<T>(
 ) -> Result<T, ChannelError> {
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err(ChannelError::Cancelled),
+        () = cancel.cancelled() => Err(ChannelError::Cancelled),
         result = timeout_at(deadline, action) => {
             let value = result.map_err(|_| ChannelError::Timeout)??;
             // Tokio polls ready I/O before an expired timer. The cutoff is
@@ -412,9 +412,9 @@ impl InstallerEvents {
 }
 
 fn verify_greeting(greeting: GreetingBody) -> Result<(), PausedCheck> {
-    const MAX_PACKAGE_BYTES: usize = 256;
-    const MAX_CAPABILITIES: usize = 16;
-    const MAX_CAPABILITY_BYTES: usize = 64;
+    const MAX_PACKAGE_BYTES: u32 = 256;
+    const MAX_CAPABILITIES: u32 = 16;
+    const MAX_CAPABILITY_BYTES: u32 = 64;
     let release = greeting.version.qemu;
     if format!("{}.{}.{}", release.major, release.minor, release.micro) != QEMU_VERSION {
         let mut required = QEMU_VERSION.split('.');
@@ -428,28 +428,30 @@ fn verify_greeting(greeting: GreetingBody) -> Result<(), PausedCheck> {
             }),
         });
     }
-    if greeting.version.package.len() > MAX_PACKAGE_BYTES {
+    let package_bytes = u32::try_from(greeting.version.package.len()).unwrap_or(u32::MAX);
+    if package_bytes > MAX_PACKAGE_BYTES {
         return Err(PausedCheck::QmpGreetingPackageBytes {
-            measured_bytes: greeting.version.package.len() as u32,
-            maximum_bytes: MAX_PACKAGE_BYTES as u32,
+            measured_bytes: package_bytes,
+            maximum_bytes: MAX_PACKAGE_BYTES,
         });
     }
-    if greeting.capabilities.len() > MAX_CAPABILITIES {
+    let capability_count = u32::try_from(greeting.capabilities.len()).unwrap_or(u32::MAX);
+    if capability_count > MAX_CAPABILITIES {
         return Err(PausedCheck::QmpGreetingCapabilityCount {
-            measured_count: greeting.capabilities.len() as u32,
-            maximum_count: MAX_CAPABILITIES as u32,
+            measured_count: capability_count,
+            maximum_count: MAX_CAPABILITIES,
         });
     }
     if let Some(length) = greeting
         .capabilities
         .iter()
-        .map(String::len)
+        .map(|cap| u32::try_from(cap.len()).unwrap_or(u32::MAX))
         .find(|length| !(1..=MAX_CAPABILITY_BYTES).contains(length))
     {
         return Err(PausedCheck::QmpGreetingCapabilityBytes {
-            measured_bytes: length as u32,
+            measured_bytes: length,
             minimum_bytes: 1,
-            maximum_bytes: MAX_CAPABILITY_BYTES as u32,
+            maximum_bytes: MAX_CAPABILITY_BYTES,
         });
     }
     Ok(())
@@ -504,7 +506,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             Instant::now() + Duration::from_secs(2),
             async {
                 empty(
-                    stream
+                    &stream
                         .command(Command::Screendump(filename), &mut Events::default())
                         .await?,
                 )
@@ -517,10 +519,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         result
     }
 
+    /// Complete the initial QMP greeting and capability negotiation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] if the handshake times out, is cancelled, fails I/O, or receives an invalid greeting/reply.
     pub async fn handshake(reader: R, writer: W, cancel: &Shutdown) -> Result<Self, ChannelError> {
         Self::handshake_for(reader, writer, cancel, None, || {}, |_| {}).await
     }
 
+    /// Complete the initial QMP handshake bound to an installer `stage`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] if the handshake times out, is cancelled, fails I/O, or receives an invalid greeting/reply.
     pub async fn installer_handshake(
         reader: R,
         writer: W,
@@ -581,7 +593,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             stream
                 .command(Command::Capabilities, &mut events)
                 .await
-                .and_then(empty)
+                .and_then(|value| empty(&value))
                 .inspect_err(|error| {
                     report(PausedCheck::QmpChannel {
                         step: PausedQmpStep::Capabilities,
@@ -599,6 +611,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         })
     }
 
+    /// Query the QEMU run status over QMP.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] if the channel is closed, times out, is cancelled, or returns an invalid status payload.
     pub async fn status(&mut self, cancel: &Shutdown) -> Result<RunStatus, ChannelError> {
         if self.started && self.installer.is_some() {
             return Err(ChannelError::Unexpected);
@@ -642,6 +659,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             enabled: String,
             present: Vec<String>,
         }
+        const MAX_ACCELERATORS: u32 = 8;
 
         let mut events = self.installer.take().unwrap_or_default();
         let deadline = setup_deadline(events.installer.as_ref().map(|installer| installer.stage));
@@ -652,22 +670,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         .await?;
         let actual: Accelerators =
             serde_json::from_value(response).map_err(|_| ChannelError::Invalid)?;
-        const MAX_ACCELERATORS: usize = 8;
-        let whpx_count = actual
-            .present
-            .iter()
-            .filter(|name| name.as_str() == "whpx")
-            .count();
+        let present_count = u32::try_from(actual.present.len()).unwrap_or(u32::MAX);
+        let whpx_count = u32::try_from(
+            actual
+                .present
+                .iter()
+                .filter(|name| name.as_str() == "whpx")
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
         let failure = if actual.enabled != "whpx" {
             PausedCheck::WhpxNotEnabled
-        } else if actual.present.len() > MAX_ACCELERATORS {
+        } else if present_count > MAX_ACCELERATORS {
             PausedCheck::WhpxAcceleratorCount {
-                measured_count: actual.present.len() as u32,
-                maximum_count: MAX_ACCELERATORS as u32,
+                measured_count: present_count,
+                maximum_count: MAX_ACCELERATORS,
             }
         } else if whpx_count != 1 {
             PausedCheck::WhpxPresenceCount {
-                measured_count: whpx_count as u32,
+                measured_count: whpx_count,
                 required_count: 1,
             }
         } else if actual.present.iter().any(|name| {
@@ -689,6 +710,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     /// One-time release of the `-S` hold. `revalidate` runs after the
     /// prelaunch status receipt and before `cont`; `false` sends no `cont`
     /// and closes the channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] if already started, revalidation refuses, the channel fails, or the transition times out.
     pub async fn release_startup_hold(
         &mut self,
         cancel: &Shutdown,
@@ -719,7 +744,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
                 }
                 installer.start();
             }
-            empty(stream.command(Command::Continue, &mut events).await?)?;
+            empty(&stream.command(Command::Continue, &mut events).await?)?;
             if events.installer.is_none() && events.guest_shutdown {
                 return Err(ChannelError::Unexpected);
             }
@@ -734,6 +759,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
 
     /// Observe guest poweroff with no command and keep the owned stream
     /// open until the caller has reaped the child. STOP alone is insufficient.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] if not in an active installer stage, cancelled, timed out, or an unexpected record arrives.
     pub async fn observe_installer_shutdown(
         &mut self,
         cancel: &Shutdown,
@@ -776,7 +805,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         let deadline = cutoff.min(Instant::now() + INSTALLER_STOP_GRACE);
         bounded(cancel, deadline, async {
             let mut events = Events::default();
-            empty(stream.command(Command::Quit, &mut events).await?)?;
+            empty(&stream.command(Command::Quit, &mut events).await?)?;
             loop {
                 match stream.record().await {
                     Ok(Record::Event(event)) => events.observe(event)?,
@@ -874,6 +903,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
 
     /// Consumes the channel. Success is guest evidence only, independent of
     /// process exit, Job-empty, worker joins and artifact release.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] if the channel is closed or unstarted, cancelled, timed out, or guest shutdown is not observed.
     pub async fn powerdown(self, cancel: &Shutdown) -> Result<(), ChannelError> {
         let deadline = Instant::now() + POWERDOWN;
         #[cfg(any(test, all(windows, target_arch = "x86_64")))]
@@ -890,7 +923,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             }
             bounded(cancel, deadline, async {
                 let mut events = Events::default();
-                empty(stream.command(Command::Powerdown, &mut events).await?)?;
+                empty(&stream.command(Command::Powerdown, &mut events).await?)?;
                 while !events.guest_shutdown {
                     match stream.record().await? {
                         Record::Event(event) => events.observe(event)?,
@@ -931,7 +964,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
                 }
                 None => stream.command(Command::Powerdown, &mut events).await?,
             };
-            empty(reply)?;
+            empty(&reply)?;
             while !events.guest_shutdown {
                 match stream.record().await? {
                     Record::Event(event) => events.observe(event)?,
@@ -973,6 +1006,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     /// other bounded events are skipped and counted; a malformed port event,
     /// any `SHUTDOWN`, or more than `MAX_EVENTS` skips refuses. Cancel-safe:
     /// the stream stays in place and partial records persist.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] if the channel is closed, receives a malformed or unexpected event, or exceeds `MAX_EVENTS`.
     pub async fn port_change(
         &mut self,
         port: &str,
@@ -1011,7 +1048,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     }
 }
 
-fn empty(value: Value) -> Result<(), ChannelError> {
+fn empty(value: &Value) -> Result<(), ChannelError> {
     if value.as_object().is_some_and(serde_json::Map::is_empty) {
         Ok(())
     } else {
@@ -1116,7 +1153,7 @@ mod accelerator_tests {
             };
             let cancel = Shutdown::default();
             let mut peer = BufReader::new(simulated);
-            let (_, result) = tokio::join!(
+            let ((), result) = tokio::join!(
                 async {
                     let mut command = String::new();
                     peer.read_line(&mut command).await.unwrap();
@@ -1165,7 +1202,7 @@ mod accelerator_tests {
                 guarded: None,
             };
             let cancel = Shutdown::default();
-            let (_, result) = tokio::join!(
+            let ((), result) = tokio::join!(
                 async {
                     let mut peer = BufReader::new(simulated);
                     let mut command = String::new();
@@ -1221,7 +1258,7 @@ mod quit_tests {
             };
             let cancel = Shutdown::default();
             let deadline = Instant::now() + Duration::from_millis(250);
-            let (_, result) = tokio::join!(
+            let ((), result) = tokio::join!(
                 async {
                     let mut peer = BufReader::new(simulated);
                     let mut command = String::new();
