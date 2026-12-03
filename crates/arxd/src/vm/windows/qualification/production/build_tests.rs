@@ -1,4 +1,4 @@
-//! Run the build against real NTFS and SQLite, consuming the real issuer
+//! Run the build against real NTFS and `SQLite`, consuming the real issuer
 //! permits. Child launch and guest responses are injected at the runtime edge.
 use super::super::disposal::tests::{
     Fault as DisposalFault, FaultDisposal, NOW, RestartReaper, SweepFixture, exists,
@@ -49,7 +49,7 @@ enum Fault {
     SealCutoff,
     /// The final primary boot grows the pair one byte past the claim.
     OverRetained,
-    /// A real SQLite failure inside the seal transaction.
+    /// A real `SQLite` failure inside the seal transaction.
     SealSql,
     /// A genuine permit for different content.
     CopyContent,
@@ -247,7 +247,7 @@ impl<S: SelectedSource, C: crate::vm::Clock> Effects for Peer<'_, S, C> {
                             std::thread::sleep(Duration::from_millis(60));
                             Ok(())
                         })
-                        .unwrap()
+                        .unwrap();
                 });
                 held.wait();
                 checked::refresh_pre_seal(self.issuer, &|| self.cancel.is_cancelled())
@@ -290,10 +290,10 @@ impl<S: SelectedSource, C: crate::vm::Clock> Effects for Peer<'_, S, C> {
             |target| {
                 match (self.fault, target.slot.role) {
                     (Fault::SeedWrite, "seed") | (Fault::VarsWrite, "vars") => {
-                        WRITE_FAULT.with(|f| f.set(Some(WriteFault::Partial)))
+                        WRITE_FAULT.with(|f| f.set(Some(WriteFault::Partial)));
                     }
                     (Fault::SeedSync, "seed") => {
-                        WRITE_FAULT.with(|f| f.set(Some(WriteFault::Sync)))
+                        WRITE_FAULT.with(|f| f.set(Some(WriteFault::Sync)));
                     }
                     _ => {}
                 }
@@ -404,11 +404,12 @@ impl<S: SelectedSource, C: crate::vm::Clock> Effects for Peer<'_, S, C> {
         mut request: Boot<'_>,
         workspace: &'w ProductionWorkspace,
     ) -> Result<BootRelease<'w>, Q> {
+        use std::io::Write;
         let handoff = request.vars.take();
         let pair = request.pair;
         let installer = match request.phase {
             Phase::Install(stage) => Some(stage),
-            _ => None,
+            Phase::Health(_) => None,
         };
         let phase = installer.map(InstallerStage::phase);
         let step = match (phase, request.phase) {
@@ -434,7 +435,6 @@ impl<S: SelectedSource, C: crate::vm::Clock> Effects for Peer<'_, S, C> {
         }
         // Each successful launch writes to the staged pair. The final ledger
         // pins must describe these bytes and not the pre-launch contents.
-        use std::io::Write;
         let mut vars = std::fs::OpenOptions::new()
             .append(true)
             .open(self.slot_file(pair.slots.vars))
@@ -1247,7 +1247,7 @@ async fn build_pre_seal_fresh_rides_out_transient_store_contention() {
                     std::thread::sleep(budget * 2);
                     Ok(())
                 })
-                .unwrap()
+                .unwrap();
         });
         held.wait();
         let began = Instant::now();

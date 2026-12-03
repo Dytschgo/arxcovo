@@ -1,8 +1,34 @@
-use super::*;
-use std::sync::{Mutex, MutexGuard};
+use super::{LocalSid, VmToken, ptr_of, vm_acl, wide};
+use crate::win32::succeeded;
+use std::{
+    io,
+    ptr::{null, null_mut},
+    sync::{Mutex, MutexGuard},
+};
+#[cfg(test)]
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+#[cfg(test)]
+use windows_sys::Win32::System::StationsAndDesktops::{OpenDesktopW, OpenWindowStationW};
 use windows_sys::Win32::{
-    Security::Authorization::{GetSecurityInfo, SE_WINDOW_OBJECT},
-    System::StationsAndDesktops::*,
+    Foundation::{ERROR_SUCCESS, HANDLE, LocalFree},
+    Security::{
+        ACL, ACL_REVISION, AddAccessAllowedAce, AddAccessDeniedAce,
+        Authorization::{GetSecurityInfo, SE_WINDOW_OBJECT},
+        DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorControl, InitializeAcl,
+        InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+    },
+    Storage::FileSystem::READ_CONTROL,
+    System::{
+        StationsAndDesktops::{
+            CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
+            DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
+            GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, HDESK, HWINSTA,
+            SetProcessWindowStation, SetThreadDesktop, UOI_FLAGS, UOI_NAME, USEROBJECTFLAGS,
+        },
+        Threading::GetCurrentThreadId,
+    },
 };
 
 const VISIBLE: u32 = 1; // WSF_VISIBLE
@@ -127,7 +153,7 @@ impl LaunchDesktop {
         let station_name = wide(station_name);
         let path = self.path.clone();
         let name = path
-            .rsplit(|&unit| unit == b'\\' as u16)
+            .rsplit(|&unit| unit == u16::from(b'\\'))
             .next()
             .unwrap()
             .to_vec();
@@ -156,7 +182,7 @@ impl LaunchDesktop {
                 true
             } else if error
                 .as_ref()
-                .is_some_and(|err| err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32))
+                .is_some_and(|err| err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()))
             {
                 false
             } else {
@@ -182,7 +208,7 @@ impl StationWitness {
         let raw = unsafe { OpenWindowStationW(expected.as_ptr(), 0, access) };
         if raw.is_null() {
             let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()) {
                 return Ok(None);
             }
             return Err(error);
@@ -203,8 +229,8 @@ impl StationWitness {
                 security.descriptor,
                 SDDL_REVISION_1,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut text,
-                &mut length,
+                &raw mut text,
+                &raw mut length,
             )
         })?;
         // The returned buffer holds `length` UTF-16 units including the NUL.
@@ -221,7 +247,11 @@ impl StationWitness {
 
 fn expected_station_name(token: &VmToken) -> String {
     let luid = token.identity.authentication;
-    format!("Service-0x{:x}-{:x}$", luid.HighPart as u32, luid.LowPart)
+    format!(
+        "Service-0x{:x}-{:x}$",
+        luid.HighPart.cast_unsigned(),
+        luid.LowPart
+    )
 }
 
 fn desktop_entries(token: &VmToken, owner_rights: &LocalSid) -> [vm_acl::Entry; 4] {
@@ -295,7 +325,7 @@ fn build_descriptor(
     unsafe {
         succeeded(InitializeAcl(
             acl,
-            size_of_val(acl_storage) as u32,
+            u32::try_from(size_of_val(acl_storage)).expect("ACL storage size fits in u32"),
             ACL_REVISION,
         ))?;
         for entry in entries {
@@ -316,7 +346,8 @@ fn build_descriptor(
         ))?;
     }
     Ok(SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+            .expect("SECURITY_ATTRIBUTES size fits in u32"),
         lpSecurityDescriptor: ptr_of(descriptor),
         bInheritHandle: 0,
     })
@@ -416,15 +447,15 @@ fn station_identity(station: HWINSTA) -> io::Result<(String, u32)> {
             station,
             UOI_FLAGS,
             ptr_of(&mut info),
-            size_of_val(&info) as u32,
-            &mut used,
+            u32::try_from(size_of_val(&info)).expect("USEROBJECTFLAGS size fits in u32"),
+            &raw mut used,
         ))?;
         succeeded(GetUserObjectInformationW(
             station,
             UOI_NAME,
             name.as_mut_ptr().cast(),
-            size_of_val(&name) as u32,
-            &mut used,
+            u32::try_from(size_of_val(&name)).expect("station name buffer fits in u32"),
+            &raw mut used,
         ))?;
     }
     let end = name
@@ -542,15 +573,15 @@ impl ObjectSecurity {
                 handle,
                 SE_WINDOW_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut security.owner,
+                &raw mut security.owner,
                 null_mut(),
-                &mut security.acl,
+                &raw mut security.acl,
                 null_mut(),
-                &mut security.descriptor,
+                &raw mut security.descriptor,
             )
         };
         if status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(status as i32));
+            return Err(io::Error::from_raw_os_error(status.cast_signed()));
         }
         if security.owner.is_null() || security.acl.is_null() || security.descriptor.is_null() {
             return Err(io::Error::other(
@@ -560,7 +591,7 @@ impl ObjectSecurity {
         let mut control = 0;
         let mut revision = 0;
         succeeded(unsafe {
-            GetSecurityDescriptorControl(security.descriptor, &mut control, &mut revision)
+            GetSecurityDescriptorControl(security.descriptor, &raw mut control, &raw mut revision)
         })?;
         security.protected = control & SE_DACL_PROTECTED != 0;
         Ok(security)
@@ -590,8 +621,26 @@ fn verify_desktop(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{process_token, token_data};
     use super::*;
-    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use crate::win32::owned;
+    use std::os::windows::io::{AsRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Security::{
+            AccessCheck,
+            Authorization::{
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            },
+            DuplicateToken, GENERIC_MAPPING, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+            PRIVILEGE_SET, SecurityImpersonation, SetSecurityDescriptorGroup, TOKEN_DUPLICATE,
+            TOKEN_QUERY, TOKEN_USER, TokenUser,
+        },
+        Storage::FileSystem::{
+            DELETE, STANDARD_RIGHTS_EXECUTE, STANDARD_RIGHTS_READ, STANDARD_RIGHTS_WRITE,
+            WRITE_DAC, WRITE_OWNER,
+        },
+        System::Threading::GetCurrentProcess,
+    };
 
     #[test]
     fn visible_or_foreign_station_is_refused() {
@@ -658,27 +707,27 @@ mod tests {
                 succeeded(ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     wide(sddl).as_ptr(),
                     1,
-                    &mut actual.descriptor,
+                    &raw mut actual.descriptor,
                     null_mut(),
                 ))
                 .unwrap();
                 succeeded(GetSecurityDescriptorOwner(
                     actual.descriptor,
-                    &mut actual.owner,
-                    &mut defaulted,
+                    &raw mut actual.owner,
+                    &raw mut defaulted,
                 ))
                 .unwrap();
                 succeeded(GetSecurityDescriptorDacl(
                     actual.descriptor,
-                    &mut present,
-                    &mut actual.acl,
-                    &mut defaulted,
+                    &raw mut present,
+                    &raw mut actual.acl,
+                    &raw mut defaulted,
                 ))
                 .unwrap();
                 succeeded(GetSecurityDescriptorControl(
                     actual.descriptor,
-                    &mut control,
-                    &mut revision,
+                    &raw mut control,
+                    &raw mut revision,
                 ))
                 .unwrap();
             }
@@ -687,28 +736,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn first_create_station_descriptor_is_minimal_and_protected() {
-        const WINSTA_WRITEATTRIBUTES: u32 = 0x0010;
-        const WINSTA_EXITWINDOWS: u32 = 0x0040;
-        const WINSTA_READSCREEN: u32 = 0x0200;
-
-        assert_eq!(STATION_OPEN_ACCESS, 0x0002_000a);
-        assert_eq!(STATION_ACCOUNT, 0x0002_0024);
-        assert_eq!(STATION_LOGON, 0x0002_012f);
-
-        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-
-        let parent_primary = process_token(
-            unsafe { GetCurrentProcess() },
-            TOKEN_QUERY | TOKEN_DUPLICATE,
-        )
-        .unwrap();
-        let user_data = token_data(&parent_primary, TokenUser).unwrap();
+    fn token_user_sid_string(token: &OwnedHandle) -> String {
+        let user_data = token_data(token, TokenUser).unwrap();
         let user_sid = unsafe { (*user_data.as_ptr().cast::<TOKEN_USER>()).User.Sid };
         let mut sid_text = null_mut();
-        succeeded(unsafe { ConvertSidToStringSidW(user_sid, &mut sid_text) }).unwrap();
-        let sid = unsafe {
+        succeeded(unsafe { ConvertSidToStringSidW(user_sid, &raw mut sid_text) }).unwrap();
+        unsafe {
             let mut len = 0;
             while *sid_text.add(len) != 0 {
                 len += 1;
@@ -716,7 +749,142 @@ mod tests {
             let text = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, len));
             LocalFree(sid_text.cast());
             text
+        }
+    }
+
+    fn assert_station_descriptor_matches(
+        descriptor: PSECURITY_DESCRIPTOR,
+        owner_sid: PSID,
+        entries: &[vm_acl::Entry],
+    ) {
+        let mut owner = null_mut();
+        let mut acl = null_mut();
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut control = 0;
+        let mut revision = 0;
+        unsafe {
+            succeeded(GetSecurityDescriptorOwner(
+                descriptor,
+                &raw mut owner,
+                &raw mut defaulted,
+            ))
+            .unwrap();
+            succeeded(GetSecurityDescriptorDacl(
+                descriptor,
+                &raw mut present,
+                &raw mut acl,
+                &raw mut defaulted,
+            ))
+            .unwrap();
+            succeeded(GetSecurityDescriptorControl(
+                descriptor,
+                &raw mut control,
+                &raw mut revision,
+            ))
+            .unwrap();
+            assert_ne!(present, 0);
+            assert_ne!(control & SE_DACL_PROTECTED, 0);
+            assert_ne!(EqualSid(owner, owner_sid), 0);
+            assert!(vm_acl::matches(acl, entries));
+        }
+    }
+
+    fn assert_station_access_check(
+        sd: &mut SECURITY_DESCRIPTOR,
+        owner_sid: PSID,
+        parent_primary: &OwnedHandle,
+        token: &VmToken,
+    ) {
+        const WINSTA_WRITEATTRIBUTES: u32 = 0x0010;
+        const WINSTA_EXITWINDOWS: u32 = 0x0040;
+        const WINSTA_READSCREEN: u32 = 0x0200;
+
+        unsafe {
+            // AccessCheck requires a group SID on the descriptor.
+            succeeded(SetSecurityDescriptorGroup(ptr_of(sd), owner_sid, 0)).unwrap();
+        }
+        let duplicate_imp = |src: HANDLE| -> OwnedHandle {
+            let mut imp = null_mut();
+            succeeded(unsafe { DuplicateToken(src, SecurityImpersonation, &raw mut imp) }).unwrap();
+            unsafe { owned(imp) }.unwrap()
         };
+        let parent_imp = duplicate_imp(parent_primary.as_raw_handle());
+        let child_imp = duplicate_imp(token.token.as_raw_handle());
+
+        let mapping = GENERIC_MAPPING {
+            GenericRead: STANDARD_RIGHTS_READ
+                | WINSTA_ENUMDESKTOPS
+                | WINSTA_ENUMERATE
+                | WINSTA_READATTRIBUTES
+                | WINSTA_READSCREEN,
+            GenericWrite: STANDARD_RIGHTS_WRITE
+                | WINSTA_ACCESSCLIPBOARD
+                | WINSTA_CREATEDESKTOP
+                | WINSTA_WRITEATTRIBUTES,
+            GenericExecute: STANDARD_RIGHTS_EXECUTE | WINSTA_ACCESSGLOBALATOMS | WINSTA_EXITWINDOWS,
+            GenericAll: WINSTA_ALL,
+        };
+        let mut allowed = |imp: &OwnedHandle, desired: u32| -> bool {
+            let mut privileges = PRIVILEGE_SET::default();
+            let mut priv_len = u32::try_from(size_of::<PRIVILEGE_SET>()).unwrap();
+            let mut granted = 0;
+            let mut status = 0;
+            succeeded(unsafe {
+                AccessCheck(
+                    ptr_of(sd),
+                    imp.as_raw_handle(),
+                    desired,
+                    &raw const mapping,
+                    &raw mut privileges,
+                    &raw mut priv_len,
+                    &raw mut granted,
+                    &raw mut status,
+                )
+            })
+            .unwrap();
+            status != 0
+        };
+
+        // Unrestricted launcher can open, create desktops, and enumerate.
+        assert!(allowed(&parent_imp, STATION_OPEN_ACCESS));
+        assert!(allowed(&parent_imp, WINSTA_ENUMDESKTOPS));
+        // Neither launcher nor child gets DACL/owner/delete/exit/readscreen.
+        for denied in [
+            WRITE_DAC,
+            WRITE_OWNER,
+            DELETE,
+            WINSTA_WRITEATTRIBUTES,
+            WINSTA_EXITWINDOWS,
+            WINSTA_READSCREEN,
+        ] {
+            assert!(!allowed(&parent_imp, denied), "parent allowed {denied:#x}");
+            assert!(!allowed(&child_imp, denied), "child allowed {denied:#x}");
+        }
+        // Restricted child gets read/clipboard/atom rights only, never CREATEDESKTOP.
+        assert!(allowed(
+            &child_imp,
+            READ_CONTROL
+                | WINSTA_READATTRIBUTES
+                | WINSTA_ENUMERATE
+                | WINSTA_ACCESSCLIPBOARD
+                | WINSTA_ACCESSGLOBALATOMS
+        ));
+        assert!(!allowed(&child_imp, WINSTA_CREATEDESKTOP));
+    }
+
+    #[test]
+    fn first_create_station_descriptor_is_minimal_and_protected() {
+        assert_eq!(STATION_OPEN_ACCESS, 0x0002_000a);
+        assert_eq!(STATION_ACCOUNT, 0x0002_0024);
+        assert_eq!(STATION_LOGON, 0x0002_012f);
+
+        let parent_primary = process_token(
+            unsafe { GetCurrentProcess() },
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+        )
+        .unwrap();
+        let sid = token_user_sid_string(&parent_primary);
         let account = LocalSid::parse(&sid).unwrap();
         let owner_rights = LocalSid::parse(OWNER_RIGHTS_SID).unwrap();
         let network = LocalSid::parse("S-1-5-2").unwrap();
@@ -764,116 +932,14 @@ mod tests {
         let mut acl_storage = [0usize; 128];
         let mut sd = SECURITY_DESCRIPTOR::default();
         let attrs = build_descriptor(owner_sid, &entries, &mut acl_storage, &mut sd).unwrap();
-
-        let mut owner = null_mut();
-        let mut acl = null_mut();
-        let mut present = 0;
-        let mut defaulted = 0;
-        let mut control = 0;
-        let mut revision = 0;
-        unsafe {
-            succeeded(GetSecurityDescriptorOwner(
-                attrs.lpSecurityDescriptor,
-                &mut owner,
-                &mut defaulted,
-            ))
-            .unwrap();
-            succeeded(GetSecurityDescriptorDacl(
-                attrs.lpSecurityDescriptor,
-                &mut present,
-                &mut acl,
-                &mut defaulted,
-            ))
-            .unwrap();
-            succeeded(GetSecurityDescriptorControl(
-                attrs.lpSecurityDescriptor,
-                &mut control,
-                &mut revision,
-            ))
-            .unwrap();
-            assert_ne!(present, 0);
-            assert_ne!(control & SE_DACL_PROTECTED, 0);
-            assert_ne!(EqualSid(owner, owner_sid), 0);
-            assert!(vm_acl::matches(acl, &entries));
-        }
+        assert_station_descriptor_matches(attrs.lpSecurityDescriptor, owner_sid, &entries);
 
         // When running under the owner login, verify effective AccessCheck
         // against the production first-create station descriptor for both the
         // unrestricted launcher token and the restricted VM child token.
-        let Some(token) = token else {
-            return;
-        };
-        unsafe {
-            // AccessCheck requires a group SID on the descriptor.
-            succeeded(SetSecurityDescriptorGroup(ptr_of(&mut sd), owner_sid, 0)).unwrap();
+        if let Some(token) = token {
+            assert_station_access_check(&mut sd, owner_sid, &parent_primary, &token);
         }
-        let duplicate_imp = |src: HANDLE| -> OwnedHandle {
-            let mut imp = null_mut();
-            succeeded(unsafe { DuplicateToken(src, SecurityImpersonation, &mut imp) }).unwrap();
-            unsafe { owned(imp) }.unwrap()
-        };
-        let parent_imp = duplicate_imp(parent_primary.as_raw_handle());
-        let child_imp = duplicate_imp(token.token.as_raw_handle());
-
-        let mapping = GENERIC_MAPPING {
-            GenericRead: STANDARD_RIGHTS_READ
-                | WINSTA_ENUMDESKTOPS
-                | WINSTA_ENUMERATE
-                | WINSTA_READATTRIBUTES
-                | WINSTA_READSCREEN,
-            GenericWrite: STANDARD_RIGHTS_WRITE
-                | WINSTA_ACCESSCLIPBOARD
-                | WINSTA_CREATEDESKTOP
-                | WINSTA_WRITEATTRIBUTES,
-            GenericExecute: STANDARD_RIGHTS_EXECUTE | WINSTA_ACCESSGLOBALATOMS | WINSTA_EXITWINDOWS,
-            GenericAll: WINSTA_ALL,
-        };
-        let mut allowed = |imp: &OwnedHandle, desired: u32| -> bool {
-            let mut privileges = PRIVILEGE_SET::default();
-            let mut priv_len = size_of::<PRIVILEGE_SET>() as u32;
-            let mut granted = 0;
-            let mut status = 0;
-            succeeded(unsafe {
-                AccessCheck(
-                    ptr_of(&mut sd),
-                    imp.as_raw_handle(),
-                    desired,
-                    &mapping,
-                    &mut privileges,
-                    &mut priv_len,
-                    &mut granted,
-                    &mut status,
-                )
-            })
-            .unwrap();
-            status != 0
-        };
-
-        // Unrestricted launcher can open, create desktops, and enumerate.
-        assert!(allowed(&parent_imp, STATION_OPEN_ACCESS));
-        assert!(allowed(&parent_imp, WINSTA_ENUMDESKTOPS));
-        // Neither launcher nor child gets DACL/owner/delete/exit/readscreen.
-        for denied in [
-            WRITE_DAC,
-            WRITE_OWNER,
-            DELETE,
-            WINSTA_WRITEATTRIBUTES,
-            WINSTA_EXITWINDOWS,
-            WINSTA_READSCREEN,
-        ] {
-            assert!(!allowed(&parent_imp, denied), "parent allowed {denied:#x}");
-            assert!(!allowed(&child_imp, denied), "child allowed {denied:#x}");
-        }
-        // Restricted child gets read/clipboard/atom rights only, never CREATEDESKTOP.
-        assert!(allowed(
-            &child_imp,
-            READ_CONTROL
-                | WINSTA_READATTRIBUTES
-                | WINSTA_ENUMERATE
-                | WINSTA_ACCESSCLIPBOARD
-                | WINSTA_ACCESSGLOBALATOMS
-        ));
-        assert!(!allowed(&child_imp, WINSTA_CREATEDESKTOP));
     }
 
     #[test]

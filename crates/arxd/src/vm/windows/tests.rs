@@ -38,10 +38,10 @@ pub(super) fn open_test_epoch() -> (
 
 pub(super) fn unused_drive_root() -> String {
     let mask = unsafe { GetLogicalDrives() };
-    let letter = (0u32..26)
+    let letter = (0u8..26)
         .rev()
-        .find(|bit| (mask & (1u32 << bit)) == 0)
-        .map(|bit| (b'A' + bit as u8) as char)
+        .find(|bit| (mask & (1u32 << u32::from(*bit))) == 0)
+        .map(|bit| (b'A' + bit) as char)
         .expect("at least one unused Windows drive letter");
     format!(r"{letter}:\")
 }

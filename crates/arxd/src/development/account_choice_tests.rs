@@ -12,7 +12,7 @@ fn normal_settings(root: &Path) -> Value {
     json!({
         "workspace": root.join("workspace"),
         "environment": {"PATH": root.join("tools"), "CARGO_TARGET_DIR": root.join("target")},
-        "limits": {"memory_bytes":16777216,"pids":8}
+        "limits": {"memory_bytes":16_777_216,"pids":8}
     })
 }
 
@@ -56,8 +56,7 @@ fn windows_account_choice_defaults_and_strict_selection() {
             .extend(addition.as_object().unwrap().clone());
         assert!(
             serde_json::from_value::<WindowsSettings>(value)
-                .map(|s| s.validate().is_err())
-                .unwrap_or(true),
+                .map_or(true, |s| s.validate().is_err()),
             "{addition}"
         );
     }
@@ -136,7 +135,7 @@ fn output() -> ResultData {
         stderr_dropped_bytes: 0,
     }
 }
-fn content(response: CallToolResult) -> Value {
+fn content(response: &CallToolResult) -> Value {
     serde_json::from_str(&response.content[0].as_text().unwrap().text).unwrap()
 }
 
@@ -174,10 +173,10 @@ async fn foreground_discovery_rendering_tracks_capability_before_and_after_cache
                 tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
             let client = ().serve(c).await.unwrap();
             let before = content(
-                client
+                &(client
                     .call_tool(CallToolRequestParams::new("list_hosts"))
                     .await
-                    .unwrap(),
+                    .unwrap()),
             );
             let discovery = client
                 .call_tool(CallToolRequestParams::new("discover_tools"))
@@ -189,10 +188,10 @@ async fn foreground_discovery_rendering_tracks_capability_before_and_after_cache
             }
             let shutdown_cache = if available {
                 let observed = content(
-                    client
+                    &(client
                         .call_tool(CallToolRequestParams::new("list_hosts"))
                         .await
-                        .unwrap(),
+                        .unwrap()),
                 );
                 executor.quarantined.store(true, Ordering::Release);
                 Some(observed)
@@ -200,10 +199,10 @@ async fn foreground_discovery_rendering_tracks_capability_before_and_after_cache
                 None
             };
             let after = content(
-                client
+                &(client
                     .call_tool(CallToolRequestParams::new("list_hosts"))
                     .await
-                    .unwrap(),
+                    .unwrap()),
             );
             client.cancel().await.unwrap();
             server.await.unwrap().unwrap();
@@ -243,7 +242,7 @@ async fn foreground_discovery_rendering_tracks_capability_before_and_after_cache
                 }
             );
             if available {
-                let released = content(discovery.unwrap());
+                let released = content(&(discovery.unwrap()));
                 assert_eq!(released["outcome"], "succeeded");
                 assert_eq!(probes.load(Ordering::Acquire), TOOLS.len());
                 let stopped_host = &shutdown_cache.as_ref().unwrap()["hosts"][0];
@@ -295,10 +294,10 @@ async fn inventory_only_discovery_rendering_stays_unconfigured() {
     let server = tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
     let client = ().serve(c).await.unwrap();
     let hosts = content(
-        client
+        &(client
             .call_tool(CallToolRequestParams::new("list_hosts"))
             .await
-            .unwrap(),
+            .unwrap()),
     );
     let discovery = client
         .call_tool(CallToolRequestParams::new("discover_tools"))
@@ -343,22 +342,22 @@ async fn normal_current_user_dispatch_and_activity_keep_distinct_legacy_provenan
     let server = tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
     let client = ().serve(c).await.unwrap();
     let result = content(
-        client
+        &(client
             .call_tool(
                 CallToolRequestParams::new("run_command")
                     .with_arguments(json!({"tool":"cargo"}).as_object().unwrap().clone()),
             )
             .await
-            .unwrap(),
+            .unwrap()),
     );
     assert_eq!(result["execution_mode"], "current_user");
     assert_eq!(result["claim"], CURRENT_USER_CLAIM);
     assert_eq!(result["dedicated"], false);
     let discovery = content(
-        client
+        &(client
             .call_tool(CallToolRequestParams::new("discover_tools"))
             .await
-            .unwrap(),
+            .unwrap()),
     );
     assert_eq!(discovery["execution_mode"], "current_user");
     assert_eq!(discovery["outcome"], "succeeded");
@@ -432,10 +431,10 @@ async fn dedicated_selection_is_setup_required_and_never_invokes_current_user_ba
     let server = tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
     let client = ().serve(c).await.unwrap();
     let hosts = content(
-        client
+        &(client
             .call_tool(CallToolRequestParams::new("list_hosts"))
             .await
-            .unwrap(),
+            .unwrap()),
     );
     assert_eq!(hosts["hosts"][0]["execution"], capability);
     assert_eq!(hosts["hosts"][0]["execution_available"], false);

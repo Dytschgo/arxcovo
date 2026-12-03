@@ -185,7 +185,7 @@ fn measure_fresh<'a>(
     held.token
         .verify_current_profile()
         .map_err(TokenCheckError::into_invalidation)?;
-    inventory::check_binding(&held._source)?;
+    inventory::check_binding(&held.source)?;
     let scope = held.scope.as_ref().ok_or(Indeterminate(reason))?;
     match mode {
         CollectMode::Foreground(store) => scope.validate_foreground(store)?,

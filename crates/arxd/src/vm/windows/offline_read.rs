@@ -83,7 +83,7 @@ impl Budget {
     pub(super) fn spend_step(&mut self, count: u64) -> Result<()> {
         self.steps = self.steps.checked_sub(count).ok_or(Invalid)?;
         // Check wall deadline periodically inside tight cell/entry scans.
-        if self.steps & 0x3ff == 0 {
+        if self.steps.trailing_zeros() >= 10 {
             self.check_deadline()?;
         }
         Ok(())
@@ -359,13 +359,13 @@ mod cancel_tests {
     }
 
     fn verify_cancelled_hash(cancel_before_read: bool) {
-        let contents = [7u8; 32 * 1024];
+        let contents = vec![7u8; 32 * 1024];
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&contents).unwrap();
         file.rewind().unwrap();
         let pin = ArtifactPin {
             size: contents.len() as u64,
-            sha256: Sha256::digest(contents).into(),
+            sha256: Sha256::digest(&contents).into(),
         };
         let remaining = returns_promptly(move |deadline| {
             let cancel = Shutdown::default();

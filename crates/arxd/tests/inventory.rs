@@ -614,7 +614,10 @@ fn protect_with_extra(path: &Path, extra: &str) {
         let sid_text = fixture_identity(path);
         let mut owner = ptr::null_mut();
         let owner_text: Vec<u16> = sid_text.encode_utf16().chain(Some(0)).collect();
-        assert_ne!(ConvertStringSidToSidW(owner_text.as_ptr(), &mut owner), 0);
+        assert_ne!(
+            ConvertStringSidToSidW(owner_text.as_ptr(), &raw mut owner),
+            0
+        );
         let sddl: Vec<u16> =
             format!("D:P(A;OICI;FA;;;{sid_text})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA){extra}")
                 .encode_utf16()
@@ -625,7 +628,7 @@ fn protect_with_extra(path: &Path, extra: &str) {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
                 1,
-                &mut descriptor,
+                &raw mut descriptor,
                 ptr::null_mut()
             ),
             0
@@ -634,7 +637,12 @@ fn protect_with_extra(path: &Path, extra: &str) {
         let mut defaulted = 0;
         let mut acl = ptr::null_mut();
         assert_ne!(
-            GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted),
+            GetSecurityDescriptorDacl(
+                descriptor,
+                &raw mut present,
+                &raw mut acl,
+                &raw mut defaulted
+            ),
             0
         );
         assert_eq!(
@@ -792,7 +800,7 @@ fn inherited_shared_acl_is_rejected() {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
                 1,
-                &mut descriptor,
+                &raw mut descriptor,
                 ptr::null_mut()
             ),
             0
@@ -800,7 +808,12 @@ fn inherited_shared_acl_is_rejected() {
         let (mut present, mut defaulted) = (0, 0);
         let mut acl = ptr::null_mut();
         assert_ne!(
-            GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted),
+            GetSecurityDescriptorDacl(
+                descriptor,
+                &raw mut present,
+                &raw mut acl,
+                &raw mut defaulted
+            ),
             0
         );
         assert_eq!(
@@ -974,20 +987,26 @@ fn fixture_identity(path: &Path) -> String {
         let _ = path;
         let mut token = ptr::null_mut();
         assert_ne!(
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token),
             0
         );
         let mut size = 0;
-        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut size);
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut size);
         let mut data = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
         assert_ne!(
-            GetTokenInformation(token, TokenUser, data.as_mut_ptr().cast(), size, &mut size),
+            GetTokenInformation(
+                token,
+                TokenUser,
+                data.as_mut_ptr().cast(),
+                size,
+                &raw mut size
+            ),
             0
         );
         CloseHandle(token);
         let owner = (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid;
         let mut text = ptr::null_mut();
-        assert_ne!(ConvertSidToStringSidW(owner, &mut text), 0);
+        assert_ne!(ConvertSidToStringSidW(owner, &raw mut text), 0);
         let mut n = 0;
         while *text.add(n) != 0 {
             n += 1;
@@ -1300,7 +1319,7 @@ async fn wrong_kernel_identity_trap_receives_zero_bytes() {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
                 1,
-                &mut sd,
+                &raw mut sd,
                 ptr::null_mut()
             ),
             0
@@ -1312,10 +1331,7 @@ async fn wrong_kernel_identity_trap_receives_zero_bytes() {
         };
         let trap = tokio::net::windows::named_pipe::ServerOptions::new()
             .first_pipe_instance(true)
-            .create_with_security_attributes_raw(
-                &endpoint.address,
-                (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
-            );
+            .create_with_security_attributes_raw(&endpoint.address, (&raw mut attributes).cast());
         LocalFree(sd);
         trap.unwrap()
     };
@@ -1371,7 +1387,7 @@ async fn raw_local(
                 {
                     Ok(stream) => break stream,
                     Err(error) if error.raw_os_error() == Some(231) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     }
                     Err(error) => panic!("local fixture connection failed: {:?}", error.kind()),
                 }
@@ -1623,18 +1639,17 @@ async fn configured_daemon_binary_serves_local_only() {
         "daemon exited after readiness disconnect: {}",
         child_diagnostic(&mut child).await
     );
-    let peer = match tokio::spawn(async move { stdio_peer(&file).await }).await {
-        Ok(peer) => peer,
-        Err(_) => {
-            let status = child.try_wait().unwrap();
-            if status.is_none() {
-                child.kill().await.unwrap();
-            }
-            panic!(
-                "SDK failed; daemon status={status:?}; diagnostic={}",
-                child_diagnostic(&mut child).await
-            );
+    let peer = if let Ok(peer) = tokio::spawn(async move { stdio_peer(&file).await }).await {
+        peer
+    } else {
+        let status = child.try_wait().unwrap();
+        if status.is_none() {
+            child.kill().await.unwrap();
         }
+        panic!(
+            "SDK failed; daemon status={status:?}; diagnostic={}",
+            child_diagnostic(&mut child).await
+        );
     };
     assert!(
         child.try_wait().unwrap().is_none(),

@@ -621,8 +621,8 @@ async fn released_proof_binds_generation_and_keeps_the_writer_exclusion() {
         binding: workspace,
         targets: ReleaseTargets::Pair { pair: slots, ids },
         stop_disposition: None,
-        _workspace: workspace_custody,
-        _held: held.unwrap(),
+        workspace: workspace_custody,
+        held: held.unwrap(),
     };
     assert!(proof.matches(workspace, slots, ids));
     assert!(!proof.matches(

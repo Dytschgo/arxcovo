@@ -57,10 +57,11 @@ use windows_sys::Win32::{
 impl Attributes {
     pub(super) fn insert_paused_policy(&mut self) -> io::Result<()> {
         // Enforce no remote/Low-label images and prefer System32 from creation.
-        let image_policy = (1u64 << 52) | (1u64 << 56) | (1u64 << 60);
+        let image_policy = usize::try_from((1u64 << 52) | (1u64 << 56) | (1u64 << 60))
+            .map_err(io::Error::other)?;
         self.insert_words(
             PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize,
-            &[image_policy as usize],
+            &[image_policy],
             size_of::<u64>(),
         )?;
         // PROCESS_CREATION_CHILD_PROCESS_RESTRICTED, a DWORD policy.
@@ -119,7 +120,7 @@ impl Job {
 
     pub(super) fn verify_empty_noninheritable(&self) -> io::Result<()> {
         let mut flags = 0;
-        succeeded(unsafe { GetHandleInformation(self.0.as_raw_handle(), &mut flags) })?;
+        succeeded(unsafe { GetHandleInformation(self.0.as_raw_handle(), &raw mut flags) })?;
         if flags & HANDLE_FLAG_INHERIT != 0 || self.active()? != 0 {
             return Err(io::Error::other("Job is inheritable or occupied"));
         }
@@ -170,7 +171,7 @@ impl Job {
                 self.0.as_raw_handle(),
                 class,
                 std::ptr::from_ref(info).cast(),
-                size_of::<T>() as u32,
+                u32::try_from(size_of::<T>()).map_err(io::Error::other)?,
             )
         })
     }
@@ -182,7 +183,7 @@ impl Job {
                 self.0.as_raw_handle(),
                 class,
                 ptr_of(info),
-                size_of::<T>() as u32,
+                u32::try_from(size_of::<T>()).map_err(io::Error::other)?,
                 null_mut(),
             )
         })
@@ -241,7 +242,7 @@ pub(super) fn anonymous_pipe(
     let mut read = null_mut();
     let mut write = null_mut();
     // The caller supplies an explicit descriptor for both pipe endpoints.
-    succeeded(unsafe { CreatePipe(&mut read, &mut write, attributes, 4096) })?;
+    succeeded(unsafe { CreatePipe(&raw mut read, &raw mut write, attributes, 4096) })?;
     // CreatePipe successfully transferred both handles.
     let (read, write) = unsafe { (owned(read)?, owned(write)?) };
     let child = if parent_reads { &write } else { &read };
@@ -271,7 +272,7 @@ impl Child {
             succeeded(IsProcessInJob(
                 self.process.as_raw_handle(),
                 self.job.0.as_raw_handle(),
-                &mut member,
+                &raw mut member,
             ))?;
             let pid = GetProcessId(self.process.as_raw_handle());
             if member == 0
@@ -397,13 +398,13 @@ pub(super) fn at(stage: SpawnStage) -> impl FnOnce(io::Error) -> SpawnError {
 }
 
 pub(super) fn spawn(
-    launch: Launch<'_>,
+    launch: &Launch<'_>,
     cwd: &Path,
     environment: &[u16],
     job: Job,
     stdio: Stdio,
 ) -> Result<Child, (SpawnError, Job)> {
-    match create_suspended(&launch, cwd, environment, Assignment::Job(&job), &stdio) {
+    match create_suspended(launch, cwd, environment, Assignment::Job(&job), &stdio) {
         Ok((process, thread, desktop)) => Ok(Child {
             job,
             process,
@@ -414,13 +415,17 @@ pub(super) fn spawn(
     }
 }
 
-pub(super) fn create_suspended(
+struct PreparedCommand {
+    image: Vec<u16>,
+    cwd: Vec<u16>,
+    command: Vec<u16>,
+}
+
+fn build_command_line(
     launch: &Launch<'_>,
     cwd: &Path,
     environment: &[u16],
-    assignment: Assignment<'_>,
-    stdio: &Stdio,
-) -> Result<(OwnedHandle, OwnedHandle, Option<desktop::LaunchDesktop>), SpawnError> {
+) -> Result<PreparedCommand, SpawnError> {
     let (image, args): (&Path, &[String]) = match launch {
         Launch::Restricted { plan, .. } => (Path::new(plan.image().as_str()), plan.args()),
         Launch::Paused { image, args, .. } => (Path::new(image.as_str()), args),
@@ -441,7 +446,7 @@ pub(super) fn create_suspended(
     let mut command = Vec::new();
     quote_arg(&mut command, &image[..image.len() - 1]).map_err(at(SpawnStage::Recipe))?;
     for arg in args {
-        command.push(b' ' as u16);
+        command.push(u16::from(b' '));
         quote_arg(&mut command, &arg.encode_utf16().collect::<Vec<_>>())
             .map_err(at(SpawnStage::Recipe))?;
     }
@@ -449,10 +454,18 @@ pub(super) fn create_suspended(
     if command.len() > 32_767 {
         return Err(recipe("command line too long"));
     }
-    let handles = stdio.handles();
-    let contained = matches!(launch, Launch::Paused { .. } | Launch::Restricted { .. });
-    #[cfg(test)]
-    let contained = contained || matches!(launch, Launch::ContainedFixture { .. });
+    Ok(PreparedCommand {
+        image,
+        cwd,
+        command,
+    })
+}
+
+fn build_launch_attributes(
+    contained: bool,
+    assignment: &Assignment<'_>,
+    handles: &[HANDLE; 3],
+) -> Result<Attributes, SpawnError> {
     let mut attributes =
         Attributes::new(if contained { 4 } else { 2 }).map_err(at(SpawnStage::Attributes))?;
     if contained {
@@ -463,7 +476,7 @@ pub(super) fn create_suspended(
     for (index, handle) in handles.iter().copied().enumerate() {
         let mut flags = 0;
         // Verify the exact distinct child ends and their inheritance flags.
-        succeeded(unsafe { GetHandleInformation(handle, &mut flags) })
+        succeeded(unsafe { GetHandleInformation(handle, &raw mut flags) })
             .map_err(at(SpawnStage::Attributes))?;
         if handles[..index].contains(&handle) || flags & HANDLE_FLAG_INHERIT == 0 {
             return Err(at(SpawnStage::Attributes)(io::Error::other(
@@ -483,12 +496,18 @@ pub(super) fn create_suspended(
         Assignment::ControlWithoutJob => {}
     }
     attributes
-        .insert(PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, &handles)
+        .insert(PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, handles)
         .map_err(at(SpawnStage::Attributes))?;
-    let desktop = match launch {
-        Launch::Paused { token, .. } | Launch::Restricted { token, .. } => {
-            Some(desktop::LaunchDesktop::new(token).map_err(at(SpawnStage::Attributes))?)
-        }
+    Ok(attributes)
+}
+
+fn create_launch_desktop(
+    launch: &Launch<'_>,
+) -> Result<Option<desktop::LaunchDesktop>, SpawnError> {
+    match launch {
+        Launch::Paused { token, .. } | Launch::Restricted { token, .. } => Ok(Some(
+            desktop::LaunchDesktop::new(token).map_err(at(SpawnStage::Attributes))?,
+        )),
         // Negative controls vary one launch property at a time: the legacy
         // console probe keeps the production private desktop.
         #[cfg(test)]
@@ -496,12 +515,46 @@ pub(super) fn create_suspended(
             token: Some(token),
             interactive: false,
             ..
-        } => Some(desktop::LaunchDesktop::new(token).map_err(at(SpawnStage::Attributes))?),
+        } => Ok(Some(
+            desktop::LaunchDesktop::new(token).map_err(at(SpawnStage::Attributes))?,
+        )),
         #[cfg(test)]
-        Launch::Fixture { .. } | Launch::ContainedFixture { .. } => None,
+        Launch::Fixture { .. } | Launch::ContainedFixture { .. } => Ok(None),
+    }
+}
+
+fn launch_creation_flags(contained: bool, legacy_console: bool) -> u32 {
+    // CREATE_NO_WINDOW can fail console initialization when the child
+    // process policy is enforced. Start VM processes detached from consoles.
+    let console = if contained && !legacy_console {
+        DETACHED_PROCESS
+    } else {
+        CREATE_NO_WINDOW
     };
+    EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | console
+}
+
+pub(super) fn create_suspended(
+    launch: &Launch<'_>,
+    cwd: &Path,
+    environment: &[u16],
+    assignment: Assignment<'_>,
+    stdio: &Stdio,
+) -> Result<(OwnedHandle, OwnedHandle, Option<desktop::LaunchDesktop>), SpawnError> {
+    let PreparedCommand {
+        image,
+        cwd,
+        mut command,
+    } = build_command_line(launch, cwd, environment)?;
+    let handles = stdio.handles();
+    let contained = matches!(launch, Launch::Paused { .. } | Launch::Restricted { .. });
+    #[cfg(test)]
+    let contained = contained || matches!(launch, Launch::ContainedFixture { .. });
+    let mut attributes = build_launch_attributes(contained, &assignment, &handles)?;
+    let desktop = create_launch_desktop(launch)?;
     let mut startup = STARTUPINFOEXW::default();
-    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.cb =
+        u32::try_from(size_of::<STARTUPINFOEXW>()).expect("STARTUPINFOEXW size fits in u32");
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     if let Some(desktop) = &desktop {
         startup.StartupInfo.lpDesktop = desktop.path.as_ptr().cast_mut();
@@ -525,27 +578,17 @@ pub(super) fn create_suspended(
     }
     startup.lpAttributeList = attributes.pointer();
     let mut process = PROCESS_INFORMATION::default();
-    // CREATE_NO_WINDOW can fail console initialization when the child
-    // process policy is enforced. Start VM processes detached from consoles.
-    let console = if contained {
-        DETACHED_PROCESS
-    } else {
-        CREATE_NO_WINDOW
-    };
     #[cfg(test)]
-    let console = if matches!(
+    let legacy_console = matches!(
         launch,
         Launch::ContainedFixture {
             legacy_console: true,
             ..
         }
-    ) {
-        CREATE_NO_WINDOW
-    } else {
-        console
-    };
-    let flags =
-        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | console;
+    );
+    #[cfg(not(test))]
+    let legacy_console = false;
+    let flags = launch_creation_flags(contained, legacy_console);
     // All arrays, command buffer, and attribute storage remain live for this call.
     let command = command.as_mut_ptr();
     let information = std::ptr::from_mut(&mut process);
@@ -560,7 +603,7 @@ pub(super) fn create_suspended(
             flags,
             environment.as_ptr().cast(),
             cwd.as_ptr(),
-            &startup.StartupInfo,
+            &raw const startup.StartupInfo,
             information,
         )
     };
@@ -581,7 +624,7 @@ pub(super) fn create_suspended(
                 flags,
                 environment.as_ptr().cast(),
                 cwd.as_ptr(),
-                &startup.StartupInfo,
+                &raw const startup.StartupInfo,
                 information,
             )
         },
@@ -681,8 +724,8 @@ pub(super) async fn connect_serial(
             Err(_) => return Err(reason),
         }
         tokio::select! {
-            _ = cancel.cancelled() => return Err(reason),
-            _ = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_millis(10))) => {}
+            () = cancel.cancelled() => return Err(reason),
+            () = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_millis(10))) => {}
         }
     }
 }
@@ -698,7 +741,7 @@ pub(super) fn prove_serial_peer(
     let mut pid = 0;
     // The descriptor and server identity are both queried on this exact handle.
     let verified = unsafe {
-        GetNamedPipeServerProcessId(handle.as_raw_handle(), &mut pid) != 0
+        GetNamedPipeServerProcessId(handle.as_raw_handle(), &raw mut pid) != 0
             && pid == expected
             && vm_acl::exact(handle, owner, acl)
     };
@@ -712,7 +755,7 @@ impl Child {
     pub(super) fn exit_code(&self) -> Result<u32, NativeRefusal> {
         let mut code = 0;
         // The caller has already observed a signaled held process.
-        succeeded(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) })
+        succeeded(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &raw mut code) })
             .map_err(|_| NativeRefusal::JobUnverified)?;
         Ok(code)
     }

@@ -8,7 +8,7 @@ impl Descriptor {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 wide(sddl).as_ptr(),
                 1,
-                &mut raw,
+                &raw mut raw,
                 null_mut(),
             )
         })
@@ -20,7 +20,7 @@ impl Descriptor {
         let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut());
         // The ACL view remains backed by this descriptor allocation.
         succeeded(unsafe {
-            GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted)
+            GetSecurityDescriptorDacl(self.0, &raw mut present, &raw mut dacl, &raw mut defaulted)
         })
         .unwrap();
         dacl
@@ -34,7 +34,7 @@ impl Drop for Descriptor {
     }
 }
 
-/// The current TokenUser allocation and its SDDL string form.
+/// The current `TokenUser` allocation and its SDDL string form.
 pub(super) fn current_user() -> (Vec<usize>, String) {
     // The pseudo-handle needs no close; the token handle is owned.
     let token = current_process_token(TOKEN_QUERY).unwrap();
@@ -43,8 +43,11 @@ pub(super) fn current_user() -> (Vec<usize>, String) {
     // The SID stays inside `data`; the string is LocalFree'd after copying.
     let string = unsafe {
         let sid = (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-        succeeded(ConvertSidToStringSidW(sid, &mut text)).unwrap();
-        let len = (0..).take_while(|&at| *text.add(at) != 0).count();
+        succeeded(ConvertSidToStringSidW(sid, &raw mut text)).unwrap();
+        let mut len = 0;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
         let string = String::from_utf16(std::slice::from_raw_parts(text, len)).unwrap();
         LocalFree(text.cast());
         string
@@ -55,7 +58,7 @@ pub(super) fn current_user() -> (Vec<usize>, String) {
 fn create_with(path: &str, sddl: &str) -> File {
     let descriptor = Descriptor::parse(sddl);
     let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap(),
         lpSecurityDescriptor: descriptor.0,
         bInheritHandle: 0,
     };
@@ -65,7 +68,7 @@ fn create_with(path: &str, sddl: &str) -> File {
             wide(path).as_ptr(),
             FILE_GENERIC_READ | FILE_GENERIC_WRITE,
             0,
-            &attributes,
+            &raw const attributes,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
             null_mut(),
@@ -148,7 +151,7 @@ fn vm_acl_requires_the_exact_owner_and_ordered_explicit_dacl() {
 fn group(sid: &LocalSid, attributes: i32) -> SID_AND_ATTRIBUTES {
     SID_AND_ATTRIBUTES {
         Sid: sid.0,
-        Attributes: attributes as u32,
+        Attributes: attributes.cast_unsigned(),
     }
 }
 
@@ -290,7 +293,7 @@ fn restricted_child_groups_must_match_the_captured_parent_masks() {
     // An invalid SID entry fails decoding as I/O (Indeterminate), not Mismatch.
     let invalid_sid = [SID_AND_ATTRIBUTES {
         Sid: null_mut(),
-        Attributes: enabled as u32,
+        Attributes: enabled.cast_unsigned(),
     }];
     assert_eq!(
         verify_groups_typed(&policy, &invalid_sid)
@@ -310,18 +313,24 @@ fn restricted_child_groups_must_match_the_captured_parent_masks() {
     // fail cleanly with an OS error, which must propagate as Err (I/O /
     // Indeterminate) rather than Ok(false) (Mismatch / Confirmed).
     let mut malformed = ACL {
-        AclRevision: ACL_REVISION as u8,
+        AclRevision: u8::try_from(ACL_REVISION).unwrap(),
         Sbz1: 0,
-        AclSize: size_of::<ACL>() as u16,
+        AclSize: u16::try_from(size_of::<ACL>()).unwrap(),
         AceCount: 0,
         Sbz2: 0,
     };
     assert_ne!(
-        unsafe { InitializeAcl(&mut malformed, size_of::<ACL>() as u32, ACL_REVISION,) },
+        unsafe {
+            InitializeAcl(
+                &raw mut malformed,
+                u32::try_from(size_of::<ACL>()).unwrap(),
+                ACL_REVISION,
+            )
+        },
         0
     );
     malformed.AceCount = 1;
-    let ace_err = unsafe { vm_acl::matches_typed(&malformed, &expected_acl) }
+    let ace_err = unsafe { vm_acl::matches_typed(&raw const malformed, &expected_acl) }
         .expect_err("GetAce must fail when AceCount exceeds AclSize");
     assert_eq!(
         TokenCheckError::Io(ace_err).into_invalidation(),
@@ -329,24 +338,109 @@ fn restricted_child_groups_must_match_the_captured_parent_masks() {
     );
 }
 
-#[test]
-fn verify_current_profile_confirms_mismatch_keeps_io_indeterminate_and_latches_reverted_drift() {
+fn assert_profile_indeterminate_does_not_revoke_epoch(
+    token: &VmToken,
+    clone_identity: &impl Fn() -> Identity,
+    groups: &[(Vec<u8>, u32)],
+    failure: impl FnOnce() -> TokenCheckError,
+) {
     const ID_REFUSAL: NativeRefusal = NativeRefusal::IdentityUnverified;
+    let (epoch, sample) = open_test_epoch();
+    let refresh = epoch.refresh(
+        || {
+            token
+                .verify_current_profile_with(|| Ok(()), || Err(failure()), || Ok(()))
+                .map_err(TokenCheckError::into_invalidation)?;
+            Ok(sample)
+        },
+        || sample.captured,
+    );
+    assert_eq!(refresh, Err(Invalidation::Indeterminate(ID_REFUSAL)));
+    assert!(!epoch.effects_revoked());
+    assert!(
+        epoch
+            .refresh(
+                || {
+                    token
+                        .verify_current_profile_with(
+                            || Ok(()),
+                            || Ok((clone_identity(), groups.to_vec())),
+                            || Ok(()),
+                        )
+                        .map_err(TokenCheckError::into_invalidation)?;
+                    Ok(sample)
+                },
+                || sample.captured,
+            )
+            .is_ok()
+    );
+}
 
-    // Real Win32 checks on inspect_token_identity_typed:
+fn assert_reverted_profile_drift_latches_confirmed(
+    token: &VmToken,
+    clone_identity: &impl Fn() -> Identity,
+    groups: &[(Vec<u8>, u32)],
+    drifted_groups: &[(Vec<u8>, u32)],
+) {
+    const ID_REFUSAL: NativeRefusal = NativeRefusal::IdentityUnverified;
+    let (drift_epoch, sample) = open_test_epoch();
+    let drifted = drift_epoch.refresh(
+        || {
+            token
+                .verify_current_profile_with(
+                    || Ok(()),
+                    || Ok((clone_identity(), drifted_groups.to_vec())),
+                    || Ok(()),
+                )
+                .map_err(TokenCheckError::into_invalidation)?;
+            Ok(sample)
+        },
+        || sample.captured,
+    );
+    assert_eq!(drifted, Err(Invalidation::Confirmed(ID_REFUSAL)));
+    assert!(drift_epoch.effects_revoked());
+    // The underlying check passes again after revert, yet the epoch stays revoked.
+    assert!(
+        token
+            .verify_current_profile_with(
+                || Ok(()),
+                || Ok((clone_identity(), groups.to_vec())),
+                || Ok(()),
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        drift_epoch.refresh(
+            || {
+                token
+                    .verify_current_profile_with(
+                        || Ok(()),
+                        || Ok((clone_identity(), groups.to_vec())),
+                        || Ok(()),
+                    )
+                    .map_err(TokenCheckError::into_invalidation)?;
+                Ok(sample)
+            },
+            || sample.captured,
+        ),
+        Err(Invalidation::Confirmed(NativeRefusal::QualificationMissing))
+    );
+    assert!(drift_epoch.effects_revoked());
+}
+
+fn assert_real_token_identity_errors(parent: &OwnedHandle) {
+    const ID_REFUSAL: NativeRefusal = NativeRefusal::IdentityUnverified;
     // 1) A real process token against an enrolled SID that does not match
     //    is a measured mismatch -> Confirmed.
-    let parent = current_process_token(TOKEN_QUERY).unwrap();
     let wrong_sid = LocalSid::parse("S-1-5-21-1-2-3-9999").unwrap();
     let mismatch =
-        inspect_token_identity_typed(&parent, &wrong_sid, false, TokenMode::CurrentUser, false)
+        inspect_token_identity_typed(parent, &wrong_sid, false, TokenMode::CurrentUser, false)
             .err()
             .unwrap();
     assert_eq!(
         mismatch.into_invalidation(),
         Invalidation::Confirmed(ID_REFUSAL)
     );
-
     // 2) Passing a non-token handle fails GetTokenInformation with an OS
     //    error -> Indeterminate, never Confirmed.
     let temp = tempfile::tempdir().unwrap();
@@ -366,12 +460,21 @@ fn verify_current_profile_confirms_mismatch_keeps_io_indeterminate_and_latches_r
         io_err.into_invalidation(),
         Invalidation::Indeterminate(ID_REFUSAL)
     );
+}
+
+#[test]
+fn verify_current_profile_confirms_mismatch_keeps_io_indeterminate_and_latches_reverted_drift() {
+    const ID_REFUSAL: NativeRefusal = NativeRefusal::IdentityUnverified;
+
+    // Real Win32 checks on inspect_token_identity_typed:
+    let parent = current_process_token(TOKEN_QUERY).unwrap();
+    assert_real_token_identity_errors(&parent);
 
     // Construct a real VmToken snapshot from the current process token so
     // this test runs identically on interactive and CI Windows sessions.
     let stats_buf = token_data(&parent, TokenStatistics).unwrap();
     let auth = unsafe { (*stats_buf.as_ptr().cast::<TOKEN_STATISTICS>()).AuthenticationId };
-    let session = token_data(&parent, TokenSessionId).unwrap()[0] as u32;
+    let session = u32::try_from(token_data(&parent, TokenSessionId).unwrap()[0]).unwrap();
     let logon = token_data(&parent, TokenLogonSid).unwrap();
     let groups_buf = token_data(&parent, TokenGroups).unwrap();
     let groups = captured_groups(token_entries(&groups_buf).unwrap()).unwrap();
@@ -390,7 +493,6 @@ fn verify_current_profile_confirms_mismatch_keeps_io_indeterminate_and_latches_r
         groups: groups.clone(),
     };
 
-    // Matching parent and child pass.
     assert!(
         token
             .verify_current_profile_with(
@@ -401,182 +503,49 @@ fn verify_current_profile_confirms_mismatch_keeps_io_indeterminate_and_latches_r
             .is_ok()
     );
 
-    // Measured parent group drift -> Confirmed.
     let mut drifted_groups = groups.clone();
     drifted_groups.push((vec![1, 2, 3, 4], 0));
-    assert_eq!(
-        token
-            .verify_current_profile_with(
-                || Ok(()),
-                || Ok((clone_identity(), drifted_groups.clone())),
-                || Ok(()),
-            )
-            .err()
-            .unwrap()
-            .into_invalidation(),
-        Invalidation::Confirmed(ID_REFUSAL)
-    );
-
-    // Measured parent logon session/LUID drift -> Confirmed.
     let mut drifted_logon = clone_identity();
     drifted_logon.authentication.LowPart ^= 1;
-    assert_eq!(
-        token
-            .verify_current_profile_with(
-                || Ok(()),
-                || Ok((drifted_logon, groups.clone())),
-                || Ok(()),
-            )
-            .err()
-            .unwrap()
-            .into_invalidation(),
-        Invalidation::Confirmed(ID_REFUSAL)
-    );
-
-    // Measured thread impersonation and child mismatch -> Confirmed.
-    assert_eq!(
-        token
-            .verify_current_profile_with(
-                || Err(TokenCheckError::Mismatch("impersonation")),
-                || Ok((clone_identity(), groups.clone())),
-                || Ok(()),
-            )
-            .err()
-            .unwrap()
-            .into_invalidation(),
-        Invalidation::Confirmed(ID_REFUSAL)
-    );
-    assert_eq!(
-        token
-            .verify_current_profile_with(
-                || Ok(()),
-                || Ok((clone_identity(), groups.clone())),
-                || Err(TokenCheckError::Mismatch("child policy drift")),
-            )
-            .err()
-            .unwrap()
-            .into_invalidation(),
-        Invalidation::Confirmed(ID_REFUSAL)
-    );
-
-    // API/I/O failure stays Indeterminate and does not revoke the epoch.
-    let (io_epoch, sample) = open_test_epoch();
-    let io_refresh = io_epoch.refresh(
-        || {
-            token
-                .verify_current_profile_with(
-                    || Ok(()),
-                    || Err(TokenCheckError::Io(io::Error::other("LSA busy"))),
-                    || Ok(()),
-                )
-                .map_err(TokenCheckError::into_invalidation)?;
-            Ok(sample)
-        },
-        || sample.captured,
-    );
-    assert_eq!(io_refresh, Err(Invalidation::Indeterminate(ID_REFUSAL)));
-    assert!(!io_epoch.effects_revoked());
-    assert!(
-        io_epoch
-            .refresh(
-                || {
-                    token
-                        .verify_current_profile_with(
-                            || Ok(()),
-                            || Ok((clone_identity(), groups.clone())),
-                            || Ok(()),
-                        )
-                        .map_err(TokenCheckError::into_invalidation)?;
-                    Ok(sample)
-                },
-                || sample.captured,
-            )
-            .is_ok()
-    );
-
-    // Inactive console session refuses fail-closed as Indeterminate without
-    // revoking the epoch.
-    let (console_epoch, sample) = open_test_epoch();
-    let console_refresh = console_epoch.refresh(
-        || {
-            token
-                .verify_current_profile_with(
-                    || Ok(()),
-                    || Err(TokenCheckError::ConsoleInactive),
-                    || Ok(()),
-                )
-                .map_err(TokenCheckError::into_invalidation)?;
-            Ok(sample)
-        },
-        || sample.captured,
-    );
-    assert_eq!(
-        console_refresh,
-        Err(Invalidation::Indeterminate(ID_REFUSAL))
-    );
-    assert!(!console_epoch.effects_revoked());
-    assert!(
-        console_epoch
-            .refresh(
-                || {
-                    token
-                        .verify_current_profile_with(
-                            || Ok(()),
-                            || Ok((clone_identity(), groups.clone())),
-                            || Ok(()),
-                        )
-                        .map_err(TokenCheckError::into_invalidation)?;
-                    Ok(sample)
-                },
-                || sample.captured,
-            )
-            .is_ok()
-    );
-
-    // Observed-then-reverted profile drift latches Confirmed and keeps the
-    // epoch unusable even after the parent profile matches again.
-    let (drift_epoch, sample) = open_test_epoch();
-    let drifted = drift_epoch.refresh(
-        || {
-            token
-                .verify_current_profile_with(
-                    || Ok(()),
-                    || Ok((clone_identity(), drifted_groups.clone())),
-                    || Ok(()),
-                )
-                .map_err(TokenCheckError::into_invalidation)?;
-            Ok(sample)
-        },
-        || sample.captured,
-    );
-    assert_eq!(drifted, Err(Invalidation::Confirmed(ID_REFUSAL)));
-    assert!(drift_epoch.effects_revoked());
-    // The underlying check passes again after revert, yet the epoch stays revoked.
-    assert!(
-        token
-            .verify_current_profile_with(
-                || Ok(()),
-                || Ok((clone_identity(), groups.clone())),
-                || Ok(()),
-            )
-            .is_ok()
-    );
-    assert_eq!(
-        drift_epoch.refresh(
-            || {
-                token
-                    .verify_current_profile_with(
-                        || Ok(()),
-                        || Ok((clone_identity(), groups.clone())),
-                        || Ok(()),
-                    )
-                    .map_err(TokenCheckError::into_invalidation)?;
-                Ok(sample)
-            },
-            || sample.captured,
+    for outcome in [
+        token.verify_current_profile_with(
+            || Ok(()),
+            || Ok((clone_identity(), drifted_groups.clone())),
+            || Ok(()),
         ),
-        Err(Invalidation::Confirmed(NativeRefusal::QualificationMissing))
+        token.verify_current_profile_with(
+            || Ok(()),
+            || Ok((drifted_logon, groups.clone())),
+            || Ok(()),
+        ),
+        token.verify_current_profile_with(
+            || Err(TokenCheckError::Mismatch("impersonation")),
+            || Ok((clone_identity(), groups.clone())),
+            || Ok(()),
+        ),
+        token.verify_current_profile_with(
+            || Ok(()),
+            || Ok((clone_identity(), groups.clone())),
+            || Err(TokenCheckError::Mismatch("child policy drift")),
+        ),
+    ] {
+        assert_eq!(
+            outcome.err().unwrap().into_invalidation(),
+            Invalidation::Confirmed(ID_REFUSAL)
+        );
+    }
+
+    assert_profile_indeterminate_does_not_revoke_epoch(&token, &clone_identity, &groups, || {
+        TokenCheckError::Io(io::Error::other("LSA busy"))
+    });
+    assert_profile_indeterminate_does_not_revoke_epoch(&token, &clone_identity, &groups, || {
+        TokenCheckError::ConsoleInactive
+    });
+    assert_reverted_profile_drift_latches_confirmed(
+        &token,
+        &clone_identity,
+        &groups,
+        &drifted_groups,
     );
-    assert!(drift_epoch.effects_revoked());
     assert_admission_closed();
 }

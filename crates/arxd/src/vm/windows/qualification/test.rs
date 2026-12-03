@@ -109,8 +109,8 @@ pub(super) struct Scope {
     pub(super) aggregate_backing_cap_bytes: AggregateBackingCap,
     pub(super) recipe: Storage,
     pub(super) production: Storage,
-    _database: PathPin,
-    _lock: PathPin,
+    database: PathPin,
+    lock: PathPin,
     host: crate::vm::Id,
     pub(super) key: [u8; 32],
 }
@@ -137,8 +137,8 @@ impl Scope {
             aggregate_backing_cap_bytes: AggregateBackingCap::M4,
             recipe: tests::test_storage(&to_local(&recipe_dir), &to_local(&recipe_backing)),
             production: tests::test_storage(&to_local(&prod_dir), &to_local(&prod_backing)),
-            _database: db,
-            _lock: lock,
+            database: db,
+            lock,
             host: [0x33; 16],
             key: [0x55; 32],
         }
@@ -155,8 +155,8 @@ impl Scope {
             inventory::check_binding(&scope.root)?;
             inventory::check_binding(&scope.backing)?;
         }
-        inventory::check_binding(&self._database)?;
-        inventory::check_binding(&self._lock)
+        inventory::check_binding(&self.database)?;
+        inventory::check_binding(&self.lock)
     }
 
     pub(super) fn hold(
@@ -256,8 +256,8 @@ impl Scope {
             aggregate_backing_cap_bytes,
             recipe,
             production,
-            _database: database,
-            _lock: lock,
+            database,
+            lock,
             host,
             key,
         })
@@ -266,7 +266,7 @@ impl Scope {
     pub(super) fn validate_stopped(&self) -> Result<(), Invalidation> {
         self.validate_live()?;
         let refused = NativeRefusal::PathCustodyUnverified;
-        let observed = read_store_host(&self.production.root, &self._database)
+        let observed = read_store_host(&self.production.root, &self.database)
             .map_err(Invalidation::Indeterminate)?;
         if observed != self.host {
             return Err(Invalidation::Confirmed(refused));
@@ -287,7 +287,7 @@ impl Scope {
         store: &crate::store::vm::VmStore,
     ) -> Result<(), Invalidation> {
         self.validate_live_with(names)?;
-        if read_guarded_host(store, &self._database, &self._lock)? != self.host {
+        if read_guarded_host(store, &self.database, &self.lock)? != self.host {
             return Err(Invalidation::Confirmed(
                 NativeRefusal::PathCustodyUnverified,
             ));
@@ -894,8 +894,8 @@ mod tests {
                 &path_a,
                 &LocalPath::parse(backing_a.to_str().unwrap()).unwrap(),
             ),
-            _database: db_a,
-            _lock: lock_a,
+            database: db_a,
+            lock: lock_a,
             host: expected_host,
             key: [0x55; 32],
         };
@@ -976,8 +976,8 @@ mod tests {
                 &path_a,
                 &LocalPath::parse(backing_a.to_str().unwrap()).unwrap(),
             ),
-            _database: db_a,
-            _lock: lock_a,
+            database: db_a,
+            lock: lock_a,
             host: expected_host,
             key: [0x55; 32],
         };

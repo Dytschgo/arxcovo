@@ -927,47 +927,41 @@ impl Steps<'_> {
                 let stopped = self
                     .apply(&engine::compose_stop(id, revision), FailureCode::StopFailed)
                     .and_then(|()| self.stop_remaining_attributed(id, revision));
-                match stopped {
-                    Ok(containers) => {
-                        self.log(id, LogEvent::Restored, None);
-                        settlement.restored = true;
-                        settlement.desired = Some(Desired::Stopped);
-                        settlement.recovery_required = Some(false);
-                        settlement.observed_containers(&containers)
-                    }
-                    Err(_) => {
-                        settlement.restored = false;
-                        settlement.desired = Some(Desired::Stopped);
-                        settlement.recovery_required = Some(true);
-                        let observed = std::mem::take(&mut self.last_observed);
-                        if observed.is_empty() {
-                            settlement.observed_containers(&failed_views)
-                        } else {
-                            settlement.observed_containers(&observed)
-                        }
+                if let Ok(containers) = stopped {
+                    self.log(id, LogEvent::Restored, None);
+                    settlement.restored = true;
+                    settlement.desired = Some(Desired::Stopped);
+                    settlement.recovery_required = Some(false);
+                    settlement.observed_containers(&containers)
+                } else {
+                    settlement.restored = false;
+                    settlement.desired = Some(Desired::Stopped);
+                    settlement.recovery_required = Some(true);
+                    let observed = std::mem::take(&mut self.last_observed);
+                    if observed.is_empty() {
+                        settlement.observed_containers(&failed_views)
+                    } else {
+                        settlement.observed_containers(&observed)
                     }
                 }
             }
             Some((_, _, Desired::Down, _)) => {
                 self.stage(OperationStage::Removing);
-                match self.execute_down_with_proof(id, revision) {
-                    Ok(()) => {
-                        self.log(id, LogEvent::Restored, None);
-                        settlement.restored = true;
-                        settlement.desired = Some(Desired::Down);
-                        settlement.recovery_required = Some(false);
-                        settlement.observed_containers(&[])
-                    }
-                    Err(_) => {
-                        settlement.restored = false;
-                        settlement.desired = Some(Desired::Down);
-                        settlement.recovery_required = Some(true);
-                        let observed = std::mem::take(&mut self.last_observed);
-                        if observed.is_empty() {
-                            settlement.observed_containers(&failed_views)
-                        } else {
-                            settlement.observed_containers(&observed)
-                        }
+                if let Ok(()) = self.execute_down_with_proof(id, revision) {
+                    self.log(id, LogEvent::Restored, None);
+                    settlement.restored = true;
+                    settlement.desired = Some(Desired::Down);
+                    settlement.recovery_required = Some(false);
+                    settlement.observed_containers(&[])
+                } else {
+                    settlement.restored = false;
+                    settlement.desired = Some(Desired::Down);
+                    settlement.recovery_required = Some(true);
+                    let observed = std::mem::take(&mut self.last_observed);
+                    if observed.is_empty() {
+                        settlement.observed_containers(&failed_views)
+                    } else {
+                        settlement.observed_containers(&observed)
                     }
                 }
             }
@@ -977,15 +971,12 @@ impl Steps<'_> {
                 let stopped = self
                     .apply(&engine::compose_stop(id, revision), FailureCode::StopFailed)
                     .and_then(|()| self.stop_remaining_attributed(id, revision));
-                match stopped {
-                    Ok(containers) => {
-                        settlement.recovery_required = Some(had_started);
-                        settlement.observed_containers(&containers)
-                    }
-                    Err(_) => {
-                        settlement.recovery_required = Some(true);
-                        settlement.observed_containers(&failed_views)
-                    }
+                if let Ok(containers) = stopped {
+                    settlement.recovery_required = Some(had_started);
+                    settlement.observed_containers(&containers)
+                } else {
+                    settlement.recovery_required = Some(true);
+                    settlement.observed_containers(&failed_views)
                 }
             }
         }

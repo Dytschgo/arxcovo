@@ -335,7 +335,7 @@ foreach ($case in @(
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(120), async move {
+    let result = tokio::time::timeout(Duration::from_mins(2), async move {
         let mut input = check.stdin.take().unwrap();
         input.write_all(harness.as_bytes()).await.unwrap();
         drop(input);

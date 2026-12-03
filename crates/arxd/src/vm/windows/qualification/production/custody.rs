@@ -60,18 +60,17 @@ impl ProductionWorkspace {
                     && ledger.slot_identified(self.binding, slot, identity).is_ok())
                 .then_some((file, identity))
             });
-        match identified {
-            Some((file, identity)) => Ok(SlotWriter {
+        if let Some((file, identity)) = identified {
+            Ok(SlotWriter {
                 workspace: self,
                 slot,
                 identity,
                 file,
-            }),
-            None => {
-                // Classify the intent only after any creation handle closed.
-                let _ = self.settle_intended(slot, ledger);
-                Err(PATH)
-            }
+            })
+        } else {
+            // Classify the intent only after any creation handle closed.
+            let _ = self.settle_intended(slot, ledger);
+            Err(PATH)
         }
     }
 
@@ -526,7 +525,7 @@ pub(super) fn reserve_workspace_under(
 /// Bounded observation of the exact released TEST pair. Keep the original
 /// lease and both writer exclusions borrowed across every commit attempt.
 pub(crate) struct TestRelease<'proof> {
-    _held: &'proof HeldWriters,
+    held: &'proof HeldWriters,
     observed: native::release::Observed,
 }
 
@@ -538,7 +537,7 @@ impl ReleasedGeneration<'_> {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<TestRelease<'_>, NativeRefusal> {
         launch::check_preparation(deadline, cancelled)?;
-        self._workspace.verify()?;
+        self.workspace.verify()?;
         if target.generation != self.binding.generation {
             return Err(PATH);
         }
@@ -553,7 +552,7 @@ impl ReleasedGeneration<'_> {
                 let evidence = |index: usize| -> Result<ArtifactEvidence, NativeRefusal> {
                     let identity = ids[index];
                     let guard = self
-                        ._held
+                        .held
                         .1
                         .iter()
                         .find(|guard| {
@@ -576,10 +575,10 @@ impl ReleasedGeneration<'_> {
         if slots.disk.role != "disk" {
             return Err(PATH);
         }
-        self._workspace.verify()?;
+        self.workspace.verify()?;
         launch::check_preparation(deadline, cancelled)?;
         Ok(TestRelease {
-            _held: &self._held,
+            held: &self.held,
             observed: native::release::Observed {
                 target,
                 scope: scope(self.binding),

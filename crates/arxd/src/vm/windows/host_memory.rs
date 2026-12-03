@@ -11,14 +11,15 @@ pub(super) fn measured_host_resources() -> Result<(u32, u64), ReserveCheck> {
 
 pub(super) fn measured_host_memory() -> Result<(u32, MEMORYSTATUSEX), ReserveCheck> {
     let mut memory = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        dwLength: u32::try_from(size_of::<MEMORYSTATUSEX>())
+            .expect("MEMORYSTATUSEX size fits in u32"),
         ..Default::default()
     };
     // Processor count spans groups; effective Job scope still needs qualification.
     let cpus = unsafe { GetActiveProcessorCount(u16::MAX) };
     check_host_resources(
         cpus,
-        || (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some(memory),
+        || (unsafe { GlobalMemoryStatusEx(&raw mut memory) } != 0).then_some(memory),
         |sample| sample.ullAvailPhys,
     )
 }
