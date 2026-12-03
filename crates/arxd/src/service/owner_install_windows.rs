@@ -26,6 +26,9 @@ const MEMBERS: [&str; 3] = [
 ];
 
 /// Consumes binary authority; does not configure or activate the service.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn install(guard: OwnerGuard) -> Result<(), OpenError> {
     let mut scm = WindowsScm::system(guard.layout())?;
     install_with(

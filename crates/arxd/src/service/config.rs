@@ -177,12 +177,21 @@ pub struct Account {
 }
 pub trait Resolver {
     /// Internal point-in-time native incarnation evidence; never serialized.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn revision(&self, _value: &str) -> Result<Option<String>, Error> {
         Ok(None)
     }
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn account(&self, name_or_identity: &str) -> Result<Account, Error>;
     /// Owner configure only: existing directory, local disk, no symlinks/reparse ancestors.
     /// Service inventory/preflight must never call this method.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn workspace_safe(&self, path: &str) -> Result<bool, Error>;
 }
 /// Platform-only surfaces, refused as `Config` before rights or any account
@@ -202,6 +211,9 @@ fn validate_platform_rights(platform: Platform, rights: Rights) -> Result<(), Er
     Ok(())
 }
 impl ServiceConfig {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn from_request(
         r: &ConfigureRequest<'_>,
         l: &Layout,
@@ -380,6 +392,9 @@ impl ServiceConfig {
         )
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn parse(bytes: &[u8], layout: &Layout, resolver: &impl Resolver) -> Result<Self, Error> {
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err(Error::Config);
@@ -397,6 +412,9 @@ impl ServiceConfig {
         config.revalidate(layout, resolver)?;
         Ok(config)
     }
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn revalidate(&self, layout: &Layout, resolver: &impl Resolver) -> Result<(), Error> {
         self.validate(layout, resolver)?;
         if self.revisions != revisions(&self.wire, resolver)? {
@@ -426,6 +444,9 @@ impl ServiceConfig {
         Ok(())
     }
     /// Startup validation deliberately makes no build-account observations.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn parse_inventory(
         bytes: &[u8],
         layout: &Layout,
@@ -605,6 +626,9 @@ impl ServiceConfig {
         Ok(())
     }
     /// Dynamic execution facts are independent of inventory availability.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn execution_preflight(
         &self,
         layout: &Layout,

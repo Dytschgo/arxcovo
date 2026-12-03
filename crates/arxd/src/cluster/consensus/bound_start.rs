@@ -567,22 +567,21 @@ where
             state.status == Status::Prepared && !job.process_stop_requested(&state)
         };
         if prepared_to_start {
-            let config = match params.config() {
-                Ok(c) => Arc::new(c),
-                Err(_) => {
-                    #[cfg(test)]
-                    if let Some(w) = &witness {
-                        w.fail("config");
-                        job.set(Status::Unconfirmed);
-                        return;
-                    }
-                    job.set(Status::Refused);
-                    job.close.notified().await;
-                    if job.begin_close() {
-                        job.finish_close(None, true, false);
-                    }
+            let config = if let Ok(c) = params.config() {
+                Arc::new(c)
+            } else {
+                #[cfg(test)]
+                if let Some(w) = &witness {
+                    w.fail("config");
+                    job.set(Status::Unconfirmed);
                     return;
                 }
+                job.set(Status::Refused);
+                job.close.notified().await;
+                if job.begin_close() {
+                    job.finish_close(None, true, false);
+                }
+                return;
             };
             if job.transfer().is_err() {
                 #[cfg(test)]
@@ -731,33 +730,30 @@ where
                 )
             })
             .await;
-            match closed {
-                Ok(closed) => {
-                    #[cfg(test)]
-                    let (result, actual, released, owners_drained) = closed;
-                    #[cfg(not(test))]
-                    let (result, actual, released) = closed;
-                    #[cfg(test)]
-                    if let Some(w) = &witness
-                        && result.is_ok()
-                    {
-                        if actual && released && owners_drained {
-                            w.finish_close(job, actual);
-                        } else {
-                            w.fail("Engine join or store/owner release proof");
-                            job.finish_close(None, false, actual);
-                        }
-                        return;
+            if let Ok(closed) = closed {
+                #[cfg(test)]
+                let (result, actual, released, owners_drained) = closed;
+                #[cfg(not(test))]
+                let (result, actual, released) = closed;
+                #[cfg(test)]
+                if let Some(w) = &witness
+                    && result.is_ok()
+                {
+                    if actual && released && owners_drained {
+                        w.finish_close(job, actual);
+                    } else {
+                        w.fail("Engine join or store/owner release proof");
+                        job.finish_close(None, false, actual);
                     }
-                    job.finish_close(result.err().map(|e| e.0), released, actual);
+                    return;
                 }
-                Err(_) => {
-                    #[cfg(test)]
-                    if let Some(w) = &witness {
-                        w.fail("close_join");
-                    }
-                    job.finish_close(None, false, false);
+                job.finish_close(result.err().map(|e| e.0), released, actual);
+            } else {
+                #[cfg(test)]
+                if let Some(w) = &witness {
+                    w.fail("close_join");
                 }
+                job.finish_close(None, false, false);
             }
         } else {
             // Only a proven pre-Engine refusal is disposable. No absent-node

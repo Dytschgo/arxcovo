@@ -187,8 +187,10 @@ impl Script {
             .overrides
             .iter()
             .find(|(s, _)| *s == stage)
-            .map(|(_, result)| result.clone())
-            .unwrap_or_else(|| StageResult::Passed(good(stage)));
+            .map_or_else(
+                || StageResult::Passed(good(stage)),
+                |(_, result)| result.clone(),
+            );
         self.t += 1;
         self.fire(Hook::Collect(stage));
         Collected {

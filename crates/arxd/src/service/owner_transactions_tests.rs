@@ -910,6 +910,17 @@ fn unix_planning_needs_no_windows_observation_and_preserves_validation() {
         owner_plan::{OsManager, OwnerContext, configure_plan, uninstall_plan},
     };
     for platform in [Platform::Linux, Platform::Macos] {
+        struct Recording(usize);
+        impl OsManager for Recording {
+            fn apply(&mut self, op: &Operation) -> Result<(), super::super::layout::Error> {
+                assert!(!matches!(
+                    op,
+                    Operation::BatchRight { .. } | Operation::Scm { .. }
+                ));
+                self.0 += 1;
+                Ok(())
+            }
+        }
         let l = Layout::for_test(platform);
         let resolver = FakeResolver::default();
         let config =
@@ -952,17 +963,6 @@ fn unix_planning_needs_no_windows_observation_and_preserves_validation() {
         ));
         // Unix plans must still reach an injected manager, without Windows
         // transaction activation. Never construct a production native manager.
-        struct Recording(usize);
-        impl OsManager for Recording {
-            fn apply(&mut self, op: &Operation) -> Result<(), super::super::layout::Error> {
-                assert!(!matches!(
-                    op,
-                    Operation::BatchRight { .. } | Operation::Scm { .. }
-                ));
-                self.0 += 1;
-                Ok(())
-            }
-        }
         let mut manager = Recording(0);
         plan.execute(&mut manager).unwrap();
         assert_eq!(manager.0, plan.operations().len());
@@ -978,6 +978,19 @@ fn unix_planning_needs_no_windows_observation_and_preserves_validation() {
 }
 #[test]
 fn windows_config_still_rejects_reserved_identities_and_groups() {
+    struct Group;
+    impl Resolver for Group {
+        fn account(&self, n: &str) -> Result<Account, Error> {
+            let mut a = ResolverFixture.account(n)?;
+            if n == "builder" {
+                a.kind = AccountKind::Group;
+            }
+            Ok(a)
+        }
+        fn workspace_safe(&self, _: &str) -> Result<bool, Error> {
+            Ok(true)
+        }
+    }
     use super::super::{
         config::{Account, AccountKind},
         layout::Error,
@@ -991,19 +1004,6 @@ fn windows_config_still_rejects_reserved_identities_and_groups() {
         assert!(
             ServiceConfig::parse(&serde_json::to_vec(&v).unwrap(), &l, &ResolverFixture).is_err()
         );
-    }
-    struct Group;
-    impl Resolver for Group {
-        fn account(&self, n: &str) -> Result<Account, Error> {
-            let mut a = ResolverFixture.account(n)?;
-            if n == "builder" {
-                a.kind = AccountKind::Group;
-            }
-            Ok(a)
-        }
-        fn workspace_safe(&self, _: &str) -> Result<bool, Error> {
-            Ok(true)
-        }
     }
     assert!(ServiceConfig::parse(&bytes, &l, &Group).is_err());
 }

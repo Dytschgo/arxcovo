@@ -609,6 +609,7 @@ mod mutable_pin_tests {
     use super::*;
     #[test]
     fn ancestor_pins_allow_unrelated_renames_but_prevent_replacement() {
+        use std::os::windows::fs::OpenOptionsExt;
         // Never rename a direct child of TEMP: development executor tests may
         // independently pin TEMP. All rename targets belong to this outer dir.
         let outer = tempfile::tempdir().unwrap();
@@ -635,7 +636,6 @@ mod mutable_pin_tests {
         assert!(std::fs::rename(&protected, ancestor.join("replaced")).is_err());
         // Request DELETE on the nonempty directory itself: remove_dir alone
         // could fail just because it is nonempty, masking missing delete pins.
-        use std::os::windows::fs::OpenOptionsExt;
         assert_eq!(
             std::fs::OpenOptions::new()
                 .access_mode(DELETE)

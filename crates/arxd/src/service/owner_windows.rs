@@ -337,6 +337,9 @@ impl OwnerGuard {
     pub(super) fn into_install_pins(self) -> Vec<File> {
         self.pins
     }
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn acquire() -> Result<Self, OpenError> {
         owner_required()?;
         let layout = Layout::system()?;
@@ -356,6 +359,9 @@ impl OwnerGuard {
     }
 }
 impl WindowsOwnerSession {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn open(guard: OwnerGuard) -> Result<Self, OpenError> {
         let OwnerGuard { layout, mut pins } = guard;
         let policy = ProtectionPolicy::production();
@@ -376,12 +382,21 @@ impl WindowsOwnerSession {
         owner_transactions::recover(&mut session.store, &mut session.right)?;
         Ok(session)
     }
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn read_config(&mut self) -> Result<Option<Vec<u8>>, Failure> {
         self.store.read_config()
     }
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn observe_batch(&mut self, sid: &str) -> Result<BatchObservation, Failure> {
         owner_transactions::observe_batch(sid, &mut self.store, &mut self.right)
     }
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn configure(&mut self, req: &Configure) -> Result<(), Failure> {
         owner_transactions::configure(req, &mut self.store, &mut self.right)
     }
@@ -394,6 +409,9 @@ impl WindowsOwnerSession {
     ) -> Result<(), OpenError> {
         self.store.write_owner_config(request, resolver, tokens)
     }
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn uninstall(guard: OwnerGuard, proof: Deregistered) -> Result<RightReport, OpenError> {
         let OwnerGuard { layout, mut pins } = guard;
         let policy = ProtectionPolicy::production();

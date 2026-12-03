@@ -221,8 +221,8 @@ impl Connector {
         };
         let outcome = tokio::select! {
             biased;
-            _ = retired.cancelled() => Err(ConnectorError::Origin),
-            _ = shutdown.cancelled() => Err(ConnectorError::Origin),
+            () = retired.cancelled() => Err(ConnectorError::Origin),
+            () = shutdown.cancelled() => Err(ConnectorError::Origin),
             result = async {
                 connector.await_ready().await?;
                 connector.origin_ready(true).await?;

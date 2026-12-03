@@ -18,7 +18,9 @@ fn fixture() -> (Fixture, ProtectionPolicy) {
     fixture_in("owner")
 }
 fn fixture_in(leaf: &str) -> (Fixture, ProtectionPolicy) {
-    let serial = FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let serial = FIXTURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let outer = tempfile::tempdir().unwrap();
     let dir = outer.path().join(leaf);
     let policy = prepare(&dir);
@@ -623,7 +625,9 @@ fn create_new_race_and_staged_source_substitution_refuse() {
 fn sibling_fixture_sessions_release_only_their_own_parent() {
     // Both parents share one owned directory, so a session that retained an
     // ancestor pin would still block its sibling's rename.
-    let _serial = FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = FIXTURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let outer = tempfile::tempdir().unwrap();
     let (first, second) = (outer.path().join("first"), outer.path().join("second"));
     let (policy, other_policy) = (prepare(&first), prepare(&second));
@@ -1254,6 +1258,9 @@ fn s1_owner_authority_cannot_be_forged_by_sibling_modules() {
 
 #[test]
 fn configure_session_fake_can_refuse_without_native_calls() {
+    fn read(s: &mut impl ConfigureSession) -> Result<Option<Vec<u8>>, Failure> {
+        s.read_config()
+    }
     struct Refusal;
     impl ConfigureSession for Refusal {
         fn read_config(&mut self) -> Result<Option<Vec<u8>>, Failure> {
@@ -1268,9 +1275,6 @@ fn configure_session_fake_can_refuse_without_native_calls() {
     }
     let _configure: fn(&mut Refusal, &Configure) -> Result<(), Failure> =
         <Refusal as ConfigureSession>::configure;
-    fn read(s: &mut impl ConfigureSession) -> Result<Option<Vec<u8>>, Failure> {
-        s.read_config()
-    }
     assert!(matches!(read(&mut Refusal), Err(Failure::Busy)));
     assert!(matches!(
         Refusal.observe_batch("synthetic"),

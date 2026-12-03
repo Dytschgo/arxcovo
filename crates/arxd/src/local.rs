@@ -41,6 +41,9 @@ pub struct Endpoint {
     pub client_identity: String,
 }
 impl Endpoint {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn validate(&self) -> Result<()> {
         platform::validate_address(&self.address)?;
         platform::validate_identity(&self.client_identity)
@@ -107,6 +110,9 @@ pub(crate) fn private_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 impl ClientConfig {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn load(path: &Path) -> Result<LoadedClient> {
         let file: ClientFile = serde_json::from_slice(&private_file(path)?)
             .map_err(|_| anyhow::anyhow!("invalid client configuration"))?;
@@ -188,6 +194,9 @@ impl Acceptor for TripAcceptor {
     }
 }
 impl Listener {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn bind(endpoint: &Endpoint) -> Result<Self> {
         endpoint.validate()?;
         Ok(Self(platform::Listener::bind(endpoint)?, Vec::new()))
@@ -221,6 +230,9 @@ impl Listener {
         let _pins = self.1;
         run_listener_until(self.0, config, activity, stop).await
     }
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub async fn run(
         self,
         config: Arc<crate::config::Config>,
@@ -230,6 +242,9 @@ impl Listener {
     }
     /// Stop accepting connections and join aborted connection tasks. Detached
     /// SDK request handlers are fenced by execution admission, not this join.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub async fn run_until(
         self,
         config: Arc<crate::config::Config>,
@@ -247,6 +262,9 @@ impl Listener {
 /// it for as long as any store user lives. A mismatch is `server-state`.
 /// For an enrolled store, the ledger and vault open through the held volume
 /// path so startup cannot follow a reassigned drive letter.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub async fn run_vm_profile(profile: crate::config::VmForeground) -> Result<()> {
     use crate::mcp::vm::Supervisor;
     let crate::config::VmForeground {
@@ -342,7 +360,7 @@ pub(crate) async fn serve_vm_profile_within(
         }
         // Each remaining task is joined exactly once, within its bound.
         if let Ok(result) = tokio::time::timeout(bound, &mut *task).await {
-            failures.extend(joined_task(result, category).err())
+            failures.extend(joined_task(result, category).err());
         } else {
             task.abort();
             drained = false;
@@ -624,6 +642,9 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 }
 
 /// No credential bytes are written until `connect()` has verified kernel identity.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub async fn bridge(config: LoadedClient) -> Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(profile) = config.delegated {

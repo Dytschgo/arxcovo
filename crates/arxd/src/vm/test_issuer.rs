@@ -444,7 +444,7 @@ pub(crate) struct Intent<'i, S, C> {
     minted: Mutex<Vec<Effect>>,
 }
 
-impl<'i, S: SelectedSource, C: Clock> Intent<'i, S, C> {
+impl<S: SelectedSource, C: Clock> Intent<'_, S, C> {
     /// Cancellation, then the durable admission, deadline, target and slots.
     fn guard(
         &self,

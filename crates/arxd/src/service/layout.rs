@@ -55,6 +55,9 @@ pub struct Layout {
     private_dirs: Vec<PathBuf>,
 }
 impl Layout {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn system() -> Result<Self, Error> {
         #[cfg(windows)]
         {
@@ -309,6 +312,7 @@ pub enum Policy {
 /// Unknown ACEs and untrusted owners still refuse. Denies never excuse an allow.
 #[cfg(any(windows, test))]
 pub(crate) fn check_windows_ancestor(p: &Protection) -> Result<(), Error> {
+    const CONTROL: u32 = 0x1000_0000 | 0x000d_0040;
     let Protection::Windows {
         owner,
         dacl_present,
@@ -321,7 +325,6 @@ pub(crate) fn check_windows_ancestor(p: &Protection) -> Result<(), Error> {
     // DELETE, WRITE_DAC, WRITE_OWNER, DELETE_CHILD and GENERIC_ALL.
     // Directory creation/EA/attributes (including GENERIC_WRITE) cannot
     // replace the protected existing child. Every ancestor is nonempty.
-    const CONTROL: u32 = 0x1000_0000 | 0x000d_0040;
     if *dacl_present
         && windows_trusted(owner)
         && aces.iter().all(|ace| match ace {
@@ -360,6 +363,9 @@ fn windows_trusted(s: &str) -> bool {
     )
 }
 /// `safe_local` means every ancestor was checked without following reparse points.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn check_protection(
     platform: Platform,
     policy: Policy,
@@ -488,7 +494,7 @@ mod tests {
                 inherit_only,
             }],
         };
-        for mask in [0, 2, 4, 6, 0x116, 0x4000_0000, 0x1200a9] {
+        for mask in [0, 2, 4, 6, 0x116, 0x4000_0000, 0x0012_00a9] {
             assert!(check_windows_ancestor(&fixture(mask, false)).is_ok());
         }
         // Separate rights, not only FULL_CONTROL: each confers control or
@@ -513,7 +519,7 @@ mod tests {
         for policy in [Policy::PrivateFile, Policy::PrivateDirectory] {
             // Even harmless or inherit-only foreign grants remain forbidden
             // on the final private object.
-            for mask in [0, 4, 0x1f01ff] {
+            for mask in [0, 4, 0x001f_01ff] {
                 for inherit_only in [false, true] {
                     let mut p = fixture(mask, inherit_only);
                     if let Protection::Windows { protected, .. } = &mut p {

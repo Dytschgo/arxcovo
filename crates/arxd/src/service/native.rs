@@ -85,6 +85,9 @@ fn checked(path: &Path, directory: bool, policy: Policy, read: bool) -> Result<O
 }
 
 /// Observe the fixed service layout. No arbitrary path override is exposed.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn observe_layout(layout: &Layout) -> Result<Vec<Observed>, Error> {
     if layout.platform() != os::PLATFORM {
         return Err(Error::Layout);
@@ -300,6 +303,9 @@ pub(super) fn read_fixture_tree(
 
 /// Protection and bytes come from the same no-follow handle. Only the fixed
 /// config is read. The existing parser performs fresh identity/pin checks.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn read_config(layout: &Layout) -> Result<ServiceConfig, Error> {
     read_config_with(layout, &NativeResolver, || {
         if layout.platform() != os::PLATFORM {
@@ -958,14 +964,14 @@ mod owner_preflight_tests {
     }
     #[test]
     fn owner_preflight_order_errors_and_pins() {
-        #[cfg(windows)]
-        let _hook: fn(&Layout) -> Result<(), Error> = owner_start_preflight;
         struct Pin<'a>(&'a RefCell<Vec<&'static str>>, &'static str);
         impl Drop for Pin<'_> {
             fn drop(&mut self) {
                 self.0.borrow_mut().push(self.1);
             }
         }
+        #[cfg(windows)]
+        let _hook: fn(&Layout) -> Result<(), Error> = owner_start_preflight;
         for fail in 0..=3 {
             let events = RefCell::new(vec![]);
             let op = |i, name, dropped| {

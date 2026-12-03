@@ -545,7 +545,7 @@ fn stage_target(slot: ArtifactSlot) -> StageTarget {
             size: 4,
             sha256: digest(b"seed"),
         },
-        deadline: Instant::now() + Duration::from_secs(600),
+        deadline: Instant::now() + Duration::from_mins(10),
     }
 }
 
@@ -567,6 +567,7 @@ pub(crate) fn assert_admission_closed() {
 /// match the configured selection exactly.
 #[test]
 fn open_requires_the_exact_selection() {
+    type Mutate = fn(&mut FakeSource, Id);
     let fixture = Fixture::new();
     let issuer = fixture.issuer();
     assert!(!issuer.epoch().effects_revoked());
@@ -574,7 +575,6 @@ fn open_requires_the_exact_selection() {
         TestIssuer::open(&Installation::fixture(), &fixture.ctl, source, &config()).err()
     };
     let windows = recipes().windows.recipe_id;
-    type Mutate = fn(&mut FakeSource, Id);
     let mutations: [(&str, Mutate, NativeRefusal); 10] = [
         ("missing seal", |s, _| s.seal = [0; 32], REFUSED),
         ("seal", |s, _| s.seal = [0xa2; 32], REFUSED),
@@ -764,7 +764,7 @@ fn intent_follows_durable_admission_and_replay_mints_nothing() {
 /// mints workers with an admitted request.
 #[test]
 fn the_intent_latch_is_claimed_once() {
-    let worker = PendingOperation::for_test(1, Instant::now() + Duration::from_secs(60));
+    let worker = PendingOperation::for_test(1, Instant::now() + Duration::from_mins(1));
     assert!(worker.admitted().is_none());
     assert!(worker.claim_intent());
     assert!(!worker.claim_intent());
@@ -828,6 +828,7 @@ fn a_refresh_that_outlives_the_worker_refuses() {
 /// an expired worker.
 #[test]
 fn launch_permit_binds_the_exact_plan_and_refreshes_at_consumption() {
+    type Drift = fn(&Fixture, &BuildSlots, &PendingOperation);
     let image = artifact(ArtifactRole::QemuImg, "E:/bundle/qemu-img.exe", 10);
     let golden = artifact(ArtifactRole::Golden, "D:/vms/golden/disk.qcow2", 11);
     let swapped = artifact(ArtifactRole::Golden, "D:/vms/golden/disk.qcow2", 12);
@@ -836,7 +837,6 @@ fn launch_permit_binds_the_exact_plan_and_refreshes_at_consumption() {
     let other = crate::vm::qemu_img::golden_info(&image, &swapped, &header).unwrap();
     let cwd = LocalPath::parse("D:/vms/work").unwrap();
 
-    type Drift = fn(&Fixture, &BuildSlots, &PendingOperation);
     let stale: [(&str, Option<Drift>); 5] = [
         ("exact", None),
         (
@@ -986,7 +986,7 @@ fn start_boot_derives_its_pair_and_admits_only_a_boot() {
     // An installed boot carries no installer stage.
     let stage =
         crate::vm::runtime::InstallerBudget::start(crate::vm::runtime::InstallerRecipe::Windows)
-            .stage(InstallerPhase::WindowsSetup, Duration::from_secs(60))
+            .stage(InstallerPhase::WindowsSetup, Duration::from_mins(1))
             .unwrap();
     let with_stage = LaunchTarget {
         installer: Some(stage),
@@ -1016,6 +1016,18 @@ fn start_boot_derives_its_pair_and_admits_only_a_boot() {
 /// with the same workspace, seal and plan kind cannot pass the handoff.
 #[test]
 fn checked_launch_adapter_refuses_an_authority_for_another_target() {
+    fn boot<'a>(
+        plan: &'a CommandPlan<'a>,
+        cwd: &'a LocalPath,
+        pair: PairSlots,
+        epoch: Id,
+    ) -> LaunchTarget<'a, 'a> {
+        LaunchTarget {
+            pair: Some(pair),
+            recipe: Some(recipes().windows),
+            ..target(plan, cwd, epoch)
+        }
+    }
     /// A crate-implementable permit that returns an authority it already
     /// holds, whatever target it is asked to consume.
     struct Reused(LaunchAuthority);
@@ -1036,18 +1048,6 @@ fn checked_launch_adapter_refuses_an_authority_for_another_target() {
     let cwd = LocalPath::parse("D:/vms/work").unwrap();
     let other_cwd = LocalPath::parse("D:/vms/other").unwrap();
     let ws = workspace(ACTIVE);
-    fn boot<'a>(
-        plan: &'a CommandPlan<'a>,
-        cwd: &'a LocalPath,
-        pair: PairSlots,
-        epoch: Id,
-    ) -> LaunchTarget<'a, 'a> {
-        LaunchTarget {
-            pair: Some(pair),
-            recipe: Some(recipes().windows),
-            ..target(plan, cwd, epoch)
-        }
-    }
     // One real authority, issued for the exact boot of a fresh start.
     let issued = || {
         let fixture = Fixture::new();
@@ -1533,11 +1533,11 @@ fn build_verification_boot_and_installer_stage_are_bound() {
     // phase, or expired deadline is refused.
     let live =
         crate::vm::runtime::InstallerBudget::start(crate::vm::runtime::InstallerRecipe::Ubuntu)
-            .stage(InstallerPhase::UbuntuInstall, Duration::from_secs(60))
+            .stage(InstallerPhase::UbuntuInstall, Duration::from_mins(1))
             .unwrap();
     let wrong_phase =
         crate::vm::runtime::InstallerBudget::start(crate::vm::runtime::InstallerRecipe::Windows)
-            .stage(InstallerPhase::WindowsSetup, Duration::from_secs(60))
+            .stage(InstallerPhase::WindowsSetup, Duration::from_mins(1))
             .unwrap();
     let expired =
         crate::vm::runtime::InstallerBudget::start(crate::vm::runtime::InstallerRecipe::Ubuntu)
@@ -1586,7 +1586,7 @@ fn intent_rides_out_transient_store_contention() {
                     std::thread::sleep(Duration::from_millis(60));
                     Ok(())
                 })
-                .unwrap()
+                .unwrap();
         });
         held.wait();
         issuer.intent(&worker, target, &fixture.cancel).is_ok()
@@ -1622,7 +1622,7 @@ fn contention_retry_stops_at_cancellation_or_revocation() {
                         std::thread::sleep(CONTENTION_BUDGET * 2);
                         Ok(())
                     })
-                    .unwrap()
+                    .unwrap();
             });
             held.wait();
             let began = Instant::now();

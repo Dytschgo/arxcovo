@@ -176,6 +176,9 @@ fn account_name(value: &str) -> bool {
 }
 
 /// Every check that needs no account, file or interface observation.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn check(r: &Request) -> Result<(), InstallError> {
     let dirs = [
         &r.workspace,
@@ -267,6 +270,9 @@ fn ids_valid(ids: &Ids) -> bool {
 
 /// Canonical installation bytes in the exact `cluster_runtime` `Settings`
 /// schema. Optional executor and delegated-build settings are never written.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn document(
     r: &Request,
     ids: &Ids,

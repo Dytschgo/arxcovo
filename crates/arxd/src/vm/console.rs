@@ -48,6 +48,9 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn from_png(bytes: Bytes) -> Result<Self, CaptureError> {
         let invalid = CaptureError::Fault;
         if bytes.len() > MAX_PNG || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -108,12 +111,21 @@ impl Frame {
 /// reparse points at open, and reconciles ambiguous leaves after QMP faults.
 pub trait CaptureArtifact: Send + 'static {
     fn path(&self) -> &Path;
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn open_verified(&self) -> std::io::Result<Box<dyn Read>>;
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn remove_verified(self) -> std::io::Result<()>;
 }
 
 /// Run on the QMP owner. A viewer disconnect must allow this request to
 /// finish, including its bounded QMP deadline and correlated file cleanup.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub async fn capture<R, W>(
     qmp: &mut Qmp<R, W>,
     artifact: impl CaptureArtifact,

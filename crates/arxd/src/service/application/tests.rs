@@ -102,8 +102,8 @@ impl Injected {
 }
 impl Hooks for Injected {
     fn load(&self) -> Result<(Layout, ServiceConfig), ExitCode> {
-        self.event("config")?;
         use sha2::{Digest, Sha256};
+        self.event("config")?;
         let (layout, mut v) = match &self.dashboard {
             Some(dashboard) => {
                 let mut v = windows_fixture();

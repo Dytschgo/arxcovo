@@ -39,7 +39,7 @@ fn check(condition: bool, name: &'static str) -> Result<()> {
 // contract, independent of the daemon implementation under observation.
 fn schemas() -> Vec<(&'static str, Value)> {
     let id = json!({"type":"string", "pattern":"^[0-9a-f]{32}$"});
-    let ttl = json!({"type":"integer","minimum":60,"maximum":2592000});
+    let ttl = json!({"type":"integer","minimum":60,"maximum":2_592_000});
     let cursor = json!({"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_-]+$"});
     let object = |properties: Value, required: &[&str]| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     let vm_request = object(

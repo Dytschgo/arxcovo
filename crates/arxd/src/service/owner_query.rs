@@ -95,6 +95,9 @@ impl Query {
             )
         )
     }
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn expect(
         self,
         expectation: Expect,
@@ -117,6 +120,9 @@ impl Query {
             _ => Ok(()),
         }
     }
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn gate(self, gate: Gate, primary: Artifact) -> Result<bool, Error> {
         self.safe(primary)?;
         Ok(match gate {
@@ -126,6 +132,9 @@ impl Query {
             Gate::ArtifactPresent => primary == Artifact::Identical,
         })
     }
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn macos_status(self, primary: Artifact) -> Result<Status, Error> {
         match (primary, self) {
             (Artifact::Absent, Self::Absent) => Ok(Status::NotInstalled),
@@ -138,6 +147,9 @@ impl Query {
             _ => Err(Error::Manager),
         }
     }
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn linux_status(self, primary: Artifact) -> Result<Status, Error> {
         self.safe(primary)?;
         match (primary, self) {

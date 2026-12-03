@@ -1,5 +1,5 @@
 //! Compose runtime secrets. The owner provisions user-scope DPAPI files in a
-//! separately pinned private directory. Only ciphertext references enter SQLite.
+//! separately pinned private directory. Only ciphertext references enter `SQLite`.
 use super::{
     Id,
     compose::{Intent, SecretRef},
@@ -174,7 +174,7 @@ impl<'a> Delivery<'a> {
         use std::time::Duration;
         use tokio::time::{Instant, sleep};
 
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + Duration::from_mins(2);
         let mut reconcile = false;
         loop {
             let response = channel
@@ -214,7 +214,7 @@ impl<'a> Delivery<'a> {
                 }
                 OperationState::Ambiguous if !reconcile => reconcile = true,
                 OperationState::Running if Instant::now() < deadline => {
-                    sleep(Duration::from_millis(250)).await
+                    sleep(Duration::from_millis(250)).await;
                 }
                 _ => anyhow::bail!("Compose secret operation is unproven"),
             }
@@ -229,6 +229,7 @@ impl<'a> Delivery<'a> {
         initial: bool,
         mark: impl FnOnce() -> Result<()>,
     ) -> Result<bool> {
+        use arx_guest::compose::RejectCode;
         use arx_guest::compose::{OperationKind, OperationStage, OperationState};
         let bytes = source.open(self.secret.reference)?;
         ensure!(
@@ -250,7 +251,6 @@ impl<'a> Delivery<'a> {
                 data,
             })
             .await?;
-        use arx_guest::compose::RejectCode;
         if initial
             && matches!(
                 &response,

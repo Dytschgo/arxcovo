@@ -1305,6 +1305,9 @@ mod vm {
         #[tokio::test]
         #[ignore = "subprocess-only connector fixture; changes only the child's TokenOwner"]
         async fn connector_fixture() {
+            use std::sync::atomic::{AtomicU16, Ordering::SeqCst};
+            const HANG_LEG: Duration = Duration::from_secs(3);
+            type Probed = Arc<std::sync::Mutex<Option<std::io::Result<()>>>>;
             assert_eq!(std::env::var(FIXTURE_ENV).as_deref(), Ok("1"));
             let probe = tempfile::Builder::new()
                 .prefix("publish-probe-")
@@ -1323,7 +1326,6 @@ mod vm {
             secure(root);
             assert_secured("fixture root", root);
             let (binary, binary_receipt) = fixture_binary(root);
-            use std::sync::atomic::{AtomicU16, Ordering::SeqCst};
             let app_status = Arc::new(AtomicU16::new(503));
             let (origin_port, ca_path, ca_receipt, origin_task) =
                 origin(root, app_status.clone()).await;
@@ -1540,7 +1542,6 @@ mod vm {
             secure(&root.join("hang.flag"));
             assert_secured("hang flag", &root.join("hang.flag"));
             // Readiness bound, grace and Job kill, plus spawn slack.
-            const HANG_LEG: Duration = Duration::from_secs(3);
             let hang_started = std::time::Instant::now();
             let error = match timeout(HANG_LEG, Connector::start(&plan))
                 .await
@@ -1607,7 +1608,6 @@ mod vm {
                     .collect::<Vec<_>>()
             };
             assert!(ingress_files().is_empty());
-            type Probed = Arc<std::sync::Mutex<Option<std::io::Result<()>>>>;
             let failed_write = |probe: Box<dyn FnOnce(&Path) + Send>| async {
                 *super::publish::connector::FAILED_WRITE_PROBE
                     .lock()

@@ -150,6 +150,9 @@ fn lock(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn set_password(dir: &Path) -> Result<()> {
     let _lock = lock(dir).context(
         "Could not lock the dashboard password file. Check the private state directory and stop the dashboard daemon before retrying.",
@@ -1240,6 +1243,12 @@ mod tests {
 
     #[test]
     fn password_validation_reports_safe_messages() {
+        struct BrokenStdin;
+        impl Read for BrokenStdin {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("must not expose the inner error"))
+            }
+        }
         for (input, message) in [
             (
                 b"\n".to_vec(),
@@ -1257,12 +1266,6 @@ mod tests {
         ] {
             let error = read_password(&mut input.as_slice(), &InputMode::Piped).unwrap_err();
             assert_eq!(error.to_string(), message);
-        }
-        struct BrokenStdin;
-        impl Read for BrokenStdin {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("must not expose the inner error"))
-            }
         }
         let mut unreadable = io::BufReader::new(BrokenStdin);
         let error = read_password(&mut unreadable, &InputMode::Piped).unwrap_err();

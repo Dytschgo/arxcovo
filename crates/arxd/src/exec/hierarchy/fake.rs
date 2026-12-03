@@ -1040,6 +1040,19 @@ pub(crate) fn startup_setup(
     waiting: bool,
     barrier: std::sync::Arc<dyn Fn(&'static str) + Send + Sync>,
 ) -> SetupOutcome {
+    struct ClockSeam {
+        now: Cell<Duration>,
+        barrier: std::sync::Arc<dyn Fn(&'static str) + Send + Sync>,
+    }
+    impl Clock for ClockSeam {
+        fn now(&self) -> Duration {
+            self.now.get()
+        }
+        fn sleep(&self, duration: Duration) {
+            (self.barrier)("wait");
+            self.now.set(self.now.get() + duration);
+        }
+    }
     let fs = Fake::new();
     if failure {
         fs.0.borrow_mut().status.bytes.clear();
@@ -1058,19 +1071,6 @@ pub(crate) fn startup_setup(
             seam("s9");
         }
     }));
-    struct ClockSeam {
-        now: Cell<Duration>,
-        barrier: std::sync::Arc<dyn Fn(&'static str) + Send + Sync>,
-    }
-    impl Clock for ClockSeam {
-        fn now(&self) -> Duration {
-            self.now.get()
-        }
-        fn sleep(&self, duration: Duration) {
-            (self.barrier)("wait");
-            self.now.set(self.now.get() + duration);
-        }
-    }
     let clock = ClockSeam {
         now: Cell::new(Duration::ZERO),
         barrier,

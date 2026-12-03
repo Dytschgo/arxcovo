@@ -219,6 +219,9 @@ pub async fn run_application<A: super::Application>(app: &mut A) -> ExitCode {
 
 /// `SetTokenOwner` = `TokenUser` on the current process only. The allocation is
 /// word-aligned because `TOKEN_USER` contains a SID pointer.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn set_current_token_owner() -> Result<(), ExitCode> {
     unsafe {
         let mut token = ptr::null_mut();

@@ -373,6 +373,7 @@ fn posix_custody_cannot_name_a_plan_input() {
 #[test]
 fn admission_binds_the_held_objects_to_the_exact_plan_inputs() {
     use crate::vm::qemu_args::{BootPurpose, BootRecipe, SerialName, StaticNetwork};
+    use EgressRefusal::*;
     let dir = fixtures::private_dir();
     let twin = fixtures::private_dir();
     let body = fixtures::policy_text();
@@ -456,7 +457,6 @@ fn admission_binds_the_held_objects_to_the_exact_plan_inputs() {
             ..configured
         },
     )));
-    use EgressRefusal::*;
     for (case, refusal, label) in [
         (
             EgressEvidence {
@@ -1063,7 +1063,7 @@ mod fixtures {
         }
     }
 
-    /// 0700, or TokenUser owner with a protected TokenUser-only DACL.
+    /// 0700, or `TokenUser` owner with a protected TokenUser-only DACL.
     pub(super) fn private_dir() -> PrivateDir {
         let root = std::env::temp_dir().canonicalize().unwrap();
         #[cfg(windows)]
@@ -1108,8 +1108,8 @@ mod fixtures {
         digest(body)
     }
 
-    /// TokenUser owner and a protected DACL with one explicit,
-    /// non-inheritable TokenUser FullControl entry.
+    /// `TokenUser` owner and a protected DACL with one explicit,
+    /// non-inheritable `TokenUser` `FullControl` entry.
     #[cfg(windows)]
     fn protect(path: &Path) {
         set_dacl(path, "(A;;FA;;;{u})");
@@ -1176,8 +1176,8 @@ mod fixtures {
         crate::config::VmRuntimeProfile::parse(&serde_json::to_vec(&value).unwrap()).unwrap()
     }
 
-    /// TokenUser owner and a protected DACL `aces`, where `{u}` names
-    /// TokenUser.
+    /// `TokenUser` owner and a protected DACL `aces`, where `{u}` names
+    /// `TokenUser`.
     #[cfg(windows)]
     pub(super) fn set_dacl(path: &Path, aces: &str) {
         use std::{os::windows::ffi::OsStrExt, ptr};

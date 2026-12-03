@@ -167,6 +167,9 @@ fn create_with(
     random: impl FnOnce(&mut [u8; 32]) -> Result<(), ClientError>,
     ops: &mut impl PostCreateOps,
 ) -> Result<String, ClientError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    #[cfg(windows)]
+    use std::os::windows::io::AsHandle;
     if !crate::service::config::valid_principal(principal) || !lexical(out, cfg!(windows)) {
         return Err(ClientError::Argument);
     }
@@ -175,7 +178,6 @@ fn create_with(
     }
     let mut owner = Secrets::new(capacity(address, server)?);
     random(&mut owner.raw)?;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     for (i, byte) in owner.raw.iter().enumerate() {
         owner.token[i * 2] = HEX[(byte >> 4) as usize];
         owner.token[i * 2 + 1] = HEX[(byte & 15) as usize];
@@ -186,8 +188,6 @@ fn create_with(
     let file = parent.create()?; // Exclusive create: all subsequent errors are Partial.
     #[cfg(unix)]
     use std::os::fd::AsFd;
-    #[cfg(windows)]
-    use std::os::windows::io::AsHandle;
     #[cfg(unix)]
     partial(ops.mode(file.as_fd()))?;
     #[cfg(unix)]

@@ -133,6 +133,7 @@ fn owner_socket_rule_matches_the_owner_endpoint_policy() {
 
 #[test]
 fn paths_are_absolute_canonical_and_pairwise_disjoint() {
+    type Field = fn(&mut Request) -> &mut String;
     for bad in [
         "relative",
         "/",
@@ -150,7 +151,6 @@ fn paths_are_absolute_canonical_and_pairwise_disjoint() {
     assert!(!posix_path(&format!("/{}", "a".repeat(256))));
     assert!(!posix_path(&"/a".repeat(2048)));
     assert!(posix_path(&format!("/{}", "a".repeat(255))));
-    type Field = fn(&mut Request) -> &mut String;
     let fields: [Field; 7] = [
         |r| &mut r.out,
         |r| &mut r.workspace,
@@ -258,9 +258,9 @@ fn endpoints_are_canonical_private_and_paired() {
 
 #[test]
 fn identities_are_nonzero_distinct_and_bounded() {
+    type Field = fn(&mut Ids) -> &mut u32;
     let r = request(Role::Founder);
     assert!(document(&r, &IDS, Some([1; 16])).is_ok());
-    type Field = fn(&mut Ids) -> &mut u32;
     let fields: [Field; 6] = [
         |i| &mut i.owner_uid,
         |i| &mut i.owner_gid,

@@ -108,16 +108,25 @@ pub trait Application {
     async fn preflight(&mut self);
     fn start_discovery(&mut self);
     async fn serve(&mut self) -> Result<(), ExitCode>;
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn stop_accepting(&mut self) -> Result<(), ExitCode>;
     async fn drain(&mut self) -> Result<(), ExitCode>;
     async fn finish_after_drain(&mut self, _drained: bool) -> Result<(), ExitCode> {
         Ok(())
     }
     async fn service_stop(&mut self) -> Result<(), ExitCode>;
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn release(&mut self) -> Result<(), ExitCode>;
 }
 /// Repeated pending reports are heartbeats; adapters increment checkpoints.
 pub trait Reporter {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn report(&mut self, state: State, code: ExitCode) -> Result<(), ExitCode>;
 }
 

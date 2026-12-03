@@ -15,6 +15,9 @@ pub enum NameError {
 }
 
 impl StaticName {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn parse(value: &str) -> Result<Self, NameError> {
         let bytes = value.as_bytes();
         if !(1..=63).contains(&bytes.len())
@@ -35,6 +38,9 @@ impl StaticName {
 
     /// Check the normalized name against the complete local host catalog
     /// inside the same transaction as insertion. Include uncommitted names.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn require_available(&self, occupied: impl FnOnce(&Self) -> bool) -> Result<(), NameError> {
         if occupied(self) {
             return Err(NameError::Unavailable);
@@ -84,6 +90,9 @@ pub enum StaticEvent {
 pub struct InvalidTransition;
 
 impl StaticState {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn settle(self, event: StaticEvent) -> Result<Self, InvalidTransition> {
         use StaticEvent as Event;
         match (self, event) {
@@ -119,6 +128,9 @@ pub enum StaticRefusal {
 
 /// Apply this after resolving an ID in the static catalog. The storage
 /// adapter must keep TEST and staging cleanup capabilities disjoint.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn authorize_agent(
     target: Option<(&str, StaticState)>,
     principal: &str,
@@ -196,6 +208,9 @@ pub struct OriginPortLease {
 }
 
 impl OriginPortLease {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn acquire() -> std::io::Result<Self> {
         let mut nonce = [0];
         // getrandom's error type implements std::error::Error only with its

@@ -38,6 +38,9 @@ pub enum Refusal {
 pub struct SnapshotName(String);
 
 impl SnapshotName {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn parse(name: &str) -> Result<Self, Refusal> {
         if !(1..=48).contains(&name.len())
             || !name
@@ -126,7 +129,7 @@ pub struct StoredPair {
 }
 
 /// Only evidence for the exact active generation and its last writer qualifies.
-/// A sealed initial generation can report CleanRelease with the same proof.
+/// A sealed initial generation can report `CleanRelease` with the same proof.
 pub struct ActiveRelease {
     pub generation: Id,
     pub writer_epoch: Id,
@@ -150,6 +153,9 @@ pub struct Destination {
 impl Destination {
     /// Generate independent keys. The eventual store must also reject reuse
     /// against durable intents and committed/quarantined objects.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn generate() -> Result<Self, getrandom::Error> {
         fn key() -> Result<Id, getrandom::Error> {
             let mut bytes = [0; 16];
@@ -198,6 +204,9 @@ pub struct CopyPlan {
 }
 
 impl CopyPlan {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn new(
         intent: Intent,
         root: &LocalPath,
@@ -349,7 +358,7 @@ impl CopyPlan {
         &self.destination_paths
     }
 
-    /// Incremental reservation for VmPolicy::disk. Active and selected
+    /// Incremental reservation for `VmPolicy::disk`. Active and selected
     /// source claims remain independently charged. Golden charge is shared.
     pub fn additional_claim(&self) -> DiskClaim {
         self.claim
@@ -436,6 +445,9 @@ impl CopyBudget<'_> {
         self.deadline
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn check(&self) -> Result<(), Refusal> {
         if (self.cancelled)() {
             return Err(Refusal::Cancelled);
@@ -455,6 +467,9 @@ impl CopyBudget<'_> {
 pub trait CopyCustody {
     /// Recheck exact live worker/lease ownership and pinned volume capacity
     /// (caller-available and total free space, claims, and reserve).
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn checkpoint(
         &mut self,
         plan: &CopyPlan,
@@ -462,10 +477,16 @@ pub trait CopyCustody {
         budget: &CopyBudget<'_>,
     ) -> Result<(), Refusal>;
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn observe(&mut self, side: Side, budget: &CopyBudget<'_>)
     -> Result<[Observation; 2], Refusal>;
 
     /// Read one exact range from the retained object or fail.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn read(
         &mut self,
         side: Side,
@@ -476,6 +497,9 @@ pub trait CopyCustody {
     ) -> Result<(), Refusal>;
 
     /// Write one exact range to the never-activated object or fail.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn write_staging(
         &mut self,
         file: FileRole,
@@ -486,6 +510,9 @@ pub trait CopyCustody {
 
     /// Verify retained, sealed golden identity and pin from immutable
     /// custody and return its first cluster. No unbounded rehash here.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn golden_header(
         &mut self,
         golden: &Golden,
@@ -496,6 +523,9 @@ pub trait CopyCustody {
     /// Execute only the sealed read-only helper. Enforce the output bound
     /// and require exit success, Job-empty, joined workers and custody
     /// revalidation before returning an output length.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn inspect(
         &mut self,
         info: &SnapshotInfo<'_>,
@@ -505,6 +535,9 @@ pub trait CopyCustody {
 
     /// Flush both files and prove durable creation of their directory and
     /// objects. On failure they remain charged under the existing intent.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn flush_staging(&mut self, budget: &CopyBudget<'_>) -> Result<(), Refusal>;
 }
 
@@ -671,6 +704,9 @@ impl VerifiedCopy<'_> {
 
     /// Revalidate immediately before settlement. The transaction must still
     /// compare the durable operation, active and selected snapshot records.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn recheck(&mut self) -> Result<(), Refusal> {
         self.run.check_objects(
             self.custody,
@@ -691,6 +727,9 @@ impl VerifiedCopy<'_> {
 /// worker. Reads at most 4x the source pair length plus up to four header
 /// clusters. Writes at most one pair with no file-size-dependent allocation.
 /// On refusal the operation retains its slots and claims for reconciliation.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn copy_pair<'a>(
     plan: &'a CopyPlan,
     worker: &'a PendingOperation,
@@ -1467,7 +1506,7 @@ mod tests {
             let plan = build(request, limits()).unwrap_or_else(|e| panic!("{e:?}"));
             let now = Cell::new(Instant::now());
             let cancelled = Cell::new(false);
-            let worker = worker(now.get(), Duration::from_secs(3600));
+            let worker = worker(now.get(), Duration::from_hours(1));
             let deadline = now.get() + SNAPSHOT_COPY_MAXIMUM;
             assert_eq!(snapshot_deadline(&worker, now.get()), deadline);
             let mut fake = fake(&plan, &worker, disk, fault, &now, &cancelled);

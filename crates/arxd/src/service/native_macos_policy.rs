@@ -46,7 +46,7 @@ pub(super) fn classify(r: &Record, requested: &str) -> Result<(u32, u32), Error>
         })
         || r.uuid
             .bytes()
-            .filter(|c| c.is_ascii_hexdigit())
+            .filter(u8::is_ascii_hexdigit)
             .all(|c| c == b'0')
         || (requested != r.name && requested != r.uid)
     {

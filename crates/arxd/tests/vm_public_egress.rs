@@ -392,6 +392,7 @@ fn restricted_origin_and_test_argv_are_unchanged_by_the_new_variant() {
 
 #[test]
 fn policy_parse_accepts_exactly_the_v1_contract() {
+    use EgressRefusal::*;
     let parsed = policy();
     assert_eq!(parsed.uplink().interface_index, 12);
     assert_eq!(parsed.uplink().interface_luid, LUID);
@@ -414,7 +415,6 @@ fn policy_parse_accepts_exactly_the_v1_contract() {
         "zero deny lines"
     );
 
-    use EgressRefusal::*;
     let head = |replace: &str, with: &str| HEAD.replacen(replace, with, 1);
     let cases: Vec<(String, EgressRefusal, &str)> = vec![
         (
@@ -916,6 +916,7 @@ fn set_mode(path: &Path, mode: u32) {
 
 #[test]
 fn custody_reads_the_pinned_policy_read_only_through_a_held_handle() {
+    use EgressRefusal::*;
     let dir = PrivateDir::new();
     let body = policy_text();
     let pin = dir.write("policy.txt", body.as_bytes());
@@ -924,7 +925,6 @@ fn custody_reads_the_pinned_policy_read_only_through_a_held_handle() {
     assert_eq!(custodied.policy(), &policy());
     assert_eq!(custodied.verify(), Ok(()));
 
-    use EgressRefusal::*;
     let other = ArtifactPin {
         sha256: [0; 32],
         ..pin
@@ -1117,6 +1117,7 @@ fn the_patched_executable_is_held_read_only_and_measured() {
 
 #[test]
 fn admission_refuses_missing_or_mismatched_evidence_with_typed_reasons() {
+    use EgressRefusal::*;
     let dir = PrivateDir::new();
     let pin = dir.write("policy.txt", policy_text().as_bytes());
     let custodied = CustodiedPolicy::open(dir.path(), "policy.txt", pin).unwrap();
@@ -1181,7 +1182,6 @@ fn admission_refuses_missing_or_mismatched_evidence_with_typed_reasons() {
         registry: None,
     };
 
-    use EgressRefusal::*;
     let mut checked = vec![
         (admit(&restricted, full), PlanMismatch),
         (admit(&respelled_plan, full), PolicyMismatch),
@@ -1436,6 +1436,7 @@ fn parse(value: &Value) -> anyhow::Result<VmRuntimeProfile> {
 
 #[test]
 fn the_patched_manifest_is_a_separate_config_pin_that_stays_refused() {
+    type Mutation = (&'static str, Box<dyn Fn(&mut Value)>);
     let plain = parse(&profile()).unwrap();
     assert_eq!(plain.public_egress_manifest_id(), None);
     assert_eq!(plain.public_egress_binary(), None);
@@ -1473,7 +1474,6 @@ fn the_patched_manifest_is_a_separate_config_pin_that_stays_refused() {
     let stock = parse(&stock).unwrap().public_egress_binary().unwrap();
     assert_eq!(stock.qualify(), Err(EgressRefusal::BinaryStock));
 
-    type Mutation = (&'static str, Box<dyn Fn(&mut Value)>);
     let mutations: Vec<Mutation> = vec![
         ("null", Box::new(|v| v["public_egress"] = Value::Null)),
         (

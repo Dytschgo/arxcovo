@@ -49,10 +49,16 @@ pub struct OwnerRecord {
     state: RightState,
 }
 impl OwnerRecord {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn encode(&self) -> Result<Vec<u8>, Failure> {
         serde_json::to_vec(self).map_err(|_| Failure::Io)
     }
     /// Only a read through the pinned private store establishes authority.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn decode(bytes: &[u8]) -> Result<Self, Failure> {
         if bytes.len() > 512 {
             return Err(Failure::RecoveryRequired);
@@ -93,6 +99,9 @@ pub struct Configure {
     batch: BatchObservation,
 }
 impl Configure {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn from_plan(
         layout: &Layout,
         plan: &Plan,
@@ -170,7 +179,13 @@ impl Configure {
 /// checks identity through publication. Errors may have taken effect; reread on
 /// the next command. Native errors must use fixed Failure tokens only.
 pub trait OwnerStore {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn record(&mut self) -> Result<Option<(OwnerRecord, [u8; 32])>, Failure>;
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn replace_record(
         &mut self,
         expected: Option<[u8; 32]>,
@@ -178,16 +193,31 @@ pub trait OwnerStore {
     ) -> Result<[u8; 32], Failure>;
     /// Recheck expected config hash and fresh account pins, pin source/parent,
     /// create-new private staging and flush it. Do not publish or mutate rights.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn stage_config(&mut self, bytes: &[u8], expected: Option<[u8; 32]>) -> Result<(), Failure>;
     /// Publish only the staged identity/bytes with compare-and-replace checks.
     /// An error may mean publication already happened; never infer rollback.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn publish_config(&mut self) -> Result<(), Failure>;
 }
 /// Direct assignment only, exactly the validated ordinary SID. Errors from a
 /// mutation mean unknown outcome. No production implementation in this slice.
 pub trait BatchRight {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn observe(&mut self, sid: &str) -> Result<bool, Failure>;
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn grant(&mut self, sid: &str) -> Result<(), Failure>;
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn revoke(&mut self, sid: &str) -> Result<(), Failure>;
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -203,6 +233,9 @@ impl BatchObservation {
         self.recorded_grant
     }
 }
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn observe_batch(
     sid: &str,
     s: &mut impl OwnerStore,
@@ -225,6 +258,9 @@ pub enum Recovery {
     NotGranted,
     Unproven,
 }
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn recover(s: &mut impl OwnerStore, r: &mut impl BatchRight) -> Result<Recovery, Failure> {
     let Some((mut record, expected)) = s.record()? else {
         return Ok(Recovery::Clean);
@@ -247,6 +283,9 @@ pub fn recover(s: &mut impl OwnerStore, r: &mut impl BatchRight) -> Result<Recov
 }
 /// Caller runs recovery first, all calls under the same owner lock. Never
 /// compensates a grant, including publication errors with an unknown effect.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn configure(
     req: &Configure,
     s: &mut impl OwnerStore,
@@ -316,6 +355,9 @@ impl std::fmt::Display for RightReport {
     }
 }
 /// No config, account resolution or workspace dependency. Caller recovers first.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn uninstall_right(
     s: &mut impl OwnerStore,
     r: &mut impl BatchRight,

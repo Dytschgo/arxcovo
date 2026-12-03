@@ -127,6 +127,9 @@ pub struct OwnerContext<'a> {
     pub running_binary: &'a Path,
 }
 pub trait OsManager {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     fn apply(&mut self, operation: &Operation) -> Result<(), Error>;
 }
 impl Plan {
@@ -138,6 +141,9 @@ impl Plan {
         &self.operations
     }
     /// Stops on the first error. No automatic rollback/takeover after partial failure.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn execute(&self, manager: &mut impl OsManager) -> Result<(), Error> {
         if self.transaction_only {
             return Err(Error::NativeAdapterMissing);
@@ -347,6 +353,9 @@ fn unix_plan(l: &Layout, action: Action) -> Result<Plan, Error> {
         transaction_only: false,
     })
 }
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn owner_plan(l: &Layout, c: &OwnerContext<'_>, action: Action) -> Result<Plan, Error> {
     authorize(
         l,
@@ -427,6 +436,9 @@ pub fn owner_plan(l: &Layout, c: &OwnerContext<'_>, action: Action) -> Result<Pl
 /// Windows requires `Some(observe_batch(...))` from the locked private session;
 /// Unix requires None and has no LSA/provenance dependency. The config mirror
 /// never authorizes ownership. Changing the build pin requires uninstall.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn configure_plan(
     l: &Layout,
     c: &OwnerContext<'_>,
@@ -488,6 +500,9 @@ pub fn configure_plan(
 }
 /// Windows ignores config/resolver: use `owner_plan(Uninstall)` without a config,
 /// then `uninstall_right` under the session lock. Unix retains revalidation.
+/// # Errors
+///
+/// Returns an error when the operation fails.
 pub fn uninstall_plan(
     l: &Layout,
     c: &OwnerContext<'_>,

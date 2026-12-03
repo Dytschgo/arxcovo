@@ -130,6 +130,9 @@ impl Dashboard {
 }
 
 impl Listener {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails.
     pub fn router(
         &self,
         config: &DashboardConfig,

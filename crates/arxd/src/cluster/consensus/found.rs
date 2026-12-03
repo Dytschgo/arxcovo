@@ -1202,7 +1202,7 @@ impl ConsensusNode {
                 return Err(FoundError::Unavailable);
             }
             while owners.set.try_join_next().is_some() {}
-            let Some(sm) = self.sm.as_ref().cloned() else {
+            let Some(sm) = self.sm.clone() else {
                 #[cfg(test)]
                 observation::mark(
                     &obs,
