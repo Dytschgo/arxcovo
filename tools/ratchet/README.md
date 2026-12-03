@@ -146,6 +146,13 @@ red time.
   trusted history and the root certificate. All production items in this file
   are compiled on Windows, so the scope needs no platform exclusions.
 
+  `compose-backup-custody` measures the owner retirement and managed
+  namespace custody functions in `vm/compose_backup_owner.rs` and
+  `vm/compose_backup.rs`, judged by `cargo test -p arxd --lib
+  vm::compose_backup::`. It applies the same function-label filter to the
+  sweep and its unsharded inventory. The two delete-fence scopes cover
+  agent dispatch.
+
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
   items compiled for another platform than the x86_64 Windows sweep

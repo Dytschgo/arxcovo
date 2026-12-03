@@ -19,6 +19,7 @@ on:
           - windows-security
           - cluster-join-receipt
           - static-compose-custody
+          - compose-backup-custody
           - agent-delete-fence
           - foreground-mcp-delete-fence
 permissions:

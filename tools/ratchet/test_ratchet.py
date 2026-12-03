@@ -902,6 +902,33 @@ class MutationTests(unittest.TestCase):
             with self.subTest(kept=name):
                 self.assertFalse(pattern.search(name))
 
+    def test_compose_backup_custody_scope_filters_both_run_and_recorded_mutants(self):
+        scope = "compose-backup-custody"
+        managed, owner = SCOPES[scope]["files"]
+        inventory = list_argv(scope)
+        argv = mutants_argv(scope, "out", shard="0/6")
+        self.assertEqual(inventory[inventory.index("--file"):], argv[argv.index("--file"):argv.index("--shard")])
+        self.assertIn("--cargo-test-arg=vm::compose_backup::", argv)
+
+        admitted = [
+            {"package": "arxd", "file": file, "name": f"{file}:{label}"}
+            for file, label in [
+                (managed, "960:5: replace check_no_reparse -> Result<()> with Ok(())"),
+                (managed, "724:23: replace && with || in <impl BackupCustody for ManagedBackupDir>::cleanup_partial_staging"),
+                (owner, "43:19: replace match guard list == \"--list\" with true in parse"),
+                (owner, "217:12: delete ! in retire"),
+            ]
+        ]
+        self.assertEqual(collect_mutants.read_mutant_list(scope, admitted), [row["name"] for row in admitted])
+        for file, label in [
+            (managed, "87:9: replace BackupOpStatus::parse -> rusqlite::Result<Self> with Ok(Default::default())"),
+            (owner, "290:38: replace | with & in open_at"),
+            (owner, "97:21: delete match arm (_, _, Some(_), _) in run"),
+        ]:
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "outside scope"):
+                record = {"package": "arxd", "file": file, "name": f"{file}:{label}"}
+                collect_mutants.read_mutant_list(scope, [record])
+
     def test_the_reviewed_source_keeps_every_exclusion_pinned(self):
         spec = SCOPES["public-egress"]
         (path,) = spec["files"]

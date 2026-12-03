@@ -112,6 +112,27 @@ SCOPES = {
                   "held-directory disjointness, enrollment isolation and revalidation",
         "shards": 3,
     },
+    "compose-backup-custody": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/vm/compose_backup.rs", "crates/arxd/src/vm/compose_backup_owner.rs"],
+        "tests": [],
+        "lib_tests": "vm::compose_backup::",
+        # Match the function names in cargo-mutants' replacement and expression
+        # labels. These functions are shared with Windows or Windows-only.
+        "include_re": (
+            r"^crates/arxd/src/vm/compose_backup\.rs:[0-9]+:[0-9]+: "
+            r"(?:replace |.* in )(?:ManagedBackupDir::open|staging_leaf_path|settled_leaf_path|"
+            r"<impl BackupCustody for ManagedBackupDir>::cleanup_partial_staging|"
+            r"ensure_disjoint_roots|private_subdir|check_no_reparse|is_reparse|remove_attributed_file)"
+            r"(?: -> .*|$)"
+            r"|^crates/arxd/src/vm/compose_backup_owner\.rs:[0-9]+:[0-9]+: "
+            r"(?:replace |.* in )(?:OwnerRetirementProof::backup_id|parse|backup_retire_cli|"
+            r"require_authority|confirm|retire)(?: -> .*|$)"
+        ),
+        "covers": "Compose backup custody: local owner authority and confirmation, "
+                  "retirement ordering, private roots, safe leaves and attributed cleanup",
+        "shards": 6,
+    },
     "agent-delete-fence": {
         "package": "arxd",
         "files": ["crates/arxd/src/mcp/vm/forwarded.rs"],
@@ -212,8 +233,10 @@ def judge(spec):
 
 
 def scope_filters(spec):
-    """The mutated files and the inactive-line exclusion; the sweep and the listing share them."""
+    """The source and label filters shared by the sweep and the listing."""
     argv = [arg for path in spec["files"] for arg in ("--file", path)]
+    if "include_re" in spec:
+        argv += ["--re", spec["include_re"]]
     if inactive_lines(spec):
         (path,) = spec["files"]
         lines = "|".join(str(line) for line in inactive_lines(spec))
@@ -472,10 +495,11 @@ def count(value, name):
 
 
 def in_scope(spec, mutant):
-    """A mutant record (listed or tested) belongs to the scope's package and files."""
+    """A mutant record (listed or tested) belongs to the scope's package, files and labels."""
     name, path = mutant.get("name"), mutant.get("file")
     return (mutant.get("package") == spec["package"] and path in spec["files"]
-            and type(name) is str and name.startswith(f"{path}:"))
+            and type(name) is str and name.startswith(f"{path}:")
+            and ("include_re" not in spec or re.search(spec["include_re"], name) is not None))
 
 
 def read_mutant_list(scope, document):
