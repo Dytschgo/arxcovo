@@ -50,7 +50,8 @@ pub struct Frame {
 impl Frame {
     /// # Errors
     ///
-    /// Returns [`CaptureError::Fault`] when the bytes are not one bounded PNG with a single IHDR and IDAT.
+    /// Returns [`CaptureError::Fault`] when the bytes are not one bounded PNG with a
+    /// single IHDR and at least one non-empty IDAT.
     pub fn from_png(bytes: Bytes) -> Result<Self, CaptureError> {
         let invalid = CaptureError::Fault;
         if bytes.len() > MAX_PNG || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {

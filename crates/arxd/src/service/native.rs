@@ -88,7 +88,9 @@ fn checked(path: &Path, directory: bool, policy: Policy, read: bool) -> Result<O
 ///
 /// # Errors
 ///
-/// Returns [`Error::Layout`] when the layout is for another platform or a path cannot be observed.
+/// Returns [`Error::Layout`] when the layout is for another platform or a path is
+/// not the fixed layout, and [`Error::Permissions`] when an opened object's
+/// protection does not match.
 pub fn observe_layout(layout: &Layout) -> Result<Vec<Observed>, Error> {
     if layout.platform() != os::PLATFORM {
         return Err(Error::Layout);
@@ -307,7 +309,10 @@ pub(super) fn read_fixture_tree(
 ///
 /// # Errors
 ///
-/// Returns [`Error::Layout`] when the layout platform differs or the pinned config cannot be read.
+/// Returns [`Error::Layout`] or [`Error::Permissions`] when the pinned files cannot
+/// be opened, and [`Error::Config`], [`Error::Rights`], [`Error::Identity`],
+/// [`Error::AccountMissing`], or [`Error::Workspace`] when
+/// [`ServiceConfig::parse_inventory`] refuses the bytes.
 pub fn read_config(layout: &Layout) -> Result<ServiceConfig, Error> {
     read_config_with(layout, &NativeResolver, || {
         if layout.platform() != os::PLATFORM {

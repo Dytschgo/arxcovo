@@ -207,7 +207,10 @@ pub struct CopyPlan {
 impl CopyPlan {
     /// # Errors
     ///
-    /// Returns [`Refusal::Bounds`], [`Refusal::Limit`], [`Refusal::DirtyCapture`], or [`Refusal::ReleaseUnverified`] when the intent is refused.
+    /// Returns [`Refusal::Bounds`], [`Refusal::ReleaseUnverified`],
+    /// [`Refusal::DirtyCapture`], [`Refusal::Limit`], [`Refusal::Compatibility`],
+    /// [`Refusal::VarsPair`], [`Refusal::Identity`], or [`Refusal::Disk`] when the
+    /// intent cannot be admitted.
     pub fn new(
         intent: Intent,
         root: &LocalPath,
@@ -531,7 +534,10 @@ pub trait CopyCustody {
     ///
     /// # Errors
     ///
-    /// Returns [`Refusal::Identity`] when the snapshot info does not match the retained object.
+    /// Returns [`Refusal::Cancelled`] or [`Refusal::Deadline`] from the budget,
+    /// [`Refusal::Inspection`] when the path is not a held disk, [`Refusal::Identity`]
+    /// when the named identity disagrees, or [`Refusal::Custody`] when the slot
+    /// cannot be re-pinned.
     fn inspect(
         &mut self,
         info: &SnapshotInfo<'_>,
@@ -544,7 +550,9 @@ pub trait CopyCustody {
     ///
     /// # Errors
     ///
-    /// Returns [`Refusal::Identity`], [`Refusal::Pin`], or [`Refusal::VarsPair`] when staging cannot be flushed.
+    /// Returns [`Refusal::Cancelled`] or [`Refusal::Deadline`] from the budget,
+    /// [`Refusal::Custody`] when a staging writer or pin is missing, or
+    /// [`Refusal::Io`] when the writer cannot be synced.
     fn flush_staging(&mut self, budget: &CopyBudget<'_>) -> Result<(), Refusal>;
 }
 
@@ -738,7 +746,10 @@ impl VerifiedCopy<'_> {
 ///
 /// # Errors
 ///
-/// Returns [`Refusal::Custody`] when the pair cannot be copied under the worker's custody.
+/// Returns [`Refusal::Custody`], [`Refusal::Identity`], [`Refusal::Pin`],
+/// [`Refusal::VarsPair`], [`Refusal::Header`], [`Refusal::Inspection`],
+/// [`Refusal::Bounds`], [`Refusal::Io`], [`Refusal::Cancelled`], or
+/// [`Refusal::Deadline`] when the copy cannot be verified.
 pub fn copy_pair<'a>(
     plan: &'a CopyPlan,
     worker: &'a PendingOperation,

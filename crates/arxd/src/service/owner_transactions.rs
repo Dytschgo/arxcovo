@@ -263,7 +263,8 @@ pub enum Recovery {
 }
 /// # Errors
 ///
-/// Returns [`Failure::RecoveryRequired`] when an intent cannot be reconciled.
+/// Returns whatever [`Failure`] the owner store or batch right returns. This
+/// function does not construct [`Failure::RecoveryRequired`] itself.
 pub fn recover(s: &mut impl OwnerStore, r: &mut impl BatchRight) -> Result<Recovery, Failure> {
     let Some((mut record, expected)) = s.record()? else {
         return Ok(Recovery::Clean);
@@ -289,7 +290,11 @@ pub fn recover(s: &mut impl OwnerStore, r: &mut impl BatchRight) -> Result<Recov
 ///
 /// # Errors
 ///
-/// Returns [`Failure::Conflict`] or [`Failure::RecoveryRequired`] when the configure transaction cannot commit.
+/// Returns [`Failure::RecoveryRequired`] for an unrecovered intent or a failed
+/// post-grant record replace, [`Failure::Conflict`] when the SID or batch
+/// observation disagrees, [`Failure::RightUnproven`] when the grant is unproven,
+/// and [`Failure::Io`] when the grant or publication fails. Store and right calls
+/// also propagate [`Failure`].
 pub fn configure(
     req: &Configure,
     s: &mut impl OwnerStore,
@@ -362,7 +367,9 @@ impl std::fmt::Display for RightReport {
 ///
 /// # Errors
 ///
-/// Returns [`Failure::RecoveryRequired`] when the recorded right cannot be cleared.
+/// Returns [`Failure::RecoveryRequired`] when an unrecovered [`RightState::Intent`]
+/// is still recorded. A failed revoke returns [`Failure::Io`]. Reading or
+/// replacing the record propagates that call's [`Failure`].
 pub fn uninstall_right(
     s: &mut impl OwnerStore,
     r: &mut impl BatchRight,

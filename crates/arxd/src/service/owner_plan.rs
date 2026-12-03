@@ -129,7 +129,11 @@ pub struct OwnerContext<'a> {
 pub trait OsManager {
     /// # Errors
     ///
-    /// Returns [`Error::OwnerRequired`] or [`Error::NativeAdapterMissing`] when the operation cannot be applied.
+    /// Returns [`Error`] when the native manager refuses the operation. Unix apply
+    /// can return [`Error::OwnerRequired`], [`Error::NativeAdapterMissing`],
+    /// [`Error::Manager`], [`Error::Permissions`], [`Error::Layout`], [`Error::Config`],
+    /// [`Error::Rights`], [`Error::Identity`], [`Error::Workspace`], [`Error::Active`],
+    /// and [`Error::NotInstalled`].
     fn apply(&mut self, operation: &Operation) -> Result<(), Error>;
 }
 impl Plan {
@@ -144,7 +148,8 @@ impl Plan {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Layout`], [`Error::OwnerRequired`], or [`Error::NativeAdapterMissing`] when the plan cannot be applied.
+    /// Returns [`Error::NativeAdapterMissing`] for a transaction-only plan, or any
+    /// [`Error`] from [`OsManager::apply`].
     pub fn execute(&self, manager: &mut impl OsManager) -> Result<(), Error> {
         if self.transaction_only {
             return Err(Error::NativeAdapterMissing);
@@ -440,7 +445,10 @@ pub fn owner_plan(l: &Layout, c: &OwnerContext<'_>, action: Action) -> Result<Pl
 ///
 /// # Errors
 ///
-/// Returns [`Error::Config`] or [`Error::Identity`] when the desired service config cannot be planned.
+/// Returns [`Error::OwnerRequired`] or [`Error::Layout`] when the caller is not
+/// authorized, and [`Error::Config`], [`Error::Rights`], [`Error::Identity`],
+/// [`Error::AccountMissing`], or [`Error::Workspace`] when revalidation or
+/// serialization of the new or previous config fails.
 pub fn configure_plan(
     l: &Layout,
     c: &OwnerContext<'_>,
@@ -505,7 +513,10 @@ pub fn configure_plan(
 ///
 /// # Errors
 ///
-/// Returns [`Error::Manager`] when the installed config cannot be planned for removal.
+/// On non-Windows, [`ServiceConfig::revalidate`] returns [`Error::Config`],
+/// [`Error::Rights`], [`Error::Identity`], [`Error::AccountMissing`], or
+/// [`Error::Workspace`]. [`owner_plan`] then returns [`Error::OwnerRequired`] or
+/// [`Error::Layout`].
 pub fn uninstall_plan(
     l: &Layout,
     c: &OwnerContext<'_>,
