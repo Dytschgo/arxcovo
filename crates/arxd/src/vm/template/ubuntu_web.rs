@@ -60,6 +60,10 @@ impl ExpectedIso {
 impl IsoPoolManifest<'_> {
     /// Canonical receipt pin. The owner-reviewed expected pin comes from
     /// outside this receipt and outside any agent-controlled input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecipeError::Unqualified`] if the manifest fails validation or exceeds bounds.
     pub fn canonical_pin(&self) -> Result<ArtifactPin, RecipeError> {
         self.canonical_pin_for(ExpectedIso::Official)
     }
@@ -174,6 +178,11 @@ pub struct UbuntuWebRecipe<'a> {
 }
 
 impl<'a> UbuntuWebRecipe<'a> {
+    /// Qualify an Ubuntu web recipe against its profile pin, ISO pool manifest, and verifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecipeError::Unqualified`] if any pin mismatches, an asset is missing, or verification fails.
     pub fn qualify(
         base: &'a UbuntuRecipe,
         profile_pin: Option<ArtifactPin>,
@@ -241,11 +250,16 @@ impl<'a> UbuntuWebRecipe<'a> {
         })
     }
 
+    #[must_use]
     pub fn recipe_digest(&self) -> [u8; 32] {
         self.digest
     }
 
     /// For offline inspection. Staging requires `write_seed` and host custody.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RecipeError`] if the base seed is unqualified or writing fails.
     pub fn render_seed(&self, build_id: Id, guest: &[u8]) -> Result<Vec<u8>, RecipeError> {
         let mut out = Vec::new();
         self.extend_seed(&self.base.render_seed(build_id, guest)?, &mut out)?;
@@ -253,6 +267,10 @@ impl<'a> UbuntuWebRecipe<'a> {
     }
 
     /// Verify the base Ubuntu assets before writing any web seed bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RecipeError`] if base asset verification fails or writing the seed fails.
     pub fn write_seed(
         &self,
         assets: UbuntuAssets<'_>,
@@ -312,11 +330,12 @@ impl<'a> UbuntuWebRecipe<'a> {
 
     /// Run on a detached verification boot, in addition to the base health
     /// contract. This inspects the inert configuration without a private key.
+    #[must_use]
     pub fn detached_health(&self) -> String {
-        self.detached_health_with_packages(self.package_checks("").trim_end())
+        Self::detached_health_with_packages(self.package_checks("").trim_end())
     }
 
-    fn detached_health_with_packages(&self, verify: &str) -> String {
+    fn detached_health_with_packages(verify: &str) -> String {
         let mut hashes = String::new();
         for (path, bytes) in [
             ("nginx.conf", NGINX_CONFIG),
@@ -343,7 +362,7 @@ impl<'a> UbuntuWebRecipe<'a> {
                 .iter()
                 .map(|package| Self::package_check(package, ""))
                 .collect::<String>();
-            self.detached_health_with_packages(verify.trim_end())
+            Self::detached_health_with_packages(verify.trim_end())
         }));
         checks
     }
@@ -564,7 +583,7 @@ http {
 }
 "#;
 
-const GUEST_NETWORK: &str = r#"network:
+const GUEST_NETWORK: &str = r"network:
   version: 2
   renderer: networkd
   ethernets:
@@ -576,7 +595,7 @@ const GUEST_NETWORK: &str = r#"network:
       dhcp6: false
       accept-ra: false
       link-local: []
-"#;
+";
 
 const GUEST_SYSCTL: &str =
     "net.ipv6.conf.all.disable_ipv6=1\nnet.ipv6.conf.default.disable_ipv6=1\n";
@@ -600,18 +619,21 @@ mod origin {
         pub const KEY_PATH: &str = "/etc/arxcovo/origin.key";
         pub const KEY_MODE: u32 = 0o600;
 
+        #[must_use]
         pub fn new(generation: Id) -> Self {
             Self {
                 server_name: format!("arx-{}.invalid", hex::encode(generation)),
             }
         }
 
+        #[must_use]
         pub fn server_name(&self) -> &str {
             &self.server_name
         }
 
         /// Bind bounded, already validated PEM material to a private transfer. A2
         /// keeps the CA certificate on the host and delivers only the leaf/key.
+        #[must_use]
         pub fn payload<'a>(
             &'a self,
             leaf_pem: &'a [u8],
@@ -651,6 +673,7 @@ mod origin {
     }
 
     impl<'a> OriginPayload<'a> {
+        #[must_use]
         pub fn server_name(&self) -> &str {
             self.plan.server_name()
         }
@@ -692,7 +715,7 @@ fn cidata_reader_follows_relocated_root_and_rejects_differing_extent_copies() {
         as usize
         * BLOCK;
     seed[old_offset..old_offset + old_root.len()].fill(0);
-    let new_lba = (seed.len() / BLOCK) as u32;
+    let new_lba = u32::try_from(seed.len() / BLOCK).unwrap();
     let parent_record = usize::from(old_root[0]);
     for entry in [0, parent_record] {
         old_root[entry + 2..entry + 6].copy_from_slice(&new_lba.to_le_bytes());

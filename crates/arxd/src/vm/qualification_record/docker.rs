@@ -1,6 +1,12 @@
 //! Static Compose evidence. This reader has no launch or trial authority.
 
-use super::*;
+use super::{
+    AggregateBackingCap, Class, Deserialize, FileKind, Hash, HostDependency, Instant2, Observation,
+    Origin, Read, RecipeIdentity, RunError, Seal, Serialize, Stage, StageResult, bundle_rows,
+    digest, read_bounded, release_for, selected_native_seal,
+};
+#[cfg(test)]
+use super::{Binding, BootAnchor};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +40,7 @@ pub struct DockerRecipe {
 }
 
 impl DockerRecipe {
+    #[must_use]
     pub fn identity(recipe_sha256: Hash) -> RecipeIdentity {
         let key = digest(
             &serde_json::to_vec(&(
@@ -96,6 +103,7 @@ pub struct DockerDependencies {
 }
 
 impl DockerDependencies {
+    #[must_use]
     pub fn key(&self, scope: Hash) -> Option<Hash> {
         use crate::vm::public_egress::REVIEWED_EGRESS_BUILDS;
         let complete = self.host.windows_build >= 22_000
@@ -175,10 +183,12 @@ pub struct OpenNetworkEvidence {
 }
 
 impl VerifiedDockerEvidence {
+    #[must_use]
     pub fn seal(&self) -> &Seal {
         &self.seal
     }
 
+    #[must_use]
     pub fn recipe(&self) -> DockerRecipe {
         self.recipe
     }
@@ -376,6 +386,7 @@ impl Rows {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{canonical, decode};
     use super::*;
     use crate::vm::public_egress::{E1A_EGRESS_BUILD, MODES_EGRESS_BUILD, ReviewedEgressBuild};
 

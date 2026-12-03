@@ -20,6 +20,7 @@ use std::{
 const INSTALL: Boot = Boot([3; 16]);
 const DETACHED: Boot = Boot([4; 16]);
 const MIB: u64 = 1024 * 1024;
+const MIB_I64: i64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 const NOW: i64 = 1_800_000_000_000;
 
@@ -181,7 +182,7 @@ pub(in crate::vm::template) fn protect_fixture(path: &Path, directory: bool) {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
                 1,
-                &mut sd,
+                ptr::from_mut(&mut sd),
                 ptr::null_mut()
             ),
             0
@@ -189,11 +190,20 @@ pub(in crate::vm::template) fn protect_fixture(path: &Path, directory: bool) {
         let (mut present, mut defaulted) = (0, 0);
         let (mut acl, mut owner) = (ptr::null_mut(), ptr::null_mut());
         assert_ne!(
-            GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted),
+            GetSecurityDescriptorDacl(
+                sd,
+                ptr::from_mut(&mut present),
+                ptr::from_mut(&mut acl),
+                ptr::from_mut(&mut defaulted)
+            ),
             0
         );
         assert_ne!(
-            GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted),
+            GetSecurityDescriptorOwner(
+                sd,
+                ptr::from_mut(&mut owner),
+                ptr::from_mut(&mut defaulted)
+            ),
             0
         );
         let dacl = SetNamedSecurityInfoW(
@@ -280,7 +290,7 @@ impl TemplateRuntime for Recording<'_> {
                 self.root,
                 "SELECT staging_bytes FROM vm_build_intents WHERE state='pending'"
             ),
-            5 * MIB as i64
+            5 * MIB_I64
         );
         self.build_slots = Some(slots);
         let label: &[u8] = if self.windows.is_some() {
@@ -805,8 +815,8 @@ fn windows_worker_allows_three_hours_plus_preparation_and_settlement() {
     let BuildAdmission::Fresh(_, worker, _) = reserve(&f, windows).unwrap() else {
         panic!("expected Windows worker");
     };
-    let ubuntu_budget = Duration::from_secs(3_900);
-    let windows_budget = Duration::from_secs(11_100);
+    let ubuntu_budget = Duration::from_mins(65);
+    let windows_budget = Duration::from_mins(185);
     assert!((before + ubuntu_budget..=after + ubuntu_budget).contains(&ubuntu.deadline()));
     assert!((before + windows_budget..=after + windows_budget).contains(&worker.deadline()));
 }
@@ -868,7 +878,7 @@ async fn windows_lifecycle_seals_the_generalized_at_rest_pair_and_links_two_stop
         assert_eq!(status.guest, Some(crate::vm::Guest::WindowsX86_64));
         assert_eq!(clone.backing, golden.files.disk);
         assert_eq!(clone.files.vars.pin, golden.files.vars.pin);
-        fs::write(runtime.path("clone.vars"), [nonce as u8]).unwrap();
+        fs::write(runtime.path("clone.vars"), [u8::try_from(nonce).unwrap()]).unwrap();
         clones.push(clone);
     }
     assert_ne!(clones[0].slot, clones[1].slot);
@@ -927,7 +937,7 @@ async fn windows_build_cannot_seal_after_phase_or_release_failure() {
             scalar(f.root.path(), "SELECT count(*) FROM vm_templates"),
             0
         );
-        assert_eq!(staging(&f), 5 * MIB as i64);
+        assert_eq!(staging(&f), 5 * MIB_I64);
     }
     let f = Fixture::new();
     let mut runtime = f.runtime();
@@ -970,7 +980,7 @@ async fn windows_qmp_cutoff_preserves_quarantine_and_reports_typed_deadline() {
         assert_eq!(report.reason, InstallerFailureReason::Timeout);
         assert_eq!(report.recovery, StopDisposition::ChargedQuarantine);
         assert_eq!(runtime.calls, ["stage", "setup QMP"]);
-        assert_eq!(staging(&f), 5 * MIB as i64);
+        assert_eq!(staging(&f), 5 * MIB_I64);
         assert_eq!(
             scalar(f.root.path(), "SELECT count(*) FROM vm_templates"),
             0
@@ -1177,7 +1187,7 @@ fn readiness_and_verification_fail_closed() {
         let failure = rt.build(&f).unwrap_err();
         match (fault, failure) {
             (Fault::ReuseChild, Failure::ReusedBoot) => {
-                assert!(!rt.calls.contains(&"ready"))
+                assert!(!rt.calls.contains(&"ready"));
             }
             (Fault::Readiness(expected), Failure::Readiness(actual)) => {
                 assert_eq!(expected, actual);
@@ -1185,7 +1195,7 @@ fn readiness_and_verification_fail_closed() {
                 assert_eq!(rt.calls.last(), Some(&"graceful stop"));
             }
             (Fault::Health(..), Failure::Health) => {
-                assert_eq!(rt.calls.last(), Some(&"graceful stop"))
+                assert_eq!(rt.calls.last(), Some(&"graceful stop"));
             }
             (Fault::Stop(expected), Failure::Stop(actual)) => {
                 assert_eq!(expected, actual);
@@ -1221,7 +1231,7 @@ fn readiness_and_verification_fail_closed() {
             scalar(f.root.path(), "SELECT count(*) FROM vm_templates"),
             0
         );
-        assert_eq!(staging(&f), 5 * MIB as i64);
+        assert_eq!(staging(&f), 5 * MIB_I64);
     }
 }
 
@@ -1252,10 +1262,10 @@ fn interrupted_build_and_seal_rollback_retain_charge_without_publishing() {
                 assert_eq!(rt.calls, ["stage"]);
             }
             (Some(Fault::Capture), Failure::Media) => {
-                assert!(rt.path("golden.disk").exists())
+                assert!(rt.path("golden.disk").exists());
             }
             (None, Failure::Store(error)) => {
-                assert!(error.to_string().contains("fixture seal rollback"))
+                assert!(error.to_string().contains("fixture seal rollback"));
             }
             pair => panic!("unexpected interruption {pair:?}"),
         }
@@ -1263,7 +1273,7 @@ fn interrupted_build_and_seal_rollback_retain_charge_without_publishing() {
             scalar(f.root.path(), "SELECT count(*) FROM vm_templates"),
             0
         );
-        assert_eq!(staging(&f), 5 * MIB as i64);
+        assert_eq!(staging(&f), 5 * MIB_I64);
         assert!(matches!(
             f.lifecycle().build(
                 Installer::Fixture(&mut rt),
@@ -1294,7 +1304,7 @@ fn failed_clone_keeps_durable_claim_and_never_replays_writes() {
             f.root.path(),
             "SELECT sum(persistent + staging) FROM vm_disk_claims"
         ),
-        (2 * MIB) as i64
+        2 * MIB_I64
     );
     assert_eq!(scalar(f.root.path(), "SELECT state FROM vm_instances"), 4);
     // The worker's known clone failure survives the unproven release.
@@ -1355,7 +1365,7 @@ fn clone_crash_after_writes_retains_claim_across_reopen() {
             reopened.root.path(),
             "SELECT sum(persistent + staging) FROM vm_disk_claims"
         ),
-        (2 * MIB) as i64
+        2 * MIB_I64
     );
     assert_eq!(
         scalar(reopened.root.path(), "SELECT state FROM vm_instances"),
@@ -1393,7 +1403,7 @@ fn build_publication_refuses_an_operation_recipe_mismatch() {
     rt.fault = Some(Fault::RecipeBinding);
     assert!(matches!(rt.build(&f), Err(Failure::Store(error))
         if error.to_string().contains("invalid build publication binding")));
-    assert_eq!(staging(&f), 5 * MIB as i64);
+    assert_eq!(staging(&f), 5 * MIB_I64);
     assert_eq!(
         scalar(f.root.path(), "SELECT count(*) FROM vm_templates"),
         0
@@ -1464,7 +1474,7 @@ fn concurrent_build_replay_keeps_one_writer_and_one_stable_receipt() {
         _ => panic!("expected one durable writer"),
     };
     assert_eq!(fresh, replay);
-    assert_eq!(staging(&f), 5 * MIB as i64);
+    assert_eq!(staging(&f), 5 * MIB_I64);
     assert_eq!(
         reserve(
             &f,
@@ -1720,7 +1730,7 @@ fn reopen_distinguishes_unknown_partial_and_identified_builds() {
             );
             assert_eq!(
                 scalar(root.path(), "SELECT staging_bytes FROM vm_build_intents"),
-                5 * MIB as i64
+                5 * MIB_I64
             );
             assert_eq!(scalar(root.path(), "SELECT count(*) FROM vm_templates"), 0);
             assert_eq!(

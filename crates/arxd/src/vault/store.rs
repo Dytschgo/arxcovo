@@ -14,7 +14,7 @@ const MAX_OWNER_BYTES: i64 = 256 * 1024;
 const MAX_REPLAY: i64 = 512;
 const MAX_AUDIT: i64 = 256;
 const MAX_PAGES: u64 = 1024;
-const APPLICATION_ID: u32 = 0x41525856;
+const APPLICATION_ID: u32 = 0x4152_5856;
 
 const SCHEMA: &str = "
 CREATE TABLE scripts (
@@ -334,15 +334,14 @@ impl WriteScope<'_> {
         if owner_bytes + bytes > MAX_OWNER_BYTES {
             return Ok(Err(Refusal::PrincipalByteLimit));
         }
-        let seq = match existing {
-            Some(seq) => seq,
-            None => {
-                db.execute(
-                    "INSERT INTO scripts(id,owner,os,name) VALUES(?1,?2,?3,?4)",
-                    params![new_id()?, self.owner, os.as_str(), name],
-                )?;
-                db.last_insert_rowid()
-            }
+        let seq = if let Some(seq) = existing {
+            seq
+        } else {
+            db.execute(
+                "INSERT INTO scripts(id,owner,os,name) VALUES(?1,?2,?3,?4)",
+                params![new_id()?, self.owner, os.as_str(), name],
+            )?;
+            db.last_insert_rowid()
         };
         let id = new_id()?;
         let hash: [u8; 32] = Sha256::digest(script.as_bytes()).into();

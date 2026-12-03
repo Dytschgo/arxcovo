@@ -553,7 +553,7 @@ impl Resolver for Counting {
         self.calls.borrow_mut().push(format!("account:{n}"));
         if self.missing && n == "old-builder" {
             return Err(Error::AccountMissing);
-        };
+        }
         Ok(Account {
             identity: if n == "builder" || n == "old-builder" {
                 "1002".into()
