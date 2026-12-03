@@ -729,6 +729,12 @@ pub(super) mod tests {
             .unwrap();
             dacl
         }
+
+        fn is_protected(&self, actual_owner: &LocalSid, enrolled_owner: &LocalSid) -> bool {
+            // SAFETY: Both LocalSids own valid SIDs. Any non-null DACL belongs
+            // to this descriptor, and all three owners are borrowed for the call.
+            unsafe { protected_descriptor(actual_owner.0, self.dacl(), Some(enrolled_owner.0)) }
+        }
     }
 
     impl Drop for Descriptor {
@@ -762,9 +768,9 @@ pub(super) mod tests {
         let foreign = canonical_sid("S-1-5-21-1-2-3-1002").unwrap();
         let system = canonical_sid("S-1-5-18").unwrap();
         let acl = Descriptor::from_sddl(READ_ONLY);
-        assert!(unsafe { protected_descriptor(owner.0, acl.dacl(), Some(owner.0)) });
-        assert!(unsafe { protected_descriptor(system.0, acl.dacl(), Some(owner.0)) });
-        assert!(!unsafe { protected_descriptor(foreign.0, acl.dacl(), Some(owner.0)) });
+        assert!(acl.is_protected(&owner, &owner));
+        assert!(acl.is_protected(&system, &owner));
+        assert!(!acl.is_protected(&foreign, &owner));
     }
 
     #[test]
@@ -773,7 +779,7 @@ pub(super) mod tests {
         let acl = Descriptor::from_sddl(
             "D:P(OD;;GW;a5140930-5512-42d8-aa70-7d472a726228;;WD)(A;;GRGX;;;WD)",
         );
-        assert!(!unsafe { protected_descriptor(owner.0, acl.dacl(), Some(owner.0)) });
+        assert!(!acl.is_protected(&owner, &owner));
     }
 
     #[test]
@@ -787,10 +793,7 @@ pub(super) mod tests {
             "D:NO_ACCESS_CONTROL".to_owned(),
         ] {
             let acl = Descriptor::from_sddl(&sddl);
-            assert!(
-                !unsafe { protected_descriptor(owner.0, acl.dacl(), Some(owner.0)) },
-                "{sddl}"
-            );
+            assert!(!acl.is_protected(&owner, &owner), "{sddl}");
         }
     }
 

@@ -339,6 +339,12 @@ fn sockaddr_ipv4(address: Ipv4Addr) -> SOCKADDR_INET {
     addr
 }
 
+fn luid_value(luid: NET_LUID_LH) -> u64 {
+    // SAFETY: Both Value and the Info bitfield span one u64 without padding,
+    // so either initialized union field supplies all bits of a valid u64.
+    unsafe { luid.Value }
+}
+
 /// Non-blocking IP Helper route and source lookup (`GetBestRoute2`) with zero
 /// Winsock socket creation or network I/O. Also reports whether Windows
 /// selected the exact `/32` host route for `target`.
@@ -372,10 +378,7 @@ pub(in crate::vm::windows::qualification) fn best_route2_with_host_prefix(
     } {
         return Err(NETWORK);
     }
-    // SAFETY: `NET_LUID_LH` is a `#[repr(C)]` union of `Value: u64` and
-    // bitfield `Info`, and `ConvertInterfaceIndexToLuid` succeeded above and
-    // initialized `luid`.
-    let converted_luid = unsafe { luid.Value };
+    let converted_luid = luid_value(luid);
     parse_best_route2(source, target, &route, best_source, converted_luid)
 }
 
@@ -389,9 +392,7 @@ fn parse_best_route2(
     let selected_source = ipv4(best_source)?;
     let prefix = ipv4(route.DestinationPrefix.Prefix)?;
     let gateway = ipv4(route.NextHop)?;
-    // SAFETY: `NET_LUID_LH` is a `#[repr(C)]` union whose `Value: u64` view is
-    // valid for any initialized `MIB_IPFORWARD_ROW2` returned by `GetBestRoute2`.
-    let interface_luid = unsafe { route.InterfaceLuid.Value };
+    let interface_luid = luid_value(route.InterfaceLuid);
     if route.InterfaceIndex == 0
         || interface_luid == 0
         || interface_luid != converted_luid
