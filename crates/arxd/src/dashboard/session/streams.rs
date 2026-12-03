@@ -13,8 +13,8 @@ use tokio::sync::{Notify, watch};
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const QUEUE_LIMIT: usize = 8;
-const TERMINAL_IDLE: Duration = Duration::from_secs(15 * 60);
-const TERMINAL_LIFETIME: Duration = Duration::from_secs(4 * 60 * 60);
+const TERMINAL_IDLE: Duration = Duration::from_mins(15);
+const TERMINAL_LIFETIME: Duration = Duration::from_hours(4);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::dashboard) enum Target {

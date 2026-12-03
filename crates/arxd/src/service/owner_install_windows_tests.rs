@@ -754,7 +754,7 @@ fn i3_lock_and_pins_cover_state_creation_through_registration() {
                     Some(32)
                 );
             }
-        }))
+        }));
     });
     let result = f.run().and_then(|()| f.run());
     BOUNDARY.with(|b| *b.borrow_mut() = None);
@@ -797,7 +797,7 @@ fn i7_real_open_error_boundaries_and_member_create_race() {
             if name == "activity.lock" {
                 std::fs::write(&db, []).unwrap();
             }
-        }))
+        }));
     });
     let result = f.run();
     BOUNDARY.with(|b| *b.borrow_mut() = None);
@@ -815,7 +815,7 @@ fn i5_sidefile_recheck_after_creation_refuses_registration() {
             if name == "activity.sqlite3-journal" {
                 std::fs::write(&wal, []).unwrap();
             }
-        }))
+        }));
     });
     let result = f.run();
     BOUNDARY.with(|b| *b.borrow_mut() = None);

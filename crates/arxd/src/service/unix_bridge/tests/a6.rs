@@ -69,7 +69,7 @@ impl CgroupFs for Fs {
         self.touch("stat", dir, "");
         Ok(Stat {
             uid: 0,
-            mode: 0o040700,
+            mode: 0o040_700,
             magic: CGROUP_MAGIC,
         })
     }

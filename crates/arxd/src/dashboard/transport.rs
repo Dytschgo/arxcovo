@@ -123,7 +123,7 @@ impl Listener {
                 }
             }
         };
-        let (_, streams) = tokio::join!(tasks.shutdown(), sessions.stop_streams(&SystemClock));
+        let ((), streams) = tokio::join!(tasks.shutdown(), sessions.stop_streams(&SystemClock));
         result.and(streams)
     }
 }

@@ -1,4 +1,4 @@
-//! Fixed response-only details. Never extend the SQLite reason vocabulary.
+//! Fixed response-only details. Never extend the `SQLite` reason vocabulary.
 use crate::store::Reason;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionUnavailable {

@@ -376,12 +376,11 @@ pub fn main(args: &[OsString]) -> i32 {
     {
         return cluster_control::run(args);
     }
-    let cmd = match parse(args) {
-        Ok(c) => c,
-        Err(_) => {
-            eprintln!("arxd: usage");
-            return 2;
-        }
+    let cmd = if let Ok(c) = parse(args) {
+        c
+    } else {
+        eprintln!("arxd: usage");
+        return 2;
     };
     #[cfg(not(test))]
     {

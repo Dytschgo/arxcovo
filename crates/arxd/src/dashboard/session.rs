@@ -14,9 +14,9 @@ use zeroize::Zeroizing;
 mod streams;
 pub(super) use streams::{Bucket, Capture, Close, Connection, Stream, Target, Write};
 
-const IDLE: Duration = Duration::from_secs(12 * 60 * 60);
-const ABSOLUTE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const FORGET_AFTER: Duration = Duration::from_secs(15 * 60);
+const IDLE: Duration = Duration::from_hours(12);
+const ABSOLUTE: Duration = Duration::from_hours(168);
+const FORGET_AFTER: Duration = Duration::from_mins(15);
 const MAX_CLIENTS: usize = 256;
 const MAX_SESSIONS: usize = 256;
 

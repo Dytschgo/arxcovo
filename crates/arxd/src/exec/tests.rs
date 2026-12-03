@@ -115,7 +115,10 @@ fn output_retains_head_tail_and_counts_drops_across_chunks() {
 #[test]
 fn timeout_cancellation_and_shutdown_priority() {
     let t = Duration::from_secs(1);
-    assert_eq!(stop_reason(t - t, t, false, false), None);
+    assert_eq!(
+        stop_reason(t.checked_sub(t).unwrap(), t, false, false),
+        None
+    );
     assert_eq!(stop_reason(t, t, false, false), Some(Outcome::TimedOut));
     assert_eq!(stop_reason(t, t, true, false), Some(Outcome::Cancelled));
     assert_eq!(stop_reason(t, t, true, true), Some(Outcome::Shutdown));

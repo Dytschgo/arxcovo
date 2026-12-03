@@ -33,7 +33,7 @@ impl Node {
             parent,
             children: BTreeMap::new(),
             uid: 0,
-            mode: 0o040700,
+            mode: 0o040_700,
             magic: CGROUP_MAGIC,
             enabled: BTreeSet::new(),
             available: BTreeSet::new(),
@@ -463,7 +463,7 @@ fn h1_fresh_top_down() {
         .collect();
     assert_eq!(mutations.len(), 4);
     assert!(mutations[0].dir == 1 && mutations[0].bytes == b"+memory +pids");
-    assert!(mutations[1].kind == "mkdir" && m.nodes[3].mode == 0o040700);
+    assert!(mutations[1].kind == "mkdir" && m.nodes[3].mode == 0o040_700);
     assert!(
         mutations[2].dir == 3 && mutations[2].name == b"cgroup.kill" && mutations[2].bytes == b"1"
     );
@@ -1233,7 +1233,7 @@ fn a1a2_cancel_timeout_and_postcondition_refuse() {
             && o.name == b"runs"
             && let Some(id) = m.nodes[1].children.get(b"runs".as_slice()).copied()
         {
-            m.nodes[id].mode = 0o040755;
+            m.nodes[id].mode = 0o040_755;
         }
     }));
     assert!(!prepare_a1a2(
