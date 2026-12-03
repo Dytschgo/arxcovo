@@ -22,13 +22,13 @@ pub(super) fn fixture_stdio() -> (Stdio, Stdio) {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             wide("D:P(D;;GA;;;NU)(A;;GA;;;OW)(A;;GA;;;SY)").as_ptr(),
             1,
-            &mut descriptor,
+            &raw mut descriptor,
             null_mut(),
         )
     })
     .unwrap();
     let attrs = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap(),
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
@@ -68,7 +68,7 @@ fn fixture_spawn(fixture: &str, probe: usize) -> Option<(Child, Stdio)> {
     };
     let cwd = image.parent().unwrap();
     let environment = fixture_environment(probe);
-    match spawn(launch, cwd, &environment, job, child_io) {
+    match spawn(&launch, cwd, &environment, job, child_io) {
         Ok(child) => {
             child.verify_live().unwrap();
             Some((child, parent_io))
@@ -80,7 +80,7 @@ fn fixture_spawn(fixture: &str, probe: usize) -> Option<(Child, Stdio)> {
                 ..
             },
             _,
-        )) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+        )) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed()) => {
             classify_job_refusal(&image, &args, cwd, &environment);
             None
         }
@@ -96,7 +96,7 @@ fn fixture_spawn(fixture: &str, probe: usize) -> Option<(Child, Stdio)> {
 fn classify_job_refusal(image: &Path, args: &[String], cwd: &Path, environment: &[u16]) {
     let mut outer = 0;
     // Query only the current process's own Job membership.
-    succeeded(unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut outer) }).unwrap();
+    succeeded(unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &raw mut outer) }).unwrap();
     assert_ne!(outer, 0, "access denied without an outer runner Job");
     let (child_io, _parent_io) = fixture_stdio();
     let control = Launch::Fixture { image, args };

@@ -32,7 +32,7 @@ fn custody_pins_the_drive_letter_to_its_volume_root() {
     assert!(verify_volume_root(&format!(r"{root}\"), pinned).is_err());
 }
 
-/// Unprivileged directory junction made with FSCTL_SET_REPARSE_POINT.
+/// Unprivileged directory junction made with `FSCTL_SET_REPARSE_POINT`.
 pub(in crate::vm) fn fixture_junction(path: &str, target: &str) {
     std::fs::create_dir(path).unwrap();
     set_junction(path, target, GENERIC_WRITE).unwrap();
@@ -81,7 +81,7 @@ fn set_junction(path: &str, target: &str, access: u32) -> io::Result<()> {
             u32::try_from(data.len()).unwrap(),
             null_mut(),
             0,
-            &mut returned,
+            &raw mut returned,
             null_mut(),
         )
     })
@@ -443,7 +443,7 @@ fn a_junction_on_an_empty_pinned_parent_does_not_redirect_creation() {
     let converted = converted.expect("the race hook did not run");
     println!(
         "empty pinned parent: junction via attribute-only handle = {:?}; walk = {}",
-        converted.as_ref().map_err(|error| error.raw_os_error()),
+        converted.as_ref().map_err(io::Error::raw_os_error),
         if result.is_ok() { "pinned" } else { "refused" }
     );
     assert!(

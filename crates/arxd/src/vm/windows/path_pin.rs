@@ -372,9 +372,10 @@ pub(super) fn nt_open_relative(
         Buffer: units.as_mut_ptr(),
     };
     let attributes = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>())
+            .expect("OBJECT_ATTRIBUTES size fits in u32"),
         RootDirectory: parent.as_raw_handle(),
-        ObjectName: &object,
+        ObjectName: &raw const object,
         Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         SecurityDescriptor: null(),
         SecurityQualityOfService: null(),
@@ -386,10 +387,10 @@ pub(super) fn nt_open_relative(
     // The name buffer, attributes and parent handle outlive this call.
     let status = unsafe {
         NtCreateFile(
-            &mut handle,
+            &raw mut handle,
             access,
-            &attributes,
-            &mut status_block,
+            &raw const attributes,
+            &raw mut status_block,
             null(),
             FILE_ATTRIBUTE_NORMAL,
             share,
@@ -402,7 +403,7 @@ pub(super) fn nt_open_relative(
     if status < 0 {
         // Translate the NTSTATUS for the typed custody refusal.
         let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(code as i32));
+        return Err(io::Error::from_raw_os_error(code.cast_signed()));
     }
     // NtCreateFile succeeded and transferred a fresh handle.
     Ok(File::from(unsafe { owned(handle) }?))
@@ -420,7 +421,7 @@ pub(super) fn verify_ntfs(root: &File) -> io::Result<()> {
             null_mut(),
             null_mut(),
             fs.as_mut_ptr(),
-            fs.len() as u32,
+            u32::try_from(fs.len()).expect("volume filesystem name buffer fits in u32"),
         )
     })?;
     if &fs[..5] != wide("NTFS").as_slice() {
@@ -503,7 +504,7 @@ pub(in crate::vm::windows) fn verify_volume_root_typed(
                 GetVolumeNameForVolumeMountPointW(
                     wide(mount_point).as_ptr(),
                     name.as_mut_ptr(),
-                    name.len() as u32,
+                    u32::try_from(name.len()).expect("volume name buffer fits in u32"),
                 )
             })?;
             let end = name
@@ -563,7 +564,7 @@ pub(super) fn file_identity_typed(
                 file.as_raw_handle(),
                 class,
                 buffer,
-                size as u32,
+                u32::try_from(size).expect("file information struct fits in u32"),
             ))
             .map_err(FileIdentityError::Io)?;
         }
