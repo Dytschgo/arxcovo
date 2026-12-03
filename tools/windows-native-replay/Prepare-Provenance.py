@@ -11,7 +11,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).absolute().parents[2]
 SOURCES = (
-    "crates/arxd/src/development/windows.rs", "Cargo.lock", "rust-toolchain.toml",
+    "crates/arxd/src/development/windows.rs",
+    "crates/arxd/src/development/windows/diag.rs",
+    "crates/arxd/src/development/windows/native_replay.rs",
+    "Cargo.lock", "rust-toolchain.toml",
     "tools/windows-native-replay/child/Cargo.toml",
     "tools/windows-native-replay/child/Cargo.lock",
     "tools/windows-native-replay/child/src/main.rs",
