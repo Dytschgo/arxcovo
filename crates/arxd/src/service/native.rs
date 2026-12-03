@@ -85,9 +85,10 @@ fn checked(path: &Path, directory: bool, policy: Policy, read: bool) -> Result<O
 }
 
 /// Observe the fixed service layout. No arbitrary path override is exposed.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`Error::Layout`] when the layout is for another platform or a path cannot be observed.
 pub fn observe_layout(layout: &Layout) -> Result<Vec<Observed>, Error> {
     if layout.platform() != os::PLATFORM {
         return Err(Error::Layout);
@@ -303,9 +304,10 @@ pub(super) fn read_fixture_tree(
 
 /// Protection and bytes come from the same no-follow handle. Only the fixed
 /// config is read. The existing parser performs fresh identity/pin checks.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`Error::Layout`] when the layout platform differs or the pinned config cannot be read.
 pub fn read_config(layout: &Layout) -> Result<ServiceConfig, Error> {
     read_config_with(layout, &NativeResolver, || {
         if layout.platform() != os::PLATFORM {

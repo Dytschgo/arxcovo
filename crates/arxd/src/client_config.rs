@@ -168,6 +168,8 @@ fn create_with(
     ops: &mut impl PostCreateOps,
 ) -> Result<String, ClientError> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
+    #[cfg(unix)]
+    use std::os::fd::AsFd;
     #[cfg(windows)]
     use std::os::windows::io::AsHandle;
     if !crate::service::config::valid_principal(principal) || !lexical(out, cfg!(windows)) {
@@ -186,8 +188,6 @@ fn create_with(
     serialize_owned(&mut owner, address, server)?;
     let parent = platform::Parent::open(out)?;
     let file = parent.create()?; // Exclusive create: all subsequent errors are Partial.
-    #[cfg(unix)]
-    use std::os::fd::AsFd;
     #[cfg(unix)]
     partial(ops.mode(file.as_fd()))?;
     #[cfg(unix)]

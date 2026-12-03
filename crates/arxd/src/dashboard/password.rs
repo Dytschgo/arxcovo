@@ -152,7 +152,7 @@ fn lock(dir: &Path) -> Result<File> {
 
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns an error when the password file cannot be locked, the prompt fails, or the password cannot be saved.
 pub fn set_password(dir: &Path) -> Result<()> {
     let _lock = lock(dir).context(
         "Could not lock the dashboard password file. Check the private state directory and stop the dashboard daemon before retrying.",

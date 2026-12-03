@@ -177,21 +177,20 @@ pub struct Account {
 }
 pub trait Resolver {
     /// Internal point-in-time native incarnation evidence; never serialized.
-    /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// # Errors
+    /// A native resolver returns [`Error::Config`] or [`Error::Rights`] when incarnation evidence cannot be read. The default is [`Ok`].
     fn revision(&self, _value: &str) -> Result<Option<String>, Error> {
         Ok(None)
     }
     /// # Errors
-    ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Error::Config`] or [`Error::Rights`] when the name is not a current user or group.
     fn account(&self, name_or_identity: &str) -> Result<Account, Error>;
     /// Owner configure only: existing directory, local disk, no symlinks/reparse ancestors.
     /// Service inventory/preflight must never call this method.
-    /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// # Errors
+    /// Returns [`Error::Config`] or [`Error::Rights`] when the path cannot be checked. False means the directory is unsafe.
     fn workspace_safe(&self, path: &str) -> Result<bool, Error>;
 }
 /// Platform-only surfaces, refused as `Config` before rights or any account
@@ -212,8 +211,7 @@ fn validate_platform_rights(platform: Platform, rights: Rights) -> Result<(), Er
 }
 impl ServiceConfig {
     /// # Errors
-    ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Error::Config`] for a refused platform, cluster, or duplicate key, or [`Error::Identity`] when an account is not a user.
     pub fn from_request(
         r: &ConfigureRequest<'_>,
         l: &Layout,
@@ -393,8 +391,7 @@ impl ServiceConfig {
     }
 
     /// # Errors
-    ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Error::Config`] for oversized or invalid JSON, then the errors of [`Self::revalidate`].
     pub fn parse(bytes: &[u8], layout: &Layout, resolver: &impl Resolver) -> Result<Self, Error> {
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err(Error::Config);
@@ -413,8 +410,7 @@ impl ServiceConfig {
         Ok(config)
     }
     /// # Errors
-    ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Error::Identity`] when account revisions moved, or [`Error::Workspace`] when the workspace is unsafe.
     pub fn revalidate(&self, layout: &Layout, resolver: &impl Resolver) -> Result<(), Error> {
         self.validate(layout, resolver)?;
         if self.revisions != revisions(&self.wire, resolver)? {
@@ -444,9 +440,9 @@ impl ServiceConfig {
         Ok(())
     }
     /// Startup validation deliberately makes no build-account observations.
-    /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// # Errors
+    /// Returns [`Error::Config`] when the bytes are oversized, not JSON, or use a refused platform surface.
     pub fn parse_inventory(
         bytes: &[u8],
         layout: &Layout,
@@ -626,9 +622,9 @@ impl ServiceConfig {
         Ok(())
     }
     /// Dynamic execution facts are independent of inventory availability.
-    /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// # Errors
+    /// Returns [`ExecutionUnavailable`] when rights, the owner session, or the build account cannot be admitted.
     pub fn execution_preflight(
         &self,
         layout: &Layout,

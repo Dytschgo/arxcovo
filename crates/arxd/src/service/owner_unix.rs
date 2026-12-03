@@ -26,9 +26,10 @@ use std::path::Path;
 
 /// Execute an already validated plan, with fresh native authority checks. Installing
 /// artifacts never starts the daemon. Partial failures are retained, not rolled back.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`Error::NativeAdapterMissing`] off Unix, or the manager error while applying `plan`.
 pub fn execute(plan: &Plan) -> Result<(), Error> {
     #[cfg(unix)]
     {
@@ -44,9 +45,10 @@ pub fn execute(plan: &Plan) -> Result<(), Error> {
 
 /// Fixed read-only status. Production requires the same root identity and
 /// installed-binary integrity boundary as execute; no caller-selected paths.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`Error::NativeAdapterMissing`] off Unix, or the manager error while reading status.
 pub fn status() -> Result<super::owner_query::Status, Error> {
     #[cfg(unix)]
     {
@@ -61,9 +63,10 @@ pub fn status() -> Result<super::owner_query::Status, Error> {
 /// Prepare missing protected `SQLite` prerequisites. Existing files are never
 /// overwritten; schema/host identity initialization remains Activity's transaction.
 /// Install uses the same operation; it may be retried after a partial failure.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`Error::NativeAdapterMissing`] off Unix, or the manager error while provisioning state.
 pub fn provision_state() -> Result<(), Error> {
     #[cfg(unix)]
     {

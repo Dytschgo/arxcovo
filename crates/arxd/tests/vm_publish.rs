@@ -1306,6 +1306,7 @@ mod vm {
         #[ignore = "subprocess-only connector fixture; changes only the child's TokenOwner"]
         async fn connector_fixture() {
             use std::sync::atomic::{AtomicU16, Ordering::SeqCst};
+            // Readiness bound, grace and Job kill, plus spawn slack.
             const HANG_LEG: Duration = Duration::from_secs(3);
             type Probed = Arc<std::sync::Mutex<Option<std::io::Result<()>>>>;
             assert_eq!(std::env::var(FIXTURE_ENV).as_deref(), Ok("1"));
@@ -1541,7 +1542,6 @@ mod vm {
             fs::write(root.join("hang.flag"), "").unwrap();
             secure(&root.join("hang.flag"));
             assert_secured("hang flag", &root.join("hang.flag"));
-            // Readiness bound, grace and Job kill, plus spawn slack.
             let hang_started = std::time::Instant::now();
             let error = match timeout(HANG_LEG, Connector::start(&plan))
                 .await

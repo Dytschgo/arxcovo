@@ -339,7 +339,7 @@ impl OwnerGuard {
     }
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`OpenError`] when the caller is not the owner or the binary pin fails.
     pub fn acquire() -> Result<Self, OpenError> {
         owner_required()?;
         let layout = Layout::system()?;
@@ -361,7 +361,7 @@ impl OwnerGuard {
 impl WindowsOwnerSession {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`OpenError`] when private directories cannot be pinned or recovery fails.
     pub fn open(guard: OwnerGuard) -> Result<Self, OpenError> {
         let OwnerGuard { layout, mut pins } = guard;
         let policy = ProtectionPolicy::production();
@@ -384,19 +384,19 @@ impl WindowsOwnerSession {
     }
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Failure`] when the pinned owner config cannot be read.
     pub fn read_config(&mut self) -> Result<Option<Vec<u8>>, Failure> {
         self.store.read_config()
     }
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Failure`] when the SID's batch right cannot be observed.
     pub fn observe_batch(&mut self, sid: &str) -> Result<BatchObservation, Failure> {
         owner_transactions::observe_batch(sid, &mut self.store, &mut self.right)
     }
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Failure`] when the configure transaction cannot commit.
     pub fn configure(&mut self, req: &Configure) -> Result<(), Failure> {
         owner_transactions::configure(req, &mut self.store, &mut self.right)
     }
@@ -411,7 +411,7 @@ impl WindowsOwnerSession {
     }
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`OpenError`] when private directories cannot be pinned or the right cannot be cleared.
     pub fn uninstall(guard: OwnerGuard, proof: Deregistered) -> Result<RightReport, OpenError> {
         let OwnerGuard { layout, mut pins } = guard;
         let policy = ProtectionPolicy::production();

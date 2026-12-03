@@ -110,7 +110,7 @@ pub trait Application {
     async fn serve(&mut self) -> Result<(), ExitCode>;
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`ExitCode`] when the listener cannot stop accepting connections.
     fn stop_accepting(&mut self) -> Result<(), ExitCode>;
     async fn drain(&mut self) -> Result<(), ExitCode>;
     async fn finish_after_drain(&mut self, _drained: bool) -> Result<(), ExitCode> {
@@ -119,14 +119,14 @@ pub trait Application {
     async fn service_stop(&mut self) -> Result<(), ExitCode>;
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`ExitCode`] when service resources cannot be released.
     fn release(&mut self) -> Result<(), ExitCode>;
 }
 /// Repeated pending reports are heartbeats; adapters increment checkpoints.
 pub trait Reporter {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`ExitCode`] when the control manager rejects the status report.
     fn report(&mut self, state: State, code: ExitCode) -> Result<(), ExitCode>;
 }
 

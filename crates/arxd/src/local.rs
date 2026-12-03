@@ -43,7 +43,7 @@ pub struct Endpoint {
 impl Endpoint {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns an error when the platform rejects the address or client identity.
     pub fn validate(&self) -> Result<()> {
         platform::validate_address(&self.address)?;
         platform::validate_identity(&self.client_identity)
@@ -112,7 +112,7 @@ pub(crate) fn private_file(path: &Path) -> Result<Vec<u8>> {
 impl ClientConfig {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns an error when the private file, JSON, address, identity, or 64-hex token is invalid.
     pub fn load(path: &Path) -> Result<LoadedClient> {
         let file: ClientFile = serde_json::from_slice(&private_file(path)?)
             .map_err(|_| anyhow::anyhow!("invalid client configuration"))?;
@@ -196,7 +196,7 @@ impl Acceptor for TripAcceptor {
 impl Listener {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns an error when endpoint validation or the platform bind fails.
     pub fn bind(endpoint: &Endpoint) -> Result<Self> {
         endpoint.validate()?;
         Ok(Self(platform::Listener::bind(endpoint)?, Vec::new()))
@@ -232,7 +232,7 @@ impl Listener {
     }
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns an error when the local listener fails.
     pub async fn run(
         self,
         config: Arc<crate::config::Config>,
@@ -242,9 +242,10 @@ impl Listener {
     }
     /// Stop accepting connections and join aborted connection tasks. Detached
     /// SDK request handlers are fenced by execution admission, not this join.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns an error when the listener fails before shutdown.
     pub async fn run_until(
         self,
         config: Arc<crate::config::Config>,
@@ -262,9 +263,10 @@ impl Listener {
 /// it for as long as any store user lives. A mismatch is `server-state`.
 /// For an enrolled store, the ledger and vault open through the held volume
 /// path so startup cannot follow a reassigned drive letter.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns an error when the root pin, store, or listener fails. A pin mismatch is `server-state`.
 pub async fn run_vm_profile(profile: crate::config::VmForeground) -> Result<()> {
     use crate::mcp::vm::Supervisor;
     let crate::config::VmForeground {
@@ -642,9 +644,10 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 }
 
 /// No credential bytes are written until `connect()` has verified kernel identity.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns an error when the peer connect, identity check, or frame bridge fails.
 pub async fn bridge(config: LoadedClient) -> Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(profile) = config.delegated {

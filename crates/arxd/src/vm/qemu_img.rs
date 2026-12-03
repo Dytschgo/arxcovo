@@ -30,9 +30,10 @@ const MAX_BACKING_NAME: usize = 1023;
 /// layout. Inspect the first cluster before allowing qemu-img or QEMU to
 /// resolve any embedded reference. `expected` is the one approved backing
 /// file; `None` requires an unbacked image.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`InvalidImage`] when the cluster is not a pinned version-3 qcow2 header with the approved backing name.
 pub fn inspect_header(cluster: &[u8], expected: Option<&LocalPath>) -> Result<u64, InvalidImage> {
     if cluster.len() != CLUSTER || &cluster[..4] != b"QFI\xfb" {
         return Err(InvalidImage);
@@ -105,9 +106,10 @@ pub fn inspect_header(cluster: &[u8], expected: Option<&LocalPath>) -> Result<u6
 
 /// Read-only inspection of the immutable golden image. Validation happens in
 /// the sealed constructor.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`InvalidImage`] when the golden header cannot form a read-only inspection plan.
 pub fn golden_info<'a>(
     image: &'a Artifact,
     golden: &Artifact,
@@ -117,9 +119,10 @@ pub fn golden_info<'a>(
 }
 
 /// Inspection of a writable guest disk under the offline lease.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`InvalidImage`] when the leased disk cannot form an offline inspection plan.
 pub fn offline_info<'a>(
     lease: &'a OfflineLease,
     image: &'a Artifact,
@@ -133,9 +136,10 @@ pub fn offline_info<'a>(
 /// Sealed read-only inspection for snapshot source, staging and backup disks.
 /// The native launcher must keep the lease and all bound artifact handles
 /// through helper exit, Job-empty, worker join and by-name release proof.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`InvalidImage`] when the snapshot disks cannot form a sealed inspection plan.
 pub fn offline_snapshot_info<'a>(
     lease: &'a OfflineLease,
     image: &'a Artifact,
@@ -146,9 +150,10 @@ pub fn offline_snapshot_info<'a>(
 
 /// Exclusive qcow2 creation of a staging image under the offline lease. A
 /// backing golden comes with its first cluster, which must be unbacked.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`InvalidImage`] when the size, ceiling, or unbacked backing cluster is refused.
 pub fn create<'a>(
     lease: &'a OfflineLease,
     image: &'a Artifact,
@@ -176,7 +181,7 @@ struct Info {
 
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`InvalidImage`] when the JSON is oversized or does not describe this qcow2 disk.
 pub fn parse_info(
     bytes: &[u8],
     disk: &LocalPath,

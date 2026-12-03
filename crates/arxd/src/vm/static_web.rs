@@ -17,7 +17,7 @@ pub enum NameError {
 impl StaticName {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`NameError::Invalid`] unless the label is 1 to 63 bytes, alphanumeric or `-`, and starts and ends alphanumeric.
     pub fn parse(value: &str) -> Result<Self, NameError> {
         let bytes = value.as_bytes();
         if !(1..=63).contains(&bytes.len())
@@ -38,9 +38,10 @@ impl StaticName {
 
     /// Check the normalized name against the complete local host catalog
     /// inside the same transaction as insertion. Include uncommitted names.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`NameError::Unavailable`] when the catalog already holds this name.
     pub fn require_available(&self, occupied: impl FnOnce(&Self) -> bool) -> Result<(), NameError> {
         if occupied(self) {
             return Err(NameError::Unavailable);
@@ -92,7 +93,7 @@ pub struct InvalidTransition;
 impl StaticState {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`InvalidTransition`] when `event` is not legal for this state.
     pub fn settle(self, event: StaticEvent) -> Result<Self, InvalidTransition> {
         use StaticEvent as Event;
         match (self, event) {
@@ -128,9 +129,10 @@ pub enum StaticRefusal {
 
 /// Apply this after resolving an ID in the static catalog. The storage
 /// adapter must keep TEST and staging cleanup capabilities disjoint.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`StaticRefusal::NotFound`] for a missing or foreign VM, or [`StaticRefusal::InvalidState`] when the action is illegal.
 pub fn authorize_agent(
     target: Option<(&str, StaticState)>,
     principal: &str,
@@ -210,7 +212,7 @@ pub struct OriginPortLease {
 impl OriginPortLease {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns an I/O error when randomness fails or every reserved origin port is busy.
     pub fn acquire() -> std::io::Result<Self> {
         let mut nonce = [0];
         // getrandom's error type implements std::error::Error only with its

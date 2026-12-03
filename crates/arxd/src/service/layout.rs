@@ -57,7 +57,7 @@ pub struct Layout {
 impl Layout {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Error`] when a Windows known folder cannot be resolved.
     pub fn system() -> Result<Self, Error> {
         #[cfg(windows)]
         {
@@ -312,6 +312,9 @@ pub enum Policy {
 /// Unknown ACEs and untrusted owners still refuse. Denies never excuse an allow.
 #[cfg(any(windows, test))]
 pub(crate) fn check_windows_ancestor(p: &Protection) -> Result<(), Error> {
+    // DELETE, WRITE_DAC, WRITE_OWNER, DELETE_CHILD and GENERIC_ALL.
+    // Directory creation/EA/attributes (including GENERIC_WRITE) cannot
+    // replace the protected existing child. Every ancestor is nonempty.
     const CONTROL: u32 = 0x1000_0000 | 0x000d_0040;
     let Protection::Windows {
         owner,
@@ -322,9 +325,6 @@ pub(crate) fn check_windows_ancestor(p: &Protection) -> Result<(), Error> {
     else {
         return Err(Error::Permissions);
     };
-    // DELETE, WRITE_DAC, WRITE_OWNER, DELETE_CHILD and GENERIC_ALL.
-    // Directory creation/EA/attributes (including GENERIC_WRITE) cannot
-    // replace the protected existing child. Every ancestor is nonempty.
     if *dacl_present
         && windows_trusted(owner)
         && aces.iter().all(|ace| match ace {
@@ -363,9 +363,10 @@ fn windows_trusted(s: &str) -> bool {
     )
 }
 /// `safe_local` means every ancestor was checked without following reparse points.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`Error::Permissions`] when ancestors were not checked or the protection does not match the policy.
 pub fn check_protection(
     platform: Platform,
     policy: Policy,

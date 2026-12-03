@@ -97,7 +97,7 @@ impl Query {
     }
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Error::Layout`] on Windows, [`Error::Active`] or [`Error::NotInstalled`] when the expectation fails, or [`Error::Manager`] when unload is refused.
     pub fn expect(
         self,
         expectation: Expect,
@@ -122,7 +122,7 @@ impl Query {
     }
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Error::Manager`] when `primary` is not safe for this gate.
     pub fn gate(self, gate: Gate, primary: Artifact) -> Result<bool, Error> {
         self.safe(primary)?;
         Ok(match gate {
@@ -134,7 +134,7 @@ impl Query {
     }
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Error::Manager`] when the artifact and launchd state are not a known status.
     pub fn macos_status(self, primary: Artifact) -> Result<Status, Error> {
         match (primary, self) {
             (Artifact::Absent, Self::Absent) => Ok(Status::NotInstalled),
@@ -149,7 +149,7 @@ impl Query {
     }
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Error::Manager`] when the unit state is not a known status.
     pub fn linux_status(self, primary: Artifact) -> Result<Status, Error> {
         self.safe(primary)?;
         match (primary, self) {

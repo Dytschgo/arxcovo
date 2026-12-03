@@ -259,7 +259,7 @@ pub struct ForegroundBridge {
 impl ForegroundBridge {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns an error when the connected pipe bridge fails.
     pub async fn forward(self, io: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
         let (input, output) = tokio::io::split(io);
         bridge_connected(self.pipe, self.config, input, output).await
@@ -268,9 +268,10 @@ impl ForegroundBridge {
 
 /// Open one owner-checked connection and bind it to the spawned foreground.
 /// The caller must retain its child process handle for the whole session.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`ForegroundBridgeError`] when the address, pipe, or server process does not match.
 pub async fn bind_foreground_bridge(
     config: LoadedClient,
     expected_address: &str,

@@ -51,14 +51,15 @@ pub struct OwnerRecord {
 impl OwnerRecord {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Failure::Io`] when the record cannot be serialized to JSON.
     pub fn encode(&self) -> Result<Vec<u8>, Failure> {
         serde_json::to_vec(self).map_err(|_| Failure::Io)
     }
     /// Only a read through the pinned private store establishes authority.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Failure::RecoveryRequired`] when the bytes are over 512, not version 1, or the SID is not ordinary.
     pub fn decode(bytes: &[u8]) -> Result<Self, Failure> {
         if bytes.len() > 512 {
             return Err(Failure::RecoveryRequired);
@@ -101,7 +102,7 @@ pub struct Configure {
 impl Configure {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Failure::InvalidPlan`] or [`Failure::Unsupported`] when the plan cannot be recorded.
     pub fn from_plan(
         layout: &Layout,
         plan: &Plan,
@@ -181,11 +182,11 @@ impl Configure {
 pub trait OwnerStore {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Failure`] when the pinned owner record cannot be read.
     fn record(&mut self) -> Result<Option<(OwnerRecord, [u8; 32])>, Failure>;
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Failure`] when the compare-and-swap of the owner record does not commit.
     fn replace_record(
         &mut self,
         expected: Option<[u8; 32]>,
@@ -193,15 +194,17 @@ pub trait OwnerStore {
     ) -> Result<[u8; 32], Failure>;
     /// Recheck expected config hash and fresh account pins, pin source/parent,
     /// create-new private staging and flush it. Do not publish or mutate rights.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Failure`] when the expected hash, account pins, or staged bytes cannot be proven.
     fn stage_config(&mut self, bytes: &[u8], expected: Option<[u8; 32]>) -> Result<(), Failure>;
     /// Publish only the staged identity/bytes with compare-and-replace checks.
     /// An error may mean publication already happened; never infer rollback.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Failure`] when publication cannot be proven. The bytes may already have been published.
     fn publish_config(&mut self) -> Result<(), Failure>;
 }
 /// Direct assignment only, exactly the validated ordinary SID. Errors from a
@@ -209,15 +212,15 @@ pub trait OwnerStore {
 pub trait BatchRight {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Failure`] when membership of `sid` cannot be observed.
     fn observe(&mut self, sid: &str) -> Result<bool, Failure>;
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Failure`] when the batch right cannot be granted. The change may already have taken effect.
     fn grant(&mut self, sid: &str) -> Result<(), Failure>;
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns [`Failure`] when the batch right cannot be revoked. The change may already have taken effect.
     fn revoke(&mut self, sid: &str) -> Result<(), Failure>;
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -235,7 +238,7 @@ impl BatchObservation {
 }
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`Failure::InvalidPlan`] when `sid` is not ordinary, or [`Failure`] from the store or right.
 pub fn observe_batch(
     sid: &str,
     s: &mut impl OwnerStore,
@@ -260,7 +263,7 @@ pub enum Recovery {
 }
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`Failure::RecoveryRequired`] when an intent cannot be reconciled.
 pub fn recover(s: &mut impl OwnerStore, r: &mut impl BatchRight) -> Result<Recovery, Failure> {
     let Some((mut record, expected)) = s.record()? else {
         return Ok(Recovery::Clean);
@@ -283,9 +286,10 @@ pub fn recover(s: &mut impl OwnerStore, r: &mut impl BatchRight) -> Result<Recov
 }
 /// Caller runs recovery first, all calls under the same owner lock. Never
 /// compensates a grant, including publication errors with an unknown effect.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`Failure::Conflict`] or [`Failure::RecoveryRequired`] when the configure transaction cannot commit.
 pub fn configure(
     req: &Configure,
     s: &mut impl OwnerStore,
@@ -355,9 +359,10 @@ impl std::fmt::Display for RightReport {
     }
 }
 /// No config, account resolution or workspace dependency. Caller recovers first.
+///
 /// # Errors
 ///
-/// Returns an error when the operation fails.
+/// Returns [`Failure::RecoveryRequired`] when the recorded right cannot be cleared.
 pub fn uninstall_right(
     s: &mut impl OwnerStore,
     r: &mut impl BatchRight,

@@ -935,14 +935,14 @@ fn preflight_failures_preserve_existing_target_and_parent() {
 
 #[test]
 fn native_readonly_handle_errors_reach_partial() {
+    #[cfg(unix)]
+    use std::os::fd::AsFd;
     #[cfg(windows)]
     use std::os::windows::io::AsHandle;
     let f = Fixture::new();
     f.run(&mut Ops::new()).unwrap();
     let before = f.bytes();
     let readonly = fs::File::open(&f.out).unwrap_or_else(|_| panic!("readonly fixture"));
-    #[cfg(unix)]
-    use std::os::fd::AsFd;
     #[cfg(windows)]
     let handle = readonly.as_handle();
     #[cfg(unix)]

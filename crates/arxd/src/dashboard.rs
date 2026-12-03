@@ -132,7 +132,7 @@ impl Dashboard {
 impl Listener {
     /// # Errors
     ///
-    /// Returns an error when the operation fails.
+    /// Returns an error when dashboard assets cannot be loaded from `config.dist`.
     pub fn router(
         &self,
         config: &DashboardConfig,
