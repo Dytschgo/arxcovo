@@ -287,6 +287,54 @@ class WindowsSkipTests(unittest.TestCase):
                     self.assertFalse(sockets)
                     read.assert_not_called()
 
+    def test_malformed_header_outranks_framing_on_both_wire_hops(self):
+        # Hop 1 does not check framing, so these bytes alone would open the signed log.
+        redirect = b"HTTP/1.1 302 Found\r\nLocation: " + STORAGE_URL.encode() + b"\r\n"
+        storage = b"HTTP/1.1 200 OK\r\n"
+        malformed = (
+            ("missing colon", b"Missing colon\r\n"),
+            ("invalid name", b"Bad Name: value\r\n"),
+            ("obs-fold", b"X-Note: first\r\n second\r\n"),
+            ("obs-fold tab", b"X-Note:\r\n\tsecond\r\n"),
+            ("control byte", b"X-Note: bad\rvalue\r\n"),
+        )
+        framing = (
+            ("chunked", b"Transfer-Encoding: chunked\r\n", b"0\r\n\r\n"),
+            ("conflicting length", b"Content-Length: 1\r\nContent-Length: 2\r\n", b"x"),
+            ("invalid length", b"Content-Length: -1\r\n", b""),
+            ("oversized length", f"Content-Length: {MAX_JOB_LOG_BYTES + 1}\r\n".encode(), b""),
+            ("truncated body", b"Content-Length: 100\r\n", b"short"),
+        )
+        for header_name, header in malformed:
+            for framing_name, framing_headers, body in framing:
+                for hop in (0, 1):
+                    with self.subTest(header=header_name, framing=framing_name, hop=hop), ExitStack() as stack:
+                        status = redirect if hop == 0 else storage
+                        replies = [status + framing_headers + header + b"\r\n" + body]
+                        if hop == 1:
+                            replies.insert(0, redirect + b"\r\n")
+                        sockets = []
+                        for reply in replies:
+                            client, server = socket.socketpair()
+                            sockets.append(stack.enter_context(client))
+                            stack.enter_context(server)
+                            server.sendall(reply)
+                            server.shutdown(socket.SHUT_WR)
+
+                        def connect(connection):
+                            connection.sock = sockets.pop(0)
+
+                        stack.enter_context(patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "no_proxy": "*"}))
+                        stack.enter_context(patch("http.client.HTTPSConnection.connect", connect))
+                        read = stack.enter_context(patch.object(HTTPResponse, "read"))
+                        with self.assertRaises(JobLogFetchError) as failure:
+                            fetch_job_log(81)
+                        operation = "Download Windows Rust job log" if hop else "Request Windows Rust job log URL"
+                        self.assertEqual(str(failure.exception), operation)
+                        self.assertIsNone(failure.exception.status)
+                        self.assertFalse(sockets)
+                        read.assert_not_called()
+
     def test_log_download_reads_exact_length_in_bounded_blocks(self):
         body = VHDX_REFS_LOG.encode()
         response = log_response(body)
