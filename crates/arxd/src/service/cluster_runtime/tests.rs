@@ -543,6 +543,7 @@ const INSTALLED_FIXTURE: &str = "service::cluster_runtime::tests::installed_layo
 #[tokio::test]
 #[ignore = "spawned by the installed cluster startup test"]
 async fn installed_layout_worker_fixture() {
+    use std::os::fd::FromRawFd;
     use tokio::io::AsyncWriteExt;
 
     // SAFETY: spawn_worker transferred ownership of the fixed control FD.
