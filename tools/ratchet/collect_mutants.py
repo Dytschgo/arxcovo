@@ -258,6 +258,17 @@ SCOPES = {
                   "Windows file identity, and SQLite main-database handle qualification",
         "shards": 3,
     },
+    "service-owner-profile-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/service/config_owner_linux.rs"],
+        "tests": [],
+        "lib_tests": "service::config::",
+        "covers": "Service owner-profile identity fence: Windows local/domain and "
+                  "Entra ID owner SID validation, form-only owner VM-config path "
+                  "checks, Linux owner UID and primary GID rules, static owner "
+                  "profile checks, and Linux owner configure request validation",
+        "shards": 4,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {

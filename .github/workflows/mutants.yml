@@ -27,6 +27,7 @@ on:
           - vault-mcp-fence
           - vault-cursor-fence
           - vault-files-fence
+          - service-owner-profile-fence
 permissions:
   contents: read
 concurrency:
