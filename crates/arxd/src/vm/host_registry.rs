@@ -209,6 +209,46 @@ pub(crate) fn exclusive_owner(
     Ok(())
 }
 
+/// The listener table's classification of `port`, without the lost-flag
+/// short circuit. An unreadable table is [`EgressRefusal::HostPortUnheld`];
+/// `exclusive_owner` supplies lost and foreign.
+fn observed_owner(table: &dyn ListenerTable, port: u16) -> Result<(), EgressRefusal> {
+    let rows = table
+        .listeners()
+        .map_err(|_| EgressRefusal::HostPortUnheld)?;
+    exclusive_owner(&rows, port, std::process::id())
+}
+
+// When set, `bind_with` waits to verify until the serving thread has
+// cancelled `lost`. Tokio's interval ticks immediately, so this is the
+// ordering that turned a foreign table into `HostPortLost` on hosted macOS.
+#[cfg(test)]
+thread_local! {
+    static HOLD_VERIFY_UNTIL_LOSS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct LossHold {
+    announce: Option<std::sync::mpsc::Sender<()>>,
+    wait: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+fn take_loss_hold() -> LossHold {
+    if !HOLD_VERIFY_UNTIL_LOSS.with(|cell| cell.replace(false)) {
+        return LossHold {
+            announce: None,
+            wait: None,
+        };
+    }
+    let (announce, wait) = std::sync::mpsc::channel();
+    LossHold {
+        announce: Some(announce),
+        wait: Some(wait),
+    }
+}
+
 /// The held registry: an exclusive loopback listener served on its own
 /// thread for as long as this value lives.
 pub(crate) struct HostRegistry {
@@ -240,12 +280,19 @@ impl HostRegistry {
         let lost = Shutdown::default();
         let stop = Shutdown::default();
         let (bound_tx, bound_rx) = std::sync::mpsc::sync_channel(1);
+        #[cfg(test)]
+        let LossHold {
+            announce: announce_loss,
+            wait: loss_wait,
+        } = take_loss_hold();
         let serving = Serving {
             images: Arc::new(images),
             table: table.clone(),
             lost: lost.clone(),
             stop: stop.clone(),
             watch,
+            #[cfg(test)]
+            announce_loss,
         };
         let thread = std::thread::Builder::new()
             .name("arx-host-registry".into())
@@ -268,6 +315,14 @@ impl HostRegistry {
             table,
             thread: Some(thread),
         };
+        // A test can hold this verify until the serving thread has cancelled
+        // `lost`. The watchdog's first tick does that immediately, which is
+        // what rewrote a typed refusal into `HostPortLost`.
+        #[cfg(test)]
+        if let Some(wait) = loss_wait {
+            wait.recv_timeout(Duration::from_secs(15))
+                .expect("host registry watchdog did not mark the listener lost before verify");
+        }
         registry.verify(port)?;
         Ok(registry)
     }
@@ -302,11 +357,7 @@ impl HostPortCustody for HostRegistry {
         if port != self.port {
             return Err(EgressRefusal::HostPortMismatch);
         }
-        let rows = self
-            .table
-            .listeners()
-            .map_err(|_| EgressRefusal::HostPortUnheld)?;
-        exclusive_owner(&rows, port, std::process::id())?;
+        observed_owner(self.table.as_ref(), port)?;
         // A loss observed during the table read wins over its result.
         if self.lost.is_cancelled() {
             return Err(EgressRefusal::HostPortLost);
@@ -382,6 +433,9 @@ struct Serving {
     lost: Shutdown,
     stop: Shutdown,
     watch: Duration,
+    /// Signalled after `lost` is cancelled, so a test can verify second.
+    #[cfg(test)]
+    announce_loss: Option<std::sync::mpsc::Sender<()>>,
 }
 
 type Bound = std::sync::mpsc::SyncSender<Result<(u16, Arc<HeldPort>), EgressRefusal>>;
@@ -414,6 +468,15 @@ impl Serving {
             let _ = bound.send(Err(EgressRefusal::HostPortUnheld));
             return;
         };
+        // Classify before publishing and before the watchdog. Its first tick
+        // completes immediately and cancels `lost` on any refusal, so a later
+        // verify would report `HostPortLost` instead of this typed error.
+        // Failure leaves the accept loop unentered; the listener drops with
+        // this stack frame and the caller joins the thread.
+        if let Err(refusal) = observed_owner(self.table.as_ref(), local.port()) {
+            let _ = bound.send(Err(refusal));
+            return;
+        }
         if bound.send(Ok((local.port(), held))).is_err() {
             return;
         }
@@ -458,6 +521,10 @@ impl Serving {
         // Mark the loss first, so no check or lease can pass, then end every
         // open connection.
         self.lost.cancel();
+        #[cfg(test)]
+        if let Some(announce) = &self.announce_loss {
+            let _ = announce.send(());
+        }
         tasks.shutdown().await;
         // Refusing state: the socket stays bound and every connection is
         // closed unread until the registry is dropped. Leases keep it bound
