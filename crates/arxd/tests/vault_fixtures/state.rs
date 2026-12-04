@@ -160,7 +160,7 @@ fn vault_failed_replacement_keeps_predecessor_active_and_redacts_audit() {
                     for col in 0..row.as_ref().column_count() {
                         match row.get_ref(col)? {
                             types::ValueRef::Blob(data) | types::ValueRef::Text(data) => {
-                                bytes.extend_from_slice(data)
+                                bytes.extend_from_slice(data);
                             }
                             _ => {}
                         }

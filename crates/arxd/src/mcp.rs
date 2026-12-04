@@ -430,7 +430,7 @@ impl ServerHandler for Inventory {
             {
                 serde_json::from_value::<crate::service::executor::Request>(args.clone().into())
                     .ok()
-                    .filter(|r| r.validate())
+                    .filter(super::service::executor::Request::validate)
             } else {
                 None
             };
@@ -456,7 +456,7 @@ impl ServerHandler for Inventory {
             let work = executor.dispatch(parsed, self.activity.clone(), id);
             let result = tokio::select! {
                     result = work => result,
-                    _ = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+                    () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
                 }.map_err(|e| ErrorData::internal_error(e.reason.as_str(), e.execution_reason.map(|r| json!({"activity_id":id,"outcome":"refused","reason":e.reason.as_str(),"execution_reason":r.as_str()}))))?;
             if let Some(observation) = observation {
                 self.activity.cache_discovery(observation, &result);
@@ -474,7 +474,7 @@ impl ServerHandler for Inventory {
             {
                 serde_json::from_value::<dev::Request>(args.clone().into())
                     .ok()
-                    .filter(|r| r.validate())
+                    .filter(super::development::Request::validate)
             } else {
                 None
             };
@@ -529,7 +529,7 @@ impl ServerHandler for Inventory {
             let work = executor.dispatch_admitted(admission, parsed, self.activity.clone(), id);
             let result = tokio::select! {
                 result = work => result,
-                _ = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+                () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
             }
             .map_err(|r| ErrorData::internal_error(r.as_str(),
                 (executor.identity_mode() == crate::store::IdentityMode::DedicatedAccount).then(||
@@ -552,7 +552,7 @@ impl ServerHandler for Inventory {
             }
             .filter(|a| {
                 a.validate().is_ok()
-                    && matches!(&activity_id, Ok(None) | Ok(Some(1..)))
+                    && matches!(&activity_id, Ok(None | Some(1..)))
                     && !(matches!(&activity_id, Ok(Some(_))) && a.before_id.is_some())
             });
             let Some(args) = parsed else {

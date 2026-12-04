@@ -52,6 +52,7 @@ fn compose_daemon_json_is_exactly_the_host_alias_allowance() {
 
 #[test]
 fn compose_offline_closure_attests_order_medium_and_install_profiles() {
+    const SECTOR: usize = 2048;
     let guest = b"fake-arx-guest";
     let iso = AssetPin {
         length: 1,
@@ -143,7 +144,6 @@ fn compose_offline_closure_attests_order_medium_and_install_profiles() {
     assert!(detached.contains("verify_package '' 'docker-compose-plugin' '5:1.2.3-1~noble'"));
     assert!(detached.contains("/var/lib/arx-compose/backup-staging"));
     let seed = recipe.render_seed([1; 16], guest).unwrap();
-    const SECTOR: usize = 2048;
     let primary = &seed[16 * SECTOR..17 * SECTOR];
     assert_eq!(&primary[..7], b"\x01CD001\x01");
     let sectors = u32::from_le_bytes(primary[80..84].try_into().unwrap()) as usize;

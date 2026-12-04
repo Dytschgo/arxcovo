@@ -38,6 +38,9 @@ pub enum Refusal {
 pub struct SnapshotName(String);
 
 impl SnapshotName {
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Bounds`] when the name is empty, over 48 bytes, or not dash-separated ASCII words.
     pub fn parse(name: &str) -> Result<Self, Refusal> {
         if !(1..=48).contains(&name.len())
             || !name
@@ -126,7 +129,7 @@ pub struct StoredPair {
 }
 
 /// Only evidence for the exact active generation and its last writer qualifies.
-/// A sealed initial generation can report CleanRelease with the same proof.
+/// A sealed initial generation can report `CleanRelease` with the same proof.
 pub struct ActiveRelease {
     pub generation: Id,
     pub writer_epoch: Id,
@@ -150,6 +153,10 @@ pub struct Destination {
 impl Destination {
     /// Generate independent keys. The eventual store must also reject reuse
     /// against durable intents and committed/quarantined objects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`getrandom::Error`] when any of the three 16-byte keys cannot be filled.
     pub fn generate() -> Result<Self, getrandom::Error> {
         fn key() -> Result<Id, getrandom::Error> {
             let mut bytes = [0; 16];
@@ -198,6 +205,12 @@ pub struct CopyPlan {
 }
 
 impl CopyPlan {
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Bounds`], [`Refusal::ReleaseUnverified`],
+    /// [`Refusal::DirtyCapture`], [`Refusal::Limit`], [`Refusal::Compatibility`],
+    /// [`Refusal::VarsPair`], [`Refusal::Identity`], or [`Refusal::Disk`] when the
+    /// intent cannot be admitted.
     pub fn new(
         intent: Intent,
         root: &LocalPath,
@@ -349,7 +362,7 @@ impl CopyPlan {
         &self.destination_paths
     }
 
-    /// Incremental reservation for VmPolicy::disk. Active and selected
+    /// Incremental reservation for `VmPolicy::disk`. Active and selected
     /// source claims remain independently charged. Golden charge is shared.
     pub fn additional_claim(&self) -> DiskClaim {
         self.claim
@@ -436,6 +449,9 @@ impl CopyBudget<'_> {
         self.deadline
     }
 
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Cancelled`] or [`Refusal::Deadline`] when the copy may not continue.
     pub fn check(&self) -> Result<(), Refusal> {
         if (self.cancelled)() {
             return Err(Refusal::Cancelled);
@@ -455,6 +471,10 @@ impl CopyBudget<'_> {
 pub trait CopyCustody {
     /// Recheck exact live worker/lease ownership and pinned volume capacity
     /// (caller-available and total free space, claims, and reserve).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] when the plan checkpoint cannot be recorded under `budget`.
     fn checkpoint(
         &mut self,
         plan: &CopyPlan,
@@ -462,10 +482,17 @@ pub trait CopyCustody {
         budget: &CopyBudget<'_>,
     ) -> Result<(), Refusal>;
 
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] when either side's objects cannot be observed under `budget`.
     fn observe(&mut self, side: Side, budget: &CopyBudget<'_>)
     -> Result<[Observation; 2], Refusal>;
 
     /// Read one exact range from the retained object or fail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] when the exact range cannot be read under `budget`.
     fn read(
         &mut self,
         side: Side,
@@ -476,6 +503,10 @@ pub trait CopyCustody {
     ) -> Result<(), Refusal>;
 
     /// Write one exact range to the never-activated object or fail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] when the staging range cannot be written under `budget`.
     fn write_staging(
         &mut self,
         file: FileRole,
@@ -486,6 +517,10 @@ pub trait CopyCustody {
 
     /// Verify retained, sealed golden identity and pin from immutable
     /// custody and return its first cluster. No unbounded rehash here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] when the golden header cannot be read under `budget`.
     fn golden_header(
         &mut self,
         golden: &Golden,
@@ -496,6 +531,14 @@ pub trait CopyCustody {
     /// Execute only the sealed read-only helper. Enforce the output bound
     /// and require exit success, Job-empty, joined workers and custody
     /// revalidation before returning an output length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Cancelled`] or [`Refusal::Deadline`] from the budget,
+    /// [`Refusal::Inspection`] when the path is not a held disk or the helper
+    /// inspection fails, [`Refusal::Identity`] when the named identity disagrees,
+    /// [`Refusal::Io`] when file identity verification fails, or [`Refusal::Custody`]
+    /// when the slot cannot be re-pinned.
     fn inspect(
         &mut self,
         info: &SnapshotInfo<'_>,
@@ -505,6 +548,12 @@ pub trait CopyCustody {
 
     /// Flush both files and prove durable creation of their directory and
     /// objects. On failure they remain charged under the existing intent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Cancelled`] or [`Refusal::Deadline`] from the budget,
+    /// [`Refusal::Custody`] when a staging writer or pin is missing, or
+    /// [`Refusal::Io`] when the writer cannot be synced.
     fn flush_staging(&mut self, budget: &CopyBudget<'_>) -> Result<(), Refusal>;
 }
 
@@ -671,6 +720,10 @@ impl VerifiedCopy<'_> {
 
     /// Revalidate immediately before settlement. The transaction must still
     /// compare the durable operation, active and selected snapshot records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] when the active objects no longer match the copy plan.
     pub fn recheck(&mut self) -> Result<(), Refusal> {
         self.run.check_objects(
             self.custody,
@@ -691,6 +744,13 @@ impl VerifiedCopy<'_> {
 /// worker. Reads at most 4x the source pair length plus up to four header
 /// clusters. Writes at most one pair with no file-size-dependent allocation.
 /// On refusal the operation retains its slots and claims for reconciliation.
+///
+/// # Errors
+///
+/// Returns [`Refusal::Custody`], [`Refusal::Identity`], [`Refusal::Pin`],
+/// [`Refusal::VarsPair`], [`Refusal::Header`], [`Refusal::Inspection`],
+/// [`Refusal::Bounds`], [`Refusal::Io`], [`Refusal::Cancelled`], or
+/// [`Refusal::Deadline`] when the copy cannot be verified.
 pub fn copy_pair<'a>(
     plan: &'a CopyPlan,
     worker: &'a PendingOperation,
@@ -1467,7 +1527,7 @@ mod tests {
             let plan = build(request, limits()).unwrap_or_else(|e| panic!("{e:?}"));
             let now = Cell::new(Instant::now());
             let cancelled = Cell::new(false);
-            let worker = worker(now.get(), Duration::from_secs(3600));
+            let worker = worker(now.get(), Duration::from_hours(1));
             let deadline = now.get() + SNAPSHOT_COPY_MAXIMUM;
             assert_eq!(snapshot_deadline(&worker, now.get()), deadline);
             let mut fake = fake(&plan, &worker, disk, fault, &now, &cancelled);

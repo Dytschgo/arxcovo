@@ -127,6 +127,13 @@ pub struct OwnerContext<'a> {
     pub running_binary: &'a Path,
 }
 pub trait OsManager {
+    /// # Errors
+    ///
+    /// Returns [`Error`] when the native manager refuses the operation. Unix apply
+    /// can return [`Error::OwnerRequired`], [`Error::NativeAdapterMissing`],
+    /// [`Error::Manager`], [`Error::Permissions`], [`Error::Layout`], [`Error::Config`],
+    /// [`Error::Rights`], [`Error::Identity`], [`Error::Workspace`], [`Error::Active`],
+    /// [`Error::NotInstalled`], and [`Error::Foreign`].
     fn apply(&mut self, operation: &Operation) -> Result<(), Error>;
 }
 impl Plan {
@@ -138,6 +145,11 @@ impl Plan {
         &self.operations
     }
     /// Stops on the first error. No automatic rollback/takeover after partial failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NativeAdapterMissing`] for a transaction-only plan, or any
+    /// [`Error`] from [`OsManager::apply`].
     pub fn execute(&self, manager: &mut impl OsManager) -> Result<(), Error> {
         if self.transaction_only {
             return Err(Error::NativeAdapterMissing);
@@ -347,6 +359,9 @@ fn unix_plan(l: &Layout, action: Action) -> Result<Plan, Error> {
         transaction_only: false,
     })
 }
+/// # Errors
+///
+/// Returns [`Error`] when the caller is not authorized or the platform operations cannot be built.
 pub fn owner_plan(l: &Layout, c: &OwnerContext<'_>, action: Action) -> Result<Plan, Error> {
     authorize(
         l,
@@ -427,6 +442,13 @@ pub fn owner_plan(l: &Layout, c: &OwnerContext<'_>, action: Action) -> Result<Pl
 /// Windows requires `Some(observe_batch(...))` from the locked private session;
 /// Unix requires None and has no LSA/provenance dependency. The config mirror
 /// never authorizes ownership. Changing the build pin requires uninstall.
+///
+/// # Errors
+///
+/// Returns [`Error::OwnerRequired`] or [`Error::Layout`] when the caller is not
+/// authorized, and [`Error::Config`], [`Error::Rights`], [`Error::Identity`], or
+/// [`Error::Workspace`] when revalidation or serialization of the new or previous
+/// config fails.
 pub fn configure_plan(
     l: &Layout,
     c: &OwnerContext<'_>,
@@ -442,18 +464,25 @@ pub fn configure_plan(
     config.revalidate(l, resolver)?;
     if let Some(old) = previous {
         old.revalidate(l, resolver)?;
-        // Changing the build pin, or the profile, requires uninstall.
-        if old.build().map(|b| b.identity) != config.build().map(|b| b.identity) {
+        // Changing the build pin, the owner, or the profile requires uninstall.
+        if old.build().map(|b| b.identity) != config.build().map(|b| b.identity)
+            || old.owner_identity() != config.owner_identity()
+        {
             return Err(Error::Identity);
         }
     }
-    // Only the dedicated profile is configured here (ADR 0086 PR 6 adds the
-    // owner profile's own surface).
-    let build = config.build().ok_or(Error::Identity)?;
+    // Windows owner configure has its own surface. A Linux owner profile
+    // (ADR 0091) has no build account and no batch right.
+    if config.build().is_none() && l.platform() != Platform::Linux {
+        return Err(Error::Identity);
+    }
     let mut operations = guards(l);
     let granted = l.platform() == Platform::Windows
         && batch.is_some_and(|b| !b.present() || b.recorded_grant());
-    if l.platform() == Platform::Windows && batch.is_some_and(|b| !b.present()) {
+    if l.platform() == Platform::Windows
+        && batch.is_some_and(|b| !b.present())
+        && let Some(build) = config.build()
+    {
         operations.push(Operation::BatchRight {
             sid: build.identity.into(),
             add: true,
@@ -488,6 +517,12 @@ pub fn configure_plan(
 }
 /// Windows ignores config/resolver: use `owner_plan(Uninstall)` without a config,
 /// then `uninstall_right` under the session lock. Unix retains revalidation.
+///
+/// # Errors
+///
+/// On non-Windows, [`ServiceConfig::revalidate`] returns [`Error::Config`],
+/// [`Error::Rights`], [`Error::Identity`], or [`Error::Workspace`]. [`owner_plan`]
+/// then returns [`Error::OwnerRequired`] or [`Error::Layout`].
 pub fn uninstall_plan(
     l: &Layout,
     c: &OwnerContext<'_>,
@@ -1024,5 +1059,84 @@ mod tests {
                 assert!(!text.contains(forbidden));
             }
         }
+    }
+
+    #[test]
+    fn linux_owner_profile_plans_install_through_uninstall_and_refuses_a_switch() {
+        use crate::service::config::owner_linux::LinuxOwnerRequest;
+        use crate::service::preflight::ExecutionUnavailable;
+        let linux = Layout::for_test(Platform::Linux);
+        let context = OwnerContext {
+            admin: true,
+            running_binary: linux.binary(),
+        };
+        let resolver = FakeResolver::default();
+        let owner_config = |identity: &str| {
+            let environment = [("PATH".into(), "/usr/bin".into())];
+            let agents = [("test".into(), "a".repeat(64))];
+            ServiceConfig::from_linux_owner_request(
+                &LinuxOwnerRequest {
+                    owner_account: identity,
+                    client_account: identity,
+                    workspace: "/var/lib/arxcovo-work",
+                    environment: &environment,
+                    agents: &agents,
+                },
+                &linux,
+                &resolver,
+            )
+            .unwrap()
+        };
+        let owner = owner_config("1000");
+        let other = owner_config("1001");
+        assert_eq!(
+            owner.execution_preflight(&linux, &resolver),
+            Err(ExecutionUnavailable::OwnerSessionAbsent)
+        );
+        let dedicated = parse(fixture(), &FakeResolver::default()).unwrap();
+        assert_eq!(
+            configure_plan(&linux, &context, &owner, Some(&dedicated), None, &resolver).err(),
+            Some(Error::Identity)
+        );
+        assert_eq!(
+            configure_plan(&linux, &context, &dedicated, Some(&owner), None, &resolver).err(),
+            Some(Error::Identity)
+        );
+        assert_eq!(
+            configure_plan(&linux, &context, &other, Some(&owner), None, &resolver).err(),
+            Some(Error::Identity)
+        );
+        let plan = configure_plan(&linux, &context, &owner, None, None, &resolver).unwrap();
+        assert!(plan.operations().iter().any(|op| matches!(
+            op,
+            Operation::AtomicConfig { bytes, .. }
+                if serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["owner"]["identity"] == "1000"
+                    && serde_json::from_slice::<serde_json::Value>(bytes).unwrap().get("build_account").is_none()
+        )));
+        assert!(plan.operations().iter().any(|op| matches!(
+            op,
+            Operation::Constant { path, bytes, .. }
+                if path == Path::new(DROPIN_PATH) && bytes == &DROPIN
+        )));
+        assert!(uninstall_plan(&linux, &context, &owner, &resolver).is_ok());
+        for action in [
+            Action::Install,
+            Action::Start,
+            Action::Stop,
+            Action::Uninstall,
+        ] {
+            let plan = owner_plan(&linux, &context, action).unwrap();
+            if action == Action::Start {
+                assert!(
+                    plan.operations()
+                        .iter()
+                        .any(|op| matches!(op, Operation::StartPreflight))
+                );
+            }
+        }
+        assert_eq!(
+            owner_plan(&linux, &context, Action::Status).err(),
+            Some(Error::Manager)
+        );
     }
 }

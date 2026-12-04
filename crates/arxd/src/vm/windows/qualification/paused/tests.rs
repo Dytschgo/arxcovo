@@ -501,22 +501,20 @@ impl Host for Fake {
         self.checkpoint(Step::InspectChild).await;
         let stdout: Self::Reader = if let Some(reader) = self.reader_override.borrow_mut().take() {
             reader
-        } else {
-            if let Some(replies) = &self.replies {
-                let replies = Cursor::new(replies.as_bytes().to_vec());
-                if let Some(delay) = self.greeting_delay {
-                    Box::new(DelayedGreeting {
-                        delay: Box::pin(tokio::time::sleep(delay)),
-                        replies,
-                    })
-                } else {
-                    Box::new(replies)
-                }
+        } else if let Some(replies) = &self.replies {
+            let replies = Cursor::new(replies.as_bytes().to_vec());
+            if let Some(delay) = self.greeting_delay {
+                Box::new(DelayedGreeting {
+                    delay: Box::pin(tokio::time::sleep(delay)),
+                    replies,
+                })
             } else {
-                let (read, write) = tokio::io::duplex(64);
-                *self.peer_hold.borrow_mut() = Some(write);
-                Box::new(read)
+                Box::new(replies)
             }
+        } else {
+            let (read, write) = tokio::io::duplex(64);
+            *self.peer_hold.borrow_mut() = Some(write);
+            Box::new(read)
         };
         let dispatch = Arc::new(DispatchGate::default());
         *self.dispatch.borrow_mut() = Some(dispatch.clone());

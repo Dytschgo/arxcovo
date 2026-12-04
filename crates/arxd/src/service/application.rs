@@ -229,7 +229,7 @@ impl<H: Hooks> ServiceApplication<H> {
     pub(crate) fn discovery_finished_for_test(&self) -> bool {
         self.discovery
             .as_ref()
-            .is_some_and(|task| task.is_finished())
+            .is_some_and(tokio::task::JoinHandle::is_finished)
     }
     #[cfg(test)]
     pub(crate) fn discovery_fixture(hooks: H, activity: Arc<Activity>) -> Self {

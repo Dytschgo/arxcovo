@@ -641,7 +641,7 @@ impl Host {
             next = entry.seq.checked_add(1)?;
         }
         (next == next_cursor
-            && next_cursor <= i64::MAX as u64
+            && i64::try_from(next_cursor).is_ok()
             && entries.len() <= limit as usize
             && serde_json::to_vec(&entries).ok()?.len() <= arx_guest::compose::MAX_LOG_PAGE)
             .then_some((entries, next_cursor))
@@ -818,11 +818,9 @@ impl Host {
                                 },
                             )
                             .await;
-                        if result
-                            .as_ref()
-                            .err()
-                            .is_some_and(|e| e.is::<super::compose_secrets::FailedDelivery>())
-                        {
+                        if result.as_ref().err().is_some_and(
+                            anyhow::Error::is::<super::compose_secrets::FailedDelivery>,
+                        ) {
                             return db.transact(|db| {
                                 store::close(
                                     db,
@@ -916,7 +914,7 @@ impl Host {
                 "Compose rendered release changed"
             );
         }
-        let until = Instant::now() + Duration::from_secs(120);
+        let until = Instant::now() + Duration::from_mins(2);
         let mut reconciled = false;
         loop {
             ensure!(

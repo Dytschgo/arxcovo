@@ -82,6 +82,22 @@ async fn adr0017_creation_phases_and_pin_refusal() {
         (Creation::Unknown, false, true),
         (Creation::NotInvoked, true, false),
     ] {
+        type PhaseRow = (
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+        );
         let dir = private_temp();
         let a = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
         let events = Arc::new(Mutex::new(vec![]));
@@ -123,22 +139,6 @@ async fn adr0017_creation_phases_and_pin_refusal() {
             if spawned { json!(false) } else { Value::Null }
         );
         let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
-        type PhaseRow = (
-            String,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            Option<i64>,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            Option<i64>,
-        );
         let row: PhaseRow=db.query_row("SELECT outcome,reason,stop_reason,rights,cleanup_confirmed,observed_kind,observed_id,observed_gid,integrity_rid,elevation,observation_point,tree_boundary,identity_matches_pin,exit_code FROM activity WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?,r.get(12)?,r.get(13)?))).unwrap();
         assert_eq!(row.0, "failed");
         assert_eq!(json!(row.1), v["reason"]);
@@ -202,6 +202,15 @@ async fn adr0017_creation_phases_and_pin_refusal() {
 #[tokio::test]
 async fn adr0017_backend_refusal_rows() {
     for refusal in [Unavailable::MechanismUnavailable, Unavailable::Busy] {
+        type RefusalRow = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            String,
+        );
         let dir = private_temp();
         let a = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
         let e = default_fixture(Arc::new(OnceReport(Mutex::new(Some(Report::Unavailable(
@@ -216,15 +225,6 @@ async fn adr0017_backend_refusal_rows() {
         assert_eq!(failure.execution_reason, Some(refusal));
         assert_eq!(failure.reason, refusal.stored_reason());
         let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
-        type RefusalRow = (
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            String,
-        );
         let row: RefusalRow =
             db.query_row("SELECT outcome,reason,rights,stop_reason,observed_kind,cleanup_confirmed,identity_mode FROM activity WHERE id=?", [id],
                 |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).unwrap();

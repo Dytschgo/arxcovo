@@ -77,7 +77,7 @@ impl Activity {
     /// # Errors
     ///
     /// Returns an error if the directory fails path/permission checks, locking
-    /// fails, or the SQLite store cannot be opened or migrated.
+    /// fails, or the `SQLite` store cannot be opened or migrated.
     pub fn open(dir: &Path) -> Result<Self> {
         Self::open_inner(dir, Vec::new(), false)
     }

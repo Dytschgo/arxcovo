@@ -85,7 +85,8 @@ pub(super) struct ServiceLaunch {
     pub(super) daemon_gid: u32,
 }
 
-/// ADR 0086: the owner of the owner-session profile, by user SID only.
+/// The owner of the owner-session profile: a Windows user SID (ADR 0086) or a
+/// Linux UID (ADR 0091).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Owner {
@@ -117,7 +118,7 @@ struct Wire {
     #[serde(default, deserialize_with = "crate::config::present")]
     #[serde(skip_serializing_if = "Option::is_none")]
     build_account: Option<BuildAccount>,
-    /// ADR 0086 owner-session profile (Windows only).
+    /// Owner-session profile: Windows (ADR 0086) or Linux (ADR 0091).
     #[serde(default, deserialize_with = "crate::config::present")]
     #[serde(skip_serializing_if = "Option::is_none")]
     owner: Option<Owner>,
@@ -177,19 +178,36 @@ pub struct Account {
 }
 pub trait Resolver {
     /// Internal point-in-time native incarnation evidence; never serialized.
+    ///
+    /// # Errors
+    ///
+    /// macOS returns [`Error::Identity`] when the account incarnation cannot be read. The default is [`Ok`].
     fn revision(&self, _value: &str) -> Result<Option<String>, Error> {
         Ok(None)
     }
+    /// # Errors
+    ///
+    /// Returns [`Error::Identity`] for a rejected name, or [`Error::AccountMissing`] when Windows reports the account absent.
     fn account(&self, name_or_identity: &str) -> Result<Account, Error>;
     /// Owner configure only: existing directory, local disk, no symlinks/reparse ancestors.
     /// Service inventory/preflight must never call this method.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Workspace`] when the directory cannot be opened without following reparse points.
     fn workspace_safe(&self, path: &str) -> Result<bool, Error>;
 }
 /// Platform-only surfaces, refused as `Config` before rights or any account
 /// observation, in the same order by both parser entry points.
 fn validate_platform_surfaces(wire: &Wire, platform: Platform) -> Result<(), Error> {
+    let owner_vm = wire
+        .owner
+        .as_ref()
+        .is_some_and(|owner| owner.vm_config.is_some() && platform != Platform::Windows);
     if (wire.cluster.is_some() && platform != Platform::Linux)
-        || ((wire.dashboard.is_some() || wire.owner.is_some()) && platform != Platform::Windows)
+        || (wire.dashboard.is_some() && platform != Platform::Windows)
+        || (wire.owner.is_some() && platform == Platform::Macos)
+        || owner_vm
     {
         return Err(Error::Config);
     }
@@ -202,6 +220,9 @@ fn validate_platform_rights(platform: Platform, rights: Rights) -> Result<(), Er
     Ok(())
 }
 impl ServiceConfig {
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`], [`Error::Rights`], [`Error::Identity`], [`Error::AccountMissing`], or [`Error::Workspace`] when the request or [`Self::parse`] is refused.
     pub fn from_request(
         r: &ConfigureRequest<'_>,
         l: &Layout,
@@ -380,6 +401,9 @@ impl ServiceConfig {
         )
     }
 
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] for oversized or invalid JSON, then the errors of [`Self::revalidate`].
     pub fn parse(bytes: &[u8], layout: &Layout, resolver: &impl Resolver) -> Result<Self, Error> {
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err(Error::Config);
@@ -397,6 +421,9 @@ impl ServiceConfig {
         config.revalidate(layout, resolver)?;
         Ok(config)
     }
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`], [`Error::Rights`], [`Error::Identity`], or [`Error::Workspace`] when the stored config no longer validates.
     pub fn revalidate(&self, layout: &Layout, resolver: &impl Resolver) -> Result<(), Error> {
         self.validate(layout, resolver)?;
         if self.revisions != revisions(&self.wire, resolver)? {
@@ -426,6 +453,10 @@ impl ServiceConfig {
         Ok(())
     }
     /// Startup validation deliberately makes no build-account observations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`], [`Error::Rights`], [`Error::Identity`], or [`Error::Workspace`] when the stored bytes are refused.
     pub fn parse_inventory(
         bytes: &[u8],
         layout: &Layout,
@@ -528,17 +559,17 @@ impl ServiceConfig {
         Ok(())
     }
     /// Static profile checks, before any account observation: exactly one of
-    /// the dedicated build account and the ADR 0086 owner (Windows only).
+    /// the dedicated build account and the owner (Windows or Linux).
     fn validate_profile(&self) -> Result<(), Error> {
         let w = &self.wire;
-        // Exactly one profile. The owner profile exists only on Windows.
+        // Exactly one profile. macOS has no owner profile.
         match (&w.build_account, &w.owner) {
             (Some(build), None) => {
                 if build.name.is_empty() || build.name.len() > 256 || build.name.contains('\0') {
                     return Err(Error::Config);
                 }
             }
-            (None, Some(_)) if self.platform == Platform::Windows => {}
+            (None, Some(_)) if self.platform != Platform::Macos => {}
             _ => return Err(Error::Config),
         }
         // A build-UID sweep cannot contain descendants that acquired root.
@@ -555,37 +586,29 @@ impl ServiceConfig {
                     return Err(Error::Identity);
                 }
             }
-            (None, Some(owner)) => {
-                // The owner worker runs non-elevated (ADR 0086), so the
-                // profile states standard rights and holds no batch right.
-                if w.rights != Rights::Standard {
-                    return Err(Error::Rights);
-                }
-                if w.granted_batch_right {
-                    return Err(Error::Config);
-                }
-                if !owner_sid_valid(&owner.identity)
-                    || owner
-                        .vm_config
-                        .as_deref()
-                        .is_some_and(|p| !owner_vm_config_valid(p))
-                    || !identity_valid(&w.client.identity, self.platform)
-                    || service_identity(&w.client.identity, self.platform)
-                {
-                    return Err(Error::Identity);
-                }
-            }
+            (None, Some(owner)) => owner_linux::check_owner(
+                self.platform,
+                w.rights,
+                w.granted_batch_right,
+                w.cluster.is_some(),
+                &w.client.identity,
+                owner,
+            )?,
             (None, None) => return Err(Error::Config),
         }
         Ok(())
     }
-    /// The client is a SAM user unless it is the ADR 0086 owner.
+    /// The client is a local user unless it is the Windows owner. A Linux
+    /// owner is always resolved, including when the client is the same user.
     fn validate_client(&self, resolver: &impl Resolver) -> Result<(), Error> {
         let w = &self.wire;
-        // ADR 0086: the owner is never a SAM observation; live tokens verify
-        // it (at configure time, and at worker launch from PR 3). A client
-        // equal to the owner inherits that check; any other client stays a
-        // SAM user.
+        // ADR 0086: the Windows owner is never a SAM observation. ADR 0091:
+        // the Linux owner is a local user, and wheel membership is allowed.
+        if self.platform == Platform::Linux
+            && let Some(owner) = &w.owner
+        {
+            owner_linux::validate_linux_owner(resolver, &owner.identity)?;
+        }
         if w.owner
             .as_ref()
             .is_none_or(|owner| owner.identity != w.client.identity)
@@ -605,6 +628,10 @@ impl ServiceConfig {
         Ok(())
     }
     /// Dynamic execution facts are independent of inventory availability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionUnavailable`] when rights, the owner session, or the build account cannot be admitted.
     pub fn execution_preflight(
         &self,
         layout: &Layout,
@@ -731,41 +758,9 @@ fn revisions(wire: &Wire, resolver: &impl Resolver) -> Result<[Option<String>; 2
         resolver.revision(&wire.client.identity)?,
     ])
 }
-/// ADR 0086 owner SIDs: a local or domain user (`S-1-5-21-` + three domain
-/// sub-authorities + a RID of at least 1000, which excludes the well-known
-/// accounts and groups such as Administrator, Guest and Domain Users) or an
-/// Entra ID user (`S-1-12-1-` + four sub-authorities). Service, virtual and
-/// well-known SIDs never match. A group SID sharing one of these shapes is
-/// refused by the live token checks, because a group is never a token's
-/// `TokenUser`.
-pub(crate) fn owner_sid_valid(s: &str) -> bool {
-    if !identity_valid(s, Platform::Windows) {
-        return false;
-    }
-    let parts: Vec<&str> = s.split('-').collect();
-    match parts.as_slice() {
-        ["S", "1", "5", "21", _, _, _, rid] => rid.parse::<u32>().is_ok_and(|rid| rid >= 1000),
-        ["S", "1", "12", "1", _, _, _, _] => true,
-        _ => false,
-    }
-}
-/// ADR 0086 PR 5: an owner VM config is a plain absolute drive path, checked
-/// by form only. The service never opens it; the worker loads it as the owner
-/// with the foreground loader's ownership, privacy and reparse checks.
-pub(crate) fn owner_vm_config_valid(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    path.len() <= 1024
-        && bytes.len() > 3
-        && bytes[0].is_ascii_alphabetic()
-        && &bytes[1..3] == b":\\"
-        && path[3..].split('\\').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && !part.ends_with(['.', ' '])
-                && part
-                    .chars()
-                    .all(|c| !c.is_control() && !"/:*?\"<>|".contains(c))
-        })
-}
+#[path = "config_owner_linux.rs"]
+pub(crate) mod owner_linux;
+pub(crate) use owner_linux::owner_sid_valid;
 /// Strict static facts for new owner input, checked before any observation.
 /// `Child::spawn` and the worker still vet the file, layout and accounts.
 fn launch_static(config: &str, intent: &str) -> bool {

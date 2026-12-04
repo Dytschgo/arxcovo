@@ -447,7 +447,7 @@ const OOBE: &str = r#"<OOBE><HideEULAPage>true</HideEULAPage><HideOnlineAccountS
 <UserAccounts><LocalAccounts><LocalAccount wcm:action="add"><Name>ArxBootstrap</Name><Group>Users</Group>
 </LocalAccount></LocalAccounts></UserAccounts>"#;
 
-pub(super) const PROVISIONER: &str = r###"param([Parameter(Mandatory=$true)][ValidateSet('install','finish')][string]$Phase)
+pub(super) const PROVISIONER: &str = r#"param([Parameter(Mandatory=$true)][ValidateSet('install','finish')][string]$Phase)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $system = Join-Path $env:SystemRoot 'System32'
@@ -745,11 +745,11 @@ try {
     # No raw command output, exception details, guest identity or paths.
     exit 1
 }
-"###;
+"#;
 
 // The caller supplies elapsed monotonic time from before the first launch.
 // Once a stage fails, the candidate cannot advance or be retried in place.
-pub(super) const BUILD_LIMIT: Duration = Duration::from_secs(3 * 60 * 60);
+pub(super) const BUILD_LIMIT: Duration = Duration::from_hours(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stage {
@@ -1219,7 +1219,7 @@ pub(super) mod tests {
             (Some(fixture()), |a| a.edition.name = "unexpected edition"),
             (Some(fixture()), |a| a.edition.container = InstallImage::Esd),
             (Some(fixture()), |a| {
-                a.driver_receipt = b"wrong trust evidence"
+                a.driver_receipt = b"wrong trust evidence";
             }),
         ] {
             let error = write(WindowsRecipe { pins }, update, &mut out).unwrap_err();
@@ -1416,7 +1416,7 @@ pub(super) mod tests {
 
     // Hang guard for a spawned PowerShell process, not a speed budget.
     #[cfg(windows)]
-    const POWERSHELL_FIXTURE_HANG_GUARD: Duration = Duration::from_secs(120);
+    const POWERSHELL_FIXTURE_HANG_GUARD: Duration = Duration::from_mins(2);
 
     #[cfg(windows)]
     #[tokio::test]

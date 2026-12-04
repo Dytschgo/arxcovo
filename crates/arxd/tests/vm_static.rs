@@ -642,6 +642,7 @@ fn static_state_requires_proven_settlement_and_recovers_to_stopped() {
 #[test]
 fn agent_policy_has_a_closed_action_set_and_checks_owner_and_state() {
     use StaticAgentAction::{Get, RunScript, Start, Stop};
+    use StaticState::{Creating, Failed, Recovering, Running, Stopped};
     let actions = [Get, Start, Stop, RunScript];
     // Exhaustive by design. Adding any operation, including a destructive
     // operation, requires changing this compile-time API shape assertion.
@@ -652,7 +653,6 @@ fn agent_policy_has_a_closed_action_set_and_checks_owner_and_state() {
         RunScript => 3,
     };
     assert_eq!(actions.map(code), [0, 1, 2, 3]);
-    use StaticState::{Creating, Failed, Recovering, Running, Stopped};
     for (state, allowed) in [
         (Creating, [true, false, false, false]),
         (Stopped, [true, true, false, false]),

@@ -1311,6 +1311,12 @@ impl Ledger {
         pairs: &[&Pair],
         custody: GoldenCustody,
     ) -> Result<InventorySummary> {
+        struct ExpectedGeneration<'a> {
+            pair: &'a Pair,
+            disk_name: String,
+            vars_name: String,
+            lease: Option<NativeBinding>,
+        }
         let root_handle = self.root_handle()?;
         let root_id = identity(root_handle.as_raw_handle(), true)?;
         let _ = identity(self.database.as_raw_handle(), false)?;
@@ -1328,13 +1334,6 @@ impl Ledger {
             ) {
                 return Err(Failure::Check("unsettled_ledger_sidecar"));
             }
-        }
-
-        struct ExpectedGeneration<'a> {
-            pair: &'a Pair,
-            disk_name: String,
-            vars_name: String,
-            lease: Option<NativeBinding>,
         }
 
         let mut expected_gens: BTreeMap<String, ExpectedGeneration<'_>> = BTreeMap::new();

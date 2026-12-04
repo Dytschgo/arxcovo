@@ -175,12 +175,12 @@ mod tests {
 
     #[test]
     fn production_dashboard_descriptor_is_system_owned_and_private() {
+        use crate::service::layout::{Ace, Protection};
         let descriptor =
             super::super::descriptor(&ProtectionPolicy::production().creation_descriptor())
                 .unwrap();
         let protection =
             crate::service::native::windows_descriptor_protection(descriptor.as_ptr()).unwrap();
-        use crate::service::layout::{Ace, Protection};
         let Protection::Windows {
             owner,
             protected,

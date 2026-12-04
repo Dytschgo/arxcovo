@@ -69,7 +69,7 @@ fn origin(generation: Id) -> Origin {
 async fn static_compose_negotiation_and_shared_exact_boot_retirement() {
     let origin = origin([6; 16]);
     let (host, mut peer) = duplex(8192);
-    let (_, refused) = tokio::join!(
+    let ((), refused) = tokio::join!(
         hello(&mut peer, false),
         PreparedStaticSessions::negotiate(host, &origin, 1)
     );
@@ -86,7 +86,7 @@ async fn static_compose_negotiation_and_shared_exact_boot_retirement() {
     );
 
     let (host, mut peer) = duplex(8192);
-    let (_, sessions) = tokio::join!(
+    let ((), sessions) = tokio::join!(
         hello(&mut peer, true),
         PreparedStaticSessions::negotiate(host, &origin, 2)
     );
@@ -215,7 +215,7 @@ async fn static_compose_start_commits_boot_and_sessions_together() -> Result<()>
         (4, origin.clone()),
     ] {
         let (transport, mut peer) = duplex(8192);
-        let (_, sessions) = tokio::join!(
+        let ((), sessions) = tokio::join!(
             hello(&mut peer, true),
             PreparedStaticSessions::negotiate(transport, &proof, wire)
         );
@@ -282,7 +282,7 @@ async fn static_compose_private_routes_use_the_exact_origin_and_wire_boot() -> R
     };
     routes.validate()?;
     let (host, mut peer) = duplex(8192);
-    let (_, sessions) = tokio::join!(
+    let ((), sessions) = tokio::join!(
         hello(&mut peer, true),
         PreparedStaticSessions::negotiate(host, &origin, 1)
     );

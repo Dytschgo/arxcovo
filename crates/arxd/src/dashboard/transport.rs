@@ -29,6 +29,10 @@ pub struct Listener {
 impl Listener {
     /// Binds the foreground dashboard. Plain HTTP answers to the shared
     /// browser name `localhost[:port]` (ADR 0061).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the listen address, TLS material, or socket bind is refused.
     pub async fn bind(config: &DashboardConfig) -> Result<Self> {
         Self::bind_with(config, false).await
     }
@@ -88,6 +92,9 @@ impl Listener {
         })
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when accepting a dashboard connection fails.
     pub async fn run(self, router: Router, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         let mut tasks = JoinSet::new();
         let Listener {

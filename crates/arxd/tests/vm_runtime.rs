@@ -308,6 +308,7 @@ fn qcow2_11_1(backing: Option<&str>) -> Vec<u8> {
 
 #[test]
 fn qemu_11_1_create_headers_are_accepted_and_bounded() {
+    type Mutation = fn(&mut Vec<u8>);
     let golden = LocalPath::parse("E:/golden/base.qcow2").unwrap();
     let plain = qcow2_11_1(None);
     let backed = qcow2_11_1(Some(golden.as_str()));
@@ -325,7 +326,6 @@ fn qemu_11_1_create_headers_are_accepted_and_bounded() {
     zstd[104] = 1;
     zstd[79] |= 8;
     assert_eq!(qemu_img::inspect_header(&zstd, None), Ok(1 << 20));
-    type Mutation = fn(&mut Vec<u8>);
     let refused: &[(&str, Mutation)] = &[
         ("zstd without its feature bit", |h| h[104] = 1),
         ("unknown compression type", |h| h[104] = 2),
