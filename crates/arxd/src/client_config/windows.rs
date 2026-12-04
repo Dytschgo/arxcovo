@@ -79,26 +79,24 @@ pub(super) fn elevated() -> Result<bool, ClientError> {
         }
         let mut elevation = MaybeUninit::<TOKEN_ELEVATION>::uninit();
         let mut len = 0;
-        // SAFETY: `elevation` is a live out-buffer for one `TOKEN_ELEVATION`.
-        // The value is read only when `GetTokenInformation` reports that exact
-        // byte count, which is the documented size of this information class.
-        let elevated = unsafe {
-            let ok = GetTokenInformation(
+        let size = u32::try_from(size_of::<TOKEN_ELEVATION>()).expect("size fits in u32");
+        // SAFETY: `elevation` is a live out-buffer of `size` bytes and `len` is
+        // a live out `u32`. The token handle stays open for this call.
+        bool_result(unsafe {
+            GetTokenInformation(
                 t.as_raw_handle(),
                 TokenElevation,
                 elevation.as_mut_ptr().cast(),
-                u32::try_from(size_of::<TOKEN_ELEVATION>()).expect("size fits in u32"),
+                size,
                 &raw mut len,
-            );
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if len as usize != size_of::<TOKEN_ELEVATION>() {
-                return Err(fail());
-            }
-            elevation.assume_init().TokenIsElevated != 0
-        };
-        Ok(elevated)
+            )
+        })?;
+        if len as usize != size_of::<TOKEN_ELEVATION>() {
+            return Err(fail());
+        }
+        // SAFETY: `GetTokenInformation` succeeded and wrote exactly one
+        // `TOKEN_ELEVATION`, so the stored value is initialized.
+        Ok(unsafe { elevation.assume_init() }.TokenIsElevated != 0)
     })()
     .map_err(|_: io::Error| ClientError::Io)
 }
