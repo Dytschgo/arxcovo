@@ -214,7 +214,7 @@ async fn serve(state: Dashboard, connection: Connection, id: String, socket: Web
             return pending::<()>().await;
         }
         if matches!(target, Target::Terminal(_)) {
-            stream.queue([message(json!({"type":"ready"}))]);
+            stream.queue([message(&json!({"type":"ready"}))]);
         }
         let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -402,6 +402,6 @@ where
     }
 }
 
-fn message(value: Value) -> Message {
+fn message(value: &Value) -> Message {
     Message::Text(value.to_string().into())
 }

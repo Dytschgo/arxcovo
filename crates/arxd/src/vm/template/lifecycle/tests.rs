@@ -1424,7 +1424,7 @@ fn durable_build_caps_count_retained_and_reserved_charges() {
     for index in 1..=4 {
         f.controller
             .seal_template(
-                crate::vm::SealedTemplate {
+                &crate::vm::SealedTemplate {
                     id: [index; 16],
                     guest: crate::vm::Guest::UbuntuX86_64,
                     recipe_digest: [index; 32],
@@ -1782,7 +1782,7 @@ fn script_ledger_keeps_only_closed_result_and_no_sensitive_bytes() {
         let Admission::Admitted(worker) = f
             .controller
             .admit(
-                Request {
+                &Request {
                     principal: "fixture",
                     request_id: key(nonce),
                     vm,

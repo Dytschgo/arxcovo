@@ -175,7 +175,7 @@ impl FixtureQualification {
                 &worker,
                 slots,
                 Err(crate::vm::FailureReason::CloneFailed),
-                crate::vm::ClonePublication {
+                &crate::vm::ClonePublication {
                     golden: None,
                     effect_cutoff: cutoff,
                     cancelled: &cancelled,
@@ -192,7 +192,7 @@ impl FixtureQualification {
             create: |prepared: &helper::PreparedHelper<'_, '_>, plan: &CommandPlan<'_>| {
                 let scope = prepared.workspace().binding();
                 let target = || prepared.launch_target(plan, &self.cwd);
-                let permit = intent.launch(scope, target())?;
+                let permit = intent.launch(scope, &target())?;
                 consume_checked(permit, target(), scope, self.seal_sha256())?;
                 self.record_creation(store, scope, scope.generation, &cancelled, &revoked)?;
                 Ok(())
@@ -227,7 +227,7 @@ impl FixtureQualification {
             &image,
             helper,
             |slot, pin| intent.copy(slot, pin)?.consume(slot, pin),
-            |outcome, gate| controller.finish_native_clone(&worker, slots, outcome, gate),
+            |outcome, gate| controller.finish_native_clone(&worker, slots, outcome, &gate),
         )
         .await?;
         anyhow::ensure!(
@@ -242,8 +242,8 @@ impl FixtureQualification {
         &self,
         controller: &VmController<C>,
         issuer: &TestIssuer<'_, S, C>,
-        worker: PendingOperation,
-        work: Work,
+        worker: &PendingOperation,
+        work: &Work,
         cutoff: Instant,
         cancel: &Shutdown,
         runtime: &tokio::runtime::Handle,
@@ -251,7 +251,7 @@ impl FixtureQualification {
         let slots = work.candidate.expect("admitted copy");
         // As in production, a refusal before the copy settles it untouched.
         let Ok(intent) = issuer.intent(
-            &worker,
+            worker,
             NativeTarget {
                 generation: slots.disk.generation,
                 writer_epoch: None,
@@ -259,8 +259,8 @@ impl FixtureQualification {
             cancel,
         ) else {
             return controller.fail_snapshot_copy(
-                &worker,
-                &work,
+                worker,
+                work,
                 [crate::store::vm::snapshot::StagedLeaf::Untouched; 2],
             );
         };
@@ -271,8 +271,8 @@ impl FixtureQualification {
         };
         let disposal = LedgerDisposal { store };
         let request = SnapshotRequest {
-            work: &work,
-            worker: &worker,
+            work,
+            worker,
             production: &self.production,
             owner: self.owner(),
             firmware: ArtifactPin {
@@ -293,8 +293,8 @@ impl FixtureQualification {
         };
         let ledger = ControllerSnapshot {
             controller,
-            worker: &worker,
-            work: &work,
+            worker,
+            work,
             host: &host,
             resources: selected::TEST_RESOURCES,
         };
@@ -311,7 +311,7 @@ impl FixtureQualification {
             let plan = crate::vm::qemu_args::offline_snapshot_info(&lease, &image, info).unwrap();
             let scope = workspace.binding();
             let launch_target = || snapshot::inspection_launch_target(&plan, workspace, &self.cwd);
-            let permit = intent.launch(scope, launch_target()).unwrap();
+            let permit = intent.launch(scope, &launch_target()).unwrap();
             consume_checked(permit, launch_target(), scope, self.seal_sha256()).unwrap();
             runtime.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
         };
@@ -323,7 +323,7 @@ impl FixtureQualification {
                     self.owner(),
                     &custody,
                     &disposal,
-                    &work,
+                    work,
                     cutoff.min(worker.deadline()),
                     request.cancelled,
                 )

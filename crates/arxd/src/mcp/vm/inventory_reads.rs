@@ -82,13 +82,13 @@ impl VmInventory {
                     .foreground_static_rows(&self.principal, Some(id), None, 1)?
                     .pop()
                     .ok_or(NOT_FOUND)?;
-                Ok(static_row(row, gate))
+                Ok(static_row(&row, gate))
             }
             ToolName::Get => {
                 let id = args.id("vm_id")?;
                 args.end()?;
                 let status = controller.get_status(&self.principal, id)??;
-                let row = vm_row(status, gate, true);
+                let row = vm_row(&status, gate, true);
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 let row = self.project_native_run(id, row);
                 Ok(row)
@@ -192,13 +192,13 @@ impl VmInventory {
             controller
                 .foreground_static_rows(&self.principal, None, after.map(|(_, id)| id), limit + 1)?
                 .into_iter()
-                .map(|row| ((0, row.id), static_row(row, gate)))
+                .map(|row| ((0, row.id), static_row(&row, gate)))
                 .collect()
         } else {
             controller
                 .foreground_list(&self.principal, after.map(|(_, id)| id), limit + 1)??
                 .into_iter()
-                .map(|item| ((0, item.id), vm_row(item, gate, false)))
+                .map(|item| ((0, item.id), vm_row(&item, gate, false)))
                 .collect()
         };
         let mut value = json!({"arch":"x86_64","capability":capability});
@@ -360,7 +360,7 @@ fn decode_cursor(value: &str) -> Outcome<[u8; 51]> {
     Ok(output)
 }
 
-fn static_row(row: crate::store::vm::static_vm::StaticRow, gate: &Gate) -> Value {
+fn static_row(row: &crate::store::vm::static_vm::StaticRow, gate: &Gate) -> Value {
     let state = match row.state {
         StaticState::Creating => "creating",
         StaticState::Stopped => "stopped",
@@ -419,7 +419,7 @@ fn guest_wire(guest: Guest) -> &'static str {
     }
 }
 
-fn vm_row(status: VmStatus, gate: &Gate, get: bool) -> Value {
+fn vm_row(status: &VmStatus, gate: &Gate, get: bool) -> Value {
     let ready = status.ready;
     #[cfg(test)]
     let ready = ready

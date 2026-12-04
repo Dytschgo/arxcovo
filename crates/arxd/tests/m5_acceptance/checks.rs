@@ -128,7 +128,7 @@ fn opaque(value: &Value, len: usize) -> Option<&str> {
     })
 }
 
-fn object(properties: Value, required: &[&str]) -> Value {
+fn object(properties: &Value, required: &[&str]) -> Value {
     let mut result = json!({
         "type": "object",
         "properties": properties,
@@ -163,7 +163,7 @@ pub(super) fn schemas() -> Vec<(&'static str, Value)> {
         "not": {"required": ["activity_id", "before_id"]}
     });
     let audit = object(
-        json!({
+        &json!({
             "source": {"const": "vault"},
             "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 20},
             "cursor": {"type": "string", "pattern": "^[a-f0-9]{82}$"}
@@ -188,11 +188,11 @@ pub(super) fn schemas() -> Vec<(&'static str, Value)> {
             "list_activity",
             json!({"type": "object", "oneOf": [legacy_activity, audit]}),
         ),
-        ("vault_list", object(page, &[])),
+        ("vault_list", object(&page, &[])),
         (
             "vault_get",
             object(
-                json!({
+                &json!({
                     "version_id": id,
                     "include_content": {"type": "boolean", "default": false}
                 }),
@@ -202,7 +202,7 @@ pub(super) fn schemas() -> Vec<(&'static str, Value)> {
         (
             "vault_add_version",
             object(
-                json!({
+                &json!({
                     "os": {"type": "string", "enum": ["windows", "ubuntu"]},
                     "name": {"type": "string", "pattern": "^[a-z0-9_-]{1,48}$"},
                     "script": {
@@ -218,14 +218,14 @@ pub(super) fn schemas() -> Vec<(&'static str, Value)> {
         ),
         (
             "vault_test_version",
-            object(version_write.clone(), &["version_id", "request_id"]),
+            object(&version_write.clone(), &["version_id", "request_id"]),
         ),
         (
             "vault_activate",
-            object(version_write, &["version_id", "request_id"]),
+            object(&version_write, &["version_id", "request_id"]),
         ),
-        ("vault_history", object(history, &["script_id"])),
-        ("template_tools", object(json!({}), &[])),
+        ("vault_history", object(&history, &["script_id"])),
+        ("template_tools", object(&json!({}), &[])),
     ]
 }
 

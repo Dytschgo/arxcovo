@@ -412,7 +412,7 @@ impl SelectedTest {
                             &worker,
                             slots,
                             Err(FailureReason::Cancelled),
-                            ClonePublication {
+                            &ClonePublication {
                                 golden: None,
                                 effect_cutoff: ctl.native_clock().monotonic,
                                 cancelled: &|| true,
@@ -494,8 +494,8 @@ impl SelectedTest {
                                 let result = source.snapshot_test(
                                     ctl,
                                     selected,
-                                    worker,
-                                    work,
+                                    &worker,
+                                    &work,
                                     cutoff,
                                     &supervisor.cancel,
                                     runtime,
@@ -705,7 +705,7 @@ mod tests {
             let connection = supervisor.connection("alice".into());
             let inventory = connection.inventory();
             let catalog = inventory
-                .dispatch(request("vm_catalog", json!({})), || false)
+                .dispatch(request("vm_catalog", &json!({})), || false)
                 .unwrap();
             assert_eq!(catalog["capability"]["available"], false);
             assert!(
@@ -713,7 +713,7 @@ mod tests {
                     .dispatch(
                         request(
                             "vm_template_build",
-                            json!({
+                            &json!({
                                 "recipe_id":hex::encode(RECIPE.0),"request_id":key(1),
                             })
                         ),

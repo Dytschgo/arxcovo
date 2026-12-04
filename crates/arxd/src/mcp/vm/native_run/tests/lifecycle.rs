@@ -709,7 +709,7 @@ async fn pre_entry_runtime_init_error_fences_epoch_and_releases_registration() {
         .start_native_run_with(
             &supervisor,
             &Installation::fixture(),
-            start_request(vm, 510),
+            &start_request(vm, 510),
             HOST,
             RESOURCES,
             || Err(std::io::Error::other("injected pre-entry error")),
@@ -762,7 +762,7 @@ async fn enqueue_refusal_with_transient_fence_failure_establishes_recovery_claim
     let refused = supervisor.gate.lock().unwrap().start_native_run_with(
         &supervisor,
         &Installation::fixture(),
-        start_request(vm, 511),
+        &start_request(vm, 511),
         HOST,
         RESOURCES,
         || {

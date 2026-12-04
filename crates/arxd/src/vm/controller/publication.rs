@@ -146,7 +146,7 @@ impl<C: Clock> VmController<C> {
                 store::publish::update(
                     db,
                     &current.nonce,
-                    store::publish::Update::Phase(store::publish::Phase::Revoking, None),
+                    &store::publish::Update::Phase(store::publish::Phase::Revoking, None),
                 )?;
             } else if store::snapshot::unsettled(db, vm)? {
                 return Ok(Err(Refusal::Busy));
@@ -169,7 +169,7 @@ impl<C: Clock> VmController<C> {
         update: store::publish::Update<'_>,
     ) -> Result<()> {
         self.store
-            .transact(|db| store::publish::update(db, nonce, update))
+            .transact(|db| store::publish::update(db, nonce, &update))
     }
 
     pub(crate) fn reconcile_publication(
@@ -183,7 +183,7 @@ impl<C: Clock> VmController<C> {
             // The audit records the effective cause, read before the release
             // removes the intent.
             let reason = store::publish::effective_cause(db, &intent.nonce, reason)?;
-            store::publish::update(db, &intent.nonce, update)?;
+            store::publish::update(db, &intent.nonce, &update)?;
             // One daemon receipt for loss or a completed reconciliation.
             // Retry turns with unchanged pending cleanup cannot fill the audit.
             if released || intent.phase == store::publish::Phase::Published {
@@ -256,7 +256,7 @@ impl<C: Clock> VmController<C> {
         let now = utc(self.clock.now())?;
         self.store.transact(|db| {
             if let Some((nonce, update)) = update {
-                store::publish::update(db, nonce, update)?;
+                store::publish::update(db, nonce, &update)?;
             }
             store::publish::finish(db, operation.receipt.activity_id, now, failure, cleanup)
         })

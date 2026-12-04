@@ -946,39 +946,63 @@ impl Steps<'_> {
                 }
             }
             Some((_, _, Desired::Down, _)) => {
-                self.stage(OperationStage::Removing);
-                if let Ok(()) = self.execute_down_with_proof(id, revision) {
-                    self.log(id, LogEvent::Restored, None);
-                    settlement.restored = true;
-                    settlement.desired = Some(Desired::Down);
-                    settlement.recovery_required = Some(false);
-                    settlement.observed_containers(&[])
-                } else {
-                    settlement.restored = false;
-                    settlement.desired = Some(Desired::Down);
-                    settlement.recovery_required = Some(true);
-                    let observed = std::mem::take(&mut self.last_observed);
-                    if observed.is_empty() {
-                        settlement.observed_containers(&failed_views)
-                    } else {
-                        settlement.observed_containers(&observed)
-                    }
-                }
+                self.restore_down(id, revision, settlement, failed_views)
             }
-            other => {
-                let had_started = matches!(other, Some((_, _, Desired::Started, _)));
-                self.stage(OperationStage::Stopping);
-                let stopped = self
-                    .apply(&engine::compose_stop(id, revision), FailureCode::StopFailed)
-                    .and_then(|()| self.stop_remaining_attributed(id, revision));
-                if let Ok(containers) = stopped {
-                    settlement.recovery_required = Some(had_started);
-                    settlement.observed_containers(&containers)
-                } else {
-                    settlement.recovery_required = Some(true);
-                    settlement.observed_containers(&failed_views)
-                }
+            other => self.restore_without_compatible_start(
+                id,
+                revision,
+                settlement,
+                failed_views,
+                matches!(other, Some((_, _, Desired::Started, _))),
+            ),
+        }
+    }
+
+    fn restore_down(
+        &mut self,
+        id: &str,
+        revision: u64,
+        mut settlement: Settlement,
+        failed_views: Vec<ObservedContainer>,
+    ) -> Settlement {
+        self.stage(OperationStage::Removing);
+        if let Ok(()) = self.execute_down_with_proof(id, revision) {
+            self.log(id, LogEvent::Restored, None);
+            settlement.restored = true;
+            settlement.desired = Some(Desired::Down);
+            settlement.recovery_required = Some(false);
+            settlement.observed_containers(&[])
+        } else {
+            settlement.restored = false;
+            settlement.desired = Some(Desired::Down);
+            settlement.recovery_required = Some(true);
+            let observed = std::mem::take(&mut self.last_observed);
+            if observed.is_empty() {
+                settlement.observed_containers(&failed_views)
+            } else {
+                settlement.observed_containers(&observed)
             }
+        }
+    }
+
+    fn restore_without_compatible_start(
+        &mut self,
+        id: &str,
+        revision: u64,
+        mut settlement: Settlement,
+        failed_views: Vec<ObservedContainer>,
+        had_started: bool,
+    ) -> Settlement {
+        self.stage(OperationStage::Stopping);
+        let stopped = self
+            .apply(&engine::compose_stop(id, revision), FailureCode::StopFailed)
+            .and_then(|()| self.stop_remaining_attributed(id, revision));
+        if let Ok(containers) = stopped {
+            settlement.recovery_required = Some(had_started);
+            settlement.observed_containers(&containers)
+        } else {
+            settlement.recovery_required = Some(true);
+            settlement.observed_containers(&failed_views)
         }
     }
 

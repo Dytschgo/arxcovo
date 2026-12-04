@@ -271,7 +271,7 @@ impl Execution {
     /// # Panics
     ///
     /// Panics if the freshly built execution is not uniquely owned.
-    pub fn from_windows(settings: WindowsSettings) -> anyhow::Result<Arc<Self>> {
+    pub fn from_windows(settings: &WindowsSettings) -> anyhow::Result<Arc<Self>> {
         settings.validate()?;
         if !cfg!(windows) {
             anyhow::bail!("execution requires Windows");

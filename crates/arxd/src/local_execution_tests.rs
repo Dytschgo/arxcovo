@@ -134,11 +134,11 @@ async fn connect(address: &str, token: &str) -> Peer {
     .unwrap()
     .unwrap()
 }
-fn params(name: &'static str, args: Value) -> CallToolRequestParams {
+fn params(name: &'static str, args: &Value) -> CallToolRequestParams {
     CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone())
 }
 async fn call(peer: &Peer, name: &'static str, args: Value) -> std::result::Result<Value, String> {
-    match peer.call_tool(params(name, args)).await {
+    match peer.call_tool(params(name, &args)).await {
         Ok(r) => Ok(serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap()),
         Err(e) => Err(e.to_string()),
     }
@@ -321,7 +321,7 @@ async fn development_execution_over_real_bridge_pipe_and_sdk() {
     slow["timeout_s"] = json!(60);
     let handle = a
         .send_cancellable_request(
-            ClientRequest::CallToolRequest(CallToolRequest::new(params("run_command", slow))),
+            ClientRequest::CallToolRequest(CallToolRequest::new(params("run_command", &slow))),
             options,
         )
         .await
@@ -735,7 +735,7 @@ async fn dedicated_sdk_cancellation(automatic_timeout: bool) {
         .send_cancellable_request(
             ClientRequest::CallToolRequest(CallToolRequest::new(params(
                 "run_command",
-                json!({"tool":"cargo"}),
+                &json!({"tool":"cargo"}),
             ))),
             options,
         )
@@ -836,7 +836,7 @@ async fn held_then_shutdown(point: crate::development::Checkpoint) -> HeldShutdo
     let client = peer.peer().clone();
     let request = tokio::spawn(async move {
         client
-            .call_tool(params("run_command", json!({"tool":"cargo"})))
+            .call_tool(params("run_command", &json!({"tool":"cargo"})))
             .await
             .is_ok()
     });

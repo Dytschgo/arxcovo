@@ -525,7 +525,7 @@ impl<'a> Host for Windows<'a> {
             &launch,
             Path::new(self.cwd.path.as_str()),
             &env,
-            Assignment::Job(&job),
+            &Assignment::Job(&job),
             &stdio,
         ) {
             Ok(created) => created,

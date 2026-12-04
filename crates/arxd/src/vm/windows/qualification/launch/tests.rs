@@ -416,8 +416,8 @@ fn recipe_launch_hold_binds_permit_run_generation_and_baseline_before_create() {
         permit.run = permit_run;
         permit.generation = permit_generation;
         let outcome = QualifierLaunch::hold(
-            permit,
-            HeldRecipeScope {
+            &permit,
+            &HeldRecipeScope {
                 full_test,
                 run: baseline_run,
                 bundle: Some(if foreign_bundle { &other } else { &bundle }),

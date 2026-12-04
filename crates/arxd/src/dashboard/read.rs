@@ -94,7 +94,7 @@ pub(super) async fn route(state: &Dashboard, uri: &Uri) -> Result<Response, ApiE
                 })
             }
             ("activity", None) => {
-                activity(&state.activity, &host_id, query.expect("activity query"))
+                activity(&state.activity, &host_id, &query.expect("activity query"))
             }
             ("vms", target) => {
                 let exact = target
@@ -622,7 +622,7 @@ fn default_limit() -> u8 {
     20
 }
 
-fn activity(store: &Activity, host_id: &str, query: ActivityQuery) -> Result<Response, ApiError> {
+fn activity(store: &Activity, host_id: &str, query: &ActivityQuery) -> Result<Response, ApiError> {
     let args = ListActivity {
         limit: query.limit,
         before_id: query.before_id,

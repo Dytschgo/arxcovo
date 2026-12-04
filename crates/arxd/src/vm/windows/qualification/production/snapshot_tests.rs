@@ -569,7 +569,7 @@ fn run(
             assert_eq!(pins[1].identity, target.identity);
             let binding = ws.binding();
             let launch_target = inspection_launch_target(&plan, ws, &cwd);
-            let permit = intent.launch(binding, launch_target).unwrap();
+            let permit = intent.launch(binding, &launch_target).unwrap();
             assert!(
                 permit
                     .consume(inspection_launch_target(&plan, ws, &cwd))
@@ -577,7 +577,7 @@ fn run(
             );
             assert!(
                 intent
-                    .launch(binding, inspection_launch_target(&plan, ws, &cwd))
+                    .launch(binding, &inspection_launch_target(&plan, ws, &cwd))
                     .is_err()
             );
             let wrong = ArtifactSlot {
@@ -598,7 +598,7 @@ fn run(
             );
             assert!(
                 intent
-                    .launch(binding, inspection_launch_target(&wrong_plan, ws, &cwd))
+                    .launch(binding, &inspection_launch_target(&wrong_plan, ws, &cwd))
                     .is_err()
             );
         };

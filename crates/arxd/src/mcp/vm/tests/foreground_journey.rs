@@ -278,7 +278,7 @@ async fn journey() {
     drop(closed);
     assert_eq!(
         detached
-            .dispatch(request("vm_template_build", build_args.clone()), || false)
+            .dispatch(request("vm_template_build", &build_args.clone()), || false)
             .unwrap_err()
             .0,
         "shutdown"
@@ -699,7 +699,7 @@ async fn journey() {
     assert_eq!(
         active
             .inventory()
-            .dispatch(request("vm_template_build", build_args.clone()), || false)
+            .dispatch(request("vm_template_build", &build_args.clone()), || false)
             .unwrap_err()
             .0,
         "shutdown"
@@ -723,7 +723,7 @@ async fn journey() {
     let inventory = connection.inventory();
     assert_eq!(
         inventory
-            .dispatch(request("vm_list", json!({"cursor":list_cursor})), || false)
+            .dispatch(request("vm_list", &json!({"cursor":list_cursor})), || false)
             .unwrap_err()
             .0,
         "invalid_cursor"
@@ -733,7 +733,7 @@ async fn journey() {
             .dispatch(
                 request(
                     "vm_operation",
-                    json!({"operation_id":build["operation_id"]})
+                    &json!({"operation_id":build["operation_id"]})
                 ),
                 || false
             )

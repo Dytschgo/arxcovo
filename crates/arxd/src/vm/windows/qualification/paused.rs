@@ -145,7 +145,7 @@ struct NetworkBoot<'a> {
 
 impl PausedPlan<'_> {
     fn args(&self) -> Vec<String> {
-        let mut args: Vec<_> = [
+        let args: Vec<_> = [
             "-no-user-config",
             "-nodefaults",
             "-display",
@@ -186,7 +186,9 @@ impl PausedPlan<'_> {
         .into_iter()
         .map(str::to_owned)
         .collect();
-
+        self.args_finish(args)
+    }
+    fn args_finish(&self, mut args: Vec<String>) -> Vec<String> {
         match &self.purpose {
             LaunchPurpose::Network(network) => {
                 use crate::vm::qemu_args::{self as args_for, GUEST_PORT, GUEST_PORT_ID, NETWORK};

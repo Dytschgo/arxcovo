@@ -229,7 +229,7 @@ impl SelectedStatic {
                     action,
                 };
                 let (vm, slots, worker, reference) = match controller.admit_static(
-                    binding,
+                    &binding,
                     &name,
                     id,
                     (golden.slots(), golden.evidence()),
@@ -312,7 +312,7 @@ impl SelectedStatic {
                 });
                 let held = supervisor.static_runs.register(id, run.clone())?;
                 let worker =
-                    match controller.admit(vm_request(Operation::Start), host, TEST_RESOURCES)? {
+                    match controller.admit(&vm_request(Operation::Start), host, TEST_RESOURCES)? {
                         Admission::Admitted(worker) => worker,
                         Admission::Existing(prior) => {
                             return Ok(receipt(
@@ -364,18 +364,20 @@ impl SelectedStatic {
                     available_ram: None,
                     capacity: None,
                 };
-                let worker =
-                    match controller.admit(vm_request(Operation::Stop), stopped, TEST_RESOURCES)? {
-                        Admission::Admitted(worker) => worker,
-                        Admission::Existing(prior) => {
-                            return Ok(receipt(
-                                controller
-                                    .foreground_operation_ref(principal, prior.activity_id)?,
-                                None,
-                            ));
-                        }
-                        Admission::Refused(reason) => return Err(reason.into()),
-                    };
+                let worker = match controller.admit(
+                    &vm_request(Operation::Stop),
+                    stopped,
+                    TEST_RESOURCES,
+                )? {
+                    Admission::Admitted(worker) => worker,
+                    Admission::Existing(prior) => {
+                        return Ok(receipt(
+                            controller.foreground_operation_ref(principal, prior.activity_id)?,
+                            None,
+                        ));
+                    }
+                    Admission::Refused(reason) => return Err(reason.into()),
+                };
                 let public =
                     controller.foreground_operation_ref(principal, worker.activity_id())?;
                 if let Err(failed) = target.stop.send(worker) {

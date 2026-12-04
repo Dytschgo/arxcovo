@@ -252,7 +252,7 @@ mod tests {
         let address = "192.168.0.4:9000".parse().unwrap();
         let observe = |progress: &Progress, peer| {
             decision(
-                uniform(1, &sample, redeem, Some(&blob)).unwrap(),
+                &uniform(1, &sample, redeem, Some(&blob)).unwrap(),
                 &state,
                 peer,
                 address,
@@ -332,7 +332,7 @@ mod tests {
         };
         assert!(matches!(
             decision(
-                candidate(membership.clone()),
+                &candidate(membership.clone()),
                 &state,
                 peer,
                 address,
@@ -343,7 +343,7 @@ mod tests {
         ));
         progress.matched.insert(3, Some(position(4)));
         assert!(matches!(
-            decision(candidate(membership.clone()), &state, peer, address, Some(&progress), None),
+            decision(&candidate(membership.clone()), &state, peer, address, Some(&progress), None),
             Ok(AdmissionObservation::Add { leader, membership, tail })
                 if leader == id(position(1)).leader_id && membership == id(position(1)) && tail == id(position(5))
         ));
@@ -362,7 +362,7 @@ mod tests {
         progress.matched.clear();
         assert!(matches!(
             decision(
-                candidate(membership),
+                &candidate(membership),
                 &state,
                 peer,
                 address,
@@ -381,7 +381,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             decision(
-                candidate(full),
+                &candidate(full),
                 &state,
                 peer,
                 address,
@@ -398,12 +398,12 @@ mod tests {
         let address = "192.168.0.2:9000".parse().unwrap();
         let membership = members(&[1, 2], &[(1, "192.168.0.1:9000"), (2, "192.168.0.2:9000")]);
         assert!(matches!(
-            decision(candidate(membership.clone()), &state, peer, address, None, None),
+            decision(&candidate(membership.clone()), &state, peer, address, None, None),
             Ok(AdmissionObservation::Answer(Reply::Applied(p, a))) if p == position(1) && a == address
         ));
         assert!(matches!(
             decision(
-                candidate(membership.clone()),
+                &candidate(membership.clone()),
                 &state,
                 peer,
                 "192.168.0.2:9001".parse().unwrap(),
@@ -426,7 +426,7 @@ mod tests {
         ));
         assert!(matches!(
             decision(
-                candidate(membership.clone()),
+                &candidate(membership.clone()),
                 &state,
                 peer,
                 address,
@@ -439,7 +439,7 @@ mod tests {
         ));
         assert!(matches!(
             decision(
-                candidate(membership.clone()),
+                &candidate(membership.clone()),
                 &state,
                 peer,
                 address,
@@ -452,7 +452,7 @@ mod tests {
             Err(AdmissionReadError::Refused(MembershipReadError::RetryLater))
         ));
         assert!(matches!(
-            decision(candidate(membership), &state, peer, address, None, Some(position(1))),
+            decision(&candidate(membership), &state, peer, address, None, Some(position(1))),
             Ok(AdmissionObservation::Answer(Reply::Revoked(p, a))) if p == position(1) && a == address
         ));
     }
@@ -788,7 +788,7 @@ pub(super) struct LearnerLag {
 }
 
 fn decision(
-    observed: ObservedMembership,
+    observed: &ObservedMembership,
     state: &EnrollmentState,
     peer: Peer,
     address: SocketAddr,
@@ -916,7 +916,7 @@ impl ConsensusNode {
                     let applied = store.applied().ok_or(retry)?;
                     let observed = uniform(local, &initial, applied, store.membership())?;
                     decision(
-                        observed,
+                        &observed,
                         store.state(),
                         peer,
                         address,

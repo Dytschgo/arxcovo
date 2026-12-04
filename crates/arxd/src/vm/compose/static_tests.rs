@@ -191,7 +191,7 @@ async fn static_compose_start_commits_boot_and_sessions_together() -> Result<()>
         overhead_ram: 3 << 30,
     };
     let Admission::Admitted(worker) =
-        controller.admit(request(1, Operation::Start), host_observation, resources)?
+        controller.admit(&request(1, Operation::Start), host_observation, resources)?
     else {
         panic!("static start could not be admitted");
     };
@@ -246,7 +246,7 @@ async fn static_compose_start_commits_boot_and_sessions_together() -> Result<()>
     origin.retired.retire();
     assert!(!host.session(target.vm).unwrap().is_open());
     let Admission::Admitted(stop) =
-        controller.admit(request(2, Operation::Stop), host_observation, resources)?
+        controller.admit(&request(2, Operation::Stop), host_observation, resources)?
     else {
         panic!("static stop could not be admitted");
     };

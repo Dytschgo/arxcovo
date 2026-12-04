@@ -131,7 +131,7 @@ impl Config {
             )?;
         }
         value.execution = if let Some(settings) = value.execution_settings.clone() {
-            Some(crate::development::Execution::from_windows(settings)?)
+            Some(crate::development::Execution::from_windows(&settings)?)
         } else {
             value
                 .development_execution

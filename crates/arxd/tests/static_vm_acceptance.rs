@@ -311,6 +311,9 @@ impl StaticPlan {
         parse_ipv4_endpoint(&self.public_egress.public_tcp_target)
             .filter(|addr| is_public_ipv4(*addr.ip()))
             .ok_or(Failure::Check("public_tcp_target"))?;
+        self.validate_finish()
+    }
+    fn validate_finish(&self) -> Result<()> {
         parse_ipv4_endpoint(&self.public_egress.public_dns_target)
             .filter(|addr| is_public_ipv4(*addr.ip()) && addr.port() == 53)
             .ok_or(Failure::Check("public_dns_target"))?;

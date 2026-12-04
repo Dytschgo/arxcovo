@@ -1177,7 +1177,7 @@ pub(super) mod tests {
     }
 
     fn write(
-        recipe: WindowsRecipe<'_>,
+        recipe: &WindowsRecipe<'_>,
         change: impl FnOnce(&mut WindowsAssets<'_>),
         out: &mut Vec<u8>,
     ) -> Result<[u8; 32], RecipeError> {
@@ -1222,7 +1222,7 @@ pub(super) mod tests {
                 a.driver_receipt = b"wrong trust evidence";
             }),
         ] {
-            let error = write(WindowsRecipe { pins }, update, &mut out).unwrap_err();
+            let error = write(&WindowsRecipe { pins }, update, &mut out).unwrap_err();
             assert_eq!(error.to_string(), "recipe_unqualified");
             assert!(out.is_empty());
         }
@@ -1239,7 +1239,7 @@ pub(super) mod tests {
         ] {
             let mut pins = fixture();
             alter(&mut pins);
-            let error = write(WindowsRecipe { pins: Some(pins) }, |_| {}, &mut out).unwrap_err();
+            let error = write(&WindowsRecipe { pins: Some(pins) }, |_| {}, &mut out).unwrap_err();
             assert_eq!(error.to_string(), "recipe_unqualified");
             assert!(out.is_empty());
         }
@@ -1359,7 +1359,7 @@ pub(super) mod tests {
                 }),
             };
             assert!(matches!(
-                write(recipe, |assets| assets.edition = edition, &mut output),
+                write(&recipe, |assets| assets.edition = edition, &mut output),
                 Err(RecipeError::Unqualified)
             ));
             assert!(output.is_empty());
@@ -1373,8 +1373,8 @@ pub(super) mod tests {
         let recipe = || WindowsRecipe {
             pins: Some(fixture()),
         };
-        let digest = write(recipe(), |_| {}, &mut iso).unwrap();
-        assert_eq!(digest, write(recipe(), |_| {}, &mut again).unwrap());
+        let digest = write(&recipe(), |_| {}, &mut iso).unwrap();
+        assert_eq!(digest, write(&recipe(), |_| {}, &mut again).unwrap());
         assert_eq!(iso, again);
         assert_eq!(
             hex::encode(Sha256::digest(&iso)),

@@ -634,7 +634,7 @@ fn attribute_values_outlive_the_list_on_a_creation_error() {
             &launch,
             image.parent().unwrap(),
             &fixture_environment(0),
-            Assignment::Job(&job),
+            &Assignment::Job(&job),
             &child_io,
         )
         .err()

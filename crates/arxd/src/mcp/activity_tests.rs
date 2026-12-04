@@ -3,10 +3,10 @@ use crate::store::{Lifecycle, Outcome};
 use rmcp::ServiceExt;
 use serde_json::Value;
 
-fn call(args: Value) -> CallToolRequestParams {
+fn call(args: &Value) -> CallToolRequestParams {
     CallToolRequestParams::new("list_activity").with_arguments(args.as_object().unwrap().clone())
 }
-fn content(response: CallToolResult) -> Value {
+fn content(response: &CallToolResult) -> Value {
     serde_json::from_str(&response.content[0].as_text().unwrap().text).unwrap()
 }
 fn ids(page: &Value) -> Vec<i64> {
@@ -52,7 +52,7 @@ async fn completed_command_sdk_exact_lookup_preserves_outcome_and_identity() {
         let server = tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
         let client = ().serve(c).await.unwrap();
         let result = content(
-            client
+            &client
                 .call_tool(
                     CallToolRequestParams::new("run_command").with_arguments(
                         json!({"tool":"cargo","args":["--version"]})
@@ -115,8 +115,8 @@ async fn completed_command_sdk_exact_lookup_preserves_outcome_and_identity() {
                 tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
             let client = ().serve(c).await.unwrap();
             let page = content(
-                client
-                    .call_tool(call(json!({"activity_id":id})))
+                &client
+                    .call_tool(call(&json!({"activity_id":id})))
                     .await
                     .unwrap(),
             );
@@ -188,7 +188,7 @@ async fn activity_id_command_correlation_visibility_and_pagination() {
     let mut commands = Vec::new();
     for _ in 0..3 {
         let result = content(
-            client
+            &client
                 .call_tool(
                     CallToolRequestParams::new("run_command")
                         .with_arguments(json!({"tool":"cargo"}).as_object().unwrap().clone()),
@@ -200,8 +200,8 @@ async fn activity_id_command_correlation_visibility_and_pagination() {
     }
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     let exact = content(
-        client
-            .call_tool(call(json!({"activity_id":commands[0]})))
+        &client
+            .call_tool(call(&json!({"activity_id":commands[0]})))
             .await
             .unwrap(),
     );
@@ -222,8 +222,8 @@ async fn activity_id_command_correlation_visibility_and_pagination() {
         .unwrap();
     for id in [commands[1], foreign, lifecycle, read, i64::MAX] {
         let page = content(
-            client
-                .call_tool(call(json!({"activity_id":id})))
+            &client
+                .call_tool(call(&json!({"activity_id":id})))
                 .await
                 .unwrap(),
         );
@@ -235,35 +235,37 @@ async fn activity_id_command_correlation_visibility_and_pagination() {
         .query_row("SELECT max(id)+1 FROM activity", [], |r| r.get::<_, i64>(0))
         .unwrap();
     let page = content(
-        client
-            .call_tool(call(json!({"activity_id":own,"include_reads":true})))
+        &client
+            .call_tool(call(&json!({"activity_id":own,"include_reads":true})))
             .await
             .unwrap(),
     );
     assert!(ids(&page).is_empty());
     let page = content(
-        client
+        &client
             .call_tool(call(
-                json!({"activity_id":read,"include_reads":true,"limit":1}),
+                &json!({"activity_id":read,"include_reads":true,"limit":1}),
             ))
             .await
             .unwrap(),
     );
     assert_eq!(ids(&page), [read]);
     assert!(page["next_before_id"].is_null());
-    let first = content(client.call_tool(call(json!({"limit":1}))).await.unwrap());
+    let first = content(&client.call_tool(call(&json!({"limit":1}))).await.unwrap());
     assert_eq!(ids(&first), [commands[2]]);
     assert_eq!(first["next_before_id"], commands[2]);
     let second = content(
-        client
-            .call_tool(call(json!({"limit":1,"before_id":first["next_before_id"]})))
+        &client
+            .call_tool(call(
+                &json!({"limit":1,"before_id":first["next_before_id"]}),
+            ))
             .await
             .unwrap(),
     );
     assert_eq!(ids(&second), [commands[0]]);
     assert!(second["next_before_id"].is_null());
     assert_eq!(
-        ids(&content(client.call_tool(call(json!({}))).await.unwrap())),
+        ids(&content(&client.call_tool(call(&json!({}))).await.unwrap())),
         [commands[2], commands[0]]
     );
 
@@ -285,7 +287,7 @@ async fn activity_id_command_correlation_visibility_and_pagination() {
         json!({"activity_id":1,"include_reads":"true"}),
         json!({"activity_id":1,"principal":"PRIVATE-MARKER"}),
     ] {
-        let error = client.call_tool(call(bad)).await.unwrap_err().to_string();
+        let error = client.call_tool(call(&bad)).await.unwrap_err().to_string();
         assert!(error.contains("invalid activity arguments"));
         assert!(!error.contains("PRIVATE-MARKER"));
         let outcome: String = db
@@ -354,7 +356,7 @@ async fn activity_id_command_correlation_visibility_and_pagination() {
     )
     .unwrap();
     let error = client
-        .call_tool(call(json!({"activity_id":commands[0]})))
+        .call_tool(call(&json!({"activity_id":commands[0]})))
         .await
         .unwrap_err()
         .to_string();
@@ -362,7 +364,7 @@ async fn activity_id_command_correlation_visibility_and_pagination() {
     // A good lookup cannot release a page when audit completion fails.
     db.execute_batch("CREATE TRIGGER fail_finish BEFORE UPDATE ON activity BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap();
     let error = client
-        .call_tool(call(json!({"activity_id":commands[2]})))
+        .call_tool(call(&json!({"activity_id":commands[2]})))
         .await
         .unwrap_err()
         .to_string();

@@ -462,7 +462,7 @@ fn production_test_admission_cannot_enqueue_a_worker() {
         .dispatch(
             request(
                 "vm_template_build",
-                json!({"recipe_id":hex::encode(RECIPE.0), "request_id":key(1)}),
+                &json!({"recipe_id":hex::encode(RECIPE.0), "request_id":key(1)}),
             ),
             || false,
         )
@@ -485,7 +485,7 @@ fn production_test_admission_cannot_enqueue_a_worker() {
     let result = connection.inventory().dispatch(
         request(
             "vm_stop",
-            json!({"vm_id":"7358295852574b59a1146cab94dd5451","request_id":key(2)}),
+            &json!({"vm_id":"7358295852574b59a1146cab94dd5451","request_id":key(2)}),
         ),
         || false,
     );

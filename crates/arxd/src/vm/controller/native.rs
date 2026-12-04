@@ -671,7 +671,7 @@ impl<C: Clock> VmController<C> {
         worker: &PendingOperation,
         slots: PairSlots,
         outcome: Result<[ArtifactEvidence; 2], FailureReason>,
-        gate: ClonePublication<'_>,
+        gate: &ClonePublication<'_>,
     ) -> Result<Status> {
         self.check_worker(worker)?;
         let admitted = worker.admitted().map(|admitted| admitted.effect);

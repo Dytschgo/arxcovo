@@ -258,6 +258,9 @@ fn transition_matrix_exact_calls() {
     let mut e = engine(false, STOPPED);
     assert!(e.deregister().is_ok());
     assert_eq!(e.calls.calls, ["open:Uninstall"]);
+    transition_matrix_exact_calls_checks();
+}
+fn transition_matrix_exact_calls_checks() {
     for marked in [false, true] {
         let mut e = engine(true, if marked { STOPPED } else { RUNNING });
         e.calls.marked = marked;
@@ -303,6 +306,7 @@ fn transition_matrix_exact_calls() {
         assert_eq!(e.start(), Ok(()));
     }
 }
+
 #[test]
 fn classification_matrix() {
     let mut variants = vec![];

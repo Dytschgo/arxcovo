@@ -3,7 +3,16 @@
 //! native launch path.
 
 use super::health::{AdmittedProbe, HealthRun, HealthSession, run_health};
-use super::*;
+use super::{
+    Artifact, Boot, BootRelease, Build, BuildRequest, BuildSlots, Clock, CopyAuthority,
+    CustodyCheckpoints, Duration, Effects, FailureReason, Finalized, ForegroundQualification, GIB,
+    GenerationGuards, HelperSettlement, InstallerReservation, InstallerSettlement, InstallerStage,
+    Instant, JOB_CPU_RATE, LaunchRequest, LaunchTarget, LedgerCheckpoints, LedgerDisposal,
+    LocalPath, NativeLaunch, NativeRefusal, PATH, PHASE, PairSlots, PendingOperation, Phase,
+    PreparedHelper, ProductionWorkspace, Q, ReleasedGeneration, ScriptStatus, Shutdown,
+    StagedInstaller, StartCreation, Status, StopDisposition, TEST_JOB_MEMORY, VmController,
+    WorkspaceBinding, interrupted, launch, native,
+};
 use crate::vm::runtime::{DrainRelease, InstallerFailureReason};
 use crate::vm::test_issuer::{Intent, NativeTarget, SelectedSource, TestIssuer};
 use crate::vm::windows::qualification::recipe::BootReservation;
@@ -150,7 +159,7 @@ impl<S: SelectedSource, C: Clock> Effects for Checked<'_, S, C> {
         let launch = plan.and_then(|plan| {
             let permit = self.intent.launch(
                 prepared.workspace().binding(),
-                prepared.launch_target(&plan, &self.cwd),
+                &prepared.launch_target(&plan, &self.cwd),
             )?;
             Ok((plan, permit))
         });
@@ -232,7 +241,7 @@ impl<S: SelectedSource, C: Clock> Effects for Checked<'_, S, C> {
         };
         let permit = self.intent.launch(
             workspace.binding(),
-            LaunchTarget {
+            &LaunchTarget {
                 plan: &plan,
                 writer_epoch: workspace.binding().generation,
                 cwd: qualified.cwd(),

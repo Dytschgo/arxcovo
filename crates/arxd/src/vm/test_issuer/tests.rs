@@ -285,7 +285,7 @@ impl Fixture {
             operation,
             disk: DiskClaim::default(),
         };
-        let Admission::Admitted(worker) = self.ctl.admit(request, host(), resources()).unwrap()
+        let Admission::Admitted(worker) = self.ctl.admit(&request, host(), resources()).unwrap()
         else {
             panic!("fresh admission required");
         };
@@ -862,13 +862,13 @@ fn launch_permit_binds_the_exact_plan_and_refreshes_at_consumption() {
         let epoch = target_gen.generation;
         let intent = issuer.intent(&worker, target_gen, &fixture.cancel).unwrap();
         let ws = workspace(target_gen.generation);
-        let permit = intent.launch(ws, target(&plan, &cwd, epoch)).unwrap();
+        let permit = intent.launch(ws, &target(&plan, &cwd, epoch)).unwrap();
         // One permit per durable effect; memory is not part of its identity.
         let resized = LaunchTarget {
             memory: 2 << 30,
             ..target(&plan, &cwd, epoch)
         };
-        assert!(intent.launch(ws, resized).is_err(), "{name}");
+        assert!(intent.launch(ws, &resized).is_err(), "{name}");
         if let Some(drift) = drift {
             drift(&fixture, &slots, &worker);
             assert!(
@@ -901,20 +901,24 @@ fn launch_permit_binds_the_exact_plan_and_refreshes_at_consumption() {
     let intent = issuer.intent(&worker, target_gen, &fixture.cancel).unwrap();
     let ws = workspace(target_gen.generation);
     let wrong_ws = workspace(slots.verification.disk.generation);
-    assert!(intent.launch(wrong_ws, target(&plan, &cwd, epoch)).is_err());
-    assert!(intent.launch(ws, target(&plan, &cwd, [9; 16])).is_err());
+    assert!(
+        intent
+            .launch(wrong_ws, &target(&plan, &cwd, epoch))
+            .is_err()
+    );
+    assert!(intent.launch(ws, &target(&plan, &cwd, [9; 16])).is_err());
     // A helper carries no recipe, and an inspection names no slot.
     let with_recipe = LaunchTarget {
         recipe: Some(recipes().ubuntu),
         ..target(&plan, &cwd, epoch)
     };
-    assert!(intent.launch(ws, with_recipe).is_err());
+    assert!(intent.launch(ws, &with_recipe).is_err());
     let with_slot = LaunchTarget {
         helper: Some(slots.pair.disk),
         ..target(&plan, &cwd, epoch)
     };
-    assert!(intent.launch(ws, with_slot).is_err());
-    let permit = intent.launch(ws, target(&plan, &cwd, epoch)).unwrap();
+    assert!(intent.launch(ws, &with_slot).is_err());
+    let permit = intent.launch(ws, &target(&plan, &cwd, epoch)).unwrap();
     assert!(permit.consume(target(&other, &cwd, epoch)).is_err());
     assert_admission_closed();
 }
@@ -980,9 +984,9 @@ fn start_boot_derives_its_pair_and_admits_only_a_boot() {
             },
         ),
     ] {
-        assert!(intent.launch(ws, target).is_err(), "{name}");
+        assert!(intent.launch(ws, &target).is_err(), "{name}");
     }
-    assert!(intent.launch(ws, target(&inspect, &cwd, epoch)).is_err());
+    assert!(intent.launch(ws, &target(&inspect, &cwd, epoch)).is_err());
     assert!(intent.script(SCRIPT, 30).is_err());
     assert!(intent.stage(stage_target(pair().disk)).is_err());
     // An installed boot carries no installer stage.
@@ -994,9 +998,9 @@ fn start_boot_derives_its_pair_and_admits_only_a_boot() {
         installer: Some(stage),
         ..boot(pair(), windows)
     };
-    assert!(intent.launch(ws, with_stage).is_err());
-    let permit = intent.launch(ws, boot(pair(), windows)).unwrap();
-    assert!(intent.launch(ws, boot(pair(), windows)).is_err());
+    assert!(intent.launch(ws, &with_stage).is_err());
+    let permit = intent.launch(ws, &boot(pair(), windows)).unwrap();
+    assert!(intent.launch(ws, &boot(pair(), windows)).is_err());
     // Varying inputs cannot mint a second boot permit for the same pair.
     let mut altered_inputs = BootInputs::new();
     altered_inputs.disk = artifact(ArtifactRole::GuestDisk, "D:/vms/work/disk.qcow2", 29);
@@ -1007,7 +1011,7 @@ fn start_boot_derives_its_pair_and_admits_only_a_boot() {
         recipe: windows,
         ..target(&altered_plan, &cwd, epoch)
     };
-    assert!(intent.launch(ws, altered_boot).is_err());
+    assert!(intent.launch(ws, &altered_boot).is_err());
     let authority = permit.consume(boot(pair(), windows)).unwrap();
     assert_eq!(authority.binding().kind, PlanKind::Boot);
     assert_admission_closed();
@@ -1057,7 +1061,9 @@ fn checked_launch_adapter_refuses_an_authority_for_another_target() {
         let (worker, target_gen) = fixture.start();
         let epoch = target_gen.writer_epoch.unwrap();
         let intent = issuer.intent(&worker, target_gen, &fixture.cancel).unwrap();
-        let permit = intent.launch(ws, boot(&plan, &cwd, pair(), epoch)).unwrap();
+        let permit = intent
+            .launch(ws, &boot(&plan, &cwd, pair(), epoch))
+            .unwrap();
         let authority = permit.consume(boot(&plan, &cwd, pair(), epoch)).unwrap();
         (authority, epoch)
     };
@@ -1243,7 +1249,7 @@ fn script_permit_binds_admitted_bytes_timeout_and_writer_epoch() {
     let cwd = LocalPath::parse("D:/vms/work").unwrap();
     assert!(
         intent
-            .launch(workspace(ACTIVE), target(&inspect, &cwd, START_EPOCH))
+            .launch(workspace(ACTIVE), &target(&inspect, &cwd, START_EPOCH))
             .is_err()
     );
     assert!(intent.stage(stage_target(pair().disk)).is_err());
@@ -1525,9 +1531,9 @@ fn build_verification_boot_and_installer_stage_are_bound() {
         recipe: Some(recipes().ubuntu),
         ..target(&plan, &cwd, epoch)
     };
-    let permit = intent.launch(ws, boot()).unwrap();
+    let permit = intent.launch(ws, &boot()).unwrap();
     // Second boot permit on the same verification pair is refused.
-    assert!(intent.launch(ws, boot()).is_err());
+    assert!(intent.launch(ws, &boot()).is_err());
     let authority = permit.consume(boot()).unwrap();
     assert_eq!(authority.binding().kind, PlanKind::Boot);
 

@@ -152,14 +152,14 @@ impl Fake {
         m.nodes[supervisor].procs = vec![42];
         Self(RefCell::new(m))
     }
-    fn call<T>(&self, operation: Op, f: impl FnOnce(&mut Model) -> FsResult<T>) -> FsResult<T> {
+    fn call<T>(&self, operation: &Op, f: impl FnOnce(&mut Model) -> FsResult<T>) -> FsResult<T> {
         let mut m = self.0.borrow_mut();
         m.log.push(operation.clone());
         if let Some(mut hook) = m.hook.take() {
-            hook(&mut m, &operation);
+            hook(&mut m, operation);
             m.hook = Some(hook);
         }
-        if let Some((_, error)) = m.faults.iter().find(|(o, _)| *o == operation) {
+        if let Some((_, error)) = m.faults.iter().find(|(o, _)| o == operation) {
             return Err(*error);
         }
         f(&mut m)
@@ -204,7 +204,7 @@ impl Fake {
 impl CgroupFs for Fake {
     type Dir = Dir;
     fn proc_status(&self) -> FsResult<ProcFile> {
-        self.call(op("status", 0, b""), |m| {
+        self.call(&op("status", 0, b""), |m| {
             Ok(ProcFile {
                 magic: m.status.magic,
                 bytes: m.status.bytes.clone(),
@@ -212,7 +212,7 @@ impl CgroupFs for Fake {
         })
     }
     fn proc_cgroup(&self) -> FsResult<ProcFile> {
-        self.call(op("cgroup", 0, b""), |m| {
+        self.call(&op("cgroup", 0, b""), |m| {
             Ok(ProcFile {
                 magic: m.cgroup.magic,
                 bytes: m.cgroup.bytes.clone(),
@@ -220,16 +220,16 @@ impl CgroupFs for Fake {
         })
     }
     fn identity(&self) -> FsResult<(u32, u32)> {
-        self.call(op("identity", 0, b""), |m| Ok(m.identity))
+        self.call(&op("identity", 0, b""), |m| Ok(m.identity))
     }
     fn pid(&self) -> FsResult<u32> {
-        self.call(op("pid", 0, b""), |_| Ok(42))
+        self.call(&op("pid", 0, b""), |_| Ok(42))
     }
     fn open_root(&self) -> FsResult<Dir> {
-        self.call(op("root", 0, b""), |_| Ok(Dir(0)))
+        self.call(&op("root", 0, b""), |_| Ok(Dir(0)))
     }
     fn open_child(&self, d: &Dir, name: &[u8]) -> FsResult<Dir> {
-        self.call(op("child", d.0, name), |m| {
+        self.call(&op("child", d.0, name), |m| {
             m.nodes[d.0]
                 .children
                 .get(name)
@@ -239,7 +239,7 @@ impl CgroupFs for Fake {
         })
     }
     fn stat(&self, d: &Dir) -> FsResult<Stat> {
-        self.call(op("stat", d.0, b""), |m| {
+        self.call(&op("stat", d.0, b""), |m| {
             let n = &m.nodes[d.0];
             Ok(Stat {
                 uid: n.uid,
@@ -249,10 +249,10 @@ impl CgroupFs for Fake {
         })
     }
     fn xattr_delegate(&self, d: &Dir) -> FsResult<Option<Vec<u8>>> {
-        self.call(op("xattr", d.0, b""), |m| Ok(m.delegate.clone()))
+        self.call(&op("xattr", d.0, b""), |m| Ok(m.delegate.clone()))
     }
     fn read(&self, d: &Dir, file: &str, max: usize) -> FsResult<Vec<u8>> {
-        self.call(op("read", d.0, file.as_bytes()), |m| {
+        self.call(&op("read", d.0, file.as_bytes()), |m| {
             if !m.control_files(d.0).iter().any(|f| f == file) {
                 return Err(FsError::Missing);
             }
@@ -313,7 +313,7 @@ impl CgroupFs for Fake {
     fn write(&self, d: &Dir, file: &str, bytes: &[u8]) -> FsResult<()> {
         let mut operation = op("write", d.0, file.as_bytes());
         operation.bytes = bytes.to_vec();
-        self.call(operation, |m| {
+        self.call(&operation, |m| {
             if file == "cgroup.kill" && bytes == b"1" {
                 m.killing = Some((d.0, 0));
                 return Ok(());
@@ -355,7 +355,7 @@ impl CgroupFs for Fake {
         })
     }
     fn mkdir_runs(&self, d: &Dir) -> FsResult<Created> {
-        self.call(op("mkdir", d.0, b"runs"), |m| {
+        self.call(&op("mkdir", d.0, b"runs"), |m| {
             if m.nodes[d.0].children.contains_key(b"runs".as_slice()) {
                 return Ok(Created::Exists);
             }
@@ -364,7 +364,7 @@ impl CgroupFs for Fake {
         })
     }
     fn list(&self, d: &Dir, max: usize) -> FsResult<Vec<RawEntry>> {
-        self.call(op("list", d.0, b""), |m| {
+        self.call(&op("list", d.0, b""), |m| {
             let entry = |name: Vec<u8>, d_type| RawEntry {
                 name,
                 d_type,
@@ -390,7 +390,7 @@ impl CgroupFs for Fake {
         })
     }
     fn rmdir(&self, d: &Dir, name: &[u8]) -> FsResult<()> {
-        self.call(op("rmdir", d.0, name), |m| {
+        self.call(&op("rmdir", d.0, name), |m| {
             assert!(!m.panic_remove, "ARX-H15-FIXED");
             let id = *m.nodes[d.0].children.get(name).ok_or(FsError::Missing)?;
             if m.populated(id) || !m.nodes[id].children.is_empty() {
@@ -401,7 +401,7 @@ impl CgroupFs for Fake {
         })
     }
     fn open_ro(&self, d: &Dir, file: &str) -> FsResult<()> {
-        self.call(op("ro", d.0, file.as_bytes()), |m| {
+        self.call(&op("ro", d.0, file.as_bytes()), |m| {
             if m.control_files(d.0).iter().any(|f| f == file) {
                 Ok(())
             } else {

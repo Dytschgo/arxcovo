@@ -2,7 +2,7 @@ pub(super) fn key(number: u64) -> String {
     format!("{UTC:016x}{number:016x}")
 }
 
-pub(super) fn request(name: &str, arguments: Value) -> CallToolRequestParams {
+pub(super) fn request(name: &str, arguments: &Value) -> CallToolRequestParams {
     CallToolRequestParams::new(name.to_owned())
         .with_arguments(arguments.as_object().unwrap().clone())
 }
@@ -10,7 +10,7 @@ pub(super) fn request(name: &str, arguments: Value) -> CallToolRequestParams {
 type Client = RunningService<RoleClient, ()>;
 
 async fn call(client: &Client, name: &str, args: Value) -> Value {
-    let result = client.call_tool(request(name, args)).await.unwrap();
+    let result = client.call_tool(request(name, &args)).await.unwrap();
     let row = result.structured_content.expect("one structured result");
     assert!(result.content.is_empty());
     assert_eq!(result.is_error, Some(row["ok"] == false));

@@ -106,6 +106,10 @@ fn parser_matrix_and_fixture_fence() {
         a[7] = val.into();
         assert!(parse(&a).is_err());
     }
+    refuse_joined_rights_duplicates_and_oversized_arguments();
+}
+
+fn refuse_joined_rights_duplicates_and_oversized_arguments() {
     let mut a = configure();
     a[6] = "--rights=admin".into();
     assert!(parse(&a).is_err());
@@ -288,6 +292,10 @@ fn parser_exact_bounds_and_guide_forms() {
         a.drain(index..index + 2);
         assert!(parse(&a).is_err());
     }
+    refuse_odd_env_and_wrong_case_flags();
+}
+
+fn refuse_odd_env_and_wrong_case_flags() {
     let mut odd = configure();
     odd.push("--env".into());
     assert!(parse(&odd).is_err());

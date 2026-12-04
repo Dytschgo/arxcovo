@@ -941,6 +941,9 @@ pub mod routing {
                 ),
                 Err(RoutingError::ZoneMismatch)
             );
+            routing_table_enforces_list_bounds_order_zone_and_slot_uniqueness_checks(ready);
+        }
+        fn routing_table_enforces_list_bounds_order_zone_and_slot_uniqueness_checks(ready: &str) {
             // Readiness Host collision refused.
             assert_eq!(
                 RoutingTable::new(

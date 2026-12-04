@@ -410,7 +410,8 @@ async fn dedicated_selection_is_setup_required_and_never_invokes_current_user_ba
     let mut value = normal_settings(dir.path());
     value["mode"] = json!("dedicated_account");
     value["account"] = json!("arx-worker");
-    let mut executor = Execution::from_windows(serde_json::from_value(value).unwrap()).unwrap();
+    let settings = serde_json::from_value(value).unwrap();
+    let mut executor = Execution::from_windows(&settings).unwrap();
     Arc::get_mut(&mut executor).unwrap().probe =
         Some(Arc::new(|_, _| panic!("dedicated must never fall back")));
     let capability = executor.capability();

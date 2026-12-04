@@ -156,7 +156,7 @@ impl Command {
                             .any(|tool| tool["name"] == self.input.tool && tool["found"] == true)
                     })
             });
-        let started = message(json!({"type":"started","commandId":command_id,
+        let started = message(&json!({"type":"started","commandId":command_id,
             "tool":self.input.tool,"args":self.input.args}));
         let fits = matches!(&started, Message::Text(text) if text.len() <= TEXT_LIMIT);
         let result = if allowed && fits {
@@ -226,7 +226,7 @@ fn output_frames(id: &str, outcome: Outcome, output: Option<&ResultData>) -> Vec
                 }
                 let (prefix, rest) = data.split_at(cut);
                 frames.push(message(
-                    json!({"type":"output","commandId":id,"stream":stream,"data":prefix}),
+                    &json!({"type":"output","commandId":id,"stream":stream,"data":prefix}),
                 ));
                 remaining -= cut;
                 data = rest;
@@ -235,7 +235,7 @@ fn output_frames(id: &str, outcome: Outcome, output: Option<&ResultData>) -> Vec
         }
     }
     frames.push(message(
-        json!({"type":"exit","commandId":id,"exitCode":exit_code,
+        &json!({"type":"exit","commandId":id,"exitCode":exit_code,
         "outcome":outcome.as_str(),"truncated":truncated}),
     ));
     frames
@@ -247,5 +247,5 @@ fn error(reason: Reason) -> Message {
         Reason::InvalidArguments => "The command is outside the allowed tool or argument policy.",
         _ => "The dashboard could not run the command.",
     };
-    message(json!({"type":"error","code":reason.as_str(),"message":summary}))
+    message(&json!({"type":"error","code":reason.as_str(),"message":summary}))
 }
