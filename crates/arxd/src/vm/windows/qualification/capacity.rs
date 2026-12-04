@@ -146,20 +146,10 @@ impl VolumeNames for MountManager {
     }
 
     fn final_guid_path(&self, file: &File) -> Option<String> {
-        let mut path = [0u16; 1024];
+        use std::os::windows::io::AsHandle;
         // The buffer is sized in UTF-16 units; a longer name is refused.
-        let length = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                path.as_mut_ptr(),
-                u32::try_from(path.len()).expect("path buffer fits in u32"),
-                VOLUME_NAME_GUID,
-            )
-        } as usize;
-        if length == 0 || length >= path.len() {
-            return None;
-        }
-        String::from_utf16(&path[..length]).ok()
+        let path = crate::win32::final_path_guid(file.as_handle(), 1024).ok()?;
+        String::from_utf16(&path).ok()
     }
 }
 
@@ -463,18 +453,10 @@ impl HeldDevice {
 }
 
 fn volume_guid(drive_root: &str) -> Option<String> {
-    let mut name = [0u16; 64];
     // The fixed buffer exceeds the 49-unit `\\?\Volume{GUID}\` name.
-    let ok = unsafe {
-        GetVolumeNameForVolumeMountPointW(
-            wide(drive_root).as_ptr(),
-            name.as_mut_ptr(),
-            u32::try_from(name.len()).expect("name buffer fits in u32"),
-        )
-    };
-    let end = name.iter().position(|&unit| unit == 0)?;
-    let guid = String::from_utf16(&name[..end]).ok()?;
-    (ok != 0 && guid_spelling(&guid)).then_some(guid)
+    let name = crate::win32::volume_name_for_mount(&wide(drive_root), 64).ok()?;
+    let guid = String::from_utf16(&name).ok()?;
+    guid_spelling(&guid).then_some(guid)
 }
 
 fn guid_spelling(name: &str) -> bool {

@@ -651,7 +651,7 @@ mod vm {
             os::windows::{
                 ffi::OsStrExt,
                 fs::OpenOptionsExt,
-                io::{AsRawHandle, FromRawHandle, OwnedHandle},
+                io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
             },
             path::{Path, PathBuf},
             process::Command,
@@ -668,8 +668,7 @@ mod vm {
             Security::{Authorization::*, *},
             Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
             System::Threading::{
-                GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
-                PROCESS_QUERY_LIMITED_INFORMATION,
+                GetCurrentProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
             },
         };
 
@@ -1495,9 +1494,8 @@ mod vm {
                 )
             );
 
-            let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-            assert!(!process.is_null());
-            let process = unsafe { OwnedHandle::from_raw_handle(process) };
+            let process = super::super::win32::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid)
+                .expect("child process");
             let unpublish_started = std::time::Instant::now();
             timeout(LEG, async {
                 connector.stop().await.unwrap();
@@ -1508,11 +1506,8 @@ mod vm {
             .expect("unpublish exceeded its deadline");
             let unpublish_elapsed = unpublish_started.elapsed();
             drop(connector);
-            let mut code = 0;
-            assert_ne!(
-                unsafe { GetExitCodeProcess(process.as_raw_handle(), &raw mut code) },
-                0
-            );
+            let code =
+                super::super::win32::process_exit_code(process.as_handle()).expect("exit code");
             assert_eq!(
                 code, 1,
                 "uncooperative child must exit through Job termination"
@@ -1718,16 +1713,13 @@ mod vm {
                 .unwrap()
                 .parse()
                 .unwrap();
-            let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-            if process.is_null() {
+            let Ok(process) =
+                super::super::win32::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid)
+            else {
                 return;
-            }
-            let process = unsafe { OwnedHandle::from_raw_handle(process) };
-            let mut code = 0;
-            assert_ne!(
-                unsafe { GetExitCodeProcess(process.as_raw_handle(), &raw mut code) },
-                0
-            );
+            };
+            let code =
+                super::super::win32::process_exit_code(process.as_handle()).expect("exit code");
             assert_ne!(code, 259, "fake connector child is still active");
         }
 

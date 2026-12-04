@@ -8,7 +8,7 @@ use std::{
     marker::PhantomData,
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
     ptr::{null, null_mut},
@@ -28,8 +28,8 @@ use windows_sys::Win32::{
         TOKEN_INFORMATION_CLASS, TOKEN_USER,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, GetDriveTypeW,
-        GetFileInformationByHandle, GetFileType,
+        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_ID_INFO, FILE_STANDARD_INFO, GetDriveTypeW, GetFileInformationByHandle, GetFileType,
     },
     System::{
         JobObjects::{
@@ -47,7 +47,13 @@ use windows_sys::Win32::{
 };
 
 pub(crate) fn process_signaled(handle: &OwnedHandle, millis: u32) -> io::Result<bool> {
-    // SAFETY: the owned process handle is retained throughout the wait.
+    signaled(handle.as_handle(), millis)
+}
+
+/// `WaitForSingleObject` on a handle the caller keeps alive for the wait.
+#[must_use = "the wait result or the wait error"]
+pub(crate) fn signaled(handle: BorrowedHandle<'_>, millis: u32) -> io::Result<bool> {
+    // SAFETY: `handle` is borrowed and is not closed by this wait.
     match unsafe { WaitForSingleObject(handle.as_raw_handle(), millis) } {
         WAIT_OBJECT_0 => Ok(true),
         WAIT_TIMEOUT => Ok(false),
@@ -258,7 +264,7 @@ pub(crate) fn create_directory(name: &[u16], security: Option<&LocalSecurity>) -
         unsafe { SetLastError(ERROR_INVALID_NAME) };
         return 0;
     }
-    let Ok(attributes) = security.map(LocalSecurity::attributes).transpose() else {
+    let Ok(attributes) = security.map(|item| item.attributes(false)).transpose() else {
         unsafe { SetLastError(ERROR_INVALID_NAME) };
         return 0;
     };
@@ -397,11 +403,11 @@ impl LocalSecurity {
         self.0
     }
 
-    fn attributes(&self) -> io::Result<SECURITY_ATTRIBUTES> {
+    fn attributes(&self, inherit: bool) -> io::Result<SECURITY_ATTRIBUTES> {
         Ok(SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,
             lpSecurityDescriptor: self.0,
-            bInheritHandle: 0,
+            bInheritHandle: i32::from(inherit),
         })
     }
 }
@@ -426,20 +432,55 @@ pub(crate) fn open_file(
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let attributes = descriptor.map(LocalSecurity::attributes).transpose()?;
-    // The string, descriptor and optional attributes live through the call.
-    // A successful call transfers a fresh handle.
+    create_file(
+        &name,
+        access,
+        share,
+        descriptor,
+        false,
+        disposition,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+    )
+    .map(File::from)
+}
+
+/// `CreateFileW`. `name` must be NUL-terminated; a missing NUL does not call
+/// Win32. The descriptor, when present, is borrowed for the call. Success
+/// transfers one fresh handle.
+#[must_use = "the opened handle or the open error"]
+pub(crate) fn create_file(
+    name: &[u16],
+    access: u32,
+    share: u32,
+    security: Option<&LocalSecurity>,
+    inherit: bool,
+    disposition: u32,
+    flags: u32,
+) -> io::Result<OwnedHandle> {
+    if name.last() != Some(&0) {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(ERROR_INVALID_NAME).expect("error code fits in i32"),
+        ));
+    }
+    let described = security.map(|item| item.attributes(inherit)).transpose()?;
+    let inherit_only = (security.is_none() && inherit).then(|| SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    });
+    let attributes = described.as_ref().or(inherit_only.as_ref());
+    // SAFETY: the path and optional attributes live through the call. The API
+    // copies the descriptor before returning. Success transfers a fresh handle.
     unsafe {
         owned(CreateFileW(
             name.as_ptr(),
             access,
             share,
-            attributes.as_ref().map_or(null(), std::ptr::from_ref),
+            attributes.map_or(null(), std::ptr::from_ref),
             disposition,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            flags,
             null_mut(),
         ))
-        .map(File::from)
     }
 }
 
@@ -451,7 +492,7 @@ pub(crate) fn pipe_server(
     options: &ServerOptions,
 ) -> io::Result<NamedPipeServer> {
     let descriptor = LocalSecurity::parse(sddl)?;
-    let mut attributes = descriptor.attributes()?;
+    let mut attributes = descriptor.attributes(false)?;
     // The descriptor and attributes remain live through pipe creation.
     unsafe { options.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) }
 }
@@ -612,6 +653,399 @@ pub(crate) fn tcp_listener_table(family: u32, row_words: usize) -> io::Result<Ve
     Ok(data)
 }
 
+/// Unnamed event. `inherit` publishes it to children; otherwise the attributes
+/// pointer is null.
+#[cfg(test)]
+#[must_use = "the event or the creation error"]
+pub(crate) fn create_event(
+    manual_reset: bool,
+    initial_state: bool,
+    inherit: bool,
+) -> io::Result<OwnedHandle> {
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    let attributes = inherit.then(|| SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    });
+    // SAFETY: optional attributes live through the call. Success transfers one
+    // fresh event handle. No name is published.
+    unsafe {
+        owned(CreateEventW(
+            attributes.as_ref().map_or(null(), std::ptr::from_ref),
+            i32::from(manual_reset),
+            i32::from(initial_state),
+            null(),
+        ))
+    }
+}
+
+/// `OpenProcess` with `bInheritHandle = FALSE`. Success transfers one handle.
+#[cfg(test)]
+#[must_use = "the process handle or the open error"]
+pub(crate) fn open_process(access: u32, pid: u32) -> io::Result<OwnedHandle> {
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    // SAFETY: the pid names an existing process or the call fails. Success
+    // transfers a fresh handle. It is not inheritable.
+    unsafe { owned(OpenProcess(access, 0, pid)) }
+}
+
+/// `TerminateProcess`. The handle stays open so the caller can observe the exit.
+#[must_use = "the termination result"]
+pub(crate) fn terminate_process(process: BorrowedHandle<'_>, code: u32) -> io::Result<()> {
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+    // SAFETY: `process` is borrowed and is not closed here.
+    succeeded(unsafe { TerminateProcess(process.as_raw_handle(), code) })
+}
+
+/// `TerminateJobObject` for a job the caller still owns.
+#[must_use = "the termination result"]
+pub(crate) fn terminate_job(job: BorrowedHandle<'_>, code: u32) -> io::Result<()> {
+    use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+    // SAFETY: `job` is borrowed and is not closed here.
+    succeeded(unsafe { TerminateJobObject(job.as_raw_handle(), code) })
+}
+
+/// `FileIdInfo` for a borrowed file handle.
+#[must_use = "the file id or the query error"]
+pub(crate) fn file_id(handle: BorrowedHandle<'_>) -> io::Result<FILE_ID_INFO> {
+    use windows_sys::Win32::Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx};
+    let mut id = FILE_ID_INFO::default();
+    let size = u32::try_from(size_of_val(&id)).map_err(io::Error::other)?;
+    // SAFETY: `id` is a live out-buffer. `handle` is borrowed and not closed.
+    succeeded(unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size,
+        )
+    })?;
+    Ok(id)
+}
+
+/// `FileStandardInfo` for a borrowed file handle.
+#[must_use = "the standard info or the query error"]
+pub(crate) fn file_standard(handle: BorrowedHandle<'_>) -> io::Result<FILE_STANDARD_INFO> {
+    use windows_sys::Win32::Storage::FileSystem::{FileStandardInfo, GetFileInformationByHandleEx};
+    let mut info = FILE_STANDARD_INFO::default();
+    let size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
+    // SAFETY: `info` is a live out-buffer. `handle` is borrowed and not closed.
+    succeeded(unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            size,
+        )
+    })?;
+    Ok(info)
+}
+
+/// `FileAttributeTagInfo` for a borrowed file handle.
+#[must_use = "the attribute tag or the query error"]
+pub(crate) fn file_attribute_tag(
+    handle: BorrowedHandle<'_>,
+) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
+    // SAFETY: `info` is a live out-buffer. `handle` is borrowed and not closed.
+    succeeded(unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size,
+        )
+    })?;
+    Ok(info)
+}
+
+/// GUID-form final path, without the terminator. `max_units` is the caller's
+/// cap; a longer name is an error and is not truncated into a success.
+#[must_use = "the final path or the query error"]
+pub(crate) fn final_path_guid(
+    handle: BorrowedHandle<'_>,
+    max_units: usize,
+) -> io::Result<Vec<u16>> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
+    if !(1..=32_768).contains(&max_units) {
+        return Err(io::Error::other("path buffer"));
+    }
+    let mut output = vec![0u16; max_units];
+    let units = u32::try_from(max_units).expect("cap fits in u32");
+    // SAFETY: `output` is a live UTF-16 buffer. `handle` is borrowed and not closed.
+    let length = unsafe {
+        GetFinalPathNameByHandleW(
+            handle.as_raw_handle(),
+            output.as_mut_ptr(),
+            units,
+            VOLUME_NAME_GUID,
+        )
+    };
+    if length == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let length = usize::try_from(length).map_err(io::Error::other)?;
+    if length >= max_units {
+        return Err(io::Error::other("path truncated"));
+    }
+    output.truncate(length);
+    Ok(output)
+}
+
+/// `GetSystemWindowsDirectoryW`, without the terminator. A result that does not
+/// fit in `max_units` is an error.
+#[must_use = "the system directory or the query error"]
+pub(crate) fn system_windows_directory(max_units: usize) -> io::Result<Vec<u16>> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    if !(1..=32_768).contains(&max_units) {
+        return Err(io::Error::other("path buffer"));
+    }
+    let mut output = vec![0u16; max_units];
+    let units = u32::try_from(max_units).expect("cap fits in u32");
+    // SAFETY: `output` is a live UTF-16 buffer. The API writes a NUL inside it
+    // when the directory fits.
+    let length = unsafe { GetSystemWindowsDirectoryW(output.as_mut_ptr(), units) };
+    if length == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let length = usize::try_from(length).map_err(io::Error::other)?;
+    if length >= max_units {
+        return Err(io::Error::other("path truncated"));
+    }
+    output.truncate(length);
+    Ok(output)
+}
+
+/// `GetVolumeNameForVolumeMountPointW`, without the terminator. `root` must
+/// already be NUL-terminated. A missing NUL does not call Win32.
+#[must_use = "the volume name or the query error"]
+pub(crate) fn volume_name_for_mount(root: &[u16], max_units: usize) -> io::Result<Vec<u16>> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+    if root.last() != Some(&0) || !(1..=32_768).contains(&max_units) {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(ERROR_INVALID_NAME).expect("error code fits in i32"),
+        ));
+    }
+    let mut output = vec![0u16; max_units];
+    let units = u32::try_from(max_units).expect("cap fits in u32");
+    // SAFETY: `root` is NUL-terminated and `output` is a live buffer, both
+    // borrowed for the call.
+    succeeded(unsafe {
+        GetVolumeNameForVolumeMountPointW(root.as_ptr(), output.as_mut_ptr(), units)
+    })?;
+    let end = output
+        .iter()
+        .position(|&unit| unit == 0)
+        .ok_or_else(|| io::Error::other("unterminated volume name"))?;
+    output.truncate(end);
+    Ok(output)
+}
+
+/// `RegGetValueW` of one `HKLM` `REG_DWORD`. `subkey` and `name` must already
+/// be NUL-terminated. The registry status is returned as `last_os_error`'s code
+/// without a following Win32 call.
+#[must_use = "the dword or the registry status"]
+pub(crate) fn hklm_dword(subkey: &[u16], name: &[u16]) -> io::Result<u32> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
+    };
+    if subkey.last() != Some(&0) || name.last() != Some(&0) {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(ERROR_INVALID_NAME).expect("error code fits in i32"),
+        ));
+    }
+    let mut value = 0u32;
+    let mut size = u32::try_from(size_of_val(&value)).expect("size fits in u32");
+    // SAFETY: both names are NUL-terminated. `value` is a live DWORD out-buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut value).cast(),
+            &raw mut size,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(status).unwrap_or(i32::MAX),
+        ));
+    }
+    if size != 4 {
+        return Err(io::Error::other("registry dword"));
+    }
+    Ok(value)
+}
+
+/// Server process id of a named-pipe handle the caller keeps open.
+#[must_use = "the server pid or the query error"]
+pub(crate) fn named_pipe_server_process_id(pipe: BorrowedHandle<'_>) -> io::Result<u32> {
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    let mut pid = 0;
+    // SAFETY: `pipe` is borrowed and `pid` is a live out `u32`.
+    succeeded(unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &raw mut pid) })?;
+    Ok(pid)
+}
+
+/// `FlushFileBuffers` on a borrowed file handle.
+#[must_use = "the flush result"]
+pub(crate) fn flush_file_buffers(handle: BorrowedHandle<'_>) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
+    // SAFETY: `handle` is borrowed and is not closed here.
+    succeeded(unsafe { FlushFileBuffers(handle.as_raw_handle()) })
+}
+
+/// `GenerateConsoleCtrlEvent` for a process group of this console.
+#[must_use = "the event result"]
+pub(crate) fn generate_console_ctrl_event(event: u32, process_group: u32) -> io::Result<()> {
+    use windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent;
+    // SAFETY: the event and group are integers. No pointer is retained.
+    succeeded(unsafe { GenerateConsoleCtrlEvent(event, process_group) })
+}
+
+/// Classic `FileDispositionInfo` delete-on-close mark.
+#[must_use = "the disposition result"]
+pub(crate) fn mark_delete(handle: BorrowedHandle<'_>) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
+    // SAFETY: `info` matches `FileDispositionInfo` and lives through the call.
+    // `handle` is borrowed and not closed.
+    succeeded(unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&info).cast(),
+            size,
+        )
+    })
+}
+
+/// `FileDispositionInfoEx`. `flags` is the disposition bit set stored in the
+/// single `Flags` field.
+#[must_use = "the disposition result"]
+pub(crate) fn mark_delete_ex(handle: BorrowedHandle<'_>, flags: u32) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO_EX, FileDispositionInfoEx, SetFileInformationByHandle,
+    };
+    let info = FILE_DISPOSITION_INFO_EX { Flags: flags };
+    let size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
+    // SAFETY: `info` matches `FileDispositionInfoEx` and lives through the call.
+    // `handle` is borrowed and not closed.
+    succeeded(unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileDispositionInfoEx,
+            std::ptr::from_ref(&info).cast(),
+            size,
+        )
+    })
+}
+
+/// Set `FILE_ATTRIBUTE_NORMAL` and leave the four timestamps unchanged (`0`).
+#[must_use = "the attribute result"]
+pub(crate) fn set_normal_attributes(handle: BorrowedHandle<'_>) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FileBasicInfo, SetFileInformationByHandle,
+    };
+    let info = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: FILE_ATTRIBUTE_NORMAL,
+    };
+    let size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
+    // SAFETY: `info` matches `FileBasicInfo` and lives through the call.
+    // `handle` is borrowed and not closed. Zero times mean "do not change".
+    succeeded(unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_ref(&info).cast(),
+            size,
+        )
+    })
+}
+
+/// Relative `NtCreateFile` that does not follow a reparse point in `name`.
+/// `name` is a length-counted UTF-16 component, not a NUL-terminated path.
+/// The case-insensitive, don't-reparse object attributes are fixed here.
+/// Success transfers one handle. Failure is the DOS mapping of the NTSTATUS,
+/// captured before the status block is dropped.
+#[must_use = "the opened handle or the open error"]
+pub(crate) fn nt_open_child(
+    parent: BorrowedHandle<'_>,
+    name: &[u16],
+    access: u32,
+    file_attributes: u32,
+    share: u32,
+    disposition: u32,
+    options: u32,
+) -> io::Result<OwnedHandle> {
+    use windows_sys::Wdk::{Foundation::OBJECT_ATTRIBUTES, Storage::FileSystem::NtCreateFile};
+    use windows_sys::Win32::{
+        Foundation::{
+            OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+        },
+        System::IO::IO_STATUS_BLOCK,
+    };
+    if name.len() > usize::from(u16::MAX) / 2 {
+        return Err(io::Error::other("name too long"));
+    }
+    let bytes = u16::try_from(name.len() * 2).map_err(io::Error::other)?;
+    let mut units = name.to_vec();
+    // SAFETY: `units` and `parent` live through `NtCreateFile`. The object
+    // name and attributes are not retained. A successful call transfers one
+    // fresh handle. The DOS error is read before either local is dropped.
+    unsafe {
+        let object = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: units.as_mut_ptr(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).expect("size fits in u32"),
+            RootDirectory: parent.as_raw_handle(),
+            ObjectName: &raw const object,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+            SecurityDescriptor: null(),
+            SecurityQualityOfService: null(),
+        };
+        let mut status_block: IO_STATUS_BLOCK = std::mem::zeroed();
+        let mut handle = null_mut();
+        let status = NtCreateFile(
+            &raw mut handle,
+            access,
+            &raw const attributes,
+            &raw mut status_block,
+            null(),
+            file_attributes,
+            share,
+            disposition,
+            options,
+            null(),
+            0,
+        );
+        if status < 0 {
+            let code = RtlNtStatusToDosError(status);
+            return Err(io::Error::from_raw_os_error(
+                i32::try_from(code).unwrap_or(i32::MAX),
+            ));
+        }
+        owned(handle)
+    }
+}
+
 // Win32_NetworkManagement_IpHelper is outside the manifest fence.
 #[link(name = "iphlpapi")]
 unsafe extern "system" {
@@ -698,6 +1132,78 @@ mod tests {
         let info = file_information(file.as_handle()).unwrap();
         assert_eq!(info.nNumberOfLinks, 1);
         drop(file);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unterminated_create_file_does_not_call_win32() {
+        let error = create_file(&[], 0, 0, None, false, 0, 0).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(123));
+    }
+
+    #[test]
+    fn created_file_reports_id_final_path_and_event_wait() {
+        use std::io::Read;
+        use windows_sys::Wdk::Storage::FileSystem::{
+            FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ,
+            FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING, SYNCHRONIZE,
+        };
+        let dir = std::env::temp_dir().join(format!("arx-win32-file-{}", current_process_id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("leaf.txt");
+        std::fs::write(&path, b"id").unwrap();
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let created = create_file(
+            &name,
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            false,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+        )
+        .unwrap();
+        let id = file_id(created.as_handle()).unwrap();
+        assert_ne!(id.VolumeSerialNumber, 0);
+        let final_path = final_path_guid(created.as_handle(), 512).unwrap();
+        let text = String::from_utf16(&final_path).unwrap();
+        assert!(text.starts_with(r"\\?\Volume{"));
+        let parent_name: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let parent = create_file(
+            &parent_name,
+            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            false,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )
+        .unwrap();
+        let child = nt_open_child(
+            parent.as_handle(),
+            &"leaf.txt".encode_utf16().collect::<Vec<_>>(),
+            FILE_GENERIC_READ,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ,
+            1,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+        )
+        .unwrap();
+        let mut opened = File::from(child);
+        let mut body = String::new();
+        opened.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "id");
+        let event = create_event(true, true, false).unwrap();
+        assert!(signaled(event.as_handle(), 0).unwrap());
+        let _ = system_windows_directory(260).unwrap();
+        drop(opened);
+        drop(created);
+        drop(parent);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

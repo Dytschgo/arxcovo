@@ -1,4 +1,6 @@
 use super::*;
+#[path = "../support/nt_open.rs"]
+mod nt_open;
 use arxd::{
     config::EnrolledVmStore,
     vm::{paths::LocalPath, qemu_img::inspect_header},
@@ -12,23 +14,19 @@ use std::{
     io::{self, Read},
     os::windows::{
         fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
+    ptr::null_mut,
 };
-use windows_sys::Wdk::{
-    Foundation::OBJECT_ATTRIBUTES,
-    Storage::FileSystem::{
-        FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
-    },
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::{
     Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION, HANDLE,
-        INVALID_HANDLE_VALUE, LocalFree, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
-        RtlNtStatusToDosError, UNICODE_STRING,
+        INVALID_HANDLE_VALUE, LocalFree,
     },
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
@@ -38,10 +36,7 @@ use windows_sys::Win32::{
         WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::*,
-    System::{
-        IO::IO_STATUS_BLOCK,
-        Threading::{GetCurrentProcess, OpenProcessToken},
-    },
+    System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
 pub(super) type Id = [u8; 16];
@@ -161,50 +156,18 @@ fn nt_open_relative(
     if name.is_empty() || name.contains(['\\', '/', ':']) {
         return Err(io::Error::other("not a single path component"));
     }
-    let mut units: Vec<u16> = name.encode_utf16().collect();
-    let bytes = u16::try_from(units.len() * 2).map_err(io::Error::other)?;
-    let object = UNICODE_STRING {
-        Length: bytes,
-        MaximumLength: bytes,
-        Buffer: units.as_mut_ptr(),
-    };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).expect("size fits in u32"),
-        RootDirectory: parent.as_raw_handle(),
-        ObjectName: &raw const object,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        SecurityDescriptor: null(),
-        SecurityQualityOfService: null(),
-    };
+    let units: Vec<u16> = name.encode_utf16().collect();
     let options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | kind;
-    let mut handle = null_mut();
-    // Zero is a valid initial state for this output-only status block.
-    let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-    // The name buffer, attributes and parent handle outlive this call.
-    let status = unsafe {
-        NtCreateFile(
-            &raw mut handle,
-            access,
-            &raw const attributes,
-            &raw mut status_block,
-            null(),
-            FILE_ATTRIBUTE_NORMAL,
-            share,
-            FILE_OPEN,
-            options,
-            null(),
-            0,
-        )
-    };
-    if status < 0 {
-        let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(code.cast_signed()));
-    }
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::other("invalid handle returned"));
-    }
-    // NtCreateFile succeeded and transferred ownership of a fresh handle.
-    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
+    nt_open::nt_open_child(
+        parent.as_handle(),
+        &units,
+        access,
+        FILE_ATTRIBUTE_NORMAL,
+        share,
+        FILE_OPEN,
+        options,
+    )
+    .map(File::from)
 }
 
 fn probe_relative(parent: &File, name: &str) -> io::Result<Option<File>> {

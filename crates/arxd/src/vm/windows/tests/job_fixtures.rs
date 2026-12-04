@@ -1,3 +1,5 @@
+use std::os::windows::io::AsHandle;
+
 const FIXTURE: &str = "vm::windows::tests::fixture_child";
 const SLEEPER: &str = "vm::windows::tests::fixture_sleeper";
 const SUPERVISOR: &str = "vm::windows::tests::fixture_supervisor";
@@ -109,7 +111,7 @@ fn classify_job_refusal(image: &Path, args: &[String], cwd: &Path, environment: 
     )
     .unwrap_or_else(|failure| panic!("access denied is not specific to the Job list: {failure:?}"));
     // The suspended control never runs an instruction; discard it.
-    succeeded(unsafe { TerminateProcess(process.as_raw_handle(), 1) }).unwrap();
+    crate::win32::terminate_process(process.as_handle(), 1).unwrap();
     assert!(wait(&process, 2000).unwrap());
     skip_unsupported("vm-job-fixture");
 }

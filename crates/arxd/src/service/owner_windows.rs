@@ -154,18 +154,7 @@ pub(super) fn structural(f: &File, directory: bool) -> Result<(), Failure> {
     Ok(())
 }
 pub(super) fn identity(f: &File) -> Result<(u64, [u8; 16]), Failure> {
-    let mut id = FILE_ID_INFO::default();
-    if unsafe {
-        GetFileInformationByHandleEx(
-            f.as_raw_handle(),
-            FileIdInfo,
-            (&raw mut id).cast(),
-            u32::try_from(std::mem::size_of_val(&id)).expect("size fits in u32"),
-        )
-    } == 0
-    {
-        return Err(Failure::Io);
-    }
+    let id = crate::win32::file_id(f.as_handle()).map_err(|_| Failure::Io)?;
     Ok((id.VolumeSerialNumber, id.FileId.Identifier))
 }
 fn read(f: &mut File, cap: usize, policy: &ProtectionPolicy) -> Result<Vec<u8>, Failure> {
@@ -192,19 +181,7 @@ fn optional(path: &Path, access: u32, share: u32) -> Result<Option<File>, Failur
 }
 fn discard(f: &File) -> Result<(), Failure> {
     let flags: u32 = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS;
-    if unsafe {
-        SetFileInformationByHandle(
-            f.as_raw_handle(),
-            FileDispositionInfoEx,
-            (&raw const flags).cast(),
-            4,
-        )
-    } == 0
-    {
-        Err(Failure::Io)
-    } else {
-        Ok(())
-    }
+    crate::win32::mark_delete_ex(f.as_handle(), flags).map_err(|_| Failure::Io)
 }
 pub(super) fn pin_chain(path: &Path, final_policy: Option<Policy>) -> Result<Vec<File>, OpenError> {
     walk_chain(

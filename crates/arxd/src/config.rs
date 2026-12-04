@@ -980,23 +980,9 @@ pub fn with_enrolled_vm_store<T>(
 
 #[cfg(windows)]
 fn full_directory_identity(file: &std::fs::File) -> Result<crate::vm::paths::FileIdentity> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-    };
+    use std::os::windows::io::AsHandle;
     directory_identity(file)?;
-    let mut id = FILE_ID_INFO::default();
-    anyhow::ensure!(
-        unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileIdInfo,
-                std::ptr::from_mut(&mut id).cast(),
-                u32::try_from(size_of_val(&id)).expect("value fits the integer cast"),
-            )
-        } != 0,
-        VmStoreIdentityRefusal
-    );
+    let id = crate::win32::file_id(file.as_handle()).map_err(|_| VmStoreIdentityRefusal)?;
     Ok(crate::vm::paths::FileIdentity {
         volume: id.VolumeSerialNumber,
         file: id.FileId.Identifier,
@@ -1005,19 +991,10 @@ fn full_directory_identity(file: &std::fs::File) -> Result<crate::vm::paths::Fil
 
 #[cfg(windows)]
 pub(crate) fn held_volume_path(file: &std::fs::File) -> Result<PathBuf> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
-    let mut output = [0; 512];
-    let length = unsafe {
-        GetFinalPathNameByHandleW(
-            file.as_raw_handle(),
-            output.as_mut_ptr(),
-            u32::try_from(output.len()).expect("value fits the integer cast"),
-            VOLUME_NAME_GUID,
-        )
-    } as usize;
-    anyhow::ensure!(length > 0 && length < output.len(), VmStoreIdentityRefusal);
-    let path = String::from_utf16(&output[..length])?;
+    use std::os::windows::io::AsHandle;
+    let output =
+        crate::win32::final_path_guid(file.as_handle(), 512).map_err(|_| VmStoreIdentityRefusal)?;
+    let path = String::from_utf16(&output)?;
     anyhow::ensure!(path.starts_with(r"\\?\Volume{"), VmStoreIdentityRefusal);
     Ok(PathBuf::from(path))
 }

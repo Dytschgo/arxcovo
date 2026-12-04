@@ -25,6 +25,7 @@ use crate::vm::qualification_record::{self as records, Fresh, Instant2, SealBund
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
+use std::os::windows::io::AsHandle;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile,
 };
@@ -756,19 +757,8 @@ fn finish_commit(
     }
     fault(name, Step::Write)?;
     // The final entry is an ordinary file; only the temporary was hidden.
-    let basic = FILE_BASIC_INFO {
-        FileAttributes: FILE_ATTRIBUTE_NORMAL,
-        ..Default::default()
-    };
     // Zero timestamps leave the times unchanged.
-    succeeded(unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileBasicInfo,
-            std::ptr::from_ref(&basic).cast(),
-            u32::try_from(size_of_val(&basic)).expect("size fits in u32"),
-        )
-    })?;
+    crate::win32::set_normal_attributes(file.as_handle())?;
     file.sync_all()?;
     fault(name, Step::Flush)?;
     final_check()?;
@@ -937,46 +927,18 @@ fn nt_open(
     disposition: u32,
     options: u32,
 ) -> io::Result<File> {
-    let mut units: Vec<u16> = name.encode_utf16().collect();
-    let bytes = u16::try_from(units.len() * 2).map_err(io::Error::other)?;
-    let object = UNICODE_STRING {
-        Length: bytes,
-        MaximumLength: bytes,
-        Buffer: units.as_mut_ptr(),
-    };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).expect("size fits in u32"),
-        RootDirectory: dir.as_raw_handle(),
-        ObjectName: &raw const object,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        SecurityDescriptor: null(),
-        SecurityQualityOfService: null(),
-    };
-    let mut handle = null_mut();
-    // Zero is a valid initial state for this output-only status block.
-    let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-    // The name buffer, attributes and parent handle outlive this call.
-    let status = unsafe {
-        NtCreateFile(
-            &raw mut handle,
-            access,
-            &raw const attributes,
-            &raw mut status_block,
-            null(),
-            attributes_on_create,
-            share,
-            disposition,
-            options,
-            null(),
-            0,
-        )
-    };
-    if status < 0 {
-        let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(code.cast_signed()));
-    }
-    // NtCreateFile succeeded and transferred a fresh handle.
-    Ok(File::from(unsafe { owned(handle) }?))
+    let units: Vec<u16> = name.encode_utf16().collect();
+    // The relative open copies the name and keeps the directory handle borrowed.
+    crate::win32::nt_open_child(
+        dir.as_handle(),
+        &units,
+        access,
+        attributes_on_create,
+        share,
+        disposition,
+        options,
+    )
+    .map(File::from)
 }
 
 /// Rename the open entry to `name` under the held directory. An existing
@@ -1016,16 +978,7 @@ pub(crate) fn rename_within(file: &File, dir: &File, name: &str) -> io::Result<(
 
 /// Mark the open entry for deletion; it disappears when its handle closes.
 pub(super) fn discard(file: &File) -> io::Result<()> {
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // A fixed-size input structure for the matching information class.
-    succeeded(unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfo,
-            std::ptr::from_ref(&disposition).cast(),
-            u32::try_from(size_of_val(&disposition)).expect("size fits in u32"),
-        )
-    })
+    crate::win32::mark_delete(file.as_handle())
 }
 
 pub(super) fn discard_owned(dir: &File, name: &str, expected: FileIdentity) -> io::Result<()> {

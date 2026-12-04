@@ -4,30 +4,23 @@ use std::{
     ffi::c_void,
     fs::File,
     io::{self, Write},
-    mem::MaybeUninit,
     os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
+    Foundation::{GENERIC_READ, GENERIC_WRITE, LocalFree},
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER,
-        Authorization::{
-            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            GetSecurityInfo, SE_FILE_OBJECT,
-        },
-        DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorDacl, GetTokenInformation,
-        IsValidSid, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, TOKEN_ELEVATION,
-        TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+        Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT},
+        DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorDacl, IsValidSid,
+        OWNER_SECURITY_INFORMATION, PSID, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FlushFileBuffers,
-        GetFileType, OPEN_EXISTING, READ_CONTROL,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TYPE_DISK, GetFileType, OPEN_EXISTING, READ_CONTROL,
     },
-    System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 fn fail() -> io::Error {
     io::Error::other("client file operation")
@@ -69,33 +62,12 @@ unsafe fn sid_text(sid: PSID) -> io::Result<String> {
     }
 }
 fn token() -> io::Result<OwnedHandle> {
-    let mut raw = ptr::null_mut();
-    bool_result(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw) })?;
-    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    crate::win32::current_process_token(TOKEN_QUERY)
 }
 fn user(token: &OwnedHandle) -> io::Result<String> {
-    unsafe {
-        let mut size = 0;
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            ptr::null_mut(),
-            0,
-            &raw mut size,
-        );
-        if size == 0 || size > 65536 {
-            return Err(fail());
-        }
-        let mut data = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-        bool_result(GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            data.as_mut_ptr().cast(),
-            size,
-            &raw mut size,
-        ))?;
-        sid_text((*data.as_ptr().cast::<TOKEN_USER>()).User.Sid)
-    }
+    let data = crate::win32::TokenUserBuffer::query(token).map_err(|_| fail())?;
+    let wide = crate::win32::sid_wide(data.sid(), 184).map_err(|_| fail())?;
+    String::from_utf16(&wide).map_err(|_| fail())
 }
 pub(super) fn elevated() -> Result<bool, ClientError> {
     (|| {
@@ -104,73 +76,41 @@ pub(super) fn elevated() -> Result<bool, ClientError> {
         if ["S-1-5-18", "S-1-5-19", "S-1-5-20"].contains(&u.as_str()) {
             return Ok(true);
         }
-        let mut elevation = MaybeUninit::<TOKEN_ELEVATION>::uninit();
-        let mut len = 0;
-        bool_result(unsafe {
-            GetTokenInformation(
-                t.as_raw_handle(),
-                TokenElevation,
-                elevation.as_mut_ptr().cast(),
-                struct_size_u32::<TOKEN_ELEVATION>(),
-                &raw mut len,
-            )
-        })?;
-        if len as usize != size_of::<TOKEN_ELEVATION>() {
+        let data = crate::win32::token_data(&t, TokenElevation).map_err(|_| fail())?;
+        if size_of_val(data.as_slice()) < size_of::<TOKEN_ELEVATION>() {
             return Err(fail());
         }
-        Ok(unsafe { elevation.assume_init() }.TokenIsElevated != 0)
+        Ok(unsafe { (*data.as_ptr().cast::<TOKEN_ELEVATION>()).TokenIsElevated } != 0)
     })()
     .map_err(|_: io::Error| ClientError::Io)
 }
-struct Descriptor(Local);
+struct Descriptor(crate::win32::LocalSecurity);
 impl Descriptor {
     fn new(user: &str, directory: bool) -> io::Result<Self> {
         let inheritance = if directory { "OICI" } else { "" };
-        let sddl = wide(&format!("O:{user}D:P(A;{inheritance};FA;;;{user})"));
-        let mut sd = ptr::null_mut();
-        bool_result(unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                1,
-                &raw mut sd,
-                ptr::null_mut(),
-            )
-        })?;
-        Ok(Self(Local(sd)))
+        let sddl = format!("O:{user}D:P(A;{inheritance};FA;;;{user})");
+        Ok(Self(crate::win32::LocalSecurity::parse(&sddl)?))
     }
     fn create_directory(&self, path: &str) -> io::Result<()> {
-        let attributes = self.attributes();
-        // SAFETY: The NUL-terminated path and security descriptor live through the call.
-        bool_result(unsafe { CreateDirectoryW(wide(path).as_ptr(), &raw const attributes) })
+        let name = wide(path);
+        if crate::win32::create_directory(&name, Some(&self.0)) == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
 
     fn create_file(&self, path: &str) -> io::Result<File> {
-        let attributes = self.attributes();
-        // SAFETY: The NUL-terminated path and security descriptor live through the call.
-        let handle = unsafe {
-            CreateFileW(
-                wide(path).as_ptr(),
-                GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
-                0,
-                &raw const attributes,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: A successful CreateFileW transfers this fresh handle.
-        Ok(unsafe { File::from_raw_handle(handle) })
-    }
-
-    fn attributes(&self) -> SECURITY_ATTRIBUTES {
-        SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
-            lpSecurityDescriptor: self.0.0,
-            bInheritHandle: 0,
-        }
+        crate::win32::create_file(
+            &wide(path),
+            GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
+            0,
+            Some(&self.0),
+            false,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+        .map(File::from)
     }
 }
 
@@ -185,22 +125,15 @@ pub(crate) fn create_private_file(path: &str) -> io::Result<File> {
 }
 
 fn open_dir(path: &str) -> io::Result<OwnedHandle> {
-    let h = unsafe {
-        CreateFileW(
-            wide(path).as_ptr(),
-            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            ptr::null_mut(),
-        )
-    };
-    if h == INVALID_HANDLE_VALUE {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(unsafe { OwnedHandle::from_raw_handle(h) })
-    }
+    crate::win32::create_file(
+        &wide(path),
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None,
+        false,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+    )
 }
 // No Debug: facts contain current-user identifiers. Fixtures use synthetic SIDs only.
 #[derive(PartialEq, Eq)]
@@ -402,7 +335,7 @@ impl PostCreateOps for NativeFileOps {
         file.write_all(json)
     }
     fn flush(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
-        bool_result(unsafe { FlushFileBuffers(f.as_raw_handle()) })
+        crate::win32::flush_file_buffers(f)
     }
     fn verify(&mut self, f: ClientHandle<'_>, expected: u64) -> io::Result<()> {
         self.verify_with(|| facts(f), expected)
@@ -453,36 +386,25 @@ impl NativeFileOps {
 #[cfg(test)]
 pub(super) fn fixture_public_parent(path: &str) -> io::Result<()> {
     let u = user(&token()?)?;
-    let mut raw = ptr::null_mut();
-    bool_result(unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide(&format!("O:{u}D:P(A;OICI;FA;;;{u})(A;OICI;FR;;;WD)")).as_ptr(),
-            1,
-            &raw mut raw,
-            ptr::null_mut(),
-        )
-    })?;
-    let sd = Descriptor(Local(raw));
-    bool_result(unsafe { CreateDirectoryW(wide(path).as_ptr(), &sd.attributes()) })
+    let sd = Descriptor(crate::win32::LocalSecurity::parse(&format!(
+        "O:{u}D:P(A;OICI;FA;;;{u})(A;OICI;FR;;;WD)"
+    ))?);
+    sd.create_directory(path)
 }
 #[cfg(test)]
 pub(super) fn fixture_junction(path: &str, target: &str) -> io::Result<()> {
-    bool_result(unsafe { CreateDirectoryW(wide(path).as_ptr(), ptr::null()) })?;
-    let handle = unsafe {
-        CreateFileW(
-            wide(path).as_ptr(),
-            GENERIC_WRITE,
-            0,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
+    if crate::win32::create_directory(&wide(path), None) == 0 {
         return Err(io::Error::last_os_error());
     }
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let handle = crate::win32::create_file(
+        &wide(path),
+        GENERIC_WRITE,
+        0,
+        None,
+        false,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+    )?;
     let substitute = wide(&format!(r"\??\{target}"));
     let print = wide(target);
     let mut data = Vec::new();
@@ -528,19 +450,6 @@ pub(super) fn fixture_negative_parent(path: &str, null_dacl: bool) -> io::Result
     } else {
         format!("D:P(A;OICI;FA;;;{u})(D;OICI;FA;;;S-1-5-21-100-200-300-999)")
     };
-    let mut raw = ptr::null_mut();
-    bool_result(unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide(&format!("O:{u}{dacl}")).as_ptr(),
-            1,
-            &raw mut raw,
-            ptr::null_mut(),
-        )
-    })?;
-    let sd = Descriptor(Local(raw));
-    bool_result(unsafe { CreateDirectoryW(wide(path).as_ptr(), &sd.attributes()) })
-}
-
-fn struct_size_u32<T>() -> u32 {
-    u32::try_from(std::mem::size_of::<T>()).expect("size fits in u32")
+    let sd = Descriptor(crate::win32::LocalSecurity::parse(&format!("O:{u}{dacl}"))?);
+    sd.create_directory(path)
 }

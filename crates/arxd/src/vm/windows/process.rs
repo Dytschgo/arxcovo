@@ -27,8 +27,8 @@ use windows_sys::Win32::{
     Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT},
     Security::{PSID, SECURITY_ATTRIBUTES},
     Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA,
-        OPEN_EXISTING, READ_CONTROL, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+        FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, OPEN_EXISTING,
+        READ_CONTROL, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
     },
     System::{
         JobObjects::{
@@ -40,7 +40,6 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS,
             JobObjectBasicAccountingInformation, JobObjectCpuRateControlInformation,
             JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-            TerminateJobObject,
         },
         Pipes::{CreatePipe, GetNamedPipeServerProcessId},
         Threading::{
@@ -196,7 +195,7 @@ impl Job {
 
     pub(super) fn terminate(&self) -> io::Result<()> {
         // This is our unnamed Job, never a process opened by PID.
-        succeeded(unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) })
+        crate::win32::terminate_job(self.0.as_handle(), 1)
     }
 }
 
@@ -693,23 +692,16 @@ pub(super) async fn connect_serial(
         child.verify_live().map_err(|_| reason)?;
         // The client can exchange data and inspect the descriptor, but has no
         // FILE_APPEND_DATA/FILE_CREATE_PIPE_INSTANCE or impersonation rights.
-        let raw = unsafe {
-            CreateFileW(
-                path.as_ptr(),
-                FILE_READ_DATA
-                    | FILE_WRITE_DATA
-                    | FILE_READ_ATTRIBUTES
-                    | READ_CONTROL
-                    | SYNCHRONIZE,
-                0,
-                null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
-                null_mut(),
-            )
-        };
         // The fresh handle, if valid, is owned here until verified and registered.
-        match unsafe { owned(raw) } {
+        match crate::win32::create_file(
+            &path,
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            0,
+            None,
+            false,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+        ) {
             Ok(handle) => {
                 prove_serial_peer(&handle, child, owner, acl)?;
                 // CreateFileW provided a unique overlapped handle; Tokio takes ownership.

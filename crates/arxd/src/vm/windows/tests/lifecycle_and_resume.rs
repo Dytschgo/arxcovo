@@ -335,7 +335,7 @@ fn supervisor_loss_reaps_the_job_child_through_kill_on_close() {
         _ => panic!("unexpected supervisor report"),
     };
     // Only a wait right: no Job, process-control or thread authority.
-    let grandchild = unsafe { owned(OpenProcess(SYNCHRONIZE, 0, pid)) }.unwrap();
+    let grandchild = crate::win32::open_process(SYNCHRONIZE, pid).unwrap();
     // The live parent holds the grandchild's handle, so the PID was not reused.
     assert!(
         parent.0.try_wait().unwrap().is_none(),

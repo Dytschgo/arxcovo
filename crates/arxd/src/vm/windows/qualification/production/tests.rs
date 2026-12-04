@@ -7,9 +7,6 @@ use crate::vm::{
     runtime::InstallerPhase,
     static_web::OriginPortLease,
 };
-use std::os::windows::ffi::OsStrExt;
-use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-
 #[path = "custody_tests.rs"]
 pub(in crate::vm::windows::qualification) mod custody;
 
@@ -72,37 +69,18 @@ pub(super) fn create_dir_sddl(parent: &Path, name: &str, sddl: &str) -> LocalPat
 
 fn create_file_sddl(parent: &LocalPath, name: &str, sddl: &str) -> LocalPath {
     let path = parent.join(name).unwrap();
-    let mut descriptor = null_mut();
-    let wide_sddl: Vec<u16> = OsStr::new(sddl).encode_wide().chain(Some(0)).collect();
-    assert_ne!(
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide_sddl.as_ptr(),
-                1,
-                &raw mut descriptor,
-                null_mut(),
-            )
-        },
-        0
-    );
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
-        lpSecurityDescriptor: descriptor,
-        bInheritHandle: 0,
-    };
-    let handle = unsafe {
-        CreateFileW(
-            wide(path.as_str()).as_ptr(),
-            FILE_GENERIC_WRITE,
-            FILE_SHARE_READ,
-            &raw const attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            null_mut(),
-        )
-    };
-    unsafe { LocalFree(descriptor) };
-    let file = File::from(unsafe { owned(handle) }.unwrap());
+    let descriptor = LocalSecurity::parse(sddl).unwrap();
+    let handle = crate::win32::create_file(
+        &wide(path.as_str()),
+        FILE_GENERIC_WRITE,
+        FILE_SHARE_READ,
+        Some(&descriptor),
+        false,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL,
+    )
+    .unwrap();
+    let file = File::from(handle);
     drop(file);
     path
 }
@@ -216,7 +194,7 @@ fn refused_child() -> Child {
         // empty Job and a synthetic signaled exit handle.
         None => Child {
             job: Job::new(256 * 1024 * 1024, None).unwrap(),
-            process: unsafe { owned(CreateEventW(null(), 1, 1, null())) }.unwrap(),
+            process: crate::win32::create_event(true, true, false).unwrap(),
             suspended: None,
             _desktop: None,
         },
