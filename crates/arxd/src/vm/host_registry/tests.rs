@@ -791,6 +791,52 @@ fn registry_check_fails_closed_and_loss_is_permanent() {
     drop(fixture);
 }
 
+/// Binding must keep the table's own refusal when the watchdog ticks before
+/// `verify`. The interval's first tick completes immediately, so the serving
+/// thread can cancel `lost` before the caller checks and report
+/// `HostPortLost` for a foreign or unreadable table. That flake was hosted
+/// macOS run `47284273195`, job `144877072245`.
+#[test]
+fn bind_refusal_stays_typed_when_verify_waits_for_the_watchdog() {
+    let source = layout();
+    let cases = [
+        (Mode::Foreign, WATCH, EgressRefusal::HostPortForeign),
+        (
+            Mode::Foreign,
+            Duration::from_millis(1),
+            EgressRefusal::HostPortForeign,
+        ),
+        (
+            Mode::Wildcard,
+            Duration::from_millis(1),
+            EgressRefusal::HostPortForeign,
+        ),
+        (
+            Mode::Missing,
+            Duration::from_millis(1),
+            EgressRefusal::HostPortLost,
+        ),
+        (
+            Mode::Unreadable,
+            Duration::from_millis(1),
+            EgressRefusal::HostPortUnheld,
+        ),
+    ];
+    for (mode, watch, expected) in cases {
+        let table = Arc::new(Table {
+            port: free_port(),
+            mode: Mutex::new(mode),
+        });
+        let (_store, images) = held(&source);
+        HOLD_VERIFY_UNTIL_LOSS.with(|hold| hold.set(true));
+        assert_eq!(
+            HostRegistry::bind_with(table.port, images, table, watch).err(),
+            Some(expected),
+            "{mode:?} every {watch:?}"
+        );
+    }
+}
+
 /// An enrollable loopback port that is free right now.
 #[cfg(windows)]
 fn enrollable_port() -> u16 {
