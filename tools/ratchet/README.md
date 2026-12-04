@@ -244,6 +244,16 @@ red time.
   session resumption/tickets disabled), `AuthenticatedPeer` handshake,
   protocol-version, and single-certificate identity extraction, and
   `check_sender` node-ID matching without platform exclusions.
+  `cluster-pki-ca-fence` measures `crates/arxd/src/cluster/pki/ca.rs` with
+  `cargo test -p arxd --lib cluster::pki::` across six Windows shards, covering
+  `ClusterCa::generate` clock, validity, and P-256 CA creation,
+  `ClusterCa::load` DER bounds, root-fingerprint, X.509 self-issued,
+  `BasicConstraints` (`path_len_constraint == Some(0)`), `KeyUsage` (`0x60`),
+  ECDSA-P256-SHA256 algorithm/parameter/TBS-signature, no-SAN, self-signature,
+  key/SPKI binding, and CA expiry checks, `spki_digest`, `fingerprint`,
+  `cert_der`, `leaf_validity`/`leaf_fits` window bounds, and `sign_leaf`
+  ticket-CSR binding, serial formatting, leaf extensions, and `MAX_CSR` cap
+  without platform exclusions.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
