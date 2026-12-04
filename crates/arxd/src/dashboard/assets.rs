@@ -239,9 +239,9 @@ fn check(file: &File, directory: bool) -> Result<(u64, u64)> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::io::AsHandle;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        let Some(info) = crate::win32::file_information(file.as_raw_handle()) else {
+        let Some(info) = crate::win32::file_information(file.as_handle()) else {
             anyhow::bail!("invalid dashboard asset handle");
         };
         ensure!(

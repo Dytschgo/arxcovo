@@ -7,7 +7,7 @@ use crate::win32::{drive_type, file_information, last_error};
 use std::{
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle},
+        io::{AsHandle, AsRawHandle, FromRawHandle},
     },
     ptr::{null, null_mut},
 };
@@ -354,7 +354,7 @@ fn open_impl(
             return Err(Error::Layout);
         }
         let file = unsafe { File::from_raw_handle(h) };
-        let Some(info) = file_information(h) else {
+        let Some(info) = file_information(file.as_handle()) else {
             return Err(Error::Layout);
         };
         if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0

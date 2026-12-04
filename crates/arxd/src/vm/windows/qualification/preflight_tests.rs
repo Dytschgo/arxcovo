@@ -344,8 +344,9 @@ mod tests {
     fn private_file(dir: &Path, name: &str, bytes: &[u8]) -> String {
         use std::io::Write;
         use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-        let user = current_user().unwrap();
-        let me = String::from_utf16(&sid_wide(user_sid(&user), 256).unwrap()).unwrap();
+        let token = current_process_token(TOKEN_QUERY).unwrap();
+        let user = TokenUserBuffer::query(&token).unwrap();
+        let me = String::from_utf16(&sid_wide(user.sid(), 256).unwrap()).unwrap();
         let mut descriptor = null_mut();
         let sddl = wide(format!("O:{me}D:P(A;;FA;;;{me})"));
         assert_ne!(

@@ -219,7 +219,7 @@ pub(super) struct Facts {
     pub(super) dacl: Option<Vec<Ace>>,
 }
 fn information(handle: ClientHandle<'_>) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
-    file_information(handle.as_raw_handle()).ok_or_else(io::Error::last_os_error)
+    file_information(handle).ok_or_else(io::Error::last_os_error)
 }
 fn facts(handle: ClientHandle<'_>) -> io::Result<Facts> {
     unsafe {

@@ -525,8 +525,11 @@ fn windows_identity(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(u
         "invalid VM state handle"
     );
     // Both the retained Rust file and SQLite's borrowed handle outlive this query.
-    let info = if crate::win32::file_type(handle) == FILE_TYPE_DISK {
-        crate::win32::file_information(handle)
+    // SAFETY: the retained file and SQLite's borrowed handle stay open
+    // through both queries.
+    let borrowed = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) };
+    let info = if crate::win32::file_type(borrowed) == FILE_TYPE_DISK {
+        crate::win32::file_information(borrowed)
     } else {
         None
     };

@@ -190,7 +190,7 @@ impl CustodyCheckpoints for Recorder<'_> {
 pub(in crate::vm::windows::qualification) fn default_owner_sid() -> (Vec<usize>, String) {
     let token = current_process_token(TOKEN_QUERY).unwrap();
     let data = token_data(&token, TokenOwner).unwrap();
-    let sid = unsafe { (*data.as_ptr().cast::<TOKEN_OWNER>()).Owner };
+    let sid = unsafe { SidRef::from_raw((*data.as_ptr().cast::<TOKEN_OWNER>()).Owner) };
     let string = String::from_utf16(&sid_wide(sid, 256).unwrap()).unwrap();
     (data, string)
 }

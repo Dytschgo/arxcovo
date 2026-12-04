@@ -121,8 +121,8 @@ fn object(file: &File) -> Result<ObjectId> {
 }
 #[cfg(windows)]
 fn object(file: &File) -> Result<ObjectId> {
-    use std::os::windows::io::AsRawHandle;
-    let Some(info) = crate::win32::file_information(file.as_raw_handle()) else {
+    use std::os::windows::io::AsHandle;
+    let Some(info) = crate::win32::file_information(file.as_handle()) else {
         return Err(Refusal::Unavailable);
     };
     if info.dwFileAttributes & 0x400 != 0

@@ -302,7 +302,7 @@ fn station_entries(token: &VmToken, owner_rights: &LocalSid) -> [vm_acl::Entry; 
         },
         vm_acl::Entry {
             deny: false,
-            sid: token.identity.logon_sid(),
+            sid: token.identity.logon_sid().as_ptr(),
             mask: STATION_LOGON,
         },
         vm_acl::Entry {
@@ -417,7 +417,7 @@ fn logon_station(token: &VmToken, attrs: &SECURITY_ATTRIBUTES) -> io::Result<(St
     let (name, flags) = station_identity(station.0)?;
     check_station(&name, flags, &expected)?;
     let security = ObjectSecurity::read(station.0)?;
-    let exact_owner = equal_sid(security.owner, token.account.0) != 0;
+    let exact_owner = equal_sid(security.owner_sid(), token.account.view()) != 0;
     // Record the DACL shape without logging the logon LUID or any SID.
     tracing::debug!(
         ace_count = unsafe { (*security.acl).AceCount },
@@ -561,6 +561,12 @@ struct ObjectSecurity {
 }
 
 impl ObjectSecurity {
+    fn owner_sid(&self) -> crate::win32::SidRef<'_> {
+        // SAFETY: `read` stores the owner SID from `GetSecurityInfo`, and it
+        // remains inside `self.descriptor` until this value drops.
+        unsafe { crate::win32::SidRef::from_raw(self.owner) }
+    }
+
     fn read(handle: HANDLE) -> io::Result<Self> {
         let mut security = Self {
             descriptor: null_mut(),
@@ -621,17 +627,16 @@ fn verify_desktop(
 
 #[cfg(test)]
 mod tests {
-    use super::super::token_data;
     use super::*;
     use crate::win32::owned;
-    use crate::win32::{current_process_token, sid_wide, token_user_sid};
+    use crate::win32::{TokenUserBuffer, current_process_token, sid_wide};
     use std::os::windows::io::{AsRawHandle, OwnedHandle};
     use windows_sys::Win32::{
         Security::{
             AccessCheck, Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
             DuplicateToken, GENERIC_MAPPING, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
             PRIVILEGE_SET, SecurityImpersonation, SetSecurityDescriptorGroup, TOKEN_DUPLICATE,
-            TOKEN_QUERY, TokenUser,
+            TOKEN_QUERY,
         },
         Storage::FileSystem::{
             DELETE, STANDARD_RIGHTS_EXECUTE, STANDARD_RIGHTS_READ, STANDARD_RIGHTS_WRITE,
@@ -734,8 +739,8 @@ mod tests {
     }
 
     fn token_user_sid_string(token: &OwnedHandle) -> String {
-        let user_data = token_data(token, TokenUser).unwrap();
-        String::from_utf16_lossy(&sid_wide(token_user_sid(&user_data), 256).unwrap())
+        let user = TokenUserBuffer::query(token).unwrap();
+        String::from_utf16_lossy(&sid_wide(user.sid(), 256).unwrap())
     }
 
     fn assert_station_descriptor_matches(

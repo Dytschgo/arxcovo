@@ -16,7 +16,7 @@ use crate::{
 };
 use std::{
     io,
-    os::windows::io::{AsRawHandle, IntoRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, IntoRawHandle, OwnedHandle},
     path::Path,
     ptr::{null, null_mut},
     time::Duration,
@@ -119,7 +119,7 @@ impl Job {
     }
 
     pub(super) fn verify_empty_noninheritable(&self) -> io::Result<()> {
-        let flags = handle_flags(self.0.as_raw_handle())?;
+        let flags = handle_flags(self.0.as_handle())?;
         if flags & HANDLE_FLAG_INHERIT != 0 || self.active()? != 0 {
             return Err(io::Error::other("Job is inheritable or occupied"));
         }
@@ -297,7 +297,7 @@ impl Child {
             .take()
             .ok_or_else(|| io::Error::other("child already resumed"))?;
         // Only the retained primary thread may be released.
-        if resume_thread(thread.as_raw_handle()) != 1 {
+        if resume_thread(&thread) != 1 {
             return Err(io::Error::other("unexpected child suspend count"));
         }
         Ok(())
@@ -474,7 +474,10 @@ fn build_launch_attributes(
     }
     for (index, handle) in handles.iter().copied().enumerate() {
         // Verify the exact distinct child ends and their inheritance flags.
-        let flags = handle_flags(handle).map_err(at(SpawnStage::Attributes))?;
+        // SAFETY: each handle is one of the three stdio handles just created
+        // for this child and remains open through the query.
+        let flags = handle_flags(unsafe { BorrowedHandle::borrow_raw(handle) })
+            .map_err(at(SpawnStage::Attributes))?;
         if handles[..index].contains(&handle) || flags & HANDLE_FLAG_INHERIT == 0 {
             return Err(at(SpawnStage::Attributes)(io::Error::other(
                 "invalid inherited handle list",
@@ -751,7 +754,7 @@ pub(super) fn prove_serial_peer(
 impl Child {
     pub(super) fn exit_code(&self) -> Result<u32, NativeRefusal> {
         // The caller has already observed a signaled held process.
-        process_exit_code(self.process.as_raw_handle()).map_err(|_| NativeRefusal::JobUnverified)
+        process_exit_code(self.process.as_handle()).map_err(|_| NativeRefusal::JobUnverified)
     }
 }
 

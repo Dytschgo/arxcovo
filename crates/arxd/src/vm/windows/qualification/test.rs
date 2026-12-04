@@ -773,8 +773,8 @@ mod tests {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
         let token = current_process_token(TOKEN_QUERY).unwrap();
-        let data = token_data(&token, TokenUser).unwrap();
-        let user_sid = String::from_utf16(&sid_wide(token_user_sid(&data), 256).unwrap()).unwrap();
+        let user = TokenUserBuffer::query(&token).unwrap();
+        let user_sid = String::from_utf16(&sid_wide(user.sid(), 256).unwrap()).unwrap();
         let sddl = format!("O:{user_sid}D:P(A;OICI;FA;;;{user_sid})");
         let path = parent.join(name);
         let mut descriptor = null_mut();

@@ -10,9 +10,9 @@ use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptor
 
 fn user() -> (Vec<usize>, String) {
     let token = current_process_token(TOKEN_QUERY).unwrap();
-    let data = token_data(&token, TokenUser).unwrap();
-    let string = String::from_utf16(&sid_wide(token_user_sid(&data), 256).unwrap()).unwrap();
-    (data, string)
+    let user = TokenUserBuffer::query(&token).unwrap();
+    let string = String::from_utf16(&sid_wide(user.sid(), 256).unwrap()).unwrap();
+    (user.into_vec(), string)
 }
 
 fn sid(data: &[usize]) -> PSID {

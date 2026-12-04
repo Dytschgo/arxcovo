@@ -317,9 +317,9 @@ impl Child for NativeChild {
             .thread
             .take()
             .ok_or_else(|| io::Error::other("already resumed"))?;
-        // SAFETY: the live initial-thread handle returned by creation, owned
-        // here and closed after this call.
-        if resume_thread(thread.as_raw_handle()) == u32::MAX {
+        // The live initial-thread handle returned by creation stays open here
+        // and is closed after this call.
+        if resume_thread(&thread) == u32::MAX {
             return Err(last());
         }
         Ok(())

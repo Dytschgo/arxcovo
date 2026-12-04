@@ -14,7 +14,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsHandle, AsRawHandle},
+    },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
@@ -139,7 +142,7 @@ fn open_failure(error: std::io::Error) -> Failure {
 }
 
 pub(super) fn structural(f: &File, directory: bool) -> Result<(), Failure> {
-    let Some(info) = file_information(f.as_raw_handle()) else {
+    let Some(info) = file_information(f.as_handle()) else {
         return Err(Failure::RecoveryRequired);
     };
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0

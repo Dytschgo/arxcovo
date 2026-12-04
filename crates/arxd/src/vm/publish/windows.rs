@@ -6,7 +6,7 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
@@ -22,7 +22,7 @@ use windows_sys::Win32::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
             SE_FILE_OBJECT,
         },
-        OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_QUERY, TokenUser,
+        OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_QUERY,
     },
     Storage::FileSystem::{
         CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -51,8 +51,8 @@ use windows_sys::core::BOOL;
 use crate::{
     vm::paths::LocalPath,
     win32::{
-        Attributes, current_process_token, drive_type, equal_sid, file_information,
-        kill_on_close_job, resume_thread, sid_wide, token_data, token_user_sid,
+        Attributes, SidRef, TokenUserBuffer, current_process_token, drive_type, equal_sid,
+        file_information, kill_on_close_job, resume_thread, sid_wide,
     },
 };
 
@@ -163,7 +163,7 @@ fn open_object(path: &Path, directory: bool) -> io::Result<File> {
         return Err(refuse());
     }
     if !directory {
-        let info = file_information(file.as_raw_handle()).ok_or_else(io::Error::last_os_error)?;
+        let info = file_information(file.as_handle()).ok_or_else(io::Error::last_os_error)?;
         if info.nNumberOfLinks != 1 {
             return Err(refuse());
         }
@@ -172,8 +172,8 @@ fn open_object(path: &Path, directory: bool) -> io::Result<File> {
 }
 
 /// A word-aligned `TOKEN_USER` buffer for the current process token.
-fn token_user() -> io::Result<Vec<usize>> {
-    token_data(&current_process_token(TOKEN_QUERY)?, TokenUser)
+fn token_user() -> io::Result<TokenUserBuffer> {
+    TokenUserBuffer::query(&current_process_token(TOKEN_QUERY)?)
 }
 
 /// Creates `path` exclusively with `TokenUser` as owner and a protected DACL
@@ -184,7 +184,7 @@ pub(in crate::vm) fn create_private(path: &Path) -> io::Result<File> {
     // The SID lives in `user`, which outlives every use below.
     // SDDL SID strings are short and NUL-terminated. A conversion failure keeps
     // the OS error; a missing terminator is the same refusal as a bad path.
-    let sid_text = match sid_wide(token_user_sid(&user), 256) {
+    let sid_text = match sid_wide(user.sid(), 256) {
         Ok(units) => String::from_utf16_lossy(&units),
         Err(error) if error.raw_os_error().is_some() => return Err(error),
         Err(_) => return Err(refuse()),
@@ -281,8 +281,9 @@ fn require_owner(file: &File) -> io::Result<()> {
     let user = token_user()?;
     let mut owner = null_mut();
     let mut descriptor = null_mut();
-    let status = unsafe {
-        GetSecurityInfo(
+    // The owner SID is valid until `descriptor` is freed below.
+    let (status, owner_sid) = unsafe {
+        let status = GetSecurityInfo(
             file.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION,
@@ -291,13 +292,14 @@ fn require_owner(file: &File) -> io::Result<()> {
             null_mut(),
             null_mut(),
             &raw mut descriptor,
-        )
+        );
+        (status, SidRef::from_raw(owner))
     };
     if status != 0 {
         return Err(refuse());
     }
     // Both SIDs are backed by live OS-validated buffers.
-    let matches = !owner.is_null() && equal_sid(owner, token_user_sid(&user)) != 0;
+    let matches = !owner_sid.is_null() && equal_sid(owner_sid, user.sid()) != 0;
     unsafe { LocalFree(descriptor) };
     if matches { Ok(()) } else { Err(refuse()) }
 }
@@ -383,7 +385,7 @@ impl Process {
         let process = owned(info.hProcess)?;
         let thread = owned(info.hThread)?;
         // The initial thread can run only once the kernel assigned the Job.
-        if resume_thread(thread.as_raw_handle()) != 1 {
+        if resume_thread(&thread) != 1 {
             return Err(refuse());
         }
         Ok(Self {

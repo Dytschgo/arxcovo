@@ -51,22 +51,22 @@ fn pair(generation: Id) -> PairSlots {
 
 fn current_user_sid() -> (Vec<usize>, String) {
     let token = current_process_token(TOKEN_QUERY).unwrap();
-    let data = token_data(&token, TokenUser).unwrap();
-    let string = String::from_utf16(&sid_wide(token_user_sid(&data), 256).unwrap()).unwrap();
-    (data, string)
+    let user = TokenUserBuffer::query(&token).unwrap();
+    let string = String::from_utf16(&sid_wide(user.sid(), 256).unwrap()).unwrap();
+    (user.into_vec(), string)
 }
 
 pub(super) fn sid_ptr(data: &[usize]) -> PSID {
-    token_user_sid(data)
+    user_sid(data)
 }
 
 pub(super) fn create_dir_sddl(parent: &Path, name: &str, sddl: &str) -> LocalPath {
     let path = parent.join(name);
     let descriptor = LocalSecurity::parse(sddl).unwrap();
-    let attributes = descriptor.attributes().unwrap();
-    let ok = create_directory(&wide(&path), Some(&attributes));
+    let ok = create_directory(&wide(&path), Some(&descriptor));
+    let error = io::Error::last_os_error();
     drop(descriptor);
-    assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+    assert_ne!(ok, 0, "{error}");
     LocalPath::parse(path.to_str().unwrap()).unwrap()
 }
 

@@ -20,14 +20,14 @@ use super::{
 #[cfg(test)]
 use crate::win32::Attributes;
 #[cfg(test)]
-pub(super) use crate::win32::{LocalSecurity, create_directory, token_user_sid};
+pub(super) use crate::win32::{LocalSecurity, TokenUserBuffer, create_directory};
 use crate::{
     security::vm_acl,
     service::Shutdown,
     win32::{
-        active_console_session_id, current_process, current_process_id, current_process_token,
-        drive_type, equal_sid, handle_flags, owned, process_exit_code, process_signaled as wait,
-        process_token, sid_wide, succeeded, token_data,
+        SidRef, active_console_session_id, current_process, current_process_id,
+        current_process_token, drive_type, equal_sid, handle_flags, owned, process_exit_code,
+        process_signaled as wait, process_token, sid_wide, succeeded, token_data,
     },
 };
 use std::{

@@ -4,7 +4,7 @@ use super::{Stdio, ptr_of, wide};
 use crate::{
     security::vm_acl,
     vm::{runtime::NativeRefusal, selection_epoch::Invalidation},
-    win32::{current_process_token, equal_sid, last_error, owned, succeeded, token_data},
+    win32::{SidRef, current_process_token, equal_sid, last_error, owned, succeeded, token_data},
 };
 use std::{
     io,
@@ -61,6 +61,14 @@ impl LocalSid {
     }
 }
 
+impl LocalSid {
+    pub(super) fn view(&self) -> SidRef<'_> {
+        // SAFETY: this value owns the `ConvertStringSidToSidW` allocation
+        // until drop.
+        unsafe { SidRef::from_raw(self.0) }
+    }
+}
+
 impl Drop for LocalSid {
     fn drop(&mut self) {
         // ConvertStringSidToSidW allocated this SID.
@@ -75,9 +83,13 @@ pub(super) struct Identity {
 }
 
 impl Identity {
-    pub(super) fn logon_sid(&self) -> PSID {
-        // Constructed only after verifying TokenLogonSid returned one group.
-        unsafe { (*self.logon.as_ptr().cast::<TOKEN_GROUPS>()).Groups[0].Sid }
+    pub(super) fn logon_sid(&self) -> SidRef<'_> {
+        // SAFETY: constructed only after verifying TokenLogonSid returned one
+        // group, and `self.logon` owns that buffer.
+        unsafe {
+            let sid = (*self.logon.as_ptr().cast::<TOKEN_GROUPS>()).Groups[0].Sid;
+            SidRef::from_raw(sid)
+        }
     }
 
     pub(super) fn same_logon(&self, other: &Self) -> bool {
@@ -425,7 +437,7 @@ impl VmToken {
         let owner = LocalSid::parse(owner)?;
         let account = LocalSid::parse(account)?;
         // Both SIDs are locally parsed, and the caller's process handle is a pseudo-handle.
-        if equal_sid(owner.0, account.0) != 0 {
+        if equal_sid(owner.view(), account.view()) != 0 {
             return Err(io::Error::other("owner and supervisor must differ"));
         }
         Self::derive_for(account, TokenMode::Dedicated)
@@ -514,7 +526,7 @@ impl VmToken {
         }
         let mut hash = Sha256::new();
         hash.update(b"arx-vm-execution-profile-v1/current_user");
-        for sid in [self.account.0, self.identity.logon_sid()] {
+        for sid in [self.account.0, self.identity.logon_sid().as_ptr()] {
             // Both SIDs are retained by the validated token snapshot.
             let sid = unsafe {
                 if IsValidSid(sid) == 0 {
@@ -585,7 +597,7 @@ impl VmToken {
             },
             vm_acl::Entry {
                 deny: false,
-                sid: self.identity.logon_sid(),
+                sid: self.identity.logon_sid().as_ptr(),
                 mask: PIPE_CLIENT,
             },
             vm_acl::Entry {

@@ -526,7 +526,6 @@ mod windows_console {
                     &raw mut control,
                 )
             } != 0;
-            // SAFETY: reads the calling thread's last error only.
             let last_error = last_error();
             RawRead {
                 succeeded,

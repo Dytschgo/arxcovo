@@ -1099,11 +1099,11 @@ fn pin_directory(path: &Path) -> Result<std::fs::File> {
 
 #[cfg(windows)]
 fn directory_identity(file: &std::fs::File) -> Result<(u64, u64)> {
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::AsHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK,
     };
-    let handle = file.as_raw_handle();
+    let handle = file.as_handle();
     // The handle is owned by `file` for the duration of both queries.
     let info = if crate::win32::file_type(handle) == FILE_TYPE_DISK {
         crate::win32::file_information(handle)

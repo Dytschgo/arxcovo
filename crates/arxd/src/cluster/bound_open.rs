@@ -118,8 +118,10 @@ fn windows_id(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<ObjectId
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(());
     }
-    let info = if crate::win32::file_type(handle) == FILE_TYPE_DISK {
-        crate::win32::file_information(handle)
+    // SAFETY: SQLite's borrowed file handle stays open through both queries.
+    let borrowed = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) };
+    let info = if crate::win32::file_type(borrowed) == FILE_TYPE_DISK {
+        crate::win32::file_information(borrowed)
     } else {
         None
     };

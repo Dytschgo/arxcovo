@@ -64,7 +64,7 @@ use crate::vm::qualification_record::{
 };
 use ram_policy::VolumePin;
 use serde::{Deserialize, Serialize};
-use std::{io::Read, time::Instant};
+use std::{io::Read, os::windows::io::AsHandle, time::Instant};
 use windows_sys::{
     Wdk::System::SystemServices::RtlGetVersion,
     Win32::System::{
@@ -1345,7 +1345,7 @@ fn empty_job() -> Result<(), NativeRefusal> {
     let job = Job::new(JOB_MEMORY_BYTES, Some(JOB_CPU_RATE)).map_err(|_| reason)?;
     // Query only our own empty, unnamed Job. Assignment, nesting and
     // supervisor loss are later stages and cannot be inferred here.
-    let flags = handle_flags(job.0.as_raw_handle()).map_err(|_| reason)?;
+    let flags = handle_flags(job.0.as_handle()).map_err(|_| reason)?;
     if flags & HANDLE_FLAG_INHERIT != 0 || !matches!(job.active(), Ok(0)) {
         return Err(reason);
     }
@@ -1394,7 +1394,7 @@ fn canonical_sid(raw: &str) -> Result<LocalSid, NativeRefusal> {
     let sid = LocalSid::parse(raw).map_err(|_| reason)?;
     // The OS round trip rejects aliases and noncanonical SID spellings.
     let expected: Vec<u16> = raw.encode_utf16().collect();
-    let rendered = sid_wide(sid.0, expected.len().saturating_add(1)).map_err(|_| reason)?;
+    let rendered = sid_wide(sid.view(), expected.len().saturating_add(1)).map_err(|_| reason)?;
     if rendered != expected {
         return Err(reason);
     }
@@ -1682,21 +1682,24 @@ fn lsa_text(text: &LSA_UNICODE_STRING) -> String {
     String::from_utf16(units).unwrap_or_default()
 }
 
-fn lsa_logon(luid: &LUID, owner: PSID) -> Option<LsaLogon> {
+fn lsa_logon(luid: &LUID, owner: SidRef<'_>) -> Option<LsaLogon> {
     let mut data = null_mut();
     // The LSA allocates the record; it is released below.
     if unsafe { LsaGetLogonSessionData(luid, &raw mut data) } < 0 || data.is_null() {
         return None;
     }
-    // A successful call returned one complete record.
-    let record = unsafe { &*data };
-    let logon = LsaLogon {
-        logon_type: record.LogonType,
-        session: record.Session,
-        logon_time: record.LogonTime,
-        owner: !record.Sid.is_null() && equal_sid(record.Sid, owner) != 0,
-        user: lsa_text(&record.UserName),
-        domain: lsa_text(&record.LogonDomain),
+    // A successful call returned one complete record. Its SID is valid until
+    // the buffer is freed below.
+    let logon = unsafe {
+        let record = &*data;
+        LsaLogon {
+            logon_type: record.LogonType,
+            session: record.Session,
+            logon_time: record.LogonTime,
+            owner: !record.Sid.is_null() && equal_sid(SidRef::from_raw(record.Sid), owner) != 0,
+            user: lsa_text(&record.UserName),
+            domain: lsa_text(&record.LogonDomain),
+        }
     };
     unsafe { LsaFreeReturnBuffer(data.cast()) };
     Some(logon)
@@ -1710,7 +1713,7 @@ fn console_evidence(
     require_unimpersonated().map_err(|_| reason)?;
     let session = token.identity.session;
     let luid = token.identity.authentication;
-    let lsa_first = lsa_logon(&luid, token.account.0).ok_or(reason)?;
+    let lsa_first = lsa_logon(&luid, token.account.view()).ok_or(reason)?;
     let (first, account) = wts_sample(session).ok_or(reason)?;
     // Bracket the session-local query with independent WTS observations.
     let local_input = if first.input == 0
@@ -1723,7 +1726,7 @@ fn console_evidence(
         None
     };
     let (second, account_again) = wts_sample(session).ok_or(reason)?;
-    let lsa_second = lsa_logon(&luid, token.account.0).ok_or(reason)?;
+    let lsa_second = lsa_logon(&luid, token.account.view()).ok_or(reason)?;
     let actual = current_process_token(TOKEN_QUERY).map_err(|_| reason)?;
     let now_identity = inspect_token_identity(
         &actual,

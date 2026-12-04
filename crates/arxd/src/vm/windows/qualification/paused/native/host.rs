@@ -685,7 +685,7 @@ impl<'a> Host for Windows<'a> {
         let mut state = slot.state.borrow_mut();
         let child = state.child.as_ref().ok_or(reason)?;
         let pid = child.verify_live().map_err(|_| reason)?;
-        let flags = match handle_flags(child.job.0.as_raw_handle()) {
+        let flags = match handle_flags(child.job.0.as_handle()) {
             Ok(flags) => flags,
             Err(_) => return Err(reason),
         };
@@ -740,7 +740,7 @@ impl<'a> Host for Windows<'a> {
             Some(child) => match wait(&child.process, 0) {
                 Ok(false) => PausedChildState::Live,
                 Ok(true) => PausedChildState::Exited {
-                    status: process_exit_code(child.process.as_raw_handle()).ok(),
+                    status: process_exit_code(child.process.as_handle()).ok(),
                 },
                 Err(_) => PausedChildState::Unavailable,
             },

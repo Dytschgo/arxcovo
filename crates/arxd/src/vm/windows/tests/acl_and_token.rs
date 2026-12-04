@@ -38,10 +38,10 @@ impl Drop for Descriptor {
 pub(super) fn current_user() -> (Vec<usize>, String) {
     // The pseudo-handle needs no close; the token handle is owned.
     let token = current_process_token(TOKEN_QUERY).unwrap();
-    let data = token_data(&token, TokenUser).unwrap();
+    let user = TokenUserBuffer::query(&token).unwrap();
     // The SID stays inside `data` for the caller; only the rendered string is copied.
-    let string = String::from_utf16(&sid_wide(token_user_sid(&data), 256).unwrap()).unwrap();
-    (data, string)
+    let string = String::from_utf16(&sid_wide(user.sid(), 256).unwrap()).unwrap();
+    (user.into_vec(), string)
 }
 
 fn create_with(path: &str, sddl: &str) -> File {

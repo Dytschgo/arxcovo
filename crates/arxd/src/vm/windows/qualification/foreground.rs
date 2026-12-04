@@ -155,7 +155,7 @@ impl crate::vm::test_issuer::SelectedSource for ForegroundQualification {
 /// The configured SID, in its exact canonical spelling, names `held`.
 fn sid_matches(held: &LocalSid, configured: &str) -> bool {
     // Both SIDs are valid allocations owned for this call.
-    canonical_sid(configured).is_ok_and(|sid| equal_sid(sid.0, held.0) != 0)
+    canonical_sid(configured).is_ok_and(|sid| equal_sid(sid.view(), held.view()) != 0)
 }
 
 /// Measured profile, custody, volume, asset, DNS-witness, host or profile-key

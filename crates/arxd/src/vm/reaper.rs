@@ -525,9 +525,9 @@ pub(crate) mod fixture {
 
     #[cfg(windows)]
     fn identity(file: &fs::File, directory: bool) -> Result<FileIdentity> {
-        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::io::AsHandle;
         use windows_sys::Win32::Storage::FileSystem::*;
-        let handle = file.as_raw_handle();
+        let handle = file.as_handle();
         // The borrowed handle remains open for the synchronous query.
         let info = if crate::win32::file_type(handle) == FILE_TYPE_DISK {
             crate::win32::file_information(handle)

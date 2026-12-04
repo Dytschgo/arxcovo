@@ -5,9 +5,10 @@
 use std::{
     fs::File,
     io,
+    marker::PhantomData,
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
     ptr::{null, null_mut},
@@ -134,28 +135,73 @@ pub(crate) fn last_error() -> u32 {
     unsafe { GetLastError() }
 }
 
+/// A SID borrowed for `'a`. Construct it only from an allocation that owns or
+/// holds the SID for that lifetime.
+#[derive(Clone, Copy)]
+pub(crate) struct SidRef<'a> {
+    sid: PSID,
+    _lifetime: PhantomData<&'a [u8]>,
+}
+
+impl<'a> SidRef<'a> {
+    /// # Safety
+    /// `sid` is null or points at a SID that remains valid for `'a`.
+    pub(crate) unsafe fn from_raw(sid: PSID) -> Self {
+        Self {
+            sid,
+            _lifetime: PhantomData,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn as_ptr(self) -> PSID {
+        self.sid
+    }
+
+    #[must_use]
+    pub(crate) fn is_null(self) -> bool {
+        self.sid.is_null()
+    }
+}
+
+/// The current token's `TokenUser` buffer. The SID pointer stays inside this
+/// allocation.
+pub(crate) struct TokenUserBuffer(Vec<usize>);
+
+impl TokenUserBuffer {
+    pub(crate) fn query(token: &OwnedHandle) -> io::Result<Self> {
+        let data = token_data(token, windows_sys::Win32::Security::TokenUser)?;
+        if size_of_val(data.as_slice()) < size_of::<TOKEN_USER>() {
+            return Err(io::Error::other("unavailable token information"));
+        }
+        Ok(Self(data))
+    }
+
+    #[must_use]
+    pub(crate) fn sid(&self) -> SidRef<'_> {
+        // SAFETY: `query` only returns a buffer `GetTokenInformation` filled
+        // for `TokenUser`, and that buffer is at least one `TOKEN_USER`. The
+        // SID it records lives in this allocation until `self` is dropped.
+        unsafe {
+            let sid = (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            SidRef::from_raw(sid)
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn into_vec(self) -> Vec<usize> {
+        self.0
+    }
+}
+
 /// `EqualSid`'s `BOOL`. `FALSE` means the SIDs differ or one is not a valid SID.
 /// `GetLastError` is left as this call set it.
 #[must_use]
-pub(crate) fn equal_sid(left: PSID, right: PSID) -> i32 {
-    // SAFETY: both pointers are borrowed for the call. `EqualSid` does not
-    // retain them. Null is rejected by the API; a non-SID pointer is the
-    // caller's invariant, the same one every direct `EqualSid` site already had.
-    unsafe { EqualSid(left, right) }
-}
-
-/// The `Sid` pointer inside a `TokenUser` buffer from [`token_data`].
-/// A buffer shorter than `TOKEN_USER` yields null. The pointer is valid only
-/// while `data` is alive.
-#[must_use]
-pub(crate) fn token_user_sid(data: &[usize]) -> PSID {
-    if size_of_val(data) < size_of::<TOKEN_USER>() {
-        return null_mut();
-    }
-    // SAFETY: `data` is usize-aligned and large enough to hold `TOKEN_USER`.
-    // The read copies the `Sid` pointer out of that prefix; it does not
-    // dereference the SID bytes.
-    unsafe { (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+pub(crate) fn equal_sid(left: SidRef<'_>, right: SidRef<'_>) -> i32 {
+    // SAFETY: each `SidRef` borrows a SID for this call. `EqualSid` does not
+    // retain either pointer. Null is rejected by the API.
+    unsafe { EqualSid(left.as_ptr(), right.as_ptr()) }
 }
 
 /// UTF-16 units of `ConvertSidToStringSidW`, without the terminator.
@@ -163,7 +209,8 @@ pub(crate) fn token_user_sid(data: &[usize]) -> PSID {
 /// that error. No NUL inside `max_units` is an error. The `LocalAlloc` buffer
 /// is freed before this returns.
 #[must_use = "the converted SID text or the conversion error"]
-pub(crate) fn sid_wide(sid: PSID, max_units: usize) -> io::Result<Vec<u16>> {
+pub(crate) fn sid_wide(sid: SidRef<'_>, max_units: usize) -> io::Result<Vec<u16>> {
+    let sid = sid.as_ptr();
     let mut text = null_mut();
     // SAFETY: `sid` is borrowed for the call. Success transfers one `LocalAlloc`
     // string, copied below and freed by `LocalAlloc`'s drop before return.
@@ -191,77 +238,83 @@ pub(crate) fn sid_wide(sid: PSID, max_units: usize) -> io::Result<Vec<u16>> {
     copied.ok_or_else(|| io::Error::other("unterminated sid"))
 }
 
-/// `GetDriveTypeW`. `root` must be NUL-terminated. A missing terminator
-/// returns `1` (`DRIVE_NO_ROOT_DIR`) and does not call Win32.
+/// `GetDriveTypeW`. A missing terminator returns `1` (`DRIVE_NO_ROOT_DIR`)
+/// and does not call Win32.
 #[must_use]
 pub(crate) fn drive_type(root: &[u16]) -> u32 {
-    // SAFETY: a missing NUL never reaches `GetDriveTypeW`. A terminated root
-    // is borrowed for the call.
-    unsafe {
-        if root.last() != Some(&0) {
-            return 1;
-        }
-        GetDriveTypeW(root.as_ptr())
+    if root.last() != Some(&0) {
+        return 1;
     }
+    // SAFETY: `root` is NUL-terminated and borrowed for the call.
+    unsafe { GetDriveTypeW(root.as_ptr()) }
 }
 
-/// `CreateDirectoryW`'s `BOOL`. Attributes, when present, are borrowed for the
-/// call. A missing NUL sets `ERROR_INVALID_NAME` and returns `0`.
+/// `CreateDirectoryW`'s `BOOL`. The descriptor, when present, is borrowed for
+/// the call. A missing NUL sets `ERROR_INVALID_NAME` and returns `0`.
 #[must_use]
-pub(crate) fn create_directory(name: &[u16], security: Option<&SECURITY_ATTRIBUTES>) -> i32 {
+pub(crate) fn create_directory(name: &[u16], security: Option<&LocalSecurity>) -> i32 {
+    if name.last() != Some(&0) {
+        // SAFETY: `SetLastError` writes the calling thread's last-error code.
+        unsafe { SetLastError(ERROR_INVALID_NAME) };
+        return 0;
+    }
+    let Ok(attributes) = security.map(LocalSecurity::attributes).transpose() else {
+        unsafe { SetLastError(ERROR_INVALID_NAME) };
+        return 0;
+    };
     // SAFETY: the path and optional attributes live through the call. The API
-    // copies what it needs before returning, so the caller may free the
-    // descriptor afterwards.
+    // copies the descriptor before returning.
     unsafe {
-        if name.last() != Some(&0) {
-            SetLastError(ERROR_INVALID_NAME);
-            return 0;
-        }
-        CreateDirectoryW(name.as_ptr(), security.map_or(null(), std::ptr::from_ref))
+        CreateDirectoryW(
+            name.as_ptr(),
+            attributes.as_ref().map_or(null(), std::ptr::from_ref),
+        )
     }
 }
 
-/// `GetFileType`. `FILE_TYPE_UNKNOWN` (`0`) reports a handle the kernel rejected.
+/// `GetFileType`. `FILE_TYPE_UNKNOWN` (`0`) means either a valid handle whose
+/// type is unknown (`GetLastError() == NO_ERROR`) or a failed call
+/// (`GetLastError() != NO_ERROR`).
 #[must_use]
-pub(crate) fn file_type(handle: HANDLE) -> u32 {
-    // SAFETY: the kernel validates `handle`. The call does not retain it.
-    unsafe { GetFileType(handle) }
+pub(crate) fn file_type(handle: BorrowedHandle<'_>) -> u32 {
+    // SAFETY: `handle` is a borrowed kernel handle and is not closed here.
+    unsafe { GetFileType(handle.as_raw_handle()) }
 }
 
 /// `GetFileInformationByHandle`. `None` is an API failure and leaves
 /// `GetLastError` as that call set it.
 #[must_use = "none means the file query failed"]
-pub(crate) fn file_information(handle: HANDLE) -> Option<BY_HANDLE_FILE_INFORMATION> {
+pub(crate) fn file_information(handle: BorrowedHandle<'_>) -> Option<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `info` is a live out-buffer. The kernel validates `handle`.
-    let ok = unsafe { GetFileInformationByHandle(handle, &raw mut info) };
+    // SAFETY: `info` is a live out-buffer. `handle` is borrowed and not closed.
+    let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &raw mut info) };
     if ok == 0 { None } else { Some(info) }
 }
 
 /// `GetHandleInformation`. Failure is `last_os_error` from that call.
 #[must_use = "the handle flags or the query error"]
-pub(crate) fn handle_flags(handle: HANDLE) -> io::Result<u32> {
+pub(crate) fn handle_flags(handle: BorrowedHandle<'_>) -> io::Result<u32> {
     let mut flags = 0;
-    // SAFETY: `flags` is a live out `u32`. The kernel validates `handle`.
-    succeeded(unsafe { GetHandleInformation(handle, &raw mut flags) })?;
+    // SAFETY: `flags` is a live out `u32`. `handle` is borrowed and not closed.
+    succeeded(unsafe { GetHandleInformation(handle.as_raw_handle(), &raw mut flags) })?;
     Ok(flags)
 }
 
 /// `GetExitCodeProcess`, including `STILL_ACTIVE` (`259`) for a live process.
 #[must_use = "the process exit code or the query error"]
-pub(crate) fn process_exit_code(process: HANDLE) -> io::Result<u32> {
+pub(crate) fn process_exit_code(process: BorrowedHandle<'_>) -> io::Result<u32> {
     let mut code = 0;
-    // SAFETY: `code` is a live out `u32`. The kernel validates `process`.
-    succeeded(unsafe { GetExitCodeProcess(process, &raw mut code) })?;
+    // SAFETY: `code` is a live out `u32`. `process` is borrowed and not closed.
+    succeeded(unsafe { GetExitCodeProcess(process.as_raw_handle(), &raw mut code) })?;
     Ok(code)
 }
 
 /// `ResumeThread`. `u32::MAX` is failure and leaves `GetLastError` set.
 #[must_use]
-pub(crate) fn resume_thread(thread: HANDLE) -> u32 {
-    // SAFETY: the kernel validates `thread`. A resumed thread is the caller's
-    // owned initial-thread handle.
-    unsafe { ResumeThread(thread) }
+pub(crate) fn resume_thread(thread: &OwnedHandle) -> u32 {
+    // SAFETY: `thread` is the caller's owned initial-thread handle and stays
+    // open through the call. `ResumeThread` changes that thread's suspend count.
+    unsafe { ResumeThread(thread.as_raw_handle()) }
 }
 
 /// The active console session, or `0xFFFF_FFFF` when there is none.
@@ -295,7 +348,9 @@ pub(crate) fn kill_on_close_job() -> io::Result<OwnedHandle> {
 struct LocalAlloc(*mut core::ffi::c_void);
 
 impl LocalAlloc {
-    fn from_api(ptr: *mut core::ffi::c_void) -> Self {
+    /// # Safety
+    /// `ptr` is null or a unique `LocalAlloc` pointer this value will free.
+    unsafe fn from_api(ptr: *mut core::ffi::c_void) -> Self {
         Self(ptr)
     }
 
@@ -342,8 +397,7 @@ impl LocalSecurity {
         self.0
     }
 
-    #[must_use = "the security attributes borrow this descriptor"]
-    pub(crate) fn attributes(&self) -> io::Result<SECURITY_ATTRIBUTES> {
+    fn attributes(&self) -> io::Result<SECURITY_ATTRIBUTES> {
         Ok(SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,
             lpSecurityDescriptor: self.0,
@@ -574,8 +628,13 @@ unsafe extern "system" {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Security::{TOKEN_QUERY, TokenUser};
+    use std::os::windows::io::{AsHandle, BorrowedHandle};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+
+    // Tests pass only `LocalSecurity::sid` allocations, owned until drop.
+    fn owned_sid(security: &LocalSecurity) -> SidRef<'_> {
+        unsafe { SidRef::from_raw(security.as_ptr().cast()) }
+    }
 
     #[test]
     fn current_process_id_matches_std() {
@@ -587,10 +646,10 @@ mod tests {
         let sid = LocalSecurity::sid("S-1-5-18").unwrap();
         let other = LocalSecurity::sid("S-1-5-18").unwrap();
         let local = LocalSecurity::sid("S-1-5-19").unwrap();
-        let wide = sid_wide(sid.as_ptr().cast(), 184).unwrap();
+        let wide = sid_wide(owned_sid(&sid), 184).unwrap();
         assert_eq!(String::from_utf16(&wide).unwrap(), "S-1-5-18");
-        assert_ne!(equal_sid(sid.as_ptr().cast(), other.as_ptr().cast()), 0);
-        assert_eq!(equal_sid(sid.as_ptr().cast(), local.as_ptr().cast()), 0);
+        assert_ne!(equal_sid(owned_sid(&sid), owned_sid(&other)), 0);
+        assert_eq!(equal_sid(owned_sid(&sid), owned_sid(&local)), 0);
     }
 
     #[test]
@@ -607,21 +666,22 @@ mod tests {
     #[test]
     fn current_token_user_and_exit_code() {
         let token = current_process_token(TOKEN_QUERY).unwrap();
-        let data = token_data(&token, TokenUser).unwrap();
-        let sid = token_user_sid(&data);
-        let wide = sid_wide(sid, 184).unwrap();
+        let user = TokenUserBuffer::query(&token).unwrap();
+        let wide = sid_wide(user.sid(), 184).unwrap();
         assert!(String::from_utf16(&wide).unwrap().starts_with("S-1-"));
-        assert!(token_user_sid(&[]).is_null());
-        assert_eq!(process_exit_code(current_process()).unwrap(), 259);
-        assert!(handle_flags(token.as_raw_handle()).is_ok());
-        assert_eq!(resume_thread(null_mut()), u32::MAX);
+        // SAFETY: the current-process pseudo-handle is valid for this query
+        // and must not be closed.
+        let code =
+            process_exit_code(unsafe { BorrowedHandle::borrow_raw(current_process()) }).unwrap();
+        assert_eq!(code, 259);
+        assert!(handle_flags(token.as_handle()).is_ok());
         let _session = active_console_session_id();
     }
 
     #[test]
     fn capped_sid_without_a_terminator_is_rejected() {
         let sid = LocalSecurity::sid("S-1-5-18").unwrap();
-        let error = sid_wide(sid.as_ptr().cast(), 0).unwrap_err();
+        let error = sid_wide(owned_sid(&sid), 0).unwrap_err();
         assert!(error.raw_os_error().is_none());
     }
 
@@ -634,8 +694,8 @@ mod tests {
         assert_ne!(create_directory(&name, None), 0);
         let file_path = dir.join("leaf");
         let file = std::fs::File::create(&file_path).unwrap();
-        assert_eq!(file_type(file.as_raw_handle()), 1);
-        let info = file_information(file.as_raw_handle()).unwrap();
+        assert_eq!(file_type(file.as_handle()), 1);
+        let info = file_information(file.as_handle()).unwrap();
         assert_eq!(info.nNumberOfLinks, 1);
         drop(file);
         std::fs::remove_dir_all(&dir).unwrap();
