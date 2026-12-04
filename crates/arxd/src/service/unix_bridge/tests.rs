@@ -35,9 +35,9 @@ fn ready() -> Readiness {
 }
 fn config() -> ServiceConfig {
     let mut v = fixture();
-    v["limits"]["memory_bytes"] = json!(16_777_216);
+    v["limits"]["memory_bytes"] = json!(16777216);
     v["workspace"] = json!("/synthetic-nonexistent-workspace");
-    parse(&v, &FakeResolver::default()).unwrap()
+    parse(v, &FakeResolver::default()).unwrap()
 }
 fn bridge(
     step: impl Fn(
@@ -142,7 +142,7 @@ fn t1_derivation_factory_once_and_refusals() {
     assert_eq!(d.environment, *c.environment());
     assert_eq!(d.cgroup_parent, Some("/fake/runs".into()));
     assert!(!d.admin);
-    assert_eq!((d.memory_bytes, d.pids), (16_777_216, 32));
+    assert_eq!((d.memory_bytes, d.pids), (16777216, 32));
     for platform in [Platform::Macos, Platform::Windows] {
         assert!(matches!(
             derive(&Layout::for_test(platform), &c, "/x".into()),
@@ -156,7 +156,7 @@ fn t1_derivation_factory_once_and_refusals() {
         ("gid", Value::Null),
     ] {
         let mut v = fixture();
-        v["limits"]["memory_bytes"] = json!(16_777_216);
+        v["limits"]["memory_bytes"] = json!(16777216);
         v["build_account"][key] = value;
         let c = ServiceConfig::parse_inventory(
             &serde_json::to_vec(&v).unwrap(),
@@ -171,16 +171,16 @@ fn t1_derivation_factory_once_and_refusals() {
     }
     for (field, value) in [
         ("memory_bytes", json!(1024)),
-        ("memory_bytes", json!(68_719_476_737_u64)),
+        ("memory_bytes", json!(68719476737u64)),
         ("pids", json!(1025)),
     ] {
         let mut v = fixture();
-        v["limits"]["memory_bytes"] = json!(16_777_216);
+        v["limits"]["memory_bytes"] = json!(16777216);
         v["limits"][field] = value;
         assert!(matches!(
             derive(
                 &l,
-                &parse(&v, &FakeResolver::default()).unwrap(),
+                &parse(v, &FakeResolver::default()).unwrap(),
                 "/x".into()
             ),
             Err(Unavailable::PreflightFailed)
@@ -244,7 +244,7 @@ fn t3_exact_specs() {
     let s = spec(&binary, Some(&r));
     assert_eq!(s.executable, binary);
     assert!(s.cwd.as_os_str().is_empty());
-    assert_eq!(s.timeout, Duration::from_mins(1));
+    assert_eq!(s.timeout, Duration::from_secs(60));
     assert_eq!(s.output_bytes, 4096);
     let mut expected = vec![
         "exec-child".to_string(),
@@ -264,7 +264,7 @@ fn t3_exact_specs() {
     let s = spec(&binary, None);
     assert_eq!(s.arguments, ["tool-probe"]);
     assert!(s.cwd.as_os_str().is_empty());
-    assert_eq!((s.timeout, s.output_bytes), (Duration::from_mins(1), 4096));
+    assert_eq!((s.timeout, s.output_bytes), (Duration::from_secs(60), 4096));
 }
 #[tokio::test]
 async fn t4_phase_matrix_and_panic_finish() {
@@ -339,18 +339,18 @@ async fn t5_result_mapping_and_output_release() {
                     1 => r.exit_code = Some(7),
                     2 => {
                         r.outcome = exec::Outcome::TimedOut;
-                        r.exit_code = Some(0);
+                        r.exit_code = Some(0)
                     }
                     3 => r.tree_cleanup_confirmed = false,
                     4 => r.exit_code = None,
                     5 => {
-                        r.identity.uid = 3_141_592_653;
-                        r.identity.gid = 3141592653;
+                        r.identity.uid = 3141592653;
+                        r.identity.gid = 3141592653
                     }
                     6 => r.tree_boundary = exec::TreeBoundary::MacProcessGroupBestEffort,
                     7 => r.outcome = exec::Outcome::Shutdown,
                     _ => {}
-                }
+                };
                 Ok(r)
             }),
             Some(request()),
@@ -417,21 +417,21 @@ async fn t6_discovery_exact_table() {
                         bytes = String::from_utf8(bytes)
                             .unwrap()
                             .replace("synthetic 1", "/private/path")
-                            .into_bytes();
+                            .into_bytes()
                     }
                     6 => r.exit_code = Some(2),
-                    7 => r.identity.uid = 3_141_592_653,
+                    7 => r.identity.uid = 3141592653,
                     8 => {
                         bytes = String::from_utf8(bytes)
                             .unwrap()
                             .replace(",\"version\":\"synthetic 1\"", "")
-                            .into_bytes();
+                            .into_bytes()
                     }
                     9 => {
                         bytes = String::from_utf8(bytes)
                             .unwrap()
                             .replace("\"synthetic 1\"", "\"\"")
-                            .into_bytes();
+                            .into_bytes()
                     }
                     12 => {
                         let text = String::from_utf8(bytes).unwrap();
@@ -448,27 +448,27 @@ async fn t6_discovery_exact_table() {
                         bytes = String::from_utf8(bytes)
                             .unwrap()
                             .replace("{", "{\"extra\":true,")
-                            .into_bytes();
+                            .into_bytes()
                     }
                     15 => {
                         bytes = String::from_utf8(bytes)
                             .unwrap()
                             .replace("\"found\":true", "\"found\":false")
-                            .into_bytes();
+                            .into_bytes()
                     }
                     16 => {
                         bytes = String::from_utf8(bytes)
                             .unwrap()
                             .replace("\"found\":true", "\"found\":true,\"found\":true")
-                            .into_bytes();
+                            .into_bytes()
                     }
                     10 => bytes.push(255),
                     11 => {
                         r.outcome = exec::Outcome::TimedOut;
-                        r.exit_code = Some(0);
+                        r.exit_code = Some(0)
                     }
                     _ => {}
-                }
+                };
                 r.stdout.head = bytes;
                 r.stdout.tail.clear();
                 if case != 1 {
@@ -482,7 +482,7 @@ async fn t6_discovery_exact_table() {
         if case == 0 {
             assert_eq!(v["tools"].as_array().unwrap().len(), TOOLS.len());
         } else {
-            assert!(v["tools"].as_array().is_none_or(std::vec::Vec::is_empty));
+            assert!(v["tools"].as_array().is_none_or(|a| a.is_empty()));
             assert_eq!(
                 v["reason"],
                 if case == 7 {
@@ -681,7 +681,7 @@ async fn t8_private_inputs_all_phases_inner() {
         E::AfterSpawn,
     ] {
         let mut v = fixture();
-        v["limits"]["memory_bytes"] = json!(16_777_216);
+        v["limits"]["memory_bytes"] = json!(16777216);
         v["build_account"]["name"] = json!(MARKER);
         v["workspace"] = json!(format!("/synthetic/{MARKER}"));
         v["environment"]["PATH"] = json!(format!("/synthetic/{MARKER}"));
@@ -755,9 +755,9 @@ async fn t8_private_inputs_all_phases_inner() {
     }
     for matched in [false, true] {
         let mut v = fixture();
-        v["limits"]["memory_bytes"] = json!(16_777_216);
+        v["limits"]["memory_bytes"] = json!(16777216);
         v["build_account"]["identity"] = json!("3141592653");
-        v["build_account"]["gid"] = json!(3_141_592_653_u32);
+        v["build_account"]["gid"] = json!(3141592653u32);
         let c = ServiceConfig::parse_inventory(
             &serde_json::to_vec(&v).unwrap(),
             &Layout::for_test(Platform::Linux),
@@ -766,8 +766,8 @@ async fn t8_private_inputs_all_phases_inner() {
         .unwrap();
         let b = bridge(move |_, _, _| {
             let mut r = result();
-            r.identity.uid = 3_141_592_653;
-            r.identity.gid = 3_141_592_653;
+            r.identity.uid = 3141592653;
+            r.identity.gid = 3141592653;
             Ok(r)
         });
         let e = if matched {
@@ -871,9 +871,9 @@ fn t1_preflight_order_stored_refusal_and_readiness() {
     assert_eq!(b.preflight(), Err(Unavailable::AccountIdentityChanged));
     let mut v = fixture();
     v["rights"] = json!("admin");
-    v["limits"]["memory_bytes"] = json!(16_777_216);
+    v["limits"]["memory_bytes"] = json!(16777216);
     let c = parse(
-        &v,
+        v,
         &FakeResolver {
             admin: true,
             ..Default::default()

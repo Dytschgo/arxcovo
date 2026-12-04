@@ -117,7 +117,7 @@ async fn stale_admission(panic_first: bool, after_panic_delay: Duration) {
     });
     let mut v = fixture();
     v["limits"]["max_concurrent_runs"] = json!(1);
-    let cfg = parse(&v, &FakeResolver::default()).unwrap();
+    let cfg = parse(v, &FakeResolver::default()).unwrap();
     let e = Execution::unix_bridge_for_test(observed.clone(), &cfg);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let (release, held) = std::sync::mpsc::sync_channel(1);

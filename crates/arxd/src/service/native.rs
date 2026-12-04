@@ -768,9 +768,9 @@ mod tests {
         };
         let mut v = fixture();
         v["rights"] = "admin".into();
-        assert!(parse(&v.clone(), &FakeResolver::default()).is_err());
+        assert!(parse(v.clone(), &FakeResolver::default()).is_err());
         let c = parse(
-            &v,
+            v,
             &FakeResolver {
                 admin: true,
                 ..Default::default()
@@ -781,7 +781,7 @@ mod tests {
             c.revalidate(&Layout::for_test(Platform::Linux), &FakeResolver::default())
                 .is_err()
         );
-        let c = parse(&fixture(), &FakeResolver::default()).unwrap();
+        let c = parse(fixture(), &FakeResolver::default()).unwrap();
         for r in [
             FakeResolver {
                 admin: true,

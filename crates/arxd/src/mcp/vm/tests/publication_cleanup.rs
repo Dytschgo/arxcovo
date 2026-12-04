@@ -808,11 +808,11 @@ async fn failed_stop_retries_per_generation(
             .controller
             .store_for_test()
             .transact(|db| {
-                Ok(db.query_row(
-                    "SELECT count(*) FROM activity WHERE action=16",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )?)
+                Ok(
+                    db.query_row("SELECT count(*) FROM activity WHERE action=16", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                )
             })
             .unwrap()
     };

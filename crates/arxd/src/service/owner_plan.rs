@@ -878,7 +878,7 @@ mod tests {
             admin: true,
             running_binary: l.binary(),
         };
-        let config = parse(&fixture(), &FakeResolver::default()).unwrap();
+        let config = parse(fixture(), &FakeResolver::default()).unwrap();
         let p = configure_plan(&l, &c, &config, None, None, &FakeResolver::default()).unwrap();
         let atomic = p
             .operations
@@ -899,7 +899,7 @@ mod tests {
             admin: true,
             ..Default::default()
         };
-        let admin_config = parse(&v, &admin).unwrap();
+        let admin_config = parse(v, &admin).unwrap();
         let admin_plan = configure_plan(&l, &c, &admin_config, None, None, &admin).unwrap();
         assert!(admin_plan.operations.iter().any(|o|matches!(o,Operation::RemoveConstant {path,expected} if path==Path::new(DROPIN_PATH) && *expected==DROPIN)));
         let mut m = RecordingOsManager {
@@ -994,7 +994,7 @@ mod tests {
             admin: true,
             running_binary: l.binary(),
         };
-        let config = parse(&fixture(), &FakeResolver::default()).unwrap();
+        let config = parse(fixture(), &FakeResolver::default()).unwrap();
         let p = configure_plan(&l, &c, &config, None, None, &FakeResolver::default()).unwrap();
         let mut m = ModelManager::default();
         p.execute(&mut m).unwrap();
@@ -1094,7 +1094,7 @@ mod tests {
             owner.execution_preflight(&linux, &resolver),
             Err(ExecutionUnavailable::OwnerSessionAbsent)
         );
-        let dedicated = parse(&fixture(), &FakeResolver::default()).unwrap();
+        let dedicated = parse(fixture(), &FakeResolver::default()).unwrap();
         assert_eq!(
             configure_plan(&linux, &context, &owner, Some(&dedicated), None, &resolver).err(),
             Some(Error::Identity)

@@ -266,8 +266,8 @@ const ARXD_PROFILE: LaunchdProfile<'static> = LaunchdProfile {
 /// Raw bytes never escape this parser. launchctl(1) calls `print` output
 /// unstable, so anything outside the reviewed tuples is Unknown.
 #[must_use]
-pub fn launchd(observation: &LaunchdObservation<'_>) -> Query {
-    launchd_with(observation, &ARXD_PROFILE)
+pub fn launchd(observation: LaunchdObservation<'_>) -> Query {
+    launchd_with(&observation, &ARXD_PROFILE)
 }
 /// Test-only absence check of a deliberately unregistered probe label.
 #[cfg(test)]
@@ -655,7 +655,7 @@ mod launchd_profile_tests {
     const ABSENT_STDERR: &[u8] =
         b"Bad request.\nCould not find service \"com.arxcovo.arxd\" in domain for system\n";
     fn observe(termination: LaunchdTermination, stdout: &[u8], stderr: &[u8]) -> Query {
-        launchd(&LaunchdObservation {
+        launchd(LaunchdObservation {
             termination,
             stdout,
             stderr,
@@ -735,7 +735,7 @@ mod launchd_profile_tests {
                 if flags == 0b0011 {
                     continue;
                 }
-                let q = launchd(&LaunchdObservation {
+                let q = launchd(LaunchdObservation {
                     termination: LaunchdTermination::Exited(exit),
                     stdout,
                     stderr,
@@ -1052,7 +1052,7 @@ mod launchd_profile_tests {
             launchd_probe(&o, "com.arxcovo.nonexistent-probe"),
             Query::Absent
         );
-        assert_eq!(launchd(&o), Query::Unknown);
+        assert_eq!(launchd(o), Query::Unknown);
     }
     #[test]
     fn arbitrary_observations_stay_unknown() {
@@ -1072,7 +1072,7 @@ mod launchd_profile_tests {
             ] {
                 for stderr in [b"".as_slice(), b"synthetic absence", &[b'x'; 4097]] {
                     for flags in 0..16 {
-                        let q = launchd(&LaunchdObservation {
+                        let q = launchd(LaunchdObservation {
                             termination,
                             stdout,
                             stderr,

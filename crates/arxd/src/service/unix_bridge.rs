@@ -615,9 +615,7 @@ impl StartupDomain {
         let domain = AdmissionDomain::new(
             layout,
             config,
-            location
-                .as_ref()
-                .map(super::super::exec::hierarchy::parse::Location::runs),
+            location.as_ref().map(|location| location.runs()),
             |owner| {
                 let runner = factory(owner);
                 constructed.set(runner.is_ok());
@@ -638,13 +636,13 @@ impl StartupDomain {
                     }
                     match setup(&location, &stop) {
                         exec::hierarchy::setup::SetupOutcome::Ready(_) if !stop.is_cancelled() => {
-                            state.set_ready();
+                            state.set_ready()
                         }
                         exec::hierarchy::setup::SetupOutcome::Ready(_) => {
-                            state.fail(Cause::Stopped);
+                            state.fail(Cause::Stopped)
                         }
                         exec::hierarchy::setup::SetupOutcome::Unavailable(f) => {
-                            state.fail(f.into());
+                            state.fail(f.into())
                         }
                     }
                     state.check().is_ok()

@@ -636,8 +636,7 @@ async fn interrupted_and_cancelled_creates_release_their_candidates(
     a: Client,
     template: Value,
 ) {
-    let create =
-        |name: &str, number| json!({"name": name, "template_id": template, "request_id": key(number)});
+    let create = |name: &str, number| json!({"name": name, "template_id": template, "request_id": key(number)});
     {
         let db = read_state(&h);
         let mut stmt = db
@@ -805,10 +804,8 @@ async fn static_vm_recovers_after_clean_and_dirty_shutdown() {
         (&running["state"], &running["ready"]),
         (&json!("running"), &json!(true))
     );
-    dirty_shutdown_keeps_the_vm_fenced_until_release_is_proven(
-        h, a, site_a, site_b, vm_b, files,
-    )
-    .await;
+    dirty_shutdown_keeps_the_vm_fenced_until_release_is_proven(h, a, site_a, site_b, vm_b, files)
+        .await;
 }
 
 async fn dirty_shutdown_keeps_the_vm_fenced_until_release_is_proven(
