@@ -406,8 +406,8 @@ impl Process {
                 matches!(state, 5..=8)
                     && local_addr.to_ne_bytes() == [127, 0, 0, 1]
                     && remote_addr.to_ne_bytes() == [127, 0, 0, 1]
-                    && u16::from_be(local_port as u16) == server
-                    && u16::from_be(remote_port as u16) == client
+                    && u16::from_be(u16::try_from(local_port & 0xffff).unwrap_or(0)) == server
+                    && u16::from_be(u16::try_from(remote_port & 0xffff).unwrap_or(0)) == client
                     && pid == self.pid
             })
     }

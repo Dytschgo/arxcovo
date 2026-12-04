@@ -1132,7 +1132,7 @@ mod compose_session {
             id: 1,
             digest: "a".repeat(64),
             index: 0,
-            data: encode_base64(&[0x41; STAGE_CHUNK + 3]),
+            data: encode_base64(&vec![0x41; STAGE_CHUNK + 3]),
         };
         assert_eq!(
             write_frame(&mut Vec::new(), &over),
@@ -1394,10 +1394,6 @@ mod compose_session {
                             stdout: Vec::new(),
                         }
                     }
-                    ["network", "ls", ..] => RunResult::Exited {
-                        code: 0,
-                        stdout: Vec::new(),
-                    },
                     ["compose", rest @ ..] if rest.contains(&"up") => {
                         self.running = true;
                         RunResult::Exited {

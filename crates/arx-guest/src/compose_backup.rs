@@ -24,7 +24,10 @@ pub const BACKUP_CHUNK_BYTES: usize = 16 * 1024;
 /// Initial maximum size of one protected `SQLite` backup (512 MiB).
 pub const MAX_BACKUP_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum number of chunks in a single backup transfer.
-pub const MAX_BACKUP_CHUNKS: u32 = (MAX_BACKUP_BYTES / BACKUP_CHUNK_BYTES as u64) as u32;
+pub const MAX_BACKUP_CHUNKS: u32 = 32_768;
+const _: () = assert!(
+    BACKUP_CHUNK_BYTES == 16 * 1024 && (MAX_BACKUP_CHUNKS as u64) * 16_384 == MAX_BACKUP_BYTES
+);
 /// Fixed root-owned guest staging directory on the persistent disk.
 pub const BACKUP_STAGE_ROOT: &str = "/var/lib/arx-compose/backup-staging";
 /// Default bounded backup deadline in seconds.
@@ -101,7 +104,7 @@ pub fn is_db_basename(name: &str) -> bool {
     {
         return false;
     }
-    name.ends_with(".db") || name.ends_with(".sqlite") || name.ends_with(".sqlite3")
+    bytes.ends_with(b".db") || bytes.ends_with(b".sqlite") || bytes.ends_with(b".sqlite3")
 }
 
 /// Validates a Compose volume slot name (matches `manifest::VolumeSpec`).
@@ -158,7 +161,7 @@ pub fn expected_chunk_len(total_bytes: u64, index: u32) -> Option<usize> {
     }
     let offset = u64::from(index).checked_mul(BACKUP_CHUNK_BYTES as u64)?;
     let remaining = total_bytes.checked_sub(offset)?;
-    Some(remaining.min(BACKUP_CHUNK_BYTES as u64) as usize)
+    usize::try_from(remaining.min(BACKUP_CHUNK_BYTES as u64)).ok()
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {

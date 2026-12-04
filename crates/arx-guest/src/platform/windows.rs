@@ -420,14 +420,16 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
     let privileges = token_buffer(source, TokenPrivileges)?;
     let delete = privilege_entries(&privileges)?;
     let mut raw = null_mut();
+    let disabled_len = u32::try_from(disabled.len()).map_err(io::Error::other)?;
+    let delete_len = u32::try_from(delete.len()).map_err(io::Error::other)?;
     // SAFETY: all SID buffers and arrays live until CreateRestrictedToken copies them.
     succeeded(unsafe {
         CreateRestrictedToken(
             source.as_raw_handle(),
             0,
-            disabled.len() as u32,
+            disabled_len,
             disabled.as_ptr(),
-            delete.len() as u32,
+            delete_len,
             delete.as_ptr(),
             0,
             null(),
@@ -1823,9 +1825,9 @@ fn bounded<T: Send + 'static>(
     by: Instant,
     cancel_grace: Duration,
     limit: Instant,
-    step: impl FnOnce() -> T + Send + 'static,
+    task: impl FnOnce() -> T + Send + 'static,
 ) -> Bounded<T> {
-    let Ok(worker) = thread::Builder::new().spawn(step) else {
+    let Ok(worker) = thread::Builder::new().spawn(task) else {
         return Bounded::Unstarted;
     };
     let finished = match wait_for(worker.as_raw_handle(), stop, by.min(limit)) {
@@ -1860,7 +1862,7 @@ fn prepare_workspace(
     create: impl FnOnce(&Launcher) -> Result<Workspace, CreateError> + Send + 'static,
 ) -> Result<Option<(Workspace, CommandLine)>, &'static str> {
     let worker_profile = Arc::clone(profile);
-    let step = move || {
+    let task = move || {
         let launcher = &worker_profile.launcher;
         let workspace = match create(launcher) {
             Ok(workspace) => workspace,
@@ -1878,7 +1880,7 @@ fn prepare_workspace(
         };
         Setup::Ready(workspace, command)
     };
-    match bounded(stop, by, CLEANUP_BUDGET, by + CLEANUP_BUDGET, step) {
+    match bounded(stop, by, CLEANUP_BUDGET, by + CLEANUP_BUDGET, task) {
         Bounded::Done(Setup::Ready(workspace, command)) => Ok(Some((workspace, command))),
         Bounded::Done(Setup::Failed) | Bounded::Unstarted => Ok(None),
         Bounded::Done(Setup::Leaked) | Bounded::Missed => Err(WORKSPACE_UNKNOWN),

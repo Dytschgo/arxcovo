@@ -1506,10 +1506,10 @@ async fn dedicated_start_mode_precedes_development_and_survives_refusal() {
     let dir = private_temp();
     let (_fixture, settings) = crate::development::fixture_settings("echo");
     let development = Arc::new(crate::development::Execution::policy_fixture(settings));
-    let mut a = Activity::open_service_fixture(dir.path()).unwrap();
-    let e = a.dedicated.as_ref().unwrap().clone();
-    a.dedicated = Some(e.clone());
-    let activity = Arc::new(a);
+    let mut act = Activity::open_service_fixture(dir.path()).unwrap();
+    let dedicated = act.dedicated.as_ref().unwrap().clone();
+    act.dedicated = Some(dedicated.clone());
+    let activity = Arc::new(act);
     let inventory = crate::mcp::Inventory {
         execution: Some(development),
         activity: activity.clone(),
@@ -1517,9 +1517,10 @@ async fn dedicated_start_mode_precedes_development_and_survives_refusal() {
     };
     let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
     db.execute_batch("PRAGMA journal_mode=TRUNCATE; CREATE TRIGGER check_mode BEFORE INSERT ON activity WHEN NEW.tool IN ('run_command','discover_tools') AND NEW.identity_mode IS NOT 'dedicated_account' BEGIN SELECT RAISE(FAIL,'wrong start mode'); END;").unwrap();
-    let (s, c) = tokio::io::duplex(65536);
-    let server = tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
-    let client = ().serve(c).await.unwrap();
+    let (server_io, client_io) = tokio::io::duplex(65536);
+    let server =
+        tokio::spawn(async move { inventory.serve(server_io).await.unwrap().waiting().await });
+    let client = ().serve(client_io).await.unwrap();
     for tool in ["run_command", "discover_tools"] {
         let args = if tool == "run_command" {
             json!({"tool":"cargo"})

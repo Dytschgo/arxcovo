@@ -164,11 +164,15 @@ fn installer_hold_refuses_a_mismatched_selected_recipe() {
             );
         }
         let matched = held.recipe;
-        let hold = |recipe| {
+        let verify_selected = |recipe| {
             held.require_selected(&VerifiedDockerEvidence::recipe_fixture(recipe))?;
             Ok::<_, NativeRefusal>(held.detached_health.as_str())
         };
-        assert!(hold(matched).unwrap().contains("docker-compose-plugin"));
+        assert!(
+            verify_selected(matched)
+                .unwrap()
+                .contains("docker-compose-plugin")
+        );
 
         let mut wrong_medium = matched;
         wrong_medium.medium[0] ^= 0xff;
@@ -177,7 +181,7 @@ fn installer_hold_refuses_a_mismatched_selected_recipe() {
         let mut wrong_identity = matched;
         wrong_identity.identity = DockerRecipe::identity([9; 32]);
         for recipe in [wrong_medium, wrong_web, wrong_identity] {
-            assert!(hold(recipe).is_err());
+            assert!(verify_selected(recipe).is_err());
         }
     });
 }

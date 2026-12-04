@@ -254,16 +254,16 @@ impl ServiceConfig {
             .as_ref()
             .map(|cluster| {
                 let daemon = res.account(DAEMON_ACCOUNT)?;
-                let daemon_uid = daemon
+                let daemon_user_id = daemon
                     .identity
                     .parse::<u32>()
                     .map_err(|_| Error::Identity)?;
-                let daemon_gid = daemon.gid.ok_or(Error::Identity)?;
+                let daemon_group_id = daemon.gid.ok_or(Error::Identity)?;
                 if daemon.kind != AccountKind::User
                     || daemon.administrative
                     || daemon.identity == build.identity
                     || daemon.identity == client.identity
-                    || [daemon_uid, daemon_gid]
+                    || [daemon_user_id, daemon_group_id]
                         .iter()
                         .any(|id| *id == 0 || *id == u32::MAX)
                 {
@@ -272,8 +272,8 @@ impl ServiceConfig {
                 Ok(ServiceLaunch {
                     config: cluster.config.into(),
                     intent: cluster.intent.into(),
-                    daemon_uid,
-                    daemon_gid,
+                    daemon_uid: daemon_user_id,
+                    daemon_gid: daemon_group_id,
                 })
             })
             .transpose()?;

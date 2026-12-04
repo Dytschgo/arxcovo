@@ -576,8 +576,11 @@ impl CopyCustody for NativeCopy<'_, '_> {
                 if identity != pin.identity {
                     return Err(copy::Refusal::Identity);
                 }
-                let size = guard.metadata().map_err(|_| copy::Refusal::Io)?.len();
-                return Ok(Observation { identity, size });
+                let file_len = guard.metadata().map_err(|_| copy::Refusal::Io)?.len();
+                return Ok(Observation {
+                    identity,
+                    size: file_len,
+                });
             }
             let writer = self.staging[file].as_ref().ok_or(copy::Refusal::Custody)?;
             Ok(Observation {

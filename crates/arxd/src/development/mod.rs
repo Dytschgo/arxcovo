@@ -628,7 +628,7 @@ pub fn metadata(
         ..Default::default()
     };
     if let Some(r) = request {
-        m.argc = Some(u16::try_from(r.args.len().min(128)).expect("value fits the integer cast"));
+        m.argc = Some(u16::try_from(r.args.len()).unwrap_or(128).min(128));
         m.program = serde_json::from_value(serde_json::json!(r.tool)).ok();
     }
     if let Some(r) = result {

@@ -1386,11 +1386,13 @@ impl ConsensusNode {
                         "founder leader",
                     )
                     .await
-                    .map_err(|_error| {
+                    .map_err(|error| {
                         #[cfg(test)]
                         if observation::active() {
-                            observation::phase_reply(11, observation::leader_wait_reason(&_error));
+                            observation::phase_reply(11, observation::leader_wait_reason(&error));
                         }
+                        #[cfg(not(test))]
+                        let _ = error;
                         FoundError::Unavailable
                     })
             )?;

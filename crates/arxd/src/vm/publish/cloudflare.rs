@@ -945,7 +945,8 @@ mod first_write {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
         let connector = TlsConnector::from(Arc::new(client));
         let io = Controlled::new(client_io);
-        let (hold, held, accepted) = (io.hold.clone(), io.held.clone(), io.accepted.clone());
+        let (hold_flag, held_count, accepted) =
+            (io.hold.clone(), io.held.clone(), io.accepted.clone());
         let gate = Arc::new(SendGate::default());
         let submission = Submission::new(gate.clone(), &never);
         // Both sides finish the handshake together while both duplex halves
@@ -964,7 +965,7 @@ mod first_write {
         let handshake = accepted.lock().unwrap().len();
         assert!(handshake > 0, "the handshake wrote nothing");
         // The socket now holds every write.
-        hold.store(true, SeqCst);
+        hold_flag.store(true, SeqCst);
         let mut request = Box::pin(exchange(
             stream,
             "POST / HTTP/1.1
@@ -974,12 +975,12 @@ mod first_write {
         ));
         assert!(poll_once(request.as_mut()).is_pending());
         assert!(
-            held.load(SeqCst) > 0,
+            held_count.load(SeqCst) > 0,
             "no post-handshake ciphertext write reached the held socket"
         );
         assert_eq!(gate.sent(), Sent::Never);
         assert!(gate.revoke(), "a held first write must stay revocable");
-        hold.store(false, SeqCst);
+        hold_flag.store(false, SeqCst);
         assert!(request.await.is_err());
         assert_eq!(gate.sent(), Sent::Never);
         assert_eq!(

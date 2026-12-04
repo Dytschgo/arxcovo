@@ -88,7 +88,7 @@ fn prepare(dir: &Path) -> ProtectionPolicy {
 fn session(root: &Path, policy: ProtectionPolicy) -> Result<WindowsOwnerStore, Failure> {
     let mut pins = pin_private_dirs([root], &policy, |_| Ok(())).map_err(|e| match e {
         OpenError::Store(f) => f,
-        _ => Failure::RecoveryRequired,
+        OpenError::Layout(_) => Failure::RecoveryRequired,
     })?;
     WindowsOwnerStore::locked(
         root.to_owned(),
@@ -505,7 +505,7 @@ fn n9_exact_system_descriptor_and_default_owner() {
                 matches!(&aces[1],Ace::Allow{sid,mask,inherit_only:false} if sid=="S-1-5-32-544"&&*mask==FILE_ALL_ACCESS)
             );
         }
-        _ => panic!("descriptor platform"),
+        Protection::Unix { .. } => panic!("descriptor platform"),
     }
     for text in [
         "O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)",
@@ -1273,7 +1273,7 @@ fn configure_session_fake_can_refuse_without_native_calls() {
             Err(Failure::Busy)
         }
     }
-    let _configure: fn(&mut Refusal, &Configure) -> Result<(), Failure> =
+    let _: fn(&mut Refusal, &Configure) -> Result<(), Failure> =
         <Refusal as ConfigureSession>::configure;
     assert!(matches!(read(&mut Refusal), Err(Failure::Busy)));
     assert!(matches!(

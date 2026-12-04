@@ -450,9 +450,10 @@ impl ConsensusNode {
                     observation::Edge::OwnerSend,
                     observation::Reason::Pending,
                 );
-                let _sent = tx.send(result).is_ok();
                 #[cfg(test)]
-                observation::sent(&owner_obs, _sent);
+                observation::sent(&owner_obs, tx.send(result).is_ok());
+                #[cfg(not(test))]
+                let _ = tx.send(result);
             });
         }
         {
@@ -620,33 +621,24 @@ impl ConsensusNode {
                     if Instant::now() >= deadline || tx.is_closed() {
                         return Err(ReadError::Unavailable);
                     }
-                    let ready = match linearizer
+                    let result = linearizer
                         .try_await_ready(
                             &raft,
                             Some(deadline.saturating_duration_since(Instant::now())),
                         )
-                        .await
-                    {
-                        Ok(Ok(ready)) => ready,
+                        .await;
+                    let Ok(Ok(ready)) = result else {
                         #[cfg(test)]
-                        Ok(Err(_)) => {
-                            #[cfg(test)]
-                            observation::mark(
-                                &owner_obs,
-                                observation::Edge::AppliedReady,
-                                observation::Reason::ReadyInnerError,
-                            );
-                            return Err(ReadError::Unavailable);
-                        }
-                        _ => {
-                            #[cfg(test)]
-                            observation::mark(
-                                &owner_obs,
-                                observation::Edge::AppliedReady,
-                                observation::Reason::ReadyOuterError,
-                            );
-                            return Err(ReadError::Unavailable);
-                        }
+                        observation::mark(
+                            &owner_obs,
+                            observation::Edge::AppliedReady,
+                            if matches!(result, Ok(Err(_))) {
+                                observation::Reason::ReadyInnerError
+                            } else {
+                                observation::Reason::ReadyOuterError
+                            },
+                        );
+                        return Err(ReadError::Unavailable);
                     };
                     #[cfg(test)]
                     observation::mark(

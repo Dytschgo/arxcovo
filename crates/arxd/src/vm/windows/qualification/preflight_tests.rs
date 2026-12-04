@@ -239,9 +239,9 @@ mod tests {
             "recent input is owner activity"
         );
         // Account names compare case-insensitively on both sides.
-        let mut cased = console();
-        cased.accounts = [account("OWNER", "azuread"), account("OWNER", "azuread")];
-        assert_eq!(console_decision(&cased), Ok(true));
+        let mut mixed_case = console();
+        mixed_case.accounts = [account("OWNER", "azuread"), account("OWNER", "azuread")];
+        assert_eq!(console_decision(&mixed_case), Ok(true));
 
         let cases: [Mutation; 25] = [
             ("unreadable WTS account", |e| e.accounts = [None, None]),

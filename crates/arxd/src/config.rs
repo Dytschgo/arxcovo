@@ -694,14 +694,14 @@ pub(crate) fn windows_path_contains(parent: &Path, child: &Path) -> bool {
             use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
             let parent: Vec<_> = parent.as_os_str().encode_wide().collect();
             let child: Vec<_> = child.as_os_str().encode_wide().collect();
+            let (Ok(parent_len), Ok(child_len)) =
+                (i32::try_from(parent.len()), i32::try_from(child.len()))
+            else {
+                return false;
+            };
             unsafe {
-                CompareStringOrdinal(
-                    parent.as_ptr(),
-                    parent.len() as i32,
-                    child.as_ptr(),
-                    child.len() as i32,
-                    1,
-                ) == CSTR_EQUAL
+                CompareStringOrdinal(parent.as_ptr(), parent_len, child.as_ptr(), child_len, 1)
+                    == CSTR_EQUAL
             }
         })
     })

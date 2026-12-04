@@ -821,7 +821,7 @@ impl trial::Capture for Capture<'_> {
                                 let flow = if self.fault == Fault::ReusedDriftFlow {
                                     [201; 16]
                                 } else {
-                                    [index as u8 + 1; 16]
+                                    [u8::try_from(index + 1).unwrap(); 16]
                                 };
                                 let stamp = |offset| FlowEvent {
                                     flow,
@@ -942,14 +942,14 @@ impl trial::Capture for Capture<'_> {
         } else {
             request
         };
-        let mut reply =
+        let mut response =
             signer.fixture_sign(b"completed", &body, self.fault == Fault::ForeignCapture);
         if self.fault == Fault::TamperedCapture {
             // The modified JSON still parses and contains the same observations.
             body.push(b' ');
         }
-        reply.extend(body);
-        Ok(reply)
+        response.extend(body);
+        Ok(response)
     }
 }
 

@@ -499,12 +499,12 @@ fn t33_transient_build_disposal_resumes_across_every_edge_to_publish_and_ordinar
     // Path A: interrupt, drop all handles/state, resume transient disposal, then publish_build.
     for (idx, fault) in faults.into_iter().enumerate() {
         let fx = SweepFixture::new();
-        let (activity, slots, pair_ev) = fx.stage_build(idx as u8 + 1);
+        let (activity, slots, pair_ev) = fx.stage_build(u8::try_from(idx + 1).unwrap());
         let deadline = Instant::now() + Duration::from_secs(30);
         let guards = GenerationGuards::default();
-        let faulty = FaultDisposal::new(fx.store(), Some(fault));
+        let fault_disposal = FaultDisposal::new(fx.store(), Some(fault));
         assert_eq!(
-            fx.disposal(&faulty, &guards)
+            fx.disposal(&fault_disposal, &guards)
                 .dispose_build_transient(activity, slots, deadline),
             Err(PATH),
             "fault {fault:?} must interrupt"
@@ -532,7 +532,7 @@ fn t33_transient_build_disposal_resumes_across_every_edge_to_publish_and_ordinar
                     db,
                     activity,
                     slots,
-                    build_request(idx as u8 + 1),
+                    build_request(u8::try_from(idx + 1).unwrap()),
                     Guest::UbuntuX86_64,
                     pair_ev,
                     NOW,
@@ -556,12 +556,12 @@ fn t33_transient_build_disposal_resumes_across_every_edge_to_publish_and_ordinar
     // ordinary `VmController::sweep_with` converge to zero residue and zero claim.
     for (idx, fault) in faults.into_iter().enumerate() {
         let mut fx = SweepFixture::new();
-        let (activity, slots, _) = fx.stage_build(0x40 + idx as u8);
+        let (activity, slots, _) = fx.stage_build(0x40 + u8::try_from(idx).unwrap());
         let deadline = Instant::now() + Duration::from_secs(30);
         let guards = GenerationGuards::default();
-        let faulty = FaultDisposal::new(fx.store(), Some(fault));
+        let fault_disposal = FaultDisposal::new(fx.store(), Some(fault));
         assert!(
-            fx.disposal(&faulty, &guards)
+            fx.disposal(&fault_disposal, &guards)
                 .dispose_build_transient(activity, slots, deadline)
                 .is_err()
         );
@@ -604,7 +604,7 @@ fn t69_t70_t71_ordinary_sweep_resumes_after_every_unlink_and_reopen() {
     ];
     for (idx, fault) in faults.into_iter().enumerate() {
         let mut fx = SweepFixture::new();
-        let (vm, slots, _) = fx.active_clone(idx as u8 + 1);
+        let (vm, slots, _) = fx.active_clone(u8::try_from(idx + 1).unwrap());
         fx.clock.advance(2_000, 10);
 
         // First sweep interrupts at `fault`. Claim MUST stay armed.

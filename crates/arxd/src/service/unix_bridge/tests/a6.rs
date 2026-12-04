@@ -78,7 +78,6 @@ impl CgroupFs for Fs {
         let bytes = match file {
             "cgroup.type" => b"domain\n".as_slice(),
             "cgroup.procs" if *dir == "supervisor" => b"42\n",
-            "cgroup.procs" => b"",
             "cgroup.controllers" => b"memory pids",
             "cgroup.subtree_control"
                 if (*dir == "unit" && self.unit_enabled.get())
@@ -86,7 +85,7 @@ impl CgroupFs for Fs {
             {
                 b"memory pids"
             }
-            "cgroup.subtree_control" => b"",
+            "cgroup.procs" | "cgroup.subtree_control" => b"",
             "cgroup.events"
                 if *dir == "runs" && matches!(self.fault, Fault::Timeout | Fault::Shutdown) =>
             {

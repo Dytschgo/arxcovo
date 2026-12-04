@@ -685,9 +685,8 @@ impl<'a> Host for Windows<'a> {
         let mut state = slot.state.borrow_mut();
         let child = state.child.as_ref().ok_or(reason)?;
         let pid = child.verify_live().map_err(|_| reason)?;
-        let flags = match handle_flags(child.job.0.as_handle()) {
-            Ok(flags) => flags,
-            Err(_) => return Err(reason),
+        let Ok(flags) = handle_flags(child.job.0.as_handle()) else {
+            return Err(reason);
         };
         if flags & HANDLE_FLAG_INHERIT != 0 || !matches!(child.job.active(), Ok(1)) {
             return Err(reason);
@@ -805,9 +804,9 @@ async fn observe_slot_stop(
         )
     };
     let loss = match (&lost, &watch) {
-        (Some((process, pid, _desktop)), Some(watch)) => {
+        (Some((process, child_pid, _desktop)), Some(watch)) => {
             let (child_exited, job_empty_notified) = watch
-                .empty_after_loss(process, *pid, deadline)
+                .empty_after_loss(process, *child_pid, deadline)
                 .await
                 .unwrap_or_default();
             Some(LossSignals {

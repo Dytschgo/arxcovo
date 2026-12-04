@@ -210,7 +210,7 @@ async fn serve(state: Dashboard, connection: Connection, id: String, socket: Web
                 return pending::<()>().await;
             }
         };
-        if !revalidate(&state, &stream, &target).await {
+        if !revalidate(&state, &stream, &target) {
             return pending::<()>().await;
         }
         if matches!(target, Target::Terminal(_)) {
@@ -235,7 +235,7 @@ async fn serve(state: Dashboard, connection: Connection, id: String, socket: Web
                     stream.control(Message::Ping(axum::body::Bytes::new()));
                 }
                 _ = targets.tick() => {
-                    if !revalidate(&state, &stream, &target).await {
+                    if !revalidate(&state, &stream, &target) {
                         break;
                     }
                 }
@@ -299,7 +299,7 @@ fn wire_close(error: &axum::Error) -> Option<Close> {
     }
 }
 
-async fn revalidate(state: &Dashboard, stream: &Stream, target: &Target) -> bool {
+fn revalidate(state: &Dashboard, stream: &Stream, target: &Target) -> bool {
     if stream.closing() {
         return false;
     }

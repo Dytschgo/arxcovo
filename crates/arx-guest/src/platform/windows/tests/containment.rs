@@ -535,10 +535,13 @@ fn held_descendant(job: &Job, parent: &Child) -> OwnedHandle {
             count,
         )
     };
-    let pid = *pids
-        .iter()
-        .find(|&&pid| pid != parent_id)
-        .expect("descendant in Job") as u32;
+    let pid = u32::try_from(
+        *pids
+            .iter()
+            .find(|&&pid| pid != parent_id)
+            .expect("descendant in Job"),
+    )
+    .expect("pid fits in u32");
     let process =
         handle(unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
             .unwrap();

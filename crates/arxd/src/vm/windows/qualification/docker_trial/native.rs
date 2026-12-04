@@ -502,7 +502,9 @@ fn copy_exact(
     let mut remaining = size;
     while remaining != 0 {
         launch::check_preparation(deadline, cancelled)?;
-        let length = remaining.min(work.len() as u64) as usize;
+        let length = usize::try_from(remaining)
+            .unwrap_or(work.len())
+            .min(work.len());
         input.read_exact(&mut work[..length]).map_err(|_| REFUSED)?;
         output.write_all(&work[..length]).map_err(|_| REFUSED)?;
         remaining -= length as u64;

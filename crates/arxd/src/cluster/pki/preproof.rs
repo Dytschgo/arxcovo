@@ -702,7 +702,7 @@ mod quota_tests {
     #[test]
     fn whole_session_admission_and_fatal_drain() {
         let mut c = test_client();
-        assert!(c.feed(&[0; QUOTA + 1]).is_err());
+        assert!(c.feed(&vec![0; QUOTA + 1]).is_err());
         assert_eq!(c.incoming, 0);
         assert!(c.drain(&mut [0; 4096]).is_err());
         let mut c = test_client();

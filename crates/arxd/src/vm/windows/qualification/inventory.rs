@@ -513,7 +513,7 @@ fn collect_exact(
             receipt_bytes: receipt_pin.size,
             manifest: manifest_hash,
             manifest_bytes: manifest_pin.size,
-            payload_files: count as u16,
+            payload_files: u16::try_from(count).map_err(|_| REFUSAL)?,
             payload_bytes,
         },
         bundle,
@@ -691,7 +691,7 @@ pub(super) mod tests {
         let too_long = format!("{digest}  {},\n", "a".repeat(180));
         assert!(parse_manifest(too_long.as_bytes(), 1).is_none());
         assert!(parse_manifest(valid.as_bytes(), 1).is_none());
-        assert!(parse_manifest(&[b'a'; MAX_MANIFEST_BYTES + 1], 2).is_none());
+        assert!(parse_manifest(&vec![b'a'; MAX_MANIFEST_BYTES + 1], 2).is_none());
     }
 
     pub(in crate::vm::windows::qualification) const READ_ONLY: &str =
@@ -863,9 +863,7 @@ pub(super) mod tests {
             let created = create_directory(&wide(&path), Some(&descriptor));
             let error = io::Error::last_os_error();
             drop(descriptor);
-            if created == 0 {
-                panic!("{error}");
-            }
+            assert!(created != 0, "{error}");
             let held = open_directory(path.to_str().unwrap()).unwrap();
             assert_eq!(
                 protected_directory(&held, user_sid(&user)),
@@ -1025,7 +1023,7 @@ pub(super) mod tests {
         let deadline = Instant::now() + INVENTORY_TIME;
         let mut bundle = Bundle::open(&f.path).unwrap();
         assert_eq!(
-            bundle.payload(&[0; MAX_MANIFEST_BYTES + 1], 1, deadline, &[]),
+            bundle.payload(&vec![0; MAX_MANIFEST_BYTES + 1], 1, deadline, &[]),
             Err(REFUSAL)
         );
         assert!(parse_manifest(f.manifest.as_bytes(), PAYLOAD_ENTRIES + 1).is_none());

@@ -526,10 +526,11 @@ impl<'a> CapacityProbePermit<'a> {
             overlap_excluded = true;
             trial_file = Some(sink::create_hidden(root, TRIAL_FILE).map_err(|_| reason)?);
             let writer = trial_file.as_mut().ok_or(reason)?;
+            let chunk = vec![0x59; 65_536];
             for _ in 0..16 {
                 tokio::task::yield_now().await;
                 before(cancel, cutoff)?;
-                writer.write_all(&[0x59; 65_536]).map_err(|_| reason)?;
+                writer.write_all(&chunk).map_err(|_| reason)?;
             }
             writer.sync_all().map_err(|_| reason)?;
             let (_, allocated) = file_identity(writer, false).map_err(|_| reason)?;
@@ -587,10 +588,11 @@ impl<'a> CapacityProbePermit<'a> {
                     recipe_file =
                         Some(sink::create_hidden(recipe_root, RECIPE_FILE).map_err(|_| reason)?);
                     let writer = recipe_file.as_mut().ok_or(reason)?;
+                    let chunk = vec![0x5a; 65_536];
                     for _ in 0..16 {
                         tokio::task::yield_now().await;
                         before(cancel, cutoff)?;
-                        writer.write_all(&[0x5a; 65_536]).map_err(|_| reason)?;
+                        writer.write_all(&chunk).map_err(|_| reason)?;
                     }
                     writer.sync_all().map_err(|_| reason)?;
                     let (_, allocated) = file_identity(writer, false).map_err(|_| reason)?;
@@ -715,6 +717,9 @@ impl<'a> ReserveActivityPermit<'a> {
         Prepared::new(baseline).map(Self)
     }
 
+    /// # Panics
+    ///
+    /// Panics if the prepared baseline is missing its required witness session.
     pub async fn run(self, cancel: &Shutdown) -> ReserveActivityProbe {
         let Prepared {
             mut host,
@@ -1289,7 +1294,7 @@ impl<'a> NetworkProbePermit<'a> {
                     reachable_gateway_control: report.gateway_reachable,
                     validated_attempts: report.validated_attempts,
                     witness_receipts: receipts.as_ref().map_or(u8::MAX, |bits| {
-                        u8::try_from(bits.count_ones()).expect("bit count fits in u8")
+                        u8::try_from(bits.count_ones()).unwrap_or(u8::MAX)
                     }),
                     witnesses_settled: receipts.is_ok(),
                     clean_guest_shutdown: diagnostic.clean_guest_shutdown,

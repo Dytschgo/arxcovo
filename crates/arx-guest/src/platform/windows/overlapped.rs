@@ -68,17 +68,12 @@ pub(super) fn transfer(
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Err(TransferError::Deadline);
     }
+    let capacity = u32::try_from(bytes.len())
+        .map_err(|_| TransferError::Os(io::Error::from(io::ErrorKind::InvalidInput)))?;
     let event = event().map_err(TransferError::Os)?;
     let io = InFlight::new(event.as_raw_handle(), bytes);
-    let capacity = io.buffer.len();
     let device = device.as_raw_handle();
-    if start(
-        device,
-        io.buffer.cast::<u8>(),
-        capacity as u32,
-        io.overlapped,
-    ) == 0
-    {
+    if start(device, io.buffer.cast::<u8>(), capacity, io.overlapped) == 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(ERROR_IO_PENDING.cast_signed()) {
             // SAFETY: the operation did not start, so nothing references the allocations.

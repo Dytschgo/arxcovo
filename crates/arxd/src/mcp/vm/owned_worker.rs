@@ -81,6 +81,10 @@ impl<T> Registry<T> {
     }
 }
 
+pub(super) fn clone_entry<T: Clone>(entry: Option<&mut T>) -> Option<T> {
+    entry.cloned()
+}
+
 pub(super) struct Registration<T> {
     entries: Entries<T>,
     subject: Id,

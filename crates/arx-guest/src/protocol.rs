@@ -358,7 +358,8 @@ fn read_remaining(
 /// Returns a [`ProtocolError`] if validation or bounded serialization fails,
 /// or if the frame cannot be written and flushed.
 pub fn write_frame<M: Message>(writer: &mut impl Write, message: &M) -> Result<(), ProtocolError> {
-    write_bounded_frame(writer, message, &mut [0; MAX_FRAME])
+    let mut payload = vec![0; MAX_FRAME];
+    write_bounded_frame(writer, message, &mut payload)
 }
 
 pub(crate) fn write_bounded_frame<M: Message>(
@@ -376,8 +377,9 @@ pub(crate) fn write_bounded_frame<M: Message>(
             ProtocolError::InvalidJson
         }
     })?;
-    let len = cursor.position() as usize;
-    writer.write_all(&(len as u32).to_be_bytes())?;
+    let len = usize::try_from(cursor.position()).map_err(|_| ProtocolError::InvalidFrameLength)?;
+    let wire_len = u32::try_from(len).map_err(|_| ProtocolError::InvalidFrameLength)?;
+    writer.write_all(&wire_len.to_be_bytes())?;
     writer.write_all(&payload[..len])?;
     writer.flush()?;
     Ok(())

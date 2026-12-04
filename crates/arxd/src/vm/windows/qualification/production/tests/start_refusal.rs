@@ -88,7 +88,7 @@ fn start_refusal_observes_the_already_locked_pair_through_the_consumer() {
     // Preserve the file identity and length while changing its digest.
     std::fs::write(
         paths[0].as_str(),
-        vec![255; active.evidence[0].pin.size as usize],
+        vec![255; usize::try_from(active.evidence[0].pin.size).unwrap()],
     )
     .unwrap();
     observe(active, deadline(), &|| false);

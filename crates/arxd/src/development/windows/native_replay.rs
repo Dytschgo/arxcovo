@@ -733,8 +733,8 @@ mod native_replay {
                 observation.create_calls,
                 observation.resume_calls,
                 1,
-                totals.0 as u32,
-                totals.1 as u32,
+                u32::try_from(totals.0).unwrap(),
+                u32::try_from(totals.1).unwrap(),
                 0, // Reserved; duration measurement remains OPEN.
             ],
         ));

@@ -1517,12 +1517,11 @@ mod vm {
             secure(&root.join("crash.flag"));
             assert_secured("crash flag", &root.join("crash.flag"));
             let restart_started = std::time::Instant::now();
-            let error = match timeout(LEG, Connector::start(&plan))
+            let Err(error) = timeout(LEG, Connector::start(&plan))
                 .await
                 .expect("crash and restart exceeded their deadline")
-            {
-                Err(error) => error,
-                Ok(_) => panic!("crashing fake reached readiness"),
+            else {
+                panic!("crashing fake reached readiness");
             };
             assert_eq!(error, ConnectorError::Crashed);
             assert!(!format!("{error:?}").contains(FAKE_SECRET));
@@ -1544,12 +1543,11 @@ mod vm {
             secure(&root.join("hang.flag"));
             assert_secured("hang flag", &root.join("hang.flag"));
             let hang_started = std::time::Instant::now();
-            let error = match timeout(HANG_LEG, Connector::start(&plan))
+            let Err(error) = timeout(HANG_LEG, Connector::start(&plan))
                 .await
                 .expect("startup hang exceeded its deadline")
-            {
-                Err(error) => error,
-                Ok(_) => panic!("hanging fake reached readiness"),
+            else {
+                panic!("hanging fake reached readiness");
             };
             assert_eq!(error, ConnectorError::Readiness);
             assert_gone(&witness_path, 4);
@@ -1565,15 +1563,13 @@ mod vm {
             };
             let revoke_started = std::time::Instant::now();
             let mut held = None;
-            let error = match timeout(
+            let Err(error) = timeout(
                 HANG_LEG,
                 Connector::start_cancellable(&plan, &retired, &revoked, &mut held),
             )
             .await
-            .expect("revoked start exceeded its deadline")
-            {
-                Err(error) => error,
-                Ok(_) => panic!("revoked fake reached readiness"),
+            .expect("revoked start exceeded its deadline") else {
+                panic!("revoked fake reached readiness");
             };
             revoke.await.unwrap();
             // `Origin`, not `Readiness`: revocation ended the start first.
@@ -1653,10 +1649,10 @@ mod vm {
                 *marker.lock().unwrap() = Some(fs::set_permissions(path, permissions));
             }))
             .await;
-            let marked = probed.lock().unwrap().take().expect("probe ran");
+            let probe_result = probed.lock().unwrap().take().expect("probe ran");
             assert!(
-                marked.is_ok(),
-                "the read-only probe did not apply: {marked:?}"
+                probe_result.is_ok(),
+                "the read-only probe did not apply: {probe_result:?}"
             );
             assert_eq!(error, ConnectorError::Custody);
             assert!(
@@ -1677,10 +1673,10 @@ mod vm {
                 *marker.lock().unwrap() = Some(fs::set_permissions(path, permissions));
             }))
             .await;
-            let marked = probed.lock().unwrap().take().expect("probe ran");
+            let probe_result = probed.lock().unwrap().take().expect("probe ran");
             assert!(
-                marked.is_ok(),
-                "the read-only probe did not apply: {marked:?}"
+                probe_result.is_ok(),
+                "the read-only probe did not apply: {probe_result:?}"
             );
             assert!(
                 !super::publish::windows::EXTENDED_UNSUPPORTED

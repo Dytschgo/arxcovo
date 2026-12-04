@@ -990,12 +990,12 @@ fn start_boot_derives_its_pair_and_admits_only_a_boot() {
     assert!(intent.script(SCRIPT, 30).is_err());
     assert!(intent.stage(stage_target(pair().disk)).is_err());
     // An installed boot carries no installer stage.
-    let stage =
+    let installer_stage =
         crate::vm::runtime::InstallerBudget::start(crate::vm::runtime::InstallerRecipe::Windows)
             .stage(InstallerPhase::WindowsSetup, Duration::from_mins(1))
             .unwrap();
     let with_stage = LaunchTarget {
-        installer: Some(stage),
+        installer: Some(installer_stage),
         ..boot(pair(), windows)
     };
     assert!(intent.launch(ws, &with_stage).is_err());
@@ -1658,13 +1658,13 @@ fn intent_after_slow_sample(
     let (worker, target) = fixture.script();
     let store = fixture.ctl.store_for_test();
     let (go, start) = std::sync::mpsc::channel::<()>();
-    let (holding, held) = std::sync::mpsc::channel::<()>();
+    let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
     let returned = Arc::new(Mutex::new(None::<Instant>));
     let mark = returned.clone();
     fixture.during_next_sample(Box::new(move || {
         std::thread::sleep(delay);
         go.send(()).unwrap();
-        held.recv().unwrap();
+        hold_rx.recv().unwrap();
         *mark.lock().unwrap() = Some(Instant::now());
     }));
     std::thread::scope(|scope| {
@@ -1673,7 +1673,7 @@ fn intent_after_slow_sample(
                 store
                     .read_only(|_| {
                         drift();
-                        holding.send(()).unwrap();
+                        hold_tx.send(()).unwrap();
                         std::thread::sleep(hold);
                         Ok(())
                     })

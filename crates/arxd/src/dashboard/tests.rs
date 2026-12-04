@@ -24,7 +24,7 @@ impl TestClock {
 }
 
 pub(super) struct Fixture {
-    pub(super) _dir: tempfile::TempDir,
+    pub(super) dir: tempfile::TempDir,
     pub(super) app: Router,
     pub(super) state: Dashboard,
     pub(super) activity: Arc<Activity>,
@@ -174,7 +174,7 @@ impl Fixture {
         };
         let app = state.clone().router();
         Self {
-            _dir: dir,
+            dir,
             app,
             state,
             activity,
@@ -961,7 +961,7 @@ async fn dashboard_vm_catalog_shows_ready_test_snapshots_and_hides_pending_delet
         _password_lock: None,
     };
     let f = Fixture {
-        _dir: dir,
+        dir,
         app: state.clone().router(),
         state,
         activity,

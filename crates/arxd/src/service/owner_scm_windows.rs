@@ -343,47 +343,67 @@ impl ScmCalls for NativeScm {
             ))
         }
     }
-    fn set_config2(&mut self, v: &Config2) -> Result<(), Win32> {
+    fn set_config2(&mut self, config: &Config2) -> Result<(), Win32> {
         // All pointed-to payloads live through this single synchronous call.
         unsafe {
-            let s = self.service();
-            let l = level(v.level());
-            match v {
-                Config2::Delayed(x) => {
-                    let d = SERVICE_DELAYED_AUTO_START_INFO {
-                        fDelayedAutostart: (*x).cast_signed(),
+            let service = self.service();
+            let info_level = level(config.level());
+            match config {
+                Config2::Delayed(value) => {
+                    let info = SERVICE_DELAYED_AUTO_START_INFO {
+                        fDelayedAutostart: (*value).cast_signed(),
                     };
-                    success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
+                    success(ChangeServiceConfig2W(
+                        service,
+                        info_level,
+                        (&raw const info).cast(),
+                    ))
                 }
-                Config2::Sid(x) => {
-                    let d = SERVICE_SID_INFO {
-                        dwServiceSidType: *x,
+                Config2::Sid(value) => {
+                    let info = SERVICE_SID_INFO {
+                        dwServiceSidType: *value,
                     };
-                    success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
+                    success(ChangeServiceConfig2W(
+                        service,
+                        info_level,
+                        (&raw const info).cast(),
+                    ))
                 }
-                Config2::Preshutdown(x) => {
-                    let d = SERVICE_PRESHUTDOWN_INFO {
-                        dwPreshutdownTimeout: *x,
+                Config2::Preshutdown(value) => {
+                    let info = SERVICE_PRESHUTDOWN_INFO {
+                        dwPreshutdownTimeout: *value,
                     };
-                    success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
+                    success(ChangeServiceConfig2W(
+                        service,
+                        info_level,
+                        (&raw const info).cast(),
+                    ))
                 }
-                Config2::NonCrash(x) => {
-                    let d = SERVICE_FAILURE_ACTIONS_FLAG {
-                        fFailureActionsOnNonCrashFailures: (*x).cast_signed(),
+                Config2::NonCrash(value) => {
+                    let info = SERVICE_FAILURE_ACTIONS_FLAG {
+                        fFailureActionsOnNonCrashFailures: (*value).cast_signed(),
                     };
-                    success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
+                    success(ChangeServiceConfig2W(
+                        service,
+                        info_level,
+                        (&raw const info).cast(),
+                    ))
                 }
                 Config2::Privileges(values) => {
                     let mut words = vec![];
-                    for p in values {
-                        words.extend(p);
+                    for priv_name in values {
+                        words.extend(priv_name);
                         words.push(0);
                     }
                     words.push(0);
-                    let d = SERVICE_REQUIRED_PRIVILEGES_INFOW {
+                    let info = SERVICE_REQUIRED_PRIVILEGES_INFOW {
                         pmszRequiredPrivileges: words.as_mut_ptr(),
                     };
-                    success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
+                    success(ChangeServiceConfig2W(
+                        service,
+                        info_level,
+                        (&raw const info).cast(),
+                    ))
                 }
                 Config2::Failure {
                     reset,
@@ -397,19 +417,23 @@ impl ScmCalls for NativeScm {
                     command.push(0);
                     let mut actions: Vec<SC_ACTION> = actions
                         .iter()
-                        .map(|(t, d)| SC_ACTION {
-                            Type: (*t).cast_signed(),
-                            Delay: *d,
+                        .map(|(kind, delay)| SC_ACTION {
+                            Type: (*kind).cast_signed(),
+                            Delay: *delay,
                         })
                         .collect();
-                    let d = SERVICE_FAILURE_ACTIONSW {
+                    let info = SERVICE_FAILURE_ACTIONSW {
                         dwResetPeriod: *reset,
                         lpRebootMsg: reboot.as_mut_ptr(),
                         lpCommand: command.as_mut_ptr(),
-                        cActions: actions.len() as u32,
+                        cActions: u32::try_from(actions.len()).map_err(|_| Win32(0))?,
                         lpsaActions: actions.as_mut_ptr(),
                     };
-                    success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
+                    success(ChangeServiceConfig2W(
+                        service,
+                        info_level,
+                        (&raw const info).cast(),
+                    ))
                 }
             }
         }

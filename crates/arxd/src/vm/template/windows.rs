@@ -1193,12 +1193,12 @@ pub(super) mod tests {
         use_assets: impl FnOnce(WindowsAssets<'_>, &[u8]) -> T,
     ) -> T {
         let mut files = [const { Cursor::new(DRIVER) }; 9];
-        let [a, b, c, d, e, f, g, h, i] = &mut files;
+        let [f0, f1, f2, f3, f4, f5, f6, f7, f8] = &mut files;
         let assets = WindowsAssets {
             iso: &mut Cursor::new(ISO),
             edition: EDITION,
             driver_medium: &mut Cursor::new(MEDIUM),
-            driver_files: [[a, b, c], [d, e, f], [g, h, i]],
+            driver_files: [[f0, f1, f2], [f3, f4, f5], [f6, f7, f8]],
             driver_receipt: DRIVER_RECEIPT,
             firmware_code: &mut Cursor::new(CODE),
             firmware_vars: &mut Cursor::new(VARS),
