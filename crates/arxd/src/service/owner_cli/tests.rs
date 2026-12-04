@@ -1365,9 +1365,9 @@ fn owner_account_command() -> Vec<OsString> {
         "service",
         "configure",
         "--owner-account",
-        "dylan",
+        "owner",
         "--client-account",
-        "dylan",
+        "owner",
         "--rights",
         "standard",
         "--workspace",
@@ -1383,7 +1383,7 @@ struct LinuxLogin;
 impl Resolver for LinuxLogin {
     fn account(&self, name: &str) -> Result<Account, Error> {
         let (identity, gid, administrative) = match name {
-            "dylan" | "1000" => ("1000", 1000, true),
+            "owner" | "1000" => ("1000", 1000, true),
             "builder" => ("1002", 1002, false),
             "1001" => ("1001", 1001, false),
             _ => return Err(Error::Identity),
@@ -1406,7 +1406,7 @@ fn owner_account_flags_are_exclusive() {
     let Ok(Command::Configure(args)) = parse(&command) else {
         panic!("owner-account configure");
     };
-    assert_eq!(args.owner_account.as_deref(), Some("dylan"));
+    assert_eq!(args.owner_account.as_deref(), Some("owner"));
     assert!(args.owner.is_none());
     assert!(args.build.is_empty());
     assert_eq!(args.rights, Rights::Standard);

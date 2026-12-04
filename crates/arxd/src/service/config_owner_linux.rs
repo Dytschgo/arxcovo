@@ -1,4 +1,8 @@
-//! ADR 0091: the Linux owner-account profile on the owner's main login.
+//! Owner-profile checks for Windows (ADR 0086) and Linux (ADR 0091).
+//!
+//! Windows validation covers the owner SID and the owner VM-config path.
+//! Linux validation covers the main-login owner account: a numeric UID, a
+//! local user lookup, and no separate build account.
 use super::{
     AccountKind, Agent, Client, DEFAULT_LIMITS, Limits, Owner, Resolver, Rights, ServiceConfig,
     Wire,
@@ -9,7 +13,7 @@ use std::collections::BTreeMap;
 /// Configure input for the Linux owner profile. The owner is a login name,
 /// not a Windows SID. Deliberately neither Debug nor Clone.
 pub struct LinuxOwnerRequest<'a> {
-    /// Local user `sudo arxd service configure` should run as.
+    /// Local user login recorded as the Linux owner identity.
     pub owner_account: &'a str,
     /// MCP client. It may be the same account as `owner_account`.
     pub client_account: &'a str,
@@ -104,13 +108,18 @@ pub(super) fn check_owner(
     Ok(())
 }
 
+/// Root and `u32::MAX` are not usable primary groups for a Linux owner.
+const fn refused_primary_gid(gid: u32) -> bool {
+    gid == 0 || gid == u32::MAX
+}
+
 /// The Linux owner must be a local non-root user. `administrative` is not a
 /// refusal: systemd `NoNewPrivileges` blocks `sudo` and setuid (ADR 0091).
 pub(super) fn validate_linux_owner(resolver: &impl Resolver, identity: &str) -> Result<(), Error> {
     let account = resolver.account(identity).map_err(|_| Error::Identity)?;
     if account.kind != AccountKind::User
         || account.identity != identity
-        || account.gid.is_none_or(|gid| gid == 0)
+        || account.gid.is_none_or(refused_primary_gid)
     {
         return Err(Error::Identity);
     }
@@ -130,8 +139,8 @@ impl ServiceConfig {
     ///
     /// Returns [`Error::Config`] off Linux or for duplicate environment keys,
     /// [`Error::AccountMissing`] or [`Error::Identity`] when the owner or client
-    /// account is refused, and [`Error::Workspace`] or [`Error::Rights`] when
-    /// [`Self::parse`] refuses the resulting profile.
+    /// account is refused, and [`Error::Workspace`] when [`Self::parse`] refuses
+    /// the workspace.
     pub fn from_linux_owner_request(
         request: &LinuxOwnerRequest<'_>,
         layout: &Layout,
@@ -148,7 +157,7 @@ impl ServiceConfig {
         }
         let owner = resolver.account(request.owner_account)?;
         if owner.kind != AccountKind::User
-            || owner.gid.is_none_or(|gid| gid == 0)
+            || owner.gid.is_none_or(refused_primary_gid)
             || !linux_owner_uid(&owner.identity)
         {
             return Err(Error::Identity);
@@ -258,13 +267,14 @@ mod tests {
             })
         };
         match name {
-            "dylan" | "1000" => user("1000", Some(1000), true, AccountKind::User),
+            "owner" | "1000" => user("1000", Some(1000), true, AccountKind::User),
             "reader" | "1001" => user("1001", Some(1001), false, AccountKind::User),
             "root" | "0" => user("0", Some(0), true, AccountKind::User),
             "sys" | "999" => user("999", Some(999), false, AccountKind::User),
             "max" => user("4294967295", Some(1000), false, AccountKind::User),
             "nogroup" => user("1000", None, false, AccountKind::User),
             "rootgid" => user("1000", Some(0), true, AccountKind::User),
+            "maxgid" => user("1000", Some(u32::MAX), false, AccountKind::User),
             "group" => user("1000", Some(1000), false, AccountKind::Group),
             "missing" => Err(Error::AccountMissing),
             _ => Err(Error::Identity),
@@ -331,7 +341,7 @@ mod tests {
         let resolver = Script::new(login);
         let identity = [Err(Error::Identity), Err(Error::Identity)];
         let config = [Err(Error::Config), Err(Error::Config)];
-        for uid in ["0", "999", "4294967295", "dylan", "01000", ""] {
+        for uid in ["0", "999", "4294967295", "owner", "01000", ""] {
             assert_eq!(
                 both(Platform::Linux, &owner_value(uid), &resolver),
                 identity,
@@ -416,13 +426,40 @@ mod tests {
     }
 
     #[test]
+    fn linux_owner_refuses_a_max_primary_gid() {
+        let resolver = Script::new(|name| {
+            if name == "1000" {
+                login("maxgid")
+            } else {
+                login(name)
+            }
+        });
+        assert_eq!(
+            both(Platform::Linux, &owner_value("1000"), &resolver),
+            [Err(Error::Identity), Err(Error::Identity)]
+        );
+        let layout = Layout::for_test(Platform::Linux);
+        let environment = [("PATH".into(), "/usr/bin".into())];
+        let agents = [("test".into(), "a".repeat(64))];
+        assert_eq!(
+            ServiceConfig::from_linux_owner_request(
+                &request("maxgid", "maxgid", &environment, &agents),
+                &layout,
+                &resolver,
+            )
+            .err(),
+            Some(Error::Identity)
+        );
+    }
+
+    #[test]
     fn from_linux_owner_request_resolves_the_login_and_refuses_root() {
         let resolver = Script::new(login);
         let layout = Layout::for_test(Platform::Linux);
         let environment = [("PATH".into(), "/usr/bin".into())];
         let agents = [("test".into(), "a".repeat(64))];
         let config = ServiceConfig::from_linux_owner_request(
-            &request("dylan", "dylan", &environment, &agents),
+            &request("owner", "owner", &environment, &agents),
             &layout,
             &resolver,
         )
@@ -432,7 +469,7 @@ mod tests {
         assert_eq!(config.profile(), Profile::OwnerSession);
         assert!(config.revalidate(&layout, &resolver).is_ok());
         let distinct = ServiceConfig::from_linux_owner_request(
-            &request("dylan", "reader", &environment, &agents),
+            &request("owner", "reader", &environment, &agents),
             &layout,
             &resolver,
         )
@@ -443,7 +480,7 @@ mod tests {
         let before = resolver.calls.get();
         assert_eq!(
             ServiceConfig::from_linux_owner_request(
-                &request("dylan", "dylan", &environment, &agents),
+                &request("owner", "owner", &environment, &agents),
                 &macos,
                 &resolver,
             )
@@ -457,7 +494,7 @@ mod tests {
         ];
         assert_eq!(
             ServiceConfig::from_linux_owner_request(
-                &request("dylan", "dylan", &duplicate, &agents),
+                &request("owner", "owner", &duplicate, &agents),
                 &layout,
                 &resolver,
             )
@@ -470,6 +507,7 @@ mod tests {
             "max",
             "nogroup",
             "rootgid",
+            "maxgid",
             "group",
             "nologin",
             "bad-shell",
