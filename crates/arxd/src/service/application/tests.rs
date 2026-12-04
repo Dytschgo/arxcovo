@@ -220,7 +220,7 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
     #[cfg(unix)]
     let endpoint = crate::local::Endpoint {
         address: dir.join("a.sock").to_str().unwrap().into(),
-        client_identity: unsafe { libc::geteuid() }.to_string(),
+        client_identity: crate::unix_ffi::effective_uid().to_string(),
     };
     Injected {
         dir: dir.into(),

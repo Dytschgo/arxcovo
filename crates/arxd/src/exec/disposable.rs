@@ -55,7 +55,7 @@ fn positive_control_directories_are_traversable_without_provisioning() {
     // never in the parallel test runner. This syscall is async-signal-safe.
     unsafe {
         command.pre_exec(|| {
-            libc::umask(0o077);
+            crate::unix_ffi::umask(0o077);
             Ok(())
         });
     }
@@ -90,7 +90,7 @@ fn positive_control_directories_are_traversable_without_provisioning() {
 #[test]
 #[ignore = "subprocess-only non-privileged umask fixture; exercised by parent"]
 fn restrictive_umask_control_fixture() {
-    assert_eq!(unsafe { libc::umask(0o077) }, 0o077);
+    assert_eq!(crate::unix_ffi::umask(0o077), 0o077);
     let base = tempfile::tempdir().unwrap();
     for name in ["outside", "plain"] {
         let path = base.path().join(name);
@@ -118,8 +118,8 @@ fn disposable_linux_cross_account() {
             "disposable CI gate {key}"
         );
     }
-    assert_eq!(unsafe { libc::geteuid() }, 0);
-    assert_eq!(unsafe { libc::getuid() }, 0);
+    assert_eq!(crate::unix_ffi::effective_uid(), 0);
+    assert_eq!(crate::unix_ffi::real_uid(), 0);
     let delegation = std::env::var_os("ARX_EXEC_CGROUP_PARENT")
         .expect("pre-provision root-only delegated memory+pids subtree");
     let name = format!("arxexec{}", std::process::id());
@@ -395,10 +395,10 @@ fn disposable_linux_a1_a2() {
     ] {
         assert_eq!(std::env::var(key).as_deref(), Ok(value));
     }
-    assert_eq!(unsafe { libc::getuid() }, 0);
-    assert_eq!(unsafe { libc::geteuid() }, 0);
+    assert_eq!(crate::unix_ffi::real_uid(), 0);
+    assert_eq!(crate::unix_ffi::effective_uid(), 0);
     // The selected ignored test is the only running test; umask changes no rights.
-    assert_eq!(unsafe { libc::umask(0o077) }, 0o077);
+    assert_eq!(crate::unix_ffi::umask(0o077), 0o077);
     struct Monotonic(Instant);
     impl Clock for Monotonic {
         fn now(&self) -> Duration {
@@ -470,9 +470,9 @@ fn disposable_linux_a5() {
     ] {
         assert_eq!(std::env::var(key).as_deref(), Ok(value));
     }
-    assert_eq!(unsafe { libc::getuid() }, 0);
-    assert_eq!(unsafe { libc::geteuid() }, 0);
-    assert_eq!(unsafe { libc::umask(0o077) }, 0o077);
+    assert_eq!(crate::unix_ffi::real_uid(), 0);
+    assert_eq!(crate::unix_ffi::effective_uid(), 0);
+    assert_eq!(crate::unix_ffi::umask(0o077), 0o077);
     struct Monotonic(Instant);
     impl Clock for Monotonic {
         fn now(&self) -> Duration {
@@ -517,8 +517,8 @@ fn assert_a3_hardening(expected: hierarchy::parse::Hardening) {
     ] {
         assert_eq!(std::env::var(key).as_deref(), Ok(value));
     }
-    assert_eq!(unsafe { libc::getuid() }, 0);
-    assert_eq!(unsafe { libc::geteuid() }, 0);
+    assert_eq!(crate::unix_ffi::real_uid(), 0);
+    assert_eq!(crate::unix_ffi::effective_uid(), 0);
     let fs = LinuxFs::system();
     let membership = fs.proc_cgroup().unwrap();
     assert_eq!(membership.magic, hierarchy::setup::PROC_MAGIC);

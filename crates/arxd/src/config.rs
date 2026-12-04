@@ -1132,7 +1132,7 @@ fn stable_ancestry(root: &Path) -> Result<()> {
             "extended ACL on VM state path"
         );
     }
-    let euid = unsafe { libc::geteuid() };
+    let euid = crate::unix_ffi::effective_uid();
     let trusted = |uid: u32| uid == euid || uid == 0;
     let mut child = std::fs::symlink_metadata(root)?;
     for parent in root.ancestors().skip(1) {

@@ -72,7 +72,7 @@ mod linux {
     use std::{
         fs::{self, File},
         io::Write,
-        os::fd::{AsRawFd, FromRawFd},
+        os::fd::{AsFd, AsRawFd},
     };
     const RESERVATION: &str = "identity.json";
     const TEMP: &str = ".identity-publish";
@@ -135,12 +135,11 @@ mod linux {
         layout(owner.publication_originals())?;
         let dir = layout(owner.publication_directory())?;
         let c = std::ffi::CString::new(name).map_err(|_| Error::Layout)?;
-        // SAFETY: retained directory and fixed internal basename, exclusive no-follow open.
         before(owner, point)?;
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                c.as_ptr(),
+        let file = File::from(
+            crate::unix_ffi::openat_create(
+                dir.as_fd(),
+                &c,
                 libc::O_RDWR
                     | libc::O_CREAT
                     | libc::O_EXCL
@@ -149,12 +148,8 @@ mod linux {
                     | libc::O_NONBLOCK,
                 0o600,
             )
-        };
-        if fd < 0 {
-            return Err(Error::Layout);
-        }
-        // SAFETY: openat returned a new owned descriptor.
-        let file = unsafe { File::from_raw_fd(fd) };
+            .map_err(|_| Error::Layout)?,
+        );
         // Capture immediately, before any injected error/unwind following the create.
         let guard = layout(Guard::created(owner.plan.credentials.join(name), file))?;
         let index = owner.publication.files.len();

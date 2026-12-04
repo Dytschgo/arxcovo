@@ -2,7 +2,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{
     os::{
-        fd::FromRawFd,
+        fd::{AsFd, FromRawFd},
         unix::{
             fs::{MetadataExt, PermissionsExt},
             net::UnixListener,
@@ -266,8 +266,10 @@ fn run_pty(case: &str, target: Option<(&Path, u32)>) {
                 send_input(&master, b"\n", deadline, &mut child);
             }
             "signal" => {
-                // SAFETY: the still-owned child PID names the exact fixture.
-                assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+                assert_eq!(
+                    crate::unix_ffi::kill_pid(child.id() as i32, libc::SIGTERM),
+                    0
+                );
             }
             _ => unreachable!(),
         }
@@ -435,12 +437,8 @@ fn expire(child: &mut std::process::Child) -> ! {
     panic!("private terminal fixture deadline");
 }
 
-fn nonblocking(file: &impl AsRawFd) {
-    // SAFETY: the owned terminal descriptor accepts these flag operations.
-    assert_eq!(
-        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
-        0
-    );
+fn nonblocking(file: &impl AsFd) {
+    assert!(crate::unix_ffi::set_status_flags(file.as_fd(), libc::O_NONBLOCK).is_ok());
 }
 
 fn send_input(
@@ -599,8 +597,10 @@ fn owner_cli_production_pty_dispatch_and_daemon_credentials() {
 
 async fn production_pty() {
     const DAEMON: u32 = 65534; // nobody
-    // SAFETY: identity queries take no pointers.
-    let (owner, group) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let (owner, group) = (
+        crate::unix_ffi::effective_uid(),
+        crate::unix_ffi::effective_gid(),
+    );
     assert!(owner != 0 && owner != DAEMON && group != 0);
     let base = tempfile::tempdir_in("/tmp").unwrap();
     std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o711)).unwrap();

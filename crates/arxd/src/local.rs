@@ -23,7 +23,7 @@ pub(crate) fn vm_supervisor_identity() -> Result<String> {
     #[cfg(windows)]
     return current_identity();
     #[cfg(unix)]
-    Ok(unsafe { libc::geteuid() }.to_string())
+    Ok(crate::unix_ffi::effective_uid().to_string())
 }
 
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1243,7 +1243,7 @@ pub(crate) async fn fixture_connect(endpoint: Endpoint) -> impl AsyncRead + Asyn
     #[cfg(windows)]
     let identity = platform::current_identity().unwrap();
     #[cfg(unix)]
-    let identity = unsafe { libc::geteuid() }.to_string();
+    let identity = crate::unix_ffi::effective_uid().to_string();
     platform::connect(&ClientConfig {
         address: endpoint.address,
         expected_server_identity: identity,

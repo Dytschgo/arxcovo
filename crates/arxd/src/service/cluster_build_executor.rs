@@ -1388,15 +1388,12 @@ pub(super) fn entry(args: &[OsString]) -> Option<i32> {
         let [_, configuration] = args else {
             return Err(BrokerRefusal::Arguments);
         };
-        // SAFETY: identity getters take no pointers.
-        if unsafe {
-            (
-                libc::getuid(),
-                libc::geteuid(),
-                libc::getgid(),
-                libc::getegid(),
-            )
-        } != (0, 0, 0, 0)
+        if (
+            crate::unix_ffi::real_uid(),
+            crate::unix_ffi::effective_uid(),
+            crate::unix_ffi::real_gid(),
+            crate::unix_ffi::effective_gid(),
+        ) != (0, 0, 0, 0)
         {
             return Err(BrokerRefusal::Identity);
         }

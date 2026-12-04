@@ -96,7 +96,7 @@ fn guard_id(file: &File) -> Result<ObjectId, ()> {
     if !m.is_file()
         || m.nlink() != 1
         || m.mode() & 0o077 != 0
-        || m.uid() != unsafe { libc::geteuid() }
+        || m.uid() != crate::unix_ffi::effective_uid()
     {
         return Err(());
     }

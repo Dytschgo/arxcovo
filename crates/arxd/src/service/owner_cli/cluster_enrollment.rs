@@ -37,7 +37,7 @@ async fn authenticated_agent_has_no_mint_or_remove_dispatch() {
     #[cfg(unix)]
     let endpoint = Endpoint {
         address: dir.path().join("a.sock").to_str().unwrap().into(),
-        client_identity: unsafe { libc::geteuid() }.to_string(),
+        client_identity: crate::unix_ffi::effective_uid().to_string(),
     };
     #[cfg(windows)]
     let endpoint = Endpoint {
