@@ -179,7 +179,7 @@ pub(crate) fn prompt_password() -> Result<Zeroizing<String>> {
             &InputMode::WindowsConsole,
         );
         #[cfg(unix)]
-        let password = confirm_password(&mut input, &mut io::stderr().lock(), InputMode::Terminal);
+        let password = confirm_password(&mut input, &mut io::stderr().lock(), &InputMode::Terminal);
         guard
             .restore()
             .context("Could not restore the console input mode; input echo stays off.")?;
