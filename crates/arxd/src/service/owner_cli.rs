@@ -16,6 +16,8 @@ pub(super) struct ConfigureArgs {
     build: String,
     client: String,
     owner: Option<String>,
+    /// Linux main-login name (ADR 0091). Mutually exclusive with `owner` and `build`.
+    owner_account: Option<String>,
     owner_vm_config: Option<String>,
     dashboard_listen: Option<std::net::SocketAddr>,
     rights: Rights,
@@ -89,7 +91,8 @@ fn parse(args: &[OsString]) -> Result<Command, Usage> {
     }
     let (mut build, mut account, mut rights, mut workspace, mut principal, mut out) =
         (None, None, None, None, None, None);
-    let (mut owner, mut owner_vm_config, mut dashboard_listen) = (None, None, None);
+    let (mut owner, mut owner_account, mut owner_vm_config, mut dashboard_listen) =
+        (None, None, None, None);
     let (mut cluster_config, mut cluster_intent) = (None, None);
     let (mut environment, mut agents) = (Vec::new(), Vec::new());
     for pair in a[2..].chunks_exact(2) {
@@ -102,6 +105,7 @@ fn parse(args: &[OsString]) -> Result<Command, Usage> {
             (true, "--out") => &mut out,
             (false, "--build-account") => &mut build,
             (false, "--owner-sid") => &mut owner,
+            (false, "--owner-account") => &mut owner_account,
             (false, "--owner-vm-config") => &mut owner_vm_config,
             (false, "--dashboard-listen") => &mut dashboard_listen,
             (false, "--client-account") => &mut account,
@@ -137,9 +141,16 @@ fn parse(args: &[OsString]) -> Result<Command, Usage> {
             out: out.ok_or(Usage)?,
         }));
     }
-    if build.is_some() == owner.is_some()
+    let profiles = usize::from(build.is_some())
+        + usize::from(owner.is_some())
+        + usize::from(owner_account.is_some());
+    if profiles != 1
         || (owner_vm_config.is_some() && owner.is_none())
         || (owner.is_some() && cluster_config.is_some())
+        || (owner_account.is_some()
+            && (owner_vm_config.is_some()
+                || dashboard_listen.is_some()
+                || cluster_config.is_some()))
     {
         return Err(Usage);
     }
@@ -152,10 +163,11 @@ fn parse(args: &[OsString]) -> Result<Command, Usage> {
         client: account.ok_or(Usage)?,
         rights: match rights.as_deref() {
             Some("standard") => Rights::Standard,
-            Some("admin") if owner.is_none() => Rights::Admin,
+            Some("admin") if owner.is_none() && owner_account.is_none() => Rights::Admin,
             _ => return Err(Usage),
         },
         owner,
+        owner_account,
         workspace: workspace.ok_or(Usage)?,
         environment,
         agents,
@@ -445,7 +457,27 @@ fn unix_configure(
     if args.owner.is_some() || args.owner_vm_config.is_some() || args.dashboard_listen.is_some() {
         return Err(Error::Config);
     }
-    let new = ServiceConfig::from_request(&args.request(), l, res)?;
+    let new = if let Some(owner_account) = &args.owner_account {
+        if l.platform() != super::layout::Platform::Linux
+            || args.rights != Rights::Standard
+            || args.cluster.is_some()
+        {
+            return Err(Error::Config);
+        }
+        ServiceConfig::from_linux_owner_request(
+            &super::config::owner_linux::LinuxOwnerRequest {
+                owner_account,
+                client_account: &args.client,
+                workspace: &args.workspace,
+                environment: &args.environment,
+                agents: &args.agents,
+            },
+            l,
+            res,
+        )?
+    } else {
+        ServiceConfig::from_request(&args.request(), l, res)?
+    };
     // Linux vets a requested cluster file and layout before any mutation.
     cluster(&new)?;
     let prev = read_previous()?;
@@ -473,6 +505,9 @@ impl OwnerOps for NativeOps {
         Ok(())
     }
     fn configure(&mut self, a: &ConfigureArgs) -> Result<(), CliError> {
+        if a.owner_account.is_some() {
+            return Err(Error::Config.into());
+        }
         let guard = super::owner_windows::OwnerGuard::acquire()?;
         let l = guard.layout().clone();
         let exe = std::env::current_exe().map_err(|_| Error::Layout)?;

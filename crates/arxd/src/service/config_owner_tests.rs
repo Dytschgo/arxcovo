@@ -169,17 +169,30 @@ fn owner_profile_refuses_build_accounts_bad_sids_and_bad_combinations() {
     let mut v = owner_fixture(ENTRA_OWNER);
     v["worker"] = serde_json::json!({});
     assert_eq!(on(Platform::Windows, &v, &r), config);
-    // Windows only, refused before any observation. Both entry points
-    // refuse the platform surface as `Config` ahead of the macOS admin
-    // rights refusal, so the error does not depend on the entry point.
-    for platform in [Platform::Linux, Platform::Macos] {
-        let r = NoSam::default();
-        assert_eq!(on(platform, &owner_fixture(ENTRA_OWNER), &r), config);
-        let mut admin = owner_fixture(ENTRA_OWNER);
-        admin["rights"] = "admin".into();
-        assert_eq!(on(platform, &admin, &r), config, "{platform:?}");
-        assert_eq!(r.lookups.get(), 0);
-    }
+    // macOS still refuses the owner profile before any observation. A Windows
+    // SID is not a Linux owner UID (ADR 0091): that is an identity error, and
+    // admin rights are a rights error, both with no account lookup.
+    let macos = NoSam::default();
+    assert_eq!(
+        on(Platform::Macos, &owner_fixture(ENTRA_OWNER), &macos),
+        config
+    );
+    let mut admin = owner_fixture(ENTRA_OWNER);
+    admin["rights"] = "admin".into();
+    assert_eq!(on(Platform::Macos, &admin, &macos), config);
+    assert_eq!(macos.lookups.get(), 0);
+    let linux = NoSam::default();
+    assert_eq!(
+        on(Platform::Linux, &owner_fixture(ENTRA_OWNER), &linux),
+        [Err(Error::Identity), Err(Error::Identity)]
+    );
+    let mut admin = owner_fixture(ENTRA_OWNER);
+    admin["rights"] = "admin".into();
+    assert_eq!(
+        on(Platform::Linux, &admin, &linux),
+        [Err(Error::Rights), Err(Error::Rights)]
+    );
+    assert_eq!(linux.lookups.get(), 0);
     // The worker is non-elevated: standard rights and no batch right.
     let mut v = owner_fixture(ENTRA_OWNER);
     v["rights"] = "admin".into();

@@ -464,18 +464,25 @@ pub fn configure_plan(
     config.revalidate(l, resolver)?;
     if let Some(old) = previous {
         old.revalidate(l, resolver)?;
-        // Changing the build pin, or the profile, requires uninstall.
-        if old.build().map(|b| b.identity) != config.build().map(|b| b.identity) {
+        // Changing the build pin, the owner, or the profile requires uninstall.
+        if old.build().map(|b| b.identity) != config.build().map(|b| b.identity)
+            || old.owner_identity() != config.owner_identity()
+        {
             return Err(Error::Identity);
         }
     }
-    // Only the dedicated profile is configured here (ADR 0086 PR 6 adds the
-    // owner profile's own surface).
-    let build = config.build().ok_or(Error::Identity)?;
+    // Windows owner configure has its own surface. A Linux owner profile
+    // (ADR 0091) has no build account and no batch right.
+    if config.build().is_none() && l.platform() != Platform::Linux {
+        return Err(Error::Identity);
+    }
     let mut operations = guards(l);
     let granted = l.platform() == Platform::Windows
         && batch.is_some_and(|b| !b.present() || b.recorded_grant());
-    if l.platform() == Platform::Windows && batch.is_some_and(|b| !b.present()) {
+    if l.platform() == Platform::Windows
+        && batch.is_some_and(|b| !b.present())
+        && let Some(build) = config.build()
+    {
         operations.push(Operation::BatchRight {
             sid: build.identity.into(),
             add: true,
@@ -1052,5 +1059,84 @@ mod tests {
                 assert!(!text.contains(forbidden));
             }
         }
+    }
+
+    #[test]
+    fn linux_owner_profile_plans_install_through_uninstall_and_refuses_a_switch() {
+        use crate::service::config::owner_linux::LinuxOwnerRequest;
+        use crate::service::preflight::ExecutionUnavailable;
+        let linux = Layout::for_test(Platform::Linux);
+        let context = OwnerContext {
+            admin: true,
+            running_binary: linux.binary(),
+        };
+        let resolver = FakeResolver::default();
+        let owner_config = |identity: &str| {
+            let environment = [("PATH".into(), "/usr/bin".into())];
+            let agents = [("test".into(), "a".repeat(64))];
+            ServiceConfig::from_linux_owner_request(
+                &LinuxOwnerRequest {
+                    owner_account: identity,
+                    client_account: identity,
+                    workspace: "/var/lib/arxcovo-work",
+                    environment: &environment,
+                    agents: &agents,
+                },
+                &linux,
+                &resolver,
+            )
+            .unwrap()
+        };
+        let owner = owner_config("1000");
+        let other = owner_config("1001");
+        assert_eq!(
+            owner.execution_preflight(&linux, &resolver),
+            Err(ExecutionUnavailable::OwnerSessionAbsent)
+        );
+        let dedicated = parse(fixture(), &FakeResolver::default()).unwrap();
+        assert_eq!(
+            configure_plan(&linux, &context, &owner, Some(&dedicated), None, &resolver).err(),
+            Some(Error::Identity)
+        );
+        assert_eq!(
+            configure_plan(&linux, &context, &dedicated, Some(&owner), None, &resolver).err(),
+            Some(Error::Identity)
+        );
+        assert_eq!(
+            configure_plan(&linux, &context, &other, Some(&owner), None, &resolver).err(),
+            Some(Error::Identity)
+        );
+        let plan = configure_plan(&linux, &context, &owner, None, None, &resolver).unwrap();
+        assert!(plan.operations().iter().any(|op| matches!(
+            op,
+            Operation::AtomicConfig { bytes, .. }
+                if serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["owner"]["identity"] == "1000"
+                    && serde_json::from_slice::<serde_json::Value>(bytes).unwrap().get("build_account").is_none()
+        )));
+        assert!(plan.operations().iter().any(|op| matches!(
+            op,
+            Operation::Constant { path, bytes, .. }
+                if path == Path::new(DROPIN_PATH) && bytes == &DROPIN
+        )));
+        assert!(uninstall_plan(&linux, &context, &owner, &resolver).is_ok());
+        for action in [
+            Action::Install,
+            Action::Start,
+            Action::Stop,
+            Action::Uninstall,
+        ] {
+            let plan = owner_plan(&linux, &context, action).unwrap();
+            if action == Action::Start {
+                assert!(
+                    plan.operations()
+                        .iter()
+                        .any(|op| matches!(op, Operation::StartPreflight))
+                );
+            }
+        }
+        assert_eq!(
+            owner_plan(&linux, &context, Action::Status).err(),
+            Some(Error::Manager)
+        );
     }
 }

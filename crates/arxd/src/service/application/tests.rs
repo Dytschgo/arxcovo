@@ -79,6 +79,8 @@ struct Injected {
     /// ADR 0086 PR 3: a scripted owner session for the worker supervisor.
     owner: Option<Arc<crate::service::owner_worker::tests::Fake>>,
     owner_profile: bool,
+    /// ADR 0091: Linux main-login owner profile, client UID `1000`.
+    linux_owner: bool,
     /// ADR 0086 PR 5: name an owner VM config the service must never open.
     owner_vm: bool,
 }
@@ -114,7 +116,14 @@ impl Hooks for Injected {
         };
         v["agents"][0]["token_sha256"] =
             hex::encode(Sha256::digest("a".repeat(64).as_bytes())).into();
-        if self.owner_profile {
+        if self.linux_owner {
+            v.as_object_mut().unwrap().remove("build_account");
+            v["owner"] = serde_json::json!({"identity": "1000"});
+            v["client"]["identity"] = "1000".into();
+            v["workspace"] = "/var/lib/arxcovo-work".into();
+            v["rights"] = "standard".into();
+            v["granted_batch_right"] = false.into();
+        } else if self.owner_profile {
             let owner = crate::service::owner_worker::tests::OWNER;
             v.as_object_mut().unwrap().remove("build_account");
             v["owner"] = serde_json::json!({"identity":owner});
@@ -145,11 +154,22 @@ impl Hooks for Injected {
             .map_err(|_| ExitCode::Store)?;
         Ok(activity)
     }
-    fn bind(&self, _: &Layout, _: String) -> Result<Listener, ExitCode> {
+    fn bind(&self, _: &Layout, client: String) -> Result<Listener, ExitCode> {
         self.event("bind")?;
+        if self.linux_owner && client != "1000" {
+            return Err(ExitCode::Endpoint);
+        }
         Listener::bind(&self.endpoint).map_err(|_| ExitCode::Endpoint)
     }
-    fn preflight(&self, _: &Layout, _: &ServiceConfig) -> ExecutionUnavailable {
+    fn preflight(&self, layout: &Layout, config: &ServiceConfig) -> ExecutionUnavailable {
+        if self.linux_owner {
+            self.events.lock().unwrap().push("preflight");
+            let reason = config
+                .execution_preflight(layout, &FakeResolver::default())
+                .unwrap_err();
+            assert_eq!(reason, ExecutionUnavailable::OwnerSessionAbsent);
+            return reason;
+        }
         self.event("preflight").unwrap();
         ExecutionUnavailable::PreflightFailed
     }
@@ -210,6 +230,7 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
         dashboard: None,
         owner: None,
         owner_profile: false,
+        linux_owner: false,
         owner_vm: false,
     }
 }
@@ -955,6 +976,52 @@ async fn real_normal_user_endpoint_inventory_and_shutdown_audit() {
         )
         .unwrap();
     assert_eq!(pending, 0);
+}
+
+#[tokio::test]
+async fn linux_owner_profile_starts_stops_and_reports_session_absent() {
+    let dir = private_temp();
+    let mut hooks = injected(dir.path(), None);
+    hooks.linux_owner = true;
+    let endpoint = hooks.endpoint.clone();
+    let mut app = ServiceApplication::new(hooks);
+    let request = Shutdown::default();
+    let stop = request.clone();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let mut reporter = Report {
+        ready: ready.clone(),
+        running: false,
+    };
+    let client = async move {
+        use rmcp::{ServiceExt, transport::async_rw::AsyncRwTransport};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        ready.notified().await;
+        let mut stream = crate::local::fixture_connect(endpoint).await;
+        stream
+            .write_all(format!("ARX1 {}\n", "a".repeat(64)).as_bytes())
+            .await
+            .unwrap();
+        let mut ack = [0; 3];
+        stream.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"OK\n");
+        let (read, write) = tokio::io::split(stream);
+        let peer = ().serve(AsyncRwTransport::new_client(read, write)).await.unwrap();
+        let result = peer
+            .call_tool(rmcp::model::CallToolRequestParams::new("list_hosts"))
+            .await
+            .unwrap();
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(text.contains("owner_session_absent"));
+        peer.cancel().await.unwrap();
+        stop.cancel();
+    };
+    let (code, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(Host::run(&mut app, request, &mut reporter), client)
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, ExitCode::Clean);
+    assert!(reporter.running);
 }
 
 #[tokio::test]

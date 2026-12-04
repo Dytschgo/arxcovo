@@ -183,6 +183,7 @@ fn marker_configure() -> Vec<OsString> {
 fn marker_args() -> ConfigureArgs {
     ConfigureArgs {
         owner: None,
+        owner_account: None,
         owner_vm_config: None,
         dashboard_listen: None,
         build: "marker-build".into(),
@@ -1356,5 +1357,145 @@ fn configure_parses_dashboard_and_owner_flags_with_strict_profile_selection() {
             "dummy"
         ]))
         .is_err()
+    );
+}
+
+fn owner_account_command() -> Vec<OsString> {
+    argv(&[
+        "service",
+        "configure",
+        "--owner-account",
+        "owner",
+        "--client-account",
+        "owner",
+        "--rights",
+        "standard",
+        "--workspace",
+        "/var/lib/arxcovo-work",
+        "--env",
+        "PATH=/usr/bin",
+        "--agent",
+        "test=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ])
+}
+
+struct LinuxLogin;
+impl Resolver for LinuxLogin {
+    fn account(&self, name: &str) -> Result<Account, Error> {
+        let (identity, gid, administrative) = match name {
+            "owner" | "1000" => ("1000", 1000, true),
+            "builder" => ("1002", 1002, false),
+            "1001" => ("1001", 1001, false),
+            _ => return Err(Error::Identity),
+        };
+        Ok(Account {
+            identity: identity.into(),
+            gid: Some(gid),
+            kind: AccountKind::User,
+            administrative,
+        })
+    }
+    fn workspace_safe(&self, _: &str) -> Result<bool, Error> {
+        Ok(true)
+    }
+}
+
+#[test]
+fn owner_account_flags_are_exclusive() {
+    let command = owner_account_command();
+    let Ok(Command::Configure(args)) = parse(&command) else {
+        panic!("owner-account configure");
+    };
+    assert_eq!(args.owner_account.as_deref(), Some("owner"));
+    assert!(args.owner.is_none());
+    assert!(args.build.is_empty());
+    assert_eq!(args.rights, Rights::Standard);
+    for extra in [
+        ["--build-account", "builder"],
+        ["--owner-sid", "S-1-12-1-1-2-3-4"],
+        ["--rights", "admin"],
+        ["--owner-vm-config", r"D:\vm\arxd.json"],
+        ["--dashboard-listen", "127.0.0.1:47613"],
+        ["--cluster-config", "/etc/arxcovo-cluster/cluster.json"],
+    ] {
+        let mut bad = command.clone();
+        if extra[0] == "--rights" {
+            let index = bad.iter().position(|value| value == "--rights").unwrap();
+            bad[index + 1] = extra[1].into();
+        } else if extra[0] == "--cluster-config" {
+            bad.extend(argv(&[extra[0], extra[1], "--cluster-intent", "join"]));
+        } else {
+            bad.extend(argv(&extra));
+        }
+        assert!(parse(&bad).is_err(), "{}", extra[0]);
+    }
+}
+
+#[test]
+fn owner_account_configure_is_linux_only_and_refuses_a_profile_switch() {
+    let Ok(Command::Configure(args)) = parse(&owner_account_command()) else {
+        panic!("owner-account configure");
+    };
+    let linux = Layout::for_test(Platform::Linux);
+    let context = OwnerContext {
+        admin: true,
+        running_binary: linux.binary(),
+    };
+    let login = LinuxLogin;
+    let mut wrote = false;
+    unix_configure(
+        || Ok(None),
+        &login,
+        &linux,
+        &context,
+        &args,
+        |_| Ok(()),
+        |plan| {
+            wrote = true;
+            let bytes = plan.operations().iter().find_map(|op| match op {
+                Operation::AtomicConfig {
+                    bytes, expected, ..
+                } => {
+                    assert!(expected.is_none());
+                    Some(bytes)
+                }
+                _ => None,
+            });
+            let value: serde_json::Value = serde_json::from_slice(bytes.unwrap()).unwrap();
+            assert_eq!(value["owner"]["identity"], "1000");
+            assert_eq!(value["client"]["identity"], "1000");
+            assert!(value.get("build_account").is_none());
+            assert!(value.get("cluster").is_none());
+            assert!(value.get("dashboard").is_none());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(wrote);
+    let macos = Layout::for_test(Platform::Macos);
+    assert_eq!(
+        unix_configure(
+            || panic!("no read"),
+            &login,
+            &macos,
+            &context,
+            &args,
+            |_| panic!("no cluster"),
+            |_| panic!("no write"),
+        ),
+        Err(Error::Config)
+    );
+    let dedicated = ServiceConfig::from_request(&config_args().request(), &linux, &login).unwrap();
+    assert_eq!(
+        unix_configure(
+            || Ok(Some(dedicated.serialized(false).unwrap())),
+            &login,
+            &linux,
+            &context,
+            &args,
+            |_| Ok(()),
+            |_| panic!("profile switch"),
+        ),
+        Err(Error::Identity)
     );
 }
