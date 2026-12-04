@@ -156,24 +156,14 @@ impl Bundle {
 }
 
 pub(in crate::vm::windows) fn safe_dll_search() -> bool {
-    use windows_sys::Win32::System::Registry::{
-        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
-    };
-    let mut value = 0u32;
-    let mut size = u32::try_from(size_of_val(&value)).expect("size fits in u32");
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            wide(r"SYSTEM\CurrentControlSet\Control\Session Manager").as_ptr(),
-            wide("SafeDllSearchMode").as_ptr(),
-            RRF_RT_REG_DWORD,
-            null_mut(),
-            ptr_of(&mut value),
-            &raw mut size,
-        )
-    };
-    // Safe DLL search is on by default. An explicit value must enable it.
-    status == ERROR_FILE_NOT_FOUND || (status == ERROR_SUCCESS && size == 4 && value == 1)
+    match crate::win32::hklm_dword(
+        &wide(r"SYSTEM\CurrentControlSet\Control\Session Manager"),
+        &wide("SafeDllSearchMode"),
+    ) {
+        // Safe DLL search is on by default. An explicit value must enable it.
+        Err(error) => error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()),
+        Ok(value) => value == 1,
+    }
 }
 
 pub(in crate::vm::windows) fn restricted_environment(
@@ -856,8 +846,6 @@ pub(super) mod tests {
 
     #[test]
     fn directory_acl_excludes_writers_that_can_add_unlisted_entries() {
-        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-
         let user = current_user().unwrap();
         let root = tempfile::tempdir().unwrap();
         let cases = [
@@ -870,25 +858,14 @@ pub(super) mod tests {
             ("add-dir", "D:P(A;;0x4;;;WD)(A;;GRGX;;;WD)", false),
         ];
         for (name, policy, protected) in cases {
-            let mut descriptor = null_mut();
-            succeeded(unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    wide(policy).as_ptr(),
-                    1,
-                    &raw mut descriptor,
-                    null_mut(),
-                )
-            })
-            .unwrap();
-            let attributes = SECURITY_ATTRIBUTES {
-                nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
-                lpSecurityDescriptor: descriptor,
-                bInheritHandle: 0,
-            };
+            let descriptor = LocalSecurity::parse(policy).unwrap();
             let path = root.path().join(name);
-            let created = unsafe { CreateDirectoryW(wide(&path).as_ptr(), &raw const attributes) };
-            unsafe { LocalFree(descriptor) };
-            succeeded(created).unwrap();
+            let created = create_directory(&wide(&path), Some(&descriptor));
+            let error = io::Error::last_os_error();
+            drop(descriptor);
+            if created == 0 {
+                panic!("{error}");
+            }
             let held = open_directory(path.to_str().unwrap()).unwrap();
             assert_eq!(
                 protected_directory(&held, user_sid(&user)),

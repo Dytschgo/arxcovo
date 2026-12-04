@@ -770,34 +770,16 @@ mod tests {
     }
 
     fn private_dir(parent: &Path, name: &str) -> LocalPath {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
         let token = current_process_token(TOKEN_QUERY).unwrap();
         let user = TokenUserBuffer::query(&token).unwrap();
         let user_sid = String::from_utf16(&sid_wide(user.sid(), 256).unwrap()).unwrap();
         let sddl = format!("O:{user_sid}D:P(A;OICI;FA;;;{user_sid})");
         let path = parent.join(name);
-        let mut descriptor = null_mut();
-        let wide_sddl: Vec<u16> = OsStr::new(&sddl).encode_wide().chain(Some(0)).collect();
-        assert_ne!(
-            unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    wide_sddl.as_ptr(),
-                    1,
-                    &raw mut descriptor,
-                    null_mut(),
-                )
-            },
-            0
-        );
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
-            lpSecurityDescriptor: descriptor,
-            bInheritHandle: 0,
-        };
-        let ok = unsafe { CreateDirectoryW(wide(&path).as_ptr(), &raw const attributes) };
-        unsafe { LocalFree(descriptor) };
-        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+        let descriptor = LocalSecurity::parse(&sddl).unwrap();
+        let ok = create_directory(&wide(&path), Some(&descriptor));
+        let error = io::Error::last_os_error();
+        drop(descriptor);
+        assert_ne!(ok, 0, "{error}");
         LocalPath::parse(path.to_str().unwrap()).unwrap()
     }
 

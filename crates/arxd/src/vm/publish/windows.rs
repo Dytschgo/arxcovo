@@ -15,34 +15,29 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         ERROR_INVALID_PARAMETER, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-        LocalFree, MAX_PATH, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        LocalFree, MAX_PATH,
     },
     Security::{
-        Authorization::{
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-            SE_FILE_OBJECT,
-        },
-        OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+        OWNER_SECURITY_INFORMATION, TOKEN_QUERY,
     },
     Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        CREATE_NEW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileDispositionInfo, FileDispositionInfoEx, OPEN_EXISTING, SetFileInformationByHandle,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     },
     System::{
-        Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent},
+        Console::CTRL_BREAK_EVENT,
         JobObjects::{
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
-            QueryInformationJobObject, TerminateJobObject,
+            QueryInformationJobObject,
         },
-        SystemInformation::GetSystemWindowsDirectoryW,
         Threading::{
             CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             EXTENDED_STARTUPINFO_PRESENT, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
-            STARTF_USESTDHANDLES, STARTUPINFOEXW, WaitForSingleObject,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW,
         },
     },
 };
@@ -77,24 +72,19 @@ fn wide(value: &OsStr) -> Vec<u16> {
 }
 
 fn connector_environment(credential: &str) -> io::Result<Vec<u16>> {
-    let mut root = [0u16; MAX_PATH as usize];
-    let length = unsafe {
-        GetSystemWindowsDirectoryW(
-            root.as_mut_ptr(),
-            u32::try_from(root.len()).expect("path buffer fits in u32"),
-        )
-    };
-    if length == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if length as usize >= root.len() {
-        return Err(refuse());
-    }
+    let root = crate::win32::system_windows_directory(usize::try_from(MAX_PATH).expect("path cap"))
+        .map_err(|error| {
+            if error.raw_os_error().is_some() {
+                error
+            } else {
+                refuse()
+            }
+        })?;
     // Winsock needs SystemRoot to load its providers. Resolve it from Windows
     // instead of trusting a caller's environment or inheriting other variables.
     Ok("SystemRoot="
         .encode_utf16()
-        .chain(root[..length as usize].iter().copied())
+        .chain(root.iter().copied())
         .chain("\0TUNNEL_CRED_CONTENTS=".encode_utf16())
         .chain(credential.encode_utf16())
         .chain([0, 0])
@@ -189,38 +179,20 @@ pub(in crate::vm) fn create_private(path: &Path) -> io::Result<File> {
         Err(error) if error.raw_os_error().is_some() => return Err(error),
         Err(_) => return Err(refuse()),
     };
-    let sddl = wide(OsStr::new(&format!("O:{sid_text}D:P(A;;FA;;;{sid_text})")));
-    let mut descriptor = null_mut();
-    ok(unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &raw mut descriptor,
-            null_mut(),
-        )
-    })?;
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: struct_size_u32::<SECURITY_ATTRIBUTES>(),
-        lpSecurityDescriptor: descriptor,
-        bInheritHandle: 0,
-    };
-    let handle = unsafe {
-        CreateFileW(
-            wide(path.as_os_str()).as_ptr(),
-            FILE_GENERIC_WRITE | DELETE,
-            0,
-            &raw const attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        )
-    };
-    let created = io::Error::last_os_error();
-    unsafe { LocalFree(descriptor) };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(created);
-    }
-    Ok(File::from(owned(handle)?))
+    let descriptor =
+        crate::win32::LocalSecurity::parse(&format!("O:{sid_text}D:P(A;;FA;;;{sid_text})"))?;
+    let name = wide(path.as_os_str());
+    // `create_file` records the OS error before `descriptor` is dropped.
+    crate::win32::create_file(
+        &name,
+        FILE_GENERIC_WRITE | DELETE,
+        0,
+        Some(&descriptor),
+        false,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+    .map(File::from)
 }
 
 /// Marks a file this process created for deletion through its own handle, so
@@ -232,9 +204,6 @@ pub(in crate::vm) fn create_private(path: &Path) -> io::Result<File> {
 /// the classic disposition is tried on the same handle. Failure is returned
 /// to the caller, never retried through a reopened path.
 pub(in crate::vm) fn delete_on_close(file: &File) -> io::Result<()> {
-    let extended = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-    };
     // A witness can report the extended class as unsupported, as on an older
     // platform; the classic attempt below is then the real call.
     #[cfg(test)]
@@ -246,26 +215,14 @@ pub(in crate::vm) fn delete_on_close(file: &File) -> io::Result<()> {
             ERROR_INVALID_PARAMETER.cast_signed(),
         ))
     } else {
-        ok(unsafe {
-            SetFileInformationByHandle(
-                file.as_raw_handle(),
-                FileDispositionInfoEx,
-                (&raw const extended).cast(),
-                struct_size_u32::<FILE_DISPOSITION_INFO_EX>(),
-            )
-        })
+        crate::win32::mark_delete_ex(
+            file.as_handle(),
+            FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        )
     };
     match marked {
         Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER.cast_signed()) => {
-            let classic = FILE_DISPOSITION_INFO { DeleteFile: true };
-            ok(unsafe {
-                SetFileInformationByHandle(
-                    file.as_raw_handle(),
-                    FileDispositionInfo,
-                    (&raw const classic).cast(),
-                    struct_size_u32::<FILE_DISPOSITION_INFO>(),
-                )
-            })
+            crate::win32::mark_delete(file.as_handle())
         }
         marked => marked,
     }
@@ -321,22 +278,16 @@ impl Process {
 
         // The kernel null device is a bounded sink for both output streams. No
         // subprocess text enters a Rust buffer or an application log.
-        let security = SECURITY_ATTRIBUTES {
-            nLength: struct_size_u32::<SECURITY_ATTRIBUTES>(),
-            lpSecurityDescriptor: null_mut(),
-            bInheritHandle: 1,
-        };
-        let device = owned(unsafe {
-            CreateFileW(
-                windows_sys::w!("NUL"),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                &raw const security,
-                OPEN_EXISTING,
-                0,
-                null_mut(),
-            )
-        })?;
+        let nul: Vec<u16> = "NUL".encode_utf16().chain(Some(0)).collect();
+        let device = crate::win32::create_file(
+            &nul,
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            true,
+            OPEN_EXISTING,
+            0,
+        )?;
         let job_handle = job.as_raw_handle();
         let io_handle = device.as_raw_handle();
         let mut attributes = Attributes::new(2)?;
@@ -396,7 +347,10 @@ impl Process {
     }
 
     pub(super) fn running(&self) -> bool {
-        unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_TIMEOUT }
+        matches!(
+            crate::win32::signaled(self.process.as_handle(), 0),
+            Ok(false)
+        )
     }
 
     pub(super) fn empty(&self) -> io::Result<bool> {
@@ -411,19 +365,22 @@ impl Process {
             )
         })?;
         Ok(info.ActiveProcesses == 0
-            && unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_OBJECT_0 })
+            && matches!(
+                crate::win32::signaled(self.process.as_handle(), 0),
+                Ok(true)
+            ))
     }
 
     pub(super) fn interrupt(&self) {
         // Works when the foreground supervisor and child share a console.
         // The caller still times out and kills the owned Job on any failure.
         if self.running() {
-            unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid) };
+            let _ = crate::win32::generate_console_ctrl_event(CTRL_BREAK_EVENT, self.pid);
         }
     }
 
     pub(super) fn kill(&self) -> io::Result<()> {
-        ok(unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) })
+        crate::win32::terminate_job(self.job.as_handle(), 1)
     }
 
     pub(super) fn owns_peer(&self, server: u16, client: u16) -> bool {

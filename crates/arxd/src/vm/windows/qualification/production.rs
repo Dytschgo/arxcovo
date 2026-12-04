@@ -141,21 +141,13 @@ fn launch_reserves_sufficient(cpus: u32, available_ram: u64, memory: usize) -> b
 }
 
 fn has_exact_leaf(file: &File, name: &str) -> bool {
-    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
-
+    use std::os::windows::io::AsHandle;
     // The normalized name from the held handle supplies NTFS's stored case.
-    let mut path = vec![0; 32_768];
-    let count = unsafe {
-        GetFinalPathNameByHandleW(
-            file.as_raw_handle(),
-            path.as_mut_ptr(),
-            u32::try_from(path.len()).expect("path buffer fits in u32"),
-            VOLUME_NAME_GUID,
-        )
-    } as usize;
-    count != 0
-        && count < path.len()
-        && path[..count]
+    let Ok(path) = crate::win32::final_path_guid(file.as_handle(), 32_768) else {
+        return false;
+    };
+    !path.is_empty()
+        && path
             .rsplit(|unit| *unit == u16::from(b'\\'))
             .next()
             .is_some_and(|leaf| leaf.iter().copied().eq(name.encode_utf16()))

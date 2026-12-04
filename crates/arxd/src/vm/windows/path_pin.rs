@@ -1,6 +1,6 @@
 //! Volume-root, relative no-follow path custody, and file identity pinning.
 
-use super::{ptr_of, qualification, wide};
+use super::{qualification, wide};
 use crate::{
     vm::{
         paths::{ArtifactPin, ArtifactRole, FileIdentity, LocalPath},
@@ -8,33 +8,27 @@ use crate::{
         runtime::NativeRefusal,
         selection_epoch::Invalidation,
     },
-    win32::{drive_type, owned, succeeded},
+    win32::{drive_type, succeeded},
 };
 use std::{
     fs::{File, OpenOptions},
     io,
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
-    ptr::{null, null_mut},
-};
-use windows_sys::Wdk::{
-    Foundation::OBJECT_ATTRIBUTES,
-    Storage::FileSystem::{
-        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsHandle, AsRawHandle},
     },
+    ptr::null_mut,
 };
-use windows_sys::Win32::{
-    Foundation::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING},
-    Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_STANDARD_INFO, FILE_TYPE_DISK, FileAttributeTagInfo, FileIdInfo, FileStandardInfo,
-        GetFileInformationByHandleEx, GetFileType, GetVolumeInformationByHandleW,
-        GetVolumeNameForVolumeMountPointW, READ_CONTROL, SYNCHRONIZE,
-    },
-    System::IO::IO_STATUS_BLOCK,
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, GetVolumeInformationByHandleW, READ_CONTROL,
+    SYNCHRONIZE,
 };
 
 pub(super) struct PathPin {
@@ -268,7 +262,7 @@ pub(crate) fn hold_child_file(parent: &File, name: &str) -> io::Result<File> {
 
 pub(crate) fn read_private_child(parent: &File, name: &str, volume: u64) -> io::Result<File> {
     let file = open_relative(parent, name, Node::File, false, false)?;
-    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
+    if crate::win32::file_type(file.as_handle()) != FILE_TYPE_DISK
         || file_identity(&file, false)?.0.volume != volume
     {
         return Err(io::Error::other("invalid private file"));
@@ -364,49 +358,19 @@ pub(super) fn nt_open_relative(
     if name.is_empty() || name.contains(['\\', '/', ':']) {
         return Err(io::Error::other("not a single path component"));
     }
-    let mut units: Vec<u16> = name.encode_utf16().collect();
-    let bytes = u16::try_from(units.len() * 2).map_err(io::Error::other)?;
-    let object = UNICODE_STRING {
-        Length: bytes,
-        MaximumLength: bytes,
-        Buffer: units.as_mut_ptr(),
-    };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>())
-            .expect("OBJECT_ATTRIBUTES size fits in u32"),
-        RootDirectory: parent.as_raw_handle(),
-        ObjectName: &raw const object,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        SecurityDescriptor: null(),
-        SecurityQualityOfService: null(),
-    };
+    let units: Vec<u16> = name.encode_utf16().collect();
     let options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | kind;
-    let mut handle = null_mut();
-    // Zero is a valid initial state for this output-only status block.
-    let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-    // The name buffer, attributes and parent handle outlive this call.
-    let status = unsafe {
-        NtCreateFile(
-            &raw mut handle,
-            access,
-            &raw const attributes,
-            &raw mut status_block,
-            null(),
-            FILE_ATTRIBUTE_NORMAL,
-            share,
-            disposition,
-            options,
-            null(),
-            0,
-        )
-    };
-    if status < 0 {
-        // Translate the NTSTATUS for the typed custody refusal.
-        let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(code.cast_signed()));
-    }
-    // NtCreateFile succeeded and transferred a fresh handle.
-    Ok(File::from(unsafe { owned(handle) }?))
+    // The relative open copies the name and keeps the parent handle borrowed.
+    crate::win32::nt_open_child(
+        parent.as_handle(),
+        &units,
+        access,
+        FILE_ATTRIBUTE_NORMAL,
+        share,
+        disposition,
+        options,
+    )
+    .map(File::from)
 }
 
 pub(super) fn verify_ntfs(root: &File) -> io::Result<()> {
@@ -498,20 +462,8 @@ pub(in crate::vm::windows) fn verify_volume_root_typed(
         root,
         pinned,
         |mount_point| {
-            let mut name = [0u16; 64];
-            // The fixed buffer exceeds the 49-unit `\\?\Volume{GUID}\` name.
-            succeeded(unsafe {
-                GetVolumeNameForVolumeMountPointW(
-                    wide(mount_point).as_ptr(),
-                    name.as_mut_ptr(),
-                    u32::try_from(name.len()).expect("volume name buffer fits in u32"),
-                )
-            })?;
-            let end = name
-                .iter()
-                .position(|&unit| unit == 0)
-                .ok_or_else(|| io::Error::other("unterminated volume name"))?;
-            let volume = String::from_utf16(&name[..end]).map_err(io::Error::other)?;
+            let name = crate::win32::volume_name_for_mount(&wide(mount_point), 64)?;
+            let volume = String::from_utf16(&name).map_err(io::Error::other)?;
             if !volume.starts_with(r"\\?\Volume{") || !volume.ends_with(r"}\") {
                 return Err(io::Error::other("unexpected volume name"));
             }
@@ -546,29 +498,9 @@ pub(super) fn file_identity_typed(
     file: &File,
     directory: bool,
 ) -> Result<(FileIdentity, u64), FileIdentityError> {
-    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
-    let mut standard = FILE_STANDARD_INFO::default();
-    let mut id = FILE_ID_INFO::default();
-    // Each request writes the matching fixed-size output structure.
-    unsafe {
-        for (class, buffer, size) in [
-            (FileAttributeTagInfo, ptr_of(&mut tag), size_of_val(&tag)),
-            (
-                FileStandardInfo,
-                ptr_of(&mut standard),
-                size_of_val(&standard),
-            ),
-            (FileIdInfo, ptr_of(&mut id), size_of_val(&id)),
-        ] {
-            succeeded(GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                class,
-                buffer,
-                u32::try_from(size).expect("file information struct fits in u32"),
-            ))
-            .map_err(FileIdentityError::Io)?;
-        }
-    }
+    let tag = crate::win32::file_attribute_tag(file.as_handle()).map_err(FileIdentityError::Io)?;
+    let standard = crate::win32::file_standard(file.as_handle()).map_err(FileIdentityError::Io)?;
+    let id = crate::win32::file_id(file.as_handle()).map_err(FileIdentityError::Io)?;
     if tag.FileAttributes
         & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)
         != 0

@@ -7,12 +7,12 @@ use crate::win32::{drive_type, file_information, last_error};
 use std::{
     os::windows::{
         ffi::OsStrExt,
-        io::{AsHandle, AsRawHandle, FromRawHandle},
+        io::{AsHandle, AsRawHandle},
     },
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_NONE_MAPPED, GENERIC_READ, INVALID_HANDLE_VALUE, LocalFree},
+    Foundation::{ERROR_NONE_MAPPED, GENERIC_READ, LocalFree},
     NetworkManagement::NetManagement::*,
     Security::{Authorization::*, *},
     Storage::FileSystem::*,
@@ -334,9 +334,9 @@ fn open_impl(
             | FILE_READ_ATTRIBUTES
             | FILE_READ_DATA
             | if leaf && read { GENERIC_READ } else { 0 };
-        let h = unsafe {
-            CreateFileW(
-                name.as_ptr(),
+        let file = File::from(
+            crate::win32::create_file(
+                &name,
                 access,
                 FILE_SHARE_READ
                     | if !leaf || mutable_leaf {
@@ -344,16 +344,13 @@ fn open_impl(
                     } else {
                         0
                     },
-                null(),
+                None,
+                false,
                 OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-                null_mut(),
             )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            return Err(Error::Layout);
-        }
-        let file = unsafe { File::from_raw_handle(h) };
+            .map_err(|_| Error::Layout)?,
+        );
         let Some(info) = file_information(file.as_handle()) else {
             return Err(Error::Layout);
         };
