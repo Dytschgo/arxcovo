@@ -31,6 +31,7 @@ on:
           - dashboard-session-fence
           - cluster-enrollment-code-fence
           - cluster-enrollment-transfer-fence
+          - cluster-enrollment-registry-fence
 permissions:
   contents: read
 concurrency:
