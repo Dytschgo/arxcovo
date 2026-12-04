@@ -269,6 +269,18 @@ SCOPES = {
                   "profile checks, and Linux owner configure request validation",
         "shards": 4,
     },
+    "dashboard-session-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/dashboard/session.rs"],
+        "tests": [],
+        "lib_tests": "dashboard::session::",
+        "covers": "Dashboard session fence: cookie validation and SHA-256 keying, "
+                  "idle and absolute expiry, per-client and global exponential login "
+                  "backoff, MAX_CLIENTS and MAX_SESSIONS bounds and rotation, "
+                  "single-slot hash concurrency fence, constant-time CSRF "
+                  "verification, renewal, and revocation",
+        "shards": 4,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
