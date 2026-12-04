@@ -316,3 +316,6 @@ pub(crate) fn validate_origins(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
