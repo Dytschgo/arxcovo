@@ -52,7 +52,8 @@ impl Resolver for NativeResolver {
 }
 
 /// ADR 0086 configure-time owner check: the `TokenUser` of this process's own
-/// live token, never a SAM lookup. Only Windows has an owner profile.
+/// live token, never a SAM lookup. Linux owner configure (ADR 0091) uses the
+/// account resolver instead, because `sudo` runs as root.
 pub struct NativeOwnerTokens;
 impl OwnerTokens for NativeOwnerTokens {
     #[cfg(windows)]
