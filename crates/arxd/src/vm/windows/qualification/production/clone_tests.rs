@@ -361,7 +361,7 @@ impl OverlayHelper for FixtureOverlay<'_, '_> {
         let binding = prepared.workspace().binding();
         let permit = match self
             .intent
-            .launch(binding, prepared.launch_target(&plan, &self.run.cwd))
+            .launch(binding, &prepared.launch_target(&plan, &self.run.cwd))
         {
             Ok(permit) => permit,
             Err(reason) => return HelperSettlement::quarantined(Err(reason)),
@@ -649,10 +649,10 @@ impl<'f> Case<'f> {
                 match self.settle_fault {
                     Some(SettleFault::BeforeCommit) => anyhow::bail!("settlement lost"),
                     Some(SettleFault::AfterCommit) => {
-                        finish(outcome, gate)?;
+                        finish(outcome, &gate)?;
                         anyhow::bail!("acknowledgement lost")
                     }
-                    None => finish(outcome, gate),
+                    None => finish(outcome, &gate),
                 }
             },
         )

@@ -78,6 +78,11 @@ async fn greeting_reply_correlation_and_paused_state_fail_closed() {
             channel(PausedQmpStep::Greeting, ChannelError::Oversize),
         ),
     ];
+    greeting_reply_correlation_and_paused_state_fail_closed_checks(cases).await;
+}
+async fn greeting_reply_correlation_and_paused_state_fail_closed_checks(
+    cases: [(String, PausedCheck); 12],
+) {
     for (replies, reason) in cases {
         let (client, mut peer) = tokio::io::duplex(70_000);
         peer.write_all(replies.as_bytes()).await.unwrap();

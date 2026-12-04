@@ -404,7 +404,7 @@ pub(super) fn spawn(
     job: Job,
     stdio: Stdio,
 ) -> Result<Child, (SpawnError, Job)> {
-    match create_suspended(launch, cwd, environment, Assignment::Job(&job), &stdio) {
+    match create_suspended(launch, cwd, environment, &Assignment::Job(&job), &stdio) {
         Ok((process, thread, desktop)) => Ok(Child {
             job,
             process,
@@ -538,7 +538,7 @@ pub(super) fn create_suspended(
     launch: &Launch<'_>,
     cwd: &Path,
     environment: &[u16],
-    assignment: Assignment<'_>,
+    assignment: &Assignment<'_>,
     stdio: &Stdio,
 ) -> Result<(OwnedHandle, OwnedHandle, Option<desktop::LaunchDesktop>), SpawnError> {
     let PreparedCommand {
@@ -550,7 +550,7 @@ pub(super) fn create_suspended(
     let contained = matches!(launch, Launch::Paused { .. } | Launch::Restricted { .. });
     #[cfg(test)]
     let contained = contained || matches!(launch, Launch::ContainedFixture { .. });
-    let mut attributes = build_launch_attributes(contained, &assignment, &handles)?;
+    let mut attributes = build_launch_attributes(contained, assignment, &handles)?;
     let desktop = create_launch_desktop(launch)?;
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb =

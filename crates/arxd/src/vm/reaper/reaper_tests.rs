@@ -238,7 +238,7 @@ impl Fixture {
         match self
             .ctl
             .admit(
-                Request {
+                &Request {
                     principal: OWNER,
                     request_id: key(self.clock.now().utc_ms, number),
                     vm,
@@ -841,7 +841,7 @@ fn review_failed_staging_refusals_distinguish_the_live_lease() {
     let action = f
         .ctl
         .admit(
-            Request {
+            &Request {
                 principal: OWNER,
                 request_id: key(NOW, 4),
                 vm,

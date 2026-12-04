@@ -508,7 +508,7 @@ impl<C: Clock> VmController<C> {
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn admit_static(
         &self,
-        binding: store::Binding<'_>,
+        binding: &store::Binding<'_>,
         name: &super::super::static_web::StaticName,
         template: Id,
         source: (PairSlots, [ArtifactEvidence; 2]),

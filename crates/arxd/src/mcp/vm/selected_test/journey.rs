@@ -169,7 +169,7 @@ impl Session {
     }
 
     fn call(&self, name: &str, args: Value) -> Outcome<Value> {
-        self.inventory.dispatch(request(name, args), || false)
+        self.inventory.dispatch(request(name, &args), || false)
     }
 
     fn mutate(&mut self, name: &str, args: Value) -> Outcome<Value> {

@@ -82,7 +82,7 @@ impl VmInventory {
                 vm: request.id,
                 selected_test_installed: self.supervisor.has_selected_test(),
             }),
-            Work::Publish | Work::Unpublish => return self.publication(gate, action, request),
+            Work::Publish | Work::Unpublish => return self.publication(gate, action, &request),
             Work::Snapshot(snapshot) => {
                 let result = controller.foreground_snapshot_precheck(
                     &self.principal,

@@ -817,7 +817,9 @@ async fn admission_paths_wake_immediately_on_stop_without_node_busy_or_post_stop
         drop(held);
         assert!(take_diagnostics(&controller).is_empty());
     }
-
+    admission_paths_wake_immediately_on_stop_without_node_busy_or_post_stop_work_checks().await;
+}
+async fn admission_paths_wake_immediately_on_stop_without_node_busy_or_post_stop_work_checks() {
     // 4. Even if the lock clears after stop() before the waiter is re-polled,
     // no post-stop lock acquisition or work runs and no busy diagnostic fires.
     {

@@ -15,7 +15,13 @@
     allow(dead_code, reason = "the closed TEST installation lands in 7c 16")
 )]
 
-use super::*;
+use super::{
+    ArtifactRole, ArtifactSlot, CommandPlan, CustodyCheckpoints, Duration, FileIdentity,
+    ForegroundQualification, HelperSettlement, HelperTarget, Instant, JOB_CPU_RATE,
+    JOB_MEMORY_BYTES, LaunchPermit, LaunchRequest, LaunchTarget, LocalPath, NativeLaunch,
+    NativeRefusal, PlanKind, ProductionWorkspace, ReleasedGeneration, Shutdown, StartCreation,
+    StopDisposition, launch, slot_path,
+};
 use crate::vm::runtime::OfflineLease;
 
 type Q = NativeRefusal;

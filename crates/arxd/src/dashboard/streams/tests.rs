@@ -421,7 +421,7 @@ async fn revision_and_commit_share_the_live_session_and_clear_unsent_console_ima
     assert_eq!(connection.redeem(&id, &proof, ORIGIN).ok(), Some(target));
     let stream = connection.stream();
     let binary = Message::Binary(axum::body::Bytes::from_static(b"buffered image"));
-    stream.queue_console([message(json!({"type":"frame"})), binary]);
+    stream.queue_console([message(&json!({"type":"frame"})), binary]);
     let (sent, mut frames) = tokio::sync::mpsc::unbounded_channel();
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let copy = gate.clone();
@@ -440,7 +440,7 @@ async fn revision_and_commit_share_the_live_session_and_clear_unsent_console_ima
     let worker = tokio::spawn(async move { writer(&copy, sink).await });
     assert!(matches!(frames.recv().await.unwrap(), Message::Text(_)));
     logout(&f, &cookie, &csrf).await;
-    stream.queue([message(json!({"type":"post-revocation"}))]);
+    stream.queue([message(&json!({"type":"post-revocation"}))]);
     gate.add_permits(1);
     assert!(
         matches!(frames.recv().await.unwrap(), Message::Close(Some(close)) if close.code == 4401)
@@ -456,7 +456,7 @@ async fn stalled_writer_drops_by_revocation_deadline() {
         registered(&f, Target::Terminal("fixture".into())).await;
     assert!(connection.redeem(&id, &proof, ORIGIN).is_ok());
     let stream = connection.stream();
-    stream.queue([message(json!({"type":"ready"}))]);
+    stream.queue([message(&json!({"type":"ready"}))]);
     let (entered, mut busy) = tokio::sync::mpsc::unbounded_channel();
     let sink = Box::pin(futures_util::sink::unfold((), move |(), _| {
         entered.send(()).unwrap();
@@ -511,7 +511,7 @@ async fn expired_tickets_and_old_idle_callbacks_cannot_change_authority() {
     assert_eq!(f.clock.now().monotonic, original_deadline);
     let renewed = stream.deadline().unwrap();
     assert!(renewed > original_deadline);
-    stream.queue([message(json!({"type":"ready"}))]);
+    stream.queue([message(&json!({"type":"ready"}))]);
     assert!(matches!(stream.commit(), Some(Write::Message(..))));
     assert_eq!(stream.deadline(), Some(renewed));
     f.clock.advance(Duration::from_hours(12));
@@ -1063,7 +1063,7 @@ async fn close_precedence_is_session_then_shutdown_then_target_then_ordinary() {
         code: 1000,
         reason: "VM stopped",
     };
-    let notice = || Some(message(json!({"type":"closed","reason":"VM stopped"})));
+    let notice = || Some(message(&json!({"type":"closed","reason":"VM stopped"})));
     // (pending close, take its notice first, later close, expected frame)
     let cases = [
         (stopped, false, Close::TARGET, 4403),
@@ -1187,7 +1187,7 @@ async fn session_end_reaches_a_close_the_sink_has_not_accepted() {
         code: 1000,
         reason: "VM stopped",
     };
-    let notice = || Some(message(json!({"type":"closed","reason":"VM stopped"})));
+    let notice = || Some(message(&json!({"type":"closed","reason":"VM stopped"})));
     // (pending close, later close, expected frames before the close, close)
     let cases = [
         // The reviewer's probe: shutdown taken, logout while the sink waits.

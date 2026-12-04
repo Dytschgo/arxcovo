@@ -295,10 +295,10 @@ fn corrupt_values_are_bounded_rejected_and_not_echoed() {
         assert!(!error.contains("SECRET-MARKER"));
     }
 }
-fn call(value: Value) -> CallToolRequestParams {
+fn call(value: &Value) -> CallToolRequestParams {
     CallToolRequestParams::new("list_activity").with_arguments(value.as_object().unwrap().clone())
 }
-fn content(response: rmcp::model::CallToolResult) -> Value {
+fn content(response: &rmcp::model::CallToolResult) -> Value {
     serde_json::from_str(&response.content[0].as_text().unwrap().text).unwrap()
 }
 #[tokio::test]
@@ -363,24 +363,25 @@ async fn sdk_http_and_real_stdio_activity_visibility_storage_failures_and_bounds
             });
             (client(&format!("http://{addr}/mcp"), &token).await, task)
         };
-        let response = peer.call_tool(call(json!({"limit":50}))).await.unwrap();
+        let response = peer.call_tool(call(&json!({"limit":50}))).await.unwrap();
         let mut wire =
             serde_json::to_vec(&json!({"jsonrpc":"2.0","id":"x".repeat(8192),"result":response}))
                 .unwrap();
         wire.push(b'\n');
         assert!(wire.len() > 8192 && wire.len() <= arxd::local::RESPONSE_LIMIT);
-        let p = content(response);
+        let p = content(&response);
         assert_eq!(p["activities"].as_array().unwrap().len(), 50);
         assert!(p.to_string().find("principal").is_none());
         let q = content(
-            peer.call_tool(call(json!({"limit":50,"before_id":p["next_before_id"]})))
+            &peer
+                .call_tool(call(&json!({"limit":50,"before_id":p["next_before_id"]})))
                 .await
                 .unwrap(),
         );
         assert_eq!(q["activities"].as_array().unwrap().len(), 1);
         assert!(q["next_before_id"].is_null());
         assert_eq!(
-            content(peer.call_tool(call(json!({}))).await.unwrap())["activities"]
+            content(&peer.call_tool(call(&json!({}))).await.unwrap())["activities"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -399,7 +400,7 @@ async fn sdk_http_and_real_stdio_activity_visibility_storage_failures_and_bounds
             let before = db(dir.path())
                 .query_row("SELECT max(id) FROM activity", [], |r| r.get::<_, i64>(0))
                 .unwrap();
-            assert!(peer.call_tool(call(bad)).await.is_err());
+            assert!(peer.call_tool(call(&bad)).await.is_err());
             let rejected: (i64, String, String) = db(dir.path())
                 .query_row(
                     "SELECT id,tool,outcome FROM activity ORDER BY id DESC LIMIT 1",
@@ -427,14 +428,15 @@ async fn sdk_http_and_real_stdio_activity_visibility_storage_failures_and_bounds
             "unknown_tool"
         );
         let read = content(
-            peer.call_tool(call(json!({"include_reads":true,"limit":1})))
+            &peer
+                .call_tool(call(&json!({"include_reads":true,"limit":1})))
                 .await
                 .unwrap(),
         );
         assert_eq!(read["activities"][0]["tool"], "unknown_tool");
         db.execute_batch("CREATE TRIGGER fail_start BEFORE INSERT ON activity BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap();
         assert!(
-            peer.call_tool(call(json!({})))
+            peer.call_tool(call(&json!({})))
                 .await
                 .unwrap_err()
                 .to_string()
@@ -448,7 +450,7 @@ async fn sdk_http_and_real_stdio_activity_visibility_storage_failures_and_bounds
         }
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            peer.call_tool(call(json!({}))),
+            peer.call_tool(call(&json!({}))),
         )
         .await
         .expect("finish failure must produce a bounded SDK response")
@@ -572,7 +574,8 @@ async fn list_activity_token_revocation_survives_restart_on_both_transports() {
         let local = stdio_peer(&file).await;
         for peer in [&http, &local] {
             let page = content(
-                peer.call_tool(call(json!({"include_reads":true})))
+                &peer
+                    .call_tool(call(&json!({"include_reads":true})))
                     .await
                     .unwrap(),
             );

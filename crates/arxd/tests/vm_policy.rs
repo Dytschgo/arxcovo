@@ -220,7 +220,7 @@ impl Fixture {
     fn seal(&self, byte: u8) -> Result<(), Refusal> {
         self.controller
             .seal_template(
-                SealedTemplate {
+                &SealedTemplate {
                     id: [byte; 16],
                     guest: Guest::UbuntuX86_64,
                     recipe_digest: [byte; 32],
@@ -253,7 +253,9 @@ impl Fixture {
     }
 
     fn admit(&self, request: Request<'_>) -> Admission {
-        self.controller.admit(request, host(), resources()).unwrap()
+        self.controller
+            .admit(&request, host(), resources())
+            .unwrap()
     }
 
     fn ready(&self, vm: Id, ttl: Option<u64>) {
@@ -310,9 +312,9 @@ fn admitted(result: Admission) -> PendingOperation {
     }
 }
 
-fn refused(result: Admission, expected: Refusal) {
+fn refused(result: &Admission, expected: Refusal) {
     assert!(
-        matches!(result, Admission::Refused(reason) if reason == expected),
+        matches!(result, Admission::Refused(reason) if reason == &expected),
         "{result:?}"
     );
 }
@@ -451,7 +453,7 @@ fn vm_admission_rolls_back_intent_activity_and_key_on_sql_failure() {
             },
         )
     };
-    assert!(f.controller.admit(clone(), host(), resources()).is_err());
+    assert!(f.controller.admit(&clone(), host(), resources()).is_err());
     for table in ["vm_instances", "vm_operations", "vm_disk_claims"] {
         assert_eq!(
             scalar(f.dir.path(), &format!("SELECT count(*) FROM {table}")),
@@ -476,7 +478,7 @@ fn sqlite_headroom_refuses_new_work_and_preserves_completion_and_cleanup() {
         INSERT INTO pressure VALUES(zeroblob(3960000));",
     )
     .unwrap();
-    refused(f.clone_vm([3; 16], 4, None), Refusal::StateHeadroom);
+    refused(&f.clone_vm([3; 16], 4, None), Refusal::StateHeadroom);
     assert_eq!(
         f.controller
             .finish(&pending, Completion::Succeeded)
@@ -508,16 +510,16 @@ fn scoped_script_retries_only_return_status_and_never_persist_input() {
         })
     ));
     refused(
-        f.admit(script([3; 16], 101, "changed VM")),
+        &f.admit(script([3; 16], 101, "changed VM")),
         Refusal::KeyCollision,
     );
     refused(
-        f.admit(request(VM, 101, Operation::Stop, DiskClaim::default())),
+        &f.admit(request(VM, 101, Operation::Stop, DiskClaim::default())),
         Refusal::KeyCollision,
     );
     let mut foreign = script(VM, 101, "same key, different principal");
     foreign.principal = "bob";
-    refused(f.admit(foreign), Refusal::NotFound);
+    refused(&f.admit(foreign), Refusal::NotFound);
     assert_eq!(
         f.controller
             .finish(&pending, Completion::Succeeded)
@@ -566,13 +568,13 @@ fn scoped_script_retries_only_return_status_and_never_persist_input() {
     f.clock.wall(NOW + RETRY_WINDOW_MS);
     assert!(matches!(same(), Admission::Existing(_)));
     f.clock.wall(NOW + RETRY_WINDOW_MS + 1);
-    refused(same(), Refusal::StaleKey);
+    refused(&same(), Refusal::StaleKey);
     refused(
-        f.admit(script(VM, 102, "stale first dispatch")),
+        &f.admit(script(VM, 102, "stale first dispatch")),
         Refusal::StaleKey,
     );
     f.clock.wall(NOW);
-    refused(same(), Refusal::StaleKey);
+    refused(&same(), Refusal::StaleKey);
 }
 
 #[test]
@@ -629,7 +631,7 @@ fn full_ledger_retains_replay_after_receipt_pruning_then_recovers() {
     assert!(
         matches!(f.admit(script(VM, 101, "different")), Admission::Existing(Receipt { activity_id, status: Status::Succeeded }) if activity_id == first)
     );
-    refused(f.admit(script(VM, 611, "new")), Refusal::ReplayFull);
+    refused(&f.admit(script(VM, 611, "new")), Refusal::ReplayFull);
     let later = NOW + RETRY_WINDOW_MS + 1;
     f.clock.wall(later);
     let mut fresh = script(VM, 611, "new");
@@ -639,9 +641,9 @@ fn full_ledger_retains_replay_after_receipt_pruning_then_recovers() {
         scalar(f.dir.path(), "SELECT count(*) FROM vm_operations"),
         1
     );
-    refused(f.admit(script(VM, 101, "old")), Refusal::StaleKey);
+    refused(&f.admit(script(VM, 101, "old")), Refusal::StaleKey);
     f.clock.wall(NOW);
-    refused(f.admit(script(VM, 101, "still old")), Refusal::StaleKey);
+    refused(&f.admit(script(VM, 101, "still old")), Refusal::StaleKey);
 }
 
 #[test]
@@ -738,7 +740,7 @@ fn utc_lease_and_monotonic_work_deadlines_use_separate_clocks() {
 
     f.clock.wall(253_402_300_799_000);
     refused(
-        f.admit(Request {
+        &f.admit(Request {
             request_id: key(253_402_300_799_000, 555),
             ..request(
                 [3; 16],
@@ -923,7 +925,7 @@ fn restart_retains_expiry_and_staging_cleanup_intents_without_replay() {
         MIB.cast_signed()
     );
     assert!(matches!(
-        controller.admit(clone(), host(), resources()).unwrap(),
+        controller.admit(&clone(), host(), resources()).unwrap(),
         Admission::Existing(Receipt {
             status: Status::Interrupted,
             ..
@@ -952,7 +954,7 @@ fn catalog_pending_instance_and_snapshot_caps_hold() {
     let pending: Vec<_> = (10..18)
         .map(|byte| admitted(f.clone_vm([byte; 16], byte.into(), None)))
         .collect();
-    refused(f.clone_vm([18; 16], 18, None), Refusal::PendingFull);
+    refused(&f.clone_vm([18; 16], 18, None), Refusal::PendingFull);
     for receipt in pending {
         assert_eq!(
             f.controller
@@ -961,7 +963,7 @@ fn catalog_pending_instance_and_snapshot_caps_hold() {
             Status::Succeeded
         );
     }
-    refused(f.clone_vm([18; 16], 18, None), Refusal::InstanceLimit);
+    refused(&f.clone_vm([18; 16], 18, None), Refusal::InstanceLimit);
     let snapshot = |vm, byte, nonce| {
         request(
             [vm; 16],
@@ -977,7 +979,7 @@ fn catalog_pending_instance_and_snapshot_caps_hold() {
         )
     };
     // The metadata API has no paired-copy authority.
-    refused(f.admit(snapshot(10, 1, 101)), Refusal::Invalid);
+    refused(&f.admit(snapshot(10, 1, 101)), Refusal::Invalid);
     assert_eq!(scalar(f.dir.path(), "SELECT count(*) FROM vm_snapshots"), 0);
 }
 
@@ -1000,7 +1002,7 @@ fn disk_claims_serialize_with_staging_metadata_and_checked_arithmetic() {
         )
     };
     refused(
-        f.admit(clone(
+        &f.admit(clone(
             2,
             DiskClaim {
                 images: 2 * MIB,
@@ -1011,7 +1013,7 @@ fn disk_claims_serialize_with_staging_metadata_and_checked_arithmetic() {
         Refusal::Disk,
     );
     refused(
-        f.admit(clone(
+        &f.admit(clone(
             2,
             DiskClaim {
                 images: u64::MAX,
@@ -1022,7 +1024,7 @@ fn disk_claims_serialize_with_staging_metadata_and_checked_arithmetic() {
         Refusal::Disk,
     );
     refused(
-        f.admit(clone(
+        &f.admit(clone(
             2,
             DiskClaim {
                 images: i64::MAX as u64,
@@ -1157,7 +1159,9 @@ fn host_unknown_owner_activity_cpu_and_ram_refuse_without_claims() {
             },
         );
         refused(
-            f.controller.admit(request, observation, resources).unwrap(),
+            &f.controller
+                .admit(&request, observation, resources)
+                .unwrap(),
             reason,
         );
     }
@@ -1181,7 +1185,7 @@ fn seal_with(
 ) -> Result<(), Refusal> {
     f.controller
         .seal_template(
-            SealedTemplate {
+            &SealedTemplate {
                 id: [byte; 16],
                 guest: Guest::UbuntuX86_64,
                 recipe_digest: [byte; 32],
@@ -1304,7 +1308,7 @@ fn shutdown_is_durable_and_blocks_dispatch_after_lookup() {
         })
     ));
     refused(
-        f.admit(script(VM, 102, "after shutdown")),
+        &f.admit(script(VM, 102, "after shutdown")),
         Refusal::Shutdown,
     );
     assert!(
@@ -1359,7 +1363,7 @@ fn extension_replays_the_original_expiry_across_reopen() {
     );
     let mut collision = request(VM, 20, Operation::Start, DiskClaim::default());
     collision.request_id = original;
-    refused(f.admit(collision), Refusal::KeyCollision);
+    refused(&f.admit(collision), Refusal::KeyCollision);
     assert_eq!(
         f.controller
             .extend_lease("alice", VM, key(NOW, 21), 180)
@@ -1469,7 +1473,7 @@ fn caller_saturation_leaves_exactly_one_cleanup_slot_per_instance() {
     let _workers: Vec<_> = (10..18)
         .map(|vm| admitted(f.clone_vm([vm; 16], vm.into(), Some(60))))
         .collect();
-    refused(f.clone_vm([18; 16], 18, Some(60)), Refusal::PendingFull);
+    refused(&f.clone_vm([18; 16], 18, Some(60)), Refusal::PendingFull);
     f.clock.wall(NOW + 60_000);
     let barrier = Barrier::new(2);
     let (first, second) = thread::scope(|s| {
@@ -1539,7 +1543,7 @@ fn confirmed_expiry_keeps_only_a_bounded_owner_scoped_tombstone() {
         0
     );
     assert_eq!(scalar(f.dir.path(), "SELECT count(*) FROM vm_templates"), 1);
-    refused(f.clone_vm(VM, 3, Some(60)), Refusal::Busy);
+    refused(&f.clone_vm(VM, 3, Some(60)), Refusal::Busy);
     for vm in 10..42 {
         f.ready([vm; 16], Some(60));
         f.clock.wall(NOW + (i64::from(vm) - 8) * 60_000);

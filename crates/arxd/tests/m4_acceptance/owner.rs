@@ -122,7 +122,7 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn record(&mut self, step: &'static str, proof: Value) {
+    fn record(&mut self, step: &'static str, proof: &Value) {
         self.observations.push(json!({"step":step,"proof":proof}));
     }
 
@@ -270,12 +270,12 @@ impl Acceptance<'_> {
         let operation = id(&received, "operation_id")?;
         self.evidence.record(
             "operation_admitted",
-            json!({"action":label,"request_id":hex::encode(request),
+            &json!({"action":label,"request_id":hex::encode(request),
             "receipt":operation_evidence(&received)}),
         );
         let result = terminal(self.client, operation, budget).await?;
         self.evidence
-            .record("operation_terminal", operation_evidence(&result));
+            .record("operation_terminal", &operation_evidence(&result));
         check(
             result["action"] == label
                 && (args["vm_id"].is_null() || result["vm_id"] == args["vm_id"]),
@@ -327,7 +327,7 @@ impl Acceptance<'_> {
             )?;
             self.evidence.record(
                 "activity_correlated",
-                json!({"activity_id":activity,
+                &json!({"activity_id":activity,
                 "operation_id":hex::encode(operation),"caller":"local_vm_principal"}),
             );
         }
@@ -369,7 +369,7 @@ impl Acceptance<'_> {
             let proof = ledger.inspect(&pair, None, true)?;
             Ok((pair, charge, proof))
         })?;
-        self.evidence.record("sealed_template", json!({"guest":guest.label(),"template_id":hex::encode(template),
+        self.evidence.record("sealed_template", &json!({"guest":guest.label(),"template_id":hex::encode(template),
             "recipe_id":recipe.recipe_id,"recipe_sha256":recipe.recipe_sha256,
             "generation":hex::encode(Ledger::generation(&pair)),"charge":charge,"pair":proof.evidence()}));
         Ok(Golden {
@@ -424,7 +424,7 @@ impl Acceptance<'_> {
         )?;
         self.evidence.record(
             "clone_created",
-            json!({"vm_id":hex::encode(vm),"generation":hex::encode(Ledger::generation(&pair)),
+            &json!({"vm_id":hex::encode(vm),"generation":hex::encode(Ledger::generation(&pair)),
             "deadline_ms":deadline,"pair":proof.evidence(),"charges":claim.evidence()}),
         );
         if replay {
@@ -445,7 +445,7 @@ impl Acceptance<'_> {
             )?;
             self.evidence.record(
                 "same_key_retry",
-                json!({"operation_id":receipt["operation_id"],"effect":before}),
+                &json!({"operation_id":receipt["operation_id"],"effect":before}),
             );
         }
         Ok(Vm {
@@ -479,13 +479,13 @@ impl Acceptance<'_> {
             )?;
             self.evidence.record(
                 "windows_native_boot",
-                json!({"vm_id":hex::encode(vm.id),
+                &json!({"vm_id":hex::encode(vm.id),
                 "operation_id":hex::encode(epoch),"witness_id":witness}),
             );
         }
         self.evidence.record(
             "ready_boot",
-            json!({"vm_id":hex::encode(vm.id),
+            &json!({"vm_id":hex::encode(vm.id),
             "generation":hex::encode(Ledger::generation(&vm.pair)),"epoch":hex::encode(epoch)}),
         );
         Ok(epoch)
@@ -501,7 +501,7 @@ impl Acceptance<'_> {
             .read(|ledger| ledger.release(&vm.pair, epoch, true))?;
         self.evidence.record(
             "clean_release",
-            json!({"vm_id":hex::encode(vm.id),"epoch":hex::encode(epoch),
+            &json!({"vm_id":hex::encode(vm.id),"epoch":hex::encode(epoch),
             "generation":hex::encode(Ledger::generation(&vm.pair))}),
         );
         Ok(())
@@ -616,7 +616,7 @@ impl Acceptance<'_> {
         )?;
         self.evidence.record(
             "daemon_expiry",
-            json!({"vm_id":hex::encode(vm.id),"activity_id":activity,
+            &json!({"vm_id":hex::encode(vm.id),"activity_id":activity,
             "deadline_ms":vm.deadline,"expired_at_ms":expired,"charges":charge.evidence(),
             "tombstone_and_physical_cleanup_confirmed":true,
             "live_observation_tolerance_ms":LEASE_WITNESS_TOLERANCE.as_millis()}),
@@ -771,7 +771,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
     })?;
     accept.evidence.record(
         "initial_ledger",
-        json!({"golden_templates":initial.iter().map(hex::encode).collect::<Vec<_>>(),
+        &json!({"golden_templates":initial.iter().map(hex::encode).collect::<Vec<_>>(),
         "charged_bytes":charged_bytes,"ledger_bytes":ledger_bytes}),
     );
     let ubuntu = accept
@@ -844,7 +844,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
         saved.contents == baseline.contents && charge > 0,
         "snapshot_pair_copied",
     )?;
-    accept.evidence.record("snapshot_pair", json!({"snapshot_id":hex::encode(point),
+    accept.evidence.record("snapshot_pair", &json!({"snapshot_id":hex::encode(point),
         "generation":hex::encode(Ledger::generation(&snapshot)),"charge":charge,"pair":saved.evidence()}));
 
     let broken_boot = accept.start(&u, Guest::Ubuntu).await?;
@@ -908,7 +908,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
     .await?;
     accept.evidence.record(
         "restore_pair",
-        json!({"old_generation":hex::encode(Ledger::generation(&old)),
+        &json!({"old_generation":hex::encode(Ledger::generation(&old)),
         "new_generation":hex::encode(Ledger::generation(&u.pair)),"retirement_activity_id":retired,
         "snapshot_id":hex::encode(point),"pair":current.evidence()}),
     );
@@ -936,7 +936,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
     })?;
     accept.evidence.record(
         "snapshot_expired",
-        json!({"snapshot_id":hex::encode(point),
+        &json!({"snapshot_id":hex::encode(point),
         "reconciliation_activity_id":snapshot_cleanup,"expiry_activity_id":u_expiry}),
     );
     accept.stopped(&w).await?;
@@ -949,7 +949,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
     })?;
     accept
         .evidence
-        .record("windows_still_charged", windows_charge.evidence());
+        .record("windows_still_charged", &windows_charge.evidence());
     accept.expiry(&w, None, None).await?;
 
     // Retry the entire pinned final scan across a short bounded quiet window
@@ -1003,7 +1003,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
         remaining == ubuntu.charge + windows.charge,
         "remaining_charges",
     )?;
-    accept.evidence.record("final_ledger",json!({"goldens_unchanged":true,"golden_charged_bytes":remaining,
+    accept.evidence.record("final_ledger",&json!({"goldens_unchanged":true,"golden_charged_bytes":remaining,
         "golden_allocated_bytes":ubuntu.proof.allocated.iter().chain(windows.proof.allocated.iter()).sum::<u64>(),
         "golden_leases":final_inventory.leases,
         "non_golden_charged_bytes":0,"unattributed_media":0,"ledger_bytes":ledger_bytes}));

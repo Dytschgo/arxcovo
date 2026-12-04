@@ -59,7 +59,7 @@ fn admit(
         operation,
         disk: DiskClaim::default(),
     };
-    let Admission::Admitted(worker) = controller.admit(request, HOST, TEST_RESOURCES)? else {
+    let Admission::Admitted(worker) = controller.admit(&request, HOST, TEST_RESOURCES)? else {
         panic!("expected fresh admission");
     };
     let receipt = controller.foreground_operation_ref("alice", worker.activity_id())?;

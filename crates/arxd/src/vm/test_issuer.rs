@@ -565,9 +565,9 @@ impl<S: SelectedSource, C: Clock> Intent<'_, S, C> {
     pub(crate) fn launch(
         &self,
         workspace: WorkspaceBinding,
-        target: LaunchTarget<'_, '_>,
+        target: &LaunchTarget<'_, '_>,
     ) -> Result<Permit<'_, S, C>, NativeRefusal> {
-        let expected = EffectPlan::from_target(&target)?;
+        let expected = EffectPlan::from_target(target)?;
         let binding = target.binding(workspace, self.issuer.seal_sha256)?;
         let slots = launch_slots(self.effect, expected.kind, target.pair, target.helper)?;
         check_installer(expected.kind, expected.installer)?;
