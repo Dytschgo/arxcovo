@@ -335,6 +335,21 @@ SCOPES = {
                   "JoinAnchor derivation",
         "shards": 3,
     },
+    "cluster-enrollment-codec-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/cluster/enrollment/codec.rs"],
+        "tests": [],
+        "lib_tests": "cluster::enrollment::",
+        "covers": "Cluster enrollment state and command codec fence: Reader bounds "
+                  "and flag checks, EnrollmentState encode/decode invariants "
+                  "(MAX_TIME_MS, MAX_RECORDS, encoded byte bound, strict ascending "
+                  "code IDs and member node IDs, unique actor/request and consumed "
+                  "nodes, expiry/tombstone/skew/pending windows, MAX_PENDING, "
+                  "MAX_MEMBERS, founded/members/records/key consistency), "
+                  "encode_command/decode_command tags and MAX_FOUND_WIRE bound, "
+                  "and validate_origins log-position checks",
+        "shards": 8,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {

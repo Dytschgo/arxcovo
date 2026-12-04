@@ -33,6 +33,7 @@ on:
           - cluster-enrollment-transfer-fence
           - cluster-enrollment-registry-fence
           - cluster-enrollment-anchor-fence
+          - cluster-enrollment-codec-fence
 permissions:
   contents: read
 concurrency:
