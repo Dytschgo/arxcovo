@@ -30,6 +30,7 @@ on:
           - service-owner-profile-fence
           - dashboard-session-fence
           - cluster-enrollment-code-fence
+          - cluster-enrollment-transfer-fence
 permissions:
   contents: read
 concurrency:
