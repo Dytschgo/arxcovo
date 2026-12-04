@@ -191,7 +191,8 @@ mod tests {
                 capacity as isize
             );
             if blocking {
-                assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, 0) }, 0);
+                use std::os::fd::AsFd;
+                assert!(crate::unix_ffi::set_status_flags(write.as_fd(), 0).is_ok());
             }
             let undrained = connected.then_some(read);
             let (done, observed) = mpsc::channel();

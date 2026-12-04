@@ -148,7 +148,7 @@ pub(super) mod delegated {
     use std::{
         ffi::CString,
         fs::{File, Metadata},
-        os::fd::{AsRawFd, FromRawFd},
+        os::fd::{AsFd, AsRawFd},
         os::unix::ffi::OsStrExt,
         path::Component,
     };
@@ -176,19 +176,13 @@ pub(super) mod delegated {
 
     fn open(dir: &File, name: &std::ffi::OsStr) -> Result<File> {
         let name = CString::new(name.as_bytes()).map_err(|_| bad())?;
-        // SAFETY: a valid directory and a terminated single path component.
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(bad());
-        }
-        // SAFETY: openat succeeded and this owns the fresh descriptor.
-        Ok(unsafe { File::from_raw_fd(fd) })
+        let opened = crate::unix_ffi::openat(
+            dir.as_fd(),
+            &name,
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+        .map_err(|_| bad())?;
+        Ok(File::from(opened))
     }
 
     fn without_acl(file: &File) -> bool {
@@ -415,7 +409,7 @@ pub(super) mod delegated {
             agent_group: 1003,
         };
         let path = root.join("mcp/socket");
-        assert_eq!(unsafe { libc::geteuid() }, profile.daemon_uid);
+        assert_eq!(crate::unix_ffi::effective_uid(), profile.daemon_uid);
         assert!(group_member(1003, 1003));
         assert!(!group_member(1001, 1003));
         assert!(!path.exists());

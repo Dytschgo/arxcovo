@@ -234,7 +234,7 @@ async fn owner_mint(
     evidence: &mut Evidence,
 ) -> Result<Paste, String> {
     // SAFETY: identity query takes no pointers.
-    let uid = unsafe { libc::geteuid() };
+    let uid = crate::unix_ffi::effective_uid();
     let reply = job
         .mint_owner(Operator::for_campaign(uid), installation)
         .await;

@@ -8,7 +8,7 @@ use hierarchy::{
 use std::{
     ffi::{CStr, CString},
     io::Read,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
     time::Instant,
 };
 
@@ -25,11 +25,9 @@ fn open(parent: i32, name: &CStr, directory: bool) -> Option<OwnedFd> {
     (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
 }
 fn trusted(fd: &OwnedFd, kind: u32) -> bool {
-    let mut s = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe { libc::fstat(fd.as_raw_fd(), s.as_mut_ptr()) } != 0 {
+    let Ok(s) = crate::unix_ffi::fstat(fd.as_fd()) else {
         return false;
-    }
-    let s = unsafe { s.assume_init() };
+    };
     s.st_uid == 0 && s.st_mode & 0o022 == 0 && s.st_mode & libc::S_IFMT == kind
 }
 fn helper() -> Option<OwnedFd> {
@@ -94,7 +92,7 @@ struct Child<'a> {
 }
 impl Child<'_> {
     fn cleanup_failed_acceptance(&mut self) -> bool {
-        if self.reaped || unsafe { libc::kill(self.pid, libc::SIGKILL) } != 0 {
+        if self.reaped || unsafe { crate::unix_ffi::kill_pid(self.pid, libc::SIGKILL) } != 0 {
             return false;
         }
         use a4::ChildOps;
@@ -253,7 +251,7 @@ impl Drop for Child<'_> {
         // Failure-only owned-child cleanup. A successful killed() already reaped.
         if !self.reaped {
             unsafe {
-                libc::kill(self.pid, libc::SIGKILL);
+                crate::unix_ffi::kill_pid(self.pid, libc::SIGKILL);
             }
             loop {
                 if unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), 0) } >= 0 {
@@ -317,8 +315,8 @@ fn fixture(case: Case) {
     ] {
         assert_eq!(std::env::var(key).as_deref(), Ok(value));
     }
-    assert_eq!(unsafe { libc::getuid() }, 0);
-    assert_eq!(unsafe { libc::geteuid() }, 0);
+    assert_eq!(crate::unix_ffi::real_uid(), 0);
+    assert_eq!(crate::unix_ffi::effective_uid(), 0);
     assert!(!Path::new("identity-ack").exists());
     // Query only: never change libtest's process-global signal disposition.
     let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
@@ -343,9 +341,7 @@ fn fixture(case: Case) {
     };
     assert!(null > 2);
     let null = unsafe { OwnedFd::from_raw_fd(null) };
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    assert_eq!(unsafe { libc::fstat(null.as_raw_fd(), st.as_mut_ptr()) }, 0);
-    let st = unsafe { st.assume_init() };
+    let st = crate::unix_ffi::fstat(null.as_fd()).unwrap();
     assert_eq!(st.st_rdev, libc::makedev(1, 3));
     assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFCHR);
     assert_eq!(st.st_uid, 0);
@@ -384,7 +380,7 @@ fn fixture(case: Case) {
     }
     for fd in [&ready, &release] {
         assert!(fd.as_raw_fd() > 2);
-        assert_eq!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) }, 0);
+        assert!(crate::unix_ffi::set_fd_flags(fd.as_fd(), 0).is_ok());
     }
     let pid = unsafe { libc::fork() };
     if pid == 0 {
@@ -421,10 +417,7 @@ fn fixture(case: Case) {
         leaf: &leaf,
     });
     for fd in [&ready, &release] {
-        assert_eq!(
-            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
-            0
-        );
+        assert!(crate::unix_ffi::set_fd_flags(fd.as_fd(), libc::FD_CLOEXEC).is_ok());
     }
     drop((ready, release));
     let child = child.as_mut().expect("A4 fork failed");

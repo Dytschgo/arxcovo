@@ -1,0 +1,371 @@
+//! Audited POSIX helpers for calls that were duplicated across `arxd`.
+//!
+//! Each wrapper borrows Rust-owned descriptors and C strings, and each
+//! `unsafe` block is one foreign call or the matching `assume_init` /
+//! `from_raw_fd` after that call succeeds. Identity, `umask`, and `kill`
+//! wrappers do not allocate, so they stay async-signal-safe. Wrappers that
+//! return `io::Result` build `io::Error` only on failure.
+#![cfg(unix)]
+
+use std::{
+    ffi::CStr,
+    io,
+    mem::MaybeUninit,
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+};
+
+/// Effective user id of the calling process. `geteuid` cannot fail.
+#[must_use]
+pub(crate) fn effective_uid() -> libc::uid_t {
+    // SAFETY: `geteuid` reads the calling process and takes no pointers.
+    unsafe { libc::geteuid() }
+}
+
+/// Effective group id of the calling process. `getegid` cannot fail.
+#[must_use]
+pub(crate) fn effective_gid() -> libc::gid_t {
+    // SAFETY: `getegid` reads the calling process and takes no pointers.
+    unsafe { libc::getegid() }
+}
+
+/// Real user id of the calling process. `getuid` cannot fail.
+#[must_use]
+pub(crate) fn real_uid() -> libc::uid_t {
+    // SAFETY: `getuid` reads the calling process and takes no pointers.
+    unsafe { libc::getuid() }
+}
+
+/// Real group id of the calling process. `getgid` cannot fail.
+#[must_use]
+pub(crate) fn real_gid() -> libc::gid_t {
+    // SAFETY: `getgid` reads the calling process and takes no pointers.
+    unsafe { libc::getgid() }
+}
+
+/// Process id of the caller. `getpid` cannot fail.
+#[must_use]
+pub(crate) fn process_id() -> libc::pid_t {
+    // SAFETY: `getpid` reads the calling process and takes no pointers.
+    unsafe { libc::getpid() }
+}
+
+/// Sets the process file mode creation mask and returns the previous mask.
+pub(crate) fn umask(mask: libc::mode_t) -> libc::mode_t {
+    // SAFETY: `umask` takes the mode by value and cannot fail.
+    unsafe { libc::umask(mask) }
+}
+
+/// Sends `signal` to `pid`. The raw return is `0` or `-1`, and `errno` is left
+/// unchanged for the caller. Signal `0` checks existence and does not deliver.
+pub(crate) fn kill_pid(pid: libc::pid_t, signal: libc::c_int) -> libc::c_int {
+    // SAFETY: `kill` takes a process id and a signal number by value.
+    unsafe { libc::kill(pid, signal) }
+}
+
+/// `fstat` of a borrowed descriptor.
+///
+/// # Errors
+///
+/// Returns the last OS error when `fstat` does not report success.
+pub(crate) fn fstat(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
+    let mut stat = MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `fd` stays borrowed for the call, and `stat` is writable storage.
+    let rc = unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) };
+    initialized(rc, stat)
+}
+
+/// `fstatat` relative to a borrowed directory descriptor.
+///
+/// # Errors
+///
+/// Returns the last OS error when `fstatat` does not report success.
+pub(crate) fn fstatat(
+    dir: BorrowedFd<'_>,
+    path: &CStr,
+    flags: libc::c_int,
+) -> io::Result<libc::stat> {
+    let mut stat = MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `dir` is borrowed, `path` is a NUL-terminated string, and `stat`
+    // is writable storage that outlives the call.
+    let rc = unsafe { libc::fstatat(dir.as_raw_fd(), path.as_ptr(), stat.as_mut_ptr(), flags) };
+    initialized(rc, stat)
+}
+
+/// `fchmod` on a borrowed descriptor.
+///
+/// # Errors
+///
+/// Returns the last OS error when `fchmod` does not report success.
+pub(crate) fn fchmod(fd: BorrowedFd<'_>, mode: libc::mode_t) -> io::Result<()> {
+    // SAFETY: `fd` is borrowed for the call and `mode` is passed by value.
+    let rc = unsafe { libc::fchmod(fd.as_raw_fd(), mode) };
+    status(rc)
+}
+
+/// `fchown` on a borrowed descriptor.
+///
+/// # Errors
+///
+/// Returns the last OS error when `fchown` does not report success.
+pub(crate) fn fchown(fd: BorrowedFd<'_>, uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
+    // SAFETY: `fd` is borrowed for the call. The ids are passed by value.
+    let rc = unsafe { libc::fchown(fd.as_raw_fd(), uid, gid) };
+    status(rc)
+}
+
+/// `fsync` on a borrowed descriptor.
+///
+/// # Errors
+///
+/// Returns the last OS error when `fsync` does not report success.
+pub(crate) fn fsync(fd: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: `fd` is borrowed for the call and is not closed by `fsync`.
+    let rc = unsafe { libc::fsync(fd.as_raw_fd()) };
+    status(rc)
+}
+
+/// `flock` on a borrowed descriptor. `operation` is the lock flags.
+///
+/// # Errors
+///
+/// Returns the last OS error when `flock` does not report success.
+pub(crate) fn flock(fd: BorrowedFd<'_>, operation: libc::c_int) -> io::Result<()> {
+    // SAFETY: `fd` is borrowed for the call. The operation is passed by value.
+    let rc = unsafe { libc::flock(fd.as_raw_fd(), operation) };
+    status(rc)
+}
+
+/// `fcntl` `F_GETFL` status flags.
+///
+/// # Errors
+///
+/// Returns the last OS error when `fcntl` returns `-1`.
+pub(crate) fn status_flags(fd: BorrowedFd<'_>) -> io::Result<libc::c_int> {
+    // SAFETY: `fd` is borrowed. `F_GETFL` only reads the status flags.
+    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    fcntl_result(rc)
+}
+
+/// `fcntl` `F_SETFL`, replacing the status flags with `flags`.
+///
+/// # Errors
+///
+/// Returns the last OS error when `fcntl` returns `-1`.
+pub(crate) fn set_status_flags(fd: BorrowedFd<'_>, flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: `fd` is borrowed. `F_SETFL` takes the new flags by value.
+    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags) };
+    fcntl_result(rc).map(|_| ())
+}
+
+/// `fcntl` `F_SETFD` descriptor flags, such as `FD_CLOEXEC` or `0`.
+///
+/// # Errors
+///
+/// Returns the last OS error when `fcntl` returns `-1`.
+pub(crate) fn set_fd_flags(fd: BorrowedFd<'_>, flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: `fd` is borrowed. `F_SETFD` takes the new flags by value.
+    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags) };
+    fcntl_result(rc).map(|_| ())
+}
+
+/// Opens `path` relative to `dir` without a creation mode.
+///
+/// # Errors
+///
+/// Returns the last OS error when `openat` returns `-1`.
+pub(crate) fn openat(dir: BorrowedFd<'_>, path: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: `dir` is borrowed and `path` is NUL-terminated. No mode is passed
+    // because the caller did not request creation.
+    let raw = unsafe { libc::openat(dir.as_raw_fd(), path.as_ptr(), flags) };
+    owned(raw)
+}
+
+/// Opens `path` relative to `dir` with a creation mode (`O_CREAT` or `O_TMPFILE`).
+///
+/// `mode_t` is `u16` on macOS. `c_uint::from` promotes it for the variadic
+/// argument on both macOS and Linux.
+///
+/// # Errors
+///
+/// Returns the last OS error when `openat` returns `-1`.
+pub(crate) fn openat_create(
+    dir: BorrowedFd<'_>,
+    path: &CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> io::Result<OwnedFd> {
+    let mode = libc::c_uint::from(mode);
+    // SAFETY: `dir` is borrowed, `path` is NUL-terminated, and `mode` has been
+    // promoted to `c_uint` for the variadic creation argument.
+    let raw = unsafe { libc::openat(dir.as_raw_fd(), path.as_ptr(), flags, mode) };
+    owned(raw)
+}
+
+/// Removes `path` relative to `dir`. `flags` is `0` or `AT_REMOVEDIR`.
+///
+/// # Errors
+///
+/// Returns the last OS error when `unlinkat` does not report success.
+pub(crate) fn unlinkat(dir: BorrowedFd<'_>, path: &CStr, flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: `dir` is borrowed and `path` is NUL-terminated.
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), path.as_ptr(), flags) };
+    status(rc)
+}
+
+/// Creates a directory named `path` relative to `dir`.
+///
+/// # Errors
+///
+/// Returns the last OS error when `mkdirat` does not report success.
+pub(crate) fn mkdirat(dir: BorrowedFd<'_>, path: &CStr, mode: libc::mode_t) -> io::Result<()> {
+    // SAFETY: `dir` is borrowed, `path` is NUL-terminated, and `mode` is passed
+    // by value as `mode_t` (not through a variadic argument).
+    let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), path.as_ptr(), mode) };
+    status(rc)
+}
+
+fn status(rc: libc::c_int) -> io::Result<()> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn fcntl_result(rc: libc::c_int) -> io::Result<libc::c_int> {
+    if rc == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(rc)
+    }
+}
+
+fn initialized(rc: libc::c_int, stat: MaybeUninit<libc::stat>) -> io::Result<libc::stat> {
+    if rc == 0 {
+        // SAFETY: the preceding `fstat` or `fstatat` returned success, so it
+        // wrote a complete `stat` into this buffer.
+        Ok(unsafe { stat.assume_init() })
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn owned(raw: libc::c_int) -> io::Result<OwnedFd> {
+    if raw == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: `openat` returned a new descriptor that no other owner holds.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::File, io::Write, os::fd::AsFd};
+
+    use super::{
+        effective_gid, effective_uid, fchmod, fchown, flock, fstat, fstatat, fsync, kill_pid,
+        mkdirat, openat, openat_create, process_id, real_gid, real_uid, set_fd_flags,
+        set_status_flags, status_flags, umask, unlinkat,
+    };
+
+    fn scratch() -> (tempfile::TempDir, File) {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = File::open(dir.path()).unwrap();
+        (dir, parent)
+    }
+
+    #[test]
+    fn identity_matches_a_file_created_by_this_process() {
+        let (_dir, parent) = scratch();
+        let file = openat_create(
+            parent.as_fd(),
+            c"owned",
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o600,
+        )
+        .unwrap();
+        fchown(file.as_fd(), effective_uid(), effective_gid()).unwrap();
+        let info = fstat(file.as_fd()).unwrap();
+        assert_eq!(info.st_uid, effective_uid());
+        assert_eq!(info.st_gid, effective_gid());
+        let real_user = real_uid();
+        let real_group = real_gid();
+        assert_eq!(real_user, real_uid());
+        assert_eq!(real_group, real_gid());
+        assert_eq!(i64::from(process_id()), i64::from(std::process::id()));
+    }
+
+    #[test]
+    fn umask_round_trip_restores_the_previous_mask() {
+        let previous = umask(0o077);
+        let observed = umask(previous);
+        assert_eq!(observed, 0o077);
+    }
+
+    #[test]
+    fn kill_with_signal_zero_checks_this_process_and_rejects_a_missing_pid() {
+        assert_eq!(kill_pid(process_id(), 0), 0);
+        assert_eq!(kill_pid(2_000_000_000, 0), -1);
+    }
+
+    #[test]
+    fn directory_relative_create_stat_mode_sync_lock_and_remove() {
+        let (_dir, parent) = scratch();
+        mkdirat(parent.as_fd(), c"nested", 0o700).unwrap();
+        let nested_info = fstatat(parent.as_fd(), c"nested", libc::AT_SYMLINK_NOFOLLOW).unwrap();
+        assert_eq!(nested_info.st_mode & libc::S_IFMT, libc::S_IFDIR);
+        let nested = openat(
+            parent.as_fd(),
+            c"nested",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+        .unwrap();
+        fchmod(nested.as_fd(), 0o700).unwrap();
+        assert_eq!(fstat(nested.as_fd()).unwrap().st_mode & 0o777, 0o700);
+
+        let mut file = File::from(
+            openat_create(
+                parent.as_fd(),
+                c"leaf",
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                0o600,
+            )
+            .unwrap(),
+        );
+        file.write_all(b"unix-ffi").unwrap();
+        fsync(file.as_fd()).unwrap();
+        fchmod(file.as_fd(), 0o640).unwrap();
+        let info = fstat(file.as_fd()).unwrap();
+        assert_eq!(info.st_size, 8);
+        assert_eq!(info.st_mode & 0o777, 0o640);
+        flock(file.as_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        flock(file.as_fd(), libc::LOCK_UN).unwrap();
+
+        let status = status_flags(file.as_fd()).unwrap();
+        set_status_flags(file.as_fd(), status | libc::O_NONBLOCK).unwrap();
+        assert_ne!(status_flags(file.as_fd()).unwrap() & libc::O_NONBLOCK, 0);
+        set_fd_flags(file.as_fd(), libc::FD_CLOEXEC).unwrap();
+        set_fd_flags(file.as_fd(), 0).unwrap();
+        set_fd_flags(file.as_fd(), libc::FD_CLOEXEC).unwrap();
+
+        drop(file);
+        unlinkat(parent.as_fd(), c"leaf", 0).unwrap();
+        let missing = fstatat(parent.as_fd(), c"leaf", libc::AT_SYMLINK_NOFOLLOW).unwrap_err();
+        assert_eq!(missing.raw_os_error(), Some(libc::ENOENT));
+        drop(nested);
+        unlinkat(parent.as_fd(), c"nested", libc::AT_REMOVEDIR).unwrap();
+    }
+
+    #[test]
+    fn openat_without_create_reports_a_missing_name() {
+        let (_dir, parent) = scratch();
+        let error = openat(
+            parent.as_fd(),
+            c"missing",
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+    }
+}

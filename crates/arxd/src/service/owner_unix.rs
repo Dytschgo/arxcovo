@@ -166,7 +166,7 @@ mod imp {
         fs::File,
         io::{Read, Write},
         os::{
-            fd::{AsRawFd, FromRawFd},
+            fd::{AsFd, AsRawFd, FromRawFd},
             unix::fs::MetadataExt,
         },
         process::{Command, Stdio},
@@ -274,21 +274,16 @@ mod imp {
             Ok(())
         }
         fn open_at(&self, parent: &File, n: &CString, dir: bool) -> Result<Option<File>, Error> {
-            let raw = unsafe {
-                libc::openat(
-                    parent.as_raw_fd(),
-                    n.as_ptr(),
-                    libc::O_RDONLY
-                        | libc::O_CLOEXEC
-                        | libc::O_NOFOLLOW
-                        | libc::O_NONBLOCK
-                        | if dir { libc::O_DIRECTORY } else { 0 },
-                )
-            };
-            if raw < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-                return Ok(None);
+            let flags = libc::O_RDONLY
+                | libc::O_CLOEXEC
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | if dir { libc::O_DIRECTORY } else { 0 };
+            match crate::unix_ffi::openat(parent.as_fd(), n, flags) {
+                Ok(owned) => Ok(Some(File::from(owned))),
+                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+                Err(_) => Err(Error::Permissions),
             }
-            Ok(Some(fd(raw)?))
         }
         fn parent(&self, path: &Path) -> Result<Option<(File, CString)>, Error> {
             let mut parts = parts(path)?;
@@ -328,15 +323,13 @@ mod imp {
             match self.open_at(&p, &n, true)? {
                 Some(f) => self.check(&f, true, Some(mode)),
                 None => {
-                    if unsafe { libc::mkdirat(p.as_raw_fd(), n.as_ptr(), mode as libc::mode_t) }
-                        != 0
-                    {
+                    if crate::unix_ffi::mkdirat(p.as_fd(), &n, mode as libc::mode_t).is_err() {
                         return Err(Error::Permissions);
                     }
                     let f = self.open_at(&p, &n, true)?.ok_or(Error::Permissions)?;
                     native::os::protection(&f)?;
                     self.new_owner(&f)?;
-                    if unsafe { libc::fchmod(f.as_raw_fd(), mode as libc::mode_t) } != 0 {
+                    if crate::unix_ffi::fchmod(f.as_fd(), mode as libc::mode_t).is_err() {
                         return Err(Error::Permissions);
                     }
                     self.check(&f, true, Some(mode))?;
@@ -351,7 +344,7 @@ mod imp {
             let owner = (0, 0);
             #[cfg(test)]
             let owner = (self.uid, self.gid);
-            if unsafe { libc::fchown(f.as_raw_fd(), owner.0, owner.1) } != 0 {
+            if crate::unix_ffi::fchown(f.as_fd(), owner.0, owner.1).is_err() {
                 return Err(Error::Permissions);
             }
             Ok(())
@@ -370,22 +363,23 @@ mod imp {
             }
         }
         fn create(&self, p: &File, n: &CString, bytes: &[u8], mode: u32) -> Result<File, Error> {
-            let mut f = fd(unsafe {
-                libc::openat(
-                    p.as_raw_fd(),
-                    n.as_ptr(),
+            let mut f = File::from(
+                crate::unix_ffi::openat_create(
+                    p.as_fd(),
+                    n,
                     libc::O_WRONLY
                         | libc::O_CREAT
                         | libc::O_EXCL
                         | libc::O_NOFOLLOW
                         | libc::O_CLOEXEC,
-                    mode,
+                    mode as libc::mode_t,
                 )
-            })?;
+                .map_err(|_| Error::Permissions)?,
+            );
             // Change protection only on this exclusively created handle.
             native::os::protection(&f)?;
             self.new_owner(&f)?;
-            if unsafe { libc::fchmod(f.as_raw_fd(), mode as libc::mode_t) } != 0 {
+            if crate::unix_ffi::fchmod(f.as_fd(), mode as libc::mode_t).is_err() {
                 return Err(Error::Permissions);
             }
             self.check(&f, false, Some(mode))?;
@@ -401,7 +395,7 @@ mod imp {
                 }
                 if remove {
                     self.same(&p, &n, &f)?;
-                    if unsafe { libc::unlinkat(p.as_raw_fd(), n.as_ptr(), 0) } != 0 {
+                    if crate::unix_ffi::unlinkat(p.as_fd(), n, 0).is_err() {
                         return Err(Error::Permissions);
                     }
                 }
@@ -432,7 +426,7 @@ mod imp {
             self.check(&p, true, Some(0o700))?;
             // Serialize all cooperating owner publishers on the pinned private
             // parent. Root in-place writes/mount changes are outside this fence.
-            if unsafe { libc::flock(p.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if crate::unix_ffi::flock(p.as_fd(), libc::LOCK_EX | libc::LOCK_NB).is_err() {
                 return Err(Error::Permissions);
             }
             let old = self.open_at(&p, &n, false)?;
@@ -473,8 +467,8 @@ mod imp {
                 staged.sync_all().map_err(|_| Error::Permissions)
             })();
             // Only our unpredictable, exclusively created temp name is removed.
-            let cleanup = unsafe { libc::unlinkat(p.as_raw_fd(), temp.as_ptr(), 0) };
-            if cleanup != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT)
+            if let Err(error) = crate::unix_ffi::unlinkat(p.as_fd(), &temp, 0)
+                && error.raw_os_error() != Some(libc::ENOENT)
             {
                 return Err(Error::Permissions);
             }
@@ -656,7 +650,7 @@ mod imp {
                 Some(f) => f,
                 None => self.create(&p, &lock_name, &[], 0o600)?,
             };
-            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if crate::unix_ffi::flock(lock.as_fd(), libc::LOCK_EX | libc::LOCK_NB).is_err() {
                 return Err(Error::Permissions);
             }
             self.same(&p, &lock_name, &lock)?;
@@ -672,14 +666,12 @@ mod imp {
         }
     }
     pub(super) fn identity() -> Result<(), Error> {
-        owner_identity(unsafe {
-            [
-                libc::getuid(),
-                libc::geteuid(),
-                libc::getgid(),
-                libc::getegid(),
-            ]
-        })
+        owner_identity([
+            crate::unix_ffi::real_uid(),
+            crate::unix_ffi::effective_uid(),
+            crate::unix_ffi::real_gid(),
+            crate::unix_ffi::effective_gid(),
+        ])
     }
     fn owner_identity(ids: [u32; 4]) -> Result<(), Error> {
         if ids == [0; 4] {
@@ -836,7 +828,7 @@ mod imp {
             .map_err(|_| Error::Manager)?;
         let result = (|| {
             if let Some(pipe) = &child.stdout
-                && unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0
+                && crate::unix_ffi::set_status_flags(pipe.as_fd(), libc::O_NONBLOCK).is_err()
             {
                 return Err(Error::Manager);
             }
@@ -899,13 +891,17 @@ mod imp {
         use super::*;
         use std::os::unix::fs::{PermissionsExt, symlink};
         fn fixture() -> (tempfile::TempDir, Fs) {
-            assert_ne!(unsafe { libc::geteuid() }, 0, "ordinary-user fixtures only");
+            assert_ne!(
+                crate::unix_ffi::effective_uid(),
+                0,
+                "ordinary-user fixtures only"
+            );
             let dir = tempfile::tempdir().unwrap();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
             let fs = Fs {
                 root: File::open(dir.path()).unwrap(),
-                uid: unsafe { libc::geteuid() },
-                gid: unsafe { libc::getegid() },
+                uid: crate::unix_ffi::effective_uid(),
+                gid: crate::unix_ffi::effective_gid(),
             };
             (dir, fs)
         }
@@ -968,7 +964,7 @@ mod imp {
             groups[..n as usize]
                 .iter()
                 .copied()
-                .find(|g| *g != unsafe { libc::getegid() })
+                .find(|g| *g != crate::unix_ffi::effective_gid())
                 .expect("fixture requires another own member group")
         }
         #[test]
@@ -979,7 +975,7 @@ mod imp {
             std::fs::create_dir(&traversal).unwrap();
             std::fs::set_permissions(&traversal, std::fs::Permissions::from_mode(0o755)).unwrap();
             let parent = File::open(&traversal).unwrap();
-            assert!(unsafe { libc::fchown(parent.as_raw_fd(), fs.uid, other) } == 0);
+            assert!(crate::unix_ffi::fchown(parent.as_fd(), fs.uid, other).is_ok());
             assert!(fs.check(&parent, true, None).is_err()); // binary leaf stays strict
             assert!(fs.check(&parent, true, Some(0o700)).is_err());
             assert!(fs.check(&parent, true, Some(0o755)).is_err());
@@ -1034,7 +1030,7 @@ mod imp {
             // Existing mismatched child is refused without changing ownership or mode.
             fs.directory(Path::new("/existing"), 0o755).unwrap();
             let child = File::open(dir.path().join("existing")).unwrap();
-            assert!(unsafe { libc::fchown(child.as_raw_fd(), fs.uid, other) } == 0);
+            assert!(crate::unix_ffi::fchown(child.as_fd(), fs.uid, other).is_ok());
             let before = child.metadata().unwrap();
             assert!(fs.directory(Path::new("/existing"), 0o755).is_err());
             let after = child.metadata().unwrap();
@@ -1269,7 +1265,7 @@ mod imp {
         }
         #[test]
         fn ordinary_process_timeout_and_output_bounds() {
-            assert_ne!(unsafe { libc::geteuid() }, 0);
+            assert_ne!(crate::unix_ffi::effective_uid(), 0);
             let start = Instant::now();
             assert_eq!(
                 bounded("/bin/sleep", &["5"], None, Duration::from_millis(100)),
@@ -1472,9 +1468,8 @@ mod imp {
                     symlink("absent", base.join(n)).unwrap();
                 }
                 if bad == "held" {
-                    assert_eq!(
-                        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-                        0
+                    assert!(
+                        crate::unix_ffi::flock(f.as_fd(), libc::LOCK_EX | libc::LOCK_NB).is_ok()
                     );
                 }
                 assert!(fs.provision(Path::new("/state")).is_err(), "{bad}");
@@ -1572,10 +1567,7 @@ mod imp {
             let (dir, fs) = fixture();
             fs.directory(Path::new("/config"), 0o700).unwrap();
             let parent = File::open(dir.path().join("config")).unwrap();
-            assert_eq!(
-                unsafe { libc::flock(parent.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-                0
-            );
+            assert!(crate::unix_ffi::flock(parent.as_fd(), libc::LOCK_EX | libc::LOCK_NB).is_ok());
             assert!(
                 fs.config(Path::new("/config/arxd.json"), b"x", &None)
                     .is_err()
@@ -1595,7 +1587,11 @@ mod imp {
         }
         #[test]
         fn caller_admin_claim_does_not_grant_native_authority() {
-            assert_ne!(unsafe { libc::geteuid() }, 0, "ordinary-user refusal only");
+            assert_ne!(
+                crate::unix_ffi::effective_uid(),
+                0,
+                "ordinary-user refusal only"
+            );
             let l = Layout::system().unwrap();
             let p = super::super::super::owner_plan::owner_plan(
                 &l,

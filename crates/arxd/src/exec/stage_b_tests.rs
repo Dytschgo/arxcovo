@@ -3,7 +3,7 @@ use super::*;
 
 fn safe_entry() -> bool {
     #[cfg(unix)]
-    if unsafe { libc::geteuid() } == 0 {
+    if crate::unix_ffi::effective_uid() == 0 {
         return false;
     }
     true

@@ -148,18 +148,13 @@ fn native_capture(args: &[&str]) -> Capture {
             Ok(())
         }
         fn setup(&mut self) -> Result<(), ()> {
+            use std::os::fd::AsFd;
             let child = self.child.as_ref().ok_or(())?;
-            let fds = [
-                child.stdout.as_ref().ok_or(())?.as_raw_fd(),
-                child.stderr.as_ref().ok_or(())?.as_raw_fd(),
-            ];
-            for fd in fds {
-                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-                if flags < 0
-                    || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-                {
-                    return Err(());
-                }
+            for pipe in [child.stdout.as_ref(), child.stderr.as_ref()] {
+                let pipe = pipe.ok_or(())?;
+                let flags = crate::unix_ffi::status_flags(pipe.as_fd()).map_err(|_| ())?;
+                crate::unix_ffi::set_status_flags(pipe.as_fd(), flags | libc::O_NONBLOCK)
+                    .map_err(|_| ())?;
             }
             Ok(())
         }

@@ -106,7 +106,7 @@ async fn legacy_mint_and_join_wire_bytes_are_unchanged() {
 #[tokio::test]
 async fn private_frames_require_kernel_owner_and_have_fixed_replies() {
     // SAFETY: geteuid takes no pointers.
-    let uid = unsafe { libc::geteuid() };
+    let uid = crate::unix_ffi::effective_uid();
     assert!(peer_matches(uid, Some(1), uid));
     for pid in [Some(-1), Some(0), None] {
         assert!(!peer_matches(uid, pid, uid));
@@ -175,7 +175,7 @@ async fn private_frames_require_kernel_owner_and_have_fixed_replies() {
 #[tokio::test]
 async fn private_frames_refuse_trailing_bytes_and_stop_before_dispatch() {
     // SAFETY: geteuid takes no pointers.
-    let uid = unsafe { libc::geteuid() };
+    let uid = crate::unix_ffi::effective_uid();
     for stopped in [false, true] {
         let stop = Shutdown::default();
         let (server, mut client) = UnixStream::pair().unwrap();
@@ -285,7 +285,10 @@ async fn owner_protocol_admitted_work_survives_disconnect_and_stop_once() {
 #[tokio::test]
 async fn owner_route_rejects_replacement_symlink_and_changed_mode() {
     // SAFETY: the UID and GID queries take no pointers.
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let (uid, gid) = (
+        crate::unix_ffi::effective_uid(),
+        crate::unix_ffi::effective_gid(),
+    );
     let base = tempfile::tempdir_in("/tmp").unwrap();
     let dir = base.path().join("owner");
     std::fs::create_dir(&dir).unwrap();
@@ -343,7 +346,7 @@ async fn owner_route_rejects_replacement_symlink_and_changed_mode() {
 async fn owner_kernel_peer_rejects_wrong_daemon_even_with_connected_socket() {
     let (stream, _other) = UnixStream::pair().unwrap();
     // SAFETY: getuid takes no pointers.
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::unix_ffi::real_uid();
     assert!(peer(&stream, uid).is_ok());
     assert_eq!(peer(&stream, uid ^ 1), Err(Failure::Refused));
 }
@@ -364,7 +367,7 @@ async fn owner_hosted_disposable_uids_enforce_group_and_kernel_credentials() {
     const AGENT: u32 = 33; // www-data
     const BUILD: u32 = 1; // daemon
     // SAFETY: geteuid takes no pointers.
-    let daemon = unsafe { libc::geteuid() };
+    let daemon = crate::unix_ffi::effective_uid();
     let roles = Roles {
         owner: OWNER,
         daemon,

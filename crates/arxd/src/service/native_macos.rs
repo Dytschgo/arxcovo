@@ -259,12 +259,14 @@ mod tests {
     #[test]
     fn native_current_local_identity_positive() {
         // NSS supplies only a candidate key. Passing requires all OD checks.
-        let key = unsafe { libc::geteuid() }.to_string();
+        let key = crate::unix_ffi::effective_uid().to_string();
         let a = account(&key).expect("native local ordinary identity required");
         assert!(a.kind == AccountKind::User);
         assert!(a.identity == key);
         let (mut user, mut group, mut member) = ([0u8; 16], [0u8; 16], 0);
-        assert!(unsafe { mbr_uid_to_uuid(libc::geteuid(), user.as_mut_ptr()) } == 0);
+        assert!(
+            unsafe { mbr_uid_to_uuid(crate::unix_ffi::effective_uid(), user.as_mut_ptr()) } == 0
+        );
         assert!(unsafe { mbr_gid_to_uuid(80, group.as_mut_ptr()) } == 0);
         assert!(unsafe { mbr_check_membership(user.as_ptr(), group.as_ptr(), &mut member) } == 0);
         assert!(a.administrative == (member != 0));

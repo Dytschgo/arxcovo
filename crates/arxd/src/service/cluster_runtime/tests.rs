@@ -57,7 +57,10 @@ with socket.socket(fileno=3) as control:
     control.sendall(b'X')
 "#;
     // SAFETY: fixed identity queries and duplication of a live local file.
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let (uid, gid) = (
+        crate::unix_ffi::effective_uid(),
+        crate::unix_ffi::effective_gid(),
+    );
     let (expected_uid, expected_gid, identity) = if uid == 0 {
         (65534, 65534, WorkerIdentity::Dedicated(65534, 65534))
     } else {
@@ -341,7 +344,10 @@ impl crate::service::Reporter for Silent {
 
 fn fixture_worker(selector: &str, cwd: &Path, startup: Option<Vec<u8>>) -> Child {
     // SAFETY: scalar identity getters take no pointers.
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let (uid, gid) = (
+        crate::unix_ffi::effective_uid(),
+        crate::unix_ffi::effective_gid(),
+    );
     let identity = if uid == 0 {
         WorkerIdentity::Dedicated(65534, 65534)
     } else {
@@ -406,7 +412,10 @@ async fn service_parent_drains_and_reaps_refused_worker_after_confirmed_close() 
 fn private_fixture() -> (tempfile::TempDir, u32, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     // SAFETY: scalar identity getters take no pointers.
-    let (effective_uid, effective_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let (effective_uid, effective_gid) = (
+        crate::unix_ffi::effective_uid(),
+        crate::unix_ffi::effective_gid(),
+    );
     let (uid, gid) = if effective_uid == 0 {
         (65534, 65534)
     } else {
@@ -474,7 +483,7 @@ fn worker_config_stamp_rejects_in_place_edit_and_object_replacement() {
     std::fs::rename(&config, &original).unwrap();
     std::fs::copy(&original, &config).unwrap();
     // SAFETY: geteuid takes no pointers.
-    if unsafe { libc::geteuid() } == 0 {
+    if crate::unix_ffi::effective_uid() == 0 {
         let metadata = std::fs::metadata(original).unwrap();
         std::os::unix::fs::chown(&config, Some(uid), Some(metadata.gid())).unwrap();
     }
@@ -497,7 +506,7 @@ async fn config_worker_fixture() {
     let mut stamp = ConfigStamp([0; 32]);
     stream.read_exact(&mut stamp.0).await.unwrap();
     // SAFETY: geteuid takes no pointers.
-    let uid = unsafe { libc::geteuid() };
+    let uid = crate::unix_ffi::effective_uid();
     let path = std::env::current_dir().unwrap().join("cluster.json");
     assert!(Settings::vetted(&path, uid, &[], None).is_ok());
     if Settings::vetted(&path, uid, &[], Some(stamp)).is_err() {
@@ -523,7 +532,7 @@ async fn worker_config_stamp_rejects_replaced_layout_ancestor() {
     std::fs::create_dir(&ancestor).unwrap();
     let metadata = std::fs::metadata(&moved).unwrap();
     // SAFETY: geteuid takes no pointers.
-    if unsafe { libc::geteuid() } == 0 {
+    if crate::unix_ffi::effective_uid() == 0 {
         std::os::unix::fs::chown(&ancestor, Some(uid), Some(metadata.gid())).unwrap();
     }
     std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -561,7 +570,10 @@ async fn installed_layout_worker_fixture() {
 
     let ordinary = OrdinaryRoots::receive(&mut stream).await.unwrap();
     // SAFETY: scalar identity getters take no pointers.
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let (uid, gid) = (
+        crate::unix_ffi::effective_uid(),
+        crate::unix_ffi::effective_gid(),
+    );
     assert_ne!(uid, 0);
     assert_eq!(
         File::open(cwd.join("ordinary/state")).unwrap_err().kind(),
@@ -588,7 +600,7 @@ async fn installed_worker_checks_private_layout_with_only_ordinary_root_observat
         |path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     chmod(&config, 0);
     // SAFETY: the scalar identity getter takes no pointers.
-    if unsafe { libc::geteuid() } != 0 {
+    if crate::unix_ffi::effective_uid() != 0 {
         assert_eq!(
             File::open(&config).unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied

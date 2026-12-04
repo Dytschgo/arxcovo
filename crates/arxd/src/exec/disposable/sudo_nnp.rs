@@ -77,21 +77,9 @@ fn package_file(path: &Path, size: u64, digest: &str) -> Option<std::fs::File> {
     Some(file)
 }
 fn runtime_link(parent: &std::fs::File, name: &std::ffi::CStr, targets: &[&[u8]]) -> Option<()> {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsFd, AsRawFd};
     let read = || {
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        if unsafe {
-            libc::fstatat(
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                st.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } != 0
-        {
-            return None;
-        }
-        let st = unsafe { st.assume_init() };
+        let st = crate::unix_ffi::fstatat(parent.as_fd(), name, libc::AT_SYMLINK_NOFOLLOW).ok()?;
         (st.st_mode & libc::S_IFMT == libc::S_IFLNK && st.st_uid == 0 && st.st_nlink == 1)
             .then_some((st.st_dev, st.st_ino, st.st_size, st.st_mtime, st.st_ctime))
     };
@@ -116,10 +104,10 @@ fn runtime_link(parent: &std::fs::File, name: &std::ffi::CStr, targets: &[&[u8]]
     Some(())
 }
 fn runtime_package() -> Option<Vec<std::fs::File>> {
-    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    use std::os::{fd::AsFd, unix::fs::MetadataExt};
     if std::env::consts::ARCH != "x86_64"
-        || unsafe { libc::getuid() } != 0
-        || unsafe { libc::geteuid() } != 0
+        || crate::unix_ffi::real_uid() != 0
+        || crate::unix_ffi::effective_uid() != 0
     {
         return None;
     }
@@ -134,11 +122,9 @@ fn runtime_package() -> Option<Vec<std::fs::File>> {
     let root = delivery_open(Path::new("/"), true)?;
     runtime_link(&root, c"bin", &[b"usr/bin", b"/usr/bin"])?;
     let usrbin = delivery_open(Path::new("/usr/bin"), true)?;
-    let mut alias = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe { libc::fstatat(root.as_raw_fd(), c"bin".as_ptr(), alias.as_mut_ptr(), 0) } != 0 {
+    let Some(alias) = crate::unix_ffi::fstatat(root.as_fd(), c"bin", 0).ok() else {
         return None;
-    }
-    let alias = unsafe { alias.assume_init() };
+    };
     let target = usrbin.metadata().ok()?;
     if alias.st_dev != target.dev() || alias.st_ino != target.ino() {
         return None;
@@ -272,10 +258,7 @@ fn delivery_stage(exe: &Path, run: &str) -> Option<PathBuf> {
 // canonicalize away a link. Only root-writable ancestry makes path-based exec
 // after the immediate recheck safe: build accounts have no ancestor write bit.
 fn delivery_open(path: &Path, directory: bool) -> Option<std::fs::File> {
-    use std::os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::MetadataExt,
-    };
+    use std::os::{fd::FromRawFd, unix::fs::MetadataExt};
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
     let root = unsafe { libc::open(c"/".as_ptr(), flags | libc::O_DIRECTORY) };
     if root < 0 {
@@ -297,17 +280,14 @@ fn delivery_open(path: &Path, directory: bool) -> Option<std::fs::File> {
         use std::os::unix::ffi::OsStrExt;
         let name = std::ffi::CString::new(name.as_bytes()).ok()?;
         let dir = directory || index + 1 < parts.len();
-        let fd = unsafe {
-            libc::openat(
-                held.as_raw_fd(),
-                name.as_ptr(),
-                flags | if dir { libc::O_DIRECTORY } else { 0 },
-            )
-        };
-        if fd < 0 {
+        let Ok(opened) = crate::unix_ffi::openat(
+            std::os::fd::AsFd::as_fd(&held),
+            &name,
+            flags | if dir { libc::O_DIRECTORY } else { 0 },
+        ) else {
             return None;
-        }
-        held = unsafe { std::fs::File::from_raw_fd(fd) };
+        };
+        held = std::fs::File::from(opened);
     }
     let info = held.metadata().ok()?;
     if directory && (!info.is_dir() || info.uid() != 0 || info.mode() & 0o022 != 0) {
@@ -393,10 +373,7 @@ fn delivery_workspace(
 ) -> Option<std::fs::File> {
     // The account owns the last two components, so open them below the protected
     // /var/lib descriptor, then compare both pinned identities without traversal.
-    use std::os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::MetadataExt,
-    };
+    use std::os::{fd::AsFd, unix::fs::MetadataExt};
     let parent = delivery_open(Path::new("/var/lib"), true)?;
     let relative = path.strip_prefix("/var/lib").ok()?;
     let mut held = parent;
@@ -406,17 +383,14 @@ fn delivery_workspace(
         };
         use std::os::unix::ffi::OsStrExt;
         let name = std::ffi::CString::new(name.as_bytes()).ok()?;
-        let fd = unsafe {
-            libc::openat(
-                held.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
+        let Ok(opened) = crate::unix_ffi::openat(
+            held.as_fd(),
+            &name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ) else {
             return None;
-        }
-        held = unsafe { std::fs::File::from_raw_fd(fd) };
+        };
+        held = std::fs::File::from(opened);
         let m = held.metadata().ok()?;
         if m.uid() != uid || m.gid() != gid || m.mode() & 0o7777 != 0o700 {
             return None;
@@ -723,22 +697,14 @@ fn controlled_read(file: &std::fs::File, bound: u64) -> Option<Vec<u8>> {
 }
 // Held-descriptor C2 lookup without following links; only ENOENT is absence.
 fn view_c2(directory: &std::fs::File) -> C2 {
-    use std::os::fd::AsRawFd;
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    let rc = unsafe {
-        libc::fstatat(
-            directory.as_raw_fd(),
-            c"sudo".as_ptr(),
-            st.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc == 0 {
-        C2::Present
-    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-        C2::Absent
-    } else {
-        C2::Unknown
+    match crate::unix_ffi::fstatat(
+        std::os::fd::AsFd::as_fd(directory),
+        c"sudo",
+        libc::AT_SYMLINK_NOFOLLOW,
+    ) {
+        Ok(_) => C2::Present,
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => C2::Absent,
+        Err(_) => C2::Unknown,
     }
 }
 // Bounded entry names of a held directory; never follows entries.
@@ -776,8 +742,9 @@ fn controlled_unit_mappings() -> Option<String> {
         .ok()?;
     let result = (|| {
         let mut pipe = child.stdout.take()?;
-        let fd = pipe.as_raw_fd();
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        if crate::unix_ffi::set_status_flags(std::os::fd::AsFd::as_fd(&pipe), libc::O_NONBLOCK)
+            .is_err()
+        {
             return None;
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1478,8 +1445,8 @@ fn disposable_linux_a7_a11() {
     ] {
         assert_eq!(std::env::var(key).as_deref(), Ok(value));
     }
-    assert_eq!(unsafe { libc::getuid() }, 0);
-    assert_eq!(unsafe { libc::geteuid() }, 0);
+    assert_eq!(crate::unix_ffi::real_uid(), 0);
+    assert_eq!(crate::unix_ffi::effective_uid(), 0);
     assert_ne!(prepared.accounts[0].uid, prepared.accounts[1].uid);
     assert_ne!(prepared.accounts[0].gid, prepared.accounts[1].gid);
     assert!(hierarchy::fake::prepare_a1a2(

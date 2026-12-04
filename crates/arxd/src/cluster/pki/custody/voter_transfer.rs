@@ -163,7 +163,7 @@ pub(super) mod disk {
     use std::{
         fs::File,
         io::Write,
-        os::{fd::AsRawFd, unix::fs::MetadataExt},
+        os::{fd::AsFd, unix::fs::MetadataExt},
     };
 
     const DIRECTORY: &str = "voter-custody";
@@ -721,8 +721,7 @@ pub(super) mod disk {
         }
         let layout = FounderLayout::checked(owner)?;
         let parent = Root::open_checked(path, |m, _| layout.check(m, false))?;
-        // SAFETY: checked live owner directory and a fixed NUL-terminated basename.
-        if unsafe { libc::mkdirat(parent.dir.as_raw_fd(), c"voter-custody".as_ptr(), 0o700) } != 0 {
+        if crate::unix_ffi::mkdirat(parent.dir.as_fd(), c"voter-custody", 0o700).is_err() {
             return Err(Error::Layout);
         }
         parent.dir.sync_all().map_err(|_| Error::Unavailable)?;

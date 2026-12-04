@@ -4,7 +4,7 @@ use std::{
     ffi::CString,
     io::Read,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     },
     process::{Command, Stdio},
@@ -137,14 +137,9 @@ fn account(c: &OwnerConfig) -> Result<Vec<OwnedFd>, RunFailure> {
     for p in &c.protected_directories {
         let fd = trusted_root(p)
             .map_err(|e| RunFailure::os(RunError::NotStarted(NotStarted::PrivateRoots), e))?;
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        if unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
-            return Err(RunFailure::os(
-                RunError::NotStarted(NotStarted::PrivateRoots),
-                errno(),
-            ));
-        }
-        let st = unsafe { st.assume_init() };
+        let st = crate::unix_ffi::fstat(fd.as_fd()).map_err(|error| {
+            RunFailure::os(RunError::NotStarted(NotStarted::PrivateRoots), error)
+        })?;
         if st.st_uid != 0 || st.st_mode & 0o077 != 0 {
             return Err(RunFailure::new(
                 RunError::NotStarted(NotStarted::PrivateRoots),
@@ -164,7 +159,7 @@ pub(super) fn run(
     caller_shutdown: Option<&Cancellation>,
     #[cfg(target_os = "linux")] residue: Arc<AtomicBool>,
 ) -> Result<RunResult, RunFailure> {
-    if unsafe { libc::getuid() } != 0 || unsafe { libc::geteuid() } != 0 {
+    if crate::unix_ffi::real_uid() != 0 || crate::unix_ffi::effective_uid() != 0 {
         return Err(RunFailure::new(
             RunError::NotStarted(NotStarted::ServiceIdentity),
             ExecError::Unavailable("root service identity required; no owner fallback"),
@@ -293,10 +288,10 @@ pub(super) fn run(
             if libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
                 return Err(errno());
             }
-            if libc::getuid() != uid
-                || libc::geteuid() != uid
-                || libc::getgid() != gid
-                || libc::getegid() != gid
+            if crate::unix_ffi::real_uid() != uid
+                || crate::unix_ffi::effective_uid() != uid
+                || crate::unix_ffi::real_gid() != gid
+                || crate::unix_ffi::effective_gid() != gid
             {
                 return Err(std::io::Error::from_raw_os_error(libc::EPERM));
             }
@@ -324,7 +319,7 @@ pub(super) fn run(
             if libc::setrlimit(libc::RLIMIT_CORE, &no_core) != 0 {
                 return Err(errno());
             }
-            libc::umask(0o077);
+            crate::unix_ffi::umask(0o077);
             #[cfg(target_os = "macos")]
             let directory = walk(&cwd)?;
             #[cfg(target_os = "linux")]
@@ -333,7 +328,7 @@ pub(super) fn run(
                 return Err(errno());
             }
             // Observed, not configured, IDs. CLOEXEC closes reporter on successful exec.
-            let observed = [libc::getuid(), libc::getgid()];
+            let observed = [crate::unix_ffi::real_uid(), crate::unix_ffi::real_gid()];
             if libc::write(report_fd, observed.as_ptr().cast(), 8) != 8 {
                 return Err(errno());
             }
@@ -394,8 +389,8 @@ pub(super) fn run(
     let err = guard.child.stderr.take().ok_or_else(|| {
         RunFailure::new(RunError::AfterSpawn, ExecError::Unavailable("stderr pipe"))
     })?;
-    nonblocking(out.as_raw_fd()).map_err(|e| RunFailure::os(RunError::AfterSpawn, e))?;
-    nonblocking(err.as_raw_fd()).map_err(|e| RunFailure::os(RunError::AfterSpawn, e))?;
+    nonblocking(out.as_fd()).map_err(|e| RunFailure::os(RunError::AfterSpawn, e))?;
+    nonblocking(err.as_fd()).map_err(|e| RunFailure::os(RunError::AfterSpawn, e))?;
     let (mut out, mut err) = (out, err);
     let (mut stdout, mut stderr) = (Capture::new(s.output_bytes), Capture::new(s.output_bytes));
     let outcome = loop {
@@ -450,12 +445,9 @@ pub(super) fn run(
     })
 }
 
-fn nonblocking(fd: libc::c_int) -> std::io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(errno());
-    }
-    Ok(())
+fn nonblocking(fd: BorrowedFd<'_>) -> std::io::Result<()> {
+    let flags = crate::unix_ffi::status_flags(fd)?;
+    crate::unix_ffi::set_status_flags(fd, flags | libc::O_NONBLOCK)
 }
 fn drain(r: &mut impl Read, capture: &mut Capture) -> std::io::Result<()> {
     // A flooding stream cannot starve stderr, cancellation or the deadline.
@@ -487,7 +479,7 @@ impl ChildGuard {
         #[cfg(target_os = "macos")]
         let result = {
             unsafe {
-                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+                crate::unix_ffi::kill_pid(-(self.child.id() as i32), libc::SIGKILL);
             }
             let _ = self.child.kill();
             false
@@ -506,23 +498,15 @@ impl Drop for ChildGuard {
 // Keep privileged syscall operations here; no root workspace File::open calls.
 #[cfg(target_os = "linux")]
 pub(super) fn control(fd: i32, name: &std::ffi::CStr, write: bool) -> std::io::Result<File> {
-    let fd = unsafe {
-        libc::openat(
-            fd,
-            name.as_ptr(),
-            (if write {
-                libc::O_WRONLY
-            } else {
-                libc::O_RDONLY
-            }) | libc::O_NOFOLLOW
-                | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        Err(errno())
+    let flags = (if write {
+        libc::O_WRONLY
     } else {
-        Ok(unsafe { File::from_raw_fd(fd) })
-    }
+        libc::O_RDONLY
+    }) | libc::O_NOFOLLOW
+        | libc::O_CLOEXEC;
+    // SAFETY: callers pass a descriptor that stays open for this `openat`.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    Ok(File::from(crate::unix_ffi::openat(borrowed, name, flags)?))
 }
 #[cfg(target_os = "linux")]
 pub(super) fn put(fd: i32, name: &std::ffi::CStr, value: &[u8]) -> std::io::Result<()> {
@@ -533,11 +517,7 @@ pub(super) fn trusted_root(path: &Path) -> std::io::Result<OwnedFd> {
     // Every ancestor must be protected too, preventing directory replacement.
     for end in 0..=names.len() {
         let fd = walk(&names[..end])?;
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        if unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
-            return Err(errno());
-        }
-        let st = unsafe { st.assume_init() };
+        let st = crate::unix_ffi::fstat(fd.as_fd())?;
         if st.st_uid != 0 || st.st_mode & 0o022 != 0 {
             return Err(std::io::Error::from_raw_os_error(libc::EPERM));
         }

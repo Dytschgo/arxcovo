@@ -11,7 +11,7 @@ use std::{
     io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::AsFd,
         unix::{
             ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt},
@@ -116,7 +116,6 @@ impl LayoutPass {
             if !parent.1.is_dir() {
                 return Err(refusal());
             }
-            let dir = parent.0.as_raw_fd();
             prefix.push(part);
             if self.0.contains_key(&prefix) {
                 continue;
@@ -127,24 +126,17 @@ impl LayoutPass {
             } else {
                 libc::O_PATH
             };
-            // SAFETY: dir is a borrowed directory descriptor, and name is a
-            // single NUL-terminated path component. The returned fd is owned.
-            let fd = unsafe {
-                libc::openat(
-                    dir,
-                    name.as_ptr(),
-                    access | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                )
-            };
-            if fd == -1 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    return Ok(false);
+            let file = match crate::unix_ffi::openat(
+                parent.0.as_fd(),
+                &name,
+                access | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            ) {
+                Ok(owned) => File::from(owned),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => {
+                    return Err(anyhow::Error::new(error).context("cluster-configuration"));
                 }
-                return Err(anyhow::Error::new(error).context("cluster-configuration"));
-            }
-            // SAFETY: openat succeeded and returned a new descriptor.
-            let file = unsafe { File::from_raw_fd(fd) };
+            };
             let metadata = file.metadata().map_err(|_| refusal())?;
             if metadata.is_symlink() {
                 return Err(refusal());
@@ -393,7 +385,10 @@ impl Settings {
         ordinary: Option<&OrdinaryRoots>,
     ) -> anyhow::Result<Checked> {
         // SAFETY: these identity getters take no pointers.
-        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let (uid, gid) = (
+            crate::unix_ffi::effective_uid(),
+            crate::unix_ffi::effective_gid(),
+        );
         let (settings, stamp) = if let Some(ordinary) = ordinary {
             Self::installed(path, intent, uid, gid, ordinary)?
         } else {
@@ -1309,7 +1304,9 @@ fn worker_control() -> Result<tokio::net::UnixStream, ()> {
     use std::os::fd::FromRawFd;
     // SAFETY: validation below checks the fixed inherited descriptor and
     // credentials before adopting ownership. Identity queries take no user pointers.
-    let valid = unsafe { libc::fcntl(CONTROL_FD, libc::F_GETFD) >= 0 && libc::geteuid() != 0 };
+    let valid = unsafe {
+        libc::fcntl(CONTROL_FD, libc::F_GETFD) >= 0 && crate::unix_ffi::effective_uid() != 0
+    };
     if !valid {
         return Err(());
     }
@@ -1655,10 +1652,10 @@ impl WorkerIdentity {
                 #[cfg(test)]
                 Self::Inherited(uid, gid) => (uid, gid),
             };
-            libc::getuid() == uid
-                && libc::geteuid() == uid
-                && libc::getgid() == gid
-                && libc::getegid() == gid
+            crate::unix_ffi::real_uid() == uid
+                && crate::unix_ffi::effective_uid() == uid
+                && crate::unix_ffi::real_gid() == gid
+                && crate::unix_ffi::effective_gid() == gid
         }
     }
 }
@@ -1732,7 +1729,7 @@ impl Child {
             return Err(ExitCode::Config);
         }
         // SAFETY: geteuid reads the current effective UID.
-        if unsafe { libc::geteuid() } != 0 {
+        if crate::unix_ffi::effective_uid() != 0 {
             return Err(ExitCode::Permissions);
         }
         let account = super::native::NativeResolver

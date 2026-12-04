@@ -287,22 +287,15 @@ fn child(_: &File, path: &Path, _: &OsStr) -> Result<File> {
 
 #[cfg(unix)]
 fn child(parent: &File, _: &Path, name: &OsStr) -> Result<File> {
-    use std::os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::ffi::OsStrExt,
-    };
+    use std::os::{fd::AsFd, unix::ffi::OsStrExt};
     let name = std::ffi::CString::new(name.as_bytes())?;
-    // SAFETY: parent stays open and name is a terminated, single path component.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    ensure!(fd >= 0, "dashboard asset open refused");
-    // SAFETY: openat returned a new descriptor that File now owns.
-    Ok(unsafe { File::from_raw_fd(fd) })
+    let opened = crate::unix_ffi::openat(
+        parent.as_fd(),
+        &name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+    )
+    .map_err(|_| anyhow::anyhow!("dashboard asset open refused"))?;
+    Ok(File::from(opened))
 }
 
 fn same_path(path: &Path, expected: &File, directory: bool) -> Result<()> {

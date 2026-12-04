@@ -329,7 +329,7 @@ fn hosted_custody_probe() {
     if mode != "deny-build" {
         // SAFETY: fixed process-local controls before any private file access.
         unsafe {
-            libc::umask(0o077);
+            crate::unix_ffi::umask(0o077);
             assert_eq!(libc::prctl(libc::PR_SET_DUMPABLE, 0), 0);
             assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE), 0);
         }
@@ -395,8 +395,8 @@ fn hosted_custody_probe() {
         });
         // SAFETY: fixed target PID; zero and SIGCONT cannot terminate the target.
         unsafe {
-            errno_denied(libc::kill(pid, 0).into());
-            errno_denied(libc::kill(pid, libc::SIGCONT).into());
+            errno_denied(crate::unix_ffi::kill_pid(pid, 0).into());
+            errno_denied(crate::unix_ffi::kill_pid(pid, libc::SIGCONT).into());
             errno_denied(libc::setresuid(21001, 21001, 21001).into());
             errno_denied(libc::setresgid(21001, 21001, 21001).into());
         }
@@ -410,7 +410,7 @@ fn hosted_custody_probe() {
     } else {
         // SAFETY: fixed process-local privacy controls, applied before secrets are opened.
         unsafe {
-            libc::umask(0o077);
+            crate::unix_ffi::umask(0o077);
             assert_eq!(libc::prctl(libc::PR_SET_DUMPABLE, 0), 0);
             assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE), 0);
         }

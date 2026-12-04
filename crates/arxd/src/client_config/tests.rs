@@ -122,7 +122,7 @@ impl Fixture {
             use std::os::unix::fs::MetadataExt;
             let m = fs::metadata(&self.out).unwrap();
             assert!(
-                m.nlink() == 1 && m.uid() == unsafe { libc::geteuid() },
+                m.nlink() == 1 && m.uid() == crate::unix_ffi::effective_uid(),
                 "file ownership/link"
             );
             assert!(m.mode() & 0o077 == 0, "file privacy");
@@ -546,7 +546,6 @@ fn unix_parent_privacy_and_symlink_ancestor() {
 #[cfg(unix)]
 #[test]
 fn unix_real_invalid_verify_retained_states() {
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
     struct Invalid {
         ops: Ops,
@@ -570,10 +569,7 @@ fn unix_real_invalid_verify_retained_states() {
             match self.kind {
                 0 => fs::hard_link(&self.path, format!("{}.link", self.path))?,
                 1 => {
-                    assert!(
-                        unsafe { libc::fchmod(f.as_raw_fd(), 0o640) } == 0,
-                        "fixture mode"
-                    );
+                    assert!(crate::unix_ffi::fchmod(f, 0o640).is_ok(), "fixture mode");
                 }
                 _ => self.ops.native.write(f, b"x")?,
             }
@@ -595,7 +591,7 @@ fn unix_real_invalid_verify_retained_states() {
         assert!(ops.ops.calls == steps(), "no later operation");
         let bytes = f.bytes();
         let m = fs::metadata(&f.out).unwrap();
-        assert!(m.uid() == unsafe { libc::geteuid() }, "fixture owner");
+        assert!(m.uid() == crate::unix_ffi::effective_uid(), "fixture owner");
         assert!(
             m.nlink() == if kind == 0 { 2 } else { 1 },
             "retained link count"

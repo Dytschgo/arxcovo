@@ -141,10 +141,7 @@ mod linux {
     use std::{
         fs::{self, File},
         io::{Read, Write},
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::fs::MetadataExt,
-        },
+        os::{fd::AsFd, unix::fs::MetadataExt},
         path::{Component, Path, PathBuf},
     };
     pub(super) struct Root {
@@ -156,7 +153,7 @@ mod linux {
     }
     fn privacy(m: &fs::Metadata, directory: bool) -> Result<(), Error> {
         // SAFETY: geteuid takes no pointers.
-        if m.uid() != unsafe { libc::geteuid() }
+        if m.uid() != crate::unix_ffi::effective_uid()
             || m.mode() & 0o077 != 0
             || (if directory {
                 !m.is_dir()
@@ -190,23 +187,17 @@ mod linux {
                 };
                 use std::os::unix::ffi::OsStrExt;
                 let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| Error::Layout)?;
-                // SAFETY: live directory descriptor, valid NUL-terminated name; returned fd owned here.
-                let fd = unsafe {
-                    libc::openat(
-                        dir.as_raw_fd(),
-                        name.as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                };
-                if fd < 0 {
-                    return Err(Error::Layout);
-                }
-                // SAFETY: successful openat transferred a new descriptor.
-                dir = unsafe { File::from_raw_fd(fd) };
+                let opened = crate::unix_ffi::openat(
+                    dir.as_fd(),
+                    &name,
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+                .map_err(|_| Error::Layout)?;
+                dir = File::from(opened);
                 let m = dir.metadata().map_err(|_| Error::Layout)?;
                 check(&m, components.peek().is_none())?;
                 // Ancestors may be root owned; writable shared ancestors require sticky protection.
-                if (m.uid() != 0 && m.uid() != unsafe { libc::geteuid() })
+                if (m.uid() != 0 && m.uid() != crate::unix_ffi::effective_uid())
                     || (m.mode() & 0o022 != 0 && !(m.uid() == 0 && m.mode() & 0o1000 != 0))
                 {
                     return Err(Error::Ownership);
@@ -239,13 +230,12 @@ mod linux {
                 } else {
                     libc::O_RDONLY
                 };
-            // SAFETY: checked retained directory, fixed basename, owned result.
-            let fd = unsafe { libc::openat(self.dir.as_raw_fd(), name.as_ptr(), flags, 0o600) };
-            if fd < 0 {
-                return Err(Error::Layout);
-            }
-            // SAFETY: fd is newly owned from successful openat.
-            let file = unsafe { File::from_raw_fd(fd) };
+            let opened = if create {
+                crate::unix_ffi::openat_create(self.dir.as_fd(), &name, flags, 0o600)
+            } else {
+                crate::unix_ffi::openat(self.dir.as_fd(), &name, flags)
+            };
+            let file = File::from(opened.map_err(|_| Error::Layout)?);
             privacy(&file.metadata().map_err(|_| Error::Layout)?, false)?;
             Ok(file)
         }
@@ -1062,8 +1052,7 @@ mod linux {
             }
             let lock = store.file("custody-lock", false)?;
             codec::lock(&store.read("custody-lock", 0)?)?;
-            // SAFETY: lock descriptor remains owned for Custody lifetime; nonblocking exclusive OS lock.
-            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if crate::unix_ffi::flock(lock.as_fd(), libc::LOCK_EX | libc::LOCK_NB).is_err() {
                 return Err(Error::Ownership);
             }
             Ok(lock)

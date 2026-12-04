@@ -432,7 +432,7 @@ impl Server {
             .qualify()
             .map_err(|_| BindError::Policy("control roles"))?;
         // SAFETY: identity queries take no pointers.
-        if unsafe { libc::geteuid() } != roles.daemon {
+        if crate::unix_ffi::effective_uid() != roles.daemon {
             return Err(BindError::Policy("daemon UID"));
         }
         let identities = route(&path, roles.owner, roles.daemon, Some(roles.group))?;
@@ -705,7 +705,7 @@ fn peer_matches(uid: u32, pid: Option<i32>, expected: u32) -> bool {
 
 pub(super) async fn connect(path: &Path, daemon: u32) -> Result<UnixStream, Failure> {
     // SAFETY: identity query takes no pointers.
-    let owner = unsafe { libc::geteuid() };
+    let owner = crate::unix_ffi::effective_uid();
     if owner == 0 || daemon == 0 || owner == daemon || daemon == u32::MAX {
         return Err(Failure::Refused);
     }
@@ -846,7 +846,7 @@ mod tests;
 #[tokio::test]
 async fn time_evidence_is_fixed_and_owner_only() {
     // SAFETY: getuid takes no arguments.
-    let owner = unsafe { libc::geteuid() };
+    let owner = crate::unix_ffi::effective_uid();
     for (tag, payload, uid, reply_tag, expected) in [
         (
             TIME_EVIDENCE,

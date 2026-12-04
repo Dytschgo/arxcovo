@@ -3,7 +3,6 @@ use std::{
     ffi::CString,
     fs::File,
     io::{self, Write},
-    mem::MaybeUninit,
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
 };
 fn cv(value: i32) -> io::Result<()> {
@@ -14,19 +13,15 @@ fn cv(value: i32) -> io::Result<()> {
     }
 }
 fn stat(fd: ClientHandle<'_>) -> io::Result<libc::stat> {
-    let mut s = MaybeUninit::uninit();
-    cv(unsafe { libc::fstat(fd.as_raw_fd(), s.as_mut_ptr()) })?;
-    Ok(unsafe { s.assume_init() })
+    crate::unix_ffi::fstat(fd)
 }
 pub(super) fn elevated() -> Result<bool, ClientError> {
-    Ok(unsafe {
-        elevated_ids(
-            libc::getuid(),
-            libc::geteuid(),
-            libc::getgid(),
-            libc::getegid(),
-        )
-    })
+    Ok(elevated_ids(
+        crate::unix_ffi::real_uid(),
+        crate::unix_ffi::effective_uid(),
+        crate::unix_ffi::real_gid(),
+        crate::unix_ffi::effective_gid(),
+    ))
 }
 pub(super) fn elevated_ids(
     uid: libc::uid_t,
@@ -42,18 +37,11 @@ fn open_at(
     flags: i32,
     mode: libc::mode_t,
 ) -> io::Result<OwnedFd> {
-    let raw = unsafe {
-        libc::openat(
-            fd.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            libc::c_uint::from(mode),
-        )
-    };
-    if raw == -1 {
-        Err(io::Error::last_os_error())
+    let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    if (flags & libc::O_CREAT) == 0 {
+        crate::unix_ffi::openat(fd, name, flags)
     } else {
-        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+        crate::unix_ffi::openat_create(fd, name, flags, mode)
     }
 }
 pub(super) struct Parent {
@@ -82,11 +70,11 @@ impl Parent {
             let (next, created) = match opened {
                 Ok(f) => (f, false),
                 Err(e) if e.kind() == io::ErrorKind::NotFound && i + 1 == names.len() => {
-                    let result = unsafe { libc::mkdirat(fd.as_raw_fd(), c.as_ptr(), 0o700) };
-                    let made = result == 0;
-                    if !made && io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
-                        return Err(ClientError::Parent);
-                    }
+                    let made = match crate::unix_ffi::mkdirat(fd, &c, 0o700) {
+                        Ok(()) => true,
+                        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => false,
+                        Err(_) => return Err(ClientError::Parent),
+                    };
                     (
                         open_at(fd, &c, libc::O_RDONLY | libc::O_DIRECTORY, 0)
                             .map_err(|_| ClientError::Parent)?,
@@ -98,7 +86,7 @@ impl Parent {
             if i + 1 == names.len() {
                 private_directory(next.as_fd()).map_err(|_| ClientError::Parent)?;
                 if created {
-                    cv(unsafe { libc::fchmod(next.as_raw_fd(), 0o700) })
+                    crate::unix_ffi::fchmod(next.as_fd(), 0o700)
                         .map_err(|_| ClientError::Parent)?;
                 }
             }
@@ -131,7 +119,7 @@ impl Parent {
 fn private_directory(fd: ClientHandle<'_>) -> io::Result<()> {
     let s = stat(fd)?;
     if s.st_mode & libc::S_IFMT != libc::S_IFDIR
-        || s.st_uid != unsafe { libc::geteuid() }
+        || s.st_uid != crate::unix_ffi::effective_uid()
         || s.st_mode & 0o077 != 0
     {
         return Err(io::Error::other("private directory"));
@@ -144,7 +132,7 @@ pub(super) struct NativeFileOps {
 impl NativeFileOps {
     pub(super) fn new() -> io::Result<Self> {
         Ok(Self {
-            uid: unsafe { libc::geteuid() },
+            uid: crate::unix_ffi::effective_uid(),
         })
     }
     pub(super) fn verify_with(
@@ -167,17 +155,17 @@ impl NativeFileOps {
 }
 impl PostCreateOps for NativeFileOps {
     fn mode(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
-        cv(unsafe { libc::fchmod(f.as_raw_fd(), 0o600) })
+        crate::unix_ffi::fchmod(f, 0o600)
     }
     fn write(&mut self, f: ClientHandle<'_>, json: &[u8]) -> io::Result<()> {
         let mut file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(f.as_raw_fd()) });
         file.write_all(json)
     }
     fn flush(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
-        cv(unsafe { libc::fsync(f.as_raw_fd()) })
+        crate::unix_ffi::fsync(f)
     }
     fn sync_parent(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
-        cv(unsafe { libc::fsync(f.as_raw_fd()) })
+        crate::unix_ffi::fsync(f)
     }
     fn verify(&mut self, f: ClientHandle<'_>, expected: u64) -> io::Result<()> {
         self.verify_with(|| stat(f), expected)
