@@ -364,6 +364,19 @@ SCOPES = {
                   "and check_sender node matching",
         "shards": 4,
     },
+    "cluster-pki-ca-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/cluster/pki/ca.rs"],
+        "tests": [],
+        "lib_tests": "cluster::pki::",
+        "covers": "Cluster PKI CA fence: ClusterCa::generate clock/validity/P-256 CA "
+                  "creation, ClusterCa::load DER bounds/root-fingerprint/X.509 "
+                  "self-issued/BasicConstraints/KeyUsage/algorithm/SAN/self-signature/"
+                  "key-SPKI/expiry checks, spki_digest, fingerprint/cert_der, "
+                  "leaf_validity/leaf_fits window bounds, and sign_leaf ticket-CSR "
+                  "binding, serial formatting, leaf extensions, and MAX_CSR cap",
+        "shards": 6,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {

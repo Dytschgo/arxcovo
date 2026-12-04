@@ -35,6 +35,7 @@ on:
           - cluster-enrollment-anchor-fence
           - cluster-enrollment-codec-fence
           - cluster-pki-verify-fence
+          - cluster-pki-ca-fence
 permissions:
   contents: read
 concurrency:
