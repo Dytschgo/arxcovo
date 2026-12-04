@@ -204,34 +204,33 @@ pub(in super::super) async fn run_windows(
         return Err(reason);
     }
     let launch = |phase| budget.stage(phase, LIMIT).ok_or(reason);
-    commands
-        .install_or_boot(
-            BootFiles {
-                disk,
-                vars,
-                backing: None,
-                media: vec![
-                    (
-                        ArtifactRole::WindowsInstallIso,
-                        bound_pin(&input.iso.pin.path, &input.iso.pin, 32 * GIB)?,
-                    ),
-                    (ArtifactRole::WindowsAnswerSeed, seed),
-                    (
-                        ArtifactRole::WindowsDriverMedium,
-                        bound_pin(
-                            &input.driver_medium.pin.path,
-                            &input.driver_medium.pin,
-                            2 * GIB,
-                        )?,
-                    ),
-                ],
-            },
-            Some(launch(InstallerPhase::WindowsSetup)?),
-            None,
-            2,
-            |_| Box::pin(async { Err(NativeRefusal::InstallerPhaseMismatch) }),
-        )
-        .await?;
+    Box::pin(commands.install_or_boot(
+        BootFiles {
+            disk,
+            vars,
+            backing: None,
+            media: vec![
+                (
+                    ArtifactRole::WindowsInstallIso,
+                    bound_pin(&input.iso.pin.path, &input.iso.pin, 32 * GIB)?,
+                ),
+                (ArtifactRole::WindowsAnswerSeed, seed),
+                (
+                    ArtifactRole::WindowsDriverMedium,
+                    bound_pin(
+                        &input.driver_medium.pin.path,
+                        &input.driver_medium.pin,
+                        2 * GIB,
+                    )?,
+                ),
+            ],
+        },
+        Some(launch(InstallerPhase::WindowsSetup)?),
+        None,
+        2,
+        |_| Box::pin(async { Err(NativeRefusal::InstallerPhaseMismatch) }),
+    ))
+    .await?;
     // The source remains held and immutable. The per-run copy is expected
     // to change when Setup consumes its one-shot BootNext entry.
     setup.read()?;
@@ -245,8 +244,8 @@ pub(in super::super) async fn run_windows(
     };
     let signal = cancel.clone();
     let readiness = prepared.image.probe(true);
-    commands
-        .install_or_boot(candidate()?, None, None, 3, |guest| {
+    Box::pin(
+        commands.install_or_boot(candidate()?, None, None, 3, |guest| {
             Box::pin(async move {
                 if guest.run_script(&signal, readiness, 30).await
                     != Ok((ScriptStatus::Exited, Some(0)))
@@ -259,8 +258,9 @@ pub(in super::super) async fn run_windows(
                 }
                 Ok(())
             })
-        })
-        .await?;
+        }),
+    )
+    .await?;
     let slots = PairSlots {
         disk: ArtifactSlot {
             generation: baseline.run(),
@@ -273,16 +273,15 @@ pub(in super::super) async fn run_windows(
             key: [2; 16],
         },
     };
-    let released = commands
-        .install_or_boot(
-            candidate()?,
-            Some(launch(InstallerPhase::WindowsFinalize)?),
-            Some(slots),
-            4,
-            |_| Box::pin(async { Err(NativeRefusal::InstallerPhaseMismatch) }),
-        )
-        .await?
-        .ok_or(reason)?;
+    let released = Box::pin(commands.install_or_boot(
+        candidate()?,
+        Some(launch(InstallerPhase::WindowsFinalize)?),
+        Some(slots),
+        4,
+        |_| Box::pin(async { Err(NativeRefusal::InstallerPhaseMismatch) }),
+    ))
+    .await?
+    .ok_or(reason)?;
     let mut golden = open_material(&disk_path, Some(disk_id), false)?;
     let mut golden_vars = open_material(&vars_path, Some(vars_id), false)?;
     let pinned_disk = hash_at_rest(&mut golden, DISK + GIB, deadline.into_std())?;
@@ -342,50 +341,49 @@ pub(in super::super) async fn run_windows(
         let signal = cancel.clone();
         let fingerprint = Rc::new(Cell::new(None));
         let received = fingerprint.clone();
-        let verified = commands
-            .install_or_boot(
-                BootFiles {
-                    disk: overlay,
-                    vars,
-                    backing: Some(backing),
-                    media: vec![],
-                },
-                None,
-                None,
-                6 + index as u64 * 2,
-                |guest| {
-                    Box::pin(async move {
-                        if guest.run_script(&signal, checked, 30).await
+        let verified = Box::pin(commands.install_or_boot(
+            BootFiles {
+                disk: overlay,
+                vars,
+                backing: Some(backing),
+                media: vec![],
+            },
+            None,
+            None,
+            6 + index as u64 * 2,
+            |guest| {
+                Box::pin(async move {
+                    if guest.run_script(&signal, checked, 30).await
+                        != Ok((ScriptStatus::Exited, Some(0)))
+                        || guest
+                            .run_script(&signal, WINDOWS_SIGNED.to_owned(), 30)
+                            .await
                             != Ok((ScriptStatus::Exited, Some(0)))
-                            || guest
-                                .run_script(&signal, WINDOWS_SIGNED.to_owned(), 30)
-                                .await
-                                != Ok((ScriptStatus::Exited, Some(0)))
-                            || guest.run_script(&signal, script, 30).await
-                                != Ok((ScriptStatus::Exited, Some(0)))
-                            || guest
-                                .run_script(&signal, "Start-Sleep -Seconds 60".to_owned(), 2)
-                                .await
-                                != Ok((ScriptStatus::TimedOut, None))
-                        {
-                            return Err(NativeRefusal::GuestEndpointUnverified);
-                        }
-                        let mut fingerprints = [0; 3];
-                        for (kind, fingerprint) in fingerprints.iter_mut().enumerate() {
-                            let script = format!("$identityKind={kind}\n{WINDOWS_IDENTITY}");
-                            match guest.run_script(&signal, script, 30).await {
-                                Ok((ScriptStatus::Exited, Some(value @ 1..=0x4000_0000))) => {
-                                    *fingerprint = value;
-                                }
-                                _ => return Err(NativeRefusal::GuestEndpointUnverified),
+                        || guest.run_script(&signal, script, 30).await
+                            != Ok((ScriptStatus::Exited, Some(0)))
+                        || guest
+                            .run_script(&signal, "Start-Sleep -Seconds 60".to_owned(), 2)
+                            .await
+                            != Ok((ScriptStatus::TimedOut, None))
+                    {
+                        return Err(NativeRefusal::GuestEndpointUnverified);
+                    }
+                    let mut fingerprints = [0; 3];
+                    for (kind, fingerprint) in fingerprints.iter_mut().enumerate() {
+                        let script = format!("$identityKind={kind}\n{WINDOWS_IDENTITY}");
+                        match guest.run_script(&signal, script, 30).await {
+                            Ok((ScriptStatus::Exited, Some(value @ 1..=0x4000_0000))) => {
+                                *fingerprint = value;
                             }
+                            _ => return Err(NativeRefusal::GuestEndpointUnverified),
                         }
-                        received.set(Some(fingerprints));
-                        Ok(())
-                    })
-                },
-            )
-            .await;
+                    }
+                    received.set(Some(fingerprints));
+                    Ok(())
+                })
+            },
+        ))
+        .await;
         let receipts = witnesses.settle().await.map_err(|_| reason)?;
         verified?;
         if receipts != 0

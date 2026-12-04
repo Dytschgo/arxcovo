@@ -20,6 +20,7 @@ pub enum ExecutionUnavailable {
     OwnerSessionAbsent,
 }
 impl ExecutionUnavailable {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NotConfigured => "not_configured",
@@ -39,19 +40,21 @@ impl ExecutionUnavailable {
             Self::OwnerSessionAbsent => "owner_session_absent",
         }
     }
+    #[must_use]
     pub fn stored_reason(self) -> Reason {
         match self {
-            Self::NotConfigured => Reason::Unavailable,
-            Self::ServiceModeRequired => Reason::Unavailable,
-            Self::PlatformUnsupported | Self::OwnerSessionAbsent => Reason::Unavailable,
-            Self::AccountMissing => Reason::PreflightFailed,
-            Self::AccountIdentityChanged => Reason::PreflightFailed,
-            Self::RightsMismatch => Reason::PreflightFailed,
-            Self::AdminUnsupportedOnPlatform => Reason::PreflightFailed,
-            Self::BatchRightMissing => Reason::PreflightFailed,
-            Self::MechanismUnavailable => Reason::PreflightFailed,
-            Self::ServiceReconfigurationRequired => Reason::PreflightFailed,
-            Self::PreflightFailed => Reason::PreflightFailed,
+            Self::NotConfigured
+            | Self::ServiceModeRequired
+            | Self::PlatformUnsupported
+            | Self::OwnerSessionAbsent => Reason::Unavailable,
+            Self::AccountMissing
+            | Self::AccountIdentityChanged
+            | Self::RightsMismatch
+            | Self::AdminUnsupportedOnPlatform
+            | Self::BatchRightMissing
+            | Self::MechanismUnavailable
+            | Self::ServiceReconfigurationRequired
+            | Self::PreflightFailed => Reason::PreflightFailed,
             Self::Quarantined => Reason::Quarantined,
             Self::Busy => Reason::Busy,
             Self::Stopping => Reason::Shutdown,

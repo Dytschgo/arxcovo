@@ -1312,9 +1312,11 @@ async fn running_command_ends_on_session_expiry_or_shutdown_despite_traffic() {
         // Stream traffic is not session activity. Wait for each pong so the
         // server has consumed the traffic before it closes the socket.
         for _ in 0..3 {
-            peer.send(ClientMessage::Ping(Default::default()))
-                .await
-                .unwrap();
+            peer.send(ClientMessage::Ping(
+                tokio_tungstenite::tungstenite::Bytes::default(),
+            ))
+            .await
+            .unwrap();
             assert!(matches!(receive(&mut peer).await, ClientMessage::Pong(_)));
         }
         let mut stop = None;
@@ -1377,9 +1379,11 @@ async fn pre_authentication_control_frames_share_the_socket_budget() {
         .unwrap();
     // Paused time grants no refill: the 17th frame exceeds the 16-frame burst.
     for _ in 0..17 {
-        peer.send(ClientMessage::Ping(Default::default()))
-            .await
-            .unwrap();
+        peer.send(ClientMessage::Ping(
+            tokio_tungstenite::tungstenite::Bytes::default(),
+        ))
+        .await
+        .unwrap();
     }
     assert_eq!(close_skipping_keepalive(&mut peer).await, 1008);
     server.await.unwrap();

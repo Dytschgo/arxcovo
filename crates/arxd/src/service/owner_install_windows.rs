@@ -269,7 +269,8 @@ fn directory(path: &Path, policy: &ProtectionPolicy, share: u32) -> Result<File,
     let sd = descriptor(&policy.creation_descriptor())?;
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())
+            .expect("size fits in u32"),
         lpSecurityDescriptor: sd.as_ptr(),
         bInheritHandle: 0,
     };

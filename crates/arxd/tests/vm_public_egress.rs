@@ -2,6 +2,8 @@
 //! fixtures only; no QEMU, network or elevation. Real egress is
 //! **unverified on real hardware**.
 
+use std::fmt::Write;
+
 use arxd::{
     config::VmRuntimeProfile,
     vm::{
@@ -45,7 +47,7 @@ fn route() -> RouteObservation {
 fn seal(head: &str, deny: &[&str]) -> String {
     let mut text = head.to_owned();
     for entry in deny {
-        text.push_str(&format!("deny={entry}\n"));
+        let _ = writeln!(text, "deny={entry}");
     }
     let digest = hex::encode(Sha256::digest(text.as_bytes()));
     text + &format!("fingerprint={digest}\n")
@@ -624,7 +626,7 @@ fn policy_parse_accepts_exactly_the_v1_contract() {
     let mut nul = text.clone().into_bytes();
     nul[10] = 0;
     assert_eq!(PublicEgressPolicy::parse(&nul), Err(PolicyMalformed));
-    let many: Vec<String> = (0..=MAX_POLICY_DENY as u32)
+    let many: Vec<String> = (0..=u32::try_from(MAX_POLICY_DENY).expect("deny limit fits in u32"))
         .map(|n| format!("{}/32", Ipv4Addr::from(0x2d00_0000 + n)))
         .collect();
     let refs: Vec<&str> = many.iter().map(String::as_str).collect();

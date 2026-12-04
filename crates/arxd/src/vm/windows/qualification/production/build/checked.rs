@@ -48,9 +48,11 @@ impl<'a> HealthSession for CheckedHealth<'_, 'a> {
     ) -> Result<(ScriptStatus, Option<u32>), Q> {
         let (script, timeout_s) = probe.into_parts();
         let fresh = self.fresh;
-        let result = self
-            .launch
-            .exchange_script(script, timeout_s, by, self.cancel, move || fresh(by))
+        let result =
+            Box::pin(
+                self.launch
+                    .exchange_script(script, timeout_s, by, self.cancel, move || fresh(by)),
+            )
             .await;
         if result.is_err() {
             let (disposition, _) = self.launch.stop_generation(self.cancel, || true).await;
@@ -320,9 +322,9 @@ impl<S: SelectedSource, C: Clock> Effects for Checked<'_, S, C> {
                     cutoff,
                     cancelled: &cancelled,
                 };
-                let release = run_health(session, run, |validation| {
+                let release = Box::pin(run_health(session, run, |validation| {
                     self.qualification.windows_health(recipe, validation)
-                })
+                }))
                 .await?;
                 (release, None)
             }
@@ -415,10 +417,9 @@ impl ForegroundQualification {
             },
             owner: self.held.token.account.0,
         };
-        build
-            .run(&effects, primary, || {
-                self.reserve_workspace(slots.verification.disk.generation, &ledger)
-            })
-            .await
+        Box::pin(build.run(&effects, primary, || {
+            self.reserve_workspace(slots.verification.disk.generation, &ledger)
+        }))
+        .await
     }
 }

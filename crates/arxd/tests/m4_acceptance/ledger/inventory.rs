@@ -155,11 +155,11 @@ mod inventory_fixtures {
                     generation,
                     disk_key,
                     disk_id.file,
-                    disk_bytes.len() as i64,
+                    i64::try_from(disk_bytes.len()).expect("length fits in i64"),
                     disk_digest,
                     vars_key,
                     vars_id.file,
-                    vars_bytes.len() as i64,
+                    i64::try_from(vars_bytes.len()).expect("length fits in i64"),
                     vars_digest,
                 ],
             )
@@ -175,7 +175,7 @@ mod inventory_fixtures {
                 dir_id.file,
                 disk_id.file,
                 disk_digest,
-                disk_bytes.len() as i64,
+                i64::try_from(disk_bytes.len()).expect("length fits in i64"),
             ],
         )
         .unwrap();
@@ -189,7 +189,7 @@ mod inventory_fixtures {
                 dir_id.file,
                 vars_id.file,
                 vars_digest,
-                vars_bytes.len() as i64,
+                i64::try_from(vars_bytes.len()).expect("length fits in i64"),
             ],
         )
         .unwrap();

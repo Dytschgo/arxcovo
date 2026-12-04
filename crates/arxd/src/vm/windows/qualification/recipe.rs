@@ -421,7 +421,7 @@ impl ForegroundQualification {
                     || golden.pin().is_none()
                     || !self.production_root().path.contains(path)
                     || pin.identity.volume != binding.production.volume
-                    || !pin._ancestors.iter().any(|ancestor| {
+                    || !pin.ancestors.iter().any(|ancestor| {
                         file_identity(ancestor, true).is_ok_and(|(id, _)| id == binding.production)
                     })
                 {

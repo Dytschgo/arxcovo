@@ -149,16 +149,17 @@ mod tests {
             ("qemu-img.exe", image),
             ("share/QEMU,tcx.bin", firmware),
         ];
-        let manifest: String = entries
-            .iter()
-            .map(|(name, bytes)| {
-                format!(
+        let mut manifest = String::new();
+        for (name, bytes) in entries {
+            let _ = std::fmt::Write::write_fmt(
+                &mut manifest,
+                format_args!(
                     "{} {}  {name}\n",
                     bytes.len(),
                     hex::encode(Sha256::digest(bytes))
-                )
-            })
-            .collect();
+                ),
+            );
+        }
         let manifest = manifest.as_bytes();
         let pin = DistributionPin {
             receipt: bytes_pin(receipt),

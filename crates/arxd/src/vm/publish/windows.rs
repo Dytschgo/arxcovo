@@ -49,7 +49,12 @@ fn wide(value: &OsStr) -> Vec<u16> {
 
 fn connector_environment(credential: &str) -> io::Result<Vec<u16>> {
     let mut root = [0u16; MAX_PATH as usize];
-    let length = unsafe { GetSystemWindowsDirectoryW(root.as_mut_ptr(), root.len() as u32) };
+    let length = unsafe {
+        GetSystemWindowsDirectoryW(
+            root.as_mut_ptr(),
+            u32::try_from(root.len()).expect("path buffer fits in u32"),
+        )
+    };
     if length == 0 {
         return Err(io::Error::last_os_error());
     }

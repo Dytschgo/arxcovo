@@ -42,7 +42,7 @@ impl ProductionWorkspace {
         if slot.generation != self.binding.generation
             || pin.identity != identity
             || pin.identity.volume != self.root.identity.volume
-            || !pin._ancestors.last().is_some_and(|parent| {
+            || !pin.ancestors.last().is_some_and(|parent| {
                 file_identity(parent, true).is_ok_and(|(id, _)| id == self.root.identity)
             })
         {
@@ -149,7 +149,7 @@ fn has_exact_leaf(file: &File, name: &str) -> bool {
         GetFinalPathNameByHandleW(
             file.as_raw_handle(),
             path.as_mut_ptr(),
-            path.len() as u32,
+            u32::try_from(path.len()).expect("path buffer fits in u32"),
             VOLUME_NAME_GUID,
         )
     } as usize;
@@ -198,14 +198,14 @@ fn hold_workspace_under(
         return Err(reason);
     }
     let ancestors = production
-        ._ancestors
+        .ancestors
         .iter()
         .chain(std::iter::once(&production.leaf))
         .map(File::try_clone)
         .collect::<io::Result<Vec<_>>>()
         .map_err(|_| reason)?;
     let root = PathPin {
-        _ancestors: ancestors,
+        ancestors,
         leaf,
         identity,
         allocated,
@@ -1020,7 +1020,7 @@ impl<'a> NativeLaunch<'a> {
         };
         match self.live.as_deref_mut() {
             Some((_, guest)) if !cancel.is_cancelled() => {
-                monitor_guest_exchange(
+                Box::pin(monitor_guest_exchange(
                     async {
                         match request {
                             GuestRequest::Ping => guest.ping(cancel).await.map(|()| None),
@@ -1039,7 +1039,7 @@ impl<'a> NativeLaunch<'a> {
                     cancel,
                     Duration::from_secs(seconds),
                     cap,
-                )
+                ))
                 .await
             }
             _ => Err(unavailable),

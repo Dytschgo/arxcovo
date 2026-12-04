@@ -76,6 +76,7 @@ pub struct LoadedClient {
 
 impl LoadedClient {
     #[cfg(windows)]
+    #[must_use]
     pub fn address(&self) -> &str {
         &self.ordinary.address
     }

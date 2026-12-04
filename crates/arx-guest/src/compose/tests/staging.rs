@@ -416,7 +416,10 @@ fn cached_staging_enforces_exact_byte_count() {
     h.hello();
     let input = bytes(&manifest());
     let digest = h.stage(&input);
-    for wrong in [input.len() as u32 + 1, input.len() as u32 - 1] {
+    for wrong in [
+        u32::try_from(input.len()).expect("length fits in u32") + 1,
+        u32::try_from(input.len()).expect("length fits in u32") - 1,
+    ] {
         let reply = h.svc.handle(ComposeRequest::ComposeStageBegin {
             id: 8,
             digest: digest.clone(),
@@ -428,7 +431,7 @@ fn cached_staging_enforces_exact_byte_count() {
     let exact = h.svc.handle(ComposeRequest::ComposeStageBegin {
         id: 8,
         digest,
-        total_bytes: input.len() as u32,
+        total_bytes: u32::try_from(input.len()).expect("length fits in u32"),
         chunks: 1,
     });
     assert!(matches!(
@@ -437,6 +440,6 @@ fn cached_staging_enforces_exact_byte_count() {
             received_bytes,
             next_index: 1,
             ..
-        } if received_bytes == input.len() as u32
+        } if received_bytes == u32::try_from(input.len()).expect("length fits in u32")
     ));
 }

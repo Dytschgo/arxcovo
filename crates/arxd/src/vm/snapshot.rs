@@ -52,6 +52,7 @@ impl SnapshotName {
         Ok(Self(name.to_ascii_lowercase()))
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -350,30 +351,39 @@ impl CopyPlan {
         })
     }
 
+    #[must_use]
     pub fn intent(&self) -> &Intent {
         &self.intent
     }
 
+    #[must_use]
     pub fn volume(&self) -> u64 {
         self.volume
     }
 
+    #[must_use]
     pub fn destination_paths(&self) -> &[LocalPath; 2] {
         &self.destination_paths
     }
 
     /// Incremental reservation for `VmPolicy::disk`. Active and selected
     /// source claims remain independently charged. Golden charge is shared.
+    #[must_use]
     pub fn additional_claim(&self) -> DiskClaim {
         self.claim
     }
 
+    #[must_use]
     pub fn coexistence_bytes(&self) -> u64 {
         self.coexistence_bytes
     }
 
+    #[must_use]
     pub fn artifact_role(&self, side: Side, file: FileRole) -> ArtifactRole {
-        use ArtifactRole::*;
+        use ArtifactRole::{
+            GuestDisk, SnapshotDisk, SnapshotStagingDisk, SnapshotStagingVars, SnapshotVars,
+            StaticDisk, StaticVars, Vars,
+        };
         match (side, file) {
             (Side::Staging, FileRole::Disk) => SnapshotStagingDisk,
             (Side::Staging, FileRole::Vars) => SnapshotStagingVars,
@@ -445,6 +455,7 @@ impl<'a> CopyBudget<'a> {
 }
 
 impl CopyBudget<'_> {
+    #[must_use]
     pub fn deadline(&self) -> Instant {
         self.deadline
     }
@@ -714,6 +725,7 @@ pub struct VerifiedCopy<'a> {
 }
 
 impl VerifiedCopy<'_> {
+    #[must_use]
     pub fn pair(&self) -> &StoredPair {
         &self.pair
     }

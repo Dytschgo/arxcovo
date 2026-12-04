@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn exact_recipe_and_qmp_pause_require_custody_and_settle() {
     let mut host = Fake::default();
-    let result = host.run().await;
+    let result = Box::pin(host.run()).await;
     assert_eq!(
         result,
         TrialResult {
@@ -49,7 +49,7 @@ async fn missing_contract_and_claim_refuse_before_create() {
             fail: Some((step, reason)),
             ..Fake::default()
         };
-        let result = host.run().await;
+        let result = Box::pin(host.run()).await;
         assert_eq!(result.paused, Err(Failure::Refused(reason)));
         let expected = match step {
             Step::ProveContract => vec![Step::ProveContract],
@@ -67,7 +67,10 @@ async fn failed_creation_assignment_or_resume_stops_without_qmp() {
             fail: Some((step, JOB)),
             ..Fake::default()
         };
-        assert_eq!(host.run().await.paused, Err(Failure::Refused(JOB)));
+        assert_eq!(
+            Box::pin(host.run()).await.paused,
+            Err(Failure::Refused(JOB))
+        );
         assert!(
             host.steps()
                 .ends_with(&[Step::Stop, Step::Reopen, Step::Settle])
@@ -84,7 +87,7 @@ async fn prelaunch_status_still_requires_inventory_recheck() {
         fail: Some((Step::VerifyOpens, OPENS)),
         ..Fake::default()
     };
-    let result = host.run().await;
+    let result = Box::pin(host.run()).await;
     assert_eq!(result.paused, Err(Failure::Refused(OPENS)));
     assert_eq!(result.release, StopDisposition::DirtyRelease);
     assert!(
@@ -100,7 +103,10 @@ async fn preflight_capability_cannot_substitute_for_whpx_initialization() {
         fail: Some((Step::VerifyWhpx, refusal)),
         ..Fake::default()
     };
-    assert_eq!(host.run().await.paused, Err(Failure::Refused(refusal)));
+    assert_eq!(
+        Box::pin(host.run()).await.paused,
+        Err(Failure::Refused(refusal))
+    );
     assert!(host.steps().ends_with(&[
         Step::Resume,
         Step::VerifyWhpx,
@@ -123,14 +129,20 @@ async fn preflight_capability_cannot_substitute_for_whpx_initialization() {
 async fn cancellation_before_claim_and_after_resume_suppresses_qmp() {
     let mut cancelled = Fake::default();
     cancelled.cancel.cancel();
-    assert_eq!(cancelled.run().await.paused, Err(Failure::Cancelled));
+    assert_eq!(
+        Box::pin(cancelled.run()).await.paused,
+        Err(Failure::Cancelled)
+    );
     assert!(cancelled.steps().is_empty());
 
     let mut after_resume = Fake {
         cancel_on_resume: true,
         ..Fake::default()
     };
-    assert_eq!(after_resume.run().await.paused, Err(Failure::Cancelled));
+    assert_eq!(
+        Box::pin(after_resume.run()).await.paused,
+        Err(Failure::Cancelled)
+    );
     assert!(
         after_resume
             .steps()
@@ -151,7 +163,10 @@ async fn missing_or_late_release_proof_keeps_the_slot_charged() {
             stop,
             ..Fake::default()
         };
-        assert_eq!(host.run().await.release, StopDisposition::ChargedQuarantine);
+        assert_eq!(
+            Box::pin(host.run()).await.release,
+            StopDisposition::ChargedQuarantine
+        );
         assert!(!host.steps().contains(&Step::Reopen));
         assert!(host.charge_retained);
     }
@@ -161,7 +176,10 @@ async fn missing_or_late_release_proof_keeps_the_slot_charged() {
             late_reopen,
             ..Fake::default()
         };
-        assert_eq!(host.run().await.release, StopDisposition::ChargedQuarantine);
+        assert_eq!(
+            Box::pin(host.run()).await.release,
+            StopDisposition::ChargedQuarantine
+        );
         assert!(host.steps().contains(&Step::Reopen));
         assert!(host.charge_retained);
     }

@@ -340,18 +340,18 @@ impl Fake {
     }
 
     async fn run(&mut self) -> TrialResult {
-        self.run_for(BUDGET).await
+        Box::pin(self.run_for(BUDGET)).await
     }
 
     async fn run_for(&mut self, budget: Duration) -> TrialResult {
-        self.run_purpose(LaunchPurpose::Paused, budget).await
+        Box::pin(self.run_purpose(LaunchPurpose::Paused, budget)).await
     }
 
     async fn run_purpose(&mut self, purpose: LaunchPurpose<'_>, budget: Duration) -> TrialResult {
         let paths = fixture_paths();
         let plan = fixture_plan(&paths, purpose);
         let cancel = self.cancel.clone();
-        run(self, &plan, &cancel, Tick::now() + budget, BUDGET).await
+        Box::pin(run(self, &plan, &cancel, Tick::now() + budget, BUDGET)).await
     }
 }
 
@@ -717,7 +717,7 @@ async fn peer_remote_error_text_never_reaches_the_serialized_record() {
         capture_refusal: true,
         ..Fake::default()
     };
-    let result = host.run().await;
+    let result = Box::pin(host.run()).await;
     let detail = PausedCheck::QmpChannel {
         step: PausedQmpStep::Capabilities,
         error: ChannelError::Remote,
@@ -787,7 +787,7 @@ async fn supervisor_loss_collector_requires_the_independent_observations() {
             reopen,
             ..Fake::default()
         };
-        let result = collect_supervisor_loss(
+        let result = Box::pin(collect_supervisor_loss(
             &mut host,
             &plan,
             &Shutdown::default(),
@@ -801,7 +801,7 @@ async fn supervisor_loss_collector_requires_the_independent_observations() {
                     job_empty_notified: empty,
                 })
             },
-        )
+        ))
         .await;
         let complete = exited && empty && reopen;
         assert_eq!(result.accepted, complete);
@@ -844,7 +844,7 @@ async fn controlled_fault_collector_requires_its_exact_refusal_and_verified_reop
             ..Fake::default()
         };
         let sampled = Cell::new(false);
-        let (result, observation) = collect_controlled_fault(
+        let (result, observation) = Box::pin(collect_controlled_fault(
             &mut host,
             &plan,
             &Shutdown::default(),
@@ -854,7 +854,7 @@ async fn controlled_fault_collector_requires_its_exact_refusal_and_verified_reop
                 sampled.set(true);
                 Some(sample)
             },
-        )
+        ))
         .await;
         let accepted = wrong_refusal.is_none() && reopen && !suppress_denial;
         assert_eq!(observation, accepted.then_some(sample));

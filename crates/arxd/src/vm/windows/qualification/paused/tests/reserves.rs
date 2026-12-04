@@ -6,7 +6,7 @@ async fn inherited_job_refusal_is_projected_before_claim_or_create() {
         qualifier_in_job: true,
         ..Fake::default()
     };
-    let result = host.run().await;
+    let result = Box::pin(host.run()).await;
     let expected = ReserveFailure {
         step: ReserveStep::Admission,
         failure: ReserveCheck::QualifierInJob,
@@ -32,14 +32,14 @@ async fn ram_at_the_envelope_admits_and_one_byte_less_refuses_before_resume() {
             live_override: Some((call, |sample| sample.available_ram_bytes = REQUIRED_RAM)),
             ..Fake::default()
         };
-        assert_eq!(exact.run().await.paused, Ok(()));
+        assert_eq!(Box::pin(exact.run()).await.paused, Ok(()));
         assert!(exact.steps().contains(&Step::Resume));
 
         let mut short = Fake {
             live_override: Some((call, |sample| sample.available_ram_bytes = REQUIRED_RAM - 1)),
             ..Fake::default()
         };
-        let result = short.run().await;
+        let result = Box::pin(short.run()).await;
         assert_eq!(result.paused, Err(ram_refusal(step, REQUIRED_RAM - 1)));
         assert_eq!(result.release, StopDisposition::DirtyRelease);
         let steps = short.steps();
@@ -60,7 +60,7 @@ async fn ram_at_the_envelope_admits_and_one_byte_less_refuses_before_resume() {
         stop: Stop::ChildAlive,
         ..Fake::default()
     };
-    let result = uncertain.run().await;
+    let result = Box::pin(uncertain.run()).await;
     assert_eq!(
         result.paused,
         Err(ram_refusal(ReserveStep::PostCreate, REQUIRED_RAM - 1))

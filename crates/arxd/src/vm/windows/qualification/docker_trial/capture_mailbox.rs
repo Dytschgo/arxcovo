@@ -62,7 +62,8 @@ impl Mailbox {
         wait: Duration,
         current: &mut dyn FnMut() -> Result<(), NativeRefusal>,
     ) -> Result<Vec<u8>, NativeRefusal> {
-        let local_cutoff = boot::uptime().saturating_add(wait.as_millis() as u64);
+        let local_cutoff = boot::uptime()
+            .saturating_add(u64::try_from(wait.as_millis()).expect("wait fits in u64"));
         let cutoff = local_cutoff.min(self.origin_ms.saturating_add(cutoff_ms));
         let mut next_sample = 0;
         loop {

@@ -1,5 +1,42 @@
 # Arxcovo progress
 
+## Ratchet batch 16 (2026-12-04)
+
+*The last merged PR at this checkpoint was [#610](https://github.com/Dytschgo/arxcovo/pull/610) at `69750294` (04:59Z on 2026-12-04; [Main CI 47270567855](https://github.com/Dytschgo/arxcovo/actions/runs/47270567855) green; 31 consecutive green ratchet merges). On that commit, `clippy_pedantic_warnings` is 997 (down from 4,049; −75.4%, crossing below 1,000), `unsafe_blocks` is 1,534, `rust_files_over_2000_lines` is 0 (largest file `crates/arxd/src/vm/qualification_record.rs`, 1,999 lines), and `known_issue_weight` stays 54 (no `docs/ROADMAP.md` entries change in this batch). Fifteen mutation scopes are registered, adding `vault-files-fence` at 77.78% (21/27 viable) and `service-owner-profile-fence` at 98.31% (58/59 viable; 58/58 non-equivalent caught).*
+
+### Merges
+
+Batch 15 [#605](https://github.com/Dytschgo/arxcovo/pull/605) merged at 00:12Z as `3ae23b09` ([Main CI 47234288152](https://github.com/Dytschgo/arxcovo/actions/runs/47234288152) green). Its checkpoint [#603](https://github.com/Dytschgo/arxcovo/pull/603) (`e69260ad`, pending at Batch 15) confirmed green on [Main CI 47231203621](https://github.com/Dytschgo/arxcovo/actions/runs/47231203621). The five code merges below follow Batch 15 in main order, extending the streak to 31 consecutive green ratchet merges. Review verdicts carried to the merge heads.
+
+| PR and main SHA | Purpose and outcome | Builder | Review |
+| --- | --- | --- | --- |
+| [#606](https://github.com/Dytschgo/arxcovo/pull/606) `ff4ec03e` | Added the Linux owner-account service profile ([ADR 0091](adr/0091-linux-owner-account-service-profile.md)), `crates/arxd/src/service/config_owner_linux.rs`, and `arxd service configure --owner-account <user>`. `clippy_pedantic_warnings` 1,447. `unsafe_blocks` 1,534. `rust_files_over_2000_lines` 0. `known_issue_weight` 54. [Main CI 47244222863](https://github.com/Dytschgo/arxcovo/actions/runs/47244222863) green. Live Linux service install remains **unverified on real hardware**. | Grok 4.7 high (1/3 after Neon review `f27c8c70`) | Gemini 4 Neon high delta PASS `0007e5ae` |
+| [#607](https://github.com/Dytschgo/arxcovo/pull/607) `6e7fec7a` | Measured and strengthened the vault file custody fence. 14th mutation scope `vault-files-fence` (`crates/arxd/src/vault/files.rs`, `source_pins` excluding 12 `cfg(unix)` mutants on the Windows sweep). Hosted baseline `70.37%` (19/27, [run 47226871998](https://github.com/Dytschgo/arxcovo/actions/runs/47226871998)) to **77.78%** (21/27 viable, 4 unviable, 0 timeouts, [run 47234047785](https://github.com/Dytschgo/arxcovo/actions/runs/47234047785); 2/2 non-equivalent reachable survivors killed; 6 remaining missed = 4 disjoint-bitmask equivalent + 2 Windows-unobservable). [Main CI 47246482244](https://github.com/Dytschgo/arxcovo/actions/runs/47246482244) green. | Gemini 4 Neon high (0/3) | Grok 4.7 high delta PASS `692a9ff4` (owner substitution; after round 1 `4e324c57` PR-body timing note fix) |
+| [#608](https://github.com/Dytschgo/arxcovo/pull/608) `fd7ac968` | Reduced pedantic warnings below 1,250. `clippy_pedantic_warnings` `1,447 → 1,245` (−202). `unsafe_blocks` 1,534. `rust_files_over_2000_lines` 0. `known_issue_weight` 54. [Main CI 47257466877](https://github.com/Dytschgo/arxcovo/actions/runs/47257466877) green. | Grok 4.7 high (1/3 + non-counted Linux `unused_must_use` lint) | Gemini 4 Neon high delta review 2 PASS `2db0680b` |
+| [#609](https://github.com/Dytschgo/arxcovo/pull/609) `0f2703e5` | Measured and strengthened the service owner-profile identity fence. 15th mutation scope `service-owner-profile-fence` (`crates/arxd/src/service/config_owner_linux.rs`, 4 Windows shards, `lib_tests: "service::config::"`, zero `cfg` exclusions). Hosted **98.31%** (58/59 viable, 1 unviable, 0 timeouts, [run 47247483852](https://github.com/Dytschgo/arxcovo/actions/runs/47247483852) / [run 47255891215](https://github.com/Dytschgo/arxcovo/actions/runs/47255891215), inventory `c2fd0bf7…`; lone survivor at `config_owner_linux.rs:50:24` proved mathematically equivalent across all 2,650,112 valid 3-byte UTF-8 strings → 58/58 non-equivalent caught), plus 7 new boundary unit tests (41 tests). [Main CI 47267220180](https://github.com/Dytschgo/arxcovo/actions/runs/47267220180) green. | Gemini 4 Neon high (0/3) | Grok 4.7 high PASS `f4234762` (owner substitution) |
+| [#610](https://github.com/Dytschgo/arxcovo/pull/610) `69750294` | Reduced pedantic warnings below 1,000. `clippy_pedantic_warnings` `1,245 → 997` (−248 across 91 files; −75.4% from the 4,049 baseline). `unsafe_blocks` 1,534. `rust_files_over_2000_lines` 0 (largest file `crates/arxd/src/vm/qualification_record.rs`, 1,999 lines). `known_issue_weight` 54. [Main CI 47270567855](https://github.com/Dytschgo/arxcovo/actions/runs/47270567855) green. | Grok 4.7 high (0/3) | Gemini 4 Neon high PASS `b80e193d` |
+
+### Metrics on main `69750294`
+
+- Rust files over 2,000 lines: **0** (down from 32 at baseline; largest file `crates/arxd/src/vm/qualification_record.rs`, 1,999 lines).
+- Clippy pedantic warnings: **997** (down from 4,049 at baseline; −75.4%).
+- Unsafe blocks: **1,534** (down from 1,545 at baseline).
+- Known-issue weight: **54** (unchanged; no `docs/ROADMAP.md` changes in this batch).
+- Mutation scopes registered: **15** (added `vault-files-fence` at 77.78% and `service-owner-profile-fence` at 98.31%).
+
+### Homelab / Sentinel ADR 0091 single-account L2 staging (2026-12-04)
+
+- Combined single-account Arch `L2.sh` (`5fa9469c…`, 44/44 mock tests) passed independent Grok 4.7 high review (`9adebdd7…`, 0 findings).
+- Two independent user-level release builds of `arxd @fd7ac968` on `sentinel` (`rustc 1.95.0`, scoped Codex override while `antigravity`/`cursor` are disabled on `sentinel`) matched byte-for-byte SHA-256 `95cfe733b4d00b40f011ade56dd7ddc2c06d338c35b8a3b6a880442d06099758` (33/33 native Arch `service::config::` unit tests passed non-root; zero `sudo`, zero secret cards).
+- Staged under `~/arx-homelab/` with Rev 7 `README.md` (`517edbad…`); all read-only pre-card checks passed; card count remains 0 while waiting for owner availability at `sentinel`. Live Linux service install and tests remain **unverified on real hardware**.
+
+### Open work and acceptance gates
+
+- **Linux on Sentinel:** Single-account [ADR 0091](adr/0091-linux-owner-account-service-profile.md) L2 packet is staged under `~/arx-homelab/` with Rev 7 `README.md` and waiting for owner availability at `sentinel` (card count 0). Live Linux service install and Sentinel hardware execution remain **unverified on real hardware**.
+- **Homelab observer packet:** Re-pin still needed before live deployment. The pending re-pin includes [#556](https://github.com/Dytschgo/arxcovo/pull/556), [#563](https://github.com/Dytschgo/arxcovo/pull/563), and [#595](https://github.com/Dytschgo/arxcovo/pull/595).
+- **Owner input still open:** [#555](https://github.com/Dytschgo/arxcovo/pull/555) ADR 0090, [#487](https://github.com/Dytschgo/arxcovo/pull/487) parked, and the owner-present G2 service smoke session ([G2 prep #520](https://github.com/Dytschgo/arxcovo/pull/520) · [G2 evidence #524](https://github.com/Dytschgo/arxcovo/pull/524)).
+- Live G2, G3, M4 Steps 3–5, M5, static VM operation, Cloudflare Tunnel publishing, live homelab observer deployment, live Linux service install / Sentinel hardware execution, and Windows ARM64 observer DLL execution remain **unverified on real hardware**.
+
 ## Ratchet batch 15 (2026-12-04)
 
 *The last merged PR at this checkpoint was [#603](https://github.com/Dytschgo/arxcovo/pull/603) at `e69260ad` (23:51Z on 2026-12-03). Main CI on that commit was still pending at this docs snapshot. On that commit, `clippy_pedantic_warnings` is 1,447 (down from 4,049; −64.3%, and still under the 2,024 stretch target), `unsafe_blocks` is 1,534, and `rust_files_over_2000_lines` is 0 (largest file `service/config.rs`, 1,996 lines). Thirteen mutation scopes are registered. `vault-mcp-fence` and `vault-cursor-fence` are both at 100.00% (26/26). This batch marks the non-`.rs` include-fragment formatting issue fixed, so `known_issue_weight` goes from 55 to 54.*

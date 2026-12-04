@@ -23,7 +23,7 @@ impl Resolver for Observe {
 }
 #[test]
 fn missing_build_account_is_dynamic_and_macos_admin_refuses_before_observation() {
-    let r = Observe(Default::default());
+    let r = Observe(std::sync::Mutex::default());
     let layout = Layout::for_test(Platform::Linux);
     let bytes = serde_json::to_vec(&tests::fixture()).unwrap();
     let config = ServiceConfig::parse_inventory(&bytes, &layout, &r).unwrap();

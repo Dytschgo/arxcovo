@@ -314,7 +314,7 @@ impl ScmCalls for NativeScm {
                 self.service(),
                 SC_STATUS_PROCESS_INFO,
                 (&raw mut s).cast(),
-                size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                u32::try_from(size_of::<SERVICE_STATUS_PROCESS>()).expect("size fits in u32"),
                 &raw mut needed,
             ))
             .map_err(|e| Fault::Win32(e.0))?;
@@ -350,7 +350,7 @@ impl ScmCalls for NativeScm {
             match v {
                 Config2::Delayed(x) => {
                     let d = SERVICE_DELAYED_AUTO_START_INFO {
-                        fDelayedAutostart: *x as i32,
+                        fDelayedAutostart: (*x).cast_signed(),
                     };
                     success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
                 }
@@ -368,7 +368,7 @@ impl ScmCalls for NativeScm {
                 }
                 Config2::NonCrash(x) => {
                     let d = SERVICE_FAILURE_ACTIONS_FLAG {
-                        fFailureActionsOnNonCrashFailures: *x as i32,
+                        fFailureActionsOnNonCrashFailures: (*x).cast_signed(),
                     };
                     success(ChangeServiceConfig2W(s, l, (&raw const d).cast()))
                 }
@@ -397,7 +397,7 @@ impl ScmCalls for NativeScm {
                     let mut actions: Vec<SC_ACTION> = actions
                         .iter()
                         .map(|(t, d)| SC_ACTION {
-                            Type: *t as i32,
+                            Type: (*t).cast_signed(),
                             Delay: *d,
                         })
                         .collect();

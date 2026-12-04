@@ -324,7 +324,7 @@ impl WriteScope<'_> {
             [self.owner],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let bytes = script.len() as i64;
+        let bytes = i64::try_from(script.len()).expect("length fits in i64");
         if total_bytes + bytes > MAX_BYTES {
             return Ok(Err(Refusal::ByteLimit));
         }

@@ -263,11 +263,23 @@ fn stalled_spawn_has_a_deadline_and_cannot_deliver_a_result() {
     // wait against a worker which cannot finish before the explicit release.
     let result = supervise(&stop, Instant::now(), Duration::ZERO, move || {
         signal(&worker_entered);
-        assert!(signaled(worker_gate.as_raw_handle(), GUARD.as_millis() as u32).unwrap());
+        assert!(
+            signaled(
+                worker_gate.as_raw_handle(),
+                u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
+            )
+            .unwrap()
+        );
         Prepared::NoChild(ScriptOutcome::Unavailable)
     });
     assert_eq!(result, Err(CLEANUP_UNKNOWN));
-    assert!(signaled(entered.as_raw_handle(), GUARD.as_millis() as u32).unwrap());
+    assert!(
+        signaled(
+            entered.as_raw_handle(),
+            u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
+        )
+        .unwrap()
+    );
     signal(&gate);
 }
 
@@ -379,7 +391,13 @@ fn idle_port_read_has_no_deadline_and_ends_on_stop() {
     // No frame has started, so the read has no deadline and stays pending.
     assert!(!signaled(worker.as_raw_handle(), 300).unwrap());
     signal(&stop);
-    assert!(signaled(worker.as_raw_handle(), GUARD.as_millis() as u32).unwrap());
+    assert!(
+        signaled(
+            worker.as_raw_handle(),
+            u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
+        )
+        .unwrap()
+    );
     let (result, retire) = worker.join().unwrap();
     assert_eq!(result, Err(io::ErrorKind::BrokenPipe));
     assert_eq!(retire, None, "a cancelled read is drained, not retired");

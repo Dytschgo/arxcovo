@@ -11,7 +11,10 @@ fn bounded_steps_never_outlive_their_budget() {
     let started = Instant::now();
     let soon = Instant::now() + Duration::from_millis(50);
     let result = bounded(&stop, soon, Duration::ZERO, soon, move || {
-        signaled(held.as_raw_handle(), GUARD.as_millis() as u32)
+        signaled(
+            held.as_raw_handle(),
+            u32::try_from(GUARD.as_millis()).expect("guard fits in u32"),
+        )
     });
     assert!(matches!(result, Bounded::Missed));
     assert!(
@@ -27,7 +30,10 @@ fn bounded_steps_never_outlive_their_budget() {
     let started = Instant::now();
     let far = Instant::now() + GUARD;
     let result = bounded(&cancelled, far, Duration::from_millis(50), far, move || {
-        signaled(held.as_raw_handle(), GUARD.as_millis() as u32)
+        signaled(
+            held.as_raw_handle(),
+            u32::try_from(GUARD.as_millis()).expect("guard fits in u32"),
+        )
     });
     assert!(matches!(result, Bounded::Missed));
     assert!(started.elapsed() < GUARD / 2);
@@ -71,7 +77,11 @@ fn late_cancellation_cannot_extend_workspace_removal() {
         workspace,
         started + Duration::from_millis(500),
         move |workspace| {
-            signaled(held.as_raw_handle(), GUARD.as_millis() as u32).unwrap();
+            signaled(
+                held.as_raw_handle(),
+                u32::try_from(GUARD.as_millis()).expect("guard fits in u32"),
+            )
+            .unwrap();
             workspace.remove()
         },
     );
@@ -99,7 +109,11 @@ fn stalled_workspace_setup_and_removal_retire_within_budget() {
         &stop,
         Instant::now() + Duration::from_millis(50),
         move |_| {
-            signaled(held.as_raw_handle(), GUARD.as_millis() as u32).unwrap();
+            signaled(
+                held.as_raw_handle(),
+                u32::try_from(GUARD.as_millis()).expect("guard fits in u32"),
+            )
+            .unwrap();
             Err(CreateError::Failed)
         },
     );
@@ -127,7 +141,11 @@ fn stalled_workspace_setup_and_removal_retire_within_budget() {
         workspace,
         Instant::now() + Duration::from_millis(50),
         move |workspace| {
-            signaled(held.as_raw_handle(), GUARD.as_millis() as u32).unwrap();
+            signaled(
+                held.as_raw_handle(),
+                u32::try_from(GUARD.as_millis()).expect("guard fits in u32"),
+            )
+            .unwrap();
             workspace.remove()
         },
     );
@@ -423,7 +441,13 @@ fn job_fixture_process() {
         let ready = handle(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) }).unwrap();
         signal(&ready);
         let parked = event().unwrap();
-        assert!(!signaled(parked.as_raw_handle(), GUARD.as_millis() as u32).unwrap());
+        assert!(
+            !signaled(
+                parked.as_raw_handle(),
+                u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
+            )
+            .unwrap()
+        );
     }
 }
 
@@ -465,9 +489,21 @@ fn fixture_launch(job: &Job) -> Option<(Child, OwnedHandle, OwnedHandle)> {
     assert!(job.contains(&child.process).unwrap());
     assert_eq!(job.active().unwrap(), 1);
     assert_eq!(unsafe { ResumeThread(child.thread.as_raw_handle()) }, 1);
-    assert!(signaled(child.process.as_raw_handle(), GUARD.as_millis() as u32).unwrap());
+    assert!(
+        signaled(
+            child.process.as_raw_handle(),
+            u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
+        )
+        .unwrap()
+    );
     assert_eq!(exit_code(&child.process).unwrap(), 0);
-    assert!(signaled(ready.as_raw_handle(), GUARD.as_millis() as u32).unwrap());
+    assert!(
+        signaled(
+            ready.as_raw_handle(),
+            u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
+        )
+        .unwrap()
+    );
     assert!(!signaled(sentinel.as_raw_handle(), 0).unwrap());
     Some((child, ready, sentinel))
 }
@@ -529,7 +565,13 @@ fn native_job_cleanup_kills_descendant_and_observes_zero_active() {
     );
     assert_eq!(result, Ok(ScriptOutcome::Exited { exit_code: 0 }));
     assert_eq!(job.active().unwrap(), 0);
-    assert!(signaled(descendant.as_raw_handle(), GUARD.as_millis() as u32).unwrap());
+    assert!(
+        signaled(
+            descendant.as_raw_handle(),
+            u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
+        )
+        .unwrap()
+    );
 }
 
 #[test]
@@ -540,7 +582,13 @@ fn native_job_kill_on_close_terminates_descendant_with_process_handle_held() {
     };
     let descendant = held_descendant(&job, &child);
     drop(job);
-    assert!(signaled(descendant.as_raw_handle(), GUARD.as_millis() as u32).unwrap());
+    assert!(
+        signaled(
+            descendant.as_raw_handle(),
+            u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
+        )
+        .unwrap()
+    );
 }
 
 #[test]
