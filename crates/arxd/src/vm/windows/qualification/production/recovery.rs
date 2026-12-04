@@ -57,7 +57,7 @@ impl StorePins {
             let path = production.path.join(name).map_err(|_| reason)?;
             let pin = PathPin::open(&path, false, true)?;
             if !has_exact_leaf(&pin.leaf, name)
-                || !pin._ancestors.last().is_some_and(|parent| {
+                || !pin.ancestors.last().is_some_and(|parent| {
                     file_identity(parent, true).is_ok_and(|(id, _)| id == production.identity)
                 })
             {

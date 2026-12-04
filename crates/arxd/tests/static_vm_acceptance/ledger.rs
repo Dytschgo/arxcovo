@@ -645,7 +645,7 @@ mod tests {
                 op_id,
                 vm_id,
                 gen_id,
-                payload.len() as i64,
+                i64::try_from(payload.len()).expect("length fits in i64"),
                 payload_sha,
                 file_ident.volume,
                 dir_ident.file,

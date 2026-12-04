@@ -287,12 +287,13 @@ impl CgroupFs for Fake {
                         .join(" ")
                         .into_bytes(),
                     "cgroup.type" => b"domain\n".to_vec(),
-                    "cgroup.procs" => n
-                        .procs
-                        .iter()
-                        .map(|p| format!("{p}\n"))
-                        .collect::<String>()
-                        .into_bytes(),
+                    "cgroup.procs" => {
+                        let mut out = String::new();
+                        for pid in &n.procs {
+                            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{pid}\n"));
+                        }
+                        out.into_bytes()
+                    }
                     "cgroup.events" => format!(
                         "populated {}\nfrozen {}\n",
                         u8::from(m.populated(d.0)),

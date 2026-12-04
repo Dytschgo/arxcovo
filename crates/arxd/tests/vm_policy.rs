@@ -1167,7 +1167,7 @@ fn host_unknown_owner_activity_cpu_and_ram_refuse_without_claims() {
     );
     assert_eq!(
         scalar(f.dir.path(), "SELECT count(*) FROM activity WHERE status=4"),
-        cases.len() as i64
+        i64::try_from(cases.len()).expect("length fits in i64")
     );
 }
 

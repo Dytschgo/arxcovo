@@ -456,7 +456,7 @@ fn pinned_config(
 /// refuses a persistent replacement made before composition or bind.
 pub(crate) struct RootPin {
     #[cfg(windows)]
-    _ancestors: Vec<std::fs::File>,
+    ancestors: Vec<std::fs::File>,
     leaf: std::fs::File,
     identity: (u64, u64),
     #[cfg(windows)]
@@ -539,7 +539,7 @@ impl RootPin {
                 if components.peek().is_none() {
                     let identity = directory_identity(&handle)?;
                     return Ok(Self {
-                        _ancestors: ancestors,
+                        ancestors,
                         leaf: handle,
                         identity,
                         enrolled: None,
@@ -639,7 +639,7 @@ impl RootPin {
             .map_err(|_| ComposeCustodyRefusal)?;
         let drive = &raw.as_str()[..3];
         let current = Self::acquire(Path::new(raw.as_str()))?;
-        let drive_root = current._ancestors.first().unwrap_or(&current.leaf);
+        let drive_root = current.ancestors.first().unwrap_or(&current.leaf);
         crate::vm::windows::verify_volume_root(drive, full_directory_identity(drive_root)?)?;
         let volume = held_volume_path(drive_root)?;
         let name = volume.join(&raw.as_str()[3..]);
@@ -665,7 +665,7 @@ impl RootPin {
         let second = full_directory_identity(&other.leaf)?;
         anyhow::ensure!(first != second, ComposeCustodyRefusal);
         for (leaf, root) in [(first, other), (second, self)] {
-            for ancestor in &root._ancestors {
+            for ancestor in &root.ancestors {
                 anyhow::ensure!(
                     full_directory_identity(ancestor)? != leaf,
                     ComposeCustodyRefusal

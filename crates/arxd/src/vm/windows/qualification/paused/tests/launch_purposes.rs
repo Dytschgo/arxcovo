@@ -112,16 +112,15 @@ async fn launch_purpose_derives_exact_channel_prelaunch_quiet_and_stop_verb() {
         channel_fail: Some(NativeRefusal::GuestEndpointUnverified),
         ..Fake::default()
     };
-    let pipe_res = missing_pipe
-        .run_purpose(
-            LaunchPurpose::Firmware(Firmware {
-                code: &code,
-                vars: &vars,
-                console: &console,
-            }),
-            BUDGET,
-        )
-        .await;
+    let pipe_res = Box::pin(missing_pipe.run_purpose(
+        LaunchPurpose::Firmware(Firmware {
+            code: &code,
+            vars: &vars,
+            console: &console,
+        }),
+        BUDGET,
+    ))
+    .await;
     assert_eq!(
         pipe_res.paused,
         Err(Failure::Refused(NativeRefusal::GuestEndpointUnverified))
@@ -180,9 +179,8 @@ async fn controlled_faults_traverse_live_poll_refusal_to_stop_and_quarantine_on_
         ),
     ] {
         let mut host = Fake::default();
-        let result = host
-            .run_purpose(LaunchPurpose::ControlledFault(fault), BUDGET)
-            .await;
+        let result =
+            Box::pin(host.run_purpose(LaunchPurpose::ControlledFault(fault), BUDGET)).await;
         assert_eq!(
             result.paused.err().and_then(Failure::native_refusal),
             Some(expected),
@@ -204,13 +202,12 @@ async fn controlled_faults_traverse_live_poll_refusal_to_stop_and_quarantine_on_
         ..Fake::default()
     };
     assert_eq!(
-        no_denial
-            .run_purpose(
-                LaunchPurpose::ControlledFault(ControlledFault::CpuReserve),
-                BUDGET,
-            )
-            .await
-            .paused,
+        Box::pin(no_denial.run_purpose(
+            LaunchPurpose::ControlledFault(ControlledFault::CpuReserve),
+            BUDGET,
+        ))
+        .await
+        .paused,
         Err(Failure::Timeout)
     );
 
@@ -219,12 +216,11 @@ async fn controlled_faults_traverse_live_poll_refusal_to_stop_and_quarantine_on_
         reopen: false,
         ..Fake::default()
     };
-    let q = bad_reopen
-        .run_purpose(
-            LaunchPurpose::ControlledFault(ControlledFault::RamReserve),
-            BUDGET,
-        )
-        .await;
+    let q = Box::pin(bad_reopen.run_purpose(
+        LaunchPurpose::ControlledFault(ControlledFault::RamReserve),
+        BUDGET,
+    ))
+    .await;
     assert_eq!(
         q,
         TrialResult {

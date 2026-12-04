@@ -180,7 +180,12 @@ pub(in crate::vm::windows) fn restricted_environment(
     cwd: &LocalPath,
 ) -> Result<Vec<u16>, NativeRefusal> {
     let mut root = [0u16; 260];
-    let size = unsafe { GetSystemWindowsDirectoryW(root.as_mut_ptr(), root.len() as u32) } as usize;
+    let size = unsafe {
+        GetSystemWindowsDirectoryW(
+            root.as_mut_ptr(),
+            u32::try_from(root.len()).expect("path buffer fits in u32"),
+        )
+    } as usize;
     let reason = NativeRefusal::PathCustodyUnverified;
     if size == 0 || size >= root.len() {
         return Err(reason);
@@ -232,7 +237,7 @@ fn check_binding_with(
 ) -> Result<(), Invalidation> {
     // PathPin retains every non-reparse component. Reconfirm the one
     // external lookup, the drive letter, against the held volume root.
-    let root = pin._ancestors.first().unwrap_or(&pin.leaf);
+    let root = pin.ancestors.first().unwrap_or(&pin.leaf);
     let identity = file_identity_typed(root, true)
         .map_err(|error| CustodyCheckError::from(error).into_invalidation(REFUSAL))?
         .0;
@@ -1066,7 +1071,7 @@ pub(super) mod tests {
         // Real Win32 mismatch: the held root handle is a subdirectory on the
         // same volume rather than the volume's root object -> Confirmed.
         let mut mismatched = PathPin::open(&dir_path, true, false).unwrap();
-        mismatched._ancestors[0] = open_directory(dir_path.as_str()).unwrap();
+        mismatched.ancestors[0] = open_directory(dir_path.as_str()).unwrap();
         assert_eq!(
             check_binding(&mismatched),
             Err(Invalidation::Confirmed(REFUSAL))

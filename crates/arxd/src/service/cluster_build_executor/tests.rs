@@ -56,7 +56,10 @@ fn broker_refusal_categories_are_fixed() {
 
 #[test]
 fn wire_bounds_and_shape() {
-    assert!(frame_len((MAX_FRAME as u32 + 1).to_be_bytes()).is_err());
+    assert!(
+        frame_len((u32::try_from(MAX_FRAME).expect("frame limit fits in u32") + 1).to_be_bytes())
+            .is_err()
+    );
     assert!(frame_len([0; 4]).is_err());
     let frame = frame(&Operation::Execute(request())).unwrap();
     let Operation::Execute(decoded) = serde_json::from_slice(&frame[4..]).unwrap() else {

@@ -1040,7 +1040,12 @@ impl Console {
             "foreground_already_exited",
         )?;
         let mut ids = [0; 3];
-        let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+        let count = unsafe {
+            GetConsoleProcessList(
+                ids.as_mut_ptr(),
+                u32::try_from(ids.len()).expect("console buffer fits in u32"),
+            )
+        };
         check(
             count == 2 && ids[..2].contains(&daemon_id) && ids[..2].contains(&std::process::id()),
             "foreground_console_ownership",
@@ -1572,7 +1577,7 @@ fn mounted_volume(root: &str) -> Result<String> {
             GetVolumeNameForVolumeMountPointW(
                 wide.as_ptr(),
                 output.as_mut_ptr(),
-                output.len() as u32,
+                u32::try_from(output.len()).expect("length fits in u32"),
             )
         } != 0,
         "store_volume_mount",
@@ -1609,7 +1614,7 @@ fn held_volume_path(file: &File) -> Result<String> {
         GetFinalPathNameByHandleW(
             file.as_raw_handle(),
             output.as_mut_ptr(),
-            output.len() as u32,
+            u32::try_from(output.len()).expect("length fits in u32"),
             VOLUME_NAME_GUID,
         )
     } as usize;

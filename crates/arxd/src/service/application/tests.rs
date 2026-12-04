@@ -225,7 +225,7 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
     Injected {
         dir: dir.into(),
         endpoint,
-        events: Default::default(),
+        events: std::sync::Arc::default(),
         failure,
         dashboard: None,
         owner: None,

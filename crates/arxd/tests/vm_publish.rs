@@ -534,10 +534,14 @@ mod vm {
         const LISTING: &str = r#"{"success":true,"result":[],"result_info":{"page":1,"total_pages":1,"total_count":0}}"#;
         const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
         let chunks = |parts: &[&str]| -> String {
-            parts
-                .iter()
-                .map(|part| format!("{:x}\r\n{part}\r\n", part.len()))
-                .collect()
+            let mut out = String::new();
+            for part in parts {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut out,
+                    format_args!("{:x}\r\n{part}\r\n", part.len()),
+                );
+            }
+            out
         };
         let (a, rest) = LISTING.split_at(7);
         let (b, c) = rest.split_at(40);
@@ -1191,7 +1195,7 @@ mod vm {
             };
             let mut value = value.into_bytes();
             let input = CRYPT_INTEGER_BLOB {
-                cbData: value.len() as u32,
+                cbData: u32::try_from(value.len()).expect("length fits in u32"),
                 pbData: value.as_mut_ptr(),
             };
             let mut output = CRYPT_INTEGER_BLOB::default();

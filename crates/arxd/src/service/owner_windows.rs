@@ -155,7 +155,7 @@ pub(super) fn identity(f: &File) -> Result<(u64, [u8; 16]), Failure> {
             f.as_raw_handle(),
             FileIdInfo,
             (&raw mut id).cast(),
-            std::mem::size_of_val(&id) as u32,
+            u32::try_from(std::mem::size_of_val(&id)).expect("size fits in u32"),
         )
     } == 0
     {
@@ -748,7 +748,7 @@ fn owner_required() -> Result<(), Error> {
             t,
             TokenElevation,
             (&raw mut e).cast(),
-            std::mem::size_of_val(&e) as u32,
+            u32::try_from(std::mem::size_of_val(&e)).expect("size fits in u32"),
             &raw mut len,
         );
         CloseHandle(t);
@@ -842,7 +842,8 @@ fn sid(value: &str) -> Result<Local, Failure> {
 }
 fn policy(mutate: bool) -> Result<Lsa, Failure> {
     let attrs = LSA_OBJECT_ATTRIBUTES {
-        Length: std::mem::size_of::<LSA_OBJECT_ATTRIBUTES>() as u32,
+        Length: u32::try_from(std::mem::size_of::<LSA_OBJECT_ATTRIBUTES>())
+            .expect("size fits in u32"),
         ..Default::default()
     };
     let mut h = 0;
@@ -850,7 +851,7 @@ fn policy(mutate: bool) -> Result<Lsa, Failure> {
         LsaOpenPolicy(
             null(),
             &raw const attrs,
-            (POLICY_LOOKUP_NAMES | if mutate { POLICY_CREATE_ACCOUNT } else { 0 }) as u32,
+            (POLICY_LOOKUP_NAMES | if mutate { POLICY_CREATE_ACCOUNT } else { 0 }).cast_unsigned(),
             &raw mut h,
         )
     } != 0

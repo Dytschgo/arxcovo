@@ -701,7 +701,7 @@ fn assert_exact_inventory(fx: &SweepFixture, expected: &[PairSlots]) {
         .collect();
         assert_eq!(names(&fx.gen_dir(pair.disk.generation)), leaves);
     }
-    let count = expected.len() as i64;
+    let count = i64::try_from(expected.len()).expect("length fits in i64");
     assert_eq!(
         fx.count("SELECT count(*) FROM vm_native_generations"),
         count

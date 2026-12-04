@@ -72,13 +72,13 @@ impl<'a> PausedTrialPermit<'a> {
             bios: &bios,
             purpose: LaunchPurpose::Paused,
         };
-        let result = run(
+        let result = Box::pin(run(
             &mut host,
             &plan,
             cancel,
             Tick::now() + Duration::from_secs(15),
             Duration::from_secs(5),
-        )
+        ))
         .await;
         let completed = host.completed.get();
         let phase = if completed.bundle_inventory || completed.prelaunch {
@@ -183,13 +183,13 @@ impl<'a> FirmwareProbePermit<'a> {
             }),
         };
         let envelope = plan.purpose.envelope();
-        let trial = run(
+        let trial = Box::pin(run(
             &mut host,
             &plan,
             cancel,
             Tick::now() + Duration::from_secs(15),
             Duration::from_secs(5),
-        )
+        ))
         .await;
         let completed = host.completed.get();
         let sec_marker_verified = host.sec_marker_verified.get();
@@ -266,14 +266,14 @@ impl<'a> SupervisorLossPermit<'a> {
             bios: &bios,
             purpose: LaunchPurpose::SupervisorLoss,
         };
-        collect_supervisor_loss(
+        Box::pin(collect_supervisor_loss(
             &mut host,
             &plan,
             cancel,
             Tick::now() + Duration::from_secs(15),
             Duration::from_secs(5),
             |host| host.loss_signals.get(),
-        )
+        ))
         .await
     }
 }
@@ -733,14 +733,14 @@ impl<'a> ReserveActivityPermit<'a> {
                 bios: &bios,
                 purpose: LaunchPurpose::ControlledFault(fault),
             };
-            let (result, sample) = collect_controlled_fault(
+            let (result, sample) = Box::pin(collect_controlled_fault(
                 &mut host,
                 &plan,
                 cancel,
                 Tick::now() + Duration::from_secs(15),
                 Duration::from_secs(5),
                 |host| host.fault_sample.take(),
-            )
+            ))
             .await;
             invocations.push(result.release);
             let Some(mut sample) = sample else {
@@ -1215,7 +1215,14 @@ impl<'a> NetworkProbePermit<'a> {
                     }),
                 };
                 if plan.verify_network_isolation().is_ok() {
-                    run(&mut host, &plan, cancel, deadline, Duration::from_secs(5)).await
+                    Box::pin(run(
+                        &mut host,
+                        &plan,
+                        cancel,
+                        deadline,
+                        Duration::from_secs(5),
+                    ))
+                    .await
                 } else {
                     TrialResult {
                         paused: Err(reason.into()),

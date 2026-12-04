@@ -7,7 +7,7 @@ async fn stalled_peer_is_bounded_and_pressure_is_sampled_while_waiting() {
         ..Fake::default()
     };
     assert_eq!(
-        stalled.run().await.paused,
+        Box::pin(stalled.run()).await.paused,
         Err(Failure::Paused(PausedCheck::QmpChannel {
             step: PausedQmpStep::Greeting,
             error: ChannelError::Timeout,
@@ -21,7 +21,10 @@ async fn stalled_peer_is_bounded_and_pressure_is_sampled_while_waiting() {
         live_override: Some((5, |sample| sample.idle = false)),
         ..Fake::default()
     };
-    assert_eq!(pressured.run().await.paused, Err(Failure::OwnerActive));
+    assert_eq!(
+        Box::pin(pressured.run()).await.paused,
+        Err(Failure::OwnerActive)
+    );
     assert!(
         pressured
             .steps()
@@ -37,7 +40,10 @@ async fn live_pressure_and_freshness_gate_creation_resume_and_prelaunch() {
         })),
         ..Fake::default()
     };
-    assert_eq!(before_claim.run().await.paused, Err(Failure::Refused(DISK)));
+    assert_eq!(
+        Box::pin(before_claim.run()).await.paused,
+        Err(Failure::Refused(DISK))
+    );
     assert_eq!(before_claim.steps(), [Step::ProveContract]);
 
     let mut before_create = Fake {
@@ -45,7 +51,7 @@ async fn live_pressure_and_freshness_gate_creation_resume_and_prelaunch() {
         ..Fake::default()
     };
     assert_eq!(
-        before_create.run().await.paused,
+        Box::pin(before_create.run()).await.paused,
         Err(Failure::Refused(NativeRefusal::WhpxUnverified))
     );
     assert!(!before_create.steps().contains(&Step::Create));
@@ -57,7 +63,7 @@ async fn live_pressure_and_freshness_gate_creation_resume_and_prelaunch() {
         ..Fake::default()
     };
     assert_eq!(
-        before_resume.run().await.paused,
+        Box::pin(before_resume.run()).await.paused,
         Err(Failure::reserve(
             ReserveStep::PreResume,
             ReserveCheck::SampleStale {
@@ -73,7 +79,7 @@ async fn live_pressure_and_freshness_gate_creation_resume_and_prelaunch() {
         ..Fake::default()
     };
     assert_eq!(
-        after_prelaunch.run().await.paused,
+        Box::pin(after_prelaunch.run()).await.paused,
         Err(ram_refusal(ReserveStep::Monitoring, RAM_RESERVE))
     );
     assert!(!after_prelaunch.steps().contains(&Step::VerifyOpens));
@@ -95,7 +101,7 @@ async fn owner_activity_during_a_stalled_live_phase_refuses_and_stops() {
             ..Fake::default()
         };
         let start = Tick::now();
-        let result = host.run().await;
+        let result = Box::pin(host.run()).await;
         assert_eq!(result.paused, Err(Failure::OwnerActive), "{step:?}");
         assert_eq!(result.release, StopDisposition::DirtyRelease);
         assert!(Tick::now() - start < BUDGET);
@@ -122,7 +128,7 @@ async fn slow_proof_is_cut_off_before_next_stage_and_before_success() {
         } else {
             Failure::Timeout
         };
-        assert_eq!(host.run().await.paused, Err(expected));
+        assert_eq!(Box::pin(host.run()).await.paused, Err(expected));
         assert!(Tick::now() - started < BUDGET * 2);
         assert!(
             host.steps()
@@ -138,7 +144,7 @@ async fn immediate_proof_completion_cannot_hide_new_owner_activity() {
             owner_active_at: Some(proof),
             ..Fake::default()
         };
-        assert_eq!(host.run().await.paused, Err(Failure::OwnerActive));
+        assert_eq!(Box::pin(host.run()).await.paused, Err(Failure::OwnerActive));
         assert!(
             host.steps()
                 .ends_with(&[proof, Step::Stop, Step::Reopen, Step::Settle])
@@ -244,12 +250,12 @@ async fn assert_independently_ready_proof_refuses(proof: Step) {
 
 #[tokio::test(start_paused = true)]
 async fn independently_ready_consumer_open_refuses_before_releasing_ram() {
-    assert_independently_ready_proof_refuses(Step::VerifyOpens).await;
+    Box::pin(assert_independently_ready_proof_refuses(Step::VerifyOpens)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn independently_ready_whpx_refuses_before_releasing_ram() {
-    assert_independently_ready_proof_refuses(Step::VerifyWhpx).await;
+    Box::pin(assert_independently_ready_proof_refuses(Step::VerifyWhpx)).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -282,7 +288,7 @@ async fn due_pressure_between_qmp_read_and_write_in_one_poll_refuses() {
         live_override: Some((5, |sample| sample.idle = false)),
         ..Fake::default()
     };
-    let result = host.run().await;
+    let result = Box::pin(host.run()).await;
     assert_activity_refusal_without_qmp_writes(&host, result);
 }
 
@@ -317,7 +323,7 @@ async fn expiring_observation_gates_the_first_resume_poll() {
             ..Fake::default()
         };
         assert_eq!(
-            host.run().await,
+            Box::pin(host.run()).await,
             TrialResult {
                 paused: Err(Failure::OwnerActive),
                 release: StopDisposition::DirtyRelease,
@@ -392,7 +398,7 @@ async fn expiring_observation_in_the_final_sample_prevents_accepting_pause() {
         ..Fake::default()
     };
     assert_eq!(
-        host.run().await,
+        Box::pin(host.run()).await,
         TrialResult {
             paused: Err(Failure::reserve(
                 ReserveStep::Monitoring,
@@ -423,7 +429,7 @@ async fn expiring_observation_prevents_a_qmp_command_after_readiness() {
         live_override: Some((5, |sample| sample.idle = false)),
         ..Fake::default()
     };
-    let result = host.run().await;
+    let result = Box::pin(host.run()).await;
     assert_activity_refusal_without_qmp_writes(&host, result);
 }
 
@@ -439,7 +445,7 @@ async fn a_queued_qmp_write_cannot_outlive_its_observation_or_pressure_deadline(
             ..Fake::default()
         };
         assert_eq!(
-            host.run().await,
+            Box::pin(host.run()).await,
             TrialResult {
                 paused: Err(Failure::Paused(PausedCheck::QmpChannel {
                     step: PausedQmpStep::Capabilities,
@@ -561,7 +567,7 @@ async fn a_healthy_delayed_greeting_arms_from_fresh_evidence_at_dispatch() {
         greeting_delay: Some(PRESSURE_INTERVAL + Duration::from_millis(50)),
         ..Fake::default()
     };
-    assert_eq!(host.run().await.paused, Ok(()));
+    assert_eq!(Box::pin(host.run()).await.paused, Ok(()));
     assert_eq!(
         host.written.borrow().as_slice(),
         b"{\"execute\":\"qmp_capabilities\",\"id\":1}\r\n{\"execute\":\"query-status\",\"id\":2}\r\n"

@@ -119,14 +119,19 @@ fn stdio_round_trip_flushes_each_response_and_exits_on_eof() {
             ),
         ] {
             input
-                .write_all(&(request.len() as u32).to_be_bytes())
+                .write_all(
+                    &(u32::try_from(request.len()).expect("length fits in u32")).to_be_bytes(),
+                )
                 .unwrap();
             input.write_all(request.as_bytes()).unwrap();
             input.flush().unwrap();
 
             let mut prefix = [0; 4];
             output.read_exact(&mut prefix).unwrap();
-            assert_eq!(prefix, (expected.len() as u32).to_be_bytes());
+            assert_eq!(
+                prefix,
+                (u32::try_from(expected.len()).expect("length fits in u32")).to_be_bytes()
+            );
             let mut response = vec![0; expected.len()];
             output.read_exact(&mut response).unwrap();
             assert_eq!(response, expected.as_bytes());
@@ -153,7 +158,7 @@ fn stdio_protocol_error_redacts_script_bytes() {
         let request =
             br#"{"type":"RunScript","id":1,"script":"arx-private-script-sentinel","timeout_s":1}"#;
         input
-            .write_all(&(request.len() as u32).to_be_bytes())
+            .write_all(&(u32::try_from(request.len()).expect("length fits in u32")).to_be_bytes())
             .unwrap();
         input.write_all(request).unwrap();
     });
@@ -209,7 +214,7 @@ fn stdio_guest_refuses_the_compose_handshake_like_a_legacy_guest() {
     let output = run_guest(&["serve-stdio"], Stdio::piped(), |mut input, _| {
         let request = br#"{"type":"ComposeHello","version":3,"challenge":"0123456789abcdef0123456789abcdef","generation":7,"capabilities":["backup","lifecycle","logs","manifest","secrets","status"]}"#;
         input
-            .write_all(&(request.len() as u32).to_be_bytes())
+            .write_all(&(u32::try_from(request.len()).expect("length fits in u32")).to_be_bytes())
             .unwrap();
         input.write_all(request).unwrap();
     });

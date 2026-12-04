@@ -90,7 +90,11 @@ pub(super) fn transfer(
             // SAFETY: the raw pointer used at submission names only this
             // operation. A normal completion can race the cancellation.
             unsafe { CancelIoEx(device, io.overlapped) };
-            if !signaled(event.as_raw_handle(), CLEANUP_BUDGET.as_millis() as u32).unwrap_or(false)
+            if !signaled(
+                event.as_raw_handle(),
+                u32::try_from(CLEANUP_BUDGET.as_millis()).expect("cleanup budget fits in u32"),
+            )
+            .unwrap_or(false)
             {
                 // The kernel may still write both allocations and signal the
                 // event. Relinquish all three without forming a reference:

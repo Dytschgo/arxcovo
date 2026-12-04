@@ -764,7 +764,11 @@ fn tick(now: &Arc<AtomicI64>, origin: Instant) -> tokio::task::JoinHandle<()> {
     let now = now.clone();
     tokio::spawn(async move {
         loop {
-            now.fetch_max(UTC + origin.elapsed().as_millis() as i64, Ordering::SeqCst);
+            now.fetch_max(
+                UTC + i64::try_from(origin.elapsed().as_millis())
+                    .expect("elapsed time fits in i64"),
+                Ordering::SeqCst,
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })

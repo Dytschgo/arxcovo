@@ -32,6 +32,7 @@ impl StaticName {
         Ok(Self(value.to_ascii_lowercase()))
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -180,6 +181,7 @@ pub struct FullCopyReservation {
 }
 
 impl FullCopyReservation {
+    #[must_use]
     pub fn checked_claim(self) -> Option<DiskClaim> {
         if self.qcow2_bytes == 0 || self.vars_bytes == 0 {
             return None;
@@ -374,10 +376,12 @@ fn bind_origin(port: u16) -> std::io::Result<std::net::TcpListener> {
 pub struct StaticOriginIdentity(Id);
 
 impl StaticOriginIdentity {
+    #[must_use]
     pub fn for_generation(generation: Id) -> Self {
         Self(generation)
     }
 
+    #[must_use]
     pub fn provisioning(self) -> super::ubuntu_web::OriginProvisioning {
         super::ubuntu_web::OriginProvisioning::new(self.0)
     }

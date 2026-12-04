@@ -250,7 +250,8 @@ pub(in crate::vm::windows::qualification::production) fn backed_header(
     cluster[112..117].copy_from_slice(b"qcow2");
     let name = backing.as_bytes();
     cluster[8..16].copy_from_slice(&128u64.to_be_bytes());
-    cluster[16..20].copy_from_slice(&(name.len() as u32).to_be_bytes());
+    cluster[16..20]
+        .copy_from_slice(&(u32::try_from(name.len()).expect("length fits in u32")).to_be_bytes());
     cluster[128..128 + name.len()].copy_from_slice(name);
     cluster
 }

@@ -160,15 +160,19 @@ impl Configure {
             batch,
         })
     }
+    #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
+    #[must_use]
     pub fn expected(&self) -> Option<&[u8]> {
         self.expected.as_deref()
     }
+    #[must_use]
     pub fn sid(&self) -> &str {
         &self.sid
     }
+    #[must_use]
     pub fn adds_right(&self) -> bool {
         self.add
     }

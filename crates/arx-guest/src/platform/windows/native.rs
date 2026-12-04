@@ -48,9 +48,12 @@ pub(super) fn signal(event: &OwnedHandle) {
 
 pub(super) fn millis_left(deadline: Instant) -> u32 {
     let left = deadline.saturating_duration_since(Instant::now());
-    left.as_nanos()
-        .div_ceil(1_000_000)
-        .min(u128::from(u32::MAX - 1)) as u32
+    u32::try_from(
+        left.as_nanos()
+            .div_ceil(1_000_000)
+            .min(u128::from(u32::MAX - 1)),
+    )
+    .expect("millis fit in u32")
 }
 
 #[derive(Debug, PartialEq, Eq)]

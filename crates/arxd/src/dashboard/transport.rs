@@ -6,7 +6,7 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{fmt::Write, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
@@ -281,7 +281,7 @@ fn ipv6_url_form(address: &std::net::Ipv6Addr) -> String {
             index += best;
             continue;
         }
-        output.push_str(&format!("{:x}", pieces[index]));
+        let _ = write!(output, "{:x}", pieces[index]);
         if index != pieces.len() - 1 {
             output.push(':');
         }

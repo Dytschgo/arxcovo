@@ -19,7 +19,7 @@ impl TestClock {
     pub(super) fn advance(&self, duration: Duration) {
         let mut time = self.0.lock().unwrap();
         time.monotonic += duration;
-        time.utc_ms += duration.as_millis() as i64;
+        time.utc_ms += i64::try_from(duration.as_millis()).expect("duration fits in i64");
     }
 }
 

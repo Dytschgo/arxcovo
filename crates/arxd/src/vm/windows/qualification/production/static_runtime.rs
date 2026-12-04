@@ -709,7 +709,7 @@ impl StaticMachine<'_> {
                 return Err(reason);
             }
         };
-        let health = monitor_running(
+        let health = Box::pin(monitor_running(
             async {
                 if compose {
                     self.compose_health(&mut qmp, pipe).await
@@ -733,7 +733,7 @@ impl StaticMachine<'_> {
             self.cancel,
             Deadline::from_std(deadline).min(Deadline::now() + Duration::from_secs(220)),
             |_| ENDPOINT,
-        )
+        ))
         .await;
         let released = core.stop(Some(qmp), &Shutdown::default(), || true).await;
         self.release.checked(released);
@@ -753,9 +753,8 @@ impl StaticMachine<'_> {
         recipe: StaticRecipe,
         guards: &GenerationGuards,
     ) -> anyhow::Result<()> {
-        let result = self
-            .build_inner(controller, worker, slots, request, recipe, guards)
-            .await;
+        let result =
+            Box::pin(self.build_inner(controller, worker, slots, request, recipe, guards)).await;
         if let Err(reason) = result {
             controller.fail_build_with(worker, slots, false, Some(reason))?;
         }
@@ -900,7 +899,7 @@ impl StaticMachine<'_> {
             copy(0, slots.verification.disk).map_err(staging)?,
             copy(1, slots.verification.vars).map_err(staging)?,
         ];
-        self.detached(recipe, &verification, &verified, deadline)
+        Box::pin(self.detached(recipe, &verification, &verified, deadline))
             .await
             .map_err(|_| FailureReason::HealthFailed)?;
         let verification_scope = custody::scope(verification.binding());

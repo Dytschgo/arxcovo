@@ -34,7 +34,9 @@ async fn refused_offer_contains_only_the_selector_profile_and_hash() {
 #[tokio::test]
 async fn refuses_oversize_trailing_and_unknown_fields() {
     for bytes in [
-        (MAX_FRAME as u32 + 1).to_be_bytes().to_vec(),
+        (u32::try_from(MAX_FRAME).expect("frame limit fits in u32") + 1)
+            .to_be_bytes()
+            .to_vec(),
         [b"\0\0\0\x02".as_slice(), b"{}", b"x"].concat(),
         [b"\0\0\0\x07".as_slice(), br#"{"x":0}"#].concat(),
     ] {

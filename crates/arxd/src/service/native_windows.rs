@@ -79,7 +79,7 @@ fn lookup(name: &str) -> Result<(Vec<u32>, SID_NAME_USE), Error> {
     let mut sid = vec![0u32; 17];
     let mut bytes = 68;
     let mut domain = vec![0u16; 257];
-    let mut chars = domain.len() as u32;
+    let mut chars = u32::try_from(domain.len()).expect("domain buffer fits in u32");
     let mut kind = 0;
     if unsafe {
         LookupAccountNameW(
@@ -245,7 +245,7 @@ pub(crate) fn descriptor_protection(sd: PSECURITY_DESCRIPTOR) -> Result<Protecti
                 || GetAclInformation(
                     acl,
                     (&raw mut info).cast(),
-                    std::mem::size_of_val(&info) as u32,
+                    u32::try_from(std::mem::size_of_val(&info)).expect("size fits in u32"),
                     AclSizeInformation,
                 ) == 0
                 || info.AceCount > 1024
@@ -480,7 +480,8 @@ mod tests {
                         GenericAll: FILE_ALL_ACCESS,
                     };
                     let mut privileges = PRIVILEGE_SET::default();
-                    let mut size = std::mem::size_of_val(&privileges) as u32;
+                    let mut size = u32::try_from(std::mem::size_of_val(&privileges))
+                        .expect("size fits in u32");
                     let mut granted = 0;
                     let mut status = 0;
                     assert_ne!(

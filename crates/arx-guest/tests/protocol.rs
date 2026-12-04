@@ -14,7 +14,9 @@ const WRONG_VERSION_HELLO: &[u8] =
 const PING: &[u8] = br#"{"type":"Ping","id":1}"#;
 
 fn frame(payload: &[u8]) -> Vec<u8> {
-    let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
+    let mut bytes = (u32::try_from(payload.len()).expect("length fits in u32"))
+        .to_be_bytes()
+        .to_vec();
     bytes.extend_from_slice(payload);
     bytes
 }
@@ -352,7 +354,7 @@ fn rejects_an_unsupported_version_after_hello() {
 #[test]
 fn enforces_the_frame_limit_after_hello() {
     assert_closes_after_hello(
-        &(MAX_FRAME as u32 + 1).to_be_bytes(),
+        &(u32::try_from(MAX_FRAME).expect("frame limit fits in u32") + 1).to_be_bytes(),
         ProtocolError::InvalidFrameLength,
     );
 }
@@ -1334,19 +1336,19 @@ mod compose_session {
                         stdout: Vec::new(),
                     },
                     ["volume", "ls", "--format", "json"] => {
-                        let out: String = self
-                            .volumes
-                            .iter()
-                            .map(|(name, token)| {
-                                format!(
+                        let mut out = String::new();
+                        for (name, token) in &self.volumes {
+                            let _ = std::fmt::Write::write_fmt(
+                                &mut out,
+                                format_args!(
                                     "{}\n",
                                     serde_json::json!({
                                         "Name": name,
                                         "Labels": format!("org.arxcovo.volume={token}"),
                                     })
-                                )
-                            })
-                            .collect();
+                                ),
+                            );
+                        }
                         RunResult::Exited {
                             code: 0,
                             stdout: out.into_bytes(),
@@ -1633,7 +1635,7 @@ mod compose_session {
             svc.handle(ComposeRequest::ComposeStageBegin {
                 id: 1,
                 digest: manifest_digest.clone(),
-                total_bytes: manifest_bytes.len() as u32,
+                total_bytes: u32::try_from(manifest_bytes.len()).expect("length fits in u32"),
                 chunks: 1,
             }),
             ComposeResponse::ComposeStageProgress { .. }
