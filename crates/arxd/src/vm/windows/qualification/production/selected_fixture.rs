@@ -33,23 +33,32 @@ impl SealLeaseGate {
     }
 
     pub(crate) fn hold(&self) {
-        *self.hold.lock().unwrap_or_else(|error| error.into_inner()) = true;
+        *self
+            .hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     }
 
     /// Stays here while [`SealLeaseGate::hold`] is set. The build worker
     /// calls this with the exclusive lease still owned.
     pub(crate) fn wait_while_held(&self) {
-        let mut hold = self.hold.lock().unwrap_or_else(|error| error.into_inner());
+        let mut hold = self
+            .hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while *hold {
             hold = self
                 .cv
                 .wait(hold)
-                .unwrap_or_else(|error| error.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
     pub(crate) fn release(&self) {
-        *self.hold.lock().unwrap_or_else(|error| error.into_inner()) = false;
+        *self
+            .hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
         self.cv.notify_all();
     }
 }
