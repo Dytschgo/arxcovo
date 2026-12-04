@@ -15,7 +15,16 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
-use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*};
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION,
+        GENERIC_READ, GENERIC_WRITE,
+    },
+    Storage::FileSystem::{
+        CREATE_NEW, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
+    },
+};
 
 const READ_ONLY: u32 =
     READ_CONTROL | FILE_READ_DATA | FILE_READ_ATTRIBUTES | GENERIC_READ | SYNCHRONIZE;

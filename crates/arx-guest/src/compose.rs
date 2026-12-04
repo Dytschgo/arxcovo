@@ -89,7 +89,8 @@ pub mod routing {
     pub const NGINX_CONFIG_PATH: &str = "/etc/arxcovo/nginx.conf";
     pub const NGINX_STAGING_PATH: &str = "/etc/arxcovo/nginx.conf.next";
     pub const LOOPBACK_MIN: u16 = LOOPBACK_BASE;
-    pub const LOOPBACK_MAX: u16 = LOOPBACK_BASE + (MAX_PROJECTS as u16) * (MAX_SERVICES as u16) - 1;
+    const _: () = assert!(MAX_PROJECTS == 8 && MAX_SERVICES == 4);
+    pub const LOOPBACK_MAX: u16 = LOOPBACK_BASE + 8 * 4 - 1;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum RoutingError {

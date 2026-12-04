@@ -974,10 +974,8 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
-    fn misuse_outside_the_closed_shape_is_refused() {
-        let good = inputs_record("");
-        for (name, file, bytes) in [
+    fn closed_shape_misuse_cases(good: &str) -> Vec<(&'static str, DiagnosticFile, String)> {
+        vec![
             (
                 "synthetic endpoint in an unknown field",
                 DiagnosticFile::Inputs,
@@ -991,7 +989,7 @@ pub(super) mod tests {
             (
                 "record in another file",
                 DiagnosticFile::HostBaseline,
-                good.clone(),
+                good.to_owned(),
             ),
             (
                 "observation kind foreign to the file",
@@ -1066,6 +1064,16 @@ pub(super) mod tests {
                 DiagnosticFile::Inputs,
                 format!("{good}{good}"),
             ),
+        ]
+    }
+
+    #[test]
+    fn misuse_outside_the_closed_shape_is_refused() {
+        let good = inputs_record("");
+        for (name, file, bytes) in closed_shape_misuse_cases(&good) {
+            assert!(!check(file, bytes.as_bytes()), "{name}");
+        }
+        for (name, file, bytes) in [
             (
                 "free-form diagnostic",
                 DiagnosticFile::Incomplete,

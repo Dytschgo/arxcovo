@@ -94,6 +94,77 @@ impl Activity {
     fn open_pinned_fixture(dir: &Path) -> Result<Self> {
         Self::open_inner(dir, crate::service::native::state_fixture_pins(dir)?, true)
     }
+    fn migrate_activity_store(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        match version {
+            0 => {
+                tx.execute_batch("CREATE TABLE local_host_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), host_id TEXT NOT NULL);")?;
+                let mut random = [0u8; 32];
+                getrandom::fill(&mut random)
+                    .map_err(|_| anyhow::anyhow!("host identity randomness unavailable"))?;
+                tx.execute(
+                    "INSERT INTO local_host_identity VALUES(1, ?1)",
+                    [hex::encode(random)],
+                )?;
+            }
+            1..=5 => {}
+            _ => anyhow::bail!("unsupported local state version"),
+        }
+        read_host_id(tx)?;
+        if version < 2 {
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY AUTOINCREMENT, principal TEXT NOT NULL, tool TEXT NOT NULL, outcome TEXT NOT NULL);")?;
+            // Reconcile first so any recovery failure rolls back identity and schema too.
+            tx.execute(
+                "UPDATE activity SET outcome='interrupted' WHERE outcome='started'",
+                [],
+            )?;
+            tx.execute_batch("ALTER TABLE activity RENAME TO activity_v1;")?;
+            tx.execute_batch(&schema())?;
+            tx.execute_batch("INSERT INTO activity(id,principal,tool,outcome,actor_kind,class) SELECT id,principal,tool,outcome,'agent','read' FROM activity_v1; UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence WHERE name='activity_v1'),0)) WHERE name='activity'; DROP TABLE activity_v1; PRAGMA user_version=2;")?;
+        }
+        if version < 3 {
+            tx.execute_batch("ALTER TABLE activity ADD COLUMN identity_mode TEXT CHECK(identity_mode IS NULL OR (typeof(identity_mode)='text' AND identity_mode IN ('dedicated_account','development_current_user'))) CHECK(identity_mode IS NOT 'development_current_user' OR (observed_kind IS NULL AND observed_id IS NULL AND observed_gid IS NULL AND rights IS NULL AND (elevation IS NULL OR elevation=0) AND (integrity_rid IS NULL OR integrity_rid=8192) AND (observation_point IS NULL OR observation_point='pre_exec') AND (tree_boundary IS NULL OR tree_boundary='windows_job'))); PRAGMA user_version=3;")?;
+        }
+        if version < 5 {
+            validate_columns(tx)?;
+            // SQLite cannot widen a CHECK in place. Rebuild transactionally,
+            // copying every historical value and the deleted-row sequence.
+            tx.execute_batch(
+                "DROP INDEX activity_visibility; ALTER TABLE activity RENAME TO activity_previous;",
+            )?;
+            tx.execute_batch(&schema())?;
+            tx.execute_batch("ALTER TABLE activity ADD COLUMN identity_mode TEXT CHECK(identity_mode IS NULL OR (typeof(identity_mode)='text' AND identity_mode IN ('dedicated_account','development_current_user','current_user'))) CHECK(identity_mode NOT IN ('development_current_user','current_user') OR (observed_kind IS NULL AND observed_id IS NULL AND observed_gid IS NULL AND rights IS NULL AND (elevation IS NULL OR elevation=0) AND (integrity_rid IS NULL OR integrity_rid=8192) AND (observation_point IS NULL OR observation_point='pre_exec') AND (tree_boundary IS NULL OR tree_boundary='windows_job')));")?;
+            let mut columns = vec![
+                "id",
+                "principal",
+                "actor_kind",
+                "class",
+                "tool",
+                "outcome",
+                "started_at_ms",
+                "finished_at_ms",
+            ];
+            columns.extend(FIELDS.iter().map(|(name, _)| *name));
+            let columns = columns.join(",");
+            tx.execute_batch(&format!("INSERT INTO activity({columns}) SELECT {columns} FROM activity_previous; INSERT INTO sqlite_sequence(name,seq) SELECT 'activity',seq FROM sqlite_sequence WHERE name='activity_previous' AND NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='activity'); UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence WHERE name='activity_previous'),0)) WHERE name='activity'; DROP TABLE activity_previous; PRAGMA user_version=5;"))?;
+        }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS delegated_build(
+                operation BLOB PRIMARY KEY NOT NULL CHECK(typeof(operation)='blob' AND length(operation)=32),
+                scope BLOB NOT NULL CHECK(typeof(scope)='blob' AND length(scope)=32),
+                activity_id INTEGER NOT NULL UNIQUE CHECK(activity_id>0),
+                forwarded INTEGER NOT NULL CHECK(forwarded IN (0,1))
+            ) WITHOUT ROWID;",
+        )?;
+        tx.execute(
+            "UPDATE activity SET outcome='interrupted',finished_at_ms=?1 WHERE outcome='started'",
+            [now_ms()?],
+        )?;
+        validate_columns(tx)?;
+        check_size(tx)?;
+        Ok(())
+    }
+
     fn open_inner(
         dir: &Path,
         pins: Vec<crate::service::native::Observed>,
@@ -157,73 +228,7 @@ impl Activity {
             "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA max_page_count=1024;"
         })?;
         let tx = db.transaction()?;
-        let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        match version {
-            0 => {
-                tx.execute_batch("CREATE TABLE local_host_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), host_id TEXT NOT NULL);")?;
-                let mut random = [0u8; 32];
-                getrandom::fill(&mut random)
-                    .map_err(|_| anyhow::anyhow!("host identity randomness unavailable"))?;
-                tx.execute(
-                    "INSERT INTO local_host_identity VALUES(1, ?1)",
-                    [hex::encode(random)],
-                )?;
-            }
-            1..=5 => {}
-            _ => anyhow::bail!("unsupported local state version"),
-        }
-        read_host_id(&tx)?;
-        if version < 2 {
-            tx.execute_batch("CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY AUTOINCREMENT, principal TEXT NOT NULL, tool TEXT NOT NULL, outcome TEXT NOT NULL);")?;
-            // Reconcile first so any recovery failure rolls back identity and schema too.
-            tx.execute(
-                "UPDATE activity SET outcome='interrupted' WHERE outcome='started'",
-                [],
-            )?;
-            tx.execute_batch("ALTER TABLE activity RENAME TO activity_v1;")?;
-            tx.execute_batch(&schema())?;
-            tx.execute_batch("INSERT INTO activity(id,principal,tool,outcome,actor_kind,class) SELECT id,principal,tool,outcome,'agent','read' FROM activity_v1; UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence WHERE name='activity_v1'),0)) WHERE name='activity'; DROP TABLE activity_v1; PRAGMA user_version=2;")?;
-        }
-        if version < 3 {
-            tx.execute_batch("ALTER TABLE activity ADD COLUMN identity_mode TEXT CHECK(identity_mode IS NULL OR (typeof(identity_mode)='text' AND identity_mode IN ('dedicated_account','development_current_user'))) CHECK(identity_mode IS NOT 'development_current_user' OR (observed_kind IS NULL AND observed_id IS NULL AND observed_gid IS NULL AND rights IS NULL AND (elevation IS NULL OR elevation=0) AND (integrity_rid IS NULL OR integrity_rid=8192) AND (observation_point IS NULL OR observation_point='pre_exec') AND (tree_boundary IS NULL OR tree_boundary='windows_job'))); PRAGMA user_version=3;")?;
-        }
-        if version < 5 {
-            validate_columns(&tx)?;
-            // SQLite cannot widen a CHECK in place. Rebuild transactionally,
-            // copying every historical value and the deleted-row sequence.
-            tx.execute_batch(
-                "DROP INDEX activity_visibility; ALTER TABLE activity RENAME TO activity_previous;",
-            )?;
-            tx.execute_batch(&schema())?;
-            tx.execute_batch("ALTER TABLE activity ADD COLUMN identity_mode TEXT CHECK(identity_mode IS NULL OR (typeof(identity_mode)='text' AND identity_mode IN ('dedicated_account','development_current_user','current_user'))) CHECK(identity_mode NOT IN ('development_current_user','current_user') OR (observed_kind IS NULL AND observed_id IS NULL AND observed_gid IS NULL AND rights IS NULL AND (elevation IS NULL OR elevation=0) AND (integrity_rid IS NULL OR integrity_rid=8192) AND (observation_point IS NULL OR observation_point='pre_exec') AND (tree_boundary IS NULL OR tree_boundary='windows_job')));")?;
-            let mut columns = vec![
-                "id",
-                "principal",
-                "actor_kind",
-                "class",
-                "tool",
-                "outcome",
-                "started_at_ms",
-                "finished_at_ms",
-            ];
-            columns.extend(FIELDS.iter().map(|(name, _)| *name));
-            let columns = columns.join(",");
-            tx.execute_batch(&format!("INSERT INTO activity({columns}) SELECT {columns} FROM activity_previous; INSERT INTO sqlite_sequence(name,seq) SELECT 'activity',seq FROM sqlite_sequence WHERE name='activity_previous' AND NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='activity'); UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence WHERE name='activity_previous'),0)) WHERE name='activity'; DROP TABLE activity_previous; PRAGMA user_version=5;"))?;
-        }
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS delegated_build(
-                operation BLOB PRIMARY KEY NOT NULL CHECK(typeof(operation)='blob' AND length(operation)=32),
-                scope BLOB NOT NULL CHECK(typeof(scope)='blob' AND length(scope)=32),
-                activity_id INTEGER NOT NULL UNIQUE CHECK(activity_id>0),
-                forwarded INTEGER NOT NULL CHECK(forwarded IN (0,1))
-            ) WITHOUT ROWID;",
-        )?;
-        tx.execute(
-            "UPDATE activity SET outcome='interrupted',finished_at_ms=?1 WHERE outcome='started'",
-            [now_ms()?],
-        )?;
-        validate_columns(&tx)?;
-        check_size(&tx)?;
+        Self::migrate_activity_store(&tx)?;
         tx.commit()?;
         Ok(Self {
             tool_cache: Mutex::new(None),

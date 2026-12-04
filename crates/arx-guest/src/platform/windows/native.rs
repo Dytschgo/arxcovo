@@ -3,8 +3,8 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null;
-use std::thread::JoinHandle;
-use std::time::Instant;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{
@@ -101,4 +101,51 @@ pub(super) fn join_ready<T>(worker: JoinHandle<T>) -> Result<T, &'static str> {
     // The caller has observed the Windows thread handle signal. Joining therefore
     // also proves the producer has dropped its inputs and native I/O handles.
     worker.join().map_err(|_| CLEANUP_UNKNOWN)
+}
+
+pub(super) enum Bounded<T> {
+    Done(T),
+    Unstarted,
+    Missed,
+}
+
+/// The latest instant a cancelled step is still awaited: `cancel_grace` after
+/// cancellation, but never past the absolute `limit`.
+pub(super) fn cancel_deadline(
+    cancelled_at: Instant,
+    cancel_grace: Duration,
+    limit: Instant,
+) -> Instant {
+    cancelled_at
+        .checked_add(cancel_grace)
+        .map_or(limit, |grace| grace.min(limit))
+}
+
+/// Runs one filesystem step on a worker that holds no port handle and no
+/// child. Waits until `by`; after cancellation, at most `cancel_grace` more and
+/// never past `limit`. A missed step keeps running detached, and the caller
+/// retires the session, so nothing waits on it or uses its result.
+pub(super) fn bounded<T: Send + 'static>(
+    stop: &OwnedHandle,
+    by: Instant,
+    cancel_grace: Duration,
+    limit: Instant,
+    task: impl FnOnce() -> T + Send + 'static,
+) -> Bounded<T> {
+    let Ok(worker) = thread::Builder::new().spawn(task) else {
+        return Bounded::Unstarted;
+    };
+    let finished = match wait_for(worker.as_raw_handle(), stop, by.min(limit)) {
+        Ok(Wait::Ready) => true,
+        Ok(Wait::Cancelled) => signaled(
+            worker.as_raw_handle(),
+            millis_left(cancel_deadline(Instant::now(), cancel_grace, limit)),
+        )
+        .unwrap_or(false),
+        Ok(Wait::Deadline) | Err(_) => false,
+    };
+    if !finished {
+        return Bounded::Missed;
+    }
+    join_ready(worker).map_or(Bounded::Missed, Bounded::Done)
 }

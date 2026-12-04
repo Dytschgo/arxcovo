@@ -366,26 +366,11 @@ fn v12_keeps_v9_through_v11_activity_replay_and_static_generation() {
     }
 }
 
-#[test]
-fn v11_direct_v10_rollback_retry_nonempty_v0_and_v10_opener_refusal() {
-    // 1. Nonempty version-0 database is refused without altering bytes.
-    let dir0 = private_temp();
-    let path0 = dir0.path().join("activity.sqlite3");
-    {
-        let db = Connection::open(&path0).unwrap();
-        db.execute_batch("CREATE TABLE stray(x INTEGER);").unwrap();
-    }
-    let before0 = fs::read(&path0).unwrap();
-    assert!(VmStore::open(dir0.path(), NOW).is_err());
-    assert_eq!(fs::read(&path0).unwrap(), before0);
-
-    // 2. Direct populated v10 -> v11 rolls back on failure and retries cleanly.
-    let dir = private_temp();
-    let db = v6_fixture(dir.path());
+fn seed_v10_rollback_fixture(dir: &Path, vm: Id) -> Id {
+    let db = v6_fixture(dir);
     db.execute_batch(MIGRATE_V7).unwrap();
     db.execute_batch(MIGRATE_V8).unwrap();
     db.execute_batch(MIGRATE_V9).unwrap();
-    let vm = [0x73; 16];
     let slots = static_fixture(&db, vm, "rollback-site").unwrap();
     commit_static(&db, vm, slots, 1).unwrap();
     let generation: Id = db
@@ -432,8 +417,51 @@ fn v11_direct_v10_rollback_retry_nonempty_v0_and_v10_opener_refusal() {
              BEGIN SELECT RAISE(ABORT,'injected v11 upgrade failure'); END;",
     )
     .unwrap();
-    let expected_ledger = ledger_ids(&db).unwrap();
-    drop(db);
+    generation
+}
+
+fn assert_older_openers_refuse_migrated_copy(source_dir: &Path) {
+    let copy_dir = private_temp();
+    let copy_path = copy_dir.path().join("activity.sqlite3");
+    fs::copy(source_dir.join("activity.sqlite3"), &copy_path).unwrap();
+    let before_copy = fs::read(&copy_path).unwrap();
+    {
+        let db = Connection::open_with_flags(&copy_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let version: u32 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, VM_SCHEMA_VERSION);
+        // Exact v10 VmStore::open and DashboardCatalog::open version gates.
+        assert!(!matches!(version, 0 | 5..=10));
+        assert_ne!(version, 10);
+        // Exact v11 writer and read-only dashboard gates.
+        assert!(!matches!(version, 0 | 5..=11));
+        assert_ne!(version, 11);
+    }
+    assert_eq!(fs::read(&copy_path).unwrap(), before_copy);
+}
+
+#[test]
+fn v11_direct_v10_rollback_retry_nonempty_v0_and_v10_opener_refusal() {
+    // 1. Nonempty version-0 database is refused without altering bytes.
+    let dir0 = private_temp();
+    let path0 = dir0.path().join("activity.sqlite3");
+    {
+        let db = Connection::open(&path0).unwrap();
+        db.execute_batch("CREATE TABLE stray(x INTEGER);").unwrap();
+    }
+    let before0 = fs::read(&path0).unwrap();
+    assert!(VmStore::open(dir0.path(), NOW).is_err());
+    assert_eq!(fs::read(&path0).unwrap(), before0);
+
+    // 2. Direct populated v10 -> v11 rolls back on failure and retries cleanly.
+    let dir = private_temp();
+    let vm = [0x73; 16];
+    let generation = seed_v10_rollback_fixture(dir.path(), vm);
+    let expected_ledger = {
+        let db = Connection::open(dir.path().join("activity.sqlite3")).unwrap();
+        ledger_ids(&db).unwrap()
+    };
 
     assert!(VmStore::open(dir.path(), NOW).is_err());
     {
@@ -502,24 +530,134 @@ fn v11_direct_v10_rollback_retry_nonempty_v0_and_v10_opener_refusal() {
     drop(store);
 
     // 3. A v10 opener refuses a copy of the migrated v11 database without altering bytes.
-    let copy_dir = private_temp();
-    let copy_path = copy_dir.path().join("activity.sqlite3");
-    fs::copy(dir.path().join("activity.sqlite3"), &copy_path).unwrap();
-    let before_copy = fs::read(&copy_path).unwrap();
-    {
-        let db = Connection::open_with_flags(&copy_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let version: u32 = db
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, VM_SCHEMA_VERSION);
-        // Exact v10 VmStore::open and DashboardCatalog::open version gates.
-        assert!(!matches!(version, 0 | 5..=10));
-        assert_ne!(version, 10);
-        // Exact v11 writer and read-only dashboard gates.
-        assert!(!matches!(version, 0 | 5..=11));
-        assert_ne!(version, 11);
+    assert_older_openers_refuse_migrated_copy(dir.path());
+}
+
+fn seed_v10_and_v11_upgrade_fixture(db: &Connection, version: u32, vm: Id, generation: Id) {
+    if version >= 10 {
+        db.execute_batch(publish::MIGRATE_V10).unwrap();
+        db.pragma_update(None, "user_version", 10).unwrap();
+        db.execute(
+            "INSERT INTO vm_publication(singleton,vm,generation,boot,revision,hostname,
+                     tunnel,zone,credential_ref,nonce,phase,post_possible)
+                 VALUES(1,?1,?2,zeroblob(16),zeroblob(32),'site.example.invalid',
+                     '00000000-0000-0000-0000-000000000001',?3,'fixture.dpapi',?4,'publishing',1)",
+            params![vm, generation, "a".repeat(32), "b".repeat(32)],
+        )
+        .unwrap();
     }
-    assert_eq!(fs::read(&copy_path).unwrap(), before_copy);
+    if version == 11 {
+        db.execute_batch(snapshot::MIGRATE_V11).unwrap();
+        db.pragma_update(None, "user_version", 11).unwrap();
+        let snapshot = Binding {
+            principal: "alice",
+            key: RequestId {
+                key: [10; 16],
+                issued_at_ms: NOW,
+            },
+            subject: Subject::Snapshot(vm, [6; 32]),
+            action: Action::Snapshot as i64,
+        }
+        .record(db, NOW, Some(vm), None)
+        .unwrap();
+        let point = [0x56_u8; 16];
+        db.execute(
+            "INSERT INTO vm_generations(id,static_id,generation) VALUES(?1,?2,2)",
+            params![point, vm],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO vm_restore_points(id,static_vm,host,name,captured_ms,state,provenance,generation,lineage,charge)
+                SELECT ?1,id,host,'kept',?3,'ready',origin_generation,?1,zeroblob(32),500 FROM vm_static_instances WHERE id=?2",
+            params![point, vm, NOW],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE vm_operations SET snapshot_result=?1 WHERE activity_id=?2",
+            params![point, snapshot.receipt.activity_id],
+        )
+        .unwrap();
+        finish(
+            db,
+            snapshot.receipt.activity_id,
+            Status::Succeeded,
+            NOW,
+            Some(true),
+        )
+        .unwrap();
+        // Force a failure halfway through v12 DDL; retry from the populated v11 store.
+        db.execute_batch("CREATE TABLE vm_compose_operations(injected INTEGER)")
+            .unwrap();
+    }
+}
+
+fn assert_compose_upgrade_tables(
+    db: &Connection,
+    version: u32,
+    vm: Id,
+    generation: Id,
+) -> Result<()> {
+    assert_eq!(
+        count(db, "PRAGMA user_version", [])?,
+        i64::from(VM_SCHEMA_VERSION)
+    );
+    for table in [
+        "projects",
+        "releases",
+        "volumes",
+        "secrets",
+        "release_epochs",
+        "boots",
+        "operations",
+        "compacted_keys",
+    ] {
+        assert_eq!(
+            count(db, &format!("SELECT count(*) FROM vm_compose_{table}"), [])?,
+            0
+        );
+    }
+    if version == 11 {
+        assert_eq!(
+            count(
+                db,
+                "SELECT charge FROM vm_restore_points WHERE name='kept' AND state='ready'",
+                []
+            )?,
+            500
+        );
+        assert_eq!(
+            count(
+                db,
+                "SELECT count(*) FROM vm_operations o JOIN vm_restore_points p ON o.snapshot_result=p.id
+                    JOIN activity a ON a.id=o.activity_id WHERE o.binding_kind='snapshot' AND a.status=1 AND p.static_vm=o.vm",
+                []
+            )?,
+            1
+        );
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT origin_generation FROM vm_static_instances WHERE id=?1",
+            [vm],
+            |row| row.get::<_, Id>(0)
+        )?,
+        generation
+    );
+    if version >= 10 {
+        let route = publish::current(db)?.expect("v10 route retained");
+        assert_eq!(route.generation, generation);
+        assert_eq!(route.nonce, "b".repeat(32));
+        assert_eq!(route.hosts.len(), 1);
+        assert_eq!(route.hosts[0].hostname.as_str(), "site.example.invalid");
+        assert_eq!(route.hosts[0].marker, "b".repeat(32));
+        assert!(route.hosts[0].post_possible);
+        assert!(route.hosts[0].ambiguous);
+        assert!(route.phase == publish::Phase::CleanupPending);
+        assert!(!snapshot::route_quiescent(db, vm)?);
+    } else {
+        assert!(publish::current(db)?.is_none());
+    }
+    Ok(())
 }
 
 fn verify_compose_upgrade(version: u32) {
@@ -564,58 +702,7 @@ fn verify_compose_upgrade(version: u32) {
         "UPDATE sqlite_sequence SET seq=900 WHERE name='activity'; PRAGMA user_version=9;",
     )
     .unwrap();
-    if version >= 10 {
-        db.execute_batch(publish::MIGRATE_V10).unwrap();
-        db.pragma_update(None, "user_version", 10).unwrap();
-        db.execute(
-            "INSERT INTO vm_publication(singleton,vm,generation,boot,revision,hostname,
-                     tunnel,zone,credential_ref,nonce,phase,post_possible)
-                 VALUES(1,?1,?2,zeroblob(16),zeroblob(32),'site.example.invalid',
-                     '00000000-0000-0000-0000-000000000001',?3,'fixture.dpapi',?4,'publishing',1)",
-            params![vm, generation[0], "a".repeat(32), "b".repeat(32)],
-        )
-        .unwrap();
-    }
-    if version == 11 {
-        db.execute_batch(snapshot::MIGRATE_V11).unwrap();
-        db.pragma_update(None, "user_version", 11).unwrap();
-        let snapshot = Binding {
-            principal: "alice",
-            key: RequestId {
-                key: [10; 16],
-                issued_at_ms: NOW,
-            },
-            subject: Subject::Snapshot(vm, [6; 32]),
-            action: Action::Snapshot as i64,
-        }
-        .record(&db, NOW, Some(vm), None)
-        .unwrap();
-        let point = [0x56_u8; 16];
-        db.execute(
-            "INSERT INTO vm_generations(id,static_id,generation) VALUES(?1,?2,2)",
-            params![point, vm],
-        )
-        .unwrap();
-        db.execute("INSERT INTO vm_restore_points(id,static_vm,host,name,captured_ms,state,provenance,generation,lineage,charge)
-                SELECT ?1,id,host,'kept',?3,'ready',origin_generation,?1,zeroblob(32),500 FROM vm_static_instances WHERE id=?2",
-            params![point,vm,NOW]).unwrap();
-        db.execute(
-            "UPDATE vm_operations SET snapshot_result=?1 WHERE activity_id=?2",
-            params![point, snapshot.receipt.activity_id],
-        )
-        .unwrap();
-        finish(
-            &db,
-            snapshot.receipt.activity_id,
-            Status::Succeeded,
-            NOW,
-            Some(true),
-        )
-        .unwrap();
-        // Force a failure halfway through v12 DDL; retry from the populated v11 store.
-        db.execute_batch("CREATE TABLE vm_compose_operations(injected INTEGER)")
-            .unwrap();
-    }
+    seed_v10_and_v11_upgrade_fixture(&db, version, vm, generation[0]);
     let ledger = ledger_ids(&db).unwrap();
     let sequence = count(
         &db,
@@ -642,45 +729,40 @@ fn verify_compose_upgrade(version: u32) {
             .unwrap();
     }
     let store = VmStore::open(dir.path(), NOW).unwrap();
-    store.transact(|db| {
-        assert_eq!(count(db, "PRAGMA user_version", [])?, i64::from(VM_SCHEMA_VERSION));
-        for table in ["projects","releases","volumes","secrets","release_epochs","boots","operations","compacted_keys"] {
-            assert_eq!(count(db,&format!("SELECT count(*) FROM vm_compose_{table}"),[])?,0);
-        }
-        if version==11 {
-            assert_eq!(count(db,"SELECT charge FROM vm_restore_points WHERE name='kept' AND state='ready'",[])?,500);
-            assert_eq!(count(db,"SELECT count(*) FROM vm_operations o JOIN vm_restore_points p ON o.snapshot_result=p.id
-                    JOIN activity a ON a.id=o.activity_id WHERE o.binding_kind='snapshot' AND a.status=1 AND p.static_vm=o.vm",[])?,1);
-        }
-        assert_eq!(
-            db.query_row("SELECT origin_generation FROM vm_static_instances WHERE id=?1",
-                [vm], |row| row.get::<_, Id>(0))?,
-            generation[0]
-        );
-        assert_eq!(ledger_ids(db)?, ledger);
-        let replay = binding.replay(db, NOW, false)?.unwrap().unwrap();
-        assert_eq!(replay.operation.id, recorded.id);
-        assert_eq!(active(db)?, generation);
-        assert_eq!(static_vm::owned_state(db, "alice", vm)?, Some(StaticState::Stopped));
-        if version >= 10 {
-            let route = publish::current(db)?.expect("v10 route retained");
-            assert_eq!(route.generation, generation[0]);
-            assert_eq!(route.nonce, "b".repeat(32));
-            assert_eq!(route.hosts.len(), 1);
-            assert_eq!(route.hosts[0].hostname.as_str(), "site.example.invalid");
-            assert_eq!(route.hosts[0].marker, "b".repeat(32));
-            assert!(route.hosts[0].post_possible);
-            assert!(route.hosts[0].ambiguous);
-            assert!(route.phase == publish::Phase::CleanupPending);
-            assert!(!snapshot::route_quiescent(db, vm)?);
-        } else {
-            assert!(publish::current(db)?.is_none());
-        }
-        assert_eq!(count(db, "SELECT count(*) FROM vm_static_instances WHERE publication_failure IS NULL", [])?, 1);
-        assert_eq!(count(db, "SELECT seq FROM sqlite_sequence WHERE name='activity'", [])?, sequence);
-        assert_eq!(count(db, "SELECT count(*) FROM pragma_foreign_key_check", [])?, 0);
-        Ok(())
-    }).unwrap();
+    store
+        .transact(|db| {
+            assert_compose_upgrade_tables(db, version, vm, generation[0])?;
+            assert_eq!(ledger_ids(db)?, ledger);
+            let replay = binding.replay(db, NOW, false)?.unwrap().unwrap();
+            assert_eq!(replay.operation.id, recorded.id);
+            assert_eq!(active(db)?, generation);
+            assert_eq!(
+                static_vm::owned_state(db, "alice", vm)?,
+                Some(StaticState::Stopped)
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT count(*) FROM vm_static_instances WHERE publication_failure IS NULL",
+                    []
+                )?,
+                1
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT seq FROM sqlite_sequence WHERE name='activity'",
+                    []
+                )?,
+                sequence
+            );
+            assert_eq!(
+                count(db, "SELECT count(*) FROM pragma_foreign_key_check", [])?,
+                0
+            );
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -1149,13 +1231,9 @@ fn v13_migrates_forward_to_v14_preserving_state_and_enforcing_backup_invariants(
     Ok(())
 }
 
-#[test]
-fn v14_rollback_retry_retention_cap_retire_and_bounded_failed_rows() -> Result<()> {
-    // 1. Injected v14 upgrade failure rolls back cleanly and retries to v14.
-    let dir = private_temp();
-    let vm = [0x21u8; 16];
+fn assert_v14_rollback_and_open(dir: &Path, vm: Id) -> Result<(VmStore, Id)> {
     let (gen_id, seq_before, ledger_before) = {
-        let db = v6_fixture(dir.path());
+        let db = v6_fixture(dir);
         db.execute_batch(MIGRATE_V7)?;
         db.execute_batch(MIGRATE_V8)?;
         db.execute_batch(MIGRATE_V9)?;
@@ -1188,9 +1266,9 @@ fn v14_rollback_retry_retention_cap_retire_and_bounded_failed_rows() -> Result<(
         )?;
         (gen_id, seq, ledger_ids(&db)?)
     };
-    assert!(VmStore::open(dir.path(), NOW).is_err());
+    assert!(VmStore::open(dir, NOW).is_err());
     {
-        let db = Connection::open(dir.path().join("activity.sqlite3"))?;
+        let db = Connection::open(dir.join("activity.sqlite3"))?;
         assert_eq!(count(&db, "PRAGMA user_version", [])?, 13);
         assert_eq!(
             count(
@@ -1211,7 +1289,7 @@ fn v14_rollback_retry_retention_cap_retire_and_bounded_failed_rows() -> Result<(
         );
         db.execute_batch("DROP TABLE vm_compose_backups;")?;
     }
-    let store = VmStore::open(dir.path(), NOW)?;
+    let store = VmStore::open(dir, NOW)?;
     store.transact(|db| {
         assert_eq!(count(db, "PRAGMA user_version", [])?, i64::from(VM_SCHEMA_VERSION));
         assert_eq!(ledger_ids(db)?, ledger_before);
@@ -1243,194 +1321,97 @@ fn v14_rollback_retry_retention_cap_retire_and_bounded_failed_rows() -> Result<(
         compose::register_boot(db, vm, gen_id, 1)?;
         Ok(())
     })?;
+    Ok((store, gen_id))
+}
 
-    let target1 = crate::vm::compose::Target {
-        vm,
-        project: "calm-life".into(),
+fn assert_v14_synthetic_cap_refusal(
+    db: &Connection,
+    vm: Id,
+    gen_id: Id,
+    target1: &crate::vm::compose::Target,
+    t: i64,
+) -> Result<()> {
+    // Settle-time cap re-check refuses settling a 3rd backup even if a
+    // real staging row bypassed admission (kills settle-time cap mutant G1).
+    let syn_op = [0xe1u8; 16];
+    let syn_bk = [0xe2u8; 16];
+    let syn_req = [0xe3u8; 16];
+    db.execute(
+        "INSERT INTO vm_compose_backups(
+                id,operation_id,principal,vm,project,generation,boot,revision,volume,database,
+                state,host_staging_charge,guest_staging_charge,retained_charge,created_ms
+             ) VALUES(?1,?2,'alice',?3,'calm-life',?4,1,1,'data','app.sqlite3',
+                'staging',65536,65536,0,?5)",
+        params![syn_bk, syn_op, vm, gen_id, t],
+    )?;
+    db.execute(
+        "INSERT INTO vm_compose_backup_ops(
+                id,backup_id,principal,request,vm,project,generation,boot,revision,
+                volume,database,max_bytes,valid_through_ms,sent,status
+             ) VALUES(?1,?2,'alice',?3,?4,'calm-life',?5,1,1,'data','app.sqlite3',
+                65536,?6,1,'pending')",
+        params![
+            syn_op,
+            syn_bk,
+            syn_req,
+            vm,
+            gen_id,
+            t + crate::vm::RETRY_WINDOW_MS
+        ],
+    )?;
+    let synthetic_intent = crate::vm::compose_backup::BackupIntent {
+        id: syn_op,
+        has_staging_witness: false,
+        backup_id: syn_bk,
+        target: target1.clone(),
+        generation: gen_id,
+        boot: 1,
+        revision: 1,
+        volume: "data".into(),
+        database: "app.sqlite3".into(),
+        max_bytes: 65_536,
+        sent: true,
+        status: crate::vm::compose_backup::BackupOpStatus::Pending,
+        failure: None,
+        size_bytes: None,
+        sha256: None,
+        backup_state: crate::vm::compose_backup::BackupRecordState::Staging,
+        host_staging_charge: 65_536,
+        retained_charge: 0,
     };
-    let target2 = crate::vm::compose::Target {
-        vm,
-        project: "second-app".into(),
-    };
-    let req_key = |n: u64, ts: i64| crate::vm::RequestId {
-        key: {
-            let mut k = [0u8; 16];
-            k[..8].copy_from_slice(&n.to_be_bytes());
-            k
-        },
+    assert!(
+        compose::settle_backup_succeeded(
+            db,
+            &synthetic_intent,
+            4096,
+            [0xee; 32],
+            1,
+            [2; 16],
+            [0xee; 16],
+            t,
+        )
+        .is_err()
+    );
+    // Clean up synthetic staging row so it does not affect later checks.
+    compose::settle_backup_failed(db, &synthetic_intent, "backup_limit", false, true, t)?;
+    Ok(())
+}
+
+fn v14_req_key(n: u64, ts: i64) -> crate::vm::RequestId {
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&n.to_be_bytes());
+    crate::vm::RequestId {
+        key,
         issued_at_ms: ts,
-    };
+    }
+}
 
-    // 2. Failed, cleaned, and partial_uncertain rows do NOT count toward the 2-copy cap.
-    let mut t = NOW;
-    store.transact(|db| {
-        let i_clean = compose::admit_backup(
-            db,
-            "alice",
-            &target1,
-            req_key(1, t),
-            gen_id,
-            1,
-            t,
-            |_, _| Ok(Ok(())),
-        )?
-        .unwrap();
-        compose::settle_backup_failed(db, &i_clean, "backup_not_found", false, true, t)?;
-
-        let i_partial = compose::admit_backup(
-            db,
-            "alice",
-            &target1,
-            req_key(2, t),
-            gen_id,
-            1,
-            t,
-            |_, _| Ok(Ok(())),
-        )?
-        .unwrap();
-        compose::settle_backup_failed(db, &i_partial, "simulated_crash", false, false, t)?;
-        assert_eq!(compose::settled_backup_count(db, &target1)?, 0);
-
-        // Settle 2 backups on target1.
-        for n in [3u8, 4] {
-            let intent = compose::admit_backup(
-                db,
-                "alice",
-                &target1,
-                req_key(u64::from(n), t),
-                gen_id,
-                1,
-                t,
-                |_, _| Ok(Ok(())),
-            )?
-            .unwrap();
-            compose::settle_backup_succeeded(db, &intent, 4096, [n; 32], 1, [2; 16], [n; 16], t)?;
-        }
-        // Settle-time cap re-check refuses settling a 3rd backup even if a
-        // real staging row bypassed admission (kills settle-time cap mutant G1).
-        let syn_op = [0xe1u8; 16];
-        let syn_bk = [0xe2u8; 16];
-        let syn_req = [0xe3u8; 16];
-        db.execute(
-            "INSERT INTO vm_compose_backups(
-                    id,operation_id,principal,vm,project,generation,boot,revision,volume,database,
-                    state,host_staging_charge,guest_staging_charge,retained_charge,created_ms
-                 ) VALUES(?1,?2,'alice',?3,'calm-life',?4,1,1,'data','app.sqlite3',
-                    'staging',65536,65536,0,?5)",
-            params![syn_bk, syn_op, vm, gen_id, t],
-        )?;
-        db.execute(
-            "INSERT INTO vm_compose_backup_ops(
-                    id,backup_id,principal,request,vm,project,generation,boot,revision,
-                    volume,database,max_bytes,valid_through_ms,sent,status
-                 ) VALUES(?1,?2,'alice',?3,?4,'calm-life',?5,1,1,'data','app.sqlite3',
-                    65536,?6,1,'pending')",
-            params![
-                syn_op,
-                syn_bk,
-                syn_req,
-                vm,
-                gen_id,
-                t + crate::vm::RETRY_WINDOW_MS
-            ],
-        )?;
-        let synthetic_intent = crate::vm::compose_backup::BackupIntent {
-            id: syn_op,
-            has_staging_witness: false,
-            backup_id: syn_bk,
-            target: target1.clone(),
-            generation: gen_id,
-            boot: 1,
-            revision: 1,
-            volume: "data".into(),
-            database: "app.sqlite3".into(),
-            max_bytes: 65_536,
-            sent: true,
-            status: crate::vm::compose_backup::BackupOpStatus::Pending,
-            failure: None,
-            size_bytes: None,
-            sha256: None,
-            backup_state: crate::vm::compose_backup::BackupRecordState::Staging,
-            host_staging_charge: 65_536,
-            retained_charge: 0,
-        };
-        assert!(
-            compose::settle_backup_succeeded(
-                db,
-                &synthetic_intent,
-                4096,
-                [0xee; 32],
-                1,
-                [2; 16],
-                [0xee; 16],
-                t,
-            )
-            .is_err()
-        );
-        // Clean up synthetic staging row so it does not affect later checks.
-        compose::settle_backup_failed(db, &synthetic_intent, "backup_limit", false, true, t)?;
-        Ok(())
-    })?;
-    drop(store);
-
-    // 3. Reopen store: retention cap survives reopen and applies per project.
-    let store = VmStore::open(dir.path(), NOW)?;
-    store.transact(|db| {
-        let refused = compose::admit_backup(
-            db,
-            "alice",
-            &target1,
-            req_key(5, t),
-            gen_id,
-            1,
-            t,
-            |_, _| Ok(Ok(())),
-        )?;
-        assert!(matches!(
-            refused,
-            Err(crate::vm::compose_backup::BackupFault::BackupLimit)
-        ));
-        // Second project on the same VM can still admit a backup!
-        let i_other = compose::admit_backup(
-            db,
-            "alice",
-            &target2,
-            req_key(6, t),
-            gen_id,
-            1,
-            t,
-            |_, _| Ok(Ok(())),
-        )?
-        .unwrap();
-        // Retire trigger while backup is staging -> op interrupted + backup partial_uncertain.
-        db.execute("UPDATE vm_static_instances SET state=1 WHERE id=?1", [vm])?;
-        let replayed = compose::backup_replay(db, "alice", req_key(6, t).key)?.unwrap();
-        assert_eq!(
-            replayed.status,
-            crate::vm::compose_backup::BackupOpStatus::Interrupted
-        );
-        assert_eq!(replayed.failure.as_deref(), Some("retired_boot"));
-        assert_eq!(
-            replayed.backup_state,
-            crate::vm::compose_backup::BackupRecordState::PartialUncertain
-        );
-        assert_eq!(replayed.host_staging_charge, 65_536);
-        // Post-retire confirmed cleanup via settle_backup_failed updates the
-        // backup row even though the op row was already interrupted.
-        compose::settle_backup_failed(db, &i_other, "cancelled", true, true, t)?;
-        let after_clean = compose::backup_replay(db, "alice", req_key(6, t).key)?.unwrap();
-        assert_eq!(
-            after_clean.backup_state,
-            crate::vm::compose_backup::BackupRecordState::Cleaned
-        );
-        assert_eq!(after_clean.host_staging_charge, 0);
-
-        // Re-activate VM to test bounded failed rows across retry windows (B6).
-        db.execute("UPDATE vm_static_instances SET state=2 WHERE id=?1", [vm])?;
-        compose::register_boot(db, vm, gen_id, 2)?;
-        Ok(())
-    })?;
-
+fn assert_v14_bounded_failed_rows(
+    store: &VmStore,
+    target2: &crate::vm::compose::Target,
+    gen_id: Id,
+    mut t: i64,
+) -> Result<()> {
     // 4. Loop 260 failed attempts across advancing retry windows: both
     // vm_compose_backup_ops and vm_compose_backups stay bounded (<= 240
     // cleaned/op rows plus the 2 settled + 1 partial_uncertain rows).
@@ -1442,8 +1423,8 @@ fn v14_rollback_retry_retention_cap_retire_and_bounded_failed_rows() -> Result<(
             let intent = compose::admit_backup(
                 db,
                 "alice",
-                &target2,
-                req_key(1000 + i, t),
+                target2,
+                v14_req_key(1000 + i, t),
                 gen_id,
                 2,
                 t,
@@ -1474,6 +1455,130 @@ fn v14_rollback_retry_retention_cap_retire_and_bounded_failed_rows() -> Result<(
         );
         assert_eq!(settled_count, 2, "settled backups must never be pruned");
         Ok(())
+    })
+}
+
+#[test]
+fn v14_rollback_retry_retention_cap_retire_and_bounded_failed_rows() -> Result<()> {
+    // 1. Injected v14 upgrade failure rolls back cleanly and retries to v14.
+    let dir = private_temp();
+    let vm = [0x21u8; 16];
+    let (store, gen_id) = assert_v14_rollback_and_open(dir.path(), vm)?;
+
+    let target1 = crate::vm::compose::Target {
+        vm,
+        project: "calm-life".into(),
+    };
+    let target2 = crate::vm::compose::Target {
+        vm,
+        project: "second-app".into(),
+    };
+
+    // 2. Failed, cleaned, and partial_uncertain rows do NOT count toward the 2-copy cap.
+    let t = NOW;
+    store.transact(|db| {
+        let i_clean = compose::admit_backup(
+            db,
+            "alice",
+            &target1,
+            v14_req_key(1, t),
+            gen_id,
+            1,
+            t,
+            |_, _| Ok(Ok(())),
+        )?
+        .unwrap();
+        compose::settle_backup_failed(db, &i_clean, "backup_not_found", false, true, t)?;
+
+        let i_partial = compose::admit_backup(
+            db,
+            "alice",
+            &target1,
+            v14_req_key(2, t),
+            gen_id,
+            1,
+            t,
+            |_, _| Ok(Ok(())),
+        )?
+        .unwrap();
+        compose::settle_backup_failed(db, &i_partial, "simulated_crash", false, false, t)?;
+        assert_eq!(compose::settled_backup_count(db, &target1)?, 0);
+
+        // Settle 2 backups on target1.
+        for n in [3u8, 4] {
+            let intent = compose::admit_backup(
+                db,
+                "alice",
+                &target1,
+                v14_req_key(u64::from(n), t),
+                gen_id,
+                1,
+                t,
+                |_, _| Ok(Ok(())),
+            )?
+            .unwrap();
+            compose::settle_backup_succeeded(db, &intent, 4096, [n; 32], 1, [2; 16], [n; 16], t)?;
+        }
+        assert_v14_synthetic_cap_refusal(db, vm, gen_id, &target1, t)
     })?;
-    Ok(())
+    drop(store);
+
+    // 3. Reopen store: retention cap survives reopen and applies per project.
+    let store = VmStore::open(dir.path(), NOW)?;
+    store.transact(|db| {
+        let refused = compose::admit_backup(
+            db,
+            "alice",
+            &target1,
+            v14_req_key(5, t),
+            gen_id,
+            1,
+            t,
+            |_, _| Ok(Ok(())),
+        )?;
+        assert!(matches!(
+            refused,
+            Err(crate::vm::compose_backup::BackupFault::BackupLimit)
+        ));
+        // Second project on the same VM can still admit a backup!
+        let i_other = compose::admit_backup(
+            db,
+            "alice",
+            &target2,
+            v14_req_key(6, t),
+            gen_id,
+            1,
+            t,
+            |_, _| Ok(Ok(())),
+        )?
+        .unwrap();
+        // Retire trigger while backup is staging -> op interrupted + backup partial_uncertain.
+        db.execute("UPDATE vm_static_instances SET state=1 WHERE id=?1", [vm])?;
+        let replayed = compose::backup_replay(db, "alice", v14_req_key(6, t).key)?.unwrap();
+        assert_eq!(
+            replayed.status,
+            crate::vm::compose_backup::BackupOpStatus::Interrupted
+        );
+        assert_eq!(replayed.failure.as_deref(), Some("retired_boot"));
+        assert_eq!(
+            replayed.backup_state,
+            crate::vm::compose_backup::BackupRecordState::PartialUncertain
+        );
+        assert_eq!(replayed.host_staging_charge, 65_536);
+        // Post-retire confirmed cleanup via settle_backup_failed updates the
+        // backup row even though the op row was already interrupted.
+        compose::settle_backup_failed(db, &i_other, "cancelled", true, true, t)?;
+        let after_clean = compose::backup_replay(db, "alice", v14_req_key(6, t).key)?.unwrap();
+        assert_eq!(
+            after_clean.backup_state,
+            crate::vm::compose_backup::BackupRecordState::Cleaned
+        );
+        assert_eq!(after_clean.host_staging_charge, 0);
+
+        // Re-activate VM to test bounded failed rows across retry windows (B6).
+        db.execute("UPDATE vm_static_instances SET state=2 WHERE id=?1", [vm])?;
+        compose::register_boot(db, vm, gen_id, 2)?;
+        Ok(())
+    })?;
+    assert_v14_bounded_failed_rows(&store, &target2, gen_id, t)
 }

@@ -146,70 +146,49 @@ fn running_journal_is_persisted_before_effects_and_becomes_ambiguous_after_resta
 // Contract Row A: Durable delivery receipt
 // =========================================================================
 
-#[test]
-fn contract_a_durable_delivery_receipt() {
-    // 1. Cut intent/effect-started save BeforeRename: no tmpfs write, no acceptance.
-    let h = Harness::new();
-    h.hello();
-    let digest = h.stage(&bytes(&manifest()));
-    h.disk
-        .lock()
-        .unwrap()
-        .save_faults
-        .push_back(Some(StoreFault::BeforeRename));
-    assert_eq!(
-        rejected(&h.put_secret(10, &digest, 1, b"alpha")),
-        Some(RejectCode::StoreFailure)
+fn assert_tmpfs_wrong_file_reconcile(state_snap: Option<Vec<u8>>, digest: &str, instance: &str) {
+    // Reload B: wrong file at bound path -> reconcile keeps Ambiguous (no data),
+    // exact-ID retry sees Mismatch -> settles Failed(NotApplied) with 0 writes.
+    let mut wrong_disk = Disk {
+        state: state_snap,
+        ..Disk::default()
+    };
+    let w = wrong_disk.next_witness((1000, 1000));
+    wrong_disk.secrets.insert(
+        (PROJECT.to_owned(), instance.to_owned()),
+        (b"WRONG".to_vec(), w),
     );
-    assert_eq!(h.disk.lock().unwrap().secret_writes, 0);
-    assert!(h.disk.lock().unwrap().secrets.is_empty());
-
-    // 2. Cut intent/effect-started save AfterRename: disk has EffectStarted (no file);
-    // reload marks it Ambiguous; exact-ID retry & reconcile settle Failed(NotApplied)
-    // with zero writes, never returning ComposeSecretAccepted.
-    let h = Harness::new();
-    h.hello();
-    let digest = h.stage(&bytes(&manifest()));
-    h.disk
-        .lock()
-        .unwrap()
-        .save_faults
-        .push_back(Some(StoreFault::AfterRename));
-    assert_eq!(
-        rejected(&h.put_secret(11, &digest, 1, b"alpha")),
-        Some(RejectCode::StoreFailure)
-    );
-    assert_eq!(h.disk.lock().unwrap().secret_writes, 0);
-    let reloaded = Harness::on(Arc::clone(&h.disk));
+    let disk_wrong = Arc::new(Mutex::new(wrong_disk));
+    let r_wrong = Harness::on(Arc::clone(&disk_wrong));
+    r_wrong.hello();
+    let rec_wrong = r_wrong.reconcile(12);
     assert!(matches!(
-        reloaded.hello(),
-        ComposeResponse::ComposeHelloAck {
-            ambiguous_operations: 1,
+        rec_wrong,
+        ComposeResponse::ComposeOperationState {
+            operation: OperationView {
+                state: OperationState::Ambiguous,
+                ..
+            },
             ..
         }
     ));
-    assert_eq!(reloaded.operation(11).state, OperationState::Ambiguous);
-    // Exact-ID retry sees missing file -> settles Failed(NotApplied), 0 writes.
-    let retry = reloaded.put_secret(11, &digest, 1, b"alpha");
-    assert!(
-        matches!(
-            retry,
-            ComposeResponse::ComposeOperationState {
-                operation: OperationView {
-                    state: OperationState::Failed,
-                    failure: Some(FailureCode::NotApplied),
-                    ..
-                },
+    let retry_wrong = r_wrong.put_secret(12, digest, 1, b"alpha");
+    assert!(matches!(
+        retry_wrong,
+        ComposeResponse::ComposeOperationState {
+            operation: OperationView {
+                state: OperationState::Failed,
+                failure: Some(FailureCode::NotApplied),
                 ..
-            }
-        ),
-        "missing file must never return ComposeSecretAccepted: {retry:?}"
-    );
-    assert_eq!(reloaded.disk.lock().unwrap().secret_writes, 0);
+            },
+            ..
+        }
+    ));
+    assert_eq!(disk_wrong.lock().unwrap().secret_writes, 0);
+}
 
-    // 3. Cut tmpfs publish BeforeRename vs AfterRename, then reload with missing,
-    // matching, and wrong file on tmpfs.
-    let instance = secret_instance(SLOT, &digest, 1, GENERATION);
+fn contract_a_tmpfs_publish_faults(digest: &str) {
+    let instance = secret_instance(SLOT, digest, 1, GENERATION);
     for fault in [StoreFault::BeforeRename, StoreFault::AfterRename] {
         let h = Harness::new();
         h.hello();
@@ -252,44 +231,7 @@ fn contract_a_durable_delivery_receipt() {
         ));
         assert_eq!(disk_missing.lock().unwrap().secret_writes, 0);
 
-        // Reload B: wrong file at bound path -> reconcile keeps Ambiguous (no data),
-        // exact-ID retry sees Mismatch -> settles Failed(NotApplied) with 0 writes.
-        let mut wrong_disk = Disk {
-            state: state_snap.clone(),
-            ..Disk::default()
-        };
-        let w = wrong_disk.next_witness((1000, 1000));
-        wrong_disk.secrets.insert(
-            (PROJECT.to_owned(), instance.clone()),
-            (b"WRONG".to_vec(), w),
-        );
-        let disk_wrong = Arc::new(Mutex::new(wrong_disk));
-        let r_wrong = Harness::on(Arc::clone(&disk_wrong));
-        r_wrong.hello();
-        let rec_wrong = r_wrong.reconcile(12);
-        assert!(matches!(
-            rec_wrong,
-            ComposeResponse::ComposeOperationState {
-                operation: OperationView {
-                    state: OperationState::Ambiguous,
-                    ..
-                },
-                ..
-            }
-        ));
-        let retry_wrong = r_wrong.put_secret(12, &d, 1, b"alpha");
-        assert!(matches!(
-            retry_wrong,
-            ComposeResponse::ComposeOperationState {
-                operation: OperationView {
-                    state: OperationState::Failed,
-                    failure: Some(FailureCode::NotApplied),
-                    ..
-                },
-                ..
-            }
-        ));
-        assert_eq!(disk_wrong.lock().unwrap().secret_writes, 0);
+        assert_tmpfs_wrong_file_reconcile(state_snap.clone(), &d, &instance);
 
         // Reload C: matching file at bound path -> exact-ID retry settles once with
         // zero additional writes, and subsequent replay adds zero writes.
@@ -327,7 +269,9 @@ fn contract_a_durable_delivery_receipt() {
         );
         assert_eq!(disk_match.lock().unwrap().secret_writes, 0);
     }
+}
 
+fn contract_a_final_save_and_reboot_redelivery() {
     // 4. Cut final settlement save BeforeRename and AfterRename + lost-reply replay.
     for fault in [StoreFault::BeforeRename, StoreFault::AfterRename] {
         let h = Harness::new();
@@ -423,207 +367,167 @@ fn contract_a_durable_delivery_receipt() {
     assert_eq!(mounted_src, expected_new_src);
 }
 
+#[test]
+fn contract_a_durable_delivery_receipt() {
+    // 1. Cut intent/effect-started save BeforeRename: no tmpfs write, no acceptance.
+    let h = Harness::new();
+    h.hello();
+    let digest = h.stage(&bytes(&manifest()));
+    h.disk
+        .lock()
+        .unwrap()
+        .save_faults
+        .push_back(Some(StoreFault::BeforeRename));
+    assert_eq!(
+        rejected(&h.put_secret(10, &digest, 1, b"alpha")),
+        Some(RejectCode::StoreFailure)
+    );
+    assert_eq!(h.disk.lock().unwrap().secret_writes, 0);
+    assert!(h.disk.lock().unwrap().secrets.is_empty());
+
+    // 2. Cut intent/effect-started save AfterRename: disk has EffectStarted (no file);
+    // reload marks it Ambiguous; exact-ID retry & reconcile settle Failed(NotApplied)
+    // with zero writes, never returning ComposeSecretAccepted.
+    let h = Harness::new();
+    h.hello();
+    let digest = h.stage(&bytes(&manifest()));
+    h.disk
+        .lock()
+        .unwrap()
+        .save_faults
+        .push_back(Some(StoreFault::AfterRename));
+    assert_eq!(
+        rejected(&h.put_secret(11, &digest, 1, b"alpha")),
+        Some(RejectCode::StoreFailure)
+    );
+    assert_eq!(h.disk.lock().unwrap().secret_writes, 0);
+    let reloaded = Harness::on(Arc::clone(&h.disk));
+    assert!(matches!(
+        reloaded.hello(),
+        ComposeResponse::ComposeHelloAck {
+            ambiguous_operations: 1,
+            ..
+        }
+    ));
+    assert_eq!(reloaded.operation(11).state, OperationState::Ambiguous);
+    // Exact-ID retry sees missing file -> settles Failed(NotApplied), 0 writes.
+    let retry = reloaded.put_secret(11, &digest, 1, b"alpha");
+    assert!(
+        matches!(
+            retry,
+            ComposeResponse::ComposeOperationState {
+                operation: OperationView {
+                    state: OperationState::Failed,
+                    failure: Some(FailureCode::NotApplied),
+                    ..
+                },
+                ..
+            }
+        ),
+        "missing file must never return ComposeSecretAccepted: {retry:?}"
+    );
+    assert_eq!(reloaded.disk.lock().unwrap().secret_writes, 0);
+
+    // 3. Cut tmpfs publish BeforeRename vs AfterRename, then reload with missing,
+    // matching, and wrong file on tmpfs.
+    contract_a_tmpfs_publish_faults(&digest);
+    contract_a_final_save_and_reboot_redelivery();
+}
+
 // =========================================================================
 // Contract Row G: Durable settlement, exact attribution, & OutputIncomplete
 // =========================================================================
 
-#[test]
-fn contract_g_durable_settlement_and_exact_attribution() {
-    // 1. Cut terminal state save after observed success for Deploy:
-    // live status shows unpromoted revision + op is Ambiguous + dependent work rejected
-    // ReconcileRequired; reload keeps Ambiguous; different target with same ID conflicts;
-    // once storage recovers, read-only reconcile promotes and settles cleanly!
-    {
-        let h = Harness::new();
-        h.hello();
-        let digest = h.stage(&bytes(&manifest()));
-        h.put_secret(90, &digest, 1, b"first value");
-        let (rel, rx) = mpsc::channel();
-        h.docker.lock().unwrap().block = Some(("container inspect", rx));
-        h.deploy(1, PROJECT, 1, &digest);
-        let mut waited = 0;
-        while h.operation(1).stage != OperationStage::HealthCheck {
-            assert!(waited < 500);
-            std::thread::sleep(Duration::from_millis(10));
-            waited += 1;
-        }
-        // Fail the terminal settlement save BeforeRename!
-        h.disk
-            .lock()
-            .unwrap()
-            .save_faults
-            .push_back(Some(StoreFault::BeforeRename));
-        rel.send(()).unwrap();
-        h.settle();
-
-        assert_eq!(
-            h.operation(1).state,
-            OperationState::Ambiguous,
-            "failed terminal save must leave Deploy Ambiguous, never Succeeded"
-        );
-        assert_eq!(
-            h.status(PROJECT).committed_revision,
-            None,
-            "unpersisted promotion must not be exposed in memory"
-        );
-        // Subsequent admitted work cannot consume the unpersisted promotion.
-        assert_eq!(
-            rejected(&h.lifecycle(2, PROJECT, OperationKind::Start)),
-            Some(RejectCode::ReconcileRequired)
-        );
-        assert_eq!(
-            rejected(&h.deploy(1, PROJECT, 2, &digest)),
-            Some(RejectCode::OperationConflict)
-        );
-
-        // Reload over exact disk snapshot keeps Ambiguous; reconcile settles Succeeded.
-        let reloaded = Harness::on_shared(Arc::clone(&h.disk), Arc::clone(&h.docker));
-        reloaded.hello();
-        assert_eq!(reloaded.operation(1).state, OperationState::Ambiguous);
-        assert_eq!(reloaded.status(PROJECT).committed_revision, None);
-        let rec = reloaded.reconcile(1);
-        assert!(matches!(
-            rec,
-            ComposeResponse::ComposeOperationState {
-                operation: OperationView {
-                    state: OperationState::Succeeded,
-                    ..
-                },
-                ..
-            }
-        ));
-        assert_eq!(reloaded.status(PROJECT).committed_revision, Some(1));
+fn cut_terminal_save_and_reconcile(
+    h: &Harness,
+    block: &'static str,
+    op_id: u32,
+    stage: OperationStage,
+    desired_transition: Option<(Desired, Desired)>,
+    start: impl FnOnce(),
+) {
+    let (rel, rx) = mpsc::channel();
+    h.docker.lock().unwrap().block = Some((block, rx));
+    start();
+    let mut waited = 0;
+    while h.operation(op_id).stage != stage {
+        assert!(waited < 500);
+        std::thread::sleep(Duration::from_millis(10));
+        waited += 1;
     }
-
-    // 2. Cut terminal save for Stop, Start, Down, and Recreate -> all become Ambiguous
-    // without exposing unpersisted desired/binding transitions!
-    {
-        let h = Harness::new();
-        let digest = h.deployed();
-
-        // Stop terminal save cut:
-        let (rel, rx) = mpsc::channel();
-        h.docker.lock().unwrap().block = Some(("ps --all", rx));
-        h.lifecycle(10, PROJECT, OperationKind::Stop);
-        let mut waited = 0;
-        while h.operation(10).stage != OperationStage::Stopping {
-            assert!(waited < 500);
-            std::thread::sleep(Duration::from_millis(10));
-            waited += 1;
-        }
-        h.disk
-            .lock()
-            .unwrap()
-            .save_faults
-            .push_back(Some(StoreFault::BeforeRename));
-        rel.send(()).unwrap();
-        h.settle();
-        assert_eq!(h.operation(10).state, OperationState::Ambiguous);
-        assert_eq!(h.status(PROJECT).desired, Desired::Started);
-        assert!(matches!(
-            h.reconcile(10),
-            ComposeResponse::ComposeOperationState {
-                operation: OperationView {
-                    state: OperationState::Succeeded,
-                    ..
-                },
-                ..
-            }
-        ));
-        assert_eq!(h.status(PROJECT).desired, Desired::Stopped);
-
-        // Start terminal save cut:
-        let (rel, rx) = mpsc::channel();
-        h.docker.lock().unwrap().block = Some(("container inspect", rx));
-        h.lifecycle(11, PROJECT, OperationKind::Start);
-        let mut waited = 0;
-        while h.operation(11).stage != OperationStage::HealthCheck {
-            assert!(waited < 500);
-            std::thread::sleep(Duration::from_millis(10));
-            waited += 1;
-        }
-        h.disk
-            .lock()
-            .unwrap()
-            .save_faults
-            .push_back(Some(StoreFault::BeforeRename));
-        rel.send(()).unwrap();
-        h.settle();
-        assert_eq!(h.operation(11).state, OperationState::Ambiguous);
-        assert_eq!(h.status(PROJECT).desired, Desired::Stopped);
-        assert!(matches!(
-            h.reconcile(11),
-            ComposeResponse::ComposeOperationState {
-                operation: OperationView {
-                    state: OperationState::Succeeded,
-                    ..
-                },
-                ..
-            }
-        ));
-        assert_eq!(h.status(PROJECT).desired, Desired::Started);
-
-        // Recreate terminal save cut:
-        let (rel, rx) = mpsc::channel();
-        h.docker.lock().unwrap().block = Some(("container inspect", rx));
-        h.put_secret(12, &digest, 2, b"rotated");
-        let mut waited = 0;
-        while h.operation(12).stage != OperationStage::HealthCheck {
-            assert!(waited < 500);
-            std::thread::sleep(Duration::from_millis(10));
-            waited += 1;
-        }
-        h.disk
-            .lock()
-            .unwrap()
-            .save_faults
-            .push_back(Some(StoreFault::BeforeRename));
-        rel.send(()).unwrap();
-        h.settle();
-        assert_eq!(h.operation(12).state, OperationState::Ambiguous);
-        assert!(matches!(
-            h.reconcile(12),
-            ComposeResponse::ComposeOperationState {
-                operation: OperationView {
-                    state: OperationState::Succeeded,
-                    ..
-                },
-                ..
-            }
-        ));
-
-        // Down terminal save cut:
-        let (rel, rx) = mpsc::channel();
-        h.docker.lock().unwrap().block = Some(("network ls", rx));
-        h.lifecycle(13, PROJECT, OperationKind::Down);
-        let mut waited = 0;
-        while h.operation(13).stage != OperationStage::Removing {
-            assert!(waited < 500);
-            std::thread::sleep(Duration::from_millis(10));
-            waited += 1;
-        }
-        h.disk
-            .lock()
-            .unwrap()
-            .save_faults
-            .push_back(Some(StoreFault::BeforeRename));
-        rel.send(()).unwrap();
-        h.settle();
-        assert_eq!(h.operation(13).state, OperationState::Ambiguous);
-        assert_eq!(h.status(PROJECT).desired, Desired::Started);
-        assert!(matches!(
-            h.reconcile(13),
-            ComposeResponse::ComposeOperationState {
-                operation: OperationView {
-                    state: OperationState::Succeeded,
-                    ..
-                },
-                ..
-            }
-        ));
-        assert_eq!(h.status(PROJECT).desired, Desired::Down);
+    h.disk
+        .lock()
+        .unwrap()
+        .save_faults
+        .push_back(Some(StoreFault::BeforeRename));
+    rel.send(()).unwrap();
+    h.settle();
+    assert_eq!(h.operation(op_id).state, OperationState::Ambiguous);
+    if let Some((before, _)) = desired_transition {
+        assert_eq!(h.status(PROJECT).desired, before);
     }
+    assert!(matches!(
+        h.reconcile(op_id),
+        ComposeResponse::ComposeOperationState {
+            operation: OperationView {
+                state: OperationState::Succeeded,
+                ..
+            },
+            ..
+        }
+    ));
+    if let Some((_, after)) = desired_transition {
+        assert_eq!(h.status(PROJECT).desired, after);
+    }
+}
 
+fn contract_g_cut_lifecycle_and_recreate_saves() {
+    let h = Harness::new();
+    let digest = h.deployed();
+
+    cut_terminal_save_and_reconcile(
+        &h,
+        "ps --all",
+        10,
+        OperationStage::Stopping,
+        Some((Desired::Started, Desired::Stopped)),
+        || {
+            h.lifecycle(10, PROJECT, OperationKind::Stop);
+        },
+    );
+    cut_terminal_save_and_reconcile(
+        &h,
+        "container inspect",
+        11,
+        OperationStage::HealthCheck,
+        Some((Desired::Stopped, Desired::Started)),
+        || {
+            h.lifecycle(11, PROJECT, OperationKind::Start);
+        },
+    );
+    cut_terminal_save_and_reconcile(
+        &h,
+        "container inspect",
+        12,
+        OperationStage::HealthCheck,
+        None,
+        || {
+            h.put_secret(12, &digest, 2, b"rotated");
+        },
+    );
+    cut_terminal_save_and_reconcile(
+        &h,
+        "network ls",
+        13,
+        OperationStage::Removing,
+        Some((Desired::Started, Desired::Down)),
+        || {
+            h.lifecycle(13, PROJECT, OperationKind::Down);
+        },
+    );
+}
+
+fn contract_g_rollback_and_journal_trim() {
     // 3. Rollback from Stopped and Down preserves lifecycle states, and cutting terminal
     // save on rollback from Started keeps op Ambiguous without exposing unpersisted state.
     for target_desired in [Desired::Stopped, Desired::Down] {
@@ -720,41 +624,117 @@ fn contract_g_durable_settlement_and_exact_attribution() {
             Some(RejectCode::OperationConflict)
         );
     }
+}
 
+fn contract_g_missing_manifest_reconcile_refused() {
     // 5. Missing exact requested reconcile manifest -> rejected UnknownRelease (no fallback!).
+    let h = Harness::new();
+    let digest = h.deployed();
+    h.docker.lock().unwrap().faults.push(Fault {
+        needle: "/dev/null stop",
+        result: RunResult::TimedOut,
+        apply: false,
+    });
+    h.lifecycle(20, PROJECT, OperationKind::Stop);
+    h.settle();
+    assert_eq!(h.operation(20).state, OperationState::Ambiguous);
+    // Tamper persisted state so the operation requests revision 99 (no matching manifest).
+    let mut val: Value =
+        serde_json::from_slice(h.disk.lock().unwrap().state.as_ref().unwrap()).unwrap();
+    val["operations"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|o| o["operation_id"] == op(20))
+        .unwrap()["revision"] = json!(99);
+    let tampered_disk = Arc::new(Mutex::new(Disk {
+        state: Some(serde_json::to_vec(&val).unwrap()),
+        ..Disk::default()
+    }));
+    let reloaded = Harness::on_shared(tampered_disk, Arc::clone(&h.docker));
+    reloaded.hello();
+    assert_eq!(
+        rejected(&reloaded.reconcile(20)),
+        Some(RejectCode::UnknownRelease),
+        "reconcile must never fall back to a different revision manifest"
+    );
+    let _ = digest;
+}
+
+#[test]
+fn contract_g_durable_settlement_and_exact_attribution() {
+    // 1. Cut terminal state save after observed success for Deploy:
+    // live status shows unpromoted revision + op is Ambiguous + dependent work rejected
+    // ReconcileRequired; reload keeps Ambiguous; different target with same ID conflicts;
+    // once storage recovers, read-only reconcile promotes and settles cleanly!
     {
         let h = Harness::new();
-        let digest = h.deployed();
-        h.docker.lock().unwrap().faults.push(Fault {
-            needle: "/dev/null stop",
-            result: RunResult::TimedOut,
-            apply: false,
-        });
-        h.lifecycle(20, PROJECT, OperationKind::Stop);
-        h.settle();
-        assert_eq!(h.operation(20).state, OperationState::Ambiguous);
-        // Tamper persisted state so the operation requests revision 99 (no matching manifest).
-        let mut val: Value =
-            serde_json::from_slice(h.disk.lock().unwrap().state.as_ref().unwrap()).unwrap();
-        val["operations"]
-            .as_array_mut()
+        h.hello();
+        let digest = h.stage(&bytes(&manifest()));
+        h.put_secret(90, &digest, 1, b"first value");
+        let (rel, rx) = mpsc::channel();
+        h.docker.lock().unwrap().block = Some(("container inspect", rx));
+        h.deploy(1, PROJECT, 1, &digest);
+        let mut waited = 0;
+        while h.operation(1).stage != OperationStage::HealthCheck {
+            assert!(waited < 500);
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        // Fail the terminal settlement save BeforeRename!
+        h.disk
+            .lock()
             .unwrap()
-            .iter_mut()
-            .find(|o| o["operation_id"] == op(20))
-            .unwrap()["revision"] = json!(99);
-        let tampered_disk = Arc::new(Mutex::new(Disk {
-            state: Some(serde_json::to_vec(&val).unwrap()),
-            ..Disk::default()
-        }));
-        let reloaded = Harness::on_shared(tampered_disk, Arc::clone(&h.docker));
-        reloaded.hello();
+            .save_faults
+            .push_back(Some(StoreFault::BeforeRename));
+        rel.send(()).unwrap();
+        h.settle();
+
         assert_eq!(
-            rejected(&reloaded.reconcile(20)),
-            Some(RejectCode::UnknownRelease),
-            "reconcile must never fall back to a different revision manifest"
+            h.operation(1).state,
+            OperationState::Ambiguous,
+            "failed terminal save must leave Deploy Ambiguous, never Succeeded"
         );
-        let _ = digest;
+        assert_eq!(
+            h.status(PROJECT).committed_revision,
+            None,
+            "unpersisted promotion must not be exposed in memory"
+        );
+        // Subsequent admitted work cannot consume the unpersisted promotion.
+        assert_eq!(
+            rejected(&h.lifecycle(2, PROJECT, OperationKind::Start)),
+            Some(RejectCode::ReconcileRequired)
+        );
+        assert_eq!(
+            rejected(&h.deploy(1, PROJECT, 2, &digest)),
+            Some(RejectCode::OperationConflict)
+        );
+
+        // Reload over exact disk snapshot keeps Ambiguous; reconcile settles Succeeded.
+        let reloaded = Harness::on_shared(Arc::clone(&h.disk), Arc::clone(&h.docker));
+        reloaded.hello();
+        assert_eq!(reloaded.operation(1).state, OperationState::Ambiguous);
+        assert_eq!(reloaded.status(PROJECT).committed_revision, None);
+        let rec = reloaded.reconcile(1);
+        assert!(matches!(
+            rec,
+            ComposeResponse::ComposeOperationState {
+                operation: OperationView {
+                    state: OperationState::Succeeded,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert_eq!(reloaded.status(PROJECT).committed_revision, Some(1));
     }
+
+    // 2. Cut terminal save for Stop, Start, Down, and Recreate.
+    contract_g_cut_lifecycle_and_recreate_saves();
+    // 3-4. Rollback preservation and journal trim.
+    contract_g_rollback_and_journal_trim();
+    // 5. Missing exact requested reconcile manifest -> rejected UnknownRelease.
+    contract_g_missing_manifest_reconcile_refused();
 
     // 6. OutputIncomplete on `ps --all` is NEVER treated as an empty complete inventory.
     {
@@ -822,6 +802,70 @@ fn contract_g_uncertain_receipt_cannot_rebind_operation_id() {
             "live broker re-accepted the same ID for B, rebound its durable digest, and wrote a file"
         );
     }
+}
+
+fn assert_checkpointed_rename_recovery(
+    h: &Harness,
+    stable: Option<Vec<u8>>,
+    other_input: &[u8],
+    digest_b: &str,
+) {
+    let probe = || rejected(&h.put_secret(92, &"0".repeat(64), 1, b"probe"));
+    // A process-only restart sees the unsynced rename too. It must stay frozen.
+    let restarted = Harness::on(Arc::clone(&h.disk));
+    restarted.hello();
+    assert_eq!(
+        rejected(&restarted.reconcile(91)),
+        Some(RejectCode::StoreFailure)
+    );
+    assert_eq!(
+        rejected(&restarted.put_secret(91, digest_b, 1, b"synthetic B")),
+        Some(RejectCode::StoreFailure)
+    );
+
+    // Allow the recovery save. A stale, valid read-back still cannot release the gate.
+    {
+        let mut disk = h.disk.lock().unwrap();
+        disk.fail_save_state = false;
+        let visible = disk.state.clone();
+        disk.load_overrides.extend([visible, stable]);
+    }
+    assert_eq!(rejected(&h.reconcile(91)), Some(RejectCode::StoreFailure));
+    assert_eq!(probe(), Some(RejectCode::StoreFailure));
+    assert!(h.disk.lock().unwrap().load_overrides.is_empty());
+
+    // This time the re-read matches. A crash after the success reply must keep ID 91.
+    assert!(matches!(
+        h.reconcile(91),
+        ComposeResponse::ComposeOperationState {
+            operation: OperationView {
+                state: OperationState::Succeeded,
+                ..
+            },
+            ..
+        }
+    ));
+    assert_eq!(probe(), Some(RejectCode::UnknownRelease));
+    let durable = h.disk.lock().unwrap().save_snapshots.last().cloned();
+    let crashed = Harness::on(Arc::new(Mutex::new(Disk {
+        state: durable,
+        ..Disk::default()
+    })));
+    crashed.hello_gen(GENERATION + 1);
+    assert_eq!(crashed.stage(other_input), digest_b);
+    assert_eq!(crashed.operation(91).state, OperationState::Succeeded);
+    assert_eq!(
+        rejected(&crashed.put_secret_as(
+            91,
+            GENERATION + 1,
+            PROJECT,
+            digest_b,
+            SLOT,
+            1,
+            b"synthetic B"
+        )),
+        Some(RejectCode::OperationConflict)
+    );
 }
 
 #[test]
@@ -907,59 +951,5 @@ fn contract_g_reconcile_must_checkpoint_visible_rename_before_success() {
     assert_eq!(after, Some(RejectCode::StoreFailure));
     assert_eq!(new_saves, 0);
 
-    // A process-only restart sees the unsynced rename too. It must stay frozen.
-    let restarted = Harness::on(Arc::clone(&h.disk));
-    restarted.hello();
-    assert_eq!(
-        rejected(&restarted.reconcile(91)),
-        Some(RejectCode::StoreFailure)
-    );
-    assert_eq!(
-        rejected(&restarted.put_secret(91, &digest_b, 1, b"synthetic B")),
-        Some(RejectCode::StoreFailure)
-    );
-
-    // Allow the recovery save. A stale, valid read-back still cannot release the gate.
-    {
-        let mut disk = h.disk.lock().unwrap();
-        disk.fail_save_state = false;
-        let visible = disk.state.clone();
-        disk.load_overrides.extend([visible, stable]);
-    }
-    assert_eq!(rejected(&h.reconcile(91)), Some(RejectCode::StoreFailure));
-    assert_eq!(probe(), Some(RejectCode::StoreFailure));
-    assert!(h.disk.lock().unwrap().load_overrides.is_empty());
-
-    // This time the re-read matches. A crash after the success reply must keep ID 91.
-    assert!(matches!(
-        h.reconcile(91),
-        ComposeResponse::ComposeOperationState {
-            operation: OperationView {
-                state: OperationState::Succeeded,
-                ..
-            },
-            ..
-        }
-    ));
-    assert_eq!(probe(), Some(RejectCode::UnknownRelease));
-    let durable = h.disk.lock().unwrap().save_snapshots.last().cloned();
-    let crashed = Harness::on(Arc::new(Mutex::new(Disk {
-        state: durable,
-        ..Disk::default()
-    })));
-    crashed.hello_gen(GENERATION + 1);
-    assert_eq!(crashed.stage(&other_input), digest_b);
-    assert_eq!(crashed.operation(91).state, OperationState::Succeeded);
-    assert_eq!(
-        rejected(&crashed.put_secret_as(
-            91,
-            GENERATION + 1,
-            PROJECT,
-            &digest_b,
-            SLOT,
-            1,
-            b"synthetic B"
-        )),
-        Some(RejectCode::OperationConflict)
-    );
+    assert_checkpointed_rename_recovery(&h, stable, &other_input, &digest_b);
 }

@@ -1,5 +1,13 @@
 use super::*;
-use windows_sys::Win32::Security::Authorization::*;
+use windows_sys::Win32::{
+    Foundation::STATUS_ACCESS_DENIED,
+    Security::{
+        Authorization::*, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    },
+    Storage::FileSystem::FILE_ALL_ACCESS,
+};
 static FIXTURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // A directory rename opens its target parent for write. Concurrent native
 // fixtures pin the shared temporary directory without write sharing (ancestor

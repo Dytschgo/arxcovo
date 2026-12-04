@@ -195,16 +195,13 @@ pub(crate) fn setup<F: CgroupFs + ?Sized>(
         Err(_) => SetupOutcome::Unavailable(SetupFailure::Panicked),
     }
 }
-fn body<F: CgroupFs + ?Sized>(
+fn open_verified_unit<F: CgroupFs + ?Sized>(
     fs: &F,
     location: &Location,
-    clock: &dyn Clock,
     token: &Cancellation,
-) -> Result<SetupEvidence, SetupFailure> {
+) -> Result<F::Dir, SetupFailure> {
     use SetupFailure::{
-        Delegation, EnableRuns, EnableUnit, Hardening, Identity, KillInterface, KillTimeout,
-        LeafRemoval, LeafStructure, Locate, Postcondition, Root, Runs, Supervisor, Unit, UnitState,
-        VerifyFailed,
+        Delegation, EnableUnit, Hardening, Identity, Locate, Root, Supervisor, Unit, UnitState,
     };
     stopped(token)?;
     let status = fs.proc_status().map_err(|_| Hardening)?;
@@ -252,6 +249,20 @@ fn body<F: CgroupFs + ?Sized>(
     )?;
     stopped(token)?;
     check(enable(fs, &unit), EnableUnit)?;
+    Ok(unit)
+}
+
+fn body<F: CgroupFs + ?Sized>(
+    fs: &F,
+    location: &Location,
+    clock: &dyn Clock,
+    token: &Cancellation,
+) -> Result<SetupEvidence, SetupFailure> {
+    use SetupFailure::{
+        EnableRuns, KillInterface, KillTimeout, LeafRemoval, LeafStructure, Postcondition, Runs,
+        VerifyFailed,
+    };
+    let unit = open_verified_unit(fs, location, token)?;
     stopped(token)?;
     let created = fs.mkdir_runs(&unit).map_err(|_| Runs)? == Created::Created;
     let runs = fs.open_child(&unit, b"runs").map_err(|_| Runs)?;

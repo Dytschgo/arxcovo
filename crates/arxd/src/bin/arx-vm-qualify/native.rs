@@ -463,50 +463,8 @@ impl Collectors<Native> for PausedCollectors<'_> {
 
     fn effect(&mut self, stage: Stage, _: EffectPlan, _: &PausedStore) -> Collected {
         let started_ms = self.projected.now_ms();
-        if self.full_test && stage == Stage::UbuntuRecipe {
-            let result = match (self.runtime, self.baseline.ubuntu_guest_ready()) {
-                (Some(runtime), Ok(())) => {
-                    match runtime.block_on(self.baseline.run_ubuntu_recipe(&self.cancel)) {
-                        Ok(proof) => {
-                            self.releases.record(stage, StopDisposition::CleanRelease);
-                            self.ubuntu_endpoint = Some(proof.endpoint);
-                            StageResult::Passed(proof.recipe)
-                        }
-                        Err(reason) => {
-                            self.releases
-                                .record(stage, StopDisposition::ChargedQuarantine);
-                            StageResult::Failed(refused(reason))
-                        }
-                    }
-                }
-                (_, Err(reason)) => StageResult::Failed(refused(reason)),
-                _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
-            };
-            return Collected {
-                started_ms,
-                finished_ms: self.projected.now_ms(),
-                result,
-            };
-        }
-        if self.full_test && stage == Stage::WindowsRecipe {
-            let result = match (self.runtime, self.baseline.windows_recipe_ready()) {
-                (Some(runtime), Ok(())) => {
-                    match runtime.block_on(self.baseline.run_windows_recipe(&self.cancel)) {
-                        Ok(proof) => {
-                            self.releases.record(stage, StopDisposition::CleanRelease);
-                            self.windows_endpoint = Some(proof.endpoint);
-                            StageResult::Passed(proof.recipe)
-                        }
-                        Err(reason) => {
-                            self.releases
-                                .record(stage, StopDisposition::ChargedQuarantine);
-                            StageResult::Failed(refused(reason))
-                        }
-                    }
-                }
-                (_, Err(reason)) => StageResult::Failed(refused(reason)),
-                _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
-            };
+        if self.full_test && matches!(stage, Stage::UbuntuRecipe | Stage::WindowsRecipe) {
+            let result = self.collect_stage_result(stage);
             return Collected {
                 started_ms,
                 finished_ms: self.projected.now_ms(),
@@ -519,146 +477,17 @@ impl Collectors<Native> for PausedCollectors<'_> {
                 StageResult::Failed(Diagnostic::TeardownUncertain),
             );
         }
-        if self.full_test && stage == Stage::ReserveActivityTrials {
-            let result = match (self.runtime, self.baseline.prepare_reserve_activity()) {
-                (Some(runtime), Ok(permit)) => {
-                    let observed = runtime.block_on(permit.run(&self.cancel));
-                    for disp in &observed.invocations {
-                        self.releases.record(stage, *disp);
-                    }
-                    if observed.invocations.is_empty() {
-                        self.releases.record(stage, observed.release);
-                    }
-                    match observed.observations {
-                        Some((controlled_faults, console_transitions_ms))
-                            if !self.releases.is_quarantined() =>
-                        {
-                            StageResult::Passed(Observation::ReserveActivity {
-                                controlled_faults: Box::new(controlled_faults),
-                                console_transitions_ms,
-                            })
-                        }
-                        _ if self.releases.is_quarantined() => {
-                            StageResult::Failed(Diagnostic::TeardownUncertain)
-                        }
-                        None => StageResult::Inconclusive(Diagnostic::OwnerActivityUnverified),
-                        Some(_) => StageResult::Failed(Diagnostic::TeardownUncertain),
-                    }
-                }
-                (_, Err(reason)) => StageResult::Failed(refused(reason)),
-                _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
-            };
-            return Collected {
-                started_ms,
-                finished_ms: self.projected.now_ms(),
-                result,
-            };
-        }
-        if self.full_test && stage == Stage::FirstGuestExecution {
-            let result = match (self.runtime, self.baseline.prepare_firmware_probe()) {
-                (Some(runtime), Ok(permit)) => {
-                    let probe = runtime.block_on(permit.run(&self.cancel));
-                    self.releases.record(stage, probe.release);
-                    if probe.accepted {
-                        let obs = Observation::FirmwareSec {
-                            sec_marker_verified: probe.sec_marker_verified,
-                            prelaunch_quiet: probe.prelaunch_quiet,
-                            job_memory_limit_bytes: probe.job_memory_limit_bytes,
-                            job_cpu_rate: probe.job_cpu_rate,
-                            clean_release: probe.release == StopDisposition::CleanRelease,
-                        };
-                        self.firmware_qmp = Some(probe);
-                        StageResult::Passed(obs)
-                    } else {
-                        StageResult::Failed(
-                            probe.refusal.map_or(Diagnostic::TeardownUncertain, refused),
-                        )
-                    }
-                }
-                (_, Err(reason)) => StageResult::Failed(refused(reason)),
-                _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
-            };
-            return Collected {
-                started_ms,
-                finished_ms: self.projected.now_ms(),
-                result,
-            };
-        }
-        if self.full_test && stage == Stage::SupervisorLossRelease {
-            let result = match (self.runtime, self.baseline.prepare_supervisor_loss()) {
-                (Some(runtime), Ok(permit)) => {
-                    let probe = runtime.block_on(permit.run(&self.cancel));
-                    self.releases.record(stage, probe.release);
-                    if probe.accepted {
-                        StageResult::Passed(Observation::SupervisorLoss {
-                            job_memory_limit_bytes: probe.job_memory_limit_bytes,
-                            job_cpu_rate: probe.job_cpu_rate,
-                            active_process_limit: probe.active_process_limit,
-                            child_exited: probe.child_exited,
-                            job_empty_notified: probe.job_empty_notified,
-                            dirty_release: probe.release == StopDisposition::DirtyRelease,
-                        })
-                    } else if probe.inconclusive {
-                        StageResult::Inconclusive(Diagnostic::TeardownUncertain)
-                    } else {
-                        StageResult::Failed(
-                            probe.refusal.map_or(Diagnostic::TeardownUncertain, refused),
-                        )
-                    }
-                }
-                (_, Err(reason)) => StageResult::Failed(refused(reason)),
-                _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
-            };
-            return Collected {
-                started_ms,
-                finished_ms: self.projected.now_ms(),
-                result,
-            };
-        }
-        if self.full_test && stage == Stage::CapacityTrials {
-            let result = match (self.runtime, self.baseline.prepare_capacity_probe()) {
-                (Some(runtime), Ok(permit)) => {
-                    let probe = runtime.block_on(permit.run(&self.cancel));
-                    self.releases.record(stage, probe.release);
-                    if probe.accepted {
-                        StageResult::Passed(Observation::CapacityExercised {
-                            trial_allocated_bytes: probe.trial_allocated_bytes,
-                            recipe_allocated_bytes: probe.recipe_allocated_bytes,
-                            denial_checks: probe.denial_checks,
-                            overlap_excluded: probe.overlap_excluded,
-                            aggregate_cap_checked: probe.aggregate_cap_checked,
-                            trial_released: probe.trial_released,
-                            recipe_released: probe.recipe_released,
-                        })
-                    } else {
-                        StageResult::Failed(
-                            probe.refusal.map_or(Diagnostic::TeardownUncertain, refused),
-                        )
-                    }
-                }
-                (_, Err(reason)) => StageResult::Failed(refused(reason)),
-                _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
-            };
-            return Collected {
-                started_ms,
-                finished_ms: self.projected.now_ms(),
-                result,
-            };
-        }
-        if self.full_test && stage == Stage::RestrictedTestNetwork {
-            let result = match (self.runtime, self.baseline.prepare_network_probe()) {
-                (Some(runtime), Ok(permit)) => {
-                    let probe = runtime.block_on(permit.run(&self.cancel));
-                    self.releases.record(stage, probe.release);
-                    match (probe.accepted, probe.diagnostic) {
-                        (Some(evidence), _) => StageResult::Passed(evidence),
-                        (_, Ok(report)) => StageResult::NetworkDiagnostic(report),
-                        (_, Err(reason)) => StageResult::Failed(refused(reason)),
-                    }
-                }
-                (_, Err(reason)) => StageResult::Failed(refused(reason)),
-                _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
-            };
+        if self.full_test
+            && matches!(
+                stage,
+                Stage::ReserveActivityTrials
+                    | Stage::FirstGuestExecution
+                    | Stage::SupervisorLossRelease
+                    | Stage::CapacityTrials
+                    | Stage::RestrictedTestNetwork
+            )
+        {
+            let result = self.collect_stage_result(stage);
             return Collected {
                 started_ms,
                 finished_ms: self.projected.now_ms(),
@@ -687,6 +516,181 @@ impl Collectors<Native> for PausedCollectors<'_> {
         match self.releases.teardown() {
             Teardown::Uncertain => Teardown::Uncertain,
             Teardown::Released => paused_teardown(self.result.as_ref()),
+        }
+    }
+}
+
+impl PausedCollectors<'_> {
+    fn collect_stage_result(&mut self, stage: Stage) -> StageResult {
+        match stage {
+            Stage::UbuntuRecipe => match (self.runtime, self.baseline.ubuntu_guest_ready()) {
+                (Some(runtime), Ok(())) => {
+                    match runtime.block_on(self.baseline.run_ubuntu_recipe(&self.cancel)) {
+                        Ok(proof) => {
+                            self.releases.record(stage, StopDisposition::CleanRelease);
+                            self.ubuntu_endpoint = Some(proof.endpoint);
+                            StageResult::Passed(proof.recipe)
+                        }
+                        Err(reason) => {
+                            self.releases
+                                .record(stage, StopDisposition::ChargedQuarantine);
+                            StageResult::Failed(refused(reason))
+                        }
+                    }
+                }
+                (_, Err(reason)) => StageResult::Failed(refused(reason)),
+                _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
+            },
+            Stage::WindowsRecipe => match (self.runtime, self.baseline.windows_recipe_ready()) {
+                (Some(runtime), Ok(())) => {
+                    match runtime.block_on(self.baseline.run_windows_recipe(&self.cancel)) {
+                        Ok(proof) => {
+                            self.releases.record(stage, StopDisposition::CleanRelease);
+                            self.windows_endpoint = Some(proof.endpoint);
+                            StageResult::Passed(proof.recipe)
+                        }
+                        Err(reason) => {
+                            self.releases
+                                .record(stage, StopDisposition::ChargedQuarantine);
+                            StageResult::Failed(refused(reason))
+                        }
+                    }
+                }
+                (_, Err(reason)) => StageResult::Failed(refused(reason)),
+                _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
+            },
+            Stage::ReserveActivityTrials => self.collect_reserve_activity(stage),
+            Stage::FirstGuestExecution => self.collect_firmware_probe(stage),
+            Stage::SupervisorLossRelease => self.collect_supervisor_loss(stage),
+            Stage::CapacityTrials => self.collect_capacity_probe(stage),
+            Stage::RestrictedTestNetwork => self.collect_network_probe(stage),
+            _ => StageResult::Unimplemented,
+        }
+    }
+
+    fn collect_reserve_activity(&mut self, stage: Stage) -> StageResult {
+        match (self.runtime, self.baseline.prepare_reserve_activity()) {
+            (Some(runtime), Ok(permit)) => {
+                let observed = runtime.block_on(permit.run(&self.cancel));
+                for disp in &observed.invocations {
+                    self.releases.record(stage, *disp);
+                }
+                if observed.invocations.is_empty() {
+                    self.releases.record(stage, observed.release);
+                }
+                match observed.observations {
+                    Some((controlled_faults, console_transitions_ms))
+                        if !self.releases.is_quarantined() =>
+                    {
+                        StageResult::Passed(Observation::ReserveActivity {
+                            controlled_faults: Box::new(controlled_faults),
+                            console_transitions_ms,
+                        })
+                    }
+                    _ if self.releases.is_quarantined() => {
+                        StageResult::Failed(Diagnostic::TeardownUncertain)
+                    }
+                    None => StageResult::Inconclusive(Diagnostic::OwnerActivityUnverified),
+                    Some(_) => StageResult::Failed(Diagnostic::TeardownUncertain),
+                }
+            }
+            (_, Err(reason)) => StageResult::Failed(refused(reason)),
+            _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
+        }
+    }
+
+    fn collect_firmware_probe(&mut self, stage: Stage) -> StageResult {
+        match (self.runtime, self.baseline.prepare_firmware_probe()) {
+            (Some(runtime), Ok(permit)) => {
+                let probe = runtime.block_on(permit.run(&self.cancel));
+                self.releases.record(stage, probe.release);
+                if probe.accepted {
+                    let obs = Observation::FirmwareSec {
+                        sec_marker_verified: probe.sec_marker_verified,
+                        prelaunch_quiet: probe.prelaunch_quiet,
+                        job_memory_limit_bytes: probe.job_memory_limit_bytes,
+                        job_cpu_rate: probe.job_cpu_rate,
+                        clean_release: probe.release == StopDisposition::CleanRelease,
+                    };
+                    self.firmware_qmp = Some(probe);
+                    StageResult::Passed(obs)
+                } else {
+                    StageResult::Failed(
+                        probe.refusal.map_or(Diagnostic::TeardownUncertain, refused),
+                    )
+                }
+            }
+            (_, Err(reason)) => StageResult::Failed(refused(reason)),
+            _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
+        }
+    }
+
+    fn collect_supervisor_loss(&mut self, stage: Stage) -> StageResult {
+        match (self.runtime, self.baseline.prepare_supervisor_loss()) {
+            (Some(runtime), Ok(permit)) => {
+                let probe = runtime.block_on(permit.run(&self.cancel));
+                self.releases.record(stage, probe.release);
+                if probe.accepted {
+                    StageResult::Passed(Observation::SupervisorLoss {
+                        job_memory_limit_bytes: probe.job_memory_limit_bytes,
+                        job_cpu_rate: probe.job_cpu_rate,
+                        active_process_limit: probe.active_process_limit,
+                        child_exited: probe.child_exited,
+                        job_empty_notified: probe.job_empty_notified,
+                        dirty_release: probe.release == StopDisposition::DirtyRelease,
+                    })
+                } else if probe.inconclusive {
+                    StageResult::Inconclusive(Diagnostic::TeardownUncertain)
+                } else {
+                    StageResult::Failed(
+                        probe.refusal.map_or(Diagnostic::TeardownUncertain, refused),
+                    )
+                }
+            }
+            (_, Err(reason)) => StageResult::Failed(refused(reason)),
+            _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
+        }
+    }
+
+    fn collect_capacity_probe(&mut self, stage: Stage) -> StageResult {
+        match (self.runtime, self.baseline.prepare_capacity_probe()) {
+            (Some(runtime), Ok(permit)) => {
+                let probe = runtime.block_on(permit.run(&self.cancel));
+                self.releases.record(stage, probe.release);
+                if probe.accepted {
+                    StageResult::Passed(Observation::CapacityExercised {
+                        trial_allocated_bytes: probe.trial_allocated_bytes,
+                        recipe_allocated_bytes: probe.recipe_allocated_bytes,
+                        denial_checks: probe.denial_checks,
+                        overlap_excluded: probe.overlap_excluded,
+                        aggregate_cap_checked: probe.aggregate_cap_checked,
+                        trial_released: probe.trial_released,
+                        recipe_released: probe.recipe_released,
+                    })
+                } else {
+                    StageResult::Failed(
+                        probe.refusal.map_or(Diagnostic::TeardownUncertain, refused),
+                    )
+                }
+            }
+            (_, Err(reason)) => StageResult::Failed(refused(reason)),
+            _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
+        }
+    }
+
+    fn collect_network_probe(&mut self, stage: Stage) -> StageResult {
+        match (self.runtime, self.baseline.prepare_network_probe()) {
+            (Some(runtime), Ok(permit)) => {
+                let probe = runtime.block_on(permit.run(&self.cancel));
+                self.releases.record(stage, probe.release);
+                match (probe.accepted, probe.diagnostic) {
+                    (Some(evidence), _) => StageResult::Passed(evidence),
+                    (_, Ok(report)) => StageResult::NetworkDiagnostic(report),
+                    (_, Err(reason)) => StageResult::Failed(refused(reason)),
+                }
+            }
+            (_, Err(reason)) => StageResult::Failed(refused(reason)),
+            _ => StageResult::Inconclusive(Diagnostic::PrerequisiteMissing),
         }
     }
 }

@@ -725,22 +725,22 @@ impl ComposeService {
                 project_id,
                 revision,
                 digest,
-            } => self.deploy(id, operation_id, project_id, revision, &digest),
+            } => self.deploy(id, &operation_id, &project_id, revision, &digest),
             ComposeRequest::ComposeStart {
                 id,
                 operation_id,
                 project_id,
-            } => self.start(id, operation_id, project_id),
+            } => self.start(id, &operation_id, &project_id),
             ComposeRequest::ComposeStop {
                 id,
                 operation_id,
                 project_id,
-            } => self.stop_or_down(id, operation_id, project_id, OperationKind::Stop),
+            } => self.stop_or_down(id, &operation_id, &project_id, OperationKind::Stop),
             ComposeRequest::ComposeDown {
                 id,
                 operation_id,
                 project_id,
-            } => self.stop_or_down(id, operation_id, project_id, OperationKind::Down),
+            } => self.stop_or_down(id, &operation_id, &project_id, OperationKind::Down),
             ComposeRequest::ComposeOperation { id, operation_id } => {
                 let inner = lock(&self.shared.inner);
                 match find(&inner, &operation_id) {
@@ -758,73 +758,7 @@ impl ComposeService {
                 zone,
                 routes,
                 private,
-            } => {
-                let mut inner = lock(&self.shared.inner);
-                if inner.generation != Some(generation) {
-                    return reject(id, RejectCode::GenerationMismatch);
-                }
-                if inner.running.is_some() || inner.store_uncertain {
-                    return reject(id, RejectCode::Busy);
-                }
-                let Ok(table) = super::routing::RoutingTable::new(
-                    &readiness_host,
-                    Some(zone.clone()),
-                    super::routing::SLIRP_FORWARD_PEER,
-                    routes,
-                ) else {
-                    return reject(id, RejectCode::ProjectMismatch);
-                };
-                for route in table.routes() {
-                    let Some(project) = inner.state.projects.get(&route.project_id) else {
-                        if private
-                            && inner
-                                .state
-                                .projects
-                                .values()
-                                .all(|p| p.slot != route.project_slot)
-                        {
-                            continue;
-                        }
-                        return reject(id, RejectCode::UnknownProject);
-                    };
-                    // Private routing is installed before the session can
-                    // recover persisted operations. Public ingress requires a
-                    // settled, started project.
-                    let public_unready = !private
-                        && (project.recovery_required
-                            || project.pending.is_some()
-                            || project.desired != Desired::Started);
-                    if project.slot != route.project_slot
-                        || public_unready
-                        || !project.committed.as_ref().map_or(private, |revision| {
-                            route_service_matches(route, &revision.manifest)
-                        })
-                    {
-                        return reject(id, RejectCode::ProjectMismatch);
-                    }
-                }
-                let mut bindings = table.routes().to_vec();
-                if !private {
-                    bindings.extend(inner.private_routes.iter().cloned());
-                    bindings.sort_by(|a, b| a.hostname.cmp(&b.hostname));
-                    bindings.dedup();
-                }
-                let Ok(active) = super::routing::RoutingTable::new(
-                    readiness_host,
-                    Some(zone),
-                    super::routing::SLIRP_FORWARD_PEER,
-                    bindings.clone(),
-                ) else {
-                    return reject(id, RejectCode::ProjectMismatch);
-                };
-                if lock(&self.shared.store).install_routes(&active).is_err() {
-                    return reject(id, RejectCode::StoreFailure);
-                }
-                if private {
-                    inner.private_routes = bindings;
-                }
-                ComposeResponse::ComposeRoutesInstalled { id, generation }
-            }
+            } => self.install_routes(id, generation, readiness_host, zone, routes, private),
             ComposeRequest::ComposeStatus { id, project_id } => self.status(id, &project_id),
             ComposeRequest::ComposeLogs {
                 id,
@@ -832,6 +766,16 @@ impl ComposeService {
                 cursor,
                 limit,
             } => self.logs(id, &project_id, cursor, limit as usize),
+            request @ (ComposeRequest::ComposeSecretPut { .. }
+            | ComposeRequest::ComposeBackupBegin { .. }
+            | ComposeRequest::ComposeBackupMeta { .. }
+            | ComposeRequest::ComposeBackupChunk { .. }
+            | ComposeRequest::ComposeBackupRelease { .. }) => self.handle_secret_or_backup(request),
+        }
+    }
+
+    fn handle_secret_or_backup(&self, request: ComposeRequest) -> ComposeResponse {
+        match request {
             ComposeRequest::ComposeSecretPut {
                 id,
                 operation_id,
@@ -843,7 +787,7 @@ impl ComposeService {
                 data,
             } => self.secret_put(
                 id,
-                operation_id,
+                &operation_id,
                 generation,
                 project_id,
                 digest,
@@ -881,7 +825,84 @@ impl ComposeService {
             ComposeRequest::ComposeBackupRelease { id, operation_id } => {
                 self.backup_release(id, &operation_id)
             }
+            _ => unreachable!("only secret and backup requests reach handle_secret_or_backup"),
         }
+    }
+
+    fn install_routes(
+        &self,
+        id: u32,
+        generation: u64,
+        readiness_host: String,
+        zone: String,
+        routes: Vec<super::routing::RouteTarget>,
+        private: bool,
+    ) -> ComposeResponse {
+        let mut inner = lock(&self.shared.inner);
+        if inner.generation != Some(generation) {
+            return reject(id, RejectCode::GenerationMismatch);
+        }
+        if inner.running.is_some() || inner.store_uncertain {
+            return reject(id, RejectCode::Busy);
+        }
+        let Ok(table) = super::routing::RoutingTable::new(
+            &readiness_host,
+            Some(zone.clone()),
+            super::routing::SLIRP_FORWARD_PEER,
+            routes,
+        ) else {
+            return reject(id, RejectCode::ProjectMismatch);
+        };
+        for route in table.routes() {
+            let Some(project) = inner.state.projects.get(&route.project_id) else {
+                if private
+                    && inner
+                        .state
+                        .projects
+                        .values()
+                        .all(|p| p.slot != route.project_slot)
+                {
+                    continue;
+                }
+                return reject(id, RejectCode::UnknownProject);
+            };
+            // Private routing is installed before the session can
+            // recover persisted operations. Public ingress requires a
+            // settled, started project.
+            let public_unready = !private
+                && (project.recovery_required
+                    || project.pending.is_some()
+                    || project.desired != Desired::Started);
+            if project.slot != route.project_slot
+                || public_unready
+                || !project.committed.as_ref().map_or(private, |revision| {
+                    route_service_matches(route, &revision.manifest)
+                })
+            {
+                return reject(id, RejectCode::ProjectMismatch);
+            }
+        }
+        let mut bindings = table.routes().to_vec();
+        if !private {
+            bindings.extend(inner.private_routes.iter().cloned());
+            bindings.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+            bindings.dedup();
+        }
+        let Ok(active) = super::routing::RoutingTable::new(
+            readiness_host,
+            Some(zone),
+            super::routing::SLIRP_FORWARD_PEER,
+            bindings.clone(),
+        ) else {
+            return reject(id, RejectCode::ProjectMismatch);
+        };
+        if lock(&self.shared.store).install_routes(&active).is_err() {
+            return reject(id, RejectCode::StoreFailure);
+        }
+        if private {
+            inner.private_routes = bindings;
+        }
+        ComposeResponse::ComposeRoutesInstalled { id, generation }
     }
 
     fn hello(&self, version: u32, challenge: String, generation: u64) -> ComposeResponse {
@@ -1035,11 +1056,52 @@ impl ComposeService {
         }
     }
 
+    fn persist_deploy_intent(
+        &self,
+        inner: &mut MutexGuard<'_, Inner>,
+        project_id: &str,
+        slot: u8,
+        target: Revision,
+        op_record: OperationRecord,
+    ) -> Result<(), RejectCode> {
+        commit_state(&self.shared, inner, |state| {
+            trim_journal(state)?;
+            if state.operations.len() >= MAX_JOURNAL {
+                return Err(RejectCode::JournalFull);
+            }
+            let record = state
+                .projects
+                .entry(project_id.to_owned())
+                .or_insert_with(|| ProjectRecord {
+                    slot,
+                    desired: Desired::None,
+                    committed: None,
+                    previous: None,
+                    pending: None,
+                    last_rendered: None,
+                    recovery_required: false,
+                    observed: Vec::new(),
+                    observed_ids: BTreeMap::new(),
+                });
+            record.pending = Some(target);
+            state.operations.push(op_record);
+            push_log(
+                &self.shared,
+                state,
+                project_id,
+                LogEvent::OperationStarted,
+                None,
+                None,
+            );
+            Ok(())
+        })
+    }
+
     fn deploy(
         &self,
         id: u32,
-        operation_id: String,
-        project_id: String,
+        operation_id: &str,
+        project_id: &str,
         revision: u64,
         digest: &str,
     ) -> ComposeResponse {
@@ -1047,15 +1109,15 @@ impl ComposeService {
         if let Some(response) = existing(
             &inner,
             id,
-            &operation_id,
+            operation_id,
             OperationKind::Deploy,
-            &project_id,
+            project_id,
             Some(revision),
             Some(digest),
         ) {
             return response;
         }
-        if let Some(code) = gate(&inner, &project_id) {
+        if let Some(code) = gate(&inner, project_id) {
             return reject(id, code);
         }
         let Some(staged) = inner.staged.iter().find(|staged| staged.digest == digest) else {
@@ -1065,51 +1127,9 @@ impl ComposeService {
         if project.id() != project_id {
             return reject(id, RejectCode::ProjectMismatch);
         }
-        let (slot, prior) = if let Some(record) = inner.state.projects.get(&project_id) {
-            let newest = [&record.committed, &record.pending]
-                .into_iter()
-                .flatten()
-                .map(|revision| revision.revision)
-                .chain(record.last_rendered)
-                .max();
-            if newest.is_some_and(|newest| revision <= newest) {
-                return reject(id, RejectCode::RevisionNotNewer);
-            }
-            let prior = record.committed.as_ref().map(|committed| {
-                (
-                    Project::validate(committed.manifest.clone())
-                        .expect("state manifests are validated at load"),
-                    committed.revision,
-                    record.desired,
-                    committed.secret_bindings.clone(),
-                )
-            });
-            (record.slot, prior)
-        } else {
-            if inner.state.projects.len() >= MAX_PROJECTS {
-                return reject(id, RejectCode::ProjectLimit);
-            }
-            let used: Vec<u8> = inner.state.projects.values().map(|r| r.slot).collect();
-            let slot = inner
-                .private_routes
-                .iter()
-                .find(|route| route.project_id == project_id)
-                .map(|route| route.project_slot)
-                .or_else(|| {
-                    (0..u8::try_from(MAX_PROJECTS).expect("project count fits in u8")).find(
-                        |slot| {
-                            !used.contains(slot)
-                                && inner
-                                    .private_routes
-                                    .iter()
-                                    .all(|route| route.project_slot != *slot)
-                        },
-                    )
-                });
-            let Some(slot) = slot.filter(|slot| !used.contains(slot)) else {
-                return reject(id, RejectCode::ProjectLimit);
-            };
-            (slot, None)
+        let (slot, prior) = match resolve_deploy_slot(&inner, project_id, revision) {
+            Ok(resolved) => resolved,
+            Err(code) => return reject(id, code),
         };
         if inner.private_routes.iter().any(|route| {
             route.project_id == project_id
@@ -1138,9 +1158,9 @@ impl ComposeService {
             prior,
         };
         let op_record = OperationRecord {
-            operation_id: operation_id.clone(),
+            operation_id: operation_id.to_owned(),
             kind: OperationKind::Deploy,
-            project_id: project_id.clone(),
+            project_id: project_id.to_owned(),
             revision,
             generation: inner.generation.unwrap_or(0),
             phase: OperationPhase::Intent,
@@ -1161,61 +1181,29 @@ impl ComposeService {
             backup_database: None,
         };
         let queued = operation_state(id, &op_record);
-        let persisted = commit_state(&self.shared, &mut inner, |state| {
-            trim_journal(state)?;
-            if state.operations.len() >= MAX_JOURNAL {
-                return Err(RejectCode::JournalFull);
-            }
-            let record =
-                state
-                    .projects
-                    .entry(project_id.clone())
-                    .or_insert_with(|| ProjectRecord {
-                        slot,
-                        desired: Desired::None,
-                        committed: None,
-                        previous: None,
-                        pending: None,
-                        last_rendered: None,
-                        recovery_required: false,
-                        observed: Vec::new(),
-                        observed_ids: BTreeMap::new(),
-                    });
-            record.pending = Some(target);
-            state.operations.push(op_record);
-            push_log(
-                &self.shared,
-                state,
-                &project_id,
-                LogEvent::OperationStarted,
-                None,
-                None,
-            );
-            Ok(())
-        });
-        match persisted {
+        match self.persist_deploy_intent(&mut inner, project_id, slot, target, op_record) {
             Ok(()) => self.spawn_worker(&mut inner, id, operation_id, plan, queued),
             Err(code) => reject(id, code),
         }
     }
 
-    fn start(&self, id: u32, operation_id: String, project_id: String) -> ComposeResponse {
+    fn start(&self, id: u32, operation_id: &str, project_id: &str) -> ComposeResponse {
         let mut inner = lock(&self.shared.inner);
         if let Some(response) = existing(
             &inner,
             id,
-            &operation_id,
+            operation_id,
             OperationKind::Start,
-            &project_id,
+            project_id,
             None,
             None,
         ) {
             return response;
         }
-        if let Some(code) = gate(&inner, &project_id) {
+        if let Some(code) = gate(&inner, project_id) {
             return reject(id, code);
         }
-        let Some(record) = inner.state.projects.get(&project_id) else {
+        let Some(record) = inner.state.projects.get(project_id) else {
             return reject(id, RejectCode::UnknownProject);
         };
         let Some(committed) = &record.committed else {
@@ -1239,7 +1227,7 @@ impl ComposeService {
             id,
             operation_id,
             OperationKind::Start,
-            &project_id,
+            project_id,
             revision,
             Some(digest),
             plan,
@@ -1249,18 +1237,18 @@ impl ComposeService {
     fn stop_or_down(
         &self,
         id: u32,
-        operation_id: String,
-        project_id: String,
+        operation_id: &str,
+        project_id: &str,
         kind: OperationKind,
     ) -> ComposeResponse {
         let mut inner = lock(&self.shared.inner);
-        if let Some(response) = existing(&inner, id, &operation_id, kind, &project_id, None, None) {
+        if let Some(response) = existing(&inner, id, operation_id, kind, project_id, None, None) {
             return response;
         }
-        if let Some(code) = gate(&inner, &project_id) {
+        if let Some(code) = gate(&inner, project_id) {
             return reject(id, code);
         }
-        let Some(record) = inner.state.projects.get(&project_id) else {
+        let Some(record) = inner.state.projects.get(project_id) else {
             return reject(id, RejectCode::UnknownProject);
         };
         let (revision, digest) = match &record.committed {
@@ -1279,12 +1267,12 @@ impl ComposeService {
         };
         let plan = if kind == OperationKind::Stop {
             Plan::Stop {
-                project: project_id.clone(),
+                project: project_id.to_owned(),
                 revision,
             }
         } else {
             Plan::Down {
-                project: project_id.clone(),
+                project: project_id.to_owned(),
                 revision,
             }
         };
@@ -1293,7 +1281,7 @@ impl ComposeService {
             id,
             operation_id,
             kind,
-            &project_id,
+            project_id,
             revision,
             digest,
             plan,
@@ -1305,7 +1293,7 @@ impl ComposeService {
         &self,
         inner: &mut MutexGuard<'_, Inner>,
         id: u32,
-        operation_id: String,
+        operation_id: &str,
         kind: OperationKind,
         project_id: &str,
         revision: u64,
@@ -1313,7 +1301,7 @@ impl ComposeService {
         plan: Plan,
     ) -> ComposeResponse {
         let op_record = OperationRecord {
-            operation_id: operation_id.clone(),
+            operation_id: operation_id.to_owned(),
             kind,
             project_id: project_id.to_owned(),
             revision,
@@ -1362,25 +1350,25 @@ impl ComposeService {
         &self,
         inner: &mut MutexGuard<'_, Inner>,
         id: u32,
-        operation_id: String,
+        operation_id: &str,
         plan: Plan,
         queued: ComposeResponse,
     ) -> ComposeResponse {
-        inner.running = Some(operation_id.clone());
+        inner.running = Some(operation_id.to_owned());
         let shared = Arc::clone(&self.shared);
-        let worker_id = operation_id.clone();
+        let worker_id = operation_id.to_owned();
         let spawned = thread::Builder::new()
             .name("arx-compose-op".to_owned())
-            .spawn(move || run_worker(shared, worker_id, plan));
+            .spawn(move || run_worker(&shared, &worker_id, plan));
         if spawned.is_err() {
             inner.running = None;
             let _ = commit_settlement(
                 &self.shared,
                 inner,
-                &operation_id,
+                operation_id,
                 Settlement::failed(FailureCode::WorkerUnavailable),
             );
-            let operation = find(inner, &operation_id).expect("journaled above");
+            let operation = find(inner, operation_id).expect("journaled above");
             return operation_state(id, operation);
         }
         queued
@@ -1700,6 +1688,58 @@ fn commit_settlement(
     }
     inner.state = candidate;
     Ok(())
+}
+
+type DeployPrior = (Project, u64, Desired, BTreeMap<String, SecretBinding>);
+
+fn resolve_deploy_slot(
+    inner: &Inner,
+    project_id: &str,
+    revision: u64,
+) -> Result<(u8, Option<DeployPrior>), RejectCode> {
+    if let Some(record) = inner.state.projects.get(project_id) {
+        let newest = [&record.committed, &record.pending]
+            .into_iter()
+            .flatten()
+            .map(|rev| rev.revision)
+            .chain(record.last_rendered)
+            .max();
+        if newest.is_some_and(|newest| revision <= newest) {
+            return Err(RejectCode::RevisionNotNewer);
+        }
+        let prior = record.committed.as_ref().map(|committed| {
+            (
+                Project::validate(committed.manifest.clone())
+                    .expect("state manifests are validated at load"),
+                committed.revision,
+                record.desired,
+                committed.secret_bindings.clone(),
+            )
+        });
+        return Ok((record.slot, prior));
+    }
+    if inner.state.projects.len() >= MAX_PROJECTS {
+        return Err(RejectCode::ProjectLimit);
+    }
+    let used: Vec<u8> = inner.state.projects.values().map(|r| r.slot).collect();
+    let slot = inner
+        .private_routes
+        .iter()
+        .find(|route| route.project_id == project_id)
+        .map(|route| route.project_slot)
+        .or_else(|| {
+            (0..u8::try_from(MAX_PROJECTS).expect("project count fits in u8")).find(|slot| {
+                !used.contains(slot)
+                    && inner
+                        .private_routes
+                        .iter()
+                        .all(|route| route.project_slot != *slot)
+            })
+        });
+    let Some(slot) = slot.filter(|slot| !used.contains(slot)) else {
+        return Err(RejectCode::ProjectLimit);
+    };
+    Ok((slot, None))
 }
 
 fn mark_uncertain(inner: &mut Inner, operation_id: &str) {

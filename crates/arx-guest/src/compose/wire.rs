@@ -160,267 +160,298 @@ pub enum ComposeRequest {
     },
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum RequestField {
+    Type,
+    Version,
+    Challenge,
+    Generation,
+    Capabilities,
+    Id,
+    Digest,
+    TotalBytes,
+    Chunks,
+    Index,
+    Data,
+    OperationId,
+    ProjectId,
+    Revision,
+    Cursor,
+    Limit,
+    Slot,
+    Epoch,
+    ReadinessHost,
+    Zone,
+    Routes,
+    Private,
+    Volume,
+    Database,
+    MaxBytes,
+    DeadlineS,
+}
+
+#[derive(Default)]
+struct RequestFields {
+    tag: Option<String>,
+    version: Option<u32>,
+    challenge: Option<String>,
+    generation: Option<u64>,
+    capabilities: Option<Vec<String>>,
+    id: Option<u32>,
+    digest: Option<String>,
+    total_bytes: Option<u32>,
+    chunks: Option<u32>,
+    index: Option<u32>,
+    data: Option<SecretText>,
+    operation_id: Option<String>,
+    project_id: Option<String>,
+    revision: Option<u64>,
+    cursor: Option<u64>,
+    limit: Option<u32>,
+    slot: Option<String>,
+    readiness_host: Option<String>,
+    zone: Option<String>,
+    routes: Option<Vec<super::routing::RouteTarget>>,
+    private: Option<bool>,
+    epoch: Option<u64>,
+    volume: Option<String>,
+    database: Option<String>,
+    max_bytes: Option<u64>,
+    deadline_s: Option<u32>,
+}
+
+fn set_once<'de, T: Deserialize<'de>, A: de::MapAccess<'de>>(
+    slot: &mut Option<T>,
+    name: &'static str,
+    map: &mut A,
+) -> Result<(), A::Error> {
+    if slot.is_some() {
+        return Err(de::Error::duplicate_field(name));
+    }
+    *slot = Some(map.next_value()?);
+    Ok(())
+}
+
+fn take_field<T, E: de::Error>(slot: &mut Option<T>, name: &'static str) -> Result<T, E> {
+    slot.take().ok_or_else(|| E::missing_field(name))
+}
+
+impl RequestFields {
+    fn read_field<'de, A: de::MapAccess<'de>>(
+        &mut self,
+        field: RequestField,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        match field {
+            RequestField::Type => set_once(&mut self.tag, "type", map),
+            RequestField::Version => set_once(&mut self.version, "version", map),
+            RequestField::Challenge => set_once(&mut self.challenge, "challenge", map),
+            RequestField::Generation => set_once(&mut self.generation, "generation", map),
+            RequestField::Capabilities => set_once(&mut self.capabilities, "capabilities", map),
+            RequestField::Id => set_once(&mut self.id, "id", map),
+            RequestField::Digest => set_once(&mut self.digest, "digest", map),
+            RequestField::TotalBytes => set_once(&mut self.total_bytes, "total_bytes", map),
+            RequestField::Chunks => set_once(&mut self.chunks, "chunks", map),
+            RequestField::Index => set_once(&mut self.index, "index", map),
+            RequestField::Data => set_once(&mut self.data, "data", map),
+            RequestField::OperationId => set_once(&mut self.operation_id, "operation_id", map),
+            RequestField::ProjectId => set_once(&mut self.project_id, "project_id", map),
+            RequestField::Revision => set_once(&mut self.revision, "revision", map),
+            RequestField::Cursor => set_once(&mut self.cursor, "cursor", map),
+            RequestField::Limit => set_once(&mut self.limit, "limit", map),
+            RequestField::Slot => set_once(&mut self.slot, "slot", map),
+            RequestField::ReadinessHost => {
+                set_once(&mut self.readiness_host, "readiness_host", map)
+            }
+            RequestField::Zone => set_once(&mut self.zone, "zone", map),
+            RequestField::Routes => set_once(&mut self.routes, "routes", map),
+            RequestField::Private => set_once(&mut self.private, "private", map),
+            RequestField::Epoch => set_once(&mut self.epoch, "epoch", map),
+            RequestField::Volume => set_once(&mut self.volume, "volume", map),
+            RequestField::Database => set_once(&mut self.database, "database", map),
+            RequestField::MaxBytes => set_once(&mut self.max_bytes, "max_bytes", map),
+            RequestField::DeadlineS => set_once(&mut self.deadline_s, "deadline_s", map),
+        }
+    }
+
+    fn build_core_request<E: de::Error>(&mut self, tag: &str) -> Result<Option<ComposeRequest>, E> {
+        let req = match tag {
+            "ComposeInstallRoutes" => ComposeRequest::ComposeInstallRoutes {
+                id: take_field(&mut self.id, "id")?,
+                generation: take_field(&mut self.generation, "generation")?,
+                readiness_host: take_field(&mut self.readiness_host, "readiness_host")?,
+                zone: take_field(&mut self.zone, "zone")?,
+                routes: take_field(&mut self.routes, "routes")?,
+                private: self.private.take().unwrap_or(false),
+            },
+            "ComposeHello" => ComposeRequest::ComposeHello {
+                version: take_field(&mut self.version, "version")?,
+                challenge: take_field(&mut self.challenge, "challenge")?,
+                generation: take_field(&mut self.generation, "generation")?,
+                capabilities: take_field(&mut self.capabilities, "capabilities")?,
+            },
+            "ComposeStageBegin" => ComposeRequest::ComposeStageBegin {
+                id: take_field(&mut self.id, "id")?,
+                digest: take_field(&mut self.digest, "digest")?,
+                total_bytes: take_field(&mut self.total_bytes, "total_bytes")?,
+                chunks: take_field(&mut self.chunks, "chunks")?,
+            },
+            "ComposeStageChunk" => ComposeRequest::ComposeStageChunk {
+                id: take_field(&mut self.id, "id")?,
+                digest: take_field(&mut self.digest, "digest")?,
+                index: take_field(&mut self.index, "index")?,
+                data: take_field(&mut self.data, "data")?.into_non_secret_string(),
+            },
+            "ComposeStageCommit" => ComposeRequest::ComposeStageCommit {
+                id: take_field(&mut self.id, "id")?,
+                digest: take_field(&mut self.digest, "digest")?,
+            },
+            "ComposeDeploy" => ComposeRequest::ComposeDeploy {
+                id: take_field(&mut self.id, "id")?,
+                operation_id: take_field(&mut self.operation_id, "operation_id")?,
+                project_id: take_field(&mut self.project_id, "project_id")?,
+                revision: take_field(&mut self.revision, "revision")?,
+                digest: take_field(&mut self.digest, "digest")?,
+            },
+            "ComposeStart" => ComposeRequest::ComposeStart {
+                id: take_field(&mut self.id, "id")?,
+                operation_id: take_field(&mut self.operation_id, "operation_id")?,
+                project_id: take_field(&mut self.project_id, "project_id")?,
+            },
+            "ComposeStop" => ComposeRequest::ComposeStop {
+                id: take_field(&mut self.id, "id")?,
+                operation_id: take_field(&mut self.operation_id, "operation_id")?,
+                project_id: take_field(&mut self.project_id, "project_id")?,
+            },
+            "ComposeDown" => ComposeRequest::ComposeDown {
+                id: take_field(&mut self.id, "id")?,
+                operation_id: take_field(&mut self.operation_id, "operation_id")?,
+                project_id: take_field(&mut self.project_id, "project_id")?,
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(req))
+    }
+
+    fn build_ops_request<E: de::Error>(&mut self, tag: &str) -> Result<ComposeRequest, E> {
+        let req = match tag {
+            "ComposeOperation" => ComposeRequest::ComposeOperation {
+                id: take_field(&mut self.id, "id")?,
+                operation_id: take_field(&mut self.operation_id, "operation_id")?,
+            },
+            "ComposeReconcile" => ComposeRequest::ComposeReconcile {
+                id: take_field(&mut self.id, "id")?,
+                operation_id: take_field(&mut self.operation_id, "operation_id")?,
+            },
+            "ComposeStatus" => ComposeRequest::ComposeStatus {
+                id: take_field(&mut self.id, "id")?,
+                project_id: take_field(&mut self.project_id, "project_id")?,
+            },
+            "ComposeLogs" => ComposeRequest::ComposeLogs {
+                id: take_field(&mut self.id, "id")?,
+                project_id: take_field(&mut self.project_id, "project_id")?,
+                cursor: take_field(&mut self.cursor, "cursor")?,
+                limit: take_field(&mut self.limit, "limit")?,
+            },
+            "ComposeSecretPut" => ComposeRequest::ComposeSecretPut {
+                id: take_field(&mut self.id, "id")?,
+                operation_id: take_field(&mut self.operation_id, "operation_id")?,
+                generation: take_field(&mut self.generation, "generation")?,
+                project_id: take_field(&mut self.project_id, "project_id")?,
+                digest: take_field(&mut self.digest, "digest")?,
+                slot: take_field(&mut self.slot, "slot")?,
+                epoch: take_field(&mut self.epoch, "epoch")?,
+                data: take_field(&mut self.data, "data")?,
+            },
+            "ComposeBackupBegin" => ComposeRequest::ComposeBackupBegin {
+                id: take_field(&mut self.id, "id")?,
+                operation_id: take_field(&mut self.operation_id, "operation_id")?,
+                generation: take_field(&mut self.generation, "generation")?,
+                project_id: take_field(&mut self.project_id, "project_id")?,
+                volume: take_field(&mut self.volume, "volume")?,
+                database: take_field(&mut self.database, "database")?,
+                max_bytes: take_field(&mut self.max_bytes, "max_bytes")?,
+                deadline_s: take_field(&mut self.deadline_s, "deadline_s")?,
+            },
+            "ComposeBackupMeta" => ComposeRequest::ComposeBackupMeta {
+                id: take_field(&mut self.id, "id")?,
+                operation_id: take_field(&mut self.operation_id, "operation_id")?,
+            },
+            "ComposeBackupChunk" => ComposeRequest::ComposeBackupChunk {
+                id: take_field(&mut self.id, "id")?,
+                operation_id: take_field(&mut self.operation_id, "operation_id")?,
+                index: take_field(&mut self.index, "index")?,
+            },
+            "ComposeBackupRelease" => ComposeRequest::ComposeBackupRelease {
+                id: take_field(&mut self.id, "id")?,
+                operation_id: take_field(&mut self.operation_id, "operation_id")?,
+            },
+            _ => return Err(E::custom("unknown ComposeRequest type")),
+        };
+        Ok(req)
+    }
+
+    fn has_remaining(&self) -> bool {
+        self.version.is_some()
+            || self.challenge.is_some()
+            || self.generation.is_some()
+            || self.capabilities.is_some()
+            || self.id.is_some()
+            || self.digest.is_some()
+            || self.total_bytes.is_some()
+            || self.chunks.is_some()
+            || self.index.is_some()
+            || self.data.is_some()
+            || self.operation_id.is_some()
+            || self.project_id.is_some()
+            || self.revision.is_some()
+            || self.cursor.is_some()
+            || self.limit.is_some()
+            || self.slot.is_some()
+            || self.readiness_host.is_some()
+            || self.zone.is_some()
+            || self.routes.is_some()
+            || self.private.is_some()
+            || self.epoch.is_some()
+            || self.volume.is_some()
+            || self.database.is_some()
+            || self.max_bytes.is_some()
+            || self.deadline_s.is_some()
+    }
+}
+
+struct RequestVisitor;
+
+impl<'de> de::Visitor<'de> for RequestVisitor {
+    type Value = ComposeRequest;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a ComposeRequest object")
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut fields = RequestFields::default();
+        while let Some(field) = map.next_key::<RequestField>()? {
+            fields.read_field(field, &mut map)?;
+        }
+        let tag = take_field(&mut fields.tag, "type")?;
+        let request = match fields.build_core_request(&tag)? {
+            Some(request) => request,
+            None => fields.build_ops_request(&tag)?,
+        };
+        if fields.has_remaining() {
+            return Err(de::Error::custom("unexpected field for ComposeRequest"));
+        }
+        Ok(request)
+    }
+}
+
 // Hand-written Deserialize avoids serde's internally-tagged `Content` buffer so
 // secret fields decode directly from a borrowed slice into the wiping
 // `SecretText` type and are wiped even on early rejection.
 impl<'de> Deserialize<'de> for ComposeRequest {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(field_identifier, rename_all = "snake_case")]
-        enum Field {
-            Type,
-            Version,
-            Challenge,
-            Generation,
-            Capabilities,
-            Id,
-            Digest,
-            TotalBytes,
-            Chunks,
-            Index,
-            Data,
-            OperationId,
-            ProjectId,
-            Revision,
-            Cursor,
-            Limit,
-            Slot,
-            Epoch,
-            ReadinessHost,
-            Zone,
-            Routes,
-            Private,
-            Volume,
-            Database,
-            MaxBytes,
-            DeadlineS,
-        }
-
-        struct RequestVisitor;
-
-        impl<'de> de::Visitor<'de> for RequestVisitor {
-            type Value = ComposeRequest;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a ComposeRequest object")
-            }
-
-            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut tag: Option<String> = None;
-                let mut version: Option<u32> = None;
-                let mut challenge: Option<String> = None;
-                let mut generation: Option<u64> = None;
-                let mut capabilities: Option<Vec<String>> = None;
-                let mut id: Option<u32> = None;
-                let mut digest: Option<String> = None;
-                let mut total_bytes: Option<u32> = None;
-                let mut chunks: Option<u32> = None;
-                let mut index: Option<u32> = None;
-                let mut data: Option<SecretText> = None;
-                let mut operation_id: Option<String> = None;
-                let mut project_id: Option<String> = None;
-                let mut revision: Option<u64> = None;
-                let mut cursor: Option<u64> = None;
-                let mut limit: Option<u32> = None;
-                let mut slot: Option<String> = None;
-                let mut readiness_host = None;
-                let mut zone = None;
-                let mut routes = None;
-                let mut private = None;
-                let mut epoch: Option<u64> = None;
-                let mut volume: Option<String> = None;
-                let mut database: Option<String> = None;
-                let mut max_bytes: Option<u64> = None;
-                let mut deadline_s: Option<u32> = None;
-
-                macro_rules! set_once {
-                    ($slot:ident, $name:literal) => {{
-                        if $slot.is_some() {
-                            return Err(de::Error::duplicate_field($name));
-                        }
-                        $slot = Some(map.next_value()?);
-                    }};
-                }
-
-                while let Some(field) = map.next_key::<Field>()? {
-                    match field {
-                        Field::Type => set_once!(tag, "type"),
-                        Field::Version => set_once!(version, "version"),
-                        Field::Challenge => set_once!(challenge, "challenge"),
-                        Field::Generation => set_once!(generation, "generation"),
-                        Field::Capabilities => set_once!(capabilities, "capabilities"),
-                        Field::Id => set_once!(id, "id"),
-                        Field::Digest => set_once!(digest, "digest"),
-                        Field::TotalBytes => set_once!(total_bytes, "total_bytes"),
-                        Field::Chunks => set_once!(chunks, "chunks"),
-                        Field::Index => set_once!(index, "index"),
-                        Field::Data => set_once!(data, "data"),
-                        Field::OperationId => set_once!(operation_id, "operation_id"),
-                        Field::ProjectId => set_once!(project_id, "project_id"),
-                        Field::Revision => set_once!(revision, "revision"),
-                        Field::Cursor => set_once!(cursor, "cursor"),
-                        Field::Limit => set_once!(limit, "limit"),
-                        Field::Slot => set_once!(slot, "slot"),
-                        Field::ReadinessHost => set_once!(readiness_host, "readiness_host"),
-                        Field::Zone => set_once!(zone, "zone"),
-                        Field::Routes => set_once!(routes, "routes"),
-                        Field::Private => set_once!(private, "private"),
-                        Field::Epoch => set_once!(epoch, "epoch"),
-                        Field::Volume => set_once!(volume, "volume"),
-                        Field::Database => set_once!(database, "database"),
-                        Field::MaxBytes => set_once!(max_bytes, "max_bytes"),
-                        Field::DeadlineS => set_once!(deadline_s, "deadline_s"),
-                    }
-                }
-
-                macro_rules! take {
-                    ($slot:ident, $name:literal) => {
-                        $slot
-                            .take()
-                            .ok_or_else(|| de::Error::missing_field($name))?
-                    };
-                }
-
-                let tag = tag.ok_or_else(|| de::Error::missing_field("type"))?;
-                let request = match tag.as_str() {
-                    "ComposeInstallRoutes" => ComposeRequest::ComposeInstallRoutes {
-                        id: take!(id, "id"),
-                        generation: take!(generation, "generation"),
-                        readiness_host: take!(readiness_host, "readiness_host"),
-                        zone: take!(zone, "zone"),
-                        routes: take!(routes, "routes"),
-                        private: private.take().unwrap_or(false),
-                    },
-                    "ComposeHello" => ComposeRequest::ComposeHello {
-                        version: take!(version, "version"),
-                        challenge: take!(challenge, "challenge"),
-                        generation: take!(generation, "generation"),
-                        capabilities: take!(capabilities, "capabilities"),
-                    },
-                    "ComposeStageBegin" => ComposeRequest::ComposeStageBegin {
-                        id: take!(id, "id"),
-                        digest: take!(digest, "digest"),
-                        total_bytes: take!(total_bytes, "total_bytes"),
-                        chunks: take!(chunks, "chunks"),
-                    },
-                    "ComposeStageChunk" => ComposeRequest::ComposeStageChunk {
-                        id: take!(id, "id"),
-                        digest: take!(digest, "digest"),
-                        index: take!(index, "index"),
-                        data: take!(data, "data").into_non_secret_string(),
-                    },
-                    "ComposeStageCommit" => ComposeRequest::ComposeStageCommit {
-                        id: take!(id, "id"),
-                        digest: take!(digest, "digest"),
-                    },
-                    "ComposeDeploy" => ComposeRequest::ComposeDeploy {
-                        id: take!(id, "id"),
-                        operation_id: take!(operation_id, "operation_id"),
-                        project_id: take!(project_id, "project_id"),
-                        revision: take!(revision, "revision"),
-                        digest: take!(digest, "digest"),
-                    },
-                    "ComposeStart" => ComposeRequest::ComposeStart {
-                        id: take!(id, "id"),
-                        operation_id: take!(operation_id, "operation_id"),
-                        project_id: take!(project_id, "project_id"),
-                    },
-                    "ComposeStop" => ComposeRequest::ComposeStop {
-                        id: take!(id, "id"),
-                        operation_id: take!(operation_id, "operation_id"),
-                        project_id: take!(project_id, "project_id"),
-                    },
-                    "ComposeDown" => ComposeRequest::ComposeDown {
-                        id: take!(id, "id"),
-                        operation_id: take!(operation_id, "operation_id"),
-                        project_id: take!(project_id, "project_id"),
-                    },
-                    "ComposeOperation" => ComposeRequest::ComposeOperation {
-                        id: take!(id, "id"),
-                        operation_id: take!(operation_id, "operation_id"),
-                    },
-                    "ComposeReconcile" => ComposeRequest::ComposeReconcile {
-                        id: take!(id, "id"),
-                        operation_id: take!(operation_id, "operation_id"),
-                    },
-                    "ComposeStatus" => ComposeRequest::ComposeStatus {
-                        id: take!(id, "id"),
-                        project_id: take!(project_id, "project_id"),
-                    },
-                    "ComposeLogs" => ComposeRequest::ComposeLogs {
-                        id: take!(id, "id"),
-                        project_id: take!(project_id, "project_id"),
-                        cursor: take!(cursor, "cursor"),
-                        limit: take!(limit, "limit"),
-                    },
-                    "ComposeSecretPut" => ComposeRequest::ComposeSecretPut {
-                        id: take!(id, "id"),
-                        operation_id: take!(operation_id, "operation_id"),
-                        generation: take!(generation, "generation"),
-                        project_id: take!(project_id, "project_id"),
-                        digest: take!(digest, "digest"),
-                        slot: take!(slot, "slot"),
-                        epoch: take!(epoch, "epoch"),
-                        data: take!(data, "data"),
-                    },
-                    "ComposeBackupBegin" => ComposeRequest::ComposeBackupBegin {
-                        id: take!(id, "id"),
-                        operation_id: take!(operation_id, "operation_id"),
-                        generation: take!(generation, "generation"),
-                        project_id: take!(project_id, "project_id"),
-                        volume: take!(volume, "volume"),
-                        database: take!(database, "database"),
-                        max_bytes: take!(max_bytes, "max_bytes"),
-                        deadline_s: take!(deadline_s, "deadline_s"),
-                    },
-                    "ComposeBackupMeta" => ComposeRequest::ComposeBackupMeta {
-                        id: take!(id, "id"),
-                        operation_id: take!(operation_id, "operation_id"),
-                    },
-                    "ComposeBackupChunk" => ComposeRequest::ComposeBackupChunk {
-                        id: take!(id, "id"),
-                        operation_id: take!(operation_id, "operation_id"),
-                        index: take!(index, "index"),
-                    },
-                    "ComposeBackupRelease" => ComposeRequest::ComposeBackupRelease {
-                        id: take!(id, "id"),
-                        operation_id: take!(operation_id, "operation_id"),
-                    },
-                    _ => return Err(de::Error::custom("unknown ComposeRequest type")),
-                };
-
-                if version.is_some()
-                    || challenge.is_some()
-                    || generation.is_some()
-                    || capabilities.is_some()
-                    || id.is_some()
-                    || digest.is_some()
-                    || total_bytes.is_some()
-                    || chunks.is_some()
-                    || index.is_some()
-                    || data.is_some()
-                    || operation_id.is_some()
-                    || project_id.is_some()
-                    || revision.is_some()
-                    || cursor.is_some()
-                    || limit.is_some()
-                    || slot.is_some()
-                    || readiness_host.is_some()
-                    || zone.is_some()
-                    || routes.is_some()
-                    || private.is_some()
-                    || epoch.is_some()
-                    || volume.is_some()
-                    || database.is_some()
-                    || max_bytes.is_some()
-                    || deadline_s.is_some()
-                {
-                    return Err(de::Error::custom("unexpected field for ComposeRequest"));
-                }
-                Ok(request)
-            }
-        }
-
         deserializer.deserialize_map(RequestVisitor)
     }
 }
@@ -718,6 +749,102 @@ pub struct LogEntry {
 
 impl private::Sealed for ComposeRequest {}
 
+impl ComposeRequest {
+    fn validate_hello(
+        version: u32,
+        challenge: &str,
+        generation: u64,
+        capabilities: &[String],
+    ) -> Result<(), ProtocolError> {
+        validate_hello(version, challenge, generation)?;
+        if capabilities.len() != COMPOSE_CAPABILITIES.len()
+            || capabilities
+                .iter()
+                .zip(COMPOSE_CAPABILITIES)
+                .any(|(offered, pinned)| offered != pinned)
+        {
+            return Err(ProtocolError::UnsupportedCapability);
+        }
+        Ok(())
+    }
+
+    fn validate_routes(
+        id: u32,
+        generation: u64,
+        readiness_host: &str,
+        zone: &str,
+        routes: &[super::routing::RouteTarget],
+    ) -> Result<(), ProtocolError> {
+        validate_id(id)?;
+        field(
+            generation != 0
+                && super::routing::RoutingTable::new(
+                    readiness_host,
+                    Some(zone.to_owned()),
+                    super::routing::SLIRP_FORWARD_PEER,
+                    routes.to_vec(),
+                )
+                .is_ok(),
+        )
+    }
+
+    fn validate_secret_or_backup(&self) -> Result<(), ProtocolError> {
+        match self {
+            Self::ComposeSecretPut {
+                id,
+                operation_id,
+                generation,
+                project_id,
+                digest,
+                slot,
+                epoch,
+                data,
+            } => {
+                validate_id(*id)?;
+                field(
+                    is_lower_hex(operation_id, 32)
+                        && *generation != 0
+                        && is_project_id(project_id)
+                        && is_lower_hex(digest, 64)
+                        && is_slot_name(slot)
+                        && *epoch != 0
+                        && is_base64_text(data.as_str(), MAX_SECRET),
+                )
+            }
+            Self::ComposeBackupBegin {
+                id,
+                operation_id,
+                generation,
+                project_id,
+                volume,
+                database,
+                max_bytes,
+                deadline_s,
+            } => {
+                validate_id(*id)?;
+                field(
+                    is_lower_hex(operation_id, 32)
+                        && *generation != 0
+                        && is_project_id(project_id)
+                        && is_volume_slot(volume)
+                        && is_db_basename(database)
+                        && (1..=MAX_BACKUP_BYTES).contains(max_bytes)
+                        && (1..=MAX_BACKUP_DEADLINE_S).contains(deadline_s),
+                )
+            }
+            Self::ComposeBackupChunk {
+                id,
+                operation_id,
+                index,
+            } => {
+                validate_id(*id)?;
+                field(is_lower_hex(operation_id, 32) && *index < MAX_BACKUP_CHUNKS)
+            }
+            _ => unreachable!("only secret and backup variants reach validate_secret_or_backup"),
+        }
+    }
+}
+
 impl Message for ComposeRequest {
     fn validate(&self) -> Result<(), ProtocolError> {
         match self {
@@ -726,18 +853,7 @@ impl Message for ComposeRequest {
                 challenge,
                 generation,
                 capabilities,
-            } => {
-                validate_hello(*version, challenge, *generation)?;
-                if capabilities.len() != COMPOSE_CAPABILITIES.len()
-                    || capabilities
-                        .iter()
-                        .zip(COMPOSE_CAPABILITIES)
-                        .any(|(offered, pinned)| offered != pinned)
-                {
-                    return Err(ProtocolError::UnsupportedCapability);
-                }
-                Ok(())
-            }
+            } => Self::validate_hello(*version, challenge, *generation, capabilities),
             Self::ComposeStageBegin { id, digest, .. }
             | Self::ComposeStageCommit { id, digest } => {
                 validate_id(*id)?;
@@ -796,19 +912,7 @@ impl Message for ComposeRequest {
                 zone,
                 routes,
                 ..
-            } => {
-                validate_id(*id)?;
-                field(
-                    *generation != 0
-                        && super::routing::RoutingTable::new(
-                            readiness_host,
-                            Some(zone.clone()),
-                            super::routing::SLIRP_FORWARD_PEER,
-                            routes.clone(),
-                        )
-                        .is_ok(),
-                )
-            }
+            } => Self::validate_routes(*id, *generation, readiness_host, zone, routes),
             Self::ComposeStatus { id, project_id } => {
                 validate_id(*id)?;
                 field(is_project_id(project_id))
@@ -822,56 +926,9 @@ impl Message for ComposeRequest {
                 validate_id(*id)?;
                 field(is_project_id(project_id) && (1..=MAX_LOG_ENTRIES).contains(limit))
             }
-            Self::ComposeSecretPut {
-                id,
-                operation_id,
-                generation,
-                project_id,
-                digest,
-                slot,
-                epoch,
-                data,
-            } => {
-                validate_id(*id)?;
-                field(
-                    is_lower_hex(operation_id, 32)
-                        && *generation != 0
-                        && is_project_id(project_id)
-                        && is_lower_hex(digest, 64)
-                        && is_slot_name(slot)
-                        && *epoch != 0
-                        && is_base64_text(data.as_str(), MAX_SECRET),
-                )
-            }
-            Self::ComposeBackupBegin {
-                id,
-                operation_id,
-                generation,
-                project_id,
-                volume,
-                database,
-                max_bytes,
-                deadline_s,
-            } => {
-                validate_id(*id)?;
-                field(
-                    is_lower_hex(operation_id, 32)
-                        && *generation != 0
-                        && is_project_id(project_id)
-                        && is_volume_slot(volume)
-                        && is_db_basename(database)
-                        && (1..=MAX_BACKUP_BYTES).contains(max_bytes)
-                        && (1..=MAX_BACKUP_DEADLINE_S).contains(deadline_s),
-                )
-            }
-            Self::ComposeBackupChunk {
-                id,
-                operation_id,
-                index,
-            } => {
-                validate_id(*id)?;
-                field(is_lower_hex(operation_id, 32) && *index < MAX_BACKUP_CHUNKS)
-            }
+            Self::ComposeSecretPut { .. }
+            | Self::ComposeBackupBegin { .. }
+            | Self::ComposeBackupChunk { .. } => self.validate_secret_or_backup(),
         }
     }
 }

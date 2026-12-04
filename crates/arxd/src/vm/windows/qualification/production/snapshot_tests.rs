@@ -465,6 +465,76 @@ impl Default for Case<'_> {
     }
 }
 
+fn vm_effect_cutoff(fx: &SweepFixture, vm: Id) -> Instant {
+    let reading = fx.clock.now();
+    let expires: i64 = query(fx, "SELECT expires_ms FROM vm_instances WHERE id=?1", vm);
+    let left = u64::try_from(expires - reading.utc_ms).unwrap_or(0);
+    reading.monotonic + Duration::from_millis(left)
+}
+
+fn verify_checked_inspection<S: crate::vm::test_issuer::SelectedSource, C: crate::vm::Clock>(
+    intent: &crate::vm::test_issuer::Intent<'_, S, C>,
+    target: &InspectTarget<'_>,
+    info: &SnapshotInfo<'_>,
+    budget: &CopyBudget<'_>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("qemu-img.exe");
+    std::fs::write(&path, b"fixture image").unwrap();
+    let image = LocalPath::parse(path.to_str().unwrap()).unwrap();
+    let pin = PathPin::open(&image, false, false).unwrap();
+    let image = launch::artifact(ArtifactRole::QemuImg, &pin).unwrap();
+    let cwd = LocalPath::parse(dir.path().to_str().unwrap()).unwrap();
+    let ws = target.workspace;
+    let lease = OfflineLease::for_inspection(ws, target.slot, target.identity);
+    let plan = offline_snapshot_info(&lease, &image, info).unwrap();
+    assert_eq!(
+        helper::check_helper_lease(plan.kind(), Some(&lease), ws, None, plan.inputs()),
+        Ok(())
+    );
+    assert!(
+        helper::check_helper_lease(PlanKind::Mutate, Some(&lease), ws, None, plan.inputs())
+            .is_err()
+    );
+    let pins = hold_plan_inputs(&plan, budget.deadline(), &|| false).unwrap();
+    assert!(pins.iter().all(|pin| !pin.mutable));
+    assert_eq!(pins[1].identity, target.identity);
+    let binding = ws.binding();
+    let launch_target = inspection_launch_target(&plan, ws, &cwd);
+    let permit = intent.launch(binding, &launch_target).unwrap();
+    assert!(
+        permit
+            .consume(inspection_launch_target(&plan, ws, &cwd))
+            .is_ok()
+    );
+    assert!(
+        intent
+            .launch(binding, &inspection_launch_target(&plan, ws, &cwd))
+            .is_err()
+    );
+    let wrong = ArtifactSlot {
+        role: "vars",
+        ..target.slot
+    };
+    let wrong_lease = OfflineLease::for_inspection(ws, wrong, target.identity);
+    let wrong_plan = offline_snapshot_info(&wrong_lease, &image, info).unwrap();
+    assert!(
+        helper::check_helper_lease(
+            wrong_plan.kind(),
+            Some(&wrong_lease),
+            ws,
+            None,
+            wrong_plan.inputs()
+        )
+        .is_err()
+    );
+    assert!(
+        intent
+            .launch(binding, &inspection_launch_target(&wrong_plan, ws, &cwd))
+            .is_err()
+    );
+}
+
 /// Runs one admitted copy through the production adapter, the real issuer
 /// and the controller ledger.
 fn run(
@@ -494,13 +564,7 @@ fn run(
     let custody: &dyn CustodyCheckpoints = case.custody.unwrap_or(&restore_ledger);
     let disposal = LedgerDisposal { store: fx.store() };
     let owner = fx.owner_sid().0;
-    let reading = fx.clock.now();
-    let expires: i64 = query(
-        fx,
-        "SELECT expires_ms FROM vm_instances WHERE id=?1",
-        work.vm,
-    );
-    let left = u64::try_from(expires - reading.utc_ms).unwrap_or(0);
+    let effect_cutoff = vm_effect_cutoff(fx, work.vm);
     let stopped = || cancel.is_cancelled() || (case.cancelled)();
     let request = SnapshotRequest {
         work: &work,
@@ -508,7 +572,7 @@ fn run(
         production: &fx.production,
         owner,
         firmware: FIRMWARE,
-        effect_cutoff: reading.monotonic + Duration::from_millis(left),
+        effect_cutoff,
         cancelled: &stopped,
     };
     let mut scopes = vec![
@@ -543,64 +607,9 @@ fn run(
                 // the active foreground runtime that owns the helper I/O.
                 driver.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
             }
-            if !case.checked_inspection {
-                return;
+            if case.checked_inspection {
+                verify_checked_inspection(&intent, target, info, budget);
             }
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("qemu-img.exe");
-            std::fs::write(&path, b"fixture image").unwrap();
-            let image = LocalPath::parse(path.to_str().unwrap()).unwrap();
-            let pin = PathPin::open(&image, false, false).unwrap();
-            let image = launch::artifact(ArtifactRole::QemuImg, &pin).unwrap();
-            let cwd = LocalPath::parse(dir.path().to_str().unwrap()).unwrap();
-            let ws = target.workspace;
-            let lease = OfflineLease::for_inspection(ws, target.slot, target.identity);
-            let plan = offline_snapshot_info(&lease, &image, info).unwrap();
-            assert_eq!(
-                helper::check_helper_lease(plan.kind(), Some(&lease), ws, None, plan.inputs()),
-                Ok(())
-            );
-            assert!(
-                helper::check_helper_lease(PlanKind::Mutate, Some(&lease), ws, None, plan.inputs())
-                    .is_err()
-            );
-            let pins = hold_plan_inputs(&plan, budget.deadline(), &|| false).unwrap();
-            assert!(pins.iter().all(|pin| !pin.mutable));
-            assert_eq!(pins[1].identity, target.identity);
-            let binding = ws.binding();
-            let launch_target = inspection_launch_target(&plan, ws, &cwd);
-            let permit = intent.launch(binding, &launch_target).unwrap();
-            assert!(
-                permit
-                    .consume(inspection_launch_target(&plan, ws, &cwd))
-                    .is_ok()
-            );
-            assert!(
-                intent
-                    .launch(binding, &inspection_launch_target(&plan, ws, &cwd))
-                    .is_err()
-            );
-            let wrong = ArtifactSlot {
-                role: "vars",
-                ..target.slot
-            };
-            let wrong_lease = OfflineLease::for_inspection(ws, wrong, target.identity);
-            let wrong_plan = offline_snapshot_info(&wrong_lease, &image, info).unwrap();
-            assert!(
-                helper::check_helper_lease(
-                    wrong_plan.kind(),
-                    Some(&wrong_lease),
-                    ws,
-                    None,
-                    wrong_plan.inputs()
-                )
-                .is_err()
-            );
-            assert!(
-                intent
-                    .launch(binding, &inspection_launch_target(&wrong_plan, ws, &cwd))
-                    .is_err()
-            );
         };
     let mut inspector = FixtureInspector {
         calls: 0,
@@ -761,85 +770,63 @@ fn checked_inspection_admits_source_and_candidate_but_refuses_writers() {
     assert_eq!(seen.inspections, 2);
 }
 
-#[tokio::test(start_paused = true)]
-async fn checked_inspection_accepts_only_bounded_output_with_an_exact_clean_release() {
-    use super::super::tests::held_test_workspace;
-
-    assert_admission_closed();
-    let temp = tempfile::tempdir().unwrap();
-    let (_production, workspace, _, _) = held_test_workspace(temp.path(), [0x71; 16]);
-    let binding = workspace.binding();
-    let path = workspace.root.path.join("inspection-disk").unwrap();
-    std::fs::write(path.as_str(), b"held disk").unwrap();
-    let pin = PathPin::open(&path, false, false).unwrap();
-    let inputs = [
-        (
-            ArtifactRole::QemuImg,
-            FileIdentity {
-                file: [0x72; 16],
-                ..pin.identity
-            },
-        ),
-        (ArtifactRole::SnapshotStagingDisk, pin.identity),
-    ];
-    let custody = WorkspaceCustody::production(&workspace.root, &workspace.lease).unwrap();
-    let pins: std::sync::Arc<[PathPin]> = vec![pin].into();
-    let proof = |kind, inputs: &[(ArtifactRole, FileIdentity)]| {
-        let guards = if kind == PlanKind::Mutate {
-            vec![pins[0].reopen_without_writer().unwrap()]
-        } else {
-            Vec::new()
-        };
-        ReleasedGeneration::checked(
-            binding,
-            ReleaseTargets::Helper {
-                kind,
-                inputs: inputs.to_vec(),
-            },
-            custody,
-            (pins.clone(), guards),
-        )
-        .expect("fixture release")
+fn fixture_inspection_release<'a>(
+    binding: crate::vm::windows::qualification::production::WorkspaceBinding,
+    custody: WorkspaceCustody<'a>,
+    pins: &std::sync::Arc<[PathPin]>,
+    kind: PlanKind,
+    inputs: &[(ArtifactRole, FileIdentity)],
+) -> ReleasedGeneration<'a> {
+    let guards = if kind == PlanKind::Mutate {
+        vec![pins[0].reopen_without_writer().unwrap()]
+    } else {
+        Vec::new()
     };
-    let exact = || Some(proof(PlanKind::InspectWritable, &inputs));
+    ReleasedGeneration::checked(
+        binding,
+        ReleaseTargets::Helper {
+            kind,
+            inputs: inputs.to_vec(),
+        },
+        custody,
+        (pins.clone(), guards),
+    )
+    .expect("fixture release")
+}
+
+fn assert_inspection_settlement_refusals(
+    binding: crate::vm::windows::qualification::production::WorkspaceBinding,
+    custody: WorkspaceCustody<'_>,
+    pins: &std::sync::Arc<[PathPin]>,
+    inputs: &[(ArtifactRole, FileIdentity); 2],
+    deadline: tokio::time::Instant,
+    cancel: &Shutdown,
+    budget: &CopyBudget<'_>,
+) {
+    let proof = |kind, list: &[(ArtifactRole, FileIdentity)]| {
+        fixture_inspection_release(binding, custody, pins, kind, list)
+    };
+    let exact = || Some(proof(PlanKind::InspectWritable, inputs));
     let clean = |released| HelperSettlement {
         output: Ok(b"info".to_vec()),
         disposition: StopDisposition::CleanRelease,
         released,
     };
-
-    let tick = Duration::from_millis(1);
-    let deadline = tokio::time::Instant::now() + tick;
-    let budget_now = Instant::now();
-    let now = || budget_now;
-    let cancelled = Cell::new(false);
-    let budget_cancelled = || cancelled.get();
-    let budget_end = budget_now + Duration::from_secs(1);
-    let budget = CopyBudget::fixture(budget_end, &budget_cancelled, &now);
-    let cancel = Shutdown::default();
-    let mut wrong_workspace = binding;
-    wrong_workspace.generation = [0x73; 16];
-    let mut wrong_inputs = inputs;
-    wrong_inputs.swap(0, 1);
-    let accept = |settlement, expected_workspace, budget: &CopyBudget<'_>| {
+    let accept = |settlement, expected_workspace| {
         let mut output = [0xff; 5];
         let result = accept_inspection(
             settlement,
             expected_workspace,
-            &inputs,
+            inputs,
             deadline,
-            &cancel,
+            cancel,
             budget,
             &mut output,
         );
         (result, output)
     };
     let refused = (Err(copy::Refusal::Inspection), [0xff; 5]);
-
-    assert_eq!(
-        accept(clean(exact()), binding, &budget),
-        (Ok(4), *b"info\xff")
-    );
+    assert_eq!(accept(clean(exact()), binding), (Ok(4), *b"info\xff"));
     for disposition in [
         StopDisposition::DirtyRelease,
         StopDisposition::ChargedQuarantine,
@@ -848,17 +835,17 @@ async fn checked_inspection_accepts_only_bounded_output_with_an_exact_clean_rele
             disposition,
             ..clean(exact())
         };
-        assert_eq!(
-            accept(settlement, binding, &budget),
-            refused,
-            "{disposition:?}"
-        );
+        assert_eq!(accept(settlement, binding), refused, "{disposition:?}");
     }
+    let mut wrong_workspace = binding;
+    wrong_workspace.generation = [0x73; 16];
+    let mut wrong_inputs = *inputs;
+    wrong_inputs.swap(0, 1);
     for (case, settlement, expected_workspace) in [
         ("missing proof", clean(None), binding),
         (
             "wrong kind",
-            clean(Some(proof(PlanKind::Mutate, &inputs))),
+            clean(Some(proof(PlanKind::Mutate, inputs))),
             binding,
         ),
         (
@@ -884,23 +871,86 @@ async fn checked_inspection_accepts_only_bounded_output_with_an_exact_clean_rele
             binding,
         ),
     ] {
-        assert_eq!(
-            accept(settlement, expected_workspace, &budget),
-            refused,
-            "{case}"
-        );
+        assert_eq!(accept(settlement, expected_workspace), refused, "{case}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn checked_inspection_accepts_only_bounded_output_with_an_exact_clean_release() {
+    use super::super::tests::held_test_workspace;
+
+    assert_admission_closed();
+    let temp = tempfile::tempdir().unwrap();
+    let (_production, workspace, _, _) = held_test_workspace(temp.path(), [0x71; 16]);
+    let binding = workspace.binding();
+    let path = workspace.root.path.join("inspection-disk").unwrap();
+    std::fs::write(path.as_str(), b"held disk").unwrap();
+    let pin = PathPin::open(&path, false, false).unwrap();
+    let inputs = [
+        (
+            ArtifactRole::QemuImg,
+            FileIdentity {
+                file: [0x72; 16],
+                ..pin.identity
+            },
+        ),
+        (ArtifactRole::SnapshotStagingDisk, pin.identity),
+    ];
+    let custody = WorkspaceCustody::production(&workspace.root, &workspace.lease).unwrap();
+    let pins: std::sync::Arc<[PathPin]> = vec![pin].into();
+    let exact = || {
+        Some(fixture_inspection_release(
+            binding,
+            custody,
+            &pins,
+            PlanKind::InspectWritable,
+            &inputs,
+        ))
+    };
+    let clean = |released| HelperSettlement {
+        output: Ok(b"info".to_vec()),
+        disposition: StopDisposition::CleanRelease,
+        released,
+    };
+
+    let tick = Duration::from_millis(1);
+    let deadline = tokio::time::Instant::now() + tick;
+    let budget_now = Instant::now();
+    let now = || budget_now;
+    let cancelled = Cell::new(false);
+    let budget_cancelled = || cancelled.get();
+    let budget_end = budget_now + Duration::from_secs(1);
+    let budget = CopyBudget::fixture(budget_end, &budget_cancelled, &now);
+    let cancel = Shutdown::default();
+    assert_inspection_settlement_refusals(
+        binding, custody, &pins, &inputs, deadline, &cancel, &budget,
+    );
+
+    let accept = |settlement, budget: &CopyBudget<'_>| {
+        let mut output = [0xff; 5];
+        let result = accept_inspection(
+            settlement,
+            binding,
+            &inputs,
+            deadline,
+            &cancel,
+            budget,
+            &mut output,
+        );
+        (result, output)
+    };
+    let refused = (Err(copy::Refusal::Inspection), [0xff; 5]);
 
     cancelled.set(true);
     assert_eq!(
-        accept(clean(exact()), binding, &budget),
+        accept(clean(exact()), &budget),
         (Err(copy::Refusal::Cancelled), [0xff; 5]),
     );
     cancelled.set(false);
     let expired = || budget_end;
     let spent_budget = CopyBudget::fixture(budget_end, &budget_cancelled, &expired);
     assert_eq!(
-        accept(clean(exact()), binding, &spent_budget),
+        accept(clean(exact()), &spent_budget),
         (Err(copy::Refusal::Deadline), [0xff; 5]),
     );
 
@@ -923,15 +973,11 @@ async fn checked_inspection_accepts_only_bounded_output_with_an_exact_clean_rele
 
     tokio::time::advance(tick).await;
     assert_eq!(tokio::time::Instant::now(), deadline);
-    assert_eq!(
-        accept(clean(exact()), binding, &budget),
-        refused,
-        "at cutoff"
-    );
+    assert_eq!(accept(clean(exact()), &budget), refused, "at cutoff");
     tokio::time::advance(tick).await;
     assert_eq!(tokio::time::Instant::now(), deadline + tick);
     assert_eq!(
-        accept(clean(exact()), binding, &budget),
+        accept(clean(exact()), &budget),
         refused,
         "one tick after cutoff"
     );

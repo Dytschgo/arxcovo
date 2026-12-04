@@ -103,6 +103,45 @@ impl StopReceipt {
     }
 }
 
+fn settle_pending_stop(
+    db: &Transaction<'_>,
+    stop: &StopReceipt,
+    state: i64,
+    clean: bool,
+    now: ClockReading,
+) -> Result<Status> {
+    ensure!((0..=MAX_UTC_MS).contains(&now.utc_ms), "invalid VM clock");
+    if state == 3 {
+        // Recovery already owns the VM. Preserve its original intent.
+        finish_with_script(
+            db,
+            stop.activity,
+            Status::Interrupted,
+            now.utc_ms,
+            Some(false),
+            None,
+            (!clean).then_some(FailureReason::DirtyStop),
+        )?;
+        Ok(Status::Interrupted)
+    } else {
+        // A stop admitted while the start was still pending (stopped,
+        // state 1) settles exactly like one admitted while running.
+        let completion = if clean && now.monotonic < stop.deadline && matches!(state, 1 | 2) {
+            Completion::Succeeded
+        } else {
+            Completion::CleanupUnconfirmed
+        };
+        settle_test_operation(
+            db,
+            stop.activity,
+            now.utc_ms,
+            completion,
+            None,
+            (!clean).then_some(FailureReason::DirtyStop),
+        )
+    }
+}
+
 /// Immediate transaction owned by the caller. Errors roll back the release,
 /// pins and receipt together. The caller still owns the held proof, and the
 /// unresolved epoch and bound slots are the durable retry pointer.
@@ -198,38 +237,7 @@ pub(crate) fn commit(
     }
 
     if let Some(stop) = stop.filter(|_| receipt == Some(Status::Pending)) {
-        let now = clock();
-        ensure!((0..=MAX_UTC_MS).contains(&now.utc_ms), "invalid VM clock");
-        let status = if state == 3 {
-            // Recovery already owns the VM. Preserve its original intent.
-            finish_with_script(
-                db,
-                stop.activity,
-                Status::Interrupted,
-                now.utc_ms,
-                Some(false),
-                None,
-                (!clean).then_some(FailureReason::DirtyStop),
-            )?;
-            Status::Interrupted
-        } else {
-            // A stop admitted while the start was still pending (stopped,
-            // state 1) settles exactly like one admitted while running.
-            let completion = if clean && now.monotonic < stop.deadline && matches!(state, 1 | 2) {
-                Completion::Succeeded
-            } else {
-                Completion::CleanupUnconfirmed
-            };
-            settle_test_operation(
-                db,
-                stop.activity,
-                now.utc_ms,
-                completion,
-                None,
-                (!clean).then_some(FailureReason::DirtyStop),
-            )?
-        };
-        return Ok(Some(status));
+        return Ok(Some(settle_pending_stop(db, stop, state, clean, clock())?));
     }
 
     if previous.is_none() && state == 2 {

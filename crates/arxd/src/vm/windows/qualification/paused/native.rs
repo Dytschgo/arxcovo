@@ -449,28 +449,177 @@ impl<'a> CapacityProbePermit<'a> {
         Prepared::new(baseline).map(Self)
     }
 
-    pub async fn run(self, cancel: &Shutdown) -> CapacityProbe {
+    fn rejected_probe(refusal: NativeRefusal) -> CapacityProbe {
+        CapacityProbe {
+            accepted: false,
+            refusal: Some(refusal),
+            release: StopDisposition::DirtyRelease,
+            trial_allocated_bytes: 0,
+            recipe_allocated_bytes: 0,
+            denial_checks: 0,
+            overlap_excluded: false,
+            aggregate_cap_checked: false,
+            trial_released: false,
+            recipe_released: false,
+        }
+    }
+
+    async fn write_and_verify_allocation(
+        dir: &File,
+        filename: &str,
+        pattern: u8,
+        cancel: &Shutdown,
+        cutoff: Tick,
+        reason: NativeRefusal,
+    ) -> Result<(File, u64), Failure> {
+        let mut file = sink::create_hidden(dir, filename).map_err(|_| reason)?;
+        let chunk = vec![pattern; 65_536];
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+            before(cancel, cutoff)?;
+            file.write_all(&chunk).map_err(|_| reason)?;
+        }
+        file.sync_all().map_err(|_| reason)?;
+        let (_, allocated) = file_identity(&file, false).map_err(|_| reason)?;
+        Ok((file, allocated))
+    }
+
+    fn settle_probe_slot(
+        root: &File,
+        filename: &str,
+        file: Option<File>,
+        guard: SlotGuard,
+    ) -> StopDisposition {
+        let discarded = file.is_none_or(|f| sink::discard(&f).is_ok());
+        let gone = discarded
+            && listing_bounded(root, 4_096, Some(Instant::now() + Duration::from_secs(2)))
+                .is_ok_and(|entries| {
+                    !entries
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case(filename))
+                });
+        let disp = if gone && !guard.slot().state.borrow().uncertain {
+            StopDisposition::DirtyRelease
+        } else {
+            StopDisposition::ChargedQuarantine
+        };
+        guard.settle(disp)
+    }
+
+    async fn exercise_recipe_allocation(
+        host: &Windows<'_>,
+        recipe_root: &File,
+        cancel: &Shutdown,
+        cutoff: Tick,
+    ) -> (u64, StopDisposition, bool) {
         const ALLOCATION: u64 = 1 << 20;
-        const TRIAL_FILE: &str = ".arx-test-capacity-allocation";
         const RECIPE_SLOT: &str = ".arx-recipe-capacity-charge";
         const RECIPE_FILE: &str = ".arx-recipe-capacity-allocation";
+        let reason = NativeRefusal::DiskCeilingUnverified;
+        let Ok(recipe_slot) = Slot::claim_named(recipe_root, host.baseline.run(), RECIPE_SLOT)
+        else {
+            return (0, StopDisposition::ChargedQuarantine, false);
+        };
+        let recipe_guard = SlotGuard::new(recipe_slot);
+        let mut recipe_file = None;
+        let mut recipe_allocated_bytes = 0u64;
+        let res: Result<(), Failure> = async {
+            host.confirm_claim(recipe_guard.slot()).await?;
+            before(cancel, cutoff)?;
+            // Overlapping claim on the recipe workspace must fail.
+            if Slot::claim_named(recipe_root, host.baseline.run(), RECIPE_SLOT).is_ok() {
+                return Err(reason.into());
+            }
+            let before_free = super::super::capacity::held_free(recipe_root)?.total_free;
+            let (file, allocated) = Self::write_and_verify_allocation(
+                recipe_root,
+                RECIPE_FILE,
+                0x5a,
+                cancel,
+                cutoff,
+                reason,
+            )
+            .await?;
+            recipe_file = Some(file);
+            recipe_allocated_bytes = allocated;
+            let after_free = super::super::capacity::held_free(recipe_root)?.total_free;
+            if allocated < ALLOCATION
+                || after_free
+                    .checked_add(ALLOCATION)
+                    .is_none_or(|sum| sum > before_free)
+            {
+                return Err(reason.into());
+            }
+            Ok(())
+        }
+        .await;
+        let recipe_release =
+            Self::settle_probe_slot(recipe_root, RECIPE_FILE, recipe_file, recipe_guard);
+        let recipe_ok = res.is_ok() && recipe_release == StopDisposition::DirtyRelease;
+        (recipe_allocated_bytes, recipe_release, recipe_ok)
+    }
+
+    async fn exercise_trial_allocation(
+        host: &Windows<'_>,
+        root: &File,
+        envelope: JobEnvelope,
+        trial_guard: SlotGuard,
+        cancel: &Shutdown,
+        cutoff: Tick,
+    ) -> (Result<(), Failure>, u64, bool, StopDisposition) {
+        const ALLOCATION: u64 = 1 << 20;
+        const TRIAL_FILE: &str = ".arx-test-capacity-allocation";
+        let reason = NativeRefusal::DiskCeilingUnverified;
+        let mut trial_file = None;
+        let mut trial_allocated_bytes = 0u64;
+        let mut overlap_excluded = false;
+        let trial_result: Result<(), Failure> = async {
+            host.confirm_claim(trial_guard.slot()).await?;
+            before(cancel, cutoff)?;
+            let initial = host.live(envelope, ReserveStep::Admission)?;
+            initial.check(envelope, Tick::now(), ReserveStep::Admission)?;
+            // Overlapping claim on the same held root must be excluded.
+            if Slot::claim(root, host.baseline.run()).is_ok() {
+                return Err(reason.into());
+            }
+            overlap_excluded = true;
+            let (file, allocated) =
+                Self::write_and_verify_allocation(root, TRIAL_FILE, 0x59, cancel, cutoff, reason)
+                    .await?;
+            trial_file = Some(file);
+            trial_allocated_bytes = allocated;
+            let sampled = host.live(envelope, ReserveStep::Admission)?;
+            sampled.check(envelope, Tick::now(), ReserveStep::Admission)?;
+            if allocated < ALLOCATION
+                || sampled
+                    .limits
+                    .inner_total_free_bytes
+                    .checked_add(ALLOCATION)
+                    .is_none_or(|after| after > initial.limits.inner_total_free_bytes)
+            {
+                return Err(reason.into());
+            }
+            before(cancel, cutoff)?;
+            Ok(())
+        }
+        .await;
+        let trial_release = Self::settle_probe_slot(root, TRIAL_FILE, trial_file, trial_guard);
+        (
+            trial_result,
+            trial_allocated_bytes,
+            overlap_excluded,
+            trial_release,
+        )
+    }
+
+    pub async fn run(self, cancel: &Shutdown) -> CapacityProbe {
+        const ALLOCATION: u64 = 1 << 20;
         let host = self.0.host;
         let cutoff = Tick::now() + Duration::from_secs(15);
         let reason = NativeRefusal::DiskCeilingUnverified;
         let root = &host.baseline.held.trial.leaf;
         let Some(scope) = host.baseline.held.scope.as_ref() else {
-            return CapacityProbe {
-                accepted: false,
-                refusal: Some(NativeRefusal::QualificationMissing),
-                release: StopDisposition::DirtyRelease,
-                trial_allocated_bytes: 0,
-                recipe_allocated_bytes: 0,
-                denial_checks: 0,
-                overlap_excluded: false,
-                aggregate_cap_checked: false,
-                trial_released: false,
-                recipe_released: false,
-            };
+            return Self::rejected_probe(NativeRefusal::QualificationMissing);
         };
         let recipe_root = &scope.recipe.root.leaf;
         let envelope = JobEnvelope {
@@ -497,140 +646,21 @@ impl<'a> CapacityProbePermit<'a> {
             Ok((SlotGuard::new(slot), denials))
         })();
         let Ok((trial_guard, denial_checks)) = ready else {
-            return CapacityProbe {
-                accepted: false,
-                refusal: Some(reason),
-                release: StopDisposition::DirtyRelease,
-                trial_allocated_bytes: 0,
-                recipe_allocated_bytes: 0,
-                denial_checks: 0,
-                overlap_excluded: false,
-                aggregate_cap_checked: false,
-                trial_released: false,
-                recipe_released: false,
-            };
+            return Self::rejected_probe(reason);
         };
 
-        let mut trial_file = None;
-        let mut trial_allocated_bytes = 0u64;
-        let mut overlap_excluded = false;
-        let trial_result: Result<(), Failure> = async {
-            host.confirm_claim(trial_guard.slot()).await?;
-            before(cancel, cutoff)?;
-            let initial = host.live(envelope, ReserveStep::Admission)?;
-            initial.check(envelope, Tick::now(), ReserveStep::Admission)?;
-            // Overlapping claim on the same held root must be excluded.
-            if Slot::claim(root, host.baseline.run()).is_ok() {
-                return Err(reason.into());
-            }
-            overlap_excluded = true;
-            trial_file = Some(sink::create_hidden(root, TRIAL_FILE).map_err(|_| reason)?);
-            let writer = trial_file.as_mut().ok_or(reason)?;
-            let chunk = vec![0x59; 65_536];
-            for _ in 0..16 {
-                tokio::task::yield_now().await;
-                before(cancel, cutoff)?;
-                writer.write_all(&chunk).map_err(|_| reason)?;
-            }
-            writer.sync_all().map_err(|_| reason)?;
-            let (_, allocated) = file_identity(writer, false).map_err(|_| reason)?;
-            trial_allocated_bytes = allocated;
-            let sampled = host.live(envelope, ReserveStep::Admission)?;
-            sampled.check(envelope, Tick::now(), ReserveStep::Admission)?;
-            if allocated < ALLOCATION
-                || sampled
-                    .limits
-                    .inner_total_free_bytes
-                    .checked_add(ALLOCATION)
-                    .is_none_or(|after| after > initial.limits.inner_total_free_bytes)
-            {
-                return Err(reason.into());
-            }
-            before(cancel, cutoff)?;
-            Ok(())
-        }
-        .await;
-
-        let trial_discarded = trial_file.is_none_or(|f| sink::discard(&f).is_ok());
-        let trial_settled = trial_discarded
-            && listing_bounded(root, 4_096, Some(Instant::now() + Duration::from_secs(2)))
-                .is_ok_and(|entries| {
-                    !entries
-                        .iter()
-                        .any(|(name, _)| name.eq_ignore_ascii_case(TRIAL_FILE))
-                });
-        let trial_disp = if trial_settled && !trial_guard.slot().state.borrow().uncertain {
-            StopDisposition::DirtyRelease
-        } else {
-            StopDisposition::ChargedQuarantine
-        };
-        let trial_release = trial_guard.settle(trial_disp);
+        let (trial_result, trial_allocated_bytes, overlap_excluded, trial_release) =
+            Self::exercise_trial_allocation(&host, root, envelope, trial_guard, cancel, cutoff)
+                .await;
 
         // Exercise serialized allocation and actual release on the disposable
         // recipe workspace as well, only if the trial slot released cleanly.
-        let mut recipe_allocated_bytes = 0u64;
-        let mut recipe_release = StopDisposition::DirtyRelease;
-        let mut recipe_ok = false;
-        if trial_result.is_ok() && trial_release == StopDisposition::DirtyRelease {
-            if let Ok(recipe_slot) =
-                Slot::claim_named(recipe_root, host.baseline.run(), RECIPE_SLOT)
-            {
-                let recipe_guard = SlotGuard::new(recipe_slot);
-                let mut recipe_file = None;
-                let res: Result<(), Failure> = async {
-                    host.confirm_claim(recipe_guard.slot()).await?;
-                    before(cancel, cutoff)?;
-                    // Overlapping claim on the recipe workspace must fail.
-                    if Slot::claim_named(recipe_root, host.baseline.run(), RECIPE_SLOT).is_ok() {
-                        return Err(reason.into());
-                    }
-                    let before_free = super::super::capacity::held_free(recipe_root)?.total_free;
-                    recipe_file =
-                        Some(sink::create_hidden(recipe_root, RECIPE_FILE).map_err(|_| reason)?);
-                    let writer = recipe_file.as_mut().ok_or(reason)?;
-                    let chunk = vec![0x5a; 65_536];
-                    for _ in 0..16 {
-                        tokio::task::yield_now().await;
-                        before(cancel, cutoff)?;
-                        writer.write_all(&chunk).map_err(|_| reason)?;
-                    }
-                    writer.sync_all().map_err(|_| reason)?;
-                    let (_, allocated) = file_identity(writer, false).map_err(|_| reason)?;
-                    recipe_allocated_bytes = allocated;
-                    let after_free = super::super::capacity::held_free(recipe_root)?.total_free;
-                    if allocated < ALLOCATION
-                        || after_free
-                            .checked_add(ALLOCATION)
-                            .is_none_or(|sum| sum > before_free)
-                    {
-                        return Err(reason.into());
-                    }
-                    Ok(())
-                }
-                .await;
-                let recipe_discarded = recipe_file.is_none_or(|f| sink::discard(&f).is_ok());
-                let recipe_gone = recipe_discarded
-                    && listing_bounded(
-                        recipe_root,
-                        4_096,
-                        Some(Instant::now() + Duration::from_secs(2)),
-                    )
-                    .is_ok_and(|entries| {
-                        !entries
-                            .iter()
-                            .any(|(name, _)| name.eq_ignore_ascii_case(RECIPE_FILE))
-                    });
-                let disp = if recipe_gone && !recipe_guard.slot().state.borrow().uncertain {
-                    StopDisposition::DirtyRelease
-                } else {
-                    StopDisposition::ChargedQuarantine
-                };
-                recipe_release = recipe_guard.settle(disp);
-                recipe_ok = res.is_ok() && recipe_release == StopDisposition::DirtyRelease;
+        let (recipe_allocated_bytes, recipe_release, recipe_ok) =
+            if trial_result.is_ok() && trial_release == StopDisposition::DirtyRelease {
+                Self::exercise_recipe_allocation(&host, recipe_root, cancel, cutoff).await
             } else {
-                recipe_release = StopDisposition::ChargedQuarantine;
-            }
-        }
+                (0, StopDisposition::DirtyRelease, false)
+            };
 
         let release = if trial_release == StopDisposition::ChargedQuarantine
             || recipe_release == StopDisposition::ChargedQuarantine
@@ -865,6 +895,51 @@ impl ConsoleWitnessMachine {
         self.phase
     }
 
+    fn check_witness_active(
+        &self,
+        snap: &ConsoleTransitionSnapshot,
+    ) -> Result<bool, NativeRefusal> {
+        let reason = NativeRefusal::OwnerActivityUnverified;
+        if snap.owner.active_console == self.anchor_owner_session
+            || snap.owner.active_console == 0
+            || snap.owner.active_console == u32::MAX
+        {
+            return Ok(false);
+        }
+        let Some(([w0, w1], [a0, a1])) = &snap.witness else {
+            return Err(reason);
+        };
+        if w0.session != snap.owner.active_console
+            || w1.session != snap.owner.active_console
+            || w0.logon <= 0
+            || w0.logon != w1.logon
+            || a0 != a1
+        {
+            return Err(reason);
+        }
+        let Some(account) = a0.as_ref() else {
+            return Err(reason);
+        };
+        if !account
+            .user
+            .eq_ignore_ascii_case(&self.enrolled_witness.user)
+            || !account
+                .domain
+                .eq_ignore_ascii_case(&self.enrolled_witness.domain)
+        {
+            return Err(reason);
+        }
+        if let Some((expected_id, expected_logon)) = self.phase2_witness
+            && (snap.owner.active_console != expected_id || w1.logon != expected_logon)
+        {
+            return Err(reason);
+        }
+        Ok(w0.state == WTSActive
+            && w1.state == WTSActive
+            && w0.flags == WTS_SESSIONSTATE_UNLOCK.cast_signed()
+            && w1.flags == WTS_SESSIONSTATE_UNLOCK.cast_signed())
+    }
+
     fn step(&mut self, snap: &ConsoleTransitionSnapshot) -> ConsoleStep {
         let reason = NativeRefusal::OwnerActivityUnverified;
         if validate_owner_snapshot(
@@ -894,7 +969,6 @@ impl ConsoleWitnessMachine {
         }
 
         let owner_unlocked_active = snap.owner.owner_console_active();
-
         let owner_locked_active = snap.owner.active_console == self.anchor_owner_session
             && snap.owner.wts[0].state == WTSActive
             && snap.owner.wts[1].state == WTSActive
@@ -903,44 +977,9 @@ impl ConsoleWitnessMachine {
 
         // If another user session became active, validate its session IDs and
         // require it to be the enrolled witness (wrong witness closes the run).
-        let witness_active = if snap.owner.active_console != self.anchor_owner_session
-            && snap.owner.active_console != 0
-            && snap.owner.active_console != u32::MAX
-        {
-            let Some(([w0, w1], [a0, a1])) = &snap.witness else {
-                return ConsoleStep::Invalid(reason);
-            };
-            if w0.session != snap.owner.active_console
-                || w1.session != snap.owner.active_console
-                || w0.logon <= 0
-                || w0.logon != w1.logon
-                || a0 != a1
-            {
-                return ConsoleStep::Invalid(reason);
-            }
-            let Some(account) = a0.as_ref() else {
-                return ConsoleStep::Invalid(reason);
-            };
-            if !account
-                .user
-                .eq_ignore_ascii_case(&self.enrolled_witness.user)
-                || !account
-                    .domain
-                    .eq_ignore_ascii_case(&self.enrolled_witness.domain)
-            {
-                return ConsoleStep::Invalid(reason);
-            }
-            if let Some((expected_id, expected_logon)) = self.phase2_witness
-                && (snap.owner.active_console != expected_id || w1.logon != expected_logon)
-            {
-                return ConsoleStep::Invalid(reason);
-            }
-            w0.state == WTSActive
-                && w1.state == WTSActive
-                && w0.flags == WTS_SESSIONSTATE_UNLOCK.cast_signed()
-                && w1.flags == WTS_SESSIONSTATE_UNLOCK.cast_signed()
-        } else {
-            false
+        let witness_active = match self.check_witness_active(snap) {
+            Ok(active) => active,
+            Err(err) => return ConsoleStep::Invalid(err),
         };
 
         let matched = match self.phase {
@@ -1113,11 +1152,153 @@ impl<'a> NetworkProbePermit<'a> {
         Prepared::new(baseline).map(Self)
     }
 
-    pub async fn run(self, cancel: &Shutdown) -> NetworkProbe {
+    fn stage_network_seed(
+        host: &Windows<'_>,
+        slot: &SlotGuard,
+        nonce: &[u8; 16],
+        targets: &WitnessTargets,
+        path: &LocalPath,
+        cancel: &Shutdown,
+        deadline: Tick,
+    ) -> (bool, Option<FileIdentity>, Result<PathPin, NativeRefusal>) {
+        const SEED: &str = ".arx-network-cidata.iso";
+        const MAX_SEED: u64 = 64 * 1024;
+        let reason = NativeRefusal::NetworkFenceUnverified;
+        let baseline = host.baseline;
+        let trial = &baseline.held.trial;
+        let mut seed_created = false;
+        let mut identity = None;
+        let result = (|| {
+            before(cancel, deadline).map_err(|_| reason)?;
+            let bytes =
+                crate::vm::template::network_witness_seed(nonce, targets).map_err(|_| reason)?;
+            if bytes.len() as u64 > MAX_SEED {
+                return Err(reason);
+            }
+            host.confirm_claim_for_seed(slot.slot(), JobEnvelope::NETWORK_LIVE)?;
+            let mut file = sink::create_hidden(&trial.leaf, SEED).map_err(|_| reason)?;
+            seed_created = true;
+            identity = Some(file_identity(&file, false).map_err(|_| reason)?.0);
+            file.write_all(&bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|_| reason)?;
+            drop(file);
+            let mut seed = super::super::capacity::walk(
+                &super::super::capacity::MountManager,
+                &baseline.held.volumes[0],
+                path,
+                false,
+                false,
+            )?;
+            if Some(seed.identity) != identity {
+                return Err(reason);
+            }
+            seed.verify_content(
+                ArtifactPin {
+                    size: bytes.len() as u64,
+                    sha256: crate::vm::qualification_record::digest(&bytes),
+                },
+                MAX_SEED,
+            )?;
+            Ok(seed)
+        })();
+        (seed_created, identity, result)
+    }
+
+    fn build_network_probe_outcome(
+        host: &Windows<'_>,
+        observed: &TrialResult,
+        release: StopDisposition,
+        receipts: &io::Result<u16>,
+        cancel: &Shutdown,
+        deadline: Tick,
+    ) -> NetworkProbe {
         use crate::vm::qualification_record::{Observation, Origin, Stage};
+        let reason = NativeRefusal::NetworkFenceUnverified;
+        // A report can only arrive after the plan and pre-controls passed.
+        // Preserve it even if post-controls, guest shutdown or seed cleanup
+        // failed so the incomplete record shows where the observation ended.
+        let diagnostic = host.network_report.get().ok_or(reason).map(|report| {
+            network_diagnostic(
+                report.diagnostic,
+                host.post_controls.get(),
+                host.stop_done.get(),
+                observed.release,
+                release,
+            )
+        });
+        let accepted = host
+            .network_report
+            .get()
+            .zip(diagnostic.as_ref().ok())
+            .and_then(|(report, diagnostic)| {
+                let guest = diagnostic.guest;
+                let evidence = Observation::RestrictedNetworkWitness {
+                    ipv4_and_ipv6_setup: guest.nic_ready
+                        && guest.ipv4_lease
+                        && guest.default_route
+                        && guest.no_ipv6_egress_route,
+                    reachable_gateway_control: report.gateway_reachable,
+                    validated_attempts: report.validated_attempts,
+                    witness_receipts: receipts.as_ref().map_or(u8::MAX, |bits| {
+                        u8::try_from(bits.count_ones()).unwrap_or(u8::MAX)
+                    }),
+                    witnesses_settled: receipts.is_ok(),
+                    clean_guest_shutdown: diagnostic.clean_guest_shutdown,
+                    seed_charge_released: diagnostic.seed_charge_released,
+                };
+                (observed.paused.is_ok()
+                    && !cancel.is_cancelled()
+                    && Tick::now() < deadline
+                    && diagnostic.host_controls_post
+                    && evidence.validates(Stage::RestrictedTestNetwork, Origin::Native))
+                .then_some(evidence)
+            });
+        NetworkProbe {
+            diagnostic,
+            release,
+            accepted,
+        }
+    }
+
+    fn settle_network_seed(
+        trial_leaf: &File,
+        seed_created: bool,
+        identity: Option<FileIdentity>,
+        observed_release: StopDisposition,
+        slot: SlotGuard,
+    ) -> StopDisposition {
+        const SEED: &str = ".arx-network-cidata.iso";
+        // Retain the seed charge on ANY ambiguous creation, open, release or
+        // removal (including when create_hidden succeeded before identity/write failed).
+        let seed_removed = if seed_created {
+            identity.is_some_and(|id| sink::discard_owned(trial_leaf, SEED, id).is_ok())
+                && listing_bounded(
+                    trial_leaf,
+                    4_096,
+                    Some(Instant::now() + Duration::from_secs(2)),
+                )
+                .is_ok_and(|entries| {
+                    !entries
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case(SEED))
+                })
+        } else {
+            true
+        };
+        if observed_release != StopDisposition::ChargedQuarantine
+            && seed_removed
+            && !slot.slot().state.borrow().uncertain
+        {
+            slot.settle(observed_release)
+        } else {
+            slot.settle(StopDisposition::ChargedQuarantine)
+        }
+    }
+
+    pub async fn run(self, cancel: &Shutdown) -> NetworkProbe {
         const SEED: &str = ".arx-network-cidata.iso";
         const CHARGE: &str = ".arx-network-seed-charge";
-        const MAX_SEED: u64 = 64 * 1024;
         let Prepared {
             mut host,
             image,
@@ -1168,42 +1349,8 @@ impl<'a> NetworkProbePermit<'a> {
                 return absent(reason);
             }
         };
-        let mut seed_created = false;
-        let mut identity = None;
-        let staged = (|| {
-            before(cancel, deadline).map_err(|_| reason)?;
-            let bytes =
-                crate::vm::template::network_witness_seed(&nonce, &targets).map_err(|_| reason)?;
-            if bytes.len() as u64 > MAX_SEED {
-                return Err(reason);
-            }
-            host.confirm_claim_for_seed(slot.slot(), envelope)?;
-            let mut file = sink::create_hidden(&trial.leaf, SEED).map_err(|_| reason)?;
-            seed_created = true;
-            identity = Some(file_identity(&file, false).map_err(|_| reason)?.0);
-            file.write_all(&bytes)
-                .and_then(|()| file.sync_all())
-                .map_err(|_| reason)?;
-            drop(file);
-            let mut seed = super::super::capacity::walk(
-                &super::super::capacity::MountManager,
-                &baseline.held.volumes[0],
-                &path,
-                false,
-                false,
-            )?;
-            if Some(seed.identity) != identity {
-                return Err(reason);
-            }
-            seed.verify_content(
-                ArtifactPin {
-                    size: bytes.len() as u64,
-                    sha256: crate::vm::qualification_record::digest(&bytes),
-                },
-                MAX_SEED,
-            )?;
-            Ok(seed)
-        })();
+        let (seed_created, identity, staged) =
+            Self::stage_network_seed(&host, &slot, &nonce, &targets, &path, cancel, deadline);
         let observed = match staged {
             Ok(seed) => {
                 let plan = PausedPlan {
@@ -1243,75 +1390,9 @@ impl<'a> NetworkProbePermit<'a> {
             },
         };
         let receipts = witnesses.settle().await;
-        // Retain the seed charge on ANY ambiguous creation, open, release or
-        // removal (including when create_hidden succeeded before identity/write failed).
-        let seed_removed = if seed_created {
-            identity.is_some_and(|id| sink::discard_owned(&trial.leaf, SEED, id).is_ok())
-                && listing_bounded(
-                    &trial.leaf,
-                    4_096,
-                    Some(Instant::now() + Duration::from_secs(2)),
-                )
-                .is_ok_and(|entries| {
-                    !entries
-                        .iter()
-                        .any(|(name, _)| name.eq_ignore_ascii_case(SEED))
-                })
-        } else {
-            true
-        };
-        let release = if observed.release != StopDisposition::ChargedQuarantine
-            && seed_removed
-            && !slot.slot().state.borrow().uncertain
-        {
-            slot.settle(observed.release)
-        } else {
-            slot.settle(StopDisposition::ChargedQuarantine)
-        };
-        // A report can only arrive after the plan and pre-controls passed.
-        // Preserve it even if post-controls, guest shutdown or seed cleanup
-        // failed so the incomplete record shows where the observation ended.
-        let diagnostic = host.network_report.get().ok_or(reason).map(|report| {
-            network_diagnostic(
-                report.diagnostic,
-                host.post_controls.get(),
-                host.stop_done.get(),
-                observed.release,
-                release,
-            )
-        });
-        let accepted = host
-            .network_report
-            .get()
-            .zip(diagnostic.as_ref().ok())
-            .and_then(|(report, diagnostic)| {
-                let guest = diagnostic.guest;
-                let evidence = Observation::RestrictedNetworkWitness {
-                    ipv4_and_ipv6_setup: guest.nic_ready
-                        && guest.ipv4_lease
-                        && guest.default_route
-                        && guest.no_ipv6_egress_route,
-                    reachable_gateway_control: report.gateway_reachable,
-                    validated_attempts: report.validated_attempts,
-                    witness_receipts: receipts.as_ref().map_or(u8::MAX, |bits| {
-                        u8::try_from(bits.count_ones()).unwrap_or(u8::MAX)
-                    }),
-                    witnesses_settled: receipts.is_ok(),
-                    clean_guest_shutdown: diagnostic.clean_guest_shutdown,
-                    seed_charge_released: diagnostic.seed_charge_released,
-                };
-                (observed.paused.is_ok()
-                    && !cancel.is_cancelled()
-                    && Tick::now() < deadline
-                    && diagnostic.host_controls_post
-                    && evidence.validates(Stage::RestrictedTestNetwork, Origin::Native))
-                .then_some(evidence)
-            });
-        NetworkProbe {
-            diagnostic,
-            release,
-            accepted,
-        }
+        let release =
+            Self::settle_network_seed(&trial.leaf, seed_created, identity, observed.release, slot);
+        Self::build_network_probe_outcome(&host, &observed, release, &receipts, cancel, deadline)
     }
 }
 

@@ -87,6 +87,311 @@ impl SelectedStatic {
         Some(StaticRecipe::Web.identity(self.dossier()?).recipe_sha256)
     }
 
+    fn dispatch_build(
+        caller: &VmInventory,
+        gate: &mut Gate,
+        dossier: &StaticDossier,
+        machine: StaticMachine<'_>,
+        target: (i64, Option<Id>, RequestId, Id),
+    ) -> Outcome<Value> {
+        let (action, subject, key, id) = target;
+        let supervisor = &caller.supervisor;
+        let controller = &supervisor.controller;
+        let principal = caller.principal.as_str();
+        let recipe = if id == WEB_RECIPE_ID {
+            StaticRecipe::Web
+        } else {
+            StaticRecipe::Compose
+        };
+        let selected = recipe.identity(dossier);
+        if id != selected.recipe_id {
+            return caller.refuse(action, subject, NOT_FOUND);
+        }
+        let host = machine
+            .live()
+            .map(|(_, host)| host)
+            .map_err(|reason| Fault::new(native_reason(reason)))?;
+        let name = hex::encode(id);
+        let spec = BuildRequest {
+            principal,
+            key,
+            recipe: &name,
+            digest: selected.recipe_sha256,
+            retained: RETAINED,
+            transient: TRANSIENT,
+        };
+        let golden = controller
+            .selected_golden(selected)?
+            .filter(|golden| machine.check_golden(golden));
+        let (slots, worker, reference) =
+            match controller.admit_build(spec, host, TEST_RESOURCES, |template, slots| {
+                golden
+                    .filter(|golden| golden.template() == template && golden.slots() == slots)
+                    .map(|golden| golden.evidence())
+            })?? {
+                BuildAdmission::Existing(reference) => return Ok(receipt(reference.id, None)),
+                BuildAdmission::Fresh(slots, worker, reference) => (*slots, worker, reference),
+            };
+        let held = match supervisor.test_staging.register(slots.id, ()) {
+            Ok(held) => held,
+            Err(reason) => {
+                controller.fail_build(&worker, slots, true)?;
+                return Err(reason);
+            }
+        };
+        let principal = principal.to_owned();
+        gate.spawn_test_blocking(
+            supervisor,
+            held,
+            |_| {},
+            move |supervisor| {
+                let machine = installed(supervisor, BoundEgress::Restricted)?;
+                let controller = &supervisor.controller;
+                let spec = BuildRequest {
+                    principal: &principal,
+                    recipe: &name,
+                    key,
+                    digest: selected.recipe_sha256,
+                    retained: RETAINED,
+                    transient: TRANSIENT,
+                };
+                let Ok(runtime) = worker_runtime() else {
+                    return controller.fail_build(&worker, slots, true);
+                };
+                runtime.block_on(machine.build(
+                    controller,
+                    &worker,
+                    slots,
+                    spec,
+                    recipe,
+                    &supervisor.test_generations,
+                ))
+            },
+        );
+        Ok(receipt(reference.id, None))
+    }
+
+    fn dispatch_static_create(
+        caller: &VmInventory,
+        gate: &mut Gate,
+        dossier: &StaticDossier,
+        machine: StaticMachine<'_>,
+        target: (i64, Option<Id>, RequestId, Id),
+        name: &crate::vm::static_web::StaticName,
+    ) -> Outcome<Value> {
+        let (action, subject, key, id) = target;
+        let supervisor = &caller.supervisor;
+        let controller = &supervisor.controller;
+        let principal = caller.principal.as_str();
+        let host = machine
+            .live()
+            .map(|(_, host)| host)
+            .map_err(|reason| Fault::new(native_reason(reason)))?;
+        let mut source = None;
+        for recipe in [StaticRecipe::Web, StaticRecipe::Compose] {
+            if let Some(golden) = controller
+                .selected_golden(recipe.identity(dossier))?
+                .filter(|golden| golden.template() == id)
+            {
+                source = Some(golden);
+                break;
+            }
+        }
+        let Some(golden) = source else {
+            return caller.refuse(action, subject, NOT_FOUND);
+        };
+        let [disk, vars] = golden.evidence();
+        let charge = FullCopyReservation {
+            qcow2_bytes: disk.pin.size,
+            qcow2_growth_bytes: COPY_CEILING.saturating_sub(disk.pin.size),
+            vars_bytes: vars.pin.size,
+            staging_bytes: 4096,
+            metadata_bytes: 4096,
+        }
+        .checked_claim()
+        .ok_or(STATE_UNAVAILABLE)?;
+        let binding = Binding {
+            principal,
+            key,
+            subject: static_subject(id, name),
+            action,
+        };
+        let (vm, slots, worker, reference) = match controller.admit_static(
+            &binding,
+            name,
+            id,
+            (golden.slots(), golden.evidence()),
+            (
+                StaticRecipe::Web.identity(dossier).recipe_sha256,
+                Some(&dossier.evidence),
+            ),
+            charge,
+            host,
+            TEST_RESOURCES,
+        )? {
+            Ok(admitted) => admitted,
+            Err(reason) => return caller.refuse(action, subject, reason.into()),
+        };
+        let held = match supervisor.test_staging.register(vm, ()) {
+            Ok(held) => held,
+            Err(reason) => {
+                controller.finish_static(
+                    &worker,
+                    slots,
+                    Err(CopyFailure::untouched(FailureReason::Cancelled)),
+                )?;
+                return Err(reason);
+            }
+        };
+        gate.spawn_test_blocking(
+            supervisor,
+            held,
+            |_| {},
+            move |supervisor| {
+                installed(supervisor, BoundEgress::Restricted)?.copy(
+                    &supervisor.controller,
+                    &worker,
+                    slots,
+                    &golden,
+                )
+            },
+        );
+        Ok(receipt(reference.id, None))
+    }
+
+    fn dispatch_start(
+        &self,
+        caller: &VmInventory,
+        gate: &mut Gate,
+        dossier: &StaticDossier,
+        machine: StaticMachine<'_>,
+        target: (i64, Option<Id>, RequestId, Id),
+    ) -> Outcome<Value> {
+        let (action, subject, key, id) = target;
+        let supervisor = &caller.supervisor;
+        let controller = &supervisor.controller;
+        let principal = caller.principal.as_str();
+        let unavailable = |reason| Fault::new(native_reason(reason));
+        let Some(row) = controller
+            .foreground_static_rows(principal, Some(id), None, 1)?
+            .pop()
+        else {
+            return caller.refuse(action, subject, NOT_FOUND);
+        };
+        let recipe = [StaticRecipe::Web, StaticRecipe::Compose]
+            .into_iter()
+            .find(|recipe| row.provenance.recipe_digest == recipe.identity(dossier).recipe_sha256)
+            .ok_or_else(|| unavailable(NativeRefusal::QualificationMissing))?;
+        if recipe != StaticRecipe::Compose
+            && supervisor
+                .static_private_routes
+                .as_ref()
+                .is_some_and(|routes| routes.applies_to(id))
+        {
+            return caller.refuse(action, subject, Refusal::RecipeUnqualified.into());
+        }
+        // ADR 0087: bind this VM's own egress selection before any
+        // admission. A selection the recipe cannot run is refused,
+        // and a mode the dossier holds no qualified policy for fails
+        // closed; neither falls back to another network.
+        let Ok(egress) = supervisor.static_egress.bind(id, recipe.network()) else {
+            return caller.refuse(action, subject, Refusal::RecipeUnqualified.into());
+        };
+        let dossier = self.launch_dossier(egress).map_err(unavailable)?;
+        let (_, host) = StaticMachine { dossier, ..machine }
+            .live()
+            .map_err(unavailable)?;
+        let (stop, stops) = mpsc::unbounded_channel();
+        let run = Arc::new(Run {
+            stop,
+            origin: OnceLock::new(),
+        });
+        let held = supervisor.static_runs.register(id, run.clone())?;
+        let vm_request = Request {
+            principal,
+            vm: id,
+            request_id: key,
+            operation: Operation::Start,
+            disk: DiskClaim::default(),
+        };
+        let worker = match controller.admit(&vm_request, host, TEST_RESOURCES)? {
+            Admission::Admitted(worker) => worker,
+            Admission::Existing(prior) => {
+                return Ok(receipt(
+                    controller.foreground_operation_ref(principal, prior.activity_id)?,
+                    None,
+                ));
+            }
+            Admission::Refused(reason) => return Err(reason.into()),
+        };
+        let public = controller.foreground_operation_ref(principal, worker.activity_id())?;
+        let principal = principal.to_owned();
+        gate.spawn_test_blocking(
+            supervisor,
+            held,
+            move |supervisor| {
+                let _ = supervisor.controller.static_run_lost(id);
+            },
+            move |supervisor| {
+                let Ok(runtime) = worker_runtime() else {
+                    return supervisor
+                        .controller
+                        .finish(&worker, Completion::Failed)
+                        .map(|_| ());
+                };
+                runtime.block_on(run_static(
+                    supervisor,
+                    run,
+                    stops,
+                    id,
+                    &principal,
+                    (recipe, egress),
+                    &worker,
+                ))
+            },
+        );
+        Ok(receipt(public, None))
+    }
+
+    fn dispatch_stop(caller: &VmInventory, key: RequestId, id: Id) -> Outcome<Value> {
+        let supervisor = &caller.supervisor;
+        let controller = &supervisor.controller;
+        let principal = caller.principal.as_str();
+        let target = supervisor
+            .static_runs
+            .with_entry(id, crate::mcp::vm::owned_worker::clone_entry)?
+            .filter(|run| run.origin.get().is_some())
+            .ok_or(NOT_READY)?;
+        let stopped = HostObservation {
+            owner_idle: None,
+            logical_cpus: None,
+            available_ram: None,
+            capacity: None,
+        };
+        let vm_request = Request {
+            principal,
+            vm: id,
+            request_id: key,
+            operation: Operation::Stop,
+            disk: DiskClaim::default(),
+        };
+        let worker = match controller.admit(&vm_request, stopped, TEST_RESOURCES)? {
+            Admission::Admitted(worker) => worker,
+            Admission::Existing(prior) => {
+                return Ok(receipt(
+                    controller.foreground_operation_ref(principal, prior.activity_id)?,
+                    None,
+                ));
+            }
+            Admission::Refused(reason) => return Err(reason.into()),
+        };
+        let public = controller.foreground_operation_ref(principal, worker.activity_id())?;
+        if let Err(failed) = target.stop.send(worker) {
+            controller.finish(&failed.0, Completion::CleanupUnconfirmed)?;
+        }
+        Ok(receipt(public, None))
+    }
+
     pub(in crate::mcp::vm) fn dispatch(
         &self,
         caller: &VmInventory,
@@ -95,13 +400,10 @@ impl SelectedStatic {
         request: Mutation,
     ) -> Outcome<Value> {
         let supervisor = &caller.supervisor;
-        let controller = &supervisor.controller;
-        let principal = caller.principal.as_str();
         let subject = request.vm();
-        let refuse = |reason| caller.refuse(action, subject, reason);
         let m4 = supervisor.selected_test.as_ref().ok_or(STATE_UNAVAILABLE)?;
         let dossier = self.dossier().ok_or(STATE_UNAVAILABLE)?;
-        let native = || StaticMachine {
+        let machine = StaticMachine {
             m4: m4.native_source(),
             dossier,
             cancel: &supervisor.cancel,
@@ -109,283 +411,15 @@ impl SelectedStatic {
         };
         gate.test_workers_open(supervisor)?;
         let Mutation { key, id, work } = request;
-        let vm_request = |operation| Request {
-            principal,
-            vm: id,
-            request_id: key,
-            operation,
-            disk: DiskClaim::default(),
-        };
-        let unavailable = |reason| Fault::new(native_reason(reason));
-        let live = || native().live().map(|(_, host)| host).map_err(unavailable);
-        let goldens = || {
-            [StaticRecipe::Web, StaticRecipe::Compose]
-                .into_iter()
-                .map(|recipe| controller.selected_golden(recipe.identity(dossier)))
-        };
+        let target = (action, subject, key, id);
         match work {
-            Work::Build => {
-                let recipe = if id == WEB_RECIPE_ID {
-                    StaticRecipe::Web
-                } else {
-                    StaticRecipe::Compose
-                };
-                let selected = recipe.identity(dossier);
-                if id != selected.recipe_id {
-                    return refuse(NOT_FOUND);
-                }
-                let host = live()?;
-                let name = hex::encode(id);
-                let spec = BuildRequest {
-                    principal,
-                    key,
-                    recipe: &name,
-                    digest: selected.recipe_sha256,
-                    retained: RETAINED,
-                    transient: TRANSIENT,
-                };
-                let golden = controller
-                    .selected_golden(selected)?
-                    .filter(|golden| native().check_golden(golden));
-                let (slots, worker, reference) = match controller.admit_build(
-                    spec,
-                    host,
-                    TEST_RESOURCES,
-                    |template, slots| {
-                        golden
-                            .filter(|golden| {
-                                golden.template() == template && golden.slots() == slots
-                            })
-                            .map(|golden| golden.evidence())
-                    },
-                )?? {
-                    BuildAdmission::Existing(reference) => return Ok(receipt(reference.id, None)),
-                    BuildAdmission::Fresh(slots, worker, reference) => (*slots, worker, reference),
-                };
-                let held = match supervisor.test_staging.register(slots.id, ()) {
-                    Ok(held) => held,
-                    Err(reason) => {
-                        controller.fail_build(&worker, slots, true)?;
-                        return Err(reason);
-                    }
-                };
-                let principal = principal.to_owned();
-                gate.spawn_test_blocking(
-                    supervisor,
-                    held,
-                    |_| {},
-                    move |supervisor| {
-                        let machine = installed(supervisor, BoundEgress::Restricted)?;
-                        let controller = &supervisor.controller;
-                        let spec = BuildRequest {
-                            principal: &principal,
-                            recipe: &name,
-                            key,
-                            digest: selected.recipe_sha256,
-                            retained: RETAINED,
-                            transient: TRANSIENT,
-                        };
-                        let Ok(runtime) = worker_runtime() else {
-                            return controller.fail_build(&worker, slots, true);
-                        };
-                        runtime.block_on(machine.build(
-                            controller,
-                            &worker,
-                            slots,
-                            spec,
-                            recipe,
-                            &supervisor.test_generations,
-                        ))
-                    },
-                );
-                Ok(receipt(reference.id, None))
-            }
+            Work::Build => Self::dispatch_build(caller, gate, dossier, machine, target),
             Work::StaticCreate(name) => {
-                let host = live()?;
-                let mut source = None;
-                for candidate in goldens() {
-                    if let Some(golden) = candidate?.filter(|golden| golden.template() == id) {
-                        source = Some(golden);
-                        break;
-                    }
-                }
-                let Some(golden) = source else {
-                    return refuse(NOT_FOUND);
-                };
-                let [disk, vars] = golden.evidence();
-                let charge = FullCopyReservation {
-                    qcow2_bytes: disk.pin.size,
-                    qcow2_growth_bytes: COPY_CEILING.saturating_sub(disk.pin.size),
-                    vars_bytes: vars.pin.size,
-                    staging_bytes: 4096,
-                    metadata_bytes: 4096,
-                }
-                .checked_claim()
-                .ok_or(STATE_UNAVAILABLE)?;
-                let binding = Binding {
-                    principal,
-                    key,
-                    subject: static_subject(id, &name),
-                    action,
-                };
-                let (vm, slots, worker, reference) = match controller.admit_static(
-                    &binding,
-                    &name,
-                    id,
-                    (golden.slots(), golden.evidence()),
-                    (
-                        StaticRecipe::Web.identity(dossier).recipe_sha256,
-                        Some(&dossier.evidence),
-                    ),
-                    charge,
-                    host,
-                    TEST_RESOURCES,
-                )? {
-                    Ok(admitted) => admitted,
-                    Err(reason) => return refuse(reason.into()),
-                };
-                let held = match supervisor.test_staging.register(vm, ()) {
-                    Ok(held) => held,
-                    Err(reason) => {
-                        controller.finish_static(
-                            &worker,
-                            slots,
-                            Err(CopyFailure::untouched(FailureReason::Cancelled)),
-                        )?;
-                        return Err(reason);
-                    }
-                };
-                gate.spawn_test_blocking(
-                    supervisor,
-                    held,
-                    |_| {},
-                    move |supervisor| {
-                        installed(supervisor, BoundEgress::Restricted)?.copy(
-                            &supervisor.controller,
-                            &worker,
-                            slots,
-                            &golden,
-                        )
-                    },
-                );
-                Ok(receipt(reference.id, None))
+                Self::dispatch_static_create(caller, gate, dossier, machine, target, &name)
             }
-            Work::Start => {
-                let Some(row) = controller
-                    .foreground_static_rows(principal, Some(id), None, 1)?
-                    .pop()
-                else {
-                    return refuse(NOT_FOUND);
-                };
-                let recipe = [StaticRecipe::Web, StaticRecipe::Compose]
-                    .into_iter()
-                    .find(|recipe| {
-                        row.provenance.recipe_digest == recipe.identity(dossier).recipe_sha256
-                    })
-                    .ok_or(unavailable(NativeRefusal::QualificationMissing))?;
-                if recipe != StaticRecipe::Compose
-                    && supervisor
-                        .static_private_routes
-                        .as_ref()
-                        .is_some_and(|routes| routes.applies_to(id))
-                {
-                    return refuse(Refusal::RecipeUnqualified.into());
-                }
-                // ADR 0087: bind this VM's own egress selection before any
-                // admission. A selection the recipe cannot run is refused,
-                // and a mode the dossier holds no qualified policy for fails
-                // closed; neither falls back to another network.
-                let Ok(egress) = supervisor.static_egress.bind(id, recipe.network()) else {
-                    return refuse(Refusal::RecipeUnqualified.into());
-                };
-                let dossier = self.launch_dossier(egress).map_err(unavailable)?;
-                let (_, host) = StaticMachine {
-                    dossier,
-                    ..native()
-                }
-                .live()
-                .map_err(unavailable)?;
-                let (stop, stops) = mpsc::unbounded_channel();
-                let run = Arc::new(Run {
-                    stop,
-                    origin: OnceLock::new(),
-                });
-                let held = supervisor.static_runs.register(id, run.clone())?;
-                let worker =
-                    match controller.admit(&vm_request(Operation::Start), host, TEST_RESOURCES)? {
-                        Admission::Admitted(worker) => worker,
-                        Admission::Existing(prior) => {
-                            return Ok(receipt(
-                                controller
-                                    .foreground_operation_ref(principal, prior.activity_id)?,
-                                None,
-                            ));
-                        }
-                        Admission::Refused(reason) => return Err(reason.into()),
-                    };
-                let public =
-                    controller.foreground_operation_ref(principal, worker.activity_id())?;
-                let principal = principal.to_owned();
-                gate.spawn_test_blocking(
-                    supervisor,
-                    held,
-                    move |supervisor| {
-                        let _ = supervisor.controller.static_run_lost(id);
-                    },
-                    move |supervisor| {
-                        let Ok(runtime) = worker_runtime() else {
-                            return supervisor
-                                .controller
-                                .finish(&worker, Completion::Failed)
-                                .map(|_| ());
-                        };
-                        runtime.block_on(run_static(
-                            supervisor,
-                            run,
-                            stops,
-                            id,
-                            &principal,
-                            (recipe, egress),
-                            &worker,
-                        ))
-                    },
-                );
-                Ok(receipt(public, None))
-            }
-            Work::Stop => {
-                let target = supervisor
-                    .static_runs
-                    .with_entry(id, crate::mcp::vm::owned_worker::clone_entry)?
-                    .filter(|run| run.origin.get().is_some())
-                    .ok_or(NOT_READY)?;
-                let stopped = HostObservation {
-                    owner_idle: None,
-                    logical_cpus: None,
-                    available_ram: None,
-                    capacity: None,
-                };
-                let worker = match controller.admit(
-                    &vm_request(Operation::Stop),
-                    stopped,
-                    TEST_RESOURCES,
-                )? {
-                    Admission::Admitted(worker) => worker,
-                    Admission::Existing(prior) => {
-                        return Ok(receipt(
-                            controller.foreground_operation_ref(principal, prior.activity_id)?,
-                            None,
-                        ));
-                    }
-                    Admission::Refused(reason) => return Err(reason.into()),
-                };
-                let public =
-                    controller.foreground_operation_ref(principal, worker.activity_id())?;
-                if let Err(failed) = target.stop.send(worker) {
-                    controller.finish(&failed.0, Completion::CleanupUnconfirmed)?;
-                }
-                Ok(receipt(public, None))
-            }
-            _ => refuse(Refusal::Disabled.into()),
+            Work::Start => self.dispatch_start(caller, gate, dossier, machine, target),
+            Work::Stop => Self::dispatch_stop(caller, key, id),
+            _ => caller.refuse(action, subject, Refusal::Disabled.into()),
         }
     }
 }
@@ -412,6 +446,83 @@ fn installed(supervisor: &Supervisor, egress: BoundEgress) -> anyhow::Result<Sta
         cancel: &supervisor.cancel,
         release: supervisor.track_release(),
     })
+}
+
+async fn activate_static_boot(
+    supervisor: &Supervisor,
+    vm: Id,
+    recipe: StaticRecipe,
+    worker: &PendingOperation,
+    route: &Shutdown,
+    transport: (
+        &mut Option<tokio::net::windows::named_pipe::NamedPipeClient>,
+        &Origin,
+        u64,
+    ),
+    current: impl Fn() -> bool + Copy,
+) -> anyhow::Result<Option<crate::vm::guest::ComposeChannel>> {
+    let (pipe, origin, wire_boot) = transport;
+    let controller = &supervisor.controller;
+    if recipe == StaticRecipe::Compose {
+        let pipe = pipe.take().expect("the boot owns one serial pipe");
+        let sessions = tokio::select! {
+            biased;
+            () = route.cancelled() => anyhow::bail!("static route retired"),
+            () = supervisor.cancel.cancelled() => anyhow::bail!("static boot cancelled"),
+            sessions = tokio::time::timeout_at(
+                worker.deadline().into(),
+                compose::PreparedStaticSessions::negotiate(pipe, origin, wire_boot),
+            ) => sessions??,
+        };
+        if let Some(routes) = supervisor
+            .static_private_routes
+            .as_ref()
+            .filter(|routes| routes.applies_to(vm))
+        {
+            tokio::select! {
+                biased;
+                () = supervisor.cancel.cancelled() => anyhow::bail!("static boot cancelled"),
+                installed = tokio::time::timeout_at(
+                    worker.deadline().into(),
+                    sessions.install_private_routes(vm, routes, current),
+                ) => installed??,
+            }
+        }
+        let channel = sessions.activate(
+            controller,
+            worker,
+            &supervisor.compose,
+            &supervisor.compose_backup,
+            vm,
+            current,
+        )?;
+        Ok(Some(channel))
+    } else {
+        controller.finish_static_web_start(worker, vm, origin, current)?;
+        Ok(None)
+    }
+}
+
+async fn wait_static_stop(
+    stops: &mut mpsc::UnboundedReceiver<PendingOperation>,
+    route: &Shutdown,
+    cancel: &Shutdown,
+    channel: Option<&crate::vm::guest::ComposeChannel>,
+    current: impl Fn() -> bool,
+) -> Option<PendingOperation> {
+    loop {
+        tokio::select! {
+            biased;
+            worker = stops.recv() => return worker,
+            () = route.cancelled() => return None,
+            () = cancel.cancelled() => return None,
+            () = tokio::time::sleep(Duration::from_secs(1)) => {
+                if !current() || channel.is_some_and(|channel| !channel.is_open()) {
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 #[allow(
@@ -470,36 +581,16 @@ async fn run_static(
     // Keep the attributed transport open for the web guest as well. EOF
     // can end its service and the nginx process in that service's cgroup.
     let mut pipe = Some(started.pipe);
-    let activated: anyhow::Result<_> = async {
-        if recipe == StaticRecipe::Compose {
-            let pipe = pipe.take().expect("the boot owns one serial pipe");
-            let sessions = tokio::select! {
-                biased;
-                () = route.cancelled() => anyhow::bail!("static route retired"),
-                () = supervisor.cancel.cancelled() => anyhow::bail!("static boot cancelled"),
-                sessions = tokio::time::timeout_at(worker.deadline().into(), compose::PreparedStaticSessions::negotiate(pipe, &origin, started.wire_boot)) => sessions??,
-            };
-            if let Some(routes) = supervisor
-                .static_private_routes
-                .as_ref()
-                .filter(|routes| routes.applies_to(vm))
-            {
-                tokio::select! {
-                    biased;
-                    () = supervisor.cancel.cancelled() => anyhow::bail!("static boot cancelled"),
-                    installed = tokio::time::timeout_at(
-                        worker.deadline().into(),
-                        sessions.install_private_routes(vm, routes, current),
-                    ) => installed??,
-                }
-            }
-            let channel = sessions.activate(controller, worker, &supervisor.compose, &supervisor.compose_backup, vm, current)?;
-            Ok(Some(channel))
-        } else {
-            controller.finish_static_web_start(worker, vm, &origin, current)?;
-            Ok(None)
-        }
-    }.await;
+    let activated = activate_static_boot(
+        supervisor,
+        vm,
+        recipe,
+        worker,
+        &route,
+        (&mut pipe, &origin, started.wire_boot),
+        current,
+    )
+    .await;
     let Ok(channel) = activated else {
         origin.retired.retire();
         return boot
@@ -521,19 +612,14 @@ async fn run_static(
             })
             .await;
     }
-    let stop = loop {
-        tokio::select! {
-            biased;
-            worker = stops.recv() => break worker,
-            () = route.cancelled() => break None,
-            () = supervisor.cancel.cancelled() => break None,
-            () = tokio::time::sleep(Duration::from_secs(1)) => {
-                if !current() || channel.as_ref().is_some_and(|channel| !channel.is_open()) {
-                    break None;
-                }
-            }
-        }
-    };
+    let stop = wait_static_stop(
+        &mut stops,
+        &route,
+        &supervisor.cancel,
+        channel.as_ref(),
+        current,
+    )
+    .await;
     origin.retired.retire();
     // Quiesce public ingress before releasing the guest. Reconcile the
     // retired publication under the effects slot before a new boot can start.

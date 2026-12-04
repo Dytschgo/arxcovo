@@ -661,7 +661,120 @@ impl Unsettled {
     }
 }
 
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+struct ConnectContext<'a> {
+    hostnames: &'a [Hostname],
+    tunnel: &'a TunnelId,
+    origin: &'a Origin,
+    origin_name: &'a Hostname,
+}
+
 impl Start {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    async fn connect_native(
+        profile: &Profile,
+        credential: &TunnelCredential,
+        ctx: &ConnectContext<'_>,
+        shutdown: &Shutdown,
+        unsettled: &mut Unsettled,
+    ) -> Result<LocalProcess, Failure> {
+        let mut sha256 = [0; 32];
+        hex::decode_to_slice(&profile.connector_sha256, &mut sha256)
+            .map_err(|_| Failure::ConnectorFailed)?;
+        let probes: Vec<_> = profile
+            .routes
+            .iter()
+            .map(|binding| {
+                let target = binding.slot().target(&binding.hostname);
+                (binding.hostname.clone(), target.probe_path())
+            })
+            .collect();
+        let plan = Plan {
+            probes: &probes,
+            executable: &profile.connector,
+            binary_receipt: ArtifactPin {
+                size: profile.connector_length,
+                sha256,
+            },
+            private_root: &profile.private_root,
+            hostnames: ctx.hostnames,
+            tunnel: ctx.tunnel,
+            credential,
+            origin_port: ctx.origin.port,
+            origin_name: ctx.origin_name,
+            ca_path: &ctx.origin.ca_path,
+            ca_receipt: ctx.origin.ca_receipt,
+        };
+        let mut held = None;
+        let result =
+            Connector::start_cancellable(&plan, ctx.origin.retired.token(), shutdown, &mut held)
+                .await;
+        let residue = matches!(result, Err(ConnectorError::ResidueUnremoved));
+        *unsettled = Unsettled::from_start(
+            held.map(|held| LocalProcess::Native(Box::new(held))),
+            residue,
+        );
+        result
+            .map(Box::new)
+            .map(LocalProcess::Native)
+            .map_err(|reason| match reason {
+                ConnectorError::Origin => Failure::OriginUnavailable,
+                ConnectorError::Crashed => Failure::ConnectorExited,
+                ConnectorError::Readiness => Failure::ConnectorUnready,
+                ConnectorError::CleanupPending | ConnectorError::ResidueUnremoved => {
+                    Failure::CleanupUnconfirmed
+                }
+                _ => Failure::ConnectorFailed,
+            })
+    }
+
+    #[cfg(test)]
+    async fn connect_fixture(
+        fake: Arc<Fake>,
+        ctx: &ConnectContext<'_>,
+        shutdown: &Shutdown,
+        unsettled: &mut Unsettled,
+    ) -> Result<LocalProcess, Failure> {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Probe each requested Host against the origin before starting the connector.
+        fake.probe_origin_hosts(ctx.hostnames)?;
+        fake.starts.fetch_add(1, SeqCst);
+        if fake.residue.swap(false, SeqCst) {
+            // As the native connector reports a failed ingress
+            // write whose removal it could not confirm.
+            *unsettled = Unsettled::from_start(None, true);
+            return Err(Failure::CleanupUnconfirmed);
+        }
+        if fake.start_held.swap(false, SeqCst) {
+            // As a native start that failed after spawn and whose
+            // stop could not confirm termination: the process is
+            // still running and handed back.
+            fake.local.store(true, SeqCst);
+            *unsettled = Unsettled::from_start(Some(LocalProcess::Fixture(fake)), false);
+            return Err(Failure::CleanupUnconfirmed);
+        }
+        *fake.ingress.lock().unwrap() = Some(
+            crate::vm::publish::ingress(
+                ctx.tunnel,
+                ctx.hostnames,
+                ctx.origin.port,
+                ctx.origin_name,
+                ctx.origin.ca_path.to_str().unwrap(),
+            )
+            .map_err(|_| Failure::ConnectorFailed)?,
+        );
+        // As the native start, revocation or shutdown aborts it.
+        tokio::select! {
+            biased;
+            () = ctx.origin.retired.cancelled() => return Err(Failure::OriginUnavailable),
+            () = shutdown.cancelled() => return Err(Failure::OriginUnavailable),
+            held = hold(&fake.start_gate) => held.map_err(|_| Failure::ConnectorFailed)?,
+        }
+        fake.ready()?;
+        fake.local.store(true, SeqCst);
+        Ok(LocalProcess::Fixture(fake))
+    }
+
     async fn connect(
         self,
         intent: &Intent,
@@ -684,99 +797,23 @@ impl Start {
             Self::Closed(never) => match never {},
             #[cfg(all(windows, target_arch = "x86_64"))]
             Self::Native(profile, credential) => {
-                let mut sha256 = [0; 32];
-                hex::decode_to_slice(&profile.connector_sha256, &mut sha256)
-                    .map_err(|_| Failure::ConnectorFailed)?;
-                let probes: Vec<_> = profile
-                    .routes
-                    .iter()
-                    .map(|binding| {
-                        let target = binding.slot().target(&binding.hostname);
-                        (binding.hostname.clone(), target.probe_path())
-                    })
-                    .collect();
-                let plan = Plan {
-                    probes: &probes,
-                    executable: &profile.connector,
-                    binary_receipt: ArtifactPin {
-                        size: profile.connector_length,
-                        sha256,
-                    },
-                    private_root: &profile.private_root,
+                let ctx = ConnectContext {
                     hostnames: &hostnames,
                     tunnel: &tunnel,
-                    credential: &credential,
-                    origin_port: origin.port,
+                    origin,
                     origin_name: &origin_name,
-                    ca_path: &origin.ca_path,
-                    ca_receipt: origin.ca_receipt,
                 };
-                let mut held = None;
-                let result = Connector::start_cancellable(
-                    &plan,
-                    origin.retired.token(),
-                    shutdown,
-                    &mut held,
-                )
-                .await;
-                let residue = matches!(result, Err(ConnectorError::ResidueUnremoved));
-                *unsettled = Unsettled::from_start(
-                    held.map(|held| LocalProcess::Native(Box::new(held))),
-                    residue,
-                );
-                result
-                    .map(Box::new)
-                    .map(LocalProcess::Native)
-                    .map_err(|reason| match reason {
-                        ConnectorError::Origin => Failure::OriginUnavailable,
-                        ConnectorError::Crashed => Failure::ConnectorExited,
-                        ConnectorError::Readiness => Failure::ConnectorUnready,
-                        ConnectorError::CleanupPending | ConnectorError::ResidueUnremoved => {
-                            Failure::CleanupUnconfirmed
-                        }
-                        _ => Failure::ConnectorFailed,
-                    })
+                Self::connect_native(&profile, &credential, &ctx, shutdown, unsettled).await
             }
             #[cfg(test)]
             Self::Fixture(fake) => {
-                use std::sync::atomic::Ordering::SeqCst;
-                // Probe each requested Host against the origin before starting the connector.
-                fake.probe_origin_hosts(&hostnames)?;
-                fake.starts.fetch_add(1, SeqCst);
-                if fake.residue.swap(false, SeqCst) {
-                    // As the native connector reports a failed ingress
-                    // write whose removal it could not confirm.
-                    *unsettled = Unsettled::from_start(None, true);
-                    return Err(Failure::CleanupUnconfirmed);
-                }
-                if fake.start_held.swap(false, SeqCst) {
-                    // As a native start that failed after spawn and whose
-                    // stop could not confirm termination: the process is
-                    // still running and handed back.
-                    fake.local.store(true, SeqCst);
-                    *unsettled = Unsettled::from_start(Some(LocalProcess::Fixture(fake)), false);
-                    return Err(Failure::CleanupUnconfirmed);
-                }
-                *fake.ingress.lock().unwrap() = Some(
-                    crate::vm::publish::ingress(
-                        &tunnel,
-                        &hostnames,
-                        origin.port,
-                        &origin_name,
-                        origin.ca_path.to_str().unwrap(),
-                    )
-                    .map_err(|_| Failure::ConnectorFailed)?,
-                );
-                // As the native start, revocation or shutdown aborts it.
-                tokio::select! {
-                    biased;
-                    () = origin.retired.cancelled() => return Err(Failure::OriginUnavailable),
-                    () = shutdown.cancelled() => return Err(Failure::OriginUnavailable),
-                    held = hold(&fake.start_gate) => held.map_err(|_| Failure::ConnectorFailed)?,
-                }
-                fake.ready()?;
-                fake.local.store(true, SeqCst);
-                Ok(LocalProcess::Fixture(fake))
+                let ctx = ConnectContext {
+                    hostnames: &hostnames,
+                    tunnel: &tunnel,
+                    origin,
+                    origin_name: &origin_name,
+                };
+                Self::connect_fixture(fake, &ctx, shutdown, unsettled).await
             }
         }
     }

@@ -207,6 +207,61 @@ pub struct CopyPlan {
 
 impl CopyPlan {
     /// # Errors
+    fn validate_identities(
+        intent: &Intent,
+        selected: Option<&StoredPair>,
+        snapshot: Id,
+        roots: (&LocalPath, &LocalPath, &[LocalPath; 2]),
+        volume: u64,
+        max_file_bytes: u64,
+    ) -> Result<(), Refusal> {
+        let (root, dir, [disk_path, vars_path]) = roots;
+        let active = &intent.active;
+        let compatibility = &active.compatibility;
+        let dest = intent.destination;
+        let mut keys = vec![snapshot, dest.generation, dest.disk_key, dest.vars_key];
+        let mut paths = vec![disk_path, vars_path];
+        let mut ids = Vec::new();
+        for pair in std::iter::once(active).chain(selected) {
+            if pair.vars.pin.size != compatibility.vars_bytes {
+                return Err(Refusal::VarsPair);
+            }
+            if pair.disk.pin.size < CLUSTER as u64
+                || pair.disk.pin.size > max_file_bytes
+                || pair.vars.pin.size > max_file_bytes
+            {
+                return Err(Refusal::Bounds);
+            }
+            keys.extend([pair.generation, pair.disk.key, pair.vars.key]);
+            paths.extend([&pair.disk.path, &pair.vars.path]);
+            ids.extend([pair.disk.identity, pair.vars.identity]);
+        }
+        if let Lineage::Test { golden, .. } = &compatibility.lineage {
+            if golden.pin.size < CLUSTER as u64 || golden.pin.size > max_file_bytes {
+                return Err(Refusal::Bounds);
+            }
+            keys.push(golden.object);
+            paths.push(&golden.path);
+            ids.push(golden.identity);
+        }
+        if keys
+            .iter()
+            .enumerate()
+            .any(|(i, key)| *key == [0; 16] || keys[..i].contains(key))
+            || paths.iter().enumerate().any(|(i, path)| {
+                !root.contains(path) || paths[..i].iter().any(|prior| path.overlaps(prior))
+            })
+            || paths[2..].iter().any(|path| dir.contains(path))
+            || ids
+                .iter()
+                .enumerate()
+                .any(|(i, id)| id.volume != volume || id.file == [0; 16] || ids[..i].contains(id))
+        {
+            return Err(Refusal::Identity);
+        }
+        Ok(())
+    }
+
     ///
     /// Returns [`Refusal::Bounds`], [`Refusal::ReleaseUnverified`],
     /// [`Refusal::DirtyCapture`], [`Refusal::Limit`], [`Refusal::Compatibility`],
@@ -270,52 +325,20 @@ impl CopyPlan {
         let dir = root
             .join(&hex::encode(dest.generation))
             .map_err(|_| Refusal::Bounds)?;
-        let disk_path = dir
-            .join(&format!("disk-{}", hex::encode(dest.disk_key)))
-            .map_err(|_| Refusal::Bounds)?;
-        let vars_path = dir
-            .join(&format!("vars-{}", hex::encode(dest.vars_key)))
-            .map_err(|_| Refusal::Bounds)?;
-        let mut keys = vec![snapshot, dest.generation, dest.disk_key, dest.vars_key];
-        let mut paths = vec![&disk_path, &vars_path];
-        let mut ids = Vec::new();
-        for pair in std::iter::once(active).chain(selected) {
-            if pair.vars.pin.size != compatibility.vars_bytes {
-                return Err(Refusal::VarsPair);
-            }
-            if pair.disk.pin.size < CLUSTER as u64
-                || pair.disk.pin.size > limits.max_file_bytes
-                || pair.vars.pin.size > limits.max_file_bytes
-            {
-                return Err(Refusal::Bounds);
-            }
-            keys.extend([pair.generation, pair.disk.key, pair.vars.key]);
-            paths.extend([&pair.disk.path, &pair.vars.path]);
-            ids.extend([pair.disk.identity, pair.vars.identity]);
-        }
-        if let Lineage::Test { golden, .. } = &compatibility.lineage {
-            if golden.pin.size < CLUSTER as u64 || golden.pin.size > limits.max_file_bytes {
-                return Err(Refusal::Bounds);
-            }
-            keys.push(golden.object);
-            paths.push(&golden.path);
-            ids.push(golden.identity);
-        }
-        if keys
-            .iter()
-            .enumerate()
-            .any(|(i, key)| *key == [0; 16] || keys[..i].contains(key))
-            || paths.iter().enumerate().any(|(i, path)| {
-                !root.contains(path) || paths[..i].iter().any(|prior| path.overlaps(prior))
-            })
-            || paths[2..].iter().any(|path| dir.contains(path))
-            || ids
-                .iter()
-                .enumerate()
-                .any(|(i, id)| id.volume != volume || id.file == [0; 16] || ids[..i].contains(id))
-        {
-            return Err(Refusal::Identity);
-        }
+        let destination_paths = [
+            dir.join(&format!("disk-{}", hex::encode(dest.disk_key)))
+                .map_err(|_| Refusal::Bounds)?,
+            dir.join(&format!("vars-{}", hex::encode(dest.vars_key)))
+                .map_err(|_| Refusal::Bounds)?,
+        ];
+        Self::validate_identities(
+            &intent,
+            selected,
+            snapshot,
+            (root, &dir, &destination_paths),
+            volume,
+            limits.max_file_bytes,
+        )?;
         let source = selected.unwrap_or(active);
         let pair_bytes = |pair: &StoredPair| pair.disk.pin.size.checked_add(pair.vars.pin.size);
         let active_bytes = pair_bytes(active).ok_or(Refusal::Disk)?;
@@ -344,7 +367,7 @@ impl CopyPlan {
         Ok(Self {
             intent,
             volume,
-            destination_paths: [disk_path, vars_path],
+            destination_paths,
             max_file_bytes: limits.max_file_bytes,
             claim,
             coexistence_bytes,

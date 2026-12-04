@@ -33,12 +33,10 @@ fn render_is_canonical_hardened_and_disables_restart() {
     }
 }
 
-#[test]
-fn manifest_rejects_every_forbidden_input() {
-    type Edit = fn(&mut Value);
+type ManifestEdit = fn(&mut Value);
 
-    assert!(Project::parse(&bytes(&manifest())).is_ok());
-    let cases: Vec<(&str, Edit, ManifestRule)> = vec![
+fn forbidden_manifest_cases() -> Vec<(&'static str, ManifestEdit, ManifestRule)> {
+    vec![
         (
             "include",
             |m| m["include"] = json!(["other.yaml"]),
@@ -129,6 +127,11 @@ fn manifest_rejects_every_forbidden_input() {
             },
             ManifestRule::Malformed,
         ),
+    ]
+}
+
+fn forbidden_manifest_rule_cases() -> Vec<(&'static str, ManifestEdit, ManifestRule)> {
+    vec![
         (
             "caller volume",
             |m| m["services"][0]["mounts"][0]["volume"] = json!("arx-v_other_data"),
@@ -210,9 +213,18 @@ fn manifest_rejects_every_forbidden_input() {
             |m| m["project_id"] = json!("Calm_Life"),
             ManifestRule::ProjectId,
         ),
+    ]
+}
+
+#[test]
+fn manifest_rejects_every_forbidden_input() {
+    assert!(Project::parse(&bytes(&manifest())).is_ok());
+    let mut cases = forbidden_manifest_cases();
+    cases.extend(forbidden_manifest_rule_cases());
+    cases.extend([
         (
             "services",
-            |m| {
+            (|m: &mut Value| {
                 let service = m["services"][0].clone();
                 m["services"] = json!(
                     (1..=5)
@@ -223,21 +235,21 @@ fn manifest_rejects_every_forbidden_input() {
                         })
                         .collect::<Vec<_>>()
                 );
-            },
+            }) as ManifestEdit,
             ManifestRule::ServiceCount,
         ),
         (
             "volumes",
-            |m| {
+            (|m: &mut Value| {
                 m["volumes"] = json!(
                     (1..=9)
                         .map(|n| json!({"name": format!("v{n}"), "uid": 1000, "gid": 1000}))
                         .collect::<Vec<_>>()
                 );
-            },
+            }) as ManifestEdit,
             ManifestRule::VolumeCount,
         ),
-    ];
+    ]);
     for (name, edit, rule) in cases {
         let mut value = manifest();
         edit(&mut value);
@@ -251,6 +263,81 @@ fn manifest_rejects_every_forbidden_input() {
     ] {
         assert_eq!(Project::parse(text), Err(ManifestRule::Malformed));
     }
+}
+
+fn assert_staging_commit_and_hostile_manifest(h: &Harness, manifest_bytes: &[u8], digest: &str) {
+    let total = manifest_bytes.len();
+    let chunk = |index: usize| {
+        let end = ((index + 1) * STAGE_CHUNK).min(manifest_bytes.len());
+        encode_base64(&manifest_bytes[index * STAGE_CHUNK..end])
+    };
+    let begin = |digest: &str, total: usize, chunks: u32| {
+        h.svc.handle(ComposeRequest::ComposeStageBegin {
+            id: 1,
+            digest: digest.to_owned(),
+            total_bytes: u32::try_from(total).expect("total fits in u32"),
+            chunks,
+        })
+    };
+    let send = |digest: &str, index: u32, data: String| {
+        h.svc.handle(ComposeRequest::ComposeStageChunk {
+            id: 2,
+            digest: digest.to_owned(),
+            index,
+            data,
+        })
+    };
+    let commit = |digest: &str| {
+        h.svc.handle(ComposeRequest::ComposeStageCommit {
+            id: 3,
+            digest: digest.to_owned(),
+        })
+    };
+
+    assert!(rejected(&begin(digest, total, 3)).is_none());
+    for index in 0..3 {
+        let progress = send(digest, index, chunk(index as usize));
+        let ComposeResponse::ComposeStageProgress {
+            received_bytes,
+            next_index,
+            ..
+        } = progress
+        else {
+            panic!("{progress:?}");
+        };
+        assert_eq!(next_index, index + 1);
+        assert_eq!(
+            received_bytes as usize,
+            ((index as usize + 1) * STAGE_CHUNK).min(total)
+        );
+    }
+    assert_eq!(
+        commit(digest),
+        ComposeResponse::ComposeReleaseStaged {
+            id: 3,
+            digest: digest.to_owned(),
+            project_id: PROJECT.to_owned(),
+        }
+    );
+    assert!(matches!(
+        begin(digest, total, 3),
+        ComposeResponse::ComposeStageProgress { next_index: 3, .. }
+    ));
+
+    let mut hostile = manifest();
+    hostile["services"][0]["privileged"] = json!(true);
+    let hostile = bytes(&hostile);
+    let hostile_digest = sha256_hex(&hostile);
+    assert!(rejected(&begin(&hostile_digest, hostile.len(), 1)).is_none());
+    assert!(rejected(&send(&hostile_digest, 0, encode_base64(&hostile))).is_none());
+    assert_eq!(
+        commit(&hostile_digest),
+        ComposeResponse::ComposeRejected {
+            id: 3,
+            code: RejectCode::ManifestRejected,
+            rule: Some(ManifestRule::Malformed),
+        }
+    );
 }
 
 #[test]
@@ -341,50 +428,7 @@ fn staging_enforces_order_size_digest_and_session_reset() {
     }
     assert_eq!(rejected(&commit(&wrong)), Some(RejectCode::StageDigest));
 
-    assert!(rejected(&begin(&digest, total, 3)).is_none());
-    for index in 0..3 {
-        let progress = send(&digest, index, chunk(index as usize));
-        let ComposeResponse::ComposeStageProgress {
-            received_bytes,
-            next_index,
-            ..
-        } = progress
-        else {
-            panic!("{progress:?}");
-        };
-        assert_eq!(next_index, index + 1);
-        assert_eq!(
-            received_bytes as usize,
-            ((index as usize + 1) * STAGE_CHUNK).min(total)
-        );
-    }
-    assert_eq!(
-        commit(&digest),
-        ComposeResponse::ComposeReleaseStaged {
-            id: 3,
-            digest: digest.clone(),
-            project_id: PROJECT.to_owned(),
-        }
-    );
-    assert!(matches!(
-        begin(&digest, total, 3),
-        ComposeResponse::ComposeStageProgress { next_index: 3, .. }
-    ));
-
-    let mut hostile = manifest();
-    hostile["services"][0]["privileged"] = json!(true);
-    let hostile = bytes(&hostile);
-    let hostile_digest = sha256_hex(&hostile);
-    assert!(rejected(&begin(&hostile_digest, hostile.len(), 1)).is_none());
-    assert!(rejected(&send(&hostile_digest, 0, encode_base64(&hostile))).is_none());
-    assert_eq!(
-        commit(&hostile_digest),
-        ComposeResponse::ComposeRejected {
-            id: 3,
-            code: RejectCode::ManifestRejected,
-            rule: Some(ManifestRule::Malformed),
-        }
-    );
+    assert_staging_commit_and_hostile_manifest(&h, &manifest_bytes, &digest);
 }
 
 #[test]

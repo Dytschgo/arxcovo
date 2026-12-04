@@ -59,34 +59,8 @@ enum Command {
     ClusterConfig(cluster_install::Request),
 }
 struct Usage;
-fn parse(args: &[OsString]) -> Result<Command, Usage> {
-    if args.len() > 170
-        || args.iter().any(|a| a.len() > 4200)
-        || args.iter().map(|a| a.len()).sum::<usize>() > 32768
-    {
-        return Err(Usage);
-    }
-    let a = args
-        .iter()
-        .map(|a| a.to_str().ok_or(Usage))
-        .collect::<Result<Vec<_>, _>>()?;
-    match a.as_slice() {
-        ["service", "install"] => return Ok(Command::Install),
-        ["service", "dashboard-password"] => return Ok(Command::DashboardPassword),
-        ["service", "start"] => return Ok(Command::Start),
-        ["service", "stop"] => return Ok(Command::Stop),
-        ["service", "status"] => return Ok(Command::Status),
-        ["service", "uninstall"] => return Ok(Command::Uninstall),
-        _ => {}
-    }
-    if a.starts_with(&["service", "cluster-config"]) {
-        return parse_cluster_config(&a[2..]).map(Command::ClusterConfig);
-    }
-    let client = a.starts_with(&["client-config", "new"]);
-    if !client && !a.starts_with(&["service", "configure"]) {
-        return Err(Usage);
-    }
-    if (a.len() - 2) % 2 != 0 {
+fn parse_configure_or_client(client: bool, pairs: &[&str]) -> Result<Command, Usage> {
+    if !pairs.len().is_multiple_of(2) {
         return Err(Usage);
     }
     let (mut build, mut account, mut rights, mut workspace, mut principal, mut out) =
@@ -95,7 +69,7 @@ fn parse(args: &[OsString]) -> Result<Command, Usage> {
         (None, None, None, None);
     let (mut cluster_config, mut cluster_intent) = (None, None);
     let (mut environment, mut agents) = (Vec::new(), Vec::new());
-    for pair in a[2..].chunks_exact(2) {
+    for pair in pairs.chunks_exact(2) {
         let (flag, value) = (pair[0], pair[1]);
         if value.is_empty() || value.starts_with("--") {
             return Err(Usage);
@@ -177,6 +151,36 @@ fn parse(args: &[OsString]) -> Result<Command, Usage> {
             _ => return Err(Usage),
         },
     }))
+}
+
+fn parse(args: &[OsString]) -> Result<Command, Usage> {
+    if args.len() > 170
+        || args.iter().any(|a| a.len() > 4200)
+        || args.iter().map(|a| a.len()).sum::<usize>() > 32768
+    {
+        return Err(Usage);
+    }
+    let a = args
+        .iter()
+        .map(|a| a.to_str().ok_or(Usage))
+        .collect::<Result<Vec<_>, _>>()?;
+    match a.as_slice() {
+        ["service", "install"] => return Ok(Command::Install),
+        ["service", "dashboard-password"] => return Ok(Command::DashboardPassword),
+        ["service", "start"] => return Ok(Command::Start),
+        ["service", "stop"] => return Ok(Command::Stop),
+        ["service", "status"] => return Ok(Command::Status),
+        ["service", "uninstall"] => return Ok(Command::Uninstall),
+        _ => {}
+    }
+    if a.starts_with(&["service", "cluster-config"]) {
+        return parse_cluster_config(&a[2..]).map(Command::ClusterConfig);
+    }
+    let client = a.starts_with(&["client-config", "new"]);
+    if !client && !a.starts_with(&["service", "configure"]) {
+        return Err(Usage);
+    }
+    parse_configure_or_client(client, &a[2..])
 }
 
 /// `service cluster-config`: every flag appears exactly once, except the

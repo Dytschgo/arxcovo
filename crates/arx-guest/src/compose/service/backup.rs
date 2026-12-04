@@ -19,7 +19,85 @@ use crate::compose_backup::{
     BACKUP_CHUNK_BYTES, expected_chunk_len, is_db_basename, is_volume_slot,
 };
 
+struct BackupTargetRequest<'a> {
+    id: u32,
+    operation_id: &'a str,
+    generation: u64,
+    project_id: &'a str,
+    volume: &'a str,
+    database: &'a str,
+}
+
 impl ComposeService {
+    fn resolve_backup_target(
+        &self,
+        inner: &mut Inner,
+        request: &BackupTargetRequest<'_>,
+    ) -> Result<(u64, String, (u32, u32)), Box<ComposeResponse>> {
+        let id = request.id;
+        if inner.generation != Some(request.generation) {
+            return Err(Box::new(reject(id, RejectCode::GenerationMismatch)));
+        }
+        if is_tombstoned(inner, request.operation_id) {
+            return Err(Box::new(reject(id, RejectCode::OperationConflict)));
+        }
+        if let Some(known) = find(inner, request.operation_id) {
+            if known.kind == OperationKind::Backup
+                && known.project_id == request.project_id
+                && known.generation == request.generation
+                && known.backup_volume.as_deref() == Some(request.volume)
+                && known.backup_database.as_deref() == Some(request.database)
+            {
+                return Err(Box::new(operation_state(id, known)));
+            }
+            return Err(Box::new(reject(id, RejectCode::OperationConflict)));
+        }
+        if let Some(code) = gate(inner, request.project_id) {
+            return Err(Box::new(reject(id, code)));
+        }
+        if !is_volume_slot(request.volume) {
+            return Err(Box::new(reject(id, RejectCode::UnknownVolume)));
+        }
+        if !is_db_basename(request.database) {
+            return Err(Box::new(reject(id, RejectCode::InvalidDatabase)));
+        }
+        if let Some(staged) = &inner.state.staged_backup {
+            if staged.generation == request.generation
+                && staged.operation_id != request.operation_id
+            {
+                return Err(Box::new(ComposeResponse::ComposeBackupOccupied {
+                    id,
+                    operation_id: staged.operation_id.clone(),
+                }));
+            }
+            // Stale staging from a prior boot generation is cleaned before a new backup.
+            let stale_op = staged.operation_id.clone();
+            let _ = lock(&self.shared.store).remove_backup_staging(&stale_op);
+            let _ = commit_state(&self.shared, inner, |state| {
+                state.staged_backup = None;
+                Ok(())
+            });
+        }
+        let Some(record) = inner.state.projects.get(request.project_id) else {
+            return Err(Box::new(reject(id, RejectCode::UnknownProject)));
+        };
+        if record.recovery_required || record.pending.is_some() {
+            return Err(Box::new(reject(id, RejectCode::ReconcileRequired)));
+        }
+        let Some(committed) = &record.committed else {
+            return Err(Box::new(reject(id, RejectCode::NotCommitted)));
+        };
+        let revision = committed.revision;
+        let full_volume_name = volume_name(request.project_id, request.volume);
+        let Some(vol_record) = inner.state.volumes.get(&full_volume_name) else {
+            return Err(Box::new(reject(id, RejectCode::UnknownVolume)));
+        };
+        if vol_record.project != request.project_id || vol_record.volume != request.volume {
+            return Err(Box::new(reject(id, RejectCode::VolumeCollision)));
+        }
+        Ok((revision, full_volume_name, (vol_record.uid, vol_record.gid)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn backup_begin(
         &self,
@@ -33,65 +111,19 @@ impl ComposeService {
         deadline_s: u32,
     ) -> ComposeResponse {
         let mut inner = lock(&self.shared.inner);
-        if inner.generation != Some(generation) {
-            return reject(id, RejectCode::GenerationMismatch);
-        }
-        if is_tombstoned(&inner, &operation_id) {
-            return reject(id, RejectCode::OperationConflict);
-        }
-        if let Some(known) = find(&inner, &operation_id) {
-            if known.kind == OperationKind::Backup
-                && known.project_id == project_id
-                && known.generation == generation
-                && known.backup_volume.as_deref() == Some(volume.as_str())
-                && known.backup_database.as_deref() == Some(database.as_str())
-            {
-                return operation_state(id, known);
-            }
-            return reject(id, RejectCode::OperationConflict);
-        }
-        if let Some(code) = gate(&inner, &project_id) {
-            return reject(id, code);
-        }
-        if !is_volume_slot(&volume) {
-            return reject(id, RejectCode::UnknownVolume);
-        }
-        if !is_db_basename(&database) {
-            return reject(id, RejectCode::InvalidDatabase);
-        }
-        if let Some(staged) = &inner.state.staged_backup {
-            if staged.generation == generation && staged.operation_id != operation_id {
-                return ComposeResponse::ComposeBackupOccupied {
-                    id,
-                    operation_id: staged.operation_id.clone(),
-                };
-            }
-            // Stale staging from a prior boot generation is cleaned before a new backup.
-            let stale_op = staged.operation_id.clone();
-            let _ = lock(&self.shared.store).remove_backup_staging(&stale_op);
-            let _ = commit_state(&self.shared, &mut inner, |state| {
-                state.staged_backup = None;
-                Ok(())
-            });
-        }
-        let Some(record) = inner.state.projects.get(&project_id) else {
-            return reject(id, RejectCode::UnknownProject);
+        let request = BackupTargetRequest {
+            id,
+            operation_id: &operation_id,
+            generation,
+            project_id: &project_id,
+            volume: &volume,
+            database: &database,
         };
-        if record.recovery_required || record.pending.is_some() {
-            return reject(id, RejectCode::ReconcileRequired);
-        }
-        let Some(committed) = &record.committed else {
-            return reject(id, RejectCode::NotCommitted);
-        };
-        let revision = committed.revision;
-        let full_volume_name = volume_name(&project_id, &volume);
-        let Some(vol_record) = inner.state.volumes.get(&full_volume_name) else {
-            return reject(id, RejectCode::UnknownVolume);
-        };
-        if vol_record.project != project_id || vol_record.volume != volume {
-            return reject(id, RejectCode::VolumeCollision);
-        }
-        let owner = (vol_record.uid, vol_record.gid);
+        let (revision, full_volume_name, owner) =
+            match self.resolve_backup_target(&mut inner, &request) {
+                Ok(target) => target,
+                Err(response) => return *response,
+            };
         let op_record = OperationRecord {
             operation_id: operation_id.clone(),
             kind: OperationKind::Backup,
@@ -143,7 +175,7 @@ impl ComposeService {
             deadline: Duration::from_secs(u64::from(deadline_s)),
         };
         match persisted {
-            Ok(()) => self.spawn_worker(&mut inner, id, operation_id, plan, queued),
+            Ok(()) => self.spawn_worker(&mut inner, id, &operation_id, plan, queued),
             Err(code) => reject(id, code),
         }
     }

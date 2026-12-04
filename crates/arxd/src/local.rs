@@ -944,9 +944,7 @@ mod tests {
             }
         }
     }
-    #[tokio::test]
-    async fn rejected_peer_then_sdk_initialize_and_fatal_listener_error() {
-        use sha2::{Digest, Sha256};
+    fn create_private_test_dir() -> tempfile::TempDir {
         #[cfg(target_os = "macos")]
         let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         #[cfg(not(target_os = "macos"))]
@@ -956,7 +954,14 @@ mod tests {
             use std::{os::windows::ffi::OsStrExt, ptr};
             use windows_sys::Win32::{
                 Foundation::LocalFree,
-                Security::{Authorization::*, *},
+                Security::{
+                    Authorization::{
+                        ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT,
+                        SetNamedSecurityInfoW,
+                    },
+                    DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+                    PROTECTED_DACL_SECURITY_INFORMATION,
+                },
             };
             let identity = platform::current_identity().unwrap();
             let text: Vec<u16> = format!("D:P(A;OICI;FA;;;{identity})")
@@ -1004,6 +1009,12 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+        dir
+    }
+    #[tokio::test]
+    async fn rejected_peer_then_sdk_initialize_and_fatal_listener_error() {
+        use sha2::{Digest, Sha256};
+        let dir = create_private_test_dir();
         // The test seam injects the same rejected-peer outcome used by failed
         // kernel credential lookups; subsequent traffic uses the real SDK.
         let token = "a".repeat(64);

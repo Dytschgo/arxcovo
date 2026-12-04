@@ -8,8 +8,8 @@ use super::hold;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::native_dns;
 use super::{
-    Cleanup, Dns, Drained, Live, Origin, Permit, Prepared, Publication, Retirement, Ticket, Turn,
-    Unconfirmed, Unsettled, host_route,
+    Cleanup, Dns, Drained, GuestRoutes, Live, Origin, Permit, Prepared, Publication, Retirement,
+    Start, Ticket, Turn, Unconfirmed, Unsettled, host_route,
 };
 use crate::{
     service::Shutdown,
@@ -198,6 +198,224 @@ impl Publication {
         Ok(())
     }
 
+    fn map_dns_error(error: DnsError) -> (Failure, Evidence) {
+        match error {
+            DnsError::Conflict => (Failure::DnsConflict, Evidence::Unknown),
+            _ => (Failure::DnsUnavailable, Evidence::Unknown),
+        }
+    }
+
+    async fn connect_local<C: Clock>(
+        &self,
+        controller: &VmController<C>,
+        intent: &Intent,
+        origin: &Origin,
+        ticket: &Ticket,
+        shutdown: &Shutdown,
+        local_setup: (Option<GuestRoutes>, Start),
+    ) -> Result<(), (Failure, Evidence)> {
+        let (routes, start) = local_setup;
+        let (generation, revoked) = (ticket.generation, &ticket.revoked);
+        let mut local = self.local.lock().await;
+        if local.is_some() {
+            return Err((Failure::CleanupUnconfirmed, Evidence::Unknown));
+        }
+        let stop = Linked::new(revoked, shutdown, &origin.retired);
+        if let Some(routes) = routes {
+            let readiness = origin.name().map_err(|e| (e, Evidence::Unknown))?;
+            let install = routes.session.install_routes(
+                controller.compose_store(),
+                intent,
+                readiness,
+                routes.zone,
+                &stop.0,
+            );
+            tokio::select! {
+                biased;
+                () = origin.retired.cancelled() => return Err((Failure::OriginUnavailable, Evidence::Unknown)),
+                () = stop.0.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
+                result = install => result.map_err(|_| (Failure::OriginUnavailable, Evidence::Unknown))?,
+            }
+        }
+        let mut unsettled = Unsettled::default();
+        let started = start.connect(intent, origin, &stop.0, &mut unsettled).await;
+        match unsettled {
+            Unsettled::Nothing => {}
+            Unsettled::Process(connector) => {
+                *local = Some(Live {
+                    vm: intent.vm,
+                    generation,
+                    origin: origin.clone(),
+                    connector,
+                });
+            }
+            // Recorded for this publication's receipt and for the
+            // final drain, which cannot claim a clean settlement.
+            Unsettled::Residue => self.activations().residue = Some(generation),
+        }
+        let connector = started.map_err(|failure| (failure, Evidence::Unknown))?;
+        *local = Some(Live {
+            vm: intent.vm,
+            generation,
+            origin: origin.clone(),
+            connector,
+        });
+        Ok(())
+    }
+
+    async fn submit_host_record<C: Clock>(
+        &self,
+        controller: &VmController<C>,
+        intent: &Intent,
+        dns: &Dns,
+        fences: (&Origin, &Ticket, &Shutdown),
+        target: (&HostIntent, &Route),
+    ) -> Result<RecordId, (Failure, Evidence)> {
+        let (origin, ticket, shutdown) = fences;
+        let (host, route) = target;
+        let (generation, revoked) = (ticket.generation, &ticket.revoked);
+        let cause = || {
+            if origin.retired.is_retired() {
+                Some(Failure::OriginUnavailable)
+            } else if revoked.is_cancelled() || shutdown.is_cancelled() {
+                Some(Failure::Cancelled)
+            } else {
+                None
+            }
+        };
+        let permit = Permit {
+            publication: self,
+            generation,
+            origin,
+            shutdown,
+            possibly: std::sync::atomic::AtomicBool::default(),
+        };
+        let submission = Submission::with(&permit);
+        let id = tokio::select! {
+            biased;
+            () = origin.retired.cancelled() => Err(None),
+            () = shutdown.cancelled() => Err(None),
+            // Owner revocation abandons the POST only while it is unsent.
+            () = async {
+                revoked.cancelled().await;
+                if submission.sent() == Sent::Possibly {
+                    std::future::pending::<()>().await;
+                }
+            } => Err(None),
+            result = dns.create(route, &submission) => result.map_err(Some),
+        };
+        match id {
+            Ok(id) => Ok(id),
+            Err(error) if submission.sent() == Sent::Possibly => Err(match error {
+                Some(error) => Self::map_dns_error(error),
+                None => (cause().unwrap_or(Failure::Cancelled), Evidence::Unknown),
+            }),
+            Err(error) => {
+                let cause = cause()
+                    .or(error.map(|error| Self::map_dns_error(error).0))
+                    .unwrap_or(Failure::Cancelled);
+                self.mark_unsubmitted(&intent.nonce, &host.marker);
+                let _withdrawn = controller
+                    .update_publication(
+                        &intent.nonce,
+                        Update::HostPostWithdrawn {
+                            position: host.position,
+                        },
+                    )
+                    .is_ok();
+                Err((
+                    cause,
+                    Evidence::NotSubmitted {
+                        position: host.position,
+                    },
+                ))
+            }
+        }
+    }
+
+    async fn activate_host<C: Clock>(
+        &self,
+        controller: &VmController<C>,
+        intent: &Intent,
+        dns: &Dns,
+        fences: (&Origin, &Ticket, &Shutdown),
+        target: (&HostIntent, &Route),
+    ) -> Result<(), (Failure, Evidence)> {
+        let (origin, ticket, shutdown) = fences;
+        let (host, route) = target;
+        controller
+            .update_publication(
+                &intent.nonce,
+                Update::HostPostPossible {
+                    position: host.position,
+                },
+            )
+            .map_err(|_| (Failure::CleanupUnconfirmed, Evidence::Unknown))?;
+        #[cfg(test)]
+        let _ = hold(&self.marker_gate).await;
+        if !origin.current() || shutdown.is_cancelled() || ticket.revoked.is_cancelled() {
+            self.mark_unsubmitted(&intent.nonce, &host.marker);
+            let failure = if origin.current() {
+                Failure::Cancelled
+            } else {
+                Failure::OriginUnavailable
+            };
+            let _withdrawn = controller
+                .update_publication(
+                    &intent.nonce,
+                    Update::HostPostWithdrawn {
+                        position: host.position,
+                    },
+                )
+                .is_ok();
+            return Err((
+                failure,
+                Evidence::NotSubmitted {
+                    position: host.position,
+                },
+            ));
+        }
+        #[cfg(test)]
+        let _ = hold(&self.submit_gate).await;
+        let id = self
+            .submit_host_record(controller, intent, dns, fences, target)
+            .await?;
+        // The acknowledged ID is durable before verification, so a
+        // failed exact lookup can never discard it.
+        if controller
+            .update_publication(
+                &intent.nonce,
+                Update::HostRecord {
+                    position: host.position,
+                    record: id.as_str(),
+                },
+            )
+            .is_err()
+        {
+            return Err((
+                Failure::CleanupUnconfirmed,
+                Evidence::Acknowledged {
+                    position: host.position,
+                    id,
+                },
+            ));
+        }
+        tokio::select! {
+            biased;
+            () = origin.retired.cancelled() => return Err((Failure::OriginUnavailable, Evidence::Unknown)),
+            () = shutdown.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
+            result = dns.verify(route, &id) => result.map_err(Self::map_dns_error)?,
+        }
+        controller
+            .update_publication(
+                &intent.nonce,
+                Update::HostVerified {
+                    position: host.position,
+                },
+            )
+            .map_err(|_| (Failure::CleanupUnconfirmed, Evidence::Unknown))
+    }
+
     /// Errors carry this worker's POST evidence: an acknowledged record ID
     /// that could not be made durable, or proof that it never submitted.
     #[allow(clippy::too_many_arguments)] // The activation identity and both cancellations.
@@ -210,7 +428,11 @@ impl Publication {
         ticket: &Ticket,
         shutdown: &Shutdown,
     ) -> Result<(), (Failure, Evidence)> {
-        let (generation, revoked) = (ticket.generation, &ticket.revoked);
+        let Prepared {
+            dns,
+            routes: guest_routes,
+            start,
+        } = prepared;
         #[cfg(test)]
         let _ = hold(&self.activate_gate).await;
         if intent.hosts.is_empty() {
@@ -222,10 +444,6 @@ impl Publication {
             .map(|host| Ok((host, host_route(intent, host)?)))
             .collect::<Result<_, Failure>>()
             .map_err(|failure| (failure, Evidence::Unknown))?;
-        let map = |error| match error {
-            DnsError::Conflict => (Failure::DnsConflict, Evidence::Unknown),
-            _ => (Failure::DnsUnavailable, Evidence::Unknown),
-        };
         if !origin.current() || shutdown.is_cancelled() {
             return Err((Failure::OriginUnavailable, Evidence::Unknown));
         }
@@ -234,195 +452,36 @@ impl Publication {
         for (_, route) in &routes {
             tokio::select! {
                 biased;
-                () = revoked.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
+                () = ticket.revoked.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
                 () = origin.retired.cancelled() => return Err((Failure::OriginUnavailable, Evidence::Unknown)),
                 () = shutdown.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
-                result = prepared.dns.preflight(route) => result.map_err(map)?,
+                result = dns.preflight(route) => result.map_err(Self::map_dns_error)?,
             }
         }
-        {
-            let mut local = self.local.lock().await;
-            if local.is_some() {
-                return Err((Failure::CleanupUnconfirmed, Evidence::Unknown));
-            }
-            let stop = Linked::new(revoked, shutdown, &origin.retired);
-            if let Some(routes) = prepared.routes {
-                let readiness = origin.name().map_err(|e| (e, Evidence::Unknown))?;
-                let install = routes.session.install_routes(
-                    controller.compose_store(),
-                    intent,
-                    readiness,
-                    routes.zone,
-                    &stop.0,
-                );
-                tokio::select! {
-                    biased;
-                    () = origin.retired.cancelled() => return Err((Failure::OriginUnavailable, Evidence::Unknown)),
-                    () = stop.0.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
-                    result = install => result.map_err(|_| (Failure::OriginUnavailable,Evidence::Unknown))?,
-                }
-            }
-            let mut unsettled = Unsettled::default();
-            let started = prepared
-                .start
-                .connect(intent, origin, &stop.0, &mut unsettled)
-                .await;
-            match unsettled {
-                Unsettled::Nothing => {}
-                Unsettled::Process(connector) => {
-                    *local = Some(Live {
-                        vm: intent.vm,
-                        generation,
-                        origin: origin.clone(),
-                        connector,
-                    });
-                }
-                // Recorded for this publication's receipt and for the
-                // final drain, which cannot claim a clean settlement.
-                Unsettled::Residue => self.activations().residue = Some(generation),
-            }
-            let connector = started.map_err(|failure| (failure, Evidence::Unknown))?;
-            *local = Some(Live {
-                vm: intent.vm,
-                generation,
-                origin: origin.clone(),
-                connector,
-            });
-        }
+        self.connect_local(
+            controller,
+            intent,
+            origin,
+            ticket,
+            shutdown,
+            (guest_routes, start),
+        )
+        .await?;
         self.ready(intent, shutdown)
             .await
             .map_err(|failure| (failure, Evidence::Unknown))?;
         // Create and verify every hostname in stable position order with
         // independent per-row ownership markers, custody and cancellation
         // evidence.
-        for (host, route) in &routes {
-            controller
-                .update_publication(
-                    &intent.nonce,
-                    Update::HostPostPossible {
-                        position: host.position,
-                    },
-                )
-                .map_err(|_| (Failure::CleanupUnconfirmed, Evidence::Unknown))?;
-            #[cfg(test)]
-            let _ = hold(&self.marker_gate).await;
-            if !origin.current() || shutdown.is_cancelled() || revoked.is_cancelled() {
-                self.mark_unsubmitted(&intent.nonce, &host.marker);
-                let failure = if origin.current() {
-                    Failure::Cancelled
-                } else {
-                    Failure::OriginUnavailable
-                };
-                let _withdrawn = controller
-                    .update_publication(
-                        &intent.nonce,
-                        Update::HostPostWithdrawn {
-                            position: host.position,
-                        },
-                    )
-                    .is_ok();
-                return Err((
-                    failure,
-                    Evidence::NotSubmitted {
-                        position: host.position,
-                    },
-                ));
-            }
-            #[cfg(test)]
-            let _ = hold(&self.submit_gate).await;
-            let cause = || {
-                if origin.retired.is_retired() {
-                    Some(Failure::OriginUnavailable)
-                } else if revoked.is_cancelled() || shutdown.is_cancelled() {
-                    Some(Failure::Cancelled)
-                } else {
-                    None
-                }
-            };
-            let permit = Permit {
-                publication: self,
-                generation,
-                origin,
-                shutdown,
-                possibly: std::sync::atomic::AtomicBool::default(),
-            };
-            let submission = Submission::with(&permit);
-            let id = tokio::select! {
-                biased;
-                () = origin.retired.cancelled() => Err(None),
-                () = shutdown.cancelled() => Err(None),
-                // Owner revocation abandons the POST only while it is unsent.
-                () = async {
-                    revoked.cancelled().await;
-                    if submission.sent() == Sent::Possibly {
-                        std::future::pending::<()>().await;
-                    }
-                } => Err(None),
-                result = prepared.dns.create(route, &submission) => result.map_err(Some),
-            };
-            let id = match id {
-                Ok(id) => id,
-                Err(error) if submission.sent() == Sent::Possibly => {
-                    return Err(match error {
-                        Some(error) => map(error),
-                        None => (cause().unwrap_or(Failure::Cancelled), Evidence::Unknown),
-                    });
-                }
-                Err(error) => {
-                    let cause = cause()
-                        .or(error.map(|error| map(error).0))
-                        .unwrap_or(Failure::Cancelled);
-                    self.mark_unsubmitted(&intent.nonce, &host.marker);
-                    let _withdrawn = controller
-                        .update_publication(
-                            &intent.nonce,
-                            Update::HostPostWithdrawn {
-                                position: host.position,
-                            },
-                        )
-                        .is_ok();
-                    return Err((
-                        cause,
-                        Evidence::NotSubmitted {
-                            position: host.position,
-                        },
-                    ));
-                }
-            };
-            // The acknowledged ID is durable before verification, so a
-            // failed exact lookup can never discard it.
-            if controller
-                .update_publication(
-                    &intent.nonce,
-                    Update::HostRecord {
-                        position: host.position,
-                        record: id.as_str(),
-                    },
-                )
-                .is_err()
-            {
-                return Err((
-                    Failure::CleanupUnconfirmed,
-                    Evidence::Acknowledged {
-                        position: host.position,
-                        id,
-                    },
-                ));
-            }
-            tokio::select! {
-                biased;
-                () = origin.retired.cancelled() => return Err((Failure::OriginUnavailable, Evidence::Unknown)),
-                () = shutdown.cancelled() => return Err((Failure::Cancelled, Evidence::Unknown)),
-                result = prepared.dns.verify(route, &id) => result.map_err(map)?,
-            }
-            controller
-                .update_publication(
-                    &intent.nonce,
-                    Update::HostVerified {
-                        position: host.position,
-                    },
-                )
-                .map_err(|_| (Failure::CleanupUnconfirmed, Evidence::Unknown))?;
+        for &(host, ref route) in &routes {
+            self.activate_host(
+                controller,
+                intent,
+                &dns,
+                (origin, ticket, shutdown),
+                (host, route),
+            )
+            .await?;
         }
         self.ready(intent, shutdown)
             .await
@@ -582,6 +641,60 @@ impl Publication {
         Ok(turn)
     }
 
+    async fn cleanup_host_row<C: Clock>(
+        &self,
+        controller: &VmController<C>,
+        intent: &Intent,
+        host: &HostIntent,
+        row_ack: Option<RecordId>,
+        unsubmitted: bool,
+        fences: (Option<&Origin>, Option<&Shutdown>),
+    ) -> Result<(), Failure> {
+        let (origin, shutdown) = fences;
+        let row_result = if !host.post_possible || unsubmitted {
+            Ok(())
+        } else {
+            tokio::select! {
+                biased;
+                () = async {
+                    match origin {
+                        Some(origin) => origin.retired.route_cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => Err(Failure::OriginUnavailable),
+                () = async {
+                    match shutdown {
+                        Some(shutdown) => shutdown.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => Err(Failure::Cancelled),
+                result = self.remove_host_dns(controller, intent, host, row_ack) => result,
+            }
+        };
+        match row_result {
+            Ok(()) => controller
+                .update_publication(
+                    &intent.nonce,
+                    Update::HostCleaned {
+                        position: host.position,
+                    },
+                )
+                .map_err(|_| Failure::CleanupUnconfirmed),
+            Err(err) => {
+                let still_ambiguous = host.record.is_none() && err == Failure::CleanupUnconfirmed;
+                let _ = controller.update_publication(
+                    &intent.nonce,
+                    Update::HostCleanupPending {
+                        position: host.position,
+                        ambiguous: still_ambiguous,
+                        reason: Some(err),
+                    },
+                );
+                Err(err)
+            }
+        }
+    }
+
     async fn cleanup<C: Clock>(
         &self,
         controller: &VmController<C>,
@@ -614,14 +727,6 @@ impl Publication {
         };
         let origin = origin
             .filter(|origin| origin.generation == intent.generation && origin.boot == intent.boot);
-        // The live operation is fenced by its boot's watch. The reaper
-        // can subsequently reconcile only the exact durable DNS ownership.
-        let route_cancelled = || async {
-            match origin {
-                Some(origin) => origin.retired.route_cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
         // Retry with the latched cause even if its checkpoint failed.
         let reason = self.cause(&intent.nonce, reason);
         controller.update_publication(&intent.nonce, Update::Phase(Phase::Revoking, reason))?;
@@ -648,48 +753,18 @@ impl Publication {
                 .is_some_and(|(pos, _)| *pos == host.position)
                 .then(|| acknowledged.take().map(|(_, id)| id))
                 .flatten();
-            let row_result = if !host.post_possible || unsubmitted {
-                Ok(())
-            } else {
-                tokio::select! {
-                    biased;
-                    () = route_cancelled() => Err(Failure::OriginUnavailable),
-                    () = async {
-                        match shutdown {
-                            Some(shutdown) => shutdown.cancelled().await,
-                            None => std::future::pending().await,
-                        }
-                    } => Err(Failure::Cancelled),
-                    result = self.remove_host_dns(controller, &intent, host, row_ack) => result,
-                }
-            };
-            match row_result {
-                Ok(()) => {
-                    if controller
-                        .update_publication(
-                            &intent.nonce,
-                            Update::HostCleaned {
-                                position: host.position,
-                            },
-                        )
-                        .is_err()
-                    {
-                        first_cleanup_error.get_or_insert(Failure::CleanupUnconfirmed);
-                    }
-                }
-                Err(err) => {
-                    let still_ambiguous =
-                        host.record.is_none() && err == Failure::CleanupUnconfirmed;
-                    let _ = controller.update_publication(
-                        &intent.nonce,
-                        Update::HostCleanupPending {
-                            position: host.position,
-                            ambiguous: still_ambiguous,
-                            reason: Some(err),
-                        },
-                    );
-                    first_cleanup_error.get_or_insert(err);
-                }
+            if let Err(err) = self
+                .cleanup_host_row(
+                    controller,
+                    &intent,
+                    host,
+                    row_ack,
+                    unsubmitted,
+                    (origin, shutdown),
+                )
+                .await
+            {
+                first_cleanup_error.get_or_insert(err);
             }
         }
         let outcome = match (first_cleanup_error, local) {

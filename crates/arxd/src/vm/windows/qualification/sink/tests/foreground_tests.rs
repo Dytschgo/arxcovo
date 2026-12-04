@@ -142,6 +142,58 @@ fn g3_writer_emits_contract_five_rows_and_summary() {
     );
 }
 
+fn docker_stage_observation(
+    stage: records::Stage,
+    dependencies: &records::DockerDependencies,
+    baseline: &[records::Record],
+    policy: records::Hash,
+) -> records::Observation {
+    use records::*;
+    let build = crate::vm::public_egress::REVIEWED_EGRESS_BUILDS[0];
+    let recipe = dependencies.recipe;
+    match stage {
+        stage if stage.docker_inherits_test() => Observation::DockerTestBaseline {
+            test_seal: dependencies.test_seal,
+        },
+        Stage::Distribution => Observation::DockerDistribution {
+            manifest: build.manifest.sha256,
+            executable: build.qemu.sha256,
+            receipt: build.receipt.sha256,
+            loaded_artifacts: build.dependency_inventory(),
+        },
+        Stage::DockerRecipe => Observation::DockerRecipeVerified {
+            recipe,
+            restricted_install: true,
+            detached_health: true,
+            independent_pair: true,
+        },
+        Stage::PublicIpv4Network => Observation::DockerPublicIpv4 {
+            policy,
+            topology: [15; 32],
+            receiver_witness: [20; 32],
+            receiver_controls: true,
+            public_tcp_udp: true,
+            nonpublic_denied: true,
+            ipv6_icmp_denied: true,
+            route_drift_denied: true,
+        },
+        Stage::InstalledGuestEndpoint => Observation::DockerInstalledEndpoint {
+            recipe: recipe.identity,
+            compose_protocol: arx_guest::compose::COMPOSE_PROTOCOL_VERSION,
+            exact_pipe_peer: true,
+            pinned_origin_tls: true,
+            clean_stop: true,
+        },
+        _ => {
+            let row = baseline.iter().find(|row| row.stage == stage).unwrap();
+            let StageResult::Passed(result) = &row.result else {
+                unreachable!()
+            };
+            result.clone()
+        }
+    }
+}
+
 fn docker_fixture(
     dir: &EvidenceDir,
 ) -> (
@@ -207,47 +259,7 @@ fn docker_fixture(
             .copied()
             .enumerate()
             .map(|(i, stage)| {
-                let result = match stage {
-                    stage if stage.docker_inherits_test() => Observation::DockerTestBaseline {
-                        test_seal: dependencies.test_seal,
-                    },
-                    Stage::Distribution => Observation::DockerDistribution {
-                        manifest: build.manifest.sha256,
-                        executable: build.qemu.sha256,
-                        receipt: build.receipt.sha256,
-                        loaded_artifacts: build.dependency_inventory(),
-                    },
-                    Stage::DockerRecipe => Observation::DockerRecipeVerified {
-                        recipe,
-                        restricted_install: true,
-                        detached_health: true,
-                        independent_pair: true,
-                    },
-                    Stage::PublicIpv4Network => Observation::DockerPublicIpv4 {
-                        policy,
-                        topology: [15; 32],
-                        receiver_witness: [20; 32],
-                        receiver_controls: true,
-                        public_tcp_udp: true,
-                        nonpublic_denied: true,
-                        ipv6_icmp_denied: true,
-                        route_drift_denied: true,
-                    },
-                    Stage::InstalledGuestEndpoint => Observation::DockerInstalledEndpoint {
-                        recipe: recipe.identity,
-                        compose_protocol: arx_guest::compose::COMPOSE_PROTOCOL_VERSION,
-                        exact_pipe_peer: true,
-                        pinned_origin_tls: true,
-                        clean_stop: true,
-                    },
-                    _ => {
-                        let row = baseline.iter().find(|row| row.stage == stage).unwrap();
-                        let StageResult::Passed(result) = &row.result else {
-                            unreachable!()
-                        };
-                        result.clone()
-                    }
-                };
+                let result = docker_stage_observation(stage, &dependencies, &baseline, policy);
                 let row = Record {
                     contract: binding.aggregate_backing_cap_bytes.contract(),
                     collector: COLLECTOR,
@@ -268,6 +280,77 @@ fn docker_fixture(
     let good = bundle(dependencies.policy);
     let wrong_policy = bundle([99; 32]);
     (dependencies, good, wrong_policy)
+}
+
+fn assert_docker_read_rejections(
+    bundles: (
+        &records::SealBundle,
+        &records::SealBundle,
+        &records::SealBundle,
+    ),
+    selection: records::DockerSelection,
+    fresh: &records::DockerFresh<'_>,
+    binding: &records::Binding,
+) {
+    use records::*;
+    let (good, wrong_policy, test_bundle) = bundles;
+    let read = |bundle: &records::SealBundle, fresh: &DockerFresh<'_>| {
+        read_native_docker(
+            bundle.seal.as_slice(),
+            bundle.seal.len() as u64,
+            |kind| {
+                bundle
+                    .files
+                    .iter()
+                    .find(|(file, _)| *file == kind)
+                    .map(|(_, data)| data.as_slice())
+                    .ok_or(RunError::Output)
+            },
+            &DockerSelection {
+                seal_sha256: digest(&bundle.seal),
+                ..selection
+            },
+            fresh,
+        )
+    };
+    assert_eq!(read(wrong_policy, fresh).err(), Some(RunError::Untrusted));
+    assert_eq!(read(test_bundle, fresh).err(), Some(RunError::Untrusted));
+    assert!(
+        read(
+            good,
+            &DockerFresh {
+                boot_marker: [99; 32],
+                ..*fresh
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        read(
+            good,
+            &DockerFresh {
+                now: Instant2 {
+                    utc: NOW.utc,
+                    mono_ms: TEST_BOOT.origin_mono_ms + 1800,
+                },
+                ..*fresh
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        read(
+            good,
+            &DockerFresh {
+                now: Instant2 {
+                    utc: binding.expires_utc,
+                    mono_ms: fresh.now.mono_ms + MAX_VALIDITY * 1000
+                },
+                ..*fresh
+            }
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -338,62 +421,11 @@ fn docker_dossier_reads_only_its_own_class_and_exact_rows() {
             .is_err()
     );
 
-    let read = |bundle: &SealBundle, fresh: &DockerFresh<'_>| {
-        read_native_docker(
-            bundle.seal.as_slice(),
-            bundle.seal.len() as u64,
-            |kind| {
-                bundle
-                    .files
-                    .iter()
-                    .find(|(file, _)| *file == kind)
-                    .map(|(_, data)| data.as_slice())
-                    .ok_or(RunError::Output)
-            },
-            &DockerSelection {
-                seal_sha256: digest(&bundle.seal),
-                ..selection
-            },
-            fresh,
-        )
-    };
-    assert_eq!(read(&wrong_policy, &fresh).err(), Some(RunError::Untrusted));
-    assert_eq!(read(&test_bundle, &fresh).err(), Some(RunError::Untrusted));
-    assert!(
-        read(
-            &good,
-            &DockerFresh {
-                boot_marker: [99; 32],
-                ..fresh
-            }
-        )
-        .is_err()
-    );
-    assert!(
-        read(
-            &good,
-            &DockerFresh {
-                now: Instant2 {
-                    utc: NOW.utc,
-                    mono_ms: TEST_BOOT.origin_mono_ms + 1800,
-                },
-                ..fresh
-            }
-        )
-        .is_err()
-    );
-    assert!(
-        read(
-            &good,
-            &DockerFresh {
-                now: Instant2 {
-                    utc: binding.expires_utc,
-                    mono_ms: now.mono_ms + MAX_VALIDITY * 1000
-                },
-                ..fresh
-            }
-        )
-        .is_err()
+    assert_docker_read_rejections(
+        (&good, &wrong_policy, &test_bundle),
+        selection,
+        &fresh,
+        &binding,
     );
     let test_fresh = Fresh {
         now,

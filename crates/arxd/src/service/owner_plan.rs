@@ -657,6 +657,99 @@ mod tests {
             assert!(m.boot);
         }
     }
+    fn expected_unix_ops(l: &Layout, linux: bool, action: Action) -> Vec<Operation> {
+        let mut expected = Vec::new();
+        match action {
+            Action::Install => {
+                expected.push(Operation::Expect(Expect::Installable));
+                for path in l.private_dirs() {
+                    expected.push(Operation::EnsureDirectory {
+                        path: path.clone(),
+                        policy: Policy::PrivateDirectory,
+                    });
+                }
+                expected.push(Operation::ProvisionState);
+                if linux {
+                    expected.push(Operation::Constant {
+                        path: DROPIN_PATH.into(),
+                        bytes: DROPIN,
+                        when: ConstantGate::UnitAbsent,
+                    });
+                    expected.push(Operation::Constant {
+                        path: l.artifact().into(),
+                        bytes: UNIT,
+                        when: ConstantGate::Always,
+                    });
+                    expected.push(reload());
+                    expected.push(unix_command(l, "disable", Gate::Always));
+                } else {
+                    expected.push(unix_command(l, "disable", Gate::Always));
+                    expected.push(Operation::Constant {
+                        path: l.artifact().into(),
+                        bytes: PLIST,
+                        when: ConstantGate::Always,
+                    });
+                }
+                expected.push(Operation::Expect(Expect::Unloaded));
+            }
+            Action::Start => {
+                expected.extend([
+                    Operation::StartPreflight,
+                    Operation::Expect(Expect::Installed),
+                    unix_command(l, "enable", Gate::Always),
+                    unix_command(
+                        l,
+                        if linux { "start" } else { "bootstrap" },
+                        if linux { Gate::Always } else { Gate::NotLoaded },
+                    ),
+                ]);
+            }
+            Action::Stop | Action::Uninstall => {
+                let uninstall = action == Action::Uninstall;
+                expected.extend([
+                    Operation::Expect(if uninstall {
+                        Expect::NotForeign
+                    } else {
+                        Expect::Installed
+                    }),
+                    unix_command(
+                        l,
+                        "disable",
+                        if uninstall && linux {
+                            Gate::ArtifactPresent
+                        } else {
+                            Gate::Always
+                        },
+                    ),
+                    unix_command(
+                        l,
+                        if linux { "stop" } else { "bootout" },
+                        if uninstall || !linux {
+                            Gate::Loaded
+                        } else {
+                            Gate::Always
+                        },
+                    ),
+                    Operation::Expect(Expect::Unloaded),
+                ]);
+                if uninstall {
+                    expected.push(Operation::RemoveConstant {
+                        path: l.artifact().into(),
+                        expected: if linux { UNIT } else { PLIST },
+                    });
+                    if linux {
+                        expected.push(Operation::RemoveConstant {
+                            path: DROPIN_PATH.into(),
+                            expected: DROPIN,
+                        });
+                        expected.push(reload());
+                    }
+                }
+            }
+            Action::Status => unreachable!(),
+        }
+        expected
+    }
     #[test]
     fn unix_exact_typed_plans() {
         for os in [Platform::Linux, Platform::Macos] {
@@ -674,96 +767,7 @@ mod tests {
             ] {
                 let p = owner_plan(&l, &c, action).unwrap();
                 let tail = &p.operations()[guards(&l).len()..];
-                let mut expected = Vec::new();
-                match action {
-                    Action::Install => {
-                        expected.push(Operation::Expect(Expect::Installable));
-                        for path in l.private_dirs() {
-                            expected.push(Operation::EnsureDirectory {
-                                path: path.clone(),
-                                policy: Policy::PrivateDirectory,
-                            });
-                        }
-                        expected.push(Operation::ProvisionState);
-                        if linux {
-                            expected.push(Operation::Constant {
-                                path: DROPIN_PATH.into(),
-                                bytes: DROPIN,
-                                when: ConstantGate::UnitAbsent,
-                            });
-                            expected.push(Operation::Constant {
-                                path: l.artifact().into(),
-                                bytes: UNIT,
-                                when: ConstantGate::Always,
-                            });
-                            expected.push(reload());
-                            expected.push(unix_command(&l, "disable", Gate::Always));
-                        } else {
-                            expected.push(unix_command(&l, "disable", Gate::Always));
-                            expected.push(Operation::Constant {
-                                path: l.artifact().into(),
-                                bytes: PLIST,
-                                when: ConstantGate::Always,
-                            });
-                        }
-                        expected.push(Operation::Expect(Expect::Unloaded));
-                    }
-                    Action::Start => {
-                        expected.extend([
-                            Operation::StartPreflight,
-                            Operation::Expect(Expect::Installed),
-                            unix_command(&l, "enable", Gate::Always),
-                            unix_command(
-                                &l,
-                                if linux { "start" } else { "bootstrap" },
-                                if linux { Gate::Always } else { Gate::NotLoaded },
-                            ),
-                        ]);
-                    }
-                    Action::Stop | Action::Uninstall => {
-                        let uninstall = action == Action::Uninstall;
-                        expected.extend([
-                            Operation::Expect(if uninstall {
-                                Expect::NotForeign
-                            } else {
-                                Expect::Installed
-                            }),
-                            unix_command(
-                                &l,
-                                "disable",
-                                if uninstall && linux {
-                                    Gate::ArtifactPresent
-                                } else {
-                                    Gate::Always
-                                },
-                            ),
-                            unix_command(
-                                &l,
-                                if linux { "stop" } else { "bootout" },
-                                if uninstall || !linux {
-                                    Gate::Loaded
-                                } else {
-                                    Gate::Always
-                                },
-                            ),
-                            Operation::Expect(Expect::Unloaded),
-                        ]);
-                        if uninstall {
-                            expected.push(Operation::RemoveConstant {
-                                path: l.artifact().into(),
-                                expected: if linux { UNIT } else { PLIST },
-                            });
-                            if linux {
-                                expected.push(Operation::RemoveConstant {
-                                    path: DROPIN_PATH.into(),
-                                    expected: DROPIN,
-                                });
-                                expected.push(reload());
-                            }
-                        }
-                    }
-                    Action::Status => unreachable!(),
-                }
+                let expected = expected_unix_ops(&l, linux, action);
                 assert!(tail == expected);
                 assert!(!p.operations().iter().any(|op| matches!(
                     op,

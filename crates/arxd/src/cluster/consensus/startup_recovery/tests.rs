@@ -675,12 +675,10 @@ fn bound_recovery_reentry_refuses_without_filesystem_access() {
     assert_eq!(retry.io_counts(), (0, 0));
     assert_eq!(owner.bound_attempt, BoundAttempt::Complete);
 }
-#[test]
-fn joiner_recovery_uses_redeem_and_excludes_own_anchor() {
+fn seed_joiner_redeem_fixture(l: &Layout) -> (ExpectedIdentity, LogPos, Vec<u8>) {
     use crate::cluster::enrollment::{JoinCode, KeyDigest};
     use crate::cluster::membership::Membership;
-    let l = Layout::new();
-    initialized(&l);
+    initialized(l);
     let founder = KeyDigest::of_spki(b"synthetic-founder").unwrap();
     let (record, root, expected) = fixture(
         2,
@@ -720,8 +718,8 @@ fn joiner_recovery_uses_redeem_and_excludes_own_anchor() {
             Entry::Membership(MembershipBlob::new(m.encode().unwrap()).unwrap()),
         ),
     ];
-    for (p, e) in &entries {
-        sm.apply(*p, e).unwrap();
+    for (pos, entry) in &entries {
+        sm.apply(*pos, entry).unwrap();
     }
     let anchor = sm.state().voter_anchor(&m).unwrap();
     let code = JoinCode::generate([1; 16], expected.ca, anchor, |b: &mut [u8]| {
@@ -752,14 +750,22 @@ fn joiner_recovery_uses_redeem_and_excludes_own_anchor() {
             12,
         )),
     ));
-    for (p, e) in &entries[2..] {
-        sm.apply(*p, e).unwrap();
+    for (pos, entry) in &entries[2..] {
+        sm.apply(*pos, entry).unwrap();
     }
     assert_eq!(sm.state().next_node_id().get(), 3);
     drop(sm);
     let mut log = VoteLogStore::open(&dir, [1; 16]).unwrap();
     log.append(&entries).unwrap();
     drop(log);
+    (expected, p(1), m.encode().unwrap())
+}
+
+#[test]
+fn joiner_recovery_uses_redeem_and_excludes_own_anchor() {
+    let l = Layout::new();
+    let (expected, membership_pos, membership_bytes) = seed_joiner_redeem_fixture(&l);
+    let dir = l.root.path().join("state");
     let before = l.snapshot();
     let prepared = prepare(l.plan("recover-joiner"), Some(&expected), None, false).unwrap();
     match &prepared.observation {
@@ -768,8 +774,8 @@ fn joiner_recovery_uses_redeem_and_excludes_own_anchor() {
             membership: Some((position, blob)),
             ..
         } => {
-            assert_eq!(*position, p(1));
-            assert_eq!(blob.bytes(), m.encode().unwrap());
+            assert_eq!(*position, membership_pos);
+            assert_eq!(blob.bytes(), membership_bytes);
         }
         _ => panic!("exact recovered membership required"),
     }
@@ -1012,6 +1018,128 @@ fn zero_wal_prepare_legacy_readback_characterization() {
         }
     }
 }
+fn corrupt_log_pair_variant(l: &Layout, log: &Path, variant: &str) -> bool {
+    match variant {
+        "no-log-lock" => std::fs::remove_file(log.with_extension("lock")).unwrap(),
+        "truncated-log" => l.write("state/cluster-log.sqlite3", b"SQLite format 3\0"),
+        "sqlite-zero-log" => {
+            std::fs::remove_file(log).unwrap();
+            l.write("state/cluster-log.sqlite3", b"");
+            Connection::open(log)
+                .unwrap()
+                .execute_batch("CREATE TABLE unrelated(x); PRAGMA user_version=0;")
+                .unwrap();
+        }
+        "empty-schema-log" => {
+            std::fs::remove_file(log).unwrap();
+            l.write("state/cluster-log.sqlite3", b"");
+            Connection::open(log)
+                .unwrap()
+                .execute_batch("VACUUM;")
+                .unwrap();
+        }
+        "partial-schema-log" => Connection::open(log)
+            .unwrap()
+            .execute_batch("DROP TABLE meta;")
+            .unwrap(),
+        "metadata-type" => {
+            Connection::open(log)
+                .unwrap()
+                .execute("UPDATE meta SET blob='text'", [])
+                .unwrap();
+        }
+        "zero-log" => l.write("state/cluster-log.sqlite3", b""),
+        "unsupported-log" => {
+            Connection::open(log)
+                .unwrap()
+                .execute_batch("PRAGMA user_version=3;")
+                .unwrap();
+        }
+        "extra-schema-log" => {
+            Connection::open(log)
+                .unwrap()
+                .execute_batch("CREATE TABLE extra(x);")
+                .unwrap();
+        }
+        "wal-log" => l.write("state/cluster-log.sqlite3-wal", b"pending"),
+        "journal-log" => l.write("state/cluster-log.sqlite3-journal", b"pending"),
+        "shm-log" => l.write("state/cluster-log.sqlite3-shm", b""),
+        "one-sided" => std::fs::remove_file(log).unwrap(),
+        "row-type" => {
+            Connection::open(log)
+                .unwrap()
+                .execute("UPDATE log SET body='text'", [])
+                .unwrap();
+        }
+        "metadata" => {
+            Connection::open(log)
+                .unwrap()
+                .execute("UPDATE meta SET blob=zeroblob(40)", [])
+                .unwrap();
+        }
+        "row" => {
+            Connection::open(log)
+                .unwrap()
+                .execute("UPDATE log SET body=zeroblob(40)", [])
+                .unwrap();
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn corrupt_state_pair_variant(l: &Layout, state: &Path, variant: &str) {
+    match variant {
+        "no-state-db" => std::fs::remove_file(state).unwrap(),
+        "truncated-state" => l.write("state/cluster-state.sqlite3", b"SQLite format 3\0"),
+        "zero" => l.write("state/cluster-state.sqlite3", b""),
+        "sqlite-zero" => {
+            std::fs::remove_file(state).unwrap();
+            let db = Connection::open(state).unwrap();
+            db.execute_batch("CREATE TABLE unrelated(x); PRAGMA user_version=0;")
+                .unwrap();
+        }
+        "empty-schema" => {
+            std::fs::remove_file(state).unwrap();
+            Connection::open(state)
+                .unwrap()
+                .execute_batch("VACUUM;")
+                .unwrap();
+        }
+        "partial-schema" => Connection::open(state)
+            .unwrap()
+            .execute_batch("DROP TABLE sm;")
+            .unwrap(),
+        "extra-schema" => Connection::open(state)
+            .unwrap()
+            .execute_batch("CREATE TABLE extra(x);")
+            .unwrap(),
+        "image-type" => {
+            Connection::open(state)
+                .unwrap()
+                .execute("UPDATE sm SET snapshot='text'", [])
+                .unwrap();
+        }
+        "unsupported" => Connection::open(state)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=9")
+            .unwrap(),
+        "image" => {
+            Connection::open(state)
+                .unwrap()
+                .execute("UPDATE sm SET snapshot=zeroblob(40)", [])
+                .unwrap();
+        }
+        "wal" => l.write("state/cluster-state.sqlite3-wal", b"pending"),
+        "journal" => l.write("state/cluster-state.sqlite3-journal", b"pending"),
+        "shm" => l.write("state/cluster-state.sqlite3-shm", b""),
+        "no-owner" => {
+            std::fs::remove_file(l.root.path().join("state/cluster-owner.lock")).unwrap();
+        }
+        _ => std::fs::remove_file(l.root.path().join("state/cluster-state.lock")).unwrap(),
+    }
+}
+
 #[test]
 fn existing_invalid_pairs_refuse_unchanged() {
     for variant in [
@@ -1053,117 +1181,8 @@ fn existing_invalid_pairs_refuse_unchanged() {
         found(&l, &expected, 1);
         let state = l.root.path().join("state/cluster-state.sqlite3");
         let log = l.root.path().join("state/cluster-log.sqlite3");
-        match variant {
-            "no-log-lock" => std::fs::remove_file(log.with_extension("lock")).unwrap(),
-            "no-state-db" => std::fs::remove_file(&state).unwrap(),
-            "truncated-state" => l.write("state/cluster-state.sqlite3", b"SQLite format 3\0"),
-            "truncated-log" => l.write("state/cluster-log.sqlite3", b"SQLite format 3\0"),
-            "sqlite-zero-log" => {
-                std::fs::remove_file(&log).unwrap();
-                l.write("state/cluster-log.sqlite3", b"");
-                Connection::open(&log)
-                    .unwrap()
-                    .execute_batch("CREATE TABLE unrelated(x); PRAGMA user_version=0;")
-                    .unwrap();
-            }
-            "empty-schema-log" => {
-                std::fs::remove_file(&log).unwrap();
-                l.write("state/cluster-log.sqlite3", b"");
-                Connection::open(&log)
-                    .unwrap()
-                    .execute_batch("VACUUM;")
-                    .unwrap();
-            }
-            "partial-schema-log" => Connection::open(&log)
-                .unwrap()
-                .execute_batch("DROP TABLE meta;")
-                .unwrap(),
-            "metadata-type" => {
-                Connection::open(&log)
-                    .unwrap()
-                    .execute("UPDATE meta SET blob='text'", [])
-                    .unwrap();
-            }
-            "zero-log" => l.write("state/cluster-log.sqlite3", b""),
-            "unsupported-log" => {
-                Connection::open(&log)
-                    .unwrap()
-                    .execute_batch("PRAGMA user_version=3;")
-                    .unwrap();
-            }
-            "extra-schema-log" => {
-                Connection::open(&log)
-                    .unwrap()
-                    .execute_batch("CREATE TABLE extra(x);")
-                    .unwrap();
-            }
-            "wal-log" => l.write("state/cluster-log.sqlite3-wal", b"pending"),
-            "journal-log" => l.write("state/cluster-log.sqlite3-journal", b"pending"),
-            "shm-log" => l.write("state/cluster-log.sqlite3-shm", b""),
-            "zero" => l.write("state/cluster-state.sqlite3", b""),
-            "sqlite-zero" => {
-                std::fs::remove_file(&state).unwrap();
-                let db = Connection::open(&state).unwrap();
-                db.execute_batch("CREATE TABLE unrelated(x); PRAGMA user_version=0;")
-                    .unwrap();
-            }
-            "one-sided" => std::fs::remove_file(&log).unwrap(),
-            "empty-schema" => {
-                std::fs::remove_file(&state).unwrap();
-                Connection::open(&state)
-                    .unwrap()
-                    .execute_batch("VACUUM;")
-                    .unwrap();
-            }
-            "partial-schema" => Connection::open(&state)
-                .unwrap()
-                .execute_batch("DROP TABLE sm;")
-                .unwrap(),
-            "extra-schema" => Connection::open(&state)
-                .unwrap()
-                .execute_batch("CREATE TABLE extra(x);")
-                .unwrap(),
-            "image-type" => {
-                Connection::open(&state)
-                    .unwrap()
-                    .execute("UPDATE sm SET snapshot='text'", [])
-                    .unwrap();
-            }
-            "row-type" => {
-                Connection::open(&log)
-                    .unwrap()
-                    .execute("UPDATE log SET body='text'", [])
-                    .unwrap();
-            }
-            "unsupported" => Connection::open(&state)
-                .unwrap()
-                .execute_batch("PRAGMA user_version=9")
-                .unwrap(),
-            "image" => {
-                Connection::open(&state)
-                    .unwrap()
-                    .execute("UPDATE sm SET snapshot=zeroblob(40)", [])
-                    .unwrap();
-            }
-            "metadata" => {
-                Connection::open(&log)
-                    .unwrap()
-                    .execute("UPDATE meta SET blob=zeroblob(40)", [])
-                    .unwrap();
-            }
-            "row" => {
-                Connection::open(&log)
-                    .unwrap()
-                    .execute("UPDATE log SET body=zeroblob(40)", [])
-                    .unwrap();
-            }
-            "wal" => l.write("state/cluster-state.sqlite3-wal", b"pending"),
-            "journal" => l.write("state/cluster-state.sqlite3-journal", b"pending"),
-            "shm" => l.write("state/cluster-state.sqlite3-shm", b""),
-            "no-owner" => {
-                std::fs::remove_file(l.root.path().join("state/cluster-owner.lock")).unwrap();
-            }
-            _ => std::fs::remove_file(l.root.path().join("state/cluster-state.lock")).unwrap(),
+        if !corrupt_log_pair_variant(&l, &log, variant) {
+            corrupt_state_pair_variant(&l, &state, variant);
         }
         let before = l.snapshot();
         assert!(
@@ -1469,6 +1488,65 @@ fn validator_512_boundary_and_513_overflow_sentinel() {
     ));
     assert_eq!(l.snapshot(), before);
 }
+fn corrupt_checksummed_log(dir: &Path, variant: &str) {
+    let db = Connection::open(dir.join("cluster-log.sqlite3")).unwrap();
+    if variant == "negative" || variant == "extra-meta" {
+        // Preserve exact schema; inject CHECK violations. Raw validator
+        // call below bypasses quick_check and proves its own refusal.
+        db.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+    }
+    match variant {
+        "negative" => {
+            db.execute("INSERT INTO log VALUES(-1,?1)", [blank_row(0)])
+                .unwrap();
+        }
+        "extra-row" => {
+            db.execute("INSERT INTO log VALUES(1,?1)", [blank_row(1)])
+                .unwrap();
+        }
+        "extra-meta" => {
+            db.execute("INSERT INTO meta SELECT 2,blob FROM meta", [])
+                .unwrap();
+        }
+        _ => {
+            let meta = variant.starts_with("meta") || variant == "vote-flag";
+            let mut b: Vec<u8> = db
+                .query_row(
+                    if meta {
+                        "SELECT blob FROM meta"
+                    } else {
+                        "SELECT body FROM log"
+                    },
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            b.truncate(b.len() - 32);
+            match variant {
+                "row-magic" => b[0] ^= 1,
+                "row-tag" => b[32] = 255,
+                "vote-flag" => b[26] = 2,
+                _ => b.push(0),
+            }
+            let b = checksummed(b);
+            assert!(
+                reader(&b, if meta { 256 } else { 4163 }).is_ok(),
+                "valid checksum: {variant}"
+            );
+            db.execute(
+                if meta {
+                    "UPDATE meta SET blob=?1"
+                } else {
+                    "UPDATE log SET body=?1"
+                },
+                [b],
+            )
+            .unwrap();
+        }
+    }
+}
+
 #[test]
 fn validator_independent_checksummed_grammar_and_extra_rows_refuse_unchanged() {
     for variant in [
@@ -1486,63 +1564,7 @@ fn validator_independent_checksummed_grammar_and_extra_rows_refuse_unchanged() {
         let expected = identity(&l);
         found(&l, &expected, 17);
         let dir = l.root.path().join("state");
-        let db = Connection::open(dir.join("cluster-log.sqlite3")).unwrap();
-        if variant == "negative" || variant == "extra-meta" {
-            // Preserve exact schema; inject CHECK violations. Raw validator
-            // call below bypasses quick_check and proves its own refusal.
-            db.execute_batch("PRAGMA ignore_check_constraints=ON")
-                .unwrap();
-        }
-        match variant {
-            "negative" => {
-                db.execute("INSERT INTO log VALUES(-1,?1)", [blank_row(0)])
-                    .unwrap();
-            }
-            "extra-row" => {
-                db.execute("INSERT INTO log VALUES(1,?1)", [blank_row(1)])
-                    .unwrap();
-            }
-            "extra-meta" => {
-                db.execute("INSERT INTO meta SELECT 2,blob FROM meta", [])
-                    .unwrap();
-            }
-            _ => {
-                let meta = variant.starts_with("meta") || variant == "vote-flag";
-                let mut b: Vec<u8> = db
-                    .query_row(
-                        if meta {
-                            "SELECT blob FROM meta"
-                        } else {
-                            "SELECT body FROM log"
-                        },
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap();
-                b.truncate(b.len() - 32);
-                match variant {
-                    "row-magic" => b[0] ^= 1,
-                    "row-tag" => b[32] = 255,
-                    "vote-flag" => b[26] = 2,
-                    _ => b.push(0),
-                }
-                let b = checksummed(b);
-                assert!(
-                    reader(&b, if meta { 256 } else { 4163 }).is_ok(),
-                    "valid checksum: {variant}"
-                );
-                db.execute(
-                    if meta {
-                        "UPDATE meta SET blob=?1"
-                    } else {
-                        "UPDATE log SET body=?1"
-                    },
-                    [b],
-                )
-                .unwrap();
-            }
-        }
-        drop(db);
+        corrupt_checksummed_log(&dir, variant);
         let before = l.snapshot();
         let db = Connection::open_with_flags(
             dir.join("cluster-log.sqlite3"),
@@ -1575,6 +1597,60 @@ fn validator_independent_checksummed_grammar_and_extra_rows_refuse_unchanged() {
         );
     }
 }
+
+fn assert_interstage_replacement_outcome(
+    stage: &str,
+    replaced: bool,
+    result: &Result<Prepared>,
+    visits: &[&str],
+    count: &AtomicUsize,
+) {
+    #[cfg(unix)]
+    assert!(
+        replaced,
+        "Unix replacement required to qualify identity oracle"
+    );
+    if replaced {
+        assert!(
+            matches!(result, Err(Refusal::Layout)),
+            "{stage}: identity refusal required"
+        );
+        // Bound acquisition rechecks original guards before SQLite opens:
+        // a before-inspection replacement refuses at that same stage.
+        let prefix: &[&str] = match stage {
+            "before-inspection" => &["before-inspection"],
+            "before-open" => &["before-inspection", "before-open"],
+            _ => &["before-inspection", "before-open", "before-publication"],
+        };
+        assert_eq!(visits, prefix, "{stage}");
+        eprintln!("stage={stage} actual-replacement=true result=Layout after-hook=after-call");
+    } else {
+        assert!(
+            result.is_ok(),
+            "{stage}: denied mutation preserves valid preparation"
+        );
+        assert_eq!(
+            visits,
+            &["before-inspection", "before-open", "before-publication"]
+        );
+        eprintln!(
+            "stage={stage} actual-replacement=false result=Ok OS-prevention-only after-hook=after-call"
+        );
+    }
+    // The enabled schema witness precedes application PRAGMAs; the
+    // healthy/later-stage counts qualify the early zero-query oracle.
+    let inspected = usize::from(!replaced || stage != "before-inspection");
+    assert_eq!(PROBE_CONNECTIONS.with(Cell::get), inspected * 2, "{stage}");
+    assert_eq!(INTEGRITY_CALLS.with(Cell::get), inspected * 2, "{stage}");
+    assert_eq!(SCANNED.with(Cell::get), inspected, "{stage}");
+    assert_eq!(
+        MUTABLE_OPENS.with(Cell::get),
+        usize::from(!replaced || stage == "before-publication"),
+        "{stage}"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 0, "{stage}: CHECK evaluated");
+}
+
 #[test]
 fn retained_identity_interstage_replacement_observations() {
     use std::{cell::RefCell, rc::Rc};
@@ -1635,50 +1711,7 @@ fn retained_identity_interstage_replacement_observations() {
             after_hook,
             "{stage}: call changed files after hook"
         );
-        #[cfg(unix)]
-        assert!(
-            replaced,
-            "Unix replacement required to qualify identity oracle"
-        );
-        if replaced {
-            assert!(
-                matches!(result, Err(Refusal::Layout)),
-                "{stage}: identity refusal required"
-            );
-            // Bound acquisition rechecks original guards before SQLite opens:
-            // a before-inspection replacement refuses at that same stage.
-            let prefix: &[&str] = match stage {
-                "before-inspection" => &["before-inspection"],
-                "before-open" => &["before-inspection", "before-open"],
-                _ => &["before-inspection", "before-open", "before-publication"],
-            };
-            assert_eq!(visits.borrow().as_slice(), prefix, "{stage}");
-            eprintln!("stage={stage} actual-replacement=true result=Layout after-hook=after-call");
-        } else {
-            assert!(
-                result.is_ok(),
-                "{stage}: denied mutation preserves valid preparation"
-            );
-            assert_eq!(
-                visits.borrow().as_slice(),
-                &["before-inspection", "before-open", "before-publication"]
-            );
-            eprintln!(
-                "stage={stage} actual-replacement=false result=Ok OS-prevention-only after-hook=after-call"
-            );
-        }
-        // The enabled schema witness precedes application PRAGMAs; the
-        // healthy/later-stage counts qualify the early zero-query oracle.
-        let inspected = usize::from(!replaced || stage != "before-inspection");
-        assert_eq!(PROBE_CONNECTIONS.with(Cell::get), inspected * 2, "{stage}");
-        assert_eq!(INTEGRITY_CALLS.with(Cell::get), inspected * 2, "{stage}");
-        assert_eq!(SCANNED.with(Cell::get), inspected, "{stage}");
-        assert_eq!(
-            MUTABLE_OPENS.with(Cell::get),
-            usize::from(!replaced || stage == "before-publication"),
-            "{stage}"
-        );
-        assert_eq!(count.load(Ordering::SeqCst), 0, "{stage}: CHECK evaluated");
+        assert_interstage_replacement_outcome(stage, replaced, &result, &visits.borrow(), &count);
         drop(result);
         let f = OpenOptions::new()
             .read(true)

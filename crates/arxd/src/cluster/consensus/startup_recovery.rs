@@ -222,6 +222,47 @@ pub(super) enum Observation {
         clock: HostClock,
     },
 }
+fn prepare_fresh_owner(mut owner: Owner, fresh_cluster: Option<ClusterId>) -> Result<Prepared> {
+    if owner.has_stores() {
+        let cluster = fresh_cluster.ok_or(Refusal::Provenance)?;
+        let (inspected, log) = inspect_pair(&mut owner, cluster)?;
+        let StateInspection {
+            snapshot,
+            applied,
+            membership,
+        } = inspected;
+
+        let state = snapshot_state(&snapshot).map_err(|_| Refusal::Store)?;
+        let untouched = crate::cluster::enrollment::EnrollmentState::new(
+            cluster,
+            std::num::NonZeroU64::new(2).unwrap(),
+        );
+        if applied.is_some()
+            || membership.is_some()
+            || log.last.is_some()
+            || log.has_vote
+            || state != untouched
+        {
+            return Err(Refusal::Provenance);
+        }
+        owner.recheck()?;
+        return Ok(Prepared {
+            owner,
+            observation: Observation::UntouchedGenesis { cluster },
+            binding: None,
+            fresh_cluster,
+            creation: Creation::Ready,
+        });
+    }
+    Ok(Prepared {
+        owner,
+        observation: Observation::Fresh,
+        binding: None,
+        fresh_cluster,
+        creation: Creation::Ready,
+    })
+}
+
 /// `expected` and root authentication come from a separately trusted caller.
 /// The root's fingerprint is in expected, never trusted from the record alone.
 pub(super) fn prepare(
@@ -238,44 +279,7 @@ pub(super) fn prepare(
     }
     let mut owner = Owner::acquire(plan)?;
     if !owner.plan.mode.recovery() {
-        if owner.has_stores() {
-            let cluster = fresh_cluster.ok_or(Refusal::Provenance)?;
-            let (inspected, log) = inspect_pair(&mut owner, cluster)?;
-            let StateInspection {
-                snapshot,
-                applied,
-                membership,
-            } = inspected;
-
-            let state = snapshot_state(&snapshot).map_err(|_| Refusal::Store)?;
-            let untouched = crate::cluster::enrollment::EnrollmentState::new(
-                cluster,
-                std::num::NonZeroU64::new(2).unwrap(),
-            );
-            if applied.is_some()
-                || membership.is_some()
-                || log.last.is_some()
-                || log.has_vote
-                || state != untouched
-            {
-                return Err(Refusal::Provenance);
-            }
-            owner.recheck()?;
-            return Ok(Prepared {
-                owner,
-                observation: Observation::UntouchedGenesis { cluster },
-                binding: None,
-                fresh_cluster,
-                creation: Creation::Ready,
-            });
-        }
-        return Ok(Prepared {
-            owner,
-            observation: Observation::Fresh,
-            binding: None,
-            fresh_cluster,
-            creation: Creation::Ready,
-        });
+        return prepare_fresh_owner(owner, fresh_cluster);
     }
     let expected = expected.ok_or(Refusal::Identity)?;
     authenticate(&owner, expected)?;
@@ -399,6 +403,69 @@ fn inspect_connections(
     validate_preflight(state.applied, &log).map_err(|_| Refusal::Store)?;
     Ok((state, log))
 }
+fn validate_bound_owner(
+    owner: &Owner,
+    intent: &StartIntent,
+    expected: Option<&ExpectedIdentity>,
+    recovery: bool,
+) -> Result<()> {
+    owner.recheck()?;
+    if intent.mode != owner.plan.mode
+        || Some(intent.peer) != owner.plan.peer.parse().ok()
+        || Some(intent.enrollment) != owner.plan.enrollment.parse().ok()
+    {
+        return Err(Refusal::Plan);
+    }
+    if recovery {
+        let e = expected.ok_or(Refusal::Identity)?;
+        if e.cluster != intent.cluster || e.node != intent.node {
+            return Err(Refusal::Identity);
+        }
+        authenticate(owner, e)?;
+    } else if intent.mode != Mode::CreateFounder || intent.node.get() != 1 || expected.is_some() {
+        return Err(Refusal::Identity);
+    }
+    Ok(())
+}
+
+fn verify_inspected_bound_pair(
+    pair: &(StateInspection, LogInspection),
+    expected: Option<&ExpectedIdentity>,
+    recovery: bool,
+    init: Init,
+) -> std::result::Result<(), crate::cluster::bound_open::BoundFailure> {
+    use crate::cluster::bound_open::BoundFailure;
+    if recovery {
+        let e = expected.unwrap();
+        let state = &pair.0;
+        if state
+            .applied
+            .is_none_or(|p| p.index < e.origin.position().index || p < e.origin.position())
+        {
+            return Err(BoundFailure::Inspection(Refusal::Identity));
+        }
+        let image = snapshot_state(&state.snapshot).map_err(BoundFailure::Init)?;
+        image
+            .authorize_peer(e.cluster, e.node, e.key)
+            .map_err(|_| BoundFailure::Inspection(Refusal::Identity))?;
+        HostClock::new(image.committed_ms())
+            .sample_ms()
+            .map_err(|_| BoundFailure::Inspection(Refusal::Clock))?;
+    } else {
+        let (state, log) = pair;
+        if state.applied.is_some()
+            || state.membership.is_some()
+            || log.last.is_some()
+            || log.has_vote
+            || snapshot_state(&state.snapshot).map_err(BoundFailure::Init)?
+                != crate::cluster::enrollment::EnrollmentState::new(init.cluster, init.first_free)
+        {
+            return Err(BoundFailure::Inspection(Refusal::Provenance));
+        }
+    }
+    Ok(())
+}
+
 /// Closed operational preparation; never calls the terminal offline inspector.
 pub(super) fn prepare_bound(
     owner: &mut Owner,
@@ -420,69 +487,21 @@ pub(super) fn prepare_bound(
     } else {
         BoundIntent::Fresh(init)
     };
-    let validate_owner = |owner: &Owner| {
-        owner.recheck()?;
-        if intent.mode != owner.plan.mode
-            || Some(intent.peer) != owner.plan.peer.parse().ok()
-            || Some(intent.enrollment) != owner.plan.enrollment.parse().ok()
-        {
-            return Err(Refusal::Plan);
-        }
-        if recovery {
-            let e = expected.ok_or(Refusal::Identity)?;
-            if e.cluster != cluster || e.node != intent.node {
-                return Err(Refusal::Identity);
-            }
-            authenticate(owner, e)?;
-        } else if intent.mode != Mode::CreateFounder || intent.node.get() != 1 || expected.is_some()
-        {
-            return Err(Refusal::Identity);
-        }
-        Ok(())
-    };
     let sample = std::cell::Cell::new(None);
     let (stores, inspected) = BoundStores::operational(
         owner,
         bound_intent,
         |stores| {
-            stores.validate_owner_for_start(validate_owner)?;
+            stores.validate_owner_for_start(|owner| {
+                validate_bound_owner(owner, intent, expected, recovery)
+            })?;
             if !existing {
                 return Ok(None);
             }
             let pair = stores.inspect_for_start(cluster, |s, sf, l, lf| {
                 inspect_connections(s, sf, l, lf, cluster).map_err(|_| StoreError::Corrupt)
             })?;
-            if recovery {
-                let e = expected.unwrap();
-                let state = &pair.0;
-                if state
-                    .applied
-                    .is_none_or(|p| p.index < e.origin.position().index || p < e.origin.position())
-                {
-                    return Err(BoundFailure::Inspection(Refusal::Identity));
-                }
-                let image = snapshot_state(&state.snapshot).map_err(BoundFailure::Init)?;
-                image
-                    .authorize_peer(e.cluster, e.node, e.key)
-                    .map_err(|_| BoundFailure::Inspection(Refusal::Identity))?;
-                HostClock::new(image.committed_ms())
-                    .sample_ms()
-                    .map_err(|_| BoundFailure::Inspection(Refusal::Clock))?;
-            } else {
-                let (state, log) = &pair;
-                if state.applied.is_some()
-                    || state.membership.is_some()
-                    || log.last.is_some()
-                    || log.has_vote
-                    || snapshot_state(&state.snapshot).map_err(BoundFailure::Init)?
-                        != crate::cluster::enrollment::EnrollmentState::new(
-                            cluster,
-                            init.first_free,
-                        )
-                {
-                    return Err(BoundFailure::Inspection(Refusal::Provenance));
-                }
-            }
+            verify_inspected_bound_pair(&pair, expected, recovery, init)?;
             Ok(Some(pair))
         },
         |pair, state, log| {
@@ -1104,10 +1123,16 @@ fn inspect_log_bound(db: &Connection, file: &File, cluster: ClusterId) -> Result
 fn inspect_log_rows(db: &Connection, cluster: ClusterId) -> Result<LogInspection> {
     inspect_log_connection(db, cluster).map_err(|_| Refusal::Store)
 }
-fn inspect_log_connection(
+struct LogMeta {
+    has_vote: bool,
+    purged: Option<LogPos>,
+    tail: Option<(u64, LogPos)>,
+}
+
+fn inspect_log_meta_row(
     db: &Connection,
     cluster: ClusterId,
-) -> std::result::Result<LogInspection, StoreError> {
+) -> std::result::Result<LogMeta, StoreError> {
     let mut stmt = db.prepare("SELECT singleton,blob FROM meta LIMIT 2")?;
     let mut rows = stmt.query([])?;
     let row = rows.next()?.ok_or(StoreError::Corrupt)?;
@@ -1166,6 +1191,72 @@ fn inspect_log_connection(
     {
         return Err(StoreError::Corrupt);
     }
+    Ok(LogMeta {
+        has_vote,
+        purged,
+        tail,
+    })
+}
+
+fn inspect_log_entry_row(
+    index: i64,
+    entry_blob: &[u8],
+    prev: Option<LogPos>,
+) -> std::result::Result<LogPos, StoreError> {
+    let mut row_reader = reader(entry_blob, 4163)?;
+    if row_reader.bytes(8)? != b"ARXLE2\0\0" {
+        return Err(StoreError::Corrupt);
+    }
+    let pos = position(&mut row_reader)?;
+    if u64::try_from(index).ok() != Some(pos.index)
+        || prev.is_some_and(|prev| prev.index.checked_add(1) != Some(pos.index) || prev >= pos)
+    {
+        return Err(StoreError::Corrupt);
+    }
+    let entry = match row_reader.bytes(1)?[0] {
+        0 => Entry::Blank,
+        tag @ (1 | 2 | 4 | 5 | 6) => {
+            Entry::Enrollment(codec::decode_command(tag, &mut row_reader)?)
+        }
+        3 => {
+            let len = row_reader.u16()? as usize;
+            let membership = MembershipBlob::new(row_reader.bytes(len)?.to_vec())?;
+            crate::cluster::membership::Membership::decode(membership.bytes())
+                .map_err(|_| StoreError::Membership)?;
+            Entry::Membership(membership)
+        }
+        _ => return Err(StoreError::Corrupt),
+    };
+    let mut canonical = b"ARXLE2\0\0".to_vec();
+    put_pos(&mut canonical, pos);
+    match entry {
+        Entry::Blank => canonical.push(0),
+        Entry::Enrollment(cmd) => codec::encode_command(&cmd, &mut canonical),
+        Entry::Membership(membership) => {
+            canonical.push(3);
+            canonical.extend(
+                u16::try_from(membership.bytes().len())
+                    .map_err(|_| StoreError::Corrupt)?
+                    .to_be_bytes(),
+            );
+            canonical.extend(membership.bytes());
+        }
+    }
+    if !row_reader.0.is_empty() || canonical.as_slice() != &entry_blob[..entry_blob.len() - 32] {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(pos)
+}
+
+fn inspect_log_connection(
+    db: &Connection,
+    cluster: ClusterId,
+) -> std::result::Result<LogInspection, StoreError> {
+    let LogMeta {
+        has_vote,
+        purged,
+        tail,
+    } = inspect_log_meta_row(db, cluster)?;
     let mut stmt = db.prepare("SELECT idx,body FROM log ORDER BY idx LIMIT 513")?;
     let mut rows = stmt.query([])?;
     let mut positions = Vec::new();
@@ -1178,51 +1269,7 @@ fn inspect_log_connection(
         let index: i64 = row.get(0)?;
         let raw = row.get_ref(1)?;
         let entry_blob = raw.as_blob().map_err(|_| StoreError::Corrupt)?;
-        let mut row_reader = reader(entry_blob, 4163)?;
-        if row_reader.bytes(8)? != b"ARXLE2\0\0" {
-            return Err(StoreError::Corrupt);
-        }
-        let pos = position(&mut row_reader)?;
-        if u64::try_from(index).ok() != Some(pos.index)
-            || positions.last().is_some_and(|prev: &LogPos| {
-                prev.index.checked_add(1) != Some(pos.index) || *prev >= pos
-            })
-        {
-            return Err(StoreError::Corrupt);
-        }
-        let entry = match row_reader.bytes(1)?[0] {
-            0 => Entry::Blank,
-            tag @ (1 | 2 | 4 | 5 | 6) => {
-                Entry::Enrollment(codec::decode_command(tag, &mut row_reader)?)
-            }
-            3 => {
-                let len = row_reader.u16()? as usize;
-                let membership = MembershipBlob::new(row_reader.bytes(len)?.to_vec())?;
-                crate::cluster::membership::Membership::decode(membership.bytes())
-                    .map_err(|_| StoreError::Membership)?;
-                Entry::Membership(membership)
-            }
-            _ => return Err(StoreError::Corrupt),
-        };
-        let mut canonical = b"ARXLE2\0\0".to_vec();
-        put_pos(&mut canonical, pos);
-        match entry {
-            Entry::Blank => canonical.push(0),
-            Entry::Enrollment(cmd) => codec::encode_command(&cmd, &mut canonical),
-            Entry::Membership(membership) => {
-                canonical.push(3);
-                canonical.extend(
-                    u16::try_from(membership.bytes().len())
-                        .map_err(|_| StoreError::Corrupt)?
-                        .to_be_bytes(),
-                );
-                canonical.extend(membership.bytes());
-            }
-        }
-        if !row_reader.0.is_empty() || canonical.as_slice() != &entry_blob[..entry_blob.len() - 32]
-        {
-            return Err(StoreError::Corrupt);
-        }
+        let pos = inspect_log_entry_row(index, entry_blob, positions.last().copied())?;
         positions.push(pos);
     }
     match (tail, positions.first(), positions.last()) {

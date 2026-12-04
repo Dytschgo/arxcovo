@@ -315,6 +315,116 @@ enum Discovery {
     Found(OwnedHandle),
 }
 
+fn interface_device_path(
+    devices: HDEVINFO,
+    interface: &SP_DEVICE_INTERFACE_DATA,
+) -> Result<Option<Vec<u16>>, &'static str> {
+    // DWORD-aligned storage, sized to cap the returned UTF-16 path.
+    let mut detail = [0u32; MAX_PATH_UNITS / 2 + 2];
+    detail[0] =
+        u32::try_from(size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>()).expect("size fits in u32");
+    let mut used = 0;
+    // SAFETY: initialized cbSize, aligned bounded storage; Windows fills the path.
+    if unsafe {
+        SetupDiGetDeviceInterfaceDetailW(
+            devices,
+            interface,
+            detail.as_mut_ptr().cast(),
+            u32::try_from(size_of_val(&detail)).expect("size fits in u32"),
+            &raw mut used,
+            null_mut(),
+        )
+    } == 0
+    {
+        if unsafe { GetLastError() } == ERROR_NO_SUCH_DEVICE {
+            return Ok(None);
+        }
+        return Err("serial interface detail failed");
+    }
+    let path_offset = offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+    let path_len = (used as usize)
+        .checked_sub(path_offset)
+        .filter(|len| *len >= 4 && *len % 2 == 0 && used as usize <= size_of_val(&detail))
+        .ok_or("serial interface detail malformed")?
+        / 2;
+    // SAFETY: offset is u16-aligned and the length was checked against the allocation.
+    let path = unsafe {
+        std::slice::from_raw_parts(
+            detail.as_ptr().cast::<u8>().add(path_offset).cast::<u16>(),
+            path_len,
+        )
+    };
+    if path.last() != Some(&0) || path[..path.len() - 1].contains(&0) {
+        return Err("serial interface detail malformed");
+    }
+    Ok(Some(path.to_vec()))
+}
+
+enum PortProbe {
+    Disappeared,
+    OtherPort,
+    Matched(OwnedHandle),
+}
+
+fn open_matching_port(
+    path: &[u16],
+    stop: &OwnedHandle,
+    deadline: Instant,
+) -> Result<PortProbe, &'static str> {
+    // SAFETY: validated NUL-terminated path from this SetupAPI interface set.
+    let device = handle(unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
+            0,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+            null_mut(),
+        )
+    });
+    let device = match device {
+        Ok(device) => device,
+        Err(error)
+            if matches!(
+                error.raw_os_error().map(i32::cast_unsigned),
+                Some(ERROR_FILE_NOT_FOUND | ERROR_NO_SUCH_DEVICE | ERROR_DEVICE_NOT_CONNECTED)
+            ) =>
+        {
+            return Ok(PortProbe::Disappeared);
+        }
+        Err(_) => return Err("serial interface inaccessible"),
+    };
+    let info = transfer(
+        &device,
+        stop,
+        Some(deadline.min(Instant::now() + IO_BUDGET)),
+        vec![0; MAX_PORT_INFO],
+        |device, bytes, size, pending| {
+            // SAFETY: transfer holds the output buffer and OVERLAPPED through completion.
+            unsafe {
+                DeviceIoControl(
+                    device,
+                    PORT_INFO_IOCTL,
+                    null(),
+                    0,
+                    bytes.cast(),
+                    size,
+                    null_mut(),
+                    pending,
+                )
+            }
+        },
+    )
+    .map_err(|_| "serial port information unavailable")?;
+    let name = port_name(&info).ok_or("serial port information malformed")?;
+    Ok(if name == PORT_NAME {
+        PortProbe::Matched(device)
+    } else {
+        PortProbe::OtherPort
+    })
+}
+
 fn discover_once(stop: &OwnedHandle, deadline: Instant) -> Result<Discovery, &'static str> {
     // SAFETY: fixed present-interface query, no caller-provided path or class.
     let raw = unsafe {
@@ -352,95 +462,17 @@ fn discover_once(stop: &OwnedHandle, deadline: Instant) -> Result<Discovery, &'s
         if index == MAX_INTERFACES {
             return Err("serial interface limit");
         }
-
-        // DWORD-aligned storage, sized to cap the returned UTF-16 path.
-        let mut detail = [0u32; MAX_PATH_UNITS / 2 + 2];
-        detail[0] = u32::try_from(size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>())
-            .expect("size fits in u32");
-        let mut used = 0;
-        // SAFETY: initialized cbSize, aligned bounded storage; Windows fills the path.
-        if unsafe {
-            SetupDiGetDeviceInterfaceDetailW(
-                devices.0,
-                &raw const interface,
-                detail.as_mut_ptr().cast(),
-                u32::try_from(size_of_val(&detail)).expect("size fits in u32"),
-                &raw mut used,
-                null_mut(),
-            )
-        } == 0
-        {
-            if unsafe { GetLastError() } == ERROR_NO_SUCH_DEVICE {
-                return Ok(Discovery::Absent);
-            }
-            return Err("serial interface detail failed");
-        }
-        let path_offset = offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
-        let path_len = (used as usize)
-            .checked_sub(path_offset)
-            .filter(|len| *len >= 4 && *len % 2 == 0 && used as usize <= size_of_val(&detail))
-            .ok_or("serial interface detail malformed")?
-            / 2;
-        // SAFETY: offset is u16-aligned and the length was checked against the allocation.
-        let path = unsafe {
-            std::slice::from_raw_parts(
-                detail.as_ptr().cast::<u8>().add(path_offset).cast::<u16>(),
-                path_len,
-            )
+        let Some(path) = interface_device_path(devices.0, &interface)? else {
+            return Ok(Discovery::Absent);
         };
-        if path.last() != Some(&0) || path[..path.len() - 1].contains(&0) {
-            return Err("serial interface detail malformed");
-        }
-        // SAFETY: validated NUL-terminated path from this SetupAPI interface set.
-        let device = handle(unsafe {
-            CreateFileW(
-                path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
-                0,
-                null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
-                null_mut(),
-            )
-        });
-        let device = match device {
-            Ok(device) => device,
-            Err(error)
-                if matches!(
-                    error.raw_os_error().map(i32::cast_unsigned),
-                    Some(ERROR_FILE_NOT_FOUND | ERROR_NO_SUCH_DEVICE | ERROR_DEVICE_NOT_CONNECTED)
-                ) =>
-            {
-                return Ok(Discovery::Absent);
-            }
-            Err(_) => return Err("serial interface inaccessible"),
-        };
-        let info = transfer(
-            &device,
-            stop,
-            Some(deadline.min(Instant::now() + IO_BUDGET)),
-            vec![0; MAX_PORT_INFO],
-            |device, bytes, size, pending| {
-                // SAFETY: transfer holds the output buffer and OVERLAPPED through completion.
-                unsafe {
-                    DeviceIoControl(
-                        device,
-                        PORT_INFO_IOCTL,
-                        null(),
-                        0,
-                        bytes.cast(),
-                        size,
-                        null_mut(),
-                        pending,
-                    )
+        match open_matching_port(&path, stop, deadline)? {
+            PortProbe::Disappeared => return Ok(Discovery::Absent),
+            PortProbe::OtherPort => {}
+            PortProbe::Matched(device) => {
+                if found.replace(device).is_some() {
+                    return Err("serial port ambiguous");
                 }
-            },
-        )
-        .map_err(|_| "serial port information unavailable")?;
-        if port_name(&info).ok_or("serial port information malformed")? == PORT_NAME
-            && found.replace(device).is_some()
-        {
-            return Err("serial port ambiguous");
+            }
         }
     }
     unreachable!("bounded interface enumeration")
