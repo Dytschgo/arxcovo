@@ -122,9 +122,7 @@ fn runtime_package() -> Option<Vec<std::fs::File>> {
     let root = delivery_open(Path::new("/"), true)?;
     runtime_link(&root, c"bin", &[b"usr/bin", b"/usr/bin"])?;
     let usrbin = delivery_open(Path::new("/usr/bin"), true)?;
-    let Some(alias) = crate::unix_ffi::fstatat(root.as_fd(), c"bin", 0).ok() else {
-        return None;
-    };
+    let alias = crate::unix_ffi::fstatat(root.as_fd(), c"bin", 0).ok()?;
     let target = usrbin.metadata().ok()?;
     if alias.st_dev != target.dev() || alias.st_ino != target.ino() {
         return None;
