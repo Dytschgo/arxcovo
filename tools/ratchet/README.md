@@ -176,6 +176,12 @@ red time.
   `sqlite_identity` while covering private directory and lock binding, sidecar
   refusal (`-wal`/`-shm`), reparse-safe opens, single-link Windows file
   identity, and SQLite main-database handle qualification.
+  `service-owner-profile-fence` measures
+  `crates/arxd/src/service/config_owner_linux.rs` with `cargo test -p arxd --lib
+  service::config::` across four Windows shards, covering Windows local/domain
+  and Entra ID owner SID validation, form-only owner VM-config path checks,
+  Linux owner UID and primary GID validation, static owner-profile checks, and
+  Linux owner configure request validation without platform exclusions.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside

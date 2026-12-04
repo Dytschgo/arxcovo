@@ -541,3 +541,6 @@ fn owner_vm_config_is_a_checked_form_only_path_for_the_worker() {
     );
     assert_eq!(r.lookups.get(), 0);
 }
+
+#[path = "config_owner_profile_tests.rs"]
+mod profile_tests;
