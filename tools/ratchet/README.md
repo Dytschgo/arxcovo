@@ -234,6 +234,16 @@ red time.
   founded/member/record/key consistency), `encode_command`/`decode_command`
   tags (`1`, `2` unsupported, `4`, `5`, `6`) and `MAX_FOUND_WIRE` bound, and
   `validate_origins` log-position checks without platform exclusions.
+  `cluster-pki-verify-fence` measures
+  `crates/arxd/src/cluster/pki/verify.rs` with `cargo test -p arxd --lib
+  cluster::pki::` across four Windows shards, covering `VerifyRefusal`
+  formatting and error conversion, `peer_identity` size, trailing-byte,
+  single-URI SAN, and SPKI checks, `PeerVerifier` intermediate/size bounds,
+  cluster/registry/target-node authorization, TLS 1.3-only server and mandatory
+  client certificate verification (with TLS 1.2 refusal, SNI disabled, and
+  session resumption/tickets disabled), `AuthenticatedPeer` handshake,
+  protocol-version, and single-certificate identity extraction, and
+  `check_sender` node-ID matching without platform exclusions.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside

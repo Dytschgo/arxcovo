@@ -330,3 +330,6 @@ pub fn check_sender(authenticated: NodeId, claimed: u64) -> Result<(), VerifyRef
         Err(VerifyRefusal::TargetMismatch)
     }
 }
+
+#[cfg(test)]
+mod tests;

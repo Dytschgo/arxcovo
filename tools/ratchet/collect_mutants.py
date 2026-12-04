@@ -350,6 +350,20 @@ SCOPES = {
                   "and validate_origins log-position checks",
         "shards": 8,
     },
+    "cluster-pki-verify-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/cluster/pki/verify.rs"],
+        "tests": [],
+        "lib_tests": "cluster::pki::",
+        "covers": "Cluster PKI peer verification fence: VerifyRefusal formatting and "
+                  "error mapping, peer_identity size/trailing-byte/single-URI-SAN/"
+                  "SPKI checks, PeerVerifier bounds/cluster/registry/target-node "
+                  "authorization, TLS 1.3-only server and mandatory client cert "
+                  "verification with TLS 1.2 refusal and resumption disabled, "
+                  "AuthenticatedPeer handshake/protocol/single-cert extraction, "
+                  "and check_sender node matching",
+        "shards": 4,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
