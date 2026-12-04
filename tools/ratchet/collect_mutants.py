@@ -377,6 +377,19 @@ SCOPES = {
                   "binding, serial formatting, leaf extensions, and MAX_CSR cap",
         "shards": 6,
     },
+    "cluster-membership-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/cluster/membership.rs"],
+        "tests": [],
+        "lib_tests": "cluster::membership::",
+        "covers": "Cluster membership-v1 fence: valid_address length (1..=200) and "
+                  "ASCII character-set checks, Membership::new config/node/voter "
+                  "count (1..=2 configs, 1..=16 nodes/voters), nonzero ID, and "
+                  "node-table coverage checks, configs/nodes/into_parts accessors, "
+                  "canonical encode with 4096-byte cap, and strict ascending, "
+                  "canonical round-trip decode with trailing-byte and Reader bounds",
+        "shards": 4,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
