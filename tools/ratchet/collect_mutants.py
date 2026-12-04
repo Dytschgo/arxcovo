@@ -281,6 +281,19 @@ SCOPES = {
                   "verification, renewal, and revocation",
         "shards": 4,
     },
+    "cluster-enrollment-code-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/cluster/enrollment/code.rs"],
+        "tests": [],
+        "lib_tests": "cluster::enrollment::",
+        "covers": "Cluster enrollment join-code fence: join-code generation and RNG "
+                  "failure handling, domain-separated SHA-256 RedeemProof and "
+                  "CodeVerifier derivation, redacting Debug impls on "
+                  "JoinSecret/RedeemProof/JoinCode, bounded arxj2- transfer encoding "
+                  "and parsing, ASCII whitespace trimming, 264-hex-digit check, and "
+                  "domain-separated 4-byte SHA-256 checksum verification",
+        "shards": 3,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
