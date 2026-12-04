@@ -224,6 +224,16 @@ red time.
   `BoundVoters::observe`, `decode`, `encode`, and `contains` membership and
   duplicate-key checks, and domain-separated SHA-256 `JoinAnchor` derivation
   without platform exclusions.
+  `cluster-enrollment-codec-fence` measures
+  `crates/arxd/src/cluster/enrollment/codec.rs` with `cargo test -p arxd --lib
+  cluster::enrollment::` across eight Windows shards, covering `Reader` byte,
+  integer, and flag bounds, `EnrollmentState` encode/decode invariants
+  (`MAX_TIME_MS`, `MAX_RECORDS`, encoded byte bound, strict ascending code IDs
+  and member node IDs, unique `(actor, request)` and consumed nodes,
+  expiry/tombstone/skew/pending windows, `MAX_PENDING`, `MAX_MEMBERS`, and
+  founded/member/record/key consistency), `encode_command`/`decode_command`
+  tags (`1`, `2` unsupported, `4`, `5`, `6`) and `MAX_FOUND_WIRE` bound, and
+  `validate_origins` log-position checks without platform exclusions.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
