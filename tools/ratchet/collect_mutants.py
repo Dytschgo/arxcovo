@@ -308,6 +308,20 @@ SCOPES = {
                   "fencing, and redacting Debug on OwnerPaste",
         "shards": 5,
     },
+    "cluster-enrollment-registry-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/cluster/enrollment/registry.rs"],
+        "tests": [],
+        "lib_tests": "cluster::enrollment::",
+        "covers": "Cluster enrollment registry fence: FoundMembers wire-limit cap "
+                  "(MAX_FOUND_WIRE = 64), PeerRefusal display, authorize_peer and "
+                  "bound_key cluster/member/key-binding refusal checks, found "
+                  "founder-count (1..=MAX_MEMBERS), strict ascending node IDs, "
+                  "next_node_id bound, duplicate-key rejection, idempotent replay "
+                  "vs AlreadyFounded, and remove UnknownNode/replay/LastMember "
+                  "refusals",
+        "shards": 3,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {

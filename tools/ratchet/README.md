@@ -207,6 +207,15 @@ red time.
   fingerprint binding, endpoint address/port/scope/flowinfo/special-IP
   rejection, IPv4/IPv6 `LocalRoute` CIDR and longest-prefix-match route
   fencing, and redacting `Debug` on `OwnerPaste` without platform exclusions.
+  `cluster-enrollment-registry-fence` measures
+  `crates/arxd/src/cluster/enrollment/registry.rs` with `cargo test -p arxd
+  --lib cluster::enrollment::` across three Windows shards, covering
+  `FoundMembers::new` wire-limit capping (`MAX_FOUND_WIRE = 64`),
+  `PeerRefusal` formatting, `authorize_peer` and `bound_key` cluster/member/
+  key-binding refusals, `found` founder-count (`1..=MAX_MEMBERS`), strict
+  ascending node IDs, `next_node_id` bound, duplicate-key rejection,
+  idempotent replay vs `AlreadyFounded`, and `remove` `UnknownNode`,
+  idempotent replay, and `LastMember` refusals without platform exclusions.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
