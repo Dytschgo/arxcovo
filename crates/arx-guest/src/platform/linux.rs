@@ -72,7 +72,7 @@ pub(crate) fn serve_virtio() -> Result<(), &'static str> {
     // Intent survives a disconnected host: let a running operation finish
     // before the service exits. A later session queries it by operation ID.
     if let Some(compose) = &compose {
-        compose.wait_idle(OPERATION_DRAIN);
+        let _ = compose.wait_idle(OPERATION_DRAIN);
     }
     result
 }

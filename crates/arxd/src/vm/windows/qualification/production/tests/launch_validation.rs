@@ -255,7 +255,7 @@ fn native_launch_pre_spawn_validation_refuses_invalid_bounds_roots_and_plan_kind
         &ws,
         &valid_boot,
         Some(slots),
-        6 * GIB as usize,
+        6 * usize::try_from(GIB).expect("GiB fits in usize"),
         JOB_CPU_RATE,
     )
     .unwrap();
@@ -298,7 +298,7 @@ fn native_launch_pre_spawn_validation_refuses_invalid_bounds_roots_and_plan_kind
         &ws,
         &finalize_plan,
         Some(slots),
-        2 * GIB as usize,
+        2 * usize::try_from(GIB).expect("GiB fits in usize"),
         JOB_CPU_RATE,
     )
     .unwrap();
@@ -317,7 +317,7 @@ fn native_launch_pre_spawn_validation_refuses_invalid_bounds_roots_and_plan_kind
             &ws,
             &valid_boot,
             Some(slots),
-            2 * GIB as usize,
+            2 * usize::try_from(GIB).expect("GiB fits in usize"),
             JOB_CPU_RATE
         )
         .err(),
@@ -325,7 +325,7 @@ fn native_launch_pre_spawn_validation_refuses_invalid_bounds_roots_and_plan_kind
     );
 
     // Memory bounds (0 and > 6 GiB) are refused.
-    for bad_memory in [0, 6 * GIB as usize + 1] {
+    for bad_memory in [0, 6 * usize::try_from(GIB).expect("GiB fits in usize") + 1] {
         assert_eq!(
             validate_launch_request(
                 production.identity,
@@ -349,7 +349,7 @@ fn native_launch_pre_spawn_validation_refuses_invalid_bounds_roots_and_plan_kind
                 &ws,
                 &valid_boot,
                 Some(slots),
-                2 * GIB as usize,
+                2 * usize::try_from(GIB).expect("GiB fits in usize"),
                 bad_cpu
             )
             .err(),
@@ -393,7 +393,7 @@ fn native_launch_pre_spawn_validation_refuses_invalid_bounds_roots_and_plan_kind
                 &ws,
                 &static_plan,
                 pair_arg,
-                2 * GIB as usize,
+                2 * usize::try_from(GIB).expect("GiB fits in usize"),
                 JOB_CPU_RATE
             )
             .err(),
@@ -439,7 +439,7 @@ fn native_launch_pre_spawn_validation_refuses_invalid_bounds_roots_and_plan_kind
                 &ws,
                 &public_egress_plan,
                 pair_arg,
-                2 * GIB as usize,
+                2 * usize::try_from(GIB).expect("GiB fits in usize"),
                 JOB_CPU_RATE
             )
             .err(),
@@ -462,7 +462,7 @@ fn native_launch_pre_spawn_validation_refuses_invalid_bounds_roots_and_plan_kind
                 &ws,
                 &qualifier_plan,
                 pair_arg,
-                2 * GIB as usize,
+                2 * usize::try_from(GIB).expect("GiB fits in usize"),
                 JOB_CPU_RATE
             )
             .err(),
@@ -477,7 +477,7 @@ fn native_launch_pre_spawn_validation_refuses_invalid_bounds_roots_and_plan_kind
             &ws,
             &valid_boot,
             None,
-            2 * GIB as usize,
+            2 * usize::try_from(GIB).expect("GiB fits in usize"),
             JOB_CPU_RATE
         )
         .err(),
@@ -489,7 +489,7 @@ fn native_launch_pre_spawn_validation_refuses_invalid_bounds_roots_and_plan_kind
             &ws,
             &finalize_plan,
             None,
-            2 * GIB as usize,
+            2 * usize::try_from(GIB).expect("GiB fits in usize"),
             JOB_CPU_RATE
         )
         .err(),
@@ -501,7 +501,7 @@ fn native_launch_pre_spawn_validation_refuses_invalid_bounds_roots_and_plan_kind
             &ws,
             &inspect_plan,
             Some(slots),
-            2 * GIB as usize,
+            2 * usize::try_from(GIB).expect("GiB fits in usize"),
             JOB_CPU_RATE
         )
         .err(),
@@ -546,7 +546,7 @@ fn plan_gate_enforces_pair_and_offline_lease_matrix_for_every_plan_kind() {
 
 #[test]
 fn launch_live_reserve_check_includes_whpx_overhead() {
-    let memory = 6 * GIB as usize;
+    let memory = 6 * usize::try_from(GIB).expect("GiB fits in usize");
     let exact = RAM_RESERVE + memory as u64 + WHPX_RAM_OVERHEAD;
     assert_eq!(exact, RAM_RESERVE + 7 * GIB);
     assert!(launch_reserves_sufficient(2, exact, memory));

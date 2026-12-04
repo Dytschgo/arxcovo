@@ -1302,7 +1302,7 @@ fn orphan_restart_releases_without_selection_and_retains_the_exact_pair() {
     );
     assert_eq!(
         fx.count("SELECT sum(persistent) FROM vm_disk_claims"),
-        CLAIM as i64
+        CLAIM.cast_signed()
     );
     fx.store()
         .transact(|db| {
@@ -1432,7 +1432,7 @@ fn orphan_restart_refuses_live_writer_wrong_slot_lease_boot_epoch_store_and_prot
         );
         assert_eq!(
             fx.count("SELECT sum(persistent) FROM vm_disk_claims"),
-            CLAIM as i64,
+            CLAIM.cast_signed(),
             "{fault}"
         );
         drop(pinned);
@@ -1575,7 +1575,7 @@ fn orphan_restart_before_the_create_edge_releases_only_the_unchanged_pair() {
         assert_eq!(committed.as_deref(), expected, "{case}");
         assert_eq!(
             fx.count("SELECT sum(persistent) FROM vm_disk_claims"),
-            CLAIM as i64,
+            CLAIM.cast_signed(),
             "{case}"
         );
         assert_eq!(runtime.retries.get(), 0, "{case}");
@@ -1692,7 +1692,7 @@ fn orphan_expiry_commits_release_on_a_distinct_turn_before_disposal() {
     assert!(exists(&fx.slot_file(pair.vars)));
     assert_eq!(
         fx.count("SELECT sum(persistent) FROM vm_disk_claims"),
-        CLAIM as i64
+        CLAIM.cast_signed()
     );
 
     fx.clock.advance(0, 0);
@@ -1801,7 +1801,7 @@ fn orphan_expiry_resume_refuses_superseded_scope_before_deleting() {
         assert_eq!(exists(&lease), lease_remains);
         assert_eq!(
             fx.count("SELECT sum(persistent) FROM vm_disk_claims"),
-            CLAIM as i64
+            CLAIM.cast_signed()
         );
 
         fx.clock.advance(0, 0);
@@ -1911,7 +1911,7 @@ fn orphan_expiry_force_reaps_owned_hung_guest_before_a_later_disposal_turn() {
     );
     assert_eq!(
         fx.count("SELECT sum(persistent) FROM vm_disk_claims"),
-        CLAIM as i64
+        CLAIM.cast_signed()
     );
     assert!(exists(&fx.slot_file(pair.disk)));
     assert!(exists(&fx.slot_file(pair.vars)));

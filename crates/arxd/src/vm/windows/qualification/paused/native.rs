@@ -883,7 +883,7 @@ impl ConsoleWitnessMachine {
                         && cursor >> 32 != self.pre_prompt_input >> 32)
             })
             || (self.input_source == activity::Source::Wts
-                && (snap.owner.wts[0].input as u64) < self.pre_prompt_input)
+                && snap.owner.wts[0].input.cast_unsigned() < self.pre_prompt_input)
         {
             return ConsoleStep::Invalid(reason);
         }
@@ -893,8 +893,8 @@ impl ConsoleWitnessMachine {
         let owner_locked_active = snap.owner.active_console == self.anchor_owner_session
             && snap.owner.wts[0].state == WTSActive
             && snap.owner.wts[1].state == WTSActive
-            && snap.owner.wts[0].flags == WTS_SESSIONSTATE_LOCK as i32
-            && snap.owner.wts[1].flags == WTS_SESSIONSTATE_LOCK as i32;
+            && snap.owner.wts[0].flags == WTS_SESSIONSTATE_LOCK.cast_signed()
+            && snap.owner.wts[1].flags == WTS_SESSIONSTATE_LOCK.cast_signed();
 
         // If another user session became active, validate its session IDs and
         // require it to be the enrolled witness (wrong witness closes the run).
@@ -932,8 +932,8 @@ impl ConsoleWitnessMachine {
             }
             w0.state == WTSActive
                 && w1.state == WTSActive
-                && w0.flags == WTS_SESSIONSTATE_UNLOCK as i32
-                && w1.flags == WTS_SESSIONSTATE_UNLOCK as i32
+                && w0.flags == WTS_SESSIONSTATE_UNLOCK.cast_signed()
+                && w1.flags == WTS_SESSIONSTATE_UNLOCK.cast_signed()
         } else {
             false
         };
@@ -1281,9 +1281,9 @@ impl<'a> NetworkProbePermit<'a> {
                         && guest.no_ipv6_egress_route,
                     reachable_gateway_control: report.gateway_reachable,
                     validated_attempts: report.validated_attempts,
-                    witness_receipts: receipts
-                        .as_ref()
-                        .map_or(u8::MAX, |bits| bits.count_ones() as u8),
+                    witness_receipts: receipts.as_ref().map_or(u8::MAX, |bits| {
+                        u8::try_from(bits.count_ones()).expect("bit count fits in u8")
+                    }),
                     witnesses_settled: receipts.is_ok(),
                     clean_guest_shutdown: diagnostic.clean_guest_shutdown,
                     seed_charge_released: diagnostic.seed_charge_released,

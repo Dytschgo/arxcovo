@@ -679,6 +679,7 @@ impl ComposeService {
     }
 
     /// Waits until no operation is running. Returns false at the timeout.
+    #[must_use]
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut inner = lock(&self.shared.inner);
@@ -1092,13 +1093,15 @@ impl ComposeService {
                 .find(|route| route.project_id == project_id)
                 .map(|route| route.project_slot)
                 .or_else(|| {
-                    (0..MAX_PROJECTS as u8).find(|slot| {
-                        !used.contains(slot)
-                            && inner
-                                .private_routes
-                                .iter()
-                                .all(|route| route.project_slot != *slot)
-                    })
+                    (0..u8::try_from(MAX_PROJECTS).expect("project count fits in u8")).find(
+                        |slot| {
+                            !used.contains(slot)
+                                && inner
+                                    .private_routes
+                                    .iter()
+                                    .all(|route| route.project_slot != *slot)
+                        },
+                    )
                 });
             let Some(slot) = slot.filter(|slot| !used.contains(slot)) else {
                 return reject(id, RejectCode::ProjectLimit);

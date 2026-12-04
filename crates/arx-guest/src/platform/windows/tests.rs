@@ -20,7 +20,7 @@ fn current_user_sid() -> [u32; 17] {
     assert_ne!(
         unsafe {
             CopySid(
-                size_of_val(&sid) as u32,
+                u32::try_from(size_of_val(&sid)).expect("size fits in u32"),
                 sid.as_mut_ptr().cast(),
                 user.User.Sid,
             )

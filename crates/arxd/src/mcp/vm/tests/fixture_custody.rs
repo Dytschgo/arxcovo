@@ -277,6 +277,7 @@ mod custody {
     /// exclusive, so no other open can intervene before close.
     #[cfg(windows)]
     pub(super) fn dispose(held: &Held) -> Result<()> {
+        use std::mem::size_of;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::*;
         let file = &held.file;
@@ -288,7 +289,7 @@ mod custody {
                     file.as_raw_handle(),
                     FileDispositionInfo,
                     (&raw const info).cast(),
-                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).expect("size fits in u32"),
                 )
             } != 0,
             "fixture disposal refused"

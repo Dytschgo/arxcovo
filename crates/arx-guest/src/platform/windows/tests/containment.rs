@@ -158,7 +158,7 @@ fn authority_must_be_a_system_integrity_default_token() {
 
 #[test]
 fn only_refused_access_or_privilege_means_unavailable() {
-    let error = |code: u32| io::Error::from_raw_os_error(code as i32);
+    let error = |code: u32| io::Error::from_raw_os_error(code.cast_signed());
     for code in [ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD] {
         assert_eq!(
             SpawnError::JobAttribute(error(code)).outcome(),
@@ -405,7 +405,7 @@ fn job_fixture_process() {
     }
     if mode == "exit" {
         let code: u32 = std::env::var(FIXTURE_EXIT).unwrap().parse().unwrap();
-        std::process::exit(code as i32);
+        std::process::exit(code.cast_signed());
     }
     if mode == "parent" {
         let out_of_list: usize = std::env::var(JOB_SENTINEL).unwrap().parse().unwrap();
@@ -454,7 +454,7 @@ fn fixture_launch(job: &Job) -> Option<(Child, OwnedHandle, OwnedHandle)> {
     let child = match outcome {
         Ok(child) => child,
         Err(SpawnError::JobAttribute(error))
-            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed())
                 && !std::env::var("CI").is_ok_and(|value| value.eq_ignore_ascii_case("true")) =>
         {
             println!("typed skip: creation-time Job attribute denied ({ERROR_ACCESS_DENIED})");
@@ -481,7 +481,7 @@ fn held_descendant(job: &Job, parent: &Child) -> OwnedHandle {
             job.0.as_raw_handle(),
             JobObjectBasicProcessIdList,
             list.as_mut_ptr().cast(),
-            size_of_val(&list) as u32,
+            u32::try_from(size_of_val(&list)).expect("size fits in u32"),
             null_mut(),
         )
     })

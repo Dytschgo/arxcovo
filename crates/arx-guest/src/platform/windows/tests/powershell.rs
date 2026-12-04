@@ -572,7 +572,7 @@ fn open_key_for_security(key: &str) -> io::Result<DiagnosticKey> {
         )
     };
     if error != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(error as i32));
+        return Err(io::Error::from_raw_os_error(error.cast_signed()));
     }
     Ok(DiagnosticKey(raw))
 }

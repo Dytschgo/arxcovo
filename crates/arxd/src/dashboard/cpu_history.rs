@@ -42,7 +42,7 @@ impl Range {
         // even if the rest of that bucket is still in progress.
         let now_minute = now.div_euclid(MINUTE_MS);
         let end = (now_minute - 1).div_euclid(width) + 1;
-        let start = end - points as i64;
+        let start = end - i64::try_from(points).expect("bucket count fits in i64");
         let samples = (start..end)
             .map(|bucket| history.bucket_mean(bucket * width, width, now_minute))
             .collect();
@@ -161,7 +161,7 @@ impl Default for MinuteHistory {
 }
 
 fn slot(minute: i64) -> usize {
-    minute.rem_euclid(RETENTION_MINUTES as i64) as usize
+    minute.rem_euclid(i64::try_from(RETENTION_MINUTES).expect("retention fits in i64")) as usize
 }
 
 impl MinuteHistory {
@@ -174,7 +174,9 @@ impl MinuteHistory {
                 return;
             }
             if index > previous.index {
-                if index - previous.index > RETENTION_MINUTES as i64 {
+                if index - previous.index
+                    > i64::try_from(RETENTION_MINUTES).expect("retention fits in i64")
+                {
                     self.completed.fill(f64::NAN);
                 } else {
                     self.completed[slot(previous.index)] = previous.mean().unwrap_or(f64::NAN);
@@ -200,14 +202,20 @@ impl MinuteHistory {
     }
 
     fn minute_mean(&self, minute: i64, now_minute: i64) -> Option<f64> {
-        if minute >= now_minute || minute < now_minute - RETENTION_MINUTES as i64 {
+        if minute >= now_minute
+            || minute
+                < now_minute - i64::try_from(RETENTION_MINUTES).expect("retention fits in i64")
+        {
             return None;
         }
         let pending = self.pending.as_ref()?;
         if minute == pending.index {
             return pending.mean();
         }
-        if minute > pending.index || minute < pending.index - RETENTION_MINUTES as i64 {
+        if minute > pending.index
+            || minute
+                < pending.index - i64::try_from(RETENTION_MINUTES).expect("retention fits in i64")
+        {
             return None;
         }
         let mean = self.completed[slot(minute)];
@@ -233,14 +241,14 @@ mod tests {
 
     fn record_minute(history: &mut MinuteHistory, minute: i64, count: u64, percent: f32) {
         for second in 0..count {
-            history.record(minute * MINUTE_MS + second as i64 * 1_000, percent);
+            history.record(minute * MINUTE_MS + second.cast_signed() * 1_000, percent);
         }
     }
 
     #[test]
     fn ring_wraps_at_24_hours_and_drops_stale_slots_after_a_gap() {
         let mut history = MinuteHistory::default();
-        let capacity = RETENTION_MINUTES as i64;
+        let capacity = i64::try_from(RETENTION_MINUTES).expect("retention fits in i64");
         for minute in 0..capacity {
             record_minute(&mut history, minute, 30, 20.0);
         }

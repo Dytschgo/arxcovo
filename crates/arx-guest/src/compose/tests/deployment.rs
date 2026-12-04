@@ -275,7 +275,7 @@ fn engine_failures_settle_without_apply() {
 fn per_vm_project_and_volume_limits() {
     let h = Harness::new();
     h.hello();
-    for n in 0..MAX_PROJECTS as u32 {
+    for n in 0..u32::try_from(MAX_PROJECTS).expect("project count fits in u32") {
         let id = format!("p{n}");
         h.docker
             .lock()

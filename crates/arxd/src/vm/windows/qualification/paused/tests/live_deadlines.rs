@@ -368,7 +368,7 @@ async fn expiring_observation_gates_proof_completion_and_pause_acceptance() {
 async fn expiring_observation_while_a_proof_returns_ready_requires_resampling() {
     let cancel = Shutdown::default();
     let now = Tick::now();
-    let captured = now - (FRESHNESS - OBSERVATION_REMAINING);
+    let captured = now - FRESHNESS.checked_sub(OBSERVATION_REMAINING).unwrap();
     let gate = LivePoll::new(
         &cancel,
         &|_| Err(Failure::OwnerActive),

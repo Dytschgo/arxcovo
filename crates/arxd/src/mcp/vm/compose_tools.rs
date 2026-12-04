@@ -247,7 +247,7 @@ impl VmInventory {
                 session,
                 target,
                 compose::LogRead {
-                    cursor: cursor as u64,
+                    cursor: cursor.cast_unsigned(),
                     limit,
                     services,
                 },

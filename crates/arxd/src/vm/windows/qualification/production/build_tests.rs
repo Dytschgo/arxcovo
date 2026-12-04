@@ -235,7 +235,7 @@ impl<S: SelectedSource, C: crate::vm::Clock> Effects for Peer<'_, S, C> {
     fn fresh(&self) -> Result<Instant, Q> {
         if self.fault == Fault::StaleSample {
             // Still fresh before the seal transaction, stale inside it.
-            return Ok(Instant::now() - Duration::from_secs(4));
+            return Ok(Instant::now().checked_sub(Duration::from_secs(4)).unwrap());
         }
         if self.fault == Fault::ContendedPreSeal {
             let held = std::sync::Barrier::new(2);
@@ -646,7 +646,8 @@ async fn run(fx: &SweepFixture, windows: bool, fault: Fault, nonce: u32) -> Outc
         panic!("fresh build")
     };
     let slots = *slots;
-    let claim = (request.retained.total().unwrap() + request.transient.total().unwrap()) as i64;
+    let claim =
+        (request.retained.total().unwrap() + request.transient.total().unwrap()).cast_signed();
     assert_eq!(
         fx.count("SELECT sum(staging_bytes) FROM vm_build_intents"),
         claim
@@ -822,7 +823,7 @@ async fn build_seals_both_recipes_with_observed_charge_and_live_writer_exclusion
             + META;
         assert_eq!(
             fx.count("SELECT sum(bytes) FROM vm_templates"),
-            retained as i64
+            retained.cast_signed()
         );
         assert!(exists(&fx.lease_file(slots.pair.disk.generation)));
         assert!(!exists(&fx.slot_file(slots.seed)));

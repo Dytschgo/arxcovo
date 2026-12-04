@@ -582,7 +582,9 @@ fn iso_find<R: Read + Seek>(
     while at < data.len() {
         let len = usize::from(data[at]);
         if len == 0 {
-            let next_sector = ((at / ISO_SECTOR as usize) + 1) * ISO_SECTOR as usize;
+            let next_sector = ((at / usize::try_from(ISO_SECTOR).expect("sector fits in usize"))
+                + 1)
+                * usize::try_from(ISO_SECTOR).expect("sector fits in usize");
             if next_sector >= data.len() {
                 break;
             }
@@ -785,7 +787,7 @@ mod tests {
             0
         );
         let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };

@@ -46,7 +46,7 @@ fn directory(parent: &Path, name: &str, sddl: &str) -> LocalPath {
         0
     );
     let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };

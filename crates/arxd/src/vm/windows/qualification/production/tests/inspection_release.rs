@@ -4,7 +4,7 @@ use super::*;
 fn inspection_spawn_skips_writer_origin_and_keeps_the_preparation_fence() {
     crate::vm::test_issuer::tests::assert_admission_closed();
     let ready = Instant::now() + Duration::from_mins(1);
-    let expired = Instant::now() - Duration::from_secs(1);
+    let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
     let skip_writer = || panic!("a read-only inspection must not record a writer origin");
     assert_eq!(
         finish_spawn_preparation(PlanKind::InspectWritable, ready, &|| false, skip_writer),

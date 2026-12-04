@@ -486,16 +486,13 @@ impl<S: Source> State<S> {
                             // Recheck immediately before dispatch: planning and
                             // live collection take time of their own.
                             let at = clock.now();
-                            match self.dispatchable(captured, at, clock) {
-                                Some(reason) => {
-                                    Collected::at(self.driver_ms(at), StageResult::Failed(reason))
-                                }
-                                None => {
-                                    self.dispatched = self.dispatched.saturating_add(1);
-                                    let store =
-                                        self.store.as_ref().expect("admission requires the store");
-                                    collectors.effect(stage, plan, store)
-                                }
+                            if let Some(reason) = self.dispatchable(captured, at, clock) {
+                                Collected::at(self.driver_ms(at), StageResult::Failed(reason))
+                            } else {
+                                self.dispatched = self.dispatched.saturating_add(1);
+                                let store =
+                                    self.store.as_ref().expect("admission requires the store");
+                                collectors.effect(stage, plan, store)
                             }
                         }
                     },

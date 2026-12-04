@@ -122,19 +122,19 @@ fn identity(handle: windows_sys::Win32::Foundation::HANDLE, directory: bool) -> 
                 handle,
                 FileAttributeTagInfo,
                 (&raw mut tag).cast(),
-                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+                u32::try_from(size_of::<FILE_ATTRIBUTE_TAG_INFO>()).expect("size fits in u32"),
             ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileStandardInfo,
                 (&raw mut standard).cast(),
-                size_of::<FILE_STANDARD_INFO>() as u32,
+                u32::try_from(size_of::<FILE_STANDARD_INFO>()).expect("size fits in u32"),
             ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileIdInfo,
                 (&raw mut id).cast(),
-                size_of::<FILE_ID_INFO>() as u32,
+                u32::try_from(size_of::<FILE_ID_INFO>()).expect("size fits in u32"),
             ) != 0
     };
     check(
@@ -169,7 +169,7 @@ fn nt_open_relative(
         Buffer: units.as_mut_ptr(),
     };
     let attributes = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).expect("size fits in u32"),
         RootDirectory: parent.as_raw_handle(),
         ObjectName: &raw const object,
         Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
@@ -198,7 +198,7 @@ fn nt_open_relative(
     };
     if status < 0 {
         let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(code as i32));
+        return Err(io::Error::from_raw_os_error(code.cast_signed()));
     }
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::other("invalid handle returned"));
@@ -218,7 +218,7 @@ fn probe_relative(parent: &File, name: &str) -> io::Result<Option<File>> {
         Ok(file) => Ok(Some(file)),
         Err(error)
             if error.kind() == io::ErrorKind::NotFound
-                || error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) =>
+                || error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()) =>
         {
             Ok(None)
         }
@@ -249,7 +249,7 @@ fn listing_bounded(
         };
         if ok == 0 {
             let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+            if error.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) {
                 return Ok(found);
             }
             return Err(Failure::Check("media_inventory"));
@@ -424,7 +424,7 @@ fn verify_native_lease(
         FILE_NON_DIRECTORY_FILE,
     ) {
         Ok(file) => file,
-        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.cast_signed()) => {
             return Err(Failure::Check("native_lease_busy"));
         }
         Err(_) => return Err(Failure::Check("native_lease_open")),
@@ -439,19 +439,19 @@ fn verify_native_lease(
             handle,
             FileAttributeTagInfo,
             (&raw mut tag).cast(),
-            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            u32::try_from(size_of::<FILE_ATTRIBUTE_TAG_INFO>()).expect("size fits in u32"),
         ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileStandardInfo,
                 (&raw mut standard).cast(),
-                size_of::<FILE_STANDARD_INFO>() as u32,
+                u32::try_from(size_of::<FILE_STANDARD_INFO>()).expect("size fits in u32"),
             ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileIdInfo,
                 (&raw mut id).cast(),
-                size_of::<FILE_ID_INFO>() as u32,
+                u32::try_from(size_of::<FILE_ID_INFO>()).expect("size fits in u32"),
             ) != 0
     };
     check(queried, "native_lease_identity")?;
@@ -937,7 +937,7 @@ impl Ledger {
                         file.as_raw_handle(),
                         FileStandardInfo,
                         (&raw mut standard).cast(),
-                        size_of::<FILE_STANDARD_INFO>() as u32,
+                        struct_size_u32::<FILE_STANDARD_INFO>(),
                     )
                 } != 0,
                 "allocated_length",
@@ -1590,3 +1590,7 @@ impl Ledger {
 mod inventory;
 #[cfg(test)]
 mod store_preflight;
+
+fn struct_size_u32<T>() -> u32 {
+    u32::try_from(std::mem::size_of::<T>()).expect("size fits in u32")
+}

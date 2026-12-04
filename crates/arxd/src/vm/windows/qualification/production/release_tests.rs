@@ -215,7 +215,7 @@ fn test_release_clock_crossing_commits_without_stop_success() -> Result<()> {
             deadline
         } else {
             other.execute_batch("ROLLBACK").unwrap();
-            deadline - Duration::from_nanos(1)
+            deadline.checked_sub(Duration::from_nanos(1)).unwrap()
         };
         clock(reading)
     })?;

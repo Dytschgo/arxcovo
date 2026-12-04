@@ -382,7 +382,7 @@ impl Acceptance<'_> {
 
     async fn clone(&mut self, golden: &Golden, guest: Guest, ttl: i64, replay: bool) -> Result<Vm> {
         let issued_at = clock_sample()?;
-        let ttl_duration = Duration::from_secs(ttl as u64);
+        let ttl_duration = Duration::from_secs(ttl.cast_unsigned());
         let template = hex::encode(golden.template);
         let (completed, receipt, args) = self
             .operation(
@@ -1592,7 +1592,7 @@ fn store_identity(file: &File) -> Result<FileIdentity> {
                 file.as_raw_handle(),
                 FileIdInfo,
                 std::ptr::from_mut(&mut id).cast(),
-                size_of_val(&id) as u32,
+                u32::try_from(size_of_val(&id)).expect("size fits in u32"),
             )
         } != 0,
         "store_file_identity",

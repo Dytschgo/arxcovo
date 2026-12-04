@@ -80,7 +80,7 @@ pub(super) fn transfer(
     ) == 0
     {
         let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+        if error.raw_os_error() != Some(ERROR_IO_PENDING.cast_signed()) {
             // SAFETY: the operation did not start, so nothing references the allocations.
             drop(unsafe { io.reclaim() });
             return Err(TransferError::Os(error));
