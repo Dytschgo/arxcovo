@@ -447,6 +447,14 @@ impl<C: Clock> Build<'_, C> {
         let result = self
             .drive(effects, &primary, reserve_verification, &progress)
             .await;
+        // The seal transaction has already published success. The primary
+        // lease stays owned until the drop below, which is before this
+        // function returns. A test can stop in that window; production does
+        // not.
+        #[cfg(test)]
+        if matches!(result, Ok(Status::Succeeded)) {
+            effects.crossing("sealed-lease");
+        }
         drop(primary);
         match result {
             Ok(status) => Ok(status),
