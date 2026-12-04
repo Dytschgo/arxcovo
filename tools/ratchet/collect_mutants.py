@@ -322,6 +322,19 @@ SCOPES = {
                   "refusals",
         "shards": 3,
     },
+    "cluster-enrollment-anchor-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/cluster/enrollment/anchor.rs"],
+        "tests": [],
+        "lib_tests": "cluster::enrollment::anchor::",
+        "covers": "Cluster enrollment anchor fence: AnchorQueryRefused uniform "
+                  "refusal display, EnrollmentState::pending_voters founded/"
+                  "cluster/time-skew/expiry/unspent checks, canonical "
+                  "BoundVoters::observe/decode/encode/contains membership and "
+                  "duplicate-key checks, and domain-separated SHA-256 "
+                  "JoinAnchor derivation",
+        "shards": 3,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {

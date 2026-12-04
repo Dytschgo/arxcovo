@@ -216,6 +216,14 @@ red time.
   ascending node IDs, `next_node_id` bound, duplicate-key rejection,
   idempotent replay vs `AlreadyFounded`, and `remove` `UnknownNode`,
   idempotent replay, and `LastMember` refusals without platform exclusions.
+  `cluster-enrollment-anchor-fence` measures
+  `crates/arxd/src/cluster/enrollment/anchor.rs` with `cargo test -p arxd
+  --lib cluster::enrollment::anchor::` across three Windows shards, covering
+  `AnchorQueryRefused` uniform refusal formatting, `EnrollmentState::pending_voters`
+  founded, cluster, time-skew, expiry, and unspent checks, canonical
+  `BoundVoters::observe`, `decode`, `encode`, and `contains` membership and
+  duplicate-key checks, and domain-separated SHA-256 `JoinAnchor` derivation
+  without platform exclusions.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
