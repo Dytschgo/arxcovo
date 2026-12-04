@@ -59,6 +59,7 @@ pub enum Status {
     Failed,
 }
 impl Status {
+    #[must_use]
     pub fn token(self) -> &'static str {
         match self {
             Self::NotInstalled => "not-installed",
@@ -138,12 +139,11 @@ impl Query {
     pub fn macos_status(self, primary: Artifact) -> Result<Status, Error> {
         match (primary, self) {
             (Artifact::Absent, Self::Absent) => Ok(Status::NotInstalled),
-            (Artifact::Identical, Self::Absent) => Ok(Status::Stopped),
-            (Artifact::Identical, Self::Ours(State::Running)) => Ok(Status::Running),
-            (Artifact::Identical, Self::Ours(State::Starting)) => Ok(Status::Starting),
             // Loaded but idle after a clean exit. `start` skips bootstrap for a
             // loaded job, so recovery is `stop` (bootout) followed by `start`.
-            (Artifact::Identical, Self::Ours(State::Stopped)) => Ok(Status::Stopped),
+            (Artifact::Identical, Self::Absent | Self::Ours(State::Stopped)) => Ok(Status::Stopped),
+            (Artifact::Identical, Self::Ours(State::Running)) => Ok(Status::Running),
+            (Artifact::Identical, Self::Ours(State::Starting)) => Ok(Status::Starting),
             _ => Err(Error::Manager),
         }
     }
@@ -167,6 +167,7 @@ impl Query {
     }
 }
 /// Every property occurs exactly once. Raw bytes never escape this parser.
+#[must_use]
 pub fn systemd(success: bool, stdout: &[u8]) -> Query {
     if !success || stdout.len() > 4096 {
         return Query::Unknown;
@@ -264,6 +265,7 @@ const ARXD_PROFILE: LaunchdProfile<'static> = LaunchdProfile {
 /// Bounded, fail-closed reading of `launchctl print system/com.arxcovo.arxd`.
 /// Raw bytes never escape this parser. launchctl(1) calls `print` output
 /// unstable, so anything outside the reviewed tuples is Unknown.
+#[must_use]
 pub fn launchd(observation: LaunchdObservation<'_>) -> Query {
     launchd_with(&observation, &ARXD_PROFILE)
 }
@@ -665,7 +667,11 @@ mod launchd_profile_tests {
     }
     /// Synthetic loaded shape (tab-indented, nested blocks); not a native capture.
     fn print(path: &str, state: &str, program: &str, args: &[&str], extra: &str) -> Vec<u8> {
-        let args: String = args.iter().map(|a| format!("\t\t{a}\n")).collect();
+        let mut formatted_args = String::new();
+        for arg in args {
+            let _ = std::fmt::Write::write_fmt(&mut formatted_args, format_args!("\t\t{arg}\n"));
+        }
+        let args = formatted_args;
         format!(
             "system/com.arxcovo.arxd = {{\n\tactive count = 1\n\tpath = {path}\n\ttype = LaunchDaemon\n\tstate = {state}\n\n\tprogram = {program}\n\targuments = {{\n{args}\t}}\n\n\tdefault environment = {{\n\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin\n\t}}\n\n\tevent triggers = {{\n\t\tsynthetic => {{\n\t\t\tstate = 1\n\t\t\tpath = /nested\n\t\t}}\n\t}}\n\n\tdomain = system\n\tlast exit code = (never exited)\n{extra}}}\n"
         )
@@ -1089,10 +1095,11 @@ mod launchd_profile_tests {
             for a in [Artifact::Absent, Artifact::Identical, Artifact::Foreign] {
                 let expected = match (a, q) {
                     (Artifact::Absent, Query::Absent) => Ok(Status::NotInstalled),
-                    (Artifact::Identical, Query::Absent) => Ok(Status::Stopped),
+                    (Artifact::Identical, Query::Absent | Query::Ours(State::Stopped)) => {
+                        Ok(Status::Stopped)
+                    }
                     (Artifact::Identical, Query::Ours(State::Running)) => Ok(Status::Running),
                     (Artifact::Identical, Query::Ours(State::Starting)) => Ok(Status::Starting),
-                    (Artifact::Identical, Query::Ours(State::Stopped)) => Ok(Status::Stopped),
                     _ => Err(Error::Manager),
                 };
                 assert_eq!(q.macos_status(a), expected, "exhaustive-macos-status");

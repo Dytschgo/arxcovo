@@ -141,6 +141,7 @@ impl Plan {
     pub(super) fn test_operations_mut(&mut self) -> &mut [Operation] {
         &mut self.operations
     }
+    #[must_use]
     pub fn operations(&self) -> &[Operation] {
         &self.operations
     }

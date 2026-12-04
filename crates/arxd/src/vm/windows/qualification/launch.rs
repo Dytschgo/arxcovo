@@ -763,20 +763,19 @@ impl RecipeCommands<'_> {
             .chain(media.into_iter().map(|(_, pin)| pin))
             .collect();
         let (mut active, io) = self.command(plan, pins, generation, stage, finalization_slots)?;
-        let running = self
-            .watch(async {
-                Ok(active
-                    .core
-                    .boot(
-                        Some((&self.baseline.held.token, &serial)),
-                        io,
-                        self.cancel,
-                        || self.live(),
-                        || true,
-                    )
-                    .await)
-            })
-            .await;
+        let running = Box::pin(self.watch(async {
+            Ok(active
+                .core
+                .boot(
+                    Some((&self.baseline.held.token, &serial)),
+                    io,
+                    self.cancel,
+                    || self.live(),
+                    || true,
+                )
+                .await)
+        }))
+        .await;
         match running {
             Ok(Ok(BootOutcome::InstallerReleased(pair, _))) => Ok(pair),
             Ok(Ok(BootOutcome::Installed(channel))) => {
@@ -950,34 +949,33 @@ pub(super) async fn run_ubuntu(
     let stage = budget
         .stage(InstallerPhase::UbuntuInstall, LIMIT)
         .ok_or(reason)?;
-    commands
-        .install_or_boot(
-            BootFiles {
-                disk,
-                vars,
-                backing: None,
-                media: vec![
-                    (
-                        ArtifactRole::UbuntuInstallIso,
-                        bound_pin(&iso.path, iso, 8 * GIB)?,
-                    ),
-                    (ArtifactRole::UbuntuCidata, seed),
-                    (
-                        ArtifactRole::UbuntuKernel,
-                        bound_pin(&kernel.path, kernel, 64 << 20)?,
-                    ),
-                    (
-                        ArtifactRole::UbuntuInitrd,
-                        bound_pin(&initrd.path, initrd, 512 << 20)?,
-                    ),
-                ],
-            },
-            Some(stage),
-            None,
-            2,
-            |_| Box::pin(async { Err(NativeRefusal::InstallerPhaseMismatch) }),
-        )
-        .await?;
+    Box::pin(commands.install_or_boot(
+        BootFiles {
+            disk,
+            vars,
+            backing: None,
+            media: vec![
+                (
+                    ArtifactRole::UbuntuInstallIso,
+                    bound_pin(&iso.path, iso, 8 * GIB)?,
+                ),
+                (ArtifactRole::UbuntuCidata, seed),
+                (
+                    ArtifactRole::UbuntuKernel,
+                    bound_pin(&kernel.path, kernel, 64 << 20)?,
+                ),
+                (
+                    ArtifactRole::UbuntuInitrd,
+                    bound_pin(&initrd.path, initrd, 512 << 20)?,
+                ),
+            ],
+        },
+        Some(stage),
+        None,
+        2,
+        |_| Box::pin(async { Err(NativeRefusal::InstallerPhaseMismatch) }),
+    ))
+    .await?;
 
     let mut golden = open_material(&disk_path, Some(disk_id), false)?;
     let mut golden_vars = open_material(&vars_path, Some(vars_id), false)?;
@@ -1009,41 +1007,40 @@ pub(super) async fn run_ubuntu(
     let isolated = match script {
         Ok(script) => {
             let signal = cancel.clone();
-            commands
-                .install_or_boot(
-                    BootFiles {
-                        disk: overlay,
-                        vars: verify_vars,
-                        backing: Some(backing),
-                        media: vec![],
-                    },
-                    None,
-                    None,
-                    4,
-                    |guest| {
-                        Box::pin(async move {
-                            let execute = |payload: &str| payload.to_owned();
-                            if guest
-                                .run_script(&signal, execute(UBUNTU_DETACHED_HEALTH), 30)
-                                .await
+            Box::pin(commands.install_or_boot(
+                BootFiles {
+                    disk: overlay,
+                    vars: verify_vars,
+                    backing: Some(backing),
+                    media: vec![],
+                },
+                None,
+                None,
+                4,
+                |guest| {
+                    Box::pin(async move {
+                        let execute = |payload: &str| payload.to_owned();
+                        if guest
+                            .run_script(&signal, execute(UBUNTU_DETACHED_HEALTH), 30)
+                            .await
+                            != Ok((ScriptStatus::Exited, Some(0)))
+                            || guest.run_script(&signal, script, 30).await
                                 != Ok((ScriptStatus::Exited, Some(0)))
-                                || guest.run_script(&signal, script, 30).await
-                                    != Ok((ScriptStatus::Exited, Some(0)))
-                                || guest
-                                    .run_script(&signal, execute("/usr/bin/sleep 60"), 2)
-                                    .await
-                                    != Ok((ScriptStatus::TimedOut, None))
-                                || guest.run_script(&signal, execute("exit 7"), 5).await
-                                    != Ok((ScriptStatus::Exited, Some(7)))
-                            {
-                                return Err(NativeRefusal::GuestEndpointUnverified);
-                            }
-                            Ok(())
-                        })
-                    },
-                )
-                .await
-                .map(|_| ())
+                            || guest
+                                .run_script(&signal, execute("/usr/bin/sleep 60"), 2)
+                                .await
+                                != Ok((ScriptStatus::TimedOut, None))
+                            || guest.run_script(&signal, execute("exit 7"), 5).await
+                                != Ok((ScriptStatus::Exited, Some(7)))
+                        {
+                            return Err(NativeRefusal::GuestEndpointUnverified);
+                        }
+                        Ok(())
+                    })
+                },
+            ))
+            .await
+            .map(|_| ())
         }
         Err(error) => Err(error),
     };

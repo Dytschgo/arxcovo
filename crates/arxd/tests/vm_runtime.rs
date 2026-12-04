@@ -921,7 +921,11 @@ async fn installer_deadline_clips_startup_progress_and_later_stages() {
     let stage = windows.stage(setup, Duration::MAX).unwrap();
     let (mut qmp, mut peer) = installer_qmp(stage, &cancel, vec![]).await;
     let mut observe = Box::pin(qmp.observe_installer_shutdown(&cancel));
-    for leap in [hour - short * 2, hour - short, hour - short] {
+    for leap in [
+        hour.checked_sub(short * 2).unwrap(),
+        hour.checked_sub(short).unwrap(),
+        hour.checked_sub(short).unwrap(),
+    ] {
         assert!(polled_pending(observe.as_mut()));
         advance(leap).await;
         record(&mut peer, installer_reset()).await;
@@ -1513,12 +1517,22 @@ async fn guest_readiness_tolerates_a_late_service_within_the_fixed_budget() {
     let (qmp, events, serial, mut guest) = started_vm().await;
     let start = tokio::time::Instant::now();
     let task = readiness(qmp, serial, Shutdown::default());
-    tokio::time::sleep(GUEST_READY_BUDGET - Duration::from_secs(1)).await;
+    tokio::time::sleep(
+        GUEST_READY_BUDGET
+            .checked_sub(Duration::from_secs(1))
+            .unwrap(),
+    )
+    .await;
     events.send(port(true)).unwrap();
     let challenge = guest_hello(&mut guest).await;
     guest_ack(&mut guest, &challenge).await;
     assert!(task.await.unwrap().0.is_ok());
-    assert!(start.elapsed() >= GUEST_READY_BUDGET - Duration::from_secs(1));
+    assert!(
+        start.elapsed()
+            >= GUEST_READY_BUDGET
+                .checked_sub(Duration::from_secs(1))
+                .unwrap()
+    );
 
     // Never answers: refused exactly at the budget.
     let (qmp, _events, serial, _guest) = started_vm().await;

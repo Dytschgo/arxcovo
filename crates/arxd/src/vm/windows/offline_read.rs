@@ -195,7 +195,7 @@ impl ReleasedPair {
             .zip([MAX_DISK_BYTES, MAX_VARS_BYTES])
         {
             let pin = self.pins.get(index).ok_or(Invalid)?;
-            let root = pin._ancestors.first().ok_or(Invalid)?;
+            let root = pin.ancestors.first().ok_or(Invalid)?;
             verify_volume_root(
                 &pin.path.as_str()[..3],
                 file_identity(root, true).map_err(|_| Invalid)?.0,

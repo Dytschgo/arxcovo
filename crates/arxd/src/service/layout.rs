@@ -130,24 +130,31 @@ impl Layout {
             _ => Self::unix(platform),
         }
     }
+    #[must_use]
     pub fn platform(&self) -> Platform {
         self.platform
     }
+    #[must_use]
     pub fn binary(&self) -> &Path {
         &self.binary
     }
+    #[must_use]
     pub fn config(&self) -> &Path {
         &self.config
     }
+    #[must_use]
     pub fn state(&self) -> &Path {
         &self.state
     }
+    #[must_use]
     pub fn endpoint(&self) -> &Path {
         &self.endpoint
     }
+    #[must_use]
     pub fn artifact(&self) -> &Path {
         &self.artifact
     }
+    #[must_use]
     pub fn private_dirs(&self) -> &[PathBuf] {
         &self.private_dirs
     }
@@ -163,6 +170,7 @@ impl Layout {
     pub fn dashboard_state(&self) -> PathBuf {
         self.state.join("dashboard")
     }
+    #[must_use]
     pub fn workspace_disjoint(&self, workspace: &str) -> bool {
         let Some(w) = lexical(workspace, self.platform) else {
             return false;

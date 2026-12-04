@@ -499,7 +499,7 @@ async fn read_plaintext(tls: &mut TlsStream<TcpStream>, buffer: &mut Vec<u8>) {
 
 #[tokio::test]
 async fn client_refuses_wrong_identity_and_wrong_method_with_zero_proof() {
-    within(async {
+    Box::pin(within(async {
         let csr = signed_csr(false);
         let f = fixture();
         let wrong_root = fixture().root;
@@ -577,7 +577,7 @@ async fn client_refuses_wrong_identity_and_wrong_method_with_zero_proof() {
             done.await.unwrap();
             assert_eq!(observed.load(SeqCst), 0, "unauthorized plaintext");
         }
-    })
+    }))
     .await;
 }
 

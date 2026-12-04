@@ -37,6 +37,7 @@ pub enum ExitCode {
     NotServiceManager = 10,
 }
 impl ExitCode {
+    #[must_use]
     pub fn category(self) -> &'static str {
         match self {
             Self::Clean => "service-stopped",
@@ -70,6 +71,7 @@ impl Shutdown {
     pub fn cancel(&self) {
         self.0.send_replace(true);
     }
+    #[must_use]
     pub fn is_cancelled(&self) -> bool {
         *self.cancel_state()
     }
@@ -247,6 +249,7 @@ async fn pending<F: Future<Output = Result<(), ExitCode>>, R: Reporter>(
 
 /// Enter the OS manager adapter with the concrete fixed-layout application.
 /// No foreground configuration or test hook is selectable from this entry.
+#[must_use]
 pub fn run() -> ExitCode {
     #[cfg(windows)]
     {
@@ -296,6 +299,7 @@ pub fn owner_worker_entry(args: &[std::ffi::OsString]) -> i32 {
     owner_worker::worker_main(args)
 }
 
+#[must_use]
 pub fn cluster_entry(args: &[std::ffi::OsString]) -> Option<i32> {
     crate::cluster::consensus::activation::entry(args)
 }

@@ -86,7 +86,10 @@ async fn greeting_reply_correlation_and_paused_state_fail_closed() {
             reader_override: RefCell::new(Some(Box::new(client))),
             ..Fake::default()
         };
-        assert_eq!(host.run().await.paused, Err(Failure::Paused(reason)));
+        assert_eq!(
+            Box::pin(host.run()).await.paused,
+            Err(Failure::Paused(reason))
+        );
         assert_eq!(
             host.steps()
                 .iter()
@@ -142,7 +145,7 @@ async fn acknowledgement_cannot_cure_late_stdio_write() {
             pre_stop_exit: (write == 3).then_some(42),
             ..Fake::default()
         };
-        let result = host.run().await;
+        let result = Box::pin(host.run()).await;
         assert_eq!(
             result.paused,
             Err(Failure::Paused(PausedCheck::DispatchUnconfirmed {
@@ -200,7 +203,7 @@ async fn child_exit_at_either_accelerator_liveness_gate_names_the_gate_and_snaps
             child_exit_at: Some(gate),
             ..Fake::default()
         };
-        let result = host.run().await;
+        let result = Box::pin(host.run()).await;
         let detail = PausedCheck::AcceleratorChildLiveness { gate };
         assert_eq!(result.paused, Err(Failure::Paused(detail)));
         // Both gates keep their Job refusal class for other launch purposes.
@@ -280,7 +283,7 @@ async fn paused_accelerator_report_preserves_schema_and_payload_refusals() {
             query_accelerator: true,
             ..Fake::default()
         };
-        let result = host.run().await;
+        let result = Box::pin(host.run()).await;
         assert_eq!(result.paused, Err(Failure::Paused(detail)));
         assert_eq!(result.release, StopDisposition::DirtyRelease);
         assert!(!host.completed_phases.get().prelaunch);

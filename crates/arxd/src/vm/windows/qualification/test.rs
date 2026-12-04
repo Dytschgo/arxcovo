@@ -679,12 +679,24 @@ mod tests {
         pvd[0] = 1;
         pvd[1..6].copy_from_slice(b"CD001");
         pvd[6] = 1;
-        pvd[128..130].copy_from_slice(&(SECTOR as u16).to_le_bytes());
-        pvd[130..132].copy_from_slice(&(SECTOR as u16).to_be_bytes());
-        let root_rec = iso_entry(18, SECTOR as u32, true, &[0]);
+        pvd[128..130]
+            .copy_from_slice(&(u16::try_from(SECTOR).expect("sector fits in u16")).to_le_bytes());
+        pvd[130..132]
+            .copy_from_slice(&(u16::try_from(SECTOR).expect("sector fits in u16")).to_be_bytes());
+        let root_rec = iso_entry(
+            18,
+            u32::try_from(SECTOR).expect("sector fits in u32"),
+            true,
+            &[0],
+        );
         pvd[156..156 + root_rec.len()].copy_from_slice(&root_rec);
         // Sector 18: root directory containing CASPER at LBA 19.
-        let casper_rec = iso_entry(19, SECTOR as u32, true, b"CASPER");
+        let casper_rec = iso_entry(
+            19,
+            u32::try_from(SECTOR).expect("sector fits in u32"),
+            true,
+            b"CASPER",
+        );
         iso[18 * SECTOR..18 * SECTOR + casper_rec.len()].copy_from_slice(&casper_rec);
         // Sector 19: casper directory containing VMLINUZ.;1 (LBA 20) and INITRD.;1 (LBA 21).
         let vmlinuz_rec = iso_entry(20, kernel.len() as u32, false, b"VMLINUZ.;1");
@@ -954,7 +966,7 @@ mod tests {
         // unmounted-drive I/O failure -> Indeterminate.
         let mut mismatched_db =
             PathPin::open(&path_a.join("activity.sqlite3").unwrap(), false, true).unwrap();
-        mismatched_db._ancestors[0] = open_directory(path_a.as_str()).unwrap();
+        mismatched_db.ancestors[0] = open_directory(path_a.as_str()).unwrap();
         assert_eq!(
             read_guarded_host(&store_a, &mismatched_db, &lock_a),
             Err(Invalidation::Confirmed(DIST))

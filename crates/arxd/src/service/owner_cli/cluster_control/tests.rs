@@ -72,7 +72,7 @@ fn valid_paste() -> Paste {
         .finalize();
     inner[128..].copy_from_slice(&check[..4]);
     let mut body = vec![4, 192, 168, 1, 42, 0x23, 0x45];
-    body.extend((root.len() as u16).to_be_bytes());
+    body.extend((u16::try_from(root.len()).expect("length fits in u16")).to_be_bytes());
     body.extend(root);
     body.extend(format!("arxj2-{}", hex::encode(inner)).bytes());
     let check = Sha256::new()

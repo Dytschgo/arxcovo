@@ -532,8 +532,8 @@ pub(in crate::vm::windows::qualification) fn duplicate(
 ) -> Result<PathPin, NativeRefusal> {
     let duplicate = |file: &File| file.try_clone().map_err(|_| REFUSED);
     Ok(PathPin {
-        _ancestors: pin
-            ._ancestors
+        ancestors: pin
+            .ancestors
             .iter()
             .map(duplicate)
             .collect::<Result<_, _>>()?,

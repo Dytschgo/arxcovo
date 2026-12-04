@@ -70,7 +70,11 @@ unsafe impl Send for Status {}
 impl Status {
     fn publish(&self, failed: bool) -> bool {
         let (state, controls, hint) = match self.phase {
-            Phase::Starting => (SERVICE_START_PENDING, 0, START_BUDGET.as_millis() as u32),
+            Phase::Starting => (
+                SERVICE_START_PENDING,
+                0,
+                u32::try_from(START_BUDGET.as_millis()).expect("start budget fits in u32"),
+            ),
             Phase::Running => (
                 SERVICE_RUNNING,
                 SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
@@ -399,7 +403,7 @@ fn discover_once(stop: &OwnedHandle, deadline: Instant) -> Result<Discovery, &'s
             Ok(device) => device,
             Err(error)
                 if matches!(
-                    error.raw_os_error().map(|code| code.cast_unsigned()),
+                    error.raw_os_error().map(i32::cast_unsigned),
                     Some(ERROR_FILE_NOT_FOUND | ERROR_NO_SUCH_DEVICE | ERROR_DEVICE_NOT_CONNECTED)
                 ) =>
             {
@@ -581,7 +585,8 @@ pub(super) fn serve_sessions(
     let mut port = first;
     loop {
         session(port)?;
-        let pause = backoff.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        let pause = u32::try_from(backoff.as_millis().min(u128::from(u32::MAX - 1)))
+            .expect("millis fit in u32");
         if signaled(stop.as_raw_handle(), pause).map_err(|_| "service cancellation unavailable")? {
             return Ok(());
         }

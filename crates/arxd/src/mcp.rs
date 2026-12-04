@@ -255,7 +255,7 @@ impl ServerHandler for Inventory {
                             "properties":{
                                 "limit":{"type":"integer","minimum":1,"maximum":50,"default":20},
                                 "before_id":{"type":"integer","minimum":1},
-                                "activity_id":{"type":"integer","minimum":1,"maximum":9223372036854775807_i64},
+                                "activity_id":{"type":"integer","minimum":1,"maximum":9_223_372_036_854_775_807_i64},
                                 "include_reads":{"type":"boolean","default":false}
                             },
                             "additionalProperties":false,
@@ -505,11 +505,10 @@ impl ServerHandler for Inventory {
                         id,
                         Outcome::Refused,
                         &crate::store::Metadata {
-                            reason: Some(
-                                self.activity
-                                    .service_reason()
-                                    .map_or(Reason::Unavailable, |r| r.stored_reason()),
-                            ),
+                            reason: Some(self.activity.service_reason().map_or(
+                                Reason::Unavailable,
+                                super::service::preflight::ExecutionUnavailable::stored_reason,
+                            )),
                             ..Default::default()
                         },
                     )

@@ -74,6 +74,7 @@ pub struct Observed {
     protection: Protection,
 }
 impl Observed {
+    #[must_use]
     pub fn protection(&self) -> &Protection {
         &self.protection
     }

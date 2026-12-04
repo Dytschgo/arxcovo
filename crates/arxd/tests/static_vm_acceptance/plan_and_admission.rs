@@ -1,5 +1,7 @@
 //! Static VM plan validation and admission evidence.
 
+use std::fmt::Write;
+
 use super::*;
 
 #[test]
@@ -285,10 +287,10 @@ fn public_egress_policy_check_enforces_slirp_private_and_enrolled_lan_denies() {
             "version=1\ninterface_index=7\ninterface_luid=1689399632855040\nsource=192.168.1.50\ngateway=192.168.1.1\n",
         );
         for d in denies {
-            head.push_str(&format!("deny={d}\n"));
+            let _ = writeln!(head, "deny={d}");
         }
         let fp = hex::encode(Sha256::digest(head.as_bytes()));
-        head.push_str(&format!("fingerprint={fp}\n"));
+        let _ = writeln!(head, "fingerprint={fp}");
         head.into_bytes()
     };
 

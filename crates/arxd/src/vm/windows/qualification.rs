@@ -567,7 +567,7 @@ impl Baseline {
     /// # Errors
     /// Returns [`NativeRefusal`] when the Ubuntu recipe probe is refused.
     pub async fn run_ubuntu_recipe(&self, cancel: &Shutdown) -> Result<RecipeProbe, NativeRefusal> {
-        launch::run_ubuntu(self, cancel).await
+        Box::pin(launch::run_ubuntu(self, cancel)).await
     }
 
     /// # Errors
@@ -586,7 +586,7 @@ impl Baseline {
         &self,
         cancel: &Shutdown,
     ) -> Result<RecipeProbe, NativeRefusal> {
-        launch::run_windows(self, cancel).await
+        Box::pin(launch::run_windows(self, cancel)).await
     }
 
     /// # Errors
@@ -736,6 +736,7 @@ fn measured<T>(value: Option<T>) -> Measured<T> {
 /// The local invalidation projection. A dependency whose observation was
 /// refused, or that no reviewed collector measures yet, stays unmeasured,
 /// which keeps every native trial unsealable.
+#[must_use]
 fn dependencies(p: &Preflight) -> Dependencies {
     use crate::vm::qualification_record::*;
     let s = &p.store;

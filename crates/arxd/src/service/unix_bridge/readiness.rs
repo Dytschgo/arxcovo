@@ -51,7 +51,11 @@ impl Readiness {
 }
 impl From<SetupFailure> for Cause {
     fn from(f: SetupFailure) -> Self {
-        use SetupFailure::*;
+        use SetupFailure::{
+            Delegation, EnableRuns, EnableUnit, Hardening, Identity, KillInterface, KillTimeout,
+            LeafRemoval, LeafStructure, Locate, Panicked, Postcondition, Root, Runs, Stopped,
+            Supervisor, Unit, UnitState, VerifyFailed,
+        };
         match f {
             Hardening => Self::Hardening,
             KillTimeout | LeafRemoval | VerifyFailed | Panicked => Self::Janitor,

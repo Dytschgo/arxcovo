@@ -679,6 +679,7 @@ impl ServiceConfig {
             .as_ref()
             .map(|dashboard| dashboard.listen)
     }
+    #[must_use]
     pub fn client_identity(&self) -> &str {
         &self.wire.client.identity
     }
@@ -712,9 +713,11 @@ impl ServiceConfig {
     pub fn owner_vm_config(&self) -> Option<&str> {
         self.wire.owner.as_ref()?.vm_config.as_deref()
     }
+    #[must_use]
     pub fn workspace(&self) -> &str {
         &self.wire.workspace
     }
+    #[must_use]
     pub fn environment(&self) -> &BTreeMap<String, String> {
         &self.wire.environment
     }
@@ -724,6 +727,7 @@ impl ServiceConfig {
             .iter()
             .map(|a| (a.principal.as_str(), a.token_sha256.as_str()))
     }
+    #[must_use]
     pub fn limits(&self) -> (u8, u64, u32) {
         (
             self.wire.limits.max_concurrent_runs,
@@ -731,9 +735,11 @@ impl ServiceConfig {
             self.wire.limits.pids,
         )
     }
+    #[must_use]
     pub fn rights(&self) -> Rights {
         self.wire.rights
     }
+    #[must_use]
     pub fn granted_batch_right(&self) -> bool {
         self.wire.granted_batch_right
     }

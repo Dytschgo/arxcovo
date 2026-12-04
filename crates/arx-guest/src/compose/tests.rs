@@ -423,25 +423,22 @@ impl Docker {
             }
             ["volume", "ls", "--format", "json"] => {
                 let extra = self.output_canary.as_deref();
-                let lines: String = self
-                    .volumes
-                    .iter()
-                    .map(|(name, token)| {
-                        let labels = if token.is_empty() {
-                            String::new()
-                        } else {
-                            format!("{VOLUME_LABEL}={token}")
-                        };
-                        let mut obj = json!({
-                            "Name": name,
-                            "Labels": labels,
-                        });
-                        if let Some(canary) = extra {
-                            obj["Driver"] = json!(canary);
-                        }
-                        format!("{obj}\n")
-                    })
-                    .collect();
+                let mut lines = String::new();
+                for (name, token) in &self.volumes {
+                    let labels = if token.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{VOLUME_LABEL}={token}")
+                    };
+                    let mut obj = json!({
+                        "Name": name,
+                        "Labels": labels,
+                    });
+                    if let Some(canary) = extra {
+                        obj["Driver"] = json!(canary);
+                    }
+                    let _ = std::fmt::Write::write_fmt(&mut lines, format_args!("{obj}\n"));
+                }
                 exited(0, lines)
             }
             ["volume", "inspect", "--format", "{{.Mountpoint}}", name] => {
@@ -475,25 +472,22 @@ impl Docker {
             }
             ["network", "ls", "--no-trunc", "--format", "json"] => {
                 let extra = self.output_canary.as_deref();
-                let lines: String = self
-                    .networks
-                    .values()
-                    .map(|net| {
-                        let labels = match &net.project_label {
-                            Some(p) => format!("{PROJECT_LABEL}={p}"),
-                            None => String::new(),
-                        };
-                        let mut obj = json!({
-                            "ID": net.id,
-                            "Name": net.name,
-                            "Labels": labels,
-                        });
-                        if let Some(canary) = extra {
-                            obj["Scope"] = json!(canary);
-                        }
-                        format!("{obj}\n")
-                    })
-                    .collect();
+                let mut lines = String::new();
+                for net in self.networks.values() {
+                    let labels = match &net.project_label {
+                        Some(p) => format!("{PROJECT_LABEL}={p}"),
+                        None => String::new(),
+                    };
+                    let mut obj = json!({
+                        "ID": net.id,
+                        "Name": net.name,
+                        "Labels": labels,
+                    });
+                    if let Some(canary) = extra {
+                        obj["Scope"] = json!(canary);
+                    }
+                    let _ = std::fmt::Write::write_fmt(&mut lines, format_args!("{obj}\n"));
+                }
                 exited(0, lines)
             }
             ["network", "rm", id] => {
@@ -691,28 +685,23 @@ impl Docker {
                     }
                     ["ps", "--all", "--format", "json"] => {
                         let extra = self.output_canary.as_deref();
-                        let lines: String = self
-                            .containers
-                            .get(&project)
-                            .into_iter()
-                            .flatten()
-                            .map(|container| {
-                                let mut obj = json!({
-                                    "ID": container.id,
-                                    "Service": container.service,
-                                    "State": container.state,
-                                    "Health": "",
-                                    "Labels": format!(
-                                        "org.arxcovo.project={project},org.arxcovo.revision={}",
-                                        container.revision
-                                    ),
-                                });
-                                if let Some(canary) = extra {
-                                    obj["Status"] = json!(canary);
-                                }
-                                format!("{obj}\n")
-                            })
-                            .collect();
+                        let mut lines = String::new();
+                        for container in self.containers.get(&project).into_iter().flatten() {
+                            let mut obj = json!({
+                                "ID": container.id,
+                                "Service": container.service,
+                                "State": container.state,
+                                "Health": "",
+                                "Labels": format!(
+                                    "org.arxcovo.project={project},org.arxcovo.revision={}",
+                                    container.revision
+                                ),
+                            });
+                            if let Some(canary) = extra {
+                                obj["Status"] = json!(canary);
+                            }
+                            let _ = std::fmt::Write::write_fmt(&mut lines, format_args!("{obj}\n"));
+                        }
                         exited(0, lines)
                     }
                     other => panic!("unexpected compose arguments {other:?}"),
@@ -1012,7 +1001,7 @@ impl Harness {
         let begun = self.svc.handle(ComposeRequest::ComposeStageBegin {
             id: 1,
             digest: digest.clone(),
-            total_bytes: manifest.len() as u32,
+            total_bytes: u32::try_from(manifest.len()).expect("length fits in u32"),
             chunks,
         });
         let ComposeResponse::ComposeStageProgress { next_index, .. } = begun else {

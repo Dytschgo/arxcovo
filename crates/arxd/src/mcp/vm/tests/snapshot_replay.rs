@@ -263,7 +263,7 @@ async fn test_snapshot_delete_after_restore_hints_one_reaper_period() {
     assert_eq!(
         refused,
         json!({"ok":false,"reason":"cleanup_unconfirmed","retryable":true,
-            "retry_after_ms":crate::vm::reaper::PERIOD.as_millis() as u64})
+            "retry_after_ms":u64::try_from(crate::vm::reaper::PERIOD.as_millis()).expect("period fits in u64")})
     );
     assert_eq!(refused["retry_after_ms"], 5000);
     // The same reason from another tool keeps the two-key shape.

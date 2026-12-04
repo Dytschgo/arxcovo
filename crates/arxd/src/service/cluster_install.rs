@@ -73,6 +73,7 @@ pub enum InstallError {
 }
 
 impl InstallError {
+    #[must_use]
     pub fn token(self) -> &'static str {
         match self {
             Self::Argument => "cluster-config-argument",
@@ -85,6 +86,7 @@ impl InstallError {
             Self::Unsupported => "cluster-config-unsupported",
         }
     }
+    #[must_use]
     pub fn exit_code(self) -> i32 {
         match self {
             Self::Argument | Self::Account | Self::Address | Self::Layout => 3,
@@ -135,6 +137,7 @@ fn overlaps(left: &str, right: &str) -> bool {
 
 /// Mirrors `cluster_owner::address`: at most 100 bytes, `A-Z a-z 0-9 / _ - .`,
 /// canonical, and not directly under `/`.
+#[must_use]
 pub fn owner_socket(value: &str) -> bool {
     posix_path(value)
         && value.len() <= 100
@@ -146,6 +149,7 @@ pub fn owner_socket(value: &str) -> bool {
 
 /// Mirrors `activation::peer_endpoint`: canonical text, nonzero port, and a
 /// private IPv4, CGNAT (100.64.0.0/10) or IPv6 unique-local unicast address.
+#[must_use]
 pub fn endpoint(value: &str) -> Option<SocketAddr> {
     if value.len() > 200 {
         return None;

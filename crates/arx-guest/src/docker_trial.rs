@@ -83,10 +83,11 @@ impl Challenge {
 
     #[must_use]
     pub fn compose_nonce(self) -> String {
-        self.nonce
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        let mut out = String::with_capacity(self.nonce.len() * 2);
+        for byte in self.nonce {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+        }
+        out
     }
 }
 

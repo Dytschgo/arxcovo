@@ -90,7 +90,10 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
 
 fn fixed_path(read: impl FnOnce(*mut u16, u32) -> u32) -> io::Result<PathBuf> {
     let mut buf = [0; MAX_PATH_UNITS];
-    let count = read(buf.as_mut_ptr(), buf.len() as u32) as usize;
+    let count = read(
+        buf.as_mut_ptr(),
+        u32::try_from(buf.len()).expect("path buffer fits in u32"),
+    ) as usize;
     must((1..buf.len()).contains(&count) && !buf[..count].contains(&0))?;
     let path = PathBuf::from(String::from_utf16(&buf[..count]).map_err(|_| refused())?);
     must(path.is_absolute())?;
@@ -168,7 +171,7 @@ fn service_sid() -> io::Result<[u32; 17]> {
     let mut buffer = [0u32; 17];
     let mut bytes = u32::try_from(size_of_val(&buffer)).expect("size fits in u32");
     let mut domain = [0; 64];
-    let mut domain_len = domain.len() as u32;
+    let mut domain_len = u32::try_from(domain.len()).expect("domain buffer fits in u32");
     let mut use_type = 0;
     // SAFETY: fixed local account name and bounded output buffers.
     succeeded(unsafe {
@@ -449,7 +452,7 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
             token.as_raw_handle(),
             TokenIntegrityLevel,
             (&raw const label).cast(),
-            (size_of_val(&label) + size_of_val(&low)) as u32,
+            u32::try_from(size_of_val(&label) + size_of_val(&low)).expect("size fits in u32"),
         )
     })?;
     // An elevated administrator token defaults object ownership to
@@ -1297,7 +1300,7 @@ impl SpawnError {
         match self {
             Self::JobAttribute(error) | Self::Creation(error)
                 if matches!(
-                    error.raw_os_error().map(|code| code.cast_unsigned()),
+                    error.raw_os_error().map(i32::cast_unsigned),
                     Some(ERROR_ACCESS_DENIED | ERROR_PRIVILEGE_NOT_HELD)
                 ) =>
             {
@@ -1502,7 +1505,10 @@ fn prepare(
     let Ok(job) = Job::new() else {
         return Prepared::NoChild(ScriptOutcome::Unavailable);
     };
-    let Ok((reader, writer)) = stdin_pipe(MAX_SCRIPT as u32, pipe_client) else {
+    let Ok((reader, writer)) = stdin_pipe(
+        u32::try_from(MAX_SCRIPT).expect("script limit fits in u32"),
+        pipe_client,
+    ) else {
         return Prepared::NoChild(ScriptOutcome::LaunchFailed);
     };
     let Ok(output) = null_output() else {

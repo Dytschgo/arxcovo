@@ -201,7 +201,11 @@ fn body<F: CgroupFs + ?Sized>(
     clock: &dyn Clock,
     token: &Cancellation,
 ) -> Result<SetupEvidence, SetupFailure> {
-    use SetupFailure::*;
+    use SetupFailure::{
+        Delegation, EnableRuns, EnableUnit, Hardening, Identity, KillInterface, KillTimeout,
+        LeafRemoval, LeafStructure, Locate, Postcondition, Root, Runs, Supervisor, Unit, UnitState,
+        VerifyFailed,
+    };
     stopped(token)?;
     let status = fs.proc_status().map_err(|_| Hardening)?;
     check(

@@ -296,7 +296,7 @@ fn has_exact_leaf(file: &File, name: &str) -> bool {
         GetFinalPathNameByHandleW(
             file.as_raw_handle(),
             path.as_mut_ptr(),
-            path.len() as u32,
+            u32::try_from(path.len()).expect("length fits in u32"),
             VOLUME_NAME_GUID,
         )
     } as usize;

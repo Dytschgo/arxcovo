@@ -995,14 +995,14 @@ impl Run {
                     || self.observe_run(supervisor, false, &|| issuer.epoch().effects_revoked()),
                 ) {
                     Ok(mut launch) => {
-                        self.live(
+                        Box::pin(self.live(
                             supervisor,
                             &start.worker,
                             &mut launch,
                             issuer,
                             || issuer.epoch().effects_revoked(),
                             async |proof| self.settle_proof(supervisor, &proof).await,
-                        )
+                        ))
                         .await
                     }
                     Err(refusal) => {

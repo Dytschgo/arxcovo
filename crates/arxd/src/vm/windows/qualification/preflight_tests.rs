@@ -277,7 +277,7 @@ mod tests {
             ("session mismatch", |e| e.wts[1].session = 3),
             ("disconnected", |e| e.wts[1].state = WTSDisconnected),
             ("locked", |e| {
-                e.wts[0].flags = WTS_SESSIONSTATE_LOCK.cast_signed()
+                e.wts[0].flags = WTS_SESSIONSTATE_LOCK.cast_signed();
             }),
             ("logon incarnation changed", |e| e.wts[1].logon = 101),
             ("input before logon", |e| {

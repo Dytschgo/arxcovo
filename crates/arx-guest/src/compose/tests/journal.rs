@@ -697,7 +697,7 @@ fn contract_g_durable_settlement_and_exact_attribution() {
     {
         let h = Harness::new();
         let digest1 = h.deployed();
-        for i in 0..MAX_JOURNAL as u32 {
+        for i in 0..u32::try_from(MAX_JOURNAL).expect("journal limit fits in u32") {
             let kind = if i % 2 == 0 {
                 OperationKind::Stop
             } else {

@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    fmt::Write,
     fs,
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
@@ -810,10 +811,10 @@ async fn https_origin_request(
     let mut request =
         format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n");
     for (name, value) in extra_headers {
-        request.push_str(&format!("{name}: {value}\r\n"));
+        let _ = write!(request, "{name}: {value}\r\n");
     }
     if let Some(payload) = body {
-        request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+        let _ = write!(request, "Content-Length: {}\r\n", payload.len());
     }
     request.push_str("\r\n");
 

@@ -44,7 +44,7 @@ async fn anchored_preproof_single_voter() {
     let mut node = None;
     let mut blocking = None;
     let mut tls_work = None;
-    let result = timeout_at(work_deadline, async {
+    let result = Box::pin(timeout_at(work_deadline, async {
         let n = ConsensusNode::start(
             1,
             dir.path(),
@@ -160,7 +160,7 @@ async fn anchored_preproof_single_voter() {
             .await
             .unwrap();
         assert_eq!(leaf.identity_commit, replay.identity_commit);
-    })
+    }))
     .await;
     if let Some(work) = blocking.take() {
         timeout_at(cleanup_deadline, work)

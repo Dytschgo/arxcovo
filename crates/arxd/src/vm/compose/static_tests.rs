@@ -61,7 +61,7 @@ fn origin(generation: Id) -> Origin {
             size: 1,
             sha256: [7; 32],
         },
-        retired: Default::default(),
+        retired: crate::vm::runtime::publication::Retirement::default(),
     }
 }
 

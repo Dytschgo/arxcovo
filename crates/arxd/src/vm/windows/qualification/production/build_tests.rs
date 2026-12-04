@@ -567,7 +567,9 @@ fn backed_header(backing: &str) -> Vec<u8> {
     cluster[108..112].copy_from_slice(&5u32.to_be_bytes());
     cluster[112..117].copy_from_slice(b"qcow2");
     cluster[8..16].copy_from_slice(&128u64.to_be_bytes());
-    cluster[16..20].copy_from_slice(&(backing.len() as u32).to_be_bytes());
+    cluster[16..20].copy_from_slice(
+        &(u32::try_from(backing.len()).expect("length fits in u32")).to_be_bytes(),
+    );
     cluster[128..128 + backing.len()].copy_from_slice(backing.as_bytes());
     cluster
 }

@@ -38,7 +38,7 @@ use windows_sys::Win32::{
 };
 
 pub(super) struct PathPin {
-    pub(super) _ancestors: Vec<File>,
+    pub(super) ancestors: Vec<File>,
     pub(super) leaf: File,
     pub(super) identity: FileIdentity,
     pub(super) allocated: u64,
@@ -98,7 +98,7 @@ impl PathPin {
                 return Err(io::Error::other("the volume root is a directory"));
             }
             return Ok(Self {
-                _ancestors: Vec::new(),
+                ancestors: Vec::new(),
                 leaf: root_file,
                 identity: root_identity,
                 allocated: root_allocated,
@@ -132,7 +132,7 @@ impl PathPin {
                     return Err(io::Error::other("path binding changed"));
                 }
                 return Ok(Self {
-                    _ancestors: ancestors,
+                    ancestors,
                     leaf: file,
                     identity,
                     allocated,
@@ -168,7 +168,7 @@ impl PathPin {
 
     pub(super) fn reopen_without_writer(&self) -> io::Result<File> {
         let parent = self
-            ._ancestors
+            .ancestors
             .last()
             .ok_or_else(|| io::Error::other("no held parent"))?;
         let name = self.path.as_str().rsplit('\\').next().unwrap_or_default();

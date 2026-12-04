@@ -152,7 +152,7 @@ impl VolumeNames for MountManager {
             GetFinalPathNameByHandleW(
                 file.as_raw_handle(),
                 path.as_mut_ptr(),
-                path.len() as u32,
+                u32::try_from(path.len()).expect("path buffer fits in u32"),
                 VOLUME_NAME_GUID,
             )
         } as usize;
@@ -261,7 +261,7 @@ pub(super) fn walk(
             return Err(reason);
         }
         return Ok(PathPin {
-            _ancestors: ancestors,
+            ancestors,
             leaf: file,
             identity,
             allocated,
@@ -469,7 +469,7 @@ fn volume_guid(drive_root: &str) -> Option<String> {
         GetVolumeNameForVolumeMountPointW(
             wide(drive_root).as_ptr(),
             name.as_mut_ptr(),
-            name.len() as u32,
+            u32::try_from(name.len()).expect("name buffer fits in u32"),
         )
     };
     let end = name.iter().position(|&unit| unit == 0)?;

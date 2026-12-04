@@ -298,7 +298,9 @@ async fn bind_foreground_pipe(
     expected_pid: u32,
     server_pid: impl FnOnce(&NamedPipeClient) -> Option<u32>,
 ) -> Result<ForegroundBridge, ForegroundBridgeError> {
-    use ForegroundBridgeError::*;
+    use ForegroundBridgeError::{
+        ConnectRejected, ConnectTimeout, EndpointMismatch, ProcessMismatch, ProcessUnavailable,
+    };
 
     if config.address != expected_address {
         return Err(EndpointMismatch);
