@@ -1,8 +1,10 @@
 use super::{AUTH_TIMEOUT, ClientConfig, Endpoint, LoadedClient, bridge_connected};
 use anyhow::{Result, bail};
 use std::{
-    ffi::c_void,
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsHandle, AsRawHandle},
+    },
     path::Path,
     ptr,
 };
@@ -14,7 +16,6 @@ use windows_sys::Win32::{
     Foundation::*,
     Security::{Authorization::*, *},
     Storage::FileSystem::*,
-    System::{Pipes::GetNamedPipeServerProcessId, Threading::*},
 };
 
 pub fn validate_identity(value: &str) -> Result<()> {
@@ -26,14 +27,7 @@ pub fn validate_identity(value: &str) -> Result<()> {
     {
         bail!("invalid SID");
     }
-    unsafe {
-        let mut sid = ptr::null_mut();
-        let wide: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
-        if ConvertStringSidToSidW(wide.as_ptr(), &raw mut sid) == 0 {
-            bail!("invalid SID");
-        }
-        LocalFree(sid);
-    }
+    crate::win32::LocalSecurity::sid(value).map_err(|_| anyhow::anyhow!("invalid SID"))?;
     Ok(())
 }
 pub fn validate_address(value: &str) -> Result<()> {
@@ -48,43 +42,17 @@ pub fn validate_address(value: &str) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) unsafe fn sid_text(sid: *mut c_void) -> Result<String> {
-    unsafe {
-        let mut text = ptr::null_mut();
-        if ConvertSidToStringSidW(sid, &raw mut text) == 0 {
-            bail!("identity unavailable");
-        }
-        let mut len = 0;
-        while *text.add(len) != 0 && len < 184 {
-            len += 1;
-        }
-        let result = String::from_utf16(std::slice::from_raw_parts(text, len));
-        LocalFree(text.cast());
-        Ok(result?)
-    }
+pub(crate) fn sid_text(sid: crate::win32::SidRef<'_>) -> Result<String> {
+    let wide =
+        crate::win32::sid_wide(sid, 184).map_err(|_| anyhow::anyhow!("identity unavailable"))?;
+    String::from_utf16(&wide).map_err(|_| anyhow::anyhow!("identity unavailable"))
 }
 pub fn current_identity() -> Result<String> {
-    unsafe {
-        let mut token = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 {
-            bail!("identity unavailable");
-        }
-        let mut size = 0;
-        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut size);
-        let mut data = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            data.as_mut_ptr().cast(),
-            size,
-            &raw mut size,
-        );
-        CloseHandle(token);
-        if ok == 0 {
-            bail!("identity unavailable");
-        }
-        sid_text((*data.as_ptr().cast::<TOKEN_USER>()).User.Sid)
-    }
+    let token = crate::win32::current_process_token(TOKEN_QUERY)
+        .map_err(|_| anyhow::anyhow!("identity unavailable"))?;
+    let user = crate::win32::TokenUserBuffer::query(&token)
+        .map_err(|_| anyhow::anyhow!("identity unavailable"))?;
+    sid_text(user.sid())
 }
 pub fn owned(path: &Path) -> Result<()> {
     unsafe {
@@ -104,7 +72,7 @@ pub fn owned(path: &Path) -> Result<()> {
         {
             bail!("owner unavailable");
         }
-        let actual = sid_text(owner);
+        let actual = sid_text(crate::win32::SidRef::from_raw(owner));
         LocalFree(sd);
         if actual? != current_identity()? {
             bail!("owner mismatch");
@@ -231,7 +199,7 @@ pub async fn connect(config: &ClientConfig) -> Result<NamedPipeClient> {
         if status != 0 {
             bail!("endpoint identity unavailable");
         }
-        let actual = sid_text(owner);
+        let actual = sid_text(crate::win32::SidRef::from_raw(owner));
         LocalFree(sd);
         if actual? != config.expected_server_identity {
             bail!("endpoint identity mismatch");
@@ -287,9 +255,7 @@ pub async fn bind_foreground_bridge(
 }
 
 pub(crate) fn kernel_server_pid(pipe: &NamedPipeClient) -> Option<u32> {
-    let mut pid = 0;
-    // The client owns this live pipe handle and the output is one writable DWORD.
-    (unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &raw mut pid) } != 0).then_some(pid)
+    crate::win32::named_pipe_server_process_id(pipe.as_handle()).ok()
 }
 
 async fn bind_foreground_pipe(

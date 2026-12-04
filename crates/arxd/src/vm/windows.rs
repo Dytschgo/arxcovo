@@ -44,12 +44,9 @@ use std::{
 };
 #[cfg(test)]
 use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
-use windows_sys::Wdk::{
-    Foundation::OBJECT_ATTRIBUTES,
-    Storage::FileSystem::{
-        FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
-    },
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT,
 };
 #[cfg(test)]
 use windows_sys::Win32::System::Pipes::*;
@@ -1696,18 +1693,10 @@ fn guest_ready_cutoff(
 }
 
 fn launch_environment(loader: &LocalPath, scratch: &LocalPath) -> io::Result<Vec<u16>> {
-    let mut root = [0u16; 260];
     // Use the system directory API instead of an inherited environment value.
-    let size = unsafe {
-        GetSystemWindowsDirectoryW(
-            root.as_mut_ptr(),
-            u32::try_from(root.len()).expect("system directory buffer fits in u32"),
-        )
-    } as usize;
-    if size == 0 || size >= root.len() {
-        return Err(io::Error::other("unavailable system root"));
-    }
-    let root = String::from_utf16(&root[..size]).map_err(io::Error::other)?;
+    let root = crate::win32::system_windows_directory(260)
+        .map_err(|_| io::Error::other("unavailable system root"))?;
+    let root = String::from_utf16(&root).map_err(io::Error::other)?;
     let mut environment = Vec::new();
     for (key, value) in [
         ("PATH", format!("{};{root}\\System32", loader.as_str())),

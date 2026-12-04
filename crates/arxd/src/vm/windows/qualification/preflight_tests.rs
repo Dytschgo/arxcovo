@@ -343,42 +343,24 @@ mod tests {
     /// A private file owned by the current user, as the owner enrolls it.
     fn private_file(dir: &Path, name: &str, bytes: &[u8]) -> String {
         use std::io::Write;
-        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
         let token = current_process_token(TOKEN_QUERY).unwrap();
         let user = TokenUserBuffer::query(&token).unwrap();
         let me = String::from_utf16(&sid_wide(user.sid(), 256).unwrap()).unwrap();
-        let mut descriptor = null_mut();
-        let sddl = wide(format!("O:{me}D:P(A;;FA;;;{me})"));
-        assert_ne!(
-            unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    sddl.as_ptr(),
-                    1,
-                    &raw mut descriptor,
-                    null_mut(),
-                )
-            },
-            0
-        );
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
-            lpSecurityDescriptor: descriptor,
-            bInheritHandle: 0,
-        };
+        let descriptor =
+            crate::win32::LocalSecurity::parse(&format!("O:{me}D:P(A;;FA;;;{me})")).unwrap();
         let path = dir.join(name);
-        let handle = unsafe {
-            CreateFileW(
-                wide(&path).as_ptr(),
-                FILE_GENERIC_WRITE,
-                0,
-                &raw const attributes,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
-                null_mut(),
-            )
-        };
-        unsafe { LocalFree(descriptor) };
-        let mut file = File::from(unsafe { owned(handle) }.unwrap());
+        let handle = crate::win32::create_file(
+            &wide(&path),
+            FILE_GENERIC_WRITE,
+            0,
+            Some(&descriptor),
+            false,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+        )
+        .unwrap();
+        drop(descriptor);
+        let mut file = File::from(handle);
         file.write_all(bytes).unwrap();
         path.to_str().unwrap().to_owned()
     }

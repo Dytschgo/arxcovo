@@ -14,7 +14,7 @@ use std::{
     io,
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     pin::Pin,
@@ -27,7 +27,7 @@ use tokio::{
     net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions},
 };
 use windows_sys::Win32::{
-    Foundation::{INVALID_HANDLE_VALUE, LUID, WAIT_OBJECT_0},
+    Foundation::{INVALID_HANDLE_VALUE, LUID},
     Security::{
         GetSidSubAuthority, GetSidSubAuthorityCount, IsWellKnownSid, RevertToSelf,
         SID_AND_ATTRIBUTES, SecurityAnonymous, SecurityDelegation, SecurityIdentification,
@@ -43,7 +43,7 @@ use windows_sys::Win32::{
     },
     System::{
         Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
-        JobObjects::{IsProcessInJob, TerminateJobObject},
+        JobObjects::IsProcessInJob,
         Pipes::{
             GetNamedPipeClientProcessId, GetNamedPipeClientSessionId, ImpersonateNamedPipeClient,
         },
@@ -56,8 +56,7 @@ use windows_sys::Win32::{
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
             EXTENDED_STARTUPINFO_PRESENT, GetCurrentThread, OpenThreadToken,
-            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTUPINFOEXW, TerminateProcess,
-            WaitForSingleObject,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTUPINFOEXW,
         },
     },
 };
@@ -142,8 +141,10 @@ pub(crate) fn token_facts(token: &OwnedHandle) -> io::Result<TokenFacts> {
         };
         let user = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
         Ok(TokenFacts {
-            user: crate::local::sid_text(user).map_err(|_| layout())?,
-            logon: crate::local::sid_text(logon.Groups[0].Sid).map_err(|_| layout())?,
+            user: crate::local::sid_text(crate::win32::SidRef::from_raw(user))
+                .map_err(|_| layout())?,
+            logon: crate::local::sid_text(crate::win32::SidRef::from_raw(logon.Groups[0].Sid))
+                .map_err(|_| layout())?,
             authentication: luid(stats.AuthenticationId),
             session: *session.as_ptr().cast::<u32>(),
             integrity_rid,
@@ -328,13 +329,14 @@ impl Child for NativeChild {
     /// Job), then wait on the retained process handle. Only that wait
     /// confirms the exit; the termination results are not relied upon.
     fn release(&mut self) -> bool {
-        // SAFETY: both handles are live and owned by `self`. Terminating an
-        // already exited process fails harmlessly.
-        unsafe {
-            TerminateJobObject(self.job.as_raw_handle(), 1);
-            TerminateProcess(self.process.as_raw_handle(), 1);
-            WaitForSingleObject(self.process.as_raw_handle(), RELEASE_WAIT_MS) == WAIT_OBJECT_0
-        }
+        // Both handles stay owned here. Terminating an already exited process
+        // fails harmlessly; only the wait confirms the exit.
+        let _ = crate::win32::terminate_job(self.job.as_handle(), 1);
+        let _ = crate::win32::terminate_process(self.process.as_handle(), 1);
+        matches!(
+            crate::win32::signaled(self.process.as_handle(), RELEASE_WAIT_MS),
+            Ok(true)
+        )
     }
 }
 

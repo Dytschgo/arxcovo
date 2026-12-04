@@ -27,13 +27,16 @@ use tokio::{
     time::timeout,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_FILE_NOT_FOUND, GetLastError},
+    Foundation::ERROR_FILE_NOT_FOUND,
     Storage::FileSystem::{
         FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW,
         GetVolumeNameForVolumeMountPointW, VOLUME_NAME_GUID,
     },
-    System::{Console::*, Pipes::WaitNamedPipeW},
+    System::Console::*,
 };
+
+#[path = "../support/windows_console_ffi.rs"]
+mod console_ffi;
 
 mod ledger;
 mod tunnel;
@@ -968,8 +971,8 @@ unsafe extern "system" fn keep_client_alive(event: u32) -> i32 {
 
 impl Console {
     fn allocate() -> Result<Self> {
-        unsafe { FreeConsole() };
-        check(unsafe { AllocConsole() } != 0, "private_console")?;
+        let _ = console_ffi::free_console();
+        check(console_ffi::alloc_console().is_ok(), "private_console")?;
         let console = Self;
         check(
             unsafe { SetConsoleCtrlHandler(Some(keep_client_alive), 1) } != 0,
@@ -1013,7 +1016,7 @@ impl Console {
 
 impl Drop for Console {
     fn drop(&mut self) {
-        unsafe { FreeConsole() };
+        let _ = console_ffi::free_console();
     }
 }
 
@@ -1047,8 +1050,10 @@ fn pipe_name(endpoint: &str) -> Vec<u16> {
 
 fn require_unused(endpoint: &str) -> Result<()> {
     let name = pipe_name(endpoint);
-    let absent =
-        unsafe { WaitNamedPipeW(name.as_ptr(), 1) == 0 && GetLastError() == ERROR_FILE_NOT_FOUND };
+    let absent = matches!(
+        console_ffi::wait_named_pipe(&name, 1),
+        Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed())
+    );
     check(absent, "foreground_endpoint_already_in_use")
 }
 
@@ -1060,7 +1065,7 @@ async fn ready(daemon: &mut Child, endpoint: &str) -> Result<()> {
                 safe(daemon.try_wait(), "foreground_status")?.is_none(),
                 "foreground_startup",
             )?;
-            if unsafe { WaitNamedPipeW(name.as_ptr(), 1) } != 0 {
+            if console_ffi::wait_named_pipe(&name, 1).is_ok() {
                 return Ok(());
             }
             sleep(Duration::from_millis(50)).await;
