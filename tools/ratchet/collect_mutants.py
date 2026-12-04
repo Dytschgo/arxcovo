@@ -294,6 +294,20 @@ SCOPES = {
                   "domain-separated 4-byte SHA-256 checksum verification",
         "shards": 3,
     },
+    "cluster-enrollment-transfer-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/cluster/enrollment/transfer.rs"],
+        "tests": [],
+        "lib_tests": "cluster::enrollment::transfer::",
+        "covers": "Cluster enrollment transfer fence: bounded one-paste arxje1- "
+                  "envelope framing, lowercase-hex and domain-separated SHA-256 "
+                  "checksum verification, MAX_PASTE and MAX_ROOT bounds, canonical "
+                  "inner JoinCode round-trip check, CA root fingerprint binding, "
+                  "endpoint address/port/scope/flowinfo/special-IP rejection, "
+                  "IPv4/IPv6 LocalRoute CIDR and longest-prefix-match route "
+                  "fencing, and redacting Debug on OwnerPaste",
+        "shards": 5,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {

@@ -1070,6 +1070,25 @@ class MutationTests(unittest.TestCase):
             "--cargo-test-arg=cluster::enrollment::",
         )
 
+    def test_cluster_enrollment_transfer_fence_is_cross_platform_and_transfer_judged(self):
+        scope = "cluster-enrollment-transfer-fence"
+        spec = SCOPES[scope]
+        self.assertEqual(spec["files"], ["crates/arxd/src/cluster/enrollment/transfer.rs"])
+        self.assertEqual(judge(spec), ([], "cluster::enrollment::transfer::"))
+        self.assertEqual(spec["shards"], 5)
+        self.assertNotIn("inactive_items", spec)
+        self.assertNotIn("source_pins", spec)
+        self.assertNotIn("include_re", spec)
+        check_inactive(spec)
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(
+            canonical_command(scope),
+            "cargo mutants --no-shuffle --test-package arxd "
+            "--file crates/arxd/src/cluster/enrollment/transfer.rs -o OUT "
+            "--cargo-arg=--locked --cargo-arg=--lib "
+            "--cargo-test-arg=cluster::enrollment::transfer::",
+        )
+
     def test_the_reviewed_source_keeps_every_exclusion_pinned(self):
         spec = SCOPES["public-egress"]
         (path,) = spec["files"]
