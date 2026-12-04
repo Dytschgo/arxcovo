@@ -28,44 +28,48 @@ impl Fixture<'_> {
     }
 }
 
-fn with_fixture(test: impl FnOnce(Fixture<'_>)) {
-    fn asset(bytes: &[u8]) -> AssetPin {
-        AssetPin {
-            length: bytes.len() as u64,
-            sha256: digest(bytes),
-        }
+fn fixture_asset(bytes: &[u8]) -> AssetPin {
+    AssetPin {
+        length: bytes.len() as u64,
+        sha256: digest(bytes),
     }
+}
 
-    fn artifact(bytes: &[u8]) -> ArtifactPin {
-        let pin = asset(bytes);
-        ArtifactPin {
-            size: pin.length,
-            sha256: pin.sha256,
-        }
+fn fixture_artifact(bytes: &[u8]) -> ArtifactPin {
+    let pin = fixture_asset(bytes);
+    ArtifactPin {
+        size: pin.length,
+        sha256: pin.sha256,
     }
+}
 
-    let guest = GUEST;
-    let iso = asset(INSTALLER);
-    let base = UbuntuRecipe {
+fn fixture_base_recipe(iso: AssetPin, guest: &[u8]) -> UbuntuRecipe {
+    UbuntuRecipe {
         iso: Some(iso),
-        kernel: Some(asset(b"kernel")),
-        initrd: Some(asset(b"initrd")),
-        guest: Some(asset(guest)),
-        service: Some(asset(UbuntuRecipe::SERVICE)),
-        finalize: Some(asset(UbuntuRecipe::FINALIZE)),
+        kernel: Some(fixture_asset(b"kernel")),
+        initrd: Some(fixture_asset(b"initrd")),
+        guest: Some(fixture_asset(guest)),
+        service: Some(fixture_asset(UbuntuRecipe::SERVICE)),
+        finalize: Some(fixture_asset(UbuntuRecipe::FINALIZE)),
         nocloud_schema: Some(UbuntuRecipe::NOCLOUD_PROFILE_PIN),
-        firmware_code: Some(asset(b"code")),
-        firmware_vars: Some(asset(b"vars")),
-        qemu_receipt: Some(asset(b"receipt")),
-    };
+        firmware_code: Some(fixture_asset(b"code")),
+        firmware_vars: Some(fixture_asset(b"vars")),
+        qemu_receipt: Some(fixture_asset(b"receipt")),
+    }
+}
+
+fn with_fixture(test: impl FnOnce(Fixture<'_>)) {
+    let guest = GUEST;
+    let iso = fixture_asset(INSTALLER);
+    let base = fixture_base_recipe(iso, guest);
     let pool = IsoPoolManifest {
         iso,
-        signed_metadata: artifact(b"ubuntu-index"),
+        signed_metadata: fixture_artifact(b"ubuntu-index"),
         packages: &[PoolPackage {
             name: "nginx",
             version: "1.0",
             relative_path: "pool/nginx.deb",
-            artifact: artifact(b"nginx"),
+            artifact: fixture_artifact(b"nginx"),
         }],
     };
     let medium_bytes = b"fake read-only Compose dependency ISO";
@@ -78,15 +82,15 @@ fn with_fixture(test: impl FnOnce(Fixture<'_>)) {
     .map(|name| PackagePin {
         name,
         version: "5:1.2.3-1~noble",
-        archive: artifact(b"deb"),
+        archive: fixture_artifact(b"deb"),
     });
     let closure = Closure {
         docker_fingerprint: [1; 20],
-        docker_signing_key: artifact(b"key"),
-        signed_docker_metadata: artifact(b"docker-index"),
+        docker_signing_key: fixture_artifact(b"key"),
+        signed_docker_metadata: fixture_artifact(b"docker-index"),
         signed_ubuntu_metadata: pool.signed_metadata,
-        base_versions: artifact(b"dpkg-query receipt"),
-        medium: artifact(medium_bytes),
+        base_versions: fixture_artifact(b"dpkg-query receipt"),
+        medium: fixture_artifact(medium_bytes),
         packages: &packages,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -429,30 +433,103 @@ fn measure_env_removes_its_directory_after_closing_scope_holds() {
     assert!(!path.try_exists().unwrap());
 }
 
+#[derive(Clone, Copy, Debug)]
+enum BootFileTarget {
+    Kernel,
+    Initrd,
+    Receipt,
+}
+
+fn boot_file_pin_mut(held: &mut ComposeInstallerInputs, target: BootFileTarget) -> &mut PathPin {
+    match target {
+        BootFileTarget::Kernel => &mut held.kernel,
+        BootFileTarget::Initrd => &mut held.initrd,
+        BootFileTarget::Receipt => &mut held.qemu_receipt,
+    }
+}
+
+fn assert_measure_boot_file_tamper_refused(
+    f: &Fixture<'_>,
+    env: &MeasureEnv,
+    target: BootFileTarget,
+    raw_path: &std::path::Path,
+    original_bytes: &[u8],
+) {
+    // Missing proof (verified_content cleared) must refuse in measure.
+    {
+        let mut held_missing_proof = f.hold().unwrap();
+        boot_file_pin_mut(&mut held_missing_proof, target).verified_content = None;
+        let inputs = env.inputs(&held_missing_proof);
+        assert_eq!(
+            inputs.measure(&env.route, env.live_topology()).err(),
+            Some(NativeRefusal::QualificationMissing),
+            "measure accepted missing {target:?} proof"
+        );
+    }
+
+    // Missing file at recheck path must refuse in measure.
+    {
+        let mut held_missing_path = f.hold().unwrap();
+        let missing = local(raw_path.with_extension("missing").to_str().unwrap()).unwrap();
+        boot_file_pin_mut(&mut held_missing_path, target).path = missing;
+        let inputs = env.inputs(&held_missing_path);
+        assert_eq!(
+            inputs.measure(&env.route, env.live_topology()).err(),
+            Some(NativeRefusal::QualificationMissing),
+            "measure accepted missing {target:?} file"
+        );
+    }
+
+    // Same-length changed file at recheck must refuse in measure.
+    {
+        let mut changed = original_bytes.to_vec();
+        changed[0] ^= 1;
+        let impostor = raw_path.with_extension("same-len");
+        fs::write(&impostor, &changed).unwrap();
+        let mut held_same_len = f.hold().unwrap();
+        boot_file_pin_mut(&mut held_same_len, target).path =
+            local(impostor.to_str().unwrap()).unwrap();
+        let inputs = env.inputs(&held_same_len);
+        assert_eq!(
+            inputs.measure(&env.route, env.live_topology()).err(),
+            Some(NativeRefusal::QualificationMissing),
+            "measure accepted same-length substituted {target:?}"
+        );
+        drop(inputs);
+        drop(held_same_len);
+        fs::remove_file(&impostor).unwrap();
+    }
+
+    // Changed length mismatch on proof must refuse in measure.
+    {
+        let mut held_wrong_len = f.hold().unwrap();
+        boot_file_pin_mut(&mut held_wrong_len, target)
+            .verified_content
+            .as_mut()
+            .unwrap()
+            .size += 1;
+        let inputs = env.inputs(&held_wrong_len);
+        assert_eq!(
+            inputs.measure(&env.route, env.live_topology()).err(),
+            Some(NativeRefusal::QualificationMissing),
+            "measure accepted length-mismatched {target:?}"
+        );
+    }
+}
+
 #[test]
 fn held_docker_inputs_measure_rechecks_boot_files_and_receipt() {
-    #[derive(Clone, Copy, Debug)]
-    enum BootFile {
-        Kernel,
-        Initrd,
-        Receipt,
-    }
-
-    fn pin_mut(held: &mut ComposeInstallerInputs, target: BootFile) -> &mut PathPin {
-        match target {
-            BootFile::Kernel => &mut held.kernel,
-            BootFile::Initrd => &mut held.initrd,
-            BootFile::Receipt => &mut held.qemu_receipt,
-        }
-    }
-
     with_fixture(|f| {
         let env = MeasureEnv::new();
-        for target in [BootFile::Kernel, BootFile::Initrd, BootFile::Receipt] {
+        for target in [
+            BootFileTarget::Kernel,
+            BootFileTarget::Initrd,
+            BootFileTarget::Receipt,
+        ] {
             let disk_path = match target {
-                BootFile::Kernel => f.paths.kernel,
-                BootFile::Initrd => f.paths.initrd,
-                BootFile::Receipt => f.paths.qemu_receipt,
+                BootFileTarget::Kernel => f.paths.kernel,
+                BootFileTarget::Initrd => f.paths.initrd,
+                BootFileTarget::Receipt => f.paths.qemu_receipt,
             };
 
             // Positive control through HeldDockerInputs::measure.
@@ -477,66 +554,7 @@ fn held_docker_inputs_measure_rechecks_boot_files_and_receipt() {
             env.assert_measure_passes(&inputs, expected_recipe);
             drop(inputs);
 
-            // Missing proof (verified_content cleared) must refuse in measure.
-            {
-                let mut held_missing_proof = f.hold().unwrap();
-                pin_mut(&mut held_missing_proof, target).verified_content = None;
-                let inputs = env.inputs(&held_missing_proof);
-                assert_eq!(
-                    inputs.measure(&env.route, env.live_topology()).err(),
-                    Some(NativeRefusal::QualificationMissing),
-                    "measure accepted missing {target:?} proof"
-                );
-            }
-
-            // Missing file at recheck path must refuse in measure.
-            {
-                let mut held_missing_path = f.hold().unwrap();
-                let missing = local(raw_path.with_extension("missing").to_str().unwrap()).unwrap();
-                pin_mut(&mut held_missing_path, target).path = missing;
-                let inputs = env.inputs(&held_missing_path);
-                assert_eq!(
-                    inputs.measure(&env.route, env.live_topology()).err(),
-                    Some(NativeRefusal::QualificationMissing),
-                    "measure accepted missing {target:?} file"
-                );
-            }
-
-            // Same-length changed file at recheck must refuse in measure.
-            {
-                let mut changed = original_bytes.clone();
-                changed[0] ^= 1;
-                let impostor = raw_path.with_extension("same-len");
-                fs::write(&impostor, &changed).unwrap();
-                let mut held_same_len = f.hold().unwrap();
-                pin_mut(&mut held_same_len, target).path =
-                    local(impostor.to_str().unwrap()).unwrap();
-                let inputs = env.inputs(&held_same_len);
-                assert_eq!(
-                    inputs.measure(&env.route, env.live_topology()).err(),
-                    Some(NativeRefusal::QualificationMissing),
-                    "measure accepted same-length substituted {target:?}"
-                );
-                drop(inputs);
-                drop(held_same_len);
-                fs::remove_file(&impostor).unwrap();
-            }
-
-            // Changed length mismatch on proof must refuse in measure.
-            {
-                let mut held_wrong_len = f.hold().unwrap();
-                pin_mut(&mut held_wrong_len, target)
-                    .verified_content
-                    .as_mut()
-                    .unwrap()
-                    .size += 1;
-                let inputs = env.inputs(&held_wrong_len);
-                assert_eq!(
-                    inputs.measure(&env.route, env.live_topology()).err(),
-                    Some(NativeRefusal::QualificationMissing),
-                    "measure accepted length-mismatched {target:?}"
-                );
-            }
+            assert_measure_boot_file_tamper_refused(&f, &env, target, raw_path, &original_bytes);
 
             // Drop hold, then verify missing and same-length changed files cannot re-enter measure.
             drop(held);

@@ -176,112 +176,132 @@ enum Auth {
     Auth { ticket: String },
 }
 
+async fn authenticate_stream(
+    state: &Dashboard,
+    connection: &Connection,
+    id: &str,
+    source: &mut futures_util::stream::SplitStream<WebSocket>,
+    rate: &mut Bucket,
+) -> Result<Target, Close> {
+    timeout(AUTH_TIMEOUT, async {
+        loop {
+            let next = source.next().await;
+            if matches!(next, Some(Ok(_))) && !rate.take(Instant::now().into_std()) {
+                return Err(RATE);
+            }
+            match next {
+                Some(Ok(Message::Text(text))) if text.len() <= 256 => {
+                    let Auth::Auth { ticket } =
+                        serde_json::from_str(&text).map_err(|_| Close::TICKET)?;
+                    let ticket = Zeroizing::new(ticket);
+                    return connection.redeem(id, &ticket, &state.boundary.origin);
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Err(error)) => return Err(wire_close(&error).unwrap_or(Close::TICKET)),
+                _ => return Err(Close::TICKET),
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err(Close::TICKET))
+}
+
+async fn drive_stream_reader(
+    state: &Dashboard,
+    stream: &Stream,
+    target: &Target,
+    source: &mut futures_util::stream::SplitStream<WebSocket>,
+    rate: &mut Bucket,
+) {
+    let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut targets = tokio::time::interval_at(
+        Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
+    targets.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut active = Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            _ = heartbeat.tick() => {
+                if Instant::now().duration_since(active) >= INACTIVE {
+                    break;
+                }
+                // Console pairs always remain adjacent application messages.
+                stream.control(Message::Ping(axum::body::Bytes::new()));
+            }
+            _ = targets.tick() => {
+                if !revalidate(state, stream, target) {
+                    break;
+                }
+            }
+            next = source.next() => {
+                let next = match next {
+                    Some(Ok(Message::Close(_))) | None => return,
+                    Some(Ok(next)) => next,
+                    Some(Err(error)) => {
+                        if let Some(close) = wire_close(&error) {
+                            stream.close(close, None);
+                            break;
+                        }
+                        return;
+                    }
+                };
+                active = Instant::now();
+                if !rate.take(active.into_std()) {
+                    stream.close(RATE, None);
+                    break;
+                }
+                match next {
+                    Message::Ping(_) | Message::Pong(_) => {}
+                    Message::Text(text) if matches!(target, Target::Terminal(_)) => {
+                        if !terminal::receive(state, stream, &text).await {
+                            stream.close(PROTOCOL, None);
+                            break;
+                        }
+                    }
+                    _ => {
+                        stream.close(PROTOCOL, None);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !stream.closing() {
+        stream.close(
+            Close {
+                code: 1001,
+                reason: "stream inactive",
+            },
+            None,
+        );
+    }
+    pending::<()>().await;
+}
+
 async fn serve(state: Dashboard, connection: Connection, id: String, socket: WebSocket) {
     let (sink, mut source) = socket.split();
     let stream = connection.stream();
     let reader = async {
         // One per-socket message budget covers authentication too.
         let mut rate = Bucket::new(16, 16);
-        let auth = timeout(AUTH_TIMEOUT, async {
-            loop {
-                let next = source.next().await;
-                if matches!(next, Some(Ok(_))) && !rate.take(Instant::now().into_std()) {
-                    return Err(RATE);
+        let target =
+            match authenticate_stream(&state, &connection, &id, &mut source, &mut rate).await {
+                Ok(target) => target,
+                Err(close) => {
+                    stream.close(close, None);
+                    return pending::<()>().await;
                 }
-                match next {
-                    Some(Ok(Message::Text(text))) if text.len() <= 256 => {
-                        let Auth::Auth { ticket } =
-                            serde_json::from_str(&text).map_err(|_| Close::TICKET)?;
-                        let ticket = Zeroizing::new(ticket);
-                        return connection.redeem(&id, &ticket, &state.boundary.origin);
-                    }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Err(error)) => return Err(wire_close(&error).unwrap_or(Close::TICKET)),
-                    _ => return Err(Close::TICKET),
-                }
-            }
-        })
-        .await
-        .unwrap_or(Err(Close::TICKET));
-        let target = match auth {
-            Ok(target) => target,
-            Err(close) => {
-                stream.close(close, None);
-                return pending::<()>().await;
-            }
-        };
+            };
         if !revalidate(&state, &stream, &target) {
             return pending::<()>().await;
         }
         if matches!(target, Target::Terminal(_)) {
             stream.queue([message(&json!({"type":"ready"}))]);
         }
-        let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut targets = tokio::time::interval_at(
-            Instant::now() + Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
-        targets.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut active = Instant::now();
-        loop {
-            tokio::select! {
-                biased;
-                _ = heartbeat.tick() => {
-                    if Instant::now().duration_since(active) >= INACTIVE {
-                        break;
-                    }
-                    // Console pairs always remain adjacent application messages.
-                    stream.control(Message::Ping(axum::body::Bytes::new()));
-                }
-                _ = targets.tick() => {
-                    if !revalidate(&state, &stream, &target) {
-                        break;
-                    }
-                }
-                next = source.next() => {
-                    let next = match next {
-                        Some(Ok(Message::Close(_))) | None => return,
-                        Some(Ok(next)) => next,
-                        Some(Err(error)) => {
-                            if let Some(close) = wire_close(&error) {
-                                stream.close(close, None);
-                                break;
-                            }
-                            return;
-                        }
-                    };
-                    active = Instant::now();
-                    if !rate.take(active.into_std()) {
-                        stream.close(RATE, None);
-                        break;
-                    }
-                    match next {
-                        Message::Ping(_) | Message::Pong(_) => {}
-                        Message::Text(text) if matches!(target, Target::Terminal(_)) => {
-                            if !terminal::receive(&state, &stream, &text).await {
-                                stream.close(PROTOCOL, None);
-                                break;
-                            }
-                        }
-                        _ => {
-                            stream.close(PROTOCOL, None);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if !stream.closing() {
-            stream.close(
-                Close {
-                    code: 1001,
-                    reason: "stream inactive",
-                },
-                None,
-            );
-        }
-        pending::<()>().await;
+        drive_stream_reader(&state, &stream, &target, &mut source, &mut rate).await;
     };
     tokio::select! {
         biased;

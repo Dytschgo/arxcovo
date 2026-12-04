@@ -5,8 +5,30 @@ use super::*;
 use arx_guest::{Request, Response, ScriptStatus, read_frame, serve, write_frame};
 use std::fs::File;
 use std::io::Read;
-use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
-use windows_sys::Win32::System::SystemServices::ACCESS_DENIED_ACE_TYPE;
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_BAD_TOKEN_TYPE, ERROR_CALL_NOT_IMPLEMENTED, ERROR_EXE_MACHINE_TYPE_MISMATCH,
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NOT_SUPPORTED,
+        GENERIC_READ, NO_ERROR, SetLastError,
+    },
+    Security::{
+        Authorization::SE_REGISTRY_KEY, CopySid, WinAuthenticatedUserSid, WinBuiltinUsersSid,
+        WinWorldSid,
+    },
+    Storage::FileSystem::{
+        CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, PIPE_ACCESS_DUPLEX,
+    },
+    System::{
+        JobObjects::{JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList},
+        Registry::HKEY_LOCAL_MACHINE,
+        Services::{SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP},
+        SystemServices::ACCESS_DENIED_ACE_TYPE,
+        Threading::{
+            CreateEventW, EVENT_MODIFY_STATE, GetCurrentThreadId, GetProcessId, OpenEventW,
+            PROCESS_QUERY_LIMITED_INFORMATION, SetEvent,
+        },
+    },
+};
 
 const GUARD: Duration = Duration::from_secs(10);
 

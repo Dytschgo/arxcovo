@@ -371,7 +371,7 @@ fn vm_clients(owner: &str, alternate: &str) -> (String, String) {
     }
 }
 
-async fn inspect_vm(client: &rmcp::service::RunningService<rmcp::RoleClient, ()>, reason: &str) {
+async fn assert_vm_tool_inventory(client: &rmcp::service::RunningService<rmcp::RoleClient, ()>) {
     let tools = client.list_tools(None).await.unwrap();
     let names = tools
         .tools
@@ -454,6 +454,10 @@ async fn inspect_vm(client: &rmcp::service::RunningService<rmcp::RoleClient, ()>
             expected
         );
     }
+}
+
+async fn inspect_vm(client: &rmcp::service::RunningService<rmcp::RoleClient, ()>, reason: &str) {
+    assert_vm_tool_inventory(client).await;
     let response = client
         .call_tool(CallToolRequestParams::new("vm_catalog"))
         .await
@@ -535,6 +539,96 @@ async fn inspect_vm(client: &rmcp::service::RunningService<rmcp::RoleClient, ()>
     );
 }
 
+async fn assert_rejected_foreground_configs(
+    config_path: &Path,
+    rejected_state: &Path,
+    address: &str,
+    good: &Value,
+    wrong_client: &str,
+) {
+    let root = config_path.parent().unwrap();
+    let mut candidates = vec![];
+    for (field, value) in [
+        ("listen", json!("127.0.0.1:0")),
+        ("execution", Value::Null),
+        ("development_execution", Value::Null),
+        ("test_vms", Value::Null),
+    ] {
+        let mut config = good.clone();
+        config[field] = value;
+        candidates.push(config.to_string());
+    }
+    // The client identity rule is checked by its own message, so a generic
+    // permissions failure cannot pass for it.
+    let mut wrong = good.clone();
+    wrong["local"]["client_identity"] = json!(wrong_client);
+    save(config_path, wrong.to_string());
+    assert_eq!(
+        ForegroundConfig::load(config_path)
+            .err()
+            .expect("wrong VM client accepted")
+            .to_string(),
+        if cfg!(windows) {
+            "VM client and supervisor must differ"
+        } else {
+            "VM client must be the supervisor"
+        }
+    );
+    let mut reserved = good.clone();
+    let service = arxd::service::layout::Layout::system().unwrap();
+    let service = service.endpoint().to_str().unwrap();
+    reserved["local"]["address"] = if cfg!(windows) {
+        json!(service.to_ascii_uppercase())
+    } else {
+        json!(service)
+    };
+    candidates.push(reserved.to_string());
+    candidates.push(format!("{{\"test_vms\":null,{}", &good.to_string()[1..]));
+    let mut unknown = good.clone();
+    unknown["test_vms"]["extra"] = json!(1);
+    candidates.push(unknown.to_string());
+    for invalid in candidates {
+        save(config_path, invalid);
+        assert!(ForegroundConfig::load(config_path).is_err());
+    }
+    // A link or reparse-point root naming the valid state is refused.
+    let link = root.join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(rejected_state, &link).unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(rejected_state)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut linked = good.clone();
+    linked["state_dir"] = json!(link);
+    save(config_path, linked.to_string());
+    let error = ForegroundConfig::load(config_path)
+        .err()
+        .expect("linked VM root accepted")
+        .to_string();
+    assert!(
+        ["links forbidden", "reparse points forbidden"].contains(&error.as_str()),
+        "{error}"
+    );
+    let exit = binary()
+        .arg("--config")
+        .arg(config_path)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(exit.status.code(), Some(3));
+    assert_eq!(exit.stderr, b"arxd: server-config\n");
+    assert_eq!(std::fs::read_dir(rejected_state).unwrap().count(), 0);
+    assert!(!endpoint_ready(address));
+}
+
 #[tokio::test]
 async fn foreground_profile_boundaries() {
     let (temp, owner, client_identity) = private_temp();
@@ -566,86 +660,14 @@ async fn foreground_profile_boundaries() {
         ForegroundConfig::load(&config_path).unwrap(),
         ForegroundConfig::TestVms(_)
     ));
-    let mut candidates = vec![];
-    for (field, value) in [
-        ("listen", json!("127.0.0.1:0")),
-        ("execution", Value::Null),
-        ("development_execution", Value::Null),
-        ("test_vms", Value::Null),
-    ] {
-        let mut config = good.clone();
-        config[field] = value;
-        candidates.push(config.to_string());
-    }
-    // The client identity rule is checked by its own message, so a generic
-    // permissions failure cannot pass for it.
-    let mut wrong = good.clone();
-    wrong["local"]["client_identity"] = json!(wrong_client);
-    save(&config_path, wrong.to_string());
-    assert_eq!(
-        ForegroundConfig::load(&config_path)
-            .err()
-            .expect("wrong VM client accepted")
-            .to_string(),
-        if cfg!(windows) {
-            "VM client and supervisor must differ"
-        } else {
-            "VM client must be the supervisor"
-        }
-    );
-    let mut reserved = good.clone();
-    let service = arxd::service::layout::Layout::system().unwrap();
-    let service = service.endpoint().to_str().unwrap();
-    reserved["local"]["address"] = if cfg!(windows) {
-        json!(service.to_ascii_uppercase())
-    } else {
-        json!(service)
-    };
-    candidates.push(reserved.to_string());
-    candidates.push(format!("{{\"test_vms\":null,{}", &good.to_string()[1..]));
-    let mut unknown = good.clone();
-    unknown["test_vms"]["extra"] = json!(1);
-    candidates.push(unknown.to_string());
-    for invalid in candidates {
-        save(&config_path, invalid);
-        assert!(ForegroundConfig::load(&config_path).is_err());
-    }
-    // A link or reparse-point root naming the valid state is refused.
-    let link = root.join("link");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&rejected_state, &link).unwrap();
-    #[cfg(windows)]
-    assert!(
-        std::process::Command::new("cmd")
-            .args(["/D", "/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(&rejected_state)
-            .stdout(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
-    let mut linked = good.clone();
-    linked["state_dir"] = json!(link);
-    save(&config_path, linked.to_string());
-    let error = ForegroundConfig::load(&config_path)
-        .err()
-        .expect("linked VM root accepted")
-        .to_string();
-    assert!(
-        ["links forbidden", "reparse points forbidden"].contains(&error.as_str()),
-        "{error}"
-    );
-    let exit = binary()
-        .arg("--config")
-        .arg(&config_path)
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(exit.status.code(), Some(3));
-    assert_eq!(exit.stderr, b"arxd: server-config\n");
-    assert_eq!(std::fs::read_dir(&rejected_state).unwrap().count(), 0);
-    assert!(!endpoint_ready(&address));
+    assert_rejected_foreground_configs(
+        &config_path,
+        &rejected_state,
+        &address,
+        &good,
+        &wrong_client,
+    )
+    .await;
 
     for (label, enabled) in [
         ("legacy", None),
@@ -983,6 +1005,47 @@ async fn executable_directory_overlap_is_refused() {
     assert_eq!(std::fs::read_dir(inside.path()).unwrap().count(), 0);
 }
 
+#[cfg(windows)]
+fn build_multi_host_pub_config(
+    roots: (&Path, &Path, &Path, &Path),
+    agents: &Value,
+    vm_client: &str,
+    hostnames: Value,
+    zone_name: Option<&str>,
+    routes: Value,
+) -> Value {
+    let (root, state, private_root, dist_root) = roots;
+    let mut pub_obj = json!({
+        "hostnames": hostnames,
+        "static_name": "docker-static",
+        "host_id": "01".repeat(16),
+        "tunnel_id": "12345678-1234-4321-8234-123456789abc",
+        "account_id": "a".repeat(32),
+        "zone_id": "b".repeat(32),
+        "private_root": private_root,
+        "dns_ciphertext": private_root.join("dns.dpapi"),
+        "tunnel_ciphertext": private_root.join("tunnel.dpapi"),
+        "connector": dist_root.join("cloudflared.exe"),
+        "connector_length": 1,
+        "connector_sha256": "c".repeat(64),
+    });
+    if let Some(z) = zone_name {
+        pub_obj["zone_name"] = json!(z);
+    }
+    if !routes.is_null() {
+        pub_obj["routes"] = routes;
+    }
+    json!({
+        "state_dir": state,
+        "agents": agents,
+        "local": {"address": endpoint(root), "client_identity": vm_client},
+        "test_vms": {
+            "enabled": false,
+            "publication": pub_obj
+        }
+    })
+}
+
 // TEST VM profile validation accepts only Windows drive-letter state roots
 // (`config.rs` `LocalPath::parse`), so this config check is Windows-only.
 #[cfg(windows)]
@@ -1007,37 +1070,15 @@ fn multi_host_publication_config_validates_bounds_and_defaults_policy_off() {
     let agents = json!([{"principal":"fixture","token_sha256":hex::encode(Sha256::digest(token.as_bytes()))}]);
     let (vm_client, _) = vm_clients(&owner, &alternate);
     let config_path = root.join("server-multihost.json");
-
     let make_config = |hostnames: Value, zone_name: Option<&str>, routes: Value| {
-        let mut pub_obj = json!({
-            "hostnames": hostnames,
-            "static_name": "docker-static",
-            "host_id": "01".repeat(16),
-            "tunnel_id": "12345678-1234-4321-8234-123456789abc",
-            "account_id": "a".repeat(32),
-            "zone_id": "b".repeat(32),
-            "private_root": private_root,
-            "dns_ciphertext": private_root.join("dns.dpapi"),
-            "tunnel_ciphertext": private_root.join("tunnel.dpapi"),
-            "connector": dist_root.join("cloudflared.exe"),
-            "connector_length": 1,
-            "connector_sha256": "c".repeat(64),
-        });
-        if let Some(z) = zone_name {
-            pub_obj["zone_name"] = json!(z);
-        }
-        if !routes.is_null() {
-            pub_obj["routes"] = routes;
-        }
-        json!({
-            "state_dir": state,
-            "agents": agents,
-            "local": {"address": endpoint(root), "client_identity": vm_client},
-            "test_vms": {
-                "enabled": false,
-                "publication": pub_obj
-            }
-        })
+        build_multi_host_pub_config(
+            (root, &state, &private_root, &dist_root),
+            &agents,
+            &vm_client,
+            hostnames,
+            zone_name,
+            routes,
+        )
     };
 
     // Valid multi-host config with route bindings; policy defaults to off.

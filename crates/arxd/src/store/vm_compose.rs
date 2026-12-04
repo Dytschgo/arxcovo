@@ -541,6 +541,64 @@ pub(crate) fn cleanup_binding(
     ).optional()?)
 }
 
+type AdmittedRelease = (Id, u64, Vec<SecretRef>);
+
+fn resolve_admit_release_and_secrets(
+    db: &Connection,
+    request: &Mutation,
+    status: &ProjectStatus,
+    generation: Id,
+    cleanup: bool,
+) -> Result<Result<AdmittedRelease, Fault>> {
+    let target = &request.target;
+    let (release, revision) = if let Some(release) = request.release {
+        let next: u64 = db.query_row(
+            "SELECT last_revision+1 FROM vm_compose_projects WHERE vm=?1 AND project=?2",
+            params![target.vm, target.project],
+            |r| r.get(0),
+        )?;
+        (release, next)
+    } else if cleanup {
+        let Some(binding) = cleanup_binding(db, target, generation)? else {
+            return Ok(Err(Fault::NotReady));
+        };
+        binding
+    } else {
+        let Some(revision) = status.revision else {
+            return Ok(Err(Fault::NotReady));
+        };
+        let release = db.query_row(
+            "SELECT committed_release FROM vm_compose_projects WHERE vm=?1 AND project=?2",
+            params![target.vm, target.project],
+            |r| r.get(0),
+        )?;
+        (release, revision)
+    };
+    let Some(bytes) = db
+        .query_row(
+            "SELECT manifest FROM vm_compose_releases WHERE vm=?1 AND project=?2 AND id=?3",
+            params![target.vm, target.project, release],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()?
+    else {
+        return Ok(Err(Fault::NotFound));
+    };
+    let secret_refs = if matches!(request.kind, Kind::Deploy | Kind::Start) {
+        let project = arx_guest::compose::Project::parse(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid enrolled Compose manifest"))?;
+        let slots = &project.manifest().secrets;
+        let collected = secrets(db, target, release, slots)?;
+        if collected.len() != slots.len() {
+            return Ok(Err(Fault::NotReady));
+        }
+        collected
+    } else {
+        Vec::new()
+    };
+    Ok(Ok((release, revision, secret_refs)))
+}
+
 pub(crate) fn admit(
     db: &Connection,
     principal: &str,
@@ -600,51 +658,11 @@ pub(crate) fn admit(
     if !cleanup && receipts >= limit {
         return Ok(Err(Fault::ReplayFull));
     }
-    let (release, revision) = if let Some(release) = request.release {
-        let next: u64 = db.query_row(
-            "SELECT last_revision+1 FROM vm_compose_projects WHERE vm=?1 AND project=?2",
-            params![target.vm, target.project],
-            |r| r.get(0),
-        )?;
-        (release, next)
-    } else if cleanup {
-        let Some(binding) = cleanup_binding(db, target, generation)? else {
-            return Ok(Err(Fault::NotReady));
+    let (release, revision, secret_refs) =
+        match resolve_admit_release_and_secrets(db, request, &status, generation, cleanup)? {
+            Ok(resolved) => resolved,
+            Err(fault) => return Ok(Err(fault)),
         };
-        binding
-    } else {
-        let Some(revision) = status.revision else {
-            return Ok(Err(Fault::NotReady));
-        };
-        let release = db.query_row(
-            "SELECT committed_release FROM vm_compose_projects WHERE vm=?1 AND project=?2",
-            params![target.vm, target.project],
-            |r| r.get(0),
-        )?;
-        (release, revision)
-    };
-    let Some(bytes) = db
-        .query_row(
-            "SELECT manifest FROM vm_compose_releases WHERE vm=?1 AND project=?2 AND id=?3",
-            params![target.vm, target.project, release],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()?
-    else {
-        return Ok(Err(Fault::NotFound));
-    };
-    let secret_refs = if matches!(request.kind, Kind::Deploy | Kind::Start) {
-        let project = arx_guest::compose::Project::parse(&bytes)
-            .map_err(|_| anyhow::anyhow!("invalid enrolled Compose manifest"))?;
-        let slots = &project.manifest().secrets;
-        let collected = secrets(db, target, release, slots)?;
-        if collected.len() != slots.len() {
-            return Ok(Err(Fault::NotReady));
-        }
-        collected
-    } else {
-        Vec::new()
-    };
     db.execute(
         "DELETE FROM vm_compose_compacted_keys WHERE valid_through_ms<?1",
         [high_water],
@@ -1004,39 +1022,21 @@ pub(crate) fn settled_backup_count(db: &Connection, target: &Target) -> Result<i
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn admit_backup(
+struct BackupTargetSpec {
+    revision: u64,
+    volume: String,
+    database: String,
+    max_bytes: u64,
+}
+
+fn check_backup_admission_preconditions(
     db: &Connection,
     principal: &str,
     target: &Target,
     key: crate::vm::RequestId,
-    generation: Id,
-    boot: u64,
     now: i64,
-    check_disk: impl FnOnce(&Connection, u64) -> Result<Result<(), crate::vm::Refusal>>,
-) -> Result<Result<compose_backup::BackupIntent, compose_backup::BackupFault>> {
+) -> Result<Result<(BackupTargetSpec, i64), compose_backup::BackupFault>> {
     use compose_backup::{BackupFault, MAX_RETAINED_BACKUPS_PER_PROJECT};
-
-    if let Some(known) = backup_replay(db, principal, key.key)? {
-        return Ok(if known.target == *target {
-            Ok(known)
-        } else {
-            Err(BackupFault::KeyCollision)
-        });
-    }
-    if count(
-        db,
-        "SELECT EXISTS(
-            SELECT 1 FROM vm_operations WHERE principal=?1 AND request_key=?2
-            UNION ALL
-            SELECT 1 FROM vm_compose_operations WHERE principal=?1 AND request=?2
-        )",
-        params![principal, key.key],
-    )? != 0
-    {
-        return Ok(Err(BackupFault::KeyCollision));
-    }
-
     let Some(proj) = status(db, principal, target)? else {
         return Ok(Err(BackupFault::NotFound));
     };
@@ -1065,14 +1065,10 @@ pub(crate) fn admit_backup(
     else {
         return Ok(Err(BackupFault::NotReady));
     };
-
-    // Enforce retention cap (2 settled backups per project) before reserving staging.
     if settled_backup_count(db, target)? >= MAX_RETAINED_BACKUPS_PER_PROJECT {
         return Ok(Err(BackupFault::BackupLimit));
     }
-
     require_headroom(db)?;
-
     let high_water = super::retry_time(db, now)?;
     let valid_through = key.issued_at_ms + crate::vm::RETRY_WINDOW_MS;
     if key.issued_at_ms > now
@@ -1081,15 +1077,12 @@ pub(crate) fn admit_backup(
     {
         return Ok(Err(BackupFault::StaleKey));
     }
-
     let receipts = count(
         db,
         "SELECT count(*) FROM vm_compose_backup_ops WHERE principal=?1",
         [principal],
     )?;
     if receipts >= 240 {
-        // Reclaim expired terminal backup op keys and prune orphaned cleaned
-        // backup rows; settled copies and uncertain partials are NEVER deleted.
         db.execute(
             "DELETE FROM vm_compose_backup_ops WHERE valid_through_ms<?1 AND status<>'pending'",
             [high_water],
@@ -1106,6 +1099,62 @@ pub(crate) fn admit_backup(
     } else {
         prune_orphaned_cleaned_backups(db)?;
     }
+    Ok(Ok((
+        BackupTargetSpec {
+            revision,
+            volume,
+            database,
+            max_bytes,
+        },
+        valid_through,
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn admit_backup(
+    db: &Connection,
+    principal: &str,
+    target: &Target,
+    key: crate::vm::RequestId,
+    generation: Id,
+    boot: u64,
+    now: i64,
+    check_disk: impl FnOnce(&Connection, u64) -> Result<Result<(), crate::vm::Refusal>>,
+) -> Result<Result<compose_backup::BackupIntent, compose_backup::BackupFault>> {
+    use compose_backup::BackupFault;
+
+    if let Some(known) = backup_replay(db, principal, key.key)? {
+        return Ok(if known.target == *target {
+            Ok(known)
+        } else {
+            Err(BackupFault::KeyCollision)
+        });
+    }
+    if count(
+        db,
+        "SELECT EXISTS(
+            SELECT 1 FROM vm_operations WHERE principal=?1 AND request_key=?2
+            UNION ALL
+            SELECT 1 FROM vm_compose_operations WHERE principal=?1 AND request=?2
+        )",
+        params![principal, key.key],
+    )? != 0
+    {
+        return Ok(Err(BackupFault::KeyCollision));
+    }
+
+    let (
+        BackupTargetSpec {
+            revision,
+            volume,
+            database,
+            max_bytes,
+        },
+        valid_through,
+    ) = match check_backup_admission_preconditions(db, principal, target, key, now)? {
+        Ok(checked) => checked,
+        Err(fault) => return Ok(Err(fault)),
+    };
 
     // Host pre-reserves host staging capacity against the aggregate cap and reserve.
     match check_disk(db, max_bytes)? {

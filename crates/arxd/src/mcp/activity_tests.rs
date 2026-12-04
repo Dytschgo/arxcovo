@@ -18,6 +18,63 @@ fn ids(page: &Value) -> Vec<i64> {
         .collect()
 }
 
+async fn assert_persisted_command_lookup(
+    dir: &std::path::Path,
+    id: i64,
+    outcome: &str,
+    result: &Value,
+) {
+    // Reopen SQLite and use independent SDK sessions for both principals.
+    // No executor is attached on recovery: this is persisted history only.
+    let activity = Arc::new(Activity::open_service_fixture(dir).unwrap());
+    for principal in ["fixture-agent", "other-agent"] {
+        let inventory = Inventory {
+            activity: activity.clone(),
+            execution: None,
+            principal: Some(Principal(principal.into())),
+        };
+        let (s, c) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
+        let client = ().serve(c).await.unwrap();
+        let page = content(
+            &client
+                .call_tool(call(&json!({"activity_id":id})))
+                .await
+                .unwrap(),
+        );
+        if principal == "other-agent" {
+            assert_eq!(page, json!({"activities":[],"next_before_id":null}));
+        } else {
+            assert_eq!(ids(&page), [id]);
+            assert!(page["next_before_id"].is_null());
+            let row = &page["activities"][0];
+            assert_eq!(row["tool"], "run_command");
+            assert_eq!(row["outcome"], result["outcome"]);
+            assert_eq!(row["exit_code"], result["exit_code"]);
+            assert!(
+                row["finished_at_ms"].as_i64().unwrap() >= row["started_at_ms"].as_i64().unwrap()
+            );
+            for (key, value) in result["metadata"].as_object().unwrap() {
+                assert_eq!(&row[key], value, "{outcome}: metadata {key}");
+            }
+            for (identity_key, row_key) in [
+                ("kind", "observed_kind"),
+                ("id", "observed_id"),
+                ("gid", "observed_gid"),
+                ("integrity_rid", "integrity_rid"),
+                ("elevation", "elevation"),
+                ("observation_point", "observation_point"),
+            ] {
+                assert_eq!(row[row_key], result["observed_identity"][identity_key]);
+            }
+            assert_eq!(row["execution_mode"], "dedicated_account");
+            assert!(row["claim"].is_null());
+        }
+        client.cancel().await.unwrap();
+        server.await.unwrap().unwrap();
+    }
+}
+
 // Join real command completion, SDK serialization and exact persisted lookup.
 // Includes post-spawn cancellation with confirmed cleanup and no exit code.
 // Only typed fixture reports enter the existing dispatcher; no process runs.
@@ -101,58 +158,122 @@ async fn completed_command_sdk_exact_lookup_preserves_outcome_and_identity() {
         executor.drain().await.unwrap();
         drop(activity);
 
-        // Reopen SQLite and use independent SDK sessions for both principals.
-        // No executor is attached on recovery: this is persisted history only.
-        let activity = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
-        for principal in ["fixture-agent", "other-agent"] {
-            let inventory = Inventory {
-                activity: activity.clone(),
-                execution: None,
-                principal: Some(Principal(principal.into())),
-            };
-            let (s, c) = tokio::io::duplex(65536);
-            let server =
-                tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
-            let client = ().serve(c).await.unwrap();
-            let page = content(
-                &client
-                    .call_tool(call(&json!({"activity_id":id})))
-                    .await
-                    .unwrap(),
-            );
-            if principal == "other-agent" {
-                assert_eq!(page, json!({"activities":[],"next_before_id":null}));
-            } else {
-                assert_eq!(ids(&page), [id]);
-                assert!(page["next_before_id"].is_null());
-                let row = &page["activities"][0];
-                assert_eq!(row["tool"], "run_command");
-                assert_eq!(row["outcome"], result["outcome"]);
-                assert_eq!(row["exit_code"], result["exit_code"]);
-                assert!(
-                    row["finished_at_ms"].as_i64().unwrap()
-                        >= row["started_at_ms"].as_i64().unwrap()
-                );
-                for (key, value) in result["metadata"].as_object().unwrap() {
-                    assert_eq!(&row[key], value, "{outcome}: metadata {key}");
-                }
-                for (identity_key, row_key) in [
-                    ("kind", "observed_kind"),
-                    ("id", "observed_id"),
-                    ("gid", "observed_gid"),
-                    ("integrity_rid", "integrity_rid"),
-                    ("elevation", "elevation"),
-                    ("observation_point", "observation_point"),
-                ] {
-                    assert_eq!(row[row_key], result["observed_identity"][identity_key]);
-                }
-                assert_eq!(row["execution_mode"], "dedicated_account");
-                assert!(row["claim"].is_null());
-            }
-            client.cancel().await.unwrap();
-            server.await.unwrap().unwrap();
-        }
+        assert_persisted_command_lookup(dir.path(), id, outcome, &result).await;
     }
+}
+
+async fn assert_invalid_activity_args_rejected(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    db: &rusqlite::Connection,
+) {
+    for bad in [
+        json!({"activity_id":0}),
+        json!({"activity_id":-1}),
+        json!({"activity_id":null}),
+        json!({"activity_id":1.5}),
+        json!({"activity_id":"PRIVATE-MARKER"}),
+        json!({"activity_id":true}),
+        json!({"activity_id":[]}),
+        json!({"activity_id":{}}),
+        json!({"activity_id":9_223_372_036_854_775_808_u64}),
+        json!({"activity_id":1,"before_id":2}),
+        json!({"activity_id":1,"before_id":null}),
+        json!({"activity_id":1,"limit":0}),
+        json!({"activity_id":1,"limit":51}),
+        json!({"activity_id":1,"include_reads":null}),
+        json!({"activity_id":1,"include_reads":"true"}),
+        json!({"activity_id":1,"principal":"PRIVATE-MARKER"}),
+    ] {
+        let error = client.call_tool(call(&bad)).await.unwrap_err().to_string();
+        assert!(error.contains("invalid activity arguments"));
+        assert!(!error.contains("PRIVATE-MARKER"));
+        let outcome: String = db
+            .query_row(
+                "SELECT outcome FROM activity ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, "rejected");
+    }
+}
+
+fn assert_store_list_filtered_guards(activity: &Activity, read: i64) {
+    // Store entry point independently enforces the committed caller read and
+    // rejects cursor conflicts, even without MCP validation.
+    let args = crate::store::ListActivity {
+        limit: 1,
+        before_id: None,
+        include_reads: true,
+    };
+    let foreign_read = activity.start("other-agent", "list_activity").unwrap();
+    assert!(
+        activity
+            .list_filtered("fixture-agent", foreign_read, &args, Some(read))
+            .is_err()
+    );
+    let own_read = activity.start("fixture-agent", "list_activity").unwrap();
+    let later = activity.start("fixture-agent", "run_command").unwrap();
+    let future_page = activity
+        .list_filtered("fixture-agent", own_read, &args, Some(later))
+        .unwrap();
+    assert!(future_page.activities.is_empty());
+    assert!(future_page.next_before_id.is_none());
+    assert!(
+        activity
+            .list_filtered("fixture-agent", own_read, &args, Some(0))
+            .is_err()
+    );
+    let conflict = crate::store::ListActivity {
+        before_id: Some(read),
+        ..args
+    };
+    assert!(
+        activity
+            .list_filtered("fixture-agent", own_read, &conflict, Some(read))
+            .is_err()
+    );
+    activity
+        .finish_typed(
+            own_read,
+            Outcome::Succeeded,
+            &crate::store::Metadata::default(),
+        )
+        .unwrap();
+    assert!(
+        activity
+            .list_filtered("fixture-agent", own_read, &conflict, None)
+            .is_err()
+    );
+}
+
+async fn assert_tampered_and_failed_audit_lookups(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    db: &rusqlite::Connection,
+    commands: &[i64],
+) {
+    // Lookup still decodes through bounded/tampered-record validation.
+    db.execute_batch("PRAGMA ignore_check_constraints=ON")
+        .unwrap();
+    db.execute(
+        "UPDATE activity SET tool=?1 WHERE id=?2",
+        rusqlite::params!["PRIVATE-MARKER".repeat(1000), commands[0]],
+    )
+    .unwrap();
+    let error = client
+        .call_tool(call(&json!({"activity_id":commands[0]})))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("activity unavailable") && !error.contains("PRIVATE-MARKER"));
+    // A good lookup cannot release a page when audit completion fails.
+    db.execute_batch("CREATE TRIGGER fail_finish BEFORE UPDATE ON activity BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap();
+    let error = client
+        .call_tool(call(&json!({"activity_id":commands[2]})))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("activity unavailable") && !error.contains("activities"));
 }
 
 // Actual SDK requests over an in-memory duplex; only the existing fake dispatcher
@@ -269,106 +390,9 @@ async fn activity_id_command_correlation_visibility_and_pagination() {
         [commands[2], commands[0]]
     );
 
-    for bad in [
-        json!({"activity_id":0}),
-        json!({"activity_id":-1}),
-        json!({"activity_id":null}),
-        json!({"activity_id":1.5}),
-        json!({"activity_id":"PRIVATE-MARKER"}),
-        json!({"activity_id":true}),
-        json!({"activity_id":[]}),
-        json!({"activity_id":{}}),
-        json!({"activity_id":9_223_372_036_854_775_808_u64}),
-        json!({"activity_id":1,"before_id":2}),
-        json!({"activity_id":1,"before_id":null}),
-        json!({"activity_id":1,"limit":0}),
-        json!({"activity_id":1,"limit":51}),
-        json!({"activity_id":1,"include_reads":null}),
-        json!({"activity_id":1,"include_reads":"true"}),
-        json!({"activity_id":1,"principal":"PRIVATE-MARKER"}),
-    ] {
-        let error = client.call_tool(call(&bad)).await.unwrap_err().to_string();
-        assert!(error.contains("invalid activity arguments"));
-        assert!(!error.contains("PRIVATE-MARKER"));
-        let outcome: String = db
-            .query_row(
-                "SELECT outcome FROM activity ORDER BY id DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(outcome, "rejected");
-    }
-
-    // Store entry point independently enforces the committed caller read and
-    // rejects cursor conflicts, even without MCP validation.
-    let args = crate::store::ListActivity {
-        limit: 1,
-        before_id: None,
-        include_reads: true,
-    };
-    let foreign_read = activity.start("other-agent", "list_activity").unwrap();
-    assert!(
-        activity
-            .list_filtered("fixture-agent", foreign_read, &args, Some(read))
-            .is_err()
-    );
-    let own_read = activity.start("fixture-agent", "list_activity").unwrap();
-    let later = activity.start("fixture-agent", "run_command").unwrap();
-    let future_page = activity
-        .list_filtered("fixture-agent", own_read, &args, Some(later))
-        .unwrap();
-    assert!(future_page.activities.is_empty());
-    assert!(future_page.next_before_id.is_none());
-    assert!(
-        activity
-            .list_filtered("fixture-agent", own_read, &args, Some(0))
-            .is_err()
-    );
-    let conflict = crate::store::ListActivity {
-        before_id: Some(read),
-        ..args
-    };
-    assert!(
-        activity
-            .list_filtered("fixture-agent", own_read, &conflict, Some(read))
-            .is_err()
-    );
-    activity
-        .finish_typed(
-            own_read,
-            Outcome::Succeeded,
-            &crate::store::Metadata::default(),
-        )
-        .unwrap();
-    assert!(
-        activity
-            .list_filtered("fixture-agent", own_read, &conflict, None)
-            .is_err()
-    );
-
-    // Lookup still decodes through bounded/tampered-record validation.
-    db.execute_batch("PRAGMA ignore_check_constraints=ON")
-        .unwrap();
-    db.execute(
-        "UPDATE activity SET tool=?1 WHERE id=?2",
-        rusqlite::params!["PRIVATE-MARKER".repeat(1000), commands[0]],
-    )
-    .unwrap();
-    let error = client
-        .call_tool(call(&json!({"activity_id":commands[0]})))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("activity unavailable") && !error.contains("PRIVATE-MARKER"));
-    // A good lookup cannot release a page when audit completion fails.
-    db.execute_batch("CREATE TRIGGER fail_finish BEFORE UPDATE ON activity BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap();
-    let error = client
-        .call_tool(call(&json!({"activity_id":commands[2]})))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("activity unavailable") && !error.contains("activities"));
+    assert_invalid_activity_args_rejected(&client, &db).await;
+    assert_store_list_filtered_guards(&activity, read);
+    assert_tampered_and_failed_audit_lookups(&client, &db, &commands).await;
     client.cancel().await.unwrap();
     server.await.unwrap().unwrap();
     executor.drain().await.unwrap();

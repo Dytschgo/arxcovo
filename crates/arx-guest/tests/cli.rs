@@ -223,37 +223,7 @@ fn stdio_guest_refuses_the_compose_handshake_like_a_legacy_guest() {
     assert_eq!(output.stderr, b"arx-guest: invalid guest frame JSON\n");
 }
 
-#[test]
-fn enrolled_host_and_range_headers_reach_each_fixed_upstream() {
-    use arx_guest::compose::routing::{RouteTarget, RoutingTable, SLIRP_FORWARD_PEER};
-
-    let table = RoutingTable::new(
-        "arx-fedcba9876543210fedcba9876543210.invalid",
-        Some("example.invalid".into()),
-        SLIRP_FORWARD_PEER,
-        vec![
-            RouteTarget {
-                hostname: "a.example.invalid".into(),
-                project_id: "calm-life".into(),
-                service: "web".into(),
-                project_slot: 0,
-                service_index: 0,
-                route_slot: 0,
-            },
-            RouteTarget {
-                hostname: "b.example.invalid".into(),
-                project_id: "second-app".into(),
-                service: "web".into(),
-                project_slot: 1,
-                service_index: 0,
-                route_slot: 1,
-            },
-        ],
-    )
-    .unwrap();
-    assert_eq!(table.routes()[0].loopback_port(), 20000);
-    assert_eq!(table.routes()[1].loopback_port(), 20004);
-    let config = table.render_nginx_config();
+fn assert_nginx_ip_map_rule(config: &str) {
     // Evaluate the emitted map rule. Python's re supports this PCRE subset.
     let map = config
         .split_once("map $http_cf_connecting_ip $arx_cf_ip {\n")
@@ -300,6 +270,40 @@ for value in cases:
         .status()
         .expect("Python 3 for nginx IP map test");
     assert!(checked.success());
+}
+
+#[test]
+fn enrolled_host_and_range_headers_reach_each_fixed_upstream() {
+    use arx_guest::compose::routing::{RouteTarget, RoutingTable, SLIRP_FORWARD_PEER};
+
+    let table = RoutingTable::new(
+        "arx-fedcba9876543210fedcba9876543210.invalid",
+        Some("example.invalid".into()),
+        SLIRP_FORWARD_PEER,
+        vec![
+            RouteTarget {
+                hostname: "a.example.invalid".into(),
+                project_id: "calm-life".into(),
+                service: "web".into(),
+                project_slot: 0,
+                service_index: 0,
+                route_slot: 0,
+            },
+            RouteTarget {
+                hostname: "b.example.invalid".into(),
+                project_id: "second-app".into(),
+                service: "web".into(),
+                project_slot: 1,
+                service_index: 0,
+                route_slot: 1,
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(table.routes()[0].loopback_port(), 20000);
+    assert_eq!(table.routes()[1].loopback_port(), 20004);
+    let config = table.render_nginx_config();
+    assert_nginx_ip_map_rule(&config);
     for route in table.routes() {
         let server = config
             .split(&format!("server_name {};", route.hostname))

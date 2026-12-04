@@ -409,7 +409,11 @@ mod windows_console {
     };
     use windows_sys::Win32::{
         Foundation::{ERROR_OPERATION_ABORTED, HANDLE, SetLastError, WIN32_ERROR},
-        System::Console::*,
+        System::Console::{
+            CONSOLE_READCONSOLE_CONTROL, CTRL_BREAK_EVENT, CTRL_C_EVENT, ENABLE_ECHO_INPUT,
+            FlushConsoleInputBuffer, GetConsoleMode, ReadConsoleW, SetConsoleCtrlHandler,
+            SetConsoleMode,
+        },
     };
     use zeroize::{Zeroize, Zeroizing};
 
@@ -1156,6 +1160,9 @@ mod windows_console {
 
     #[test]
     fn windows_modes_preserve_input_flags_and_restore_the_original() {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT,
+        };
         let flags = ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_MOUSE_INPUT;
         assert_eq!(
             prompt_modes(flags | ENABLE_ECHO_INPUT),

@@ -243,6 +243,53 @@ impl<C: Clock> VmController<C> {
         }
     }
 
+    fn sweep_static_recovery_claims(
+        &self,
+        runtime: &impl ReaperRuntime,
+        reserved: &mut bool,
+        uncertain: &mut bool,
+    ) -> Result<bool> {
+        // Committed static generations settle without any deletion route.
+        // Unproven release keeps them recovering, which fences launches.
+        let claims = self
+            .store
+            .transact(|db| store::static_vm::recovery_claims(db))?;
+        for claim in claims {
+            if !*reserved && self.schedule.lock().unwrap().yield_between_items() {
+                return Ok(true);
+            }
+            let start = self.clock.now().monotonic;
+            let released = start
+                .checked_add(STATIC_RELEASE_BUDGET)
+                .is_some_and(|deadline| {
+                    runtime.with_static_release(claim, deadline, &mut || {
+                        self.store
+                            .transact(|db| {
+                                let now = self.clock.now();
+                                if now.monotonic >= deadline {
+                                    return Ok(false);
+                                }
+                                store::static_vm::settle_recovery(db, claim, true, utc(now)?)
+                            })
+                            .unwrap_or(false)
+                    })
+                });
+            if !released {
+                *uncertain |= self
+                    .store
+                    .transact(|db| {
+                        store::static_vm::settle_recovery(db, claim, false, utc(self.clock.now())?)
+                    })
+                    .is_err();
+            }
+            if *reserved {
+                self.schedule.lock().unwrap().ordinary_owed = false;
+                *reserved = false;
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn sweep_with(
         &self,
         runtime: &impl ReaperRuntime,
@@ -320,43 +367,8 @@ impl<C: Clock> VmController<C> {
                 reserved = false;
             }
         }
-        // Committed static generations settle without any deletion route.
-        // Unproven release keeps them recovering, which fences launches.
-        let claims = self
-            .store
-            .transact(|db| store::static_vm::recovery_claims(db))?;
-        for claim in claims {
-            if !reserved && self.schedule.lock().unwrap().yield_between_items() {
-                return Ok(true);
-            }
-            let start = self.clock.now().monotonic;
-            let released = start
-                .checked_add(STATIC_RELEASE_BUDGET)
-                .is_some_and(|deadline| {
-                    runtime.with_static_release(claim, deadline, &mut || {
-                        self.store
-                            .transact(|db| {
-                                let now = self.clock.now();
-                                if now.monotonic >= deadline {
-                                    return Ok(false);
-                                }
-                                store::static_vm::settle_recovery(db, claim, true, utc(now)?)
-                            })
-                            .unwrap_or(false)
-                    })
-                });
-            if !released {
-                uncertain |= self
-                    .store
-                    .transact(|db| {
-                        store::static_vm::settle_recovery(db, claim, false, utc(self.clock.now())?)
-                    })
-                    .is_err();
-            }
-            if reserved {
-                self.schedule.lock().unwrap().ordinary_owed = false;
-                reserved = false;
-            }
+        if self.sweep_static_recovery_claims(runtime, &mut reserved, &mut uncertain)? {
+            return Ok(true);
         }
         if reserved {
             self.schedule.lock().unwrap().ordinary_owed = false;

@@ -454,6 +454,130 @@ impl EnrollmentState {
     ) -> Result<JoinAnchor, Reject> {
         Ok(BoundVoters::observe(self, membership)?.anchor(self.cluster))
     }
+    fn apply_mint(
+        &mut self,
+        actor: ActorId,
+        request: RequestId,
+        code: CodeId,
+        verifier: &CodeVerifier,
+        window: (u64, u64),
+    ) -> Outcome {
+        let (expires, usable_time) = window;
+        if let Some((old_code, record)) = self
+            .records
+            .iter()
+            .find(|(_, r)| r.actor == actor && r.request == request)
+        {
+            return if *old_code == code && record.verifier == *verifier {
+                Outcome::Minted {
+                    expires_ms: record.expires_ms,
+                    replay: true,
+                }
+            } else {
+                Outcome::Rejected(Reject::RequestConflict)
+            };
+        }
+        if self.records.contains_key(&code) {
+            return Outcome::Rejected(Reject::CodeIdCollision);
+        }
+        if self
+            .records
+            .values()
+            .filter(|r| r.consumed.is_none() && usable_time < r.expires_ms)
+            .count()
+            >= MAX_PENDING
+        {
+            return Outcome::Rejected(Reject::TooManyPending);
+        }
+        if self.records.len() >= MAX_RECORDS || 4866 + (self.records.len() + 1) * 209 > 16384 {
+            return Outcome::Rejected(Reject::StateFull);
+        }
+        self.records.insert(
+            code,
+            CodeRecord {
+                actor,
+                request,
+                verifier: verifier.clone(),
+                expires_ms: expires,
+                consumed: None,
+            },
+        );
+        Outcome::Minted {
+            expires_ms: expires,
+            replay: false,
+        }
+    }
+
+    fn apply_redeem(
+        &mut self,
+        request: RequestId,
+        code: CodeId,
+        presented: &CodeVerifier,
+        binding: (KeyDigest, JoinAnchor),
+        timing: (LogPos, u64, u64),
+    ) -> Outcome {
+        let (key, anchor) = binding;
+        let (pos, eff, usable_time) = timing;
+        let Some(record) = self.records.get_mut(&code) else {
+            return Outcome::Rejected(Reject::UnknownCode);
+        };
+        if !bool::from(record.verifier.bytes().ct_eq(presented.bytes())) {
+            return Outcome::Rejected(Reject::BadProof);
+        }
+        let (node, replay) = if let Some(consumed) = &record.consumed {
+            if consumed.request != request {
+                return Outcome::Rejected(Reject::Consumed);
+            }
+            if consumed.key != key {
+                return Outcome::Rejected(Reject::KeyConflict);
+            }
+            if consumed.anchor != anchor {
+                return Outcome::Rejected(Reject::AnchorChanged);
+            }
+            if self.members.get(&consumed.node) != Some(&key) {
+                return Outcome::Rejected(Reject::Revoked);
+            }
+            (consumed.node, true)
+        } else {
+            if usable_time >= record.expires_ms {
+                return Outcome::Rejected(Reject::Expired);
+            }
+            if self.members.values().any(|k| *k == key) {
+                return Outcome::Rejected(Reject::KeyInUse);
+            }
+            if self.members.len() >= MAX_MEMBERS {
+                return Outcome::Rejected(Reject::MembersFull);
+            }
+            let Some(next) = self.next_node_id.get().checked_add(1).and_then(NodeId::new) else {
+                return Outcome::Rejected(Reject::NodeIdsExhausted);
+            };
+            let node = self.next_node_id;
+            record.consumed = Some(Consumption {
+                request,
+                key,
+                node,
+                anchor,
+                origin: pos,
+                original_applied_ms: eff,
+            });
+            self.members.insert(node, key);
+            self.next_node_id = next;
+            (node, false)
+        };
+        Outcome::Enrolled(EnrollmentGrant {
+            cluster: self.cluster,
+            node,
+            key,
+            request,
+            code_expires_ms: record.expires_ms,
+            anchor,
+            origin: record.consumed.as_ref().unwrap().origin,
+            original_applied_ms: record.consumed.as_ref().unwrap().original_applied_ms,
+            applied_ms: eff,
+            replay,
+        })
+    }
+
     pub(in crate::cluster) fn apply(
         &mut self,
         command: &Command,
@@ -543,53 +667,7 @@ impl EnrollmentState {
                 code,
                 verifier,
                 ..
-            } => {
-                if let Some((old_code, record)) = self
-                    .records
-                    .iter()
-                    .find(|(_, r)| r.actor == *actor && r.request == *request)
-                {
-                    return if old_code == code && record.verifier == *verifier {
-                        Outcome::Minted {
-                            expires_ms: record.expires_ms,
-                            replay: true,
-                        }
-                    } else {
-                        Outcome::Rejected(Reject::RequestConflict)
-                    };
-                }
-                if self.records.contains_key(code) {
-                    return Outcome::Rejected(Reject::CodeIdCollision);
-                }
-                if self
-                    .records
-                    .values()
-                    .filter(|r| r.consumed.is_none() && usable_time < r.expires_ms)
-                    .count()
-                    >= MAX_PENDING
-                {
-                    return Outcome::Rejected(Reject::TooManyPending);
-                }
-                if self.records.len() >= MAX_RECORDS
-                    || 4866 + (self.records.len() + 1) * 209 > 16384
-                {
-                    return Outcome::Rejected(Reject::StateFull);
-                }
-                self.records.insert(
-                    *code,
-                    CodeRecord {
-                        actor: *actor,
-                        request: *request,
-                        verifier: verifier.clone(),
-                        expires_ms: expires,
-                        consumed: None,
-                    },
-                );
-                Outcome::Minted {
-                    expires_ms: expires,
-                    replay: false,
-                }
-            }
+            } => self.apply_mint(*actor, *request, *code, verifier, (expires, usable_time)),
             Command::Redeem {
                 request,
                 code,
@@ -597,67 +675,13 @@ impl EnrollmentState {
                 key,
                 anchor,
                 ..
-            } => {
-                let Some(record) = self.records.get_mut(code) else {
-                    return Outcome::Rejected(Reject::UnknownCode);
-                };
-                if !bool::from(record.verifier.bytes().ct_eq(presented.bytes())) {
-                    return Outcome::Rejected(Reject::BadProof);
-                }
-                let (node, replay) = if let Some(consumed) = &record.consumed {
-                    if consumed.request != *request {
-                        return Outcome::Rejected(Reject::Consumed);
-                    }
-                    if consumed.key != *key {
-                        return Outcome::Rejected(Reject::KeyConflict);
-                    }
-                    if consumed.anchor != *anchor {
-                        return Outcome::Rejected(Reject::AnchorChanged);
-                    }
-                    if self.members.get(&consumed.node) != Some(key) {
-                        return Outcome::Rejected(Reject::Revoked);
-                    }
-                    (consumed.node, true)
-                } else {
-                    if usable_time >= record.expires_ms {
-                        return Outcome::Rejected(Reject::Expired);
-                    }
-                    if self.members.values().any(|k| k == key) {
-                        return Outcome::Rejected(Reject::KeyInUse);
-                    }
-                    if self.members.len() >= MAX_MEMBERS {
-                        return Outcome::Rejected(Reject::MembersFull);
-                    }
-                    let Some(next) = self.next_node_id.get().checked_add(1).and_then(NodeId::new)
-                    else {
-                        return Outcome::Rejected(Reject::NodeIdsExhausted);
-                    };
-                    let node = self.next_node_id;
-                    record.consumed = Some(Consumption {
-                        request: *request,
-                        key: *key,
-                        node,
-                        anchor: *anchor,
-                        origin: pos,
-                        original_applied_ms: eff,
-                    });
-                    self.members.insert(node, *key);
-                    self.next_node_id = next;
-                    (node, false)
-                };
-                Outcome::Enrolled(EnrollmentGrant {
-                    cluster: self.cluster,
-                    node,
-                    key: *key,
-                    request: *request,
-                    code_expires_ms: record.expires_ms,
-                    anchor: *anchor,
-                    origin: record.consumed.as_ref().unwrap().origin,
-                    original_applied_ms: record.consumed.as_ref().unwrap().original_applied_ms,
-                    applied_ms: eff,
-                    replay,
-                })
-            }
+            } => self.apply_redeem(
+                *request,
+                *code,
+                presented,
+                (*key, *anchor),
+                (pos, eff, usable_time),
+            ),
         }
     }
 }

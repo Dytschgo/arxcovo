@@ -1502,6 +1502,91 @@ impl TestVms {
         Ok(())
     }
 
+    fn validate_runtime_and_addons(
+        &self,
+        root: &Path,
+        local: &crate::local::Endpoint,
+        actual: &str,
+    ) -> Result<()> {
+        use crate::vm::paths::LocalPath;
+        if let Some(runtime) = &self.runtime {
+            anyhow::ensure!(
+                cfg!(all(windows, target_arch = "x86_64")),
+                "native VM platform required"
+            );
+            let state = runtime.validate_paths()?;
+            let configured = LocalPath::parse(root.to_str().unwrap_or_default())
+                .map_err(|_| anyhow::anyhow!("invalid VM state"))?;
+            anyhow::ensure!(
+                runtime.0.enabled == self.enabled
+                    && runtime.0.supervisor_sid == actual
+                    && local.client_identity != runtime.0.owner_sid
+                    && state.as_str().eq_ignore_ascii_case(configured.as_str()),
+                "invalid VM identity or state pairing"
+            );
+        }
+        if let Some(publication) = &self.publication {
+            let state = LocalPath::parse(root.to_str().unwrap_or_default())
+                .map_err(|_| anyhow::anyhow!("invalid VM state"))?;
+            publication.validate(&state)?;
+        }
+        if let Some(recipes) = &self.recipes {
+            anyhow::ensure!(recipes.len() <= 1, "unsupported VM recipe count");
+            for recipe in recipes {
+                recipe.digest(root)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_state_and_identity(
+        layout: &crate::service::layout::Layout,
+        root: &Path,
+        local: &crate::local::Endpoint,
+    ) -> Result<String> {
+        anyhow::ensure!(
+            layout.workspace_disjoint(
+                root.to_str()
+                    .ok_or_else(|| anyhow::anyhow!("invalid VM state"))?
+            ),
+            "protected VM state overlap"
+        );
+        let executable = std::env::current_exe()?.canonicalize()?;
+        let executable_dir = executable
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("executable root missing"))?;
+        anyhow::ensure!(
+            !overlaps(root, executable_dir),
+            "executable VM state overlap"
+        );
+        #[cfg(unix)]
+        anyhow::ensure!(
+            !overlaps(root, Path::new(&local.address)),
+            "socket inside VM state"
+        );
+        let actual = crate::local::vm_supervisor_identity()?;
+        // Windows serves a distinct local account through the pipe DACL.
+        // POSIX is diagnostic-only: its socket and parent are private to the
+        // supervisor UID, so that UID is the only client that can connect.
+        #[cfg(windows)]
+        {
+            anyhow::ensure!(
+                local.client_identity != actual,
+                "VM client and supervisor must differ"
+            );
+            anyhow::ensure!(
+                local_account_sid(&local.client_identity),
+                "invalid VM client identity"
+            );
+        }
+        #[cfg(unix)]
+        anyhow::ensure!(
+            local.client_identity == actual,
+            "VM client must be the supervisor"
+        );
+        Ok(actual)
+    }
+
     /// Hold the state directory and any Compose secret directory before
     /// composition can open `SQLite` or write release enrollments.
     fn validate(
@@ -1509,8 +1594,6 @@ impl TestVms {
         root: &Path,
         local: &crate::local::Endpoint,
     ) -> Result<(PathBuf, std::sync::Arc<VmCustody>)> {
-        use crate::vm::paths::LocalPath;
-
         self.validate_route_bindings()?;
         anyhow::ensure!(
             self.compose_secret_root.is_none() || cfg!(all(windows, target_arch = "x86_64")),
@@ -1583,74 +1666,8 @@ impl TestVms {
             })
             .transpose()
             .map_err(|_| ComposeCustodyRefusal)?;
-        anyhow::ensure!(
-            layout.workspace_disjoint(
-                root.to_str()
-                    .ok_or_else(|| anyhow::anyhow!("invalid VM state"))?
-            ),
-            "protected VM state overlap"
-        );
-        let executable = std::env::current_exe()?.canonicalize()?;
-        let executable_dir = executable
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("executable root missing"))?;
-        anyhow::ensure!(
-            !overlaps(&root, executable_dir),
-            "executable VM state overlap"
-        );
-        #[cfg(unix)]
-        anyhow::ensure!(
-            !overlaps(&root, Path::new(&local.address)),
-            "socket inside VM state"
-        );
-        let actual = crate::local::vm_supervisor_identity()?;
-        // Windows serves a distinct local account through the pipe DACL.
-        // POSIX is diagnostic-only: its socket and parent are private to the
-        // supervisor UID, so that UID is the only client that can connect.
-        #[cfg(windows)]
-        {
-            anyhow::ensure!(
-                local.client_identity != actual,
-                "VM client and supervisor must differ"
-            );
-            anyhow::ensure!(
-                local_account_sid(&local.client_identity),
-                "invalid VM client identity"
-            );
-        }
-        #[cfg(unix)]
-        anyhow::ensure!(
-            local.client_identity == actual,
-            "VM client must be the supervisor"
-        );
-
-        if let Some(runtime) = &self.runtime {
-            anyhow::ensure!(
-                cfg!(all(windows, target_arch = "x86_64")),
-                "native VM platform required"
-            );
-            let state = runtime.validate_paths()?;
-            let configured = LocalPath::parse(root.to_str().unwrap_or_default())
-                .map_err(|_| anyhow::anyhow!("invalid VM state"))?;
-            anyhow::ensure!(
-                runtime.0.enabled == self.enabled
-                    && runtime.0.supervisor_sid == actual
-                    && local.client_identity != runtime.0.owner_sid
-                    && state.as_str().eq_ignore_ascii_case(configured.as_str()),
-                "invalid VM identity or state pairing"
-            );
-        }
-        if let Some(publication) = &self.publication {
-            let state = LocalPath::parse(root.to_str().unwrap_or_default())
-                .map_err(|_| anyhow::anyhow!("invalid VM state"))?;
-            publication.validate(&state)?;
-        }
-        if let Some(recipes) = &self.recipes {
-            anyhow::ensure!(recipes.len() <= 1, "unsupported VM recipe count");
-            for recipe in recipes {
-                recipe.digest(&root)?;
-            }
-        }
+        let actual = Self::validate_state_and_identity(&layout, &root, local)?;
+        self.validate_runtime_and_addons(&root, local, &actual)?;
         #[cfg(all(windows, target_arch = "x86_64"))]
         let static_inputs = self
             .static_compose

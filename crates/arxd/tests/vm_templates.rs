@@ -152,6 +152,36 @@ fn file_identifier(name: &str, joliet: bool) -> Parsed<(&str, &str)> {
     Ok((stem, extension))
 }
 
+fn verify_path_tables(
+    iso: &[u8],
+    descriptor: &[u8],
+    root_block: usize,
+    claimed: &mut BTreeSet<usize>,
+) -> Parsed<()> {
+    let little = u32::from_le_bytes(descriptor[140..144].try_into().unwrap()) as usize;
+    let big = u32::from_be_bytes(descriptor[148..152].try_into().unwrap()) as usize;
+    for (is_big, block) in [(false, little), (true, big)] {
+        let range = padded_extent(block, 10, iso.len())?;
+        claim(claimed, range.clone())?;
+        let table = &iso[range];
+        let root_address = table[2..6].try_into().unwrap();
+        let root_address = if is_big {
+            u32::from_be_bytes(root_address)
+        } else {
+            u32::from_le_bytes(root_address)
+        };
+        let parent = if is_big { [0, 1] } else { [1, 0] };
+        if table[..2] != [1, 0]
+            || root_address as usize != root_block
+            || table[6..8] != parent
+            || table[8..].iter().any(|&byte| byte != 0)
+        {
+            return Err("path table");
+        }
+    }
+    Ok(())
+}
+
 fn directory(
     iso: &[u8],
     descriptor: &[u8],
@@ -186,28 +216,7 @@ fn directory(
     }
     let root_range = padded_extent(root.block, root.size, iso.len())?;
     claim(claimed, root_range.clone())?;
-
-    let little = u32::from_le_bytes(descriptor[140..144].try_into().unwrap()) as usize;
-    let big = u32::from_be_bytes(descriptor[148..152].try_into().unwrap()) as usize;
-    for (is_big, block) in [(false, little), (true, big)] {
-        let range = padded_extent(block, 10, iso.len())?;
-        claim(claimed, range.clone())?;
-        let table = &iso[range];
-        let root_address = table[2..6].try_into().unwrap();
-        let root_address = if is_big {
-            u32::from_be_bytes(root_address)
-        } else {
-            u32::from_le_bytes(root_address)
-        };
-        let parent = if is_big { [0, 1] } else { [1, 0] };
-        if table[..2] != [1, 0]
-            || root_address as usize != root.block
-            || table[6..8] != parent
-            || table[8..].iter().any(|&byte| byte != 0)
-        {
-            return Err("path table");
-        }
-    }
+    verify_path_tables(iso, descriptor, root.block, claimed)?;
 
     let mut data = &iso[root_range];
     for identifier in [0, 1] {
@@ -554,29 +563,7 @@ fn root_audit_rejects_empty_or_inline_passwd_password_fields() {
     }
 }
 
-#[test]
-fn readback_contains_only_the_fixed_offline_profile() {
-    let iso = fixture();
-    let recipe = fixture_recipe();
-    let files = read_iso(&iso).unwrap();
-    check_hashes(&files, &recipe).unwrap();
-    let text = |name| std::str::from_utf8(files[name]).unwrap();
-    let meta: BTreeMap<_, _> = text("meta-data")
-        .lines()
-        .map(|line| line.split_once(": ").unwrap())
-        .collect();
-    assert_eq!(text("meta-data").lines().count(), 2);
-    assert_eq!(
-        meta,
-        BTreeMap::from([
-            (
-                "instance-id",
-                "arx-install-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
-            ),
-            ("local-hostname", "arxcovo"),
-        ])
-    );
-    let (fields, commands) = cloud_config(text("user-data"));
+fn assert_autoinstall_fields(fields: &BTreeMap<String, &str>) {
     let expected = [
         ("version", "1"),
         ("interactive-sections", "[]"),
@@ -609,55 +596,16 @@ fn readback_contains_only_the_fixed_offline_profile() {
         ("shutdown", "poweroff"),
     ];
     assert_eq!(
-        fields,
+        *fields,
         expected
             .into_iter()
             .map(|(key, value)| (format!("autoinstall.{key}"), value))
             .collect()
     );
-    assert_eq!(commands[0], "set -eu");
-    let command_index = |needle: &str| {
-        commands
-            .iter()
-            .position(|line| line.contains(needle))
-            .unwrap()
-    };
-    let mount = command_index("mount -t iso9660 -o ro,nosuid,nodev,noexec -L CIDATA");
-    let verify = command_index("sha256sum --check --strict");
-    let audit_verify = commands
-        .iter()
-        .rposition(|line| line.trim_start() == "sha256sum --check --strict")
-        .unwrap();
-    let install = command_index(r#"install -m 0755 "$seed/arx-guest" "#);
-    let enable = command_index("systemctl --root=/target enable arx-guest.service");
-    let finalize =
-        command_index("curtin in-target --target=/target -- /bin/sh /usr/local/sbin/arx-finalize");
-    assert!(
-        mount < verify
-            && verify < audit_verify
-            && audit_verify < install
-            && install < enable
-            && enable < finalize
-    );
-    for asset in ["arx-guest", "arx-guest.service", "arx-finalize"] {
-        let hash = hex::encode(Sha256::digest(files[asset]));
-        assert!(commands[verify - 1].contains(&format!("'{hash}' {asset}")));
-    }
-    for (asset, install_line) in [
-        (
-            "arx-account-audit",
-            r#"install -o 0 -g 0 -m 0700 "$seed/arx-account-audit" /target/usr/local/sbin/arx-account-audit"#,
-        ),
-        (
-            "arx-account-audit.service",
-            r#"install -o 0 -g 0 -m 0644 "$seed/arx-account-audit.service" /target/etc/systemd/system/arx-account-audit.service"#,
-        ),
-    ] {
-        let hash = hex::encode(Sha256::digest(files[asset]));
-        assert!(commands[audit_verify - 1].contains(&format!("'{hash}' {asset}")));
-        let audit_install = command_index(install_line);
-        assert!(audit_verify < audit_install && audit_install < finalize);
-    }
+}
+
+fn assert_finalize_and_units(files: &BTreeMap<String, &[u8]>) {
+    let text = |name| std::str::from_utf8(files[name]).unwrap();
     let audit_unit = text("arx-account-audit.service");
     for line in [
         "Before=arx-guest.service",
@@ -713,6 +661,76 @@ fn readback_contains_only_the_fixed_offline_profile() {
         finalize
             .ends_with("printf '%s\\n' ubuntu-noble-amd64-v1 > /etc/arxcovo/template-finalized\n")
     );
+}
+
+#[test]
+fn readback_contains_only_the_fixed_offline_profile() {
+    let iso = fixture();
+    let recipe = fixture_recipe();
+    let files = read_iso(&iso).unwrap();
+    check_hashes(&files, &recipe).unwrap();
+    let text = |name| std::str::from_utf8(files[name]).unwrap();
+    let meta: BTreeMap<_, _> = text("meta-data")
+        .lines()
+        .map(|line| line.split_once(": ").unwrap())
+        .collect();
+    assert_eq!(text("meta-data").lines().count(), 2);
+    assert_eq!(
+        meta,
+        BTreeMap::from([
+            (
+                "instance-id",
+                "arx-install-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+            ),
+            ("local-hostname", "arxcovo"),
+        ])
+    );
+    let (fields, commands) = cloud_config(text("user-data"));
+    assert_autoinstall_fields(&fields);
+    assert_eq!(commands[0], "set -eu");
+    let command_index = |needle: &str| {
+        commands
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap()
+    };
+    let mount = command_index("mount -t iso9660 -o ro,nosuid,nodev,noexec -L CIDATA");
+    let verify = command_index("sha256sum --check --strict");
+    let audit_verify = commands
+        .iter()
+        .rposition(|line| line.trim_start() == "sha256sum --check --strict")
+        .unwrap();
+    let install = command_index(r#"install -m 0755 "$seed/arx-guest" "#);
+    let enable = command_index("systemctl --root=/target enable arx-guest.service");
+    let finalize =
+        command_index("curtin in-target --target=/target -- /bin/sh /usr/local/sbin/arx-finalize");
+    assert!(
+        mount < verify
+            && verify < audit_verify
+            && audit_verify < install
+            && install < enable
+            && enable < finalize
+    );
+    for asset in ["arx-guest", "arx-guest.service", "arx-finalize"] {
+        let hash = hex::encode(Sha256::digest(files[asset]));
+        assert!(commands[verify - 1].contains(&format!("'{hash}' {asset}")));
+    }
+    for (asset, install_line) in [
+        (
+            "arx-account-audit",
+            r#"install -o 0 -g 0 -m 0700 "$seed/arx-account-audit" /target/usr/local/sbin/arx-account-audit"#,
+        ),
+        (
+            "arx-account-audit.service",
+            r#"install -o 0 -g 0 -m 0644 "$seed/arx-account-audit.service" /target/etc/systemd/system/arx-account-audit.service"#,
+        ),
+    ] {
+        let hash = hex::encode(Sha256::digest(files[asset]));
+        assert!(commands[audit_verify - 1].contains(&format!("'{hash}' {asset}")));
+        let audit_install = command_index(install_line);
+        assert!(audit_verify < audit_install && audit_install < finalize);
+    }
+    assert_finalize_and_units(&files);
 }
 
 fn first_file(iso: &[u8], descriptor: usize) -> usize {

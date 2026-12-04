@@ -99,32 +99,16 @@ async fn foreground() {
 fn foreground_exit_code(category: &str) -> i32 {
     if category == "server-config" { 3 } else { 1 }
 }
-async fn run() -> anyhow::Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() == 3 && args[0] == "mcp-stdio" && args[1] == "--client-config" {
-        let config =
-            arxd::local::ClientConfig::load(&PathBuf::from(&args[2])).context("client-config")?;
-        return arxd::local::bridge(config).await;
-    }
-    if args.len() != 2 || args[0] != "--config" {
-        anyhow::bail!("invalid arguments");
-    }
-    let config = match arxd::config::ForegroundConfig::load(&PathBuf::from(&args[1]))
-        .context("server-config")?
-    {
-        arxd::config::ForegroundConfig::Inventory(config) => Arc::new(config),
-        arxd::config::ForegroundConfig::TestVms(profile) => {
-            return arxd::local::run_vm_profile(profile).await;
-        }
-    };
-    let activity =
-        Arc::new(arxd::store::Activity::open(&config.state_dir).context("server-state")?);
-    let _vault = config
-        .local
-        .as_ref()
-        .map(|_| arxd::vault::initialize_foreground(&activity, &config.state_dir))
-        .transpose()
-        .context("server-state")?;
+struct BoundListeners {
+    local: Option<arxd::local::Listener>,
+    http: Option<tokio::net::TcpListener>,
+    dashboard: Option<(arxd::dashboard::Listener, axum::Router)>,
+}
+
+async fn bind_listeners(
+    config: &Arc<arxd::config::Config>,
+    activity: &Arc<arxd::store::Activity>,
+) -> anyhow::Result<BoundListeners> {
     let local = config
         .local
         .as_ref()
@@ -159,6 +143,44 @@ async fn run() -> anyhow::Result<()> {
     if local.is_none() && http.is_none() && dashboard.is_none() {
         anyhow::bail!("no configured listener");
     }
+    Ok(BoundListeners {
+        local,
+        http,
+        dashboard,
+    })
+}
+
+async fn run() -> anyhow::Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 3 && args[0] == "mcp-stdio" && args[1] == "--client-config" {
+        let config =
+            arxd::local::ClientConfig::load(&PathBuf::from(&args[2])).context("client-config")?;
+        return arxd::local::bridge(config).await;
+    }
+    if args.len() != 2 || args[0] != "--config" {
+        anyhow::bail!("invalid arguments");
+    }
+    let config = match arxd::config::ForegroundConfig::load(&PathBuf::from(&args[1]))
+        .context("server-config")?
+    {
+        arxd::config::ForegroundConfig::Inventory(config) => Arc::new(config),
+        arxd::config::ForegroundConfig::TestVms(profile) => {
+            return arxd::local::run_vm_profile(profile).await;
+        }
+    };
+    let activity =
+        Arc::new(arxd::store::Activity::open(&config.state_dir).context("server-state")?);
+    let _vault = config
+        .local
+        .as_ref()
+        .map(|_| arxd::vault::initialize_foreground(&activity, &config.state_dir))
+        .transpose()
+        .context("server-state")?;
+    let BoundListeners {
+        local,
+        http,
+        dashboard,
+    } = bind_listeners(&config, &activity).await?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let local_shutdown = arxd::service::Shutdown::default();
     let local_stop = local_shutdown.clone();

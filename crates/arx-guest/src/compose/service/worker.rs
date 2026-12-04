@@ -20,20 +20,182 @@ use super::super::wire::{
     OperationStage, OperationState, ProjectView, RejectCode, ServiceState,
 };
 use super::{
-    BackupStagingRecord, ComposeService, OperationPhase, Plan, SecretBinding, Settlement, Shared,
-    StoreError, VolumeRecord, binding_key, collect_container_ids, commit_settlement, commit_state,
-    find, lock, mark_uncertain, operation_state, push_log, reject, reload_uncertain,
-    secrets::SecretPublication,
+    BackupStagingRecord, ComposeService, Inner, OperationPhase, OperationRecord, Plan, Revision,
+    SecretBinding, SecretFileWitness, Settlement, Shared, StoreError, VolumeRecord, binding_key,
+    collect_container_ids, commit_settlement, commit_state, find, lock, mark_uncertain,
+    operation_state, push_log, reject, reload_uncertain, secrets::SecretPublication,
 };
 use crate::compose_backup::BackupHelperError;
 
-impl ComposeService {
-    pub(super) fn reconcile(&self, id: u32, operation_id: &str) -> ComposeResponse {
-        enum ReconcileOutcome {
-            Unavailable,
-            Settled(Box<Settlement>),
-        }
+enum ReconcileOutcome {
+    Unavailable,
+    Settled(Box<Settlement>),
+}
 
+fn expected_reconcile_bindings(
+    inner: &Inner,
+    operation: &OperationRecord,
+    project: &Project,
+    target_rev: &Revision,
+) -> BTreeMap<String, SecretBinding> {
+    let project_id = &operation.project_id;
+    match operation.kind {
+        OperationKind::Recreate => {
+            let mut map = target_rev.secret_bindings.clone();
+            if let (
+                Some(secret_slot),
+                Some(digest),
+                Some(epoch),
+                Some(owner),
+                Some(instance),
+                Some(witness),
+            ) = (
+                operation.slot.clone(),
+                operation.digest.clone(),
+                operation.epoch,
+                operation.owner,
+                operation.secret_instance.clone(),
+                operation.file_witness,
+            ) {
+                map.insert(
+                    secret_slot.clone(),
+                    SecretBinding {
+                        project_id: project_id.clone(),
+                        release_digest: digest,
+                        slot: secret_slot,
+                        epoch,
+                        generation: operation.generation,
+                        uid: owner.0,
+                        gid: owner.1,
+                        instance,
+                        witness,
+                    },
+                );
+            }
+            map
+        }
+        OperationKind::Start => {
+            // Start may have targeted refreshed bindings (e.g. new generation).
+            let mut map = target_rev.secret_bindings.clone();
+            for s in &project.manifest().secrets {
+                let key = binding_key(project_id, &target_rev.digest, s);
+                if let Some(binding) = inner.state.secret_bindings.get(&key) {
+                    map.insert(s.clone(), binding.clone());
+                }
+            }
+            map
+        }
+        _ => target_rev.secret_bindings.clone(),
+    }
+}
+
+impl ComposeService {
+    fn observe_reconcile_outcome(
+        &self,
+        operation: &OperationRecord,
+        project: &Project,
+        slot: u8,
+        expected_bindings: &BTreeMap<String, SecretBinding>,
+    ) -> ReconcileOutcome {
+        let project_id = &operation.project_id;
+        let revision = operation.revision;
+        let mut runner = lock(&self.shared.runner);
+        let mut steps = Steps {
+            shared: &self.shared,
+            operation_id: &operation.operation_id,
+            runner: &mut **runner,
+            last_observed: Vec::new(),
+        };
+        match operation.kind {
+            OperationKind::Deploy | OperationKind::Start => {
+                match steps.verify_live_services(project, revision, slot, expected_bindings) {
+                    LiveEvidence::Unavailable => ReconcileOutcome::Unavailable,
+                    LiveEvidence::Satisfied(containers) => {
+                        let mut s =
+                            Settlement::succeeded(LogEvent::Reconciled, Some(Desired::Started))
+                                .observed_containers(&containers);
+                        s.promote = operation.kind == OperationKind::Deploy;
+                        if operation.kind == OperationKind::Start {
+                            s.committed_bindings = Some(expected_bindings.clone());
+                        }
+                        ReconcileOutcome::Settled(Box::new(s))
+                    }
+                    LiveEvidence::NotSatisfied(containers) => {
+                        let mut s = Settlement::failed(FailureCode::NotApplied)
+                            .observed_containers(&containers);
+                        s.event = LogEvent::Reconciled;
+                        s.clear_pending = operation.kind == OperationKind::Deploy;
+                        s.recovery_required = Some(!containers.is_empty());
+                        ReconcileOutcome::Settled(Box::new(s))
+                    }
+                }
+            }
+            OperationKind::Recreate => match steps.verify_live_recreate(
+                project,
+                revision,
+                slot,
+                expected_bindings,
+                &operation.services,
+                &operation.prior_container_ids,
+            ) {
+                LiveEvidence::Unavailable => ReconcileOutcome::Unavailable,
+                LiveEvidence::Satisfied(containers) => {
+                    let mut s = Settlement::succeeded(LogEvent::Reconciled, Some(Desired::Started))
+                        .observed_containers(&containers);
+                    s.committed_bindings = Some(expected_bindings.clone());
+                    if let Some(secret_slot) = &operation.slot
+                        && let Some(binding) = expected_bindings.get(secret_slot)
+                    {
+                        s.upsert_secret = Some(binding.clone());
+                    }
+                    ReconcileOutcome::Settled(Box::new(s))
+                }
+                LiveEvidence::NotSatisfied(containers) => {
+                    let mut s = Settlement::failed(FailureCode::NotApplied)
+                        .observed_containers(&containers);
+                    s.event = LogEvent::Reconciled;
+                    s.recovery_required = Some(true);
+                    ReconcileOutcome::Settled(Box::new(s))
+                }
+            },
+            OperationKind::Stop => match steps.ps_attributed_strict(project_id, revision) {
+                None => ReconcileOutcome::Unavailable,
+                Some(containers) => {
+                    let all_stopped = containers.iter().all(|c| !is_active_state(c.view.state));
+                    if all_stopped {
+                        ReconcileOutcome::Settled(Box::new(
+                            Settlement::succeeded(LogEvent::Reconciled, Some(Desired::Stopped))
+                                .observed_containers(&containers),
+                        ))
+                    } else {
+                        let mut s = Settlement::failed(FailureCode::NotApplied)
+                            .observed_containers(&containers);
+                        s.event = LogEvent::Reconciled;
+                        s.recovery_required = Some(true);
+                        ReconcileOutcome::Settled(Box::new(s))
+                    }
+                }
+            },
+            OperationKind::Down => match steps.observe_down(project_id, revision) {
+                DownEvidence::Unavailable => ReconcileOutcome::Unavailable,
+                DownEvidence::CompleteAbsent => ReconcileOutcome::Settled(Box::new(
+                    Settlement::succeeded(LogEvent::Reconciled, Some(Desired::Down))
+                        .observed_containers(&[]),
+                )),
+                DownEvidence::Partial { containers, .. }
+                | DownEvidence::ForeignConflict { containers } => {
+                    let mut s = Settlement::failed(FailureCode::NotApplied)
+                        .observed_containers(&containers);
+                    s.event = LogEvent::Reconciled;
+                    s.recovery_required = Some(true);
+                    ReconcileOutcome::Settled(Box::new(s))
+                }
+            },
+            OperationKind::SecretPut | OperationKind::Backup => unreachable!("handled above"),
+        }
+    }
+
+    pub(super) fn reconcile(&self, id: u32, operation_id: &str) -> ComposeResponse {
         let mut inner = lock(&self.shared.inner);
         let recovering = inner.store_uncertain;
         if recovering {
@@ -66,9 +228,7 @@ impl ComposeService {
             return self.reconcile_backup(&mut inner, id, &operation);
         }
 
-        let project_id = operation.project_id.clone();
-        let revision = operation.revision;
-        let Some(record) = inner.state.projects.get(&project_id) else {
+        let Some(record) = inner.state.projects.get(&operation.project_id) else {
             return reject(id, RejectCode::UnknownProject);
         };
         let slot = record.slot;
@@ -79,7 +239,7 @@ impl ComposeService {
             .into_iter()
             .flatten()
             .find(|candidate| {
-                candidate.revision == revision
+                candidate.revision == operation.revision
                     && operation
                         .digest
                         .as_deref()
@@ -109,157 +269,15 @@ impl ComposeService {
             return operation_state(id, find(&inner, operation_id).expect("journaled"));
         }
 
-        // Build the exact expected secret bindings for mount verification.
-        let expected_bindings = match operation.kind {
-            OperationKind::Recreate => {
-                let mut map = target_rev.secret_bindings.clone();
-                if let (
-                    Some(secret_slot),
-                    Some(digest),
-                    Some(epoch),
-                    Some(owner),
-                    Some(instance),
-                    Some(witness),
-                ) = (
-                    operation.slot.clone(),
-                    operation.digest.clone(),
-                    operation.epoch,
-                    operation.owner,
-                    operation.secret_instance.clone(),
-                    operation.file_witness,
-                ) {
-                    map.insert(
-                        secret_slot.clone(),
-                        SecretBinding {
-                            project_id: project_id.clone(),
-                            release_digest: digest,
-                            slot: secret_slot,
-                            epoch,
-                            generation: operation.generation,
-                            uid: owner.0,
-                            gid: owner.1,
-                            instance,
-                            witness,
-                        },
-                    );
-                }
-                map
-            }
-            OperationKind::Start => {
-                // Start may have targeted refreshed bindings (e.g. new generation).
-                let mut map = target_rev.secret_bindings.clone();
-                for s in &project.manifest().secrets {
-                    let key = binding_key(&project_id, &target_rev.digest, s);
-                    if let Some(binding) = inner.state.secret_bindings.get(&key) {
-                        map.insert(s.clone(), binding.clone());
-                    }
-                }
-                map
-            }
-            _ => target_rev.secret_bindings.clone(),
-        };
+        let expected_bindings =
+            expected_reconcile_bindings(&inner, &operation, &project, &target_rev);
 
         // Hold the VM exclusively while running read-only observation.
         inner.running = Some(operation_id.to_owned());
         drop(inner);
 
-        let outcome = {
-            let mut runner = lock(&self.shared.runner);
-            let mut steps = Steps {
-                shared: &self.shared,
-                operation_id,
-                runner: &mut **runner,
-                last_observed: Vec::new(),
-            };
-            match operation.kind {
-                OperationKind::Deploy | OperationKind::Start => {
-                    match steps.verify_live_services(&project, revision, slot, &expected_bindings) {
-                        LiveEvidence::Unavailable => ReconcileOutcome::Unavailable,
-                        LiveEvidence::Satisfied(containers) => {
-                            let mut s =
-                                Settlement::succeeded(LogEvent::Reconciled, Some(Desired::Started))
-                                    .observed_containers(&containers);
-                            s.promote = operation.kind == OperationKind::Deploy;
-                            if operation.kind == OperationKind::Start {
-                                s.committed_bindings = Some(expected_bindings.clone());
-                            }
-                            ReconcileOutcome::Settled(Box::new(s))
-                        }
-                        LiveEvidence::NotSatisfied(containers) => {
-                            let mut s = Settlement::failed(FailureCode::NotApplied)
-                                .observed_containers(&containers);
-                            s.event = LogEvent::Reconciled;
-                            s.clear_pending = operation.kind == OperationKind::Deploy;
-                            s.recovery_required = Some(!containers.is_empty());
-                            ReconcileOutcome::Settled(Box::new(s))
-                        }
-                    }
-                }
-                OperationKind::Recreate => match steps.verify_live_recreate(
-                    &project,
-                    revision,
-                    slot,
-                    &expected_bindings,
-                    &operation.services,
-                    &operation.prior_container_ids,
-                ) {
-                    LiveEvidence::Unavailable => ReconcileOutcome::Unavailable,
-                    LiveEvidence::Satisfied(containers) => {
-                        let mut s =
-                            Settlement::succeeded(LogEvent::Reconciled, Some(Desired::Started))
-                                .observed_containers(&containers);
-                        s.committed_bindings = Some(expected_bindings.clone());
-                        if let Some(secret_slot) = &operation.slot
-                            && let Some(binding) = expected_bindings.get(secret_slot)
-                        {
-                            s.upsert_secret = Some(binding.clone());
-                        }
-                        ReconcileOutcome::Settled(Box::new(s))
-                    }
-                    LiveEvidence::NotSatisfied(containers) => {
-                        let mut s = Settlement::failed(FailureCode::NotApplied)
-                            .observed_containers(&containers);
-                        s.event = LogEvent::Reconciled;
-                        s.recovery_required = Some(true);
-                        ReconcileOutcome::Settled(Box::new(s))
-                    }
-                },
-                OperationKind::Stop => match steps.ps_attributed_strict(&project_id, revision) {
-                    None => ReconcileOutcome::Unavailable,
-                    Some(containers) => {
-                        let all_stopped = containers.iter().all(|c| !is_active_state(c.view.state));
-                        if all_stopped {
-                            ReconcileOutcome::Settled(Box::new(
-                                Settlement::succeeded(LogEvent::Reconciled, Some(Desired::Stopped))
-                                    .observed_containers(&containers),
-                            ))
-                        } else {
-                            let mut s = Settlement::failed(FailureCode::NotApplied)
-                                .observed_containers(&containers);
-                            s.event = LogEvent::Reconciled;
-                            s.recovery_required = Some(true);
-                            ReconcileOutcome::Settled(Box::new(s))
-                        }
-                    }
-                },
-                OperationKind::Down => match steps.observe_down(&project_id, revision) {
-                    DownEvidence::Unavailable => ReconcileOutcome::Unavailable,
-                    DownEvidence::CompleteAbsent => ReconcileOutcome::Settled(Box::new(
-                        Settlement::succeeded(LogEvent::Reconciled, Some(Desired::Down))
-                            .observed_containers(&[]),
-                    )),
-                    DownEvidence::Partial { containers, .. }
-                    | DownEvidence::ForeignConflict { containers } => {
-                        let mut s = Settlement::failed(FailureCode::NotApplied)
-                            .observed_containers(&containers);
-                        s.event = LogEvent::Reconciled;
-                        s.recovery_required = Some(true);
-                        ReconcileOutcome::Settled(Box::new(s))
-                    }
-                },
-                OperationKind::SecretPut | OperationKind::Backup => unreachable!("handled above"),
-            }
-        };
+        let outcome =
+            self.observe_reconcile_outcome(&operation, &project, slot, &expected_bindings);
 
         let mut inner = lock(&self.shared.inner);
         inner.running = None;
@@ -363,12 +381,12 @@ enum LiveEvidence {
     Unavailable,
 }
 
-pub(super) fn run_worker(shared: Arc<Shared>, operation_id: String, plan: Plan) {
+pub(super) fn run_worker(shared: &Arc<Shared>, operation_id: &str, plan: Plan) {
     let settlement = catch_unwind(AssertUnwindSafe(|| {
         let mut runner = lock(&shared.runner);
         let mut steps = Steps {
-            shared: &shared,
-            operation_id: &operation_id,
+            shared,
+            operation_id,
             runner: &mut **runner,
             last_observed: Vec::new(),
         };
@@ -379,10 +397,10 @@ pub(super) fn run_worker(shared: Arc<Shared>, operation_id: String, plan: Plan) 
     let mut inner = lock(&shared.inner);
     // A worker may be finishing after a failed pre-effect checkpoint. Resolve
     // that save before committing its failure against the actual durable state.
-    if reload_uncertain(&shared, &mut inner).is_ok() {
-        let _ = commit_settlement(&shared, &mut inner, &operation_id, settlement);
+    if reload_uncertain(shared, &mut inner).is_ok() {
+        let _ = commit_settlement(shared, &mut inner, operation_id, settlement);
     } else {
-        mark_uncertain(&mut inner, &operation_id);
+        mark_uncertain(&mut inner, operation_id);
     }
     inner.running = None;
     drop(inner);
@@ -596,6 +614,71 @@ impl Steps<'_> {
         }
     }
 
+    fn capture_recreate_baseline(
+        &mut self,
+        project_id: &str,
+        revision: u64,
+        services: &[String],
+    ) -> Result<BTreeMap<String, Vec<String>>, FailureCode> {
+        let Some(before) = self.ps_attributed_strict(project_id, revision) else {
+            return Err(FailureCode::EngineTimedOut);
+        };
+        let mut fresh_prior: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for service in services {
+            let ids: Vec<String> = before
+                .iter()
+                .filter(|c| c.view.name == *service)
+                .filter_map(|c| c.id.clone())
+                .collect();
+            if ids.is_empty() {
+                return Err(FailureCode::UpFailed);
+            }
+            fresh_prior.insert(service.clone(), ids);
+        }
+        let mut inner = lock(&self.shared.inner);
+        commit_state(self.shared, &mut inner, |state| {
+            if let Some(op) = state
+                .operations
+                .iter_mut()
+                .find(|op| op.operation_id == self.operation_id)
+            {
+                op.prior_container_ids = fresh_prior.clone();
+                op.baseline_complete = true;
+            }
+            Ok(())
+        })
+        .map_err(|_| FailureCode::StoreFailed)?;
+        Ok(fresh_prior)
+    }
+
+    fn checkpoint_recreate_effect(
+        &self,
+        project_id: &str,
+        witness: SecretFileWitness,
+    ) -> Result<(), FailureCode> {
+        let mut inner = lock(&self.shared.inner);
+        commit_state(self.shared, &mut inner, |state| {
+            if let Some(op) = state
+                .operations
+                .iter_mut()
+                .find(|op| op.operation_id == self.operation_id)
+            {
+                op.phase = OperationPhase::EffectStarted;
+                op.file_witness = Some(witness);
+            }
+            push_log(
+                self.shared,
+                state,
+                project_id,
+                LogEvent::SecretDelivered,
+                None,
+                None,
+            );
+            Ok(())
+        })
+        .map_err(|_| FailureCode::StoreFailed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn recreate(
         &mut self,
@@ -615,44 +698,13 @@ impl Steps<'_> {
         self.stage(OperationStage::Recreating);
         // 1. Capture a FRESH, complete pre-effect container inventory. Never
         // fall back to cached container IDs when the fresh baseline fails.
-        let Some(before) = self.ps_attributed_strict(project.id(), revision) else {
-            drop(bytes);
-            return Settlement::failed(FailureCode::EngineTimedOut);
+        let fresh_prior = match self.capture_recreate_baseline(project.id(), revision, services) {
+            Ok(prior) => prior,
+            Err(code) => {
+                drop(bytes);
+                return Settlement::failed(code);
+            }
         };
-        let mut fresh_prior: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for service in services {
-            let ids: Vec<String> = before
-                .iter()
-                .filter(|c| c.view.name == *service)
-                .filter_map(|c| c.id.clone())
-                .collect();
-            if ids.is_empty() {
-                drop(bytes);
-                return Settlement::failed(FailureCode::UpFailed);
-            }
-            fresh_prior.insert(service.clone(), ids);
-        }
-        // Durably persist the fresh pre-effect baseline before publishing the
-        // new secret file or running `--force-recreate`.
-        {
-            let mut inner = lock(&self.shared.inner);
-            if commit_state(self.shared, &mut inner, |state| {
-                if let Some(op) = state
-                    .operations
-                    .iter_mut()
-                    .find(|op| op.operation_id == self.operation_id)
-                {
-                    op.prior_container_ids = fresh_prior.clone();
-                    op.baseline_complete = true;
-                }
-                Ok(())
-            })
-            .is_err()
-            {
-                drop(bytes);
-                return Settlement::failed(FailureCode::StoreFailed);
-            }
-        }
 
         // 2. Publish the new immutable tmpfs secret file and render the
         // rotation-scoped compose file (keeping `compose.yaml` untouched until
@@ -690,31 +742,8 @@ impl Steps<'_> {
         }
 
         // 3. Persist `EffectStarted` + `file_witness` BEFORE `--force-recreate`.
-        {
-            let mut inner = lock(&self.shared.inner);
-            if commit_state(self.shared, &mut inner, |state| {
-                if let Some(op) = state
-                    .operations
-                    .iter_mut()
-                    .find(|op| op.operation_id == self.operation_id)
-                {
-                    op.phase = OperationPhase::EffectStarted;
-                    op.file_witness = Some(witness);
-                }
-                push_log(
-                    self.shared,
-                    state,
-                    project.id(),
-                    LogEvent::SecretDelivered,
-                    None,
-                    None,
-                );
-                Ok(())
-            })
-            .is_err()
-            {
-                return Settlement::failed(FailureCode::StoreFailed);
-            }
+        if let Err(code) = self.checkpoint_recreate_effect(project.id(), witness) {
+            return Settlement::failed(code);
         }
 
         // 4. Execute `--force-recreate` ONLY on the affected services.
@@ -946,13 +975,13 @@ impl Steps<'_> {
                 }
             }
             Some((_, _, Desired::Down, _)) => {
-                self.restore_down(id, revision, settlement, failed_views)
+                self.restore_down(id, revision, settlement, &failed_views)
             }
             other => self.restore_without_compatible_start(
                 id,
                 revision,
                 settlement,
-                failed_views,
+                &failed_views,
                 matches!(other, Some((_, _, Desired::Started, _))),
             ),
         }
@@ -963,7 +992,7 @@ impl Steps<'_> {
         id: &str,
         revision: u64,
         mut settlement: Settlement,
-        failed_views: Vec<ObservedContainer>,
+        failed_views: &[ObservedContainer],
     ) -> Settlement {
         self.stage(OperationStage::Removing);
         if let Ok(()) = self.execute_down_with_proof(id, revision) {
@@ -978,7 +1007,7 @@ impl Steps<'_> {
             settlement.recovery_required = Some(true);
             let observed = std::mem::take(&mut self.last_observed);
             if observed.is_empty() {
-                settlement.observed_containers(&failed_views)
+                settlement.observed_containers(failed_views)
             } else {
                 settlement.observed_containers(&observed)
             }
@@ -990,7 +1019,7 @@ impl Steps<'_> {
         id: &str,
         revision: u64,
         mut settlement: Settlement,
-        failed_views: Vec<ObservedContainer>,
+        failed_views: &[ObservedContainer],
         had_started: bool,
     ) -> Settlement {
         self.stage(OperationStage::Stopping);
@@ -1002,7 +1031,7 @@ impl Steps<'_> {
             settlement.observed_containers(&containers)
         } else {
             settlement.recovery_required = Some(true);
-            settlement.observed_containers(&failed_views)
+            settlement.observed_containers(failed_views)
         }
     }
 

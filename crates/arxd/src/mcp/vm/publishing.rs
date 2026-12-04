@@ -45,6 +45,59 @@ impl VmInventory {
         supervisor.spawn_stops(obligations);
     }
 
+    fn prepare_publish(
+        &self,
+        gate: &Gate,
+        action: i64,
+        vm: crate::vm::Id,
+        row: &crate::store::vm::static_vm::StaticRow,
+    ) -> Outcome<(
+        crate::store::vm::publish::Intent,
+        crate::vm::runtime::publication::Prepared,
+        crate::vm::runtime::publication::Origin,
+    )> {
+        let refuse = |reason: Refusal| self.refuse(action, Some(vm), reason.into());
+        let supervisor = &self.supervisor;
+        let controller = &supervisor.controller;
+        let Some(profile) = gate.publish_profile.as_ref() else {
+            return refuse(Refusal::PublishCredentialMissing);
+        };
+        if !profile.target(supervisor.host_id, &row.name) {
+            return refuse(Refusal::PublishTargetMismatch);
+        }
+        if let Some(reason) = supervisor.static_refusal() {
+            return self.refuse(action, Some(vm), Fault::new(native_reason(reason)));
+        }
+        if row.state != StaticState::Running {
+            return refuse(Refusal::NotReady);
+        }
+        let Some(origin) = supervisor.publication_origin(gate, vm)? else {
+            return refuse(Refusal::NotReady);
+        };
+        if origin.retired.is_retired() {
+            return refuse(Refusal::NotReady);
+        }
+        if !profile.has_routes()
+            && supervisor.static_selection().is_some_and(|selection| {
+                selection.recipe().recipe_sha256 == row.provenance.recipe_digest
+            })
+        {
+            return refuse(Refusal::PublishTargetMismatch);
+        }
+        let intent = profile.intent(vm, &origin)?;
+        let session = supervisor.compose.session(vm);
+        let credentials = match supervisor.publisher.prepare(profile, session, &origin) {
+            Ok(credentials) => credentials,
+            // A restart can lose the routed session while DNS ownership
+            // is still pending. Preserve the durable cleanup refusal.
+            Err(Refusal::NotReady) if controller.publication_intent()?.is_some() => {
+                return refuse(Refusal::PublishCleanupPending);
+            }
+            Err(reason) => return refuse(reason),
+        };
+        Ok((intent, credentials, origin))
+    }
+
     pub(super) fn publication(
         &self,
         gate: &mut Gate,
@@ -83,44 +136,7 @@ impl VmInventory {
             None
         };
         let prepared = if publish {
-            let Some(profile) = gate.publish_profile.as_ref() else {
-                return refuse(Refusal::PublishCredentialMissing);
-            };
-            if !profile.target(supervisor.host_id, &row.name) {
-                return refuse(Refusal::PublishTargetMismatch);
-            }
-            if let Some(reason) = supervisor.static_refusal() {
-                return self.refuse(action, Some(vm), Fault::new(native_reason(reason)));
-            }
-            if row.state != StaticState::Running {
-                return refuse(Refusal::NotReady);
-            }
-            let Some(origin) = supervisor.publication_origin(gate, vm)? else {
-                return refuse(Refusal::NotReady);
-            };
-            if origin.retired.is_retired() {
-                return refuse(Refusal::NotReady);
-            }
-            if !profile.has_routes()
-                && supervisor.static_selection().is_some_and(|selection| {
-                    selection.recipe().recipe_sha256 == row.provenance.recipe_digest
-                })
-            {
-                return refuse(Refusal::PublishTargetMismatch);
-            }
-            let intent = profile.intent(vm, &origin)?;
-            let session = supervisor.compose.session(vm);
-            let credentials = supervisor.publisher.prepare(profile, session, &origin);
-            let credentials = match credentials {
-                Ok(credentials) => credentials,
-                // A restart can lose the routed session while DNS ownership
-                // is still pending. Preserve the durable cleanup refusal.
-                Err(Refusal::NotReady) if controller.publication_intent()?.is_some() => {
-                    return refuse(Refusal::PublishCleanupPending);
-                }
-                Err(reason) => return refuse(reason),
-            };
-            Some((intent, credentials, origin))
+            Some(self.prepare_publish(gate, action, vm, &row)?)
         } else {
             None
         };

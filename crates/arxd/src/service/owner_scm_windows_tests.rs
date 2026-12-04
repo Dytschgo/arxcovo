@@ -1,4 +1,9 @@
 use super::*;
+use windows_sys::Win32::System::Services::{
+    SC_ACTION_NONE, SC_ACTION_RESTART, SERVICE_CONTINUE_PENDING, SERVICE_PAUSE_PENDING,
+    SERVICE_PAUSED, SERVICE_RUNNING, SERVICE_SID_TYPE_UNRESTRICTED, SERVICE_START_PENDING,
+    SERVICE_STOP_PENDING, SERVICE_STOPPED,
+};
 fn put32(b: &mut Buffer, o: usize, v: u32) {
     b.0[o..o + 4].copy_from_slice(&v.to_ne_bytes());
 }

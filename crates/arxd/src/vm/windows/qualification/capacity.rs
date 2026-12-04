@@ -14,7 +14,15 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Wdk::System::SystemServices::FILE_FS_FULL_SIZE_INFORMATION;
 use windows_sys::Win32::{
-    Storage::Vhd::*,
+    Storage::Vhd::{
+        GET_VIRTUAL_DISK_INFO, GET_VIRTUAL_DISK_INFO_PROVIDER_SUBTYPE, GET_VIRTUAL_DISK_INFO_SIZE,
+        GET_VIRTUAL_DISK_INFO_VERSION, GetVirtualDiskInformation, GetVirtualDiskPhysicalPath,
+        OPEN_VIRTUAL_DISK_FLAG_NO_PARENTS, OPEN_VIRTUAL_DISK_PARAMETERS,
+        OPEN_VIRTUAL_DISK_PARAMETERS_0, OPEN_VIRTUAL_DISK_PARAMETERS_0_0,
+        OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT, OPEN_VIRTUAL_DISK_VERSION_1, OpenVirtualDisk,
+        VIRTUAL_DISK_ACCESS_GET_INFO, VIRTUAL_STORAGE_TYPE, VIRTUAL_STORAGE_TYPE_DEVICE_VHDX,
+        VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
+    },
     System::{IO::DeviceIoControl, Ioctl::VOLUME_DISK_EXTENTS},
 };
 
@@ -852,41 +860,60 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum RootReply {
+        Real,
+        Identity(FileIdentity),
+        IoError,
+    }
+
+    struct ToggleNames {
+        response: Cell<Option<&'static str>>,
+        root: Cell<RootReply>,
+    }
+
+    impl VolumeNames for ToggleNames {
+        fn drive_guid(&self, drive: &str) -> Option<String> {
+            match self.response.get() {
+                Some("") => None,
+                Some(other) => Some(other.to_owned()),
+                None => MountManager.drive_guid(drive),
+            }
+        }
+        fn final_guid_path(&self, file: &File) -> Option<String> {
+            MountManager.final_guid_path(file)
+        }
+        fn root_identity(&self, guid: &str) -> Result<FileIdentity, FileIdentityError> {
+            match self.root.get() {
+                RootReply::Real => MountManager.root_identity(guid),
+                RootReply::Identity(id) => Ok(id),
+                RootReply::IoError => {
+                    Err(FileIdentityError::Io(io::Error::other("root open failed")))
+                }
+            }
+        }
+    }
+
+    fn refresh_bound_epoch(
+        epoch: &crate::vm::selection_epoch::SelectionEpoch,
+        sample: crate::vm::selection_epoch::Sample,
+        names: &ToggleNames,
+        volume: &AnchoredVolume,
+    ) -> Result<Instant, Invalidation> {
+        epoch.refresh(
+            || {
+                check_still_bound(names, volume).map_err(|error| {
+                    error.into_invalidation(NativeRefusal::PathCustodyUnverified)
+                })?;
+                Ok(sample)
+            },
+            || sample.captured,
+        )
+    }
+
     #[test]
     fn still_bound_confirms_drift_keeps_io_indeterminate_and_latches_reverted_rebind() {
         const CUSTODY: NativeRefusal = NativeRefusal::PathCustodyUnverified;
-        #[derive(Clone, Copy)]
-        enum RootReply {
-            Real,
-            Identity(FileIdentity),
-            IoError,
-        }
-        struct ToggleNames {
-            response: Cell<Option<&'static str>>,
-            root: Cell<RootReply>,
-        }
-        impl VolumeNames for ToggleNames {
-            fn drive_guid(&self, drive: &str) -> Option<String> {
-                match self.response.get() {
-                    Some("") => None,
-                    Some(other) => Some(other.to_owned()),
-                    None => MountManager.drive_guid(drive),
-                }
-            }
-            fn final_guid_path(&self, file: &File) -> Option<String> {
-                MountManager.final_guid_path(file)
-            }
-            fn root_identity(&self, guid: &str) -> Result<FileIdentity, FileIdentityError> {
-                match self.root.get() {
-                    RootReply::Real => MountManager.root_identity(guid),
-                    RootReply::Identity(id) => Ok(id),
-                    RootReply::IoError => {
-                        Err(FileIdentityError::Io(io::Error::other("root open failed")))
-                    }
-                }
-            }
-        }
-
         let (_dir, path) = long_temp();
         let volume = anchor_volume(&MountManager, &path.as_str()[..3]).unwrap();
         let mut wrong_id = volume.identity;
@@ -918,31 +945,15 @@ mod tests {
         assert!(!still_bound(&names, &volume));
         assert!(check_still_bound(&names, &volume).is_ok());
         for _ in 0..2 {
-            let alias_result = alias_epoch.refresh(
-                || {
-                    check_still_bound(&names, &volume)
-                        .map_err(|error| error.into_invalidation(CUSTODY))?;
-                    Ok(sample)
-                },
-                || sample.captured,
+            assert_eq!(
+                refresh_bound_epoch(&alias_epoch, sample, &names, &volume),
+                Ok(sample.captured)
             );
-            assert_eq!(alias_result, Ok(sample.captured));
             assert!(!alias_epoch.effects_revoked());
         }
         names.response.set(None);
         names.root.set(RootReply::Real);
-        assert!(
-            alias_epoch
-                .refresh(
-                    || {
-                        check_still_bound(&names, &volume)
-                            .map_err(|error| error.into_invalidation(CUSTODY))?;
-                        Ok(sample)
-                    },
-                    || sample.captured,
-                )
-                .is_ok()
-        );
+        assert!(refresh_bound_epoch(&alias_epoch, sample, &names, &volume).is_ok());
 
         // Different GUID path whose root cannot be read (I/O failure) -> Indeterminate.
         names.response.set(Some(OTHER));
@@ -982,44 +993,23 @@ mod tests {
         let (io_epoch, sample) = open_test_epoch();
         names.response.set(Some(""));
         names.root.set(RootReply::Real);
-        let io_result = io_epoch.refresh(
-            || {
-                check_still_bound(&names, &volume)
-                    .map_err(|error| error.into_invalidation(CUSTODY))?;
-                Ok(sample)
-            },
-            || sample.captured,
+        assert_eq!(
+            refresh_bound_epoch(&io_epoch, sample, &names, &volume),
+            Err(Invalidation::Indeterminate(CUSTODY))
         );
-        assert_eq!(io_result, Err(Invalidation::Indeterminate(CUSTODY)));
         assert!(!io_epoch.effects_revoked());
         names.response.set(None);
-        assert!(
-            io_epoch
-                .refresh(
-                    || {
-                        check_still_bound(&names, &volume)
-                            .map_err(|error| error.into_invalidation(CUSTODY))?;
-                        Ok(sample)
-                    },
-                    || sample.captured,
-                )
-                .is_ok()
-        );
+        assert!(refresh_bound_epoch(&io_epoch, sample, &names, &volume).is_ok());
 
         // Observed-then-reverted drive-letter rebind to a genuinely different
         // volume latches Confirmed and leaves the epoch unusable after revert.
         let (drift_epoch, sample) = open_test_epoch();
         names.response.set(Some(OTHER));
         names.root.set(RootReply::Identity(wrong_id));
-        let drifted = drift_epoch.refresh(
-            || {
-                check_still_bound(&names, &volume)
-                    .map_err(|error| error.into_invalidation(CUSTODY))?;
-                Ok(sample)
-            },
-            || sample.captured,
+        assert_eq!(
+            refresh_bound_epoch(&drift_epoch, sample, &names, &volume),
+            Err(Invalidation::Confirmed(CUSTODY))
         );
-        assert_eq!(drifted, Err(Invalidation::Confirmed(CUSTODY)));
         assert!(drift_epoch.effects_revoked());
 
         // Revert the drive letter back to the anchored volume.

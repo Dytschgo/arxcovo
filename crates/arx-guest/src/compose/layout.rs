@@ -90,7 +90,13 @@ pub fn volume_token(project: &str, volume: &str, uid: u32, gid: u32) -> String {
 }
 
 /// Guest loopback port for a project slot (0..8) and service index (0..4).
+///
+/// # Panics
+///
+/// Panics if `service_index` exceeds `u16::MAX`.
 #[must_use]
 pub fn loopback_port(slot: u8, service_index: usize) -> u16 {
-    LOOPBACK_BASE + u16::from(slot) * 4 + service_index as u16
+    LOOPBACK_BASE
+        + u16::from(slot) * 4
+        + u16::try_from(service_index).expect("service index fits in u16")
 }

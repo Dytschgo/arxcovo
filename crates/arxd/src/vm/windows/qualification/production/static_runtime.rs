@@ -763,28 +763,17 @@ impl StaticMachine<'_> {
         Ok(())
     }
 
-    async fn build_inner<C: Clock>(
+    async fn stage_build_inputs<C: Clock>(
         &self,
         controller: &VmController<C>,
         worker: &PendingOperation,
-        slots: BuildSlots,
-        request: BuildRequest<'_>,
-        recipe: StaticRecipe,
-        guards: &GenerationGuards,
-    ) -> Result<(), FailureReason> {
+        workspace: &ProductionWorkspace,
+        ledger: &LedgerCheckpoints<'_>,
+        spec: (BuildSlots, BuildRequest<'_>, StaticRecipe),
+    ) -> Result<(PathPin, PathPin, PathPin), FailureReason> {
+        let (slots, request, recipe) = spec;
         let staging = |_| FailureReason::StagingFailed;
-        let seal = |_| FailureReason::SealFailed;
         let deadline = worker.deadline();
-        self.check(deadline).map_err(staging)?;
-        let store = controller.native_store();
-        let ledger = LedgerCheckpoints {
-            store,
-            origin: native::Origin::Build,
-        };
-        let workspace = self
-            .m4
-            .reserve_workspace(slots.pair.disk.generation, &ledger)
-            .map_err(staging)?;
         let recipe_inputs = &self.dossier.recipe;
         let input_seed = match recipe {
             StaticRecipe::Web => &recipe_inputs.web_seed,
@@ -797,7 +786,7 @@ impl StaticMachine<'_> {
             return Err(FailureReason::StagingFailed);
         }
         let mut seed = self
-            .recorded_file(&workspace, &ledger, slots.seed, &seed_bytes, deadline)
+            .recorded_file(workspace, ledger, slots.seed, &seed_bytes, deadline)
             .map_err(staging)?;
         let seed_pin = ArtifactPin {
             size: seed_bytes.len() as u64,
@@ -822,7 +811,7 @@ impl StaticMachine<'_> {
         let vars_bytes = launch::held_bytes(&recipe_inputs.firmware[1], MAX_SETUP_VARS_BYTES)
             .map_err(staging)?;
         let mut vars = self
-            .recorded_file(&workspace, &ledger, slots.pair.vars, &vars_bytes, deadline)
+            .recorded_file(workspace, ledger, slots.pair.vars, &vars_bytes, deadline)
             .map_err(staging)?;
         let vars_pin = recipe_inputs.firmware[1]
             .verified_content
@@ -830,53 +819,32 @@ impl StaticMachine<'_> {
         vars.verify_content(vars_pin, MAX_SETUP_VARS_BYTES)
             .map_err(staging)?;
         let disk = self
-            .blank(&workspace, &ledger, slots.pair.disk, deadline)
+            .blank(workspace, ledger, slots.pair.disk, deadline)
             .await
             .map_err(staging)?;
-        self.install(recipe, &workspace, &disk, &vars, &seed, deadline)
-            .await
-            .map_err(|reason| match reason {
-                NativeRefusal::InstallerDeadlineExpired => FailureReason::InstallTimedOut,
-                _ => FailureReason::InstallFailed,
-            })?;
-        drop(seed);
-        let primary = [disk, vars];
-        let read_guards = primary
-            .iter()
-            .map(PathPin::reopen_without_writer)
-            .collect::<io::Result<Vec<_>>>()
-            .map_err(|_| FailureReason::SealFailed)?;
+        Ok((seed, vars, disk))
+    }
+
+    async fn verify_build_clone(
+        &self,
+        store: &crate::store::vm::VmStore,
+        ledger: &LedgerCheckpoints<'_>,
+        spec: (BuildSlots, StaticRecipe, Instant),
+        read_guards: &[File],
+        proof: [ArtifactEvidence; 2],
+    ) -> Result<(), FailureReason> {
+        let (slots, recipe, deadline) = spec;
+        let staging = |_| FailureReason::StagingFailed;
+        let seal = |_| FailureReason::SealFailed;
         let cancelled =
             || self.cancel.is_cancelled() || self.dossier.watch.require_current().is_err();
-        let observe = |n| {
-            Self::evidence(
-                &workspace,
-                &primary[n],
-                &read_guards[n],
-                [DISK_LIMIT, MAX_SETUP_VARS_BYTES][n],
-                deadline,
-                &cancelled,
-            )
-        };
-        Self::verify_disk(&primary[0]).map_err(seal)?;
-        let proof = [observe(0).map_err(seal)?, observe(1).map_err(seal)?];
-        let scope = custody::scope(workspace.binding());
-        store
-            .transact(|db| {
-                for (slot, evidence) in [slots.pair.disk, slots.pair.vars].into_iter().zip(proof) {
-                    native::verify_build_slot(db, scope, slot, evidence)?;
-                }
-                Ok(())
-            })
-            .map_err(|_| FailureReason::SealFailed)?;
-
         let verification = self
             .m4
-            .reserve_workspace(slots.verification.disk.generation, &ledger)
+            .reserve_workspace(slots.verification.disk.generation, ledger)
             .map_err(staging)?;
         let copy = |n: usize, slot| -> Result<PathPin, NativeRefusal> {
             self.check(deadline)?;
-            let mut sink = verification.create_slot(slot, &ledger)?;
+            let mut sink = verification.create_slot(slot, ledger)?;
             self.copy_to(&read_guards[n], proof[n].pin.size, deadline, |bytes| {
                 sink.write_all(bytes)
             })?;
@@ -926,8 +894,84 @@ impl StaticMachine<'_> {
                 .transact(|db| native::verify_build_slot(db, verification_scope, slot, evidence))
                 .map_err(|_| FailureReason::SealFailed)?;
         }
-        drop(verified);
-        drop(verification);
+        Ok(())
+    }
+
+    async fn build_inner<C: Clock>(
+        &self,
+        controller: &VmController<C>,
+        worker: &PendingOperation,
+        slots: BuildSlots,
+        request: BuildRequest<'_>,
+        recipe: StaticRecipe,
+        guards: &GenerationGuards,
+    ) -> Result<(), FailureReason> {
+        let staging = |_| FailureReason::StagingFailed;
+        let seal = |_| FailureReason::SealFailed;
+        let deadline = worker.deadline();
+        self.check(deadline).map_err(staging)?;
+        let store = controller.native_store();
+        let ledger = LedgerCheckpoints {
+            store,
+            origin: native::Origin::Build,
+        };
+        let workspace = self
+            .m4
+            .reserve_workspace(slots.pair.disk.generation, &ledger)
+            .map_err(staging)?;
+        let (seed, vars, disk) = self
+            .stage_build_inputs(
+                controller,
+                worker,
+                &workspace,
+                &ledger,
+                (slots, request, recipe),
+            )
+            .await?;
+        self.install(recipe, &workspace, &disk, &vars, &seed, deadline)
+            .await
+            .map_err(|reason| match reason {
+                NativeRefusal::InstallerDeadlineExpired => FailureReason::InstallTimedOut,
+                _ => FailureReason::InstallFailed,
+            })?;
+        drop(seed);
+        let primary = [disk, vars];
+        let read_guards = primary
+            .iter()
+            .map(PathPin::reopen_without_writer)
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|_| FailureReason::SealFailed)?;
+        let cancelled =
+            || self.cancel.is_cancelled() || self.dossier.watch.require_current().is_err();
+        let observe = |n| {
+            Self::evidence(
+                &workspace,
+                &primary[n],
+                &read_guards[n],
+                [DISK_LIMIT, MAX_SETUP_VARS_BYTES][n],
+                deadline,
+                &cancelled,
+            )
+        };
+        Self::verify_disk(&primary[0]).map_err(seal)?;
+        let proof = [observe(0).map_err(seal)?, observe(1).map_err(seal)?];
+        let scope = custody::scope(workspace.binding());
+        store
+            .transact(|db| {
+                for (slot, evidence) in [slots.pair.disk, slots.pair.vars].into_iter().zip(proof) {
+                    native::verify_build_slot(db, scope, slot, evidence)?;
+                }
+                Ok(())
+            })
+            .map_err(|_| FailureReason::SealFailed)?;
+        self.verify_build_clone(
+            store,
+            &ledger,
+            (slots, recipe, deadline),
+            &read_guards,
+            proof,
+        )
+        .await?;
         self.check(deadline).map_err(seal)?;
         let disposal = disposal::LedgerDisposal { store };
         self.m4
@@ -940,6 +984,15 @@ impl StaticMachine<'_> {
             })
             .map_err(|_| FailureReason::SealFailed)
     }
+}
+
+struct LaunchedStaticCore<'a> {
+    lease: OriginPortLease,
+    serial: SerialName,
+    core: CheckedLaunchCore<'a>,
+    io: BootIo,
+    guards: Vec<File>,
+    registry: Option<crate::vm::host_registry::RegistryLease>,
 }
 
 pub(crate) struct StartedStatic<'a> {
@@ -1056,7 +1109,79 @@ impl StaticMachine<'_> {
         Ok((workspace, (slots, evidence), origin))
     }
 
-    pub(crate) async fn start<'a>(
+    async fn provision_static_origin(
+        &self,
+        workspace: &ProductionWorkspace,
+        core: &CheckedLaunchCore<'_>,
+        channels: (&mut PipeQmp, &mut NamedPipeClient),
+        identity: (Id, Id, u16, bool),
+        deadline: Instant,
+    ) -> Result<(u32, crate::vm::runtime::publication::Origin, u64), NativeRefusal> {
+        use crate::vm::runtime::publication::Origin;
+        use arx_guest::static_origin::{self, Request, Response};
+        let (qmp, pipe) = channels;
+        let (disk_generation, origin_generation, port, compose) = identity;
+        monitor_running(
+            async {
+                let pid = core.child.verify_live().map_err(|_| JOB)?;
+                let boot = store::new_id().map_err(|_| PATH)?;
+                let request = Request::StaticOrigin {
+                    generation: origin_generation,
+                    nonce: boot,
+                };
+                self.wait_port(qmp).await?;
+                witness::listener(&core.child, port)?.check(port, pid)?;
+                let Response::StaticOriginReady {
+                    request: echo,
+                    ca,
+                    leaf,
+                } = exchange(pipe, &request).await?;
+                if echo != request {
+                    return Err(ENDPOINT);
+                }
+                super::super::docker_trial::origin::probe_exact(
+                    port,
+                    &static_origin::server_name(origin_generation),
+                    &static_origin::health_body(boot),
+                    &ca,
+                    &leaf,
+                    deadline.saturating_duration_since(Instant::now()),
+                    self.cancel,
+                )
+                .await?;
+                witness::listener(&core.child, port)?.check(port, pid)?;
+                let (ca_path, ca_receipt) =
+                    pin_generation_ca(&workspace.root, self.m4.owner(), &ca, || {
+                        self.check(deadline).map(|_| ())
+                    })?;
+                let wire_boot = u64::from_be_bytes(boot[..8].try_into().expect("eight bytes"))
+                    & (i64::MAX as u64);
+                if wire_boot == 0 {
+                    return Err(ENDPOINT);
+                }
+                let origin = Origin {
+                    generation: disk_generation,
+                    origin_generation,
+                    boot,
+                    port: port.try_into().map_err(|_| ENDPOINT)?,
+                    ca_path,
+                    ca_receipt,
+                    retired: crate::vm::runtime::publication::Retirement::on_route(
+                        self.dossier.retirement(),
+                    )
+                    .with_registry(compose.then(|| self.dossier.registry_lost()).flatten()),
+                };
+                Ok((pid, origin, wire_boot))
+            },
+            || core.check_running(|| self.check(deadline), false),
+            self.cancel,
+            Deadline::from_std(deadline),
+            |_| ENDPOINT,
+        )
+        .await
+    }
+
+    fn launch_static_core<'a>(
         &'a self,
         workspace: &'a ProductionWorkspace,
         pair: Pair,
@@ -1064,11 +1189,9 @@ impl StaticMachine<'_> {
         recipe: StaticRecipe,
         egress: crate::vm::public_egress::BoundEgress,
         deadline: Instant,
-    ) -> Result<StartedStatic<'a>, NativeRefusal> {
+    ) -> Result<LaunchedStaticCore<'a>, NativeRefusal> {
         use crate::vm::public_egress::BoundEgress;
-        use crate::vm::runtime::publication::Origin;
         use ArtifactRole::{PublicEgressPolicy, StaticDisk, StaticVars};
-        use arx_guest::static_origin::{self, Request, Response};
         let (slots, [disk, vars]) = pair;
         let disk_pin = self.private_pin(workspace, slots.disk, disk.identity, true)?;
         let vars_pin = self.private_pin(workspace, slots.vars, vars.identity, true)?;
@@ -1086,7 +1209,6 @@ impl StaticMachine<'_> {
             return Err(PATH);
         }
         let lease = OriginPortLease::acquire().map_err(|_| ENDPOINT)?;
-        let port = lease.port();
         let compose = recipe == StaticRecipe::Compose;
         // The VM's own bound egress (ADR 0087), never a dossier-wide mode.
         let (policy_file, leased_mode) = match egress {
@@ -1137,7 +1259,38 @@ impl StaticMachine<'_> {
             .map(|mode| self.dossier.registry_lease(mode))
             .transpose()?
             .flatten();
-        let (mut core, io) = self.launch(workspace, plan, pins, None, deadline)?;
+        let (core, io) = self.launch(workspace, plan, pins, None, deadline)?;
+        Ok(LaunchedStaticCore {
+            lease,
+            serial,
+            core,
+            io,
+            guards,
+            registry,
+        })
+    }
+
+    pub(crate) async fn start<'a>(
+        &'a self,
+        workspace: &'a ProductionWorkspace,
+        pair: Pair,
+        origin_generation: Id,
+        recipe: StaticRecipe,
+        egress: crate::vm::public_egress::BoundEgress,
+        deadline: Instant,
+    ) -> Result<StartedStatic<'a>, NativeRefusal> {
+        let disk_generation = pair.0.disk.generation;
+        let compose = recipe == StaticRecipe::Compose;
+        let LaunchedStaticCore {
+            lease,
+            serial,
+            mut core,
+            io,
+            guards,
+            registry,
+        } =
+            self.launch_static_core(workspace, pair, origin_generation, recipe, egress, deadline)?;
+        let port = lease.port();
         let (mut qmp, mut pipe) = match self
             .prelaunch(&mut core, io, &serial, Some(&lease), guards, deadline)
             .await
@@ -1152,64 +1305,15 @@ impl StaticMachine<'_> {
                 return Err(reason);
             }
         };
-        let provisioned = monitor_running(
-            async {
-                let pid = core.child.verify_live().map_err(|_| JOB)?;
-                let boot = store::new_id().map_err(|_| PATH)?;
-                let request = Request::StaticOrigin {
-                    generation: origin_generation,
-                    nonce: boot,
-                };
-                self.wait_port(&mut qmp).await?;
-                witness::listener(&core.child, port)?.check(port, pid)?;
-                let Response::StaticOriginReady {
-                    request: echo,
-                    ca,
-                    leaf,
-                } = exchange(&mut pipe, &request).await?;
-                if echo != request {
-                    return Err(ENDPOINT);
-                }
-                super::super::docker_trial::origin::probe_exact(
-                    port,
-                    &static_origin::server_name(origin_generation),
-                    &static_origin::health_body(boot),
-                    &ca,
-                    &leaf,
-                    deadline.saturating_duration_since(Instant::now()),
-                    self.cancel,
-                )
-                .await?;
-                witness::listener(&core.child, port)?.check(port, pid)?;
-                let (ca_path, ca_receipt) =
-                    pin_generation_ca(&workspace.root, self.m4.owner(), &ca, || {
-                        self.check(deadline).map(|_| ())
-                    })?;
-                let wire_boot = u64::from_be_bytes(boot[..8].try_into().expect("eight bytes"))
-                    & (i64::MAX as u64);
-                if wire_boot == 0 {
-                    return Err(ENDPOINT);
-                }
-                let origin = Origin {
-                    generation: slots.disk.generation,
-                    origin_generation,
-                    boot,
-                    port: port.try_into().map_err(|_| ENDPOINT)?,
-                    ca_path,
-                    ca_receipt,
-                    retired: crate::vm::runtime::publication::Retirement::on_route(
-                        self.dossier.retirement(),
-                    )
-                    .with_registry(compose.then(|| self.dossier.registry_lost()).flatten()),
-                };
-                Ok((pid, origin, wire_boot))
-            },
-            || core.check_running(|| self.check(deadline), false),
-            self.cancel,
-            Deadline::from_std(deadline),
-            |_| ENDPOINT,
-        )
-        .await;
+        let provisioned = self
+            .provision_static_origin(
+                workspace,
+                &core,
+                (&mut qmp, &mut pipe),
+                (disk_generation, origin_generation, port, compose),
+                deadline,
+            )
+            .await;
         let (pid, origin, wire_boot) = match provisioned {
             Ok(provisioned) => provisioned,
             Err(reason) => {

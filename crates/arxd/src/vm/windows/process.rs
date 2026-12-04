@@ -533,6 +533,26 @@ fn launch_creation_flags(contained: bool, legacy_console: bool) -> u32 {
     EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | console
 }
 
+fn wrap_created_handles(
+    process: PROCESS_INFORMATION,
+    desktop: Option<desktop::LaunchDesktop>,
+) -> Result<(OwnedHandle, OwnedHandle, Option<desktop::LaunchDesktop>), SpawnError> {
+    // The kernel has created both handles and assigned the Job before any child instruction.
+    let (process, thread) = unsafe { (owned(process.hProcess), owned(process.hThread)) };
+    match (process, thread) {
+        (Ok(process), Ok(thread)) => Ok((process, thread, desktop)),
+        (process, thread) => Err(SpawnError {
+            stage: SpawnStage::Verify,
+            error: io::Error::other("process created without both handles"),
+            partial: Some(PartialChild {
+                _process: process.ok(),
+                _thread: thread.ok(),
+                _desktop: desktop,
+            }),
+        }),
+    }
+}
+
 pub(super) fn create_suspended(
     launch: &Launch<'_>,
     cwd: &Path,
@@ -630,20 +650,7 @@ pub(super) fn create_suspended(
     })
     .map_err(at(SpawnStage::Create))?;
     drop(attributes);
-    // The kernel has created both handles and assigned the Job before any child instruction.
-    let (process, thread) = unsafe { (owned(process.hProcess), owned(process.hThread)) };
-    match (process, thread) {
-        (Ok(process), Ok(thread)) => Ok((process, thread, desktop)),
-        (process, thread) => Err(SpawnError {
-            stage: SpawnStage::Verify,
-            error: io::Error::other("process created without both handles"),
-            partial: Some(PartialChild {
-                _process: process.ok(),
-                _thread: thread.ok(),
-                _desktop: desktop,
-            }),
-        }),
-    }
+    wrap_created_handles(process, desktop)
 }
 
 pub(super) fn quote_arg(out: &mut Vec<u16>, arg: &[u16]) -> io::Result<()> {

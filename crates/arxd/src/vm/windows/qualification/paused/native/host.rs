@@ -803,7 +803,7 @@ async fn observe_slot_stop(
             state.stop_done,
         )
     };
-    let loss = match (&lost, &watch) {
+    let recorded_loss = match (&lost, &watch) {
         (Some((process, child_pid, _desktop)), Some(watch)) => {
             let (child_exited, job_empty_notified) = watch
                 .empty_after_loss(process, *child_pid, deadline)
@@ -817,8 +817,8 @@ async fn observe_slot_stop(
         (Some(_), None) => Some(LossSignals::default()),
         (None, _) => None,
     };
-    loss_signals.set(loss);
-    let loss_released = loss.is_none_or(LossSignals::released);
+    loss_signals.set(recorded_loss);
+    let loss_released = recorded_loss.is_none_or(LossSignals::released);
     let reaped = match &child {
         Some(child) => child.reap(deadline).await.is_ok(),
         None => true,

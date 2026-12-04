@@ -409,6 +409,107 @@ fn open_readonly_no_follow(path: &Path) -> Result<File, BackupHelperError> {
     Ok(file)
 }
 
+fn run_sqlite_backup_loop(
+    src: &Connection,
+    dst: &mut Connection,
+    staging_file: &Path,
+    max_bytes: u64,
+    deadline: Instant,
+) -> Result<(), BackupHelperError> {
+    let backup = Backup::new(src, dst).map_err(|_| BackupHelperError::BackupFailed)?;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(BackupHelperError::TimedOut);
+        }
+        match backup.step(BACKUP_PAGES_PER_STEP) {
+            Ok(rusqlite::backup::StepResult::Done) => break,
+            Ok(rusqlite::backup::StepResult::More) => {}
+            Ok(rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(BackupHelperError::TimedOut);
+                }
+                thread::sleep(remaining.min(BACKUP_STEP_SLEEP));
+            }
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                ) =>
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(BackupHelperError::TimedOut);
+                }
+                thread::sleep(remaining.min(BACKUP_STEP_SLEEP));
+            }
+            Ok(_) | Err(_) => return Err(BackupHelperError::BackupFailed),
+        }
+        // Check size ceiling mid-copy so oversized databases stop promptly.
+        if let Ok(meta) = fs::symlink_metadata(staging_file)
+            && meta.len() > max_bytes
+        {
+            return Err(BackupHelperError::TooLarge);
+        }
+    }
+    Ok(())
+}
+
+fn copy_and_verify_sqlite_online(
+    volume_data_dir: &Path,
+    db_basename: &str,
+    src_path: &Path,
+    staging_file: &Path,
+    max_bytes: u64,
+    deadline: Instant,
+) -> Result<StagedBackupMeta, BackupHelperError> {
+    let sqlite_src_path = sqlite_nofollow_path(src_path)?;
+    let sqlite_dst_path = sqlite_nofollow_path(staging_file)?;
+    let src = Connection::open_with_flags(
+        &sqlite_src_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| BackupHelperError::BackupFailed)?;
+    let _ = src.busy_timeout(Duration::from_millis(250));
+
+    // Re-verify companions after opening source to narrow TOCTOU windows.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let companion = volume_data_dir.join(format!("{db_basename}{suffix}"));
+        verify_regular_no_follow(&companion, false)?;
+    }
+
+    let mut dst = Connection::open_with_flags(
+        &sqlite_dst_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| BackupHelperError::StoreFailed)?;
+    dst.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")
+        .map_err(|_| BackupHelperError::StoreFailed)?;
+
+    run_sqlite_backup_loop(&src, &mut dst, staging_file, max_bytes, deadline)?;
+
+    // Ensure portable single-file journal mode and flush.
+    dst.execute_batch("PRAGMA journal_mode=DELETE;")
+        .map_err(|_| BackupHelperError::StoreFailed)?;
+    drop(dst);
+    drop(src);
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(staging_file)
+        .map_err(|_| BackupHelperError::StoreFailed)?;
+    file.sync_all()
+        .map_err(|_| BackupHelperError::StoreFailed)?;
+    drop(file);
+
+    verify_portable_sqlite_file(staging_file, max_bytes)
+}
+
 /// Runs a consistent `SQLite` Online Backup from `volume_data_dir/<db_basename>`
 /// into the exclusive staging leaf `staging_file`, enforcing:
 /// - pinned `SQLite` library version and source ID
@@ -458,93 +559,14 @@ pub fn backup_sqlite_online(
     let reserved = create_exclusive_private(staging_file)?;
     drop(reserved);
 
-    let result = (|| -> Result<StagedBackupMeta, BackupHelperError> {
-        let sqlite_src_path = sqlite_nofollow_path(&src_path)?;
-        let sqlite_dst_path = sqlite_nofollow_path(staging_file)?;
-        let src = Connection::open_with_flags(
-            &sqlite_src_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|_| BackupHelperError::BackupFailed)?;
-        let _ = src.busy_timeout(Duration::from_millis(250));
-
-        // Re-verify companions after opening source to narrow TOCTOU windows.
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let companion = volume_data_dir.join(format!("{db_basename}{suffix}"));
-            verify_regular_no_follow(&companion, false)?;
-        }
-
-        let mut dst = Connection::open_with_flags(
-            &sqlite_dst_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|_| BackupHelperError::StoreFailed)?;
-        dst.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")
-            .map_err(|_| BackupHelperError::StoreFailed)?;
-
-        {
-            let backup =
-                Backup::new(&src, &mut dst).map_err(|_| BackupHelperError::BackupFailed)?;
-            loop {
-                if Instant::now() >= deadline {
-                    return Err(BackupHelperError::TimedOut);
-                }
-                match backup.step(BACKUP_PAGES_PER_STEP) {
-                    Ok(rusqlite::backup::StepResult::Done) => break,
-                    Ok(rusqlite::backup::StepResult::More) => {}
-                    Ok(
-                        rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked,
-                    ) => {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return Err(BackupHelperError::TimedOut);
-                        }
-                        thread::sleep(remaining.min(BACKUP_STEP_SLEEP));
-                    }
-                    Err(rusqlite::Error::SqliteFailure(err, _))
-                        if matches!(
-                            err.code,
-                            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
-                        ) =>
-                    {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return Err(BackupHelperError::TimedOut);
-                        }
-                        thread::sleep(remaining.min(BACKUP_STEP_SLEEP));
-                    }
-                    Ok(_) | Err(_) => return Err(BackupHelperError::BackupFailed),
-                }
-                // Check size ceiling mid-copy so oversized databases stop promptly.
-                if let Ok(meta) = fs::symlink_metadata(staging_file)
-                    && meta.len() > max_bytes
-                {
-                    return Err(BackupHelperError::TooLarge);
-                }
-            }
-        }
-
-        // Ensure portable single-file journal mode and flush.
-        dst.execute_batch("PRAGMA journal_mode=DELETE;")
-            .map_err(|_| BackupHelperError::StoreFailed)?;
-        drop(dst);
-        drop(src);
-
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(staging_file)
-            .map_err(|_| BackupHelperError::StoreFailed)?;
-        file.sync_all()
-            .map_err(|_| BackupHelperError::StoreFailed)?;
-        drop(file);
-
-        verify_portable_sqlite_file(staging_file, max_bytes)
-    })();
+    let result = copy_and_verify_sqlite_online(
+        volume_data_dir,
+        db_basename,
+        &src_path,
+        staging_file,
+        max_bytes,
+        deadline,
+    );
 
     if result.is_err() {
         remove_sqlite_artifacts(staging_file);
@@ -1121,6 +1143,105 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn assert_portable_delete_journal(dir: &Path, name: &str) -> Vec<u8> {
+        let bytes = fs::read(dir.join(name)).unwrap();
+        assert_eq!(&bytes[18..20], &[1, 1]);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(!dir.join(format!("{name}{suffix}")).exists());
+        }
+        bytes
+    }
+
+    fn verify_offline_restore_invariants(
+        staged_path: &Path,
+        staging: &Path,
+        restore: &Path,
+        meta: &StagedBackupMeta,
+        staged_bytes: &[u8],
+    ) {
+        // Restore target inside backup directory is refused (disjointness).
+        let nested_restore = staging.join("nested-restore");
+        fs::create_dir_all(&nested_restore).unwrap();
+        assert_eq!(
+            restore_sqlite_offline(
+                staged_path,
+                &nested_restore,
+                "escaped.sqlite3",
+                &meta.digest,
+                MAX_BACKUP_BYTES,
+            ),
+            Err(BackupHelperError::PathViolation)
+        );
+        assert_eq!(
+            restore_sqlite_offline(
+                staged_path,
+                staging,
+                "same_dir.sqlite3",
+                &meta.digest,
+                MAX_BACKUP_BYTES,
+            ),
+            Err(BackupHelperError::PathViolation)
+        );
+
+        // Restore offline into a disposable owner-controlled target and verify rows.
+        let report = restore_sqlite_offline(
+            staged_path,
+            restore,
+            "restored.sqlite3",
+            &meta.digest,
+            MAX_BACKUP_BYTES,
+        )
+        .unwrap();
+        assert_eq!(report.size_bytes, meta.total_bytes);
+        assert_eq!(report.digest, meta.digest);
+        let _ = assert_portable_delete_journal(restore, "restored.sqlite3");
+        // Existing target leaf is refused (exclusive create).
+        assert_eq!(
+            restore_sqlite_offline(
+                staged_path,
+                restore,
+                "restored.sqlite3",
+                &meta.digest,
+                MAX_BACKUP_BYTES,
+            ),
+            Err(BackupHelperError::StoreFailed)
+        );
+        // Source backup bytes remain unchanged after restore.
+        assert_eq!(fs::read(staged_path).unwrap(), staged_bytes);
+
+        let restored = Connection::open_with_flags(
+            &report.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        verify_sqlite_quick_check(&restored).unwrap();
+        let rows: Vec<(String, i64)> = restored
+            .prepare("SELECT kind, score FROM events ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![("boot".to_owned(), 1), ("wal_only_tx".to_owned(), 42)]
+        );
+
+        // Wrong digest refuses restore and leaves no file in target.
+        let wrong_digest = "0".repeat(64);
+        assert_eq!(
+            restore_sqlite_offline(
+                staged_path,
+                restore,
+                "bad.sqlite3",
+                &wrong_digest,
+                MAX_BACKUP_BYTES,
+            ),
+            Err(BackupHelperError::Corrupt)
+        );
+        assert!(!restore.join("bad.sqlite3").exists());
+    }
+
     #[test]
     fn online_backup_captures_uncheckpointed_wal_and_restores_offline() {
         let root = scratch_dir("wal");
@@ -1158,11 +1279,7 @@ mod tests {
         assert_eq!(meta.chunks, chunk_count(meta.total_bytes).unwrap());
         assert_eq!(meta.digest.len(), 64);
         // Portable staged output has DELETE journal header bytes (1, 1) and no sidecars.
-        let staged_bytes = fs::read(&staged_path).unwrap();
-        assert_eq!(&staged_bytes[18..20], &[1, 1]);
-        for suffix in ["-wal", "-shm", "-journal"] {
-            assert!(!staging.join(format!("op1.sqlite3{suffix}")).exists());
-        }
+        let staged_bytes = assert_portable_delete_journal(&staging, "op1.sqlite3");
 
         // Keep writing AFTER backup to prove snapshot consistency.
         conn.execute(
@@ -1172,91 +1289,7 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        // Restore target inside backup directory is refused (disjointness).
-        let nested_restore = staging.join("nested-restore");
-        fs::create_dir_all(&nested_restore).unwrap();
-        assert_eq!(
-            restore_sqlite_offline(
-                &staged_path,
-                &nested_restore,
-                "escaped.sqlite3",
-                &meta.digest,
-                MAX_BACKUP_BYTES,
-            ),
-            Err(BackupHelperError::PathViolation)
-        );
-        assert_eq!(
-            restore_sqlite_offline(
-                &staged_path,
-                &staging,
-                "same_dir.sqlite3",
-                &meta.digest,
-                MAX_BACKUP_BYTES,
-            ),
-            Err(BackupHelperError::PathViolation)
-        );
-
-        // Restore offline into a disposable owner-controlled target and verify rows.
-        let report = restore_sqlite_offline(
-            &staged_path,
-            &restore,
-            "restored.sqlite3",
-            &meta.digest,
-            MAX_BACKUP_BYTES,
-        )
-        .unwrap();
-        assert_eq!(report.size_bytes, meta.total_bytes);
-        assert_eq!(report.digest, meta.digest);
-        let restored_bytes = fs::read(&report.path).unwrap();
-        assert_eq!(&restored_bytes[18..20], &[1, 1]);
-        for suffix in ["-wal", "-shm", "-journal"] {
-            assert!(!restore.join(format!("restored.sqlite3{suffix}")).exists());
-        }
-        // Existing target leaf is refused (exclusive create).
-        assert_eq!(
-            restore_sqlite_offline(
-                &staged_path,
-                &restore,
-                "restored.sqlite3",
-                &meta.digest,
-                MAX_BACKUP_BYTES,
-            ),
-            Err(BackupHelperError::StoreFailed)
-        );
-        // Source backup bytes remain unchanged after restore.
-        assert_eq!(fs::read(&staged_path).unwrap(), staged_bytes);
-
-        let restored = Connection::open_with_flags(
-            &report.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .unwrap();
-        verify_sqlite_quick_check(&restored).unwrap();
-        let rows: Vec<(String, i64)> = restored
-            .prepare("SELECT kind, score FROM events ORDER BY id")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            rows,
-            vec![("boot".to_owned(), 1), ("wal_only_tx".to_owned(), 42)]
-        );
-
-        // Wrong digest refuses restore and leaves no file in target.
-        let wrong_digest = "0".repeat(64);
-        assert_eq!(
-            restore_sqlite_offline(
-                &staged_path,
-                &restore,
-                "bad.sqlite3",
-                &wrong_digest,
-                MAX_BACKUP_BYTES,
-            ),
-            Err(BackupHelperError::Corrupt)
-        );
-        assert!(!restore.join("bad.sqlite3").exists());
+        verify_offline_restore_invariants(&staged_path, &staging, &restore, &meta, &staged_bytes);
 
         let _ = fs::remove_dir_all(&root);
     }

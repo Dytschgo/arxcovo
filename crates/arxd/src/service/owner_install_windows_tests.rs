@@ -2,6 +2,7 @@ use super::super::{layout::Layout, owner_scm::*};
 use super::*;
 use crate::win32::create_directory;
 use std::{cell::RefCell, io::Write, rc::Rc, time::Duration};
+use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
 type Log = Rc<RefCell<Vec<String>>>;
 thread_local! { static HOOK: RefCell<(Log, Option<usize>, usize)> = RefCell::new((Rc::default(), None, 0)); }
 type Boundary = Box<dyn FnMut(&str)>;
