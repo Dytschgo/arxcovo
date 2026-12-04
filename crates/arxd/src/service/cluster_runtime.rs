@@ -384,7 +384,6 @@ impl Settings {
         intent: Intent,
         ordinary: Option<&OrdinaryRoots>,
     ) -> anyhow::Result<Checked> {
-        // SAFETY: these identity getters take no pointers.
         let (uid, gid) = (
             crate::unix_ffi::effective_uid(),
             crate::unix_ffi::effective_gid(),
@@ -1728,7 +1727,6 @@ impl Child {
         {
             return Err(ExitCode::Config);
         }
-        // SAFETY: geteuid reads the current effective UID.
         if crate::unix_ffi::effective_uid() != 0 {
             return Err(ExitCode::Permissions);
         }

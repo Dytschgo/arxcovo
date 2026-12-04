@@ -722,7 +722,6 @@ fn held_entries(directory: &std::fs::File, bound: usize) -> Option<Vec<String>> 
 fn controlled_unit_mappings() -> Option<String> {
     use std::{
         io::Read,
-        os::fd::AsRawFd,
         process::{Command, Stdio},
     };
     let mut child = Command::new("/usr/bin/systemctl")

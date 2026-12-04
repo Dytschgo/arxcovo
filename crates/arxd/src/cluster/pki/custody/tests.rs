@@ -648,9 +648,10 @@ mod files {
         fs::rename(&a, &nested).unwrap();
         assert!(Custody::open_existing(&nested, &b, id).is_ok());
         let path = std::ffi::CString::new(parent.as_os_str().as_bytes()).unwrap();
-        // SAFETY: geteuid takes no pointers; chown receives a valid fixture path.
         let uid = crate::unix_ffi::effective_uid();
         let foreign = if uid == 65534 { 65533 } else { 65534 };
+        // SAFETY: `path` is a NUL-terminated fixture path. `chown` receives that
+        // path and numeric ids, and does not retain them.
         assert_eq!(unsafe { libc::chown(path.as_ptr(), foreign, !0) }, 0);
         let refused = Custody::open_existing(&nested, &b, id).err();
         // Restore the fixture before asserting, so cleanup retains its original access.

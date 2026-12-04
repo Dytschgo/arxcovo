@@ -152,7 +152,6 @@ mod linux {
         a.dev() == b.dev() && a.ino() == b.ino()
     }
     fn privacy(m: &fs::Metadata, directory: bool) -> Result<(), Error> {
-        // SAFETY: geteuid takes no pointers.
         if m.uid() != crate::unix_ffi::effective_uid()
             || m.mode() & 0o077 != 0
             || (if directory {

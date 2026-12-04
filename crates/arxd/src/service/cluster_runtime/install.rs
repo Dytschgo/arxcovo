@@ -490,7 +490,6 @@ fn write_private(
     let parent = out.parent().ok_or(InstallError::Argument)?;
     let name = CString::new(out.file_name().ok_or(InstallError::Argument)?.as_bytes())
         .map_err(|_| InstallError::Argument)?;
-    // SAFETY: geteuid takes no pointers.
     let caller = crate::unix_ffi::effective_uid();
     let dir = open_parent(parent, owner.0, caller)?;
     let parent_object = identity(&dir)?;

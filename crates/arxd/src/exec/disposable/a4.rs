@@ -92,7 +92,7 @@ struct Child<'a> {
 }
 impl Child<'_> {
     fn cleanup_failed_acceptance(&mut self) -> bool {
-        if self.reaped || unsafe { crate::unix_ffi::kill_pid(self.pid, libc::SIGKILL) } != 0 {
+        if self.reaped || crate::unix_ffi::kill_pid(self.pid, libc::SIGKILL) != 0 {
             return false;
         }
         use a4::ChildOps;
@@ -250,9 +250,7 @@ impl Drop for Child<'_> {
     fn drop(&mut self) {
         // Failure-only owned-child cleanup. A successful killed() already reaped.
         if !self.reaped {
-            unsafe {
-                crate::unix_ffi::kill_pid(self.pid, libc::SIGKILL);
-            }
+            crate::unix_ffi::kill_pid(self.pid, libc::SIGKILL);
             loop {
                 if unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), 0) } >= 0 {
                     break;

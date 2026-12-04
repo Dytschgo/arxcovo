@@ -478,9 +478,7 @@ impl ChildGuard {
         let result = self.group.kill_and_confirm();
         #[cfg(target_os = "macos")]
         let result = {
-            unsafe {
-                crate::unix_ffi::kill_pid(-(self.child.id() as i32), libc::SIGKILL);
-            }
+            crate::unix_ffi::kill_pid(-(self.child.id() as i32), libc::SIGKILL);
             let _ = self.child.kill();
             false
         };
@@ -498,15 +496,23 @@ impl Drop for ChildGuard {
 // Keep privileged syscall operations here; no root workspace File::open calls.
 #[cfg(target_os = "linux")]
 pub(super) fn control(fd: i32, name: &std::ffi::CStr, write: bool) -> std::io::Result<File> {
-    let flags = (if write {
-        libc::O_WRONLY
+    let fd = unsafe {
+        libc::openat(
+            fd,
+            name.as_ptr(),
+            (if write {
+                libc::O_WRONLY
+            } else {
+                libc::O_RDONLY
+            }) | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(errno())
     } else {
-        libc::O_RDONLY
-    }) | libc::O_NOFOLLOW
-        | libc::O_CLOEXEC;
-    // SAFETY: callers pass a descriptor that stays open for this `openat`.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    Ok(File::from(crate::unix_ffi::openat(borrowed, name, flags)?))
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
 }
 #[cfg(target_os = "linux")]
 pub(super) fn put(fd: i32, name: &std::ffi::CStr, value: &[u8]) -> std::io::Result<()> {

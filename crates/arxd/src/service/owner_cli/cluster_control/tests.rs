@@ -2,7 +2,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{
     os::{
-        fd::FromRawFd,
+        fd::{AsFd, FromRawFd},
         unix::{
             fs::{MetadataExt, PermissionsExt},
             net::UnixListener,
@@ -266,9 +266,8 @@ fn run_pty(case: &str, target: Option<(&Path, u32)>) {
                 send_input(&master, b"\n", deadline, &mut child);
             }
             "signal" => {
-                // SAFETY: the still-owned child PID names the exact fixture.
                 assert_eq!(
-                    unsafe { crate::unix_ffi::kill_pid(child.id() as i32, libc::SIGTERM) },
+                    crate::unix_ffi::kill_pid(child.id() as i32, libc::SIGTERM),
                     0
                 );
             }
@@ -438,7 +437,7 @@ fn expire(child: &mut std::process::Child) -> ! {
     panic!("private terminal fixture deadline");
 }
 
-fn nonblocking(file: &impl std::os::fd::AsFd) {
+fn nonblocking(file: &impl AsFd) {
     assert!(crate::unix_ffi::set_status_flags(file.as_fd(), libc::O_NONBLOCK).is_ok());
 }
 
@@ -598,7 +597,6 @@ fn owner_cli_production_pty_dispatch_and_daemon_credentials() {
 
 async fn production_pty() {
     const DAEMON: u32 = 65534; // nobody
-    // SAFETY: identity queries take no pointers.
     let (owner, group) = (
         crate::unix_ffi::effective_uid(),
         crate::unix_ffi::effective_gid(),

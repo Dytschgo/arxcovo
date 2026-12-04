@@ -278,7 +278,7 @@ mod native {
     }
     fn root_open(path: &Path) -> Option<File> {
         // Component-wise O_NOFOLLOW with root-owned, nonwritable ancestry.
-        use std::{ffi::CString, os::fd::AsFd};
+        use std::ffi::CString;
         if !path.is_absolute() {
             return None;
         }
@@ -355,7 +355,6 @@ mod native {
         })
     }
     fn workspace_pin(path: &Path, expected_root: &Pin) -> Option<Pin> {
-        use std::os::fd::AsFd;
         let root = root_open(path.parent()?)?;
         let m = root.metadata().ok()?;
         if (m.dev(), m.ino(), m.mode(), m.uid(), m.gid())

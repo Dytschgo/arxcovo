@@ -10,7 +10,7 @@ fn s7_panic_fixture() {
 
 #[test]
 fn s7_silent_hook_subprocess() {
-    if crate::unix_ffi::effective_uid() == 0 {
+    if unsafe { libc::geteuid() } == 0 {
         return;
     }
     for backtrace in [None, Some("1"), Some("full")] {

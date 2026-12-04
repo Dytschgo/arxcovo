@@ -395,7 +395,7 @@ mod imp {
                 }
                 if remove {
                     self.same(&p, &n, &f)?;
-                    if crate::unix_ffi::unlinkat(p.as_fd(), n, 0).is_err() {
+                    if crate::unix_ffi::unlinkat(p.as_fd(), &n, 0).is_err() {
                         return Err(Error::Permissions);
                     }
                 }

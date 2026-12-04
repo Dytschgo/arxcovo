@@ -5,6 +5,7 @@ use std::{
     io::{self, Write},
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
 };
+#[cfg(test)]
 fn cv(value: i32) -> io::Result<()> {
     if value == -1 {
         Err(io::Error::last_os_error())

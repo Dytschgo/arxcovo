@@ -172,10 +172,19 @@ pub(crate) fn set_fd_flags(fd: BorrowedFd<'_>, flags: libc::c_int) -> io::Result
 ///
 /// # Errors
 ///
-/// Returns the last OS error when `openat` returns `-1`.
+/// Returns `EINVAL` when `flags` include `O_CREAT` or, on Linux, `O_TMPFILE`,
+/// because this wrapper does not pass a creation mode. Returns the last OS
+/// error when `openat` fails.
 pub(crate) fn openat(dir: BorrowedFd<'_>, path: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
-    // SAFETY: `dir` is borrowed and `path` is NUL-terminated. No mode is passed
-    // because the caller did not request creation.
+    if (flags & libc::O_CREAT) != 0 {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    #[cfg(target_os = "linux")]
+    if (flags & libc::O_TMPFILE) == libc::O_TMPFILE {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    // SAFETY: `dir` is borrowed and `path` is NUL-terminated. Creation flags
+    // were rejected, so the 3-argument call does not read a missing mode.
     let raw = unsafe { libc::openat(dir.as_raw_fd(), path.as_ptr(), flags) };
     owned(raw)
 }
@@ -251,7 +260,7 @@ fn initialized(rc: libc::c_int, stat: MaybeUninit<libc::stat>) -> io::Result<lib
 }
 
 fn owned(raw: libc::c_int) -> io::Result<OwnedFd> {
-    if raw == -1 {
+    if raw < 0 {
         Err(io::Error::last_os_error())
     } else {
         // SAFETY: `openat` returned a new descriptor that no other owner holds.
@@ -298,9 +307,35 @@ mod tests {
 
     #[test]
     fn umask_round_trip_restores_the_previous_mask() {
-        let previous = umask(0o077);
-        let observed = umask(previous);
-        assert_eq!(observed, 0o077);
+        if std::env::var_os("ARX_UNIX_FFI_UMASK_CHILD").is_some() {
+            let inherited = umask(0o077);
+            let _ = umask(inherited);
+            let alternate = inherited ^ 0o007;
+            let seen = umask(alternate);
+            assert_eq!(seen, inherited);
+            assert_ne!(alternate, inherited);
+            let restored = umask(inherited);
+            assert_eq!(restored, alternate);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "unix_ffi::tests::umask_round_trip_restores_the_previous_mask",
+            ])
+            .env("ARX_UNIX_FFI_UMASK_CHILD", "1")
+            .output()
+            .unwrap();
+        let reported = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success()
+                && reported.contains("umask_round_trip_restores_the_previous_mask"),
+            "umask child failed: {reported}"
+        );
     }
 
     #[test]
@@ -355,6 +390,19 @@ mod tests {
         assert_eq!(missing.raw_os_error(), Some(libc::ENOENT));
         drop(nested);
         unlinkat(parent.as_fd(), c"nested", libc::AT_REMOVEDIR).unwrap();
+    }
+
+    #[test]
+    fn openat_rejects_creation_flags_without_calling_variadic_open() {
+        let (_dir, parent) = scratch();
+        let error = openat(
+            parent.as_fd(),
+            c"not-created",
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        assert!(!_dir.path().join("not-created").exists());
     }
 
     #[test]

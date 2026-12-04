@@ -93,9 +93,7 @@ impl Reporter for Notify {
 }
 pub fn run() -> ExitCode {
     // Service-only process: ensure no temporary socket/journal is exposed.
-    {
-        crate::unix_ffi::umask(0o077);
-    }
+    crate::unix_ffi::umask(0o077);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
