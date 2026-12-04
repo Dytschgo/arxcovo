@@ -187,6 +187,76 @@ impl<S: SelectedSource, C: Clock> Checked<'_, S, C> {
             }
         }
     }
+
+    async fn hold_boot_launch<'a>(
+        &'a self,
+        workspace: &'a ProductionWorkspace,
+        &(pair, recipe, installer): &(
+            crate::vm::qualification::StartPair,
+            crate::vm::qualification_record::RecipeIdentity,
+            Option<InstallerStage>,
+        ),
+        qualified: &'a crate::vm::windows::qualification::recipe::QualifiedBoot<'a>,
+        plan: crate::vm::qemu_args::CommandPlan<'a>,
+        ready_by: Instant,
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> Result<NativeLaunch<'a>, Q> {
+        let check = |by| launch::check_preparation(by, cancelled);
+        let fresh = |by: Instant| -> Result<Instant, Q> {
+            check(by)?;
+            let captured = self.issuer.refresh()?;
+            check(by)?;
+            Ok(captured)
+        };
+        let permit = self.intent.launch(
+            workspace.binding(),
+            &LaunchTarget {
+                plan: &plan,
+                writer_epoch: workspace.binding().generation,
+                cwd: qualified.cwd(),
+                pair: Some(pair.slots),
+                installer,
+                recipe: Some(recipe),
+                helper: None,
+                memory: TEST_JOB_MEMORY,
+                cpu_rate: JOB_CPU_RATE,
+            },
+        )?;
+        let launch = NativeLaunch::hold(
+            self.qualification,
+            LaunchRequest {
+                plan,
+                boot_inputs: Some(qualified),
+                cwd: qualified.cwd(),
+                workspace,
+                writer_epoch: workspace.binding().generation,
+                pair: Some(pair),
+                installer,
+                helper_target: None,
+                memory: TEST_JOB_MEMORY,
+                cpu_rate: JOB_CPU_RATE,
+                prepare_by: ready_by,
+                cancelled,
+            },
+            permit,
+            || fresh(ready_by),
+        );
+        match launch {
+            Ok(launch) => {
+                self.release.launched();
+                Ok(launch)
+            }
+            Err(mut refusal) => {
+                if refusal.creation() != StartCreation::NeverCreated {
+                    self.release.launched();
+                    let _ = refusal
+                        .settle_created(tokio::time::Instant::now() + Duration::from_secs(2))
+                        .await;
+                }
+                Err(refusal.reason())
+            }
+        }
+    }
 }
 
 impl<S: SelectedSource, C: Clock> Effects for Checked<'_, S, C> {
@@ -301,65 +371,21 @@ impl<S: SelectedSource, C: Clock> Effects for Checked<'_, S, C> {
         let cancel = self.cancel;
         let cancelled = || cancel.is_cancelled();
         let check = |by| launch::check_preparation(by, &cancelled);
-        let fresh = |by: Instant| -> Result<Instant, Q> {
-            check(by)?;
-            let captured = self.issuer.refresh()?;
-            check(by)?;
-            Ok(captured)
-        };
         let ready_by = if installer.is_some() {
             cutoff
         } else {
             cutoff.min(Instant::now() + crate::vm::guest::GUEST_READY_BUDGET)
         };
-        let permit = self.intent.launch(
-            workspace.binding(),
-            &LaunchTarget {
-                plan: &plan,
-                writer_epoch: workspace.binding().generation,
-                cwd: qualified.cwd(),
-                pair: Some(pair.slots),
-                installer,
-                recipe: Some(recipe),
-                helper: None,
-                memory: TEST_JOB_MEMORY,
-                cpu_rate: JOB_CPU_RATE,
-            },
-        )?;
-        let launch = NativeLaunch::hold(
-            self.qualification,
-            LaunchRequest {
-                plan,
-                boot_inputs: Some(&qualified),
-                cwd: qualified.cwd(),
+        let launch = self
+            .hold_boot_launch(
                 workspace,
-                writer_epoch: workspace.binding().generation,
-                pair: Some(pair),
-                installer,
-                helper_target: None,
-                memory: TEST_JOB_MEMORY,
-                cpu_rate: JOB_CPU_RATE,
-                prepare_by: ready_by,
-                cancelled: &cancelled,
-            },
-            permit,
-            || fresh(ready_by),
-        );
-        let launch = match launch {
-            Ok(launch) => {
-                self.release.launched();
-                launch
-            }
-            Err(mut refusal) => {
-                if refusal.creation() != StartCreation::NeverCreated {
-                    self.release.launched();
-                    let _ = refusal
-                        .settle_created(tokio::time::Instant::now() + Duration::from_secs(2))
-                        .await;
-                }
-                return Err(refusal.reason());
-            }
-        };
+                &(pair, recipe, installer),
+                &qualified,
+                plan,
+                ready_by,
+                &cancelled,
+            )
+            .await?;
         // The held launch now excludes writers from a pinned VARS copy until
         // QEMU opens it after resume.
         drop(vars);

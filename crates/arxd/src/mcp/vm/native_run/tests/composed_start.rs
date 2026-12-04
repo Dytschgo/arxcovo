@@ -420,7 +420,7 @@ async fn composed_start_restarted_before_creation_reaches_the_real_recovery_comm
                 let expected = native::recovery::orphan(db, kind, origin)?
                     .ok_or_else(|| anyhow::anyhow!("no exact orphan"))?;
                 created = Some(expected.created);
-                native::recovery::commit(db, kind, origin, expected, &observed, || {
+                native::recovery::commit(db, kind, origin, &expected, &observed, || {
                     supervisor.controller.native_clock()
                 })
             })

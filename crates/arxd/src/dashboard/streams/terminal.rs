@@ -79,7 +79,7 @@ pub(super) async fn receive(state: &Dashboard, stream: &Stream, text: &str) -> b
         // Admission tracks the worker through terminal audit even when the
         // socket or peer goes away. Refusals are serialized per reader.
         if let Some(cancel) = cancel {
-            tokio::task::spawn_blocking(move || worker.run(admission, cancel));
+            tokio::task::spawn_blocking(move || worker.run(admission, &cancel));
         } else {
             let _ = tokio::task::spawn_blocking(move || worker.refuse_busy(admission)).await;
         }
@@ -125,8 +125,8 @@ impl Command {
             .queue([error(result.err().unwrap_or(Reason::Busy))]);
     }
 
-    fn run(mut self, mut admission: Admission, cancel: Cancellation) {
-        match self.run_tracked(&mut admission, &cancel) {
+    fn run(mut self, mut admission: Admission, cancel: &Cancellation) {
+        match self.run_tracked(&mut admission, cancel) {
             Ok(frames) => self.stream.complete(frames),
             Err(reason) if self.accepted => {
                 // Only the terminal audit commit can fail after `started`.

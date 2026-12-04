@@ -253,6 +253,36 @@ async fn four_shared_handshake_units_refuse_fifth_inbound_and_outbound_without_q
     );
     assert_eq!(spy.count(), 0);
 }
+fn spawn_held_tls_echo_peer(
+    remote_listener: TcpListener,
+    config: Arc<rustls::ServerConfig>,
+    release_rx: oneshot::Receiver<()>,
+) -> tokio::task::JoinHandle<io::Result<()>> {
+    tokio::spawn(async move {
+        let mut streams = Vec::new();
+        for _ in 0..4 {
+            let (socket, _) = remote_listener.accept().await?;
+            streams.push(
+                TlsAcceptor::from(config.clone())
+                    .accept_with(socket, |c| c.set_buffer_limit(Some(65536)))
+                    .await?,
+            );
+        }
+        let _ = release_rx.await;
+        for mut stream in streams {
+            let _ = read_frame(&mut stream).await?;
+            clean_eof(&mut stream).await?;
+            send_frame(
+                &mut stream,
+                &peer_wire::encode_reply(reverse(), &Ok(None)).unwrap(),
+                false,
+            )
+            .await?;
+        }
+        Ok::<_, io::Error>(())
+    })
+}
+
 #[tokio::test]
 async fn thirty_two_shared_established_tasks_bound_inbound_and_outbound_admission() {
     use futures_util::FutureExt;
@@ -292,29 +322,7 @@ async fn thirty_two_shared_established_tasks_bound_inbound_and_outbound_admissio
             reached += 1;
         }
     }
-    let remote = tokio::spawn(async move {
-        let mut streams = Vec::new();
-        for _ in 0..4 {
-            let (socket, _) = remote_listener.accept().await?;
-            streams.push(
-                TlsAcceptor::from(config.clone())
-                    .accept_with(socket, |c| c.set_buffer_limit(Some(65536)))
-                    .await?,
-            );
-        }
-        let _ = release_rx.await;
-        for mut stream in streams {
-            let _ = read_frame(&mut stream).await?;
-            clean_eof(&mut stream).await?;
-            send_frame(
-                &mut stream,
-                &peer_wire::encode_reply(reverse(), &Ok(None)).unwrap(),
-                false,
-            )
-            .await?;
-        }
-        Ok::<_, io::Error>(())
-    });
+    let remote = spawn_held_tls_echo_peer(remote_listener, config, release_rx);
     let mut callers = Vec::new();
     for _ in 0..4 {
         let mut client = owner.loopback_client(2, remote_address);

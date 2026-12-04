@@ -966,7 +966,7 @@ impl Ledger {
         Ok(proof)
     }
 
-    pub fn distinct(&self, first: &Pair, second: &Pair) -> Result<()> {
+    pub fn distinct(first: &Pair, second: &Pair) -> Result<()> {
         check(
             first[0].generation != second[0].generation
                 && first.iter().all(|a| {

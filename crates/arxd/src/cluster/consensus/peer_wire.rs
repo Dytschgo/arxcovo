@@ -1,5 +1,10 @@
 //! Bounded syntax only. Routes are untrusted claims, not identity or dispatch authority.
-use super::*;
+use super::{
+    Arx, EntryPayload, Id, LeaderId, LogPos, MembershipBlob, StoreError, StoredEntry, StoredVote,
+    Vote, WireMembership, encode, from_stored, id, pos, vote,
+};
+#[cfg(test)]
+use super::{BTreeMap, BasicNode, Command, Entry, Members, decode, to_stored};
 use crate::cluster::enrollment::{ClusterId, codec};
 use codec::Reader;
 use openraft::raft::{AppendEntriesRequest, AppendError, AppendResult};

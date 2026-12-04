@@ -1026,8 +1026,6 @@ async fn linux_owner_profile_starts_stops_and_reports_session_absent() {
 
 #[tokio::test]
 async fn response_only_reason_table_completes_and_reads_back_without_private_data() {
-    use crate::service::preflight::ExecutionUnavailable::*;
-    use crate::store::Reason;
     use rmcp::{ServiceExt, model::CallToolRequestParams};
     use serde_json::{Value, json};
     let dir = private_temp();
@@ -1041,7 +1039,78 @@ async fn response_only_reason_table_completes_and_reads_back_without_private_dat
     let server =
         tokio::spawn(async move { inventory.serve(server_io).await.unwrap().waiting().await });
     let client = ().serve(client_io).await.unwrap();
-    let table = [
+    let table = response_only_reason_table();
+    for (detail, token, stored) in table {
+        activity.set_service_reason(detail);
+        let hosts = client
+            .call_tool(CallToolRequestParams::new("list_hosts"))
+            .await
+            .unwrap();
+        let hosts: Value = serde_json::from_str(&hosts.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(hosts["hosts"][0]["execution"]["reason"], token);
+        assert_eq!(hosts["hosts"][0]["execution"]["available"], false);
+        for tool in ["run_command", "discover_tools"] {
+            let args = if tool == "run_command" {
+                json!({"tool":"cargo", "args":["--version", "private-argument-marker"]})
+            } else {
+                json!({})
+            };
+            let result = client
+                .call_tool(
+                    CallToolRequestParams::new(tool)
+                        .with_arguments(args.as_object().unwrap().clone()),
+                )
+                .await;
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(token));
+            let page = client
+                .call_tool(CallToolRequestParams::new("list_activity"))
+                .await
+                .unwrap();
+            let page: Value =
+                serde_json::from_str(&page.content[0].as_text().unwrap().text).unwrap();
+            let row = page["activities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["tool"] == tool)
+                .unwrap();
+            assert_eq!(row["reason"], stored.as_str());
+            assert_eq!(row["outcome"], "refused");
+            assert!(!page.to_string().contains("private-argument-marker"));
+            assert_response_only_activity_db(dir.path(), tool, stored);
+        }
+    }
+    client.cancel().await.unwrap();
+    server.await.unwrap().unwrap();
+    drop(activity);
+    let bytes = std::fs::read(dir.path().join("activity.sqlite3")).unwrap();
+    for token in [
+        "account_missing",
+        "account_identity_changed",
+        "rights_mismatch",
+        "admin_unsupported_on_platform",
+        "batch_right_missing",
+        "mechanism_unavailable",
+        "service_reconfiguration_required",
+        "platform_unsupported",
+        "service_mode_required",
+        "not_configured",
+        "os_code",
+        "private-argument-marker",
+    ] {
+        assert!(!bytes.windows(token.len()).any(|w| w == token.as_bytes()));
+    }
+}
+
+fn response_only_reason_table() -> [(
+    crate::service::preflight::ExecutionUnavailable,
+    &'static str,
+    crate::store::Reason,
+); 15] {
+    use crate::service::preflight::ExecutionUnavailable::*;
+    use crate::store::Reason;
+    [
         (NotConfigured, "not_configured", Reason::Unavailable),
         (
             ServiceModeRequired,
@@ -1089,87 +1158,40 @@ async fn response_only_reason_table_completes_and_reads_back_without_private_dat
             "owner_session_absent",
             Reason::Unavailable,
         ),
-    ];
-    for (detail, token, stored) in table {
-        activity.set_service_reason(detail);
-        let hosts = client
-            .call_tool(CallToolRequestParams::new("list_hosts"))
-            .await
-            .unwrap();
-        let hosts: Value = serde_json::from_str(&hosts.content[0].as_text().unwrap().text).unwrap();
-        assert_eq!(hosts["hosts"][0]["execution"]["reason"], token);
-        assert_eq!(hosts["hosts"][0]["execution"]["available"], false);
-        for tool in ["run_command", "discover_tools"] {
-            let args = if tool == "run_command" {
-                json!({"tool":"cargo", "args":["--version", "private-argument-marker"]})
-            } else {
-                json!({})
-            };
-            let result = client
-                .call_tool(
-                    CallToolRequestParams::new(tool)
-                        .with_arguments(args.as_object().unwrap().clone()),
-                )
-                .await;
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains(token));
-            let page = client
-                .call_tool(CallToolRequestParams::new("list_activity"))
-                .await
-                .unwrap();
-            let page: Value =
-                serde_json::from_str(&page.content[0].as_text().unwrap().text).unwrap();
-            let row = page["activities"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|r| r["tool"] == tool)
-                .unwrap();
-            assert_eq!(row["reason"], stored.as_str());
-            assert_eq!(row["outcome"], "refused");
-            assert!(!page.to_string().contains("private-argument-marker"));
-            let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
-            let row: (String,String) = db.query_row("SELECT outcome, reason FROM activity WHERE principal='fixture-agent' AND tool=?1 ORDER BY id DESC LIMIT 1", [tool], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
-            assert_eq!(row, ("refused".into(), stored.as_str().into()));
-            assert_eq!(
-                db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
-                    .unwrap(),
-                5
-            );
-            let columns: Vec<String> = db
-                .prepare("PRAGMA table_info(activity)")
-                .unwrap()
-                .query_map([], |r| r.get(1))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
-            assert!(
-                !columns
-                    .iter()
-                    .any(|s| s == "execution_reason" || s == "os_code")
-            );
-        }
-    }
-    client.cancel().await.unwrap();
-    server.await.unwrap().unwrap();
-    drop(activity);
-    let bytes = std::fs::read(dir.path().join("activity.sqlite3")).unwrap();
-    for token in [
-        "account_missing",
-        "account_identity_changed",
-        "rights_mismatch",
-        "admin_unsupported_on_platform",
-        "batch_right_missing",
-        "mechanism_unavailable",
-        "service_reconfiguration_required",
-        "platform_unsupported",
-        "service_mode_required",
-        "not_configured",
-        "os_code",
-        "private-argument-marker",
-    ] {
-        assert!(!bytes.windows(token.len()).any(|w| w == token.as_bytes()));
-    }
+    ]
+}
+
+fn assert_response_only_activity_db(
+    dir: &std::path::Path,
+    tool: &str,
+    stored: crate::store::Reason,
+) {
+    let db = rusqlite::Connection::open(dir.join("activity.sqlite3")).unwrap();
+    let row: (String, String) = db
+        .query_row(
+            "SELECT outcome, reason FROM activity WHERE principal='fixture-agent' AND tool=?1 ORDER BY id DESC LIMIT 1",
+            [tool],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row, ("refused".into(), stored.as_str().into()));
+    assert_eq!(
+        db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
+            .unwrap(),
+        5
+    );
+    let columns: Vec<String> = db
+        .prepare("PRAGMA table_info(activity)")
+        .unwrap()
+        .query_map([], |r| r.get(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        !columns
+            .iter()
+            .any(|s| s == "execution_reason" || s == "os_code")
+    );
 }
 
 /// ADR 0086 PR 3: the supervisor starts after readiness and its drain sends
@@ -1694,50 +1716,61 @@ async fn dedicated_report_mcp_privacy_in_memory() {
                         assert!(!text.text.contains(OUTPUT_MARKER));
                         assert_private(&value);
                     }
-                    match tool {
-                        "run_command" => {
-                            assert_eq!(
-                                value["reason"],
-                                match case {
-                                    "out_sid_b" => json!("identity_mismatch"),
-                                    "out_no_observation" => json!("execution_failed"),
-                                    "out_sid_a_cleanup_null" => json!("cleanup_unconfirmed"),
-                                    "out_ok" => Value::Null,
-                                    _ => unreachable!(),
-                                }
-                            );
-                            assert_eq!(
-                                value["observed_identity"]["id"],
-                                if released { json!(SID_A) } else { Value::Null }
-                            );
-                            assert_eq!(
-                                value["metadata"]["observed_id"],
-                                if released { json!(SID_A) } else { Value::Null }
-                            );
-                            assert_eq!(
-                                value["outcome"],
-                                if case == "out_ok" {
-                                    "succeeded"
-                                } else {
-                                    "failed"
-                                }
-                            );
-                        }
-                        "list_activity" => assert_eq!(
-                            value["activities"][0]["observed_id"],
-                            if released { json!(SID_A) } else { Value::Null }
-                        ),
-                        "list_hosts" => {
-                            assert_eq!(value["hosts"][0]["last_observed_identity"], Value::Null);
-                        }
-                        _ => unreachable!(),
-                    }
+                    assert_dedicated_report_tool_payload(tool, case, released, &value);
                 }
             }
         }
         client.cancel().await.unwrap();
         server.await.unwrap().unwrap();
         e.drain().await.unwrap();
+    }
+}
+
+fn assert_dedicated_report_tool_payload(
+    tool: &str,
+    case: &str,
+    released: bool,
+    value: &serde_json::Value,
+) {
+    use crate::service::executor::tests::SID_A;
+    use serde_json::{Value, json};
+    match tool {
+        "run_command" => {
+            assert_eq!(
+                value["reason"],
+                match case {
+                    "out_sid_b" => json!("identity_mismatch"),
+                    "out_no_observation" => json!("execution_failed"),
+                    "out_sid_a_cleanup_null" => json!("cleanup_unconfirmed"),
+                    "out_ok" => Value::Null,
+                    _ => unreachable!(),
+                }
+            );
+            assert_eq!(
+                value["observed_identity"]["id"],
+                if released { json!(SID_A) } else { Value::Null }
+            );
+            assert_eq!(
+                value["metadata"]["observed_id"],
+                if released { json!(SID_A) } else { Value::Null }
+            );
+            assert_eq!(
+                value["outcome"],
+                if case == "out_ok" {
+                    "succeeded"
+                } else {
+                    "failed"
+                }
+            );
+        }
+        "list_activity" => assert_eq!(
+            value["activities"][0]["observed_id"],
+            if released { json!(SID_A) } else { Value::Null }
+        ),
+        "list_hosts" => {
+            assert_eq!(value["hosts"][0]["last_observed_identity"], Value::Null);
+        }
+        _ => unreachable!(),
     }
 }
 

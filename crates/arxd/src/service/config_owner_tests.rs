@@ -120,79 +120,7 @@ fn owner_profile_refuses_build_accounts_bad_sids_and_bad_combinations() {
     let r = FakeResolver::default();
     let config = [Err(Error::Config), Err(Error::Config)];
     let identity = [Err(Error::Identity), Err(Error::Identity)];
-    // No build account in this profile, and exactly one profile.
-    let mut both = owner_fixture(ENTRA_OWNER);
-    both["build_account"] = windows_fixture()["build_account"].clone();
-    assert_eq!(on(Platform::Windows, &both, &r), config);
-    let mut neither = owner_fixture(ENTRA_OWNER);
-    neither.as_object_mut().unwrap().remove("owner");
-    assert_eq!(on(Platform::Windows, &neither, &r), config);
-    let mut null_owner = owner_fixture(ENTRA_OWNER);
-    null_owner["owner"] = serde_json::Value::Null;
-    assert_eq!(on(Platform::Windows, &null_owner, &r), config);
-    // A valid profile with an explicit null for the other key is refused by
-    // both entry points; a null is never read as an absent key.
-    let mut owner_null_build = owner_fixture(ENTRA_OWNER);
-    owner_null_build["build_account"] = serde_json::Value::Null;
-    assert_eq!(on(Platform::Windows, &owner_null_build, &r), config);
-    let mut dedicated_null_owner = windows_fixture();
-    dedicated_null_owner["owner"] = serde_json::Value::Null;
-    assert_eq!(on(Platform::Windows, &dedicated_null_owner, &r), config);
-    let mut null_both = owner_fixture(ENTRA_OWNER);
-    null_both["owner"] = serde_json::Value::Null;
-    null_both["build_account"] = serde_json::Value::Null;
-    assert_eq!(on(Platform::Windows, &null_both, &r), config);
-    // Unix dedicated configs refuse an explicit null owner the same way.
-    for platform in [Platform::Linux, Platform::Macos] {
-        let mut v = super::tests::fixture();
-        v["owner"] = serde_json::Value::Null;
-        assert_eq!(on(platform, &v, &r), config, "{platform:?}");
-    }
-    // Strict shape: unknown fields and wrong types are refused.
-    for (key, value) in [
-        ("name", serde_json::json!("owner")),
-        ("gid", serde_json::json!(1)),
-        ("session", serde_json::json!(1)),
-    ] {
-        let mut v = owner_fixture(ENTRA_OWNER);
-        v["owner"][key] = value;
-        assert_eq!(on(Platform::Windows, &v, &r), config, "{key}");
-    }
-    for owner in [
-        serde_json::json!(ENTRA_OWNER),
-        serde_json::json!({ "identity": 5 }),
-    ] {
-        let mut v = owner_fixture(ENTRA_OWNER);
-        v["owner"] = owner;
-        assert_eq!(on(Platform::Windows, &v, &r), config);
-    }
-    let mut v = owner_fixture(ENTRA_OWNER);
-    v["worker"] = serde_json::json!({});
-    assert_eq!(on(Platform::Windows, &v, &r), config);
-    // macOS still refuses the owner profile before any observation. A Windows
-    // SID is not a Linux owner UID (ADR 0091): that is an identity error, and
-    // admin rights are a rights error, both with no account lookup.
-    let macos = NoSam::default();
-    assert_eq!(
-        on(Platform::Macos, &owner_fixture(ENTRA_OWNER), &macos),
-        config
-    );
-    let mut admin = owner_fixture(ENTRA_OWNER);
-    admin["rights"] = "admin".into();
-    assert_eq!(on(Platform::Macos, &admin, &macos), config);
-    assert_eq!(macos.lookups.get(), 0);
-    let linux = NoSam::default();
-    assert_eq!(
-        on(Platform::Linux, &owner_fixture(ENTRA_OWNER), &linux),
-        [Err(Error::Identity), Err(Error::Identity)]
-    );
-    let mut admin = owner_fixture(ENTRA_OWNER);
-    admin["rights"] = "admin".into();
-    assert_eq!(
-        on(Platform::Linux, &admin, &linux),
-        [Err(Error::Rights), Err(Error::Rights)]
-    );
-    assert_eq!(linux.lookups.get(), 0);
+    assert_owner_profile_shape_and_platform_refusals(&r, config);
     // The worker is non-elevated: standard rights and no batch right.
     let mut v = owner_fixture(ENTRA_OWNER);
     v["rights"] = "admin".into();
@@ -253,6 +181,85 @@ fn owner_profile_refuses_build_accounts_bad_sids_and_bad_combinations() {
         v["client"]["identity"] = client.into();
         assert_eq!(on(Platform::Windows, &v, &r), identity, "{client}");
     }
+}
+
+fn assert_owner_profile_shape_and_platform_refusals(
+    r: &FakeResolver,
+    config: [Result<(), Error>; 2],
+) {
+    // No build account in this profile, and exactly one profile.
+    let mut both = owner_fixture(ENTRA_OWNER);
+    both["build_account"] = windows_fixture()["build_account"].clone();
+    assert_eq!(on(Platform::Windows, &both, r), config);
+    let mut neither = owner_fixture(ENTRA_OWNER);
+    neither.as_object_mut().unwrap().remove("owner");
+    assert_eq!(on(Platform::Windows, &neither, r), config);
+    let mut null_owner = owner_fixture(ENTRA_OWNER);
+    null_owner["owner"] = serde_json::Value::Null;
+    assert_eq!(on(Platform::Windows, &null_owner, r), config);
+    // A valid profile with an explicit null for the other key is refused by
+    // both entry points; a null is never read as an absent key.
+    let mut owner_null_build = owner_fixture(ENTRA_OWNER);
+    owner_null_build["build_account"] = serde_json::Value::Null;
+    assert_eq!(on(Platform::Windows, &owner_null_build, r), config);
+    let mut dedicated_null_owner = windows_fixture();
+    dedicated_null_owner["owner"] = serde_json::Value::Null;
+    assert_eq!(on(Platform::Windows, &dedicated_null_owner, r), config);
+    let mut null_both = owner_fixture(ENTRA_OWNER);
+    null_both["owner"] = serde_json::Value::Null;
+    null_both["build_account"] = serde_json::Value::Null;
+    assert_eq!(on(Platform::Windows, &null_both, r), config);
+    // Unix dedicated configs refuse an explicit null owner the same way.
+    for platform in [Platform::Linux, Platform::Macos] {
+        let mut v = super::tests::fixture();
+        v["owner"] = serde_json::Value::Null;
+        assert_eq!(on(platform, &v, r), config, "{platform:?}");
+    }
+    // Strict shape: unknown fields and wrong types are refused.
+    for (key, value) in [
+        ("name", serde_json::json!("owner")),
+        ("gid", serde_json::json!(1)),
+        ("session", serde_json::json!(1)),
+    ] {
+        let mut v = owner_fixture(ENTRA_OWNER);
+        v["owner"][key] = value;
+        assert_eq!(on(Platform::Windows, &v, r), config, "{key}");
+    }
+    for owner in [
+        serde_json::json!(ENTRA_OWNER),
+        serde_json::json!({ "identity": 5 }),
+    ] {
+        let mut v = owner_fixture(ENTRA_OWNER);
+        v["owner"] = owner;
+        assert_eq!(on(Platform::Windows, &v, r), config);
+    }
+    let mut v = owner_fixture(ENTRA_OWNER);
+    v["worker"] = serde_json::json!({});
+    assert_eq!(on(Platform::Windows, &v, r), config);
+    // macOS still refuses the owner profile before any observation. A Windows
+    // SID is not a Linux owner UID (ADR 0091): that is an identity error, and
+    // admin rights are a rights error, both with no account lookup.
+    let macos = NoSam::default();
+    assert_eq!(
+        on(Platform::Macos, &owner_fixture(ENTRA_OWNER), &macos),
+        config
+    );
+    let mut admin = owner_fixture(ENTRA_OWNER);
+    admin["rights"] = "admin".into();
+    assert_eq!(on(Platform::Macos, &admin, &macos), config);
+    assert_eq!(macos.lookups.get(), 0);
+    let linux = NoSam::default();
+    assert_eq!(
+        on(Platform::Linux, &owner_fixture(ENTRA_OWNER), &linux),
+        [Err(Error::Identity), Err(Error::Identity)]
+    );
+    let mut admin = owner_fixture(ENTRA_OWNER);
+    admin["rights"] = "admin".into();
+    assert_eq!(
+        on(Platform::Linux, &admin, &linux),
+        [Err(Error::Rights), Err(Error::Rights)]
+    );
+    assert_eq!(linux.lookups.get(), 0);
 }
 #[test]
 fn owner_profile_execution_is_unavailable_and_never_reaches_a_build_pin() {

@@ -487,6 +487,24 @@ fn every_dependency_participates_in_the_invalidation_key() {
         };
         assert!(!binding.live_at(T0.utc, changed.key(SCOPE)), "{name}");
     }
+    assert_store_dependency_field_drifts(&base, key);
+    // Any unmeasured dependency keeps the projection incomplete, including
+    // an explicitly absent reviewed artifact.
+    let mut native_like = deps();
+    native_like.owner_profile = Measured::Unmeasured;
+    native_like.network_topology = Measured::Unmeasured;
+    assert!(!native_like.complete());
+    assert_eq!(
+        native_like.unmeasured(),
+        ["owner_profile", "network_topology"]
+    );
+    let mut no_artifact = deps();
+    no_artifact.artifact = Measured::Unmeasured;
+    assert!(!no_artifact.complete());
+    assert_eq!(no_artifact.unmeasured(), ["artifact"]);
+}
+
+fn assert_store_dependency_field_drifts(base: &Dependencies, key: [u8; 32]) {
     let mut store_fields = 0;
     let base_store = match &base.store {
         Measured::Measured(store) => store.clone(),
@@ -513,20 +531,6 @@ fn every_dependency_participates_in_the_invalidation_key() {
         store_fields += 1;
     }
     assert_eq!(store_fields, 10);
-    // Any unmeasured dependency keeps the projection incomplete, including
-    // an explicitly absent reviewed artifact.
-    let mut native_like = deps();
-    native_like.owner_profile = Measured::Unmeasured;
-    native_like.network_topology = Measured::Unmeasured;
-    assert!(!native_like.complete());
-    assert_eq!(
-        native_like.unmeasured(),
-        ["owner_profile", "network_topology"]
-    );
-    let mut no_artifact = deps();
-    no_artifact.artifact = Measured::Unmeasured;
-    assert!(!no_artifact.complete());
-    assert_eq!(no_artifact.unmeasured(), ["artifact"]);
 }
 
 #[test]

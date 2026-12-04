@@ -741,58 +741,62 @@ async fn client_accepts_only_the_exact_result_and_authenticated_end() {
             }
         }
 
-        let gate = Gate::new();
-        let mut backend = synthetic(&f);
-        backend.redeem_work = Some(gate.clone());
-        let observed = backend.observation.clone();
-        let (mut owner, destination) = start(&f, backend).await;
-        let (relay, addr) = listener().await;
-        let disconnect_on_admission = async {
-            let (mut client, _) = relay.accept().await.unwrap();
-            let mut server = TcpStream::connect(destination).await.unwrap();
-            client.set_nodelay(true).unwrap();
-            server.set_nodelay(true).unwrap();
-            // Forward opaque TLS until Redeem is admitted. Dropping the relay
-            // sockets while work is held prevents any Result from arriving.
-            tokio::select! {
-                admitted = gate.arrived.acquire() => admitted.unwrap().forget(),
-                _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {
-                    panic!("relay closed before Redeem admission");
-                }
-            }
-        };
-        let client = exchange(
-            addr,
-            &f.code,
-            &f.root,
-            Arc::new(ProbeTime),
-            REQUEST,
-            &csr,
-            SocketLimits::default(),
-        );
-        let (result, ()) = tokio::join!(client, disconnect_on_admission);
-        assert!(matches!(result, Err(ExchangeError::PossibleEffect)));
-        let retry = relay.accept();
-        tokio::pin!(retry);
-        assert!(
-            futures_util::poll!(retry).is_pending(),
-            "enrollment reconnected"
-        );
-        assert_eq!(gate.resource.available_permits(), 0);
-
-        gate.release.add_permits(1);
-        assert_eq!(owner.close(WATCHDOG).await, Close::Joined);
-        assert_eq!(gate.resource.available_permits(), 1);
-        assert_released(&owner).await;
-        assert_eq!(observed.anchors.load(SeqCst), 1);
-        let requests = observed.redeems.lock().unwrap();
-        let [request] = &requests[..] else {
-            panic!("expected exactly one admitted Redeem");
-        };
-        assert_eq!(request.request, REQUEST);
-        assert!(request.csr == csr);
+        assert_disconnect_on_redeem_admission(&f, &csr).await;
     })
     .await;
+}
+
+async fn assert_disconnect_on_redeem_admission(f: &Fixture, csr: &[u8]) {
+    let gate = Gate::new();
+    let mut backend = synthetic(f);
+    backend.redeem_work = Some(gate.clone());
+    let observed = backend.observation.clone();
+    let (mut owner, destination) = start(f, backend).await;
+    let (relay, addr) = listener().await;
+    let disconnect_on_admission = async {
+        let (mut client, _) = relay.accept().await.unwrap();
+        let mut server = TcpStream::connect(destination).await.unwrap();
+        client.set_nodelay(true).unwrap();
+        server.set_nodelay(true).unwrap();
+        // Forward opaque TLS until Redeem is admitted. Dropping the relay
+        // sockets while work is held prevents any Result from arriving.
+        tokio::select! {
+            admitted = gate.arrived.acquire() => admitted.unwrap().forget(),
+            _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {
+                panic!("relay closed before Redeem admission");
+            }
+        }
+    };
+    let client = exchange(
+        addr,
+        &f.code,
+        &f.root,
+        Arc::new(ProbeTime),
+        REQUEST,
+        csr,
+        SocketLimits::default(),
+    );
+    let (result, ()) = tokio::join!(client, disconnect_on_admission);
+    assert!(matches!(result, Err(ExchangeError::PossibleEffect)));
+    let retry = relay.accept();
+    tokio::pin!(retry);
+    assert!(
+        futures_util::poll!(retry).is_pending(),
+        "enrollment reconnected"
+    );
+    assert_eq!(gate.resource.available_permits(), 0);
+
+    gate.release.add_permits(1);
+    assert_eq!(owner.close(WATCHDOG).await, Close::Joined);
+    assert_eq!(gate.resource.available_permits(), 1);
+    assert_released(&owner).await;
+    assert_eq!(observed.anchors.load(SeqCst), 1);
+    let requests = observed.redeems.lock().unwrap();
+    let [request] = &requests[..] else {
+        panic!("expected exactly one admitted Redeem");
+    };
+    assert_eq!(request.request, REQUEST);
+    assert!(request.csr == csr);
 }
 
 pub(super) struct WriteFault {

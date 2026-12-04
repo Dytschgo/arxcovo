@@ -8,7 +8,16 @@
 //! A drive-letter rebinding therefore cannot join observations of two
 //! volumes; a rebinding seen after the observations closes them.
 
-use super::*;
+use super::{
+    AsRawHandle, CreateFileW, CustodyCheckError, DISK_CEILING, ERROR_SUCCESS, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, File, FileIdentity, FileIdentityError, IO_STATUS_BLOCK,
+    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, JOB_CPU_RATE, JOB_MEMORY_BYTES, Limits, LocalPath,
+    NativeRefusal, Node, OPEN_EXISTING, OUTER_FLOOR, OwnedHandle, PathPin, drive_type,
+    file_identity, file_identity_typed, io, null, null_mut, open_directory, open_relative, owned,
+    parse_guid, ptr_of, verify_ntfs, wide,
+};
+#[cfg(test)]
+use super::{GIB, Instant, Invalidation, assert_admission_closed, open_test_epoch};
 use windows_sys::Wdk::Storage::FileSystem::{
     FileFsFullSizeInformation, NtQueryVolumeInformationFile,
 };

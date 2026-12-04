@@ -12,7 +12,7 @@ fn consumed_permit_requires_the_exact_seal_generation_workspace_and_kind() {
         helper: None,
         plan_sha256: [6; 32],
     };
-    assert_eq!(check_permit(permit, permit), Ok(()));
+    assert_eq!(check_permit(&permit, &permit), Ok(()));
     let slot = ArtifactSlot {
         generation: workspace.generation,
         role: "disk",
@@ -44,7 +44,7 @@ fn consumed_permit_requires_the_exact_seal_generation_workspace_and_kind() {
         },
     ] {
         assert_eq!(
-            check_permit(permit, changed),
+            check_permit(&permit, &changed),
             Err(NativeRefusal::QualificationMissing)
         );
     }
@@ -68,22 +68,22 @@ fn consumed_permit_requires_the_exact_seal_generation_workspace_and_kind() {
     ] {
         assert_eq!(
             check_permit(
-                permit,
-                LaunchPermitBinding {
+                &permit,
+                &LaunchPermitBinding {
                     workspace: changed,
                     ..permit
-                }
+                },
             ),
             Err(NativeRefusal::QualificationMissing)
         );
     }
     assert_eq!(
         check_permit(
-            permit,
-            LaunchPermitBinding {
+            &permit,
+            &LaunchPermitBinding {
                 seal_sha256: [8; 32],
                 ..permit
-            }
+            },
         ),
         Err(NativeRefusal::QualificationMissing)
     );
@@ -104,11 +104,11 @@ fn consumed_permit_requires_the_exact_seal_generation_workspace_and_kind_checks(
     ] {
         assert_eq!(
             check_permit(
-                *permit,
-                LaunchPermitBinding {
+                permit,
+                &LaunchPermitBinding {
                     kind: other_kind,
                     ..*permit
-                }
+                },
             ),
             Err(NativeRefusal::QualificationMissing)
         );
@@ -125,17 +125,17 @@ fn consumed_permit_requires_the_exact_seal_generation_workspace_and_kind_checks(
         kind: PlanKind::InstallerBoot(InstallerPhase::UbuntuInstall),
         ..*permit
     };
-    assert_eq!(check_permit(setup, setup), Ok(()));
+    assert_eq!(check_permit(&setup, &setup), Ok(()));
     assert_eq!(
-        check_permit(setup, finalize),
+        check_permit(&setup, &finalize),
         Err(NativeRefusal::QualificationMissing)
     );
     assert_eq!(
-        check_permit(setup, ubuntu),
+        check_permit(&setup, &ubuntu),
         Err(NativeRefusal::QualificationMissing)
     );
     assert_eq!(
-        check_permit(finalize, ubuntu),
+        check_permit(&finalize, &ubuntu),
         Err(NativeRefusal::QualificationMissing)
     );
 }

@@ -47,11 +47,11 @@ pub struct LaunchAuthority {
 impl LaunchAuthority {
     pub(super) fn new(
         issued: super::test_issuer::Minted,
-        binding: super::qualification::LaunchPermitBinding,
+        binding: Box<super::qualification::LaunchPermitBinding>,
     ) -> Self {
         Self {
             _issued: issued,
-            binding: Box::new(binding),
+            binding,
         }
     }
 

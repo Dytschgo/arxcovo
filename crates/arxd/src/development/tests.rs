@@ -250,7 +250,46 @@ fn development_configuration_classification() {
         .remove("acknowledge");
     assert!(parse(&missing).is_err());
     // Semantic refusals (validated after parsing).
-    let semantic: Vec<(&str, serde_json::Value)> = vec![
+    for (pointer, value) in semantic_development_refusals(&root, &state) {
+        let mut v = base.clone();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        v.pointer_mut(parent).unwrap()[key] = value;
+        let refused = parse(&v).map(|c| c.validate_development().is_err());
+        assert!(refused.unwrap_or(true), "semantic case {pointer}");
+    }
+    let mut no_path = base.clone();
+    no_path["development_execution"]["environment"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PATH");
+    assert!(parse(&no_path).unwrap().validate_development().is_err());
+    let mut s = parse(&base).unwrap().development_execution.unwrap();
+    for (k, v) in (0..17).map(|i| (format!("K{i}"), String::new())) {
+        s.environment.insert(k, v);
+    }
+    assert!(s.validate().is_err(), "more than 16 keys");
+    // Disjointness is case- and slash-insensitive in both directions.
+    let s = parse(&base).unwrap().development_execution.unwrap();
+    let upper = PathBuf::from(
+        workspace
+            .to_string_lossy()
+            .to_uppercase()
+            .replace('\\', "/"),
+    );
+    assert!(s.disjoint(&upper).is_err());
+    assert!(s.disjoint(&workspace.join("x")).is_err());
+    assert!(s.disjoint(&root).is_err());
+    assert!(
+        s.disjoint(&root.join("ws2")).is_ok(),
+        "sibling prefix is disjoint"
+    );
+}
+
+fn semantic_development_refusals(
+    root: &std::path::Path,
+    state: &std::path::Path,
+) -> Vec<(&'static str, serde_json::Value)> {
+    vec![
         ("/listen", serde_json::json!("127.0.0.1:0")),
         ("/development_execution/workspace", serde_json::json!(state)),
         ("/development_execution/workspace", serde_json::json!(root)),
@@ -299,40 +338,7 @@ fn development_configuration_classification() {
             "/development_execution/limits/pids",
             serde_json::json!(1025),
         ),
-    ];
-    for (pointer, value) in semantic {
-        let mut v = base.clone();
-        let (parent, key) = pointer.rsplit_once('/').unwrap();
-        v.pointer_mut(parent).unwrap()[key] = value;
-        let refused = parse(&v).map(|c| c.validate_development().is_err());
-        assert!(refused.unwrap_or(true), "semantic case {pointer}");
-    }
-    let mut no_path = base.clone();
-    no_path["development_execution"]["environment"]
-        .as_object_mut()
-        .unwrap()
-        .remove("PATH");
-    assert!(parse(&no_path).unwrap().validate_development().is_err());
-    let mut s = parse(&base).unwrap().development_execution.unwrap();
-    for (k, v) in (0..17).map(|i| (format!("K{i}"), String::new())) {
-        s.environment.insert(k, v);
-    }
-    assert!(s.validate().is_err(), "more than 16 keys");
-    // Disjointness is case- and slash-insensitive in both directions.
-    let s = parse(&base).unwrap().development_execution.unwrap();
-    let upper = PathBuf::from(
-        workspace
-            .to_string_lossy()
-            .to_uppercase()
-            .replace('\\', "/"),
-    );
-    assert!(s.disjoint(&upper).is_err());
-    assert!(s.disjoint(&workspace.join("x")).is_err());
-    assert!(s.disjoint(&root).is_err());
-    assert!(
-        s.disjoint(&root.join("ws2")).is_ok(),
-        "sibling prefix is disjoint"
-    );
+    ]
 }
 
 #[test]

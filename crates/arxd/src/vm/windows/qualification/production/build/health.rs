@@ -5,7 +5,12 @@
 //! and its fake guest peer. Native launches are **unverified on real
 //! hardware**.
 
-use super::*;
+#[cfg(test)]
+use super::{ArtifactSlot, FileIdentity, NativeRefusal};
+use super::{
+    Duration, HEALTH, Instant, PATH, PHASE, PairSlots, Q, RecipeIdentity, SCRIPT_TIMEOUT,
+    ScriptStatus, WorkspaceBinding, launch,
+};
 use crate::vm::qualification_record::{Hash, digest};
 
 /// Which installed health check a boot runs.
@@ -269,9 +274,9 @@ mod tests {
     }
 
     /// Mirrors the installed image probe's first line.
-    fn probe(validation: bool) -> Result<String, Q> {
+    fn probe(validation: bool) -> String {
         let validation = if validation { "$true" } else { "$false" };
-        Ok(format!("$validation = {validation}\n# installed probe"))
+        format!("$validation = {validation}\n# installed probe")
     }
 
     fn guest<'a>(
@@ -305,7 +310,7 @@ mod tests {
             cutoff,
             cancelled,
         };
-        run_health_with(guest, run, probe, dispatched).await
+        run_health_with(guest, run, |v| Ok(probe(v)), dispatched).await
     }
 
     fn exact(script: String) -> (String, u32) {
@@ -497,7 +502,7 @@ mod tests {
             binding,
             pair,
         };
-        let script = probe(true).unwrap();
+        let script = probe(true);
         let other_pair = HealthScope {
             pair: launched(6).1,
             ..scope

@@ -669,90 +669,122 @@ async fn foreground_profile_boundaries() {
     )
     .await;
 
+    let fixture = ProfileBoundaryFixture {
+        root,
+        config_path: &config_path,
+        client_path: &client_path,
+        address: &address,
+        owner: &owner,
+        vm_client: &vm_client,
+        token: &token,
+        agents: &agents,
+        recipes: &recipes,
+    };
     for (label, enabled) in [
         ("legacy", None),
         ("disabled", Some(false)),
         ("unqualified", Some(true)),
     ] {
-        let state = root.join(label);
-        private_dir(&state);
-        let mut config = json!({"state_dir":state,"agents":agents,"local":{"address":address,"client_identity":owner}});
-        // The omitted profile keeps legacy selection, including HTTP.
-        let http = enabled.is_none().then(|| {
-            let port = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            config["listen"] = json!(format!("127.0.0.1:{port}"));
-            port
-        });
-        if let Some(enabled) = enabled {
-            config["test_vms"] = json!({"enabled":enabled,"recipes":recipes});
-            config["local"]["client_identity"] = json!(vm_client);
-        }
-        // Each process gets its own socket on Unix, where deliberate hard
-        // termination leaves the socket pathname behind.
-        #[cfg(unix)]
-        let address = root
-            .join(format!("{label}.sock"))
-            .to_str()
-            .unwrap()
-            .to_owned();
-        #[cfg(windows)]
-        let address = address.clone();
-        config["local"]["address"] = json!(address);
-        save(&config_path, config.to_string());
-        save(
-            &client_path,
-            json!({"address":address,"expected_server_identity":owner,"token":token}).to_string(),
-        );
-        let mut server = foreground(&config_path, &address).await;
-        match enabled {
-            None => {
-                let (mut process, client) = bridge(&client_path).await;
-                let tools = client.list_tools(None).await.unwrap();
-                assert!(tools.tools.iter().all(|tool| !tool.name.starts_with("vm_")));
-                client.cancel().await.unwrap();
-                let _ = process.kill().await;
-                http_has_no_vm_routes(http.unwrap(), &token).await;
-            }
-            // The configured client reaches the diagnostics through the
-            // production bridge on every platform; POSIX is diagnostic-only.
-            Some(enabled) => {
-                let (mut process, client) = bridge(&client_path).await;
-                inspect_vm(
-                    &client,
-                    if !enabled {
-                        "disabled"
-                    } else if cfg!(all(windows, target_arch = "x86_64")) {
-                        "qualification_missing"
-                    } else {
-                        "unsupported_platform"
-                    },
-                )
-                .await;
-                client.cancel().await.unwrap();
-                let _ = process.kill().await;
-            }
-        }
-        server.kill().await.unwrap();
-        let mut entries = std::fs::read_dir(&state)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect::<Vec<_>>();
-        entries.sort();
-        assert_eq!(
-            entries,
-            [
-                "activity.lock",
-                "activity.sqlite3",
-                "vault.lock",
-                "vault.sqlite3"
-            ],
-            "{label}: unexpected state entries"
-        );
+        assert_foreground_profile_mode(&fixture, label, enabled).await;
     }
+}
+
+struct ProfileBoundaryFixture<'a> {
+    root: &'a Path,
+    config_path: &'a Path,
+    client_path: &'a Path,
+    address: &'a str,
+    owner: &'a str,
+    vm_client: &'a str,
+    token: &'a str,
+    agents: &'a Value,
+    recipes: &'a Value,
+}
+
+async fn assert_foreground_profile_mode(
+    fx: &ProfileBoundaryFixture<'_>,
+    label: &str,
+    enabled: Option<bool>,
+) {
+    let state = fx.root.join(label);
+    private_dir(&state);
+    let mut config = json!({"state_dir":state,"agents":fx.agents,"local":{"address":fx.address,"client_identity":fx.owner}});
+    // The omitted profile keeps legacy selection, including HTTP.
+    let http = enabled.is_none().then(|| {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        config["listen"] = json!(format!("127.0.0.1:{port}"));
+        port
+    });
+    if let Some(enabled) = enabled {
+        config["test_vms"] = json!({"enabled":enabled,"recipes":fx.recipes});
+        config["local"]["client_identity"] = json!(fx.vm_client);
+    }
+    // Each process gets its own socket on Unix, where deliberate hard
+    // termination leaves the socket pathname behind.
+    #[cfg(unix)]
+    let address = fx
+        .root
+        .join(format!("{label}.sock"))
+        .to_str()
+        .unwrap()
+        .to_owned();
+    #[cfg(windows)]
+    let address = fx.address.to_owned();
+    config["local"]["address"] = json!(address);
+    save(fx.config_path, config.to_string());
+    save(
+        fx.client_path,
+        json!({"address":address,"expected_server_identity":fx.owner,"token":fx.token}).to_string(),
+    );
+    let mut server = foreground(fx.config_path, &address).await;
+    match enabled {
+        None => {
+            let (mut process, client) = bridge(fx.client_path).await;
+            let tools = client.list_tools(None).await.unwrap();
+            assert!(tools.tools.iter().all(|tool| !tool.name.starts_with("vm_")));
+            client.cancel().await.unwrap();
+            let _ = process.kill().await;
+            http_has_no_vm_routes(http.unwrap(), fx.token).await;
+        }
+        // The configured client reaches the diagnostics through the
+        // production bridge on every platform; POSIX is diagnostic-only.
+        Some(enabled) => {
+            let (mut process, client) = bridge(fx.client_path).await;
+            inspect_vm(
+                &client,
+                if !enabled {
+                    "disabled"
+                } else if cfg!(all(windows, target_arch = "x86_64")) {
+                    "qualification_missing"
+                } else {
+                    "unsupported_platform"
+                },
+            )
+            .await;
+            client.cancel().await.unwrap();
+            let _ = process.kill().await;
+        }
+    }
+    server.kill().await.unwrap();
+    let mut entries = std::fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    entries.sort();
+    assert_eq!(
+        entries,
+        [
+            "activity.lock",
+            "activity.sqlite3",
+            "vault.lock",
+            "vault.sqlite3"
+        ],
+        "{label}: unexpected state entries"
+    );
 }
 
 /// The pre-fix fixture wrote files under the private root's inherited DACL,
@@ -1010,7 +1042,7 @@ fn build_multi_host_pub_config(
     roots: (&Path, &Path, &Path, &Path),
     agents: &Value,
     vm_client: &str,
-    hostnames: Value,
+    hostnames: &Value,
     zone_name: Option<&str>,
     routes: Value,
 ) -> Value {
@@ -1075,7 +1107,7 @@ fn multi_host_publication_config_validates_bounds_and_defaults_policy_off() {
             (root, &state, &private_root, &dist_root),
             &agents,
             &vm_client,
-            hostnames,
+            &hostnames,
             zone_name,
             routes,
         )

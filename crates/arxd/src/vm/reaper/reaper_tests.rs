@@ -1535,50 +1535,53 @@ fn snapshot_restore_waiting_for_sql_writer_cannot_publish_after_deadline() {
     f.assert_pair(candidate, true);
 }
 
+fn admit_and_stage_snapshot(
+    f: &Fixture,
+    vm: Id,
+    req_id: u8,
+    action: Action,
+    request: &snapshot::Request,
+) -> store::snapshot::Work {
+    let (work, worker, _) = f
+        .ctl
+        .admit_snapshot(
+            OWNER,
+            key(NOW, req_id),
+            vm,
+            action as i64,
+            request,
+            None,
+            host(),
+            resources(),
+        )
+        .unwrap()
+        .unwrap();
+    let proof = f.stage_snapshot(&work, &worker);
+    f.ctl
+        .finish_snapshot_copy(&worker, &work, proof, None, host(), resources())
+        .unwrap();
+    work
+}
+
 #[test]
 fn snapshot_retire_sql_settlement_failure_keeps_claim_armed_and_retries_after_backoff() {
     let f = Fixture::new();
     let golden = f.build(1, true);
     let (vm, active_slots) = f.clone(&golden, 2, true);
-    let stage_copy = |work: &store::snapshot::Work, worker: &PendingOperation| {
-        let proof = f.stage_snapshot(work, worker);
-        f.ctl
-            .finish_snapshot_copy(worker, work, proof, None, host(), resources())
-            .unwrap();
-    };
-
-    let (create_work, create_worker, _) = f
-        .ctl
-        .admit_snapshot(
-            OWNER,
-            key(NOW, 10),
-            vm,
-            Action::Snapshot as i64,
-            &snapshot::Request::Create(None),
-            None,
-            host(),
-            resources(),
-        )
-        .unwrap()
-        .unwrap();
-    stage_copy(&create_work, &create_worker);
-    let point = create_work.target;
-
-    let (restore_work, restore_worker, _) = f
-        .ctl
-        .admit_snapshot(
-            OWNER,
-            key(NOW, 11),
-            vm,
-            Action::Restore as i64,
-            &snapshot::Request::Restore(point),
-            None,
-            host(),
-            resources(),
-        )
-        .unwrap()
-        .unwrap();
-    stage_copy(&restore_work, &restore_worker);
+    let create_work = admit_and_stage_snapshot(
+        &f,
+        vm,
+        10,
+        Action::Snapshot,
+        &snapshot::Request::Create(None),
+    );
+    admit_and_stage_snapshot(
+        &f,
+        vm,
+        11,
+        Action::Restore,
+        &snapshot::Request::Restore(create_work.target),
+    );
     assert_eq!(
         f.count("SELECT count(*) FROM vm_snapshot_work WHERE phase='retire'"),
         1

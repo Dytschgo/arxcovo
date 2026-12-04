@@ -785,7 +785,7 @@ impl<S: SelectedSource, C: Clock> LaunchPermit for Permit<'_, S, C> {
         check_installer(self.expected.kind, self.expected.installer)?;
         self.intent.verify_launch(&self.slots, self.inspection)?;
         check_installer(self.expected.kind, self.expected.installer)?;
-        Ok(LaunchAuthority::new(Minted(()), self.binding))
+        Ok(LaunchAuthority::new(Minted(()), Box::new(self.binding)))
     }
 }
 

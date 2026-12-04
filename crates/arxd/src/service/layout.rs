@@ -63,7 +63,7 @@ impl Layout {
         {
             let program = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFilesX64)?;
             let data = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)?;
-            Ok(Self::windows(program, data))
+            Ok(Self::windows(&program, &data))
         }
         #[cfg(target_os = "linux")]
         {
@@ -75,7 +75,7 @@ impl Layout {
         }
     }
     #[cfg(any(windows, test))]
-    fn windows(program: PathBuf, data: PathBuf) -> Self {
+    fn windows(program: &Path, data: &Path) -> Self {
         let base = data.join("Arxcovo");
         Self {
             platform: Platform::Windows,
@@ -125,7 +125,7 @@ impl Layout {
     pub(crate) fn for_test(platform: Platform) -> Self {
         match platform {
             Platform::Windows => {
-                Self::windows(r"C:\Program Files".into(), r"C:\ProgramData".into())
+                Self::windows(Path::new(r"C:\Program Files"), Path::new(r"C:\ProgramData"))
             }
             _ => Self::unix(platform),
         }

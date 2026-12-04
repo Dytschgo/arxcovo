@@ -22,6 +22,63 @@ async fn exact_firmware_marker_is_bounded_and_typed() {
     );
 }
 
+async fn assert_early_frame_and_missing_pipe_refusals(
+    code: &LocalPath,
+    vars: &LocalPath,
+    console: &SerialName,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    // Delayed early frame inside the prelaunch quiet window MUST refuse.
+    let (early_read, mut early_write) = tokio::io::duplex(64);
+    let mut early_host = Fake {
+        replies: Some(format!("{GREETING}\n{CAPABILITIES}\n{PRELAUNCH}\n")),
+        channel_override: RefCell::new(Some(Box::new(early_read))),
+        ..Fake::default()
+    };
+    let (early_result, ()) = tokio::join!(
+        early_host.run_purpose(
+            LaunchPurpose::Firmware(Firmware {
+                code,
+                vars,
+                console,
+            }),
+            BUDGET,
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = early_write.write_all(b"early").await;
+        }
+    );
+    assert_eq!(
+        early_result.paused,
+        Err(Failure::Refused(NativeRefusal::GuestEndpointUnverified))
+    );
+    assert!(
+        !String::from_utf8_lossy(&early_host.written.borrow()).contains("\"execute\":\"cont\"")
+    );
+
+    // Wrong PID / missing pipe failure at open_channel stops and settles without QMP.
+    let mut missing_pipe = Fake {
+        channel_fail: Some(NativeRefusal::GuestEndpointUnverified),
+        ..Fake::default()
+    };
+    let pipe_res = Box::pin(missing_pipe.run_purpose(
+        LaunchPurpose::Firmware(Firmware {
+            code,
+            vars,
+            console,
+        }),
+        BUDGET,
+    ))
+    .await;
+    assert_eq!(
+        pipe_res.paused,
+        Err(Failure::Refused(NativeRefusal::GuestEndpointUnverified))
+    );
+    assert!(missing_pipe.written.borrow().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn launch_purpose_derives_exact_channel_prelaunch_quiet_and_stop_verb() {
     use tokio::io::AsyncWriteExt;
@@ -78,54 +135,7 @@ async fn launch_purpose_derives_exact_channel_prelaunch_quiet_and_stop_verb() {
     );
     assert!(String::from_utf8_lossy(&host.written.borrow()).contains("\"execute\":\"quit\""));
 
-    // Delayed early frame inside the prelaunch quiet window MUST refuse.
-    let (early_read, mut early_write) = tokio::io::duplex(64);
-    let mut early_host = Fake {
-        replies: Some(format!("{GREETING}\n{CAPABILITIES}\n{PRELAUNCH}\n")),
-        channel_override: RefCell::new(Some(Box::new(early_read))),
-        ..Fake::default()
-    };
-    let (early_result, ()) = tokio::join!(
-        early_host.run_purpose(
-            LaunchPurpose::Firmware(Firmware {
-                code: &code,
-                vars: &vars,
-                console: &console,
-            }),
-            BUDGET,
-        ),
-        async {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            let _ = early_write.write_all(b"early").await;
-        }
-    );
-    assert_eq!(
-        early_result.paused,
-        Err(Failure::Refused(NativeRefusal::GuestEndpointUnverified))
-    );
-    assert!(
-        !String::from_utf8_lossy(&early_host.written.borrow()).contains("\"execute\":\"cont\"")
-    );
-
-    // Wrong PID / missing pipe failure at open_channel stops and settles without QMP.
-    let mut missing_pipe = Fake {
-        channel_fail: Some(NativeRefusal::GuestEndpointUnverified),
-        ..Fake::default()
-    };
-    let pipe_res = Box::pin(missing_pipe.run_purpose(
-        LaunchPurpose::Firmware(Firmware {
-            code: &code,
-            vars: &vars,
-            console: &console,
-        }),
-        BUDGET,
-    ))
-    .await;
-    assert_eq!(
-        pipe_res.paused,
-        Err(Failure::Refused(NativeRefusal::GuestEndpointUnverified))
-    );
-    assert!(missing_pipe.written.borrow().is_empty());
+    assert_early_frame_and_missing_pipe_refusals(&code, &vars, &console).await;
 
     // Even when QMP quit succeeded cleanly, a failed exclusive reopen MUST
     // quarantine and retain the charge rather than returning CleanRelease.

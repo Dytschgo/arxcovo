@@ -310,75 +310,92 @@ async fn start_refusal_after_create_never_proves_an_unchanged_start() {
     );
 
     for fail_in_attach in [false, true] {
-        let child = refused_child();
-        let (release, blocker) = std::sync::mpsc::channel();
-        let mut refused = StartRefusal::while_held(&ws, Some(active), || {
-            attach_checked_child(
-                child,
-                |_| {
-                    if fail_in_attach {
-                        Ok(())
-                    } else {
-                        Err(NativeRefusal::JobUnverified)
-                    }
-                },
-                |workers| {
-                    assert!(fail_in_attach);
-                    workers.workers.push(
-                        Worker::start("refused-start-fixture", move || {
-                            blocker.recv().map_err(io::Error::other)
-                        })
-                        .unwrap(),
-                    );
-                    Err(NativeRefusal::QmpUnverified)
-                },
-            )
-        })
-        .err()
-        .unwrap();
-        assert_fenced(&mut refused);
-        assert_eq!(refused.creation(), StartCreation::Created);
-        assert!(
-            refused.can_progress(),
-            "a created child keeps retry ownership"
-        );
-        if fail_in_attach {
-            assert!(
-                refused
-                    .settle_created(tokio::time::Instant::now())
-                    .await
-                    .is_err()
-            );
-            let LaunchCreation::Created(child) = &refused.failure.creation else {
-                panic!("lost created-child custody");
-            };
-            assert_eq!(child.workers.workers.len(), 1);
-        }
-        let _ = release.send(());
-        refused
-            .settle_created(tokio::time::Instant::now() + Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert!(!refused.worker_failed());
-        refused.with_observation(
-            Instant::now() + Duration::from_secs(5),
-            &|| false,
-            |_| panic!("settled created child tried to acquire the held lease"),
-            |observation| {
-                let held = observation.unwrap();
-                let proof = held
-                    .release()
-                    .expect("held teardown proves writer quiescence");
-                assert!(proof.matches(
-                    binding,
-                    active.slots,
-                    active.evidence.map(|pin| pin.identity)
-                ));
-                assert!(!proof.matches_start(binding, active));
-                assert_eq!(proof.stop_disposition, Some(StopDisposition::DirtyRelease));
-            },
-        );
+        assert_created_start_refusal_settles_dirty(
+            &ws,
+            active,
+            binding,
+            fail_in_attach,
+            &assert_fenced,
+        )
+        .await;
     }
+}
+
+async fn assert_created_start_refusal_settles_dirty(
+    ws: &ProductionWorkspace,
+    active: StartPair,
+    binding: WorkspaceBinding,
+    fail_in_attach: bool,
+    assert_fenced: &impl Fn(&mut StartRefusal<'_>),
+) {
+    let child = refused_child();
+    let (release, blocker) = std::sync::mpsc::channel();
+    let mut refused = StartRefusal::while_held(ws, Some(active), || {
+        attach_checked_child(
+            child,
+            |_| {
+                if fail_in_attach {
+                    Ok(())
+                } else {
+                    Err(NativeRefusal::JobUnverified)
+                }
+            },
+            |workers| {
+                assert!(fail_in_attach);
+                workers.workers.push(
+                    Worker::start("refused-start-fixture", move || {
+                        blocker.recv().map_err(io::Error::other)
+                    })
+                    .unwrap(),
+                );
+                Err(NativeRefusal::QmpUnverified)
+            },
+        )
+    })
+    .err()
+    .unwrap();
+    assert_fenced(&mut refused);
+    assert_eq!(refused.creation(), StartCreation::Created);
+    assert!(
+        refused.can_progress(),
+        "a created child keeps retry ownership"
+    );
+    if fail_in_attach {
+        assert!(
+            refused
+                .settle_created(tokio::time::Instant::now())
+                .await
+                .is_err()
+        );
+        let LaunchCreation::Created(child) = &refused.failure.creation else {
+            panic!("lost created-child custody");
+        };
+        assert_eq!(child.workers.workers.len(), 1);
+    }
+    let _ = release.send(());
+    refused
+        .settle_created(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(!refused.worker_failed());
+    refused.with_observation(
+        Instant::now() + Duration::from_secs(5),
+        &|| false,
+        |_| panic!("settled created child tried to acquire the held lease"),
+        |observation| {
+            let held = observation.unwrap();
+            let proof = held
+                .release()
+                .expect("held teardown proves writer quiescence");
+            assert!(proof.matches(
+                binding,
+                active.slots,
+                active.evidence.map(|pin| pin.identity)
+            ));
+            assert!(!proof.matches_start(binding, active));
+            assert_eq!(proof.stop_disposition, Some(StopDisposition::DirtyRelease));
+        },
+    );
 }
 
 #[tokio::test]

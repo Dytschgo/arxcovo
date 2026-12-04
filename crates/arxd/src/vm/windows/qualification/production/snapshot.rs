@@ -25,7 +25,21 @@
     allow(dead_code, reason = "the closed TEST installation lands in 7c 16")
 )]
 
-use super::*;
+use super::{
+    ArtifactEvidence, ArtifactRole, ArtifactSlot, CommandPlan, CustodyCheckpoints,
+    DisposalCheckpoints, Duration, File, FileIdentity, ForegroundQualification, GIB,
+    HelperSettlement, Id, Instant, JOB_CPU_RATE, JOB_MEMORY_BYTES, LaunchPermit, LaunchRequest,
+    LaunchTarget, LocalPath, NativeLaunch, NativeRefusal, PSID, PairSlots, PathPin, PlanKind,
+    ProductionWorkspace, Shutdown, StartCreation, StartPair, StopDisposition, WorkspaceBinding,
+    WorkspaceCustody, custody, file_identity, has_exact_leaf, helper, hold_workspace_under, launch,
+    sink,
+};
+#[cfg(test)]
+use super::{
+    GENERATION_LEASE, GenerationGuards, LedgerCheckpoints, LedgerDisposal, Node, ReleaseTargets,
+    ReleasedGeneration, WRITE_FAULT, WriteFault, hold_plan_inputs, open_relative,
+    reserve_workspace_under, slot_path,
+};
 use crate::store::vm::native::disposal::{GenerationDisposal, GenerationState};
 use crate::store::vm::snapshot::{Pair, StagedLeaf, Work};
 use crate::vm::paths::{Artifact, ArtifactPin};

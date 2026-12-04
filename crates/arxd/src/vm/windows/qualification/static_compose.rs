@@ -12,7 +12,13 @@ mod topology_pin;
 
 pub use topology_pin::measure_topology;
 
-use super::*;
+use super::{
+    ArtifactPin, ArtifactRole, CollectMode, CommandPlan, Deserialize, Distribution, Duration, File,
+    ForegroundQualification, GIB, Held, Instant, LocalPath, MAX_ENROLLMENT_BYTES, NativeRefusal,
+    PathPin, ReleaseEnrollment, Serialize, Shutdown, VmToken, VolumePin, boot, current_user,
+    docker_trial, foreground, hold_release, inventory, launch, local, machine_guid, platform,
+    ram_policy, read_bounded, require_held_private, sink, test, user_sid, windows_revision,
+};
 use crate::vm::{
     Id,
     paths::Artifact,
@@ -1222,7 +1228,7 @@ fn assert_signed_review_tamper_checks(
     files: [&LocalPath; 7],
     pool: &IsoPoolManifest<'_>,
     closure: &Closure<'_>,
-    packages: [crate::vm::template::ubuntu_compose::PackagePin<'_>; 4],
+    packages: &[crate::vm::template::ubuntu_compose::PackagePin<'_>; 4],
     web: [u8; 32],
 ) {
     use std::fs;
@@ -1234,7 +1240,7 @@ fn assert_signed_review_tamper_checks(
         assert!(HeldReview::hold(paths, pool, closure, ExpectedIso::Official).is_err());
         fs::write(file.as_str(), bytes).unwrap();
     }
-    let mut modified_versions = packages;
+    let mut modified_versions = *packages;
     modified_versions[0].version = "1.2.3-1~noble";
     let wrong_version = Closure {
         packages: &modified_versions,
@@ -1245,10 +1251,42 @@ fn assert_signed_review_tamper_checks(
 }
 
 #[cfg(test)]
+fn assert_held_review_locks_and_rejects_mismatches(
+    held: &HeldReview,
+    all_files: [&LocalPath; 7],
+    closure: &Closure<'_>,
+    packages: &[crate::vm::template::ubuntu_compose::PackagePin<'_>; 4],
+    web: [u8; 32],
+) {
+    use std::fs::OpenOptions;
+    let artifact = |bytes: &[u8]| ArtifactPin {
+        size: bytes.len() as u64,
+        sha256: digest(bytes),
+    };
+    assert!(OfflineVerifier::verify(held, web, closure));
+    assert!(!OfflineVerifier::verify(held, [9; 32], closure));
+    for file in all_files {
+        assert!(OpenOptions::new().write(true).open(file.as_str()).is_err());
+    }
+    let wrong_medium = Closure {
+        medium: artifact(b"an unreviewed medium inventory"),
+        ..*closure
+    };
+    assert!(!OfflineVerifier::verify(held, web, &wrong_medium));
+    let mut modified_packages = *packages;
+    modified_packages[1].archive = artifact(b"different archive");
+    let wrong_package = Closure {
+        packages: &modified_packages,
+        ..*closure
+    };
+    assert!(!OfflineVerifier::verify(held, web, &wrong_package));
+}
+
+#[cfg(test)]
 #[test]
 fn signed_input_review_binds_held_keyrings_indexes_base_and_package_inventory() {
     use crate::vm::template::{AssetPin, ubuntu_compose::PackagePin, ubuntu_web::PoolPackage};
-    use std::fs::{self, OpenOptions};
+    use std::fs;
 
     let temp = tempfile::tempdir().unwrap();
     let path = |name: &str| local(temp.path().join(name).to_str().unwrap()).unwrap();
@@ -1323,8 +1361,6 @@ fn signed_input_review_binds_held_keyrings_indexes_base_and_package_inventory() 
         base_versions: &base_versions,
     };
     let held = HeldReview::hold(&paths, &pool, &closure, ExpectedIso::Official).unwrap();
-    assert!(OfflineVerifier::verify(&held, web, &closure));
-    assert!(!OfflineVerifier::verify(&held, [9; 32], &closure));
     let all_files = [
         &receipt,
         &docker_keyring,
@@ -1334,23 +1370,9 @@ fn signed_input_review_binds_held_keyrings_indexes_base_and_package_inventory() 
         &web_metadata,
         &base_versions,
     ];
-    for file in all_files {
-        assert!(OpenOptions::new().write(true).open(file.as_str()).is_err());
-    }
-    let wrong_medium = Closure {
-        medium: artifact(b"an unreviewed medium inventory"),
-        ..closure
-    };
-    assert!(!OfflineVerifier::verify(&held, web, &wrong_medium));
-    let mut modified_packages = packages;
-    modified_packages[1].archive = artifact(b"different archive");
-    let wrong_package = Closure {
-        packages: &modified_packages,
-        ..closure
-    };
-    assert!(!OfflineVerifier::verify(&held, web, &wrong_package));
+    assert_held_review_locks_and_rejects_mismatches(&held, all_files, &closure, &packages, web);
     drop(held);
-    assert_signed_review_tamper_checks(&paths, all_files, &pool, &closure, packages, web);
+    assert_signed_review_tamper_checks(&paths, all_files, &pool, &closure, &packages, web);
 }
 
 #[cfg(test)]

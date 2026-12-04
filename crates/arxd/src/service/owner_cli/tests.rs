@@ -648,46 +648,7 @@ fn unix_full_previous_validation_and_no_agent_merge() {
             );
             assert_eq!(result, expected.map_or(Ok(()), Err));
             assert_eq!(executed, expected.is_none());
-            let mut expected_calls = vec![
-                "account:builder",
-                "account:1001",
-                "account:1001",
-                "account:builder",
-                "workspace:/work",
-                "account:1001",
-                "account:old-builder",
-            ];
-            if !missing {
-                expected_calls.push("workspace:/old");
-            }
-            if expected.is_none() {
-                expected_calls.extend([
-                    "account:1001",
-                    "account:builder",
-                    "workspace:/work",
-                    "account:1001",
-                    "account:old-builder",
-                    "workspace:/old",
-                ]);
-            }
-            if changed {
-                expected_calls[6] = "account:1003";
-                expected_calls.extend([
-                    "account:1001",
-                    "account:builder",
-                    "workspace:/work",
-                    "account:1001",
-                    "account:1003",
-                    "workspace:/old",
-                ]);
-            }
-            assert_eq!(*res.calls.borrow(), expected_calls);
-            if missing {
-                assert_eq!(
-                    error(CliError::Service(result.unwrap_err())),
-                    ("service-identity", 3)
-                );
-            }
+            assert_unix_previous_validation_calls(&res, missing, changed, expected, result);
         }
         let res = Counting {
             calls: RefCell::new(vec![]),
@@ -705,6 +666,55 @@ fn unix_full_previous_validation_and_no_agent_merge() {
                 |_| panic!("no mutation")
             ),
             Err(Error::Config)
+        );
+    }
+}
+
+fn assert_unix_previous_validation_calls(
+    res: &Counting,
+    missing: bool,
+    changed: bool,
+    expected: Option<Error>,
+    result: Result<(), Error>,
+) {
+    let mut expected_calls = vec![
+        "account:builder",
+        "account:1001",
+        "account:1001",
+        "account:builder",
+        "workspace:/work",
+        "account:1001",
+        "account:old-builder",
+    ];
+    if !missing {
+        expected_calls.push("workspace:/old");
+    }
+    if expected.is_none() {
+        expected_calls.extend([
+            "account:1001",
+            "account:builder",
+            "workspace:/work",
+            "account:1001",
+            "account:old-builder",
+            "workspace:/old",
+        ]);
+    }
+    if changed {
+        expected_calls[6] = "account:1003";
+        expected_calls.extend([
+            "account:1001",
+            "account:builder",
+            "workspace:/work",
+            "account:1001",
+            "account:1003",
+            "workspace:/old",
+        ]);
+    }
+    assert_eq!(*res.calls.borrow(), expected_calls);
+    if missing {
+        assert_eq!(
+            error(CliError::Service(result.unwrap_err())),
+            ("service-identity", 3)
         );
     }
 }
@@ -744,103 +754,142 @@ fn native_entry_signature_compile_check_only() {
 }
 
 #[cfg(windows)]
+struct WindowsConfigureRes {
+    stale: bool,
+    missing: bool,
+    calls: RefCell<Vec<String>>,
+}
+
+#[cfg(windows)]
+impl Resolver for WindowsConfigureRes {
+    fn account(&self, n: &str) -> Result<Account, Error> {
+        self.calls.borrow_mut().push(format!("account:{n}"));
+        if self.missing && n == "old-builder" {
+            return Err(Error::AccountMissing);
+        }
+        Ok(Account {
+            identity: match n {
+                "builder" | "old-builder" => "S-1-5-21-1-2-3-1002",
+                "changed-builder" => "S-1-5-21-1-2-3-1003",
+                "1001" => "S-1-5-21-1-2-3-1001",
+                n => n,
+            }
+            .into(),
+            gid: None,
+            kind: AccountKind::User,
+            administrative: false,
+        })
+    }
+    fn workspace_safe(&self, p: &str) -> Result<bool, Error> {
+        self.calls.borrow_mut().push(format!("workspace:{p}"));
+        Ok(!(self.stale && p == "C:/old"))
+    }
+}
+
+#[cfg(windows)]
+struct WindowsConfigureStore(bool);
+
+#[cfg(windows)]
+impl crate::service::owner_transactions::OwnerStore for WindowsConfigureStore {
+    fn record(
+        &mut self,
+    ) -> Result<
+        Option<(crate::service::owner_transactions::OwnerRecord, [u8; 32])>,
+        crate::service::owner_transactions::Failure,
+    > {
+        Ok(if self.0 {
+            Some((
+                crate::service::owner_transactions::OwnerRecord::decode(
+                    br#"{"version":1,"sid":"S-1-5-21-1-2-3-1002","state":"granted"}"#,
+                )
+                .unwrap(),
+                [1; 32],
+            ))
+        } else {
+            None
+        })
+    }
+    fn replace_record(
+        &mut self,
+        _: Option<[u8; 32]>,
+        _: &crate::service::owner_transactions::OwnerRecord,
+    ) -> Result<[u8; 32], crate::service::owner_transactions::Failure> {
+        panic!()
+    }
+    fn stage_config(
+        &mut self,
+        _: &[u8],
+        _: Option<[u8; 32]>,
+    ) -> Result<(), crate::service::owner_transactions::Failure> {
+        panic!()
+    }
+    fn publish_config(&mut self) -> Result<(), crate::service::owner_transactions::Failure> {
+        panic!()
+    }
+}
+
+#[cfg(windows)]
+struct WindowsConfigureRight(bool);
+
+#[cfg(windows)]
+impl crate::service::owner_transactions::BatchRight for WindowsConfigureRight {
+    fn observe(&mut self, _: &str) -> Result<bool, crate::service::owner_transactions::Failure> {
+        Ok(self.0)
+    }
+    fn grant(&mut self, _: &str) -> Result<(), crate::service::owner_transactions::Failure> {
+        panic!()
+    }
+    fn revoke(&mut self, _: &str) -> Result<(), crate::service::owner_transactions::Failure> {
+        panic!()
+    }
+}
+
+#[cfg(windows)]
+struct WindowsConfigureSession {
+    prev: Vec<u8>,
+    calls: Vec<&'static str>,
+    recorded: bool,
+}
+
+#[cfg(windows)]
+impl crate::service::owner_windows::ConfigureSession for WindowsConfigureSession {
+    fn read_config(
+        &mut self,
+    ) -> Result<Option<Vec<u8>>, crate::service::owner_transactions::Failure> {
+        self.calls.push("read");
+        Ok(Some(self.prev.clone()))
+    }
+    fn observe_batch(
+        &mut self,
+        sid: &str,
+    ) -> Result<
+        crate::service::owner_transactions::BatchObservation,
+        crate::service::owner_transactions::Failure,
+    > {
+        self.calls.push("observe");
+        assert_eq!(sid, "S-1-5-21-1-2-3-1002");
+        crate::service::owner_transactions::observe_batch(
+            sid,
+            &mut WindowsConfigureStore(self.recorded),
+            &mut WindowsConfigureRight(self.recorded),
+        )
+    }
+    fn configure(
+        &mut self,
+        req: &crate::service::owner_transactions::Configure,
+    ) -> Result<(), crate::service::owner_transactions::Failure> {
+        self.calls.push("configure");
+        assert!(req.expected() == Some(self.prev.as_slice()));
+        assert_eq!(req.adds_right(), !self.recorded);
+        let v: serde_json::Value = serde_json::from_slice(req.bytes()).unwrap();
+        assert_eq!(v["granted_batch_right"], true);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn windows_configure_fully_parses_previous_before_batch() {
-    use crate::service::{owner_transactions::*, owner_windows::ConfigureSession};
-    struct Res {
-        stale: bool,
-        missing: bool,
-        calls: RefCell<Vec<String>>,
-    }
-    impl Resolver for Res {
-        fn account(&self, n: &str) -> Result<Account, Error> {
-            self.calls.borrow_mut().push(format!("account:{n}"));
-            if self.missing && n == "old-builder" {
-                return Err(Error::AccountMissing);
-            }
-            Ok(Account {
-                identity: match n {
-                    "builder" | "old-builder" => "S-1-5-21-1-2-3-1002",
-                    "changed-builder" => "S-1-5-21-1-2-3-1003",
-                    "1001" => "S-1-5-21-1-2-3-1001",
-                    n => n,
-                }
-                .into(),
-                gid: None,
-                kind: AccountKind::User,
-                administrative: false,
-            })
-        }
-        fn workspace_safe(&self, p: &str) -> Result<bool, Error> {
-            self.calls.borrow_mut().push(format!("workspace:{p}"));
-            Ok(!(self.stale && p == "C:/old"))
-        }
-    }
-    struct Store(bool);
-    impl OwnerStore for Store {
-        fn record(&mut self) -> Result<Option<(OwnerRecord, [u8; 32])>, Failure> {
-            Ok(if self.0 {
-                Some((
-                    OwnerRecord::decode(
-                        br#"{"version":1,"sid":"S-1-5-21-1-2-3-1002","state":"granted"}"#,
-                    )
-                    .unwrap(),
-                    [1; 32],
-                ))
-            } else {
-                None
-            })
-        }
-        fn replace_record(
-            &mut self,
-            _: Option<[u8; 32]>,
-            _: &OwnerRecord,
-        ) -> Result<[u8; 32], Failure> {
-            panic!()
-        }
-        fn stage_config(&mut self, _: &[u8], _: Option<[u8; 32]>) -> Result<(), Failure> {
-            panic!()
-        }
-        fn publish_config(&mut self) -> Result<(), Failure> {
-            panic!()
-        }
-    }
-    struct Right(bool);
-    impl BatchRight for Right {
-        fn observe(&mut self, _: &str) -> Result<bool, Failure> {
-            Ok(self.0)
-        }
-        fn grant(&mut self, _: &str) -> Result<(), Failure> {
-            panic!()
-        }
-        fn revoke(&mut self, _: &str) -> Result<(), Failure> {
-            panic!()
-        }
-    }
-    struct Session {
-        prev: Vec<u8>,
-        calls: Vec<&'static str>,
-        recorded: bool,
-    }
-    impl ConfigureSession for Session {
-        fn read_config(&mut self) -> Result<Option<Vec<u8>>, Failure> {
-            self.calls.push("read");
-            Ok(Some(self.prev.clone()))
-        }
-        fn observe_batch(&mut self, sid: &str) -> Result<BatchObservation, Failure> {
-            self.calls.push("observe");
-            assert_eq!(sid, "S-1-5-21-1-2-3-1002");
-            observe_batch(sid, &mut Store(self.recorded), &mut Right(self.recorded))
-        }
-        fn configure(&mut self, req: &Configure) -> Result<(), Failure> {
-            self.calls.push("configure");
-            assert!(req.expected() == Some(self.prev.as_slice()));
-            assert_eq!(req.adds_right(), !self.recorded);
-            let v: serde_json::Value = serde_json::from_slice(req.bytes()).unwrap();
-            assert_eq!(v["granted_batch_right"], true);
-            Ok(())
-        }
-    }
     let l = Layout::for_test(Platform::Windows);
     let ctx = OwnerContext {
         admin: true,
@@ -848,7 +897,7 @@ fn windows_configure_fully_parses_previous_before_batch() {
     };
     let mut args = config_args();
     args.workspace = "C:/new".into();
-    let res = Res {
+    let res = WindowsConfigureRes {
         stale: false,
         missing: false,
         calls: RefCell::new(vec![]),
@@ -867,7 +916,7 @@ fn windows_configure_fully_parses_previous_before_batch() {
         (false, false, false, false),
         (false, false, false, true),
     ] {
-        let res = Res {
+        let res = WindowsConfigureRes {
             stale,
             missing,
             calls: RefCell::new(vec![]),
@@ -877,7 +926,7 @@ fn windows_configure_fully_parses_previous_before_batch() {
             ServiceConfig::from_request(
                 &args.request(),
                 &l,
-                &Res {
+                &WindowsConfigureRes {
                     stale: false,
                     missing: false,
                     calls: RefCell::new(vec![]),
@@ -889,7 +938,7 @@ fn windows_configure_fully_parses_previous_before_batch() {
         } else {
             prev.clone()
         };
-        let mut session = Session {
+        let mut session = WindowsConfigureSession {
             prev: previous,
             calls: vec![],
             recorded,
@@ -940,7 +989,7 @@ fn windows_configure_fully_parses_previous_before_batch() {
             assert!(res.calls.borrow().iter().any(|p| p == "workspace:C:/old"));
         }
     }
-    let mut session = Session {
+    let mut session = WindowsConfigureSession {
         prev: b"invalid".to_vec(),
         calls: vec![],
         recorded: false,

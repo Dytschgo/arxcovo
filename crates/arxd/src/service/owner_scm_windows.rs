@@ -1,6 +1,14 @@
 //! Narrow native seam. Parsing never dereferences an embedded native pointer.
 #![allow(dead_code)] // Library-only until PR-D.
-use super::owner_scm::*;
+use super::owner_scm::{
+    ABSENT, Access, BaseConfig, Boot, Config2, Fault, Level, ScmCalls, Snapshot, Win32,
+};
+#[cfg(test)]
+use super::owner_scm::{
+    ALREADY_RUNNING, CANNOT_ACCEPT, CONTINUE_PENDING, DUPLICATE, EXISTS, MARKED, NEVER_STARTED,
+    NOT_ACTIVE, PAUSE_PENDING, PAUSED, RUNNING, SPECIFIC_ERROR, START_AUTO, START_DEMAND,
+    START_PENDING, STOP_PENDING, STOPPED, TYPE,
+};
 use crate::win32::last_error;
 use std::{
     mem::{offset_of, size_of},

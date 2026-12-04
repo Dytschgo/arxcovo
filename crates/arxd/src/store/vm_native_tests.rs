@@ -320,8 +320,6 @@ fn v16_upgrade_preserves_v15_rows_and_infers_no_native_binding() -> Result<()> {
 
 #[test]
 fn workspace_scope_binds_exact_identities_in_order() -> Result<()> {
-    use Presence::{Absent, Present};
-    use WorkspaceLeaf::{Directory, Lease};
     let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     store.transact(|db| {
@@ -403,49 +401,64 @@ fn workspace_scope_binds_exact_identities_in_order() -> Result<()> {
 
         // Unbound intents settle only from an exact observation of the named
         // object. A directory checkpoint survives a lost acknowledgement.
-        let state = |generation: Id| -> Result<String> {
-            Ok(db.query_row(
-                "SELECT state FROM vm_native_generations WHERE generation=?1",
-                [generation],
-                |row| row.get(0),
-            )?)
-        };
-        let verification = slots.verification.disk.generation;
-        intend_workspace(db, verification, Origin::Build, scope.production)?;
-        assert!(settle_workspace_intent(db, verification, Lease, Absent).is_err());
-        settle_workspace_intent(db, verification, Directory, Absent)?;
-        assert_eq!(state(verification)?, "absent");
-        assert!(settle_workspace_intent(db, verification, Directory, Absent).is_err());
-        intend_workspace(db, verification, Origin::Build, scope.production)?;
-        identify_directory(db, verification, identity(5))?;
-        settle_workspace_intent(db, verification, Directory, Present(Some(identity(5))))?;
-        settle_workspace_intent(db, verification, Lease, Absent)?;
-        assert_eq!(state(verification)?, "directory");
-        // The recorded directory resumes with its identity.
-        assert_eq!(
-            intend_workspace(db, verification, Origin::Build, scope.production)?,
-            Some(identity(5))
-        );
-        assert_eq!(state(verification)?, "directory");
-        for (leaf, presence) in [
-            (Directory, Present(None)),
-            (Directory, Present(Some(identity(6)))),
-            (Directory, Absent),
-            (Lease, Present(None)),
-            (Lease, Present(Some(identity(6)))),
-        ] {
-            // Rebuild the recorded directory state for each wrong observation.
-            db.execute(
-                "UPDATE vm_native_generations SET state='directory' WHERE generation=?1",
-                [verification],
-            )?;
-            settle_workspace_intent(db, verification, leaf, presence)?;
-            assert_eq!(state(verification)?, "quarantined", "{leaf:?} {presence:?}");
-        }
-        assert!(intend_workspace(db, verification, Origin::Build, scope.production).is_err());
-        assert!(settle_workspace_intent(db, generation, Directory, Present(None)).is_err());
-        Ok(())
+        assert_unbound_workspace_intent_settlement(
+            db,
+            generation,
+            scope,
+            slots.verification.disk.generation,
+        )
     })
+}
+
+fn assert_unbound_workspace_intent_settlement(
+    db: &Connection,
+    generation: Id,
+    scope: Scope,
+    verification: Id,
+) -> Result<()> {
+    use Presence::{Absent, Present};
+    use WorkspaceLeaf::{Directory, Lease};
+    let state = |generation: Id| -> Result<String> {
+        Ok(db.query_row(
+            "SELECT state FROM vm_native_generations WHERE generation=?1",
+            [generation],
+            |row| row.get(0),
+        )?)
+    };
+    intend_workspace(db, verification, Origin::Build, scope.production)?;
+    assert!(settle_workspace_intent(db, verification, Lease, Absent).is_err());
+    settle_workspace_intent(db, verification, Directory, Absent)?;
+    assert_eq!(state(verification)?, "absent");
+    assert!(settle_workspace_intent(db, verification, Directory, Absent).is_err());
+    intend_workspace(db, verification, Origin::Build, scope.production)?;
+    identify_directory(db, verification, identity(5))?;
+    settle_workspace_intent(db, verification, Directory, Present(Some(identity(5))))?;
+    settle_workspace_intent(db, verification, Lease, Absent)?;
+    assert_eq!(state(verification)?, "directory");
+    // The recorded directory resumes with its identity.
+    assert_eq!(
+        intend_workspace(db, verification, Origin::Build, scope.production)?,
+        Some(identity(5))
+    );
+    assert_eq!(state(verification)?, "directory");
+    for (leaf, presence) in [
+        (Directory, Present(None)),
+        (Directory, Present(Some(identity(6)))),
+        (Directory, Absent),
+        (Lease, Present(None)),
+        (Lease, Present(Some(identity(6)))),
+    ] {
+        // Rebuild the recorded directory state for each wrong observation.
+        db.execute(
+            "UPDATE vm_native_generations SET state='directory' WHERE generation=?1",
+            [verification],
+        )?;
+        settle_workspace_intent(db, verification, leaf, presence)?;
+        assert_eq!(state(verification)?, "quarantined", "{leaf:?} {presence:?}");
+    }
+    assert!(intend_workspace(db, verification, Origin::Build, scope.production).is_err());
+    assert!(settle_workspace_intent(db, generation, Directory, Present(None)).is_err());
+    Ok(())
 }
 
 #[test]

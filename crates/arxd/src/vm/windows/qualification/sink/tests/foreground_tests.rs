@@ -427,15 +427,39 @@ fn docker_dossier_reads_only_its_own_class_and_exact_rows() {
         &fresh,
         &binding,
     );
+    assert_wrong_class_seals_rejected(
+        dir.scope(),
+        &good.seal,
+        &test_bundle.seal,
+        &mut dependencies,
+        &test_dependencies,
+        now,
+    );
+}
+
+fn assert_wrong_class_seals_rejected(
+    scope: [u8; 32],
+    docker_seal: &[u8],
+    test_seal: &[u8],
+    dependencies: &mut records::DockerDependencies,
+    test_dependencies: &records::Dependencies,
+    now: records::Instant2,
+) {
+    use records::*;
+    let fresh = DockerFresh {
+        now,
+        boot_marker: TEST_BOOT.marker,
+        dependencies,
+    };
     let test_fresh = Fresh {
         now,
         boot_marker: TEST_BOOT.marker,
-        dependencies: &test_dependencies,
+        dependencies: test_dependencies,
     };
     // Give each wrong-class seal the expected key so the class check, rather
     // than a coincidental dependency mismatch, must stop it before any read.
-    let mut forged = decode::<Seal>(&good.seal).unwrap();
-    forged.binding.dependencies = test_dependencies.key(dir.scope());
+    let mut forged = decode::<Seal>(docker_seal).unwrap();
+    forged.binding.dependencies = test_dependencies.key(scope);
     let forged = canonical(&forged).unwrap();
     assert!(
         read_native::<&[u8]>(
@@ -444,14 +468,14 @@ fn docker_dossier_reads_only_its_own_class_and_exact_rows() {
             |_| panic!("wrong class opened a row"),
             &Selection {
                 seal_sha256: digest(&forged),
-                scope: selection.scope
+                scope,
             },
             &test_fresh,
         )
         .is_err()
     );
-    let mut forged = decode::<Seal>(&test_bundle.seal).unwrap();
-    forged.binding.dependencies = dependencies.key(dir.scope()).unwrap();
+    let mut forged = decode::<Seal>(test_seal).unwrap();
+    forged.binding.dependencies = dependencies.key(scope).unwrap();
     let forged = canonical(&forged).unwrap();
     assert!(
         read_native_docker::<&[u8]>(
@@ -460,19 +484,19 @@ fn docker_dossier_reads_only_its_own_class_and_exact_rows() {
             |_| panic!("wrong class opened a row"),
             &DockerSelection {
                 seal_sha256: digest(&forged),
-                scope: dir.scope()
+                scope,
             },
             &fresh,
         )
         .is_err()
     );
     dependencies.executable = crate::vm::public_egress::STOCK_QEMU_1113.sha256;
-    assert!(dependencies.key(dir.scope()).is_none());
+    assert!(dependencies.key(scope).is_none());
     dependencies.executable = crate::vm::public_egress::REVIEWED_EGRESS_BUILDS[0]
         .qemu
         .sha256;
     dependencies.manifest = [12; 32];
-    assert!(dependencies.key(dir.scope()).is_none());
+    assert!(dependencies.key(scope).is_none());
 }
 
 #[test]

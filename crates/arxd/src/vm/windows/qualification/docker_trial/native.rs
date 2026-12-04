@@ -1,5 +1,18 @@
 //! Windows x64 execution for the disposable, journaled Docker trial.
-use super::*;
+#[cfg(test)]
+use super::io;
+use super::{
+    Artifact, ArtifactRole, BootIo, BootRecipe, CaptureRequest, CheckedBoot, CheckedLaunchCore,
+    CommandPlan, DockerDependencies, Duration, File, FileIdentity, GIB, Guest, Hash, Host, Id,
+    InstallerFailureReason, InstallerStage, Instant, Instant2, JOB_CPU_RATE, LaunchInputs,
+    Listener, LocalPath, MAX_TRIAL_MS, NativeRefusal, OUTER_FLOOR, Observation, PEAK_BYTES, PSID,
+    PathPin, PeerId, Phase, PipeQmp, PlanKind, Prepared, Qmp, REFUSED, ReceiverEnrollment, Release,
+    Reply, RouteSample, Scope, SerialName, Shutdown, Stage, StopDisposition, Target, Ticket,
+    WorkspaceCustody, WorkspaceRelease, Write, allocated_under, boot, capacity, connect_serial,
+    digest, fixture_backend, fixture_live, fixture_route, fixture_sequence, fixture_shutdown,
+    foreground, hypervisor_present, inventory, launch, monitor_running, platform,
+    prove_serial_peer, ram_policy, recipe, sink, static_compose, windows_revision, witness,
+};
 use crate::vm::{
     paths::ArtifactPin,
     qemu_args::{BootPurpose, StaticNetwork, qualifier_create},

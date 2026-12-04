@@ -137,24 +137,24 @@ async fn static_compose_negotiation_and_shared_exact_boot_retirement() {
     );
 }
 
-#[tokio::test]
-async fn static_compose_start_commits_boot_and_sessions_together() -> Result<()> {
-    use crate::store::vm::static_vm;
-    use crate::vm::{
-        Admission, Capacity, ClockReading, Completion, DiskClaim, HostObservation, Operation,
-        Request, Resources, Status, VmController, VmPolicy,
-    };
+const STATIC_START_NOW: i64 = 1_800_000_000_000;
 
-    const NOW: i64 = 1_800_000_000_000;
-    struct FixedClock;
-    impl Clock for FixedClock {
-        fn now(&self) -> ClockReading {
-            ClockReading {
-                utc_ms: NOW,
-                monotonic: std::time::Instant::now(),
-            }
+struct StaticStartClock;
+impl Clock for StaticStartClock {
+    fn now(&self) -> crate::vm::ClockReading {
+        crate::vm::ClockReading {
+            utc_ms: STATIC_START_NOW,
+            monotonic: std::time::Instant::now(),
         }
     }
+}
+
+fn open_stopped_static_controller() -> Result<(
+    tempfile::TempDir,
+    crate::vm::VmController<StaticStartClock>,
+    crate::vm::compose::Target,
+    Id,
+)> {
     let (dir, db, target, generation) = backup_owner_fixture()?;
     db.transact(|tx| {
         tx.execute(
@@ -164,14 +164,30 @@ async fn static_compose_start_commits_boot_and_sessions_together() -> Result<()>
         Ok(())
     })?;
     drop(db);
-    let controller = VmController::open(dir.path(), VmPolicy::default(), FixedClock)?;
+    let controller = crate::vm::VmController::open(
+        dir.path(),
+        crate::vm::VmPolicy::default(),
+        StaticStartClock,
+    )?;
+    Ok((dir, controller, target, generation))
+}
+
+#[tokio::test]
+async fn static_compose_start_commits_boot_and_sessions_together() -> Result<()> {
+    use crate::store::vm::static_vm;
+    use crate::vm::{
+        Admission, Capacity, Completion, DiskClaim, HostObservation, Operation, Request, Resources,
+        Status,
+    };
+
+    let (_dir, controller, target, generation) = open_stopped_static_controller()?;
     let db = controller.compose_store();
     let request = |nonce, operation| Request {
         principal: "alice",
         vm: target.vm,
         request_id: crate::vm::RequestId {
             key: [nonce; 16],
-            issued_at_ms: NOW,
+            issued_at_ms: STATIC_START_NOW,
         },
         disk: DiskClaim::default(),
         operation,

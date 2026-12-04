@@ -243,7 +243,7 @@ impl Windows<'_> {
         }
     }
 
-    fn verify_media_bindings(&self, plan: &PausedPlan<'_>) -> Result<(), NativeRefusal> {
+    fn verify_media_bindings(plan: &PausedPlan<'_>) -> Result<(), NativeRefusal> {
         if let LaunchPurpose::Network(network) = &plan.purpose {
             let reason = NativeRefusal::DistributionUnverified;
             for pin in network.source.media.iter().chain([network.seed]) {
@@ -367,7 +367,7 @@ impl<'a> Host for Windows<'a> {
                 {
                     return Err(reason);
                 }
-                self.verify_media_bindings(plan)?;
+                Self::verify_media_bindings(plan)?;
                 for pin in network.source.media.iter().chain([network.seed]) {
                     let expected = pin.verified_content.ok_or(reason)?;
                     media.push((pin.path.clone(), pin.identity, expected.size));
@@ -512,7 +512,7 @@ impl<'a> Host for Windows<'a> {
         // and namespace check. Custody stays in the borrowed Baseline through settlement.
         self.launch_gate()
             .validate_search_and_bundle(opens.bundle, safe_dll_search())?;
-        self.verify_media_bindings(plan)?;
+        Self::verify_media_bindings(plan)?;
         let step = ReserveStep::PreCreate;
         let live = self.live(opens.envelope, step)?;
         live.check(opens.envelope, Tick::now(), step)

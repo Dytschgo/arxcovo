@@ -57,11 +57,9 @@ fn discovery_fixed_names_printable_bounded_and_no_paths() {
     assert!(!valid_tools(&tools));
 }
 
-async fn report_boundary_case(case: usize) {
-    let dir = private_temp();
-    let a = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
+fn boundary_report(case: usize) -> (Report, Option<Reason>, bool) {
     let mut m = good(Platform::Windows, Rights::Standard);
-    let (report, reason, quarantine) = match case {
+    match case {
         0 => {
             m.cleanup_confirmed = Some(false);
             (
@@ -151,7 +149,13 @@ async fn report_boundary_case(case: usize) {
             None,
             false,
         ),
-    };
+    }
+}
+
+async fn report_boundary_case(case: usize) {
+    let dir = private_temp();
+    let a = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
+    let (report, reason, quarantine) = boundary_report(case);
     let e = default_fixture(Arc::new(OnceReport(Mutex::new(Some(report)))));
     let id = if case == 7 {
         a.start("alpha", "discover_tools")

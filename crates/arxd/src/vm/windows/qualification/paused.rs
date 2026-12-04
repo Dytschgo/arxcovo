@@ -12,7 +12,27 @@ pub use native::{
     SupervisorLossProbe,
 };
 
-use super::*;
+use super::{
+    AggregateBackingCap, ArtifactPin, AsRawHandle, Assignment, Baseline, ChannelError, Child,
+    ConsoleEvidence, DISK_CEILING, Dispatch, DispatchGate, Duration, FRESHNESS, File, FileIdentity,
+    GIB, GetActiveProcessorGroupCount, GetProcessAffinityMask, HANDLE_FLAG_INHERIT, Held,
+    INVALID_HANDLE_VALUE, Instant, IsProcessInJob, JOB_CPU_RATE, JOB_MEMORY_BYTES,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, Job, JobObjectAssociateCompletionPortInformation, Launch,
+    Limits, LocalPath, LsaLogon, NativeRefusal, OUTER_FLOOR, OwnedHandle, PSID, PartialChild, Path,
+    PathPin, PipeInput, PipeOutput, Qmp, RAM_RESERVE, SerialName, SetInformationJobObject,
+    Shutdown, SpawnStage, Stdio, StopDisposition, StopEvidence, Taken, WAIT_TIMEOUT,
+    WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSDisconnected, WitnessTargets,
+    WorkerSet, WtsAccount, WtsSample, activity, boot, connect_serial, console_source,
+    create_suspended, current_process, desktop, elapsed, file_identity, handle_flags,
+    host_dns_servers, hypervisor_present, inventory, io, listing_bounded, measured_host_resources,
+    null_mut, owned, process_exit_code, ram_policy, require_paused, sink, start_stdio, succeeded,
+    verify_child_policy, verify_image, wait, wts_sample,
+};
+#[cfg(test)]
+use super::{
+    CreateEventW, IDLE_TICKS, LOGON_INTERACTIVE, current_user, local, null, open_directory,
+    user_sid,
+};
 use crate::vm::guest::network_probe::WitnessReport;
 use crate::vm::qmp::RunStatus;
 use crate::vm::qualification_record::{

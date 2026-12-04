@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    GetCurrentProcess, GetProcAddress, GetTickCount64, HANDLE, NTSTATUS, NativeRefusal,
+    current_process_id, wide,
+};
 use crate::vm::qualification_record::{BootAnchor, Instant2, digest};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;

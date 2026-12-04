@@ -223,7 +223,7 @@ async fn publication_route_watch_fences_activation_cleanup_and_restart() {
     assert!(!fake.local.load(SeqCst));
     assert!(fake.record.load(SeqCst));
     assert_eq!(phase(&a, &vm).await["phase"], "cleanup_pending");
-    h.tick().await;
+    h.tick();
     until(|| {
         supervisor
             .controller
@@ -621,38 +621,11 @@ async fn multihost_ambiguous_middle_row_cleans_other_rows_and_preserves_binding_
         terminal_static_start(&a, &start).await["state"],
         "succeeded"
     );
-    let after = h
-        .supervisor()
-        .controller
-        .publication_intent()
-        .unwrap()
-        .unwrap();
-    assert_eq!(after.hosts.len(), 3);
-    assert_eq!(
-        after.hosts[0].state,
-        crate::store::vm::publish::HostState::Cleaned
-    );
-    assert_eq!(after.hosts[1].hostname.as_str(), "b.example.invalid");
-    assert_eq!(after.hosts[1].marker, before.hosts[1].marker);
-    assert!(after.hosts[1].ambiguous);
-    assert_eq!(
-        after.hosts[2].state,
-        crate::store::vm::publish::HostState::Cleaned
-    );
-    let status = phase(&a, &vm).await;
-    assert_eq!(status["phase"], "cleanup_pending", "{status}");
-    assert_eq!(status["hosts"][0]["state"], "cleaned");
-    assert_eq!(status["hosts"][1]["state"], "cleanup_pending");
-    assert_eq!(status["hosts"][1]["ambiguous"], true);
-    assert_eq!(status["hosts"][2]["state"], "cleaned");
-    assert_eq!(
-        call(&a, "publish_site", args(4312)).await["reason"],
-        "publish_cleanup_pending"
-    );
+    assert_drifted_middle_row_pinned(&h, &a, &vm, &before, &args).await;
 
     // Absence cannot discharge row 1.
     fake.routes.lock().unwrap().clear();
-    h.tick().await;
+    h.tick();
     until(|| !fake.routes.lock().unwrap().is_empty()).await;
     assert_eq!(phase(&a, &vm).await["phase"], "cleanup_pending");
 
@@ -674,6 +647,43 @@ async fn multihost_ambiguous_middle_row_cleans_other_rows_and_preserves_binding_
 
     drop(a);
     h.shutdown().await.unwrap();
+}
+
+async fn assert_drifted_middle_row_pinned(
+    h: &Harness,
+    a: &Client,
+    vm: &Value,
+    before: &crate::store::vm::publish::Intent,
+    args: &impl Fn(u64) -> Value,
+) {
+    let after = h
+        .supervisor()
+        .controller
+        .publication_intent()
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.hosts.len(), 3);
+    assert_eq!(
+        after.hosts[0].state,
+        crate::store::vm::publish::HostState::Cleaned
+    );
+    assert_eq!(after.hosts[1].hostname.as_str(), "b.example.invalid");
+    assert_eq!(after.hosts[1].marker, before.hosts[1].marker);
+    assert!(after.hosts[1].ambiguous);
+    assert_eq!(
+        after.hosts[2].state,
+        crate::store::vm::publish::HostState::Cleaned
+    );
+    let status = phase(a, vm).await;
+    assert_eq!(status["phase"], "cleanup_pending", "{status}");
+    assert_eq!(status["hosts"][0]["state"], "cleaned");
+    assert_eq!(status["hosts"][1]["state"], "cleanup_pending");
+    assert_eq!(status["hosts"][1]["ambiguous"], true);
+    assert_eq!(status["hosts"][2]["state"], "cleaned");
+    assert_eq!(
+        call(a, "publish_site", args(4312)).await["reason"],
+        "publish_cleanup_pending"
+    );
 }
 
 #[tokio::test]

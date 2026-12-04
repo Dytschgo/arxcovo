@@ -1,7 +1,30 @@
 //! Win32 adapter for host qualification trials. No production launch
 //! authority is available here.
 
-use super::*;
+use super::{
+    AggregateBackingCap, Arc, ArtifactPin, AsRawHandle, Assignment, Baseline, Cell, Child,
+    ConsoleEvidence, ControlledFault, DISK_CEILING, DispatchGate, Duration, Failure, File,
+    FileIdentity, Firmware, GetActiveProcessorGroupCount, GetProcessAffinityMask,
+    HANDLE_FLAG_INHERIT, Held, Host, INVALID_HANDLE_VALUE, Instant, IsProcessInJob,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, Job, JobEnvelope,
+    JobObjectAssociateCompletionPortInformation, Launch, LaunchPurpose, Limits, Live, LocalPath,
+    LsaLogon, NativeRefusal, NetworkBoot, OUTER_FLOOR, OwnedHandle, PSID, PartialChild, Path,
+    PathPin, PausedCheck, PausedChildState, PausedPlan, PausedSnapshot, PipeInput, PipeOutput,
+    Pipes, RAM_RESERVE, ReserveCheck, ReserveFailure, ReserveStep, SerialName,
+    SetInformationJobObject, Shutdown, SpawnStage, Stdio, StopDisposition, StopEvidence,
+    StopProtocol, Taken, Tick, TrialResult, WAIT_TIMEOUT, WTS_SESSIONSTATE_LOCK,
+    WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSDisconnected, WitnessReport, WitnessTargets, WorkerSet,
+    WtsAccount, WtsSample, activity, before, between_liveness_gates, boot, connect_serial,
+    console_source, create_suspended, current_process, desktop, dispatch_state, elapsed,
+    file_identity, handle_flags, host_dns_servers, hypervisor_present, inventory, io,
+    listing_bounded, measured_host_resources, null_mut, owned, process_exit_code, require_paused,
+    run, sink, start_stdio, succeeded, verify_child_policy, verify_image, wait, wts_sample,
+};
+#[cfg(test)]
+use super::{
+    CreateEventW, GIB, IDLE_TICKS, JOB_CPU_RATE, JOB_MEMORY_BYTES, LOGON_INTERACTIVE, current_user,
+    local, null, open_directory, ram_policy, user_sid,
+};
 use crate::vm::qualification_record::FaultRecord;
 use inventory::{restricted_environment as environment, safe_dll_search};
 use std::{cell::RefCell, io::Write, os::windows::io::AsHandle, rc::Rc};

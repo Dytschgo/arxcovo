@@ -339,10 +339,14 @@ async fn wire_terminal_exercises_cancel_shared_busy_fence_and_content_free_audit
     assert_eq!(receive_json(&mut peer).await["code"], "busy");
     release.send(()).unwrap();
     assert_eq!(receive_json(&mut peer).await["outcome"], "interrupted");
+    assert_terminal_content_free_audit(&f, &cookie).await;
+}
+
+async fn assert_terminal_content_free_audit(f: &Fixture, cookie: &str) {
     let activity = f
         .send(
             f.request(Method::GET, "/api/v1/activity", None)
-                .header("cookie", &cookie),
+                .header("cookie", cookie),
             Body::empty(),
         )
         .await;

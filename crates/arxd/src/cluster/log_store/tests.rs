@@ -403,29 +403,7 @@ fn votes_use_leader_then_committed_order_without_log_vote_constraint() {
     drop(s);
     assert_eq!(open(d.path()).vote(), Ok(Some(newer)));
 }
-#[test]
-fn reopen_rejects_row_meta_inconsistency_versions_clusters_locks_sidecars() {
-    for edit in [
-        "UPDATE meta SET blob=zeroblob(40)",
-        "UPDATE log SET body=zeroblob(65) WHERE idx=2",
-        "DELETE FROM log WHERE idx=0",
-        "DELETE FROM log WHERE idx=2",
-        "DELETE FROM log WHERE idx=3",
-        "INSERT INTO log SELECT 4,body FROM log WHERE idx=3",
-    ] {
-        let d = private_temp();
-        let s = open(d.path());
-        drop(s);
-        let mut s = open(d.path());
-        s.append(&batch(0, 4)).unwrap();
-        s.db.execute_batch(edit).unwrap();
-        drop(s);
-        assert_eq!(
-            VoteLogStore::open(d.path(), [1; 16]).unwrap_err(),
-            StoreError::Corrupt
-        );
-    }
-    // Actual bit flips and valid-checksum bodies exercise both integrity and semantic scans.
+fn assert_bit_flips_and_semantic_corruptions_rejected() {
     for mode in 0..6 {
         let d = private_temp();
         let mut s = open(d.path());
@@ -459,6 +437,32 @@ fn reopen_rejects_row_meta_inconsistency_versions_clusters_locks_sidecars() {
             StoreError::Corrupt
         );
     }
+}
+
+#[test]
+fn reopen_rejects_row_meta_inconsistency_versions_clusters_locks_sidecars() {
+    for edit in [
+        "UPDATE meta SET blob=zeroblob(40)",
+        "UPDATE log SET body=zeroblob(65) WHERE idx=2",
+        "DELETE FROM log WHERE idx=0",
+        "DELETE FROM log WHERE idx=2",
+        "DELETE FROM log WHERE idx=3",
+        "INSERT INTO log SELECT 4,body FROM log WHERE idx=3",
+    ] {
+        let d = private_temp();
+        let s = open(d.path());
+        drop(s);
+        let mut s = open(d.path());
+        s.append(&batch(0, 4)).unwrap();
+        s.db.execute_batch(edit).unwrap();
+        drop(s);
+        assert_eq!(
+            VoteLogStore::open(d.path(), [1; 16]).unwrap_err(),
+            StoreError::Corrupt
+        );
+    }
+    // Actual bit flips and valid-checksum bodies exercise both integrity and semantic scans.
+    assert_bit_flips_and_semantic_corruptions_rejected();
     let small = private_temp();
     let path = small.path().join("cluster-log.sqlite3");
     let mut options = std::fs::OpenOptions::new();
@@ -665,6 +669,77 @@ fn crash_child() {
         .unwrap();
     }
 }
+type CrashSnapshot = (Meta, Vec<(LogPos, Entry)>);
+
+fn prepare_crash_reference(mode: &str) -> (CrashSnapshot, CrashSnapshot) {
+    let reference = private_temp();
+    let mut r = open(reference.path());
+    r.append(&payloads()[..5]).unwrap();
+    r.save_vote(StoredVote {
+        term: 2,
+        node: 3,
+        committed: false,
+    })
+    .unwrap();
+    let pre = (r.meta.clone(), r.entries(0, 10, 64).unwrap());
+    if mode.starts_with("append") {
+        r.append(&payloads()[5..]).unwrap();
+    } else if mode.starts_with("truncate") {
+        r.truncate_after(Some(pos(2))).unwrap();
+    } else {
+        r.save_vote(StoredVote {
+            term: 3,
+            node: 4,
+            committed: true,
+        })
+        .unwrap();
+    }
+    let post = (r.meta.clone(), r.entries(0, 10, 64).unwrap());
+    (pre, post)
+}
+
+fn verify_recovered_crash_store(
+    mode: &str,
+    dir: &Path,
+    (pre, pre_rows): &CrashSnapshot,
+    (post, post_rows): &CrashSnapshot,
+) {
+    scan(dir);
+    let mut s = open(dir);
+    if mode.ends_with("before") {
+        assert_eq!(&s.meta, pre);
+        assert_eq!(&s.entries(0, 10, 64).unwrap(), pre_rows);
+        if mode.starts_with("append") {
+            s.append(&payloads()[5..]).unwrap();
+        } else {
+            s.truncate_after(Some(pos(2))).unwrap();
+        }
+    } else {
+        assert_eq!(&s.meta, post);
+        assert_eq!(&s.entries(0, 10, 64).unwrap(), post_rows);
+    }
+    assert_eq!(&s.meta, post);
+    assert_eq!(&s.entries(0, 10, 64).unwrap(), post_rows);
+    if mode.starts_with("append") {
+        assert_eq!(s.append(&payloads()[5..]), Err(StoreError::OutOfOrder));
+    } else if mode.starts_with("truncate") {
+        s.append(&payloads()[3..]).unwrap();
+        assert_eq!(s.entries(0, 10, 64).unwrap(), payloads());
+    } else {
+        assert_eq!(
+            s.save_vote(pre.vote.unwrap()),
+            Err(StoreError::VoteRegressed)
+        );
+    }
+    let tail = s.log_state().unwrap().last.unwrap();
+    assert_eq!(
+        s.append(&[(tail, Entry::Blank)]),
+        Err(StoreError::OutOfOrder)
+    );
+    drop(s);
+    scan(dir);
+}
+
 #[test]
 fn four_process_kills_recover_exact_pre_post_and_replay() {
     let started = Instant::now();
@@ -675,31 +750,7 @@ fn four_process_kills_recover_exact_pre_post_and_replay() {
         "vote-after",
     ] {
         let d = private_temp();
-        let reference = private_temp();
-        let mut r = open(reference.path());
-        r.append(&payloads()[..5]).unwrap();
-        r.save_vote(StoredVote {
-            term: 2,
-            node: 3,
-            committed: false,
-        })
-        .unwrap();
-        let pre = r.meta.clone();
-        let pre_rows = r.entries(0, 10, 64).unwrap();
-        if mode.starts_with("append") {
-            r.append(&payloads()[5..]).unwrap();
-        } else if mode.starts_with("truncate") {
-            r.truncate_after(Some(pos(2))).unwrap();
-        } else {
-            r.save_vote(StoredVote {
-                term: 3,
-                node: 4,
-                committed: true,
-            })
-            .unwrap();
-        }
-        let post = r.meta.clone();
-        let post_rows = r.entries(0, 10, 64).unwrap();
+        let (pre, post) = prepare_crash_reference(mode);
         let mut child = KillOnDrop(
             ProcessCommand::new(std::env::current_exe().unwrap())
                 .args([
@@ -743,40 +794,7 @@ fn four_process_kills_recover_exact_pre_post_and_replay() {
         }
         child.0.kill().unwrap();
         assert!(!child.0.wait().unwrap().success());
-        scan(d.path());
-        let mut s = open(d.path());
-        if mode.ends_with("before") {
-            assert_eq!(s.meta, pre);
-            assert_eq!(s.entries(0, 10, 64).unwrap(), pre_rows);
-            if mode.starts_with("append") {
-                s.append(&payloads()[5..]).unwrap();
-            } else {
-                s.truncate_after(Some(pos(2))).unwrap();
-            }
-        } else {
-            assert_eq!(s.meta, post);
-            assert_eq!(s.entries(0, 10, 64).unwrap(), post_rows);
-        }
-        assert_eq!(s.meta, post);
-        assert_eq!(s.entries(0, 10, 64).unwrap(), post_rows);
-        if mode.starts_with("append") {
-            assert_eq!(s.append(&payloads()[5..]), Err(StoreError::OutOfOrder));
-        } else if mode.starts_with("truncate") {
-            s.append(&payloads()[3..]).unwrap();
-            assert_eq!(s.entries(0, 10, 64).unwrap(), payloads());
-        } else {
-            assert_eq!(
-                s.save_vote(pre.vote.unwrap()),
-                Err(StoreError::VoteRegressed)
-            );
-        }
-        let tail = s.log_state().unwrap().last.unwrap();
-        assert_eq!(
-            s.append(&[(tail, Entry::Blank)]),
-            Err(StoreError::OutOfOrder)
-        );
-        drop(s);
-        scan(d.path());
+        verify_recovered_crash_store(mode, d.path(), &pre, &post);
         assert!(Instant::now() < deadline);
     }
     assert!(started.elapsed() < Duration::from_mins(1));

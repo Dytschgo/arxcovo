@@ -93,6 +93,43 @@ fn controlled_fault_rows_require_an_ordered_real_sample_and_console_sequence() {
     assert!(!observed(faults, [100, 120, 140, 160, 160]).validates(stage, Origin::Native));
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn assert_schema_accepts_observation(stage: Stage, obs: Observation, can_attest: bool) {
+    let record = vec![Record {
+        contract: CONTRACT,
+        collector: COLLECTOR,
+        origin: Origin::Native,
+        binding: Binding {
+            aggregate_backing_cap_bytes: AggregateBackingCap::M4,
+            class: Class::Test,
+            scope: SCOPE,
+            release: release(),
+            run: RUN,
+            dependencies: deps().key(SCOPE),
+            boot: BootAnchor {
+                marker: [1; 32],
+                origin_mono_ms: 0,
+            },
+            issued_mono_ms: 0,
+            issued_utc: 1_800_000_000,
+            expires_utc: 1_800_604_800,
+        },
+        stage,
+        started_ms: 10,
+        finished_ms: 20,
+        prior: [0; 32],
+        result: StageResult::Passed(obs),
+    }];
+    let bytes = canonical(&record).unwrap();
+    let file = crate::native::diagnostic_file(Output::Records(stage.file()));
+    assert_eq!(
+        arxd::vm::qualification::schema_accepts(file, &bytes),
+        can_attest,
+        "schema result for {stage:?}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
 #[test]
 fn typed_host_observations_validate_and_match_the_closed_writer_schema() {
     let cases = [
@@ -162,41 +199,7 @@ fn typed_host_observations_validate_and_match_the_closed_writer_schema() {
         );
         assert!(!obs.validates(stage, Origin::Fixture), "{stage:?}");
         #[cfg(all(windows, target_arch = "x86_64"))]
-        {
-            let record = vec![Record {
-                contract: CONTRACT,
-                collector: COLLECTOR,
-                origin: Origin::Native,
-                binding: Binding {
-                    aggregate_backing_cap_bytes: AggregateBackingCap::M4,
-                    class: Class::Test,
-                    scope: SCOPE,
-                    release: release(),
-                    run: RUN,
-                    dependencies: deps().key(SCOPE),
-                    boot: BootAnchor {
-                        marker: [1; 32],
-                        origin_mono_ms: 0,
-                    },
-                    issued_mono_ms: 0,
-                    issued_utc: 1_800_000_000,
-                    expires_utc: 1_800_604_800,
-                },
-                stage,
-                started_ms: 10,
-                finished_ms: 20,
-                prior: [0; 32],
-                result: StageResult::Passed(obs),
-            }];
-            let bytes = canonical(&record).unwrap();
-            let file = crate::native::diagnostic_file(Output::Records(stage.file()));
-            assert_eq!(
-                arxd::vm::qualification::schema_accepts(file, &bytes),
-                can_attest,
-                "schema result for {stage:?}: {}",
-                String::from_utf8_lossy(&bytes)
-            );
-        }
+        assert_schema_accepts_observation(stage, obs, can_attest);
     }
     // Check confinement covers the host & restricted network stages.
     assert_eq!(

@@ -192,7 +192,7 @@ impl Recipe {
     ) -> Result<ComposeInstallerInputs, NativeRefusal> {
         let [iso, kernel, initrd] = &held.network.as_ref().ok_or(REFUSAL)?.media;
         let guest = held.ubuntu_guest.as_ref().map_err(|_| REFUSAL)?;
-        let base = launch::ubuntu_test_recipe([
+        let base = launch::ubuntu_test_recipe(&[
             launch::content(iso)?,
             launch::content(kernel)?,
             launch::content(initrd)?,

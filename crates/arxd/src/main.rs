@@ -168,6 +168,10 @@ async fn run() -> anyhow::Result<()> {
             return arxd::local::run_vm_profile(profile).await;
         }
     };
+    serve_inventory(config).await
+}
+
+async fn serve_inventory(config: Arc<arxd::config::Config>) -> anyhow::Result<()> {
     let activity =
         Arc::new(arxd::store::Activity::open(&config.state_dir).context("server-state")?);
     let _vault = config

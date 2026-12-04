@@ -473,40 +473,15 @@ fn managed_backup_dir_enforces_size_exclusive_leaf_held_handle_and_restore_disjo
 
     // 4. Offline restore refuses target inside backup root and existing target
     // leaf, and leaves settled leaf bytes and identity unchanged.
-    let nested = backup_root.path().join("nested-restore");
-    fs::create_dir_all(&nested).unwrap();
-    assert!(
-        managed
-            .verify_offline_restore(b_ok, &nested, "bad.sqlite3", sha, MAX_BACKUP_BYTES)
-            .is_err()
+    assert_managed_backup_offline_restore(
+        &managed,
+        backup_root.path(),
+        restore_dir.path(),
+        b_ok,
+        &settled_path,
+        &bytes,
+        sha,
     );
-    let settled_id_before =
-        file_identity(&open_readonly_no_reparse(&settled_path).unwrap()).unwrap();
-    let report = managed
-        .verify_offline_restore(
-            b_ok,
-            restore_dir.path(),
-            "ok.sqlite3",
-            sha,
-            MAX_BACKUP_BYTES,
-        )
-        .unwrap();
-    assert_eq!(report.size_bytes, bytes.len() as u64);
-    assert!(
-        managed
-            .verify_offline_restore(
-                b_ok,
-                restore_dir.path(),
-                "ok.sqlite3",
-                sha,
-                MAX_BACKUP_BYTES
-            )
-            .is_err()
-    );
-    let settled_id_after =
-        file_identity(&open_readonly_no_reparse(&settled_path).unwrap()).unwrap();
-    assert_eq!(settled_id_before, settled_id_after);
-    assert_eq!(fs::read(&settled_path).unwrap(), bytes);
 
     // 5. Unpublished settled leaf whose identity matches recorded witness IS
     // removed by attributed cleanup (simulating commit failure after link).
@@ -544,6 +519,38 @@ fn managed_backup_dir_enforces_size_exclusive_leaf_held_handle_and_restore_disjo
             .cleanup_partial_staging(op_crash, b_crash, Some(witness))
             .unwrap()
     );
+}
+
+fn assert_managed_backup_offline_restore(
+    managed: &ManagedBackupDir,
+    backup_root: &Path,
+    restore_dir: &Path,
+    b_ok: [u8; 16],
+    settled_path: &Path,
+    bytes: &[u8],
+    sha: [u8; 32],
+) {
+    let nested = backup_root.join("nested-restore");
+    fs::create_dir_all(&nested).unwrap();
+    assert!(
+        managed
+            .verify_offline_restore(b_ok, &nested, "bad.sqlite3", sha, MAX_BACKUP_BYTES)
+            .is_err()
+    );
+    let settled_id_before =
+        file_identity(&open_readonly_no_reparse(settled_path).unwrap()).unwrap();
+    let report = managed
+        .verify_offline_restore(b_ok, restore_dir, "ok.sqlite3", sha, MAX_BACKUP_BYTES)
+        .unwrap();
+    assert_eq!(report.size_bytes, bytes.len() as u64);
+    assert!(
+        managed
+            .verify_offline_restore(b_ok, restore_dir, "ok.sqlite3", sha, MAX_BACKUP_BYTES)
+            .is_err()
+    );
+    let settled_id_after = file_identity(&open_readonly_no_reparse(settled_path).unwrap()).unwrap();
+    assert_eq!(settled_id_before, settled_id_after);
+    assert_eq!(fs::read(settled_path).unwrap(), bytes);
 }
 
 #[cfg(target_os = "linux")]

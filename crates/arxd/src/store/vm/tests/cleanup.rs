@@ -60,9 +60,19 @@ fn static_compose_backup_targets_enroll_with_releases_or_roll_back_together() ->
     );
 
     let targets = [target.clone(), target];
+    assert_selected_backup_target_enrollment(&store, project, &releases, &targets)?;
+    Ok(())
+}
+
+fn assert_selected_backup_target_enrollment(
+    store: &VmStore,
+    project: &str,
+    releases: &[crate::vm::compose::Enrollment],
+    targets: &[crate::vm::compose_backup::TargetEnrollment],
+) -> Result<()> {
     let selected = crate::vm::qualification_record::DockerRecipe::identity([1; 32]);
     let enrollment = |recipe, verify: &dyn Fn() -> Result<()>| {
-        compose::enroll_selected(&store, &releases, &targets, recipe, verify)
+        compose::enroll_selected(store, releases, targets, recipe, verify)
     };
     // A legacy static row with the same digest alone is insufficient.
     assert!(enrollment(selected, &|| Ok(())).is_err());

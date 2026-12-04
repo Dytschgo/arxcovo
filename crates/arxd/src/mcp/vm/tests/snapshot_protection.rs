@@ -747,37 +747,7 @@ async fn stale_copy_cleanup_preserves_committed_static_point_and_active_media() 
         if !restore {
             point = result["snapshot_id"].clone();
         }
-        let paths = h
-            .supervisor()
-            .controller
-            .store_for_test()
-            .transact(|db| {
-                let published: bool = db.query_row(
-                    "SELECT active FROM vm_generations WHERE id=?1 AND static_id=?2",
-                    rusqlite::params![candidate, vm_id],
-                    |row| row.get(0),
-                )?;
-                assert_eq!(published, restore);
-                if !restore {
-                    let ready = crate::store::vm::count(
-                        db,
-                        "SELECT count(*) FROM vm_restore_points
-                             WHERE static_vm=?1 AND generation=?2 AND state='ready'",
-                        rusqlite::params![vm_id, candidate],
-                    )?;
-                    assert_eq!(ready, 1);
-                }
-                let mut stmt = db.prepare(
-                    "SELECT role,object_key FROM vm_artifacts WHERE generation_id=?1 ORDER BY role",
-                )?;
-                let paths = stmt.query_map([candidate], |row| {
-                    let role: String = row.get(0)?;
-                    let key: Id = row.get(1)?;
-                    Ok(h.media.join(format!("{role}-{}", hex::encode(key))))
-                })?;
-                Ok(paths.collect::<rusqlite::Result<Vec<_>>>()?)
-            })
-            .unwrap();
+        let paths = published_candidate_media_paths(&h, vm_id, candidate, restore);
         assert_eq!(paths.len(), 2);
         let bytes = paths
             .iter()
@@ -796,4 +766,42 @@ async fn stale_copy_cleanup_preserves_committed_static_point_and_active_media() 
     }
     drop(a);
     h.shutdown().await.unwrap();
+}
+
+fn published_candidate_media_paths(
+    h: &Harness,
+    vm_id: Id,
+    candidate: Id,
+    restore: bool,
+) -> Vec<std::path::PathBuf> {
+    h.supervisor()
+        .controller
+        .store_for_test()
+        .transact(|db| {
+            let published: bool = db.query_row(
+                "SELECT active FROM vm_generations WHERE id=?1 AND static_id=?2",
+                rusqlite::params![candidate, vm_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(published, restore);
+            if !restore {
+                let ready = crate::store::vm::count(
+                    db,
+                    "SELECT count(*) FROM vm_restore_points
+                         WHERE static_vm=?1 AND generation=?2 AND state='ready'",
+                    rusqlite::params![vm_id, candidate],
+                )?;
+                assert_eq!(ready, 1);
+            }
+            let mut stmt = db.prepare(
+                "SELECT role,object_key FROM vm_artifacts WHERE generation_id=?1 ORDER BY role",
+            )?;
+            let paths = stmt.query_map([candidate], |row| {
+                let role: String = row.get(0)?;
+                let key: Id = row.get(1)?;
+                Ok(h.media.join(format!("{role}-{}", hex::encode(key))))
+            })?;
+            Ok(paths.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap()
 }

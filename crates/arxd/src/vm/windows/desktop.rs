@@ -141,13 +141,13 @@ impl Drop for Desktop {
 pub(super) struct LaunchDesktop {
     pub(super) path: Vec<u16>,
     _desktop: Desktop,
-    _station: Station,
+    station: Station,
 }
 
 #[cfg(test)]
 impl LaunchDesktop {
     pub(super) fn closure_probe(&self) -> impl Fn() -> bool + use<> {
-        let Ok((station_name, _)) = station_identity(self._station.0) else {
+        let Ok((station_name, _)) = station_identity(self.station.0) else {
             panic!("fixture lost its station");
         };
         let station_name = wide(station_name);
@@ -395,7 +395,7 @@ impl LaunchDesktop {
         Ok(Self {
             path: wide(format!(r"{station_name}\{name}")),
             _desktop: desktop,
-            _station: station,
+            station,
         })
     }
 }

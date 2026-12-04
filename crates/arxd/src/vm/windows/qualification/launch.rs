@@ -4,7 +4,17 @@
 mod windows_recipe;
 pub(super) use windows_recipe::run_windows;
 
-use super::*;
+use super::{
+    ArtifactPin, ArtifactRole, Baseline, BootFailure, BootIo, BootOutcome, CheckedLaunchCore,
+    CommandPlan, Deserialize, Duration, File, FileIdentity, GIB, Held, InstallerStage, Instant,
+    Invalidation, JOB_CPU_RATE, LaunchCreation, LaunchInputs, LocalPath, NativeRefusal,
+    OUTER_FLOOR, PathPin, PipeInput, PipeOutput, PlanKind, Read, ReleaseImage, SerialGuest,
+    SerialName, Shutdown, StopDisposition, Taken, WitnessTargets, allocated_under, file_identity,
+    host_dns_servers, inventory, io, listing_bounded, local, network, offline_read, qualification,
+    sink, test, wait,
+};
+#[cfg(test)]
+use super::{JOB_MEMORY_BYTES, StockLaunch, assert_admission_closed, open_test_epoch};
 use std::future::Future;
 
 pub(super) struct HeldAsset {
@@ -1258,7 +1268,7 @@ impl WindowsInputs {
     }
 }
 
-pub(super) fn ubuntu_test_recipe(pins: [ArtifactPin; 7]) -> crate::vm::UbuntuRecipe {
+pub(super) fn ubuntu_test_recipe(pins: &[ArtifactPin; 7]) -> crate::vm::UbuntuRecipe {
     use crate::vm::UbuntuRecipe;
     use sha2::{Digest, Sha256};
     let [
@@ -1269,7 +1279,7 @@ pub(super) fn ubuntu_test_recipe(pins: [ArtifactPin; 7]) -> crate::vm::UbuntuRec
         firmware_code,
         firmware_vars,
         qemu_receipt,
-    ] = pins;
+    ] = *pins;
     UbuntuRecipe {
         iso: Some(asset_pin(iso)),
         kernel: Some(asset_pin(kernel)),
@@ -1291,7 +1301,7 @@ pub(super) fn ubuntu_test_recipe(pins: [ArtifactPin; 7]) -> crate::vm::UbuntuRec
 }
 
 fn ubuntu_identity(
-    pins: [ArtifactPin; 7],
+    pins: &[ArtifactPin; 7],
 ) -> Result<crate::vm::qualification_record::RecipeIdentity, NativeRefusal> {
     let sha = ubuntu_test_recipe(pins)
         .test_recipe_digest()
@@ -1339,7 +1349,7 @@ pub(super) fn prepare_ubuntu(
         source.seek(SeekFrom::Start(0)).map_err(|_| reason)?;
     }
     let mut bytes = Vec::new();
-    ubuntu_test_recipe(pins)
+    ubuntu_test_recipe(&pins)
         .write_test_seed(
             UbuntuAssets {
                 iso: Some(&mut iso),
@@ -1354,7 +1364,7 @@ pub(super) fn prepare_ubuntu(
             &mut bytes,
         )
         .map_err(|_| reason)?;
-    Ok((ubuntu_identity(pins)?, bytes))
+    Ok((ubuntu_identity(&pins)?, bytes))
 }
 
 pub struct RecipeProjection {
@@ -1416,7 +1426,7 @@ pub(super) fn measure_recipes(
     let expected = |pin: ArtifactPin| (pin.size, pin.sha256);
     let (prepared, answer) = windows.prepare(&code, &vars, &receipt)?;
     let recipes = TestRecipes {
-        ubuntu: ubuntu_identity([
+        ubuntu: ubuntu_identity(&[
             content(iso)?,
             content(kernel)?,
             content(initrd)?,

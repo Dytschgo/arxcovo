@@ -1,7 +1,19 @@
 //! Disjoint TEST scope: sacrificial pressure, disposable recipes and the
 //! independently read-only production store.
 
-use super::*;
+use super::{
+    AggregateBackingCap, ArtifactPin, CollectMode, CustodyCheckError, Deserialize, Duration, GIB,
+    Instant, Limits, LocalPath, NativeRefusal, OwnedHandle, PSID, PathPin, ReleaseImage, Serialize,
+    VolumePin, capacity, file_identity_typed, host_dns_servers, inventory, io, listing_bounded,
+    local, sink,
+};
+#[cfg(test)]
+use super::{
+    DISK_CEILING, File, FileIdentity, FileIdentityError, JOB_CPU_RATE, JOB_MEMORY_BYTES,
+    LocalSecurity, OUTER_FLOOR, Path, TOKEN_QUERY, TokenUserBuffer, assert_admission_closed,
+    create_directory, current_process_token, open_directory, open_test_epoch, sid_wide,
+    unused_drive_root, wide,
+};
 use crate::vm::selection_epoch::Invalidation;
 use sha2::{Digest, Sha256};
 use std::{
