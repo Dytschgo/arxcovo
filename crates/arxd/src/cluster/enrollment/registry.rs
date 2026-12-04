@@ -160,3 +160,6 @@ mod startup_floor_tests {
         assert_eq!(s, before);
     }
 }
+
+#[cfg(test)]
+mod tests;
