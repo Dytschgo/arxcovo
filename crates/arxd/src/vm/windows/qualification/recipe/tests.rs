@@ -44,7 +44,7 @@ fn windows_boot(media: &[(ArtifactRole, Artifact); 3]) -> BootPurpose<'_> {
 }
 
 fn assert_forged_media_pins_refused(
-    base: BootRecipe<'_>,
+    base: &BootRecipe<'_>,
     ubuntu: &[(ArtifactRole, Artifact); 4],
     windows: &[(ArtifactRole, Artifact); 3],
     setup_vars: &Artifact,
@@ -54,7 +54,7 @@ fn assert_forged_media_pins_refused(
     let selected_windows = BootRecipe {
         boot: windows_boot(windows),
         vars: setup_vars,
-        ..base
+        ..*base
     };
     let foreign = ArtifactPin {
         size: 64,
@@ -65,7 +65,7 @@ fn assert_forged_media_pins_refused(
         substituted[i].1 = substituted[i].1.clone().with_pin(foreign);
         let forged = BootRecipe {
             boot: ubuntu_boot(&substituted),
-            ..base
+            ..*base
         };
         let plan = forged.plan().unwrap();
         assert_eq!(plan.args(), expected_ubuntu.args());
@@ -182,7 +182,7 @@ fn boot_plan_refuses_self_consistently_repinned_recipe_inputs() {
         Ok(())
     );
     assert_forged_media_pins_refused(
-        base,
+        &base,
         &ubuntu,
         &windows,
         &setup_vars,

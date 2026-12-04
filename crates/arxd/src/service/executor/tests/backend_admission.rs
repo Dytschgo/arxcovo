@@ -73,6 +73,102 @@ impl Executor for PhaseScript {
         }
     }
 }
+type PhaseRow = (
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+);
+
+async fn assert_creation_phase_case(phase: Creation, cancel: bool, spawned: bool) {
+    let dir = private_temp();
+    let a = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
+    let events = Arc::new(Mutex::new(vec![]));
+    let e = default_fixture(Arc::new(PhaseScript {
+        phase,
+        cancel,
+        events: events.clone(),
+    }));
+    let id = a.start_dedicated("alpha", "run_command").unwrap();
+    let v = e
+        .dispatch(Some(request()), a.clone(), id)
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(v["outcome"], "failed");
+    assert_eq!(
+        v["reason"],
+        json!(if cancel {
+            None
+        } else {
+            Some(if spawned {
+                Reason::CleanupUnconfirmed
+            } else {
+                Reason::ExecutionFailed
+            })
+        })
+    );
+    assert_eq!(v["observed_identity"], Value::Null);
+    assert_eq!(
+        v["rights"],
+        if spawned {
+            json!("standard")
+        } else {
+            Value::Null
+        }
+    );
+    assert_eq!(
+        v["cleanup_confirmed"],
+        if spawned { json!(false) } else { Value::Null }
+    );
+    let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
+    let row: PhaseRow=db.query_row("SELECT outcome,reason,stop_reason,rights,cleanup_confirmed,observed_kind,observed_id,observed_gid,integrity_rid,elevation,observation_point,tree_boundary,identity_matches_pin,exit_code FROM activity WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?,r.get(12)?,r.get(13)?))).unwrap();
+    assert_eq!(row.0, "failed");
+    assert_eq!(json!(row.1), v["reason"]);
+    assert_eq!(row.2, if cancel { "cancelled" } else { "failed" });
+    assert_eq!(row.3, spawned.then(|| "standard".into()));
+    assert_eq!(row.4, spawned.then_some(0));
+    assert_eq!(
+        (
+            row.5, row.6, row.7, row.8, row.9, row.10, row.11, row.12, row.13
+        ),
+        (None, None, None, None, None, None, None, None, None)
+    );
+    assert_eq!(e.quarantined.load(Ordering::Acquire), spawned);
+    let before = events.lock().unwrap().clone();
+    assert_eq!(
+        before.contains(&"creation primitive called"),
+        phase != Creation::NotInvoked
+    );
+    assert_eq!(
+        before.contains(&"child created"),
+        phase == Creation::Created
+    );
+    if spawned {
+        let next = a.start_dedicated("alpha", "run_command").unwrap();
+        assert_eq!(
+            e.dispatch(Some(request()), a.clone(), next)
+                .await
+                .err()
+                .unwrap()
+                .execution_reason,
+            Some(Unavailable::Quarantined)
+        );
+        assert_eq!(*events.lock().unwrap(), before);
+    }
+    e.drain().await.unwrap();
+}
+
 #[tokio::test]
 async fn adr0017_creation_phases_and_pin_refusal() {
     for (phase, cancel, spawned) in [
@@ -82,98 +178,7 @@ async fn adr0017_creation_phases_and_pin_refusal() {
         (Creation::Unknown, false, true),
         (Creation::NotInvoked, true, false),
     ] {
-        type PhaseRow = (
-            String,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            Option<i64>,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            Option<i64>,
-        );
-        let dir = private_temp();
-        let a = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
-        let events = Arc::new(Mutex::new(vec![]));
-        let e = default_fixture(Arc::new(PhaseScript {
-            phase,
-            cancel,
-            events: events.clone(),
-        }));
-        let id = a.start_dedicated("alpha", "run_command").unwrap();
-        let v = e
-            .dispatch(Some(request()), a.clone(), id)
-            .await
-            .ok()
-            .unwrap();
-        assert_eq!(v["outcome"], "failed");
-        assert_eq!(
-            v["reason"],
-            json!(if cancel {
-                None
-            } else {
-                Some(if spawned {
-                    Reason::CleanupUnconfirmed
-                } else {
-                    Reason::ExecutionFailed
-                })
-            })
-        );
-        assert_eq!(v["observed_identity"], Value::Null);
-        assert_eq!(
-            v["rights"],
-            if spawned {
-                json!("standard")
-            } else {
-                Value::Null
-            }
-        );
-        assert_eq!(
-            v["cleanup_confirmed"],
-            if spawned { json!(false) } else { Value::Null }
-        );
-        let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
-        let row: PhaseRow=db.query_row("SELECT outcome,reason,stop_reason,rights,cleanup_confirmed,observed_kind,observed_id,observed_gid,integrity_rid,elevation,observation_point,tree_boundary,identity_matches_pin,exit_code FROM activity WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?,r.get(12)?,r.get(13)?))).unwrap();
-        assert_eq!(row.0, "failed");
-        assert_eq!(json!(row.1), v["reason"]);
-        assert_eq!(row.2, if cancel { "cancelled" } else { "failed" });
-        assert_eq!(row.3, spawned.then(|| "standard".into()));
-        assert_eq!(row.4, spawned.then_some(0));
-        assert_eq!(
-            (
-                row.5, row.6, row.7, row.8, row.9, row.10, row.11, row.12, row.13
-            ),
-            (None, None, None, None, None, None, None, None, None)
-        );
-        assert_eq!(e.quarantined.load(Ordering::Acquire), spawned);
-        let before = events.lock().unwrap().clone();
-        assert_eq!(
-            before.contains(&"creation primitive called"),
-            phase != Creation::NotInvoked
-        );
-        assert_eq!(
-            before.contains(&"child created"),
-            phase == Creation::Created
-        );
-        if spawned {
-            let next = a.start_dedicated("alpha", "run_command").unwrap();
-            assert_eq!(
-                e.dispatch(Some(request()), a.clone(), next)
-                    .await
-                    .err()
-                    .unwrap()
-                    .execution_reason,
-                Some(Unavailable::Quarantined)
-            );
-            assert_eq!(*events.lock().unwrap(), before);
-        }
-        e.drain().await.unwrap();
+        assert_creation_phase_case(phase, cancel, spawned).await;
     }
     let dir = private_temp();
     let a = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());

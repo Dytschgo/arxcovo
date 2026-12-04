@@ -1,5 +1,13 @@
 //! Fixture-gated ownership of one installed TEST start and its release.
-use super::*;
+#[cfg(test)]
+use super::AtomicBool;
+use super::{
+    Action, Admission, Arc, Args, Clock, Completion, DiskClaim, Duration, FailureReason,
+    ForegroundClock, Gate, HostObservation, Id, Instant, Map, Mutation, Mutex, NativeRefusal,
+    Operation, Ordering, Outcome, PendingOperation, Refusal, Request, Resources, SHUTDOWN,
+    STATE_UNAVAILABLE, ScriptResult, Shutdown, Subject, Supervisor, ToolName, Value, VmInventory,
+    guest, json, receipt,
+};
 use crate::{
     store::vm::{
         self as store,

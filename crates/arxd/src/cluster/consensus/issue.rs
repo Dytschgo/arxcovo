@@ -1,6 +1,14 @@
 //! Trusted adapter: only this module constructs issuance tickets.
 use super::checked_clock::{CheckedClock, ClockError};
-use super::*;
+#[cfg(test)]
+use super::{
+    Applied, BTreeSet, Mutex, Params, READ_PERMITS, StoredEntry, VoteLogStore, adapter,
+    checked_clock,
+};
+use super::{
+    Arc, Arx, BTreeMap, BasicNode, Command, ConsensusNode, Duration, Init, Instant, LeaderId,
+    LogPos, Outcome, ProposeError, RaftError, ReadError, StoreError, blocking, oneshot, timeout_at,
+};
 use crate::cluster::{
     enrollment::{
         ClusterId, CodeId, EnrollmentGrant, IssueRefusal, JoinAnchor, JoinerReply, KeyDigest,

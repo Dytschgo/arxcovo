@@ -179,12 +179,16 @@ fn refusal_wire(reason: Refusal) -> &'static str {
 /// One production reaper period, checked at compile time so a future
 /// cadence can never silently truncate.
 const REAPER_RETRY_AFTER_MS: u64 = {
-    let millis = crate::vm::reaper::PERIOD.as_millis();
-    assert!(
-        millis <= u64::MAX as u128,
-        "reaper period overflows retry_after_ms"
-    );
-    millis as u64
+    let secs = crate::vm::reaper::PERIOD.as_secs();
+    let [b0, b1, b2, b3] = crate::vm::reaper::PERIOD.subsec_millis().to_le_bytes();
+    let subsec_millis = u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0]);
+    let Some(secs_ms) = secs.checked_mul(1_000) else {
+        panic!("reaper period overflows retry_after_ms");
+    };
+    let Some(ms) = secs_ms.checked_add(subsec_millis) else {
+        panic!("reaper period overflows retry_after_ms");
+    };
+    ms
 };
 
 /// `vm_snapshot_delete` refused only by accounted post-restore retire work
@@ -719,11 +723,12 @@ impl ToolName {
         })
     }
 
-    fn schema(self) -> Tool {
-        let id = json!({"type":"string","pattern":"^[0-9a-f]{32}$"});
-        let ttl = json!({"type":"integer","minimum":60,"maximum":2_592_000});
-        let project = json!({"type":"string","pattern":"^[a-z](?:[a-z0-9-]{0,22}[a-z0-9])?$"});
-        let (description, properties, required): (_, _, &[&str]) = match self {
+    fn compose_schema(
+        self,
+        id: &Value,
+        project: &Value,
+    ) -> (&'static str, Value, &'static [&'static str]) {
+        match self {
             Self::ComposeDeploy => (
                 "Deploy an owner-enrolled Compose release",
                 json!({"vm_id":id,"project_id":project,"release_id":id,"request_id":id}),
@@ -755,6 +760,74 @@ impl ToolName {
                 json!({"vm_id":id,"project_id":project,"request_id":id}),
                 &["vm_id", "project_id", "request_id"],
             ),
+            _ => unreachable!("non-compose tool passed to compose_schema"),
+        }
+    }
+
+    fn snapshot_and_publish_schema(
+        self,
+        id: &Value,
+    ) -> (&'static str, Value, &'static [&'static str]) {
+        match self {
+            Self::Publish | Self::Unpublish => (
+                if self == Self::Publish {
+                    "Publish an enrolled static site"
+                } else {
+                    "Unpublish a static site"
+                },
+                json!({"vm_id":id,"request_id":id}),
+                &["vm_id", "request_id"],
+            ),
+            Self::SnapshotCreate => (
+                "Capture a stopped VM disk and firmware pair",
+                json!({"vm_id":id,"request_id":id,
+                    "name":{"type":"string","minLength":1,"maxLength":48,
+                    "pattern":"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$"}}),
+                &["vm_id", "request_id"],
+            ),
+            Self::SnapshotList => (
+                "List caller-owned VM restore points",
+                json!({"vm_id":id,"limit":{"type":"integer","minimum":1,"maximum":4,"default":4},
+                    "cursor":{"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_-]+$"}}),
+                &["vm_id"],
+            ),
+            Self::SnapshotRestore | Self::SnapshotDelete => (
+                if self == Self::SnapshotRestore {
+                    "Restore a stopped VM from a sealed pair"
+                } else {
+                    "Delete a stopped TEST VM restore point"
+                },
+                json!({"vm_id":id,"snapshot_id":id,"request_id":id}),
+                &["vm_id", "snapshot_id", "request_id"],
+            ),
+            Self::PublishStatus => (
+                "Read a caller-owned static site status",
+                json!({"vm_id":id}),
+                &["vm_id"],
+            ),
+            _ => unreachable!("unexpected tool passed to snapshot_and_publish_schema"),
+        }
+    }
+
+    fn schema(self) -> Tool {
+        let id = json!({"type":"string","pattern":"^[0-9a-f]{32}$"});
+        let ttl = json!({"type":"integer","minimum":60,"maximum":2_592_000});
+        let project = json!({"type":"string","pattern":"^[a-z](?:[a-z0-9-]{0,22}[a-z0-9])?$"});
+        let (description, properties, required): (_, _, &[&str]) = match self {
+            Self::ComposeDeploy
+            | Self::ComposeStart
+            | Self::ComposeStop
+            | Self::ComposeDown
+            | Self::ComposeStatus
+            | Self::ComposeLogs
+            | Self::ComposeBackup => self.compose_schema(&id, &project),
+            Self::Publish
+            | Self::Unpublish
+            | Self::PublishStatus
+            | Self::SnapshotCreate
+            | Self::SnapshotList
+            | Self::SnapshotRestore
+            | Self::SnapshotDelete => self.snapshot_and_publish_schema(&id),
             Self::Hosts => ("List safe host facts", json!({}), &[]),
             Self::Activity => (
                 "List caller-scoped VM receipts",
@@ -794,42 +867,6 @@ impl ToolName {
                     "name":{"type":"string","minLength":1,"maxLength":63,
                     "pattern":"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$"}}),
                 &["template_id", "request_id", "name"],
-            ),
-            Self::Publish | Self::Unpublish => (
-                if self == Self::Publish {
-                    "Publish an enrolled static site"
-                } else {
-                    "Unpublish a static site"
-                },
-                json!({"vm_id":id,"request_id":id}),
-                &["vm_id", "request_id"],
-            ),
-            Self::SnapshotCreate => (
-                "Capture a stopped VM disk and firmware pair",
-                json!({"vm_id":id,"request_id":id,
-                    "name":{"type":"string","minLength":1,"maxLength":48,
-                    "pattern":"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$"}}),
-                &["vm_id", "request_id"],
-            ),
-            Self::SnapshotList => (
-                "List caller-owned VM restore points",
-                json!({"vm_id":id,"limit":{"type":"integer","minimum":1,"maximum":4,"default":4},
-                    "cursor":{"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_-]+$"}}),
-                &["vm_id"],
-            ),
-            Self::SnapshotRestore | Self::SnapshotDelete => (
-                if self == Self::SnapshotRestore {
-                    "Restore a stopped VM from a sealed pair"
-                } else {
-                    "Delete a stopped TEST VM restore point"
-                },
-                json!({"vm_id":id,"snapshot_id":id,"request_id":id}),
-                &["vm_id", "snapshot_id", "request_id"],
-            ),
-            Self::PublishStatus => (
-                "Read a caller-owned static site status",
-                json!({"vm_id":id}),
-                &["vm_id"],
             ),
             Self::Get | Self::StaticGet => {
                 ("Read a caller-owned VM", json!({"vm_id":id}), &["vm_id"])
@@ -1107,7 +1144,7 @@ impl VmInventory {
         // limit, audit and the effects slot: another writer holding any of
         // them cannot delay local revocation.
         self.revoke_early(&request);
-        let mut gate = self.supervisor.lock()?;
+        let gate = self.supervisor.lock()?;
         #[cfg(test)]
         let _completed = self
             .supervisor
@@ -1161,10 +1198,19 @@ impl VmInventory {
             // caller-supplied name is never stored.
             return self.refuse(HOST_REFUSAL_ACTION, None, Refusal::UnknownTool.into());
         };
-        let mut args = Args::new(request.arguments.unwrap_or_default());
+        let args = Args::new(request.arguments.unwrap_or_default());
         if args.malformed() {
             return self.refuse(tool.action().unwrap_or(READ_REFUSAL_ACTION), None, INVALID);
         }
+        self.dispatch_tool(gate, tool, args)
+    }
+
+    fn dispatch_tool(
+        &self,
+        mut gate: std::sync::MutexGuard<'_, Gate>,
+        tool: ToolName,
+        mut args: Args,
+    ) -> Outcome<Value> {
         if matches!(
             tool,
             ToolName::ComposeDeploy

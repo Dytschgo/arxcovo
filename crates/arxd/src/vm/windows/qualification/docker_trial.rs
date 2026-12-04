@@ -1,6 +1,18 @@
 //! Disposable Docker qualification. The collector verifies separately signed
 //! receiver observations before sealing the checked native QEMU trial.
-use super::*;
+#[cfg(test)]
+use super::io;
+use super::{
+    super::FileIdentity, ArtifactRole, BootIo, CheckedLaunchCore, Child, CollectMode, CommandPlan,
+    Deserialize, Duration, Entry, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, File,
+    GIB, InstallerFailureReason, InstallerStage, Instant, JOB_CPU_RATE, LaunchInputs, LocalPath,
+    MAX_ENROLLMENT_BYTES, NativeRefusal, Node, OUTER_FLOOR, PSID, PathPin, PipeQmp, PlanKind, Qmp,
+    SerialName, Serialize, Shutdown, SinkError, StopDisposition, WorkspaceCustody, allocated_under,
+    boot, capacity, connect_serial, current_user, file_identity, foreground, hypervisor_present,
+    inventory, launch, listing, local, monitor_running, open_relative, platform, prove_serial_peer,
+    ram_policy, read_bounded, recipe, require_held_private, sink, static_compose, user_sid,
+    windows_revision,
+};
 use crate::vm::{
     Id,
     paths::Artifact,
@@ -182,40 +194,29 @@ pub(super) fn qualify(
     let inputs =
         enrollment.hold_inputs(&evidence, CollectMode::QualifierReview, &m4.held, &recipe)?;
     let targets = bind_preflight_inputs(&inputs, selected.selection().seal_sha256, &evidence)?;
-    let workspace = enrollment.trial_workspace.as_ref().ok_or(REFUSED)?;
-    let (root, execution_root) = native::hold_workspace(&m4, workspace)?;
-    let evidence_pin = capacity::walk(
-        &capacity::MountManager,
-        &m4.held.volumes[1],
-        &evidence,
-        true,
-        true,
-    )?;
+    let (root, execution_root, evidence_pin) =
+        hold_trial_workspace_and_evidence(&m4, &enrollment, &evidence)?;
     let origin_ms = boot::uptime();
     let anchor = boot::capture(origin_ms)?;
-    let forbidden = [
-        &path,
-        &evidence,
-        &scope.production.root.path,
-        &scope.recipe.root.path,
-        &m4.held.trial.path,
-        &inputs.stock.root.path,
-        &inputs.patched.bundle.root.path,
-    ];
-    let (mailbox, capture) =
-        open_capture_mailbox(&enrollment, &user, &forbidden, origin_ms, cancel)?;
+    let (mailbox, capture) = open_capture_mailbox(
+        &enrollment,
+        &user,
+        &[
+            &path,
+            &evidence,
+            &scope.production.root.path,
+            &scope.recipe.root.path,
+            &m4.held.trial.path,
+            &inputs.stock.root.path,
+            &inputs.patched.bundle.root.path,
+        ],
+        origin_ms,
+        cancel,
+    )?;
     let (dependencies, watch) = inputs.measure_live(&targets)?;
     m4.require_current()?;
-    let stock = inputs.stock_boot_inputs()?;
-    let receiver_enrollment = inputs.receiver_enrollment()?;
-    let fixture_plan = inputs.fixture_plan()?;
-    if let Some((_, plan)) = &fixture_plan {
-        fixture_operands::operations(receiver_enrollment.targets(), plan)?;
-    }
-    let host_port = receiver_enrollment
-        .host_port()
-        .map(|port| host_port::Receiver::bind(runtime, port))
-        .transpose()?;
+    let (stock, receiver_enrollment, fixture_plan, host_port) =
+        prepare_trial_receivers(&inputs, runtime)?;
     let assets = native::Assets::hold(&inputs, &stock)?;
     let cwd = m4.held.trial.path.join("paused-cwd").map_err(|_| REFUSED)?;
     native::preclaim(&m4, &root, &cwd, &inputs, user_sid(&user), ram_policy)?;
@@ -224,20 +225,19 @@ pub(super) fn qualify(
     if cancel.is_cancelled() || boot::uptime().saturating_sub(origin_ms) >= MAX_TRIAL_MS {
         return Err(RunError::Incomplete);
     }
-    let private_values = [
-        path.as_str(),
-        evidence.as_str(),
-        mailbox.as_str(),
-        selected.dossier().as_str(),
-        selected.enrollment().as_str(),
-        inputs.stock.root.path.as_str(),
-        inputs.patched.bundle.root.path.as_str(),
-    ];
     let (evidence, custody, journal) = claim_evidence_and_custody(
         evidence_pin,
         root,
         &user,
-        private_values,
+        [
+            path.as_str(),
+            evidence.as_str(),
+            mailbox.as_str(),
+            selected.dossier().as_str(),
+            selected.enrollment().as_str(),
+            inputs.stock.root.path.as_str(),
+            inputs.patched.bundle.root.path.as_str(),
+        ],
         anchor,
         ram_policy,
     )?;
@@ -275,6 +275,47 @@ pub(super) fn qualify(
         runtime,
     }
     .run()
+}
+
+fn hold_trial_workspace_and_evidence(
+    m4: &foreground::QualifierTestInputs,
+    enrollment: &static_compose::enrollment::Enrollment,
+    evidence: &LocalPath,
+) -> Result<(PathPin, PathPin, PathPin), RunError> {
+    let workspace = enrollment.trial_workspace.as_ref().ok_or(REFUSED)?;
+    let (root, execution_root) = native::hold_workspace(m4, workspace)?;
+    let evidence_pin = capacity::walk(
+        &capacity::MountManager,
+        &m4.held.volumes[1],
+        evidence,
+        true,
+        true,
+    )?;
+    Ok((root, execution_root, evidence_pin))
+}
+
+type PreparedTrialReceivers<'a> = (
+    static_compose::StockBootInputs<'a>,
+    witness::ReceiverEnrollment,
+    Option<(Hash, arx_guest::fixture_probe::Plan)>,
+    Option<host_port::Receiver>,
+);
+
+fn prepare_trial_receivers<'a>(
+    inputs: &'a static_compose::HeldDockerInputs<'a>,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<PreparedTrialReceivers<'a>, RunError> {
+    let stock = inputs.stock_boot_inputs()?;
+    let receiver_enrollment = inputs.receiver_enrollment()?;
+    let fixture_plan = inputs.fixture_plan()?;
+    if let Some((_, plan)) = &fixture_plan {
+        fixture_operands::operations(receiver_enrollment.targets(), plan)?;
+    }
+    let host_port = receiver_enrollment
+        .host_port()
+        .map(|port| host_port::Receiver::bind(runtime, port))
+        .transpose()?;
+    Ok((stock, receiver_enrollment, fixture_plan, host_port))
 }
 
 fn open_capture_mailbox(

@@ -8,7 +8,20 @@
 
 use super::super::recipe::{InstallerReservation, StagedInstaller};
 use super::helper::{HelperOutcome, PreparedHelper};
-use super::*;
+use super::{
+    ArtifactEvidence, ArtifactRole, ArtifactSlot, CustodyCheckpoints, Duration, FinalizedPair,
+    ForegroundQualification, GIB, GenerationGuards, HelperSettlement, InstallerSettlement,
+    InstallerStage, Instant, JOB_CPU_RATE, LaunchRequest, LaunchTarget, LedgerCheckpoints,
+    LedgerDisposal, LocalPath, MAX_SETUP_VARS_BYTES, NativeDisposal, NativeLaunch, NativeRefusal,
+    PSID, PairSlots, PathPin, ProductionWorkspace, ReleasedGeneration, START_PAIR_LIMITS,
+    ScriptStatus, Shutdown, StartCreation, StartPair, StopDisposition, TEST_JOB_MEMORY,
+    WorkspaceBinding, WorkspaceCustody, custody, file_identity, launch, sink,
+};
+#[cfg(test)]
+use super::{
+    FileIdentity, GENERATION_LEASE, Hash, Id, PlanKind, ReleaseTargets, WRITE_FAULT, WriteFault,
+    boot, consume_checked, hold_workspace_under, reserve_workspace_under, slot_path,
+};
 use crate::store::vm::native;
 use crate::vm::paths::Artifact;
 use crate::vm::qualification_record::RecipeIdentity;

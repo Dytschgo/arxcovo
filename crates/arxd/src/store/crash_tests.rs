@@ -143,46 +143,7 @@ fn pinned_service_recovers_actual_hot_journal() {
         host_id,
         "uncommitted identity rolled back"
     );
-    {
-        let db = store.db.lock().unwrap();
-        for id in [pending, foreign, lifecycle] {
-            let outcome: String = db
-                .query_row("SELECT outcome FROM activity WHERE id=?1", [id], |r| {
-                    r.get(0)
-                })
-                .unwrap();
-            assert_eq!(outcome, "interrupted");
-        }
-        assert_eq!(
-            db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
-                .unwrap(),
-            5
-        );
-        assert_eq!(
-            db.pragma_query_value::<String, _>(None, "journal_mode", |r| r.get(0))
-                .unwrap(),
-            "truncate"
-        );
-        assert_eq!(
-            db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
-                .unwrap(),
-            "ok"
-        );
-        assert_eq!(
-            db.query_row(
-                "SELECT outcome FROM activity WHERE principal='child-agent'",
-                [],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
-            "interrupted"
-        );
-        assert_eq!(
-            db.pragma_query_value::<String, _>(None, "locking_mode", |r| r.get(0))
-                .unwrap(),
-            "normal"
-        );
-    }
+    assert_hot_journal_db_recovered(&store, [pending, foreign, lifecycle]);
     let read = store.start("crash-agent", "list_activity").unwrap();
     let page = store
         .list("crash-agent", read, &serde_json::from_str("{}").unwrap())
@@ -221,5 +182,46 @@ fn pinned_service_recovers_actual_hot_journal() {
             .host_id()
             .unwrap(),
         host_id
+    );
+}
+
+fn assert_hot_journal_db_recovered(store: &Activity, ids: [i64; 3]) {
+    let db = store.db.lock().unwrap();
+    for id in ids {
+        let outcome: String = db
+            .query_row("SELECT outcome FROM activity WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(outcome, "interrupted");
+    }
+    assert_eq!(
+        db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        db.pragma_query_value::<String, _>(None, "journal_mode", |r| r.get(0))
+            .unwrap(),
+        "truncate"
+    );
+    assert_eq!(
+        db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT outcome FROM activity WHERE principal='child-agent'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "interrupted"
+    );
+    assert_eq!(
+        db.pragma_query_value::<String, _>(None, "locking_mode", |r| r.get(0))
+            .unwrap(),
+        "normal"
     );
 }

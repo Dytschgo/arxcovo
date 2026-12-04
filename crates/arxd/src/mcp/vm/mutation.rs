@@ -154,7 +154,15 @@ impl VmInventory {
             };
             return self.refuse(action, request.vm(), reason);
         }
-        let static_effect = match request.work {
+        if self.is_static_effect(&request)? {
+            return self.static_effect(gate, action, request, digest);
+        }
+        self.dispatch_non_static(gate, action, request, digest)
+    }
+
+    fn is_static_effect(&self, request: &Mutation) -> anyhow::Result<bool> {
+        let controller = &self.supervisor.controller;
+        Ok(match request.work {
             Work::StaticCreate(_) => true,
             Work::Build => {
                 request.id == WEB_RECIPE_ID
@@ -164,10 +172,16 @@ impl VmInventory {
                 .foreground_static_rows(&self.principal, Some(request.id), None, 1)?
                 .is_empty(),
             _ => false,
-        };
-        if static_effect {
-            return self.static_effect(gate, action, request, digest);
-        }
+        })
+    }
+
+    fn dispatch_non_static(
+        &self,
+        gate: &mut Gate,
+        action: i64,
+        request: Mutation,
+        digest: Option<[u8; 32]>,
+    ) -> Outcome<Value> {
         // A current TEST run owner serves its scripts on the owned channel.
         #[cfg(all(windows, target_arch = "x86_64"))]
         if let Work::Script(script, timeout) = &request.work
@@ -183,7 +197,7 @@ impl VmInventory {
         if let Some(selected) = &self.supervisor.selected_test {
             return selected.dispatch(self, gate, action, request);
         }
-        let _ = gate;
+        let _ = (gate, digest);
         self.refuse(
             action,
             request.vm(),

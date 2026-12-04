@@ -174,23 +174,32 @@ impl Population {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Explicit independent counterfactual facts, test-only.
+#[derive(Clone, Copy)]
+struct JoinProof {
+    post_spawn: bool,
+    joined: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CleanupFacts {
+    residue: bool,
+    absent: bool,
+}
+
 fn accepts(
     case: Case,
     run: &Result<RunResult, RunError>,
     expected: (u32, u32),
-    post_spawn: bool,
-    joined: bool,
-    residue: bool,
-    absent: bool,
+    join: JoinProof,
+    cleanup: CleanupFacts,
     elapsed: Duration,
 ) -> bool {
     let Ok(run) = run else { return false };
-    joined
-        && absent
-        && !residue
+    join.joined
+        && cleanup.absent
+        && !cleanup.residue
         && elapsed <= Duration::from_secs(25)
-        && (case == Case::Normal || post_spawn)
+        && (case == Case::Normal || join.post_spawn)
         && run.outcome
             == match case {
                 Case::Normal => Outcome::Exited,
@@ -248,10 +257,11 @@ fn exercise(
             case,
             &result,
             expected,
-            proof,
-            joined,
-            residue,
-            absent,
+            JoinProof {
+                post_spawn: proof,
+                joined,
+            },
+            CleanupFacts { residue, absent },
             start.elapsed(),
         )
     })
@@ -780,17 +790,18 @@ mod native {
 
 #[test]
 fn a12_acceptance_counterfactuals() {
-    let make = mock_result;
+    let make = |case| Ok(mock_result(case));
     for case in [Case::Normal, Case::Cancel] {
         let check = |run: &Result<RunResult, RunError>, proof, joined, residue, absent, elapsed| {
             accepts(
                 case,
                 run,
                 (1001, 1002),
-                proof,
-                joined,
-                residue,
-                absent,
+                JoinProof {
+                    post_spawn: proof,
+                    joined,
+                },
+                CleanupFacts { residue, absent },
                 elapsed,
             )
         };
@@ -828,7 +839,7 @@ fn a12_acceptance_counterfactuals() {
             assert!(!check(&Err(error), true, true, false, true, Duration::ZERO));
         }
         for mutation in 0..7 {
-            let mut run = make(case).unwrap();
+            let mut run = mock_result(case);
             match mutation {
                 0 => run.tree_cleanup_confirmed = false,
                 1 => run.identity.uid += 1,
@@ -844,8 +855,8 @@ fn a12_acceptance_counterfactuals() {
     }
 }
 
-fn mock_result(case: Case) -> Result<RunResult, RunError> {
-    Ok(RunResult {
+fn mock_result(case: Case) -> RunResult {
+    RunResult {
         outcome: if case == Case::Normal {
             Outcome::Exited
         } else {
@@ -869,7 +880,7 @@ fn mock_result(case: Case) -> Result<RunResult, RunError> {
             tail: vec![],
             dropped_bytes: 0,
         },
-    })
+    }
 }
 
 #[test]
@@ -896,7 +907,7 @@ fn a12_owned_call_mock_counterfactuals() {
                 }
                 assert!(token.is_cancelled());
                 phase.store(2, Ordering::Release);
-                mock_result(Case::Cancel)
+                Ok(mock_result(Case::Cancel))
             },
             || {
                 if phase.load(Ordering::Acquire) == 0 {
@@ -930,7 +941,7 @@ fn a12_owned_call_mock_counterfactuals() {
     assert!(exercise(
         Case::Normal,
         (1001, 1002),
-        |_| mock_result(Case::Normal),
+        |_| Ok(mock_result(Case::Normal)),
         || panic!("normal does not need population sampling"),
         || (false, true)
     ));
@@ -1182,7 +1193,7 @@ fn a12_actual_reader_and_per_call_refusal() {
             || valid.then_some(()),
             || {
                 called.set(called.get() + 1);
-                mock_result(Case::Normal)
+                Ok(mock_result(Case::Normal))
             },
         );
         assert_eq!(result.is_ok(), valid);

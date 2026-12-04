@@ -1725,11 +1725,11 @@ mod cluster_launch_tests {
             cluster,
         }
     }
-    fn launch(intent: &str) -> Option<ClusterRequest<'_>> {
-        Some(ClusterRequest {
+    fn launch(intent: &str) -> ClusterRequest<'_> {
+        ClusterRequest {
             config: "/etc/arxcovo-cluster/cluster.json",
             intent,
-        })
+        }
     }
     fn agents() -> Vec<(String, String)> {
         vec![("test".into(), "a".repeat(64))]
@@ -1742,7 +1742,7 @@ mod cluster_launch_tests {
         for intent in INTENTS {
             let r = Accounts::new(Platform::Linux);
             let config = ServiceConfig::from_request(
-                &request(&agents, Platform::Linux, launch(intent)),
+                &request(&agents, Platform::Linux, Some(launch(intent))),
                 &layout,
                 &r,
             )
@@ -1798,7 +1798,7 @@ mod cluster_launch_tests {
             let r = Accounts::new(platform);
             assert!(matches!(
                 ServiceConfig::from_request(
-                    &request(&agents, platform, launch("join")),
+                    &request(&agents, platform, Some(launch("join"))),
                     &layout,
                     &r
                 ),
@@ -1807,7 +1807,7 @@ mod cluster_launch_tests {
             assert!(r.calls.borrow().is_empty());
             // A stored cluster setting is refused by full and startup parsing.
             let linux = ServiceConfig::from_request(
-                &request(&agents, Platform::Linux, launch("join")),
+                &request(&agents, Platform::Linux, Some(launch("join"))),
                 &Layout::for_test(Platform::Linux),
                 &Accounts::new(Platform::Linux),
             )
@@ -1921,7 +1921,7 @@ mod cluster_launch_tests {
             let mut r = Accounts::new(Platform::Linux);
             r.daemon = daemon;
             let result = ServiceConfig::from_request(
-                &request(&agents, Platform::Linux, launch("join")),
+                &request(&agents, Platform::Linux, Some(launch("join"))),
                 &layout,
                 &r,
             );

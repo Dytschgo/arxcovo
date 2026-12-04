@@ -23,7 +23,18 @@
 )]
 
 use super::helper::{HelperOutcome, PreparedHelper};
-use super::*;
+use super::{
+    ArtifactEvidence, ArtifactRole, ArtifactSlot, CommandPlan, CustodyCheckpoints, Duration, File,
+    FileIdentity, ForegroundQualification, HelperSettlement, Instant, LaunchPermit, LaunchTarget,
+    LedgerCheckpoints, LocalPath, MAX_SETUP_VARS_BYTES, NativeRefusal, PSID, PairSlots, PathPin,
+    ProductionWorkspace, ReleasedGeneration, START_PAIR_LIMITS, Shutdown, StartPair,
+    WorkspaceBinding, WorkspaceCustody, binding_from_scope, hold_workspace_under, launch, sink,
+};
+#[cfg(test)]
+use super::{
+    GIB, GenerationGuards, Id, LedgerDisposal, PlanKind, ReleaseTargets, StopDisposition,
+    WRITE_FAULT, WriteFault, consume_checked, reserve_workspace_under, slot_path,
+};
 use crate::vm::paths::{Artifact, ArtifactPin};
 use crate::vm::test_issuer::CopyAuthority;
 use crate::vm::{ClonePublication, FailureReason, SealedGolden, Status};

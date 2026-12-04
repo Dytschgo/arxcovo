@@ -200,7 +200,7 @@ async fn cloudflare_publication_follows_foreground_policy_origin_and_dns() {
     let published = call(&a, "publish_site", args(619)).await;
     assert_eq!(terminal(&a, &published).await["state"], "succeeded");
     fake.health.store(1, SeqCst);
-    h.tick().await;
+    h.tick();
     let exited = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let row = call(&a, "publish_status", status.clone()).await;
@@ -607,7 +607,7 @@ async fn publication_ledger_survives_restart_drift_and_a_late_post() {
     );
     // An observed absence cannot discharge the possible POST.
     fake.routes.lock().unwrap().clear();
-    h.tick().await;
+    h.tick();
     until(|| !fake.routes.lock().unwrap().is_empty()).await;
     assert_eq!(pinned(&intent(&h).unwrap()), pinned(&before));
     assert_eq!(phase(&a, &vm).await["phase"], "cleanup_pending");
@@ -728,6 +728,30 @@ async fn owner_revocation_does_not_wait_on_the_dispatch_gate_or_the_store() {
     h.shutdown().await.unwrap();
 }
 
+fn install_published_witness(store: &crate::store::vm::VmStore) {
+    store
+        .transact(|db| {
+            Ok(db.execute_batch(
+                "CREATE TABLE published_witness(n INTEGER) STRICT;
+                 CREATE TRIGGER published_witness AFTER UPDATE OF phase ON vm_publication
+                 WHEN NEW.phase='published' BEGIN INSERT INTO published_witness VALUES(1); END;",
+            )?)
+        })
+        .unwrap();
+}
+
+fn published_witness_count(store: &crate::store::vm::VmStore) -> i64 {
+    store
+        .transact(|db| {
+            Ok(
+                db.query_row("SELECT count(*) FROM published_witness", [], |row| {
+                    row.get::<_, i64>(0)
+                })?,
+            )
+        })
+        .unwrap()
+}
+
 #[tokio::test]
 async fn publish_commit_never_overwrites_a_revocation() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -737,26 +761,8 @@ async fn publish_commit_never_overwrites_a_revocation() {
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
     let store = h.supervisor().controller.store_for_test();
     // Records every durable `published` transition.
-    store
-        .transact(|db| {
-            Ok(db.execute_batch(
-                "CREATE TABLE published_witness(n INTEGER) STRICT;
-                     CREATE TRIGGER published_witness AFTER UPDATE OF phase ON vm_publication
-                     WHEN NEW.phase='published' BEGIN INSERT INTO published_witness VALUES(1); END;",
-            )?)
-        })
-        .unwrap();
-    let written = || {
-        store
-            .transact(|db| {
-                Ok(
-                    db.query_row("SELECT count(*) FROM published_witness", [], |row| {
-                        row.get::<_, i64>(0)
-                    })?,
-                )
-            })
-            .unwrap()
-    };
+    install_published_witness(store);
+    let written = || published_witness_count(store);
     let pause = |h: &Harness| {
         let (commit, in_gate, release) = gate();
         *h.supervisor().publisher.commit_gate.lock().unwrap() = Some(commit);
@@ -880,7 +886,7 @@ async fn deferred_revocation_work_never_touches_a_later_activation() {
         fake.local.load(SeqCst),
         "a stale stop ended a later activation"
     );
-    h.tick().await;
+    h.tick();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(phase(&a, &vm).await["phase"], "published");
     assert!(fake.local.load(SeqCst));
@@ -968,10 +974,10 @@ async fn publication_audit_write_failure_closes_ingress_and_the_reaper_retries()
     assert_eq!(terminal(&a, &published).await["state"], "succeeded");
     fail_audit("NEW.actor='daemon' AND NEW.action=17");
     fake.health.store(1, SeqCst);
-    h.tick().await;
+    h.tick();
     until(|| fake.deletes.load(SeqCst) == 2 && !fake.local.load(SeqCst)).await;
-    h.tick().await;
-    h.tick().await;
+    h.tick();
+    h.tick();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(phase(&a, &vm).await["phase"], "revoking");
     assert_eq!(releases(), 1);
@@ -1008,7 +1014,7 @@ async fn publication_audit_write_failure_closes_ingress_and_the_reaper_retries()
     store
         .transact(|db| Ok(db.execute_batch("DROP TRIGGER terminal_failure")?))
         .unwrap();
-    h.tick().await;
+    h.tick();
     assert_eq!(terminal(&a, &revoke).await["state"], "succeeded");
     let published = call(&a, "publish_site", args(976)).await;
     assert_eq!(terminal(&a, &published).await["state"], "succeeded");

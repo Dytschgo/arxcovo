@@ -166,36 +166,8 @@ async fn poll_while_store_is_held<F: Future>(
 
 async fn strict_client_waits_for_applied_store(expire: bool, reply_delay: Option<Duration>) {
     let f = Fixture::new();
-    let dir = private_temp();
-    let mut local_store = StateStore::open(
-        dir.path(),
-        Init {
-            cluster: CLUSTER,
-            first_free: node(3),
-        },
-    )
-    .unwrap();
-    local_store
-        .install(&f.sm.0.lock().unwrap().snapshot())
-        .unwrap();
-    let sm = SmAdapter(Arc::new(Mutex::new(local_store)));
-    let mut sender = TransportOwner::new(
-        CLUSTER,
-        node(1),
-        &sm,
-        Credentials {
-            root: f.root.clone(),
-            leaf: f.client.cert.clone(),
-            key: f.client.private_key(),
-            time: Arc::new(pki::FixedTime(1001)),
-        },
-        rpc_spy(false),
-    )
-    .unwrap();
-    let spy = rpc_spy(false);
-    let mut receiver = f.owner(2, spy.clone());
-    let mut receiver_events = events(&receiver);
-    let address = listening(&mut receiver).await;
+    let (_dir, sm, mut sender, spy, mut receiver, mut receiver_events, address) =
+        setup_strict_client_pair(&f).await;
     let reply_gate = reply_delay.map(|delay| (gate(&receiver, Stage::BeforeReply), delay));
     let mut sender_events = events(&sender);
     let boundary = Stage::BeforeClientAuthorization;
@@ -208,20 +180,7 @@ async fn strict_client_waits_for_applied_store(expire: bool, reply_delay: Option
         trace
     };
     {
-        let resources = sender
-            .shared
-            .state
-            .lock()
-            .unwrap()
-            .resources
-            .clone()
-            .unwrap();
-        let handshake = sender
-            .shared
-            .handshakes
-            .clone()
-            .try_acquire_owned()
-            .unwrap();
+        let (resources, handshake) = acquire_outbound_handles(&sender);
         let (caller, _reply) = oneshot::channel();
         let mut exchange = std::pin::pin!(outbound(
             &sender.shared,
@@ -299,6 +258,80 @@ async fn strict_client_waits_for_applied_store(expire: bool, reply_delay: Option
             }
         }
     }
+    assert_strict_receiver_outcome(&mut receiver_events, &spy, expire).await;
+    assert!(bounded_close(&mut sender).await.is_ok());
+    assert!(bounded_close(&mut receiver).await.is_ok());
+}
+
+type StrictClientPair = (
+    tempfile::TempDir,
+    SmAdapter,
+    TransportOwner,
+    Arc<RpcSpy>,
+    TransportOwner,
+    mpsc::Receiver<Event>,
+    SocketAddr,
+);
+
+async fn setup_strict_client_pair(f: &Fixture) -> StrictClientPair {
+    let dir = private_temp();
+    let mut local_store = StateStore::open(
+        dir.path(),
+        Init {
+            cluster: CLUSTER,
+            first_free: node(3),
+        },
+    )
+    .unwrap();
+    local_store
+        .install(&f.sm.0.lock().unwrap().snapshot())
+        .unwrap();
+    let sm = SmAdapter(Arc::new(Mutex::new(local_store)));
+    let sender = TransportOwner::new(
+        CLUSTER,
+        node(1),
+        &sm,
+        Credentials {
+            root: f.root.clone(),
+            leaf: f.client.cert.clone(),
+            key: f.client.private_key(),
+            time: Arc::new(pki::FixedTime(1001)),
+        },
+        rpc_spy(false),
+    )
+    .unwrap();
+    let spy = rpc_spy(false);
+    let mut receiver = f.owner(2, spy.clone());
+    let receiver_events = events(&receiver);
+    let address = listening(&mut receiver).await;
+    (dir, sm, sender, spy, receiver, receiver_events, address)
+}
+
+fn acquire_outbound_handles(
+    sender: &TransportOwner,
+) -> (Arc<Resources>, tokio::sync::OwnedSemaphorePermit) {
+    let resources = sender
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .resources
+        .clone()
+        .unwrap();
+    let handshake = sender
+        .shared
+        .handshakes
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    (resources, handshake)
+}
+
+async fn assert_strict_receiver_outcome(
+    receiver_events: &mut mpsc::Receiver<Event>,
+    spy: &RpcSpy,
+    expire: bool,
+) {
     let mut request_read = false;
     let finished = timeout(OBSERVE, async {
         while let Some(event) = receiver_events.recv().await {
@@ -314,8 +347,6 @@ async fn strict_client_waits_for_applied_store(expire: bool, reply_delay: Option
     assert_eq!(request_read, !expire);
     assert_eq!(finished, expire.then_some(Refusal::Frame));
     assert_eq!(spy.calls.lock().unwrap().len(), usize::from(!expire));
-    assert!(bounded_close(&mut sender).await.is_ok());
-    assert!(bounded_close(&mut receiver).await.is_ok());
 }
 
 #[tokio::test]

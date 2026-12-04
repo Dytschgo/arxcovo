@@ -20,7 +20,23 @@
 
 mod claim;
 
-use super::*;
+use super::{
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AggregateBackingCap, AsRawHandle,
+    DACL_SECURITY_INFORMATION, DELETE, ERROR_FILE_NOT_FOUND, EqualSid, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_CREATE, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_SYNCHRONOUS_IO_NONALERT, File, FileIdentity, GetAce, IO_STATUS_BLOCK, IsWellKnownSid,
+    LocalFree, LocalPath, NativeRefusal, Node, OWNER_SECURITY_INFORMATION, PSID, PathPin,
+    RECORD_COLLECTOR, Read, RtlNtStatusToDosError, SYNCHRONIZE, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid, boot, file_identity, io, listing, null_mut, open_relative, ram_policy,
+};
+#[cfg(test)]
+use super::{
+    ArtifactPin, ArtifactRole, CreateDirectoryW, Duration, Instant, LocalSid, OpenOptions, OsStr,
+    Path, PlanKind, PreparedStaticDossier, SECURITY_ATTRIBUTES, SerialName, TOKEN_QUERY,
+    TOKEN_USER, TokenUserBuffer, current_process_token, inventory, local, schema, sid_wide, wide,
+};
 use crate::vm::qualification_record::{self as records, Fresh, Instant2, SealBundle, Selection};
 use serde::Serialize;
 use sha2::{Digest, Sha256};

@@ -124,8 +124,8 @@ impl ForegroundQualification {
         &self,
         controller: &VmController<C>,
         issuer: &TestIssuer<'_, S, C>,
-        worker: PendingOperation,
-        work: Work,
+        worker: &PendingOperation,
+        work: &Work,
         cutoff: Instant,
         cancel: &Shutdown,
         runtime: &tokio::runtime::Handle,
@@ -140,15 +140,15 @@ impl ForegroundQualification {
         };
         let ledger = ControllerSnapshot {
             controller,
-            worker: &worker,
-            work: &work,
+            worker,
+            work,
             host: &host,
             resources: TEST_RESOURCES,
         };
         let prepared = (|| {
             let slots = work.candidate.ok_or(NativeRefusal::PathCustodyUnverified)?;
             let intent = issuer.intent(
-                &worker,
+                worker,
                 NativeTarget {
                     generation: slots.disk.generation,
                     writer_epoch: None,
@@ -165,8 +165,8 @@ impl ForegroundQualification {
         })();
         let Ok((slots, intent, image, cwd, firmware)) = prepared else {
             return controller.fail_snapshot_copy(
-                &worker,
-                &work,
+                worker,
+                work,
                 [crate::store::vm::snapshot::StagedLeaf::Untouched; 2],
             );
         };
@@ -177,8 +177,8 @@ impl ForegroundQualification {
         };
         let disposal = LedgerDisposal { store };
         let request = SnapshotRequest {
-            work: &work,
-            worker: &worker,
+            work,
+            worker,
             production: self.production_root(),
             owner: self.owner(),
             firmware,
@@ -193,7 +193,7 @@ impl ForegroundQualification {
                     request.owner,
                     &custody,
                     &disposal,
-                    &work,
+                    work,
                     cutoff.min(worker.deadline()),
                     request.cancelled,
                 )

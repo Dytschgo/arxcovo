@@ -150,9 +150,9 @@ fn raw_open(
     create: u32,
     sd: Option<&Local>,
 ) -> Result<File, Failure> {
-    crate::win32::open_file(path, access, share, create, sd).map_err(open_failure)
+    crate::win32::open_file(path, access, share, create, sd).map_err(|e| open_failure(&e))
 }
-fn open_failure(error: std::io::Error) -> Failure {
+fn open_failure(error: &std::io::Error) -> Failure {
     match error.raw_os_error().and_then(|n| u32::try_from(n).ok()) {
         Some(ERROR_SHARING_VIOLATION) => Failure::Busy,
         _ => Failure::Io,
@@ -194,7 +194,7 @@ fn optional(path: &Path, access: u32, share: u32) -> Result<Option<File>, Failur
     match crate::win32::open_file(path, access, share, OPEN_EXISTING, None) {
         Ok(f) => Ok(Some(f)),
         Err(e) if e.raw_os_error() == i32::try_from(ERROR_FILE_NOT_FOUND).ok() => Ok(None),
-        Err(e) => Err(open_failure(e)),
+        Err(e) => Err(open_failure(&e)),
     }
 }
 fn discard(f: &File) -> Result<(), Failure> {

@@ -428,7 +428,7 @@ async fn static_web_vm_local_sdk_keeps_independent_storage_through_expiry_and_re
     assert_eq!(terminal(&a, &stop).await["state"], "succeeded");
 
     h.now.store(UTC + 60_000, Ordering::Relaxed);
-    h.tick().await;
+    h.tick();
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if call(&a, "vm_get", json!({"vm_id":test})).await["state"] == "expired" {

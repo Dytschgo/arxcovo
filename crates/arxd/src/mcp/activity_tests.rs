@@ -331,14 +331,30 @@ async fn activity_id_command_correlation_visibility_and_pagination() {
     assert!(exact["next_before_id"].is_null());
     assert_eq!(exact.as_object().unwrap().len(), 2);
 
+    let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
+    // Match the service fixture's retained journal on this second connection.
+    db.pragma_update(None, "journal_mode", "TRUNCATE").unwrap();
+    let read = assert_activity_visibility_and_pagination(&client, &activity, &db, &commands).await;
+
+    assert_invalid_activity_args_rejected(&client, &db).await;
+    assert_store_list_filtered_guards(&activity, read);
+    assert_tampered_and_failed_audit_lookups(&client, &db, &commands).await;
+    client.cancel().await.unwrap();
+    server.await.unwrap().unwrap();
+    executor.drain().await.unwrap();
+}
+
+async fn assert_activity_visibility_and_pagination(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    activity: &Activity,
+    db: &rusqlite::Connection,
+    commands: &[i64],
+) -> i64 {
     let foreign = activity.start("other-agent", "run_command").unwrap();
     let lifecycle = activity.start_lifecycle(Lifecycle::Start).unwrap();
     let read = activity.start("fixture-agent", "list_activity").unwrap();
     activity.finish(read, "succeeded").unwrap();
     // A deleted, previously allocated ID also returns an empty page.
-    let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
-    // Match the service fixture's retained journal on this second connection.
-    db.pragma_update(None, "journal_mode", "TRUNCATE").unwrap();
     db.execute("DELETE FROM activity WHERE id=?1", [commands[1]])
         .unwrap();
     for id in [commands[1], foreign, lifecycle, read, i64::MAX] {
@@ -389,11 +405,5 @@ async fn activity_id_command_correlation_visibility_and_pagination() {
         ids(&content(&client.call_tool(call(&json!({}))).await.unwrap())),
         [commands[2], commands[0]]
     );
-
-    assert_invalid_activity_args_rejected(&client, &db).await;
-    assert_store_list_filtered_guards(&activity, read);
-    assert_tampered_and_failed_audit_lookups(&client, &db, &commands).await;
-    client.cancel().await.unwrap();
-    server.await.unwrap().unwrap();
-    executor.drain().await.unwrap();
+    read
 }

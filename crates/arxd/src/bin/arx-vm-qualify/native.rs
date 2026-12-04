@@ -4,8 +4,18 @@
 //! Native observations are **unverified on real hardware**.
 
 use crate::Mode;
-use crate::frame::*;
-use crate::trial::*;
+#[cfg(test)]
+use crate::frame::FileKind;
+use crate::frame::{
+    Class, Dependencies, Diagnostic, EffectPlan, Incomplete, Instant2, Observation, Record,
+    RunError, Stage, StageKind, StageResult, stages,
+};
+use crate::trial::{
+    Clock, Collected, Collectors, DiagnosticSink, Native, Teardown, Trial, TrialAuthority,
+    publish_incomplete,
+};
+#[cfg(test)]
+use crate::trial::{NoNativeStore, Output, Source};
 use arxd::vm::qualification::{
     self, Baseline, Entry, FirmwareProbe, PausedPhase, PausedTrial, PausedTrialPermit,
     PausedVerdict, Preflight, Taken,

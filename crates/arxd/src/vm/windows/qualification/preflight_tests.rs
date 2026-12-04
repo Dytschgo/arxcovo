@@ -71,119 +71,40 @@ mod tests {
     #[test]
     fn enrolled_roots_must_be_disjoint_and_contained() {
         let p = |raw: &str| LocalPath::parse(raw).unwrap();
-        let (enrollment, root, outer, backing, bundle, evidence) = (
+        let baseline = [
             p(r"C:\Owner\enrollment.json"),
             p(r"T:\trial"),
             p(r"D:\"),
             p(r"D:\Arx\trial.vhdx"),
             p(r"C:\Arx\qemu"),
             p(r"D:\Arx\evidence"),
-        );
-        assert!(roots_disjoint(
-            &enrollment,
-            &root,
-            &outer,
-            &backing,
-            &bundle,
-            &evidence
-        ));
-        for (name, enrollment, root, outer, backing, bundle, evidence) in [
-            (
-                "evidence is a drive root",
-                &enrollment,
-                &root,
-                &outer,
-                &backing,
-                &bundle,
-                &p(r"D:\"),
-            ),
-            (
-                "evidence outside outer",
-                &enrollment,
-                &root,
-                &outer,
-                &backing,
-                &bundle,
-                &p(r"C:\e"),
-            ),
-            (
-                "evidence holds backing",
-                &enrollment,
-                &root,
-                &outer,
-                &backing,
-                &bundle,
-                &p(r"D:\Arx"),
-            ),
-            (
-                "trial root is a drive",
-                &enrollment,
-                &p(r"T:\"),
-                &outer,
-                &backing,
-                &bundle,
-                &evidence,
-            ),
-            (
-                "outer is not D",
-                &enrollment,
-                &root,
-                &p(r"E:\"),
-                &backing,
-                &bundle,
-                &evidence,
-            ),
-            (
-                "backing outside outer",
-                &enrollment,
-                &root,
-                &outer,
-                &p(r"C:\b.vhdx"),
-                &bundle,
-                &evidence,
-            ),
-            (
-                "bundle in trial root",
-                &enrollment,
-                &root,
-                &outer,
-                &backing,
-                &p(r"T:\trial\q"),
-                &evidence,
-            ),
-            (
-                "enrollment in trial root",
-                &p(r"T:\trial\e.json"),
-                &root,
-                &outer,
-                &backing,
-                &bundle,
-                &evidence,
-            ),
-            (
-                "enrollment in evidence",
-                &p(r"D:\Arx\evidence\e.json"),
-                &root,
-                &outer,
-                &backing,
-                &bundle,
-                &evidence,
-            ),
+        ];
+        let check = |r: &[LocalPath; 6]| roots_disjoint(&r[0], &r[1], &r[2], &r[3], &r[4], &r[5]);
+        assert!(check(&baseline));
+        for (name, index, replacement) in [
+            ("evidence is a drive root", 5, r"D:\"),
+            ("evidence outside outer", 5, r"C:\e"),
+            ("evidence holds backing", 5, r"D:\Arx"),
+            ("trial root is a drive", 1, r"T:\"),
+            ("outer is not D", 2, r"E:\"),
+            ("backing outside outer", 3, r"C:\b.vhdx"),
+            ("bundle in trial root", 4, r"T:\trial\q"),
+            ("enrollment in trial root", 0, r"T:\trial\e.json"),
+            ("enrollment in evidence", 0, r"D:\Arx\evidence\e.json"),
         ] {
-            assert!(
-                !roots_disjoint(enrollment, root, outer, backing, bundle, evidence),
-                "{name}"
-            );
+            let mut mutated = baseline.clone();
+            mutated[index] = p(replacement);
+            assert!(!check(&mutated), "{name}");
         }
     }
 
     type Mutation = (&'static str, fn(&mut ConsoleEvidence));
 
-    fn account(user: &str, domain: &str) -> Option<WtsAccount> {
-        Some(WtsAccount {
+    fn account(user: &str, domain: &str) -> WtsAccount {
+        WtsAccount {
             user: user.to_owned(),
             domain: domain.to_owned(),
-        })
+        }
     }
 
     pub(super) fn console() -> ConsoleEvidence {
@@ -206,7 +127,10 @@ mod tests {
         ConsoleEvidence {
             token_session: 2,
             active_console: 2,
-            accounts: [account("Owner", "AzureAD"), account("Owner", "AzureAD")],
+            accounts: [
+                Some(account("Owner", "AzureAD")),
+                Some(account("Owner", "AzureAD")),
+            ],
             wts: [
                 wts,
                 WtsSample {
@@ -240,7 +164,10 @@ mod tests {
         );
         // Account names compare case-insensitively on both sides.
         let mut mixed_case = console();
-        mixed_case.accounts = [account("OWNER", "azuread"), account("OWNER", "azuread")];
+        mixed_case.accounts = [
+            Some(account("OWNER", "azuread")),
+            Some(account("OWNER", "azuread")),
+        ];
         assert_eq!(console_decision(&mixed_case), Ok(true));
 
         let cases: [Mutation; 25] = [
@@ -256,21 +183,24 @@ mod tests {
             ("empty names on both sides", |e| {
                 e.lsa[0].user = String::new();
                 e.lsa[1].user = String::new();
-                e.accounts = [account("", "AzureAD"), account("", "AzureAD")];
+                e.accounts = [Some(account("", "AzureAD")), Some(account("", "AzureAD"))];
             }),
             ("qualified names on both sides", |e| {
                 e.accounts = [
-                    account(r"AzureAD\Owner", "AzureAD"),
-                    account(r"AzureAD\Owner", "AzureAD"),
+                    Some(account(r"AzureAD\Owner", "AzureAD")),
+                    Some(account(r"AzureAD\Owner", "AzureAD")),
                 ];
                 e.lsa[0].user = r"AzureAD\Owner".to_owned();
                 e.lsa[1].user = r"AzureAD\Owner".to_owned();
             }),
             ("truncated WTS name", |e| {
-                e.accounts = [account("Own", "AzureAD"), account("Own", "AzureAD")];
+                e.accounts = [
+                    Some(account("Own", "AzureAD")),
+                    Some(account("Own", "AzureAD")),
+                ];
             }),
             ("account name changed", |e| {
-                e.accounts[1] = account("Owner2", "AzureAD");
+                e.accounts[1] = Some(account("Owner2", "AzureAD"));
             }),
             ("token incarnation changed", |e| e.token_stable = false),
             ("switched console", |e| e.active_console = 3),

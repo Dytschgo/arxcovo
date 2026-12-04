@@ -391,6 +391,45 @@ fn opaque_nonzero_hex(value: &str, len: usize) -> bool {
     opaque_hex(value, len) && value.bytes().any(|b| b != b'0')
 }
 
+fn compose_schemas(id: &Value, project: &Value) -> Vec<(&'static str, Value)> {
+    let object = |properties: Value, required: &[&str]| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+    let compose_request = object(
+        json!({"vm_id":id,"project_id":project,"request_id":id}),
+        &["vm_id", "project_id", "request_id"],
+    );
+    vec![
+        (
+            "compose_deploy",
+            object(
+                json!({"vm_id":id,"project_id":project,"release_id":id,"request_id":id}),
+                &["vm_id", "project_id", "release_id", "request_id"],
+            ),
+        ),
+        ("compose_start", compose_request.clone()),
+        ("compose_stop", compose_request.clone()),
+        ("compose_down", compose_request.clone()),
+        (
+            "compose_status",
+            object(
+                json!({"vm_id":id,"project_id":project}),
+                &["vm_id", "project_id"],
+            ),
+        ),
+        (
+            "compose_logs",
+            object(
+                json!({
+                    "vm_id":id,"project_id":project,
+                    "limit":{"type":"integer","minimum":1,"maximum":MAX_LOG_ENTRIES},
+                    "cursor":{"type":"integer","minimum":0,"maximum":i64::MAX}
+                }),
+                &["vm_id", "project_id"],
+            ),
+        ),
+        ("compose_backup", compose_request),
+    ]
+}
+
 /// Independent reviewed wire contract for the static-VM, Compose, backup,
 /// publishing-status, and activity tools in the foreground VM profile.
 fn schemas() -> Vec<(&'static str, Value)> {
@@ -401,10 +440,6 @@ fn schemas() -> Vec<(&'static str, Value)> {
     let vm_request = object(
         json!({"vm_id":id,"request_id":id}),
         &["vm_id", "request_id"],
-    );
-    let compose_request = object(
-        json!({"vm_id":id,"project_id":project,"request_id":id}),
-        &["vm_id", "project_id", "request_id"],
     );
     let page = object(
         json!({"limit":{"type":"integer","minimum":1,"maximum":20,"default":20},"cursor":cursor}),
@@ -420,7 +455,7 @@ fn schemas() -> Vec<(&'static str, Value)> {
         &[],
     );
     activity["not"] = json!({"required":["activity_id","before_id"]});
-    vec![
+    let mut out = vec![
         ("list_activity", activity),
         ("vm_catalog", page.clone()),
         (
@@ -470,36 +505,9 @@ fn schemas() -> Vec<(&'static str, Value)> {
                 &["vm_id", "snapshot_id", "request_id"],
             ),
         ),
-        (
-            "compose_deploy",
-            object(
-                json!({"vm_id":id,"project_id":project,"release_id":id,"request_id":id}),
-                &["vm_id", "project_id", "release_id", "request_id"],
-            ),
-        ),
-        ("compose_start", compose_request.clone()),
-        ("compose_stop", compose_request.clone()),
-        ("compose_down", compose_request.clone()),
-        (
-            "compose_status",
-            object(
-                json!({"vm_id":id,"project_id":project}),
-                &["vm_id", "project_id"],
-            ),
-        ),
-        (
-            "compose_logs",
-            object(
-                json!({
-                    "vm_id":id,"project_id":project,
-                    "limit":{"type":"integer","minimum":1,"maximum":MAX_LOG_ENTRIES},
-                    "cursor":{"type":"integer","minimum":0,"maximum":i64::MAX}
-                }),
-                &["vm_id", "project_id"],
-            ),
-        ),
-        ("compose_backup", compose_request),
-    ]
+    ];
+    out.extend(compose_schemas(&id, &project));
+    out
 }
 
 const FORBIDDEN_TOOLS: [&str; 10] = [

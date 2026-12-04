@@ -1,5 +1,7 @@
 //! Independently reviewed acceptance witness for a selected Docker and TEST seal.
-use super::*;
+#[cfg(test)]
+use super::digest;
+use super::{Deserialize, Hash, NativeRefusal, PublicEgressPolicy};
 use crate::vm::public_egress::{
     EgressMode, FROZEN_DENY,
     qualification::{OpenTopology, ReceiptPins, verify_profiled_open_receipt},

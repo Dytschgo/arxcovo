@@ -87,14 +87,14 @@ fn ubuntu_identity_uses_single_embedded_recipe_digest() {
         sha256: [seed; 32],
     };
     let pins = [pin(1), pin(2), pin(3), pin(4), pin(5), pin(6), pin(7)];
-    let identity = ubuntu_identity(pins).unwrap();
-    let expected = ubuntu_test_recipe(pins).test_recipe_digest().unwrap();
+    let identity = ubuntu_identity(&pins).unwrap();
+    let expected = ubuntu_test_recipe(&pins).test_recipe_digest().unwrap();
     assert_eq!(identity.recipe_sha256, expected);
     assert_eq!(identity.recipe_id, expected[..16]);
 
     let mut other = pins;
     other[3].sha256[0] ^= 1;
-    assert_ne!(ubuntu_identity(other).unwrap(), identity);
+    assert_ne!(ubuntu_identity(&other).unwrap(), identity);
 }
 
 #[tokio::test]
@@ -540,7 +540,6 @@ fn qualifier_refuses_an_offline_lease_even_for_allowed_plan_kinds() {
 
 #[test]
 fn revalidate_assets_confirms_asset_and_dns_drift_and_latches_reverted_changes() {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     const ASSET_REFUSAL: NativeRefusal = NativeRefusal::InstallerPhaseUnavailable;
     const NET_REFUSAL: NativeRefusal = NativeRefusal::NetworkFenceUnverified;
 
@@ -627,6 +626,12 @@ fn revalidate_assets_confirms_asset_and_dns_drift_and_latches_reverted_changes()
 
     // DNS witnesses: API failure is Indeterminate (does not revoke),
     // observed-then-reverted resolver drift latches Confirmed.
+    assert_dns_witness_revalidation_latches_drift(NET_REFUSAL);
+    assert_admission_closed();
+}
+
+fn assert_dns_witness_revalidation_latches_drift(net_refusal: NativeRefusal) {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     let witnesses = super::network::Addresses {
         ipv4: Ipv4Addr::new(192, 0, 2, 10),
         ipv6: Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 10),
@@ -646,7 +651,7 @@ fn revalidate_assets_confirms_asset_and_dns_drift_and_latches_reverted_changes()
             },
             || sample.captured,
         ),
-        Err(Invalidation::Indeterminate(NET_REFUSAL))
+        Err(Invalidation::Indeterminate(net_refusal))
     );
     assert!(!dns_io_epoch.effects_revoked());
     assert!(
@@ -670,7 +675,7 @@ fn revalidate_assets_confirms_asset_and_dns_drift_and_latches_reverted_changes()
             },
             || sample.captured,
         ),
-        Err(Invalidation::Confirmed(NET_REFUSAL))
+        Err(Invalidation::Confirmed(net_refusal))
     );
     assert!(dns_drift_epoch.effects_revoked());
     assert_eq!(
@@ -688,5 +693,4 @@ fn revalidate_assets_confirms_asset_and_dns_drift_and_latches_reverted_changes()
         Err(Invalidation::Confirmed(NativeRefusal::QualificationMissing))
     );
     assert!(dns_drift_epoch.effects_revoked());
-    assert_admission_closed();
 }

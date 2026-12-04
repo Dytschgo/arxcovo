@@ -938,8 +938,8 @@ fn row(
 }
 
 /// `base` followed by the raw, unnormalized text `tail`.
-fn at(base: &Path, tail: &str) -> Option<std::ffi::OsString> {
-    Some(format!("{}{tail}", base.display()).into())
+fn at(base: &Path, tail: &str) -> std::ffi::OsString {
+    format!("{}{tail}", base.display()).into()
 }
 
 fn named(path: &Path, name: &str) -> bool {
@@ -1004,10 +1004,10 @@ fn every_refused_root_leaves_the_disk_unchanged() {
         unconfirmed_close: false,
     };
     let s = std::path::MAIN_SEPARATOR;
-    let root = move |b: &Path| at(b, &format!("{s}live-root"));
+    let root = move |b: &Path| Some(at(b, &format!("{s}live-root")));
     let existing_root = move |b: &Path| {
         private_dir(&b.join("live-root"));
-        at(b, &format!("{s}live-root"))
+        Some(at(b, &format!("{s}live-root")))
     };
     let mut rows = vec![
         // (a) Read-only refusals. Value checks: no filesystem access at all.
@@ -1021,44 +1021,44 @@ fn every_refused_root_leaves_the_disk_unchanged() {
         ),
         row(
             "parent segment",
-            move |b| at(b, &format!("{s}sub{s}..{s}live-root")),
+            move |b| Some(at(b, &format!("{s}sub{s}..{s}live-root"))),
             LIVE,
             Untouched,
         ),
         row(
             "trailing parent segment",
-            move |b| at(b, &format!("{s}sub{s}..")),
+            move |b| Some(at(b, &format!("{s}sub{s}.."))),
             LIVE,
             Untouched,
         ),
         row(
             "dot segment",
-            move |b| at(b, &format!("{s}.{s}live-root")),
+            move |b| Some(at(b, &format!("{s}.{s}live-root"))),
             LIVE,
             Untouched,
         ),
         row(
             "trailing dot segment",
-            move |b| at(b, &format!("{s}live-root{s}.")),
+            move |b| Some(at(b, &format!("{s}live-root{s}."))),
             LIVE,
             Untouched,
         ),
         row(
             "trailing separator",
-            move |b| at(b, &format!("{s}live-root{s}")),
+            move |b| Some(at(b, &format!("{s}live-root{s}"))),
             LIVE,
             Untouched,
         ),
         row(
             "doubled separator",
-            move |b| at(b, &format!("{s}{s}live-root")),
+            move |b| Some(at(b, &format!("{s}{s}live-root"))),
             LIVE,
             Untouched,
         ),
         // Parent chain and parent owner.
         row(
             "missing parent",
-            move |b| at(b, &format!("{s}absent{s}live-root")),
+            move |b| Some(at(b, &format!("{s}absent{s}live-root"))),
             LIVE,
             Untouched,
         ),
@@ -1066,7 +1066,7 @@ fn every_refused_root_leaves_the_disk_unchanged() {
             "missing root below a link",
             move |b| {
                 link_dir(&b.join("sub"), &b.join("link"));
-                at(b, &format!("{s}link{s}live-root"))
+                Some(at(b, &format!("{s}link{s}live-root")))
             },
             LIVE,
             Untouched,
@@ -1076,7 +1076,7 @@ fn every_refused_root_leaves_the_disk_unchanged() {
             "link as the root",
             move |b| {
                 link_dir(&b.join("sub"), &b.join("link"));
-                at(b, &format!("{s}link"))
+                Some(at(b, &format!("{s}link")))
             },
             LIVE,
             Untouched,
@@ -1085,7 +1085,7 @@ fn every_refused_root_leaves_the_disk_unchanged() {
             "root is a file",
             move |b| {
                 std::fs::write(b.join("live-root"), b"file").unwrap();
-                at(b, &format!("{s}live-root"))
+                Some(at(b, &format!("{s}live-root")))
             },
             LIVE,
             Untouched,
@@ -1103,7 +1103,7 @@ fn every_refused_root_leaves_the_disk_unchanged() {
                 }
                 #[cfg(windows)]
                 assert!(win::protect(&root, "(A;OICI;FR;;;WD)"));
-                at(b, &format!("{s}live-root"))
+                Some(at(b, &format!("{s}live-root")))
             },
             LIVE,
             Untouched,
@@ -1235,7 +1235,7 @@ fn every_refused_root_leaves_the_disk_unchanged() {
             let open = b.join("open");
             std::fs::create_dir(&open).unwrap();
             std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
-            at(b, &format!("{s}open{s}live-root"))
+            Some(at(b, &format!("{s}open{s}live-root")))
         },
         LIVE,
         Untouched,
@@ -1244,7 +1244,12 @@ fn every_refused_root_leaves_the_disk_unchanged() {
     // need) failing on the write path instead of panicking.
     #[cfg(windows)]
     rows.extend([
-        row("forward slash", |b| at(b, "/live-root"), LIVE, Untouched),
+        row(
+            "forward slash",
+            |b| Some(at(b, "/live-root")),
+            LIVE,
+            Untouched,
+        ),
         row(
             "only forward slashes",
             |b| {
@@ -1259,19 +1264,19 @@ fn every_refused_root_leaves_the_disk_unchanged() {
         ),
         row(
             "trailing dot alias",
-            |b| at(b, r"\live-root."),
+            |b| Some(at(b, r"\live-root.")),
             LIVE,
             Untouched,
         ),
         row(
             "trailing space alias",
-            |b| at(b, r"\live-root "),
+            |b| Some(at(b, r"\live-root ")),
             LIVE,
             Untouched,
         ),
         row(
             "alternate data stream",
-            |b| at(b, r"\live-root:stream"),
+            |b| Some(at(b, r"\live-root:stream")),
             LIVE,
             Untouched,
         ),

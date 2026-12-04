@@ -210,29 +210,46 @@ mod tests {
         }
     }
 
+    fn snapshot_for_source(
+        source: activity::Source,
+        t0: i64,
+        console: u32,
+        state: i32,
+        flags: i32,
+        (input, current): (i64, i64),
+        witness: Option<(u32, i32, &str, &str)>,
+    ) -> ConsoleTransitionSnapshot {
+        let mut snapshot = self::owner_snapshot(console, state, flags, input, current, witness);
+        if source == activity::Source::Local {
+            let active = snapshot.owner.owner_console_active();
+            snapshot.input = activity::Input {
+                source,
+                cursor: active.then(|| {
+                    if input == 1_000 {
+                        1
+                    } else {
+                        (input - t0).cast_unsigned() + 2
+                    }
+                }),
+                idle: active && snapshot.input.idle,
+            };
+            for wts in &mut snapshot.owner.wts {
+                wts.input = 0;
+            }
+        }
+        snapshot
+    }
+
     fn exercise_console_witness(source: activity::Source) {
         let t0 = 1_000 + IDLE_TICKS;
         let owner_snapshot = |console, state, flags, input, current, witness| {
-            let mut snapshot = self::owner_snapshot(console, state, flags, input, current, witness);
-            if source == activity::Source::Local {
-                let active = snapshot.owner.owner_console_active();
-                snapshot.input = activity::Input {
-                    source,
-                    cursor: active.then(|| {
-                        if input == 1_000 {
-                            1
-                        } else {
-                            (input - t0).cast_unsigned() + 2
-                        }
-                    }),
-                    idle: active && snapshot.input.idle,
-                };
-                for wts in &mut snapshot.owner.wts {
-                    wts.input = 0;
-                }
-            }
-            snapshot
+            snapshot_for_source(source, t0, console, state, flags, (input, current), witness)
         };
+        let assert_corroborated =
+            |machine: &mut ConsoleWitnessMachine, snap: &ConsoleTransitionSnapshot, phase| {
+                assert_eq!(machine.step(snap), ConsoleStep::Pending);
+                assert_eq!(machine.step(snap), ConsoleStep::PhaseMatched(phase));
+            };
         let enrolled = WtsAccount {
             user: "Witness".to_owned(),
             domain: "LOCAL".to_owned(),
@@ -268,8 +285,7 @@ mod tests {
             t0 + 250,
             None,
         );
-        assert_eq!(machine.step(&p0), ConsoleStep::Pending);
-        assert_eq!(machine.step(&p0), ConsoleStep::PhaseMatched(0));
+        assert_corroborated(&mut machine, &p0, 0);
 
         // Phase 1: lock.
         let p1 = owner_snapshot(
@@ -280,8 +296,7 @@ mod tests {
             t0 + 300,
             None,
         );
-        assert_eq!(machine.step(&p1), ConsoleStep::Pending);
-        assert_eq!(machine.step(&p1), ConsoleStep::PhaseMatched(1));
+        assert_corroborated(&mut machine, &p1, 1);
 
         // Phase 2: wrong witness closes immediately as Invalid.
         let wrong_witness = owner_snapshot(
@@ -306,8 +321,7 @@ mod tests {
             t0 + 400,
             Some((3, WTSActive, "Witness", "LOCAL")),
         );
-        assert_eq!(machine.step(&p2), ConsoleStep::Pending);
-        assert_eq!(machine.step(&p2), ConsoleStep::PhaseMatched(2));
+        assert_corroborated(&mut machine, &p2, 2);
 
         // Phase 3: owner disconnected while enrolled witness active.
         let p3 = owner_snapshot(
@@ -318,29 +332,37 @@ mod tests {
             t0 + 500,
             Some((3, WTSActive, "Witness", "LOCAL")),
         );
-        assert_eq!(machine.step(&p3), ConsoleStep::Pending);
-        assert_eq!(machine.step(&p3), ConsoleStep::PhaseMatched(3));
+        assert_corroborated(&mut machine, &p3, 3);
 
-        // Phase 4: return to original unlocked owner session with fresh unlock input.
-        let p4 = owner_snapshot(
+        // Phases 4 & 5: return to original unlocked owner session, then pass idle window.
+        assert_console_witness_return_and_idle(&mut machine, source, t0);
+    }
+
+    fn assert_console_witness_return_and_idle(
+        machine: &mut ConsoleWitnessMachine,
+        source: activity::Source,
+        t0: i64,
+    ) {
+        let p4 = snapshot_for_source(
+            source,
+            t0,
             2,
             WTSActive,
             WTS_SESSIONSTATE_UNLOCK.cast_signed(),
-            t0 + 600,
-            t0 + 650,
+            (t0 + 600, t0 + 650),
             None,
         );
         assert_eq!(machine.step(&p4), ConsoleStep::Pending);
         assert_eq!(machine.step(&p4), ConsoleStep::PhaseMatched(4));
-
         // Phase 5: recent input stays Pending until a fresh idle window passes.
         assert_eq!(machine.step(&p4), ConsoleStep::Pending);
-        let p5_idle = owner_snapshot(
+        let p5_idle = snapshot_for_source(
+            source,
+            t0,
             2,
             WTSActive,
             WTS_SESSIONSTATE_UNLOCK.cast_signed(),
-            t0 + 600,
-            t0 + 600 + IDLE_TICKS,
+            (t0 + 600, t0 + 600 + IDLE_TICKS),
             None,
         );
         assert_eq!(machine.step(&p5_idle), ConsoleStep::Pending);

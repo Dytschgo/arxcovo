@@ -265,14 +265,19 @@ async fn learner_terminal_crossing_refuses_strict_remote_after_local_binding_rem
     );
 }
 
-#[tokio::test]
-async fn learner_ballots_refuse_bound_founder_below_e_and_dispatch_after_e() {
+fn setup_founded_minted_store(
+    f: &Fixture,
+) -> (
+    tempfile::TempDir,
+    StateStore,
+    crate::cluster::enrollment::JoinAnchor,
+    crate::cluster::enrollment::JoinCode,
+) {
     use crate::cluster::{
         enrollment::{BoundVoters, JoinCode},
         membership::Membership as WireMembership,
     };
 
-    let f = Fixture::new();
     let dir = private_temp();
     let mut store = StateStore::open(
         dir.path(),
@@ -339,6 +344,18 @@ async fn learner_ballots_refuse_bound_founder_below_e_and_dispatch_after_e() {
             .authorize_peer(CLUSTER, node(2), f.server.digest()),
         Err(crate::cluster::enrollment::PeerRefusal::NotMember)
     );
+    (dir, store, anchor, code)
+}
+
+#[tokio::test]
+async fn learner_ballots_refuse_bound_founder_below_e_and_dispatch_after_e() {
+    let f = Fixture::new();
+    let (_dir, store, anchor, code) = setup_founded_minted_store(&f);
+    let pos = |index| LogPos {
+        term: 1,
+        leader: 1,
+        index,
+    };
 
     let sm = SmAdapter(Arc::new(Mutex::new(store)));
     let learner = learner_image(&f, 3, true, &sm);

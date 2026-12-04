@@ -188,42 +188,150 @@ fn slot_and_generation_disposal_enforce_monotonic_intent_and_block_arbitrary_abs
 
         // Now publish_build succeeds, forgets verification and seed native rows,
         // and keeps the sealed golden's native custody intact.
-        store::publish_build(
-            db,
-            activity,
-            slots,
-            build_request(1),
-            Guest::UbuntuX86_64,
-            proof,
-            NOW,
-        )?;
-        assert_eq!(
-            count(
-                db,
-                "SELECT count(*) FROM vm_native_generations WHERE generation=?1",
-                [verify.generation]
-            )?,
-            0
-        );
-        assert_eq!(
-            count(
-                db,
-                "SELECT count(*) FROM vm_native_slots WHERE generation=?1 AND role='seed'",
-                [primary.generation]
-            )?,
-            0
-        );
-        assert!(bound(db, primary)?);
-        // Sealed golden cannot be disposed under any scope.
-        assert!(!authorized(
-            db,
-            DisposalScope::Cleanup(CleanupKind::Build(slots.id)),
-            primary.generation,
-            Some(slots.pair.disk)
-        )?);
-        assert!(!authorized(db, auth, primary.generation, Some(slots.seed))?);
-        Ok(())
+        assert_build_publish_clears_transient_rows(
+            db, activity, slots, primary, verify, auth, proof,
+        )
     })
+}
+
+fn assert_build_publish_clears_transient_rows(
+    db: &Connection,
+    activity: i64,
+    slots: BuildSlots,
+    primary: Scope,
+    verify: Scope,
+    auth: DisposalScope,
+    proof: [ArtifactEvidence; 2],
+) -> Result<()> {
+    store::publish_build(
+        db,
+        activity,
+        slots,
+        build_request(1),
+        Guest::UbuntuX86_64,
+        proof,
+        NOW,
+    )?;
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM vm_native_generations WHERE generation=?1",
+            [verify.generation]
+        )?,
+        0
+    );
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM vm_native_slots WHERE generation=?1 AND role='seed'",
+            [primary.generation]
+        )?,
+        0
+    );
+    assert!(bound(db, primary)?);
+    // Sealed golden cannot be disposed under any scope.
+    assert!(!authorized(
+        db,
+        DisposalScope::Cleanup(CleanupKind::Build(slots.id)),
+        primary.generation,
+        Some(slots.pair.disk)
+    )?);
+    assert!(!authorized(db, auth, primary.generation, Some(slots.seed))?);
+    Ok(())
+}
+
+fn assert_failed_build_disposal_settlement(db: &Connection, done: ReconcileOutcome) -> Result<()> {
+    // 1. Failed build: settle_cleanup refuses while native disposal is incomplete.
+    let (activity, slots) = reserve_pending_build(db, 2)?;
+    let primary = scope(slots.pair.disk.generation, 20, 21);
+    bind(db, primary, Origin::Build)?;
+    intend_slot(db, primary, slots.seed)?;
+    identify_slot(db, primary, slots.seed, id(22))?;
+    store::identify(db, slots.seed, evidence(22, primary, b"seed"))?;
+    // Leave verification generation in `intended` -> `absent` (uncreated reservation).
+    intend_workspace(db, slots.verification.disk.generation, Origin::Build, id(1))?;
+    store::abandon_build(db, slots.id, activity, NOW)?;
+
+    let kind = CleanupKind::Build(slots.id);
+    let work = store::cleanup_work(db, kind)?.expect("build cleanup work");
+    // Volatile "disposed: true" without durable checkpoints MUST NOT settle.
+    assert!(!store::settle_cleanup(db, &work, NOW, done)?);
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM vm_build_intents WHERE id=?1 AND staging_bytes=8192",
+            [slots.id]
+        )?,
+        1
+    );
+
+    // Complete durable disposal for primary and settle uncreated verification.
+    let auth = DisposalScope::Cleanup(kind);
+    intend_slot_disposal(db, auth, primary, slots.seed, id(22))?;
+    slot_disposed(db, auth, primary, slots.seed, id(22))?;
+    intend_lease_disposal(db, auth, primary)?;
+    intend_directory_disposal(db, auth, primary)?;
+    generation_disposed(db, auth, primary)?;
+    // Verification is still `intended` (not `absent`), so settlement still refuses.
+    assert!(!store::settle_cleanup(db, &work, NOW, done)?);
+    settle_workspace_intent(
+        db,
+        slots.verification.disk.generation,
+        WorkspaceLeaf::Directory,
+        Presence::Absent,
+    )?;
+    assert!(store::settle_cleanup(db, &work, NOW, done)?);
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM vm_build_intents WHERE id=?1",
+            [slots.id]
+        )?,
+        0
+    );
+    assert_eq!(
+        count(db, "SELECT count(*) FROM vm_native_generations", [])?,
+        0
+    );
+    Ok(())
+}
+
+fn assert_static_role_disposal_fenced(
+    db: &Connection,
+    template: Id,
+    source_generation: Id,
+) -> Result<()> {
+    let static_vm = [0x41; 16];
+    let static_gen = [0x42; 16];
+    db.execute(
+        "INSERT INTO vm_static_instances(id,name,principal,host,template,source_generation,
+            recipe_digest,disk_digest,vars_digest,state,persistent,staging)
+         SELECT ?1,'static-a','alice',id,?2,?3,?4,?4,?4,1,4096,0
+         FROM vm_state_host WHERE singleton=1",
+        params![static_vm, template, source_generation, [4u8; 32]],
+    )?;
+    db.execute(
+        "INSERT INTO vm_generations(id,static_id,generation,active) VALUES(?1,?2,1,1)",
+        params![static_gen, static_vm],
+    )?;
+    let static_slot = ArtifactSlot {
+        generation: static_gen,
+        role: "static_disk",
+        key: [0x43; 16],
+    };
+    assert!(!authorized(
+        db,
+        DisposalScope::Cleanup(CleanupKind::Snapshot {
+            vm: static_vm,
+            generation: static_gen,
+        }),
+        static_gen,
+        Some(static_slot)
+    )?);
+    assert!(test_role("static_disk").is_none());
+    assert!(test_role("static_vars").is_none());
+    assert!(test_role("backup").is_none());
+    Ok(())
 }
 
 #[test]
@@ -232,62 +340,11 @@ fn settle_cleanup_revalidates_durable_native_disposal_and_fences_static_and_reco
     let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     store.transact(|db| {
-        // 1. Failed build: settle_cleanup refuses while native disposal is incomplete.
-        let (activity, slots) = reserve_pending_build(db, 2)?;
-        let primary = scope(slots.pair.disk.generation, 20, 21);
-        bind(db, primary, Origin::Build)?;
-        intend_slot(db, primary, slots.seed)?;
-        identify_slot(db, primary, slots.seed, id(22))?;
-        store::identify(db, slots.seed, evidence(22, primary, b"seed"))?;
-        // Leave verification generation in `intended` -> `absent` (uncreated reservation).
-        intend_workspace(db, slots.verification.disk.generation, Origin::Build, id(1))?;
-        store::abandon_build(db, slots.id, activity, NOW)?;
-
-        let kind = CleanupKind::Build(slots.id);
-        let work = store::cleanup_work(db, kind)?.expect("build cleanup work");
         let done = ReconcileOutcome {
             released: true,
             disposed: true,
         };
-        // Volatile "disposed: true" without durable checkpoints MUST NOT settle.
-        assert!(!store::settle_cleanup(db, &work, NOW, done)?);
-        assert_eq!(
-            count(
-                db,
-                "SELECT count(*) FROM vm_build_intents WHERE id=?1 AND staging_bytes=8192",
-                [slots.id]
-            )?,
-            1
-        );
-
-        // Complete durable disposal for primary and settle uncreated verification.
-        let auth = DisposalScope::Cleanup(kind);
-        intend_slot_disposal(db, auth, primary, slots.seed, id(22))?;
-        slot_disposed(db, auth, primary, slots.seed, id(22))?;
-        intend_lease_disposal(db, auth, primary)?;
-        intend_directory_disposal(db, auth, primary)?;
-        generation_disposed(db, auth, primary)?;
-        // Verification is still `intended` (not `absent`), so settlement still refuses.
-        assert!(!store::settle_cleanup(db, &work, NOW, done)?);
-        settle_workspace_intent(
-            db,
-            slots.verification.disk.generation,
-            WorkspaceLeaf::Directory,
-            Presence::Absent,
-        )?;
-        assert!(store::settle_cleanup(db, &work, NOW, done)?);
-        assert_eq!(
-            count(
-                db,
-                "SELECT count(*) FROM vm_build_intents WHERE id=?1",
-                [slots.id]
-            )?,
-            0
-        );
-        assert_eq!(
-            count(db, "SELECT count(*) FROM vm_native_generations", [])?,
-            0
-        );
+        assert_failed_build_disposal_settlement(db, done)?;
 
         // 2. Recovery work carries no deletion authority.
         let template = [0x31; 16];
@@ -372,36 +429,7 @@ fn settle_cleanup_revalidates_durable_native_disposal_and_fences_static_and_reco
         );
 
         // 3. Static VM roles and static_id generations are strictly refused.
-        let static_vm = [0x41; 16];
-        let static_gen = [0x42; 16];
-        db.execute(
-            "INSERT INTO vm_static_instances(id,name,principal,host,template,source_generation,
-                recipe_digest,disk_digest,vars_digest,state,persistent,staging)
-             SELECT ?1,'static-a','alice',id,?2,?3,?4,?4,?4,1,4096,0
-             FROM vm_state_host WHERE singleton=1",
-            params![static_vm, template, clone_scope.generation, [4u8; 32]],
-        )?;
-        db.execute(
-            "INSERT INTO vm_generations(id,static_id,generation,active) VALUES(?1,?2,1,1)",
-            params![static_gen, static_vm],
-        )?;
-        let static_slot = ArtifactSlot {
-            generation: static_gen,
-            role: "static_disk",
-            key: [0x43; 16],
-        };
-        assert!(!authorized(
-            db,
-            DisposalScope::Cleanup(CleanupKind::Snapshot {
-                vm: static_vm,
-                generation: static_gen,
-            }),
-            static_gen,
-            Some(static_slot)
-        )?);
-        assert!(test_role("static_disk").is_none());
-        assert!(test_role("static_vars").is_none());
-        assert!(test_role("backup").is_none());
+        assert_static_role_disposal_fenced(db, template, clone_scope.generation)?;
 
         // 4. Release-only expiry work is refused.
         let release_only_work = CleanupWork {

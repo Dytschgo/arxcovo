@@ -1,7 +1,11 @@
 //! Read-only IPv4 route measurement, independent of the dossier and QEMU.
 //! QEMU's reviewed backend also checks the route at the socket boundary.
 
-use super::*;
+#[cfg(test)]
+use super::projection;
+use super::{
+    Arc, Hash, NativeRefusal, PublicEgressPolicy, RouteObservation, Serialize, Shutdown, digest,
+};
 use crate::vm::public_egress::{
     EgressMode, FROZEN_DENY, Ipv4Cidr,
     qualification::{OpenTopology, denies_host_address},

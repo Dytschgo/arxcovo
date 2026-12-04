@@ -502,10 +502,12 @@ mod snapshot_tests {
     };
     use super::*;
     use crate::service::application::tests::private_temp;
-    #[test]
-    fn snapshot_literal_layout_joint_membership_native_limits_and_binding() {
+    type WireSnapshot = Snapshot<LeaderId, Members, Vec<u8>>;
+
+    fn build_joint_membership_snapshot(
+        cluster: [u8; 16],
+    ) -> (LogPos, Vec<u8>, Vec<u8>, WireSnapshot) {
         let dir = private_temp();
-        let cluster = [3; 16];
         let mut sm = StateStore::open(
             dir.path(),
             Init {
@@ -542,11 +544,6 @@ mod snapshot_tests {
         let membership = MembershipBlob::new(canonical.clone()).unwrap();
         let mp = LogPos { index: 1, ..pos };
         sm.apply(mp, &StoredEntry::Membership(membership)).unwrap();
-        let ballot = vote(StoredVote {
-            term: 9,
-            node: 7,
-            committed: true,
-        });
         let blob = sm.snapshot();
         let native = Snapshot {
             meta: openraft::SnapshotMeta {
@@ -555,6 +552,18 @@ mod snapshot_tests {
             },
             snapshot: blob.clone(),
         };
+        (mp, canonical, blob, native)
+    }
+
+    #[test]
+    fn snapshot_literal_layout_joint_membership_native_limits_and_binding() {
+        let cluster = [3; 16];
+        let (mp, canonical, blob, native) = build_joint_membership_snapshot(cluster);
+        let ballot = vote(StoredVote {
+            term: 9,
+            node: 7,
+            committed: true,
+        });
         let mut payload = [9u64.to_be_bytes(), 7u64.to_be_bytes()].concat();
         payload.extend([1, 1]);
         for n in [1u64, 7, 1] {

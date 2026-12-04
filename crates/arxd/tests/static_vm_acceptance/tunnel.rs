@@ -1,5 +1,82 @@
 use super::*;
 
+async fn run_publish_phase(
+    accept: &mut Acceptance<'_>,
+    plan: &StaticPlan,
+    vm: &str,
+    workspace: &Path,
+    (origin, ca, phase): (&StaticOriginWitness, &[u8], &'static str),
+    reference: &mut Option<Value>,
+) -> Result<()> {
+    assert_off(accept, vm).await?;
+    let (receipt, _, _) = accept
+        .vm_op("publish_site", "publish", 15, json!({"vm_id":vm}), VM_WORK)
+        .await?;
+    check(receipt["state"] == "succeeded", "publish_operation_failed")?;
+    accept.ledger.read(|ledger| {
+        ledger.published_pair(
+            vm,
+            &plan.compose.primary.hostname,
+            &plan.compose.secondary.hostname,
+        )
+    })?;
+    let status = rpc(accept.client, "publish_status", json!({"vm_id":vm})).await?;
+    let hosts = status["hosts"]
+        .as_array()
+        .ok_or(Failure::Check("published_routes"))?;
+    check(
+        status["phase"] == "published"
+            && status["host_count"] == 2
+            && hosts.len() == 2
+            && service_pairs(plan).iter().all(|(_, project, _)| {
+                hosts.iter().any(|child| {
+                    child["project_id"] == *project
+                        && child["state"] == "verified"
+                        && child["ambiguous"] == false
+                })
+            }),
+        "published_routes",
+    )?;
+    if reference.is_none() {
+        *reference = Some(media_reference(plan, origin, ca).await?);
+    }
+    let proof = observe(
+        workspace,
+        phase,
+        reference
+            .as_ref()
+            .ok_or(Failure::Check("media_reference"))?,
+    )
+    .await?;
+    accept
+        .evidence
+        .record(phase, &json!({"independent_witness_sha256":proof}));
+    if phase == "first" {
+        let (stop, _, _) = accept
+            .vm_op("vm_stop", "stop", 4, json!({"vm_id":vm}), VM_WORK)
+            .await?;
+        succeeded(&stop)?;
+        assert_off(accept, vm).await?;
+        let (start, _, _) = accept
+            .vm_op("vm_start", "start", 3, json!({"vm_id":vm}), VM_WORK)
+            .await?;
+        succeeded(&start)?;
+        let restarted = rpc(accept.client, "static_vm_get", json!({"vm_id":vm})).await?;
+        let new_origin = static_origin_witness(
+            &restarted,
+            vm,
+            &plan.static_vm.generation,
+            &hex::encode(id(&start, "operation_id")?),
+            &plan.public_egress.policy_sha256,
+        )?;
+        check(
+            new_origin.witness_id != origin.witness_id,
+            "tunnel_restart_witness",
+        )?;
+    }
+    Ok(())
+}
+
 /// This module is reachable only through the ignored owner public-tunnel entry point.
 pub(super) async fn journey(
     accept: &mut Acceptance<'_>,
@@ -19,72 +96,15 @@ pub(super) async fn journey(
     let mut reference = None;
     let result = async {
         for phase in ["first", "republished"] {
-            assert_off(accept, vm).await?;
-            let (receipt, _, _) = accept
-                .vm_op("publish_site", "publish", 15, json!({"vm_id":vm}), VM_WORK)
-                .await?;
-            check(receipt["state"] == "succeeded", "publish_operation_failed")?;
-            accept.ledger.read(|ledger| {
-                ledger.published_pair(
-                    vm,
-                    &plan.compose.primary.hostname,
-                    &plan.compose.secondary.hostname,
-                )
-            })?;
-            let status = rpc(accept.client, "publish_status", json!({"vm_id":vm})).await?;
-            let hosts = status["hosts"]
-                .as_array()
-                .ok_or(Failure::Check("published_routes"))?;
-            check(
-                status["phase"] == "published"
-                    && status["host_count"] == 2
-                    && hosts.len() == 2
-                    && service_pairs(plan).iter().all(|(_, project, _)| {
-                        hosts.iter().any(|child| {
-                            child["project_id"] == *project
-                                && child["state"] == "verified"
-                                && child["ambiguous"] == false
-                        })
-                    }),
-                "published_routes",
-            )?;
-            if reference.is_none() {
-                reference = Some(media_reference(plan, origin, ca).await?);
-            }
-            let proof = observe(
+            run_publish_phase(
+                accept,
+                plan,
+                vm,
                 &workspace,
-                phase,
-                reference
-                    .as_ref()
-                    .ok_or(Failure::Check("media_reference"))?,
+                (origin, ca, phase),
+                &mut reference,
             )
             .await?;
-            accept
-                .evidence
-                .record(phase, &json!({"independent_witness_sha256":proof}));
-            if phase == "first" {
-                let (stop, _, _) = accept
-                    .vm_op("vm_stop", "stop", 4, json!({"vm_id":vm}), VM_WORK)
-                    .await?;
-                succeeded(&stop)?;
-                assert_off(accept, vm).await?;
-                let (start, _, _) = accept
-                    .vm_op("vm_start", "start", 3, json!({"vm_id":vm}), VM_WORK)
-                    .await?;
-                succeeded(&start)?;
-                let restarted = rpc(accept.client, "static_vm_get", json!({"vm_id":vm})).await?;
-                let new_origin = static_origin_witness(
-                    &restarted,
-                    vm,
-                    &plan.static_vm.generation,
-                    &hex::encode(id(&start, "operation_id")?),
-                    &plan.public_egress.policy_sha256,
-                )?;
-                check(
-                    new_origin.witness_id != origin.witness_id,
-                    "tunnel_restart_witness",
-                )?;
-            }
         }
         Ok(())
     }

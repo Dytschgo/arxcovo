@@ -210,11 +210,7 @@ async fn serve_backup_payloads(
     releases: Arc<AtomicU64>,
     return_after_last_release: bool,
 ) -> DuplexStream {
-    use arx_guest::compose::{
-        ComposeRequest as Req, ComposeResponse as Resp, OperationKind, OperationStage,
-        OperationState, OperationView, RejectCode, encode_base64,
-    };
-    use arx_guest::compose_backup::{BACKUP_CHUNK_BYTES, chunk_count};
+    use arx_guest::compose::ComposeRequest as Req;
 
     let mut active: Option<(String, Vec<u8>, String)> = None;
     loop {
@@ -227,125 +223,124 @@ async fn serve_backup_payloads(
             break;
         }
         let req: Req = serde_json::from_slice(&buf).unwrap();
-        match req {
-            Req::ComposeOperation { id, operation_id } => {
-                let resp = match &active {
-                    Some((op, _, _)) if *op == operation_id => Resp::ComposeOperationState {
-                        id,
-                        operation: OperationView {
-                            operation_id,
-                            kind: OperationKind::Backup,
-                            project_id: "calm-life".into(),
-                            revision: 1,
-                            state: OperationState::Succeeded,
-                            stage: OperationStage::Settled,
-                            failure: None,
-                            restored_previous: false,
-                        },
-                    },
-                    _ => Resp::ComposeRejected {
-                        id,
-                        code: RejectCode::UnknownOperation,
-                        rule: None,
-                    },
-                };
-                fake_compose_reply(&mut peer, resp).await;
-            }
-            Req::ComposeBackupBegin {
-                id,
-                operation_id,
-                generation: g,
-                project_id,
-                volume,
-                database,
-                ..
-            } => {
-                assert_eq!(g, boot);
-                assert_eq!(project_id, "calm-life");
-                assert_eq!(volume, "data");
-                assert_eq!(database, "calm-life.sqlite3");
-                let (data, digest) = payloads.pop_front().unwrap();
-                active = Some((operation_id.clone(), data, digest));
-                fake_compose_reply(
-                    &mut peer,
-                    Resp::ComposeOperationState {
-                        id,
-                        operation: OperationView {
-                            operation_id,
-                            kind: OperationKind::Backup,
-                            project_id,
-                            revision: 1,
-                            state: OperationState::Succeeded,
-                            stage: OperationStage::Settled,
-                            failure: None,
-                            restored_previous: false,
-                        },
-                    },
-                )
-                .await;
-            }
-            Req::ComposeBackupMeta { id, operation_id } => {
-                let (op, data, digest) = active.as_ref().unwrap();
-                assert_eq!(op, &operation_id);
-                fake_compose_reply(
-                    &mut peer,
-                    Resp::ComposeBackupReady {
-                        id,
-                        operation_id,
-                        project_id: "calm-life".into(),
-                        revision: 1,
-                        total_bytes: data.len() as u64,
-                        chunks: chunk_count(data.len() as u64).unwrap(),
-                        digest: digest.clone(),
-                    },
-                )
-                .await;
-            }
-            Req::ComposeBackupChunk {
-                id,
-                operation_id,
-                index,
-            } => {
-                let (op, data, _) = active.as_ref().unwrap();
-                assert_eq!(op, &operation_id);
-                let start = index as usize * BACKUP_CHUNK_BYTES;
-                let end = (start + BACKUP_CHUNK_BYTES).min(data.len());
-                fake_compose_reply(
-                    &mut peer,
-                    Resp::ComposeBackupData {
-                        id,
-                        operation_id,
-                        index,
-                        data: encode_base64(&data[start..end]),
-                    },
-                )
-                .await;
-            }
-            Req::ComposeBackupRelease { id, operation_id } => {
-                if active
-                    .as_ref()
-                    .is_some_and(|(op, _, _)| op == &operation_id)
-                {
-                    active = None;
-                }
-                releases.fetch_add(1, Ordering::SeqCst);
-                fake_compose_reply(
-                    &mut peer,
-                    Resp::ComposeBackupReleased {
-                        id,
-                        operation_id,
-                        removed: true,
-                    },
-                )
-                .await;
-                if return_after_last_release && payloads.is_empty() {
-                    break;
-                }
-            }
-            _ => panic!("unexpected compose request"),
+        let (resp, should_break) = handle_backup_payload_request(
+            req,
+            boot,
+            &mut payloads,
+            &mut active,
+            &releases,
+            return_after_last_release,
+        );
+        fake_compose_reply(&mut peer, resp).await;
+        if should_break {
+            break;
         }
     }
     peer
+}
+
+fn handle_backup_payload_request(
+    req: arx_guest::compose::ComposeRequest,
+    boot: u64,
+    payloads: &mut std::collections::VecDeque<(Vec<u8>, String)>,
+    active: &mut Option<(String, Vec<u8>, String)>,
+    releases: &Arc<AtomicU64>,
+    return_after_last_release: bool,
+) -> (arx_guest::compose::ComposeResponse, bool) {
+    use arx_guest::compose::{
+        ComposeRequest as Req, ComposeResponse as Resp, RejectCode, encode_base64,
+    };
+    use arx_guest::compose_backup::{BACKUP_CHUNK_BYTES, chunk_count};
+
+    match req {
+        Req::ComposeOperation { id, operation_id } => {
+            let resp = match active {
+                Some((op, _, _)) if *op == operation_id => {
+                    backup_succeeded_response(id, operation_id, "calm-life".into())
+                }
+                _ => Resp::ComposeRejected {
+                    id,
+                    code: RejectCode::UnknownOperation,
+                    rule: None,
+                },
+            };
+            (resp, false)
+        }
+        Req::ComposeBackupBegin {
+            id,
+            operation_id,
+            generation: g,
+            project_id,
+            volume,
+            database,
+            ..
+        } => {
+            assert_eq!(g, boot);
+            assert_eq!(project_id, "calm-life");
+            assert_eq!(volume, "data");
+            assert_eq!(database, "calm-life.sqlite3");
+            let (data, digest) = payloads.pop_front().unwrap();
+            *active = Some((operation_id.clone(), data, digest));
+            (
+                backup_succeeded_response(id, operation_id, project_id),
+                false,
+            )
+        }
+        Req::ComposeBackupMeta { id, operation_id } => {
+            let (op, data, digest) = active.as_ref().unwrap();
+            assert_eq!(op, &operation_id);
+            (
+                Resp::ComposeBackupReady {
+                    id,
+                    operation_id,
+                    project_id: "calm-life".into(),
+                    revision: 1,
+                    total_bytes: data.len() as u64,
+                    chunks: chunk_count(data.len() as u64).unwrap(),
+                    digest: digest.clone(),
+                },
+                false,
+            )
+        }
+        Req::ComposeBackupChunk {
+            id,
+            operation_id,
+            index,
+        } => {
+            let (op, data, _) = active.as_ref().unwrap();
+            assert_eq!(op, &operation_id);
+            let start = index as usize * BACKUP_CHUNK_BYTES;
+            let end = (start + BACKUP_CHUNK_BYTES).min(data.len());
+            (
+                Resp::ComposeBackupData {
+                    id,
+                    operation_id,
+                    index,
+                    data: encode_base64(&data[start..end]),
+                },
+                false,
+            )
+        }
+        Req::ComposeBackupRelease { id, operation_id } => {
+            if active
+                .as_ref()
+                .is_some_and(|(op, _, _)| op == &operation_id)
+            {
+                *active = None;
+            }
+            releases.fetch_add(1, Ordering::SeqCst);
+            let done = return_after_last_release && payloads.is_empty();
+            (
+                Resp::ComposeBackupReleased {
+                    id,
+                    operation_id,
+                    removed: true,
+                },
+                done,
+            )
+        }
+        _ => panic!("unexpected compose request"),
+    }
 }
 
 fn admit_test_backup(
@@ -408,82 +403,20 @@ async fn static_retirement_after_session_lookup_refuses_fresh_compose_and_backup
     let boot = 6101;
     let supervisor = h.supervisor();
     let mut backup_peer = backup_test_peer(&h, vm_id, generation, boot).await;
-    let (host_io, mut compose_peer) = tokio::io::duplex(64 * 1024);
-    let (channel, ()) = tokio::join!(
-        crate::vm::guest::ComposeChannel::negotiate(host_io, boot, &supervisor.cancel),
-        fake_compose_hello(&mut compose_peer, boot)
-    );
     let store = supervisor.controller.compose_store();
-    supervisor
-        .compose
-        .attach(
-            store,
-            vm_id,
-            compose::Session::new(generation, channel.unwrap()),
-        )
-        .unwrap();
+    let mut compose_peer =
+        attach_compose_test_peer(supervisor, store, vm_id, generation, boot).await;
     let selection = supervisor.static_selection().unwrap();
     assert!(supervisor.static_refusal().is_none());
-    let rows = || {
-        store
-            .read_only(|db| {
-                Ok([
-                    "vm_operations",
-                    "vm_compose_operations",
-                    "vm_compose_backup_ops",
-                ]
-                .map(|table| {
-                    crate::store::vm::count(db, &format!("SELECT count(*) FROM {table}"), [])
-                        .unwrap()
-                }))
-            })
-            .unwrap()
-    };
-    let before = rows();
+    let before = backup_admission_op_rows(store);
     let args = |project: &str, n| json!({"vm_id":vm,"project_id":project,"request_id":key(n)});
 
     // Both sessions are live and admissible; the watch retires only after
     // each dispatcher sampled the selection and looked up its session.
-    for (tool, n) in [("compose_start", 6120), ("compose_backup", 6121)] {
-        selection.revive_fixture_network();
-        supervisor
-            .retire_static_after_lookup
-            .store(true, Ordering::Release);
-        let refused = call(&a, tool, args("calm-life", n)).await;
-        assert_eq!(
-            refused["reason"], "network_fence_unverified",
-            "{tool}: {refused}"
-        );
-        assert!(
-            !supervisor
-                .retire_static_after_lookup
-                .load(Ordering::Acquire),
-            "{tool} reached the hook"
-        );
-        assert_eq!(rows(), before, "{tool} wrote a fresh intent row");
-    }
-
-    // The watch retires inside fresh admission, after the first in-store
-    // fence passed: inside the backup capacity callback, and once the
-    // Compose admission wrote its fresh rows. The transaction rolls back.
-    for (tool, n) in [("compose_start", 6122), ("compose_backup", 6123)] {
-        selection.revive_fixture_network();
-        supervisor
-            .retire_static_in_admission
-            .store(true, Ordering::Release);
-        let refused = call(&a, tool, args("calm-life", n)).await;
-        assert_eq!(
-            refused["reason"], "network_fence_unverified",
-            "{tool}: {refused}"
-        );
-        assert!(
-            !supervisor
-                .retire_static_in_admission
-                .load(Ordering::Acquire),
-            "{tool} reached fresh admission"
-        );
-        assert_eq!(rows(), before, "{tool} committed a fresh intent row");
-    }
+    assert_retired_fresh_compose_and_backup_refused(
+        supervisor, selection, &a, store, before, &args,
+    )
+    .await;
 
     // Existing receipts on two projects, admitted while the selection is live.
     selection.revive_fixture_network();
@@ -509,7 +442,7 @@ async fn static_retirement_after_session_lookup_refuses_fresh_compose_and_backup
         })
         .unwrap();
     let backup = admit_test_backup(&h, &second, 6131);
-    let admitted = rows();
+    let admitted = backup_admission_op_rows(store);
 
     // Replays answer from their receipts even when the watch retires
     // after the session lookup, and never drive the cached session.
@@ -539,7 +472,7 @@ async fn static_retirement_after_session_lookup_refuses_fresh_compose_and_backup
             "{tool} replay entered fresh admission"
         );
     }
-    assert_eq!(rows(), admitted);
+    assert_eq!(backup_admission_op_rows(store), admitted);
     // Neither replay drove guest I/O through the retired selection: a
     // spawned drive registers its intent before the dispatch returns.
     assert!(
@@ -576,35 +509,11 @@ async fn static_retirement_backup_none_capacity_rolls_back_bookkeeping() {
     let supervisor = h.supervisor();
     let mut backup_peer = backup_test_peer(&h, vm_id, generation, boot).await;
     let store = supervisor.controller.compose_store();
-    let selection = supervisor.static_selection().unwrap();
+    assert!(supervisor.static_selection().is_some());
     assert!(supervisor.static_refusal().is_none());
 
-    let high_water = || -> i64 {
-        store
-            .read_only(|db| {
-                Ok(db.query_row(
-                    "SELECT high_water_ms FROM vm_retry_clock WHERE singleton=1",
-                    [],
-                    |r| r.get(0),
-                )?)
-            })
-            .unwrap()
-    };
-    let op_rows = || {
-        store
-            .read_only(|db| {
-                Ok([
-                    "vm_operations",
-                    "vm_compose_operations",
-                    "vm_compose_backup_ops",
-                ]
-                .map(|table| {
-                    crate::store::vm::count(db, &format!("SELECT count(*) FROM {table}"), [])
-                        .unwrap()
-                }))
-            })
-            .unwrap()
-    };
+    let high_water = || retry_clock_high_water(store);
+    let op_rows = || backup_admission_op_rows(store);
 
     let orphan_backup_id: Id = [0xC1; 16];
     let orphan_op_id: Id = [0xC2; 16];
@@ -640,66 +549,16 @@ async fn static_retirement_backup_none_capacity_rolls_back_bookkeeping() {
     *supervisor.compose_backup.capacity.lock().unwrap() = None;
     let rows_before = op_rows();
 
-    // Watch retires inside the capacity callback while capacity is `None`:
-    // wire response must be `network_fence_unverified` and both the
-    // retry-clock advance and orphan pruning must roll back.
-    selection.revive_fixture_network();
-    supervisor
-        .retire_static_in_admission
-        .store(true, Ordering::Release);
-    let retired = call(
+    assert_retired_and_live_backup_none_capacity(
+        supervisor,
         &a,
-        "compose_backup",
-        json!({"vm_id":vm,"project_id":"calm-life","request_id":key(6210)}),
+        &vm,
+        (clock_before, advanced_now, rows_before),
+        &high_water,
+        &orphan_count,
+        &op_rows,
     )
     .await;
-    assert_eq!(
-        retired["reason"], "network_fence_unverified",
-        "retired backup with None capacity: {retired}"
-    );
-    assert!(
-        !supervisor
-            .retire_static_in_admission
-            .load(Ordering::Acquire),
-        "compose_backup did not reach capacity callback hook"
-    );
-    assert_eq!(
-        high_water(),
-        clock_before,
-        "retired backup committed retry-clock advance"
-    );
-    assert_eq!(
-        orphan_count(),
-        1,
-        "retired backup committed orphaned cleaned backup pruning"
-    );
-    assert_eq!(op_rows(), rows_before);
-
-    // Live control: watch stays live with `capacity == None`. Must return
-    // `not_ready` and commit the preceding retry-clock advance and pruning
-    // (proving those mutations genuinely ran before `check_disk`).
-    selection.revive_fixture_network();
-    let live = call(
-        &a,
-        "compose_backup",
-        json!({"vm_id":vm,"project_id":"calm-life","request_id":key(6211)}),
-    )
-    .await;
-    assert_eq!(
-        live["reason"], "not_ready",
-        "live backup with None capacity: {live}"
-    );
-    assert_eq!(
-        high_water(),
-        advanced_now,
-        "live backup control did not advance retry clock"
-    );
-    assert_eq!(
-        orphan_count(),
-        0,
-        "live backup control did not prune orphaned cleaned backup"
-    );
-    assert_eq!(op_rows(), rows_before);
 
     assert_no_queued_frame(&mut backup_peer).await;
     drop(a);
@@ -738,20 +597,10 @@ async fn static_retirement_compose_typed_refusal_rolls_back_bookkeeping() {
             compose::Session::new(generation, channel.unwrap()),
         )
         .unwrap();
-    let selection = supervisor.static_selection().unwrap();
+    assert!(supervisor.static_selection().is_some());
     assert!(supervisor.static_refusal().is_none());
 
-    let high_water = || -> i64 {
-        store
-            .read_only(|db| {
-                Ok(db.query_row(
-                    "SELECT high_water_ms FROM vm_retry_clock WHERE singleton=1",
-                    [],
-                    |r| r.get(0),
-                )?)
-            })
-            .unwrap()
-    };
+    let high_water = || retry_clock_high_water(store);
 
     let expired_op_id: Id = [0xD1; 16];
     let expired_req_key: Id = [0xD2; 16];
@@ -794,6 +643,235 @@ async fn static_retirement_compose_typed_refusal_rolls_back_bookkeeping() {
     h.now.store(advanced_now, Ordering::Relaxed);
     let unknown_release = hex::encode([0xEEu8; 16]);
 
+    assert_retired_and_live_compose_typed_refusal(
+        supervisor,
+        &a,
+        &vm,
+        &unknown_release,
+        (clock_before, advanced_now),
+        &high_water,
+        &expired_op_count,
+    )
+    .await;
+
+    assert_no_queued_frame(&mut compose_peer).await;
+    drop(a);
+    h.shutdown().await.unwrap();
+}
+
+fn backup_succeeded_response(
+    id: u32,
+    operation_id: String,
+    project_id: String,
+) -> arx_guest::compose::ComposeResponse {
+    use arx_guest::compose::{
+        ComposeResponse as Resp, OperationKind, OperationStage, OperationState, OperationView,
+    };
+    Resp::ComposeOperationState {
+        id,
+        operation: OperationView {
+            operation_id,
+            kind: OperationKind::Backup,
+            project_id,
+            revision: 1,
+            state: OperationState::Succeeded,
+            stage: OperationStage::Settled,
+            failure: None,
+            restored_previous: false,
+        },
+    }
+}
+
+async fn attach_compose_test_peer(
+    supervisor: &Supervisor,
+    store: &crate::store::vm::VmStore,
+    vm_id: Id,
+    generation: Id,
+    boot: u64,
+) -> DuplexStream {
+    let (host_io, mut compose_peer) = tokio::io::duplex(64 * 1024);
+    let (channel, ()) = tokio::join!(
+        crate::vm::guest::ComposeChannel::negotiate(host_io, boot, &supervisor.cancel),
+        fake_compose_hello(&mut compose_peer, boot)
+    );
+    supervisor
+        .compose
+        .attach(
+            store,
+            vm_id,
+            compose::Session::new(generation, channel.unwrap()),
+        )
+        .unwrap();
+    compose_peer
+}
+
+fn backup_admission_op_rows(store: &crate::store::vm::VmStore) -> [i64; 3] {
+    store
+        .read_only(|db| {
+            Ok([
+                "vm_operations",
+                "vm_compose_operations",
+                "vm_compose_backup_ops",
+            ]
+            .map(|table| {
+                crate::store::vm::count(db, &format!("SELECT count(*) FROM {table}"), []).unwrap()
+            }))
+        })
+        .unwrap()
+}
+
+fn retry_clock_high_water(store: &crate::store::vm::VmStore) -> i64 {
+    store
+        .read_only(|db| {
+            Ok(db.query_row(
+                "SELECT high_water_ms FROM vm_retry_clock WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+async fn assert_retired_fresh_compose_and_backup_refused(
+    supervisor: &Supervisor,
+    selection: &crate::mcp::vm::selected_static::SelectedStatic,
+    a: &Client,
+    store: &crate::store::vm::VmStore,
+    before: [i64; 3],
+    args: &impl Fn(&str, u64) -> Value,
+) {
+    for (tool, n) in [("compose_start", 6120), ("compose_backup", 6121)] {
+        selection.revive_fixture_network();
+        supervisor
+            .retire_static_after_lookup
+            .store(true, Ordering::Release);
+        let refused = call(a, tool, args("calm-life", n)).await;
+        assert_eq!(
+            refused["reason"], "network_fence_unverified",
+            "{tool}: {refused}"
+        );
+        assert!(
+            !supervisor
+                .retire_static_after_lookup
+                .load(Ordering::Acquire),
+            "{tool} reached the hook"
+        );
+        assert_eq!(
+            backup_admission_op_rows(store),
+            before,
+            "{tool} wrote a fresh intent row"
+        );
+    }
+
+    // The watch retires inside fresh admission, after the first in-store
+    // fence passed: inside the backup capacity callback, and once the
+    // Compose admission wrote its fresh rows. The transaction rolls back.
+    for (tool, n) in [("compose_start", 6122), ("compose_backup", 6123)] {
+        selection.revive_fixture_network();
+        supervisor
+            .retire_static_in_admission
+            .store(true, Ordering::Release);
+        let refused = call(a, tool, args("calm-life", n)).await;
+        assert_eq!(
+            refused["reason"], "network_fence_unverified",
+            "{tool}: {refused}"
+        );
+        assert!(
+            !supervisor
+                .retire_static_in_admission
+                .load(Ordering::Acquire),
+            "{tool} reached fresh admission"
+        );
+        assert_eq!(
+            backup_admission_op_rows(store),
+            before,
+            "{tool} committed a fresh intent row"
+        );
+    }
+}
+
+async fn assert_retired_and_live_backup_none_capacity(
+    supervisor: &Supervisor,
+    a: &Client,
+    vm: &Value,
+    (clock_before, advanced_now, rows_before): (i64, i64, [i64; 3]),
+    high_water: &dyn Fn() -> i64,
+    orphan_count: &dyn Fn() -> i64,
+    op_rows: &dyn Fn() -> [i64; 3],
+) {
+    let selection = supervisor.static_selection().unwrap();
+    // Watch retires inside the capacity callback while capacity is `None`:
+    // wire response must be `network_fence_unverified` and both the
+    // retry-clock advance and orphan pruning must roll back.
+    selection.revive_fixture_network();
+    supervisor
+        .retire_static_in_admission
+        .store(true, Ordering::Release);
+    let retired = call(
+        a,
+        "compose_backup",
+        json!({"vm_id":vm,"project_id":"calm-life","request_id":key(6210)}),
+    )
+    .await;
+    assert_eq!(
+        retired["reason"], "network_fence_unverified",
+        "retired backup with None capacity: {retired}"
+    );
+    assert!(
+        !supervisor
+            .retire_static_in_admission
+            .load(Ordering::Acquire),
+        "compose_backup did not reach capacity callback hook"
+    );
+    assert_eq!(
+        high_water(),
+        clock_before,
+        "retired backup committed retry-clock advance"
+    );
+    assert_eq!(
+        orphan_count(),
+        1,
+        "retired backup committed orphaned cleaned backup pruning"
+    );
+    assert_eq!(op_rows(), rows_before);
+
+    // Live control: watch stays live with `capacity == None`. Must return
+    // `not_ready` and commit the preceding retry-clock advance and pruning
+    // (proving those mutations genuinely ran before `check_disk`).
+    selection.revive_fixture_network();
+    let live = call(
+        a,
+        "compose_backup",
+        json!({"vm_id":vm,"project_id":"calm-life","request_id":key(6211)}),
+    )
+    .await;
+    assert_eq!(
+        live["reason"], "not_ready",
+        "live backup with None capacity: {live}"
+    );
+    assert_eq!(
+        high_water(),
+        advanced_now,
+        "live backup control did not advance retry clock"
+    );
+    assert_eq!(
+        orphan_count(),
+        0,
+        "live backup control did not prune orphaned cleaned backup"
+    );
+    assert_eq!(op_rows(), rows_before);
+}
+
+async fn assert_retired_and_live_compose_typed_refusal(
+    supervisor: &Supervisor,
+    a: &Client,
+    vm: &Value,
+    unknown_release: &str,
+    (clock_before, advanced_now): (i64, i64),
+    high_water: &dyn Fn() -> i64,
+    expired_op_count: &dyn Fn() -> i64,
+) {
+    let selection = supervisor.static_selection().unwrap();
     // Watch retires inside fresh Compose admission on a typed refusal:
     // wire response must be `network_fence_unverified` and both the
     // retry-clock advance and expired-op pruning must roll back.
@@ -802,7 +880,7 @@ async fn static_retirement_compose_typed_refusal_rolls_back_bookkeeping() {
         .retire_static_in_admission
         .store(true, Ordering::Release);
     let retired = call(
-        &a,
+        a,
         "compose_deploy",
         json!({
             "vm_id": vm,
@@ -837,7 +915,7 @@ async fn static_retirement_compose_typed_refusal_rolls_back_bookkeeping() {
     // Must return `not_found` and commit both bookkeeping mutations.
     selection.revive_fixture_network();
     let live = call(
-        &a,
+        a,
         "compose_deploy",
         json!({
             "vm_id": vm,
@@ -861,8 +939,4 @@ async fn static_retirement_compose_typed_refusal_rolls_back_bookkeeping() {
         0,
         "live compose_deploy control did not prune expired operation"
     );
-
-    assert_no_queued_frame(&mut compose_peer).await;
-    drop(a);
-    h.shutdown().await.unwrap();
 }

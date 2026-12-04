@@ -829,6 +829,11 @@ mod native_glue {
         smuggled.splice(at..at, br#","endpoint":"192.0.2.7:443""#.iter().copied());
         assert!(!accepts(FileKind::Inputs, &smuggled));
 
+        assert_incomplete_writer_encodings(binding, &diagnostics);
+    }
+
+    fn assert_incomplete_writer_encodings(binding: Binding, diagnostics: &[Diagnostic]) {
+        use arxd::vm::qualification::schema_accepts;
         let unmeasured: Vec<String> = Dependencies {
             artifact: Measured::Unmeasured,
             host: Measured::Unmeasured,
@@ -868,7 +873,7 @@ mod native_glue {
             Some(Stage::Cleanup),
             FileKind::ALL.to_vec()
         )));
-        for &late in &diagnostics {
+        for &late in diagnostics {
             assert!(incomplete(&summary(
                 Some(late),
                 Some(Stage::DisposableStore),

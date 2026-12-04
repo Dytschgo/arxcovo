@@ -1,6 +1,17 @@
 //! Install the reviewed TEST adapters under one foreground selection.
 
-use super::*;
+#[cfg(test)]
+use super::{
+    Action, ClockReading, Connection, Ordering, Path, Shutdown, SnapshotRequest, VmPolicy, json,
+    parse_id, qualification_record,
+};
+use super::{
+    Arc, BuildAdmission, BuildRequest, CloneAdmission, ClonePublication, Controller, DiskClaim,
+    Duration, FailureReason, Fault, ForegroundClock, Gate, HostObservation, INVALID, Id, Instant,
+    Mutation, NOT_FOUND, NativeRefusal, Operation, Outcome, Refusal, Request, SHUTDOWN,
+    STATE_UNAVAILABLE, SealedGolden, Status, Subject, Supervisor, Value, VmInventory,
+    VmRuntimeProfile, Work, native_reason, native_run, owned_worker, receipt,
+};
 use crate::store::vm::native::recovery;
 use crate::vm::{
     qualification::{ForegroundQualification, NativeRecovery, TEST_RESOURCES},
@@ -505,8 +516,8 @@ impl SelectedTest {
                             let result = selected.native_source().snapshot_test(
                                 ctl,
                                 selected,
-                                worker,
-                                work,
+                                &worker,
+                                &work,
                                 cutoff,
                                 &supervisor.cancel,
                                 runtime,

@@ -1458,6 +1458,58 @@ fn assert_v14_bounded_failed_rows(
     })
 }
 
+fn assert_v14_failed_and_settled_cap(
+    db: &Connection,
+    vm: Id,
+    gen_id: Id,
+    target: &crate::vm::compose::Target,
+    t: i64,
+) -> Result<()> {
+    let i_clean = compose::admit_backup(
+        db,
+        "alice",
+        target,
+        v14_req_key(1, t),
+        gen_id,
+        1,
+        t,
+        |_, _| Ok(Ok(())),
+    )?
+    .unwrap();
+    compose::settle_backup_failed(db, &i_clean, "backup_not_found", false, true, t)?;
+
+    let i_partial = compose::admit_backup(
+        db,
+        "alice",
+        target,
+        v14_req_key(2, t),
+        gen_id,
+        1,
+        t,
+        |_, _| Ok(Ok(())),
+    )?
+    .unwrap();
+    compose::settle_backup_failed(db, &i_partial, "simulated_crash", false, false, t)?;
+    assert_eq!(compose::settled_backup_count(db, target)?, 0);
+
+    // Settle 2 backups on target.
+    for n in [3u8, 4] {
+        let intent = compose::admit_backup(
+            db,
+            "alice",
+            target,
+            v14_req_key(u64::from(n), t),
+            gen_id,
+            1,
+            t,
+            |_, _| Ok(Ok(())),
+        )?
+        .unwrap();
+        compose::settle_backup_succeeded(db, &intent, 4096, [n; 32], 1, [2; 16], [n; 16], t)?;
+    }
+    assert_v14_synthetic_cap_refusal(db, vm, gen_id, target, t)
+}
+
 #[test]
 fn v14_rollback_retry_retention_cap_retire_and_bounded_failed_rows() -> Result<()> {
     // 1. Injected v14 upgrade failure rolls back cleanly and retries to v14.
@@ -1476,51 +1528,7 @@ fn v14_rollback_retry_retention_cap_retire_and_bounded_failed_rows() -> Result<(
 
     // 2. Failed, cleaned, and partial_uncertain rows do NOT count toward the 2-copy cap.
     let t = NOW;
-    store.transact(|db| {
-        let i_clean = compose::admit_backup(
-            db,
-            "alice",
-            &target1,
-            v14_req_key(1, t),
-            gen_id,
-            1,
-            t,
-            |_, _| Ok(Ok(())),
-        )?
-        .unwrap();
-        compose::settle_backup_failed(db, &i_clean, "backup_not_found", false, true, t)?;
-
-        let i_partial = compose::admit_backup(
-            db,
-            "alice",
-            &target1,
-            v14_req_key(2, t),
-            gen_id,
-            1,
-            t,
-            |_, _| Ok(Ok(())),
-        )?
-        .unwrap();
-        compose::settle_backup_failed(db, &i_partial, "simulated_crash", false, false, t)?;
-        assert_eq!(compose::settled_backup_count(db, &target1)?, 0);
-
-        // Settle 2 backups on target1.
-        for n in [3u8, 4] {
-            let intent = compose::admit_backup(
-                db,
-                "alice",
-                &target1,
-                v14_req_key(u64::from(n), t),
-                gen_id,
-                1,
-                t,
-                |_, _| Ok(Ok(())),
-            )?
-            .unwrap();
-            compose::settle_backup_succeeded(db, &intent, 4096, [n; 32], 1, [2; 16], [n; 16], t)?;
-        }
-        assert_v14_synthetic_cap_refusal(db, vm, gen_id, &target1, t)
-    })?;
+    store.transact(|db| assert_v14_failed_and_settled_cap(db, vm, gen_id, &target1, t))?;
     drop(store);
 
     // 3. Reopen store: retention cap survives reopen and applies per project.

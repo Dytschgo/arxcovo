@@ -403,6 +403,12 @@ async fn rpc_snapshot_does_not_hold_heartbeat_client_and_stream_is_sequential() 
     assert!(matches!(output[1],Ok(Ok(Some(pos))) if pos==log_id(7,1,1)));
     assert_eq!(&spy.calls.lock().unwrap()[2..], expected.as_slice());
     // A protocol conflict terminates the pinned sequential stream after one RPC.
+    assert_conflict_terminates_sequential_stream(&fixture).await;
+}
+
+async fn assert_conflict_terminates_sequential_stream(fixture: &Fixture) {
+    use futures_util::StreamExt;
+    use openraft::network::NetStreamAppend;
     let spy = Spy::exact(Some(Err(AppendError::Conflict {
         log_id: log_id(1, 1, 0),
         hint: None,
@@ -778,6 +784,41 @@ async fn rpc_snapshot_nondefault_membership_independent_binding_matrix() {
     let mut digest = blob.clone();
     let last = digest.len() - 1;
     digest[last] ^= 1;
+    let foreign_blob = foreign_cluster_snapshot_blob(&f, &m);
+    let mut oversized_header = valid[..44].to_vec();
+    oversized_header[8..12].copy_from_slice(&20552u32.to_be_bytes());
+    let cases = [
+        oversized_header,
+        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 1), &m, &foreign_blob),
+        independent_snapshot_frame(CLUSTER, (1, 1, 2), (1, 1, 1), &m, &blob),
+        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 0), &m, &blob),
+        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 1), &config, &blob),
+        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 1), &address, &blob),
+        independent_snapshot_frame([2; 16], (1, 1, 1), (1, 1, 1), &m, &blob),
+        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 1), &m, &corrupt),
+        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 1), &m, &digest),
+        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 1), &m, &vec![0; 16385]),
+    ];
+    for frame in cases {
+        let spy = rpc_spy(false);
+        let mut owner = f.owner(2, spy.clone());
+        let result = raw_request(&f, &mut owner, &frame, false).await;
+        let closed = owner.close().await;
+        assert!(result.is_err() && spy.calls.lock().unwrap().is_empty());
+        assert!(closed.is_ok() && reclaimed(&owner));
+    }
+    let mut too_large = snap;
+    too_large.snapshot = vec![0; 16385];
+    assert!(peer_wire::encode_snapshot(route(), v, &too_large).is_err());
+    // Absolute decoder envelope: even all maximum fields cannot reach 16 KiB.
+    let envelope = 8 + 2 + 25 + 1 + 24 + 2 + 4096 + 34 + 2 + 16 * 40 + 32;
+    assert_eq!(envelope, 4866);
+    assert_eq!(envelope + 55 * 209, 16361);
+    assert!(envelope + 56 * 209 > 16384);
+}
+
+fn foreign_cluster_snapshot_blob(f: &Fixture, m: &[u8]) -> Vec<u8> {
+    use super::super::MembershipBlob;
     let foreign_dir = private_temp();
     let mut foreign = StateStore::open(
         foreign_dir.path(),
@@ -812,42 +853,12 @@ async fn rpc_snapshot_nondefault_membership_independent_binding_matrix() {
                 leader: 1,
                 index: 1,
             },
-            &StoredEntry::Membership(MembershipBlob::new(m.clone()).unwrap()),
+            &StoredEntry::Membership(MembershipBlob::new(m.to_vec()).unwrap()),
         )
         .unwrap();
     let foreign_blob = foreign.snapshot();
     assert!(StateStore::inspect_snapshot(&foreign_blob, [2; 16]).is_ok());
-    drop(foreign);
-    let mut oversized_header = valid[..44].to_vec();
-    oversized_header[8..12].copy_from_slice(&20552u32.to_be_bytes());
-    let cases = [
-        oversized_header,
-        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 1), &m, &foreign_blob),
-        independent_snapshot_frame(CLUSTER, (1, 1, 2), (1, 1, 1), &m, &blob),
-        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 0), &m, &blob),
-        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 1), &config, &blob),
-        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 1), &address, &blob),
-        independent_snapshot_frame([2; 16], (1, 1, 1), (1, 1, 1), &m, &blob),
-        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 1), &m, &corrupt),
-        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 1), &m, &digest),
-        independent_snapshot_frame(CLUSTER, (1, 1, 1), (1, 1, 1), &m, &vec![0; 16385]),
-    ];
-    for frame in cases {
-        let spy = rpc_spy(false);
-        let mut owner = f.owner(2, spy.clone());
-        let result = raw_request(&f, &mut owner, &frame, false).await;
-        let closed = owner.close().await;
-        assert!(result.is_err() && spy.calls.lock().unwrap().is_empty());
-        assert!(closed.is_ok() && reclaimed(&owner));
-    }
-    let mut too_large = snap;
-    too_large.snapshot = vec![0; 16385];
-    assert!(peer_wire::encode_snapshot(route(), v, &too_large).is_err());
-    // Absolute decoder envelope: even all maximum fields cannot reach 16 KiB.
-    let envelope = 8 + 2 + 25 + 1 + 24 + 2 + 4096 + 34 + 2 + 16 * 40 + 32;
-    assert_eq!(envelope, 4866);
-    assert_eq!(envelope + 55 * 209, 16361);
-    assert!(envelope + 56 * 209 > 16384);
+    foreign_blob
 }
 
 #[tokio::test]

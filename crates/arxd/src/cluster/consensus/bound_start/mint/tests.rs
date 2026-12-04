@@ -202,13 +202,19 @@ fn owner_mint_accepts_only_first_result_from_exact_epoch_above_floor() {
             expires_ms: EXPIRES,
         })
     };
-    assert_eq!(first_expiry(view(), FLOOR, MINT, outcome()), Some(EXPIRES));
+    assert_eq!(
+        first_expiry(view(), FLOOR, MINT, outcome().as_ref()),
+        Some(EXPIRES)
+    );
     for position in [
         FLOOR,
         LogPos { term: 5, ..MINT },
         LogPos { leader: 1, ..MINT },
     ] {
-        assert_eq!(first_expiry(view(), FLOOR, position, outcome()), None);
+        assert_eq!(
+            first_expiry(view(), FLOOR, position, outcome().as_ref()),
+            None
+        );
     }
     assert_eq!(first_expiry(view(), FLOOR, MINT, None), None);
     assert_eq!(
@@ -216,7 +222,7 @@ fn owner_mint_accepts_only_first_result_from_exact_epoch_above_floor() {
             view(),
             FLOOR,
             MINT,
-            Some(Outcome::Rejected(
+            Some(&Outcome::Rejected(
                 crate::cluster::enrollment::Reject::CodeIdCollision
             )),
         ),
@@ -227,7 +233,7 @@ fn owner_mint_accepts_only_first_result_from_exact_epoch_above_floor() {
             view(),
             FLOOR,
             MINT,
-            Some(Outcome::Minted {
+            Some(&Outcome::Minted {
                 replay: true,
                 expires_ms: EXPIRES
             })
