@@ -17,6 +17,8 @@ use std::{
 };
 
 #[cfg(test)]
+mod files_tests;
+#[cfg(test)]
 mod mcp_tests;
 #[cfg(test)]
 mod read_tests;
