@@ -35,12 +35,7 @@ macro_rules! stage {
 }
 #[cfg(test)]
 fn diagnostic_failure(valid: bool, wait: Option<u32>) {
-    diag::failure(
-        || unsafe { GetLastError() },
-        valid,
-        wait,
-        diagnostic_snapshot,
-    );
+    diag::failure(last_error, valid, wait, diagnostic_snapshot);
 }
 #[cfg(test)]
 fn diagnostic_snapshot() {
@@ -109,6 +104,9 @@ use super::{
     Cancellation, Execution, Limits, Ordering, Path, PathBuf, Reason, Request, ResultData,
     Settings, StopReason, bounded_text, environment, quote, redact,
 };
+use crate::win32::current_process;
+#[cfg(test)]
+use crate::win32::last_error;
 use std::{
     ffi::c_void,
     mem::{size_of, zeroed},
@@ -300,7 +298,7 @@ fn facts(process: HANDLE) -> std::result::Result<Facts, Reason> {
 }
 pub(super) fn preflight() -> std::result::Result<(), Reason> {
     diagnostic!(diag::role(diag::Role::Daemon));
-    let f = facts(unsafe { GetCurrentProcess() })?;
+    let f = facts(current_process())?;
     policy(&f).map_err(|_| Reason::PreflightFailed)
 }
 /// The current token's profile directory, for best-effort output redaction only.
@@ -594,7 +592,7 @@ fn run_inner(
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut daemon = {
         diagnostic!(diag::role(diag::Role::Daemon));
-        facts(unsafe { GetCurrentProcess() })?
+        facts(current_process())?
     };
     // The only bypass is a unit-test call; no binary/config/CLI can select it.
     if !(cfg!(test) && fixture) {

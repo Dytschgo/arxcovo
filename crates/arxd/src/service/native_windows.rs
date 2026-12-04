@@ -3,6 +3,7 @@ use super::super::{
     layout::{Ace, Platform},
 };
 use super::*;
+use crate::win32::{drive_type, file_information, last_error};
 use std::{
     os::windows::{
         ffi::OsStrExt,
@@ -11,7 +12,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_NONE_MAPPED, GENERIC_READ, GetLastError, INVALID_HANDLE_VALUE, LocalFree},
+    Foundation::{ERROR_NONE_MAPPED, GENERIC_READ, INVALID_HANDLE_VALUE, LocalFree},
     NetworkManagement::NetManagement::*,
     Security::{Authorization::*, *},
     Storage::FileSystem::*,
@@ -93,7 +94,7 @@ fn lookup(name: &str) -> Result<(Vec<u32>, SID_NAME_USE), Error> {
         )
     } == 0
     {
-        return Err(lookup_failure(unsafe { GetLastError() }));
+        return Err(lookup_failure(last_error()));
     }
     Ok((sid, kind))
 }
@@ -123,7 +124,7 @@ pub fn account(value: &str) -> Result<Account, Error> {
             )
         } == 0
         {
-            return Err(lookup_failure(unsafe { GetLastError() }));
+            return Err(lookup_failure(last_error()));
         }
         if kind != SidTypeUser {
             return Err(Error::Identity);
@@ -314,7 +315,7 @@ fn open_impl(
     let text = path.to_str().ok_or(Error::Layout)?;
     let mut current = std::path::PathBuf::from(format!("{}\\", &text[..2]));
     let root = wide(current.to_str().ok_or(Error::Layout)?);
-    if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 {
+    if drive_type(&root) != 3 {
         return Err(Error::Layout);
     } // DRIVE_FIXED
     let mut ancestors = Vec::new();
@@ -353,9 +354,10 @@ fn open_impl(
             return Err(Error::Layout);
         }
         let file = unsafe { File::from_raw_handle(h) };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        if unsafe { GetFileInformationByHandle(h, &raw mut info) } == 0
-            || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        let Some(info) = file_information(h) else {
+            return Err(Error::Layout);
+        };
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
             || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != (!leaf || directory)
             || (leaf && !directory && info.nNumberOfLinks != 1)
         {

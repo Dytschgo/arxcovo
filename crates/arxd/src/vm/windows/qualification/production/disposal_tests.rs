@@ -445,15 +445,10 @@ impl SweepFixture {
 }
 
 fn default_owner_sid() -> (LocalSid, String) {
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
+    let token = current_process_token(TOKEN_QUERY).unwrap();
     let data = token_data(&token, TokenOwner).unwrap();
     let sid = unsafe { (*data.as_ptr().cast::<TOKEN_OWNER>()).Owner };
-    let mut text = std::ptr::null_mut();
-    assert_ne!(unsafe { ConvertSidToStringSidW(sid, &raw mut text) }, 0);
-    let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
-    let string = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) }).unwrap();
-    unsafe { LocalFree(text.cast()) };
+    let string = String::from_utf16(&sid_wide(sid, 256).unwrap()).unwrap();
     (LocalSid::parse(&string).unwrap(), string)
 }
 
@@ -1932,7 +1927,7 @@ fn recovery_fixture_owner_does_not_change_production_token_user() {
     NativeRecovery::open_with_owner(fx.store(), fx.state_root(), fx.owner_sid(), &guards).unwrap();
 
     let token_user = current_user().unwrap();
-    let owners_match = unsafe { EqualSid(user_sid(&token_user), fx.owner_sid().0) } != 0;
+    let owners_match = equal_sid(user_sid(&token_user), fx.owner_sid().0) != 0;
     assert_eq!(
         super::super::recovery::StorePins::open(&fx.production).is_ok(),
         owners_match

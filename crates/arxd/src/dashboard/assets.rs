@@ -240,15 +240,10 @@ fn check(file: &File, directory: bool) -> Result<(u64, u64)> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        let Some(info) = crate::win32::file_information(file.as_raw_handle()) else {
+            anyhow::bail!("invalid dashboard asset handle");
         };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: file keeps the borrowed handle open; info is writable storage.
-        ensure!(
-            unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } != 0,
-            "invalid dashboard asset handle"
-        );
         ensure!(
             info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
             "dashboard asset reparse point"

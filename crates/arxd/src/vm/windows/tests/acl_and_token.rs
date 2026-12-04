@@ -39,19 +39,8 @@ pub(super) fn current_user() -> (Vec<usize>, String) {
     // The pseudo-handle needs no close; the token handle is owned.
     let token = current_process_token(TOKEN_QUERY).unwrap();
     let data = token_data(&token, TokenUser).unwrap();
-    let mut text = null_mut();
-    // The SID stays inside `data`; the string is LocalFree'd after copying.
-    let string = unsafe {
-        let sid = (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-        succeeded(ConvertSidToStringSidW(sid, &raw mut text)).unwrap();
-        let mut len = 0;
-        while *text.add(len) != 0 {
-            len += 1;
-        }
-        let string = String::from_utf16(std::slice::from_raw_parts(text, len)).unwrap();
-        LocalFree(text.cast());
-        string
-    };
+    // The SID stays inside `data` for the caller; only the rendered string is copied.
+    let string = String::from_utf16(&sid_wide(token_user_sid(&data), 256).unwrap()).unwrap();
     (data, string)
 }
 

@@ -6,7 +6,9 @@ use super::{
     Child, Elevation, Nonce, PeerProbe, PipeName, Platform, Refusal, Session, TokenFacts,
     TokenLevel, worker_args, worker_session,
 };
-use crate::win32::{Attributes, kill_on_close_job, pipe_server, process_signaled, token_data};
+use crate::win32::{
+    Attributes, kill_on_close_job, pipe_server, process_signaled, resume_thread, token_data,
+};
 use std::{
     ffi::c_void,
     io,
@@ -54,8 +56,8 @@ use windows_sys::Win32::{
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
             EXTENDED_STARTUPINFO_PRESENT, GetCurrentThread, OpenThreadToken,
-            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW,
-            TerminateProcess, WaitForSingleObject,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTUPINFOEXW, TerminateProcess,
+            WaitForSingleObject,
         },
     },
 };
@@ -317,7 +319,7 @@ impl Child for NativeChild {
             .ok_or_else(|| io::Error::other("already resumed"))?;
         // SAFETY: the live initial-thread handle returned by creation, owned
         // here and closed after this call.
-        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+        if resume_thread(thread.as_raw_handle()) == u32::MAX {
             return Err(last());
         }
         Ok(())

@@ -9,19 +9,9 @@ use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 
 fn user() -> (Vec<usize>, String) {
-    let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
+    let token = current_process_token(TOKEN_QUERY).unwrap();
     let data = token_data(&token, TokenUser).unwrap();
-    let sid = unsafe { (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let mut text = null_mut();
-    assert_ne!(
-        unsafe {
-            windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &raw mut text)
-        },
-        0
-    );
-    let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
-    let string = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) }).unwrap();
-    unsafe { LocalFree(text.cast()) };
+    let string = String::from_utf16(&sid_wide(token_user_sid(&data), 256).unwrap()).unwrap();
     (data, string)
 }
 

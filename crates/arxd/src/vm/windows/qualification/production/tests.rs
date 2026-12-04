@@ -8,9 +8,7 @@ use crate::vm::{
     static_web::OriginPortLease,
 };
 use std::os::windows::ffi::OsStrExt;
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-};
+use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 
 #[path = "custody_tests.rs"]
 pub(in crate::vm::windows::qualification) mod custody;
@@ -52,43 +50,22 @@ fn pair(generation: Id) -> PairSlots {
 }
 
 fn current_user_sid() -> (Vec<usize>, String) {
-    let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
+    let token = current_process_token(TOKEN_QUERY).unwrap();
     let data = token_data(&token, TokenUser).unwrap();
-    let sid = unsafe { (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let mut text = null_mut();
-    assert_ne!(unsafe { ConvertSidToStringSidW(sid, &raw mut text) }, 0);
-    let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
-    let string = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) }).unwrap();
-    unsafe { LocalFree(text.cast()) };
+    let string = String::from_utf16(&sid_wide(token_user_sid(&data), 256).unwrap()).unwrap();
     (data, string)
 }
 
 pub(super) fn sid_ptr(data: &[usize]) -> PSID {
-    unsafe { (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    token_user_sid(data)
 }
 
 pub(super) fn create_dir_sddl(parent: &Path, name: &str, sddl: &str) -> LocalPath {
     let path = parent.join(name);
-    let mut descriptor = null_mut();
-    let wide_sddl: Vec<u16> = OsStr::new(sddl).encode_wide().chain(Some(0)).collect();
-    assert_ne!(
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide_sddl.as_ptr(),
-                1,
-                &raw mut descriptor,
-                null_mut(),
-            )
-        },
-        0
-    );
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: struct_size_u32::<SECURITY_ATTRIBUTES>(),
-        lpSecurityDescriptor: descriptor,
-        bInheritHandle: 0,
-    };
-    let ok = unsafe { CreateDirectoryW(wide(&path).as_ptr(), &raw const attributes) };
-    unsafe { LocalFree(descriptor) };
+    let descriptor = LocalSecurity::parse(sddl).unwrap();
+    let attributes = descriptor.attributes().unwrap();
+    let ok = create_directory(&wide(&path), Some(&attributes));
+    drop(descriptor);
     assert_ne!(ok, 0, "{}", io::Error::last_os_error());
     LocalPath::parse(path.to_str().unwrap()).unwrap()
 }

@@ -1330,7 +1330,7 @@ fn network_diagnostic(
 ::std::include!("native/host.rs");
 
 pub(in crate::vm::windows::qualification) fn cpu_scope() -> Result<u32, ReserveCheck> {
-    let process = unsafe { GetCurrentProcess() };
+    let process = current_process();
     check_cpu_scope(
         || {
             let mut in_job = 0;

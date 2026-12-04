@@ -1,5 +1,5 @@
 use super::{LocalSid, VmToken, ptr_of, vm_acl, wide};
-use crate::win32::succeeded;
+use crate::win32::{equal_sid, succeeded};
 use std::{
     io,
     ptr::{null, null_mut},
@@ -417,7 +417,7 @@ fn logon_station(token: &VmToken, attrs: &SECURITY_ATTRIBUTES) -> io::Result<(St
     let (name, flags) = station_identity(station.0)?;
     check_station(&name, flags, &expected)?;
     let security = ObjectSecurity::read(station.0)?;
-    let exact_owner = unsafe { EqualSid(security.owner, token.account.0) } != 0;
+    let exact_owner = equal_sid(security.owner, token.account.0) != 0;
     // Record the DACL shape without logging the logon LUID or any SID.
     tracing::debug!(
         ace_count = unsafe { (*security.acl).AceCount },
@@ -621,25 +621,22 @@ fn verify_desktop(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{process_token, token_data};
+    use super::super::token_data;
     use super::*;
     use crate::win32::owned;
+    use crate::win32::{current_process_token, sid_wide, token_user_sid};
     use std::os::windows::io::{AsRawHandle, OwnedHandle};
     use windows_sys::Win32::{
         Security::{
-            AccessCheck,
-            Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            },
+            AccessCheck, Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
             DuplicateToken, GENERIC_MAPPING, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
             PRIVILEGE_SET, SecurityImpersonation, SetSecurityDescriptorGroup, TOKEN_DUPLICATE,
-            TOKEN_QUERY, TOKEN_USER, TokenUser,
+            TOKEN_QUERY, TokenUser,
         },
         Storage::FileSystem::{
             DELETE, STANDARD_RIGHTS_EXECUTE, STANDARD_RIGHTS_READ, STANDARD_RIGHTS_WRITE,
             WRITE_DAC, WRITE_OWNER,
         },
-        System::Threading::GetCurrentProcess,
     };
 
     #[test]
@@ -738,18 +735,7 @@ mod tests {
 
     fn token_user_sid_string(token: &OwnedHandle) -> String {
         let user_data = token_data(token, TokenUser).unwrap();
-        let user_sid = unsafe { (*user_data.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-        let mut sid_text = null_mut();
-        succeeded(unsafe { ConvertSidToStringSidW(user_sid, &raw mut sid_text) }).unwrap();
-        unsafe {
-            let mut len = 0;
-            while *sid_text.add(len) != 0 {
-                len += 1;
-            }
-            let text = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, len));
-            LocalFree(sid_text.cast());
-            text
-        }
+        String::from_utf16_lossy(&sid_wide(token_user_sid(&user_data), 256).unwrap())
     }
 
     fn assert_station_descriptor_matches(
@@ -879,11 +865,7 @@ mod tests {
         assert_eq!(STATION_ACCOUNT, 0x0002_0024);
         assert_eq!(STATION_LOGON, 0x0002_012f);
 
-        let parent_primary = process_token(
-            unsafe { GetCurrentProcess() },
-            TOKEN_QUERY | TOKEN_DUPLICATE,
-        )
-        .unwrap();
+        let parent_primary = current_process_token(TOKEN_QUERY | TOKEN_DUPLICATE).unwrap();
         let sid = token_user_sid_string(&parent_primary);
         let account = LocalSid::parse(&sid).unwrap();
         let owner_rights = LocalSid::parse(OWNER_RIGHTS_SID).unwrap();

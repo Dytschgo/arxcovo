@@ -1343,20 +1343,17 @@ fn roots_disjoint(
 fn empty_job() -> Result<(), NativeRefusal> {
     let reason = NativeRefusal::JobUnverified;
     let job = Job::new(JOB_MEMORY_BYTES, Some(JOB_CPU_RATE)).map_err(|_| reason)?;
-    let mut flags = 0;
     // Query only our own empty, unnamed Job. Assignment, nesting and
     // supervisor loss are later stages and cannot be inferred here.
-    if unsafe { GetHandleInformation(job.0.as_raw_handle(), &raw mut flags) } == 0
-        || flags & HANDLE_FLAG_INHERIT != 0
-        || !matches!(job.active(), Ok(0))
-    {
+    let flags = handle_flags(job.0.as_raw_handle()).map_err(|_| reason)?;
+    if flags & HANDLE_FLAG_INHERIT != 0 || !matches!(job.active(), Ok(0)) {
         return Err(reason);
     }
     Ok(())
 }
 
 fn current_user() -> io::Result<Vec<usize>> {
-    let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    let token = current_process_token(TOKEN_QUERY)?;
     token_data(&token, TokenUser)
 }
 
@@ -1390,29 +1387,18 @@ fn local(raw: &str) -> Result<LocalPath, NativeRefusal> {
 }
 
 fn canonical_sid(raw: &str) -> Result<LocalSid, NativeRefusal> {
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     let reason = NativeRefusal::IdentityUnverified;
     if raw.len() > 184 || !raw.starts_with("S-1-") {
         return Err(reason);
     }
     let sid = LocalSid::parse(raw).map_err(|_| reason)?;
-    let mut output = null_mut();
     // The OS round trip rejects aliases and noncanonical SID spellings.
-    if unsafe { ConvertSidToStringSidW(sid.0, &raw mut output) } == 0 || output.is_null() {
+    let expected: Vec<u16> = raw.encode_utf16().collect();
+    let rendered = sid_wide(sid.0, expected.len().saturating_add(1)).map_err(|_| reason)?;
+    if rendered != expected {
         return Err(reason);
     }
-    let expected = wide(raw);
-    let mut matches = true;
-    for (i, &unit) in expected.iter().enumerate() {
-        // ConvertSidToStringSidW returned a terminated allocation. Stop at
-        // the first mismatch, including an early terminator.
-        if unsafe { *output.add(i) } != unit {
-            matches = false;
-            break;
-        }
-    }
-    unsafe { LocalFree(output.cast()) };
-    matches.then_some(sid).ok_or(reason)
+    Ok(sid)
 }
 
 /// The 16 bytes of an `8-4-4-4-12` hexadecimal GUID spelling.
@@ -1708,7 +1694,7 @@ fn lsa_logon(luid: &LUID, owner: PSID) -> Option<LsaLogon> {
         logon_type: record.LogonType,
         session: record.Session,
         logon_time: record.LogonTime,
-        owner: !record.Sid.is_null() && unsafe { EqualSid(record.Sid, owner) } != 0,
+        owner: !record.Sid.is_null() && equal_sid(record.Sid, owner) != 0,
         user: lsa_text(&record.UserName),
         domain: lsa_text(&record.LogonDomain),
     };
@@ -1738,7 +1724,7 @@ fn console_evidence(
     };
     let (second, account_again) = wts_sample(session).ok_or(reason)?;
     let lsa_second = lsa_logon(&luid, token.account.0).ok_or(reason)?;
-    let actual = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).map_err(|_| reason)?;
+    let actual = current_process_token(TOKEN_QUERY).map_err(|_| reason)?;
     let now_identity = inspect_token_identity(
         &actual,
         &token.account,
@@ -1750,14 +1736,14 @@ fn console_evidence(
     let token_stable = now_identity.session == session
         && now_identity.authentication.LowPart == luid.LowPart
         && now_identity.authentication.HighPart == luid.HighPart
-        && unsafe { EqualSid(now_identity.logon_sid(), token.identity.logon_sid()) } != 0;
+        && equal_sid(now_identity.logon_sid(), token.identity.logon_sid()) != 0;
     let mut time = FILETIME::default();
     unsafe { GetSystemTimeAsFileTime(&raw mut time) };
     let now =
         ((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)).cast_signed();
     Ok(ConsoleEvidence {
         token_session: session,
-        active_console: unsafe { WTSGetActiveConsoleSessionId() },
+        active_console: active_console_session_id(),
         accounts: [account, account_again],
         wts: [first, second],
         lsa: [lsa_first, lsa_second],

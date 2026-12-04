@@ -112,21 +112,20 @@ fn windows_id(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<ObjectId
     use windows_sys::Win32::{
         Foundation::INVALID_HANDLE_VALUE,
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK,
         },
     };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(());
     }
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe {
-        if GetFileType(handle) != FILE_TYPE_DISK
-            || GetFileInformationByHandle(handle, &raw mut info) == 0
-        {
-            return Err(());
-        }
-    }
+    let info = if crate::win32::file_type(handle) == FILE_TYPE_DISK {
+        crate::win32::file_information(handle)
+    } else {
+        None
+    };
+    let Some(info) = info else {
+        return Err(());
+    };
     if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
         || info.nNumberOfLinks != 1
     {

@@ -122,13 +122,9 @@ fn object(file: &File) -> Result<ObjectId> {
 #[cfg(windows)]
 fn object(file: &File) -> Result<ObjectId> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+    let Some(info) = crate::win32::file_information(file.as_raw_handle()) else {
         return Err(Refusal::Unavailable);
-    }
+    };
     if info.dwFileAttributes & 0x400 != 0
         || (info.dwFileAttributes & 0x10 == 0 && info.nNumberOfLinks != 1)
     {

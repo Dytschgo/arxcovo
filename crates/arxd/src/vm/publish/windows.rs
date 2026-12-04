@@ -19,20 +19,17 @@ use windows_sys::Win32::{
     },
     Security::{
         Authorization::{
-            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+            SE_FILE_OBJECT,
         },
-        EqualSid, OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
+        OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_QUERY, TokenUser,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
-        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_INFO,
-        FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
-        FileDispositionInfoEx, GetDriveTypeW, GetFileInformationByHandle, OPEN_EXISTING,
-        SetFileInformationByHandle,
+        CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileDispositionInfo, FileDispositionInfoEx, OPEN_EXISTING, SetFileInformationByHandle,
     },
     System::{
         Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent},
@@ -44,8 +41,8 @@ use windows_sys::Win32::{
         Threading::{
             CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             EXTENDED_STARTUPINFO_PRESENT, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, ResumeThread,
-            STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOEXW, WaitForSingleObject,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW, WaitForSingleObject,
         },
     },
 };
@@ -53,7 +50,10 @@ use windows_sys::core::BOOL;
 
 use crate::{
     vm::paths::LocalPath,
-    win32::{Attributes, current_process_token, kill_on_close_job, token_data},
+    win32::{
+        Attributes, current_process_token, drive_type, equal_sid, file_information,
+        kill_on_close_job, resume_thread, sid_wide, token_data, token_user_sid,
+    },
 };
 
 fn ok(result: BOOL) -> io::Result<()> {
@@ -121,7 +121,7 @@ impl HeldPath {
         let path = PathBuf::from(local.as_str());
         let root = path.ancestors().last().ok_or_else(refuse)?;
         // DRIVE_FIXED. A drive-letter spelling alone also accepts mapped shares.
-        if unsafe { GetDriveTypeW(wide(root.as_os_str()).as_ptr()) } != 3 {
+        if drive_type(&wide(root.as_os_str())) != 3 {
             return Err(refuse());
         }
         let mut parents: Vec<_> = path.ancestors().skip(1).collect();
@@ -163,8 +163,7 @@ fn open_object(path: &Path, directory: bool) -> io::Result<File> {
         return Err(refuse());
     }
     if !directory {
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        ok(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) })?;
+        let info = file_information(file.as_raw_handle()).ok_or_else(io::Error::last_os_error)?;
         if info.nNumberOfLinks != 1 {
             return Err(refuse());
         }
@@ -183,16 +182,13 @@ fn token_user() -> io::Result<Vec<usize>> {
 pub(in crate::vm) fn create_private(path: &Path) -> io::Result<File> {
     let user = token_user()?;
     // The SID lives in `user`, which outlives every use below.
-    let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let mut text = null_mut();
-    ok(unsafe { ConvertSidToStringSidW(sid, &raw mut text) })?;
-    // SDDL SID strings are short and NUL-terminated.
-    let length = (0..256).find(|&index| unsafe { *text.add(index) } == 0);
-    let sid_text = length.map(|length| {
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) })
-    });
-    unsafe { LocalFree(text.cast()) };
-    let sid_text = sid_text.ok_or_else(refuse)?;
+    // SDDL SID strings are short and NUL-terminated. A conversion failure keeps
+    // the OS error; a missing terminator is the same refusal as a bad path.
+    let sid_text = match sid_wide(token_user_sid(&user), 256) {
+        Ok(units) => String::from_utf16_lossy(&units),
+        Err(error) if error.raw_os_error().is_some() => return Err(error),
+        Err(_) => return Err(refuse()),
+    };
     let sddl = wide(OsStr::new(&format!("O:{sid_text}D:P(A;;FA;;;{sid_text})")));
     let mut descriptor = null_mut();
     ok(unsafe {
@@ -301,8 +297,7 @@ fn require_owner(file: &File) -> io::Result<()> {
         return Err(refuse());
     }
     // Both SIDs are backed by live OS-validated buffers.
-    let matches = !owner.is_null()
-        && unsafe { EqualSid(owner, (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid) != 0 };
+    let matches = !owner.is_null() && equal_sid(owner, token_user_sid(&user)) != 0;
     unsafe { LocalFree(descriptor) };
     if matches { Ok(()) } else { Err(refuse()) }
 }
@@ -388,7 +383,7 @@ impl Process {
         let process = owned(info.hProcess)?;
         let thread = owned(info.hThread)?;
         // The initial thread can run only once the kernel assigned the Job.
-        if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
+        if resume_thread(thread.as_raw_handle()) != 1 {
             return Err(refuse());
         }
         Ok(Self {

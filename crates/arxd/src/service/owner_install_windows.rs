@@ -8,6 +8,7 @@ use super::{
         OpenError, OwnerGuard, ProtectionPolicy, descriptor, enable_restore, pin_chain, structural,
     },
 };
+use crate::win32::{create_directory, last_error};
 use std::{
     fs::File,
     io::Read,
@@ -274,8 +275,8 @@ fn directory(path: &Path, policy: &ProtectionPolicy, share: u32) -> Result<File,
         lpSecurityDescriptor: sd.as_ptr(),
         bInheritHandle: 0,
     };
-    let made = unsafe { CreateDirectoryW(name.as_ptr(), &raw const sa) } != 0;
-    if !made && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+    let made = create_directory(&name, Some(&sa)) != 0;
+    if !made && last_error() != ERROR_ALREADY_EXISTS {
         return Err(Failure::Io.into());
     }
     let f = existing(path, READ, share)?.ok_or(Failure::Io)?;
