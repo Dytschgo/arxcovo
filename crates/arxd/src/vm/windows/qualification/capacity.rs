@@ -189,7 +189,7 @@ pub(super) fn anchor_volume(
         .ok_or(reason)?;
     let guid_bytes = parse_guid(&guid[11..47]).ok_or(reason)?;
     // Only a fixed local volume (drive type 3) can hold the trial store.
-    if unsafe { GetDriveTypeW(wide(&guid).as_ptr()) } != 3 {
+    if drive_type(&wide(&guid)) != 3 {
         return Err(reason);
     }
     let root = open_directory(&guid).map_err(|_| reason)?;

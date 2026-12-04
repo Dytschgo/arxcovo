@@ -1099,20 +1099,19 @@ fn pin_directory(path: &Path) -> Result<std::fs::File> {
 
 #[cfg(windows)]
 fn directory_identity(file: &std::fs::File) -> Result<(u64, u64)> {
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::AsHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK,
     };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let handle = file.as_handle();
     // The handle is owned by `file` for the duration of both queries.
-    anyhow::ensure!(
-        unsafe {
-            GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK
-                && GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) != 0
-        },
-        "VM state identity unavailable"
-    );
+    let info = if crate::win32::file_type(handle) == FILE_TYPE_DISK {
+        crate::win32::file_information(handle)
+    } else {
+        None
+    };
+    anyhow::ensure!(info.is_some(), "VM state identity unavailable");
+    let info = info.expect("disk file information");
     anyhow::ensure!(
         info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
             == FILE_ATTRIBUTE_DIRECTORY,

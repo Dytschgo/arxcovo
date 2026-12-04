@@ -1,4 +1,5 @@
 use super::{ClientError, ClientHandle, PostCreateOps};
+use crate::win32::{drive_type, file_information};
 use std::{
     ffi::c_void,
     fs::File,
@@ -24,7 +25,7 @@ use windows_sys::Win32::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
         FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FlushFileBuffers,
-        GetDriveTypeW, GetFileInformationByHandle, GetFileType, OPEN_EXISTING, READ_CONTROL,
+        GetFileType, OPEN_EXISTING, READ_CONTROL,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -218,9 +219,7 @@ pub(super) struct Facts {
     pub(super) dacl: Option<Vec<Ace>>,
 }
 fn information(handle: ClientHandle<'_>) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
-    let mut info = MaybeUninit::uninit();
-    bool_result(unsafe { GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) })?;
-    Ok(unsafe { info.assume_init() })
+    file_information(handle).ok_or_else(io::Error::last_os_error)
 }
 fn facts(handle: ClientHandle<'_>) -> io::Result<Facts> {
     unsafe {
@@ -317,7 +316,7 @@ impl Parent {
     pub(super) fn open(out: &str) -> Result<Self, ClientError> {
         let user =
             user(&token().map_err(|_| ClientError::Parent)?).map_err(|_| ClientError::Parent)?;
-        if unsafe { GetDriveTypeW(wide(&out[..3]).as_ptr()) } != 3
+        if drive_type(&wide(&out[..3])) != 3
         /* DRIVE_FIXED; no additional Windows API feature needed */
         {
             return Err(ClientError::Parent);

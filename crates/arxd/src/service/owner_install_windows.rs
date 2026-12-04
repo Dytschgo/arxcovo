@@ -8,13 +8,14 @@ use super::{
         OpenError, OwnerGuard, ProtectionPolicy, descriptor, enable_restore, pin_chain, structural,
     },
 };
+use crate::win32::{create_directory, last_error};
 use std::{
     fs::File,
     io::Read,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
-use windows_sys::Win32::{Foundation::*, Security::SECURITY_ATTRIBUTES, Storage::FileSystem::*};
+use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*};
 
 const READ_ONLY: u32 =
     READ_CONTROL | FILE_READ_DATA | FILE_READ_ATTRIBUTES | GENERIC_READ | SYNCHRONIZE;
@@ -268,14 +269,8 @@ fn create(path: &Path, policy: &ProtectionPolicy, share: u32) -> Result<File, Fa
 fn directory(path: &Path, policy: &ProtectionPolicy, share: u32) -> Result<File, OpenError> {
     let sd = descriptor(&policy.creation_descriptor())?;
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())
-            .expect("size fits in u32"),
-        lpSecurityDescriptor: sd.as_ptr(),
-        bInheritHandle: 0,
-    };
-    let made = unsafe { CreateDirectoryW(name.as_ptr(), &raw const sa) } != 0;
-    if !made && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+    let made = create_directory(&name, Some(&sd)) != 0;
+    if !made && last_error() != ERROR_ALREADY_EXISTS {
         return Err(Failure::Io.into());
     }
     let f = existing(path, READ, share)?.ok_or(Failure::Io)?;

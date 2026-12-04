@@ -400,6 +400,7 @@ use windows_console::{Echo, no_echo};
 
 #[cfg(windows)]
 mod windows_console {
+    use crate::win32::last_error;
     use std::{
         fs::{File, OpenOptions},
         io::{self, BufRead, Read},
@@ -407,7 +408,7 @@ mod windows_console {
         sync::Mutex,
     };
     use windows_sys::Win32::{
-        Foundation::{ERROR_OPERATION_ABORTED, GetLastError, HANDLE, SetLastError, WIN32_ERROR},
+        Foundation::{ERROR_OPERATION_ABORTED, HANDLE, SetLastError, WIN32_ERROR},
         System::Console::*,
     };
     use zeroize::{Zeroize, Zeroizing};
@@ -525,8 +526,7 @@ mod windows_console {
                     &raw mut control,
                 )
             } != 0;
-            // SAFETY: reads the calling thread's last error only.
-            let last_error = unsafe { GetLastError() };
+            let last_error = last_error();
             RawRead {
                 succeeded,
                 units: units.min(buffer.len() as u32),

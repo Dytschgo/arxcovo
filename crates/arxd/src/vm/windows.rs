@@ -18,11 +18,17 @@ use super::{
     selection_epoch::Invalidation,
 };
 #[cfg(test)]
-use crate::win32::{Attributes, current_process_token};
+use crate::win32::Attributes;
+#[cfg(test)]
+pub(super) use crate::win32::{LocalSecurity, TokenUserBuffer, create_directory};
 use crate::{
     security::vm_acl,
     service::Shutdown,
-    win32::{owned, process_signaled as wait, process_token, succeeded, token_data},
+    win32::{
+        SidRef, active_console_session_id, current_process, current_process_id,
+        current_process_token, drive_type, equal_sid, handle_flags, owned, process_exit_code,
+        process_signaled as wait, process_token, sid_wide, succeeded, token_data,
+    },
 };
 use std::{
     ffi::OsStr,

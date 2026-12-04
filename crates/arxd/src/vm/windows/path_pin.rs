@@ -8,7 +8,7 @@ use crate::{
         runtime::NativeRefusal,
         selection_epoch::Invalidation,
     },
-    win32::{owned, succeeded},
+    win32::{drive_type, owned, succeeded},
 };
 use std::{
     fs::{File, OpenOptions},
@@ -31,7 +31,7 @@ use windows_sys::Win32::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO,
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         FILE_STANDARD_INFO, FILE_TYPE_DISK, FileAttributeTagInfo, FileIdInfo, FileStandardInfo,
-        GetDriveTypeW, GetFileInformationByHandleEx, GetFileType, GetVolumeInformationByHandleW,
+        GetFileInformationByHandleEx, GetFileType, GetVolumeInformationByHandleW,
         GetVolumeNameForVolumeMountPointW, READ_CONTROL, SYNCHRONIZE,
     },
     System::IO::IO_STATUS_BLOCK,
@@ -84,7 +84,7 @@ impl PathPin {
         let raw = path.as_str();
         let root = &raw[..3];
         // A drive alias for a network, optical, or removable device is refused.
-        if unsafe { GetDriveTypeW(wide(root).as_ptr()) } != 3 {
+        if drive_type(&wide(root)) != 3 {
             return Err(io::Error::other("expected a fixed local volume"));
         }
         // The volume root is the only open by absolute name, and it must be

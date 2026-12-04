@@ -1,6 +1,7 @@
 //! Narrow native seam. Parsing never dereferences an embedded native pointer.
 #![allow(dead_code)] // Library-only until PR-D.
 use super::owner_scm::*;
+use crate::win32::last_error;
 use std::{
     mem::{offset_of, size_of},
     ptr::{null, null_mut},
@@ -37,7 +38,7 @@ fn success(v: i32) -> Result<(), Win32> {
     if v != 0 {
         Ok(())
     } else {
-        Err(Win32(unsafe { GetLastError() }))
+        Err(Win32(last_error()))
     }
 }
 fn rights(a: Access) -> u32 {
