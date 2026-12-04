@@ -1,5 +1,43 @@
 # Arxcovo progress
 
+## Ratchet batch 15 (2026-12-04)
+
+*The last merged PR at this checkpoint was [#603](https://github.com/Dytschgo/arxcovo/pull/603) at `e69260ad` (23:51Z on 2026-12-03). Main CI on that commit was still pending at this docs snapshot. On that commit, `clippy_pedantic_warnings` is 1,447 (down from 4,049; −64.3%, and still under the 2,024 stretch target), `unsafe_blocks` is 1,534, and `rust_files_over_2000_lines` is 0 (largest file `service/config.rs`, 1,996 lines). Thirteen mutation scopes are registered. `vault-mcp-fence` and `vault-cursor-fence` are both at 100.00% (26/26). This batch marks the non-`.rs` include-fragment formatting issue fixed, so `known_issue_weight` goes from 55 to 54.*
+
+### Merges
+
+Batch 14 [#599](https://github.com/Dytschgo/arxcovo/pull/599) merged at 20:34Z as `464140c0`. Its checkpoint was [#598](https://github.com/Dytschgo/arxcovo/pull/598) at `c15ff83b`. The five code merges below follow that checkpoint in main order. Review verdicts carried to the merge heads.
+
+| PR and main SHA | Purpose and outcome | Builder | Review |
+| --- | --- | --- | --- |
+| [#600](https://github.com/Dytschgo/arxcovo/pull/600) `3d3b12ba` | Measured and strengthened the vault MCP schema and argument fence. 12th mutation scope `vault-mcp-fence` (`crates/arxd/src/vault/mcp.rs`). Hosted baseline `0.00%` (0/26, [run 47183086377](https://github.com/Dytschgo/arxcovo/actions/runs/47183086377)) to **100.00%** (26/26 viable, 4 unviable, 0 timeouts, [run 47190398097](https://github.com/Dytschgo/arxcovo/actions/runs/47190398097), inventory `8a4fd0c4…`). `clippy_pedantic_warnings` 1,951. `unsafe_blocks` 1,534. `rust_files_over_2000_lines` 0. `known_issue_weight` 55. [Main CI 47203467648](https://github.com/Dytschgo/arxcovo/actions/runs/47203467648) green. | Gemini 4 Neon high (0/3) | Grok 4.7 high PASS `cf98c4f8` (owner substitution) |
+| [#601](https://github.com/Dytschgo/arxcovo/pull/601) `f4285859` | Reduced pedantic warnings in Windows FFI out-params. `clippy_pedantic_warnings` `1,951 → 1,679` (−272 across 37 files). `unsafe_blocks` 1,534. `rust_files_over_2000_lines` 0. `known_issue_weight` 55. [Main CI 47208267575](https://github.com/Dytschgo/arxcovo/actions/runs/47208267575) green. | Grok 4.7 high (0/3) | Gemini 4 Neon high PASS `08d7dd2f` |
+| [#602](https://github.com/Dytschgo/arxcovo/pull/602) `3e6ea65e` | Checks rustfmt on tracked non-`.rs` `include!` fragments: reads bounded at 16 MiB, `std::` and `core::` `include!`, `concat!`, and `env!`, plus reparse-point and `..` checks. 223 `tools/ci` tests passed, with 3 Unix skips. This batch marks that ROADMAP entry fixed, so `known_issue_weight` goes from 55 to 54. [Main CI 47211189362](https://github.com/Dytschgo/arxcovo/actions/runs/47211189362) green. | Grok 4.7 high (1/3) | Gemini 4 Neon high delta PASS `018a3117` (round 1 `44a759c1`) |
+| [#604](https://github.com/Dytschgo/arxcovo/pull/604) `1243e2da` | Measured and strengthened the vault cursor pagination fence. 13th mutation scope `vault-cursor-fence` (`crates/arxd/src/vault/read.rs`). Hosted baseline `76.92%` (20/26, [run 47204003966](https://github.com/Dytschgo/arxcovo/actions/runs/47204003966)) to **100.00%** (26/26 viable, 2 unviable, 0 timeouts, [run 47213319306](https://github.com/Dytschgo/arxcovo/actions/runs/47213319306), inventory `92b1d76c…`). [Main CI 47225757024](https://github.com/Dytschgo/arxcovo/actions/runs/47225757024) attempt 2 green after a hosted C13 `join-refused` failure on attempt 1. That sighting is on the existing intermittent C13 bullet. | Gemini 4 Neon high (0/3) | Grok 4.7 high PASS `ac820d1d` (owner substitution) |
+| [#603](https://github.com/Dytschgo/arxcovo/pull/603) `e69260ad` | Reduced pedantic warnings below 1,500. `clippy_pedantic_warnings` `1,679 → 1,447` (−232 across 69 unpinned files; −64.3% from the 4,049 baseline). `unsafe_blocks` 1,534. `rust_files_over_2000_lines` 0 (largest file `service/config.rs`, 1,996 lines). Main CI was pending at this docs snapshot. | Grok 4.7 high `b6ab8055` (3/3 exhausted; Neon reviews `265bcdec`, `9d5887a2`, `61666da2`); Neon diagnosis `eb9e174e`; fresh Gemini 4 Neon high `f20afc01` (0/3, exhausted tally kept) | Grok 4.7 high delta PASS `3a9bf4c8` (owner substitution) |
+
+### Metrics on main `e69260ad`
+
+- Rust files over 2,000 lines: **0** (down from 32 at baseline; largest file `service/config.rs`, 1,996 lines).
+- Clippy pedantic warnings: **1,447** (down from 4,049 at baseline; −64.3%).
+- Unsafe blocks: **1,534** (down from 1,545 at baseline).
+- Known-issue weight: **55** on `e69260ad`, **54** after this batch marks the formatting entry fixed.
+
+### Sentinel Path A and the Linux account (2026-12-03)
+
+- The first live [ADR 0088](adr/0088-homelab-agent-sudo-via-secret-cards.md) Path A run on Sentinel reached L2. Revision 7 is `a621206e…`. The `arxd` build was `5038d729`, digest prefix `445f83aa…`. Antigravity and Grok Build were disabled on that host, so the owner authorized a one-off Codex override for this run. It failed closed at L2.2: `L2: sudo policy did not explicitly deny arxcovo`, `exit=1`, `marker=no`, `sudo-cleared=yes`. `log_input` was not enabled. `sudoers.d` was unchanged. `arxd.service` was untouched.
+- The owner decided the same day to remove the temporary `arxcovo` user and run Linux on Sentinel under the owner's main account, with zero extra local service users. The old multi-account L1–L4 packets are halted. The `cleanup-arxcovo` card timed out cleanly at 15 minutes (`exit=1`, `marker=no`, `sudo-cleared=yes`) and was not retried.
+- The next step is ADR 0091 and Linux main-account support in `arxd`. Linux service install remains **unverified on real hardware**.
+
+### Open work and acceptance gates
+
+- **Linux on Sentinel:** ADR 0091 and main-account support in `arxd` follow the 2026-12-03 decision. The temporary `arxcovo` user is to be removed. Linux service install remains **unverified on real hardware**.
+- **Homelab observer packet:** Re-pin still needed before live deployment. The pending re-pin includes [#556](https://github.com/Dytschgo/arxcovo/pull/556), [#563](https://github.com/Dytschgo/arxcovo/pull/563), and [#595](https://github.com/Dytschgo/arxcovo/pull/595).
+- **Owner input still open:** [#555](https://github.com/Dytschgo/arxcovo/pull/555) ADR 0090, [#487](https://github.com/Dytschgo/arxcovo/pull/487) parked, and the owner-present G2 service smoke session ([G2 prep #520](https://github.com/Dytschgo/arxcovo/pull/520) · [G2 evidence #524](https://github.com/Dytschgo/arxcovo/pull/524)).
+- **Hosted C13:** The `join-refused` sighting on main `1243e2da`, run [47225757024](https://github.com/Dytschgo/arxcovo/actions/runs/47225757024) attempt 1, is appended to the existing intermittent hosted C13 activation entry. Attempt 2 passed.
+- **#603 main CI** on `e69260ad` was pending at this snapshot.
+- Live G2, G3, M4 Steps 3–5, M5, static VM operation, Cloudflare Tunnel publishing, live homelab observer deployment, Linux service install, and Windows ARM64 observer DLL execution remain **unverified on real hardware**.
+
 ## Ratchet batch 14 (2026-12-03)
 
 *The last merged PR at this checkpoint was [#598](https://github.com/Dytschgo/arxcovo/pull/598) at `c15ff83b` (19:35Z). On that commit, `rust_files_over_2000_lines` is 0 (down from 32), `clippy_pedantic_warnings` is 1,951 (down from 4,049; the stretch target of 2,024 or fewer is met), and `unsafe_blocks` is 1,534 (down from 1,545). Eleven mutation scopes are registered, including `compose-backup-custody` at 91.30% on Windows (84/92) and `compose-backup-custody-unix` at 75.00% on Linux (63/84), and `snapshot-admission-fence` at 100.00% (26/26). This batch marks five known issues fixed, so `known_issue_weight` goes from 60 to 55. [Main CI 47186679093](https://github.com/Dytschgo/arxcovo/actions/runs/47186679093) on `c15ff83b` passed. [PR CI 47181793325](https://github.com/Dytschgo/arxcovo/actions/runs/47181793325)*
