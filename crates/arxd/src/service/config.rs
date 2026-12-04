@@ -850,7 +850,7 @@ pub(crate) mod tests {
     pub fn fixture() -> serde_json::Value {
         serde_json::json!({"schema":"arxd-service/1","client":{"identity":"1001"},"build_account":{"name":"builder","identity":"1002","gid":1002},"rights":"standard","workspace":"/work","environment":{"PATH":"/usr/bin"},"limits":{"max_concurrent_runs":1,"memory_bytes":1024,"pids":32},"agents":[{"principal":"test","token_sha256":"a".repeat(64)}],"granted_batch_right":false})
     }
-    pub fn parse(v: serde_json::Value, r: &FakeResolver) -> Result<ServiceConfig, Error> {
+    pub fn parse(v: &serde_json::Value, r: &FakeResolver) -> Result<ServiceConfig, Error> {
         ServiceConfig::parse(
             &serde_json::to_vec(&v).unwrap(),
             &Layout::for_test(Platform::Linux),
@@ -943,7 +943,7 @@ pub(crate) mod tests {
         // full parser observes any account revision.
         let mut v = fixture();
         v["dashboard"] = serde_json::json!({ "listen": "127.0.0.1:47613" });
-        assert!(matches!(parse(v.clone(), &r), Err(Error::Config)));
+        assert!(matches!(parse(&v.clone(), &r), Err(Error::Config)));
         for platform in [Platform::Linux, Platform::Macos] {
             assert!(matches!(inventory(&v, platform), Err(Error::Config)));
         }
@@ -1067,7 +1067,7 @@ pub(crate) mod tests {
                     "token_sha256": hash,
                 }));
             assert_eq!(
-                parse(value.clone(), &FakeResolver::default()).err(),
+                parse(&value.clone(), &FakeResolver::default()).err(),
                 Some(Error::Config)
             );
             assert_eq!(
@@ -1088,7 +1088,7 @@ pub(crate) mod tests {
                 "principal": "second",
                 "token_sha256": "b".repeat(64),
             }));
-        assert!(parse(value.clone(), &FakeResolver::default()).is_ok());
+        assert!(parse(&value.clone(), &FakeResolver::default()).is_ok());
         assert!(
             ServiceConfig::parse_inventory(
                 &serde_json::to_vec(&value).unwrap(),
@@ -1100,17 +1100,17 @@ pub(crate) mod tests {
     }
     #[test]
     fn strict_schema_and_redacted_errors() {
-        assert!(parse(fixture(), &FakeResolver::default()).is_ok());
+        assert!(parse(&fixture(), &FakeResolver::default()).is_ok());
         for key in ["mode", "dev_execution", "listen", "local", "secret-marker"] {
             let mut v = fixture();
             v[key] = "secret-marker".into();
-            let e = parse(v, &FakeResolver::default()).err().unwrap();
+            let e = parse(&v, &FakeResolver::default()).err().unwrap();
             assert_eq!(e, Error::Config);
             assert!(!format!("{e:?} {e}").contains("secret-marker"));
         }
         let mut v = fixture();
         v["client"]["extra"] = "secret-marker".into();
-        assert!(parse(v, &FakeResolver::default()).is_err());
+        assert!(parse(&v, &FakeResolver::default()).is_err());
         assert!(
             ServiceConfig::parse(
                 &vec![b' '; MAX_CONFIG_BYTES + 1],
@@ -1121,7 +1121,7 @@ pub(crate) mod tests {
         );
         assert!(
             parse(
-                fixture(),
+                &fixture(),
                 &FakeResolver {
                     changed: true,
                     ..Default::default()
@@ -1131,7 +1131,7 @@ pub(crate) mod tests {
         );
         assert!(
             parse(
-                fixture(),
+                &fixture(),
                 &FakeResolver {
                     group: true,
                     ..Default::default()
@@ -1141,7 +1141,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             parse(
-                fixture(),
+                &fixture(),
                 &FakeResolver {
                     admin: true,
                     ..Default::default()
@@ -1152,7 +1152,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             parse(
-                fixture(),
+                &fixture(),
                 &FakeResolver {
                     safe: false,
                     ..Default::default()
@@ -1177,15 +1177,15 @@ pub(crate) mod tests {
         ] {
             let mut v = fixture();
             *v.pointer_mut(pointer).unwrap() = value;
-            assert!(parse(v, &FakeResolver::default()).is_err(), "{pointer}");
+            assert!(parse(&v, &FakeResolver::default()).is_err(), "{pointer}");
         }
         let mut v = fixture();
         v["environment"]["LD_PRELOAD"] = "/bad".into();
-        assert!(parse(v, &FakeResolver::default()).is_err());
+        assert!(parse(&v, &FakeResolver::default()).is_err());
         let mut v = fixture();
         v["agents"] = serde_json::json!([v["agents"][0], v["agents"][0]]);
-        assert!(parse(v, &FakeResolver::default()).is_err());
-        let c = parse(fixture(), &FakeResolver::default()).unwrap();
+        assert!(parse(&v, &FakeResolver::default()).is_err());
+        let c = parse(&fixture(), &FakeResolver::default()).unwrap();
         assert!(
             c.revalidate(
                 &Layout::for_test(Platform::Linux),
@@ -1964,6 +1964,6 @@ mod cluster_launch_tests {
             "daemon_gid": 1100,
             "extra": 1,
         });
-        assert!(tests::parse(value, &r).err() == Some(Error::Config));
+        assert!(tests::parse(&value, &r).err() == Some(Error::Config));
     }
 }

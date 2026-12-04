@@ -62,7 +62,7 @@ fn close(stream: &Stream, error: CaptureError) {
                 code: 1000,
                 reason: "VM stopped",
             },
-            Some(message(json!({"type":"closed","reason":"VM stopped"}))),
+            Some(message(&json!({"type":"closed","reason":"VM stopped"}))),
         ),
         CaptureError::Fault => stream.close(
             Close {
@@ -70,7 +70,7 @@ fn close(stream: &Stream, error: CaptureError) {
                 reason: "console capture failed",
             },
             Some(message(
-                json!({"type":"closed","reason":"Console capture failed"}),
+                &json!({"type":"closed","reason":"Console capture failed"}),
             )),
         ),
     }
@@ -127,7 +127,7 @@ async fn capture(state: Dashboard, job: Capture, vm: [u8; 16], generation: u64) 
                     return;
                 };
                 let (width, height, bytes) = frame.image();
-                let meta = message(json!({"type":"frame","seq":seq,"mime":"image/png",
+                let meta = message(&json!({"type":"frame","seq":seq,"mime":"image/png",
                     "width":width,"height":height,"capturedAt":time}));
                 for viewer in viewers {
                     viewer.queue_console([meta.clone(), Message::Binary(bytes.clone())]);

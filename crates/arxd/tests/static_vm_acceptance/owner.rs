@@ -91,7 +91,7 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn record(&mut self, step: &'static str, proof: Value) {
+    fn record(&mut self, step: &'static str, proof: &Value) {
         self.observations.push(json!({"step":step,"proof":proof}));
     }
 
@@ -235,14 +235,14 @@ impl Acceptance<'_> {
         let operation = id(&received, "operation_id")?;
         self.evidence.record(
             "operation_admitted",
-            json!({
+            &json!({
                 "action": action_label,
                 "receipt": operation_evidence(&received),
             }),
         );
         let result = terminal(self.client, operation, budget).await?;
         self.evidence
-            .record("operation_terminal", operation_evidence(&result));
+            .record("operation_terminal", &operation_evidence(&result));
         check(
             result["action"] == action_label
                 && (args["vm_id"].is_null() || result["vm_id"] == args["vm_id"]),
@@ -274,7 +274,7 @@ impl Acceptance<'_> {
         });
         let admitted = rpc(self.client, "compose_deploy", args.clone()).await?;
         self.evidence
-            .record("compose_deploy_admitted", operation_evidence(&admitted));
+            .record("compose_deploy_admitted", &operation_evidence(&admitted));
         // Same-key replay must return the same operation ID without creating a second op.
         id(&admitted, "operation_id")?;
         let replay = rpc(self.client, "compose_deploy", args).await?;
@@ -303,7 +303,7 @@ impl Acceptance<'_> {
             "compose_deployed_ready",
         )?;
         self.evidence
-            .record("compose_status", compose_status_evidence(&status));
+            .record("compose_status", &compose_status_evidence(&status));
         let logs = rpc(
             self.client,
             "compose_logs",
@@ -319,7 +319,7 @@ impl Acceptance<'_> {
         )?;
         self.evidence.record(
             "compose_logs_checked",
-            json!({"entry_count": entries.len()}),
+            &json!({"entry_count": entries.len()}),
         );
         Ok(status)
     }
@@ -349,7 +349,7 @@ impl Acceptance<'_> {
             .ok_or(Failure::Check("backup_sha256"))?
             .to_owned();
         self.evidence
-            .record("compose_backup_settled", operation_evidence(&settled));
+            .record("compose_backup_settled", &operation_evidence(&settled));
         Ok((backup_id, size_bytes, sha256))
     }
 
@@ -392,7 +392,7 @@ impl Acceptance<'_> {
             let actual = assert_refused(&reply, expected)?;
             self.evidence.record(
                 "agent_refusal_verified",
-                json!({"probe": tool, "reason": actual}),
+                &json!({"probe": tool, "reason": actual}),
             );
         }
         Ok(())
@@ -428,7 +428,7 @@ impl Acceptance<'_> {
             )?;
             self.evidence.record(
                 "activity_correlated",
-                json!({
+                &json!({
                     "caller": "local_vm_principal",
                 }),
             );
@@ -559,7 +559,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
     check(gen_hex == plan.static_vm.generation, "enrolled_generation")?;
     accept.evidence.record(
         "enrolled_vm_verified",
-        json!({"persistent_charge":vm_ledger.persistent_charge}),
+        &json!({"persistent_charge":vm_ledger.persistent_charge}),
     );
 
     // 3. Start static VM and verify static origin witness + public-egress policy pin.
@@ -610,7 +610,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
         accept.ledger.read(Ledger::publication_empty)?;
         accept.evidence.record(
             "public_publishing_default_off",
-            publish_status_evidence(&pub_status),
+            &publish_status_evidence(&pub_status),
         );
     }
     // 5. Deploy primary (Calm Life) and secondary (synthetic second service).
@@ -677,7 +677,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
     )?;
     accept.evidence.record(
         "two_configured_hosts_verified",
-        json!({
+        &json!({
             "primary_status": primary_resp.status,
             "secondary_status": secondary_resp.status,
             "unknown_host_status": unknown_resp.status,
@@ -770,7 +770,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
     }
     accept.evidence.record(
         "byte_range_verified",
-        json!({
+        &json!({
             "media_bytes": full_media.body.len(),
             "partial_status": partial_media.status,
             "unsatisfiable_status": unsatisfiable_media.status,
@@ -931,7 +931,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
     )?;
     accept.evidence.record(
         "restart_persistence_verified",
-        json!({"survived_restart": true, "fresh_boot": true}),
+        &json!({"survived_restart": true, "fresh_boot": true}),
     );
 
     // 11. Offline restore of the settled host backup into a disposable target
@@ -949,7 +949,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
     )?;
     accept
         .evidence
-        .record("offline_backup_restore_verified", restore_evidence);
+        .record("offline_backup_restore_verified", &restore_evidence);
 
     // 12. Stop static VM cleanly and correlate activity receipts.
     let (final_stop, _, _) = accept
@@ -1544,7 +1544,7 @@ async fn run(tunnel: bool) -> Result<()> {
 
     evidence.record(
         "reviewed_network_qualification",
-        json!({"sha256":plan.network_receipt_sha256}),
+        &json!({"sha256":plan.network_receipt_sha256}),
     );
     let result = async {
         require_unused(&foreground.local.address)?;

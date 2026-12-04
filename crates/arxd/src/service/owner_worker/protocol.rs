@@ -241,7 +241,7 @@ impl Runner {
         let (bound, execution) = if let Some(bound) = &self.execution {
             bound
         } else {
-            let execution = Execution::from_windows(WindowsSettings {
+            let execution = Execution::from_windows(&WindowsSettings {
                 mode: development::WindowsMode::CurrentUser,
                 account: None,
                 workspace: settings.workspace.clone(),

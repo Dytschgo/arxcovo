@@ -104,7 +104,7 @@ fn classify_job_refusal(image: &Path, args: &[String], cwd: &Path, environment: 
         &control,
         cwd,
         environment,
-        Assignment::ControlWithoutJob,
+        &Assignment::ControlWithoutJob,
         &child_io,
     )
     .unwrap_or_else(|failure| panic!("access denied is not specific to the Job list: {failure:?}"));

@@ -1,7 +1,13 @@
 //! Durable custody before writes (ADR 0072): workspace reservation, slot
 //! creation, the writable helper target and the ledger checkpoint adapter.
 
-use super::*;
+use super::{
+    ArtifactEvidence, ArtifactRole, ArtifactSlot, File, FileIdentity, ForegroundQualification,
+    GENERATION_LEASE, HeldWriters, Id, Instant, NativeRefusal, Node, PSID, PathPin, PlanKind,
+    ProductionWorkspace, ReleaseTargets, ReleasedGeneration, START_PAIR_LIMITS, StartPair,
+    StopDisposition, WorkspaceBinding, WorkspaceCustody, check_pair, file_identity, has_exact_leaf,
+    hold_workspace_under, inventory, io, launch, open_relative, probe_relative, sink, slot_path,
+};
 use crate::store::vm::native;
 use crate::store::vm::native::{Presence, WorkspaceLeaf};
 

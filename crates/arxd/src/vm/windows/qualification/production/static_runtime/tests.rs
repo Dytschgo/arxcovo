@@ -105,7 +105,7 @@ fn admit_copy(
     };
     let (vm, slots, worker, reference) = controller
         .admit_static(
-            binding,
+            &binding,
             &StaticName::parse("copy-fixture").unwrap(),
             build.id,
             (build.pair, [disk, vars]),

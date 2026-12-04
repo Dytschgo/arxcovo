@@ -13,11 +13,40 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::*,
-    Security::{Authorization::*, *},
-    Storage::FileSystem::*,
+    Foundation::{
+        ERROR_INVALID_PARAMETER, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        LocalFree, MAX_PATH, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
+    Security::{
+        Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+        },
+        EqualSid, OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    },
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_INFO,
+        FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
+        FileDispositionInfoEx, GetDriveTypeW, GetFileInformationByHandle, OPEN_EXISTING,
+        SetFileInformationByHandle,
+    },
     System::{
-        Console::*, JobObjects::*, SystemInformation::GetSystemWindowsDirectoryW, Threading::*,
+        Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent},
+        JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject, TerminateJobObject,
+        },
+        SystemInformation::GetSystemWindowsDirectoryW,
+        Threading::{
+            CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+            EXTENDED_STARTUPINFO_PRESENT, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, ResumeThread,
+            STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOEXW, WaitForSingleObject,
+        },
     },
 };
 use windows_sys::core::BOOL;
@@ -461,7 +490,10 @@ pub(in crate::vm) fn read_secret(
 
 /// Native DNS uses the Windows HTTPS trust store and never uses the origin CA.
 pub(in crate::vm) fn public_roots() -> io::Result<rustls::RootCertStore> {
-    use windows_sys::Win32::Security::Cryptography::*;
+    use windows_sys::Win32::Security::Cryptography::{
+        CertCloseStore, CertEnumCertificatesInStore, CertFreeCertificateContext,
+        CertOpenSystemStoreW,
+    };
     let store = unsafe { CertOpenSystemStoreW(0, windows_sys::w!("ROOT")) };
     if store.is_null() {
         return Err(refuse());

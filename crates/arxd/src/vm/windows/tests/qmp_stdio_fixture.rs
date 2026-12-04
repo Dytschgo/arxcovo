@@ -427,7 +427,7 @@ async fn scenario(
         &launch,
         image.parent().unwrap(),
         &environment,
-        Assignment::Job(&job),
+        &Assignment::Job(&job),
         &child_io,
     )
     .unwrap_or_else(|failure| panic!("fixture launch restricted={restricted}: {failure:?}"));

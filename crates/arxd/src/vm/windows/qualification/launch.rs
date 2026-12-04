@@ -229,8 +229,8 @@ impl<'a> HeldRecipeScope<'a> {
 
 impl<'a> QualifierLaunch<'a> {
     fn hold<T>(
-        permit: QualifierPlanPermit,
-        baseline: HeldRecipeScope<'a>,
+        permit: &QualifierPlanPermit,
+        baseline: &HeldRecipeScope<'a>,
         inputs: LaunchInputs<'a, 'a>,
         at_create: impl FnOnce(LaunchInputs<'a, 'a>) -> Result<T, NativeRefusal>,
     ) -> Result<T, NativeRefusal> {
@@ -263,8 +263,8 @@ impl<'a> QualifierLaunch<'a> {
         refresh: impl FnOnce() -> Result<std::time::Instant, NativeRefusal>,
     ) -> Result<(Self, PipeOutput, PipeInput), NativeRefusal> {
         Self::hold(
-            permit,
-            HeldRecipeScope::from_baseline(baseline),
+            &permit,
+            &HeldRecipeScope::from_baseline(baseline),
             inputs,
             |inputs| {
                 let (core, (read, write), ()) = CheckedLaunchCore::hold_checked(

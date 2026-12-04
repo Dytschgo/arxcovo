@@ -49,7 +49,7 @@ impl VmInventory {
         &self,
         gate: &mut Gate,
         action: i64,
-        request: Mutation,
+        request: &Mutation,
     ) -> Outcome<Value> {
         let vm = request.id;
         let refuse = |reason: Refusal| self.refuse(action, Some(vm), reason.into());

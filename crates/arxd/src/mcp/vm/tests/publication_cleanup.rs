@@ -167,17 +167,33 @@ async fn a_cancelled_publish_never_pins_a_post_it_did_not_submit() {
     assert_eq!(terminal(&a, &revoke).await["state"], "succeeded");
     assert_eq!(phase(&a, &vm).await["phase"], "unpublished");
     trigger(&h, "DROP TRIGGER withdrawal_failure");
+    cancelled_publish_survives_release_and_withdrawal_outages(&mut h, a, &vm, &fake).await;
+}
+
+async fn cancelled_publish_survives_release_and_withdrawal_outages(
+    h: &mut Harness,
+    a: Client,
+    vm: &Value,
+    fake: &crate::vm::runtime::publication::Fake,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let args = |n| json!({"vm_id": vm, "request_id": key(n)});
+    let pause = |h: &Harness| {
+        let (marker, in_gate, release) = gate();
+        *h.supervisor().publisher.marker_gate.lock().unwrap() = Some(marker);
+        (in_gate, release)
+    };
 
     // The withdrawal commits in `revoking`, then every release fails
     // until writes resume. Both workers exit with pending receipts; the
     // reaper releases the intent from its withdrawn marker and settles
     // both receipts, and publication reopens.
     trigger(
-        &h,
+        h,
         "CREATE TRIGGER release_failure BEFORE DELETE ON vm_publication
              BEGIN SELECT RAISE(ABORT, 'synthetic release failure'); END;",
     );
-    let (in_gate, release) = pause(&h);
+    let (in_gate, release) = pause(h);
     let pending = call(&a, "publish_site", args(1056)).await;
     entered(in_gate).await;
     let revoke = call(&a, "unpublish_site", args(1057)).await;
@@ -185,13 +201,13 @@ async fn a_cancelled_publish_never_pins_a_post_it_did_not_submit() {
     until(|| h.supervisor().publisher.workers().is_empty()).await;
     assert_eq!(operation(&a, &pending).await["state"], "pending");
     assert_eq!(operation(&a, &revoke).await["state"], "pending");
-    assert_eq!(phase(&a, &vm).await["phase"], "revoking");
+    assert_eq!(phase(&a, vm).await["phase"], "revoking");
     assert_eq!(
         call(&a, "publish_site", args(1058)).await["reason"],
         "publish_cleanup_pending"
     );
-    trigger(&h, "DROP TRIGGER release_failure");
-    settle(&h, &a, &vm).await;
+    trigger(h, "DROP TRIGGER release_failure");
+    settle(h, &a, vm).await;
     let failed = terminal(&a, &pending).await;
     assert_eq!(
         (&failed["state"], &failed["reason"]),
@@ -211,27 +227,27 @@ async fn a_cancelled_publish_never_pins_a_post_it_did_not_submit() {
     // stays in memory for the reaper, which releases the intent without
     // DNS once writes resume.
     trigger(
-        &h,
+        h,
         "CREATE TRIGGER withdrawal_failure BEFORE UPDATE OF post_possible ON vm_publication_hosts
              WHEN OLD.post_possible=1 AND NEW.post_possible=0
              BEGIN SELECT RAISE(ABORT, 'synthetic withdrawal failure'); END;
              CREATE TRIGGER release_failure BEFORE DELETE ON vm_publication
              BEGIN SELECT RAISE(ABORT, 'synthetic release failure'); END;",
     );
-    let (in_gate, release) = pause(&h);
+    let (in_gate, release) = pause(h);
     let pending = call(&a, "publish_site", args(1061)).await;
     entered(in_gate).await;
     let revoke = call(&a, "unpublish_site", args(1062)).await;
     release.send(()).unwrap();
     until(|| h.supervisor().publisher.workers().is_empty()).await;
     assert_eq!(operation(&a, &pending).await["state"], "pending");
-    assert_eq!(phase(&a, &vm).await["phase"], "revoking");
+    assert_eq!(phase(&a, vm).await["phase"], "revoking");
     trigger(
-        &h,
+        h,
         "DROP TRIGGER withdrawal_failure; DROP TRIGGER release_failure;",
     );
     fake.routes.lock().unwrap().clear();
-    settle(&h, &a, &vm).await;
+    settle(h, &a, vm).await;
     assert!(fake.routes.lock().unwrap().is_empty(), "DNS consulted");
     assert_eq!(terminal(&a, &pending).await["state"], "failed");
     assert_eq!(terminal(&a, &revoke).await["state"], "succeeded");
@@ -739,25 +755,6 @@ async fn owner_revocation_is_authorized_generation_scoped_and_never_replayed() {
     let b = h.client(1).await;
     let (vm, fake) = enrolled(&h, &a, 1700).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
-    let unpublishes = |h: &Harness| {
-        h.supervisor()
-            .controller
-            .store_for_test()
-            .transact(|db| {
-                Ok(
-                    db.query_row("SELECT count(*) FROM activity WHERE action=16", [], |row| {
-                        row.get::<_, i64>(0)
-                    })?,
-                )
-            })
-            .unwrap()
-    };
-    let runners_idle = |h: &Harness| {
-        let supervisor = h.supervisor();
-        let mut stops = supervisor.stops.lock().unwrap();
-        stops.reap(&supervisor.publisher);
-        stops.set.is_empty()
-    };
 
     // A connector start parked before readiness holds the local slot.
     // Another principal neither sees nor revokes it; the owner's colliding
@@ -794,6 +791,37 @@ async fn owner_revocation_is_authorized_generation_scoped_and_never_replayed() {
     assert_eq!(fake.posts.load(SeqCst), 0);
     until(|| revocations_settled(h.supervisor())).await;
     assert_eq!(phase(&a, &vm).await["phase"], "unpublished");
+    failed_stop_retries_per_generation(&mut h, a, b, &vm, &fake).await;
+}
+
+async fn failed_stop_retries_per_generation(
+    h: &mut Harness,
+    a: Client,
+    b: Client,
+    vm: &Value,
+    fake: &crate::vm::runtime::publication::Fake,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let args = |n| json!({"vm_id": vm, "request_id": key(n)});
+    let unpublishes = |h: &Harness| {
+        h.supervisor()
+            .controller
+            .store_for_test()
+            .transact(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM activity WHERE action=16",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let runners_idle = |h: &Harness| {
+        let supervisor = h.supervisor();
+        let mut stops = supervisor.stops.lock().unwrap();
+        stops.reap(&supervisor.publisher);
+        stops.set.is_empty()
+    };
 
     // A failed stop stays retryable with one obligation per generation:
     // a duplicate request coalesces while it runs, and the next request
@@ -821,7 +849,7 @@ async fn owner_revocation_is_authorized_generation_scoped_and_never_replayed() {
         (spawned + 1, 1)
     );
     release_stop.send(()).unwrap();
-    until(|| h.supervisor().publisher.stop_unconfirmed() && runners_idle(&h)).await;
+    until(|| h.supervisor().publisher.stop_unconfirmed() && runners_idle(h)).await;
     assert!(fake.local.load(SeqCst));
     assert_eq!(h.supervisor().publisher.stop_obligations(), 1);
     assert_eq!(
@@ -832,7 +860,7 @@ async fn owner_revocation_is_authorized_generation_scoped_and_never_replayed() {
     until(|| revocations_settled(h.supervisor())).await;
     assert_eq!(stops_spawned(h.supervisor()), spawned + 2);
     assert!(!h.supervisor().publisher.stop_unconfirmed());
-    assert_eq!(settle(&h, &a, &vm).await["reason"], "cancelled");
+    assert_eq!(settle(h, &a, vm).await["reason"], "cancelled");
 
     // Generation n ends through an admitted owner unpublish.
     let old = call(&a, "publish_site", args(1713)).await;
@@ -843,7 +871,7 @@ async fn owner_revocation_is_authorized_generation_scoped_and_never_replayed() {
     let next_site = call(&a, "publish_site", args(1715)).await;
     assert_eq!(terminal(&a, &next_site).await["state"], "succeeded");
     assert!(fake.local.load(SeqCst));
-    let (starts, receipts) = (fake.starts.load(SeqCst), unpublishes(&h));
+    let (starts, receipts) = (fake.starts.load(SeqCst), unpublishes(h));
     // Replaying the old unpublish returns its receipt and admits nothing.
     // The newly delivered authenticated owner call still revokes the live
     // generation as a safety revoke.
@@ -853,15 +881,15 @@ async fn owner_revocation_is_authorized_generation_scoped_and_never_replayed() {
         "{replayed}"
     );
     until(|| !fake.local.load(SeqCst)).await;
-    assert_eq!(unpublishes(&h), receipts);
-    assert_eq!(phase(&a, &vm).await["phase"], "published");
-    assert_eq!(settle(&h, &a, &vm).await["reason"], "cancelled");
+    assert_eq!(unpublishes(h), receipts);
+    assert_eq!(phase(&a, vm).await["phase"], "published");
+    assert_eq!(settle(h, &a, vm).await["reason"], "cancelled");
     // Replaying the old publish recreates no effect.
     let replayed = call(&a, "publish_site", args(1713)).await;
     assert_eq!(replayed["operation_id"], old["operation_id"], "{replayed}");
     assert_eq!(fake.starts.load(SeqCst), starts);
     assert!(!fake.local.load(SeqCst));
-    assert_eq!(phase(&a, &vm).await["phase"], "unpublished");
+    assert_eq!(phase(&a, vm).await["phase"], "unpublished");
     drop((a, b));
     h.shutdown().await.unwrap();
 }
@@ -944,7 +972,7 @@ async fn the_owner_cause_survives_post_errors_checkpoint_outages_and_shutdown() 
     trigger(&h, "DROP TRIGGER refuse_revoking");
     drop(a);
     h.shutdown().await.unwrap();
-    let mut h = h.reopen(|_| {}).await;
+    let h = h.reopen(|_| {}).await;
     enroll(&h, &fake, true, Profile::synthetic(host, "tunnel-site"));
     let a = h.client(0).await;
     let failed = terminal(&a, &pending).await;
@@ -960,6 +988,19 @@ async fn the_owner_cause_survives_post_errors_checkpoint_outages_and_shutdown() 
         "{status}"
     );
     assert_eq!(release_cause(&h), cancelled);
+    withdrawal_and_release_failure_keeps_the_owner_cause(h, a, vm, fake, host, cancelled).await;
+}
+
+async fn withdrawal_and_release_failure_keeps_the_owner_cause(
+    mut h: Harness,
+    a: Client,
+    vm: Value,
+    fake: std::sync::Arc<crate::vm::runtime::publication::Fake>,
+    host: Id,
+    cancelled: Option<i64>,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let args = |n| json!({"vm_id": vm, "request_id": key(n)});
 
     // The owner revokes between the possible-POST marker and submission,
     // and the withdrawal and the release both fail. SQLite recovers and
@@ -1488,7 +1529,7 @@ async fn a_stop_recorded_before_the_seal_settles_before_the_registry_clears() {
         inventory.dispatch(
             request(
                 "unpublish_site",
-                json!({"vm_id":late_vm,"request_id":key(1471)}),
+                &json!({"vm_id":late_vm,"request_id":key(1471)}),
             ),
             || false,
         )
@@ -1593,7 +1634,7 @@ async fn a_revocation_after_the_seal_records_no_stop() {
             inventory.dispatch(
                 request(
                     "unpublish_site",
-                    json!({"vm_id":late_vm,"request_id":key(1671)}),
+                    &json!({"vm_id":late_vm,"request_id":key(1671)}),
                 ),
                 || false,
             )

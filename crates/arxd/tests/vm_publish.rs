@@ -273,27 +273,27 @@ mod vm {
                     // The mutation happened but its acknowledgement did not arrive.
                     return (StatusCode::BAD_GATEWAY, CANARY).into_response();
                 }
-                result(record)
+                result(&record)
             }
             (Method::GET, Some(child)) => match state
                 .records
                 .iter()
                 .find(|r| child.strip_prefix('/') == r["id"].as_str())
             {
-                Some(record) => result(record.clone()),
+                Some(record) => result(&record.clone()),
                 None => StatusCode::NOT_FOUND.into_response(),
             },
             (Method::DELETE, Some(child)) => {
                 let id = child.strip_prefix('/').unwrap();
                 state.delete_count += 1;
                 state.records.retain(|r| r["id"] != id);
-                result(json!({ "id": id }))
+                result(&json!({ "id": id }))
             }
             _ => StatusCode::BAD_REQUEST.into_response(),
         }
     }
 
-    fn result(record: Value) -> Response {
+    fn result(record: &Value) -> Response {
         Json(json!({ "success": true, "result": record })).into_response()
     }
 

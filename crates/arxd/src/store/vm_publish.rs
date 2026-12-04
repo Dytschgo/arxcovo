@@ -464,7 +464,7 @@ pub(crate) enum Update<'a> {
     Released(Option<FailureReason>),
 }
 
-pub(crate) fn update(db: &Connection, nonce: &str, change: Update<'_>) -> Result<()> {
+pub(crate) fn update(db: &Connection, nonce: &str, change: &Update<'_>) -> Result<()> {
     let changed = match change {
         Update::HostPostPossible { position } => db.execute(
             "UPDATE vm_publication_hosts SET post_possible=1,ambiguous=1
@@ -511,7 +511,7 @@ pub(crate) fn update(db: &Connection, nonce: &str, change: Update<'_>) -> Result
             params![
                 nonce,
                 position,
-                i64::from(ambiguous),
+                i64::from(*ambiguous),
                 reason.map(|value| value as i64)
             ],
         )?,

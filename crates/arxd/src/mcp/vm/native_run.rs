@@ -738,7 +738,7 @@ impl Gate {
         self.start_native_run_with(
             supervisor,
             installation,
-            request,
+            &request,
             host,
             resources,
             || {
@@ -757,7 +757,7 @@ impl Gate {
         &mut self,
         supervisor: &Arc<Supervisor>,
         installation: &Installation,
-        request: Request<'_>,
+        request: &Request<'_>,
         host: HostObservation,
         resources: Resources,
         initialize: fn() -> std::io::Result<Runtime>,
@@ -769,17 +769,17 @@ impl Gate {
         }
         let slot = match supervisor.native_runs.reserve_owner(request.vm) {
             Ok(slot) => slot,
-            Err(reason) => return replay_start(supervisor, &request)?.ok_or(reason),
+            Err(reason) => return replay_start(supervisor, request)?.ok_or(reason),
         };
         self.test_workers_open(supervisor)?;
         let (decision, active) =
             supervisor
                 .controller
-                .admit_native_start(installation, &request, host, resources)?;
+                .admit_native_start(installation, request, host, resources)?;
         let worker = match decision {
             Admission::Admitted(worker) => worker,
             Admission::Existing(_) => {
-                return replay_start(supervisor, &request)?.ok_or(STATE_UNAVAILABLE);
+                return replay_start(supervisor, request)?.ok_or(STATE_UNAVAILABLE);
             }
             Admission::Refused(reason) => return Err(reason.into()),
         };
@@ -962,7 +962,7 @@ impl Run {
                 let permit = intent
                     .launch(
                         expected,
-                        LaunchTarget {
+                        &LaunchTarget {
                             plan: &plan,
                             writer_epoch: self.target.epoch,
                             cwd: boot.cwd(),

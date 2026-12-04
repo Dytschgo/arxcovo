@@ -1,5 +1,8 @@
 //! Private witness inputs. Only the scoped digest and verdict enter records.
-use super::*;
+use super::{
+    CheckedBoot, Child, Deserialize, DockerDependencies, FileIdentity, Hash, Id, NativeRefusal,
+    PeerId, Serialize, Ticket, digest,
+};
 use crate::vm::public_egress::{
     EgressMode, FROZEN_DENY, HOST_ALIAS, PublicEgressPolicy, RouteObservation,
     qualification::{

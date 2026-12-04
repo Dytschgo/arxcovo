@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    ForegroundQualification, GIB, Instant, LaunchTarget, LedgerCheckpoints, LedgerDisposal,
+    NativeRefusal, PairSlots, Shutdown, TEST_JOB_MEMORY, binding_from_scope, clone, snapshot,
+};
 use crate::store::vm::{native::Origin, snapshot::Work};
 use crate::vm::{
     ClonePublication, FailureReason, HostObservation, PendingOperation, Resources, VmController,
@@ -33,7 +36,7 @@ impl ForegroundQualification {
     ) -> anyhow::Result<()> {
         let cancelled = || cancel.is_cancelled();
         let finish = |result, gate: ClonePublication<'_>| {
-            controller.finish_native_clone(&worker, slots, result, gate)
+            controller.finish_native_clone(&worker, slots, result, &gate)
         };
         let prepared = (|| {
             let intent = issuer.intent(
@@ -101,7 +104,7 @@ impl ForegroundQualification {
                 cwd: &cwd,
                 cancel,
                 cancelled: &cancelled,
-                mint: |scope, target: LaunchTarget<'_, '_>| intent.launch(scope, target),
+                mint: |scope, target: LaunchTarget<'_, '_>| intent.launch(scope, &target),
                 refresh: || issuer.refresh(),
             },
             |slot, content| {
@@ -207,7 +210,7 @@ impl ForegroundQualification {
                 cwd: &cwd,
                 cancel,
                 runtime,
-                mint: |scope, target: LaunchTarget<'_, '_>| intent.launch(scope, target),
+                mint: |scope, target: LaunchTarget<'_, '_>| intent.launch(scope, &target),
                 refresh: || issuer.refresh(),
             },
             &ledger,

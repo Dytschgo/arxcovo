@@ -198,7 +198,7 @@ impl SnapshotFixture {
         let (vm, slots, worker, _) = self
             .ctl
             .admit_static(
-                binding,
+                &binding,
                 &parsed,
                 template,
                 (pair, proof),

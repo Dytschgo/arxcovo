@@ -110,26 +110,36 @@ async fn clone_publishes_only_the_verified_pair_under_the_held_golden() {
     );
     assert_golden_intact(&fx, &golden);
 
+    assert_replay_mints_nothing(&fx, &golden, &admitted, generation, &run);
+}
+
+fn assert_replay_mints_nothing(
+    fx: &SweepFixture,
+    golden: &Golden,
+    admitted: &Admitted,
+    generation: Id,
+    run: &Run<'_>,
+) {
     let first = admitted.operation.id;
-    assert_eq!(replay(&fx, &golden, 1, TTL).id, first);
+    assert_eq!(replay(fx, golden, 1, TTL).id, first);
     assert_eq!(
         count(
-            &fx,
+            fx,
             "SELECT count(*) FROM vm_instances WHERE id<>?1",
             admitted.vm
         ),
         0
     );
-    assert_eq!(claims(&fx, admitted.vm), 1);
+    assert_eq!(claims(fx, admitted.vm), 1);
     assert!(
         run.issuer
             .intent(
                 &admitted.worker,
                 NativeTarget {
                     generation,
-                    writer_epoch: None
+                    writer_epoch: None,
                 },
-                &run.cancel
+                &run.cancel,
             )
             .is_err(),
         "a worker mints one intent"

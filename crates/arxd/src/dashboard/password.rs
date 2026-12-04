@@ -176,7 +176,7 @@ pub(crate) fn prompt_password() -> Result<Zeroizing<String>> {
         let password = confirm_password(
             &mut windows_console::Input::new(),
             &mut io::stderr().lock(),
-            InputMode::WindowsConsole,
+            &InputMode::WindowsConsole,
         );
         #[cfg(unix)]
         let password = confirm_password(&mut input, &mut io::stderr().lock(), InputMode::Terminal);
@@ -217,13 +217,13 @@ enum InputMode {
 fn confirm_password(
     input: &mut impl BufRead,
     output: &mut impl Write,
-    mode: InputMode,
+    mode: &InputMode,
 ) -> Result<Zeroizing<String>> {
     for attempt in 1..=PROMPT_ATTEMPTS {
         let mut ask = |prompt| {
             write!(output, "{prompt}").context(PROMPT_IO_ERROR)?;
             output.flush().context(PROMPT_IO_ERROR)?;
-            let password = read_password(input, &mode);
+            let password = read_password(input, mode);
             writeln!(output).context(PROMPT_IO_ERROR)?;
             password
         };
@@ -538,7 +538,7 @@ mod windows_console {
     /// Returns the number of units a read stored. A successful read that
     /// stored nothing with `ERROR_OPERATION_ABORTED` was aborted by Ctrl+C
     /// or Ctrl+Break: that is cancellation, never a read to repeat.
-    fn classify(raw: RawRead) -> io::Result<usize> {
+    fn classify(raw: &RawRead) -> io::Result<usize> {
         if !raw.succeeded {
             return Err(io::Error::from_raw_os_error(raw.last_error.cast_signed()));
         }
@@ -577,7 +577,7 @@ mod windows_console {
                 self.units[0] = high;
             }
             let requested = self.units.len() - carried;
-            let read = classify(self.source.read(&mut self.units[carried..]))?;
+            let read = classify(&self.source.read(&mut self.units[carried..]))?;
             let mut units = &self.units[..carried + read];
             // A console read returns at most one line. Only a read that
             // filled its buffer can end in the CR of a CRLF whose LF is still
@@ -1207,7 +1207,7 @@ mod tests {
         let mut input = b"one\r\ntwo\rthree\rthree\r".as_slice();
         let mut output = Vec::new();
         let password =
-            confirm_password(&mut input, &mut output, InputMode::WindowsConsole).unwrap();
+            confirm_password(&mut input, &mut output, &InputMode::WindowsConsole).unwrap();
         assert_eq!(password.as_str(), "three");
         assert_eq!(
             String::from_utf8(output).unwrap(),
@@ -1234,7 +1234,7 @@ mod tests {
     fn confirmation_fails_after_three_mismatches() {
         let mut input = b"one\ntwo\none\ntwo\none\ntwo\nunused\n".as_slice();
         let mut output = Vec::new();
-        let error = confirm_password(&mut input, &mut output, InputMode::Terminal).unwrap_err();
+        let error = confirm_password(&mut input, &mut output, &InputMode::Terminal).unwrap_err();
         assert_eq!(
             error.to_string(),
             "Passwords did not match after 3 attempts."

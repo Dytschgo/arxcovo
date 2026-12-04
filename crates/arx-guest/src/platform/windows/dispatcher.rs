@@ -10,7 +10,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use arx_guest::serve;
-use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
+    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+};
 use windows_sys::Win32::Foundation::{
     ERROR_CALL_NOT_IMPLEMENTED, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND,
     ERROR_NO_MORE_ITEMS, ERROR_NO_SUCH_DEVICE, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
@@ -21,7 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, READ_CONTROL,
     ReadFile, WriteFile,
 };
-use windows_sys::Win32::System::IO::*;
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
     SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING,

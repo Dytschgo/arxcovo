@@ -310,7 +310,11 @@ fn bind_origin(port: u16) -> std::io::Result<std::net::TcpListener> {
     use std::io;
     use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket};
     use std::sync::OnceLock;
-    use windows_sys::Win32::Networking::WinSock::*;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, IN_ADDR, IN_ADDR_0, INVALID_SOCKET, IPPROTO_TCP, SO_EXCLUSIVEADDRUSE, SOCK_STREAM,
+        SOCKADDR_IN, SOCKET, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA,
+        WSAGetLastError, WSASocketW, WSAStartup, bind, listen, setsockopt,
+    };
 
     // Keep the Winsock startup reference for the process lifetime. Listeners
     // can outlive this call and must stay valid when they enter Tokio.

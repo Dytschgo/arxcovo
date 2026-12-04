@@ -44,7 +44,7 @@ fn add(vault: &Arc<Vault>, nonce: u64, name: &str, body: &str) -> Reply {
     )
 }
 
-fn version_id(result: Value) -> Id {
+fn version_id(result: &Value) -> Id {
     parse_id(result["version_id"].as_str().unwrap()).unwrap()
 }
 
@@ -79,7 +79,7 @@ fn vault_failed_replacement_keeps_predecessor_active_and_redacts_audit() {
     let dir = private::private_dir();
     let tester = Arc::new(Fixture::default());
     let vault = Vault::open(dir.path(), Some(tester.clone()), NOW).unwrap();
-    let first = version_id(add(&vault, 1, "build", "exit 0").unwrap());
+    let first = version_id(&add(&vault, 1, "build", "exit 0").unwrap());
     assert_eq!(activate(&vault, 2, first), Err(Refusal::PassRequired));
     let test_receipt = test(&vault, 3, first).unwrap();
     assert_eq!(vault.get(OWNER, first, false).unwrap()["state"], "testing");
@@ -94,7 +94,7 @@ fn vault_failed_replacement_keeps_predecessor_active_and_redacts_audit() {
     let activation = activate(&vault, 5, first).unwrap();
     assert_eq!(activate(&vault, 5, first).unwrap(), activation);
 
-    let broken = version_id(add(&vault, 6, "build", SENTINEL).unwrap());
+    let broken = version_id(&add(&vault, 6, "build", SENTINEL).unwrap());
     test(&vault, 7, broken).unwrap();
     tester
         .take()
@@ -107,7 +107,7 @@ fn vault_failed_replacement_keeps_predecessor_active_and_redacts_audit() {
     assert_eq!(activate(&vault, 8, broken), Err(Refusal::PassRequired));
     assert_eq!(vault.get(OWNER, first, false).unwrap()["state"], "active");
 
-    let unclean = version_id(add(&vault, 9, "build", "exit 0").unwrap());
+    let unclean = version_id(&add(&vault, 9, "build", "exit 0").unwrap());
     test(&vault, 10, unclean).unwrap();
     tester
         .take()
@@ -118,7 +118,7 @@ fn vault_failed_replacement_keeps_predecessor_active_and_redacts_audit() {
         "rejected"
     );
     assert_eq!(activate(&vault, 11, unclean), Err(Refusal::PassRequired));
-    let replacement = version_id(add(&vault, 12, "build", "exit 0").unwrap());
+    let replacement = version_id(&add(&vault, 12, "build", "exit 0").unwrap());
     test(&vault, 13, replacement).unwrap();
     tester
         .take()
@@ -184,7 +184,7 @@ fn vault_completion_refuses_a_changed_digest() {
     let dir = private::private_dir();
     let tester = Arc::new(Fixture::default());
     let vault = Vault::open(dir.path(), Some(tester.clone()), NOW).unwrap();
-    let version = version_id(add(&vault, 1, "build", "exit 0").unwrap());
+    let version = version_id(&add(&vault, 1, "build", "exit 0").unwrap());
     test(&vault, 2, version).unwrap();
     let job = tester.take();
     let changed_body = b"exit 7";
@@ -218,7 +218,7 @@ fn vault_replay_lock_recovery_and_clock_rollback() {
     let vault = Vault::open(dir.path(), None, NOW).unwrap();
     assert!(Vault::open(dir.path(), None, NOW).is_err());
     let receipt = add(&vault, 1, "one", "exit 0").unwrap();
-    let version = version_id(receipt.clone());
+    let version = version_id(&receipt.clone());
     assert_eq!(add(&vault, 1, "one", "exit 0").unwrap(), receipt);
     assert_eq!(add(&vault, 1, "one", "exit 1"), Err(Refusal::KeyCollision));
     assert_eq!(test(&vault, 2, version), Err(Refusal::TesterUnavailable));
@@ -456,7 +456,7 @@ fn vault_retry_and_receipt_survive_v1_migration_and_v2_reopen() {
     let tester = Arc::new(Fixture::default());
     let vault = Vault::open(dir.path(), Some(tester.clone()), NOW).unwrap();
     let added = add(&vault, 1, "build", "exit 0").unwrap();
-    let version = version_id(added.clone());
+    let version = version_id(&added.clone());
     vault
         .store
         .write(|db| {

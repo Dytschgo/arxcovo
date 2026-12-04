@@ -87,6 +87,11 @@ fn consumed_permit_requires_the_exact_seal_generation_workspace_and_kind() {
         ),
         Err(NativeRefusal::QualificationMissing)
     );
+    consumed_permit_requires_the_exact_seal_generation_workspace_and_kind_checks(&permit);
+}
+fn consumed_permit_requires_the_exact_seal_generation_workspace_and_kind_checks(
+    permit: &LaunchPermitBinding,
+) {
     for other_kind in [
         PlanKind::Inspect,
         PlanKind::InspectWritable,
@@ -99,10 +104,10 @@ fn consumed_permit_requires_the_exact_seal_generation_workspace_and_kind() {
     ] {
         assert_eq!(
             check_permit(
-                permit,
+                *permit,
                 LaunchPermitBinding {
                     kind: other_kind,
-                    ..permit
+                    ..*permit
                 }
             ),
             Err(NativeRefusal::QualificationMissing)
@@ -110,15 +115,15 @@ fn consumed_permit_requires_the_exact_seal_generation_workspace_and_kind() {
     }
     let setup = LaunchPermitBinding {
         kind: PlanKind::InstallerBoot(InstallerPhase::WindowsSetup),
-        ..permit
+        ..*permit
     };
     let finalize = LaunchPermitBinding {
         kind: PlanKind::InstallerBoot(InstallerPhase::WindowsFinalize),
-        ..permit
+        ..*permit
     };
     let ubuntu = LaunchPermitBinding {
         kind: PlanKind::InstallerBoot(InstallerPhase::UbuntuInstall),
-        ..permit
+        ..*permit
     };
     assert_eq!(check_permit(setup, setup), Ok(()));
     assert_eq!(

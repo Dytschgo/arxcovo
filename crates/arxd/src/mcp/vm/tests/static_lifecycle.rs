@@ -42,11 +42,11 @@ fn static_compose_network_fence_unverified_closes_foreground_admission() {
         gate.publish_profile = Some(Arc::new(Profile::synthetic(supervisor.host_id, "web-site")));
     }
 
-    let dispatch = |supervisor: &Arc<Supervisor>, tool, args| {
+    let dispatch = |supervisor: &Arc<Supervisor>, tool, args: Value| {
         supervisor
             .connection("alice".into())
             .inventory()
-            .dispatch(request(tool, args), || false)
+            .dispatch(request(tool, &args), || false)
     };
     let refused = |supervisor: &Arc<Supervisor>, tool, args| {
         assert_eq!(
@@ -155,7 +155,7 @@ fn static_compose_network_fence_unverified_closes_foreground_admission() {
     let foreign = supervisor
         .connection("bob".into())
         .inventory()
-        .dispatch(request("compose_start", compose_args(11)), || false);
+        .dispatch(request("compose_start", &compose_args(11)), || false);
     assert_eq!(foreign.unwrap_err().0, "not_found");
     supervisor
         .controller
@@ -215,7 +215,7 @@ fn static_vm_extend_without_selected_test_is_not_found() {
     let refused = connection.inventory().dispatch(
         request(
             "vm_extend",
-            json!({"vm_id":hex::encode(vm),"ttl_s":600,"request_id":key(1)}),
+            &json!({"vm_id":hex::encode(vm),"ttl_s":600,"request_id":key(1)}),
         ),
         || false,
     );
@@ -537,7 +537,7 @@ async fn static_web_vm_local_sdk_keeps_independent_storage_through_expiry_and_re
     // The SDK adds the success flag after dispatch.
     assert_eq!(
         inventory
-            .dispatch(request("static_vm_get", get), || false)
+            .dispatch(request("static_vm_get", &get), || false)
             .unwrap(),
         expected
     );
@@ -593,7 +593,7 @@ fn static_charge(h: &Harness, name: &str) -> Option<(i64, u64, u64)> {
 
 #[tokio::test]
 async fn static_failed_copies_release_only_proven_untouched_candidates() {
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let h = Harness::start_with_web(false, false, true).await;
     let a = h.client(0).await;
     let template = web_template(&h, &a, 201).await;
     let create =
@@ -628,6 +628,16 @@ async fn static_failed_copies_release_only_proven_untouched_candidates() {
     assert_eq!((state, staging), (4, 65_536));
     assert!(persistent > 0);
     assert_eq!(static_paths(&h.media).len(), 1);
+    interrupted_and_cancelled_creates_release_their_candidates(h, a, template).await;
+}
+
+async fn interrupted_and_cancelled_creates_release_their_candidates(
+    mut h: Harness,
+    a: Client,
+    template: Value,
+) {
+    let create =
+        |name: &str, number| json!({"name": name, "template_id": template, "request_id": key(number)});
     {
         let db = read_state(&h);
         let mut stmt = db
@@ -769,7 +779,7 @@ async fn static_vm_recovers_after_clean_and_dirty_shutdown() {
 
     // The reopened process rehydrates committed custody, restarts the
     // same VM and admits a later unrelated launch.
-    let mut h = h.reopen(|_| {}).await;
+    let h = h.reopen(|_| {}).await;
     let a = h.client(0).await;
     let get = |vm: &Value| json!({"vm_id":vm});
     assert_eq!(
@@ -795,6 +805,35 @@ async fn static_vm_recovers_after_clean_and_dirty_shutdown() {
         (&running["state"], &running["ready"]),
         (&json!("running"), &json!(true))
     );
+    dirty_shutdown_keeps_the_vm_fenced_until_release_is_proven(
+        h, a, site_a, site_b, vm_b, files,
+    )
+    .await;
+}
+
+async fn dirty_shutdown_keeps_the_vm_fenced_until_release_is_proven(
+    mut h: Harness,
+    a: Client,
+    site_a: Value,
+    site_b: Value,
+    vm_b: Id,
+    files: std::collections::BTreeSet<std::path::PathBuf>,
+) {
+    let get = |vm: &Value| json!({"vm_id": vm});
+    let lifecycle = |tool: &'static str, vm: &Value, number| {
+        (tool, json!({"vm_id": vm, "request_id": key(number)}))
+    };
+    let recovery = |h: &Harness, name: &str| -> (i64, i64, Option<bool>) {
+        read_state(h)
+            .query_row(
+                "SELECT s.state,a.status,a.cleanup_confirmed FROM vm_static_instances s
+                     JOIN activity a ON a.vm=s.id AND a.action=10
+                     WHERE s.name=?1 ORDER BY a.id DESC LIMIT 1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    };
 
     // Dirty: the runtime cannot prove release, so the drain is
     // unconfirmed and the VM stays fenced in recovery across reopen.

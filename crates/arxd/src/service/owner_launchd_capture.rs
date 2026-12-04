@@ -21,7 +21,7 @@ struct Capture {
 }
 impl Capture {
     fn query(&self) -> Query {
-        owner_query::launchd(LaunchdObservation {
+        owner_query::launchd(&LaunchdObservation {
             termination: self.termination,
             stdout: &self.bytes[0],
             stderr: &self.bytes[1],

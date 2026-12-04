@@ -61,7 +61,7 @@ pub(super) async fn journey(
             .await?;
             accept
                 .evidence
-                .record(phase, json!({"independent_witness_sha256":proof}));
+                .record(phase, &json!({"independent_witness_sha256":proof}));
             if phase == "first" {
                 let (stop, _, _) = accept
                     .vm_op("vm_stop", "stop", 4, json!({"vm_id":vm}), VM_WORK)
@@ -120,7 +120,7 @@ pub(super) async fn journey(
         .await?;
         accept.evidence.record(
             "unpublish_cleanup",
-            json!({"independent_witness_sha256":cleanup}),
+            &json!({"independent_witness_sha256":cleanup}),
         );
         Ok(())
     }

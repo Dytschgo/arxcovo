@@ -285,7 +285,7 @@ impl<C: Clock> VmController<C> {
     /// Returns an error if the admission gate lock is poisoned or the store transaction fails.
     pub fn admit(
         &self,
-        request: Request<'_>,
+        request: &Request<'_>,
         host: HostObservation,
         resources: Resources,
     ) -> Result<Admission> {
@@ -301,7 +301,7 @@ impl<C: Clock> VmController<C> {
             let now = utc(clock)?;
             let action = request.operation.action();
 
-            let decision = self.admit_inner(db, &request, host, resources, clock, &closed)?;
+            let decision = self.admit_inner(db, request, host, resources, clock, &closed)?;
             if let Admission::Refused(reason) = decision {
                 store::refusal(db, request.principal, request.vm, action, now, reason)?;
             }
@@ -1152,7 +1152,7 @@ impl<C: Clock> VmController<C> {
     /// Returns an error if the admission gate lock is poisoned or the store transaction fails.
     pub fn seal_template(
         &self,
-        template: SealedTemplate,
+        template: &SealedTemplate,
         host: HostObservation,
         resources: Resources,
     ) -> Result<Result<(), Refusal>> {

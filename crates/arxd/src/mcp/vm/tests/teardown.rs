@@ -617,7 +617,7 @@ async fn one_worker_stalled_dispatch_or_reaper_turn_cannot_hold_shutdown() {
             let (read, write) = split(stream);
             let client: Client = ().serve(AsyncRwTransport::new_client(read, write)).await.unwrap();
             Some(tokio::spawn(async move {
-                let _ = client.call_tool(request("vm_catalog", json!({}))).await;
+                let _ = client.call_tool(request("vm_catalog", &json!({}))).await;
                 client
             }))
         };
@@ -643,7 +643,7 @@ async fn one_worker_stalled_dispatch_or_reaper_turn_cannot_hold_shutdown() {
 
 /// After teardown the client's session is gone or refuses fresh work.
 async fn call_after_close(client: &Client) -> bool {
-    match client.call_tool(request("vm_catalog", json!({}))).await {
+    match client.call_tool(request("vm_catalog", &json!({}))).await {
         Err(_) => true,
         Ok(result) => result.structured_content.unwrap()["reason"] == "shutdown",
     }

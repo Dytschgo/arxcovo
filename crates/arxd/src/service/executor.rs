@@ -104,14 +104,14 @@ pub fn schema() -> Value {
 /// cleanup and return a terminal report; drain joins every dispatch worker.
 /// Recheck request cancellation and shutdown immediately before actual spawn;
 /// cancellation before spawn must start no child.
-/// ADR0017: creation means the primitive call, never exec. NotInvoked means
-/// no call; ProvenNone requires a directly distinguishable result and a cited
+/// ADR0017: creation means the primitive call, never exec. `NotInvoked` means
+/// no call; `ProvenNone` requires a directly distinguishable result and a cited
 /// normative no-child guarantee (no current adapter qualifies). A child handle,
 /// PID or child-side signal means Created; all other post-call failures mean
-/// Unknown, including Unix Command::spawn Err and Windows CreateProcess* FALSE.
+/// Unknown, including Unix `Command::spawn` Err and Windows `CreateProcess`* FALSE.
 /// Honor no cancellation between that call and the end of the bounded identity
 /// read. Protected identifiers must never leave Evidence or enter logs/caches.
-/// CapturedOutput must contain only bytes from the observed child's own pipes.
+/// `CapturedOutput` must contain only bytes from the observed child's own pipes.
 /// Only a full pin-matched child may release either stream; missing or mismatched
 /// identity withholds both captures unread, independently of cleanup or outcome.
 pub trait Executor: Send + Sync + 'static {

@@ -139,6 +139,10 @@ fn canonical_codecs_and_full_payload_semantic_rejections() {
             }
         }
     }
+    reject_inconsistent_meta_and_out_of_range_enrollment();
+}
+
+fn reject_inconsistent_meta_and_out_of_range_enrollment() {
     let m = Meta {
         cluster: [1; 16],
         vote: Some(StoredVote {

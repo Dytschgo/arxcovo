@@ -36,7 +36,7 @@ fn discovered() -> Report {
             .collect(),
     }
 }
-fn content(response: CallToolResult) -> Value {
+fn content(response: &CallToolResult) -> Value {
     serde_json::from_str(&response.content[0].as_text().unwrap().text).unwrap()
 }
 
@@ -69,7 +69,7 @@ async fn released_discovery_roundtrip_retains_cache_after_failures_and_shutdown(
     let server = tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
     let client = ().serve(c).await.unwrap();
     let before = content(
-        client
+        &client
             .call_tool(CallToolRequestParams::new("list_hosts"))
             .await
             .unwrap(),
@@ -77,7 +77,7 @@ async fn released_discovery_roundtrip_retains_cache_after_failures_and_shutdown(
     assert_eq!(before["hosts"][0]["tool_discovery"], "unavailable");
     assert_eq!(before["hosts"][0]["tools"], json!([]));
     let released = content(
-        client
+        &client
             .call_tool(CallToolRequestParams::new("discover_tools"))
             .await
             .unwrap(),
@@ -86,7 +86,7 @@ async fn released_discovery_roundtrip_retains_cache_after_failures_and_shutdown(
     assert!(!released["observed_identity"].is_null());
     let cached = activity.tool_cache().unwrap();
     let after = content(
-        client
+        &client
             .call_tool(CallToolRequestParams::new("list_hosts"))
             .await
             .unwrap(),
@@ -122,10 +122,10 @@ async fn released_discovery_roundtrip_retains_cache_after_failures_and_shutdown(
         if expected == "refused" {
             assert!(result.is_err());
         } else {
-            assert_eq!(content(result.unwrap())["outcome"], expected);
+            assert_eq!(content(&result.unwrap())["outcome"], expected);
         }
         let host = content(
-            client
+            &client
                 .call_tool(CallToolRequestParams::new("list_hosts"))
                 .await
                 .unwrap(),
@@ -136,7 +136,7 @@ async fn released_discovery_roundtrip_retains_cache_after_failures_and_shutdown(
     }
     e.shutdown();
     let stopped = content(
-        client
+        &client
             .call_tool(CallToolRequestParams::new("list_hosts"))
             .await
             .unwrap(),
@@ -221,7 +221,7 @@ async fn development_producer_roundtrip_only_releases_complete_audited_inventory
     let server = tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
     let client = ().serve(c).await.unwrap();
     let before = content(
-        client
+        &client
             .call_tool(CallToolRequestParams::new("list_hosts"))
             .await
             .unwrap(),
@@ -229,7 +229,7 @@ async fn development_producer_roundtrip_only_releases_complete_audited_inventory
     assert_eq!(before["hosts"][0]["tool_discovery"], "discover_tools");
     assert!(activity.tool_cache().is_none());
     let released = content(
-        client
+        &client
             .call_tool(CallToolRequestParams::new("discover_tools"))
             .await
             .unwrap(),
@@ -248,7 +248,7 @@ async fn development_producer_roundtrip_only_releases_complete_audited_inventory
     assert!(released["observed_identity"].is_null());
     let cached = activity.tool_cache().expect("completed discovery cached");
     let after = content(
-        client
+        &client
             .call_tool(CallToolRequestParams::new("list_hosts"))
             .await
             .unwrap(),
@@ -267,9 +267,9 @@ async fn development_producer_roundtrip_only_releases_complete_audited_inventory
             .await;
         match n {
             2 => assert!(response.is_err()),
-            3 => assert!(content(response.unwrap()).is_null()),
+            3 => assert!(content(&response.unwrap()).is_null()),
             _ => {
-                let partial = content(response.unwrap());
+                let partial = content(&response.unwrap());
                 assert_eq!(partial["outcome"], "failed");
                 if n == 1 {
                     assert!(partial["tools"][0]["found"].is_null());
@@ -303,7 +303,7 @@ async fn development_producer_roundtrip_only_releases_complete_audited_inventory
     );
     assert_eq!(activity.tool_cache().unwrap().ticket, cached.ticket);
     let stopped = content(
-        client
+        &client
             .call_tool(CallToolRequestParams::new("list_hosts"))
             .await
             .unwrap(),
@@ -377,7 +377,7 @@ async fn development_discovery_latest_start_wins_when_older_finishes_last() {
         .unwrap()
         .unwrap();
     let newer = content(
-        clients[1]
+        &clients[1]
             .call_tool(CallToolRequestParams::new("discover_tools"))
             .await
             .unwrap(),
@@ -385,7 +385,7 @@ async fn development_discovery_latest_start_wins_when_older_finishes_last() {
     let cache = activity.tool_cache().unwrap();
     assert!(cache.ticket > observed_ticket.load(std::sync::atomic::Ordering::Acquire));
     release_tx.send(()).unwrap();
-    let older = content(pending.await.unwrap().unwrap());
+    let older = content(&pending.await.unwrap().unwrap());
     assert_eq!(older["outcome"], "succeeded");
     assert_ne!(older["tools"], newer["tools"]);
     assert_eq!(activity.tool_cache().unwrap().ticket, cache.ticket);
@@ -394,7 +394,7 @@ async fn development_discovery_latest_start_wins_when_older_finishes_last() {
     activity.cache_discovery((cache.ticket, cache.observed_at_ms), &older);
     assert_eq!(activity.tool_cache().unwrap().tools, newer["tools"]);
     let host = content(
-        clients[0]
+        &clients[0]
             .call_tool(CallToolRequestParams::new("list_hosts"))
             .await
             .unwrap(),

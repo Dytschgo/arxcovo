@@ -107,7 +107,7 @@ fn app(
     let mut value = fixture();
     value["limits"]["memory_bytes"] = json!(16_777_216);
     value["limits"]["max_concurrent_runs"] = json!(2);
-    let config = parse(value, &FakeResolver::default()).unwrap();
+    let config = parse(&value, &FakeResolver::default()).unwrap();
     let location = wiring_location(Ok(exec::hierarchy::setup::ProcFile {
         magic: exec::hierarchy::setup::PROC_MAGIC,
         bytes: b"0::/arxd.service/supervisor\n".to_vec(),
@@ -400,7 +400,7 @@ async fn w5_overlapping_discoveries_keep_later_start() {
     let mut v = fixture();
     v["limits"]["memory_bytes"] = json!(16_777_216);
     v["limits"]["max_concurrent_runs"] = json!(2);
-    let c = parse(v, &FakeResolver::default()).unwrap();
+    let c = parse(&v, &FakeResolver::default()).unwrap();
     let e = Execution::unix_bridge_for_test(Arc::new(b), &c);
     let a = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
     let early = a.discovery_observation().unwrap();
@@ -565,7 +565,7 @@ async fn w2_nonstandard_and_hardening_fail_before_ready() {
     v["rights"] = json!("admin");
     v["limits"]["memory_bytes"] = json!(16_777_216);
     let c = parse(
-        v,
+        &v,
         &FakeResolver {
             admin: true,
             ..Default::default()

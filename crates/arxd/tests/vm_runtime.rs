@@ -1174,12 +1174,12 @@ fn readiness(mut qmp: HostQmp, serial: DuplexStream, cancel: Shutdown) -> Readin
     })
 }
 
-fn line(record: Value) -> Vec<u8> {
+fn line(record: &Value) -> Vec<u8> {
     format!("{record}\n").into_bytes()
 }
 
 fn port(open: bool) -> Vec<u8> {
-    line(json!({"event": "VSERPORT_CHANGE", "data": {"id": GUEST_PORT_ID, "open": open}}))
+    line(&json!({"event": "VSERPORT_CHANGE", "data": {"id": GUEST_PORT_ID, "open": open}}))
 }
 
 /// The next Hello the guest side receives, bounded so a missing one fails.
@@ -1433,10 +1433,10 @@ async fn other_ports_are_ignored_and_malformed_port_events_refuse() {
     let task = readiness(qmp, serial, Shutdown::default());
     events
         .send(line(
-            json!({"event": "VSERPORT_CHANGE", "data": {"id": "other-port", "open": true}}),
+            &json!({"event": "VSERPORT_CHANGE", "data": {"id": "other-port", "open": true}}),
         ))
         .unwrap();
-    events.send(line(json!({"event": "RESUME"}))).unwrap();
+    events.send(line(&json!({"event": "RESUME"}))).unwrap();
     // Before the first 1 s retry: another port's open released no Hello.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
@@ -1461,7 +1461,7 @@ async fn other_ports_are_ignored_and_malformed_port_events_refuse() {
     ] {
         let (qmp, events, serial, mut guest) = started_vm().await;
         let task = readiness(qmp, serial, Shutdown::default());
-        events.send(line(malformed)).unwrap();
+        events.send(line(&malformed)).unwrap();
         assert_eq!(task.await.unwrap().0.err(), Some(ChannelError::Invalid));
         assert!(quiet(&mut guest).await);
     }

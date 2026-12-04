@@ -691,7 +691,7 @@ impl Fixture {
                     action,
                 };
                 let (vm, slots, worker, reference) = match controller.admit_static(
-                    binding,
+                    &binding,
                     name,
                     id,
                     (golden, proof),
@@ -896,7 +896,7 @@ impl Fixture {
                 }
             }
         }
-        let mut worker = match controller.admit(request, self.host, RESOURCES)? {
+        let mut worker = match controller.admit(&request, self.host, RESOURCES)? {
             Admission::Admitted(worker) => worker,
             Admission::Existing(prior) => {
                 return Ok(receipt(

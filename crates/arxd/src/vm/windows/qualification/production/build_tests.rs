@@ -225,7 +225,7 @@ impl<S: SelectedSource, C: crate::vm::Clock> Peer<'_, S, C> {
             memory: TEST_JOB_MEMORY,
             cpu_rate: JOB_CPU_RATE,
         };
-        let permit = self.intent.launch(binding, target())?;
+        let permit = self.intent.launch(binding, &target())?;
         consume_checked(permit, target(), binding, config().selection().seal_sha256)?;
         Ok(())
     }
@@ -329,7 +329,7 @@ impl<S: SelectedSource, C: crate::vm::Clock> Effects for Peer<'_, S, C> {
         let target = || prepared.launch_target(&plan, &self.cwd);
         // A refused launch settles the helper with its reason instead of
         // panicking the worker and leaving its operation pending.
-        let permit = match self.intent.launch(binding, target()) {
+        let permit = match self.intent.launch(binding, &target()) {
             Ok(permit) => permit,
             Err(reason) => return HelperSettlement::quarantined(Err(reason)),
         };

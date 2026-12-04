@@ -1,5 +1,10 @@
 //! The private Docker enrollment supplies pins and paths, never measured evidence.
-use super::*;
+use super::{
+    ArtifactPin, Closure, CollectMode, ComposeAssetPaths, ComposeInstallerInputs, Deserialize,
+    DockerInputEnrollment, EnrolledFile, Hash, Held, HeldDockerInputs, Id, IsoPoolManifest,
+    LocalPath, NativeRefusal, REFUSAL, ReleaseEnrollment, SealProfile, SignedInputPaths, VolumePin,
+    launch, local, ram_policy,
+};
 use crate::vm::template::{ubuntu_compose::PackagePin, ubuntu_web::PoolPackage};
 
 #[derive(Deserialize)]

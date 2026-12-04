@@ -88,7 +88,7 @@ fn request_id() -> Result<String> {
 fn record(evidence: &mut Evidence, step: &'static str, value: &Value) -> Result<()> {
     let proof = checks::project(value);
     checks::hidden(&proof, &[checks::GOOD_SCRIPT, checks::BROKEN_SCRIPT]).map_err(map_fail)?;
-    evidence.record(step, proof);
+    evidence.record(step, &proof);
     Ok(())
 }
 
@@ -209,7 +209,7 @@ pub(super) async fn after_admission(
         .as_deref()
         .ok_or(Failure::DaemonQualificationEvidenceUnavailable)?;
     check(selected == pin, "qualification_pin")?;
-    evidence.record("m4_qualification", json!({"sha256": selected}));
+    evidence.record("m4_qualification", &json!({"sha256": selected}));
 
     let good_sha = checks::script_sha256(checks::GOOD_SCRIPT);
     let broken_sha = checks::script_sha256(checks::BROKEN_SCRIPT);
@@ -290,7 +290,7 @@ pub(super) async fn after_admission(
         &broken_sha,
     )
     .map_err(map_fail)?;
-    evidence.record("vault_acceptance", proof);
+    evidence.record("vault_acceptance", &proof);
     Ok(())
 }
 
