@@ -847,7 +847,7 @@ pub(crate) fn volume_name_for_mount(root: &[u16], max_units: usize) -> io::Resul
 }
 
 /// `RegGetValueW` of one `HKLM` `REG_DWORD`. `subkey` and `name` must already
-/// be NUL-terminated. The registry status is returned as `last_os_error`'s code
+/// be NUL-terminated. A failing registry status is returned as `raw_os_error`
 /// without a following Win32 call.
 #[must_use = "the dword or the registry status"]
 pub(crate) fn hklm_dword(subkey: &[u16], name: &[u16]) -> io::Result<u32> {
@@ -1004,26 +1004,25 @@ pub(crate) fn nt_open_child(
     }
     let bytes = u16::try_from(name.len() * 2).map_err(io::Error::other)?;
     let mut units = name.to_vec();
-    // SAFETY: `units` and `parent` live through `NtCreateFile`. The object
-    // name and attributes are not retained. A successful call transfers one
-    // fresh handle. The DOS error is read before either local is dropped.
-    unsafe {
-        let object = UNICODE_STRING {
-            Length: bytes,
-            MaximumLength: bytes,
-            Buffer: units.as_mut_ptr(),
-        };
-        let attributes = OBJECT_ATTRIBUTES {
-            Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).expect("size fits in u32"),
-            RootDirectory: parent.as_raw_handle(),
-            ObjectName: &raw const object,
-            Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-            SecurityDescriptor: null(),
-            SecurityQualityOfService: null(),
-        };
-        let mut status_block: IO_STATUS_BLOCK = std::mem::zeroed();
-        let mut handle = null_mut();
-        let status = NtCreateFile(
+    let object = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: units.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).expect("size fits in u32"),
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &raw const object,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityDescriptor: null(),
+        SecurityQualityOfService: null(),
+    };
+    let mut handle = null_mut();
+    // Zero is a valid initial state for this output-only status block.
+    let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // `units` and `parent` live through the call. The object name is not retained.
+    let status = unsafe {
+        NtCreateFile(
             &raw mut handle,
             access,
             &raw const attributes,
@@ -1035,15 +1034,19 @@ pub(crate) fn nt_open_child(
             options,
             null(),
             0,
-        );
-        if status < 0 {
-            let code = RtlNtStatusToDosError(status);
-            return Err(io::Error::from_raw_os_error(
-                i32::try_from(code).unwrap_or(i32::MAX),
-            ));
-        }
-        owned(handle)
+        )
+    };
+    if status < 0 {
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(code).unwrap_or(i32::MAX),
+        ));
     }
+    // `NtCreateFile` reports failure in the status, not `GetLastError`.
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::other("invalid handle returned"));
+    }
+    unsafe { owned(handle) }
 }
 
 // Win32_NetworkManagement_IpHelper is outside the manifest fence.

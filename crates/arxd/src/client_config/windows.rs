@@ -4,6 +4,7 @@ use std::{
     ffi::c_void,
     fs::File,
     io::{self, Write},
+    mem::MaybeUninit,
     os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     ptr,
 };
@@ -12,8 +13,8 @@ use windows_sys::Win32::{
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER,
         Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT},
-        DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorDacl, IsValidSid,
-        OWNER_SECURITY_INFORMATION, PSID, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+        DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorDacl, GetTokenInformation,
+        IsValidSid, OWNER_SECURITY_INFORMATION, PSID, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -76,11 +77,28 @@ pub(super) fn elevated() -> Result<bool, ClientError> {
         if ["S-1-5-18", "S-1-5-19", "S-1-5-20"].contains(&u.as_str()) {
             return Ok(true);
         }
-        let data = crate::win32::token_data(&t, TokenElevation).map_err(|_| fail())?;
-        if size_of_val(data.as_slice()) < size_of::<TOKEN_ELEVATION>() {
-            return Err(fail());
-        }
-        Ok(unsafe { (*data.as_ptr().cast::<TOKEN_ELEVATION>()).TokenIsElevated } != 0)
+        let mut elevation = MaybeUninit::<TOKEN_ELEVATION>::uninit();
+        let mut len = 0;
+        // SAFETY: `elevation` is a live out-buffer for one `TOKEN_ELEVATION`.
+        // The value is read only when `GetTokenInformation` reports that exact
+        // byte count, which is the documented size of this information class.
+        let elevated = unsafe {
+            let ok = GetTokenInformation(
+                t.as_raw_handle(),
+                TokenElevation,
+                elevation.as_mut_ptr().cast(),
+                u32::try_from(size_of::<TOKEN_ELEVATION>()).expect("size fits in u32"),
+                &raw mut len,
+            );
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if len as usize != size_of::<TOKEN_ELEVATION>() {
+                return Err(fail());
+            }
+            elevation.assume_init().TokenIsElevated != 0
+        };
+        Ok(elevated)
     })()
     .map_err(|_: io::Error| ClientError::Io)
 }

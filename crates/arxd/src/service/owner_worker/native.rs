@@ -329,8 +329,8 @@ impl Child for NativeChild {
     /// Job), then wait on the retained process handle. Only that wait
     /// confirms the exit; the termination results are not relied upon.
     fn release(&mut self) -> bool {
-        // SAFETY: both handles are live and owned by `self`. Terminating an
-        // already exited process fails harmlessly.
+        // Both handles stay owned here. Terminating an already exited process
+        // fails harmlessly; only the wait confirms the exit.
         let _ = crate::win32::terminate_job(self.job.as_handle(), 1);
         let _ = crate::win32::terminate_process(self.process.as_handle(), 1);
         matches!(

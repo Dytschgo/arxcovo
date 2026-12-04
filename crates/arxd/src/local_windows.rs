@@ -255,7 +255,6 @@ pub async fn bind_foreground_bridge(
 }
 
 pub(crate) fn kernel_server_pid(pipe: &NamedPipeClient) -> Option<u32> {
-    // The client owns this live pipe handle and the output is one writable DWORD.
     crate::win32::named_pipe_server_process_id(pipe.as_handle()).ok()
 }
 
