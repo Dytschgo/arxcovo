@@ -14,20 +14,87 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use arx_guest::{MAX_SCRIPT, ScriptExecution, ScriptExecutor, ScriptOutcome};
-use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Security::Authorization::*;
-use windows_sys::Win32::Security::*;
-use windows_sys::Win32::Storage::FileSystem::*;
-use windows_sys::Win32::System::JobObjects::*;
-use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
-use windows_sys::Win32::System::Pipes::*;
-use windows_sys::Win32::System::Services::*;
-use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
-use windows_sys::Win32::System::SystemServices::{
-    ACCESS_ALLOWED_ACE_TYPE, MAXIMUM_ALLOWED, SECURITY_MANDATORY_LOW_RID,
-    SECURITY_MANDATORY_SYSTEM_RID,
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_NO_TOKEN, ERROR_PIPE_CONNECTED, ERROR_PRIVILEGE_NOT_HELD,
+        ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, GetLastError, HANDLE, LUID, LocalFree,
+    },
+    Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AccessCheck,
+        Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_OBJECT_TYPE, SE_SERVICE,
+        },
+        CreateRestrictedToken, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DuplicateTokenEx,
+        EqualSid, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorDacl,
+        GetSecurityDescriptorOwner, GetSecurityDescriptorSacl, GetSidSubAuthority,
+        GetSidSubAuthorityCount, GetTokenInformation, IsTokenRestricted, IsValidSid,
+        IsWellKnownSid, LABEL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, LookupAccountNameW,
+        LookupPrivilegeValueW, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+        SYSTEM_MANDATORY_LABEL_ACE, SecurityImpersonation, SetKernelObjectSecurity,
+        SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_IMPERSONATE,
+        TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        TOKEN_USER, TokenDefaultDacl, TokenElevation, TokenElevationType,
+        TokenElevationTypeDefault, TokenGroups, TokenImpersonation, TokenIntegrityLevel,
+        TokenLinkedToken, TokenOwner, TokenPrimary, TokenPrivileges, TokenSessionId, TokenType,
+        TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinBuiltinBackupOperatorsSid,
+        WinBuiltinPowerUsersSid, WinLocalAccountAndAdministratorSid, WinLocalServiceSid,
+        WinLocalSystemSid,
+    },
+    Storage::FileSystem::{
+        CreateDirectoryW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAG_OVERLAPPED, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileAttributeTagInfo,
+        GetFileInformationByHandleEx, OPEN_EXISTING, PIPE_ACCESS_INBOUND, READ_CONTROL,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE, SetFileAttributesW, WRITE_DAC,
+        WRITE_OWNER, WriteFile,
+    },
+    System::{
+        JobObjects::{
+            CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+            JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        },
+        LibraryLoader::GetModuleFileNameW,
+        Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
+            PIPE_REJECT_REMOTE_CLIENTS,
+        },
+        Services::{
+            CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
+            QueryServiceConfig2W, QueryServiceConfigW, SC_HANDLE, SC_MANAGER_CONNECT,
+            SC_MANAGER_CREATE_SERVICE, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG,
+            SERVICE_CONFIG_SERVICE_SID_INFO, SERVICE_PAUSE_CONTINUE, SERVICE_QUERY_CONFIG,
+            SERVICE_SID_INFO, SERVICE_SID_TYPE_UNRESTRICTED, SERVICE_START, SERVICE_STOP,
+            SERVICE_USER_DEFINED_CONTROL, SERVICE_WIN32_OWN_PROCESS,
+        },
+        SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW},
+        SystemServices::{
+            ACCESS_ALLOWED_ACE_TYPE, MAXIMUM_ALLOWED, SECURITY_MANDATORY_LOW_RID,
+            SECURITY_MANDATORY_SYSTEM_RID,
+        },
+        Threading::{
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+            GetCurrentProcessId, GetCurrentThread, GetExitCodeProcess,
+            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+            OpenProcessToken, OpenThreadToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_CREATE_PROCESS, PROCESS_CREATE_THREAD,
+            PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_WRITE,
+            ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, SetThreadToken,
+            UpdateProcThreadAttribute,
+        },
+    },
 };
-use windows_sys::Win32::System::Threading::*;
 
 mod dispatcher;
 mod native;
@@ -37,7 +104,11 @@ mod policy;
 mod tests;
 
 pub(crate) use dispatcher::serve_service;
-use native::{Wait, handle, join_ready, millis_left, signaled, succeeded, wait_for, wide};
+#[cfg(test)]
+use native::cancel_deadline;
+use native::{
+    Bounded, Wait, bounded, handle, join_ready, millis_left, signaled, succeeded, wait_for, wide,
+};
 use overlapped::{TransferError, transfer};
 use policy::{POLICY_VALUES, PolicyValue, policy_conflict};
 
@@ -1374,7 +1445,7 @@ fn create_suspended(
                 &raw mut out,
             ),
             #[cfg(test)]
-            Identity::TestCurrent => CreateProcessW(
+            Identity::TestCurrent => windows_sys::Win32::System::Threading::CreateProcessW(
                 command.application.as_ptr(),
                 command_line.as_mut_ptr(),
                 null(),
@@ -1800,49 +1871,6 @@ fn run_profile(
     let removal_by = (Instant::now() + CLEANUP_BUDGET).min(deadline + 2 * CLEANUP_BUDGET);
     remove_workspace(stop, workspace, removal_by, Workspace::remove)?;
     Ok(outcome)
-}
-
-enum Bounded<T> {
-    Done(T),
-    Unstarted,
-    Missed,
-}
-
-/// The latest instant a cancelled step is still awaited: `cancel_grace` after
-/// cancellation, but never past the absolute `limit`.
-fn cancel_deadline(cancelled_at: Instant, cancel_grace: Duration, limit: Instant) -> Instant {
-    cancelled_at
-        .checked_add(cancel_grace)
-        .map_or(limit, |grace| grace.min(limit))
-}
-
-/// Runs one filesystem step on a worker that holds no port handle and no
-/// child. Waits until `by`; after cancellation, at most `cancel_grace` more and
-/// never past `limit`. A missed step keeps running detached, and the caller
-/// retires the session, so nothing waits on it or uses its result.
-fn bounded<T: Send + 'static>(
-    stop: &OwnedHandle,
-    by: Instant,
-    cancel_grace: Duration,
-    limit: Instant,
-    task: impl FnOnce() -> T + Send + 'static,
-) -> Bounded<T> {
-    let Ok(worker) = thread::Builder::new().spawn(task) else {
-        return Bounded::Unstarted;
-    };
-    let finished = match wait_for(worker.as_raw_handle(), stop, by.min(limit)) {
-        Ok(Wait::Ready) => true,
-        Ok(Wait::Cancelled) => signaled(
-            worker.as_raw_handle(),
-            millis_left(cancel_deadline(Instant::now(), cancel_grace, limit)),
-        )
-        .unwrap_or(false),
-        Ok(Wait::Deadline) | Err(_) => false,
-    };
-    if !finished {
-        return Bounded::Missed;
-    }
-    join_ready(worker).map_or(Bounded::Missed, Bounded::Done)
 }
 
 enum Setup {

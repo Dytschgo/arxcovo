@@ -148,6 +148,55 @@ fn ps_parsing_keeps_all_attributed_services_of_the_project() {
 // Contract Row H: Existing fences & canary on all new query paths
 // =========================================================================
 
+fn assert_no_canary_leak(
+    h: &Harness,
+    replies: &[ComposeResponse],
+    canary: &str,
+    encoded: &str,
+    digest: &str,
+) {
+    // Verify all three new query commands actually ran with canary active.
+    assert!(h.count("volume ls") >= 2);
+    assert!(h.count("container inspect") >= 2);
+    assert!(h.count("network ls") >= 2);
+
+    let mut haystacks: Vec<String> = replies
+        .iter()
+        .map(|reply| serde_json::to_string(reply).unwrap() + &format!("{reply:?}"))
+        .collect();
+    haystacks.extend(h.calls().iter().map(|argv| argv.join(" ")));
+    haystacks.extend(
+        ENGINE_ENV
+            .iter()
+            .map(|(name, value)| format!("{name}={value}")),
+    );
+    let inst2 = secret_instance(SLOT, digest, 2, GENERATION);
+    {
+        let disk = h.disk.lock().unwrap();
+        haystacks.extend(disk.revisions.values().cloned());
+        haystacks.extend(disk.rotations.values().cloned());
+        let state_text = String::from_utf8(disk.state.clone().unwrap()).unwrap();
+        // Pillar 2: persistent state must not contain any plaintext-derived verifier hash.
+        assert!(
+            !state_text.contains(&sha256_hex(canary.as_bytes())),
+            "state contains plaintext hash"
+        );
+        haystacks.push(state_text);
+        assert_eq!(
+            disk.secrets[&(PROJECT.to_owned(), inst2)].0,
+            canary.as_bytes(),
+            "the tmpfs file holds the value"
+        );
+    }
+    for haystack in &haystacks {
+        assert!(!haystack.contains(canary), "canary leaked: {haystack}");
+        assert!(
+            !haystack.contains(encoded),
+            "encoded canary leaked: {haystack}"
+        );
+    }
+}
+
 #[test]
 fn contract_h_existing_fences_and_new_query_canary() {
     let canary = format!("arx-canary-{:016x}", 0x5eed_c0de_feed_f00d_u64);
@@ -245,44 +294,5 @@ fn contract_h_existing_fences_and_new_query_canary() {
         limit: MAX_LOG_ENTRIES,
     }));
 
-    // Verify all three new query commands actually ran with canary active.
-    assert!(h.count("volume ls") >= 2);
-    assert!(h.count("container inspect") >= 2);
-    assert!(h.count("network ls") >= 2);
-
-    let mut haystacks: Vec<String> = replies
-        .iter()
-        .map(|reply| serde_json::to_string(reply).unwrap() + &format!("{reply:?}"))
-        .collect();
-    haystacks.extend(h.calls().iter().map(|argv| argv.join(" ")));
-    haystacks.extend(
-        ENGINE_ENV
-            .iter()
-            .map(|(name, value)| format!("{name}={value}")),
-    );
-    let inst2 = secret_instance(SLOT, &digest, 2, GENERATION);
-    {
-        let disk = h.disk.lock().unwrap();
-        haystacks.extend(disk.revisions.values().cloned());
-        haystacks.extend(disk.rotations.values().cloned());
-        let state_text = String::from_utf8(disk.state.clone().unwrap()).unwrap();
-        // Pillar 2: persistent state must not contain any plaintext-derived verifier hash.
-        assert!(
-            !state_text.contains(&sha256_hex(canary.as_bytes())),
-            "state contains plaintext hash"
-        );
-        haystacks.push(state_text);
-        assert_eq!(
-            disk.secrets[&(PROJECT.to_owned(), inst2)].0,
-            canary.as_bytes(),
-            "the tmpfs file holds the value"
-        );
-    }
-    for haystack in &haystacks {
-        assert!(!haystack.contains(&canary), "canary leaked: {haystack}");
-        assert!(
-            !haystack.contains(&encoded),
-            "encoded canary leaked: {haystack}"
-        );
-    }
+    assert_no_canary_leak(&h, &replies, &canary, &encoded, &digest);
 }

@@ -100,15 +100,137 @@ async fn read_frame<S: AsyncRead + Unpin>(
     Ok(frame)
 }
 
-pub(super) async fn inbound(
+struct InboundControlPeer {
+    authenticated: AuthenticatedPeer,
+    peer: (
+        crate::cluster::enrollment::ClusterId,
+        NodeId,
+        crate::cluster::enrollment::KeyDigest,
+    ),
+    route: peer_wire::Route,
+    source: SocketAddr,
+}
+
+async fn handle_inbound_control(
     shared: &Shared,
-    resources: Arc<Resources>,
+    resources: &Resources,
+    stream: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    ctx: InboundControlPeer,
+    deadline: Instant,
+) -> Result<(), Refusal> {
+    let address = control::read_request(stream, ctx.route, ctx.source).await?;
+    // Learner bootstrap has no control authority, even for the original anchor.
+    if resources.learner.is_some() {
+        return Err(Refusal::Identity);
+    }
+    resources
+        .registry
+        .authorize(
+            ctx.peer.0,
+            ctx.peer.1,
+            ctx.peer.2,
+            deadline,
+            "admission-dispatch",
+        )
+        .await
+        .map_err(|_| Refusal::Identity)?;
+    before_dispatch(shared, deadline)?;
+    let controller = shared
+        .state
+        .lock()
+        .map_err(|_| Refusal::Closed)?
+        .admission
+        .clone()
+        .ok_or(Refusal::NotReady)?;
+    let reply = controller.admit(ctx.authenticated, address, deadline).await;
+    #[cfg(test)]
+    if matches!(reply, AdmissionReply::Applied(..))
+        && controller
+            .hooks
+            .suppress_success
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        *controller.hooks.lost_reply.lock().unwrap() = Some(reply);
+        return Ok(());
+    }
+    if Instant::now() >= deadline {
+        return Err(Refusal::Deadline);
+    }
+    let frame = control::reply(reverse(ctx.route), reply);
+    send_frame(stream, &frame).await
+}
+
+async fn authorize_inbound_dispatch(
+    shared: &Shared,
+    resources: &Resources,
+    request: &Request,
+    peer: (
+        crate::cluster::enrollment::ClusterId,
+        NodeId,
+        crate::cluster::enrollment::KeyDigest,
+    ),
+    deadline: Instant,
+    #[cfg(all(test, target_os = "linux"))] trace: Option<(&GatedCallTrace, SocketAddr)>,
+) -> Result<(), Refusal> {
+    if let Some(learner) = &resources.learner {
+        if let Request::Append(append) = request
+            && !learner.matches_original_append(append)
+        {
+            return Err(Refusal::Identity);
+        }
+        let bootstrap_allowed = matches!(request, Request::Append(_) | Request::Snapshot(..));
+        let authorized = learner
+            .authorize(peer.0, peer.1, peer.2, bootstrap_allowed, deadline)
+            .await;
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some((trace, peer)) = trace {
+            trace.inbound(
+                peer,
+                "learner dispatch authorization",
+                authorized
+                    .as_ref()
+                    .err()
+                    .map(|reason| format!("{reason:?}")),
+            );
+        }
+        let lane = authorized.map_err(|_| Refusal::Identity)?;
+        before_dispatch(shared, deadline)?;
+        #[cfg(all(test, target_os = "linux"))]
+        GatedCallTrace::server_event(trace, Event::LearnerDispatch(lane));
+        #[cfg(test)]
+        event(shared, Event::LearnerDispatch(lane));
+        #[cfg(not(test))]
+        let _ = lane;
+    } else {
+        resources
+            .registry
+            .authorize(peer.0, peer.1, peer.2, deadline, "peer-dispatch")
+            .await
+            .map_err(|_| Refusal::Identity)?;
+        before_dispatch(shared, deadline)?;
+    }
+    Ok(())
+}
+
+async fn accept_inbound_tls(
+    shared: &Shared,
+    resources: &Resources,
     socket: TcpStream,
     handshake: OwnedSemaphorePermit,
     deadline: Instant,
     #[cfg(all(test, target_os = "linux"))] trace: Option<(&GatedCallTrace, SocketAddr)>,
-) -> Result<(), Refusal> {
-    let source = socket.peer_addr();
+) -> Result<
+    (
+        tokio_rustls::server::TlsStream<TcpStream>,
+        AuthenticatedPeer,
+        (
+            crate::cluster::enrollment::ClusterId,
+            NodeId,
+            crate::cluster::enrollment::KeyDigest,
+        ),
+    ),
+    Refusal,
+> {
     #[cfg(all(test, target_os = "linux"))]
     GatedCallTrace::server_event(trace, Event::Stage(Stage::ServerHandshake));
     stage(shared, Stage::ServerHandshake).await;
@@ -128,7 +250,7 @@ pub(super) async fn inbound(
             stream.as_ref().err().map(handshake_error),
         );
     }
-    let mut stream = stream.map_err(|_| Refusal::Tls)?;
+    let stream = stream.map_err(|_| Refusal::Tls)?;
     let authenticated =
         AuthenticatedPeer::from_server(stream.get_ref().1).map_err(|_| Refusal::Identity)?;
     let peer = authenticated
@@ -168,120 +290,19 @@ pub(super) async fn inbound(
     if peer.0 != resources.cluster {
         return Err(Refusal::Identity);
     }
-    let route = peer_wire::Route {
-        cluster: resources.cluster,
-        source: peer.1.get(),
-        target: resources.node.get(),
-    };
-    let mut magic = [0; 4];
-    stream
-        .read_exact(&mut magic)
-        .await
-        .map_err(|_| Refusal::Frame)?;
-    #[cfg(any(test, target_os = "linux"))]
-    if magic == control::issuer::MAGIC {
-        return issuer_channel::receive(
-            shared,
-            &resources,
-            stream,
-            authenticated,
-            source.map_err(|_| Refusal::Address)?,
-            deadline,
-        )
-        .await;
-    }
-    if magic == control::MAGIC {
-        let address =
-            control::read_request(&mut stream, route, source.map_err(|_| Refusal::Address)?)
-                .await?;
-        // Learner bootstrap has no control authority, even for the original anchor.
-        if resources.learner.is_some() {
-            return Err(Refusal::Identity);
-        }
-        resources
-            .registry
-            .authorize(peer.0, peer.1, peer.2, deadline, "admission-dispatch")
-            .await
-            .map_err(|_| Refusal::Identity)?;
-        before_dispatch(shared, deadline)?;
-        let controller = shared
-            .state
-            .lock()
-            .map_err(|_| Refusal::Closed)?
-            .admission
-            .clone()
-            .ok_or(Refusal::NotReady)?;
-        let reply = controller.admit(authenticated, address, deadline).await;
-        #[cfg(test)]
-        if matches!(reply, AdmissionReply::Applied(..))
-            && controller
-                .hooks
-                .suppress_success
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
-            *controller.hooks.lost_reply.lock().unwrap() = Some(reply);
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(Refusal::Deadline);
-        }
-        let frame = control::reply(reverse(route), reply);
-        return send_frame(&mut stream, &frame).await;
-    }
-    let frame = read_frame(&mut magic.as_slice().chain(&mut stream), route, None).await?;
-    #[cfg(all(test, target_os = "linux"))]
-    GatedCallTrace::server_event(trace, Event::Stage(Stage::RequestRead));
-    stage(shared, Stage::RequestRead).await;
-    before_dispatch(shared, deadline)?;
-    clean_end(&mut stream).await?;
-    let request = Request::decode(&frame)?;
-    request.shape(resources.cluster, peer.1)?;
+    Ok((stream, authenticated, peer))
+}
+
+async fn dispatch_and_send_inbound_reply(
+    shared: &Shared,
+    resources: &Resources,
+    stream: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    request: Request,
+    route: peer_wire::Route,
+    deadline: Instant,
+    #[cfg(all(test, target_os = "linux"))] trace: Option<(&GatedCallTrace, SocketAddr)>,
+) -> Result<(), Refusal> {
     let expected = request.expected();
-    #[cfg(all(test, target_os = "linux"))]
-    if let Some((trace, peer)) = trace {
-        trace.inbound(peer, "before dispatch", None);
-    }
-    #[cfg(all(test, target_os = "linux"))]
-    GatedCallTrace::server_event(trace, Event::Stage(Stage::BeforeDispatch));
-    stage(shared, Stage::BeforeDispatch).await;
-    before_dispatch(shared, deadline)?;
-    if let Some(learner) = &resources.learner {
-        if let Request::Append(append) = &request
-            && !learner.matches_original_append(append)
-        {
-            return Err(Refusal::Identity);
-        }
-        let bootstrap_allowed = matches!(request, Request::Append(_) | Request::Snapshot(..));
-        let authorized = learner
-            .authorize(peer.0, peer.1, peer.2, bootstrap_allowed, deadline)
-            .await;
-        #[cfg(all(test, target_os = "linux"))]
-        if let Some((trace, peer)) = trace {
-            trace.inbound(
-                peer,
-                "learner dispatch authorization",
-                authorized
-                    .as_ref()
-                    .err()
-                    .map(|reason| format!("{reason:?}")),
-            );
-        }
-        let lane = authorized.map_err(|_| Refusal::Identity)?;
-        before_dispatch(shared, deadline)?;
-        #[cfg(all(test, target_os = "linux"))]
-        GatedCallTrace::server_event(trace, Event::LearnerDispatch(lane));
-        #[cfg(test)]
-        event(shared, Event::LearnerDispatch(lane));
-        #[cfg(not(test))]
-        let _ = lane;
-    } else {
-        resources
-            .registry
-            .authorize(peer.0, peer.1, peer.2, deadline, "peer-dispatch")
-            .await
-            .map_err(|_| Refusal::Identity)?;
-        before_dispatch(shared, deadline)?;
-    }
     #[cfg(all(test, target_os = "linux"))]
     if let Some((trace, peer)) = trace {
         trace.inbound(peer, "dispatch start", None);
@@ -324,7 +345,7 @@ pub(super) async fn inbound(
     #[cfg(all(test, target_os = "linux"))]
     if let Some((trace, peer)) = trace {
         trace.inbound(peer, "reply send start", None);
-        let sent = send_frame(&mut stream, &frame).await;
+        let sent = send_frame(stream, &frame).await;
         trace.inbound(
             peer,
             "reply send returned",
@@ -332,7 +353,103 @@ pub(super) async fn inbound(
         );
         return sent;
     }
-    send_frame(&mut stream, &frame).await
+    send_frame(stream, &frame).await
+}
+
+pub(super) async fn inbound(
+    shared: &Shared,
+    resources: Arc<Resources>,
+    socket: TcpStream,
+    handshake: OwnedSemaphorePermit,
+    deadline: Instant,
+    #[cfg(all(test, target_os = "linux"))] trace: Option<(&GatedCallTrace, SocketAddr)>,
+) -> Result<(), Refusal> {
+    let source = socket.peer_addr();
+    let (mut stream, authenticated, peer) = accept_inbound_tls(
+        shared,
+        &resources,
+        socket,
+        handshake,
+        deadline,
+        #[cfg(all(test, target_os = "linux"))]
+        trace,
+    )
+    .await?;
+    let route = peer_wire::Route {
+        cluster: resources.cluster,
+        source: peer.1.get(),
+        target: resources.node.get(),
+    };
+    let mut magic = [0; 4];
+    stream
+        .read_exact(&mut magic)
+        .await
+        .map_err(|_| Refusal::Frame)?;
+    #[cfg(any(test, target_os = "linux"))]
+    if magic == control::issuer::MAGIC {
+        return issuer_channel::receive(
+            shared,
+            &resources,
+            stream,
+            authenticated,
+            source.map_err(|_| Refusal::Address)?,
+            deadline,
+        )
+        .await;
+    }
+    if magic == control::MAGIC {
+        let source = source.map_err(|_| Refusal::Address)?;
+        return handle_inbound_control(
+            shared,
+            &resources,
+            &mut stream,
+            InboundControlPeer {
+                authenticated,
+                peer,
+                route,
+                source,
+            },
+            deadline,
+        )
+        .await;
+    }
+    let frame = read_frame(&mut magic.as_slice().chain(&mut stream), route, None).await?;
+    #[cfg(all(test, target_os = "linux"))]
+    GatedCallTrace::server_event(trace, Event::Stage(Stage::RequestRead));
+    stage(shared, Stage::RequestRead).await;
+    before_dispatch(shared, deadline)?;
+    clean_end(&mut stream).await?;
+    let request = Request::decode(&frame)?;
+    request.shape(resources.cluster, peer.1)?;
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some((trace, peer)) = trace {
+        trace.inbound(peer, "before dispatch", None);
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    GatedCallTrace::server_event(trace, Event::Stage(Stage::BeforeDispatch));
+    stage(shared, Stage::BeforeDispatch).await;
+    before_dispatch(shared, deadline)?;
+    authorize_inbound_dispatch(
+        shared,
+        &resources,
+        &request,
+        peer,
+        deadline,
+        #[cfg(all(test, target_os = "linux"))]
+        trace,
+    )
+    .await?;
+    dispatch_and_send_inbound_reply(
+        shared,
+        &resources,
+        &mut stream,
+        request,
+        route,
+        deadline,
+        #[cfg(all(test, target_os = "linux"))]
+        trace,
+    )
+    .await
 }
 impl AppendClient {
     async fn exchange(
@@ -442,31 +559,69 @@ impl AppendClient {
         }
     }
 }
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn outbound(
+async fn authorize_outbound_pre_frame(
+    resources: &Resources,
+    peer: (
+        crate::cluster::enrollment::ClusterId,
+        NodeId,
+        crate::cluster::enrollment::KeyDigest,
+    ),
+    deadline: Instant,
+    #[cfg(all(test, target_os = "linux"))] trace: Option<&GatedCallTrace>,
+) -> Result<(), Refusal> {
+    #[cfg(all(test, target_os = "linux"))]
+    let mut probe = trace.map(|trace| {
+        trace.caller("outbound applied pre-frame authorization start", None);
+        peer_registry::StoreWaitProbe::new()
+    });
+    let authorized = resources
+        .registry
+        .authorize_detailed(
+            peer.0,
+            peer.1,
+            peer.2,
+            deadline,
+            "peer-client",
+            #[cfg(all(test, target_os = "linux"))]
+            probe.as_mut(),
+            #[cfg(all(test, not(target_os = "linux")))]
+            None,
+        )
+        .await;
+    #[cfg(all(test, target_os = "linux"))]
+    if let (Some(trace), Some(probe)) = (trace, probe) {
+        trace.caller(
+            "outbound applied pre-frame authorization",
+            authorized.as_ref().err().map(|reason| {
+                format!(
+                    "{reason:?}, busy polls: {}, last busy after start: {:?}",
+                    probe.busy_polls, probe.last_busy
+                )
+            }),
+        );
+    }
+    authorized.map_err(|_| Refusal::Tls)
+}
+
+async fn connect_outbound_tls(
     shared: &Shared,
-    resources: Arc<Resources>,
+    resources: &Resources,
     address: SocketAddr,
     target: NodeId,
-    request: Request,
-    handshake: OwnedSemaphorePermit,
     deadline: Instant,
     caller: &oneshot::Sender<Result<Reply, ExchangeError>>,
     #[cfg(all(test, target_os = "linux"))] trace: Option<&GatedCallTrace>,
-) -> Result<Reply, Refusal> {
-    before_dispatch(shared, deadline)?;
-    if caller.is_closed() {
-        return Err(Refusal::Closed);
-    }
-    request.shape(resources.cluster, resources.node)?;
-    let expected = request.expected();
-    let kind = request.kind().reply().map_err(|_| Refusal::Frame)?;
-    let route = peer_wire::Route {
-        cluster: resources.cluster,
-        source: resources.node.get(),
-        target: target.get(),
-    };
-    let frame = request.encode(route)?;
+) -> Result<
+    (
+        tokio_rustls::client::TlsStream<TcpStream>,
+        (
+            crate::cluster::enrollment::ClusterId,
+            NodeId,
+            crate::cluster::enrollment::KeyDigest,
+        ),
+    ),
+    Refusal,
+> {
     #[cfg(all(test, target_os = "linux"))]
     if let Some(trace) = trace {
         trace.caller("configuration start", None);
@@ -529,7 +684,7 @@ pub(super) async fn outbound(
             stream.as_ref().err().map(handshake_error),
         );
     }
-    let mut stream = stream.map_err(|_| Refusal::Tls)?;
+    let stream = stream.map_err(|_| Refusal::Tls)?;
     let peer = AuthenticatedPeer::from_client(stream.get_ref().1)
         .and_then(AuthenticatedPeer::authenticated_identity)
         .map_err(|_| Refusal::Identity)?;
@@ -539,38 +694,95 @@ pub(super) async fn outbound(
     if caller.is_closed() {
         return Err(Refusal::Closed);
     }
+    authorize_outbound_pre_frame(
+        resources,
+        peer,
+        deadline,
+        #[cfg(all(test, target_os = "linux"))]
+        trace,
+    )
+    .await?;
+    Ok((stream, peer))
+}
+
+async fn verify_outbound_reply_authorization(
+    shared: &Shared,
+    resources: &Resources,
+    peer: (
+        crate::cluster::enrollment::ClusterId,
+        NodeId,
+        crate::cluster::enrollment::KeyDigest,
+    ),
+    deadline: Instant,
+    caller: &oneshot::Sender<Result<Reply, ExchangeError>>,
+    #[cfg(all(test, target_os = "linux"))] trace: Option<&GatedCallTrace>,
+) -> Result<(), Refusal> {
+    before_dispatch(shared, deadline)?;
+    if caller.is_closed() {
+        return Err(Refusal::Closed);
+    }
     #[cfg(all(test, target_os = "linux"))]
-    let mut probe = trace.map(|trace| {
-        trace.caller("outbound applied pre-frame authorization start", None);
-        peer_registry::StoreWaitProbe::new()
-    });
+    if let Some(trace) = trace {
+        trace.caller("outbound applied reply authorization start", None);
+    }
     let authorized = resources
         .registry
-        .authorize_detailed(
-            peer.0,
-            peer.1,
-            peer.2,
-            deadline,
-            "peer-client",
-            #[cfg(all(test, target_os = "linux"))]
-            probe.as_mut(),
-            #[cfg(all(test, not(target_os = "linux")))]
-            None,
-        )
+        .authorize(peer.0, peer.1, peer.2, deadline, "peer-client")
         .await;
     #[cfg(all(test, target_os = "linux"))]
-    if let (Some(trace), Some(probe)) = (trace, probe) {
+    if let Some(trace) = trace {
         trace.caller(
-            "outbound applied pre-frame authorization",
-            authorized.as_ref().err().map(|reason| {
-                format!(
-                    "{reason:?}, busy polls: {}, last busy after start: {:?}",
-                    probe.busy_polls, probe.last_busy
-                )
-            }),
+            "outbound applied reply authorization",
+            authorized
+                .as_ref()
+                .err()
+                .map(|reason| format!("{reason:?}")),
         );
     }
-    authorized.map_err(|_| Refusal::Tls)?;
+    authorized.map_err(|_| Refusal::Identity)?;
+    before_dispatch(shared, deadline)?;
+    if caller.is_closed() {
+        return Err(Refusal::Closed);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn outbound(
+    shared: &Shared,
+    resources: Arc<Resources>,
+    address: SocketAddr,
+    target: NodeId,
+    request: Request,
+    handshake: OwnedSemaphorePermit,
+    deadline: Instant,
+    caller: &oneshot::Sender<Result<Reply, ExchangeError>>,
+    #[cfg(all(test, target_os = "linux"))] trace: Option<&GatedCallTrace>,
+) -> Result<Reply, Refusal> {
+    before_dispatch(shared, deadline)?;
+    if caller.is_closed() {
+        return Err(Refusal::Closed);
+    }
+    request.shape(resources.cluster, resources.node)?;
+    let expected = request.expected();
+    let kind = request.kind().reply().map_err(|_| Refusal::Frame)?;
+    let route = peer_wire::Route {
+        cluster: resources.cluster,
+        source: resources.node.get(),
+        target: target.get(),
+    };
+    let frame = request.encode(route)?;
+    let (mut stream, peer) = connect_outbound_tls(
+        shared,
+        &resources,
+        address,
+        target,
+        deadline,
+        caller,
+        #[cfg(all(test, target_os = "linux"))]
+        trace,
+    )
+    .await?;
     drop(handshake);
     stage(shared, Stage::ClientAuthenticated).await;
     before_dispatch(shared, deadline)?;
@@ -624,33 +836,16 @@ pub(super) async fn outbound(
     }
     let reply = Reply::decode(&frame, kind)?;
     expected.check(&reply)?;
-    before_dispatch(shared, deadline)?;
-    if caller.is_closed() {
-        return Err(Refusal::Closed);
-    }
-    #[cfg(all(test, target_os = "linux"))]
-    if let Some(trace) = trace {
-        trace.caller("outbound applied reply authorization start", None);
-    }
-    let authorized = resources
-        .registry
-        .authorize(peer.0, peer.1, peer.2, deadline, "peer-client")
-        .await;
-    #[cfg(all(test, target_os = "linux"))]
-    if let Some(trace) = trace {
-        trace.caller(
-            "outbound applied reply authorization",
-            authorized
-                .as_ref()
-                .err()
-                .map(|reason| format!("{reason:?}")),
-        );
-    }
-    authorized.map_err(|_| Refusal::Identity)?;
-    before_dispatch(shared, deadline)?;
-    if caller.is_closed() {
-        return Err(Refusal::Closed);
-    }
+    verify_outbound_reply_authorization(
+        shared,
+        &resources,
+        peer,
+        deadline,
+        caller,
+        #[cfg(all(test, target_os = "linux"))]
+        trace,
+    )
+    .await?;
     Ok(reply)
 }
 
@@ -800,9 +995,9 @@ impl Expected {
         if valid { Ok(()) } else { Err(Refusal::Frame) }
     }
 }
-fn unary_error(e: ExchangeError) -> RPCError<Arx> {
+fn unary_error(e: &ExchangeError) -> RPCError<Arx> {
     rpc_error(match e {
-        ExchangeError::Refused(r) => r,
+        ExchangeError::Refused(r) => *r,
         ExchangeError::Cancelled(_) => Refusal::Closed,
     })
 }
@@ -843,7 +1038,7 @@ impl openraft::network::RaftNetworkV2<Arx> for AppendClient {
                 source: trace.source.get().copied(),
                 result: outcome,
             });
-            return result.map_err(unary_error);
+            return result.map_err(|e| unary_error(&e));
         }
         match self
             .exchange(
@@ -854,7 +1049,7 @@ impl openraft::network::RaftNetworkV2<Arx> for AppendClient {
                 None,
             )
             .await
-            .map_err(unary_error)?
+            .map_err(|e| unary_error(&e))?
         {
             Reply::Append(r) => Ok(r),
             _ => Err(rpc_error(Refusal::Frame)),
@@ -918,7 +1113,7 @@ impl AppendClient {
                 None,
             )
             .await
-            .map_err(unary_error)?
+            .map_err(|e| unary_error(&e))?
         {
             Reply::Ballot(r, _) => Ok(r),
             _ => Err(rpc_error(Refusal::Frame)),

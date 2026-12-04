@@ -751,6 +751,60 @@ impl<'a> NativeLaunch<'a> {
         })
     }
 
+    fn record_spawn_job(
+        qualification: &ForegroundQualification,
+        kind: PlanKind,
+        workspace_binding: WorkspaceBinding,
+        writer_epoch: Id,
+        prepare_by: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), NativeRefusal> {
+        finish_spawn_preparation(kind, prepare_by, cancelled, || {
+            let store = &qualification.store;
+            let pins = recovery::StorePins::open(qualification.production_root())?;
+            let origin = pins.origin(store, boot::marker()?)?;
+            store
+                .try_native_transaction(|db| {
+                    launch::check_preparation(prepare_by, cancelled)
+                        .map_err(|_| anyhow::anyhow!("TEST creation expired"))?;
+                    crate::store::vm::native::recovery::record_job(
+                        db,
+                        custody::scope(workspace_binding),
+                        writer_epoch,
+                        origin,
+                    )
+                })
+                .map_err(|_| NativeRefusal::JobUnverified)
+        })
+    }
+
+    fn verify_hold_boot_inputs(
+        qualification: &ForegroundQualification,
+        kind: PlanKind,
+        boot_inputs: Option<&QualifiedBoot<'_>>,
+        workspace_binding: WorkspaceBinding,
+        pair: Option<PairSlots>,
+        context: (&LocalPath, &CommandPlan<'_>, usize, u32),
+    ) -> Result<(), NativeRefusal> {
+        let (cwd, plan, memory, cpu_rate) = context;
+        match (kind, boot_inputs) {
+            (PlanKind::Boot | PlanKind::InstallerBoot(_), Some(inputs))
+                if memory == TEST_JOB_MEMORY && cpu_rate == JOB_CPU_RATE =>
+            {
+                inputs.verify(
+                    workspace_binding,
+                    qualification.seal_sha256(),
+                    qualification.evidence().recipes,
+                    pair,
+                    cwd,
+                    plan,
+                )
+            }
+            (PlanKind::Inspect | PlanKind::InspectWritable | PlanKind::Mutate, None) => Ok(()),
+            _ => Err(NativeRefusal::QualificationMissing),
+        }
+    }
+
     fn hold_inner(
         qualification: &'a ForegroundQualification,
         request: LaunchRequest<'a>,
@@ -791,22 +845,14 @@ impl<'a> NativeLaunch<'a> {
         check_start_evidence(start_pair, bound_pair)?;
         check_helper_target(kind, plan.inputs(), workspace, helper_target)?;
         helper::check_helper_lease(kind, offline, workspace, helper_target, plan.inputs())?;
-        match (kind, boot_inputs) {
-            (PlanKind::Boot | PlanKind::InstallerBoot(_), Some(inputs))
-                if memory == TEST_JOB_MEMORY && cpu_rate == JOB_CPU_RATE =>
-            {
-                inputs.verify(
-                    workspace_binding,
-                    qualification.seal_sha256(),
-                    qualification.evidence().recipes,
-                    pair,
-                    cwd,
-                    &plan,
-                )?;
-            }
-            (PlanKind::Inspect | PlanKind::InspectWritable | PlanKind::Mutate, None) => {}
-            _ => return Err(reason.into()),
-        }
+        Self::verify_hold_boot_inputs(
+            qualification,
+            kind,
+            boot_inputs,
+            workspace_binding,
+            pair,
+            (cwd, &plan, memory, cpu_rate),
+        )?;
         let pins = hold_plan_inputs(&plan, prepare_by, cancelled)?;
         let targets = match bound_pair {
             Some((pair, ids)) => ReleaseTargets::Pair { pair, ids },
@@ -858,23 +904,14 @@ impl<'a> NativeLaunch<'a> {
                 Ok((captured.min(live), granted))
             },
             || {
-                finish_spawn_preparation(kind, prepare_by, cancelled, || {
-                    let store = &qualification.store;
-                    let pins = recovery::StorePins::open(qualification.production_root())?;
-                    let origin = pins.origin(store, boot::marker()?)?;
-                    store
-                        .try_native_transaction(|db| {
-                            launch::check_preparation(prepare_by, cancelled)
-                                .map_err(|_| anyhow::anyhow!("TEST creation expired"))?;
-                            crate::store::vm::native::recovery::record_job(
-                                db,
-                                custody::scope(workspace_binding),
-                                writer_epoch,
-                                origin,
-                            )
-                        })
-                        .map_err(|_| NativeRefusal::JobUnverified)
-                })
+                Self::record_spawn_job(
+                    qualification,
+                    kind,
+                    workspace_binding,
+                    writer_epoch,
+                    prepare_by,
+                    cancelled,
+                )
             },
         )?;
         Ok(Self {

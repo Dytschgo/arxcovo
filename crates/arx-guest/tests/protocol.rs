@@ -988,9 +988,8 @@ mod compose_session {
         );
     }
 
-    #[test]
-    fn compose_handshake_is_closed_and_sessions_stay_separate() {
-        let refused: Vec<(Vec<u8>, ProtocolError)> = vec![
+    fn refused_compose_hellos() -> Vec<(Vec<u8>, ProtocolError)> {
+        vec![
             (
                 hello_with(|v| {
                     v["capabilities"] =
@@ -1037,8 +1036,12 @@ mod compose_session {
                 ProtocolError::InvalidJson,
             ),
             (STATUS.to_vec(), ProtocolError::ExpectedHello),
-        ];
-        for (payload, error) in refused {
+        ]
+    }
+
+    #[test]
+    fn compose_handshake_is_closed_and_sessions_stay_separate() {
+        for (payload, error) in refused_compose_hellos() {
             assert_eq!(compose(&frame(&payload)), (Err(error), Vec::new()));
         }
 
@@ -1296,286 +1299,251 @@ mod compose_session {
         );
     }
 
-    #[test]
-    fn compose_service_executes_sqlite_wal_backup_chunks_release_and_guards() {
-        use std::collections::HashMap;
-        use std::fs;
-        use std::sync::{Arc, Mutex};
-        use std::time::{Duration, Instant};
+    #[derive(Default)]
+    struct BackupTestRunner {
+        volumes: std::collections::BTreeMap<String, String>,
+        running: bool,
+    }
 
-        use arx_guest::compose::{
-            Clock, CommandRunner, ComposeService, ComposeStore, Invocation, OperationKind,
-            OperationStage, OperationState, RejectCode, RunResult, SecretFileWitness, SecretMatch,
-            StoreError, decode_base64_bounded, sha256_hex,
-        };
-        use arx_guest::compose_backup::{
-            BACKUP_CHUNK_BYTES, BackupHelperError, MAX_BACKUP_BYTES, StagedBackupMeta,
-            backup_sqlite_online, restore_sqlite_offline,
-        };
-
-        #[derive(Default)]
-        struct BackupTestRunner {
-            volumes: std::collections::BTreeMap<String, String>,
-            running: bool,
-        }
-        impl CommandRunner for BackupTestRunner {
-            fn run(&mut self, invocation: &Invocation) -> RunResult {
-                let args: Vec<&str> = invocation.argv.iter().map(String::as_str).collect();
-                let tail = if args.len() >= 2 && args[0] == "--config" {
-                    &args[2..]
-                } else {
-                    &args[..]
-                };
-                match tail {
-                    ["image", "inspect", ..] => RunResult::Exited {
-                        code: 0,
-                        stdout: b"linux/amd64\n".to_vec(),
-                    },
-                    ["image", "pull", ..] => RunResult::Exited {
-                        code: 0,
-                        stdout: Vec::new(),
-                    },
-                    ["volume", "ls", "--format", "json"] => {
-                        let mut out = String::new();
-                        for (name, token) in &self.volumes {
-                            let _ = std::fmt::Write::write_fmt(
-                                &mut out,
-                                format_args!(
-                                    "{}\n",
-                                    serde_json::json!({
-                                        "Name": name,
-                                        "Labels": format!("org.arxcovo.volume={token}"),
-                                    })
-                                ),
-                            );
-                        }
-                        RunResult::Exited {
-                            code: 0,
-                            stdout: out.into_bytes(),
-                        }
-                    }
-                    ["volume", "inspect", "--format", "{{.Mountpoint}}", name] => {
-                        if self.volumes.contains_key(*name) {
-                            RunResult::Exited {
-                                code: 0,
-                                stdout: format!("/var/lib/docker/volumes/{name}/_data\n")
-                                    .into_bytes(),
-                            }
-                        } else {
-                            RunResult::Exited {
-                                code: 1,
-                                stdout: Vec::new(),
-                            }
-                        }
-                    }
-                    ["volume", "inspect", "--format", _, name] => match self.volumes.get(*name) {
-                        Some(tok) => RunResult::Exited {
-                            code: 0,
-                            stdout: format!("{tok}\n").into_bytes(),
-                        },
-                        None => RunResult::Exited {
-                            code: 1,
-                            stdout: Vec::new(),
-                        },
-                    },
-                    [
-                        "volume",
-                        "create",
-                        "--driver",
-                        "local",
-                        "--label",
-                        label,
-                        name,
-                    ] => {
-                        let tok = label.strip_prefix("org.arxcovo.volume=").unwrap();
-                        self.volumes.insert((*name).to_owned(), tok.to_owned());
-                        RunResult::Exited {
-                            code: 0,
-                            stdout: Vec::new(),
-                        }
-                    }
-                    ["compose", rest @ ..] if rest.contains(&"up") => {
-                        self.running = true;
-                        RunResult::Exited {
-                            code: 0,
-                            stdout: Vec::new(),
-                        }
-                    }
-                    ["compose", rest @ ..] if rest.contains(&"ps") => {
-                        let out = if self.running {
-                            format!(
+    impl BackupTestRunner {
+        fn handle_volume(&mut self, tail: &[&str]) -> Option<RunResult> {
+            match tail {
+                ["volume", "ls", "--format", "json"] => {
+                    let mut out = String::new();
+                    for (name, token) in &self.volumes {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut out,
+                            format_args!(
                                 "{}\n",
                                 serde_json::json!({
-                                    "ID": "000000000001",
-                                    "Service": "app",
-                                    "State": "running",
-                                    "Health": "",
-                                    "Labels": "org.arxcovo.project=calm-life,org.arxcovo.revision=1",
+                                    "Name": name,
+                                    "Labels": format!("org.arxcovo.volume={token}"),
                                 })
-                            )
-                        } else {
-                            String::new()
-                        };
-                        RunResult::Exited {
-                            code: 0,
-                            stdout: out.into_bytes(),
-                        }
+                            ),
+                        );
                     }
-                    _ => RunResult::Exited {
+                    Some(RunResult::Exited {
                         code: 0,
+                        stdout: out.into_bytes(),
+                    })
+                }
+                ["volume", "inspect", "--format", "{{.Mountpoint}}", name] => {
+                    if self.volumes.contains_key(*name) {
+                        Some(RunResult::Exited {
+                            code: 0,
+                            stdout: format!("/var/lib/docker/volumes/{name}/_data\n").into_bytes(),
+                        })
+                    } else {
+                        Some(RunResult::Exited {
+                            code: 1,
+                            stdout: Vec::new(),
+                        })
+                    }
+                }
+                ["volume", "inspect", "--format", _, name] => Some(match self.volumes.get(*name) {
+                    Some(tok) => RunResult::Exited {
+                        code: 0,
+                        stdout: format!("{tok}\n").into_bytes(),
+                    },
+                    None => RunResult::Exited {
+                        code: 1,
                         stdout: Vec::new(),
                     },
-                }
-            }
-            fn probe_http(&mut self, _: u16, _: &str) -> bool {
-                true
-            }
-            fn pause(&mut self, _: Duration) {}
-        }
-
-        struct FixedClock(u64);
-        impl Clock for FixedClock {
-            fn now_unix(&self) -> u64 {
-                self.0
-            }
-        }
-
-        struct BackupTestStore {
-            state: Option<Vec<u8>>,
-            volume_dir: std::path::PathBuf,
-            staging_dir: std::path::PathBuf,
-            staged: Arc<Mutex<HashMap<String, Vec<u8>>>>,
-        }
-
-        impl ComposeStore for BackupTestStore {
-            fn load_state(&mut self) -> Result<Option<Vec<u8>>, StoreError> {
-                Ok(self.state.clone())
-            }
-            fn save_state(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
-                self.state = Some(bytes.to_vec());
-                Ok(())
-            }
-            fn write_revision(&mut self, _: &str, _: u64, _: &str) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn write_rotation(
-                &mut self,
-                _: &str,
-                _: u64,
-                _: &str,
-                _: &str,
-            ) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn write_secret(
-                &mut self,
-                _: &str,
-                _: &str,
-                owner: (u32, u32),
-                _: &[u8],
-            ) -> Result<SecretFileWitness, StoreError> {
-                Ok(SecretFileWitness {
-                    dev: 1,
-                    ino: 1,
-                    uid: owner.0,
-                    gid: owner.1,
-                })
-            }
-            fn stat_secret(
-                &mut self,
-                _: &str,
-                _: &str,
-                _: (u32, u32),
-            ) -> Option<SecretFileWitness> {
-                None
-            }
-            fn compare_secret(&mut self, _: &str, _: &str, _: (u32, u32), _: &[u8]) -> SecretMatch {
-                SecretMatch::Missing
-            }
-            fn prepare_volume(&mut self, _: &str, _: (u32, u32)) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn run_sqlite_backup(
-                &mut self,
-                operation_id: &str,
-                _volume_name: &str,
-                _owner: (u32, u32),
-                database: &str,
-                max_bytes: u64,
-                deadline: Duration,
-            ) -> Result<StagedBackupMeta, BackupHelperError> {
-                let out = self.staging_dir.join(format!("{operation_id}.sqlite3"));
-                let meta = backup_sqlite_online(
-                    &self.volume_dir,
-                    database,
-                    &out,
-                    max_bytes,
-                    Instant::now() + deadline,
-                )?;
-                let bytes = fs::read(&out).map_err(|_| BackupHelperError::StoreFailed)?;
-                self.staged
-                    .lock()
-                    .unwrap()
-                    .insert(operation_id.to_owned(), bytes);
-                Ok(meta)
-            }
-            fn read_backup_chunk(
-                &mut self,
-                operation_id: &str,
-                offset: u64,
-                len: usize,
-            ) -> Result<Vec<u8>, StoreError> {
-                let map = self.staged.lock().unwrap();
-                let bytes = map.get(operation_id).ok_or(StoreError)?;
-                let start = usize::try_from(offset).map_err(|_| StoreError)?;
-                let end = start.checked_add(len).ok_or(StoreError)?;
-                if end > bytes.len() {
-                    return Err(StoreError);
-                }
-                Ok(bytes[start..end].to_vec())
-            }
-            fn verify_backup_staging(
-                &mut self,
-                operation_id: &str,
-                expected_bytes: u64,
-                expected_digest: &str,
-            ) -> bool {
-                self.staged
-                    .lock()
-                    .unwrap()
-                    .get(operation_id)
-                    .is_some_and(|b| {
-                        b.len() as u64 == expected_bytes && sha256_hex(b) == expected_digest
+                }),
+                [
+                    "volume",
+                    "create",
+                    "--driver",
+                    "local",
+                    "--label",
+                    label,
+                    name,
+                ] => {
+                    let tok = label.strip_prefix("org.arxcovo.volume=").unwrap();
+                    self.volumes.insert((*name).to_owned(), tok.to_owned());
+                    Some(RunResult::Exited {
+                        code: 0,
+                        stdout: Vec::new(),
                     })
-            }
-            fn remove_backup_staging(&mut self, operation_id: &str) -> Result<bool, StoreError> {
-                let _ = fs::remove_file(self.staging_dir.join(format!("{operation_id}.sqlite3")));
-                Ok(self.staged.lock().unwrap().remove(operation_id).is_some())
+                }
+                _ => None,
             }
         }
+    }
 
-        let base =
-            std::env::temp_dir().join(format!("arx-guest-svc-backup-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let vol = base.join("vol");
-        let stg = base.join("stg");
-        let restore_dir = base.join("restore");
-        fs::create_dir_all(&vol).unwrap();
-        fs::create_dir_all(&stg).unwrap();
-        fs::create_dir_all(&restore_dir).unwrap();
+    impl CommandRunner for BackupTestRunner {
+        fn run(&mut self, invocation: &Invocation) -> RunResult {
+            let args: Vec<&str> = invocation.argv.iter().map(String::as_str).collect();
+            let tail = if args.len() >= 2 && args[0] == "--config" {
+                &args[2..]
+            } else {
+                &args[..]
+            };
+            if let Some(result) = self.handle_volume(tail) {
+                return result;
+            }
+            match tail {
+                ["image", "inspect", ..] => RunResult::Exited {
+                    code: 0,
+                    stdout: b"linux/amd64\n".to_vec(),
+                },
+                ["compose", rest @ ..] if rest.contains(&"up") => {
+                    self.running = true;
+                    RunResult::Exited {
+                        code: 0,
+                        stdout: Vec::new(),
+                    }
+                }
+                ["compose", rest @ ..] if rest.contains(&"ps") => {
+                    let out = if self.running {
+                        format!(
+                            "{}\n",
+                            serde_json::json!({
+                                "ID": "000000000001",
+                                "Service": "app",
+                                "State": "running",
+                                "Health": "",
+                                "Labels": "org.arxcovo.project=calm-life,org.arxcovo.revision=1",
+                            })
+                        )
+                    } else {
+                        String::new()
+                    };
+                    RunResult::Exited {
+                        code: 0,
+                        stdout: out.into_bytes(),
+                    }
+                }
+                _ => RunResult::Exited {
+                    code: 0,
+                    stdout: Vec::new(),
+                },
+            }
+        }
+        fn probe_http(&mut self, _: u16, _: &str) -> bool {
+            true
+        }
+        fn pause(&mut self, _: Duration) {}
+    }
 
-        let db_path = vol.join("calm-life.sqlite3");
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA wal_autocheckpoint=0;
-             CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL);
-             INSERT INTO notes(body) VALUES('wal-only-row');",
-        )
-        .unwrap();
-        assert!(vol.join("calm-life.sqlite3-wal").exists());
+    struct FixedClock(u64);
+    impl Clock for FixedClock {
+        fn now_unix(&self) -> u64 {
+            self.0
+        }
+    }
 
-        // Seed committed project with held volume `data` via Stage + Deploy.
+    struct BackupTestStore {
+        state: Option<Vec<u8>>,
+        volume_dir: std::path::PathBuf,
+        staging_dir: std::path::PathBuf,
+        staged: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    }
+
+    impl ComposeStore for BackupTestStore {
+        fn load_state(&mut self) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(self.state.clone())
+        }
+        fn save_state(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+            self.state = Some(bytes.to_vec());
+            Ok(())
+        }
+        fn write_revision(&mut self, _: &str, _: u64, _: &str) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn write_rotation(&mut self, _: &str, _: u64, _: &str, _: &str) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn write_secret(
+            &mut self,
+            _: &str,
+            _: &str,
+            owner: (u32, u32),
+            _: &[u8],
+        ) -> Result<SecretFileWitness, StoreError> {
+            Ok(SecretFileWitness {
+                dev: 1,
+                ino: 1,
+                uid: owner.0,
+                gid: owner.1,
+            })
+        }
+        fn stat_secret(&mut self, _: &str, _: &str, _: (u32, u32)) -> Option<SecretFileWitness> {
+            None
+        }
+        fn compare_secret(&mut self, _: &str, _: &str, _: (u32, u32), _: &[u8]) -> SecretMatch {
+            SecretMatch::Missing
+        }
+        fn prepare_volume(&mut self, _: &str, _: (u32, u32)) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn run_sqlite_backup(
+            &mut self,
+            operation_id: &str,
+            _volume_name: &str,
+            _owner: (u32, u32),
+            database: &str,
+            max_bytes: u64,
+            deadline: Duration,
+        ) -> Result<
+            arx_guest::compose_backup::StagedBackupMeta,
+            arx_guest::compose_backup::BackupHelperError,
+        > {
+            let out = self.staging_dir.join(format!("{operation_id}.sqlite3"));
+            let meta = arx_guest::compose_backup::backup_sqlite_online(
+                &self.volume_dir,
+                database,
+                &out,
+                max_bytes,
+                std::time::Instant::now() + deadline,
+            )?;
+            let bytes = std::fs::read(&out)
+                .map_err(|_| arx_guest::compose_backup::BackupHelperError::StoreFailed)?;
+            self.staged
+                .lock()
+                .unwrap()
+                .insert(operation_id.to_owned(), bytes);
+            Ok(meta)
+        }
+        fn read_backup_chunk(
+            &mut self,
+            operation_id: &str,
+            offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>, StoreError> {
+            let map = self.staged.lock().unwrap();
+            let bytes = map.get(operation_id).ok_or(StoreError)?;
+            let start = usize::try_from(offset).map_err(|_| StoreError)?;
+            let end = start.checked_add(len).ok_or(StoreError)?;
+            if end > bytes.len() {
+                return Err(StoreError);
+            }
+            Ok(bytes[start..end].to_vec())
+        }
+        fn verify_backup_staging(
+            &mut self,
+            operation_id: &str,
+            expected_bytes: u64,
+            expected_digest: &str,
+        ) -> bool {
+            self.staged
+                .lock()
+                .unwrap()
+                .get(operation_id)
+                .is_some_and(|b| {
+                    b.len() as u64 == expected_bytes
+                        && arx_guest::compose::sha256_hex(b) == expected_digest
+                })
+        }
+        fn remove_backup_staging(&mut self, operation_id: &str) -> Result<bool, StoreError> {
+            let _ = std::fs::remove_file(self.staging_dir.join(format!("{operation_id}.sqlite3")));
+            Ok(self.staged.lock().unwrap().remove(operation_id).is_some())
+        }
+    }
+
+    fn deploy_backup_test_project(svc: &ComposeService) {
+        use arx_guest::compose::{OperationState, sha256_hex};
+
         let manifest_json = serde_json::json!({
             "schema": 1,
             "project_id": "calm-life",
@@ -1599,19 +1567,6 @@ mod compose_session {
         .to_string();
         let manifest_bytes = manifest_json.as_bytes();
         let manifest_digest = sha256_hex(manifest_bytes);
-
-        let store = BackupTestStore {
-            state: None,
-            volume_dir: vol.clone(),
-            staging_dir: stg.clone(),
-            staged: Arc::new(Mutex::new(HashMap::new())),
-        };
-        let svc = ComposeService::new(
-            Box::new(BackupTestRunner::default()),
-            Box::new(store),
-            Box::new(FixedClock(1_700_000_000)),
-        )
-        .unwrap();
 
         assert!(matches!(
             svc.handle(ComposeRequest::ComposeHello {
@@ -1662,7 +1617,6 @@ mod compose_session {
             }),
             ComposeResponse::ComposeOperationState { .. }
         ));
-        // Poll deploy to terminal.
         loop {
             match svc.handle(ComposeRequest::ComposeOperation {
                 id: 5,
@@ -1681,6 +1635,126 @@ mod compose_session {
                 _ => std::thread::sleep(Duration::from_millis(5)),
             }
         }
+    }
+
+    fn stream_and_restore_wal_backup(
+        svc: &ComposeService,
+        base: &std::path::Path,
+        restore_dir: &std::path::Path,
+        op1: &str,
+    ) {
+        use arx_guest::compose::{decode_base64_bounded, sha256_hex};
+        use arx_guest::compose_backup::{
+            BACKUP_CHUNK_BYTES, MAX_BACKUP_BYTES, restore_sqlite_offline,
+        };
+
+        let (total_bytes, chunks, digest) = match svc.handle(ComposeRequest::ComposeBackupMeta {
+            id: 10,
+            operation_id: op1.to_owned(),
+        }) {
+            ComposeResponse::ComposeBackupReady {
+                total_bytes,
+                chunks,
+                digest,
+                ..
+            } => (total_bytes, chunks, digest),
+            other => panic!("expected ComposeBackupReady, got {other:?}"),
+        };
+        let mut assembled = Vec::new();
+        for idx in 0..chunks {
+            match svc.handle(ComposeRequest::ComposeBackupChunk {
+                id: 11 + idx,
+                operation_id: op1.to_owned(),
+                index: idx,
+            }) {
+                ComposeResponse::ComposeBackupData { data, index, .. } => {
+                    assert_eq!(index, idx);
+                    let decoded = decode_base64_bounded(&data, BACKUP_CHUNK_BYTES).unwrap();
+                    assembled.extend_from_slice(&decoded);
+                }
+                other => panic!("expected ComposeBackupData, got {other:?}"),
+            }
+        }
+        assert_eq!(assembled.len() as u64, total_bytes);
+        assert_eq!(sha256_hex(&assembled), digest);
+
+        // Out-of-range chunk index is rejected.
+        assert_eq!(
+            svc.handle(ComposeRequest::ComposeBackupChunk {
+                id: 99,
+                operation_id: op1.to_owned(),
+                index: chunks,
+            }),
+            ComposeResponse::ComposeRejected {
+                id: 99,
+                code: RejectCode::BackupChunkOutOfRange,
+                rule: None,
+            }
+        );
+
+        // Verify offline restore into disposable target captures the uncheckpointed WAL row!
+        let settled_dir = base.join("host-settled");
+        std::fs::create_dir_all(&settled_dir).unwrap();
+        let copy_path = settled_dir.join("transferred.sqlite3");
+        std::fs::write(&copy_path, &assembled).unwrap();
+        let report = restore_sqlite_offline(
+            &copy_path,
+            restore_dir,
+            "restored.sqlite3",
+            &digest,
+            MAX_BACKUP_BYTES,
+        )
+        .unwrap();
+        let restored_conn = rusqlite::Connection::open(&report.path).unwrap();
+        let body: String = restored_conn
+            .query_row("SELECT body FROM notes WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(body, "wal-only-row");
+    }
+
+    #[test]
+    fn compose_service_executes_sqlite_wal_backup_chunks_release_and_guards() {
+        use std::collections::HashMap;
+        use std::fs;
+        use std::sync::{Arc, Mutex};
+
+        use arx_guest::compose::{OperationKind, OperationStage, OperationState};
+        use arx_guest::compose_backup::MAX_BACKUP_BYTES;
+
+        let base =
+            std::env::temp_dir().join(format!("arx-guest-svc-backup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let vol = base.join("vol");
+        let stg = base.join("stg");
+        let restore_dir = base.join("restore");
+        fs::create_dir_all(&vol).unwrap();
+        fs::create_dir_all(&stg).unwrap();
+        fs::create_dir_all(&restore_dir).unwrap();
+
+        let db_path = vol.join("calm-life.sqlite3");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+             INSERT INTO notes(body) VALUES('wal-only-row');",
+        )
+        .unwrap();
+        assert!(vol.join("calm-life.sqlite3-wal").exists());
+
+        let store = BackupTestStore {
+            state: None,
+            volume_dir: vol,
+            staging_dir: stg,
+            staged: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let svc = ComposeService::new(
+            Box::new(BackupTestRunner::default()),
+            Box::new(store),
+            Box::new(FixedClock(1_700_000_000)),
+        )
+        .unwrap();
+        deploy_backup_test_project(&svc);
 
         // Unknown volume slot is rejected.
         assert_eq!(
@@ -1755,70 +1829,7 @@ mod compose_session {
             }
         );
 
-        // Fetch metadata and stream exact 16 KiB chunks.
-        let (total_bytes, chunks, digest) = match svc.handle(ComposeRequest::ComposeBackupMeta {
-            id: 10,
-            operation_id: op1.clone(),
-        }) {
-            ComposeResponse::ComposeBackupReady {
-                total_bytes,
-                chunks,
-                digest,
-                ..
-            } => (total_bytes, chunks, digest),
-            other => panic!("expected ComposeBackupReady, got {other:?}"),
-        };
-        let mut assembled = Vec::new();
-        for idx in 0..chunks {
-            match svc.handle(ComposeRequest::ComposeBackupChunk {
-                id: 11 + idx,
-                operation_id: op1.clone(),
-                index: idx,
-            }) {
-                ComposeResponse::ComposeBackupData { data, index, .. } => {
-                    assert_eq!(index, idx);
-                    let decoded = decode_base64_bounded(&data, BACKUP_CHUNK_BYTES).unwrap();
-                    assembled.extend_from_slice(&decoded);
-                }
-                other => panic!("expected ComposeBackupData, got {other:?}"),
-            }
-        }
-        assert_eq!(assembled.len() as u64, total_bytes);
-        assert_eq!(sha256_hex(&assembled), digest);
-
-        // Out-of-range chunk index is rejected.
-        assert_eq!(
-            svc.handle(ComposeRequest::ComposeBackupChunk {
-                id: 99,
-                operation_id: op1.clone(),
-                index: chunks,
-            }),
-            ComposeResponse::ComposeRejected {
-                id: 99,
-                code: RejectCode::BackupChunkOutOfRange,
-                rule: None,
-            }
-        );
-
-        // Verify offline restore into disposable target captures the uncheckpointed WAL row!
-        let settled_dir = base.join("host-settled");
-        fs::create_dir_all(&settled_dir).unwrap();
-        let copy_path = settled_dir.join("transferred.sqlite3");
-        fs::write(&copy_path, &assembled).unwrap();
-        let report = restore_sqlite_offline(
-            &copy_path,
-            &restore_dir,
-            "restored.sqlite3",
-            &digest,
-            MAX_BACKUP_BYTES,
-        )
-        .unwrap();
-        let restored_conn = rusqlite::Connection::open(&report.path).unwrap();
-        let body: String = restored_conn
-            .query_row("SELECT body FROM notes WHERE id=1", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(body, "wal-only-row");
-        drop(restored_conn);
+        stream_and_restore_wal_backup(&svc, &base, &restore_dir, &op1);
         drop(conn);
 
         // Release guest staging and verify metadata is no longer ready.

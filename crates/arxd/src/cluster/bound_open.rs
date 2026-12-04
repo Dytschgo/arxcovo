@@ -699,6 +699,55 @@ impl<'owner> BoundStores<'owner> {
         }
         Ok(())
     }
+    fn construct_inspect(&mut self) -> Result<(), BoundFailure> {
+        self.owner
+            .inspect_validate()
+            .map_err(BoundFailure::Inspection)?;
+        self.open(StoreKind::State, false, true)?;
+        self.inspection_state = self.pending.bound.take();
+        self.open(StoreKind::VoteLog, false, true)?;
+        #[cfg(test)]
+        tests::pair_final();
+        for (bound, kind) in [
+            (self.inspection_state.as_mut().unwrap(), StoreKind::State),
+            (self.pending.bound.as_mut().unwrap(), StoreKind::VoteLog),
+        ] {
+            verify(
+                &mut bound.db,
+                &bound.lease.guard,
+                &bound.dir.join(format!("{}.sqlite3", kind.stem())),
+            )
+            .map_err(|()| BoundFailure::Identity)?;
+        }
+        self.owner
+            .inspect_validate()
+            .map_err(BoundFailure::Inspection)
+    }
+    fn validate_constructed_pair(&mut self) -> Result<(), BoundFailure> {
+        self.validate_pair(|state, log| {
+            let metadata = log.log_state()?;
+            let valid = if let Some(applied) = state.applied() {
+                if applied.index > i64::MAX as u64 {
+                    return Err(StoreError::Corrupt);
+                }
+                let end = applied.index.checked_add(1).ok_or(StoreError::Corrupt)?;
+                match metadata.purged {
+                    Some(p) if p.index > applied.index => false,
+                    Some(p) if p.index == applied.index => p == applied,
+                    _ if metadata.last.is_none_or(|last| last.index < applied.index) => {
+                        metadata.last < Some(applied)
+                    }
+                    _ => {
+                        let rows = log.entries(applied.index, end, 1)?;
+                        rows.len() == 1 && rows[0].0 == applied
+                    }
+                }
+            } else {
+                metadata.purged.is_none()
+            };
+            valid.then_some(()).ok_or(StoreError::Corrupt)
+        })
+    }
     fn construct(&mut self, intent: BoundIntent) -> Result<(), BoundFailure> {
         self.access();
         let fresh = matches!(
@@ -732,29 +781,7 @@ impl<'owner> BoundStores<'owner> {
             },
         };
         if matches!(intent, BoundIntent::Inspect(_)) {
-            self.owner
-                .inspect_validate()
-                .map_err(BoundFailure::Inspection)?;
-            self.open(StoreKind::State, false, true)?;
-            self.inspection_state = self.pending.bound.take();
-            self.open(StoreKind::VoteLog, false, true)?;
-            #[cfg(test)]
-            tests::pair_final();
-            for (bound, kind) in [
-                (self.inspection_state.as_mut().unwrap(), StoreKind::State),
-                (self.pending.bound.as_mut().unwrap(), StoreKind::VoteLog),
-            ] {
-                verify(
-                    &mut bound.db,
-                    &bound.lease.guard,
-                    &bound.dir.join(format!("{}.sqlite3", kind.stem())),
-                )
-                .map_err(|()| BoundFailure::Identity)?;
-            }
-            self.owner
-                .inspect_validate()
-                .map_err(BoundFailure::Inspection)?;
-            return Ok(());
+            return self.construct_inspect();
         }
         self.open(StoreKind::State, fresh, false)?;
         if !fresh {
@@ -801,29 +828,7 @@ impl<'owner> BoundStores<'owner> {
                 return Err(BoundFailure::Layout);
             }
         }
-        self.validate_pair(|state, log| {
-            let metadata = log.log_state()?;
-            let valid = if let Some(applied) = state.applied() {
-                if applied.index > i64::MAX as u64 {
-                    return Err(StoreError::Corrupt);
-                }
-                let end = applied.index.checked_add(1).ok_or(StoreError::Corrupt)?;
-                match metadata.purged {
-                    Some(p) if p.index > applied.index => false,
-                    Some(p) if p.index == applied.index => p == applied,
-                    _ if metadata.last.is_none_or(|last| last.index < applied.index) => {
-                        metadata.last < Some(applied)
-                    }
-                    _ => {
-                        let rows = log.entries(applied.index, end, 1)?;
-                        rows.len() == 1 && rows[0].0 == applied
-                    }
-                }
-            } else {
-                metadata.purged.is_none()
-            };
-            valid.then_some(()).ok_or(StoreError::Corrupt)
-        })?;
+        self.validate_constructed_pair()?;
         if fresh {
             self.owner
                 .bound_install(&mut self.staged)
@@ -1187,6 +1192,93 @@ pub(super) mod tests {
     fn stores_path(l: &super::super::startup_plan::tests::Layout, stem: &str) -> PathBuf {
         l.root.path().join(format!("state/{stem}.sqlite3"))
     }
+    fn assert_sidecar_policy_case(stem: &str, suffix: &str, change: &str) {
+        let l = seeded();
+        let path = stores_path(&l, stem).with_file_name(format!("{stem}.sqlite3{suffix}"));
+        l.write(&format!("state/{stem}.sqlite3{suffix}"), b"");
+        let mut owner = Owner::acquire(l.plan("create-founder")).unwrap();
+        let before = l.snapshot();
+        if change == "grow" {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(1)
+                .unwrap();
+        }
+        if change == "remove" || change == "replace" {
+            #[cfg(windows)]
+            {
+                let original = l.snapshot();
+                fs::remove_file(&path).unwrap_err();
+                if change == "replace" {
+                    let replacement = path.with_extension("replacement");
+                    l.write(&format!("state/{stem}.replacement"), b"");
+                    fs::rename(&replacement, &path).unwrap_err();
+                    fs::remove_file(&replacement).unwrap();
+                }
+                assert_eq!(l.snapshot(), original);
+                assert_eq!(owner.inspect_validate(), Ok(()));
+                return;
+            }
+            #[cfg(unix)]
+            {
+                if change == "replace" {
+                    let replacement = path.with_extension("replacement");
+                    l.write(&format!("state/{stem}.replacement"), b"");
+                    fs::rename(&replacement, &path).unwrap();
+                } else {
+                    fs::remove_file(&path).unwrap();
+                }
+                assert!(owner.inspect_validate().is_err());
+                return;
+            }
+        }
+        SQL.with(|n| n.set(0));
+        PAIR_MUTATION.with(|p| {
+            *p.borrow_mut() = (change == "pair-grow").then_some(path.clone());
+        });
+        let mut stores = BoundStores::acquire(&mut owner, BoundIntent::Inspect(init().cluster));
+        FAULT.with(|f| *f.borrow_mut() = None);
+        PAIR_MUTATION.with(|p| *p.borrow_mut() = None);
+        assert_eq!(SQL.with(Cell::get), 0);
+        if change == "grow" || change == "pair-grow" {
+            assert_eq!(
+                stores.status(),
+                Err(BoundFailure::Inspection(
+                    super::super::startup_plan::Refusal::Store
+                ))
+            );
+        } else {
+            assert_eq!(stores.status(), Ok(()));
+            let result = stores.inspect(|s, _, l, _| {
+                assert!(s.is_readonly("main").unwrap() && l.is_readonly("main").unwrap());
+                if change == "callback-grow" {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_len(1)
+                        .unwrap();
+                }
+                Ok(())
+            });
+            assert_eq!(
+                result,
+                if change == "callback-grow" {
+                    Err(BoundFailure::Inspection(
+                        super::super::startup_plan::Refusal::Store,
+                    ))
+                } else {
+                    Ok(())
+                }
+            );
+        }
+        drop(stores);
+        if change == "none" {
+            assert_eq!(l.snapshot(), before);
+        }
+    }
     #[test]
     fn inspection_sidecar_policy_original_zero_and_exact_layout() {
         for stem in ["cluster-state", "cluster-log"] {
@@ -1199,96 +1291,7 @@ pub(super) mod tests {
                     "pair-grow",
                     "callback-grow",
                 ] {
-                    let l = seeded();
-                    let path =
-                        stores_path(&l, stem).with_file_name(format!("{stem}.sqlite3{suffix}"));
-                    l.write(&format!("state/{stem}.sqlite3{suffix}"), b"");
-                    let mut owner = Owner::acquire(l.plan("create-founder")).unwrap();
-                    let before = l.snapshot();
-                    if change == "grow" {
-                        fs::OpenOptions::new()
-                            .write(true)
-                            .open(&path)
-                            .unwrap()
-                            .set_len(1)
-                            .unwrap();
-                    }
-                    if change == "remove" || change == "replace" {
-                        #[cfg(windows)]
-                        {
-                            let original = l.snapshot();
-                            fs::remove_file(&path).unwrap_err();
-                            if change == "replace" {
-                                let replacement = path.with_extension("replacement");
-                                l.write(&format!("state/{stem}.replacement"), b"");
-                                fs::rename(&replacement, &path).unwrap_err();
-                                fs::remove_file(&replacement).unwrap();
-                            }
-                            assert_eq!(l.snapshot(), original);
-                            assert_eq!(owner.inspect_validate(), Ok(()));
-                            continue;
-                        }
-                        #[cfg(unix)]
-                        {
-                            if change == "replace" {
-                                let replacement = path.with_extension("replacement");
-                                l.write(&format!("state/{stem}.replacement"), b"");
-                                fs::rename(&replacement, &path).unwrap();
-                            } else {
-                                fs::remove_file(&path).unwrap();
-                            }
-                            assert!(owner.inspect_validate().is_err());
-                            continue;
-                        }
-                    }
-
-                    SQL.with(|n| n.set(0));
-                    PAIR_MUTATION.with(|p| {
-                        *p.borrow_mut() = (change == "pair-grow").then_some(path.clone());
-                    });
-                    let mut stores =
-                        BoundStores::acquire(&mut owner, BoundIntent::Inspect(init().cluster));
-                    FAULT.with(|f| *f.borrow_mut() = None);
-                    PAIR_MUTATION.with(|p| *p.borrow_mut() = None);
-                    assert_eq!(SQL.with(Cell::get), 0);
-                    if change == "grow" || change == "pair-grow" {
-                        assert_eq!(
-                            stores.status(),
-                            Err(BoundFailure::Inspection(
-                                super::super::startup_plan::Refusal::Store
-                            ))
-                        );
-                    } else {
-                        assert_eq!(stores.status(), Ok(()));
-                        let result = stores.inspect(|s, _, l, _| {
-                            assert!(
-                                s.is_readonly("main").unwrap() && l.is_readonly("main").unwrap()
-                            );
-                            if change == "callback-grow" {
-                                fs::OpenOptions::new()
-                                    .write(true)
-                                    .open(&path)
-                                    .unwrap()
-                                    .set_len(1)
-                                    .unwrap();
-                            }
-                            Ok(())
-                        });
-                        assert_eq!(
-                            result,
-                            if change == "callback-grow" {
-                                Err(BoundFailure::Inspection(
-                                    super::super::startup_plan::Refusal::Store,
-                                ))
-                            } else {
-                                Ok(())
-                            }
-                        );
-                    }
-                    drop(stores);
-                    if change == "none" {
-                        assert_eq!(l.snapshot(), before);
-                    }
+                    assert_sidecar_policy_case(stem, suffix, change);
                 }
             }
             for suffix in ["-wal", "-journal", "-shm"] {

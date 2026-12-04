@@ -10,7 +10,7 @@ use crate::vm::runtime::{InstallerPhase, StageAuthority};
 use crate::vm::{ArtifactEvidence, ArtifactSlot, PairSlots};
 
 const SEED_LIMIT: u64 = 40 << 20;
-pub(super) const TEST_JOB_MEMORY: usize = 6 * GIB as usize;
+pub(super) const TEST_JOB_MEMORY: usize = 6usize << 30;
 const PATH: NativeRefusal = NativeRefusal::PathCustodyUnverified;
 const PHASE: NativeRefusal = NativeRefusal::InstallerPhaseMismatch;
 
@@ -341,6 +341,30 @@ impl ForegroundQualification {
         )
     }
 
+    fn open_backing_pin(
+        &self,
+        backing: Option<&Artifact>,
+        binding: WorkspaceBinding,
+    ) -> Result<Option<PathPin>, NativeRefusal> {
+        backing
+            .map(|golden| {
+                let path = golden.path_for(ArtifactRole::Golden).map_err(|_| PATH)?;
+                let pin = PathPin::open(path, false, false)?;
+                if Some(pin.identity) != golden.identity()
+                    || golden.pin().is_none()
+                    || !self.production_root().path.contains(path)
+                    || pin.identity.volume != binding.production.volume
+                    || !pin.ancestors.iter().any(|ancestor| {
+                        file_identity(ancestor, true).is_ok_and(|(id, _)| id == binding.production)
+                    })
+                {
+                    return Err(PATH);
+                }
+                Ok(pin)
+            })
+            .transpose()
+    }
+
     pub(crate) fn prepare_boot<'a>(
         &self,
         reservation: BootReservation<'a>,
@@ -413,23 +437,7 @@ impl ForegroundQualification {
         };
         let disk_arg = artifact(disk_role, &disk)?;
         let disk_header = header(&disk)?;
-        let backing_pin = backing
-            .map(|golden| {
-                let path = golden.path_for(ArtifactRole::Golden).map_err(|_| PATH)?;
-                let pin = PathPin::open(path, false, false)?;
-                if Some(pin.identity) != golden.identity()
-                    || golden.pin().is_none()
-                    || !self.production_root().path.contains(path)
-                    || pin.identity.volume != binding.production.volume
-                    || !pin.ancestors.iter().any(|ancestor| {
-                        file_identity(ancestor, true).is_ok_and(|(id, _)| id == binding.production)
-                    })
-                {
-                    return Err(PATH);
-                }
-                Ok(pin)
-            })
-            .transpose()?;
+        let backing_pin = self.open_backing_pin(backing, binding)?;
         let backing_header = backing_pin.as_ref().map(header).transpose()?;
         let bundle = self.held.bundle.as_ref().ok_or(PHASE)?;
         let image = bundle.open_image("qemu-system-x86_64.exe")?;

@@ -152,6 +152,68 @@ fn revocation_records_one_coalesced_stop_obligation_per_generation() {
     assert!(publication.register(VM, "alpha", "later").is_none());
 }
 
+fn route_binding(
+    hostname: &str,
+    project_id: &str,
+    service: &str,
+    slots: (u8, u8, u8),
+) -> RouteBinding {
+    RouteBinding {
+        hostname: Hostname::parse(hostname).unwrap(),
+        project_id: project_id.into(),
+        service: service.into(),
+        project_slot: slots.0,
+        service_index: slots.1,
+        route_slot: slots.2,
+    }
+}
+
+fn assert_route_slot_bounds(host: [u8; 16], zone: &str) {
+    // Route bindings must match hostnames 1:1 with unique slots 0..32.
+    let with_routes = Profile::synthetic_multi(
+        host,
+        "site",
+        &["api.example.invalid", "app.example.invalid"],
+        Some("example.invalid"),
+        zone,
+    )
+    .with_routes(vec![
+        route_binding("api.example.invalid", "proj-a", "api", (0, 0, 0)),
+        route_binding("app.example.invalid", "proj-a", "web", (0, 1, 1)),
+    ]);
+    assert!(with_routes.validate_binding().is_ok());
+
+    // Duplicate route_slot is rejected.
+    let slot_collision = Profile::synthetic_multi(
+        host,
+        "site",
+        &["api.example.invalid", "app.example.invalid"],
+        Some("example.invalid"),
+        zone,
+    )
+    .with_routes(vec![
+        route_binding("api.example.invalid", "proj-a", "api", (0, 0, 3)),
+        route_binding("app.example.invalid", "proj-b", "web", (1, 0, 3)),
+    ]);
+    assert!(slot_collision.validate_binding().is_err());
+
+    // Out-of-range route_slot (>= 32) is rejected.
+    let bad_slot = Profile::synthetic_multi(
+        host,
+        "site",
+        &["api.example.invalid"],
+        Some("example.invalid"),
+        zone,
+    )
+    .with_routes(vec![route_binding(
+        "api.example.invalid",
+        "proj-a",
+        "api",
+        (0, 0, 32),
+    )]);
+    assert!(bad_slot.validate_binding().is_err());
+}
+
 #[test]
 fn profile_hostname_and_route_slot_bounds_are_enforced() {
     let host = [9; 16];
@@ -218,77 +280,5 @@ fn profile_hostname_and_route_slot_bounds_are_enforced() {
     );
     assert!(cross_zone.validate_binding().is_err());
 
-    // Route bindings must match hostnames 1:1 with unique slots 0..32.
-    let with_routes = Profile::synthetic_multi(
-        host,
-        "site",
-        &["api.example.invalid", "app.example.invalid"],
-        Some("example.invalid"),
-        &zone,
-    )
-    .with_routes(vec![
-        RouteBinding {
-            hostname: Hostname::parse("api.example.invalid").unwrap(),
-            project_id: "proj-a".into(),
-            service: "api".into(),
-            project_slot: 0,
-            service_index: 0,
-            route_slot: 0,
-        },
-        RouteBinding {
-            hostname: Hostname::parse("app.example.invalid").unwrap(),
-            project_id: "proj-a".into(),
-            service: "web".into(),
-            project_slot: 0,
-            service_index: 1,
-            route_slot: 1,
-        },
-    ]);
-    assert!(with_routes.validate_binding().is_ok());
-
-    // Duplicate route_slot is rejected.
-    let slot_collision = Profile::synthetic_multi(
-        host,
-        "site",
-        &["api.example.invalid", "app.example.invalid"],
-        Some("example.invalid"),
-        &zone,
-    )
-    .with_routes(vec![
-        RouteBinding {
-            hostname: Hostname::parse("api.example.invalid").unwrap(),
-            project_id: "proj-a".into(),
-            service: "api".into(),
-            project_slot: 0,
-            service_index: 0,
-            route_slot: 3,
-        },
-        RouteBinding {
-            hostname: Hostname::parse("app.example.invalid").unwrap(),
-            project_id: "proj-b".into(),
-            service: "web".into(),
-            project_slot: 1,
-            service_index: 0,
-            route_slot: 3,
-        },
-    ]);
-    assert!(slot_collision.validate_binding().is_err());
-
-    // Out-of-range route_slot (>= 32) is rejected.
-    let bad_slot = Profile::synthetic_multi(
-        host,
-        "site",
-        &["api.example.invalid"],
-        Some("example.invalid"),
-        &zone,
-    )
-    .with_routes(vec![RouteBinding {
-        hostname: Hostname::parse("api.example.invalid").unwrap(),
-        project_id: "proj-a".into(),
-        service: "api".into(),
-        project_slot: 0,
-        service_index: 0,
-        route_slot: 32,
-    }]);
-    assert!(bad_slot.validate_binding().is_err());
+    assert_route_slot_bounds(host, &zone);
 }

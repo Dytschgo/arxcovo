@@ -69,15 +69,14 @@ async fn server(config: Config) -> (String, tokio::task::JoinHandle<()>) {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-#[tokio::test]
-async fn dashboard_foreground_provisions_password_and_keeps_credentials_out_of_logs() {
-    use std::{process::Stdio, time::Duration};
+async fn provision_dashboard_password(
+    binary: &str,
+    state: &Path,
+    password: &str,
+) -> std::process::Output {
+    use std::process::Stdio;
     use tokio::{io::AsyncWriteExt, process::Command};
 
-    let dir = private_dir();
-    let state = dir.path();
-    let password = "synthetic-dashboard-provision-sentinel";
-    let binary = env!("CARGO_BIN_EXE_arxd");
     let mut setup = Command::new(binary)
         .args(["dashboard-password", "--state-dir"])
         .arg(state)
@@ -101,6 +100,73 @@ async fn dashboard_foreground_provisions_password_and_keeps_credentials_out_of_l
     let hash = std::fs::read_to_string(state.join("dashboard-owner.phc")).unwrap();
     assert!(hash.starts_with("$argon2id$v=19$m=65536,t=3,p=1$"));
     assert!(!hash.contains(password));
+    setup
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+async fn assert_dashboard_session_redaction(
+    client: &reqwest::Client,
+    origin: &str,
+    password: &str,
+    setup: &std::process::Output,
+    mut daemon: tokio::process::Child,
+) {
+    let login = client
+        .post(format!("{origin}/api/v1/session"))
+        .header("origin", origin)
+        .json(&serde_json::json!({"username": "owner", "password": password}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let session_id = cookie.split_once('=').unwrap().1;
+    let activity = client
+        .get(format!("{origin}/api/v1/activity?include_reads=true"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(activity.status(), 200);
+    let feed = activity.text().await.unwrap();
+    daemon.start_kill().unwrap();
+    let output = daemon.wait_with_output().await.unwrap();
+    for bytes in [
+        &setup.stdout,
+        &setup.stderr,
+        &output.stdout,
+        &output.stderr,
+        &feed.into_bytes(),
+    ] {
+        assert!(
+            !bytes
+                .windows(password.len())
+                .any(|value| value == password.as_bytes())
+        );
+        assert!(
+            !bytes
+                .windows(session_id.len())
+                .any(|value| value == session_id.as_bytes())
+        );
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn dashboard_foreground_provisions_password_and_keeps_credentials_out_of_logs() {
+    use std::{process::Stdio, time::Duration};
+    use tokio::process::Command;
+
+    let dir = private_dir();
+    let state = dir.path();
+    let password = "synthetic-dashboard-provision-sentinel";
+    let binary = env!("CARGO_BIN_EXE_arxd");
+    let setup = provision_dashboard_password(binary, state, password).await;
 
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
@@ -155,49 +221,7 @@ async fn dashboard_foreground_provisions_password_and_keeps_credentials_out_of_l
     .unwrap();
     assert_eq!(html.status(), 200);
     assert!(html.headers().contains_key("content-security-policy"));
-    let login = client
-        .post(format!("{origin}/api/v1/session"))
-        .header("origin", &origin)
-        .json(&serde_json::json!({"username": "owner", "password": password}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(login.status(), 200);
-    let cookie = login.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap();
-    let session_id = cookie.split_once('=').unwrap().1;
-    let activity = client
-        .get(format!("{origin}/api/v1/activity?include_reads=true"))
-        .header("cookie", cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(activity.status(), 200);
-    let feed = activity.text().await.unwrap();
-    daemon.start_kill().unwrap();
-    let output = daemon.wait_with_output().await.unwrap();
-    for bytes in [
-        &setup.stdout,
-        &setup.stderr,
-        &output.stdout,
-        &output.stderr,
-        &feed.into_bytes(),
-    ] {
-        assert!(
-            !bytes
-                .windows(password.len())
-                .any(|value| value == password.as_bytes())
-        );
-        assert!(
-            !bytes
-                .windows(session_id.len())
-                .any(|value| value == session_id.as_bytes())
-        );
-    }
+    assert_dashboard_session_redaction(&client, &origin, password, &setup, daemon).await;
 }
 // Keep a subprocess owned by its live SDK session. A shutdown deadline must not
 // become a lifetime limit for a client still issuing requests.
@@ -242,12 +266,8 @@ async fn client(url: &str, token: &str) -> InventoryPeer {
         child: None,
     }
 }
-#[tokio::test]
-async fn sdk_initialize_inventory_activity_restart_and_secrets() {
-    let dir = private_dir();
-    let (cfg, token) = config(dir.path());
-    let (url, task) = server(cfg).await;
-    let peer = client(&url, &token).await;
+async fn assert_initial_inventory_session(url: &str, token: &str) -> String {
+    let peer = client(url, token).await;
     assert!(peer.peer_info().is_some());
     let tools = peer.list_tools(None).await.unwrap();
     assert_eq!(tools.tools.len(), 4);
@@ -259,7 +279,7 @@ async fn sdk_initialize_inventory_activity_restart_and_secrets() {
     let text = serde_json::to_string(&response).unwrap();
     assert!(text.contains(&sysinfo::System::cpu_arch()));
     assert!(text.contains(std::env::consts::OS));
-    assert!(!text.contains(&token));
+    assert!(!text.contains(token));
     assert!(!text.contains("USERPROFILE"));
     let payload: serde_json::Value =
         serde_json::from_str(response.content[0].as_text().unwrap().text.as_str()).unwrap();
@@ -297,8 +317,17 @@ async fn sdk_initialize_inventory_activity_restart_and_secrets() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(!rejection.contains(&token));
+    assert!(!rejection.contains(token));
     peer.cancel().await.unwrap();
+    host_id
+}
+
+#[tokio::test]
+async fn sdk_initialize_inventory_activity_restart_and_secrets() {
+    let dir = private_dir();
+    let (cfg, token) = config(dir.path());
+    let (url, task) = server(cfg).await;
+    let host_id = assert_initial_inventory_session(&url, &token).await;
     task.abort();
     let _ = task.await;
     let dbpath = dir.path().join("activity.sqlite3");

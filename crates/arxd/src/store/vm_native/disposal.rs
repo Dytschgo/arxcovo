@@ -92,6 +92,76 @@ fn valid_test_role(role: &str) -> bool {
     matches!(role, "disk" | "vars" | "seed" | "verification_overlay")
 }
 
+fn slot_exists(db: &Connection, slot: Option<ArtifactSlot>) -> Result<bool> {
+    let Some(slot) = slot else {
+        return Ok(true);
+    };
+    Ok(count(
+        db,
+        "SELECT count(*) FROM vm_artifacts
+         WHERE generation_id=?1 AND role=?2 AND object_key=?3",
+        params![slot.generation, slot.role, slot.key],
+    )? == 1)
+}
+
+fn authorized_build_transient(
+    db: &Connection,
+    build: Id,
+    activity_id: i64,
+    generations: (Id, Id, Id),
+    seed_key: Id,
+    slot: Option<ArtifactSlot>,
+) -> Result<bool> {
+    let (generation, primary_generation, verification_generation) = generations;
+    if primary_generation == verification_generation
+        || seed_key == [0; 16]
+        || count(
+            db,
+            "SELECT count(*) FROM vm_build_intents b
+             JOIN vm_operations o ON o.operation_id=b.operation_id
+             WHERE b.id=?1 AND b.state='pending' AND b.template_id IS NULL
+               AND o.activity_id=?2 AND o.action=11 AND o.status=0",
+            params![build, activity_id],
+        )? != 1
+    {
+        return Ok(false);
+    }
+    if generation == primary_generation {
+        // Only the transient seed leaf in the primary generation may be
+        // disposed; disk, vars, lease and directory stay sealed/intact.
+        let Some(slot) = slot else {
+            return Ok(false);
+        };
+        return Ok(slot.role == "seed"
+            && slot.key == seed_key
+            && count(
+                db,
+                "SELECT count(*) FROM vm_generations g
+                 JOIN vm_artifacts a ON a.generation_id=g.id
+                 WHERE g.id=?1 AND g.build_id=?2 AND g.generation=1
+                   AND g.active=0 AND g.static_id IS NULL
+                   AND a.role='seed' AND a.object_key=?3",
+                params![primary_generation, build, seed_key],
+            )? == 1);
+    }
+    if generation == verification_generation {
+        if let Some(slot) = slot
+            && !matches!(slot.role, "verification_overlay" | "vars")
+        {
+            return Ok(false);
+        }
+        return Ok(count(
+            db,
+            "SELECT count(*) FROM vm_generations g
+             WHERE g.id=?1 AND g.build_id=?2 AND g.generation=2
+               AND g.active=0 AND g.static_id IS NULL",
+            params![verification_generation, build],
+        )? == 1
+            && slot_exists(db, slot)?);
+    }
+    Ok(false)
+}
+
 /// Verifies that `auth` grants deletion authority for `generation` (and
 /// `slot`, when targeting a leaf rather than the generation's lease/dir).
 /// Refuses Static VMs/roles, sealed goldens, recovery, release-only expiry,
@@ -120,17 +190,6 @@ pub(crate) fn authorized(
     {
         return Ok(false);
     }
-    let slot_exists = |db: &Connection, slot: Option<ArtifactSlot>| -> Result<bool> {
-        let Some(slot) = slot else {
-            return Ok(true);
-        };
-        Ok(count(
-            db,
-            "SELECT count(*) FROM vm_artifacts
-             WHERE generation_id=?1 AND role=?2 AND object_key=?3",
-            params![slot.generation, slot.role, slot.key],
-        )? == 1)
-    };
     match auth {
         DisposalScope::Cleanup(CleanupKind::Recovery { .. }) => Ok(false),
         DisposalScope::Cleanup(CleanupKind::Build(build)) => Ok(count(
@@ -182,55 +241,14 @@ pub(crate) fn authorized(
             primary_generation,
             seed_key,
             verification_generation,
-        } => {
-            if primary_generation == verification_generation
-                || seed_key == [0; 16]
-                || count(
-                    db,
-                    "SELECT count(*) FROM vm_build_intents b
-                     JOIN vm_operations o ON o.operation_id=b.operation_id
-                     WHERE b.id=?1 AND b.state='pending' AND b.template_id IS NULL
-                       AND o.activity_id=?2 AND o.action=11 AND o.status=0",
-                    params![build, activity_id],
-                )? != 1
-            {
-                return Ok(false);
-            }
-            if generation == primary_generation {
-                // Only the transient seed leaf in the primary generation may be
-                // disposed; disk, vars, lease and directory stay sealed/intact.
-                let Some(slot) = slot else {
-                    return Ok(false);
-                };
-                return Ok(slot.role == "seed"
-                    && slot.key == seed_key
-                    && count(
-                        db,
-                        "SELECT count(*) FROM vm_generations g
-                         JOIN vm_artifacts a ON a.generation_id=g.id
-                         WHERE g.id=?1 AND g.build_id=?2 AND g.generation=1
-                           AND g.active=0 AND g.static_id IS NULL
-                           AND a.role='seed' AND a.object_key=?3",
-                        params![primary_generation, build, seed_key],
-                    )? == 1);
-            }
-            if generation == verification_generation {
-                if let Some(slot) = slot
-                    && !matches!(slot.role, "verification_overlay" | "vars")
-                {
-                    return Ok(false);
-                }
-                return Ok(count(
-                    db,
-                    "SELECT count(*) FROM vm_generations g
-                     WHERE g.id=?1 AND g.build_id=?2 AND g.generation=2
-                       AND g.active=0 AND g.static_id IS NULL",
-                    params![verification_generation, build],
-                )? == 1
-                    && slot_exists(db, slot)?);
-            }
-            Ok(false)
-        }
+        } => authorized_build_transient(
+            db,
+            build,
+            activity_id,
+            (generation, primary_generation, verification_generation),
+            seed_key,
+            slot,
+        ),
     }
 }
 

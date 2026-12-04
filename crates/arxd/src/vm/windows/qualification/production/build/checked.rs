@@ -116,6 +116,79 @@ pub(super) fn refresh_pre_seal<S: SelectedSource, C: Clock>(
     )
 }
 
+impl<S: SelectedSource, C: Clock> Checked<'_, S, C> {
+    async fn run_boot_phase<'w>(
+        &self,
+        mut launch: NativeLaunch<'w>,
+        workspace: &'w ProductionWorkspace,
+        target: (
+            PairSlots,
+            crate::vm::qualification_record::RecipeIdentity,
+            Phase,
+        ),
+        deadlines: (Instant, Instant),
+    ) -> Result<(ReleasedGeneration<'w>, Option<Finalized>), Q> {
+        let (pair, recipe, phase) = target;
+        let (ready_by, cutoff) = deadlines;
+        let cancel = self.cancel;
+        let cancelled = || cancel.is_cancelled();
+        let fresh = |by: Instant| -> Result<Instant, Q> {
+            launch::check_preparation(by, &cancelled)?;
+            let captured = self.issuer.refresh()?;
+            launch::check_preparation(by, &cancelled)?;
+            Ok(captured)
+        };
+        match phase {
+            Phase::Install(_) => match launch
+                .run_installer(cancel, || fresh(cutoff), || true)
+                .await
+            {
+                Ok(InstallerSettlement::Released {
+                    generation,
+                    finalization,
+                }) => {
+                    self.release.checked(StopDisposition::CleanRelease);
+                    Ok((generation, finalization.map(Finalized::Native)))
+                }
+                Ok(InstallerSettlement::Failed { failure, .. }) => {
+                    self.release.checked(failure.recovery);
+                    Err(installer_refusal(failure.reason))
+                }
+                Err(reason) => {
+                    let (disposition, _) = launch.stop(cancel, || true).await;
+                    self.release.checked(disposition);
+                    Err(reason)
+                }
+            },
+            Phase::Health(health_phase) => {
+                // Boot readiness has its own budget. Probe selection and the
+                // guest exchange are bounded by the phase cutoff.
+                let session = CheckedHealth {
+                    launch,
+                    cancel,
+                    fresh: &fresh,
+                    binding: workspace.binding(),
+                    pair,
+                    release: self.release,
+                };
+                let run = HealthRun {
+                    recipe,
+                    windows: self.qualification.evidence().recipes.windows,
+                    phase: health_phase,
+                    ready_by,
+                    cutoff,
+                    cancelled: &cancelled,
+                };
+                let release = Box::pin(run_health(session, run, |validation| {
+                    self.qualification.windows_health(recipe, validation)
+                }))
+                .await?;
+                Ok((release, None))
+            }
+        }
+    }
+}
+
 impl<S: SelectedSource, C: Clock> Effects for Checked<'_, S, C> {
     fn fresh(&self) -> Result<Instant, Q> {
         refresh_pre_seal(self.issuer, self.cancelled)
@@ -272,7 +345,7 @@ impl<S: SelectedSource, C: Clock> Effects for Checked<'_, S, C> {
             permit,
             || fresh(ready_by),
         );
-        let mut launch = match launch {
+        let launch = match launch {
             Ok(launch) => {
                 self.release.launched();
                 launch
@@ -290,54 +363,14 @@ impl<S: SelectedSource, C: Clock> Effects for Checked<'_, S, C> {
         // The held launch now excludes writers from a pinned VARS copy until
         // QEMU opens it after resume.
         drop(vars);
-        let (release, finalized) = match phase {
-            Phase::Install(_) => match launch
-                .run_installer(cancel, || fresh(cutoff), || true)
-                .await
-            {
-                Ok(InstallerSettlement::Released {
-                    generation,
-                    finalization,
-                }) => {
-                    self.release.checked(StopDisposition::CleanRelease);
-                    (generation, finalization.map(Finalized::Native))
-                }
-                Ok(InstallerSettlement::Failed { failure, .. }) => {
-                    self.release.checked(failure.recovery);
-                    return Err(installer_refusal(failure.reason));
-                }
-                Err(reason) => {
-                    let (disposition, _) = launch.stop(cancel, || true).await;
-                    self.release.checked(disposition);
-                    return Err(reason);
-                }
-            },
-            Phase::Health(health_phase) => {
-                // Boot readiness has its own budget. Probe selection and the
-                // guest exchange are bounded by the phase cutoff.
-                let session = CheckedHealth {
-                    launch,
-                    cancel,
-                    fresh: &fresh,
-                    binding: workspace.binding(),
-                    pair: pair.slots,
-                    release: self.release,
-                };
-                let run = HealthRun {
-                    recipe,
-                    windows: self.qualification.evidence().recipes.windows,
-                    phase: health_phase,
-                    ready_by,
-                    cutoff,
-                    cancelled: &cancelled,
-                };
-                let release = Box::pin(run_health(session, run, |validation| {
-                    self.qualification.windows_health(recipe, validation)
-                }))
-                .await?;
-                (release, None)
-            }
-        };
+        let (release, finalized) = self
+            .run_boot_phase(
+                launch,
+                workspace,
+                (pair.slots, recipe, phase),
+                (ready_by, cutoff),
+            )
+            .await?;
         check(cutoff)?;
         self.fresh()?;
         check(cutoff)?;

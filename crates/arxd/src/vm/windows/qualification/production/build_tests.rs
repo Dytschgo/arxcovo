@@ -124,19 +124,42 @@ impl<S: SelectedSource, C: crate::vm::Clock> Peer<'_, S, C> {
             .unwrap();
     }
 
+    fn consume_boot_plan(
+        &self,
+        workspace: &ProductionWorkspace,
+        request: &Boot<'_>,
+        stage: Option<InstallerStage>,
+        boot: &BootRecipe<'_>,
+    ) -> Result<(), Q> {
+        let plan = boot.plan().expect("fixture uses the production qemu plan");
+        let binding = workspace.binding();
+        let target = || LaunchTarget {
+            plan: &plan,
+            writer_epoch: binding.generation,
+            cwd: &self.cwd,
+            pair: Some(request.pair.slots),
+            installer: stage,
+            recipe: Some(request.recipe),
+            helper: None,
+            memory: TEST_JOB_MEMORY,
+            cpu_rate: JOB_CPU_RATE,
+        };
+        let permit = self.intent.launch(binding, &target())?;
+        consume_checked(permit, target(), binding, config().selection().seal_sha256)?;
+        Ok(())
+    }
+
     fn checked_boot(&self, request: &Boot<'_>, stage: Option<InstallerStage>) -> Result<(), Q> {
         use ArtifactRole::*;
         let Boot {
             workspace,
             pair,
-            recipe,
             backing,
             staged,
             ..
         } = *request;
         let image = self.artifact(Qemu, "qemu-system-x86_64.exe");
-        let cwd = &self.cwd;
-        let share = cwd.join("share").unwrap();
+        let share = self.cwd.join("share").unwrap();
         std::fs::create_dir_all(share.as_str()).unwrap();
         let data = launch::artifact(Data, &PathPin::open(&share, true, false)?)?;
         let firmware = self.artifact(FirmwareCode, "firmware.fd");
@@ -213,21 +236,42 @@ impl<S: SelectedSource, C: crate::vm::Clock> Peer<'_, S, C> {
             ram_mib: 4096,
             vcpus: 2,
         };
-        let plan = boot.plan().expect("fixture uses the production qemu plan");
-        let binding = workspace.binding();
-        let target = || LaunchTarget {
-            plan: &plan,
-            writer_epoch: binding.generation,
-            cwd,
-            pair: Some(pair.slots),
-            installer: stage,
-            recipe: Some(recipe),
-            helper: None,
-            memory: TEST_JOB_MEMORY,
-            cpu_rate: JOB_CPU_RATE,
-        };
-        let permit = self.intent.launch(binding, &target())?;
-        consume_checked(permit, target(), binding, config().selection().seal_sha256)?;
+        self.consume_boot_plan(workspace, request, stage, &boot)
+    }
+
+    fn simulate_boot_effects(&self, request: &Boot<'_>, step: Step, verify: bool) -> Result<(), Q> {
+        use std::io::Write;
+        let pair = request.pair;
+        // Each successful launch writes to the staged pair. The final ledger
+        // pins must describe these bytes and not the pre-launch contents.
+        let mut vars = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.slot_file(pair.slots.vars))
+            .unwrap();
+        vars.write_all(b"+guest").unwrap();
+        drop(vars);
+        if verify && self.fault == Fault::VerificationLineage {
+            std::fs::write(
+                self.slot_file(pair.slots.disk),
+                backed_header("D:\\foreign"),
+            )
+            .unwrap();
+        }
+        if verify && self.fault == Fault::VerificationTeardown {
+            return Err(PATH);
+        }
+        let last_primary = matches!(step, Step::UbuntuInstall | Step::WindowsFinalize);
+        if last_primary && self.fault == Fault::OverRetained {
+            let vars = std::fs::metadata(self.slot_file(pair.slots.vars))
+                .unwrap()
+                .len();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(self.slot_file(pair.slots.disk))
+                .unwrap()
+                .set_len(TIGHT - vars + 1)
+                .unwrap();
+        }
         Ok(())
     }
 }
@@ -409,7 +453,6 @@ impl<S: SelectedSource, C: crate::vm::Clock> Effects for Peer<'_, S, C> {
         mut request: Boot<'_>,
         workspace: &'w ProductionWorkspace,
     ) -> Result<BootRelease<'w>, Q> {
-        use std::io::Write;
         let handoff = request.vars.take();
         let pair = request.pair;
         let installer = match request.phase {
@@ -438,36 +481,7 @@ impl<S: SelectedSource, C: crate::vm::Clock> Effects for Peer<'_, S, C> {
         if self.fault == Fault::InstallerTimeout && installer.is_some() {
             return Err(NativeRefusal::InstallerDeadlineExpired);
         }
-        // Each successful launch writes to the staged pair. The final ledger
-        // pins must describe these bytes and not the pre-launch contents.
-        let mut vars = std::fs::OpenOptions::new()
-            .append(true)
-            .open(self.slot_file(pair.slots.vars))
-            .unwrap();
-        vars.write_all(b"+guest").unwrap();
-        drop(vars);
-        if verify && self.fault == Fault::VerificationLineage {
-            std::fs::write(
-                self.slot_file(pair.slots.disk),
-                backed_header("D:\\foreign"),
-            )
-            .unwrap();
-        }
-        if verify && self.fault == Fault::VerificationTeardown {
-            return Err(PATH);
-        }
-        let last_primary = matches!(step, Step::UbuntuInstall | Step::WindowsFinalize);
-        if last_primary && self.fault == Fault::OverRetained {
-            let vars = std::fs::metadata(self.slot_file(pair.slots.vars))
-                .unwrap()
-                .len();
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(self.slot_file(pair.slots.disk))
-                .unwrap()
-                .set_len(TIGHT - vars + 1)
-                .unwrap();
-        }
+        self.simulate_boot_effects(&request, step, verify)?;
         let [disk, vars] = [
             workspace.pin_slot(pair.slots.disk, pair.evidence[0].identity, true)?,
             workspace.pin_slot(pair.slots.vars, pair.evidence[1].identity, true)?,
@@ -631,6 +645,74 @@ fn resources() -> Resources {
     }
 }
 
+fn test_writer_origin(fx: &SweepFixture) -> native::recovery::Origin {
+    // A store held in the production root records the real writer origin
+    // that restart recovery can prove. Otherwise the origin stays foreign.
+    match StorePins::open_with_owner(&fx.production, fx.owner_sid()) {
+        Ok(pins) => pins.origin(fx.store(), boot::marker().unwrap()).unwrap(),
+        Err(_) => native::recovery::Origin {
+            boot: [0x43; 32],
+            database: FileIdentity {
+                volume: fx.production.identity.volume,
+                file: [0x44; 16],
+            },
+            lock: FileIdentity {
+                volume: fx.production.identity.volume,
+                file: [0x45; 16],
+            },
+        },
+    }
+}
+
+fn configure_pre_run_fault(
+    fx: &SweepFixture,
+    fault: Fault,
+    ledger: &Recorder<'_>,
+    cancel: &Shutdown,
+) {
+    if fault == Fault::Identity {
+        ledger
+            .fault
+            .set(Some(CustodyFault::Before("slot_identified")));
+    }
+    if fault == Fault::CancelBeforeStage {
+        cancel.cancel();
+    }
+    if fault == Fault::SealSql {
+        fx.store()
+            .transact(|db| {
+                db.execute_batch(
+                    "CREATE TEMP TRIGGER fail_seal BEFORE INSERT ON vm_templates
+                     BEGIN SELECT RAISE(ABORT,'injected seal failure'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+fn cleanup_post_run_fault(fx: &SweepFixture, fault: Fault, ledger: &Recorder<'_>) {
+    if fault == Fault::SealSql {
+        fx.store()
+            .transact(|db| {
+                db.execute_batch("DROP TRIGGER temp.fail_seal;")?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let at_identity = ledger
+        .log
+        .borrow()
+        .iter()
+        .filter_map(|(name, len)| (*name == "slot_identified").then_some(*len))
+        .collect::<Vec<_>>();
+    assert!(at_identity.len() <= 5);
+    assert!(
+        at_identity.iter().flatten().all(|len| *len == 0),
+        "installer wrote before its identity checkpoint: {at_identity:?}"
+    );
+}
+
 async fn run(fx: &SweepFixture, windows: bool, fault: Fault, nonce: u32) -> Outcome {
     let source = FakeSource::new(fx.clock.now().monotonic);
     let recipes = (&source).recipes();
@@ -673,22 +755,7 @@ async fn run(fx: &SweepFixture, windows: bool, fault: Fault, nonce: u32) -> Outc
         .unwrap();
     let dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
     let cwd = LocalPath::parse(dir.path().to_str().unwrap()).unwrap();
-    // A store held in the production root records the real writer origin
-    // that restart recovery can prove. Otherwise the origin stays foreign.
-    let origin = match StorePins::open_with_owner(&fx.production, fx.owner_sid()) {
-        Ok(pins) => pins.origin(fx.store(), boot::marker().unwrap()).unwrap(),
-        Err(_) => native::recovery::Origin {
-            boot: [0x43; 32],
-            database: FileIdentity {
-                volume: fx.production.identity.volume,
-                file: [0x44; 16],
-            },
-            lock: FileIdentity {
-                volume: fx.production.identity.volume,
-                file: [0x45; 16],
-            },
-        },
-    };
+    let origin = test_writer_origin(fx);
     let seal_lease = super::super::selected_fixture::SealLeaseGate::open();
     let peer = Peer {
         store: fx.store(),
@@ -731,53 +798,17 @@ async fn run(fx: &SweepFixture, windows: bool, fault: Fault, nonce: u32) -> Outc
     let reserve =
         |generation| reserve_workspace_under(&fx.production, fx.owner_sid().0, generation, &ledger);
     let primary = reserve(slots.pair.disk.generation).unwrap();
-    if fault == Fault::Identity {
-        ledger
-            .fault
-            .set(Some(CustodyFault::Before("slot_identified")));
-    }
-    if fault == Fault::CancelBeforeStage {
-        cancel.cancel();
-    }
-    if fault == Fault::SealSql {
-        fx.store()
-            .transact(|db| {
-                db.execute_batch(
-                    "CREATE TEMP TRIGGER fail_seal BEFORE INSERT ON vm_templates
-                     BEGIN SELECT RAISE(ABORT,'injected seal failure'); END;",
-                )?;
-                Ok(())
-            })
-            .unwrap();
-    }
+    configure_pre_run_fault(fx, fault, &ledger, &cancel);
     let status = build
         .run(&peer, primary, || {
             reserve(slots.verification.disk.generation)
         })
         .await;
-    if fault == Fault::SealSql {
-        fx.store()
-            .transact(|db| {
-                db.execute_batch("DROP TRIGGER temp.fail_seal;")?;
-                Ok(())
-            })
-            .unwrap();
-    }
+    cleanup_post_run_fault(fx, fault, &ledger);
     let cause = fx.count(&format!(
         "SELECT coalesce(failure_reason,0) FROM vm_operations WHERE activity_id={}",
         worker.activity_id()
     ));
-    let at_identity = ledger
-        .log
-        .borrow()
-        .iter()
-        .filter_map(|(name, len)| (*name == "slot_identified").then_some(*len))
-        .collect::<Vec<_>>();
-    assert!(at_identity.len() <= 5);
-    assert!(
-        at_identity.iter().flatten().all(|len| *len == 0),
-        "installer wrote before its identity checkpoint: {at_identity:?}"
-    );
     Outcome {
         slots,
         claim,
@@ -889,6 +920,118 @@ fn vars_handoff_refuses_an_in_place_change_of_the_same_object() {
     drop(held);
 }
 
+fn expected_fault_reason(fault: Fault) -> Option<FailureReason> {
+    // Staging, installer, health and seal failures keep their proven
+    // cause. Cancellation has none and records unconfirmed cleanup.
+    match fault {
+        Fault::Identity
+        | Fault::SeedWrite
+        | Fault::SeedSync
+        | Fault::VarsWrite
+        | Fault::OverlayChild
+        | Fault::OverlayLineage
+        | Fault::CopyContent => Some(FailureReason::StagingFailed),
+        Fault::Setup | Fault::SetupPhase | Fault::SetupSlot => Some(FailureReason::InstallFailed),
+        Fault::WindowsHealth
+        | Fault::VerificationBoot
+        | Fault::VerificationHealth
+        | Fault::VerificationLineage
+        | Fault::VerificationTeardown => Some(FailureReason::HealthFailed),
+        Fault::Finalization | Fault::OverRetained | Fault::SealSql | Fault::StaleSample => {
+            Some(FailureReason::SealFailed)
+        }
+        Fault::InstallerTimeout => Some(FailureReason::InstallTimedOut),
+        // Cancellation, the controller's worker deadline (SealCutoff) and
+        // a cancelled preparation are interruptions without a cause.
+        Fault::CancelDuringStage
+        | Fault::CancelAfterRelease
+        | Fault::CancelAtCopy
+        | Fault::CancelAtCapture
+        | Fault::CancelBeforeStage
+        | Fault::SealRollback
+        | Fault::SealCutoff => Some(FailureReason::CleanupUnconfirmed),
+        _ => None,
+    }
+}
+
+fn assert_fault_outcome(fx: &SweepFixture, fault: Fault, outcome: &Outcome) {
+    let Outcome {
+        slots,
+        claim,
+        status,
+        steps,
+        seal_checks,
+        verification_settled,
+        cause,
+        ..
+    } = outcome;
+    assert!(status.is_err(), "{fault:?}");
+    if let Some(expected) = expected_fault_reason(fault) {
+        assert_eq!(*cause, expected as i64, "{fault:?}");
+    }
+    if matches!(fault, Fault::CopyContent | Fault::CancelAtCopy) {
+        assert!(!exists(&fx.slot_file(slots.verification.vars)), "{fault:?}");
+        assert!(exists(&fx.slot_file(slots.verification.disk)), "{fault:?}");
+    }
+    if matches!(
+        fault,
+        Fault::OverRetained | Fault::Finalization | Fault::CancelAtCapture
+    ) {
+        // The refused pair never received a durable digest.
+        assert_eq!(
+            fx.count(
+                "SELECT count(*) FROM vm_native_slots WHERE content_digest IS NOT NULL
+                 AND role IN ('disk','vars','verification_overlay')"
+            ),
+            0,
+            "{fault:?}"
+        );
+        assert!(!steps.contains(&Step::Verification), "{fault:?}");
+    }
+    if matches!(fault, Fault::SealSql | Fault::StaleSample) {
+        assert_eq!(*seal_checks, 1, "{fault:?}");
+    }
+    if fault == Fault::CancelBeforeStage {
+        assert!(steps.is_empty());
+    }
+    assert_eq!(
+        fx.count("SELECT count(*) FROM vm_templates"),
+        0,
+        "{fault:?}"
+    );
+    assert_eq!(
+        fx.count("SELECT sum(staging_bytes) FROM vm_build_intents"),
+        *claim,
+        "{fault:?}"
+    );
+    assert_eq!(
+        fx.count("SELECT count(*) FROM vm_operations WHERE status=0"),
+        0,
+        "{fault:?}"
+    );
+    if matches!(fault, Fault::SealRollback | Fault::SealCutoff) {
+        assert_eq!(*seal_checks, 2);
+        assert!(!exists(&fx.gen_dir(slots.verification.disk.generation)));
+    }
+    if fault == Fault::VerificationHealth {
+        assert!(*verification_settled);
+    }
+    if fault == Fault::VerificationTeardown {
+        assert!(steps.contains(&Step::Verification));
+        assert!(!*verification_settled);
+        assert_eq!(
+            fx.count("SELECT count(*) FROM vm_native_writer WHERE boot IS NOT NULL"),
+            2
+        );
+    }
+    if fault == Fault::Identity {
+        assert_eq!(
+            std::fs::metadata(fx.slot_file(slots.seed)).unwrap().len(),
+            0
+        );
+    }
+}
+
 #[tokio::test]
 async fn build_faults_keep_work_attributed_and_prevent_seal() {
     for fault in [
@@ -922,114 +1065,8 @@ async fn build_faults_keep_work_attributed_and_prevent_seal() {
     ] {
         assert_admission_closed();
         let fx = SweepFixture::new();
-        let Outcome {
-            slots,
-            claim,
-            status,
-            steps,
-            seal_checks,
-            verification_settled,
-            cause,
-            ..
-        } = run(&fx, true, fault, 22).await;
-        assert!(status.is_err(), "{fault:?}");
-        // Staging, installer, health and seal failures keep their proven
-        // cause. Cancellation has none and records unconfirmed cleanup.
-        let expected = match fault {
-            Fault::Identity
-            | Fault::SeedWrite
-            | Fault::SeedSync
-            | Fault::VarsWrite
-            | Fault::OverlayChild
-            | Fault::OverlayLineage
-            | Fault::CopyContent => Some(FailureReason::StagingFailed),
-            Fault::Setup | Fault::SetupPhase | Fault::SetupSlot => {
-                Some(FailureReason::InstallFailed)
-            }
-            Fault::WindowsHealth
-            | Fault::VerificationBoot
-            | Fault::VerificationHealth
-            | Fault::VerificationLineage
-            | Fault::VerificationTeardown => Some(FailureReason::HealthFailed),
-            Fault::Finalization | Fault::OverRetained | Fault::SealSql | Fault::StaleSample => {
-                Some(FailureReason::SealFailed)
-            }
-            Fault::InstallerTimeout => Some(FailureReason::InstallTimedOut),
-            // Cancellation, the controller's worker deadline (SealCutoff) and
-            // a cancelled preparation are interruptions without a cause.
-            Fault::CancelDuringStage
-            | Fault::CancelAfterRelease
-            | Fault::CancelAtCopy
-            | Fault::CancelAtCapture
-            | Fault::CancelBeforeStage
-            | Fault::SealRollback
-            | Fault::SealCutoff => Some(FailureReason::CleanupUnconfirmed),
-            _ => None,
-        };
-        if let Some(expected) = expected {
-            assert_eq!(cause, expected as i64, "{fault:?}");
-        }
-        if matches!(fault, Fault::CopyContent | Fault::CancelAtCopy) {
-            assert!(!exists(&fx.slot_file(slots.verification.vars)), "{fault:?}");
-            assert!(exists(&fx.slot_file(slots.verification.disk)), "{fault:?}");
-        }
-        if matches!(
-            fault,
-            Fault::OverRetained | Fault::Finalization | Fault::CancelAtCapture
-        ) {
-            // The refused pair never received a durable digest.
-            assert_eq!(
-                fx.count(
-                    "SELECT count(*) FROM vm_native_slots WHERE content_digest IS NOT NULL
-                     AND role IN ('disk','vars','verification_overlay')"
-                ),
-                0,
-                "{fault:?}"
-            );
-            assert!(!steps.contains(&Step::Verification), "{fault:?}");
-        }
-        if matches!(fault, Fault::SealSql | Fault::StaleSample) {
-            assert_eq!(seal_checks, 1, "{fault:?}");
-        }
-        if fault == Fault::CancelBeforeStage {
-            assert!(steps.is_empty());
-        }
-        assert_eq!(
-            fx.count("SELECT count(*) FROM vm_templates"),
-            0,
-            "{fault:?}"
-        );
-        assert_eq!(
-            fx.count("SELECT sum(staging_bytes) FROM vm_build_intents"),
-            claim,
-            "{fault:?}"
-        );
-        assert_eq!(
-            fx.count("SELECT count(*) FROM vm_operations WHERE status=0"),
-            0,
-            "{fault:?}"
-        );
-        if matches!(fault, Fault::SealRollback | Fault::SealCutoff) {
-            assert_eq!(seal_checks, 2);
-            assert!(!exists(&fx.gen_dir(slots.verification.disk.generation)));
-        }
-        if fault == Fault::VerificationHealth {
-            assert!(verification_settled);
-        }
-        if fault == Fault::VerificationTeardown {
-            assert!(steps.contains(&Step::Verification));
-            assert!(!verification_settled);
-            assert_eq!(
-                fx.count("SELECT count(*) FROM vm_native_writer WHERE boot IS NOT NULL"),
-                2
-            );
-        }
-        if fault == Fault::Identity {
-            assert_eq!(
-                std::fs::metadata(fx.slot_file(slots.seed)).unwrap().len(),
-                0
-            );
-        }
+        let outcome = run(&fx, true, fault, 22).await;
+        assert_fault_outcome(&fx, fault, &outcome);
     }
 }
 

@@ -13,9 +13,14 @@ use tokio::{
     net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions},
 };
 use windows_sys::Win32::{
-    Foundation::*,
-    Security::{Authorization::*, *},
-    Storage::FileSystem::*,
+    Foundation::{ERROR_PIPE_BUSY, GetLastError, INVALID_HANDLE_VALUE, LocalFree},
+    Security::{
+        Authorization::{GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT},
+        OWNER_SECURITY_INFORMATION, TOKEN_QUERY,
+    },
+    Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+    },
 };
 
 pub fn validate_identity(value: &str) -> Result<()> {

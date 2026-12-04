@@ -562,6 +562,34 @@ fn prove_before_guest(
     Ok(())
 }
 
+fn stage_install_media(
+    host: &mut PhaseHost<'_>,
+) -> Result<(PathPin, [Artifact; 5]), NativeRefusal> {
+    use ArtifactRole::{UbuntuCidata, UbuntuInitrd, UbuntuInstallIso, UbuntuKernel};
+    let recipe = host.env.inputs.recipe;
+    let staged = host.create_leaf("install-seed.iso")?;
+    (&staged.leaf)
+        .write_all(&recipe.seed)
+        .map_err(|_| REFUSED)?;
+    staged.leaf.sync_all().map_err(|_| REFUSED)?;
+    let mut held = reopen(staged, false)?;
+    held.verify_content(
+        ArtifactPin {
+            size: recipe.seed.len() as u64,
+            sha256: digest(&recipe.seed),
+        },
+        40 << 20,
+    )?;
+    let media = [
+        launch::artifact(UbuntuInstallIso, &recipe.installer)?,
+        launch::artifact(UbuntuCidata, &held)?,
+        launch::artifact(UbuntuKernel, &recipe.kernel)?,
+        launch::artifact(UbuntuInitrd, &recipe.initrd)?,
+        recipe.dependency_artifact()?,
+    ];
+    Ok((held, media))
+}
+
 impl Host for PhaseHost<'_> {
     type Prepared = Media;
 
@@ -614,10 +642,7 @@ impl Host for PhaseHost<'_> {
     }
 
     fn stage(&mut self, ticket: Ticket, cutoff: u64) -> Result<Media, NativeRefusal> {
-        use ArtifactRole::{
-            PublicEgressPolicy, StaticDisk, StaticVars, UbuntuCidata, UbuntuInitrd,
-            UbuntuInstallIso, UbuntuKernel,
-        };
+        use ArtifactRole::{PublicEgressPolicy, StaticDisk, StaticVars};
         if self.active.is_some() || self.staged.is_some() || self.env.scope != ticket.scope {
             return Err(REFUSED);
         }
@@ -671,33 +696,11 @@ impl Host for PhaseHost<'_> {
         if inspect_header(&header, None) != Ok(DISK_BYTES) {
             return Err(REFUSED);
         }
-        let recipe = self.env.inputs.recipe;
-        let mut seed = None;
-        let install = if phase == Phase::Install {
-            let staged = self.create_leaf("install-seed.iso")?;
-            (&staged.leaf)
-                .write_all(&recipe.seed)
-                .map_err(|_| REFUSED)?;
-            staged.leaf.sync_all().map_err(|_| REFUSED)?;
-            let mut held = reopen(staged, false)?;
-            held.verify_content(
-                ArtifactPin {
-                    size: recipe.seed.len() as u64,
-                    sha256: digest(&recipe.seed),
-                },
-                40 << 20,
-            )?;
-            let media = [
-                launch::artifact(UbuntuInstallIso, &recipe.installer)?,
-                launch::artifact(UbuntuCidata, &held)?,
-                launch::artifact(UbuntuKernel, &recipe.kernel)?,
-                launch::artifact(UbuntuInitrd, &recipe.initrd)?,
-                recipe.dependency_artifact()?,
-            ];
-            seed = Some(held);
-            Some(media)
+        let (seed, install) = if phase == Phase::Install {
+            let (held, media) = stage_install_media(self)?;
+            (Some(held), Some(media))
         } else {
-            None
+            (None, None)
         };
         let origin = if matches!(phase, Phase::PublicFixture | Phase::Endpoint) {
             Some((

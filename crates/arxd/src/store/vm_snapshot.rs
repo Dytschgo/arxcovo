@@ -603,6 +603,60 @@ pub(super) fn test_disposal_authorized(db: &Connection, vm: Id, generation: Id) 
     Ok(true)
 }
 
+fn has_unidentified_native_slot(
+    db: &Connection,
+    generation: Id,
+    leaf: &CleanupArtifact,
+) -> Result<bool> {
+    Ok(leaf.directory.is_none()
+        && leaf.identity.is_none()
+        && count(
+            db,
+            "SELECT count(*) FROM vm_native_slots
+             WHERE generation=?1 AND role=?2 AND object_key=?3
+               AND state IN ('intended','absent')",
+            params![generation, leaf.role, leaf.key],
+        )? == 1)
+}
+
+fn classify_cleanup_artifact(
+    db: &Connection,
+    authority: &CleanupAuthority,
+    generation: Id,
+    state: &str,
+    leaf: CleanupArtifact,
+    artifacts: &mut Vec<CleanupArtifact>,
+) -> Result<bool> {
+    let identified = leaf.directory.is_some() && leaf.identity.is_some();
+    match authority.phase.as_str() {
+        "expiry" | "delete" if state == "sealed" && identified => artifacts.push(leaf),
+        "retire" | "abandoned" if state == "pending_disposal" && identified => {
+            artifacts.push(leaf);
+        }
+        "abandoned" | "copy"
+            if state == "planned" && leaf.directory.is_none() && leaf.identity.is_none() => {}
+        "abandoned"
+            if !authority.is_static
+                && state == "quarantined"
+                && has_unidentified_native_slot(db, generation, &leaf)? =>
+        {
+            artifacts.push(leaf);
+        }
+        "copy" if matches!(state, "created" | "identified") && identified => {
+            artifacts.push(leaf);
+        }
+        "copy"
+            if !authority.is_static
+                && state == "created"
+                && has_unidentified_native_slot(db, generation, &leaf)? =>
+        {
+            artifacts.push(leaf);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 pub(super) fn cleanup_work(
     db: &Connection,
     kind: CleanupKind,
@@ -646,61 +700,18 @@ pub(super) fn cleanup_work(
     let mut artifacts = Vec::new();
     if accounted {
         for ((state, leaf), role) in rows.into_iter().zip(expected_roles) {
-            if leaf.role != role {
+            if leaf.role != role
+                || !classify_cleanup_artifact(
+                    db,
+                    &authority,
+                    generation,
+                    &state,
+                    leaf,
+                    &mut artifacts,
+                )?
+            {
                 accounted = false;
                 break;
-            }
-            let identified = leaf.directory.is_some() && leaf.identity.is_some();
-            match authority.phase.as_str() {
-                "expiry" | "delete" if state == "sealed" && identified => artifacts.push(leaf),
-                "retire" | "abandoned" if state == "pending_disposal" && identified => {
-                    artifacts.push(leaf);
-                }
-                "abandoned"
-                    if state == "planned"
-                        && leaf.directory.is_none()
-                        && leaf.identity.is_none() => {}
-                "abandoned"
-                    if !authority.is_static
-                        && state == "quarantined"
-                        && leaf.directory.is_none()
-                        && leaf.identity.is_none()
-                        && count(
-                            db,
-                            "SELECT count(*) FROM vm_native_slots
-                             WHERE generation=?1 AND role=?2 AND object_key=?3
-                               AND state IN ('intended','absent')",
-                            params![generation, leaf.role, leaf.key],
-                        )? == 1 =>
-                {
-                    artifacts.push(leaf);
-                }
-                "copy" if matches!(state.as_str(), "created" | "identified") && identified => {
-                    artifacts.push(leaf);
-                }
-                "copy"
-                    if state == "planned"
-                        && leaf.directory.is_none()
-                        && leaf.identity.is_none() => {}
-                "copy"
-                    if !authority.is_static
-                        && state == "created"
-                        && leaf.directory.is_none()
-                        && leaf.identity.is_none()
-                        && count(
-                            db,
-                            "SELECT count(*) FROM vm_native_slots
-                             WHERE generation=?1 AND role=?2 AND object_key=?3
-                               AND state IN ('intended','absent')",
-                            params![generation, leaf.role, leaf.key],
-                        )? == 1 =>
-                {
-                    artifacts.push(leaf);
-                }
-                _ => {
-                    accounted = false;
-                    break;
-                }
             }
         }
     }
@@ -1591,6 +1602,91 @@ mod effects {
         Ok(())
     }
 
+    fn commit_restore(
+        db: &Connection,
+        work: &Work,
+        current: &Active,
+        target: Id,
+        charge: u64,
+        slots: PairSlots,
+        now: i64,
+    ) -> Result<bool> {
+        let old = work.active.pair.0.disk.generation;
+        let new_generation = slots.disk.generation;
+        ensure!(
+            work.action == 6
+                && selected(
+                    db,
+                    work.vm,
+                    target,
+                    work.is_static,
+                    current.lineage,
+                    "ready"
+                )? == Some(work.source),
+            "restore source changed"
+        );
+        ensure!(
+            db.execute(
+                "UPDATE vm_generations SET active=0 WHERE id=?1 AND active=1 AND (vm_id=?2 OR static_id=?2)",
+                params![old, work.vm],
+            )? == 1,
+            "active generation CAS lost"
+        );
+        activate(db, slots, "active")?;
+        initial_release(db, new_generation)?;
+        if work.is_static {
+            let old_charge: u64 = db.query_row(
+                "SELECT persistent FROM vm_static_instances WHERE id=?1",
+                [work.vm],
+                |row| row.get(0),
+            )?;
+            db.execute(
+                "UPDATE vm_static_instances SET persistent=?2 WHERE id=?1",
+                params![work.vm, charge],
+            )?;
+            db.execute(
+                "UPDATE vm_artifacts SET state='sealed' WHERE generation_id=?1",
+                [old],
+            )?;
+            ready_point(
+                db,
+                work.activity,
+                old,
+                old,
+                old_charge,
+                if current.clean {
+                    "ready"
+                } else {
+                    "dirty_release"
+                },
+            )?;
+            return Ok(false);
+        }
+        let old_charge: u64 = db.query_row(
+            "SELECT persistent FROM vm_disk_claims WHERE vm=?1 AND snapshot IS NULL AND staging=0",
+            [work.vm],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            db.execute(
+                "UPDATE vm_disk_claims SET persistent=?2 WHERE vm=?1 AND snapshot IS NULL AND staging=0",
+                params![work.vm, charge],
+            )? == 1,
+            "ambiguous TEST active charge"
+        );
+        db.execute(
+            "UPDATE vm_artifacts SET state='pending_disposal' WHERE generation_id=?1",
+            [old],
+        )?;
+        db.execute(
+            "UPDATE vm_snapshot_work SET phase='retire',candidate=NULL,persistent=?2,staging=0
+             WHERE activity=?1",
+            params![work.activity, old_charge],
+        )?;
+        finish(db, work.activity, Status::Succeeded, now, Some(false))?;
+        Ok(true)
+    }
+
     pub(crate) fn commit(
         db: &Connection,
         work: &Work,
@@ -1651,72 +1747,8 @@ mod effects {
             )?;
             ready_point(db, work.activity, new_generation, old, charge, "ready")?;
             result_id(db, work.activity, target)?;
-        } else {
-            ensure!(
-                work.action == 6
-                    && selected(
-                        db,
-                        work.vm,
-                        target,
-                        work.is_static,
-                        current.lineage,
-                        "ready"
-                    )? == Some(work.source),
-                "restore source changed"
-            );
-            ensure!(db.execute(
-                "UPDATE vm_generations SET active=0 WHERE id=?1 AND active=1 AND (vm_id=?2 OR static_id=?2)",
-                params![old, work.vm],
-            )? == 1, "active generation CAS lost");
-            activate(db, slots, "active")?;
-            initial_release(db, new_generation)?;
-            if work.is_static {
-                let old_charge: u64 = db.query_row(
-                    "SELECT persistent FROM vm_static_instances WHERE id=?1",
-                    [work.vm],
-                    |row| row.get(0),
-                )?;
-                db.execute(
-                    "UPDATE vm_static_instances SET persistent=?2 WHERE id=?1",
-                    params![work.vm, charge],
-                )?;
-                db.execute(
-                    "UPDATE vm_artifacts SET state='sealed' WHERE generation_id=?1",
-                    [old],
-                )?;
-                ready_point(
-                    db,
-                    work.activity,
-                    old,
-                    old,
-                    old_charge,
-                    if current.clean {
-                        "ready"
-                    } else {
-                        "dirty_release"
-                    },
-                )?;
-            } else {
-                let old_charge: u64 = db.query_row(
-                    "SELECT persistent FROM vm_disk_claims WHERE vm=?1 AND snapshot IS NULL AND staging=0",
-                    [work.vm], |row| row.get(0),
-                )?;
-                ensure!(db.execute(
-                    "UPDATE vm_disk_claims SET persistent=?2 WHERE vm=?1 AND snapshot IS NULL AND staging=0",
-                    params![work.vm, charge],
-                )? == 1, "ambiguous TEST active charge");
-                db.execute(
-                    "UPDATE vm_artifacts SET state='pending_disposal' WHERE generation_id=?1",
-                    [old],
-                )?;
-                db.execute(
-                    "UPDATE vm_snapshot_work SET phase='retire',candidate=NULL,persistent=?2,staging=0
-                     WHERE activity=?1",
-                    params![work.activity, old_charge],
-                )?;
-                finish(db, work.activity, Status::Succeeded, now, Some(false))?;
-                return require_headroom(db);
-            }
+        } else if commit_restore(db, work, &current, target, charge, slots, now)? {
+            return require_headroom(db);
         }
         db.execute(
             "DELETE FROM vm_snapshot_work WHERE activity=?1",

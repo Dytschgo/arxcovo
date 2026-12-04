@@ -139,6 +139,88 @@ fn content(response: &CallToolResult) -> Value {
     serde_json::from_str(&response.content[0].as_text().unwrap().text).unwrap()
 }
 
+fn assert_foreground_discovery_before(
+    host: &Value,
+    mode: IdentityMode,
+    stopped: Option<&str>,
+    expected: &Value,
+    available: bool,
+) {
+    assert_eq!(host["execution"], *expected);
+    assert_eq!(host["execution_available"], available);
+    assert_eq!(host["execution"]["mode"], mode.as_str());
+    assert_eq!(host["execution"]["dedicated"], false);
+    assert!(host["execution"]["rights"].is_null());
+    assert_eq!(
+        host["tool_discovery"],
+        if available {
+            "discover_tools"
+        } else {
+            "not_configured"
+        }
+    );
+    if mode == IdentityMode::DedicatedAccount {
+        assert_eq!(
+            host["execution_unavailable_reason"],
+            "dedicated_account_setup_required"
+        );
+        assert!(host["execution"]["matches_current_user"].is_null());
+    } else {
+        assert_eq!(host["execution_unavailable_reason"], json!(stopped));
+        assert_eq!(host["execution"]["matches_current_user"], true);
+    }
+    assert_eq!(
+        host["execution"]["isolation"],
+        if mode == IdentityMode::DevelopmentCurrentUser {
+            json!("none_shares_owner_user")
+        } else {
+            json!(false)
+        }
+    );
+}
+
+fn assert_foreground_discovery_after(
+    available: bool,
+    discovery: Result<CallToolResult, rmcp::ServiceError>,
+    views: (&Value, &Value, Option<&Value>),
+    activity: &Activity,
+    probes: usize,
+) {
+    let (expected, after, shutdown_cache) = views;
+    if available {
+        let released = content(&(discovery.unwrap()));
+        assert_eq!(released["outcome"], "succeeded");
+        assert_eq!(probes, TOOLS.len());
+        let stopped_host = &shutdown_cache.as_ref().unwrap()["hosts"][0];
+        assert_eq!(stopped_host["tool_discovery"], "cached");
+        assert_eq!(stopped_host["tools"], released["tools"]);
+        assert_eq!(stopped_host["execution_available"], false);
+        assert_eq!(stopped_host["execution_unavailable_reason"], "shutdown");
+        assert_eq!(after["hosts"][0]["tool_discovery"], "cached");
+        assert_eq!(after["hosts"][0]["tools"], released["tools"]);
+        assert_eq!(
+            after["hosts"][0]["tools_observed_at"],
+            activity.tool_cache().unwrap().observed_at_ms
+        );
+        assert_eq!(
+            after["hosts"][0]["last_observed_identity"],
+            released["observed_identity"]
+        );
+        assert_eq!(after["hosts"][0]["execution_available"], false);
+        assert_eq!(
+            after["hosts"][0]["execution_unavailable_reason"],
+            "quarantined"
+        );
+    } else {
+        assert!(discovery.is_err());
+        assert_eq!(probes, 0, "unavailable never falls back to a probe");
+        assert_eq!(after["hosts"][0]["execution"], *expected);
+        assert_eq!(after["hosts"][0]["tool_discovery"], "not_configured");
+        assert!(after["hosts"][0].get("tools").is_none());
+        assert!(after["hosts"][0].get("last_observed_identity").is_none());
+    }
+}
+
 #[tokio::test]
 async fn foreground_discovery_rendering_tracks_capability_before_and_after_cache() {
     for mode in [
@@ -208,75 +290,21 @@ async fn foreground_discovery_rendering_tracks_capability_before_and_after_cache
             server.await.unwrap().unwrap();
             assert!(executor.drain().await);
 
-            let host = &before["hosts"][0];
-            assert_eq!(host["execution"], expected);
-            assert_eq!(host["execution_available"], available);
-            assert_eq!(host["execution"]["mode"], mode.as_str());
-            assert_eq!(host["execution"]["dedicated"], false);
-            assert!(host["execution"]["rights"].is_null());
-            assert_eq!(
-                host["tool_discovery"],
-                if available {
-                    "discover_tools"
-                } else {
-                    "not_configured"
-                }
+            assert_foreground_discovery_before(
+                &before["hosts"][0],
+                mode,
+                stopped,
+                &expected,
+                available,
             );
             assert!(activity.tool_cache().is_some() == available);
-            if mode == IdentityMode::DedicatedAccount {
-                assert_eq!(
-                    host["execution_unavailable_reason"],
-                    "dedicated_account_setup_required"
-                );
-                assert!(host["execution"]["matches_current_user"].is_null());
-            } else {
-                assert_eq!(host["execution_unavailable_reason"], json!(stopped));
-                assert_eq!(host["execution"]["matches_current_user"], true);
-            }
-            assert_eq!(
-                host["execution"]["isolation"],
-                if mode == IdentityMode::DevelopmentCurrentUser {
-                    json!("none_shares_owner_user")
-                } else {
-                    json!(false)
-                }
+            assert_foreground_discovery_after(
+                available,
+                discovery,
+                (&expected, &after, shutdown_cache.as_ref()),
+                &activity,
+                probes.load(Ordering::Acquire),
             );
-            if available {
-                let released = content(&(discovery.unwrap()));
-                assert_eq!(released["outcome"], "succeeded");
-                assert_eq!(probes.load(Ordering::Acquire), TOOLS.len());
-                let stopped_host = &shutdown_cache.as_ref().unwrap()["hosts"][0];
-                assert_eq!(stopped_host["tool_discovery"], "cached");
-                assert_eq!(stopped_host["tools"], released["tools"]);
-                assert_eq!(stopped_host["execution_available"], false);
-                assert_eq!(stopped_host["execution_unavailable_reason"], "shutdown");
-                assert_eq!(after["hosts"][0]["tool_discovery"], "cached");
-                assert_eq!(after["hosts"][0]["tools"], released["tools"]);
-                assert_eq!(
-                    after["hosts"][0]["tools_observed_at"],
-                    activity.tool_cache().unwrap().observed_at_ms
-                );
-                assert_eq!(
-                    after["hosts"][0]["last_observed_identity"],
-                    released["observed_identity"]
-                );
-                assert_eq!(after["hosts"][0]["execution_available"], false);
-                assert_eq!(
-                    after["hosts"][0]["execution_unavailable_reason"],
-                    "quarantined"
-                );
-            } else {
-                assert!(discovery.is_err());
-                assert_eq!(
-                    probes.load(Ordering::Acquire),
-                    0,
-                    "unavailable never falls back to a probe"
-                );
-                assert_eq!(after["hosts"][0]["execution"], expected);
-                assert_eq!(after["hosts"][0]["tool_discovery"], "not_configured");
-                assert!(after["hosts"][0].get("tools").is_none());
-                assert!(after["hosts"][0].get("last_observed_identity").is_none());
-            }
         }
     }
 }
@@ -562,6 +590,28 @@ async fn drain_refuses_uncommitted_audit_and_panicked_worker() {
     }
 }
 
+fn assert_current_user_activity_constraints(db: &rusqlite::Connection, current: i64) {
+    for assignment in [
+        "rights='standard'",
+        "elevation=1",
+        "integrity_rid=12288",
+        "observation_point='child'",
+        "tree_boundary='process_group'",
+        "observed_kind='windows_sid'",
+        "observed_gid=1",
+        "identity_mode='invalid'",
+    ] {
+        assert!(
+            db.execute(
+                &format!("UPDATE activity SET {assignment} WHERE id=?1"),
+                [current]
+            )
+            .is_err(),
+            "{assignment}"
+        );
+    }
+}
+
 #[test]
 fn activity_v3_migration_preserves_legacy_modes_and_sequence_and_guards_current_user() {
     for empty in [false, true] {
@@ -622,25 +672,7 @@ fn activity_v3_migration_preserves_legacy_modes_and_sequence_and_guards_current_
                 },
             )
             .unwrap();
-        for assignment in [
-            "rights='standard'",
-            "elevation=1",
-            "integrity_rid=12288",
-            "observation_point='child'",
-            "tree_boundary='process_group'",
-            "observed_kind='windows_sid'",
-            "observed_gid=1",
-            "identity_mode='invalid'",
-        ] {
-            assert!(
-                db.execute(
-                    &format!("UPDATE activity SET {assignment} WHERE id=?1"),
-                    [current]
-                )
-                .is_err(),
-                "{assignment}"
-            );
-        }
+        assert_current_user_activity_constraints(&db, current);
         let read = activity.start("fixture-agent", "list_activity").unwrap();
         let page = activity
             .list(

@@ -4,76 +4,7 @@ use super::*;
 // Contract Row B: Epoch immutability & busy-work pinning
 // =========================================================================
 
-#[test]
-fn contract_b_epoch_immutability() {
-    let h = Harness::new();
-    let digest = h.deployed();
-    let instance_e1 = secret_instance(SLOT, &digest, 1, GENERATION);
-    let witness_before =
-        h.disk.lock().unwrap().secrets[&(PROJECT.to_owned(), instance_e1.clone())].1;
-    let writes_before = h.disk.lock().unwrap().secret_writes;
-    assert_eq!(writes_before, 1);
-
-    // 1. Fresh ID with identical data at same epoch -> accepted, 0 writes, 0 recreates, same inode.
-    assert!(matches!(
-        h.put_secret(101, &digest, 1, b"first value"),
-        ComposeResponse::ComposeSecretAccepted {
-            epoch: 1,
-            recreate: None,
-            ..
-        }
-    ));
-    assert_eq!(h.disk.lock().unwrap().secret_writes, writes_before);
-    assert_eq!(h.count("--force-recreate"), 0);
-    assert_eq!(
-        h.disk.lock().unwrap().secrets[&(PROJECT.to_owned(), instance_e1.clone())].1,
-        witness_before
-    );
-
-    // 2. Fresh ID with DIFFERENT data at same epoch -> SecretConflict, 0 writes, 0 recreates, same inode.
-    assert_eq!(
-        rejected(&h.put_secret(102, &digest, 1, b"mutated value")),
-        Some(RejectCode::SecretConflict)
-    );
-    assert_eq!(h.disk.lock().unwrap().secret_writes, writes_before);
-    assert_eq!(h.count("--force-recreate"), 0);
-    assert_eq!(
-        h.disk.lock().unwrap().secrets[&(PROJECT.to_owned(), instance_e1.clone())],
-        (b"first value".to_vec(), witness_before)
-    );
-
-    // 3. Lower epoch after rotation -> StaleEpoch, 0 writes, 0 recreates.
-    assert!(matches!(
-        h.put_secret(103, &digest, 2, b"second value"),
-        ComposeResponse::ComposeSecretAccepted {
-            epoch: 2,
-            recreate: Some(_),
-            ..
-        }
-    ));
-    h.settle();
-    assert_eq!(h.operation(103).state, OperationState::Succeeded);
-    let writes_after_e2 = h.disk.lock().unwrap().secret_writes;
-    let recreates_after_e2 = h.count("--force-recreate");
-    assert_eq!(
-        rejected(&h.put_secret(104, &digest, 1, b"first value")),
-        Some(RejectCode::StaleEpoch)
-    );
-    assert_eq!(
-        rejected(&h.put_secret_as(105, GENERATION + 1, PROJECT, &digest, SLOT, 3, b"v")),
-        Some(RejectCode::GenerationMismatch)
-    );
-    assert_eq!(
-        rejected(&h.put_secret_as(106, GENERATION, PROJECT, &digest, "other", 3, b"v")),
-        Some(RejectCode::UnknownSlot)
-    );
-    assert_eq!(
-        rejected(&h.put_secret(107, &digest, 3, &[7; MAX_SECRET + 1])),
-        Some(RejectCode::SecretSize)
-    );
-    assert_eq!(h.disk.lock().unwrap().secret_writes, writes_after_e2);
-    assert_eq!(h.count("--force-recreate"), recreates_after_e2);
-
+fn contract_b_busy_deploy_and_recreate(h: &Harness, recreates_after_e2: usize) {
     // 4. While a Deploy is paused, new mutating SecretPut is rejected Busy,
     // identical settled replay has 0 effects, conflicting replay fails OperationConflict,
     // and the in-flight Deploy finishes with its pinned file intact.
@@ -167,137 +98,102 @@ fn contract_b_epoch_immutability() {
     );
 }
 
+#[test]
+fn contract_b_epoch_immutability() {
+    let h = Harness::new();
+    let digest = h.deployed();
+    let instance_e1 = secret_instance(SLOT, &digest, 1, GENERATION);
+    let witness_before =
+        h.disk.lock().unwrap().secrets[&(PROJECT.to_owned(), instance_e1.clone())].1;
+    let writes_before = h.disk.lock().unwrap().secret_writes;
+    assert_eq!(writes_before, 1);
+
+    // 1. Fresh ID with identical data at same epoch -> accepted, 0 writes, 0 recreates, same inode.
+    assert!(matches!(
+        h.put_secret(101, &digest, 1, b"first value"),
+        ComposeResponse::ComposeSecretAccepted {
+            epoch: 1,
+            recreate: None,
+            ..
+        }
+    ));
+    assert_eq!(h.disk.lock().unwrap().secret_writes, writes_before);
+    assert_eq!(h.count("--force-recreate"), 0);
+    assert_eq!(
+        h.disk.lock().unwrap().secrets[&(PROJECT.to_owned(), instance_e1.clone())].1,
+        witness_before
+    );
+
+    // 2. Fresh ID with DIFFERENT data at same epoch -> SecretConflict, 0 writes, 0 recreates, same inode.
+    assert_eq!(
+        rejected(&h.put_secret(102, &digest, 1, b"mutated value")),
+        Some(RejectCode::SecretConflict)
+    );
+    assert_eq!(h.disk.lock().unwrap().secret_writes, writes_before);
+    assert_eq!(h.count("--force-recreate"), 0);
+    assert_eq!(
+        h.disk.lock().unwrap().secrets[&(PROJECT.to_owned(), instance_e1.clone())],
+        (b"first value".to_vec(), witness_before)
+    );
+
+    // 3. Lower epoch after rotation -> StaleEpoch, 0 writes, 0 recreates.
+    assert!(matches!(
+        h.put_secret(103, &digest, 2, b"second value"),
+        ComposeResponse::ComposeSecretAccepted {
+            epoch: 2,
+            recreate: Some(_),
+            ..
+        }
+    ));
+    h.settle();
+    assert_eq!(h.operation(103).state, OperationState::Succeeded);
+    let writes_after_e2 = h.disk.lock().unwrap().secret_writes;
+    let recreates_after_e2 = h.count("--force-recreate");
+    assert_eq!(
+        rejected(&h.put_secret(104, &digest, 1, b"first value")),
+        Some(RejectCode::StaleEpoch)
+    );
+    assert_eq!(
+        rejected(&h.put_secret_as(105, GENERATION + 1, PROJECT, &digest, SLOT, 3, b"v")),
+        Some(RejectCode::GenerationMismatch)
+    );
+    assert_eq!(
+        rejected(&h.put_secret_as(106, GENERATION, PROJECT, &digest, "other", 3, b"v")),
+        Some(RejectCode::UnknownSlot)
+    );
+    assert_eq!(
+        rejected(&h.put_secret(107, &digest, 3, &[7; MAX_SECRET + 1])),
+        Some(RejectCode::SecretSize)
+    );
+    assert_eq!(h.disk.lock().unwrap().secret_writes, writes_after_e2);
+    assert_eq!(h.count("--force-recreate"), recreates_after_e2);
+
+    contract_b_busy_deploy_and_recreate(&h, recreates_after_e2);
+}
+
 // =========================================================================
 // Contract Row C: Rotation evidence (fresh baseline + exact mount witness)
 // =========================================================================
 
-#[test]
-fn contract_c_rotation_evidence() {
-    let setup_multi = || {
-        let h = Harness::new();
-        h.docker.lock().unwrap().services.insert(
-            PROJECT.to_owned(),
-            vec!["web".to_owned(), "api".to_owned(), "worker".to_owned()],
-        );
-        h.hello();
-        let digest = h.stage(&bytes(&multi_service_secret_manifest()));
-        assert!(matches!(
-            h.put_secret(1, &digest, 1, b"epoch-1"),
-            ComposeResponse::ComposeSecretAccepted { recreate: None, .. }
-        ));
-        h.deploy(2, PROJECT, 1, &digest);
-        h.settle();
-        assert_eq!(h.operation(2).state, OperationState::Succeeded);
-        (h, digest)
-    };
+fn setup_multi_service_rotation() -> (Harness, String) {
+    let h = Harness::new();
+    h.docker.lock().unwrap().services.insert(
+        PROJECT.to_owned(),
+        vec!["web".to_owned(), "api".to_owned(), "worker".to_owned()],
+    );
+    h.hello();
+    let digest = h.stage(&bytes(&multi_service_secret_manifest()));
+    assert!(matches!(
+        h.put_secret(1, &digest, 1, b"epoch-1"),
+        ComposeResponse::ComposeSecretAccepted { recreate: None, .. }
+    ));
+    h.deploy(2, PROJECT, 1, &digest);
+    h.settle();
+    assert_eq!(h.operation(2).state, OperationState::Succeeded);
+    (h, digest)
+}
 
-    // 1. Failed Start changes container IDs (leaving cached observed_ids stale),
-    // then fail the fresh baseline `ps` -> MUST fail with 0 secret writes & 0 recreates.
-    {
-        let (h, digest) = setup_multi();
-        h.docker.lock().unwrap().unhealthy.insert(1);
-        h.lifecycle(3, PROJECT, OperationKind::Start);
-        h.settle();
-        assert_eq!(h.operation(3).state, OperationState::Failed);
-        h.docker.lock().unwrap().unhealthy.remove(&1);
-
-        let writes_before = h.disk.lock().unwrap().secret_writes;
-        h.docker.lock().unwrap().faults.push(Fault {
-            needle: "ps --all",
-            result: exited(1, ""),
-            apply: false,
-        });
-        assert!(matches!(
-            h.put_secret(4, &digest, 2, b"epoch-2"),
-            ComposeResponse::ComposeSecretAccepted {
-                recreate: Some(_),
-                ..
-            }
-        ));
-        h.settle();
-        assert_eq!(h.operation(4).state, OperationState::Failed);
-        assert_eq!(
-            h.count("--force-recreate"),
-            0,
-            "must not recreate without fresh baseline"
-        );
-        assert_eq!(h.disk.lock().unwrap().secret_writes, writes_before);
-    }
-
-    // 2. Fail saving the fresh baseline -> 0 writes, 0 recreates, Failed.
-    {
-        let (h, digest) = setup_multi();
-        let writes_before = h.disk.lock().unwrap().secret_writes;
-        // Intent save succeeds, then baseline save fails (use fail_save_state via pause/fault).
-        // Let's block at `ps --all`, then enable `fail_save_state` before releasing so Intent succeeds
-        // and baseline save fails deterministically.
-        let (rel, rx) = mpsc::channel();
-        h.docker.lock().unwrap().block = Some(("ps --all", rx));
-        h.put_secret(4, &digest, 2, b"epoch-2");
-        let mut waited = 0;
-        while h.operation(4).stage != OperationStage::Recreating {
-            assert!(waited < 500);
-            std::thread::sleep(Duration::from_millis(10));
-            waited += 1;
-        }
-        h.disk
-            .lock()
-            .unwrap()
-            .save_faults
-            .push_back(Some(StoreFault::BeforeRename));
-        rel.send(()).unwrap();
-        h.settle();
-        assert_eq!(h.operation(4).state, OperationState::Failed);
-        assert_eq!(h.operation(4).failure, Some(FailureCode::StoreFailed));
-        assert_eq!(h.count("--force-recreate"), 0);
-        assert_eq!(h.disk.lock().unwrap().secret_writes, writes_before);
-    }
-
-    // 3. Cut file publication and rotation YAML publication -> 0 recreates.
-    {
-        let (h, digest) = setup_multi();
-        h.disk.lock().unwrap().fail_write_secret = true;
-        h.put_secret(4, &digest, 2, b"epoch-2");
-        h.settle();
-        assert_eq!(h.operation(4).state, OperationState::Failed);
-        assert_eq!(h.count("--force-recreate"), 0);
-    }
-    {
-        let (h, digest) = setup_multi();
-        h.disk.lock().unwrap().fail_write_rotation = true;
-        h.put_secret(5, &digest, 2, b"epoch-2");
-        h.settle();
-        assert_eq!(h.operation(5).state, OperationState::Failed);
-        assert_eq!(h.count("--force-recreate"), 0);
-    }
-
-    // 4. Cut --force-recreate with: (a) no effect, (b) subset of users replaced,
-    // (c) all IDs replaced with a stale-mount witness (old e1 path or RW: true),
-    // (d) all affected users correctly replaced while unaffected `worker` keeps its exact ID.
-    // (a) No effect (exit 0 without replacing containers) -> Failed + recovery_required.
-    {
-        let (h, digest) = setup_multi();
-        h.docker.lock().unwrap().faults.push(Fault {
-            needle: "--force-recreate",
-            result: exited(0, ""),
-            apply: false,
-        });
-        h.put_secret(10, &digest, 2, b"epoch-2");
-        h.settle();
-        assert_eq!(h.operation(10).state, OperationState::Failed);
-        assert!(h.status(PROJECT).recovery_required);
-    }
-
-    // (b) Subset of users replaced (only `web`, `api` untouched) -> Failed + recovery_required.
-    {
-        let (h, digest) = setup_multi();
-        h.docker.lock().unwrap().recreate_subset_once = Some(BTreeSet::from(["web".to_owned()]));
-        h.put_secret(11, &digest, 2, b"epoch-2");
-        h.settle();
-        assert_eq!(h.operation(11).state, OperationState::Failed);
-        assert!(h.status(PROJECT).recovery_required);
-    }
-
+fn contract_c_stale_mount_and_valid_reconcile() {
     // (c) All affected IDs replaced with fresh IDs, BUT stale-mount witness (old e1 source,
     // and independently RW: true) -> BOTH normal execution AND read-only reconcile MUST fail!
     let stale_e1 = secret_file(
@@ -310,7 +206,7 @@ fn contract_c_rotation_evidence() {
         ),
     );
     for rw_case in [false, true] {
-        let (h, digest) = setup_multi();
+        let (h, digest) = setup_multi_service_rotation();
         let new_e2 = secret_file(PROJECT, &secret_instance(SLOT, &digest, 2, GENERATION));
         let bad_mount = FakeMount {
             mount_type: "bind".to_owned(),
@@ -356,7 +252,7 @@ fn contract_c_rotation_evidence() {
 
     // Also normal exit-0 recreate with stale mount fails prove_health_recreate.
     {
-        let (h, digest) = setup_multi();
+        let (h, digest) = setup_multi_service_rotation();
         let bad_mount = FakeMount {
             mount_type: "bind".to_owned(),
             source: stale_e1,
@@ -379,7 +275,7 @@ fn contract_c_rotation_evidence() {
     // unaffected `worker` keeps its exact original container ID -> read-only reconcile succeeds
     // exactly once and replay returns Succeeded with 0 extra mutations.
     {
-        let (h, digest) = setup_multi();
+        let (h, digest) = setup_multi_service_rotation();
         let worker_id_before = h.docker.lock().unwrap().containers[PROJECT]
             .iter()
             .find(|c| c.service == "worker")
@@ -439,6 +335,118 @@ fn contract_c_rotation_evidence() {
         ));
         assert_eq!(h.count("--force-recreate"), 1);
     }
+}
+
+#[test]
+fn contract_c_rotation_evidence() {
+    // 1. Failed Start changes container IDs (leaving cached observed_ids stale),
+    // then fail the fresh baseline `ps` -> MUST fail with 0 secret writes & 0 recreates.
+    {
+        let (h, digest) = setup_multi_service_rotation();
+        h.docker.lock().unwrap().unhealthy.insert(1);
+        h.lifecycle(3, PROJECT, OperationKind::Start);
+        h.settle();
+        assert_eq!(h.operation(3).state, OperationState::Failed);
+        h.docker.lock().unwrap().unhealthy.remove(&1);
+
+        let writes_before = h.disk.lock().unwrap().secret_writes;
+        h.docker.lock().unwrap().faults.push(Fault {
+            needle: "ps --all",
+            result: exited(1, ""),
+            apply: false,
+        });
+        assert!(matches!(
+            h.put_secret(4, &digest, 2, b"epoch-2"),
+            ComposeResponse::ComposeSecretAccepted {
+                recreate: Some(_),
+                ..
+            }
+        ));
+        h.settle();
+        assert_eq!(h.operation(4).state, OperationState::Failed);
+        assert_eq!(
+            h.count("--force-recreate"),
+            0,
+            "must not recreate without fresh baseline"
+        );
+        assert_eq!(h.disk.lock().unwrap().secret_writes, writes_before);
+    }
+
+    // 2. Fail saving the fresh baseline -> 0 writes, 0 recreates, Failed.
+    {
+        let (h, digest) = setup_multi_service_rotation();
+        let writes_before = h.disk.lock().unwrap().secret_writes;
+        // Intent save succeeds, then baseline save fails (use fail_save_state via pause/fault).
+        // Let's block at `ps --all`, then enable `fail_save_state` before releasing so Intent succeeds
+        // and baseline save fails deterministically.
+        let (rel, rx) = mpsc::channel();
+        h.docker.lock().unwrap().block = Some(("ps --all", rx));
+        h.put_secret(4, &digest, 2, b"epoch-2");
+        let mut waited = 0;
+        while h.operation(4).stage != OperationStage::Recreating {
+            assert!(waited < 500);
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        h.disk
+            .lock()
+            .unwrap()
+            .save_faults
+            .push_back(Some(StoreFault::BeforeRename));
+        rel.send(()).unwrap();
+        h.settle();
+        assert_eq!(h.operation(4).state, OperationState::Failed);
+        assert_eq!(h.operation(4).failure, Some(FailureCode::StoreFailed));
+        assert_eq!(h.count("--force-recreate"), 0);
+        assert_eq!(h.disk.lock().unwrap().secret_writes, writes_before);
+    }
+
+    // 3. Cut file publication and rotation YAML publication -> 0 recreates.
+    {
+        let (h, digest) = setup_multi_service_rotation();
+        h.disk.lock().unwrap().fail_write_secret = true;
+        h.put_secret(4, &digest, 2, b"epoch-2");
+        h.settle();
+        assert_eq!(h.operation(4).state, OperationState::Failed);
+        assert_eq!(h.count("--force-recreate"), 0);
+    }
+    {
+        let (h, digest) = setup_multi_service_rotation();
+        h.disk.lock().unwrap().fail_write_rotation = true;
+        h.put_secret(5, &digest, 2, b"epoch-2");
+        h.settle();
+        assert_eq!(h.operation(5).state, OperationState::Failed);
+        assert_eq!(h.count("--force-recreate"), 0);
+    }
+
+    // 4. Cut --force-recreate with: (a) no effect, (b) subset of users replaced,
+    // (c) all IDs replaced with a stale-mount witness (old e1 path or RW: true),
+    // (d) all affected users correctly replaced while unaffected `worker` keeps its exact ID.
+    // (a) No effect (exit 0 without replacing containers) -> Failed + recovery_required.
+    {
+        let (h, digest) = setup_multi_service_rotation();
+        h.docker.lock().unwrap().faults.push(Fault {
+            needle: "--force-recreate",
+            result: exited(0, ""),
+            apply: false,
+        });
+        h.put_secret(10, &digest, 2, b"epoch-2");
+        h.settle();
+        assert_eq!(h.operation(10).state, OperationState::Failed);
+        assert!(h.status(PROJECT).recovery_required);
+    }
+
+    // (b) Subset of users replaced (only `web`, `api` untouched) -> Failed + recovery_required.
+    {
+        let (h, digest) = setup_multi_service_rotation();
+        h.docker.lock().unwrap().recreate_subset_once = Some(BTreeSet::from(["web".to_owned()]));
+        h.put_secret(11, &digest, 2, b"epoch-2");
+        h.settle();
+        assert_eq!(h.operation(11).state, OperationState::Failed);
+        assert!(h.status(PROJECT).recovery_required);
+    }
+
+    contract_c_stale_mount_and_valid_reconcile();
 }
 
 // =========================================================================

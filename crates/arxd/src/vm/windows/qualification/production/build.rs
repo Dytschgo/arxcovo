@@ -487,28 +487,64 @@ impl<C: Clock> Build<'_, C> {
         }
     }
 
-    /// All holds taken here, including the staged installer, each boot's
-    /// release and the verification workspace, end when this returns.
-    async fn drive(
+    fn seal_golden(
         &self,
         effects: &impl Effects,
         primary: &ProductionWorkspace,
-        reserve_verification: impl FnOnce() -> Result<ProductionWorkspace, Q>,
+        released: &BootRelease<'_>,
+        golden: StartPair,
+        cutoff: Instant,
         progress: &Progress,
     ) -> anyhow::Result<Status> {
-        let stage = &progress.stage;
+        let run = |error: Q| {
+            progress.refusal.set(Some(error));
+            anyhow::anyhow!("TEST build refused: {error:?}")
+        };
+        progress.stage.set(FailureReason::SealFailed);
+        let seal = BuildSeal {
+            release: &released.release,
+            pair: golden,
+        };
+        // A cancelled or expired build leaves its transient media to the
+        // ordinary sweep instead of starting new disposal work.
+        self.check(cutoff).map_err(run)?;
+        self.disposal
+            .dispose_build_transient_held(self.worker.activity_id(), self.slots, cutoff, primary)
+            .map_err(run)?;
+        self.check(cutoff).map_err(run)?;
+        let captured = effects.fresh().map_err(run)?;
+        fresh_observation(captured, Instant::now(), NativeRefusal::ReservesUnverified)
+            .map_err(run)?;
+        self.check(cutoff).map_err(run)?;
+        self.controller
+            .finish_native_build(self.worker, self.slots, self.request, &seal, || {
+                #[cfg(test)]
+                effects.inside_seal();
+                // The pre-seal observation's age is rechecked at the gate
+                // without reentering the store.
+                self.check(cutoff).is_ok()
+                    && fresh_observation(
+                        captured,
+                        Instant::now(),
+                        NativeRefusal::ReservesUnverified,
+                    )
+                    .is_ok()
+            })
+    }
+
+    async fn stage_primary_pair<'w, E: Effects>(
+        &self,
+        effects: &E,
+        primary: &'w ProductionWorkspace,
+        install: InstallerPhase,
+        deadline: Instant,
+        progress: &Progress,
+    ) -> anyhow::Result<(StagedInstaller<'w>, StartPair)> {
         let run = |error: Q| {
             progress.refusal.set(Some(error));
             anyhow::anyhow!("TEST build refused: {error:?}")
         };
         let slots = self.slots;
-        let deadline = self.worker.deadline();
-        let windows = self.request.recipe == hex::encode(VmController::<C>::windows_recipe_id());
-        let (recipe, install) = if windows {
-            (InstallerRecipe::Windows, InstallerPhase::WindowsSetup)
-        } else {
-            (InstallerRecipe::Ubuntu, InstallerPhase::UbuntuInstall)
-        };
         self.check(deadline).map_err(run)?;
         let staged = effects
             .stage(
@@ -536,10 +572,39 @@ impl<C: Clock> Build<'_, C> {
             .make_disk(effects, primary, slots.pair.disk, None, deadline, disk_max)
             .await
             .map_err(run)?;
-        let original = StartPair {
-            slots: slots.pair,
-            evidence: [disk, vars],
+        Ok((
+            staged,
+            StartPair {
+                slots: slots.pair,
+                evidence: [disk, vars],
+            },
+        ))
+    }
+
+    /// All holds taken here, including the staged installer, each boot's
+    /// release and the verification workspace, end when this returns.
+    async fn drive(
+        &self,
+        effects: &impl Effects,
+        primary: &ProductionWorkspace,
+        reserve_verification: impl FnOnce() -> Result<ProductionWorkspace, Q>,
+        progress: &Progress,
+    ) -> anyhow::Result<Status> {
+        let stage = &progress.stage;
+        let run = |error: Q| {
+            progress.refusal.set(Some(error));
+            anyhow::anyhow!("TEST build refused: {error:?}")
         };
+        let deadline = self.worker.deadline();
+        let windows = self.request.recipe == hex::encode(VmController::<C>::windows_recipe_id());
+        let (recipe, install) = if windows {
+            (InstallerRecipe::Windows, InstallerPhase::WindowsSetup)
+        } else {
+            (InstallerRecipe::Ubuntu, InstallerPhase::UbuntuInstall)
+        };
+        let (staged, original) = self
+            .stage_primary_pair(effects, primary, install, deadline, progress)
+            .await?;
         let budget = InstallerBudget::start(recipe);
         let cutoff = budget
             .clip(deadline.saturating_duration_since(Instant::now()))
@@ -622,36 +687,7 @@ impl<C: Clock> Build<'_, C> {
         )
         .await
         .map_err(run)?;
-        stage.set(FailureReason::SealFailed);
-        let seal = BuildSeal {
-            release: &released.release,
-            pair: golden,
-        };
-        // A cancelled or expired build leaves its transient media to the
-        // ordinary sweep instead of starting new disposal work.
-        self.check(cutoff).map_err(run)?;
-        self.disposal
-            .dispose_build_transient_held(self.worker.activity_id(), slots, cutoff, primary)
-            .map_err(run)?;
-        self.check(cutoff).map_err(run)?;
-        let captured = effects.fresh().map_err(run)?;
-        fresh_observation(captured, Instant::now(), NativeRefusal::ReservesUnverified)
-            .map_err(run)?;
-        self.check(cutoff).map_err(run)?;
-        self.controller
-            .finish_native_build(self.worker, slots, self.request, &seal, || {
-                #[cfg(test)]
-                effects.inside_seal();
-                // The pre-seal observation's age is rechecked at the gate
-                // without reentering the store.
-                self.check(cutoff).is_ok()
-                    && fresh_observation(
-                        captured,
-                        Instant::now(),
-                        NativeRefusal::ReservesUnverified,
-                    )
-                    .is_ok()
-            })
+        self.seal_golden(effects, primary, &released, golden, cutoff, progress)
     }
 
     async fn verify(

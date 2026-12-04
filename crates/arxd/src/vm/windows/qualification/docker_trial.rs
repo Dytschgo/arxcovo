@@ -61,18 +61,24 @@ impl From<NativeRefusal> for RunError {
     }
 }
 
-pub(super) fn qualify(
+struct QualifiedEnrollment {
+    path: LocalPath,
+    source: PathPin,
+    enrollment: static_compose::enrollment::Enrollment,
+    ram_policy: ram_policy::RamPolicy,
+    selected: crate::config::TestQualificationSelection,
+    m4: foreground::QualifierTestInputs,
+}
+
+fn open_qualified_enrollment(
     enrollment: &str,
-    evidence: &str,
+    evidence: &LocalPath,
     pin: Option<Hash>,
-    runtime: &tokio::runtime::Runtime,
-    cancel: &Shutdown,
-) -> Result<Outcome, RunError> {
-    let user = current_user().map_err(|_| RunError::Native(NativeRefusal::IdentityUnverified))?;
+    user: &[usize],
+) -> Result<QualifiedEnrollment, RunError> {
     let path = local(enrollment)?;
-    let evidence = local(evidence)?;
     let source = PathPin::open(&path, false, false)?;
-    if path.overlaps(&evidence) || !sink::held_private(&source.leaf, user_sid(&user)) {
+    if path.overlaps(evidence) || !sink::held_private(&source.leaf, user_sid(user)) {
         return Err(RunError::Native(REFUSED));
     }
     let bytes = read_bounded(&source.leaf, MAX_ENROLLMENT_BYTES)
@@ -82,7 +88,7 @@ pub(super) fn qualify(
         static_compose::enrollment::Enrollment::parse_for_collection(&bytes, pin, boot::now().utc)?;
     let profile = enrollment.runtime_profile.file();
     let profile = static_compose::hold_file(profile.path, profile.pin, MAX_ENROLLMENT_BYTES)?;
-    if profile.path.overlaps(&evidence) || !sink::held_private(&profile.leaf, user_sid(&user)) {
+    if profile.path.overlaps(evidence) || !sink::held_private(&profile.leaf, user_sid(user)) {
         return Err(RunError::Native(REFUSED));
     }
     let config = crate::config::VmRuntimeProfile::parse(&static_compose::held_bytes(
@@ -96,11 +102,10 @@ pub(super) fn qualify(
         .ok_or(NativeRefusal::QualificationMissing)?;
     if [selected.dossier(), selected.enrollment()]
         .into_iter()
-        .any(|path| path.overlaps(&evidence))
+        .any(|candidate| candidate.overlaps(evidence))
     {
         return Err(RunError::Native(REFUSED));
     }
-    let mode = CollectMode::QualifierReview;
     let m4 = foreground::QualifierTestInputs::open(&selected)?;
     let scope = m4.held.scope.as_ref().ok_or(REFUSED)?;
     if [
@@ -109,14 +114,73 @@ pub(super) fn qualify(
         &m4.held.trial.path,
     ]
     .into_iter()
-    .any(|root| root.overlaps(&evidence) || root.overlaps(&path))
+    .any(|root| root.overlaps(evidence) || root.overlaps(&path))
     {
         return Err(RunError::Native(REFUSED));
     }
+    Ok(QualifiedEnrollment {
+        path,
+        source,
+        enrollment,
+        ram_policy,
+        selected,
+        m4,
+    })
+}
+
+fn claim_evidence_and_custody(
+    evidence_pin: PathPin,
+    root: PathPin,
+    user: &[usize],
+    private_values: [&str; 7],
+    anchor: crate::vm::qualification_record::BootAnchor,
+    ram_policy: ram_policy::RamPolicy,
+) -> Result<(sink::EvidenceDir, Custody, File), RunError> {
+    let private_values = [
+        private_values[0],
+        private_values[1],
+        private_values[2],
+        root.path.as_str(),
+        private_values[3],
+        private_values[4],
+        private_values[5],
+        private_values[6],
+    ];
+    let evidence = sink::EvidenceDir::claim_with_ram_policy(
+        evidence_pin,
+        user_sid(user),
+        &private_values,
+        anchor,
+        Some(ram_policy),
+    )?;
+    let custody = Custody::claim(root, &evidence, user_sid(user))?;
+    let journal = custody.journal.try_clone().map_err(|_| REFUSED)?;
+    Ok((evidence, custody, journal))
+}
+
+pub(super) fn qualify(
+    enrollment: &str,
+    evidence: &str,
+    pin: Option<Hash>,
+    runtime: &tokio::runtime::Runtime,
+    cancel: &Shutdown,
+) -> Result<Outcome, RunError> {
+    let user = current_user().map_err(|_| RunError::Native(NativeRefusal::IdentityUnverified))?;
+    let evidence = local(evidence)?;
+    let QualifiedEnrollment {
+        path,
+        source,
+        enrollment,
+        ram_policy,
+        selected,
+        m4,
+    } = open_qualified_enrollment(enrollment, &evidence, pin, &user)?;
+    let scope = m4.held.scope.as_ref().ok_or(REFUSED)?;
     let mut seed = [0; 16];
     getrandom::fill(&mut seed).map_err(|_| REFUSED)?;
     let recipe = enrollment.recipe.hold(&m4.held, &m4.recipes, seed)?;
-    let inputs = enrollment.hold_inputs(&evidence, mode, &m4.held, &recipe)?;
+    let inputs =
+        enrollment.hold_inputs(&evidence, CollectMode::QualifierReview, &m4.held, &recipe)?;
     let targets = bind_preflight_inputs(&inputs, selected.selection().seal_sha256, &evidence)?;
     let workspace = enrollment.trial_workspace.as_ref().ok_or(REFUSED)?;
     let (root, execution_root) = native::hold_workspace(&m4, workspace)?;
@@ -129,12 +193,6 @@ pub(super) fn qualify(
     )?;
     let origin_ms = boot::uptime();
     let anchor = boot::capture(origin_ms)?;
-    let mailbox = local(
-        enrollment
-            .receiver_mailbox
-            .as_deref()
-            .ok_or(NativeRefusal::NetworkFenceUnverified)?,
-    )?;
     let forbidden = [
         &path,
         &evidence,
@@ -144,13 +202,8 @@ pub(super) fn qualify(
         &inputs.stock.root.path,
         &inputs.patched.bundle.root.path,
     ];
-    let capture = capture_mailbox::Mailbox::open(
-        &mailbox,
-        user_sid(&user),
-        &forbidden,
-        origin_ms,
-        cancel.clone(),
-    )?;
+    let (mailbox, capture) =
+        open_capture_mailbox(&enrollment, &user, &forbidden, origin_ms, cancel)?;
     let (dependencies, watch) = inputs.measure_live(&targets)?;
     m4.require_current()?;
     let stock = inputs.stock_boot_inputs()?;
@@ -175,21 +228,19 @@ pub(super) fn qualify(
         path.as_str(),
         evidence.as_str(),
         mailbox.as_str(),
-        root.path.as_str(),
         selected.dossier().as_str(),
         selected.enrollment().as_str(),
         inputs.stock.root.path.as_str(),
         inputs.patched.bundle.root.path.as_str(),
     ];
-    let evidence = sink::EvidenceDir::claim_with_ram_policy(
+    let (evidence, custody, journal) = claim_evidence_and_custody(
         evidence_pin,
-        user_sid(&user),
-        &private_values,
+        root,
+        &user,
+        private_values,
         anchor,
-        Some(ram_policy),
+        ram_policy,
     )?;
-    let custody = Custody::claim(root, &evidence, user_sid(&user))?;
-    let journal = custody.journal.try_clone().map_err(|_| REFUSED)?;
     let host = native::PhaseHost::new(native::HostInputs {
         m4: &m4,
         source: &source,
@@ -224,6 +275,29 @@ pub(super) fn qualify(
         runtime,
     }
     .run()
+}
+
+fn open_capture_mailbox(
+    enrollment: &static_compose::enrollment::Enrollment,
+    user: &[usize],
+    forbidden: &[&LocalPath],
+    origin_ms: u64,
+    cancel: &Shutdown,
+) -> Result<(LocalPath, capture_mailbox::Mailbox), RunError> {
+    let mailbox = local(
+        enrollment
+            .receiver_mailbox
+            .as_deref()
+            .ok_or(NativeRefusal::NetworkFenceUnverified)?,
+    )?;
+    let capture = capture_mailbox::Mailbox::open(
+        &mailbox,
+        user_sid(user),
+        forbidden,
+        origin_ms,
+        cancel.clone(),
+    )?;
+    Ok((mailbox, capture))
 }
 
 /// The preflight stage after input custody and before any live measurement:
@@ -817,6 +891,139 @@ struct RunningBoot<'a, 'plan> {
 }
 
 impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
+    fn check_boot_deadline(&self, cutoff: u64) -> Result<(), NativeRefusal> {
+        if self.cancel.is_cancelled() || self.host.clock().mono_ms >= cutoff {
+            return Err(NativeRefusal::QualificationMissing);
+        }
+        Ok(())
+    }
+
+    fn build_checked_boot<'p>(
+        &mut self,
+        phase: Phase,
+        ticket: Ticket,
+        prepared: &'p H::Prepared,
+        recipe: &'p BootRecipe<'p>,
+    ) -> Result<CheckedBoot<'p>, NativeRefusal> {
+        let fixture_profile = self
+            .receiver_enrollment
+            .capture_profile()
+            .filter(|_| phase == Phase::PublicFixture)
+            .map(|profile| (self.receiver_enrollment.mode(), profile.profile));
+        let plan = match (fixture_profile, self.host.fixture_plan()) {
+            (Some((EgressMode::Open, SealProfile::OpenMinimal)), Some((profile, _))) => {
+                phase.fixture_plan(recipe, profile)
+            }
+            _ => phase.plan(recipe, prepared.dependency_medium(), fixture_profile),
+        }?;
+        self.custody.bind(ticket, prepared.scope(), &plan)?;
+        if matches!(phase, Phase::Install | Phase::Detached) {
+            self.stock.require_plan(&plan)?;
+        }
+        for (role, observed) in plan.inputs() {
+            let expected = match role {
+                ArtifactRole::PublicEgressQemu => self.dependencies.executable,
+                ArtifactRole::PublicEgressPolicy => self.dependencies.policy,
+                ArtifactRole::UbuntuInstallIso => self.dependencies.installer,
+                ArtifactRole::ComposeDependencyMedium => self.dependencies.recipe.medium,
+                _ => continue,
+            };
+            if observed.pin().is_none_or(|pin| pin.sha256 != expected) {
+                return Err(REFUSED);
+            }
+        }
+        Ok(CheckedBoot { ticket, plan })
+    }
+
+    fn arm_fixture_capture<'a>(
+        &mut self,
+        boot: &CheckedBoot<'_>,
+        peer: PeerId,
+        route: Option<witness::ObservedRoute>,
+        targets: &'a [witness::Target],
+        cutoff: u64,
+    ) -> Result<CaptureRequest<'a>, NativeRefusal> {
+        let route = route.ok_or(NativeRefusal::NetworkFenceUnverified)?;
+        let origin_port = boot.argv().static_origin_lease().ok_or(REFUSED)?.port();
+        let request = CaptureRequest {
+            run: boot.ticket.scope.run,
+            boot: peer.boot,
+            generation: boot.ticket.challenge.generation,
+            nonce: boot.ticket.challenge.nonce,
+            route,
+            topology: self.dependencies.topology,
+            policy: self.dependencies.policy,
+            origin_port,
+            mode: (self.receiver_enrollment.mode() == crate::vm::public_egress::EgressMode::Open)
+                .then_some(self.receiver_enrollment.mode()),
+            host_port: self.receiver_enrollment.host_port(),
+            profile_binding: self.receiver_enrollment.capture_profile(),
+            targets,
+            issued_ms: self.host.clock().mono_ms,
+            cutoff_ms: cutoff,
+        };
+        let acknowledgement = self.capture.arm(&request, &mut || {
+            witness::route(
+                self.host.route(boot, Some(peer), cutoff)?,
+                boot,
+                Some(peer),
+                &self.dependencies,
+            )
+            .map(|_| ())
+        })?;
+        self.receiver_enrollment
+            .require_armed(&request, &acknowledgement)?;
+        self.check_boot_deadline(cutoff)?;
+        let fresh_route = witness::route(
+            self.host.route(boot, Some(peer), cutoff)?,
+            boot,
+            Some(peer),
+            &self.dependencies,
+        )?;
+        if route != fresh_route {
+            return Err(NativeRefusal::NetworkFenceUnverified);
+        }
+        Ok(request)
+    }
+
+    fn prelaunch_peer_and_route(
+        &mut self,
+        boot: &CheckedBoot<'_>,
+        peer: PeerId,
+        public: bool,
+        cutoff: u64,
+    ) -> Result<Option<witness::ObservedRoute>, NativeRefusal> {
+        if peer.pid == 0 || peer.boot == [0; 16] {
+            return Err(NativeRefusal::GuestEndpointUnverified);
+        }
+        let origin = boot.argv().static_origin_lease();
+        let socket = origin
+            .map(|lease| {
+                lease
+                    .take_for_handoff()
+                    .ok_or(NativeRefusal::GuestEndpointUnverified)
+            })
+            .transpose()?;
+        self.check_boot_deadline(cutoff)?;
+        self.host.prelaunch(peer, socket, cutoff, self.cancel)?;
+        if let Some(lease) = origin {
+            let port = lease.port();
+            self.host
+                .listener(peer, port, cutoff)?
+                .check(port, peer.pid)?;
+        }
+        if public {
+            Ok(Some(witness::route(
+                self.host.route(boot, Some(peer), cutoff)?,
+                boot,
+                Some(peer),
+                &self.dependencies,
+            )?))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn run_boot<T>(
         &mut self,
         phase: Phase,
@@ -831,53 +1038,22 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         ) -> Result<T, NativeRefusal>,
     ) -> Result<(T, PeerId), NativeRefusal> {
         let available = self.host.headroom()?;
-        if self.cancel.is_cancelled() || self.host.clock().mono_ms >= cutoff {
-            return Err(NativeRefusal::QualificationMissing);
-        }
+        self.check_boot_deadline(cutoff)?;
         let ticket = self.custody.begin(phase, available)?;
         let prepared = self.host.stage(ticket, cutoff);
         let mut spawned = None;
         let result = (|| {
             let prepared = prepared.as_ref().map_err(|reason| *reason)?;
             let recipe = prepared.recipe();
-            let fixture_profile = self
-                .receiver_enrollment
-                .capture_profile()
-                .filter(|_| phase == Phase::PublicFixture)
-                .map(|profile| (self.receiver_enrollment.mode(), profile.profile));
-            let plan = match (fixture_profile, self.host.fixture_plan()) {
-                (Some((EgressMode::Open, SealProfile::OpenMinimal)), Some((profile, _))) => {
-                    phase.fixture_plan(&recipe, profile)
-                }
-                _ => phase.plan(&recipe, prepared.dependency_medium(), fixture_profile),
-            }?;
-            self.custody.bind(ticket, prepared.scope(), &plan)?;
-            if matches!(phase, Phase::Install | Phase::Detached) {
-                self.stock.require_plan(&plan)?;
-            }
-            for (role, observed) in plan.inputs() {
-                let expected = match role {
-                    ArtifactRole::PublicEgressQemu => self.dependencies.executable,
-                    ArtifactRole::PublicEgressPolicy => self.dependencies.policy,
-                    ArtifactRole::UbuntuInstallIso => self.dependencies.installer,
-                    ArtifactRole::ComposeDependencyMedium => self.dependencies.recipe.medium,
-                    _ => continue,
-                };
-                if observed.pin().is_none_or(|pin| pin.sha256 != expected) {
-                    return Err(REFUSED);
-                }
-            }
-            if self.cancel.is_cancelled() || self.host.clock().mono_ms >= cutoff {
-                return Err(NativeRefusal::QualificationMissing);
-            }
-            let public = plan.kind() == PlanKind::PublicEgressBoot;
+            let boot = self.build_checked_boot(phase, ticket, prepared, &recipe)?;
+            self.check_boot_deadline(cutoff)?;
+            let public = boot.plan.kind() == PlanKind::PublicEgressBoot;
             let targets = if phase == Phase::PublicFixture {
                 self.receiver_enrollment
                     .check_targets(self.host.receiver_targets(ticket)?)?
             } else {
                 Vec::new()
             };
-            let boot = CheckedBoot { ticket, plan };
             if public {
                 witness::route(
                     self.host.route(&boot, None, cutoff)?,
@@ -886,86 +1062,12 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                     &self.dependencies,
                 )?;
             }
-            if self.cancel.is_cancelled() || self.host.clock().mono_ms >= cutoff {
-                return Err(NativeRefusal::QualificationMissing);
-            }
+            self.check_boot_deadline(cutoff)?;
             let peer = self.host.create_suspended(&boot, cutoff, self.cancel)?;
             spawned = Some(peer);
-            if peer.pid == 0 || peer.boot == [0; 16] {
-                return Err(NativeRefusal::GuestEndpointUnverified);
-            }
-            let origin = boot.argv().static_origin_lease();
-            let socket = origin
-                .map(|lease| {
-                    lease
-                        .take_for_handoff()
-                        .ok_or(NativeRefusal::GuestEndpointUnverified)
-                })
-                .transpose()?;
-            if self.cancel.is_cancelled() || self.host.clock().mono_ms >= cutoff {
-                return Err(NativeRefusal::QualificationMissing);
-            }
-            self.host.prelaunch(peer, socket, cutoff, self.cancel)?;
-            if let Some(lease) = origin {
-                let port = lease.port();
-                self.host
-                    .listener(peer, port, cutoff)?
-                    .check(port, peer.pid)?;
-            }
-            let route = if public {
-                Some(witness::route(
-                    self.host.route(&boot, Some(peer), cutoff)?,
-                    &boot,
-                    Some(peer),
-                    &self.dependencies,
-                )?)
-            } else {
-                None
-            };
+            let route = self.prelaunch_peer_and_route(&boot, peer, public, cutoff)?;
             let capture = if phase == Phase::PublicFixture {
-                let route = route.ok_or(NativeRefusal::NetworkFenceUnverified)?;
-                let request = CaptureRequest {
-                    run: ticket.scope.run,
-                    boot: peer.boot,
-                    generation: ticket.challenge.generation,
-                    nonce: ticket.challenge.nonce,
-                    route,
-                    topology: self.dependencies.topology,
-                    policy: self.dependencies.policy,
-                    origin_port: origin.ok_or(REFUSED)?.port(),
-                    mode: (self.receiver_enrollment.mode()
-                        == crate::vm::public_egress::EgressMode::Open)
-                        .then_some(self.receiver_enrollment.mode()),
-                    host_port: self.receiver_enrollment.host_port(),
-                    profile_binding: self.receiver_enrollment.capture_profile(),
-                    targets: &targets,
-                    issued_ms: self.host.clock().mono_ms,
-                    cutoff_ms: cutoff,
-                };
-                let acknowledgement = self.capture.arm(&request, &mut || {
-                    witness::route(
-                        self.host.route(&boot, Some(peer), cutoff)?,
-                        &boot,
-                        Some(peer),
-                        &self.dependencies,
-                    )
-                    .map(|_| ())
-                })?;
-                self.receiver_enrollment
-                    .require_armed(&request, &acknowledgement)?;
-                if self.cancel.is_cancelled() || self.host.clock().mono_ms >= cutoff {
-                    return Err(NativeRefusal::QualificationMissing);
-                }
-                let fresh_route = witness::route(
-                    self.host.route(&boot, Some(peer), cutoff)?,
-                    &boot,
-                    Some(peer),
-                    &self.dependencies,
-                )?;
-                if route != fresh_route {
-                    return Err(NativeRefusal::NetworkFenceUnverified);
-                }
-                Some(request)
+                Some(self.arm_fixture_capture(&boot, peer, route, &targets, cutoff)?)
             } else {
                 None
             };
@@ -1020,6 +1122,164 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         result.map(|proof| (proof, peer))
     }
 
+    fn collect_public_ipv4_network(
+        &mut self,
+        issued: Instant2,
+        cutoff: u64,
+        fixture: &mut Option<PeerId>,
+    ) -> Result<Observation, NativeRefusal> {
+        let dependencies = self.dependencies.clone();
+        let (receiver_witness, peer) = self.run_boot(
+            Phase::PublicFixture,
+            issued,
+            cutoff,
+            |host, guest, capture, receiver_enrollment, boot| {
+                if let Some((_, plan)) = host.fixture_plan() {
+                    let plan = plan.clone();
+                    return fixture_live::run(
+                        host,
+                        guest,
+                        capture,
+                        receiver_enrollment,
+                        &plan,
+                        &boot,
+                        cutoff,
+                    );
+                }
+                let request = boot
+                    .capture
+                    .as_ref()
+                    .ok_or(NativeRefusal::NetworkFenceUnverified)?;
+                let reply = capture.fixture(request, boot.started_ms..cutoff, &mut || {
+                    host.fixture_current(boot.peer, cutoff)
+                })?;
+                let raw = receiver_enrollment.capture_body(request, &reply)?;
+                let proof = witness::receivers(
+                    raw,
+                    request,
+                    boot.started_ms..host.clock().mono_ms,
+                    receiver_enrollment.mode(),
+                )?;
+                if boot.plan.has_refusal_trace() && !cfg!(test) {
+                    return Err(NativeRefusal::NetworkFenceUnverified);
+                }
+                if let Some(port) = receiver_enrollment.host_port() {
+                    host.verify_host_port(port, request.nonce)?;
+                }
+                Ok(proof)
+            },
+        )?;
+        self.host.after_fixture(cutoff)?;
+        *fixture = Some(peer);
+        if self.receiver_enrollment.mode() == crate::vm::public_egress::EgressMode::Open {
+            let host_port = self.receiver_enrollment.host_port().unwrap_or(0);
+            let routed_broadcasts = u16::try_from(
+                self.receiver_enrollment
+                    .targets()
+                    .iter()
+                    .filter(|row| row.case == witness::Case::RoutedBroadcast)
+                    .count(),
+            )
+            .map_err(|_| REFUSED)?;
+            let network = DockerOpenNetworkObservation {
+                policy: dependencies.policy,
+                topology: dependencies.topology,
+                receiver_witness,
+                host_port,
+                routed_broadcasts,
+            };
+            return Ok(if self.receiver_enrollment.capture_profile().is_some() {
+                Observation::DockerOpenMinimalIpv4(network)
+            } else {
+                Observation::DockerOpenIpv4(network)
+            });
+        }
+        Ok(Observation::DockerPublicIpv4 {
+            policy: dependencies.policy,
+            topology: dependencies.topology,
+            receiver_witness,
+            receiver_controls: true,
+            public_tcp_udp: true,
+            nonpublic_denied: true,
+            ipv6_icmp_denied: true,
+            route_drift_denied: true,
+        })
+    }
+
+    fn collect_installed_endpoint(
+        &mut self,
+        issued: Instant2,
+        cutoff: u64,
+        fixture: Option<PeerId>,
+    ) -> Result<Observation, NativeRefusal> {
+        let dependencies = self.dependencies.clone();
+        let packages = self.packages;
+        let runtime = self.runtime;
+        let cancel = self.cancel;
+        self.run_boot(
+            Phase::Endpoint,
+            issued,
+            cutoff,
+            |host, guest, _, _, boot| {
+                let peer = boot.peer;
+                let challenge = boot.ticket.challenge;
+                if fixture.is_none_or(|first| first.boot == peer.boot) {
+                    return Err(NativeRefusal::GuestEndpointUnverified);
+                }
+                health(host, guest, peer, challenge, packages, cutoff)?;
+                let provision: TrialResponse = exchange(
+                    host,
+                    guest,
+                    peer,
+                    &TrialRequest::DockerTrialProvision { challenge },
+                    cutoff,
+                )?;
+                let ack: ComposeResponse = exchange(
+                    host,
+                    guest,
+                    peer,
+                    &arx_guest::docker_trial::compose_hello(challenge),
+                    cutoff,
+                )?;
+                let TrialResponse::DockerTrialProvisioned {
+                    challenge: echoed,
+                    certificate_der,
+                } = provision
+                else {
+                    return Err(NativeRefusal::GuestEndpointUnverified);
+                };
+                if echoed != challenge
+                    || !arx_guest::docker_trial::matches_compose_ack(challenge, &ack)
+                    || dependencies.origin_profile != origin::profile_pin()
+                {
+                    return Err(NativeRefusal::GuestEndpointUnverified);
+                }
+                let port = boot.plan.static_origin_lease().ok_or(REFUSED)?.port();
+                host.listener(peer, port, cutoff)?.check(port, peer.pid)?;
+                let remaining = cutoff.saturating_sub(host.clock().mono_ms);
+                runtime.block_on(origin::probe(
+                    port,
+                    challenge,
+                    &certificate_der,
+                    Duration::from_millis(remaining),
+                    cancel,
+                ))?;
+                host.listener(peer, port, cutoff)?.check(port, peer.pid)?;
+                Ok(())
+            },
+        )?;
+        if !self.host.copies_independent_and_original_unchanged() {
+            return Err(REFUSED);
+        }
+        Ok(Observation::DockerInstalledEndpoint {
+            recipe: dependencies.recipe.identity,
+            compose_protocol: COMPOSE_PROTOCOL_VERSION,
+            exact_pipe_peer: true,
+            pinned_origin_tls: true,
+            clean_stop: true,
+        })
+    }
+
     fn collect(
         &mut self,
         stage: Stage,
@@ -1036,84 +1296,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                 receipt: dependencies.receipt,
                 loaded_artifacts: dependencies.loaded_artifacts,
             }),
-            Stage::PublicIpv4Network => {
-                let (receiver_witness, peer) = self.run_boot(
-                    Phase::PublicFixture,
-                    issued,
-                    cutoff,
-                    |host, guest, capture, receiver_enrollment, boot| {
-                        if let Some((_, plan)) = host.fixture_plan() {
-                            let plan = plan.clone();
-                            return fixture_live::run(
-                                host,
-                                guest,
-                                capture,
-                                receiver_enrollment,
-                                &plan,
-                                &boot,
-                                cutoff,
-                            );
-                        }
-                        let request = boot
-                            .capture
-                            .as_ref()
-                            .ok_or(NativeRefusal::NetworkFenceUnverified)?;
-                        let reply =
-                            capture.fixture(request, boot.started_ms..cutoff, &mut || {
-                                host.fixture_current(boot.peer, cutoff)
-                            })?;
-                        let raw = receiver_enrollment.capture_body(request, &reply)?;
-                        let proof = witness::receivers(
-                            raw,
-                            request,
-                            boot.started_ms..host.clock().mono_ms,
-                            receiver_enrollment.mode(),
-                        )?;
-                        if boot.plan.has_refusal_trace() && !cfg!(test) {
-                            return Err(NativeRefusal::NetworkFenceUnverified);
-                        }
-                        if let Some(port) = receiver_enrollment.host_port() {
-                            host.verify_host_port(port, request.nonce)?;
-                        }
-                        Ok(proof)
-                    },
-                )?;
-                self.host.after_fixture(cutoff)?;
-                *fixture = Some(peer);
-                if self.receiver_enrollment.mode() == crate::vm::public_egress::EgressMode::Open {
-                    let host_port = self.receiver_enrollment.host_port().unwrap_or(0);
-                    let routed_broadcasts = u16::try_from(
-                        self.receiver_enrollment
-                            .targets()
-                            .iter()
-                            .filter(|row| row.case == witness::Case::RoutedBroadcast)
-                            .count(),
-                    )
-                    .map_err(|_| REFUSED)?;
-                    let network = DockerOpenNetworkObservation {
-                        policy: dependencies.policy,
-                        topology: dependencies.topology,
-                        receiver_witness,
-                        host_port,
-                        routed_broadcasts,
-                    };
-                    return Ok(if self.receiver_enrollment.capture_profile().is_some() {
-                        Observation::DockerOpenMinimalIpv4(network)
-                    } else {
-                        Observation::DockerOpenIpv4(network)
-                    });
-                }
-                Ok(Observation::DockerPublicIpv4 {
-                    policy: dependencies.policy,
-                    topology: dependencies.topology,
-                    receiver_witness,
-                    receiver_controls: true,
-                    public_tcp_udp: true,
-                    nonpublic_denied: true,
-                    ipv6_icmp_denied: true,
-                    route_drift_denied: true,
-                })
-            }
+            Stage::PublicIpv4Network => self.collect_public_ipv4_network(issued, cutoff, fixture),
             Stage::DockerRecipe => {
                 self.run_boot(Phase::Install, issued, cutoff, |_, _, _, _, _| Ok(()))?;
                 self.run_boot(
@@ -1142,76 +1325,21 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
                 })
             }
             Stage::InstalledGuestEndpoint => {
-                let runtime = self.runtime;
-                let cancel = self.cancel;
-                self.run_boot(
-                    Phase::Endpoint,
-                    issued,
-                    cutoff,
-                    |host, guest, _, _, boot| {
-                        let peer = boot.peer;
-                        let challenge = boot.ticket.challenge;
-                        if !fixture.is_some_and(|first| first.boot != peer.boot) {
-                            return Err(NativeRefusal::GuestEndpointUnverified);
-                        }
-                        health(host, guest, peer, challenge, packages, cutoff)?;
-                        let provision: TrialResponse = exchange(
-                            host,
-                            guest,
-                            peer,
-                            &TrialRequest::DockerTrialProvision { challenge },
-                            cutoff,
-                        )?;
-                        let ack: ComposeResponse = exchange(
-                            host,
-                            guest,
-                            peer,
-                            &arx_guest::docker_trial::compose_hello(challenge),
-                            cutoff,
-                        )?;
-                        let TrialResponse::DockerTrialProvisioned {
-                            challenge: echoed,
-                            certificate_der,
-                        } = provision
-                        else {
-                            return Err(NativeRefusal::GuestEndpointUnverified);
-                        };
-                        if echoed != challenge
-                            || !arx_guest::docker_trial::matches_compose_ack(challenge, &ack)
-                            || dependencies.origin_profile != origin::profile_pin()
-                        {
-                            return Err(NativeRefusal::GuestEndpointUnverified);
-                        }
-                        let port = boot.plan.static_origin_lease().ok_or(REFUSED)?.port();
-                        host.listener(peer, port, cutoff)?.check(port, peer.pid)?;
-                        let remaining = cutoff.saturating_sub(host.clock().mono_ms);
-                        runtime.block_on(origin::probe(
-                            port,
-                            challenge,
-                            &certificate_der,
-                            Duration::from_millis(remaining),
-                            cancel,
-                        ))?;
-                        host.listener(peer, port, cutoff)?.check(port, peer.pid)?;
-                        Ok(())
-                    },
-                )?;
-                if !self.host.copies_independent_and_original_unchanged() {
-                    return Err(REFUSED);
-                }
-                Ok(Observation::DockerInstalledEndpoint {
-                    recipe: dependencies.recipe.identity,
-                    compose_protocol: COMPOSE_PROTOCOL_VERSION,
-                    exact_pipe_peer: true,
-                    pinned_origin_tls: true,
-                    clean_stop: true,
-                })
+                self.collect_installed_endpoint(issued, cutoff, *fixture)
             }
             _ => self.host.baseline(stage),
         }
     }
 
-    pub(super) fn run(mut self) -> Result<Outcome, RunError> {
+    fn publish_incomplete_diagnostics(
+        evidence: &sink::EvidenceDir,
+        dependencies: &DockerDependencies,
+        dispatched_effects: u16,
+        issued: Instant2,
+        rows: &[Record],
+        decision: TrialFinish,
+        seal_failure: Option<sink::SealFailure>,
+    ) -> Result<Outcome, RunError> {
         #[derive(Serialize)]
         struct Summary {
             blocked_at: Option<Stage>,
@@ -1221,6 +1349,85 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
             charge_retained: bool,
             late: Option<Diagnostic>,
         }
+        let entries: Vec<_> = rows
+            .iter()
+            .map(|row| Entry {
+                stage: &row.stage,
+                result: &row.result,
+                started_ms: row.started_ms,
+                finished_ms: row.finished_ms,
+            })
+            .collect();
+        let summary = Summary {
+            blocked_at: rows
+                .iter()
+                .find(|row| !row.result.passes(row.stage, Origin::Native))
+                .map(|row| row.stage),
+            unattempted: rows
+                .iter()
+                .filter_map(|row| {
+                    matches!(
+                        row.result,
+                        StageResult::Inconclusive(Diagnostic::PrerequisiteMissing)
+                    )
+                    .then_some(row.stage)
+                })
+                .collect(),
+            unmeasured: [],
+            dispatched_effects,
+            charge_retained: !decision.settlement.released(),
+            late: decision.late,
+        };
+        let unwritten = evidence
+            .publish_docker_diagnostics(dependencies, issued, &entries, &summary, seal_failure)
+            .map_err(|_| RunError::Output)?;
+        if !unwritten.is_empty() {
+            return Err(RunError::Output);
+        }
+        Ok(Outcome::Incomplete)
+    }
+
+    fn publish_sealed_bundle(
+        host: H,
+        evidence: &sink::EvidenceDir,
+        dependencies: &DockerDependencies,
+        binding: crate::vm::qualification_record::Binding,
+        rows: &[Record],
+        window: (Instant2, TrialFinish, &Shutdown),
+    ) -> Result<Option<sink::SealFailure>, RunError> {
+        let (issued, decision, cancel) = window;
+        let bundle = produce_bundle(Origin::Native, binding, rows, decision.finished.utc)?;
+        let host = std::cell::RefCell::new(host);
+        match evidence.publish_docker_with_clock(
+            &bundle,
+            issued,
+            decision,
+            cancel,
+            || {
+                let mut host = host.borrow_mut();
+                let (now, _) = host.on_boot().map_err(|_| SinkError::Invalid)?;
+                if host
+                    .measure()
+                    .map_err(|_| SinkError::Invalid)?
+                    .key(evidence.scope())
+                    != Some(binding.dependencies)
+                {
+                    return Err(SinkError::Invalid);
+                }
+                Ok(sink::DockerPublishSample {
+                    dependencies,
+                    captured_uptime_ms: now.mono_ms,
+                })
+            },
+            || host.borrow().on_boot().map_err(|_| SinkError::Invalid),
+        ) {
+            Ok(()) => Ok(None),
+            Err(sink::SealFailure::Output(_)) => Err(RunError::Output),
+            Err(failure) => Ok(Some(failure)),
+        }
+    }
+
+    pub(super) fn run(mut self) -> Result<Outcome, RunError> {
         if self.custody.scope.run != self.evidence.run()
             || self.custody.scope.evidence != self.evidence.scope()
             || self.stock.inventory != self.dependencies.stock_inventory
@@ -1296,82 +1503,29 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         }
         let decision = TrialFinish::new(finished, settlement, late);
         let seal_failure = if passed && decision.permits_seal() {
-            let bundle = produce_bundle(Origin::Native, binding, &rows, finished.utc)?;
-            let host = std::cell::RefCell::new(self.host);
-            match self.evidence.publish_docker_with_clock(
-                &bundle,
-                issued,
-                decision,
-                self.cancel,
-                || {
-                    let mut host = host.borrow_mut();
-                    let (now, _) = host.on_boot().map_err(|_| SinkError::Invalid)?;
-                    if host
-                        .measure()
-                        .map_err(|_| SinkError::Invalid)?
-                        .key(self.evidence.scope())
-                        != Some(binding.dependencies)
-                    {
-                        return Err(SinkError::Invalid);
-                    }
-                    Ok(sink::DockerPublishSample {
-                        dependencies: &self.dependencies,
-                        captured_uptime_ms: now.mono_ms,
-                    })
-                },
-                || host.borrow().on_boot().map_err(|_| SinkError::Invalid),
-            ) {
-                Ok(()) => return Ok(Outcome::Complete),
-                Err(sink::SealFailure::Output(_)) => return Err(RunError::Output),
-                Err(failure) => Some(failure),
+            match Self::publish_sealed_bundle(
+                self.host,
+                self.evidence,
+                &self.dependencies,
+                binding,
+                &rows,
+                (issued, decision, self.cancel),
+            )? {
+                None => return Ok(Outcome::Complete),
+                Some(failure) => Some(failure),
             }
         } else {
             None
         };
-
-        let entries: Vec<_> = rows
-            .iter()
-            .map(|row| Entry {
-                stage: &row.stage,
-                result: &row.result,
-                started_ms: row.started_ms,
-                finished_ms: row.finished_ms,
-            })
-            .collect();
-        let summary = Summary {
-            blocked_at: rows
-                .iter()
-                .find(|row| !row.result.passes(row.stage, Origin::Native))
-                .map(|row| row.stage),
-            unattempted: rows
-                .iter()
-                .filter_map(|row| {
-                    matches!(
-                        row.result,
-                        StageResult::Inconclusive(Diagnostic::PrerequisiteMissing)
-                    )
-                    .then_some(row.stage)
-                })
-                .collect(),
-            unmeasured: [],
-            dispatched_effects: self.custody.dispatched,
-            charge_retained: !settlement.released(),
-            late,
-        };
-        let unwritten = self
-            .evidence
-            .publish_docker_diagnostics(
-                &self.dependencies,
-                issued,
-                &entries,
-                &summary,
-                seal_failure,
-            )
-            .map_err(|_| RunError::Output)?;
-        if !unwritten.is_empty() {
-            return Err(RunError::Output);
-        }
-        Ok(Outcome::Incomplete)
+        Self::publish_incomplete_diagnostics(
+            self.evidence,
+            &self.dependencies,
+            self.custody.dispatched,
+            issued,
+            &rows,
+            decision,
+            seal_failure,
+        )
     }
 
     fn settle_cleanup(&mut self, window: ReleaseWindow) -> Settlement {

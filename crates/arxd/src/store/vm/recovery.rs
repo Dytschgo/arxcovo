@@ -391,61 +391,13 @@ pub(crate) fn legacy_cleanup_uncertain(db: &Connection) -> Result<bool> {
     )? > 0)
 }
 
-pub(crate) fn cleanup_work(db: &Connection, kind: CleanupKind) -> Result<Option<CleanupWork>> {
-    if let CleanupKind::Snapshot { vm, generation } = kind {
-        return snapshot::cleanup_work(db, kind, vm, generation);
-    }
-    let id = kind.subject();
-    let build = matches!(kind, CleanupKind::Build(_));
-    let retain = matches!(kind, CleanupKind::Recovery { .. });
-    let (activity_id, state, route) = match kind {
-        CleanupKind::Build(_) => (None, None, None),
-        CleanupKind::Staging { activity_id, .. } => (Some(activity_id), Some(4), Some("staging")),
-        CleanupKind::Expiry { activity_id, .. } => (Some(activity_id), Some(4), Some("lease")),
-        CleanupKind::Recovery { activity_id, .. } => (Some(activity_id), Some(3), None),
-        CleanupKind::Snapshot { .. } => unreachable!("snapshot authority checked separately"),
-    };
-    let owned = if build {
-        count(
-            db,
-            "SELECT count(*) FROM vm_build_intents WHERE id=?1 AND state IN
-            ('pending_disposal','quarantined') AND template_id IS NULL
-            AND NOT EXISTS(SELECT 1 FROM vm_templates WHERE id=?1)",
-            [id],
-        )?
-    } else {
-        count(
-            db,
-            "SELECT count(*) FROM vm_instances WHERE id=?1 AND cleanup_id=?2
-            AND state=?3 AND cleanup_route IS ?4",
-            params![id, activity_id, state, route],
-        )?
-    };
-    if owned != 1 {
-        return Ok(None);
-    }
-    if native::recovery::requires_release(db, kind)?
-        || (route == Some("lease") && snapshot::expiry_waits(db, id)?)
-    {
-        // Split expiry's release proof from active media disposal: let the
-        // reaper quiesce or force-reap the owned TEST job without disposing
-        // active media while snapshot pairs remain.
-        let pending_worker = db
-            .query_row(
-                "SELECT id FROM activity WHERE vm=?1 AND status=0 AND (action<=6 OR action=18)",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        return Ok(Some(CleanupWork {
-            kind,
-            pending_worker,
-            snapshot_phase: None,
-            artifacts: Vec::new(),
-            accounted: false,
-            release_only: true,
-        }));
-    }
+fn collect_cleanup_artifacts(
+    db: &Connection,
+    id: Id,
+    build: bool,
+    retain: bool,
+    route: Option<&str>,
+) -> Result<(Vec<CleanupArtifact>, bool)> {
     let mut stmt = db.prepare(
         "SELECT g.id,g.generation,g.active,a.role,a.object_key,a.state,a.volume_id,a.directory_id,a.file_id
          FROM vm_generations g LEFT JOIN vm_artifacts a ON a.generation_id=g.id
@@ -524,6 +476,65 @@ pub(crate) fn cleanup_work(db: &Connection, kind: CleanupKind) -> Result<Option<
             )? == 1
                 && count(db, "SELECT count(*) FROM vm_disk_claims WHERE vm=?1", [id])? == 1
                 && count(db, "SELECT count(*) FROM vm_snapshots WHERE vm=?1", [id])? == 0);
+    Ok((artifacts, accounted))
+}
+
+pub(crate) fn cleanup_work(db: &Connection, kind: CleanupKind) -> Result<Option<CleanupWork>> {
+    if let CleanupKind::Snapshot { vm, generation } = kind {
+        return snapshot::cleanup_work(db, kind, vm, generation);
+    }
+    let id = kind.subject();
+    let build = matches!(kind, CleanupKind::Build(_));
+    let retain = matches!(kind, CleanupKind::Recovery { .. });
+    let (activity_id, state, route) = match kind {
+        CleanupKind::Build(_) => (None, None, None),
+        CleanupKind::Staging { activity_id, .. } => (Some(activity_id), Some(4), Some("staging")),
+        CleanupKind::Expiry { activity_id, .. } => (Some(activity_id), Some(4), Some("lease")),
+        CleanupKind::Recovery { activity_id, .. } => (Some(activity_id), Some(3), None),
+        CleanupKind::Snapshot { .. } => unreachable!("snapshot authority checked separately"),
+    };
+    let owned = if build {
+        count(
+            db,
+            "SELECT count(*) FROM vm_build_intents WHERE id=?1 AND state IN
+            ('pending_disposal','quarantined') AND template_id IS NULL
+            AND NOT EXISTS(SELECT 1 FROM vm_templates WHERE id=?1)",
+            [id],
+        )?
+    } else {
+        count(
+            db,
+            "SELECT count(*) FROM vm_instances WHERE id=?1 AND cleanup_id=?2
+            AND state=?3 AND cleanup_route IS ?4",
+            params![id, activity_id, state, route],
+        )?
+    };
+    if owned != 1 {
+        return Ok(None);
+    }
+    if native::recovery::requires_release(db, kind)?
+        || (route == Some("lease") && snapshot::expiry_waits(db, id)?)
+    {
+        // Split expiry's release proof from active media disposal: let the
+        // reaper quiesce or force-reap the owned TEST job without disposing
+        // active media while snapshot pairs remain.
+        let pending_worker = db
+            .query_row(
+                "SELECT id FROM activity WHERE vm=?1 AND status=0 AND (action<=6 OR action=18)",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        return Ok(Some(CleanupWork {
+            kind,
+            pending_worker,
+            snapshot_phase: None,
+            artifacts: Vec::new(),
+            accounted: false,
+            release_only: true,
+        }));
+    }
+    let (artifacts, accounted) = collect_cleanup_artifacts(db, id, build, retain, route)?;
     let pending_worker = if build {
         None
     } else {

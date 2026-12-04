@@ -13,9 +13,40 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_NONE_MAPPED, GENERIC_READ, LocalFree},
-    NetworkManagement::NetManagement::*,
-    Security::{Authorization::*, *},
-    Storage::FileSystem::*,
+    NetworkManagement::NetManagement::{
+        LG_INCLUDE_INDIRECT, LOCALGROUP_USERS_INFO_0, NetApiBufferFree, NetUserGetInfo,
+        NetUserGetLocalGroups, UF_NORMAL_ACCOUNT, USER_INFO_23,
+    },
+    Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, AclSizeInformation,
+        Authorization::{
+            ConvertSidToStringSidW, ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
+        },
+        DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
+        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+        IsValidAcl, IsValidSecurityDescriptor, IsValidSid, LookupAccountNameW, LookupAccountSidW,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT, SE_DACL_PROTECTED,
+        SID_NAME_USE, SidTypeAlias, SidTypeUser,
+    },
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+    },
+};
+#[cfg(test)]
+use windows_sys::Win32::{
+    Security::{
+        AccessCheck,
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        DuplicateToken, GENERIC_MAPPING, GetTokenInformation, PRIVILEGE_SET, SecurityImpersonation,
+        TOKEN_DUPLICATE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    },
+    Storage::FileSystem::{
+        DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_DELETE_CHILD,
+        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, WRITE_DAC,
+        WRITE_OWNER,
+    },
 };
 pub const PLATFORM: Platform = Platform::Windows;
 fn wide(s: &str) -> Vec<u16> {

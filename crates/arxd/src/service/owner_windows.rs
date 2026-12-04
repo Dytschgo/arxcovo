@@ -22,10 +22,28 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::*,
-    Security::{Authentication::Identity::*, *},
-    Storage::FileSystem::*,
-    System::Threading::*,
+    Foundation::{
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE,
+        GetLastError, STATUS_OBJECT_NAME_NOT_FOUND, SetLastError,
+    },
+    Security::{
+        AdjustTokenPrivileges,
+        Authentication::Identity::{
+            LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LSA_UNICODE_STRING, LsaAddAccountRights, LsaClose,
+            LsaEnumerateAccountRights, LsaFreeMemory, LsaOpenPolicy, LsaRemoveAccountRights,
+            POLICY_CREATE_ACCOUNT, POLICY_LOOKUP_NAMES,
+        },
+        CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, IsValidSid,
+        LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
+        TOKEN_PRIVILEGES, TOKEN_QUERY, TokenElevation, WinBuiltinAdministratorsSid,
+    },
+    Storage::FileSystem::{
+        CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_READ_ATTRIBUTES,
+        FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileRenameInfoEx, OPEN_EXISTING, READ_CONTROL, SetFileInformationByHandle,
+    },
+    System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
 // FILE_RENAME_INFO_EX flags (not exported by windows-sys 0.61).

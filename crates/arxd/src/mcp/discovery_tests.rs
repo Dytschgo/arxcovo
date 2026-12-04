@@ -40,6 +40,60 @@ fn content(response: &CallToolResult) -> Value {
     serde_json::from_str(&response.content[0].as_text().unwrap().text).unwrap()
 }
 
+async fn assert_released_cache_survives_failures_and_shutdown(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    activity: &Activity,
+    shutdown: impl FnOnce(),
+    released: &Value,
+    cached_ticket: u64,
+    cached_at: u64,
+) {
+    for expected in ["failed", "refused", "failed"] {
+        let result = client
+            .call_tool(CallToolRequestParams::new("discover_tools"))
+            .await;
+        if expected == "refused" {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(content(&result.unwrap())["outcome"], expected);
+        }
+        let host = content(
+            &client
+                .call_tool(CallToolRequestParams::new("list_hosts"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(host["hosts"][0]["tools"], released["tools"]);
+        assert_eq!(host["hosts"][0]["tools_observed_at"], cached_at);
+        assert_eq!(activity.tool_cache().unwrap().ticket, cached_ticket);
+    }
+    shutdown();
+    let stopped = content(
+        &client
+            .call_tool(CallToolRequestParams::new("list_hosts"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(stopped["hosts"][0]["execution_available"], false);
+    assert_eq!(stopped["hosts"][0]["execution"]["reason"], "quarantined");
+    assert_eq!(stopped["hosts"][0]["tool_discovery"], "cached");
+    assert!(
+        client
+            .call_tool(CallToolRequestParams::new("discover_tools"))
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .call_tool(
+                CallToolRequestParams::new("run_command")
+                    .with_arguments(json!({"tool":"cargo"}).as_object().unwrap().clone())
+            )
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn released_discovery_roundtrip_retains_cache_after_failures_and_shutdown() {
     let dir = crate::service::application::tests::private_temp();
@@ -115,50 +169,15 @@ async fn released_discovery_roundtrip_retains_cache_after_failures_and_shutdown(
     let legacy = json!({"execution_mode":crate::development::MODE,
         "claim":crate::development::CLAIM,"tools":released["tools"]});
     activity.cache_discovery(activity.discovery_observation().unwrap(), &legacy);
-    for expected in ["failed", "refused", "failed"] {
-        let result = client
-            .call_tool(CallToolRequestParams::new("discover_tools"))
-            .await;
-        if expected == "refused" {
-            assert!(result.is_err());
-        } else {
-            assert_eq!(content(&result.unwrap())["outcome"], expected);
-        }
-        let host = content(
-            &client
-                .call_tool(CallToolRequestParams::new("list_hosts"))
-                .await
-                .unwrap(),
-        );
-        assert_eq!(host["hosts"][0]["tools"], released["tools"]);
-        assert_eq!(host["hosts"][0]["tools_observed_at"], cached.observed_at_ms);
-        assert_eq!(activity.tool_cache().unwrap().ticket, cached.ticket);
-    }
-    e.shutdown();
-    let stopped = content(
-        &client
-            .call_tool(CallToolRequestParams::new("list_hosts"))
-            .await
-            .unwrap(),
-    );
-    assert_eq!(stopped["hosts"][0]["execution_available"], false);
-    assert_eq!(stopped["hosts"][0]["execution"]["reason"], "quarantined");
-    assert_eq!(stopped["hosts"][0]["tool_discovery"], "cached");
-    assert!(
-        client
-            .call_tool(CallToolRequestParams::new("discover_tools"))
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .call_tool(
-                CallToolRequestParams::new("run_command")
-                    .with_arguments(json!({"tool":"cargo"}).as_object().unwrap().clone())
-            )
-            .await
-            .is_err()
-    );
+    assert_released_cache_survives_failures_and_shutdown(
+        &client,
+        &activity,
+        || e.shutdown(),
+        &released,
+        cached.ticket,
+        cached.observed_at_ms,
+    )
+    .await;
     client.cancel().await.unwrap();
     server.await.unwrap().unwrap();
     e.drain().await.unwrap();
@@ -178,6 +197,70 @@ fn development_output() -> crate::development::ResultData {
         stdout_dropped_bytes: 0,
         stderr_dropped_bytes: 0,
     }
+}
+
+async fn assert_dev_discovery_failures_preserve_cache(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    activity: &Activity,
+    executor: &crate::development::Execution,
+    stage: &std::sync::atomic::AtomicUsize,
+    db_dir: &std::path::Path,
+    released: &Value,
+) {
+    use std::sync::atomic::Ordering;
+    let cached = activity.tool_cache().expect("completed discovery cached");
+    for n in 1..=4 {
+        stage.store(n, Ordering::Release);
+        let response = client
+            .call_tool(CallToolRequestParams::new("discover_tools"))
+            .await;
+        match n {
+            2 => assert!(response.is_err()),
+            3 => assert!(content(&response.unwrap()).is_null()),
+            _ => {
+                let partial = content(&response.unwrap());
+                assert_eq!(partial["outcome"], "failed");
+                if n == 1 {
+                    assert!(partial["tools"][0]["found"].is_null());
+                }
+            }
+        }
+        let kept = activity.tool_cache().unwrap();
+        assert_eq!(kept.ticket, cached.ticket);
+        assert_eq!(kept.tools, cached.tools);
+        assert_eq!(kept.observed_at_ms, cached.observed_at_ms);
+    }
+    // Fail the actual audit UPDATE after probes finish, without changing store APIs.
+    let db = rusqlite::Connection::open(db_dir.join("activity.sqlite3")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_discovery_finish BEFORE UPDATE ON activity WHEN OLD.tool='discover_tools' BEGIN SELECT RAISE(FAIL, 'fixture'); END;").unwrap();
+    stage.store(0, Ordering::Release);
+    assert!(
+        client
+            .call_tool(CallToolRequestParams::new("discover_tools"))
+            .await
+            .is_err()
+    );
+    assert_eq!(activity.tool_cache().unwrap().ticket, cached.ticket);
+    db.execute_batch("DROP TRIGGER fail_discovery_finish;")
+        .unwrap();
+    executor.shutdown();
+    assert!(
+        client
+            .call_tool(CallToolRequestParams::new("discover_tools"))
+            .await
+            .is_err()
+    );
+    assert_eq!(activity.tool_cache().unwrap().ticket, cached.ticket);
+    let stopped = content(
+        &client
+            .call_tool(CallToolRequestParams::new("list_hosts"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(stopped["hosts"][0]["tool_discovery"], "cached");
+    assert_eq!(stopped["hosts"][0]["tools"], released["tools"]);
+    assert_eq!(stopped["hosts"][0]["execution_available"], false);
+    assert!(stopped["hosts"][0]["last_observed_identity"].is_null());
 }
 
 #[tokio::test]
@@ -246,7 +329,6 @@ async fn development_producer_roundtrip_only_releases_complete_audited_inventory
     assert_eq!(released["execution_mode"], crate::development::MODE);
     assert_eq!(released["claim"], crate::development::CLAIM);
     assert!(released["observed_identity"].is_null());
-    let cached = activity.tool_cache().expect("completed discovery cached");
     let after = content(
         &client
             .call_tool(CallToolRequestParams::new("list_hosts"))
@@ -260,58 +342,15 @@ async fn development_producer_roundtrip_only_releases_complete_audited_inventory
         after["hosts"][0]["execution"],
         before["hosts"][0]["execution"]
     );
-    for n in 1..=4 {
-        stage.store(n, Ordering::Release);
-        let response = client
-            .call_tool(CallToolRequestParams::new("discover_tools"))
-            .await;
-        match n {
-            2 => assert!(response.is_err()),
-            3 => assert!(content(&response.unwrap()).is_null()),
-            _ => {
-                let partial = content(&response.unwrap());
-                assert_eq!(partial["outcome"], "failed");
-                if n == 1 {
-                    assert!(partial["tools"][0]["found"].is_null());
-                }
-            }
-        }
-        let kept = activity.tool_cache().unwrap();
-        assert_eq!(kept.ticket, cached.ticket);
-        assert_eq!(kept.tools, cached.tools);
-        assert_eq!(kept.observed_at_ms, cached.observed_at_ms);
-    }
-    // Fail the actual audit UPDATE after probes finish, without changing store APIs.
-    let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
-    db.execute_batch("CREATE TRIGGER fail_discovery_finish BEFORE UPDATE ON activity WHEN OLD.tool='discover_tools' BEGIN SELECT RAISE(FAIL, 'fixture'); END;").unwrap();
-    stage.store(0, Ordering::Release);
-    assert!(
-        client
-            .call_tool(CallToolRequestParams::new("discover_tools"))
-            .await
-            .is_err()
-    );
-    assert_eq!(activity.tool_cache().unwrap().ticket, cached.ticket);
-    db.execute_batch("DROP TRIGGER fail_discovery_finish;")
-        .unwrap();
-    executor.shutdown();
-    assert!(
-        client
-            .call_tool(CallToolRequestParams::new("discover_tools"))
-            .await
-            .is_err()
-    );
-    assert_eq!(activity.tool_cache().unwrap().ticket, cached.ticket);
-    let stopped = content(
-        &client
-            .call_tool(CallToolRequestParams::new("list_hosts"))
-            .await
-            .unwrap(),
-    );
-    assert_eq!(stopped["hosts"][0]["tool_discovery"], "cached");
-    assert_eq!(stopped["hosts"][0]["tools"], released["tools"]);
-    assert_eq!(stopped["hosts"][0]["execution_available"], false);
-    assert!(stopped["hosts"][0]["last_observed_identity"].is_null());
+    assert_dev_discovery_failures_preserve_cache(
+        &client,
+        &activity,
+        &executor,
+        &stage,
+        dir.path(),
+        &released,
+    )
+    .await;
     client.cancel().await.unwrap();
     server.await.unwrap().unwrap();
     executor.drain().await;

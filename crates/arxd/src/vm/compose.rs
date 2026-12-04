@@ -999,6 +999,64 @@ impl Host {
     }
 }
 
+fn apply_recovered_deploy(
+    tx: &rusqlite::Connection,
+    state: &ProjectStatus,
+    intent: &Intent,
+    observed: Option<&arx_guest::compose::ProjectView>,
+    operation: Option<&arx_guest::compose::OperationView>,
+) -> Result<()> {
+    let revision = observed.and_then(|p| p.committed_revision);
+    // A terminal failure (or trimmed journal) says nothing about first-Deploy
+    // residue. Keep its candidate binding until the guest proves cleanup.
+    if revision != Some(intent.revision)
+        && observed.is_some_and(|view| {
+            view.recovery_required
+                || view
+                    .services
+                    .iter()
+                    .any(|service| service.revision == Some(intent.revision))
+                || (revision.is_none()
+                    && (!view.services.is_empty() || view.observation != Observation::Live))
+        })
+    {
+        return Ok(());
+    }
+    let Some(operation) = operation else {
+        // Unknown can mean never journaled or trimmed after promotion. Verify
+        // the committed revision on the same disk before classifying it.
+        if revision == state.revision {
+            if intent.receipt.is_some() {
+                store::clear_recovery(tx, intent)?;
+            } else {
+                store::retire_unapplied(tx, intent)?;
+            }
+        } else if let Some(observed) = observed.filter(|_| revision == Some(intent.revision)) {
+            store::recover_committed(tx, intent, observed, None)?;
+        }
+        return Ok(());
+    };
+    match operation.state {
+        OperationState::Succeeded
+            if operation.failure.is_none()
+                && !operation.restored_previous
+                && revision == Some(intent.revision) =>
+        {
+            store::recover_committed(
+                tx,
+                intent,
+                observed.expect("committed revision observed"),
+                Some(operation),
+            )?;
+        }
+        OperationState::Failed if operation.failure.is_some() && revision == state.revision => {
+            store::clear_recovery(tx, intent)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 // Recover only the committed release pointer; the retired request remains historical.
 async fn recover_deploy(
     db: &crate::store::vm::VmStore,
@@ -1062,60 +1120,9 @@ async fn recover_deploy(
     {
         return Ok(());
     }
-    let revision = observed.as_ref().and_then(|p| p.committed_revision);
     db.transact(|tx| {
         let state = current(tx)?;
-        // A terminal failure (or trimmed journal) says nothing about first-Deploy
-        // residue. Keep its candidate binding until the guest proves cleanup.
-        if revision != Some(intent.revision)
-            && observed.as_ref().is_some_and(|view| {
-                view.recovery_required
-                    || view
-                        .services
-                        .iter()
-                        .any(|service| service.revision == Some(intent.revision))
-                    || (revision.is_none()
-                        && (!view.services.is_empty() || view.observation != Observation::Live))
-            })
-        {
-            return Ok(());
-        }
-        let Some(operation) = operation else {
-            // Unknown can mean never journaled or trimmed after promotion. Verify
-            // the committed revision on the same disk before classifying it.
-            if revision == state.revision {
-                if intent.receipt.is_some() {
-                    store::clear_recovery(tx, intent)?;
-                } else {
-                    store::retire_unapplied(tx, intent)?;
-                }
-            } else if let Some(observed) = observed
-                .as_ref()
-                .filter(|_| revision == Some(intent.revision))
-            {
-                store::recover_committed(tx, intent, observed, None)?;
-            }
-            return Ok(());
-        };
-        match operation.state {
-            OperationState::Succeeded
-                if operation.failure.is_none()
-                    && !operation.restored_previous
-                    && revision == Some(intent.revision) =>
-            {
-                store::recover_committed(
-                    tx,
-                    intent,
-                    observed.as_ref().expect("committed revision observed"),
-                    Some(&operation),
-                )?;
-            }
-            OperationState::Failed if operation.failure.is_some() && revision == state.revision => {
-                store::clear_recovery(tx, intent)?;
-            }
-            _ => {}
-        }
-        Ok(())
+        apply_recovered_deploy(tx, &state, intent, observed.as_ref(), operation.as_ref())
     })
 }
 

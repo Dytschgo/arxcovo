@@ -19,7 +19,13 @@ use std::{
 use windows_sys::Win32::{
     Foundation::HANDLE,
     NetworkManagement::{
-        IpHelper::*,
+        IpHelper::{
+            CancelMibChangeNotify2, ConvertInterfaceIndexToLuid, FreeMibTable, GetBestRoute,
+            GetBestRoute2, GetIfTable2, GetIpForwardTable2, GetIpInterfaceTable,
+            GetUnicastIpAddressTable, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPFORWARDROW,
+            MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+            NotifyIpInterfaceChange, NotifyRouteChange2, NotifyUnicastIpAddressChange,
+        },
         Ndis::{IfOperStatusUp, NET_LUID_LH},
     },
     Networking::WinSock::{AF_INET, IpDadStatePreferred, SOCKADDR_INET},
@@ -475,56 +481,16 @@ fn route_relevant(
         || (!gateway.is_unspecified() && !unrelated_prefix(policy, gateway, 32)))
 }
 
-fn topology(
-    policy: &PublicEgressPolicy,
-    public_targets: &[Ipv4Addr],
-    open: Option<&OpenTopology>,
-) -> Result<(RouteObservation, Vec<u8>, BTreeSet<Interface>), NativeRefusal> {
-    if public_targets.is_empty()
-        || public_targets.len() > MAX_TARGETS
-        || public_targets.iter().any(|&ip| policy.denies(ip))
-    {
-        return Err(NETWORK);
-    }
-    let uplink = policy.uplink();
-    let route = best_route(uplink.source, Ipv4Addr::UNSPECIFIED)?;
-    policy.verify_route(Some(&route))?;
-    if let Some(open) = open {
-        let default = best_route(Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED)?;
-        verify_open_routes(policy, open, default, public_targets, |target| {
-            best_route(Ipv4Addr::UNSPECIFIED, target)
-        })?;
-    } else {
-        for &target in public_targets {
-            policy.verify_route(Some(&best_route(uplink.source, target)?))?;
-        }
-    }
+type AddressProjection = Vec<(u32, u64, Ipv4Addr, u8, i32, bool)>;
+type RouteProjection = Vec<(u32, u64, Ipv4Addr, u8, Ipv4Addr, u32, bool)>;
 
-    let addresses = Table::read(|out| unsafe { GetUnicastIpAddressTable(AF_INET, out) })?;
-    let routes = Table::read(|out| unsafe { GetIpForwardTable2(AF_INET, out) })?;
-    let interfaces = Table::read(|out| unsafe { GetIpInterfaceTable(AF_INET, out) })?;
-    let links = Table::read(|out| unsafe { GetIfTable2(out) })?;
-    let (addresses, routes, interfaces, links) = unsafe {
-        let a = addresses.0.as_ptr();
-        let r = routes.0.as_ptr();
-        let i = interfaces.0.as_ptr();
-        let l = links.0.as_ptr();
-        (
-            addresses.rows(
-                addr_of!((*a).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
-                (*a).NumEntries,
-            )?,
-            routes.rows(
-                addr_of!((*r).Table).cast::<MIB_IPFORWARD_ROW2>(),
-                (*r).NumEntries,
-            )?,
-            interfaces.rows(
-                addr_of!((*i).Table).cast::<MIB_IPINTERFACE_ROW>(),
-                (*i).NumEntries,
-            )?,
-            links.rows(addr_of!((*l).Table).cast::<MIB_IF_ROW2>(), (*l).NumEntries)?,
-        )
-    };
+fn project_addresses_and_routes(
+    policy: &PublicEgressPolicy,
+    open: Option<&OpenTopology>,
+    addresses: &[MIB_UNICASTIPADDRESS_ROW],
+    routes: &[MIB_IPFORWARD_ROW2],
+) -> Result<(BTreeSet<Interface>, AddressProjection, RouteProjection), NativeRefusal> {
+    let uplink = policy.uplink();
     let mut relevant = BTreeSet::new();
     let mut address_projection = Vec::with_capacity(addresses.len());
     for row in addresses {
@@ -576,6 +542,61 @@ fn topology(
             row.Loopback,
         ));
     }
+    Ok((relevant, address_projection, route_projection))
+}
+
+fn topology(
+    policy: &PublicEgressPolicy,
+    public_targets: &[Ipv4Addr],
+    open: Option<&OpenTopology>,
+) -> Result<(RouteObservation, Vec<u8>, BTreeSet<Interface>), NativeRefusal> {
+    if public_targets.is_empty()
+        || public_targets.len() > MAX_TARGETS
+        || public_targets.iter().any(|&ip| policy.denies(ip))
+    {
+        return Err(NETWORK);
+    }
+    let uplink = policy.uplink();
+    let route = best_route(uplink.source, Ipv4Addr::UNSPECIFIED)?;
+    policy.verify_route(Some(&route))?;
+    if let Some(open) = open {
+        let default = best_route(Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED)?;
+        verify_open_routes(policy, open, default, public_targets, |target| {
+            best_route(Ipv4Addr::UNSPECIFIED, target)
+        })?;
+    } else {
+        for &target in public_targets {
+            policy.verify_route(Some(&best_route(uplink.source, target)?))?;
+        }
+    }
+
+    let addresses = Table::read(|out| unsafe { GetUnicastIpAddressTable(AF_INET, out) })?;
+    let routes = Table::read(|out| unsafe { GetIpForwardTable2(AF_INET, out) })?;
+    let interfaces = Table::read(|out| unsafe { GetIpInterfaceTable(AF_INET, out) })?;
+    let links = Table::read(|out| unsafe { GetIfTable2(out) })?;
+    let (addresses, routes, interfaces, links) = unsafe {
+        let a = addresses.0.as_ptr();
+        let r = routes.0.as_ptr();
+        let i = interfaces.0.as_ptr();
+        let l = links.0.as_ptr();
+        (
+            addresses.rows(
+                addr_of!((*a).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
+                (*a).NumEntries,
+            )?,
+            routes.rows(
+                addr_of!((*r).Table).cast::<MIB_IPFORWARD_ROW2>(),
+                (*r).NumEntries,
+            )?,
+            interfaces.rows(
+                addr_of!((*i).Table).cast::<MIB_IPINTERFACE_ROW>(),
+                (*i).NumEntries,
+            )?,
+            links.rows(addr_of!((*l).Table).cast::<MIB_IF_ROW2>(), (*l).NumEntries)?,
+        )
+    };
+    let (relevant, mut address_projection, mut route_projection) =
+        project_addresses_and_routes(policy, open, addresses, routes)?;
     let mut interface_projection: Vec<_> = interfaces
         .iter()
         .filter(|row| relevant.contains(&(row.InterfaceIndex, unsafe { row.InterfaceLuid.Value })))

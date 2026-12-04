@@ -1217,6 +1217,34 @@ fn static_compose_medium_holds_exact_bytes_and_refuses_substitution() {
 }
 
 #[cfg(test)]
+fn assert_signed_review_tamper_checks(
+    paths: &SignedInputPaths<'_>,
+    files: [&LocalPath; 7],
+    pool: &IsoPoolManifest<'_>,
+    closure: &Closure<'_>,
+    packages: [crate::vm::template::ubuntu_compose::PackagePin<'_>; 4],
+    web: [u8; 32],
+) {
+    use std::fs;
+    for file in files {
+        let bytes = fs::read(file.as_str()).unwrap();
+        let mut changed = bytes.clone();
+        changed[0] ^= 1;
+        fs::write(file.as_str(), changed).unwrap();
+        assert!(HeldReview::hold(paths, pool, closure, ExpectedIso::Official).is_err());
+        fs::write(file.as_str(), bytes).unwrap();
+    }
+    let mut modified_versions = packages;
+    modified_versions[0].version = "1.2.3-1~noble";
+    let wrong_version = Closure {
+        packages: &modified_versions,
+        ..*closure
+    };
+    let held = HeldReview::hold(paths, pool, &wrong_version, ExpectedIso::Official).unwrap();
+    assert!(!OfflineVerifier::verify(&held, web, &wrong_version));
+}
+
+#[cfg(test)]
 #[test]
 fn signed_input_review_binds_held_keyrings_indexes_base_and_package_inventory() {
     use crate::vm::template::{AssetPin, ubuntu_compose::PackagePin, ubuntu_web::PoolPackage};
@@ -1297,7 +1325,7 @@ fn signed_input_review_binds_held_keyrings_indexes_base_and_package_inventory() 
     let held = HeldReview::hold(&paths, &pool, &closure, ExpectedIso::Official).unwrap();
     assert!(OfflineVerifier::verify(&held, web, &closure));
     assert!(!OfflineVerifier::verify(&held, [9; 32], &closure));
-    for file in [
+    let all_files = [
         &receipt,
         &docker_keyring,
         &ubuntu_keyring,
@@ -1305,7 +1333,8 @@ fn signed_input_review_binds_held_keyrings_indexes_base_and_package_inventory() 
         &ubuntu_metadata,
         &web_metadata,
         &base_versions,
-    ] {
+    ];
+    for file in all_files {
         assert!(OpenOptions::new().write(true).open(file.as_str()).is_err());
     }
     let wrong_medium = Closure {
@@ -1321,30 +1350,7 @@ fn signed_input_review_binds_held_keyrings_indexes_base_and_package_inventory() 
     };
     assert!(!OfflineVerifier::verify(&held, web, &wrong_package));
     drop(held);
-    for file in [
-        &receipt,
-        &docker_keyring,
-        &ubuntu_keyring,
-        &docker_metadata,
-        &ubuntu_metadata,
-        &web_metadata,
-        &base_versions,
-    ] {
-        let bytes = fs::read(file.as_str()).unwrap();
-        let mut changed = bytes.clone();
-        changed[0] ^= 1;
-        fs::write(file.as_str(), changed).unwrap();
-        assert!(HeldReview::hold(&paths, &pool, &closure, ExpectedIso::Official).is_err());
-        fs::write(file.as_str(), bytes).unwrap();
-    }
-    let mut modified_versions = packages;
-    modified_versions[0].version = "1.2.3-1~noble";
-    let wrong_version = Closure {
-        packages: &modified_versions,
-        ..closure
-    };
-    let held = HeldReview::hold(&paths, &pool, &wrong_version, ExpectedIso::Official).unwrap();
-    assert!(!OfflineVerifier::verify(&held, web, &wrong_version));
+    assert_signed_review_tamper_checks(&paths, all_files, &pool, &closure, packages, web);
 }
 
 #[cfg(test)]

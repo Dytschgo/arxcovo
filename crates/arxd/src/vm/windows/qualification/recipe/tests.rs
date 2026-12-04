@@ -43,6 +43,80 @@ fn windows_boot(media: &[(ArtifactRole, Artifact); 3]) -> BootPurpose<'_> {
     }
 }
 
+fn assert_forged_media_pins_refused(
+    base: BootRecipe<'_>,
+    ubuntu: &[(ArtifactRole, Artifact); 4],
+    windows: &[(ArtifactRole, Artifact); 3],
+    setup_vars: &Artifact,
+    expected_plans: (&CommandPlan<'_>, &CommandPlan<'_>),
+) {
+    let (expected_ubuntu, expected_windows) = expected_plans;
+    let selected_windows = BootRecipe {
+        boot: windows_boot(windows),
+        vars: setup_vars,
+        ..base
+    };
+    let foreign = ArtifactPin {
+        size: 64,
+        sha256: [42; 32],
+    };
+    for i in 0..ubuntu.len() {
+        let mut substituted = ubuntu.clone();
+        substituted[i].1 = substituted[i].1.clone().with_pin(foreign);
+        let forged = BootRecipe {
+            boot: ubuntu_boot(&substituted),
+            ..base
+        };
+        let plan = forged.plan().unwrap();
+        assert_eq!(plan.args(), expected_ubuntu.args());
+        assert_eq!(
+            check_boot_plan(expected_ubuntu, &plan),
+            Err(PHASE),
+            "{:?}",
+            ubuntu[i].0
+        );
+    }
+    for i in 0..windows.len() {
+        let mut substituted = windows.clone();
+        substituted[i].1 = substituted[i].1.clone().with_pin(foreign);
+        let forged = BootRecipe {
+            boot: windows_boot(&substituted),
+            ..selected_windows
+        };
+        let plan = forged.plan().unwrap();
+        assert_eq!(plan.args(), expected_windows.args());
+        assert_eq!(
+            check_boot_plan(expected_windows, &plan),
+            Err(PHASE),
+            "{:?}",
+            windows[i].0
+        );
+    }
+    let forged_vars = setup_vars.clone().with_pin(foreign);
+    let forged = BootRecipe {
+        vars: &forged_vars,
+        ..selected_windows
+    };
+    let plan = forged.plan().unwrap();
+    assert_eq!(plan.args(), expected_windows.args());
+    assert_eq!(check_boot_plan(expected_windows, &plan), Err(PHASE));
+
+    let replaced_seed = windows[1].1.clone().with_identity(FileIdentity {
+        volume: 1,
+        file: [99; 16],
+    });
+    let mut substituted = windows.clone();
+    substituted[1].1 = replaced_seed;
+    let forged = BootRecipe {
+        boot: windows_boot(&substituted),
+        ..selected_windows
+    };
+    assert_eq!(
+        check_boot_plan(expected_windows, &forged.plan().unwrap()),
+        Err(PHASE)
+    );
+}
+
 #[test]
 fn boot_plan_refuses_self_consistently_repinned_recipe_inputs() {
     use ArtifactRole::*;
@@ -107,77 +181,23 @@ fn boot_plan_refuses_self_consistently_repinned_recipe_inputs() {
         check_boot_plan(&expected_windows, &selected_windows.plan().unwrap()),
         Ok(())
     );
-    let foreign = ArtifactPin {
-        size: 64,
-        sha256: [42; 32],
-    };
-    for i in 0..ubuntu.len() {
-        let mut substituted = ubuntu.clone();
-        substituted[i].1 = substituted[i].1.clone().with_pin(foreign);
-        let forged = BootRecipe {
-            boot: ubuntu_boot(&substituted),
-            ..base
-        };
-        let plan = forged.plan().unwrap();
-        assert_eq!(plan.args(), expected_ubuntu.args());
-        assert_eq!(
-            check_boot_plan(&expected_ubuntu, &plan),
-            Err(PHASE),
-            "{:?}",
-            ubuntu[i].0
-        );
-    }
-    for i in 0..windows.len() {
-        let mut substituted = windows.clone();
-        substituted[i].1 = substituted[i].1.clone().with_pin(foreign);
-        let forged = BootRecipe {
-            boot: windows_boot(&substituted),
-            ..selected_windows
-        };
-        let plan = forged.plan().unwrap();
-        assert_eq!(plan.args(), expected_windows.args());
-        assert_eq!(
-            check_boot_plan(&expected_windows, &plan),
-            Err(PHASE),
-            "{:?}",
-            windows[i].0
-        );
-    }
-    let forged_vars = setup_vars.clone().with_pin(foreign);
-    let forged = BootRecipe {
-        vars: &forged_vars,
-        ..selected_windows
-    };
-    let plan = forged.plan().unwrap();
-    assert_eq!(plan.args(), expected_windows.args());
-    assert_eq!(check_boot_plan(&expected_windows, &plan), Err(PHASE));
-
-    let replaced_seed = windows[1].1.clone().with_identity(FileIdentity {
-        volume: 1,
-        file: [99; 16],
-    });
-    let mut substituted = windows.clone();
-    substituted[1].1 = replaced_seed;
-    let forged = BootRecipe {
-        boot: windows_boot(&substituted),
-        ..selected_windows
-    };
-    assert_eq!(
-        check_boot_plan(&expected_windows, &forged.plan().unwrap()),
-        Err(PHASE)
+    assert_forged_media_pins_refused(
+        base,
+        &ubuntu,
+        &windows,
+        &setup_vars,
+        (&expected_ubuntu, &expected_windows),
     );
 }
 
-#[test]
-fn stage_requires_exact_reservation_and_preserves_the_staged_identity() {
-    use std::os::windows::fs::OpenOptionsExt;
-    let fixture = Fixture::new();
-    let slots = fixture.builds[0];
-    let recorder = fixture.recorder(slots.seed.generation);
-    let ws = fixture.reserve(&recorder, slots.seed.generation).unwrap();
-    recorder.log.borrow_mut().clear();
+fn assert_stage_input_refusals(
+    ws: &ProductionWorkspace,
+    recorder: &crate::vm::windows::qualification::production::tests::custody::Recorder<'_>,
+    slot: ArtifactSlot,
+    pair: PairSlots,
+    path: &LocalPath,
+) {
     let binding = ws.binding();
-    let (slot, pair) = (slots.seed, slots.pair);
     assert_eq!(check_stage_slots(binding, pair, slot), Ok(()));
     assert_eq!(
         check_stage_slots(
@@ -212,11 +232,10 @@ fn stage_requires_exact_reservation_and_preserves_the_staged_identity() {
         limit,
         mutable: false,
     };
-    let path = slot_path(&ws.root.path, slot).unwrap();
     assert!(
         stage_input::<()>(
-            &ws,
-            &recorder,
+            ws,
+            recorder,
             leaf(wrong, b"seed", 10),
             &|| Ok(()),
             |_| panic!("wrong generation")
@@ -225,8 +244,8 @@ fn stage_requires_exact_reservation_and_preserves_the_staged_identity() {
     );
     assert!(
         stage_input::<()>(
-            &ws,
-            &recorder,
+            ws,
+            recorder,
             leaf(slot, b"seed", 3),
             &|| Ok(()),
             |_| panic!("over limit")
@@ -234,18 +253,34 @@ fn stage_requires_exact_reservation_and_preserves_the_staged_identity() {
         .is_err()
     );
     assert!(
-        stage_input::<()>(
-            &ws,
-            &recorder,
-            leaf(slot, b"seed", 10),
-            &|| Ok(()),
-            |_| Err(PHASE)
-        )
+        stage_input::<()>(ws, recorder, leaf(slot, b"seed", 10), &|| Ok(()), |_| Err(
+            PHASE
+        ))
         .is_err()
     );
     // Authorization precedes the durable intent.
     assert!(recorder.log.borrow().is_empty());
     assert!(!std::path::Path::new(path.as_str()).exists());
+}
+
+#[test]
+fn stage_requires_exact_reservation_and_preserves_the_staged_identity() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fixture = Fixture::new();
+    let slots = fixture.builds[0];
+    let recorder = fixture.recorder(slots.seed.generation);
+    let ws = fixture.reserve(&recorder, slots.seed.generation).unwrap();
+    recorder.log.borrow_mut().clear();
+    let binding = ws.binding();
+    let (slot, pair) = (slots.seed, slots.pair);
+    let leaf = |slot, bytes: &'static [u8], limit| Leaf {
+        slot,
+        bytes,
+        limit,
+        mutable: false,
+    };
+    let path = slot_path(&ws.root.path, slot).unwrap();
+    assert_stage_input_refusals(&ws, &recorder, slot, pair, &path);
 
     let checked_writer = std::cell::Cell::new(false);
     let check = || {

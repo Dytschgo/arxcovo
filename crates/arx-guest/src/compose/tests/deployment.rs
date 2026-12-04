@@ -1,32 +1,6 @@
 use super::*;
 
-#[test]
-fn deploy_pulls_by_digest_creates_volumes_then_up_and_health_before_promotion() {
-    let h = Harness::new();
-    h.hello();
-    let digest = h.stage(&bytes(&manifest()));
-    assert_eq!(
-        rejected(&h.deploy(1, PROJECT, 1, &digest)),
-        Some(RejectCode::SecretMissing),
-        "missing secret delivery blocks deploy"
-    );
-    assert!(matches!(
-        h.put_secret(90, &digest, 1, b"first value"),
-        ComposeResponse::ComposeSecretAccepted { recreate: None, .. }
-    ));
-    let reply = h.deploy(1, PROJECT, 1, &digest);
-    let ComposeResponse::ComposeOperationState { id: 5, operation } = reply else {
-        panic!("{reply:?}");
-    };
-    assert_eq!(operation.state, OperationState::Running);
-    assert_eq!(operation.stage, OperationStage::Queued);
-    h.settle();
-    let done = h.operation(1);
-    assert_eq!(
-        (done.state, done.stage, done.failure),
-        (OperationState::Succeeded, OperationStage::Settled, None)
-    );
-
+fn assert_deploy_expected_calls(h: &Harness, volume: &str) {
     let global = |tail: &[&str]| -> Vec<String> {
         ["--config", "/var/lib/arx-compose/docker-config"]
             .iter()
@@ -34,7 +8,6 @@ fn deploy_pulls_by_digest_creates_volumes_then_up_and_health_before_promotion() 
             .map(|arg| (*arg).to_owned())
             .collect()
     };
-    let volume = "arx-v_calm-life_data";
     let img = image();
     let cid = h.docker.lock().unwrap().containers[PROJECT][0].id.clone();
     assert_eq!(
@@ -85,6 +58,37 @@ fn deploy_pulls_by_digest_creates_volumes_then_up_and_health_before_promotion() 
             ]),
         ]
     );
+}
+
+#[test]
+fn deploy_pulls_by_digest_creates_volumes_then_up_and_health_before_promotion() {
+    let h = Harness::new();
+    h.hello();
+    let digest = h.stage(&bytes(&manifest()));
+    assert_eq!(
+        rejected(&h.deploy(1, PROJECT, 1, &digest)),
+        Some(RejectCode::SecretMissing),
+        "missing secret delivery blocks deploy"
+    );
+    assert!(matches!(
+        h.put_secret(90, &digest, 1, b"first value"),
+        ComposeResponse::ComposeSecretAccepted { recreate: None, .. }
+    ));
+    let reply = h.deploy(1, PROJECT, 1, &digest);
+    let ComposeResponse::ComposeOperationState { id: 5, operation } = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(operation.state, OperationState::Running);
+    assert_eq!(operation.stage, OperationStage::Queued);
+    h.settle();
+    let done = h.operation(1);
+    assert_eq!(
+        (done.state, done.stage, done.failure),
+        (OperationState::Succeeded, OperationStage::Settled, None)
+    );
+
+    let volume = "arx-v_calm-life_data";
+    assert_deploy_expected_calls(&h, volume);
     assert_eq!(
         h.docker.lock().unwrap().probes,
         vec![(20000, "/healthz".to_owned())]
@@ -307,9 +311,7 @@ fn per_vm_project_and_volume_limits() {
 // Contract Row E: Down is a joint observation (containers + generated network)
 // =========================================================================
 
-#[test]
-fn contract_e_down_joint_observation() {
-    // 1. Both mixed states on Down timeout + read-only reconcile:
+fn contract_e_mixed_states_and_targeted_cleanup() {
     // (a) containers gone, owned network STILL present -> reconcile fails NotApplied (0 mutations).
     {
         let h = Harness::new();
@@ -404,7 +406,9 @@ fn contract_e_down_joint_observation() {
         ));
         assert!(h.status(PROJECT).recovery_required);
     }
+}
 
+fn contract_e_targeted_rm_and_foreign_networks() {
     // 2. Cut targeted container cleanup (`container rm`) and owned `network rm` individually.
     {
         let h = Harness::new();
@@ -505,6 +509,12 @@ fn contract_e_down_joint_observation() {
                 .contains_key(&"f".repeat(64))
         );
     }
+}
+
+#[test]
+fn contract_e_down_joint_observation() {
+    contract_e_mixed_states_and_targeted_cleanup();
+    contract_e_targeted_rm_and_foreign_networks();
 
     // 4. Malformed, over-bound (>64), or truncated (`OutputIncomplete`) `network ls` ->
     // never yields false success on Down.
@@ -559,6 +569,78 @@ fn contract_e_down_joint_observation() {
 // Contract Row F: Volume reservation is conservative
 // =========================================================================
 
+fn contract_f_charge_cap_across_reloads() {
+    let disk = Arc::new(Mutex::new(Disk::default()));
+    let docker = Arc::new(Mutex::new(Docker::new(Arc::clone(&disk))));
+    docker
+        .lock()
+        .unwrap()
+        .services
+        .insert(PROJECT.to_owned(), vec!["app".to_owned()]);
+
+    for rev in 1..=9u64 {
+        let h = Harness::on_shared(Arc::clone(&disk), Arc::clone(&docker));
+        h.hello();
+        let slot = format!("v{rev}");
+        let digest = h.stage(&bytes(&plain(PROJECT, &[&slot])));
+        if rev <= MAX_VOLUMES as u64 {
+            match rev % 4 {
+                1 => docker.lock().unwrap().faults.push(Fault {
+                    needle: "volume create",
+                    result: RunResult::TimedOut,
+                    apply: true,
+                }),
+                2 => docker.lock().unwrap().faults.push(Fault {
+                    needle: "volume create",
+                    result: exited(1, ""),
+                    apply: true,
+                }),
+                3 => docker.lock().unwrap().faults.push(Fault {
+                    needle: "{{.Mountpoint}}",
+                    result: exited(1, ""),
+                    apply: false,
+                }),
+                _ => {
+                    // Fail prepare_volume after successful create & verify.
+                    disk.lock().unwrap().fail_prepare_volume = true;
+                }
+            }
+        }
+        let op_id = 100 + u32::try_from(rev).expect("rev fits in u32");
+        let reply = h.deploy(op_id, PROJECT, rev, &digest);
+        if rev <= MAX_VOLUMES as u64 {
+            assert!(matches!(
+                reply,
+                ComposeResponse::ComposeOperationState { .. }
+            ));
+            h.settle();
+            assert_eq!(
+                h.operation(op_id).failure,
+                Some(FailureCode::VolumeFailed),
+                "rev {rev}"
+            );
+            disk.lock().unwrap().fail_prepare_volume = false;
+        } else {
+            assert_eq!(
+                rejected(&reply),
+                Some(RejectCode::VolumeLimit),
+                "9th volume must be rejected at admission"
+            );
+        }
+    }
+    assert_eq!(docker.lock().unwrap().volumes.len(), MAX_VOLUMES);
+    assert!(docker.lock().unwrap().faults.is_empty());
+
+    // Same-name matching retry reuses its existing charge and succeeds without exceeding cap.
+    let h = Harness::on_shared(Arc::clone(&disk), Arc::clone(&docker));
+    h.hello();
+    let digest = h.stage(&bytes(&plain(PROJECT, &["v1"])));
+    h.deploy(200, PROJECT, 10, &digest);
+    h.settle();
+    assert_eq!(h.operation(200).state, OperationState::Succeeded);
+    assert_eq!(docker.lock().unwrap().volumes.len(), MAX_VOLUMES);
+}
+
 #[test]
 fn contract_f_volume_reservation_conservative() {
     // 1. Cut charge save BeforeRename -> zero `volume create` calls, Failed(StoreFailed).
@@ -600,77 +682,7 @@ fn contract_f_volume_reservation_conservative() {
     // fail/truncate post-create `volume ls` or mountpoint or `prepare_volume`, reloading a
     // fresh broker between EVERY distinct request -> after 8 distinct volumes, the 9th is
     // rejected VolumeLimit and cannot create (>8 impossible)!
-    {
-        let disk = Arc::new(Mutex::new(Disk::default()));
-        let docker = Arc::new(Mutex::new(Docker::new(Arc::clone(&disk))));
-        docker
-            .lock()
-            .unwrap()
-            .services
-            .insert(PROJECT.to_owned(), vec!["app".to_owned()]);
-
-        for rev in 1..=9u64 {
-            let h = Harness::on_shared(Arc::clone(&disk), Arc::clone(&docker));
-            h.hello();
-            let slot = format!("v{rev}");
-            let digest = h.stage(&bytes(&plain(PROJECT, &[&slot])));
-            if rev <= MAX_VOLUMES as u64 {
-                match rev % 4 {
-                    1 => docker.lock().unwrap().faults.push(Fault {
-                        needle: "volume create",
-                        result: RunResult::TimedOut,
-                        apply: true,
-                    }),
-                    2 => docker.lock().unwrap().faults.push(Fault {
-                        needle: "volume create",
-                        result: exited(1, ""),
-                        apply: true,
-                    }),
-                    3 => docker.lock().unwrap().faults.push(Fault {
-                        needle: "{{.Mountpoint}}",
-                        result: exited(1, ""),
-                        apply: false,
-                    }),
-                    _ => {
-                        // Fail prepare_volume after successful create & verify.
-                        disk.lock().unwrap().fail_prepare_volume = true;
-                    }
-                }
-            }
-            let op_id = 100 + u32::try_from(rev).expect("rev fits in u32");
-            let reply = h.deploy(op_id, PROJECT, rev, &digest);
-            if rev <= MAX_VOLUMES as u64 {
-                assert!(matches!(
-                    reply,
-                    ComposeResponse::ComposeOperationState { .. }
-                ));
-                h.settle();
-                assert_eq!(
-                    h.operation(op_id).failure,
-                    Some(FailureCode::VolumeFailed),
-                    "rev {rev}"
-                );
-                disk.lock().unwrap().fail_prepare_volume = false;
-            } else {
-                assert_eq!(
-                    rejected(&reply),
-                    Some(RejectCode::VolumeLimit),
-                    "9th volume must be rejected at admission"
-                );
-            }
-        }
-        assert_eq!(docker.lock().unwrap().volumes.len(), MAX_VOLUMES);
-        assert!(docker.lock().unwrap().faults.is_empty());
-
-        // Same-name matching retry reuses its existing charge and succeeds without exceeding cap.
-        let h = Harness::on_shared(Arc::clone(&disk), Arc::clone(&docker));
-        h.hello();
-        let digest = h.stage(&bytes(&plain(PROJECT, &["v1"])));
-        h.deploy(200, PROJECT, 10, &digest);
-        h.settle();
-        assert_eq!(h.operation(200).state, OperationState::Succeeded);
-        assert_eq!(docker.lock().unwrap().volumes.len(), MAX_VOLUMES);
-    }
+    contract_f_charge_cap_across_reloads();
 
     // 3. Failed/truncated initial `volume ls` never authorizes create, reuse, prepare, or uncharging.
     {

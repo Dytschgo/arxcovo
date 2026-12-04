@@ -402,8 +402,7 @@ const STATE: &[&str] = &[
     "cluster-log.sqlite3-shm",
 ];
 impl Owner {
-    pub(super) fn acquire(plan: Plan) -> Result<Self> {
-        plan.validate()?;
+    fn open_layout_guards(plan: &Plan) -> Result<Vec<Guard>> {
         let mut guards = Vec::new();
         let mut root_ids = Vec::new();
         let mut ancestor_ids = Vec::new();
@@ -433,6 +432,10 @@ impl Owner {
         if root_ids.iter().any(|id| ancestor_ids.contains(id)) {
             return Err(Refusal::Layout);
         }
+        Ok(guards)
+    }
+
+    fn scan_state_and_credentials(plan: &Plan, guards: &mut Vec<Guard>) -> Result<Vec<String>> {
         let mut entries = Vec::new();
         for e in fs::read_dir(&plan.state)
             .map_err(|_| Refusal::Layout)?
@@ -506,6 +509,13 @@ impl Owner {
                 return Err(Refusal::Identity);
             }
         }
+        Ok(entries)
+    }
+
+    pub(super) fn acquire(plan: Plan) -> Result<Self> {
+        plan.validate()?;
+        let mut guards = Self::open_layout_guards(&plan)?;
+        let mut entries = Self::scan_state_and_credentials(&plan, &mut guards)?;
         let lock_path = plan.state.join("cluster-owner.lock");
         let mut o = options(false);
         o.write(true);

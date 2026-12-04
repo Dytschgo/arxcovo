@@ -7,10 +7,32 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
 };
+#[cfg(test)]
 use windows_sys::Win32::{
-    Foundation::*,
-    Security::*,
-    System::{Services::*, Threading::*},
+    Foundation::LocalFree,
+    Security::{EqualSid, OWNER_SECURITY_INFORMATION},
+    System::Services::SERVICE_CONTROL_PAUSE,
+};
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_HANDLE,
+        ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR,
+    },
+    Security::{
+        GetTokenInformation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_OWNER, TOKEN_QUERY,
+        TOKEN_USER, TokenOwner, TokenUser,
+    },
+    System::{
+        Services::{
+            RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_PRESHUTDOWN,
+            SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
+            SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_STOP,
+            SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE,
+            SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+            SetServiceStatus, StartServiceCtrlDispatcherW,
+        },
+        Threading::{GetCurrentProcess, OpenProcessToken},
+    },
 };
 const NAME: [u16; 5] = [97, 114, 120, 100, 0];
 static CONTEXT: OnceLock<Context> = OnceLock::new();
