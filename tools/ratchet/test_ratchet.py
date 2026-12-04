@@ -1146,6 +1146,25 @@ class MutationTests(unittest.TestCase):
             "--cargo-test-arg=cluster::enrollment::",
         )
 
+    def test_cluster_pki_verify_fence_is_cross_platform_and_pki_judged(self):
+        scope = "cluster-pki-verify-fence"
+        spec = SCOPES[scope]
+        self.assertEqual(spec["files"], ["crates/arxd/src/cluster/pki/verify.rs"])
+        self.assertEqual(judge(spec), ([], "cluster::pki::"))
+        self.assertEqual(spec["shards"], 4)
+        self.assertNotIn("inactive_items", spec)
+        self.assertNotIn("source_pins", spec)
+        self.assertNotIn("include_re", spec)
+        check_inactive(spec)
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(
+            canonical_command(scope),
+            "cargo mutants --no-shuffle --test-package arxd "
+            "--file crates/arxd/src/cluster/pki/verify.rs -o OUT "
+            "--cargo-arg=--locked --cargo-arg=--lib "
+            "--cargo-test-arg=cluster::pki::",
+        )
+
     def test_the_reviewed_source_keeps_every_exclusion_pinned(self):
         spec = SCOPES["public-egress"]
         (path,) = spec["files"]
