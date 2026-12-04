@@ -189,6 +189,15 @@ red time.
   `MAX_SESSIONS` bounds and rotation, the single-slot `hash_slot` concurrency
   fence, constant-time CSRF verification, renewal, and revocation without
   platform exclusions.
+  `cluster-enrollment-code-fence` measures
+  `crates/arxd/src/cluster/enrollment/code.rs` with `cargo test -p arxd --lib
+  cluster::enrollment::` across three Windows shards, covering join-code
+  generation and RNG failure handling, domain-separated SHA-256 `RedeemProof`
+  and `CodeVerifier` derivation, redacting `Debug` impls on `JoinSecret`,
+  `RedeemProof`, and `JoinCode`, bounded `arxj2-` transfer encoding and
+  parsing, ASCII whitespace trimming, the 264-hex-digit check, and
+  domain-separated 4-byte SHA-256 checksum verification without platform
+  exclusions.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside

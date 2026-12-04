@@ -194,3 +194,6 @@ fn checksum(bytes: &[u8]) -> [u8; 4] {
 pub(super) fn privacy_fixture(code: &JoinCode) -> (&JoinSecret, [u8; 32]) {
     (&code.secret, code.proof().0)
 }
+
+#[cfg(test)]
+mod tests;
