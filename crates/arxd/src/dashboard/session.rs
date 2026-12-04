@@ -226,3 +226,6 @@ impl Sessions {
         Ok(view)
     }
 }
+
+#[cfg(test)]
+mod tests;

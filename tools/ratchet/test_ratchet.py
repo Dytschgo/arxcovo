@@ -1032,6 +1032,25 @@ class MutationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "re-review platform ranges"):
                 matrix(scope, root=root)
 
+    def test_dashboard_session_fence_is_cross_platform_and_session_judged(self):
+        scope = "dashboard-session-fence"
+        spec = SCOPES[scope]
+        self.assertEqual(spec["files"], ["crates/arxd/src/dashboard/session.rs"])
+        self.assertEqual(judge(spec), ([], "dashboard::session::"))
+        self.assertEqual(spec["shards"], 4)
+        self.assertNotIn("inactive_items", spec)
+        self.assertNotIn("source_pins", spec)
+        self.assertNotIn("include_re", spec)
+        check_inactive(spec)
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(
+            canonical_command(scope),
+            "cargo mutants --no-shuffle --test-package arxd "
+            "--file crates/arxd/src/dashboard/session.rs -o OUT "
+            "--cargo-arg=--locked --cargo-arg=--lib "
+            "--cargo-test-arg=dashboard::session::",
+        )
+
     def test_the_reviewed_source_keeps_every_exclusion_pinned(self):
         spec = SCOPES["public-egress"]
         (path,) = spec["files"]

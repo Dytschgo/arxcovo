@@ -28,6 +28,7 @@ on:
           - vault-cursor-fence
           - vault-files-fence
           - service-owner-profile-fence
+          - dashboard-session-fence
 permissions:
   contents: read
 concurrency:

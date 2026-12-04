@@ -182,6 +182,13 @@ red time.
   and Entra ID owner SID validation, form-only owner VM-config path checks,
   Linux owner UID and primary GID validation, static owner-profile checks, and
   Linux owner configure request validation without platform exclusions.
+  `dashboard-session-fence` measures `crates/arxd/src/dashboard/session.rs`
+  with `cargo test -p arxd --lib dashboard::session::` across four Windows
+  shards, covering cookie validation and SHA-256 keying, idle and absolute
+  expiry, per-client and global exponential login backoff, `MAX_CLIENTS` and
+  `MAX_SESSIONS` bounds and rotation, the single-slot `hash_slot` concurrency
+  fence, constant-time CSRF verification, renewal, and revocation without
+  platform exclusions.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
