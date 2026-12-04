@@ -198,6 +198,15 @@ red time.
   parsing, ASCII whitespace trimming, the 264-hex-digit check, and
   domain-separated 4-byte SHA-256 checksum verification without platform
   exclusions.
+  `cluster-enrollment-transfer-fence` measures
+  `crates/arxd/src/cluster/enrollment/transfer.rs` with `cargo test -p arxd
+  --lib cluster::enrollment::transfer::` across five Windows shards, covering
+  bounded one-paste `arxje1-` envelope framing, lowercase-hex and
+  domain-separated SHA-256 checksum verification, `MAX_PASTE` and `MAX_ROOT`
+  bounds, canonical inner `JoinCode` round-trip verification, CA root
+  fingerprint binding, endpoint address/port/scope/flowinfo/special-IP
+  rejection, IPv4/IPv6 `LocalRoute` CIDR and longest-prefix-match route
+  fencing, and redacting `Debug` on `OwnerPaste` without platform exclusions.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
