@@ -2,7 +2,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{
     os::{
-        fd::{AsFd, FromRawFd},
+        fd::{AsFd, AsRawFd, FromRawFd},
         unix::{
             fs::{MetadataExt, PermissionsExt},
             net::UnixListener,

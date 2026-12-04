@@ -43,6 +43,7 @@ pub(crate) fn real_gid() -> libc::gid_t {
 }
 
 /// Process id of the caller. `getpid` cannot fail.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn process_id() -> libc::pid_t {
     // SAFETY: `getpid` reads the calling process and takes no pointers.
@@ -57,6 +58,7 @@ pub(crate) fn umask(mask: libc::mode_t) -> libc::mode_t {
 
 /// Sends `signal` to `pid`. The raw return is `0` or `-1`, and `errno` is left
 /// unchanged for the caller. Signal `0` checks existence and does not deliver.
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn kill_pid(pid: libc::pid_t, signal: libc::c_int) -> libc::c_int {
     // SAFETY: `kill` takes a process id and a signal number by value.
     unsafe { libc::kill(pid, signal) }
@@ -79,6 +81,7 @@ pub(crate) fn fstat(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
 /// # Errors
 ///
 /// Returns the last OS error when `fstatat` does not report success.
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) fn fstatat(
     dir: BorrowedFd<'_>,
     path: &CStr,
@@ -162,6 +165,7 @@ pub(crate) fn set_status_flags(fd: BorrowedFd<'_>, flags: libc::c_int) -> io::Re
 /// # Errors
 ///
 /// Returns the last OS error when `fcntl` returns `-1`.
+#[cfg(test)]
 pub(crate) fn set_fd_flags(fd: BorrowedFd<'_>, flags: libc::c_int) -> io::Result<()> {
     // SAFETY: `fd` is borrowed. `F_SETFD` takes the new flags by value.
     let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags) };
