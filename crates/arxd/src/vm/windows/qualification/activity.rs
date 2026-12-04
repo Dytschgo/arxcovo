@@ -66,7 +66,7 @@ impl LocalSample {
                 .is_none_or(|gap| gap > LIVE_MS)
             || self.before >> 32 != era
             || self.tick == 0
-            || self.tick > self.after as u32
+            || u64::from(self.tick) > (self.after & u64::from(u32::MAX))
         {
             return Err(REFUSAL);
         }

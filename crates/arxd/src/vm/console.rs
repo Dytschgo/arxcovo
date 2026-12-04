@@ -19,9 +19,9 @@ pub enum CaptureError {
 fn crc32(data: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0u32; 256];
-        let mut n = 0;
+        let mut n = 0u32;
         while n < 256 {
-            let mut c = n as u32;
+            let mut c = n;
             let mut k = 0;
             while k < 8 {
                 c = if c & 1 != 0 {
@@ -31,7 +31,7 @@ fn crc32(data: &[u8]) -> u32 {
                 };
                 k += 1;
             }
-            table[n] = c;
+            table[n as usize] = c;
             n += 1;
         }
         table
@@ -57,11 +57,7 @@ impl Frame {
         if bytes.len() > MAX_PNG || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Err(invalid);
         }
-        let word = |bytes: &[u8]| {
-            bytes
-                .get(..4)
-                .map(|field| u32::from_be_bytes(field.try_into().expect("four bytes")))
-        };
+        let word = |bytes: &[u8]| bytes.first_chunk::<4>().copied().map(u32::from_be_bytes);
         let mut tail = bytes.get(8..).ok_or(invalid)?;
         let mut dimensions = None;
         let mut data = false;
@@ -85,7 +81,6 @@ impl Frame {
                     dimensions = Some((width, height));
                 }
                 _ if dimensions.is_none() => return Err(invalid),
-                b"IHDR" => return Err(invalid),
                 b"IDAT" => data |= len != 0,
                 b"IEND" if len == 0 && data && tail.is_empty() => {
                     let (width, height) = dimensions.ok_or(invalid)?;
@@ -95,7 +90,7 @@ impl Frame {
                         height,
                     });
                 }
-                b"IEND" => return Err(invalid),
+                b"IHDR" | b"IEND" => return Err(invalid),
                 _ => {}
             }
         }

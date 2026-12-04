@@ -284,7 +284,9 @@ impl StaticMachine<'_> {
             launch::check_preparation(deadline, &|| {
                 self.cancel.is_cancelled() || self.dossier.watch.require_current().is_err()
             })?;
-            let n = remaining.min(buffer.len() as u64) as usize;
+            let n = usize::try_from(remaining)
+                .unwrap_or(buffer.len())
+                .min(buffer.len());
             source.read_exact(&mut buffer[..n]).map_err(|_| PATH)?;
             write(&buffer[..n])?;
             remaining -= n as u64;

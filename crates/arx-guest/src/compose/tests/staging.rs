@@ -268,7 +268,7 @@ fn staging_enforces_order_size_digest_and_session_reset() {
         h.svc.handle(ComposeRequest::ComposeStageBegin {
             id: 1,
             digest: digest.to_owned(),
-            total_bytes: total as u32,
+            total_bytes: u32::try_from(total).expect("total fits in u32"),
             chunks,
         })
     };

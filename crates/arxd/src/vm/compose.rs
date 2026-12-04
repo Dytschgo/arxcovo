@@ -1212,8 +1212,8 @@ async fn observe(
 }
 
 async fn stage(channel: &mut ComposeChannel, intent: &Intent, cancel: &Shutdown) -> Result<()> {
-    let total = intent.bytes.len() as u32;
-    let chunks = intent.bytes.len().div_ceil(STAGE_CHUNK) as u32;
+    let total = u32::try_from(intent.bytes.len())?;
+    let chunks = u32::try_from(intent.bytes.len().div_ceil(STAGE_CHUNK))?;
     let digest = &intent.digest;
     let Resp::ComposeStageProgress {
         digest: echo,
@@ -1239,8 +1239,8 @@ async fn stage(channel: &mut ComposeChannel, intent: &Intent, cancel: &Shutdown)
         );
         let mut received = 0;
         for (index, bytes) in intent.bytes.chunks(STAGE_CHUNK).enumerate() {
-            let index = index as u32;
-            received += bytes.len() as u32;
+            let index = u32::try_from(index)?;
+            received += u32::try_from(bytes.len())?;
             ensure!(
                 matches!(channel.exchange(cancel, |id| Req::ComposeStageChunk {
                 id, digest:digest.clone(), index, data:encode_base64(bytes),

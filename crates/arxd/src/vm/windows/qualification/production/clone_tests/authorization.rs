@@ -490,7 +490,7 @@ async fn cancellation_or_cutoff_after_the_last_check_prevents_the_effect() {
         let golden = seal_golden(&fx, 44);
         let source = FakeSource::new(Instant::now());
         let run = Run::new(&fx, &source);
-        let admitted = admit(&fx, &golden, 112 + index as u16, TTL);
+        let admitted = admit(&fx, &golden, 112 + u16::try_from(index).unwrap(), TTL);
         let mut case = Case::new(&fx, &golden, Mode::Clean);
         let past_cutoff = || fx.clock.advance(0, 11);
         match point {

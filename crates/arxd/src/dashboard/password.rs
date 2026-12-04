@@ -461,7 +461,7 @@ mod windows_console {
             cause
                 .downcast_ref::<io::Error>()
                 .and_then(io::Error::get_ref)
-                .is_some_and(|inner| inner.is::<Cancelled>())
+                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Cancelled>)
         })
     }
 
@@ -516,12 +516,13 @@ mod windows_console {
             // READ_UNITS units); units and control are live, exclusively
             // borrowed locals for the whole call, and control is mutable
             // because ReadConsoleW stores dwControlKeyState into it.
+            let cap = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
             let succeeded = unsafe {
                 SetLastError(0);
                 ReadConsoleW(
                     self.0,
                     buffer.as_mut_ptr().cast(),
-                    buffer.len() as u32,
+                    cap,
                     &raw mut units,
                     &raw mut control,
                 )
@@ -529,7 +530,7 @@ mod windows_console {
             let last_error = last_error();
             RawRead {
                 succeeded,
-                units: units.min(buffer.len() as u32),
+                units: units.min(cap),
                 last_error,
             }
         }

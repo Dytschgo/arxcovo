@@ -889,12 +889,15 @@ impl ComposeService {
         // New-session reconciliation: incomplete staging never spans sessions.
         let cleared = u32::from(inner.staging.take().is_some());
         inner.generation = Some(generation);
-        let ambiguous = inner
-            .state
-            .operations
-            .iter()
-            .filter(|operation| operation.state == OperationState::Ambiguous)
-            .count() as u32;
+        let ambiguous = u32::try_from(
+            inner
+                .state
+                .operations
+                .iter()
+                .filter(|operation| operation.state == OperationState::Ambiguous)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
         ComposeResponse::ComposeHelloAck {
             version,
             challenge,
@@ -927,7 +930,7 @@ impl ComposeService {
             return ComposeResponse::ComposeStageProgress {
                 id,
                 digest,
-                received_bytes: total as u32,
+                received_bytes: u32::try_from(total).unwrap_or(u32::MAX),
                 next_index: chunks,
             };
         }
@@ -972,7 +975,7 @@ impl ComposeService {
         ComposeResponse::ComposeStageProgress {
             id,
             digest: digest.to_owned(),
-            received_bytes: staging.bytes.len() as u32,
+            received_bytes: u32::try_from(staging.bytes.len()).unwrap_or(u32::MAX),
             next_index: staging.next,
         }
     }

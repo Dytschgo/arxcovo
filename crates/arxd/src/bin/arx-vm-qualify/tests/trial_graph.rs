@@ -145,10 +145,13 @@ fn every_non_passing_stage_blocks_later_work_but_cleanup_still_settles() {
             trial.drive(&mut script, &Script2::fixed(T0));
             assert_eq!(trial.blocked_at(), Some(*stage), "{stage:?} {result:?}");
             assert_eq!(script.calls, sequence[..=index], "no later work");
-            let effects = sequence[..=index]
-                .iter()
-                .filter(|s| s.kind() == StageKind::Effect)
-                .count() as u16;
+            let effects = u16::try_from(
+                sequence[..=index]
+                    .iter()
+                    .filter(|s| s.kind() == StageKind::Effect)
+                    .count(),
+            )
+            .unwrap();
             assert_eq!(script.effects, effects);
             assert_eq!(script.cleanups, [effects], "cleanup runs exactly once");
             assert_eq!(trial.records().last().unwrap().stage, Stage::Cleanup);

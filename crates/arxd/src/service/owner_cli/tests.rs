@@ -740,7 +740,7 @@ fn unix_verbs_use_exact_owner_plans_without_config() {
 
 #[test]
 fn native_entry_signature_compile_check_only() {
-    let _create: fn(&str, &str) -> Result<String, ClientError> = crate::client_config::create;
+    let _: fn(&str, &str) -> Result<String, ClientError> = crate::client_config::create;
 }
 
 #[cfg(windows)]

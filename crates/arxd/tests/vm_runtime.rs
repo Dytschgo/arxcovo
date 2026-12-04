@@ -86,7 +86,7 @@ fn candidate_profile_is_closed_and_separate_from_foreground() {
         profile[field] = value;
         assert!(parse(&profile).is_err(), "{field}");
     }
-    assert!(VmRuntimeProfile::parse(&[b' '; 16_385]).is_err());
+    assert!(VmRuntimeProfile::parse(&vec![b' '; 16_385]).is_err());
     assert!(
         serde_json::from_value::<Config>(json!({
             "state_dir": "D:/state", "agents": [], "test_vms": original,
@@ -289,7 +289,8 @@ fn qcow2_11_1(backing: Option<&str>) -> Vec<u8> {
         (2, 1, "raw external data"),
     ];
     put(&mut c, at, &0x6803_f857u32.to_be_bytes()); // feature name table
-    put(&mut c, at + 4, &(48 * features.len() as u32).to_be_bytes());
+    let feat_len = u32::try_from(48 * features.len()).unwrap();
+    put(&mut c, at + 4, &feat_len.to_be_bytes());
     at += 8;
     for (kind, bit, name) in features {
         c[at] = kind;
@@ -300,7 +301,8 @@ fn qcow2_11_1(backing: Option<&str>) -> Vec<u8> {
     at += 8; // end of header extensions
     if let Some(name) = backing {
         put(&mut c, 8, &(at as u64).to_be_bytes()); // backing_file_offset
-        put(&mut c, 16, &(name.len() as u32).to_be_bytes()); // backing_file_size
+        let name_len = u32::try_from(name.len()).unwrap();
+        put(&mut c, 16, &name_len.to_be_bytes()); // backing_file_size
         put(&mut c, at, name.as_bytes());
     }
     c
@@ -378,7 +380,7 @@ fn boot_metadata_may_reference_only_the_approved_golden() {
     let disk = artifact(GuestDisk, "D:/vms/current.qcow2");
     let golden = artifact(Golden, "E:/golden/base.qcow2");
     let serial = SerialName::generate().unwrap();
-    let plain = qcow2_11_1(None);
+    let base = qcow2_11_1(None);
     let backed = qcow2_11_1(Some(r"E:\golden\base.qcow2"));
     let foreign = qcow2_11_1(Some(r"E:\golden\other.qcow2"));
     let mut external = backed.clone();
@@ -402,20 +404,20 @@ fn boot_metadata_may_reference_only_the_approved_golden() {
         .is_ok()
     };
     assert!(
-        plan(&backed, Some(&golden), Some(&plain)),
+        plan(&backed, Some(&golden), Some(&base)),
         "approved backed boot"
     );
-    assert!(plan(&plain, None, None), "approved unbacked boot");
+    assert!(plan(&base, None, None), "approved unbacked boot");
     assert!(
-        !plan(&foreign, Some(&golden), Some(&plain)),
+        !plan(&foreign, Some(&golden), Some(&base)),
         "foreign backing reference"
     );
     assert!(
-        !plan(&external, Some(&golden), Some(&plain)),
+        !plan(&external, Some(&golden), Some(&base)),
         "external data file"
     );
     assert!(!plan(&backed, None, None), "missing backing");
-    assert!(!plan(&plain, Some(&golden), Some(&plain)), "extra backing");
+    assert!(!plan(&base, Some(&golden), Some(&base)), "extra backing");
     assert!(
         !plan(&backed, Some(&golden), Some(&backed)),
         "golden with its own backing"
@@ -424,7 +426,7 @@ fn boot_metadata_may_reference_only_the_approved_golden() {
         !plan(&backed, Some(&golden), None),
         "golden without its header"
     );
-    assert!(!plan(&plain, None, Some(&plain)), "header without a golden");
+    assert!(!plan(&base, None, Some(&base)), "header without a golden");
 }
 
 #[test]

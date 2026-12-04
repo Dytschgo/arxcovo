@@ -637,7 +637,8 @@ fn contract_f_volume_reservation_conservative() {
                     }
                 }
             }
-            let reply = h.deploy(100 + rev as u32, PROJECT, rev, &digest);
+            let op_id = 100 + u32::try_from(rev).expect("rev fits in u32");
+            let reply = h.deploy(op_id, PROJECT, rev, &digest);
             if rev <= MAX_VOLUMES as u64 {
                 assert!(matches!(
                     reply,
@@ -645,7 +646,7 @@ fn contract_f_volume_reservation_conservative() {
                 ));
                 h.settle();
                 assert_eq!(
-                    h.operation(100 + rev as u32).failure,
+                    h.operation(op_id).failure,
                     Some(FailureCode::VolumeFailed),
                     "rev {rev}"
                 );

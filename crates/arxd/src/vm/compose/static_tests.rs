@@ -270,13 +270,16 @@ async fn static_compose_private_routes_use_the_exact_origin_and_wire_boot() -> R
         routes: ["a", "b"]
             .into_iter()
             .enumerate()
-            .map(|(slot, name)| RouteTarget {
-                hostname: format!("{name}.owner.invalid"),
-                project_id: format!("app-{name}"),
-                service: "web".into(),
-                project_slot: slot as u8,
-                service_index: 0,
-                route_slot: slot as u8,
+            .map(|(slot, name)| {
+                let slot = u8::try_from(slot).unwrap();
+                RouteTarget {
+                    hostname: format!("{name}.owner.invalid"),
+                    project_id: format!("app-{name}"),
+                    service: "web".into(),
+                    project_slot: slot,
+                    service_index: 0,
+                    route_slot: slot,
+                }
             })
             .collect(),
     };

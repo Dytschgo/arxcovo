@@ -670,7 +670,7 @@ fn concurrent_duplicate_admission_has_one_worker() {
         match result {
             Admission::Admitted(pending) => assert!(worker.replace(pending).is_none()),
             Admission::Existing(receipt) => assert!(lookup.replace(receipt).is_none()),
-            other => panic!("unanticipated admission: {other:?}"),
+            Admission::Refused(refusal) => panic!("unanticipated admission: {refusal:?}"),
         }
     }
     assert_eq!(worker.unwrap().activity_id(), lookup.unwrap().activity_id);

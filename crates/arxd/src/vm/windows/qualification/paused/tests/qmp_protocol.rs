@@ -178,8 +178,7 @@ async fn acknowledgement_cannot_cure_late_stdio_write() {
             host.written
                 .borrow()
                 .iter()
-                .filter(|&&c| c == b'\n')
-                .count(),
+                .fold(0usize, |count, &c| count + usize::from(c == b'\n')),
             write
         );
         assert!(!host.steps().contains(&Step::VerifyOpens));
@@ -235,8 +234,7 @@ async fn child_exit_at_either_accelerator_liveness_gate_names_the_gate_and_snaps
             host.written
                 .borrow()
                 .iter()
-                .filter(|&&c| c == b'\n')
-                .count(),
+                .fold(0usize, |count, &c| count + usize::from(c == b'\n')),
             commands
         );
         assert!(!host.completed_phases.get().prelaunch);

@@ -688,7 +688,7 @@ impl Controller {
     async fn confirm_admission<'a, R, F: Future<Output = Result<(R, AdmissionRead), Reply>>>(
         &self,
         node: &'a RetainedNode,
-        _position: LogPos,
+        position: LogPos,
         deadline: Instant,
         observe: impl FnOnce(NodeGuard<'a>) -> F,
     ) -> Reply {
@@ -703,10 +703,10 @@ impl Controller {
             _ => {
                 #[cfg(test)]
                 if self.hooks.active.load(Ordering::Relaxed) {
-                    eprintln!(
-                        "C10 post-apply membership confirmation unavailable at {_position:?}"
-                    );
+                    eprintln!("C10 post-apply membership confirmation unavailable at {position:?}");
                 }
+                #[cfg(not(test))]
+                let _ = position;
                 Reply::Unknown
             }
         }

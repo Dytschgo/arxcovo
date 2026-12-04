@@ -62,7 +62,7 @@ const UNIX: &str = "/run/arxcovo/arxd.sock";
 const WINDOWS: &str = r"\\.\pipe\arxcovo-arxd";
 fn random(raw: &mut [u8; 32]) -> Result<(), ClientError> {
     for (i, b) in raw.iter_mut().enumerate() {
-        *b = 0xa5 ^ i as u8;
+        *b = 0xa5 ^ u8::try_from(i).unwrap();
     }
     Ok(())
 }

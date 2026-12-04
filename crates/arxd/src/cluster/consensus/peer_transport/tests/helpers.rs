@@ -104,7 +104,7 @@ impl Identity {
     }
 }
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     sm: SmAdapter,
     root: CertificateDer<'static>,
     issuer: Issuer<'static, KeyPair>,
@@ -161,7 +161,7 @@ impl Fixture {
         )
         .unwrap();
         Self {
-            _dir: dir,
+            dir,
             sm: SmAdapter(Arc::new(Mutex::new(store))),
             root,
             issuer,

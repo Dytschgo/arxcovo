@@ -946,7 +946,7 @@ pub(in crate::vm::windows::qualification) fn fixture_targets() -> Vec<Target> {
             transport,
             destination: None,
             evidence_type: None,
-            identity: [index as u8 + 1; 32],
+            identity: [u8::try_from(index + 1).unwrap(); 32],
         })
         .collect();
     targets.push(Target {
@@ -991,7 +991,8 @@ pub(in crate::vm::windows) fn listener(
     // listener on the same port, including a dual-stack wildcard.
     let ipv4 = listener_table(2, 6)?;
     let ipv6 = listener_table(23, 14)?;
-    let matches_port = |value: u32| u16::from_be(value as u16) == port;
+    let matches_port =
+        |value: u32| u16::from_be(u16::try_from(value & 0xffff).unwrap_or(0)) == port;
     if ipv6.chunks_exact(14).any(|row| matches_port(row[5])) {
         return Err(ENDPOINT);
     }

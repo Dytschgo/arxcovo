@@ -355,7 +355,7 @@ impl SelectedStatic {
             Work::Stop => {
                 let target = supervisor
                     .static_runs
-                    .with_entry(id, |item| item.cloned())?
+                    .with_entry(id, crate::mcp::vm::owned_worker::clone_entry)?
                     .filter(|run| run.origin.get().is_some())
                     .ok_or(NOT_READY)?;
                 let stopped = HostObservation {

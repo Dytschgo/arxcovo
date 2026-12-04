@@ -97,14 +97,14 @@ fn late_boot_registration_does_not_remove_successor() {
     let vm = [2; 16];
     let predecessor = runs.register(vm, 1).unwrap();
     assert_eq!(runs.register(vm, 2).err().unwrap().0, "busy");
-    assert_eq!(runs.with_entry(vm, |item| item.copied()).unwrap(), Some(1));
+    assert_eq!(runs.with_entry(vm, clone_entry).unwrap(), Some(1));
     // Model a retired run whose task still holds its old registration.
     runs.0.lock().unwrap().remove(&vm).unwrap();
     let successor = runs.register(vm, 2).unwrap();
     drop(predecessor);
-    assert_eq!(runs.with_entry(vm, |item| item.copied()).unwrap(), Some(2));
+    assert_eq!(runs.with_entry(vm, clone_entry).unwrap(), Some(2));
     drop(successor);
-    assert_eq!(runs.with_entry(vm, |item| item.copied()).unwrap(), None);
+    assert_eq!(runs.with_entry(vm, clone_entry).unwrap(), None);
 }
 
 fn serialized_executor() -> Runtime {

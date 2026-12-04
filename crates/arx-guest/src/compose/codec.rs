@@ -156,7 +156,7 @@ pub(crate) fn decode_base64(text: &str, max: usize) -> Option<Vec<u8>> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            out.push((acc >> bits) as u8);
+            out.push(u8::try_from((acc >> bits) & 0xff).unwrap_or_default());
             acc &= (1 << bits) - 1;
         }
     }

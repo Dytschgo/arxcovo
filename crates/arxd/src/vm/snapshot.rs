@@ -613,7 +613,9 @@ impl CopyRun<'_> {
         let mut offset = 0;
         while offset < pin.size {
             self.checkpoint(custody)?;
-            let take = (pin.size - offset).min(buffer.len() as u64) as usize;
+            let take = usize::try_from(pin.size - offset)
+                .unwrap_or(buffer.len())
+                .min(buffer.len());
             let bytes = &mut buffer[..take];
             custody.read(phase.side(), file, offset, bytes, &self.budget)?;
             hash.update(&*bytes);
@@ -657,13 +659,13 @@ impl CopyRun<'_> {
             .transpose()?;
         self.checkpoint(custody)?;
         custody.read(side, FileRole::Disk, 0, header, &self.budget)?;
-        let size = self.plan.source().compatibility.virtual_disk_bytes;
+        let virtual_bytes = self.plan.source().compatibility.virtual_disk_bytes;
         let info = SnapshotInfo::checked(
             disk,
             role,
             header,
             backing.as_ref().map(|a| (a, backing_header.as_slice())),
-            size,
+            virtual_bytes,
         )
         .map_err(|_| Refusal::Header)?;
         self.checkpoint(custody)?;
@@ -673,7 +675,7 @@ impl CopyRun<'_> {
         qemu_img::parse_info(
             output.get(..len).ok_or(Refusal::Inspection)?,
             info.path(),
-            size,
+            virtual_bytes,
             self.plan.max_file_bytes,
             golden.map(|golden| &golden.path),
         )
@@ -921,7 +923,7 @@ mod tests {
         if let Some(backing) = backing {
             let path = backing.as_str().as_bytes();
             bytes[8..16].copy_from_slice(&128_u64.to_be_bytes());
-            bytes[16..20].copy_from_slice(&(path.len() as u32).to_be_bytes());
+            bytes[16..20].copy_from_slice(&u32::try_from(path.len()).unwrap().to_be_bytes());
             bytes[104..108].copy_from_slice(&0xe279_2aca_u32.to_be_bytes());
             bytes[108..112].copy_from_slice(&5_u32.to_be_bytes());
             bytes[112..117].copy_from_slice(b"qcow2");
@@ -1281,7 +1283,7 @@ mod tests {
                 Side::Staging => &self.staging[i],
                 Side::Active => panic!("restore attempted to copy the displaced pair"),
             };
-            let offset = offset as usize;
+            let offset = usize::try_from(offset).map_err(|_| Refusal::Io)?;
             let end = offset + buffer.len();
             buffer.copy_from_slice(bytes.get(offset..end).ok_or(Refusal::Io)?);
             self.bytes_read += buffer.len();

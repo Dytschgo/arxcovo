@@ -554,8 +554,8 @@ impl<S: SelectedSource, C: Clock> Intent<'_, S, C> {
             (
                 AdmittedEffect::Build { .. } | AdmittedEffect::Clone { .. },
                 PlanKind::Inspect | PlanKind::InspectWritable | PlanKind::Mutate,
-            ) => recipe.is_none(),
-            (AdmittedEffect::Snapshot, PlanKind::InspectWritable) => recipe.is_none(),
+            )
+            | (AdmittedEffect::Snapshot, PlanKind::InspectWritable) => recipe.is_none(),
             _ => false,
         }
     }

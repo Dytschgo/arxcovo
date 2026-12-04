@@ -149,7 +149,7 @@ pub(crate) struct SidRef<'a> {
     _lifetime: PhantomData<&'a [u8]>,
 }
 
-impl<'a> SidRef<'a> {
+impl SidRef<'_> {
     /// # Safety
     /// `sid` is null or points at a SID that remains valid for `'a`.
     pub(crate) unsafe fn from_raw(sid: PSID) -> Self {
@@ -508,10 +508,11 @@ pub(crate) fn socket_option(
         SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, setsockopt,
     };
     let size = i32::try_from(size_of_val(&value)).map_err(io::Error::other)?;
+    let raw_socket = usize::try_from(socket.as_raw_socket()).map_err(io::Error::other)?;
     // The socket is borrowed and the i32 matches the WinSock option payload.
     unsafe {
         if setsockopt(
-            socket.as_raw_socket() as usize,
+            raw_socket,
             SOL_SOCKET,
             option,
             (&raw const value).cast(),

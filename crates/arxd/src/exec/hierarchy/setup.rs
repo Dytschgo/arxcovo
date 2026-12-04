@@ -310,7 +310,7 @@ fn body<F: CgroupFs + ?Sized>(
     )?;
     stopped(token)?;
     Ok(SetupEvidence {
-        leaves_removed: leaves.len() as u8,
+        leaves_removed: u8::try_from(leaves.len()).unwrap_or(u8::MAX),
         runs_created: created,
         unit_written: true,
         runs_written: true,

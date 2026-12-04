@@ -658,7 +658,7 @@ impl<'a> NativeDisposal<'a> {
         let leaf_file = leaf_name(slot);
         let (custody, slot_disp) = self.ledger.slot_disposal(slot)?;
         match (custody, slot_disp) {
-            (Leaf::NeverAttempted, SlotDisposal::None) => {
+            (Leaf::NeverAttempted | Leaf::Absent, SlotDisposal::None) => {
                 if planned.require_identified
                     || planned.expected_identity.is_some()
                     || planned.expected_directory.is_some()
@@ -683,20 +683,6 @@ impl<'a> NativeDisposal<'a> {
                 self.ledger.settle_slot_intent(gen_scope, slot, present)?;
                 if present { Err(PATH) } else { Ok(()) }
             }
-            (Leaf::Absent, SlotDisposal::None) => {
-                if planned.require_identified
-                    || planned.expected_identity.is_some()
-                    || planned.expected_directory.is_some()
-                {
-                    return Err(PATH);
-                }
-                WorkspaceCustody::production(&ws.root, &ws.lease)?;
-                if observe(&ws.root.leaf, &leaf_file, Node::File)? != Presence::Absent {
-                    return Err(PATH);
-                }
-                Ok(())
-            }
-            (Leaf::Unidentified, _) => Err(PATH),
             (Leaf::Identified(recorded_file) | Leaf::Verified(recorded_file, _), disp) => {
                 let expected = FileIdentity {
                     volume: gen_scope.production.volume,
