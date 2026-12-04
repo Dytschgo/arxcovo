@@ -211,7 +211,7 @@ async fn journey() {
     #[cfg(windows)]
     let wrong = String::from("S-1-5-18");
     #[cfg(unix)]
-    let wrong = (unsafe { libc::geteuid() } ^ 1).to_string();
+    let wrong = (crate::unix_ffi::effective_uid() ^ 1).to_string();
     let rejected = local::connect_vm_fixture(&h.endpoint.address, &wrong, &h.tokens[0]).await;
     assert_eq!(
         rejected.err().unwrap().to_string(),

@@ -4,7 +4,7 @@ use super::*;
 use std::{
     ffi::CString,
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{AsFd, AsRawFd, FromRawFd},
         unix::fs::MetadataExt,
     },
 };
@@ -79,12 +79,10 @@ pub fn open(path: &Path, directory: bool, _read: bool, trusted: bool) -> Result<
             | libc::O_NOFOLLOW
             | libc::O_NONBLOCK
             | if dir { libc::O_DIRECTORY } else { 0 };
-        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(Error::Layout);
-        }
+        let opened =
+            crate::unix_ffi::openat(file.as_fd(), &name, flags).map_err(|_| Error::Layout)?;
         ancestors.push(file);
-        file = unsafe { File::from_raw_fd(fd) };
+        file = File::from(opened);
     }
     local(&file)?;
     let m = file.metadata().map_err(|_| Error::Layout)?;
@@ -120,28 +118,26 @@ fn endpoint_child(
     name: &std::ffi::CStr,
     #[cfg(test)] owner: (u32, u32),
 ) -> Result<Observed, Error> {
-    let created = unsafe { libc::mkdirat(parent.file.as_raw_fd(), name.as_ptr(), 0o755) } == 0;
-    if !created && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
-        return Err(Error::Permissions);
-    }
-    let raw = unsafe {
-        libc::openat(
-            parent.file.as_raw_fd(),
-            name.as_ptr(),
+    let created = match crate::unix_ffi::mkdirat(parent.file.as_fd(), name, 0o755) {
+        Ok(()) => true,
+        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => false,
+        Err(_) => return Err(Error::Permissions),
+    };
+    let file = File::from(
+        crate::unix_ffi::openat(
+            parent.file.as_fd(),
+            name,
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
-    };
-    if raw < 0 {
-        return Err(Error::Permissions);
-    }
-    let file = unsafe { File::from_raw_fd(raw) };
+        .map_err(|_| Error::Permissions)?,
+    );
     local(&file)?;
     protection(&file)?; // ACL must be known empty before any mode/owner operation.
     #[cfg(not(test))]
     let owner = (0, 0);
     if created {
-        if unsafe { libc::fchown(file.as_raw_fd(), owner.0, owner.1) } != 0
-            || unsafe { libc::fchmod(file.as_raw_fd(), 0o755) } != 0
+        if crate::unix_ffi::fchown(file.as_fd(), owner.0, owner.1).is_err()
+            || crate::unix_ffi::fchmod(file.as_fd(), 0o755).is_err()
         {
             return Err(Error::Permissions);
         }
@@ -318,11 +314,14 @@ mod tests {
     fn endpoint_creation_is_exclusive_and_never_repairs() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         assert!(
-            unsafe { libc::geteuid() } != 0,
+            crate::unix_ffi::effective_uid() != 0,
             "ordinary-user fixtures only"
         );
         let dir = tempfile::tempdir().unwrap();
-        let owner = unsafe { (libc::geteuid(), libc::getegid()) };
+        let owner = (
+            crate::unix_ffi::effective_uid(),
+            crate::unix_ffi::effective_gid(),
+        );
         let mut groups = [0 as libc::gid_t; 1024];
         let count = unsafe { libc::getgroups(groups.len() as i32, groups.as_mut_ptr()) };
         assert!(count >= 0, "fixture groups available");
@@ -332,7 +331,7 @@ mod tests {
             .find(|g| *g != owner.1)
             .expect("fixture requires another own member group");
         let parent = owned_parent(dir.path());
-        assert!(unsafe { libc::fchown(parent.file.as_raw_fd(), owner.0, other) } == 0);
+        assert!(crate::unix_ffi::fchown(parent.file.as_fd(), owner.0, other).is_ok());
         let first = endpoint_child(owned_parent(dir.path()), c"run", owner).unwrap();
         let before = first.file.metadata().unwrap();
         assert!(
@@ -340,10 +339,10 @@ mod tests {
         );
         let again = endpoint_child(owned_parent(dir.path()), c"run", owner).unwrap();
         assert!(again.file.metadata().unwrap().ino() == before.ino());
-        assert!(unsafe { libc::fchown(first.file.as_raw_fd(), owner.0, other) } == 0);
+        assert!(crate::unix_ffi::fchown(first.file.as_fd(), owner.0, other).is_ok());
         assert!(endpoint_child(owned_parent(dir.path()), c"run", owner).is_err());
         assert!(first.file.metadata().unwrap().gid() == other);
-        assert!(unsafe { libc::fchown(first.file.as_raw_fd(), owner.0, owner.1) } == 0);
+        assert!(crate::unix_ffi::fchown(first.file.as_fd(), owner.0, owner.1).is_ok());
         std::fs::set_permissions(
             dir.path().join("run"),
             std::fs::Permissions::from_mode(0o775),

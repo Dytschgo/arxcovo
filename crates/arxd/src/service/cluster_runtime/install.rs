@@ -21,7 +21,7 @@ use std::{
     io::{Seek, Write},
     net::IpAddr,
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{AsFd, AsRawFd},
         unix::{
             ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt},
@@ -394,25 +394,11 @@ fn identity(file: &File) -> Result<Object, InstallError> {
 
 /// The object a single name in `dir` refers to, without following a symlink.
 fn entry(dir: &File, name: &CString) -> Result<Option<Object>, InstallError> {
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: dir is live, name is NUL terminated and stat is writable storage.
-    let rc = unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc != 0 {
-        return match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::ENOENT) => Ok(None),
-            _ => Err(InstallError::Io),
-        };
+    match crate::unix_ffi::fstatat(dir.as_fd(), name, libc::AT_SYMLINK_NOFOLLOW) {
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+        Err(_) => Err(InstallError::Io),
+        Ok(stat) => Ok(Some((stat.st_dev, stat.st_ino))),
     }
-    // SAFETY: a successful fstatat initialized stat.
-    let stat = unsafe { stat.assume_init() };
-    Ok(Some((stat.st_dev, stat.st_ino)))
 }
 
 /// An ancestor component: owned by root or the daemon, and not writable by
@@ -469,20 +455,13 @@ fn open_parent(parent: &Path, daemon: u32, caller: u32) -> Result<File, InstallE
         // Intermediate components are path handles; the output directory is
         // opened for reading so it can stage, link and sync.
         let access = if last { libc::O_RDONLY } else { libc::O_PATH };
-        // SAFETY: dir is a live directory descriptor and name is one
-        // NUL-terminated component. The returned descriptor is owned.
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd == -1 {
-            return Err(InstallError::Layout);
-        }
-        // SAFETY: openat succeeded and returned a new descriptor.
-        dir = unsafe { File::from_raw_fd(fd) };
+        let opened = crate::unix_ffi::openat(
+            dir.as_fd(),
+            name,
+            access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+        .map_err(|_| InstallError::Layout)?;
+        dir = File::from(opened);
         if last {
             qualify_parent(&dir, caller)?;
         } else {
@@ -511,32 +490,26 @@ fn write_private(
     let parent = out.parent().ok_or(InstallError::Argument)?;
     let name = CString::new(out.file_name().ok_or(InstallError::Argument)?.as_bytes())
         .map_err(|_| InstallError::Argument)?;
-    // SAFETY: geteuid takes no pointers.
-    let caller = unsafe { libc::geteuid() };
+    let caller = crate::unix_ffi::effective_uid();
     let dir = open_parent(parent, owner.0, caller)?;
     let parent_object = identity(&dir)?;
     if entry(&dir, &name)?.is_some() {
         return Err(InstallError::Exists);
     }
-    // SAFETY: dir is live and "." names that directory.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            c".".as_ptr(),
-            libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if fd == -1 {
+    let mut file = match crate::unix_ffi::openat_create(
+        dir.as_fd(),
+        c".",
+        libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+        0o600,
+    ) {
+        Ok(owned) => File::from(owned),
         // No O_TMPFILE support on this filesystem: refuse rather than stage
         // under a mutable name.
-        return Err(InstallError::Io);
-    }
-    // SAFETY: openat returned a new descriptor owned here.
-    let mut file = unsafe { File::from_raw_fd(fd) };
+        Err(_) => return Err(InstallError::Io),
+    };
     file.write_all(bytes).map_err(|_| InstallError::Io)?;
-    // SAFETY: fd is the live descriptor owned by file.
-    if unsafe { libc::fchown(fd, owner.0, owner.1) } != 0 || unsafe { libc::fchmod(fd, 0o600) } != 0
+    if crate::unix_ffi::fchown(file.as_fd(), owner.0, owner.1).is_err()
+        || crate::unix_ffi::fchmod(file.as_fd(), 0o600).is_err()
     {
         return Err(InstallError::Io);
     }
@@ -548,7 +521,8 @@ fn write_private(
     if vet(out, Some(&file)) != Some(expected) {
         return Err(InstallError::Layout);
     }
-    let source = CString::new(format!("/proc/self/fd/{fd}")).map_err(|_| InstallError::Io)?;
+    let source = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map_err(|_| InstallError::Io)?;
     // SAFETY: source names this process's live staged descriptor, dir is the
     // qualified directory and name is one NUL-terminated component.
     let rc = unsafe {
@@ -579,8 +553,7 @@ fn write_private(
         // Only the caller can change names in the qualified directory, so the
         // name still refers to the linked file when it is removed.
         if entry(&dir, &name).ok().flatten() == Some(expected.file) {
-            // SAFETY: dir is live and name is a single NUL-terminated component.
-            unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+            let _ = crate::unix_ffi::unlinkat(dir.as_fd(), &name, 0);
         }
         return Err(error);
     }

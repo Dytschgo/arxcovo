@@ -483,7 +483,7 @@ pub(crate) fn require_service_identity() -> Result<(), Error> {
     #[cfg(windows)]
     let valid = crate::local::current_identity().map_err(|_| Error::Permissions)? == "S-1-5-18";
     #[cfg(unix)]
-    let valid = unsafe { libc::geteuid() == 0 && libc::getegid() == 0 };
+    let valid = crate::unix_ffi::effective_uid() == 0 && crate::unix_ffi::effective_gid() == 0;
     if valid {
         Ok(())
     } else {

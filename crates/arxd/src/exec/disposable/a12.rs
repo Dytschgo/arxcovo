@@ -261,7 +261,12 @@ fn exercise(
 mod native {
     use super::*;
     use crate::exec::hierarchy::setup::CgroupFs;
-    use std::{cell::RefCell, fs::File, os::fd::AsRawFd, os::unix::fs::MetadataExt};
+    use std::{
+        cell::RefCell,
+        fs::File,
+        os::fd::{AsFd, AsRawFd},
+        os::unix::fs::MetadataExt,
+    };
 
     struct Prepared {
         config: OwnerConfig,
@@ -273,7 +278,7 @@ mod native {
     }
     fn root_open(path: &Path) -> Option<File> {
         // Component-wise O_NOFOLLOW with root-owned, nonwritable ancestry.
-        use std::{ffi::CString, os::fd::FromRawFd};
+        use std::ffi::CString;
         if !path.is_absolute() {
             return None;
         }
@@ -287,17 +292,14 @@ mod native {
                 return None;
             };
             let name = CString::new(part.as_encoded_bytes()).ok()?;
-            let fd = unsafe {
-                libc::openat(
-                    file.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
+            let Ok(opened) = crate::unix_ffi::openat(
+                file.as_fd(),
+                &name,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            ) else {
                 return None;
-            }
-            file = unsafe { File::from_raw_fd(fd) };
+            };
+            file = File::from(opened);
         }
         Some(file)
     }
@@ -353,7 +355,6 @@ mod native {
         })
     }
     fn workspace_pin(path: &Path, expected_root: &Pin) -> Option<Pin> {
-        use std::os::fd::FromRawFd;
         let root = root_open(path.parent()?)?;
         let m = root.metadata().ok()?;
         if (m.dev(), m.ino(), m.mode(), m.uid(), m.gid())
@@ -367,17 +368,14 @@ mod native {
         {
             return None;
         }
-        let fd = unsafe {
-            libc::openat(
-                root.as_raw_fd(),
-                c"workspace".as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
+        let Ok(opened) = crate::unix_ffi::openat(
+            root.as_fd(),
+            c"workspace",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ) else {
             return None;
-        }
-        let file = unsafe { File::from_raw_fd(fd) };
+        };
+        let file = File::from(opened);
         let m = file.metadata().ok()?;
         Some(Pin {
             dev: m.dev(),
@@ -627,23 +625,12 @@ mod native {
             let empty = hierarchy::fake::a5::empty(&self.fs, &self.runs).is_ok();
             let removed = self.held.as_ref().is_none_or(|(name, held)| {
                 let name = std::ffi::CString::new(name.as_slice()).unwrap();
-                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
                 // Keep the inode descriptor until literal no-follow absence is observed.
                 let _ = held.as_raw_fd();
-                (unsafe {
-                    libc::fstatat(
-                        self.runs_fd(),
-                        name.as_ptr(),
-                        st.as_mut_ptr(),
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
-                }) < 0
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+                crate::unix_ffi::fstatat(self.parent.as_fd(), &name, libc::AT_SYMLINK_NOFOLLOW)
+                    .is_err_and(|error| error.raw_os_error() == Some(libc::ENOENT))
             });
             empty && removed
-        }
-        fn runs_fd(&self) -> i32 {
-            self.parent.as_raw_fd()
         }
     }
 

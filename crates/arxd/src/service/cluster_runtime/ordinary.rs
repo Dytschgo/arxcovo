@@ -263,8 +263,7 @@ mod tests {
         fs::create_dir_all(&workspace).unwrap();
 
         let before = filesystem_ids();
-        // SAFETY: the effective UID query takes no pointer arguments.
-        let root_caller = unsafe { libc::geteuid() } == 0;
+        let root_caller = crate::unix_ffi::effective_uid() == 0;
         let build = if root_caller {
             assert_eq!(before.0, 0);
             fs::set_permissions(root.path(), fs::Permissions::from_mode(0o711)).unwrap();

@@ -120,7 +120,6 @@ pub(super) fn native_query() -> Query {
 fn native_capture(args: &[&str]) -> Capture {
     use std::{
         io::Read,
-        os::fd::AsRawFd,
         process::{Child, Command, Stdio},
         time::Instant,
     };
@@ -148,18 +147,16 @@ fn native_capture(args: &[&str]) -> Capture {
             Ok(())
         }
         fn setup(&mut self) -> Result<(), ()> {
+            use std::os::fd::AsFd;
             let child = self.child.as_ref().ok_or(())?;
-            let fds = [
-                child.stdout.as_ref().ok_or(())?.as_raw_fd(),
-                child.stderr.as_ref().ok_or(())?.as_raw_fd(),
+            let pipes = [
+                child.stdout.as_ref().ok_or(())?.as_fd(),
+                child.stderr.as_ref().ok_or(())?.as_fd(),
             ];
-            for fd in fds {
-                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-                if flags < 0
-                    || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-                {
-                    return Err(());
-                }
+            for pipe in pipes {
+                let flags = crate::unix_ffi::status_flags(pipe).map_err(|_| ())?;
+                crate::unix_ffi::set_status_flags(pipe, flags | libc::O_NONBLOCK)
+                    .map_err(|_| ())?;
             }
             Ok(())
         }

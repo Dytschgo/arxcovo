@@ -9,6 +9,8 @@ mod mcp;
 mod security;
 pub mod service;
 pub mod store;
+#[cfg(unix)]
+pub(crate) mod unix_ffi;
 pub mod vault;
 pub mod vm;
 pub(crate) mod win32;

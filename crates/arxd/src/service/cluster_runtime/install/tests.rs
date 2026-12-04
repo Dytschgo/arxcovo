@@ -18,8 +18,10 @@ impl Fixture {
     /// The `private_fixture` layout from `cluster_runtime::tests`, without a
     /// configuration file. Root tests use an unprivileged daemon identity.
     fn new() -> Self {
-        // SAFETY: scalar identity getters take no pointers.
-        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let (euid, egid) = (
+            crate::unix_ffi::effective_uid(),
+            crate::unix_ffi::effective_gid(),
+        );
         let (uid, gid) = if euid == 0 {
             (65534, 65534)
         } else {
@@ -66,8 +68,7 @@ impl Fixture {
     }
 
     fn qualify(&self, path: &Path, mode: u32) {
-        // SAFETY: geteuid takes no pointers.
-        if unsafe { libc::geteuid() } == 0 {
+        if crate::unix_ffi::effective_uid() == 0 {
             std::os::unix::fs::chown(path, Some(self.uid), Some(self.gid)).unwrap();
         }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -433,8 +434,7 @@ fn output_directory_is_caller_owned_and_writable_by_nobody_else() {
         assert!(fixture.entries("config").is_empty());
     }
     fixture.chmod("config", 0o711);
-    // SAFETY: geteuid takes no pointers.
-    if unsafe { libc::geteuid() } == 0 {
+    if crate::unix_ffi::effective_uid() == 0 {
         // A daemon-owned output directory is refused.
         let config = fixture.path("config");
         std::os::unix::fs::chown(&config, Some(fixture.uid), Some(fixture.gid)).unwrap();
@@ -477,8 +477,7 @@ fn search_permission_uses_owner_group_and_other_bits() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("d");
     std::fs::create_dir(&dir).unwrap();
-    // SAFETY: geteuid takes no pointers.
-    if unsafe { libc::geteuid() } == 0 {
+    if crate::unix_ffi::effective_uid() == 0 {
         // Root bypasses the bits; give the directory an ordinary owner.
         std::os::unix::fs::chown(&dir, Some(65534), Some(65534)).unwrap();
     }
@@ -572,8 +571,7 @@ fn runtime_identities_must_search_every_directory_they_traverse() {
     fixture.chmod("config", 0o700);
     let (settings, _, pass) = check();
     assert!(!chain_reachable(&pass, &out, false, &member));
-    // SAFETY: geteuid takes no pointers.
-    if unsafe { libc::geteuid() } == 0 {
+    if crate::unix_ffi::effective_uid() == 0 {
         // A root-owned 0700 output directory: the daemon cannot open the file.
         let (settings, _, pass) = check();
         assert!(!fixture.access().permits(&pass, &settings, &out));
@@ -750,8 +748,7 @@ fn daemon_traversal_ignores_supplementary_groups() {
     assert!(chain_reachable(&pass, control, true, &supplementary));
     assert!(!chain_reachable(&pass, &out, false, &worker_view));
     assert!(!chain_reachable(&pass, control, true, &worker_view));
-    // SAFETY: geteuid takes no pointers.
-    if unsafe { libc::geteuid() } == 0 {
+    if crate::unix_ffi::effective_uid() == 0 {
         // Full flow as root: the root directory belongs to another account and
         // a group the daemon holds only as a supplementary group.
         let group = primary;
@@ -1044,8 +1041,12 @@ fn publish_checks_arguments_then_requires_full_root() {
     let mut bad = request(Role::Founder);
     bad.owner_socket = "/owner.sock".into();
     assert_eq!(publish(&bad, &layout), Err(InstallError::Argument));
-    // SAFETY: scalar identity getters take no pointers.
-    if unsafe { libc::getuid() | libc::geteuid() | libc::getgid() | libc::getegid() } != 0 {
+    if (crate::unix_ffi::real_uid()
+        | crate::unix_ffi::effective_uid()
+        | crate::unix_ffi::real_gid()
+        | crate::unix_ffi::effective_gid())
+        != 0
+    {
         assert_eq!(
             publish(&request(Role::Founder), &layout),
             Err(InstallError::OwnerRequired)
@@ -1078,8 +1079,7 @@ fn configure_preflight_runs_the_start_time_launch_checks() {
         Child::preflight(&relative, &layout, &service).err(),
         Some(crate::service::ExitCode::Config)
     );
-    // SAFETY: geteuid takes no pointers.
-    if unsafe { libc::geteuid() } != 0 {
+    if crate::unix_ffi::effective_uid() != 0 {
         assert_eq!(
             Child::preflight(launch, &layout, &service).err(),
             Some(crate::service::ExitCode::Permissions)

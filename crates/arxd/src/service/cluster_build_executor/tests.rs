@@ -76,13 +76,10 @@ fn wire_bounds_and_shape() {
 #[test]
 fn actual_peer_identity_is_observed() {
     let (a, b) = UnixStream::pair().unwrap();
-    // SAFETY: these identity getters take no pointers.
-    let expected = unsafe {
-        Peer {
-            pid: libc::getpid(),
-            uid: libc::geteuid(),
-            gid: libc::getegid(),
-        }
+    let expected = Peer {
+        pid: crate::unix_ffi::process_id(),
+        uid: crate::unix_ffi::effective_uid(),
+        gid: crate::unix_ffi::effective_gid(),
     };
     assert_eq!(credentials(&a).unwrap(), expected);
     assert_eq!(credentials(&b).unwrap(), expected);
@@ -104,8 +101,7 @@ fn socket_connect_refuses_a_full_backlog_without_a_blocking_wait() {
 
 #[test]
 fn nonroot_cannot_enter_broker() {
-    // SAFETY: identity getter takes no pointers.
-    if unsafe { libc::geteuid() } != 0 {
+    if crate::unix_ffi::effective_uid() != 0 {
         assert_eq!(
             entry(&["cluster-build-broker".into(), "/unused".into()]),
             Some(1)
@@ -233,13 +229,10 @@ async fn lost_and_unconfirmed_broker_replies_cannot_authorize_cluster_close() {
         let directory = crate::service::application::tests::private_temp();
         let socket = directory.path().join(SOCKET);
         let listener = UnixListener::bind(&socket).unwrap();
-        // SAFETY: the test-only client pins this in-process test listener's kernel identity.
-        let peer = unsafe {
-            Peer {
-                pid: libc::getpid(),
-                uid: libc::geteuid(),
-                gid: libc::getegid(),
-            }
+        let peer = Peer {
+            pid: crate::unix_ffi::process_id(),
+            uid: crate::unix_ffi::effective_uid(),
+            gid: crate::unix_ffi::effective_gid(),
         };
         let executor = Execution::cluster_broker(
             Arc::new(Client {
@@ -346,8 +339,7 @@ async fn lost_and_unconfirmed_broker_replies_cannot_authorize_cluster_close() {
 #[test]
 #[ignore = "root-only refusal in the isolated QEMU validation guest"]
 fn root_refuses_unqualified_runner_profile() {
-    // SAFETY: this identity getter takes no pointers.
-    assert_eq!(unsafe { libc::geteuid() }, 0);
+    assert_eq!(crate::unix_ffi::effective_uid(), 0);
     let config = crate::service::config::tests::parse(
         crate::service::config::tests::fixture(),
         &crate::service::config::tests::FakeResolver::default(),
@@ -368,8 +360,13 @@ async fn hosted_standard_build() {
     assert_eq!(std::env::var("ARX_EXEC_HOSTED").as_deref(), Ok("1"));
     let base = PathBuf::from(std::env::var_os("ARX_EXEC_BASE").unwrap());
     assert!(base.starts_with("/var/lib"));
-    // SAFETY: these identity getters take no pointers.
-    assert_eq!(unsafe { (libc::getuid(), libc::geteuid()) }, (21071, 21071));
+    assert_eq!(
+        (
+            crate::unix_ffi::real_uid(),
+            crate::unix_ffi::effective_uid()
+        ),
+        (21071, 21071)
+    );
     let socket = base.join("control/executor.sock");
     let retained_fd = File::open(base.join("daemon/wrap")).unwrap();
     let _daemon_control =
