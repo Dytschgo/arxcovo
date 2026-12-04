@@ -79,7 +79,7 @@ pub(super) fn local_sample(owner_session: u32) -> Option<LocalSample> {
     let mut session = 0;
     if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &raw mut session) } == 0
         || session != owner_session
-        || unsafe { WTSGetActiveConsoleSessionId() } != session
+        || active_console_session_id() != session
     {
         return None;
     }
@@ -109,7 +109,7 @@ pub(super) fn local_sample(owner_session: u32) -> Option<LocalSample> {
         let _host_station = super::super::desktop::host_station().ok()?;
         unsafe { GetLastInputInfo(&raw mut input) }
     };
-    if sampled == 0 || unsafe { WTSGetActiveConsoleSessionId() } != session {
+    if sampled == 0 || active_console_session_id() != session {
         return None;
     }
     Some(LocalSample {

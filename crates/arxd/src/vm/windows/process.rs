@@ -9,11 +9,14 @@ use crate::{
         qemu_args::{CommandPlan, SerialName},
         runtime::{NativeRefusal, fresh_observation},
     },
-    win32::{Attributes, owned, process_signaled as wait, succeeded},
+    win32::{
+        Attributes, handle_flags, owned, process_exit_code, process_signaled as wait,
+        resume_thread, succeeded,
+    },
 };
 use std::{
     io,
-    os::windows::io::{AsRawHandle, IntoRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, IntoRawHandle, OwnedHandle},
     path::Path,
     ptr::{null, null_mut},
     time::Duration,
@@ -21,9 +24,7 @@ use std::{
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::CreateProcessW;
 use windows_sys::Win32::{
-    Foundation::{
-        GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT,
-    },
+    Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT},
     Security::{PSID, SECURITY_ATTRIBUTES},
     Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA,
@@ -44,11 +45,10 @@ use windows_sys::Win32::{
         Pipes::{CreatePipe, GetNamedPipeServerProcessId},
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-            DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessId,
+            DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, GetProcessId,
             PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-            PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-            WaitForSingleObject,
+            PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, WaitForSingleObject,
         },
     },
 };
@@ -119,8 +119,7 @@ impl Job {
     }
 
     pub(super) fn verify_empty_noninheritable(&self) -> io::Result<()> {
-        let mut flags = 0;
-        succeeded(unsafe { GetHandleInformation(self.0.as_raw_handle(), &raw mut flags) })?;
+        let flags = handle_flags(self.0.as_handle())?;
         if flags & HANDLE_FLAG_INHERIT != 0 || self.active()? != 0 {
             return Err(io::Error::other("Job is inheritable or occupied"));
         }
@@ -298,7 +297,7 @@ impl Child {
             .take()
             .ok_or_else(|| io::Error::other("child already resumed"))?;
         // Only the retained primary thread may be released.
-        if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
+        if resume_thread(&thread) != 1 {
             return Err(io::Error::other("unexpected child suspend count"));
         }
         Ok(())
@@ -474,9 +473,10 @@ fn build_launch_attributes(
             .map_err(at(SpawnStage::Attributes))?;
     }
     for (index, handle) in handles.iter().copied().enumerate() {
-        let mut flags = 0;
         // Verify the exact distinct child ends and their inheritance flags.
-        succeeded(unsafe { GetHandleInformation(handle, &raw mut flags) })
+        // SAFETY: each handle is one of the three stdio handles just created
+        // for this child and remains open through the query.
+        let flags = handle_flags(unsafe { BorrowedHandle::borrow_raw(handle) })
             .map_err(at(SpawnStage::Attributes))?;
         if handles[..index].contains(&handle) || flags & HANDLE_FLAG_INHERIT == 0 {
             return Err(at(SpawnStage::Attributes)(io::Error::other(
@@ -753,11 +753,8 @@ pub(super) fn prove_serial_peer(
 
 impl Child {
     pub(super) fn exit_code(&self) -> Result<u32, NativeRefusal> {
-        let mut code = 0;
         // The caller has already observed a signaled held process.
-        succeeded(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &raw mut code) })
-            .map_err(|_| NativeRefusal::JobUnverified)?;
-        Ok(code)
+        process_exit_code(self.process.as_handle()).map_err(|_| NativeRefusal::JobUnverified)
     }
 }
 

@@ -188,15 +188,10 @@ impl CustodyCheckpoints for Recorder<'_> {
 /// and gives it the private root. The returned data keeps the SID at the
 /// same offset as `TOKEN_USER`, as `sid_ptr` expects.
 pub(in crate::vm::windows::qualification) fn default_owner_sid() -> (Vec<usize>, String) {
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
+    let token = current_process_token(TOKEN_QUERY).unwrap();
     let data = token_data(&token, TokenOwner).unwrap();
-    let sid = unsafe { (*data.as_ptr().cast::<TOKEN_OWNER>()).Owner };
-    let mut text = std::ptr::null_mut();
-    assert_ne!(unsafe { ConvertSidToStringSidW(sid, &raw mut text) }, 0);
-    let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
-    let string = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) }).unwrap();
-    unsafe { LocalFree(text.cast()) };
+    let sid = unsafe { SidRef::from_raw((*data.as_ptr().cast::<TOKEN_OWNER>()).Owner) };
+    let string = String::from_utf16(&sid_wide(sid, 256).unwrap()).unwrap();
     (data, string)
 }
 

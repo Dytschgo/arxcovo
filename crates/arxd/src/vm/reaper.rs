@@ -525,18 +525,17 @@ pub(crate) mod fixture {
 
     #[cfg(windows)]
     fn identity(file: &fs::File, directory: bool) -> Result<FileIdentity> {
-        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::io::AsHandle;
         use windows_sys::Win32::Storage::FileSystem::*;
-        let handle = file.as_raw_handle();
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let handle = file.as_handle();
         // The borrowed handle remains open for the synchronous query.
-        ensure!(
-            unsafe {
-                GetFileType(handle) == FILE_TYPE_DISK
-                    && GetFileInformationByHandle(handle, std::ptr::from_mut(&mut info)) != 0
-            },
-            "invalid fixture handle"
-        );
+        let info = if crate::win32::file_type(handle) == FILE_TYPE_DISK {
+            crate::win32::file_information(handle)
+        } else {
+            None
+        };
+        ensure!(info.is_some(), "invalid fixture handle");
+        let info = info.expect("disk file information");
         ensure!(
             info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
                 && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) == directory

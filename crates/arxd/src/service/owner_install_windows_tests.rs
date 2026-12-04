@@ -1,5 +1,6 @@
 use super::super::{layout::Layout, owner_scm::*};
 use super::*;
+use crate::win32::create_directory;
 use std::{cell::RefCell, io::Write, rc::Rc, time::Duration};
 type Log = Rc<RefCell<Vec<String>>>;
 thread_local! { static HOOK: RefCell<(Log, Option<usize>, usize)> = RefCell::new((Rc::default(), None, 0)); }
@@ -582,13 +583,7 @@ fn i9_descriptor_directory_and_binary_creator_owner() {
 fn unsafe_directory(path: &Path, text: &str) {
     let sd = descriptor(text).unwrap();
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())
-            .expect("size fits in u32"),
-        lpSecurityDescriptor: sd.as_ptr(),
-        bInheritHandle: 0,
-    };
-    assert_ne!(unsafe { CreateDirectoryW(name.as_ptr(), &raw const sa) }, 0);
+    assert_ne!(create_directory(&name, Some(&sd)), 0);
 }
 #[test]
 fn i5_acl_and_directory_types_refuse() {

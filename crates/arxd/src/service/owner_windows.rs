@@ -14,7 +14,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsHandle, AsRawHandle},
+    },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
@@ -36,6 +39,7 @@ fn digest(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }
 pub(super) use crate::win32::LocalSecurity as Local;
+use crate::win32::{drive_type, file_information};
 
 pub(super) fn descriptor(text: &str) -> Result<Local, Failure> {
     Local::parse(text).map_err(|_| Failure::Io)
@@ -138,9 +142,10 @@ fn open_failure(error: std::io::Error) -> Failure {
 }
 
 pub(super) fn structural(f: &File, directory: bool) -> Result<(), Failure> {
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &raw mut info) } == 0
-        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    let Some(info) = file_information(f.as_handle()) else {
+        return Err(Failure::RecoveryRequired);
+    };
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
         || (!directory && info.nNumberOfLinks != 1)
     {
@@ -258,15 +263,12 @@ pub(super) fn walk_chain(
         }
         let leaf = i == paths.len() - 1;
         if i == 0
-            && unsafe {
-                GetDriveTypeW(
-                    p.as_os_str()
-                        .encode_wide()
-                        .chain(Some(0))
-                        .collect::<Vec<_>>()
-                        .as_ptr(),
-                )
-            } != 3
+            && drive_type(
+                &p.as_os_str()
+                    .encode_wide()
+                    .chain(Some(0))
+                    .collect::<Vec<_>>(),
+            ) != 3
         {
             return Err(Error::Layout.into());
         }

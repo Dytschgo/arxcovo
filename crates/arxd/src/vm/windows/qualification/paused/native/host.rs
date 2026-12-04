@@ -685,11 +685,11 @@ impl<'a> Host for Windows<'a> {
         let mut state = slot.state.borrow_mut();
         let child = state.child.as_ref().ok_or(reason)?;
         let pid = child.verify_live().map_err(|_| reason)?;
-        let mut flags = 0;
-        if unsafe { GetHandleInformation(child.job.0.as_raw_handle(), &raw mut flags) } == 0
-            || flags & HANDLE_FLAG_INHERIT != 0
-            || !matches!(child.job.active(), Ok(1))
-        {
+        let flags = match handle_flags(child.job.0.as_handle()) {
+            Ok(flags) => flags,
+            Err(_) => return Err(reason),
+        };
+        if flags & HANDLE_FLAG_INHERIT != 0 || !matches!(child.job.active(), Ok(1)) {
             return Err(reason);
         }
         let watch = state.watch.as_ref().ok_or(reason)?;
@@ -739,15 +739,9 @@ impl<'a> Host for Windows<'a> {
             None => PausedChildState::Absent,
             Some(child) => match wait(&child.process, 0) {
                 Ok(false) => PausedChildState::Live,
-                Ok(true) => {
-                    let mut status = 0;
-                    let observed = unsafe {
-                        GetExitCodeProcess(child.process.as_raw_handle(), &raw mut status)
-                    };
-                    PausedChildState::Exited {
-                        status: (observed != 0).then_some(status),
-                    }
-                }
+                Ok(true) => PausedChildState::Exited {
+                    status: process_exit_code(child.process.as_handle()).ok(),
+                },
                 Err(_) => PausedChildState::Unavailable,
             },
         };

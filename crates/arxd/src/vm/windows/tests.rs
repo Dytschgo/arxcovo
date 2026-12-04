@@ -4,9 +4,7 @@ use std::{
     os::windows::fs::MetadataExt,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-};
+use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 
 mod qmp_stdio_fixture;
 

@@ -89,7 +89,7 @@ impl FixtureQualification {
     /// process, so the change never reaches another test.
     pub(crate) fn create_as_token_user() {
         crate::service::windows::set_current_token_owner().expect("TokenOwner = TokenUser");
-        let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
+        let token = current_process_token(TOKEN_QUERY).unwrap();
         let owner = token_data(&token, TokenOwner).unwrap();
         let user = token_data(&token, TokenUser).unwrap();
         // Both buffers stay alive across the comparison of their interior SIDs.

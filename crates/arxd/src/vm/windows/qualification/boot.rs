@@ -35,11 +35,7 @@ pub(super) fn marker() -> Result<[u8; 32], NativeRefusal> {
         unsafe { bytes.add(offset).cast::<u32>().read() }
     };
     let boot = read(BOOT_OFFSET);
-    if read(0) < HEADER_BYTES
-        || read(0) > length
-        || read(4) != unsafe { GetCurrentProcessId() }
-        || boot == 0
-    {
+    if read(0) < HEADER_BYTES || read(0) > length || read(4) != current_process_id() || boot == 0 {
         return Err(reason);
     }
     Ok(marker_from_id(boot))

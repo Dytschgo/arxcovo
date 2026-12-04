@@ -5,21 +5,31 @@
 use std::{
     fs::File,
     io,
+    marker::PhantomData,
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
     ptr::{null, null_mut},
 };
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
-    Foundation::{HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{
+        ERROR_INVALID_NAME, GetHandleInformation, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+        LocalFree, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     Security::{
         Authorization::{
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            ConvertStringSidToSidW,
         },
-        GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_ACCESS_MASK, TOKEN_INFORMATION_CLASS,
+        EqualSid, GetTokenInformation, PSID, SECURITY_ATTRIBUTES, TOKEN_ACCESS_MASK,
+        TOKEN_INFORMATION_CLASS, TOKEN_USER,
+    },
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, GetDriveTypeW,
+        GetFileInformationByHandle, GetFileType,
     },
     System::{
         JobObjects::{
@@ -27,10 +37,11 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         },
+        RemoteDesktop::WTSGetActiveConsoleSessionId,
         Threading::{
-            DeleteProcThreadAttributeList, GetCurrentProcess, InitializeProcThreadAttributeList,
-            LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, UpdateProcThreadAttribute,
-            WaitForSingleObject,
+            DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentProcessId,
+            GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+            OpenProcessToken, ResumeThread, UpdateProcThreadAttribute, WaitForSingleObject,
         },
     },
 };
@@ -98,7 +109,219 @@ pub(crate) fn process_token(process: HANDLE, access: TOKEN_ACCESS_MASK) -> io::R
 /// The current process's primary token with exactly `access`.
 pub(crate) fn current_process_token(access: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
     // The current-process pseudo-handle is always valid and needs no close.
-    process_token(unsafe { GetCurrentProcess() }, access)
+    process_token(current_process(), access)
+}
+
+/// The current-process pseudo-handle. It is always valid and must not be closed.
+#[must_use]
+pub(crate) fn current_process() -> HANDLE {
+    // SAFETY: `GetCurrentProcess` returns a constant pseudo-handle, not an owned
+    // handle. Closing it is undefined; callers only borrow it for one call.
+    unsafe { GetCurrentProcess() }
+}
+
+/// The calling process id. The call has no failure mode.
+#[must_use]
+pub(crate) fn current_process_id() -> u32 {
+    // SAFETY: `GetCurrentProcessId` reads the calling process and returns a `u32`.
+    unsafe { GetCurrentProcessId() }
+}
+
+/// `GetLastError` for the calling thread. Call this immediately after the
+/// failing Win32 call, before any other Win32 call on this thread.
+#[must_use]
+pub(crate) fn last_error() -> u32 {
+    // SAFETY: `GetLastError` reads thread-local state and returns a code.
+    unsafe { GetLastError() }
+}
+
+/// A SID borrowed for `'a`. Construct it only from an allocation that owns or
+/// holds the SID for that lifetime.
+#[derive(Clone, Copy)]
+pub(crate) struct SidRef<'a> {
+    sid: PSID,
+    _lifetime: PhantomData<&'a [u8]>,
+}
+
+impl<'a> SidRef<'a> {
+    /// # Safety
+    /// `sid` is null or points at a SID that remains valid for `'a`.
+    pub(crate) unsafe fn from_raw(sid: PSID) -> Self {
+        Self {
+            sid,
+            _lifetime: PhantomData,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn as_ptr(self) -> PSID {
+        self.sid
+    }
+
+    #[must_use]
+    pub(crate) fn is_null(self) -> bool {
+        self.sid.is_null()
+    }
+}
+
+/// The current token's `TokenUser` buffer. The SID pointer stays inside this
+/// allocation.
+pub(crate) struct TokenUserBuffer(Vec<usize>);
+
+impl TokenUserBuffer {
+    pub(crate) fn query(token: &OwnedHandle) -> io::Result<Self> {
+        let data = token_data(token, windows_sys::Win32::Security::TokenUser)?;
+        if size_of_val(data.as_slice()) < size_of::<TOKEN_USER>() {
+            return Err(io::Error::other("unavailable token information"));
+        }
+        Ok(Self(data))
+    }
+
+    #[must_use]
+    pub(crate) fn sid(&self) -> SidRef<'_> {
+        // SAFETY: `query` only returns a buffer `GetTokenInformation` filled
+        // for `TokenUser`, and that buffer is at least one `TOKEN_USER`. The
+        // SID it records lives in this allocation until `self` is dropped.
+        unsafe {
+            let sid = (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            SidRef::from_raw(sid)
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn into_vec(self) -> Vec<usize> {
+        self.0
+    }
+}
+
+/// `EqualSid`'s `BOOL`. `FALSE` means the SIDs differ or one is not a valid SID.
+/// `GetLastError` is left as this call set it.
+#[must_use]
+pub(crate) fn equal_sid(left: SidRef<'_>, right: SidRef<'_>) -> i32 {
+    // SAFETY: each `SidRef` borrows a SID for this call. `EqualSid` does not
+    // retain either pointer. Null is rejected by the API.
+    unsafe { EqualSid(left.as_ptr(), right.as_ptr()) }
+}
+
+/// UTF-16 units of `ConvertSidToStringSidW`, without the terminator.
+/// Failure of the conversion is `last_os_error` and leaves `GetLastError` in
+/// that error. No NUL inside `max_units` is an error. The `LocalAlloc` buffer
+/// is freed before this returns.
+#[must_use = "the converted SID text or the conversion error"]
+pub(crate) fn sid_wide(sid: SidRef<'_>, max_units: usize) -> io::Result<Vec<u16>> {
+    let sid = sid.as_ptr();
+    let mut text = null_mut();
+    // SAFETY: `sid` is borrowed for the call. Success transfers one `LocalAlloc`
+    // string, copied below and freed by `LocalAlloc`'s drop before return.
+    // A failed conversion allocates nothing. `GetLastError` is read only on
+    // that failure, before any later Win32 call.
+    let copied = unsafe {
+        if ConvertSidToStringSidW(sid, &raw mut text) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if text.is_null() {
+            return Err(io::Error::other("sid string"));
+        }
+        let owned = LocalAlloc::from_api(text.cast());
+        let wide = owned.as_ptr().cast::<u16>();
+        let mut len = 0;
+        while len < max_units && *wide.add(len) != 0 {
+            len += 1;
+        }
+        if len == max_units {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(wide, len).to_vec())
+        }
+    };
+    copied.ok_or_else(|| io::Error::other("unterminated sid"))
+}
+
+/// `GetDriveTypeW`. A missing terminator returns `1` (`DRIVE_NO_ROOT_DIR`)
+/// and does not call Win32.
+#[must_use]
+pub(crate) fn drive_type(root: &[u16]) -> u32 {
+    if root.last() != Some(&0) {
+        return 1;
+    }
+    // SAFETY: `root` is NUL-terminated and borrowed for the call.
+    unsafe { GetDriveTypeW(root.as_ptr()) }
+}
+
+/// `CreateDirectoryW`'s `BOOL`. The descriptor, when present, is borrowed for
+/// the call. A missing NUL sets `ERROR_INVALID_NAME` and returns `0`.
+#[must_use]
+pub(crate) fn create_directory(name: &[u16], security: Option<&LocalSecurity>) -> i32 {
+    if name.last() != Some(&0) {
+        // SAFETY: `SetLastError` writes the calling thread's last-error code.
+        unsafe { SetLastError(ERROR_INVALID_NAME) };
+        return 0;
+    }
+    let Ok(attributes) = security.map(LocalSecurity::attributes).transpose() else {
+        unsafe { SetLastError(ERROR_INVALID_NAME) };
+        return 0;
+    };
+    // SAFETY: the path and optional attributes live through the call. The API
+    // copies the descriptor before returning.
+    unsafe {
+        CreateDirectoryW(
+            name.as_ptr(),
+            attributes.as_ref().map_or(null(), std::ptr::from_ref),
+        )
+    }
+}
+
+/// `GetFileType`. `FILE_TYPE_UNKNOWN` (`0`) means either a valid handle whose
+/// type is unknown (`GetLastError() == NO_ERROR`) or a failed call
+/// (`GetLastError() != NO_ERROR`).
+#[must_use]
+pub(crate) fn file_type(handle: BorrowedHandle<'_>) -> u32 {
+    // SAFETY: `handle` is a borrowed kernel handle and is not closed here.
+    unsafe { GetFileType(handle.as_raw_handle()) }
+}
+
+/// `GetFileInformationByHandle`. `None` is an API failure and leaves
+/// `GetLastError` as that call set it.
+#[must_use = "none means the file query failed"]
+pub(crate) fn file_information(handle: BorrowedHandle<'_>) -> Option<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `info` is a live out-buffer. `handle` is borrowed and not closed.
+    let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &raw mut info) };
+    if ok == 0 { None } else { Some(info) }
+}
+
+/// `GetHandleInformation`. Failure is `last_os_error` from that call.
+#[must_use = "the handle flags or the query error"]
+pub(crate) fn handle_flags(handle: BorrowedHandle<'_>) -> io::Result<u32> {
+    let mut flags = 0;
+    // SAFETY: `flags` is a live out `u32`. `handle` is borrowed and not closed.
+    succeeded(unsafe { GetHandleInformation(handle.as_raw_handle(), &raw mut flags) })?;
+    Ok(flags)
+}
+
+/// `GetExitCodeProcess`, including `STILL_ACTIVE` (`259`) for a live process.
+#[must_use = "the process exit code or the query error"]
+pub(crate) fn process_exit_code(process: BorrowedHandle<'_>) -> io::Result<u32> {
+    let mut code = 0;
+    // SAFETY: `code` is a live out `u32`. `process` is borrowed and not closed.
+    succeeded(unsafe { GetExitCodeProcess(process.as_raw_handle(), &raw mut code) })?;
+    Ok(code)
+}
+
+/// `ResumeThread`. `u32::MAX` is failure and leaves `GetLastError` set.
+#[must_use]
+pub(crate) fn resume_thread(thread: &OwnedHandle) -> u32 {
+    // SAFETY: `thread` is the caller's owned initial-thread handle and stays
+    // open through the call. `ResumeThread` changes that thread's suspend count.
+    unsafe { ResumeThread(thread.as_raw_handle()) }
+}
+
+/// The active console session, or `0xFFFF_FFFF` when there is none.
+#[must_use]
+pub(crate) fn active_console_session_id() -> u32 {
+    // SAFETY: the call returns a session id and retains no memory.
+    unsafe { WTSGetActiveConsoleSessionId() }
 }
 
 /// An unnamed, non-inheritable Job that kills every member when its last
@@ -118,6 +341,29 @@ pub(crate) fn kill_on_close_job() -> io::Result<OwnedHandle> {
             size,
         ))?;
         Ok(job)
+    }
+}
+
+/// Owns one `LocalAlloc` pointer. `Drop` calls `LocalFree`. Null is a no-op.
+struct LocalAlloc(*mut core::ffi::c_void);
+
+impl LocalAlloc {
+    /// # Safety
+    /// `ptr` is null or a unique `LocalAlloc` pointer this value will free.
+    unsafe fn from_api(ptr: *mut core::ffi::c_void) -> Self {
+        Self(ptr)
+    }
+
+    fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.0
+    }
+}
+
+impl Drop for LocalAlloc {
+    fn drop(&mut self) {
+        // SAFETY: null, or the unique `LocalAlloc` pointer transferred by a
+        // Win32 conversion. `LocalFree(null)` is a documented no-op.
+        unsafe { LocalFree(self.0) };
     }
 }
 
@@ -177,7 +423,7 @@ pub(crate) fn open_file(
     descriptor: Option<&LocalSecurity>,
 ) -> io::Result<File> {
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let attributes = descriptor.map(LocalSecurity::attributes).transpose()?;
@@ -377,4 +623,81 @@ unsafe extern "system" {
         class: i32,
         reserved: u32,
     ) -> u32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::io::{AsHandle, BorrowedHandle};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+
+    // Tests pass only `LocalSecurity::sid` allocations, owned until drop.
+    fn owned_sid(security: &LocalSecurity) -> SidRef<'_> {
+        unsafe { SidRef::from_raw(security.as_ptr().cast()) }
+    }
+
+    #[test]
+    fn current_process_id_matches_std() {
+        assert_eq!(current_process_id(), std::process::id());
+    }
+
+    #[test]
+    fn system_sid_round_trips_and_compares() {
+        let sid = LocalSecurity::sid("S-1-5-18").unwrap();
+        let other = LocalSecurity::sid("S-1-5-18").unwrap();
+        let local = LocalSecurity::sid("S-1-5-19").unwrap();
+        let wide = sid_wide(owned_sid(&sid), 184).unwrap();
+        assert_eq!(String::from_utf16(&wide).unwrap(), "S-1-5-18");
+        assert_ne!(equal_sid(owned_sid(&sid), owned_sid(&other)), 0);
+        assert_eq!(equal_sid(owned_sid(&sid), owned_sid(&local)), 0);
+    }
+
+    #[test]
+    fn unterminated_drive_root_does_not_call_win32() {
+        assert_eq!(drive_type(&[u16::from(b'C'), u16::from(b':')]), 1);
+    }
+
+    #[test]
+    fn unterminated_directory_sets_invalid_name() {
+        assert_eq!(create_directory(&[u16::from(b'C')], None), 0);
+        assert_eq!(last_error(), ERROR_INVALID_NAME);
+    }
+
+    #[test]
+    fn current_token_user_and_exit_code() {
+        let token = current_process_token(TOKEN_QUERY).unwrap();
+        let user = TokenUserBuffer::query(&token).unwrap();
+        let wide = sid_wide(user.sid(), 184).unwrap();
+        assert!(String::from_utf16(&wide).unwrap().starts_with("S-1-"));
+        // SAFETY: the current-process pseudo-handle is valid for this query
+        // and must not be closed.
+        let code =
+            process_exit_code(unsafe { BorrowedHandle::borrow_raw(current_process()) }).unwrap();
+        assert_eq!(code, 259);
+        assert!(handle_flags(token.as_handle()).is_ok());
+        let _session = active_console_session_id();
+    }
+
+    #[test]
+    fn capped_sid_without_a_terminator_is_rejected() {
+        let sid = LocalSecurity::sid("S-1-5-18").unwrap();
+        let error = sid_wide(owned_sid(&sid), 0).unwrap_err();
+        assert!(error.raw_os_error().is_none());
+    }
+
+    #[test]
+    fn created_directory_and_std_file_report_disk_identity() {
+        use std::os::windows::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("arx-win32-{}", current_process_id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let name: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        assert_ne!(create_directory(&name, None), 0);
+        let file_path = dir.join("leaf");
+        let file = std::fs::File::create(&file_path).unwrap();
+        assert_eq!(file_type(file.as_handle()), 1);
+        let info = file_information(file.as_handle()).unwrap();
+        assert_eq!(info.nNumberOfLinks, 1);
+        drop(file);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -407,10 +407,7 @@ async fn wrong_pipe_server_is_refused_before_any_exchange_and_cancel_is_bounded(
         unsafe { vm_acl::exact(&server, me, &expected) },
         "fixture pipe descriptor differs from the expected one"
     );
-    assert_ne!(
-        unsafe { GetCurrentProcessId() },
-        child.verify_live().unwrap()
-    );
+    assert_ne!(current_process_id(), child.verify_live().unwrap());
     let cancel = Shutdown::default();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     let error = connect_serial(&serial, &child, me, &expected, &cancel, deadline)

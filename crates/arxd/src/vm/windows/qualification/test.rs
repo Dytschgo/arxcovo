@@ -771,18 +771,10 @@ mod tests {
 
     fn private_dir(parent: &Path, name: &str) -> LocalPath {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Security::Authorization::{
-            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        };
-        let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
-        let data = token_data(&token, TokenUser).unwrap();
-        let sid = unsafe { (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-        let mut text = null_mut();
-        assert_ne!(unsafe { ConvertSidToStringSidW(sid, &raw mut text) }, 0);
-        let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
-        let user_sid =
-            String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) }).unwrap();
-        unsafe { LocalFree(text.cast()) };
+        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        let token = current_process_token(TOKEN_QUERY).unwrap();
+        let user = TokenUserBuffer::query(&token).unwrap();
+        let user_sid = String::from_utf16(&sid_wide(user.sid(), 256).unwrap()).unwrap();
         let sddl = format!("O:{user_sid}D:P(A;OICI;FA;;;{user_sid})");
         let path = parent.join(name);
         let mut descriptor = null_mut();

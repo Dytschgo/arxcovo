@@ -343,18 +343,10 @@ mod tests {
     /// A private file owned by the current user, as the owner enrolls it.
     fn private_file(dir: &Path, name: &str, bytes: &[u8]) -> String {
         use std::io::Write;
-        use windows_sys::Win32::Security::Authorization::{
-            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        };
-        let user = current_user().unwrap();
-        let mut text = null_mut();
-        assert_ne!(
-            unsafe { ConvertSidToStringSidW(user_sid(&user), &raw mut text) },
-            0
-        );
-        let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
-        let me = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) }).unwrap();
-        unsafe { LocalFree(text.cast()) };
+        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        let token = current_process_token(TOKEN_QUERY).unwrap();
+        let user = TokenUserBuffer::query(&token).unwrap();
+        let me = String::from_utf16(&sid_wide(user.sid(), 256).unwrap()).unwrap();
         let mut descriptor = null_mut();
         let sddl = wide(format!("O:{me}D:P(A;;FA;;;{me})"));
         assert_ne!(

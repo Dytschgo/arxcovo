@@ -4,7 +4,7 @@
 use super::*;
 use crate::vm::qualification_record::FaultRecord;
 use inventory::{restricted_environment as environment, safe_dll_search};
-use std::{cell::RefCell, io::Write, rc::Rc};
+use std::{cell::RefCell, io::Write, os::windows::io::AsHandle, rc::Rc};
 
 const SLOT: &str = ".arx-paused-trial-charge";
 const CWD: &str = "paused-cwd";
@@ -1330,7 +1330,7 @@ fn network_diagnostic(
 ::std::include!("native/host.rs");
 
 pub(in crate::vm::windows::qualification) fn cpu_scope() -> Result<u32, ReserveCheck> {
-    let process = unsafe { GetCurrentProcess() };
+    let process = current_process();
     check_cpu_scope(
         || {
             let mut in_job = 0;

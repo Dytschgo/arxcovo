@@ -518,22 +518,23 @@ fn state_identity(file: &fs::File) -> Result<(u64, u64)> {
 fn windows_identity(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(u64, u64)> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK,
     };
     ensure!(
         !handle.is_null() && handle != INVALID_HANDLE_VALUE,
         "invalid VM state handle"
     );
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // Both the retained Rust file and SQLite's borrowed handle outlive this query.
-    ensure!(
-        unsafe {
-            GetFileType(handle) == FILE_TYPE_DISK
-                && GetFileInformationByHandle(handle, &raw mut info) != 0
-        },
-        "unavailable VM state file identity"
-    );
+    // SAFETY: the retained file and SQLite's borrowed handle stay open
+    // through both queries.
+    let borrowed = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) };
+    let info = if crate::win32::file_type(borrowed) == FILE_TYPE_DISK {
+        crate::win32::file_information(borrowed)
+    } else {
+        None
+    };
+    ensure!(info.is_some(), "unavailable VM state file identity");
+    let info = info.expect("disk file information");
     ensure!(
         info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
             && info.nNumberOfLinks == 1,
