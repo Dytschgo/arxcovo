@@ -508,8 +508,7 @@ impl ServerHandler for Inventory {
                             reason: Some(
                                 self.activity
                                     .service_reason()
-                                    .map(|r| r.stored_reason())
-                                    .unwrap_or(Reason::Unavailable),
+                                    .map_or(Reason::Unavailable, |r| r.stored_reason()),
                             ),
                             ..Default::default()
                         },

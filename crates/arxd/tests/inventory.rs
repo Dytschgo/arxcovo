@@ -1325,7 +1325,7 @@ async fn wrong_kernel_identity_trap_receives_zero_bytes() {
             0
         );
         let mut attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
             lpSecurityDescriptor: sd,
             bInheritHandle: 0,
         };

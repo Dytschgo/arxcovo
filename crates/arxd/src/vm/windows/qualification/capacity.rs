@@ -100,7 +100,7 @@ pub(super) fn held_free(dir: &File) -> Result<Free, NativeRefusal> {
             dir.as_raw_handle(),
             &raw mut status,
             ptr_of(&mut info),
-            size_of_val(&info) as u32,
+            u32::try_from(size_of_val(&info)).expect("size fits in u32"),
             FileFsFullSizeInformation,
         )
     };
@@ -387,7 +387,7 @@ pub(super) fn fixed_vhd(
     let (provider_subtype, size) =
         unsafe { (subtype.Anonymous.ProviderSubtype, size.Anonymous.Size) };
     let mut physical = [0u16; 64];
-    let mut physical_bytes = size_of_val(&physical) as u32;
+    let mut physical_bytes = u32::try_from(size_of_val(&physical)).expect("size fits in u32");
     let status = unsafe {
         GetVirtualDiskPhysicalPath(
             handle.as_raw_handle(),
@@ -421,7 +421,7 @@ fn vhd_info(
         Version: version,
         ..Default::default()
     };
-    let mut bytes = size_of_val(&value) as u32;
+    let mut bytes = u32::try_from(size_of_val(&value)).expect("size fits in u32");
     let status = unsafe {
         GetVirtualDiskInformation(
             handle.as_raw_handle(),
@@ -521,7 +521,7 @@ pub(super) fn volume_extent(
             null(),
             0,
             ptr_of(&mut extents),
-            size_of_val(&extents) as u32,
+            u32::try_from(size_of_val(&extents)).expect("size fits in u32"),
             &raw mut written,
             null_mut(),
         )
@@ -589,7 +589,7 @@ mod tests {
             vhd_physical: 100 * GIB + 4096,
             sector: 4096,
             extent_start: 1 << 20,
-            extent_length: (99 * GIB) as i64,
+            extent_length: (99 * GIB).cast_signed(),
             inner: free(80 * GIB, 81 * GIB, 98 * GIB),
             outer: free(60 * GIB, 61 * GIB, 400 * GIB),
             backing_length: 100 * GIB + 8192,
@@ -622,7 +622,7 @@ mod tests {
             ("sector", |s| s.sector = 1024),
             ("negative extent start", |s| s.extent_start = -1),
             ("extent beyond virtual", |s| {
-                s.extent_start = (2 * GIB) as i64;
+                s.extent_start = (2 * GIB).cast_signed();
             }),
             ("zero inner total", |s| s.inner.total = 0),
             ("inner caller over free", |s| {

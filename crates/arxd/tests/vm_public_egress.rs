@@ -605,7 +605,10 @@ fn policy_parse_accepts_exactly_the_v1_contract() {
         ),
         (String::new(), PolicyMalformed, "empty"),
         (
-            format!("{text}{}", "x".repeat(MAX_POLICY_BYTES as usize)),
+            format!(
+                "{text}{}",
+                "x".repeat(usize::try_from(MAX_POLICY_BYTES).expect("policy bound fits in usize"))
+            ),
             PolicyMalformed,
             "oversized",
         ),

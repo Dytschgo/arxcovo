@@ -95,7 +95,7 @@ pub(super) fn elevated() -> Result<bool, ClientError> {
                 t.as_raw_handle(),
                 TokenElevation,
                 elevation.as_mut_ptr().cast(),
-                size_of::<TOKEN_ELEVATION>() as u32,
+                struct_size_u32::<TOKEN_ELEVATION>(),
                 &raw mut len,
             )
         })?;
@@ -151,7 +151,7 @@ impl Descriptor {
 
     fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
             lpSecurityDescriptor: self.0.0,
             bInheritHandle: 0,
         }
@@ -224,7 +224,7 @@ fn facts(handle: ClientHandle<'_>) -> io::Result<Facts> {
             &raw mut sd,
         );
         if status != 0 {
-            return Err(io::Error::from_raw_os_error(status as i32));
+            return Err(io::Error::from_raw_os_error(status.cast_signed()));
         }
         let _guard = Local(sd);
         let owner = sid_text(owner)?;
@@ -525,4 +525,8 @@ pub(super) fn fixture_negative_parent(path: &str, null_dacl: bool) -> io::Result
     })?;
     let sd = Descriptor(Local(raw));
     bool_result(unsafe { CreateDirectoryW(wide(path).as_ptr(), &sd.attributes()) })
+}
+
+fn struct_size_u32<T>() -> u32 {
+    u32::try_from(std::mem::size_of::<T>()).expect("size fits in u32")
 }

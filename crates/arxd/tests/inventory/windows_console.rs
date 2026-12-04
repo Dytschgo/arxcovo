@@ -96,7 +96,8 @@ impl Pseudoconsole {
                 null(),
             ));
             let mut startup = STARTUPINFOEXW::default();
-            startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            startup.StartupInfo.cb =
+                u32::try_from(size_of::<STARTUPINFOEXW>()).expect("size fits in u32");
             // Null standard handles make Windows supply the new console's
             // handles, even when this test's own handles are redirected.
             startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -218,7 +219,11 @@ fn assert_ctrl_c_cancels(flags: u32) {
     let fixture = "synthetic-cancelled-console-sentinel";
     let (status, output) =
         provision_with_console_input(state.path(), format!("{fixture}\x03").as_bytes(), flags);
-    assert_eq!(status, STATUS_CONTROL_C_EXIT as u32, "screen: {output:?}");
+    assert_eq!(
+        status,
+        STATUS_CONTROL_C_EXIT.cast_unsigned(),
+        "screen: {output:?}"
+    );
     assert!(!output.contains(fixture), "echoed: {output:?}");
     assert!(!state.path().join("dashboard-owner.phc").exists());
 }

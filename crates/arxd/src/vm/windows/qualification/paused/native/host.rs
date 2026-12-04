@@ -22,7 +22,7 @@ impl JobWatch {
                 job.0.as_raw_handle(),
                 JobObjectAssociateCompletionPortInformation,
                 std::ptr::from_ref(&association).cast(),
-                size_of_val(&association) as u32,
+                u32::try_from(size_of_val(&association)).expect("size fits in u32"),
             )
         })?;
         Ok(Self(port))
@@ -42,7 +42,7 @@ impl JobWatch {
         };
         if ok == 0 {
             let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(WAIT_TIMEOUT as i32) && pid.is_null() {
+            return if error.raw_os_error() == Some(WAIT_TIMEOUT.cast_signed()) && pid.is_null() {
                 Ok(None)
             } else {
                 Err(error)

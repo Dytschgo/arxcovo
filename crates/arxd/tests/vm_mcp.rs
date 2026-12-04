@@ -278,8 +278,12 @@ mod win {
                     let allow = &*ace.cast::<ACCESS_ALLOWED_ACE>();
                     let sid = ptr::addr_of!(allow.SidStart).cast_mut().cast();
                     header.AceType == 0
-                        && header.AceFlags & INHERITED_ACE as u8 == 0
-                        && (header.AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8
+                        && header.AceFlags
+                            & u8::try_from(INHERITED_ACE).expect("ace flag fits in u8")
+                            == 0
+                        && (header.AceFlags
+                            & u8::try_from(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
+                                .expect("ace flags fit in u8")
                             != 0)
                             == directory
                         && allow.Mask == 0x001f_01ff

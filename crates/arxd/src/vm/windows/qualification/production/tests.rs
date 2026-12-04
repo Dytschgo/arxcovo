@@ -83,7 +83,7 @@ pub(super) fn create_dir_sddl(parent: &Path, name: &str, sddl: &str) -> LocalPat
         0
     );
     let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: struct_size_u32::<SECURITY_ATTRIBUTES>(),
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
@@ -109,7 +109,7 @@ fn create_file_sddl(parent: &LocalPath, name: &str, sddl: &str) -> LocalPath {
         0
     );
     let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
@@ -244,4 +244,8 @@ fn refused_child() -> Child {
             _desktop: None,
         },
     }
+}
+
+fn struct_size_u32<T>() -> u32 {
+    u32::try_from(std::mem::size_of::<T>()).expect("size fits in u32")
 }

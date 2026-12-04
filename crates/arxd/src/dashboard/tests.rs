@@ -1581,7 +1581,7 @@ async fn cpu_history_returns_fixed_windows_and_a_bounded_batch() {
     let host_id = f.activity.host_id().unwrap();
     let end = (NOW.div_euclid(600_000) + 1) * 600_000;
     f.clock
-        .advance(Duration::from_millis((end + 300_000 - NOW) as u64));
+        .advance(Duration::from_millis((end + 300_000 - NOW).cast_unsigned()));
     for second in 0..300 {
         f.state.host.record_cpu_sample(end + second * 1_000, 42.5);
     }

@@ -390,7 +390,9 @@ fn staging_enforces_order_size_digest_and_session_reset() {
 #[test]
 fn base64_is_strict_and_canonical() {
     for len in [1, 2, 3, 4, 5, 16, 255, STAGE_CHUNK] {
-        let data: Vec<u8> = (0..len).map(|n| (n * 37 % 251) as u8).collect();
+        let data: Vec<u8> = (0..len)
+            .map(|n| u8::try_from(n * 37 % 251).expect("byte fits"))
+            .collect();
         let text = encode_base64(&data);
         assert_eq!(text.len(), base64_len(len));
         assert_eq!(decode_base64(&text, STAGE_CHUNK), Some(data));

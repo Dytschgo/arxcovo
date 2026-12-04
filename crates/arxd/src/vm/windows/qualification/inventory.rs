@@ -160,7 +160,7 @@ pub(in crate::vm::windows) fn safe_dll_search() -> bool {
         HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
     };
     let mut value = 0u32;
-    let mut size = size_of_val(&value) as u32;
+    let mut size = u32::try_from(size_of_val(&value)).expect("size fits in u32");
     let status = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
@@ -876,7 +876,7 @@ pub(super) mod tests {
             })
             .unwrap();
             let attributes = SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
                 lpSecurityDescriptor: descriptor,
                 bInheritHandle: 0,
             };

@@ -307,7 +307,8 @@ impl LeaseClock {
             .monotonic
             .checked_duration_since(self.origin.monotonic)
             .ok_or(Failure::LeaseClockDisagreement)?
-            .as_millis() as i128;
+            .as_millis()
+            .cast_signed();
         if (utc - monotonic).abs() > i128::from(LEASE_CLOCK_TOLERANCE_MS) {
             return Err(Failure::LeaseClockDisagreement);
         }
@@ -772,7 +773,7 @@ fn lease_timing_fixture() -> LeaseClock {
 
 fn lease_sample(lease: &LeaseClock, elapsed_ms: u64, utc_step_ms: i64) -> ClockSample {
     ClockSample {
-        utc_ms: lease.origin.utc_ms + elapsed_ms as i64 + utc_step_ms,
+        utc_ms: lease.origin.utc_ms + elapsed_ms.cast_signed() + utc_step_ms,
         monotonic: lease.origin.monotonic + Duration::from_millis(elapsed_ms),
     }
 }
