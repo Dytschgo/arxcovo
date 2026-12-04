@@ -12,9 +12,47 @@ use crate::vm::{
 use clone::{CloneRequest, HeldGolden, OverlayHelper, stage_linked_clone};
 use snapshot::{ControllerSnapshot, Holds, SnapshotRequest, copy_offline_snapshot};
 use std::path::Path;
+use std::sync::{Condvar, Mutex};
 
 const IMAGE_SIZE: u64 = 64 << 20;
 const PATH: NativeRefusal = NativeRefusal::PathCustodyUnverified;
+
+/// Test-only pause after a build's seal commits and before its primary
+/// `generation.lease` is dropped. An open gate returns at once.
+pub(crate) struct SealLeaseGate {
+    hold: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl SealLeaseGate {
+    pub(crate) fn open() -> Self {
+        Self {
+            hold: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn hold(&self) {
+        *self.hold.lock().unwrap_or_else(|error| error.into_inner()) = true;
+    }
+
+    /// Stays here while [`SealLeaseGate::hold`] is set. The build worker
+    /// calls this with the exclusive lease still owned.
+    pub(crate) fn wait_while_held(&self) {
+        let mut hold = self.hold.lock().unwrap_or_else(|error| error.into_inner());
+        while *hold {
+            hold = self
+                .cv
+                .wait(hold)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        *self.hold.lock().unwrap_or_else(|error| error.into_inner()) = false;
+        self.cv.notify_all();
+    }
+}
 
 pub(crate) struct FixtureQualification {
     pub(super) production: PathPin,
@@ -26,6 +64,9 @@ pub(crate) struct FixtureQualification {
     /// Holds a synthetic guest stop so a test can act while the owner is
     /// still tearing down.
     pub(crate) hold_stop: std::sync::atomic::AtomicBool,
+    /// When held, the build worker parks after the seal is durable and
+    /// before it drops the primary generation lease.
+    pub(crate) seal_lease: SealLeaseGate,
 }
 
 impl FixtureQualification {
@@ -67,6 +108,7 @@ impl FixtureQualification {
             selection: FakeSource::new(now),
             busy: true.into(),
             hold_stop: false.into(),
+            seal_lease: SealLeaseGate::open(),
         }
     }
 
