@@ -572,7 +572,7 @@ fn open_key_for_security(key: &str) -> io::Result<DiagnosticKey> {
         )
     };
     if error != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(error as i32));
+        return Err(io::Error::from_raw_os_error(error.cast_signed()));
     }
     Ok(DiagnosticKey(raw))
 }
@@ -713,12 +713,11 @@ fn assert_powershell(
     expected: ScriptOutcome,
     diagnose: impl FnOnce() -> String,
 ) {
-    if outcome != Ok(expected) {
-        panic!(
-            "PowerShell returned {outcome:?}, expected {expected:?}\ndiagnostics:\n{}",
-            diagnose()
-        );
-    }
+    assert!(
+        outcome == Ok(expected),
+        "PowerShell returned {outcome:?}, expected {expected:?}\ndiagnostics:\n{}",
+        diagnose()
+    );
 }
 
 /// The hosted `Ok(TimedOut)` known issue. It is kept apart from the

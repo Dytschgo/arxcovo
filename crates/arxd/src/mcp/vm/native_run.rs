@@ -467,7 +467,7 @@ impl VmInventory {
         let owner = self
             .supervisor
             .native_runs
-            .with_entry(vm, |owner| owner.cloned());
+            .with_entry(vm, |item| item.cloned());
         match owner {
             Ok(Some(owner)) if owner.principal == self.principal => {
                 owner.project(&self.supervisor, row)
@@ -493,7 +493,7 @@ impl VmInventory {
         let owner = match self
             .supervisor
             .native_runs
-            .with_entry(request.id, |owner| owner.cloned())
+            .with_entry(request.id, |item| item.cloned())
         {
             Ok(Some(owner)) if owner.principal == self.principal => owner,
             Ok(_) => return None,
@@ -568,7 +568,7 @@ impl VmInventory {
         let owner = match self
             .supervisor
             .native_runs
-            .with_entry(request.id, |owner| owner.cloned())
+            .with_entry(request.id, |item| item.cloned())
         {
             Ok(Some(owner)) if owner.principal == self.principal => owner,
             Ok(_) => return None,
@@ -1575,7 +1575,7 @@ impl Supervisor {
         reason = "native TEST reaper installation is deferred to 7c 16"
     )]
     pub(super) fn reap_native_run(&self, vm: Id, recover: &mut dyn FnMut() -> bool) -> bool {
-        match self.observe_test_worker(&self.native_runs, vm, |owner| owner.cloned()) {
+        match self.observe_test_worker(&self.native_runs, vm, |item| item.cloned()) {
             Ok(Some(owner)) => {
                 owner.retry.notify_one();
                 false
@@ -1590,7 +1590,7 @@ impl Supervisor {
     /// registry lock is held while waiting. Returns whether no owner remains;
     /// an owner still tearing down keeps sole custody of its handles.
     pub(super) fn end_native_run(&self, vm: Id, join_by: Instant) -> bool {
-        match self.observe_test_worker(&self.native_runs, vm, |owner| owner.cloned()) {
+        match self.observe_test_worker(&self.native_runs, vm, |item| item.cloned()) {
             Ok(None) => return true,
             Ok(Some(owner)) => owner.end_for_cleanup(),
             Err(_) => return false,

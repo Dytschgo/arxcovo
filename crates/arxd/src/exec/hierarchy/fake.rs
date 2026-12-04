@@ -390,9 +390,7 @@ impl CgroupFs for Fake {
     }
     fn rmdir(&self, d: &Dir, name: &[u8]) -> FsResult<()> {
         self.call(op("rmdir", d.0, name), |m| {
-            if m.panic_remove {
-                panic!("ARX-H15-FIXED");
-            }
+            assert!(!m.panic_remove, "ARX-H15-FIXED");
             let id = *m.nodes[d.0].children.get(name).ok_or(FsError::Missing)?;
             if m.populated(id) || !m.nodes[id].children.is_empty() {
                 return Err(FsError::Busy);

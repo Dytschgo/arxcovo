@@ -60,6 +60,7 @@ pub const WITNESSED: DistributionPin = DistributionPin {
     payload_files: 135,
 };
 
+#[must_use]
 pub const fn distribution_pin(id: &str) -> Option<DistributionPin> {
     match id.as_bytes() {
         // Keep identification exact. Production still selects its own profile.
@@ -72,6 +73,7 @@ pub const fn distribution_pin(id: &str) -> Option<DistributionPin> {
 /// Validate both metadata files before interpreting manifest rows. Names in
 /// this version come exclusively from the pinned manifest. The caller is
 /// responsible for a held relative open and exhaustive directory inventory.
+#[must_use]
 pub fn witnessed_payload<'a>(
     receipt: &[u8],
     manifest: &'a [u8],

@@ -170,7 +170,7 @@ pub(in crate::vm) fn create_private(path: &Path) -> io::Result<File> {
         )
     })?;
     let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: struct_size_u32::<SECURITY_ATTRIBUTES>(),
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
@@ -212,26 +212,28 @@ pub(in crate::vm) fn delete_on_close(file: &File) -> io::Result<()> {
     #[cfg(not(test))]
     let unsupported = false;
     let marked = if unsupported {
-        Err(io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32))
+        Err(io::Error::from_raw_os_error(
+            ERROR_INVALID_PARAMETER.cast_signed(),
+        ))
     } else {
         ok(unsafe {
             SetFileInformationByHandle(
                 file.as_raw_handle(),
                 FileDispositionInfoEx,
                 (&raw const extended).cast(),
-                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+                struct_size_u32::<FILE_DISPOSITION_INFO_EX>(),
             )
         })
     };
     match marked {
-        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER.cast_signed()) => {
             let classic = FILE_DISPOSITION_INFO { DeleteFile: true };
             ok(unsafe {
                 SetFileInformationByHandle(
                     file.as_raw_handle(),
                     FileDispositionInfo,
                     (&raw const classic).cast(),
-                    size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    struct_size_u32::<FILE_DISPOSITION_INFO>(),
                 )
             })
         }
@@ -289,7 +291,7 @@ impl Process {
         // The kernel null device is a bounded sink for both output streams. No
         // subprocess text enters a Rust buffer or an application log.
         let security = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            nLength: struct_size_u32::<SECURITY_ATTRIBUTES>(),
             lpSecurityDescriptor: null_mut(),
             bInheritHandle: 1,
         };
@@ -323,7 +325,7 @@ impl Process {
         let image = wide(executable.as_os_str());
         let cwd = wide(cwd.as_os_str());
         let mut startup = STARTUPINFOEXW::default();
-        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.cb = struct_size_u32::<STARTUPINFOEXW>();
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
         startup.StartupInfo.hStdInput = io_handle;
         startup.StartupInfo.hStdOutput = io_handle;
@@ -373,7 +375,7 @@ impl Process {
                 self.job.as_raw_handle(),
                 JobObjectBasicAccountingInformation,
                 (&raw mut info).cast(),
-                size_of_val(&info) as u32,
+                u32::try_from(size_of_val(&info)).expect("size fits in u32"),
                 null_mut(),
             )
         })?;
@@ -489,4 +491,8 @@ pub(in crate::vm) fn public_roots() -> io::Result<rustls::RootCertStore> {
         return Err(refuse());
     }
     Ok(roots)
+}
+
+fn struct_size_u32<T>() -> u32 {
+    u32::try_from(std::mem::size_of::<T>()).expect("size fits in u32")
 }

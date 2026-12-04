@@ -61,19 +61,19 @@ pub(super) fn identity(
                 handle,
                 FileAttributeTagInfo,
                 (&raw mut tag).cast(),
-                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+                struct_size_u32::<FILE_ATTRIBUTE_TAG_INFO>(),
             ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileStandardInfo,
                 (&raw mut standard).cast(),
-                size_of::<FILE_STANDARD_INFO>() as u32,
+                struct_size_u32::<FILE_STANDARD_INFO>(),
             ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileIdInfo,
                 (&raw mut info).cast(),
-                size_of::<FILE_ID_INFO>() as u32,
+                struct_size_u32::<FILE_ID_INFO>(),
             ) != 0
     };
     check(
@@ -130,7 +130,7 @@ pub(super) fn store_identity(file: &File) -> Result<FileIdentity> {
                 file.as_raw_handle(),
                 FileIdInfo,
                 std::ptr::from_mut(&mut info).cast(),
-                size_of_val(&info) as u32,
+                u32::try_from(size_of_val(&info)).expect("size fits in u32"),
             )
         } != 0,
         "store_file_identity",
@@ -428,7 +428,7 @@ impl Ledger {
                     params![backup_id, vm, project],
                     |r| {
                         Ok((
-                            r.get::<_, i64>(0)? as u64,
+                            r.get::<_, i64>(0)?.cast_unsigned(),
                             r.get(1)?,
                             r.get(2)?,
                             r.get(3)?,
@@ -440,7 +440,9 @@ impl Ledger {
                 "settled_backup_ledger",
             )?;
         check(
-            size == expected_size && hex::encode(sha) == expected_sha256 && retained == size as i64,
+            size == expected_size
+                && hex::encode(sha) == expected_sha256
+                && retained == size.cast_signed(),
             "settled_backup_pin",
         )?;
 
@@ -504,6 +506,10 @@ impl Ledger {
             "refusal_activity_correlation",
         )
     }
+}
+
+fn struct_size_u32<T>() -> u32 {
+    u32::try_from(std::mem::size_of::<T>()).expect("size fits in u32")
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ pub(super) fn marker() -> Result<[u8; 32], NativeRefusal> {
     // The resolved symbol has the documented NT system-call signature.
     let query: Query = unsafe { std::mem::transmute(entry) };
     let mut buffer = [0u64; 2048];
-    let capacity = size_of_val(&buffer) as u32;
+    let capacity = u32::try_from(size_of_val(&buffer)).expect("size fits in u32");
     let mut length = 0;
     let bytes = buffer.as_mut_ptr().cast::<u8>();
     // The aligned, initialized output buffer and return length outlive the call.

@@ -183,7 +183,7 @@ mod win {
                 return Err(std::io::Error::last_os_error());
             }
             let attributes = SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                nLength: super::struct_size_u32::<SECURITY_ATTRIBUTES>(),
                 lpSecurityDescriptor: descriptor,
                 bInheritHandle: 0,
             };
@@ -1581,4 +1581,9 @@ fn live_dashboard_server() {
     // Removing the stop file tells the teardown that cleanup is complete.
     std::fs::remove_file(&stop).unwrap();
     println!("arx-live: stopped arxd and removed this run's directory");
+}
+
+#[cfg(windows)]
+fn struct_size_u32<T>() -> u32 {
+    u32::try_from(std::mem::size_of::<T>()).expect("size fits in u32")
 }

@@ -516,7 +516,7 @@ impl RecipeCommands<'_> {
                 cwd: &self.cwd,
                 workspace,
                 bundle: self.bundle,
-                memory: (6 * GIB) as usize,
+                memory: usize::try_from(6 * GIB).expect("GiB fits in usize"),
                 cpu_rate: JOB_CPU_RATE,
                 installer,
                 finalization_slots,

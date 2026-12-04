@@ -397,7 +397,7 @@ impl Host for Fake {
                     .map_err(|failure| Failure::reserve(step, failure))?;
         }
         if self.expiring_sample == Some(self.live_calls.get()) {
-            observation.captured -= FRESHNESS - OBSERVATION_REMAINING;
+            observation.captured -= FRESHNESS.checked_sub(OBSERVATION_REMAINING).unwrap();
         }
         if let Some(dispatch) = &*self.dispatch.borrow() {
             *dispatch.test.clock.lock().unwrap() = Some(observation.captured.into_std());

@@ -1,6 +1,5 @@
 //! PowerShell policy snapshot and script admission constraints.
 
-use std::mem::size_of;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
@@ -176,7 +175,7 @@ pub(super) fn read_policy_value(hive: Hive, key: &str, value: &str) -> PolicyVal
         _ => return PolicyValue::Unreadable,
     }
     let mut data = 0u32;
-    let mut size = size_of::<u32>() as u32;
+    let mut size = struct_size_u32::<u32>();
     // SAFETY: DWORD-typed read into initialized DWORD storage of the stated size.
     let read = unsafe {
         RegGetValueW(
@@ -194,4 +193,8 @@ pub(super) fn read_policy_value(hive: Hive, key: &str, value: &str) -> PolicyVal
     } else {
         PolicyValue::Unreadable
     }
+}
+
+fn struct_size_u32<T>() -> u32 {
+    u32::try_from(std::mem::size_of::<T>()).expect("size fits in u32")
 }

@@ -146,7 +146,7 @@ fn token_dword(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Resul
             token.as_raw_handle(),
             class,
             (&raw mut value).cast(),
-            size_of::<u32>() as u32,
+            u32::try_from(size_of::<u32>()).expect("size fits in u32"),
             &raw mut bytes,
         )
     })?;
@@ -155,7 +155,7 @@ fn token_dword(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Resul
 
 fn sid(kind: WELL_KNOWN_SID_TYPE) -> io::Result<[u32; 17]> {
     let mut buffer = [0u32; 17];
-    let mut bytes = size_of_val(&buffer) as u32;
+    let mut bytes = u32::try_from(size_of_val(&buffer)).expect("size fits in u32");
     // SAFETY: aligned SECURITY_MAX_SID_SIZE output, no domain needed.
     succeeded(unsafe {
         CreateWellKnownSid(kind, null_mut(), buffer.as_mut_ptr().cast(), &raw mut bytes)
@@ -166,7 +166,7 @@ fn sid(kind: WELL_KNOWN_SID_TYPE) -> io::Result<[u32; 17]> {
 fn service_sid() -> io::Result<[u32; 17]> {
     let name = wide(r"NT SERVICE\arx-guest");
     let mut buffer = [0u32; 17];
-    let mut bytes = size_of_val(&buffer) as u32;
+    let mut bytes = u32::try_from(size_of_val(&buffer)).expect("size fits in u32");
     let mut domain = [0; 64];
     let mut domain_len = domain.len() as u32;
     let mut use_type = 0;
@@ -376,7 +376,7 @@ fn no_linked_token(token: &OwnedHandle) -> io::Result<()> {
             token.as_raw_handle(),
             TokenLinkedToken,
             (&raw mut raw).cast(),
-            size_of::<HANDLE>() as u32,
+            u32::try_from(size_of::<HANDLE>()).expect("size fits in u32"),
             &raw mut bytes,
         )
     };
@@ -466,7 +466,7 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
             token.as_raw_handle(),
             TokenOwner,
             (&raw const owner).cast(),
-            size_of_val(&owner) as u32,
+            u32::try_from(size_of_val(&owner)).expect("size fits in u32"),
         )
     })?;
     let dacl = Descriptor::from_sddl(&default_dacl_sddl(&token_user_string(&token)?))?;
@@ -479,7 +479,7 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
             token.as_raw_handle(),
             TokenDefaultDacl,
             (&raw const default).cast(),
-            size_of_val(&default) as u32,
+            u32::try_from(size_of_val(&default)).expect("size fits in u32"),
         )
     })?;
     verify_restrictions(&token)?;
@@ -562,7 +562,7 @@ impl Descriptor {
         if error == ERROR_SUCCESS {
             Ok(Self(value))
         } else {
-            Err(io::Error::from_raw_os_error(error as i32))
+            Err(io::Error::from_raw_os_error(error.cast_signed()))
         }
     }
 
@@ -624,7 +624,7 @@ impl Descriptor {
 
     fn allowed(&self, token: &OwnedHandle, mapping: GENERIC_MAPPING) -> io::Result<u32> {
         let mut privileges = [0usize; 32];
-        let mut bytes = size_of_val(&privileges) as u32;
+        let mut bytes = u32::try_from(size_of_val(&privileges)).expect("size fits in u32");
         let mut granted = 0;
         let mut access = 0;
         // SAFETY: descriptor and impersonation token are retained and all outputs are aligned.
@@ -678,7 +678,7 @@ fn as_restricted<T>(token: &OwnedHandle, check: impl FnOnce() -> T) -> io::Resul
 
 fn denied(raw: io::Result<OwnedHandle>) -> io::Result<()> {
     match raw {
-        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed()) => Ok(()),
         _ => Err(refused()),
     }
 }
@@ -751,7 +751,7 @@ fn checked_file(path: &Path, directory: bool) -> io::Result<OwnedHandle> {
             file.as_raw_handle(),
             FileAttributeTagInfo,
             (&raw mut info).cast(),
-            size_of_val(&info) as u32,
+            u32::try_from(size_of_val(&info)).expect("size fits in u32"),
         )
     })?;
     must(
@@ -816,7 +816,7 @@ impl Workspace {
         let descriptor = Descriptor::from_sddl(&workspace_sddl(&launcher.child_user))
             .map_err(|_| CreateError::Failed)?;
         let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
             lpSecurityDescriptor: descriptor.0,
             bInheritHandle: 0,
         };
@@ -914,7 +914,7 @@ fn check_scm(token: &OwnedHandle, installed: &Path) -> io::Result<()> {
         QueryServiceConfigW(
             service.0,
             config.as_mut_ptr().cast(),
-            size_of_val(&config) as u32,
+            u32::try_from(size_of_val(&config)).expect("size fits in u32"),
             &raw mut needed,
         )
     })?;
@@ -935,7 +935,7 @@ fn check_scm(token: &OwnedHandle, installed: &Path) -> io::Result<()> {
             service.0,
             SERVICE_CONFIG_SERVICE_SID_INFO,
             (&raw mut sid_type).cast(),
-            size_of_val(&sid_type) as u32,
+            u32::try_from(size_of_val(&sid_type)).expect("size fits in u32"),
             &raw mut needed,
         )
     })?;
@@ -1175,7 +1175,7 @@ impl Job {
                 job.0.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&raw const limits).cast(),
-                size_of_val(&limits) as u32,
+                u32::try_from(size_of_val(&limits)).expect("size fits in u32"),
             )
         })?;
         job.verify_limits()?;
@@ -1190,7 +1190,7 @@ impl Job {
                 self.0.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&raw mut limits).cast(),
-                size_of_val(&limits) as u32,
+                u32::try_from(size_of_val(&limits)).expect("size fits in u32"),
                 null_mut(),
             )
         })?;
@@ -1223,7 +1223,7 @@ impl Job {
                 self.0.as_raw_handle(),
                 JobObjectBasicAccountingInformation,
                 (&raw mut accounting).cast(),
-                size_of_val(&accounting) as u32,
+                u32::try_from(size_of_val(&accounting)).expect("size fits in u32"),
                 null_mut(),
             )
         })?;
@@ -1297,7 +1297,7 @@ impl SpawnError {
         match self {
             Self::JobAttribute(error) | Self::Creation(error)
                 if matches!(
-                    error.raw_os_error().map(|code| code as u32),
+                    error.raw_os_error().map(|code| code.cast_unsigned()),
                     Some(ERROR_ACCESS_DENIED | ERROR_PRIVILEGE_NOT_HELD)
                 ) =>
             {
@@ -1335,7 +1335,7 @@ fn create_suspended(
         .map_err(SpawnError::JobAttribute)?;
     let start = STARTUPINFOEXW {
         StartupInfo: STARTUPINFOW {
-            cb: size_of::<STARTUPINFOEXW>() as u32,
+            cb: u32::try_from(size_of::<STARTUPINFOEXW>()).expect("size fits in u32"),
             dwFlags: STARTF_USESTDHANDLES,
             hStdInput: inherited[0],
             hStdOutput: inherited[1],
@@ -1395,7 +1395,7 @@ fn create_suspended(
 
 fn inheritable() -> SECURITY_ATTRIBUTES {
     SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
         lpSecurityDescriptor: null_mut(),
         bInheritHandle: 1,
     }

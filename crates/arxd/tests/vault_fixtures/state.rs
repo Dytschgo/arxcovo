@@ -427,7 +427,7 @@ fn vault_state_binding_rejects_substituted_main_and_linked_files() {
             let error = fs::rename(path, &parked).unwrap_err();
             assert_eq!(
                 error.raw_os_error(),
-                Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+                Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION.cast_signed())
             );
             Ok(rusqlite::Connection::open(&replacement)?)
         }

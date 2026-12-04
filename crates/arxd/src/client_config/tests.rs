@@ -364,9 +364,7 @@ fn partial_rng_error_and_unwind_wipe_before_filesystem() {
                 || Ok(false),
                 |raw| {
                     raw[..7].fill(0xa5);
-                    if unwind {
-                        panic!("synthetic RNG unwind");
-                    }
+                    assert!(!unwind, "synthetic RNG unwind");
                     Err(ClientError::Io)
                 },
                 &mut ops,

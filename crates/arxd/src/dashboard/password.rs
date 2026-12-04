@@ -504,7 +504,8 @@ mod windows_console {
             // ReadConsoleW writes dwControlKeyState back into this structure,
             // so it must be passed as writable storage.
             let mut control = CONSOLE_READCONSOLE_CONTROL {
-                nLength: size_of::<CONSOLE_READCONSOLE_CONTROL>() as u32,
+                nLength: u32::try_from(size_of::<CONSOLE_READCONSOLE_CONTROL>())
+                    .expect("size fits in u32"),
                 nInitialChars: 0,
                 dwCtrlWakeupMask: 1 << CTRL_Z,
                 dwControlKeyState: 0,
@@ -539,7 +540,7 @@ mod windows_console {
     /// or Ctrl+Break: that is cancellation, never a read to repeat.
     fn classify(raw: RawRead) -> io::Result<usize> {
         if !raw.succeeded {
-            return Err(io::Error::from_raw_os_error(raw.last_error as i32));
+            return Err(io::Error::from_raw_os_error(raw.last_error.cast_signed()));
         }
         if raw.units == 0 && raw.last_error == ERROR_OPERATION_ABORTED {
             return Err(io::Error::other(Cancelled));
@@ -975,7 +976,7 @@ mod windows_console {
         assert!(error.chain().any(|cause| {
             cause
                 .downcast_ref::<io::Error>()
-                .is_some_and(|io| io.raw_os_error() == Some(invalid_handle as i32))
+                .is_some_and(|io| io.raw_os_error() == Some(invalid_handle.cast_signed()))
         }));
         assert_eq!(calls, 1);
     }

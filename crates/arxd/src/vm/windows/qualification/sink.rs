@@ -51,6 +51,7 @@ pub enum DiagnosticFile {
 }
 
 impl DiagnosticFile {
+    #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::Inputs => "inputs.json",
@@ -765,7 +766,7 @@ fn finish_commit(
             file.as_raw_handle(),
             FileBasicInfo,
             std::ptr::from_ref(&basic).cast(),
-            size_of_val(&basic) as u32,
+            u32::try_from(size_of_val(&basic)).expect("size fits in u32"),
         )
     })?;
     file.sync_all()?;
@@ -842,7 +843,7 @@ fn claim_exists(dir: &File) -> io::Result<bool> {
     );
     match probe {
         Ok(_) => Ok(true),
-        Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => Ok(false),
+        Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -944,7 +945,7 @@ fn nt_open(
         Buffer: units.as_mut_ptr(),
     };
     let attributes = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).expect("size fits in u32"),
         RootDirectory: dir.as_raw_handle(),
         ObjectName: &raw const object,
         Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
@@ -972,7 +973,7 @@ fn nt_open(
     };
     if status < 0 {
         let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(code as i32));
+        return Err(io::Error::from_raw_os_error(code.cast_signed()));
     }
     // NtCreateFile succeeded and transferred a fresh handle.
     Ok(File::from(unsafe { owned(handle) }?))
@@ -1008,7 +1009,7 @@ pub(crate) fn rename_within(file: &File, dir: &File, name: &str) -> io::Result<(
     };
     if status < 0 {
         let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(code as i32));
+        return Err(io::Error::from_raw_os_error(code.cast_signed()));
     }
     Ok(())
 }
@@ -1022,7 +1023,7 @@ pub(super) fn discard(file: &File) -> io::Result<()> {
             file.as_raw_handle(),
             FileDispositionInfo,
             std::ptr::from_ref(&disposition).cast(),
-            size_of_val(&disposition) as u32,
+            u32::try_from(size_of_val(&disposition)).expect("size fits in u32"),
         )
     })
 }

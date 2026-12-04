@@ -190,7 +190,7 @@ mod tests {
         let wts = WtsSample {
             session: 2,
             state: WTSActive,
-            flags: WTS_SESSIONSTATE_UNLOCK as i32,
+            flags: WTS_SESSIONSTATE_UNLOCK.cast_signed(),
             logon: 100,
             input: 100,
             current: 100 + IDLE_TICKS,
@@ -276,7 +276,9 @@ mod tests {
             ("switched console", |e| e.active_console = 3),
             ("session mismatch", |e| e.wts[1].session = 3),
             ("disconnected", |e| e.wts[1].state = WTSDisconnected),
-            ("locked", |e| e.wts[0].flags = WTS_SESSIONSTATE_LOCK as i32),
+            ("locked", |e| {
+                e.wts[0].flags = WTS_SESSIONSTATE_LOCK.cast_signed()
+            }),
             ("logon incarnation changed", |e| e.wts[1].logon = 101),
             ("input before logon", |e| {
                 e.wts[0].input = 99;
@@ -367,7 +369,7 @@ mod tests {
             0
         );
         let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };

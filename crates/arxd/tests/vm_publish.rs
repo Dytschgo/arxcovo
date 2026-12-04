@@ -1004,7 +1004,9 @@ mod vm {
                     .filter(|&index| {
                         let mut ace = null_mut();
                         GetAce(dacl, index.into(), &raw mut ace) != 0
-                            && (*ace.cast::<ACE_HEADER>()).AceFlags & INHERITED_ACE as u8 != 0
+                            && (*ace.cast::<ACE_HEADER>()).AceFlags
+                                & u8::try_from(INHERITED_ACE).expect("ace flag fits in u8")
+                                != 0
                     })
                     .count();
                 LocalFree(descriptor);

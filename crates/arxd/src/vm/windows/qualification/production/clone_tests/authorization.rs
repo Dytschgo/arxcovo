@@ -15,12 +15,12 @@ fn helper_cutoff_is_the_earliest_worker_effect_or_budget() {
     let budget = now + HELPER_BUDGET;
     assert_eq!(helper_deadline(budget + tick, budget + tick, now), budget);
     assert_eq!(
-        helper_deadline(budget - tick, budget + tick, now),
-        budget - tick
+        helper_deadline(budget.checked_sub(tick).unwrap(), budget + tick, now),
+        budget.checked_sub(tick).unwrap()
     );
     assert_eq!(
-        helper_deadline(budget + tick, budget - tick, now),
-        budget - tick
+        helper_deadline(budget + tick, budget.checked_sub(tick).unwrap(), now),
+        budget.checked_sub(tick).unwrap()
     );
     assert_eq!(helper_deadline(budget, budget, now), budget);
 

@@ -202,7 +202,7 @@ fn run_service(service: &Service) -> Result<(), &'static str> {
     let worker = thread::Builder::new()
         .spawn(move || {
             // The self-test and its cleanup must finish inside the start budget.
-            let self_test_by = deadline - 2 * CLEANUP_BUDGET;
+            let self_test_by = deadline.checked_sub(2 * CLEANUP_BUDGET).unwrap();
             let profile = match Profile::for_service() {
                 Ok(profile) => admit(profile, &read_policy(), |profile| {
                     run_profile(profile, &stop, SELF_TEST.as_bytes().to_vec(), self_test_by)
@@ -327,7 +327,7 @@ fn discover_once(stop: &OwnedHandle, deadline: Instant) -> Result<Discovery, &'s
             return Err("serial discovery interrupted");
         }
         let mut interface = SP_DEVICE_INTERFACE_DATA {
-            cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            cbSize: u32::try_from(size_of::<SP_DEVICE_INTERFACE_DATA>()).expect("size fits in u32"),
             ..Default::default()
         };
         // SAFETY: initialized, correctly sized interface output for this set.
@@ -347,7 +347,8 @@ fn discover_once(stop: &OwnedHandle, deadline: Instant) -> Result<Discovery, &'s
 
         // DWORD-aligned storage, sized to cap the returned UTF-16 path.
         let mut detail = [0u32; MAX_PATH_UNITS / 2 + 2];
-        detail[0] = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        detail[0] = u32::try_from(size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>())
+            .expect("size fits in u32");
         let mut used = 0;
         // SAFETY: initialized cbSize, aligned bounded storage; Windows fills the path.
         if unsafe {
@@ -355,7 +356,7 @@ fn discover_once(stop: &OwnedHandle, deadline: Instant) -> Result<Discovery, &'s
                 devices.0,
                 &raw const interface,
                 detail.as_mut_ptr().cast(),
-                size_of_val(&detail) as u32,
+                u32::try_from(size_of_val(&detail)).expect("size fits in u32"),
                 &raw mut used,
                 null_mut(),
             )
@@ -398,7 +399,7 @@ fn discover_once(stop: &OwnedHandle, deadline: Instant) -> Result<Discovery, &'s
             Ok(device) => device,
             Err(error)
                 if matches!(
-                    error.raw_os_error().map(|code| code as u32),
+                    error.raw_os_error().map(|code| code.cast_unsigned()),
                     Some(ERROR_FILE_NOT_FOUND | ERROR_NO_SUCH_DEVICE | ERROR_DEVICE_NOT_CONNECTED)
                 ) =>
             {

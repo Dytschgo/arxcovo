@@ -704,7 +704,7 @@ fn validate_launch_request<'a>(
     let reason = NativeRefusal::QualificationMissing;
     let workspace_binding = workspace.binding();
     if workspace_binding.production != production
-        || !(1..=6 * GIB as usize).contains(&memory)
+        || !(1..=6 * usize::try_from(GIB).expect("GiB fits in usize")).contains(&memory)
         || !(1..=JOB_CPU_RATE).contains(&cpu_rate)
     {
         return Err(reason);

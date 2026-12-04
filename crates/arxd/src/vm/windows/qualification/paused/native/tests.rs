@@ -176,7 +176,7 @@ mod tests {
             let ws = WtsSample {
                 session: sid,
                 state: wstate,
-                flags: WTS_SESSIONSTATE_UNLOCK as i32,
+                flags: WTS_SESSIONSTATE_UNLOCK.cast_signed(),
                 logon: 2_000,
                 input: current,
                 current,
@@ -222,7 +222,7 @@ mod tests {
                         if input == 1_000 {
                             1
                         } else {
-                            (input - t0) as u64 + 2
+                            (input - t0).cast_unsigned() + 2
                         }
                     }),
                     idle: active && snapshot.input.idle,
@@ -240,7 +240,7 @@ mod tests {
         let initial = owner_snapshot(
             2,
             WTSActive,
-            WTS_SESSIONSTATE_UNLOCK as i32,
+            WTS_SESSIONSTATE_UNLOCK.cast_signed(),
             1_000,
             t0,
             None,
@@ -251,7 +251,7 @@ mod tests {
         let stale_input = owner_snapshot(
             2,
             WTSActive,
-            WTS_SESSIONSTATE_UNLOCK as i32,
+            WTS_SESSIONSTATE_UNLOCK.cast_signed(),
             1_000,
             t0 + 100,
             None,
@@ -263,7 +263,7 @@ mod tests {
         let p0 = owner_snapshot(
             2,
             WTSActive,
-            WTS_SESSIONSTATE_UNLOCK as i32,
+            WTS_SESSIONSTATE_UNLOCK.cast_signed(),
             t0 + 200,
             t0 + 250,
             None,
@@ -275,7 +275,7 @@ mod tests {
         let p1 = owner_snapshot(
             2,
             WTSActive,
-            WTS_SESSIONSTATE_LOCK as i32,
+            WTS_SESSIONSTATE_LOCK.cast_signed(),
             t0 + 200,
             t0 + 300,
             None,
@@ -287,7 +287,7 @@ mod tests {
         let wrong_witness = owner_snapshot(
             3,
             WTSActive,
-            WTS_SESSIONSTATE_LOCK as i32,
+            WTS_SESSIONSTATE_LOCK.cast_signed(),
             t0 + 200,
             t0 + 350,
             Some((3, WTSActive, "Intruder", "LOCAL")),
@@ -301,7 +301,7 @@ mod tests {
         let p2 = owner_snapshot(
             3,
             WTSActive,
-            WTS_SESSIONSTATE_LOCK as i32,
+            WTS_SESSIONSTATE_LOCK.cast_signed(),
             t0 + 200,
             t0 + 400,
             Some((3, WTSActive, "Witness", "LOCAL")),
@@ -313,7 +313,7 @@ mod tests {
         let p3 = owner_snapshot(
             3,
             WTSDisconnected,
-            WTS_SESSIONSTATE_LOCK as i32,
+            WTS_SESSIONSTATE_LOCK.cast_signed(),
             t0 + 200,
             t0 + 500,
             Some((3, WTSActive, "Witness", "LOCAL")),
@@ -325,7 +325,7 @@ mod tests {
         let p4 = owner_snapshot(
             2,
             WTSActive,
-            WTS_SESSIONSTATE_UNLOCK as i32,
+            WTS_SESSIONSTATE_UNLOCK.cast_signed(),
             t0 + 600,
             t0 + 650,
             None,
@@ -338,7 +338,7 @@ mod tests {
         let p5_idle = owner_snapshot(
             2,
             WTSActive,
-            WTS_SESSIONSTATE_UNLOCK as i32,
+            WTS_SESSIONSTATE_UNLOCK.cast_signed(),
             t0 + 600,
             t0 + 600 + IDLE_TICKS,
             None,
@@ -357,7 +357,7 @@ mod tests {
         let initial = owner_snapshot(
             2,
             WTSActive,
-            WTS_SESSIONSTATE_UNLOCK as i32,
+            WTS_SESSIONSTATE_UNLOCK.cast_signed(),
             1_000,
             t0,
             None,

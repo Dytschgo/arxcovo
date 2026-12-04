@@ -265,7 +265,10 @@ fn stage_requires_exact_reservation_and_preserves_the_staged_identity() {
                 .share_mode(share)
                 .open(path.as_str())
                 .unwrap_err();
-            assert_eq!(writer.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+            assert_eq!(
+                writer.raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION.cast_signed())
+            );
         }
         Ok(())
     };

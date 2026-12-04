@@ -779,12 +779,14 @@ fn dependencies(p: &Preflight) -> Dependencies {
 
 /// The release digest the writer binds, as the runner derives it. Pure and
 /// authority-free; the runner's tests check the two derivations agree.
+#[must_use]
 pub fn release_digest() -> [u8; 32] {
     schema::release()
 }
 
 /// The closed-schema check the held writer applies to `file`. Pure and
 /// authority-free; the runner's tests keep every encoding inside it.
+#[must_use]
 pub fn schema_accepts(file: DiagnosticFile, bytes: &[u8]) -> bool {
     schema::check(file, bytes)
 }
@@ -1431,7 +1433,8 @@ fn platform() -> Result<u32, NativeRefusal> {
     let reason = NativeRefusal::UnsupportedPlatform;
     let (mut process, mut machine) = (0, 0);
     let mut version = OSVERSIONINFOEXW {
-        dwOSVersionInfoSize: size_of::<OSVERSIONINFOEXW>() as u32,
+        dwOSVersionInfoSize: u32::try_from(size_of::<OSVERSIONINFOEXW>())
+            .expect("size fits in u32"),
         ..Default::default()
     };
     // The extended buffer is selected by its size. Check the actual machine
@@ -1456,7 +1459,7 @@ fn windows_revision() -> Result<u32, NativeRefusal> {
         HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
     };
     let mut value = 0u32;
-    let mut size = size_of_val(&value) as u32;
+    let mut size = u32::try_from(size_of_val(&value)).expect("size fits in u32");
     // A typed DWORD read of one fixed value into a fixed buffer.
     let status = unsafe {
         RegGetValueW(
@@ -1480,7 +1483,7 @@ fn machine_guid() -> Result<[u8; 16], NativeRefusal> {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
     let reason = NativeRefusal::UnsupportedPlatform;
     let mut value = [0u16; 40];
-    let mut size = size_of_val(&value) as u32;
+    let mut size = u32::try_from(size_of_val(&value)).expect("size fits in u32");
     // A typed, terminated string read of one fixed value into a fixed buffer.
     let status = unsafe {
         RegGetValueW(
@@ -1529,7 +1532,7 @@ fn hypervisor_present() -> Result<bool, NativeRefusal> {
             query(
                 0,
                 ptr_of(&mut value),
-                size_of_val(&value) as u32,
+                u32::try_from(size_of_val(&value)).expect("size fits in u32"),
                 &raw mut written,
             )
         };
@@ -1591,7 +1594,7 @@ impl ConsoleEvidence {
     fn owner_console_active(&self) -> bool {
         self.active_console == self.token_session
             && self.wts.iter().all(|sample| {
-                sample.state == WTSActive && sample.flags == WTS_SESSIONSTATE_UNLOCK as i32
+                sample.state == WTSActive && sample.flags == WTS_SESSIONSTATE_UNLOCK.cast_signed()
             })
     }
 }
@@ -1726,7 +1729,7 @@ fn console_evidence(
     let local_input = if first.input == 0
         && first.session == session
         && first.state == WTSActive
-        && first.flags == WTS_SESSIONSTATE_UNLOCK as i32
+        && first.flags == WTS_SESSIONSTATE_UNLOCK.cast_signed()
     {
         activity::local_sample(session)
     } else {
@@ -1749,7 +1752,8 @@ fn console_evidence(
         && unsafe { EqualSid(now_identity.logon_sid(), token.identity.logon_sid()) } != 0;
     let mut time = FILETIME::default();
     unsafe { GetSystemTimeAsFileTime(&raw mut time) };
-    let now = ((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)) as i64;
+    let now =
+        ((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)).cast_signed();
     Ok(ConsoleEvidence {
         token_session: session,
         active_console: unsafe { WTSGetActiveConsoleSessionId() },
@@ -1850,7 +1854,7 @@ fn listing_bounded_with(
             return Err(ListingError::TimedOut);
         }
         if let Some(error) = os_error {
-            if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+            if error.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) {
                 return Ok(found);
             }
             return Err(ListingError::Io(error));

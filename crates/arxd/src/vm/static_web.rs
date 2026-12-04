@@ -351,14 +351,14 @@ fn bind_origin(port: u16) -> std::io::Result<std::net::TcpListener> {
             SOL_SOCKET,
             SO_EXCLUSIVEADDRUSE,
             (&raw const exclusive).cast(),
-            size_of::<i32>() as i32,
+            i32::try_from(size_of::<i32>()).expect("size fits in i32"),
         )
     } != 0
         || unsafe {
             bind(
                 socket,
                 (&raw const address).cast(),
-                size_of::<SOCKADDR_IN>() as i32,
+                i32::try_from(size_of::<SOCKADDR_IN>()).expect("size fits in i32"),
             )
         } != 0
         || unsafe { listen(socket, 8) } != 0

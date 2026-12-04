@@ -787,7 +787,7 @@ fn metadata_clone_at_utc_deadline_settles_as_staging_before_sweep() {
     );
     assert_eq!(
         scalar(f.dir.path(), "SELECT sum(persistent) FROM vm_disk_claims"),
-        MIB as i64
+        MIB.cast_signed()
     );
     assert!(matches!(
         f.clone_vm(VM, 20, Some(60)),
@@ -861,7 +861,7 @@ fn expiry_claim_wins_even_if_utc_moves_back_before_extension() {
     assert_eq!(f.controller.expiry_intents().unwrap(), [*claim]);
     assert_eq!(
         scalar(f.dir.path(), "SELECT sum(persistent) FROM vm_disk_claims"),
-        MIB as i64
+        MIB.cast_signed()
     );
     f.controller
         .finish_expiry(*claim, CleanupResult::Confirmed)
@@ -920,7 +920,7 @@ fn restart_retains_expiry_and_staging_cleanup_intents_without_replay() {
     );
     assert_eq!(
         scalar(dir.path(), "SELECT sum(staging) FROM vm_disk_claims"),
-        MIB as i64
+        MIB.cast_signed()
     );
     assert!(matches!(
         controller.admit(clone(), host(), resources()).unwrap(),
@@ -1075,7 +1075,7 @@ fn disk_claims_serialize_with_staging_metadata_and_checked_arithmetic() {
             f.dir.path(),
             "SELECT sum(persistent+staging) FROM vm_disk_claims"
         ),
-        (3 * MIB) as i64
+        (3 * MIB).cast_signed()
     );
 }
 

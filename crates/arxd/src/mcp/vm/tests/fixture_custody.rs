@@ -288,7 +288,7 @@ mod custody {
                     file.as_raw_handle(),
                     FileDispositionInfo,
                     (&raw const info).cast(),
-                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    struct_size_u32::<FILE_DISPOSITION_INFO>(),
                 )
             } != 0,
             "fixture disposal refused"
@@ -915,4 +915,9 @@ async fn copy_fixture_snapshot_inner(
     let final_host = (custody.host)();
     controller.finish_snapshot_copy(worker, work, [disk, vars], route, final_host, RESOURCES)?;
     Ok((slots, [disk, vars]))
+}
+
+#[cfg(windows)]
+fn struct_size_u32<T>() -> u32 {
+    u32::try_from(std::mem::size_of::<T>()).expect("size fits in u32")
 }

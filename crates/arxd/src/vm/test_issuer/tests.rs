@@ -150,7 +150,9 @@ impl SelectedSource for &FakeSource {
         &self,
         advance: &dyn Fn() -> Result<ClockReading, Invalidation>,
     ) -> Result<Sample, Invalidation> {
-        let captured = Instant::now() - *self.age.lock().unwrap();
+        let captured = Instant::now()
+            .checked_sub(*self.age.lock().unwrap())
+            .unwrap();
         if let Some(fault) = *self.fault.lock().unwrap() {
             return Err(fault);
         }
@@ -1704,9 +1706,16 @@ fn a_slow_refresh_leaves_the_trailing_guard_its_own_contention_window() {
 #[test]
 fn per_step_retries_never_outlive_the_observation_freshness() {
     for (age, fresh) in [
-        (crate::vm::runtime::FRESHNESS - Duration::from_secs(1), true),
         (
-            crate::vm::runtime::FRESHNESS - Duration::from_millis(200),
+            crate::vm::runtime::FRESHNESS
+                .checked_sub(Duration::from_secs(1))
+                .unwrap(),
+            true,
+        ),
+        (
+            crate::vm::runtime::FRESHNESS
+                .checked_sub(Duration::from_millis(200))
+                .unwrap(),
             false,
         ),
     ] {

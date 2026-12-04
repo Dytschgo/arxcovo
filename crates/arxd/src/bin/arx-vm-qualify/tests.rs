@@ -504,7 +504,9 @@ mod native_glue {
         // collector produce the observation that goes through the graph.
         let reads = Cell::new(0);
         let jobs = Cell::new(0);
-        let origin = std::time::Instant::now() - std::time::Duration::from_millis(6);
+        let origin = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(6))
+            .unwrap();
         let p = collect_preflight(true, 32 * GIB, true, || {
             arxd::vm::qualification::stock_capacity(
                 origin,

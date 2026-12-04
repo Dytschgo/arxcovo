@@ -35,7 +35,7 @@ impl Input {
     pub(super) fn wts(sample: WtsSample) -> Self {
         Self {
             source: Source::Wts,
-            cursor: Some(sample.input as u64),
+            cursor: Some(sample.input.cast_unsigned()),
             idle: sample.current - sample.input >= IDLE_TICKS,
         }
     }
@@ -102,7 +102,7 @@ pub(super) fn local_sample(owner_session: u32) -> Option<LocalSample> {
         return None;
     }
     let mut input = LASTINPUTINFO {
-        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        cbSize: struct_size_u32::<LASTINPUTINFO>(),
         dwTime: 0,
     };
     let sampled = {
@@ -297,6 +297,10 @@ impl Observer {
             thread::sleep(POLL);
         }
     }
+}
+
+fn struct_size_u32<T>() -> u32 {
+    u32::try_from(std::mem::size_of::<T>()).expect("size fits in u32")
 }
 
 #[cfg(test)]
