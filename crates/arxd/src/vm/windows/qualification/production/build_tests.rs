@@ -92,6 +92,7 @@ struct Peer<'a, S, C> {
     verification_settled: Cell<bool>,
     origin: native::recovery::Origin,
     mutation_refused: Cell<Option<bool>>,
+    seal_lease: &'a super::super::selected_fixture::SealLeaseGate,
 }
 
 impl<S: SelectedSource, C: crate::vm::Clock> Peer<'_, S, C> {
@@ -257,6 +258,10 @@ impl<S: SelectedSource, C: crate::vm::Clock> Effects for Peer<'_, S, C> {
     }
 
     fn crossing(&self, point: &'static str) {
+        if point == "sealed-lease" {
+            self.seal_lease.wait_while_held();
+            return;
+        }
         match (point, self.fault) {
             ("capture", Fault::CancelAtCapture) => self.cancel.cancel(),
             ("copy", Fault::VarsMutation) => {
@@ -684,6 +689,7 @@ async fn run(fx: &SweepFixture, windows: bool, fault: Fault, nonce: u32) -> Outc
             },
         },
     };
+    let seal_lease = super::super::selected_fixture::SealLeaseGate::open();
     let peer = Peer {
         store: fx.store(),
         root: &fx.production.path,
@@ -699,6 +705,7 @@ async fn run(fx: &SweepFixture, windows: bool, fault: Fault, nonce: u32) -> Outc
         verification_settled: Cell::new(false),
         origin,
         mutation_refused: Cell::new(None),
+        seal_lease: &seal_lease,
     };
     let ledger = Recorder::new(fx.store(), &fx.production.path, slots.pair.disk.generation);
     let ledger_disposal = FaultDisposal::new(
@@ -1336,6 +1343,7 @@ impl super::super::FixtureQualification {
             verification_settled: Cell::new(false),
             origin,
             mutation_refused: Cell::new(None),
+            seal_lease: &self.seal_lease,
         };
         Build {
             controller,

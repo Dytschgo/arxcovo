@@ -198,13 +198,22 @@ impl Session {
                     .unwrap();
                 if row["state"] != "pending" {
                     assert_eq!(row["state"], "succeeded", "{row}");
-                    // A worker settles its operation before it drops its
-                    // staging registration; the next request on the VM
-                    // waits for that, as vault teardown does.
-                    if let Some(vm) = row["vm_id"].as_str() {
-                        let vm = parse_id(vm).unwrap();
+                    // The worker publishes success before it drops the
+                    // generation lease, and drops its staging registration
+                    // only after that lease. On Windows the lease is an
+                    // exclusive byte-range lock, so reading it in between
+                    // returns ERROR_LOCK_VIOLATION (33). Wait until every
+                    // subject the receipt names has left staging.
+                    for subject in [row["vm_id"].as_str(), row["template_id"].as_str()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        let subject_id = parse_id(subject).unwrap();
                         let staging = &self.inventory.supervisor.test_staging;
-                        while !matches!(staging.with_entry(vm, |owner| owner.is_none()), Ok(true)) {
+                        while !matches!(
+                            staging.with_entry(subject_id, |owner| owner.is_none()),
+                            Ok(true)
+                        ) {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                     }
@@ -715,6 +724,93 @@ async fn closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger() 
         .unwrap();
     supervisor.recover(Duration::from_secs(5)).await.unwrap();
     assert_eq!(inventory(root), goldens);
+    advance.abort();
+}
+
+struct ReleaseSealLease(Arc<Supervisor>);
+
+impl Drop for ReleaseSealLease {
+    fn drop(&mut self) {
+        let Ok(selected) = installed(&self.0) else {
+            return;
+        };
+        let Source::Fixture(source) = selected.source() else {
+            return;
+        };
+        source.seal_lease.release();
+    }
+}
+
+/// The build publishes success while it still owns the exclusive
+/// `generation.lease`. Settlement must not return in that window: on
+/// Windows `read` of the locked range fails with `ERROR_LOCK_VIOLATION`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_build_settlement_waits_until_the_generation_lease_is_released() {
+    let dir = fixture_root();
+    let root = dir.path();
+    let now = Arc::new(AtomicI64::new(UTC));
+    let (supervisor, origin) = fixture_foreground(root, &now);
+    let advance = tick(&now, origin);
+    let _close = CloseOnDrop(supervisor.clone());
+    let _release = ReleaseSealLease(supervisor.clone());
+    let mut session = Session::new(&supervisor, now);
+    set_busy(&supervisor, false);
+    {
+        let Source::Fixture(source) = installed(&supervisor).unwrap().source() else {
+            panic!("fixture selection required");
+        };
+        source.seal_lease.hold();
+    }
+    let recipe = hex::encode(installed(&supervisor).unwrap().recipes().ubuntu.recipe_id);
+    let build = session
+        .mutate("vm_template_build", json!({"recipe_id": recipe}))
+        .unwrap();
+    let operation = build["operation_id"].clone();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let row = session
+                .call("vm_operation", json!({"operation_id": operation}))
+                .unwrap();
+            if row["state"] != "pending" {
+                assert_eq!(row["state"], "succeeded", "{row}");
+                assert!(row["template_id"].is_string(), "{row}");
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("build did not seal while its generation lease stayed held");
+    let mut locked = false;
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path().join("generation.lease");
+        if !path.is_file() {
+            continue;
+        }
+        match std::fs::read(&path) {
+            Err(error) if error.raw_os_error() == Some(33) => locked = true,
+            Ok(bytes) => assert!(bytes.is_empty(), "{path:?} gained bytes"),
+            Err(error) => panic!("reading {path:?}: {error}"),
+        }
+    }
+    assert!(
+        locked,
+        "generation.lease was readable while the build still held its exclusive lock"
+    );
+    let early =
+        tokio::time::timeout(Duration::from_millis(400), session.succeeded(build.clone())).await;
+    assert!(
+        early.is_err(),
+        "settlement returned while generation.lease was still locked"
+    );
+    {
+        let Source::Fixture(source) = installed(&supervisor).unwrap().source() else {
+            panic!("fixture selection required");
+        };
+        source.seal_lease.release();
+    }
+    session.succeeded(build).await;
+    assert_eq!(inventory(root).len(), 3);
     advance.abort();
 }
 
