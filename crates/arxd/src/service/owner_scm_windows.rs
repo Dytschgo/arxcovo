@@ -426,7 +426,7 @@ impl ScmCalls for NativeScm {
                         dwResetPeriod: *reset,
                         lpRebootMsg: reboot.as_mut_ptr(),
                         lpCommand: command.as_mut_ptr(),
-                        cActions: u32::try_from(actions.len()).map_err(|_| Win32(0))?,
+                        cActions: u32::try_from(actions.len()).map_err(|_| Win32(87))?,
                         lpsaActions: actions.as_mut_ptr(),
                     };
                     success(ChangeServiceConfig2W(

@@ -380,70 +380,69 @@ async fn w5_only_success_response_and_strict_tickets() {
 async fn w5_overlapping_discoveries_keep_later_start() {
     let dir = private_temp();
     let gate = Arc::new(Gate::default());
-    let gate_hook = gate.clone();
+    let g = gate.clone();
     let count = Arc::new(AtomicUsize::new(0));
     let seq = count.clone();
-    let test_bridge = bridge(move |_, _, _| {
-        let idx = seq.fetch_add(1, Ordering::AcqRel);
-        if idx == 0 {
-            gate_hook.hold();
+    let b = bridge(move |_, _, _| {
+        let n = seq.fetch_add(1, Ordering::AcqRel);
+        if n == 0 {
+            g.hold();
         }
-        let mut out = probe();
-        if idx == 1 {
-            out.stdout.head = String::from_utf8(table())
+        let mut r = probe();
+        if n == 1 {
+            r.stdout.head = String::from_utf8(table())
                 .unwrap()
                 .replace("synthetic 1", "synthetic 2")
                 .into_bytes();
         }
-        Ok(out)
+        Ok(r)
     });
-    let mut raw = fixture();
-    raw["limits"]["memory_bytes"] = json!(16_777_216);
-    raw["limits"]["max_concurrent_runs"] = json!(2);
-    let cfg = parse(raw, &FakeResolver::default()).unwrap();
-    let exec = Execution::unix_bridge_for_test(Arc::new(test_bridge), &cfg);
-    let act = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
-    let early = act.discovery_observation().unwrap();
-    let id = act.start_dedicated("alpha", "discover_tools").unwrap();
-    let first = exec.dispatch(None, act.clone(), id);
+    let mut v = fixture();
+    v["limits"]["memory_bytes"] = json!(16_777_216);
+    v["limits"]["max_concurrent_runs"] = json!(2);
+    let c = parse(v, &FakeResolver::default()).unwrap();
+    let e = Execution::unix_bridge_for_test(Arc::new(b), &c);
+    let a = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
+    let early = a.discovery_observation().unwrap();
+    let id = a.start_dedicated("alpha", "discover_tools").unwrap();
+    let first = e.dispatch(None, a.clone(), id);
     gate.reached().await;
-    let late = act.discovery_observation().unwrap();
-    let id = act.start_dedicated("alpha", "discover_tools").unwrap();
-    let second = exec.dispatch(None, act.clone(), id).await.ok().unwrap();
-    act.cache_discovery(late, &second);
+    let late = a.discovery_observation().unwrap();
+    let id = a.start_dedicated("alpha", "discover_tools").unwrap();
+    let second = e.dispatch(None, a.clone(), id).await.ok().unwrap();
+    a.cache_discovery(late, &second);
     gate.open();
     let first = first.await.ok().unwrap();
-    act.cache_discovery(early, &first);
+    a.cache_discovery(early, &first);
     assert_ne!(first["tools"], second["tools"]);
-    assert_eq!(act.tool_cache().unwrap().tools, second["tools"]);
-    exec.drain().await.unwrap();
+    assert_eq!(a.tool_cache().unwrap().tools, second["tools"]);
+    e.drain().await.unwrap();
 }
 #[tokio::test]
 async fn w6_w7_mcp_cache_and_no_cache_golden() {
     use rmcp::{ServiceExt, model::CallToolRequestParams};
     let dir = private_temp();
-    let exec = execution(bridge(|_, _, _| Ok(probe())));
+    let e = execution(bridge(|_, _, _| Ok(probe())));
     let mut activity = Activity::open_service_fixture(dir.path()).unwrap();
-    activity.dedicated = Some(exec.clone());
-    let act = Arc::new(activity);
+    activity.dedicated = Some(e.clone());
+    let a = Arc::new(activity);
     let inventory = crate::mcp::Inventory {
-        activity: act.clone(),
+        activity: a.clone(),
         execution: None,
         principal: Some(crate::mcp::Principal("alpha".into())),
     };
-    let (server_io, client_io) = tokio::io::duplex(65536);
-    let server =
-        tokio::spawn(async move { inventory.serve(server_io).await.unwrap().waiting().await });
-    let client = ().serve(client_io).await.unwrap();
+    let (s, c) = tokio::io::duplex(65536);
+    let server = tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
+    let client = ().serve(c).await.unwrap();
     let before = client
         .call_tool(CallToolRequestParams::new("list_hosts"))
         .await
         .unwrap();
     let before: Value = serde_json::from_str(&before.content[0].as_text().unwrap().text).unwrap();
-    let host = &before["hosts"][0];
-    assert_eq!(host["tools"], json!([]));
-    assert!(host["tools_observed_at"].is_null());
-    assert!(host["last_observed_identity"].is_null());
+    let h = &before["hosts"][0];
+    assert_eq!(h["tools"], json!([]));
+    assert!(h["tools_observed_at"].is_null());
+    assert!(h["last_observed_identity"].is_null());
     let response = client
         .call_tool(CallToolRequestParams::new("discover_tools"))
         .await
@@ -463,13 +462,13 @@ async fn w6_w7_mcp_cache_and_no_cache_golden() {
     );
     assert_eq!(
         after["hosts"][0]["tools_observed_at"],
-        act.tool_cache().unwrap().observed_at_ms
+        a.tool_cache().unwrap().observed_at_ms
     );
     let text = after.to_string();
     assert!(!text.contains("no_new_privs") && !text.contains("sudo") && !text.contains(MARKER));
     client.cancel().await.unwrap();
     server.await.unwrap().unwrap();
-    exec.drain().await.unwrap();
+    e.drain().await.unwrap();
     // Pin the complete no-cache rendering block to the accepted golden source.
     let golden = include_str!("e7-no-cache-golden.txt");
     let now = include_str!("../../../mcp.rs");
@@ -640,21 +639,21 @@ async fn pa1_actual_callers_reverse_finish() {
     for startup_first in [true, false] {
         let dir = private_temp();
         let gate = Arc::new(Gate::default());
-        let gate_hook = gate.clone();
+        let g = gate.clone();
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let held_call = usize::from(!startup_first);
         let (mut app, a, e, _, _) = app(&dir, false, false, Arc::new(|_| {}), move |_, _, _| {
-            let idx = count.fetch_add(1, Ordering::AcqRel);
-            if idx == held_call {
-                gate_hook.hold();
+            let n = count.fetch_add(1, Ordering::AcqRel);
+            if n == held_call {
+                g.hold();
             }
-            let mut out = probe();
-            out.stdout.head = String::from_utf8(table())
+            let mut r = probe();
+            r.stdout.head = String::from_utf8(table())
                 .unwrap()
-                .replace("synthetic 1", &format!("synthetic {}", idx + 10))
+                .replace("synthetic 1", &format!("synthetic {}", n + 10))
                 .into_bytes();
-            Ok(out)
+            Ok(r)
         });
         app.start_discovery();
         if !startup_first {
@@ -672,10 +671,9 @@ async fn pa1_actual_callers_reverse_finish() {
             execution: None,
             principal: Some(crate::mcp::Principal("alpha".into())),
         };
-        let (server_io, client_io) = tokio::io::duplex(65536);
-        let server =
-            tokio::spawn(async move { inventory.serve(server_io).await.unwrap().waiting().await });
-        let client = ().serve(client_io).await.unwrap();
+        let (s, c) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
+        let client = ().serve(c).await.unwrap();
         let first = if startup_first {
             None
         } else {
@@ -849,9 +847,7 @@ mod a8 {
         }
         fn mark(&self, phase: usize) {
             if let Some(start) = self.start.get() {
-                let elapsed = u64::try_from(start.elapsed().as_micros())
-                    .unwrap_or(u64::MAX - 1)
-                    .min(u64::MAX - 1);
+                let elapsed = start.elapsed().as_micros().min(u128::from(u64::MAX - 1)) as u64;
                 let _ = self.micros[phase].compare_exchange(
                     u64::MAX,
                     elapsed,
