@@ -339,7 +339,7 @@ fn bind_origin(port: u16) -> std::io::Result<std::net::TcpListener> {
     }
     // Take ownership before any fallible operation so every failure closes it.
     let owned = unsafe { OwnedSocket::from_raw_socket(socket as _) };
-    let socket = owned.as_raw_socket() as SOCKET;
+    let socket: SOCKET = usize::try_from(owned.as_raw_socket()).map_err(io::Error::other)?;
     let exclusive = 1i32;
     let address = SOCKADDR_IN {
         sin_family: AF_INET,

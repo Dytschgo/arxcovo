@@ -259,7 +259,7 @@ pub fn set_current_token_owner() -> Result<(), ExitCode> {
                 token,
                 TokenOwner,
                 (&raw const owner).cast(),
-                u32::try_from(size_of::<TOKEN_OWNER>()).expect("size fits in u32"),
+                u32::try_from(size_of::<TOKEN_OWNER>()).map_err(|_| ExitCode::Permissions)?,
             ) == 0
             {
                 return Err(ExitCode::Permissions);

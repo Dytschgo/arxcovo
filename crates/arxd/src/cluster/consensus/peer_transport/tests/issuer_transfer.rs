@@ -240,7 +240,7 @@ mod issuer_refusals {
             };
             let receiver = Arc::new(Receiver {
                 offer,
-                file: peers._dir.path().join("wire-install"),
+                file: peers.dir.path().join("wire-install"),
                 peers: peers.clone(),
                 revoke_before_readback: AtomicBool::new(false),
                 completed: Mutex::default(),

@@ -54,7 +54,7 @@ impl Dpapi {
                 (1..=MAX_CIPHERTEXT).contains(&length),
                 "invalid Compose custody file"
             );
-            let mut bytes = Zeroizing::new(Vec::with_capacity(length as usize));
+            let mut bytes = Zeroizing::new(Vec::with_capacity(usize::try_from(length)?));
             (&mut file)
                 .take(MAX_CIPHERTEXT + 1)
                 .read_to_end(&mut bytes)?;

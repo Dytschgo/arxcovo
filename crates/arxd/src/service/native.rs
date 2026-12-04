@@ -979,7 +979,7 @@ mod owner_preflight_tests {
             }
         }
         #[cfg(windows)]
-        let _hook: fn(&Layout) -> Result<(), Error> = owner_start_preflight;
+        let _: fn(&Layout) -> Result<(), Error> = owner_start_preflight;
         for fail in 0..=3 {
             let events = RefCell::new(vec![]);
             let op = |i, name, dropped| {

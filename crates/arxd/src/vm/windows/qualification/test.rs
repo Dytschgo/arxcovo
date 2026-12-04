@@ -497,7 +497,7 @@ fn verify_iso_boot_components<R: Read + Seek>(
     if total_len < 17 * ISO_SECTOR {
         return Err(io::Error::other("ISO too small"));
     }
-    let mut pvd = [0u8; ISO_SECTOR as usize];
+    let mut pvd = vec![0u8; usize::try_from(ISO_SECTOR).map_err(io::Error::other)?];
     iso.seek(SeekFrom::Start(16 * ISO_SECTOR))?;
     iso.read_exact(&mut pvd)?;
     if pvd[0] != 1 || &pvd[1..6] != b"CD001" || pvd[6] != 1 {
@@ -575,7 +575,7 @@ fn iso_find<R: Read + Seek>(
         return Err(io::Error::other("ISO directory out of bounds"));
     }
     iso.seek(SeekFrom::Start(start))?;
-    let mut data = vec![0u8; dir_len as usize];
+    let mut data = vec![0u8; usize::try_from(dir_len).map_err(io::Error::other)?];
     iso.read_exact(&mut data)?;
     let mut at = 0usize;
     let mut found = None;
@@ -658,7 +658,7 @@ mod tests {
     fn iso_entry(lba: u32, size: u32, is_dir: bool, name: &[u8]) -> Vec<u8> {
         let len = (33 + name.len() + ((33 + name.len()) % 2)).max(34);
         let mut rec = vec![0u8; len];
-        rec[0] = len as u8;
+        rec[0] = u8::try_from(len).unwrap();
         rec[2..6].copy_from_slice(&lba.to_le_bytes());
         rec[6..10].copy_from_slice(&lba.to_be_bytes());
         rec[10..14].copy_from_slice(&size.to_le_bytes());
@@ -666,7 +666,7 @@ mod tests {
         rec[25] = if is_dir { 0x02 } else { 0x00 };
         rec[28..30].copy_from_slice(&1u16.to_le_bytes());
         rec[30..32].copy_from_slice(&1u16.to_be_bytes());
-        rec[32] = name.len() as u8;
+        rec[32] = u8::try_from(name.len()).unwrap();
         rec[33..33 + name.len()].copy_from_slice(name);
         rec
     }
@@ -699,8 +699,18 @@ mod tests {
         );
         iso[18 * SECTOR..18 * SECTOR + casper_rec.len()].copy_from_slice(&casper_rec);
         // Sector 19: casper directory containing VMLINUZ.;1 (LBA 20) and INITRD.;1 (LBA 21).
-        let vmlinuz_rec = iso_entry(20, kernel.len() as u32, false, b"VMLINUZ.;1");
-        let initrd_rec = iso_entry(21, initrd.len() as u32, false, b"INITRD.;1");
+        let vmlinuz_rec = iso_entry(
+            20,
+            u32::try_from(kernel.len()).unwrap(),
+            false,
+            b"VMLINUZ.;1",
+        );
+        let initrd_rec = iso_entry(
+            21,
+            u32::try_from(initrd.len()).unwrap(),
+            false,
+            b"INITRD.;1",
+        );
         let off = 19 * SECTOR;
         iso[off..off + vmlinuz_rec.len()].copy_from_slice(&vmlinuz_rec);
         iso[off + vmlinuz_rec.len()..off + vmlinuz_rec.len() + initrd_rec.len()]

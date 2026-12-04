@@ -1034,10 +1034,11 @@ pub(crate) async fn fake_compose_read(
     peer: &mut tokio::io::DuplexStream,
 ) -> arx_guest::compose::ComposeRequest {
     use tokio::io::AsyncReadExt;
-    let size = peer.read_u32().await.unwrap() as usize;
+    let raw_size = peer.read_u32().await.unwrap();
+    let size = raw_size as usize;
     assert!((1..=arx_guest::protocol::MAX_FRAME).contains(&size));
     let mut frame = zeroize::Zeroizing::new(vec![0; 4 + size]);
-    frame[..4].copy_from_slice(&(size as u32).to_be_bytes());
+    frame[..4].copy_from_slice(&raw_size.to_be_bytes());
     peer.read_exact(&mut frame[4..]).await.unwrap();
     arx_guest::protocol::read_frame(&mut frame.as_slice())
         .unwrap()

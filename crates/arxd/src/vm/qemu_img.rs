@@ -38,8 +38,20 @@ pub fn inspect_header(cluster: &[u8], expected: Option<&LocalPath>) -> Result<u6
     if cluster.len() != CLUSTER || &cluster[..4] != b"QFI\xfb" {
         return Err(InvalidImage);
     }
-    let u32_at = |i| u32::from_be_bytes(cluster[i..i + 4].try_into().unwrap());
-    let u64_at = |i| u64::from_be_bytes(cluster[i..i + 8].try_into().unwrap());
+    let u32_at =
+        |i| u32::from_be_bytes([cluster[i], cluster[i + 1], cluster[i + 2], cluster[i + 3]]);
+    let u64_at = |i| {
+        u64::from_be_bytes([
+            cluster[i],
+            cluster[i + 1],
+            cluster[i + 2],
+            cluster[i + 3],
+            cluster[i + 4],
+            cluster[i + 5],
+            cluster[i + 6],
+            cluster[i + 7],
+        ])
+    };
     let header_length = u32_at(100) as usize;
     let compression = match header_length {
         V3_BASE => COMPRESSION_ZLIB,
@@ -83,8 +95,8 @@ pub fn inspect_header(cluster: &[u8], expected: Option<&LocalPath>) -> Result<u6
     let mut backing_format = false;
     let mut feature_table = false;
     while entries.len() >= 8 {
-        let kind = u32::from_be_bytes(entries[..4].try_into().unwrap());
-        let len = u32::from_be_bytes(entries[4..8].try_into().unwrap()) as usize;
+        let kind = u32::from_be_bytes([entries[0], entries[1], entries[2], entries[3]]);
+        let len = u32::from_be_bytes([entries[4], entries[5], entries[6], entries[7]]) as usize;
         if kind == 0 && len == 0 && backing_format == expected.is_some() {
             return Ok(virtual_size);
         }

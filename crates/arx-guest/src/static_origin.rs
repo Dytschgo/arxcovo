@@ -114,7 +114,8 @@ fn wrong_generation_and_zero_nonce_refuse_before_provisioning() {
         let mut input = Vec::new();
         // Encode directly so the receiver must enforce the validation.
         let body = serde_json::to_vec(&request).unwrap();
-        input.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let body_len = u32::try_from(body.len()).unwrap();
+        input.extend_from_slice(&body_len.to_be_bytes());
         input.extend_from_slice(&body);
         let mut out = Vec::new();
         assert!(

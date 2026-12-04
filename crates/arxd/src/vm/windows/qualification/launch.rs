@@ -446,7 +446,9 @@ pub(super) fn hash_held(
     let mut remaining = size;
     while remaining != 0 {
         check_preparation(deadline, stop)?;
-        let len = remaining.min(work.len() as u64) as usize;
+        let len = usize::try_from(remaining)
+            .unwrap_or(work.len())
+            .min(work.len());
         let count = reader.read(&mut work[..len]).map_err(|_| reason)?;
         if count == 0 {
             return Err(reason);

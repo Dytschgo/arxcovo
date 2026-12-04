@@ -363,7 +363,7 @@ async fn wire_terminal_exercises_cancel_shared_busy_fence_and_content_free_audit
         ]
         .map(Outcome::as_str)
     );
-    let raw = std::fs::read(f._dir.path().join("activity.sqlite3")).unwrap();
+    let raw = std::fs::read(f.dir.path().join("activity.sqlite3")).unwrap();
     for marker in [b"ARGUMENT_SENTINEL".as_slice(), b"OUTPUT_SENTINEL"] {
         assert!(!raw.windows(marker.len()).any(|window| window == marker));
     }
@@ -945,9 +945,7 @@ async fn audit_failure_after_started_ends_the_command_without_output() {
     assert_eq!(receive_json(&mut peer).await["type"], "ready");
     send(&mut peer, json!({"type":"run","tool":"git","args":[]})).await;
     assert_eq!(receive_json(&mut peer).await["type"], "started");
-    release
-        .send(f._dir.path().join("activity.sqlite3"))
-        .unwrap();
+    release.send(f.dir.path().join("activity.sqlite3")).unwrap();
     // A content-free error, then the fixed close; never output or exit.
     assert_eq!(
         receive_json(&mut peer).await,
@@ -1465,7 +1463,7 @@ async fn foreground_shutdown_order_closes_a_running_terminal_with_1001() {
             let run = json!({"type":"run","tool":"git","args":[]}).to_string();
             assert!(terminal::receive(&f.state, &stream, &run).await);
         } else {
-            assert!(!revalidate(&f.state, &stream, &target).await);
+            assert!(!revalidate(&f.state, &stream, &target));
         }
         assert!(
             matches!(stream.commit(), Some(Write::Close(close, _)) if close.code == 1001),

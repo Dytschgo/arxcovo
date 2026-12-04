@@ -352,7 +352,8 @@ fn decode_cursor(value: &str) -> Outcome<[u8; 51]> {
             *digit = BASE64URL
                 .iter()
                 .position(|candidate| candidate == byte)
-                .ok_or(INVALID_CURSOR)? as u8;
+                .and_then(|pos| u8::try_from(pos).ok())
+                .ok_or(INVALID_CURSOR)?;
         }
         let [a, b, c, d] = digits;
         packed.copy_from_slice(&[a << 2 | b >> 4, b << 4 | c >> 2, c << 6 | d]);

@@ -467,7 +467,7 @@ async fn script_run(h: &Harness, client: &Client, number: u64) -> ScriptRun {
     .await;
     let owner = supervisor
         .native_runs
-        .with_entry(vm, |item| item.cloned())
+        .with_entry(vm, crate::mcp::vm::owned_worker::clone_entry)
         .unwrap()
         .unwrap();
     let (args, witness) = read_ready_script_witness(client, vm, epoch).await;

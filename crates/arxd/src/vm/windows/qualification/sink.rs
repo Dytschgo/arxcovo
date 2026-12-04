@@ -951,11 +951,13 @@ pub(crate) fn rename_within(file: &File, dir: &File, name: &str) -> io::Result<(
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
     // Zero is a valid initial state for this output-only status block.
     let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    let file_name_length = u32::try_from(length).map_err(io::Error::other)?;
+    let info_size = u32::try_from(size).map_err(io::Error::other)?;
     // The zeroed, aligned buffer holds the header and the trailing name.
     let status = unsafe {
         (*info).Anonymous.ReplaceIfExists = false;
         (*info).RootDirectory = dir.as_raw_handle();
-        (*info).FileNameLength = length as u32;
+        (*info).FileNameLength = file_name_length;
         std::ptr::copy_nonoverlapping(
             units.as_ptr(),
             std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
@@ -965,7 +967,7 @@ pub(crate) fn rename_within(file: &File, dir: &File, name: &str) -> io::Result<(
             file.as_raw_handle(),
             &raw mut status_block,
             info.cast(),
-            size as u32,
+            info_size,
             FileRenameInformation,
         )
     };

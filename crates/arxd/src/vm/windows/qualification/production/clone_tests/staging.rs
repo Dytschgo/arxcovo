@@ -184,7 +184,7 @@ async fn refused_helper_settles_after_holds_drop_and_retires_through_disposal() 
         let golden = seal_golden(&fx, 2);
         let source = FakeSource::new(Instant::now());
         let run = Run::new(&fx, &source);
-        let key = 2 + index as u16;
+        let key = 2 + u16::try_from(index).unwrap();
         let admitted = admit(&fx, &golden, key, TTL);
         let (status, writes, seen) = Case::new(&fx, &golden, mode).stage(&run, &admitted).await;
         assert_eq!(status.unwrap(), Status::Interrupted, "{mode:?}");
@@ -566,7 +566,7 @@ async fn stale_permit_or_wrong_backing_writes_nothing() {
         let golden = seal_golden(&fx, 8);
         let source = FakeSource::new(Instant::now());
         let run = Run::new(&fx, &source);
-        let admitted = admit(&fx, &golden, 30 + index as u16, TTL);
+        let admitted = admit(&fx, &golden, 30 + u16::try_from(index).unwrap(), TTL);
         let cancel = || run.cancel.cancel();
         let expire = || fx.clock.advance(0, 600);
         let mut case = Case::new(

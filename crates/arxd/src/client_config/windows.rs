@@ -425,26 +425,33 @@ pub(super) fn fixture_junction(path: &str, target: &str) -> io::Result<()> {
     let print = wide(target);
     let mut data = Vec::new();
     data.extend_from_slice(&0xA000_0003_u32.to_le_bytes());
-    data.extend_from_slice(&(8u16 + ((substitute.len() + print.len()) * 2) as u16).to_le_bytes());
+    let data_bytes = u16::try_from((substitute.len() + print.len()) * 2)
+        .and_then(|n| {
+            n.checked_add(8)
+                .ok_or_else(|| u16::try_from(usize::MAX).unwrap_err())
+        })
+        .map_err(io::Error::other)?;
+    data.extend_from_slice(&data_bytes.to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
     for value in [
         0u16,
-        ((substitute.len() - 1) * 2) as u16,
-        (substitute.len() * 2) as u16,
-        ((print.len() - 1) * 2) as u16,
+        u16::try_from((substitute.len() - 1) * 2).map_err(io::Error::other)?,
+        u16::try_from(substitute.len() * 2).map_err(io::Error::other)?,
+        u16::try_from((print.len() - 1) * 2).map_err(io::Error::other)?,
     ] {
         data.extend_from_slice(&value.to_le_bytes());
     }
     for value in substitute.into_iter().chain(print) {
         data.extend_from_slice(&value.to_le_bytes());
     }
+    let data_len = u32::try_from(data.len()).map_err(io::Error::other)?;
     let mut returned = 0;
     bool_result(unsafe {
         windows_sys::Win32::System::IO::DeviceIoControl(
             handle.as_raw_handle(),
             0x0009_00A4,
             data.as_ptr().cast(),
-            data.len() as u32,
+            data_len,
             ptr::null_mut(),
             0,
             &raw mut returned,

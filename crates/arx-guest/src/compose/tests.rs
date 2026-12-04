@@ -586,7 +586,7 @@ impl Docker {
                 let project = name.strip_prefix("arx-").unwrap().to_owned();
                 let is_compose_yaml = *file == format!("{dir}/compose.yaml");
                 let is_rot_yaml =
-                    file.starts_with(&format!("{dir}/rot-")) && file.ends_with(".yaml");
+                    file.starts_with(&format!("{dir}/rot-")) && file.as_bytes().ends_with(b".yaml");
                 assert!(
                     is_compose_yaml || is_rot_yaml,
                     "unexpected compose file {file}"
@@ -997,7 +997,8 @@ impl Harness {
 
     fn stage(&self, manifest: &[u8]) -> String {
         let digest = sha256_hex(manifest);
-        let chunks = manifest.len().div_ceil(STAGE_CHUNK) as u32;
+        let chunks =
+            u32::try_from(manifest.len().div_ceil(STAGE_CHUNK)).expect("chunks fit in u32");
         let begun = self.svc.handle(ComposeRequest::ComposeStageBegin {
             id: 1,
             digest: digest.clone(),
@@ -1012,7 +1013,7 @@ impl Harness {
                 let progress = self.svc.handle(ComposeRequest::ComposeStageChunk {
                     id: 2,
                     digest: digest.clone(),
-                    index: index as u32,
+                    index: u32::try_from(index).expect("index fits in u32"),
                     data: encode_base64(chunk),
                 });
                 assert!(

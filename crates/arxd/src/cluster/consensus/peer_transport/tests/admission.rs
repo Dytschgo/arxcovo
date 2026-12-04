@@ -103,7 +103,7 @@ pub(in crate::cluster::consensus) async fn admission_test_peer()
         peer.authenticated_identity(),
         Ok((CLUSTER, node(2), f.server.digest()))
     );
-    (peer, f.sm, f._dir)
+    (peer, f.sm, f.dir)
 }
 
 async fn admission_tls_exchange() -> (Fixture, TransportOwner, AdmissionClient, TcpListener) {

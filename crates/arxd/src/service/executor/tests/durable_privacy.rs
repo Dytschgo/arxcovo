@@ -72,12 +72,12 @@ async fn adr0017_dispatch_durable_matrix() {
     );
     let mut cases: Vec<Case> = vec![];
     let w = good(Platform::Windows, Rights::Standard);
-    let mut add = |name: &str, platform, rights, e, discovery, reason, quarantine| {
+    let mut add = |name: &str, platform, rights, ev, discovery, reason, quarantine| {
         cases.push((
             name.into(),
             platform,
             rights,
-            e,
+            ev,
             discovery,
             reason,
             quarantine,
@@ -233,14 +233,14 @@ async fn adr0017_dispatch_durable_matrix() {
             Reason::ExecutionFailed,
         ),
     ];
-    for (n, e, r) in negatives {
+    for (case_name, ev, reason) in negatives {
         add(
-            n,
+            case_name,
             Platform::Windows,
             Rights::Standard,
-            e,
+            ev,
             None,
-            Some(r),
+            Some(reason),
             true,
         );
     }
@@ -249,11 +249,11 @@ async fn adr0017_dispatch_durable_matrix() {
         ("malformed", "S-1-x".into()),
         ("overlong", format!("S-1-5-{}1", "0".repeat(178))),
     ] {
-        let mut e = w.clone();
-        if let Some(Observation::Windows { sid: s, .. }) = &mut e.observation {
-            *s = sid;
+        let mut ev = w.clone();
+        if let Some(Observation::Windows { sid: obs_sid, .. }) = &mut ev.observation {
+            *obs_sid = sid;
         }
-        let r = if name == "SID_B" {
+        let reason = if name == "SID_B" {
             Reason::IdentityMismatch
         } else {
             Reason::ExecutionFailed
@@ -262,9 +262,9 @@ async fn adr0017_dispatch_durable_matrix() {
             name,
             Platform::Windows,
             Rights::Standard,
-            e.clone(),
+            ev.clone(),
             None,
-            Some(r),
+            Some(reason),
             true,
         );
         if name == "SID_B" {
@@ -274,28 +274,28 @@ async fn adr0017_dispatch_durable_matrix() {
                 Rights::Standard,
                 Evidence {
                     cleanup_confirmed: None,
-                    ..e.clone()
+                    ..ev.clone()
                 },
                 None,
                 Some(Reason::CleanupUnconfirmed),
                 true,
             );
-            e.stop = Some(StopReason::Failed);
+            ev.stop = Some(StopReason::Failed);
             add(
                 "mismatch_failed",
                 Platform::Windows,
                 Rights::Standard,
-                e.clone(),
+                ev.clone(),
                 None,
-                Some(r),
+                Some(reason),
                 true,
             );
-            e.cleanup_confirmed = None;
+            ev.cleanup_confirmed = None;
             add(
                 "cleanup_mismatch_failed",
                 Platform::Windows,
                 Rights::Standard,
-                e,
+                ev,
                 None,
                 Some(Reason::CleanupUnconfirmed),
                 true,
@@ -329,23 +329,23 @@ async fn adr0017_dispatch_durable_matrix() {
             false,
         ),
     ] {
-        let mut e = w.clone();
+        let mut ev = w.clone();
         if let Some(Observation::Windows {
             elevation_type,
             administrators,
-            elevated: b,
+            elevated: obs_elevated,
             ..
-        }) = &mut e.observation
+        }) = &mut ev.observation
         {
             *elevation_type = ty;
             *administrators = group;
-            *b = elevated;
+            *obs_elevated = elevated;
         }
         add(
             name,
             Platform::Windows,
             Rights::Standard,
-            e,
+            ev,
             None,
             Some(Reason::IdentityMismatch),
             true,
@@ -655,7 +655,7 @@ async fn adr0017_dispatch_durable_matrix() {
             })
         };
 
-        let expected_gid = if platform != Platform::Windows
+        let expected_group_id = if platform != Platform::Windows
             && admissible
             && !["GID_B", "both_B"].contains(&name.as_str())
         {
@@ -693,7 +693,7 @@ async fn adr0017_dispatch_durable_matrix() {
                 None
             },
             observed_id: expected_id.map(str::to_string),
-            observed_gid: expected_gid,
+            observed_gid: expected_group_id,
             integrity_rid,
             elevation,
             observation_point: if admissible { evidence.point } else { None },

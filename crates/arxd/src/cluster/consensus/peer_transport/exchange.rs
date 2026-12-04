@@ -266,12 +266,14 @@ pub(super) async fn inbound(
                     .map(|reason| format!("{reason:?}")),
             );
         }
-        let _lane = authorized.map_err(|_| Refusal::Identity)?;
+        let lane = authorized.map_err(|_| Refusal::Identity)?;
         before_dispatch(shared, deadline)?;
         #[cfg(all(test, target_os = "linux"))]
-        GatedCallTrace::server_event(trace, Event::LearnerDispatch(_lane));
+        GatedCallTrace::server_event(trace, Event::LearnerDispatch(lane));
         #[cfg(test)]
-        event(shared, Event::LearnerDispatch(_lane));
+        event(shared, Event::LearnerDispatch(lane));
+        #[cfg(not(test))]
+        let _ = lane;
     } else {
         resources
             .registry

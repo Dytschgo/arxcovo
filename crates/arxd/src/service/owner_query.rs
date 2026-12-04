@@ -759,12 +759,12 @@ mod launchd_profile_tests {
             observe(LaunchdTermination::Exited(113), b"", &stderr),
             Query::Unknown
         );
-        let flood = [b'x'; LAUNCHD_STDOUT_CAP + 1];
+        let flood = vec![b'x'; LAUNCHD_STDOUT_CAP + 1];
         assert_eq!(
             observe(LaunchdTermination::Exited(0), &flood, b""),
             Query::Unknown
         );
-        let flood = [b'x'; LAUNCHD_STDERR_CAP + 1];
+        let flood = vec![b'x'; LAUNCHD_STDERR_CAP + 1];
         assert_eq!(
             observe(LaunchdTermination::Exited(113), b"", &flood),
             Query::Unknown
@@ -1063,12 +1063,13 @@ mod launchd_profile_tests {
             LaunchdTermination::Signalled,
             LaunchdTermination::Incomplete,
         ] {
+            let large_stdout = vec![b'x'; 65537];
             for stdout in [
                 b"".as_slice(),
                 b"synthetic absence",
                 b"state = running",
                 &[255, 0],
-                &[b'x'; 65537],
+                large_stdout.as_slice(),
             ] {
                 for stderr in [b"".as_slice(), b"synthetic absence", &[b'x'; 4097]] {
                     for flags in 0..16 {

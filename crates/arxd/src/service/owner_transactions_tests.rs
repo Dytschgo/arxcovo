@@ -666,32 +666,39 @@ fn p15_p17_plans_mirrors_extraction_and_platform_fences() {
             Some(RightState::Unproven),
         ] {
             for present in [false, true] {
-                let (l, c) = windows_config(old_mirror);
+                let (layout, cfg) = windows_config(old_mirror);
                 let ctx = OwnerContext {
                     admin: true,
-                    running_binary: l.binary(),
+                    running_binary: layout.binary(),
                 };
-                let mut w = World {
+                let mut world = World {
                     present,
                     ..Default::default()
                 };
                 if let Some(state) = state {
-                    w.set(state);
+                    world.set(state);
                 }
-                let (mut s, mut r) = adapters(w);
-                let batch = observe_batch(SID, &mut s, &mut r).unwrap();
-                assert!(configure_plan(&l, &ctx, &c, None, None, &ResolverFixture).is_err());
-                let plan =
-                    configure_plan(&l, &ctx, &c, Some(&c), Some(batch), &ResolverFixture).unwrap();
+                let (mut scm, mut rights) = adapters(world);
+                let batch = observe_batch(SID, &mut scm, &mut rights).unwrap();
+                assert!(configure_plan(&layout, &ctx, &cfg, None, None, &ResolverFixture).is_err());
+                let plan = configure_plan(
+                    &layout,
+                    &ctx,
+                    &cfg,
+                    Some(&cfg),
+                    Some(batch),
+                    &ResolverFixture,
+                )
+                .unwrap();
                 assert!(plan.execute(&mut MissingNativeAdapter).is_err());
-                let req = Configure::from_plan(&l, &plan, &ResolverFixture, batch).unwrap();
+                let req = Configure::from_plan(&layout, &plan, &ResolverFixture, batch).unwrap();
                 assert_eq!(req.sid(), SID);
                 assert_eq!(req.adds_right(), !present);
                 assert_eq!(
                     req.expected(),
-                    Some(c.serialized(old_mirror).unwrap().as_slice())
+                    Some(cfg.serialized(old_mirror).unwrap().as_slice())
                 );
-                let parsed = ServiceConfig::parse(req.bytes(), &l, &ResolverFixture).unwrap();
+                let parsed = ServiceConfig::parse(req.bytes(), &layout, &ResolverFixture).unwrap();
                 assert_eq!(
                     parsed.granted_batch_right(),
                     !present || state == Some(RightState::Granted)
@@ -705,12 +712,15 @@ fn p15_p17_plans_mirrors_extraction_and_platform_fences() {
                     }
                 }
                 assert!(matches!(
-                    Configure::from_plan(&l, &bad_plan, &ResolverFixture, batch),
+                    Configure::from_plan(&layout, &bad_plan, &ResolverFixture, batch),
                     Err(Failure::InvalidPlan)
                 ));
-                s.0.borrow_mut().present = !present;
-                assert_eq!(configure(&req, &mut s, &mut r), Err(Failure::Conflict));
-                let uninstall = uninstall_plan(&l, &ctx, &c, &ResolverFixture).unwrap();
+                scm.0.borrow_mut().present = !present;
+                assert_eq!(
+                    configure(&req, &mut scm, &mut rights),
+                    Err(Failure::Conflict)
+                );
+                let uninstall = uninstall_plan(&layout, &ctx, &cfg, &ResolverFixture).unwrap();
                 assert!(
                     !uninstall
                         .operations()
@@ -727,8 +737,8 @@ fn p15_p17_plans_mirrors_extraction_and_platform_fences() {
                 ] {
                     assert!(
                         Configure::from_plan(
-                            &l,
-                            &owner_plan(&l, &ctx, action).unwrap(),
+                            &layout,
+                            &owner_plan(&layout, &ctx, action).unwrap(),
                             &ResolverFixture,
                             batch
                         )

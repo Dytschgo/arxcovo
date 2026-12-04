@@ -743,16 +743,16 @@ fn native_inventory_refuses_every_invalid_or_busy_lease_substitution() {
     expected_ok();
 
     // Wrong production root binding in a separate native store.
-    let (_outer2, bad_scope_state) = open_v16_store();
+    let (outer2, bad_scope_state) = open_v16_store();
     let bad_u = seed_golden(&bad_scope_state, 1, 0xb1, true);
     let bad_w = seed_golden(&bad_scope_state, 2, 0xb2, true);
-    let (bu_pin, bw_pin) = recipes_for(&bad_u, &bad_w);
+    let (bad_ubuntu_pin, bad_win_pin) = recipes_for(&bad_u, &bad_w);
     let bad_recipes = [
-        ("ubuntu-test-v1", bu_pin.as_str()),
-        ("3c2fe2069942ce6c6cebe5c3e700e758", bw_pin.as_str()),
+        ("ubuntu-test-v1", bad_ubuntu_pin.as_str()),
+        ("3c2fe2069942ce6c6cebe5c3e700e758", bad_win_pin.as_str()),
     ];
     assert_eq!(Ledger::preflight(&bad_scope_state, bad_recipes), Ok(()));
-    let moved_state = fixture_drive_path(_outer2.path()).join("state-relocated");
+    let moved_state = fixture_drive_path(outer2.path()).join("state-relocated");
     // Copying the store into a new directory changes the production root file ID,
     // which vm_native_generations.production pins.
     std::fs::create_dir(&moved_state).unwrap();
@@ -837,10 +837,10 @@ fn historic_goldens_are_separated_from_native_custody_and_never_bound_silently()
     let (_root2, mixed) = open_v16_store();
     let u_native = seed_golden(&mixed, 1, 0x91, true);
     let w_historic = seed_golden(&mixed, 2, 0xa2, false);
-    let (mu_pin, mw_pin) = recipes_for(&u_native, &w_historic);
+    let (mixed_ubuntu_pin, mixed_win_pin) = recipes_for(&u_native, &w_historic);
     let mixed_recipes = [
-        ("ubuntu-test-v1", mu_pin.as_str()),
-        ("3c2fe2069942ce6c6cebe5c3e700e758", mw_pin.as_str()),
+        ("ubuntu-test-v1", mixed_ubuntu_pin.as_str()),
+        ("3c2fe2069942ce6c6cebe5c3e700e758", mixed_win_pin.as_str()),
     ];
     assert_eq!(
         Ledger::preflight(&mixed, mixed_recipes),

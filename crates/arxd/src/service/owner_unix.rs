@@ -86,7 +86,7 @@ fn artifact(l: &Layout, path: &Path, bytes: &[u8]) -> bool {
                 || (path == Path::new(DROPIN_PATH) && bytes == DROPIN)
         }
         Platform::Macos => path == l.artifact() && bytes == PLIST,
-        _ => false,
+        Platform::Windows => false,
     }
 }
 #[cfg(any(unix, test))]
@@ -112,7 +112,7 @@ fn command(platform: Platform, program: &str, args: &[&str], when: Gate) -> bool
                     || (matches!(args, ["enable" | "disable", target] if *target == super::owner_query::LAUNCHD_TARGET)
                         && when == Gate::Always))
         }
-        _ => false,
+        Platform::Windows => false,
     }
 }
 #[cfg(any(unix, test))]
@@ -124,11 +124,9 @@ fn allowed(l: &Layout, op: &Operation) -> Result<(), Error> {
             Policy::PrivateFile => path == l.config(),
             Policy::EndpointDirectory => Some(path.as_path()) == l.endpoint().parent(),
         },
-        Operation::EnsureDirectory { path, policy } => match policy {
-            Policy::PrivateDirectory => l.private_dirs().contains(path),
-            Policy::EndpointDirectory => false,
-            _ => false,
-        },
+        Operation::EnsureDirectory { path, policy } => {
+            *policy == Policy::PrivateDirectory && l.private_dirs().contains(path)
+        }
         Operation::Constant { path, bytes, when } => {
             artifact(l, path, bytes)
                 && (*when == ConstantGate::Always

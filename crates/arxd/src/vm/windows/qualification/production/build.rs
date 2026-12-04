@@ -562,7 +562,7 @@ impl<C: Clock> Build<'_, C> {
             cutoff,
         };
         stage.set(FailureReason::InstallFailed);
-        let installed = self
+        let install_boot = self
             .boot(
                 effects,
                 primary,
@@ -575,7 +575,7 @@ impl<C: Clock> Build<'_, C> {
             .map_err(run)?;
         drop(staged);
         let released = if windows {
-            drop(installed);
+            drop(install_boot);
             stage.set(FailureReason::HealthFailed);
             self.boot(
                 effects,
@@ -595,7 +595,7 @@ impl<C: Clock> Build<'_, C> {
             .await
             .map_err(run)?
         } else {
-            installed
+            install_boot
         };
         // The primary pair's last writable phase has released. Its single
         // durable digest is committed only after generalization is observed.

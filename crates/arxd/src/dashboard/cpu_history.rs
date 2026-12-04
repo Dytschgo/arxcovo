@@ -140,7 +140,8 @@ struct Minute {
 
 impl Minute {
     fn mean(&self) -> Option<f64> {
-        (self.count >= MIN_READINGS).then(|| self.sum / self.count as f64)
+        (self.count >= MIN_READINGS)
+            .then(|| self.sum / f64::from(u32::try_from(self.count).unwrap_or(u32::MAX)))
     }
 }
 
@@ -161,7 +162,10 @@ impl Default for MinuteHistory {
 }
 
 fn slot(minute: i64) -> usize {
-    minute.rem_euclid(i64::try_from(RETENTION_MINUTES).expect("retention fits in i64")) as usize
+    usize::try_from(
+        minute.rem_euclid(i64::try_from(RETENTION_MINUTES).expect("retention fits in i64")),
+    )
+    .expect("slot fits in usize")
 }
 
 impl MinuteHistory {
@@ -231,7 +235,10 @@ impl MinuteHistory {
                 present += 1;
             }
         }
-        (present * 2 >= width).then(|| (sum * 10.0 / present as f64).round() / 10.0)
+        (present * 2 >= width).then(|| {
+            (sum * 10.0 / f64::from(u32::try_from(present).expect("present fits in u32"))).round()
+                / 10.0
+        })
     }
 }
 

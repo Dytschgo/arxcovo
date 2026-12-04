@@ -104,7 +104,7 @@ impl IsoPoolManifest<'_> {
                 })
                 || !version.as_bytes()[0].is_ascii_digit()
                 || !relative_path.starts_with("pool/")
-                || !relative_path.ends_with(".deb")
+                || !relative_path.as_bytes().ends_with(b".deb")
                 || !valid_token(relative_path, 256, |b| {
                     b.is_ascii_alphanumeric() || b".+-_~/".contains(&b)
                 })

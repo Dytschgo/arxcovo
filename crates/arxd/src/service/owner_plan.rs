@@ -762,7 +762,7 @@ mod tests {
                             }
                         }
                     }
-                    _ => unreachable!(),
+                    Action::Status => unreachable!(),
                 }
                 assert!(tail == expected);
                 assert!(!p.operations().iter().any(|op| matches!(
@@ -873,14 +873,15 @@ mod tests {
     }
     #[test]
     fn configure_serializes_and_does_not_overwrite_without_expected_bytes() {
-        let l = Layout::for_test(Platform::Linux);
-        let c = OwnerContext {
+        let layout = Layout::for_test(Platform::Linux);
+        let ctx = OwnerContext {
             admin: true,
-            running_binary: l.binary(),
+            running_binary: layout.binary(),
         };
         let config = parse(fixture(), &FakeResolver::default()).unwrap();
-        let p = configure_plan(&l, &c, &config, None, None, &FakeResolver::default()).unwrap();
-        let atomic = p
+        let plan =
+            configure_plan(&layout, &ctx, &config, None, None, &FakeResolver::default()).unwrap();
+        let atomic = plan
             .operations
             .iter()
             .find(|o| matches!(o, Operation::AtomicConfig { .. }))
@@ -890,28 +891,28 @@ mod tests {
         } = atomic
         {
             assert!(expected.is_none());
-            assert!(ServiceConfig::parse(bytes, &l, &FakeResolver::default()).is_ok());
+            assert!(ServiceConfig::parse(bytes, &layout, &FakeResolver::default()).is_ok());
         }
-        assert!(p.operations.last() == Some(&reload()));
-        let mut v = fixture();
-        v["rights"] = "admin".into();
+        assert!(plan.operations.last() == Some(&reload()));
+        let mut raw = fixture();
+        raw["rights"] = "admin".into();
         let admin = FakeResolver {
             admin: true,
             ..Default::default()
         };
-        let admin_config = parse(v, &admin).unwrap();
-        let admin_plan = configure_plan(&l, &c, &admin_config, None, None, &admin).unwrap();
+        let admin_config = parse(raw, &admin).unwrap();
+        let admin_plan = configure_plan(&layout, &ctx, &admin_config, None, None, &admin).unwrap();
         assert!(admin_plan.operations.iter().any(|o|matches!(o,Operation::RemoveConstant {path,expected} if path==Path::new(DROPIN_PATH) && *expected==DROPIN)));
-        let mut m = RecordingOsManager {
+        let mut mgr = RecordingOsManager {
             fail_at: Some(0),
             ..Default::default()
         };
-        assert!(p.execute(&mut m).is_err());
-        assert!(m.calls.is_empty());
+        assert!(plan.execute(&mut mgr).is_err());
+        assert!(mgr.calls.is_empty());
         assert!(
             configure_plan(
-                &l,
-                &c,
+                &layout,
+                &ctx,
                 &config,
                 None,
                 None,

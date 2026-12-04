@@ -573,10 +573,6 @@ impl ComposeService {
                     SecretMatch::Error => reject(id, RejectCode::StoreFailure),
                 }
             }
-            (OperationKind::SecretPut, OperationPhase::Settled, OperationState::Failed) => {
-                drop(bytes);
-                operation_state(id, known)
-            }
             (OperationKind::SecretPut, _, OperationState::Ambiguous) => {
                 if inner.running.is_some() {
                     return reject(id, RejectCode::Busy);

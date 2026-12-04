@@ -381,6 +381,11 @@ fn dispatch(
 }
 
 /// Called only for reserved prefixes, before the foreground Tokio runtime.
+///
+/// # Panics
+///
+/// Panics in unit-test builds if invoked with a valid owner command instead of fake dispatch.
+#[must_use]
 pub fn main(args: &[OsString]) -> i32 {
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|value| value == "service")

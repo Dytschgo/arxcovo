@@ -608,13 +608,14 @@ impl ProtectedFiles {
                 0
             };
             let (mut buf, size) = rename_info(&s.target, flags);
+            let size_u32 = u32::try_from(size).map_err(|_| Failure::Io)?;
             unsafe {
                 rename_attempted = true;
                 if SetFileInformationByHandle(
                     s.file.as_raw_handle(),
                     FileRenameInfoEx,
                     buf.as_mut_ptr().cast(),
-                    size as u32,
+                    size_u32,
                 ) == 0
                 {
                     return Err(Failure::Io);
@@ -656,10 +657,11 @@ fn rename_info(target: &Path, flags: u32) -> (Vec<usize>, usize) {
     let size = offset + (name.len() + 1) * 2;
     let mut buf = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
     let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    let file_name_len = u32::try_from(name.len() * 2).expect("rename target fits in u32");
     unsafe {
         (*info).Anonymous.Flags = flags;
         (*info).RootDirectory = null_mut();
-        (*info).FileNameLength = (name.len() * 2) as u32;
+        (*info).FileNameLength = file_name_len;
         std::ptr::copy_nonoverlapping(
             name.as_ptr(),
             std::ptr::addr_of_mut!((*info).FileName).cast(),
@@ -891,8 +893,8 @@ fn mutate(value: &str, add: bool) -> Result<(), Failure> {
     let p = policy(true)?;
     let mut name = wide("SeBatchLogonRight");
     let right = LSA_UNICODE_STRING {
-        Length: ((name.len() - 1) * 2) as u16,
-        MaximumLength: (name.len() * 2) as u16,
+        Length: u16::try_from((name.len() - 1) * 2).map_err(|_| Failure::Io)?,
+        MaximumLength: u16::try_from(name.len() * 2).map_err(|_| Failure::Io)?,
         Buffer: name.as_mut_ptr(),
     };
     let status = unsafe {

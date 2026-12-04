@@ -239,12 +239,14 @@ fn listing_bounded(
     let mut class = FileFullDirectoryRestartInfo;
     loop {
         // The aligned buffer receives a chain of variable-length directory records.
+        let capacity_u32 =
+            u32::try_from(capacity).map_err(|_| Failure::Check("media_inventory"))?;
         let ok = unsafe {
             GetFileInformationByHandleEx(
                 dir.as_raw_handle(),
                 class,
                 buffer.as_mut_ptr().cast(),
-                capacity as u32,
+                capacity_u32,
             )
         };
         if ok == 0 {
@@ -332,13 +334,15 @@ fn current_user_sid_buffer() -> Result<Vec<usize>> {
     let words = (needed as usize).div_ceil(size_of::<usize>());
     let mut buffer = vec![0usize; words];
     let mut written = 0u32;
+    let buffer_bytes = u32::try_from(buffer.len() * size_of::<usize>())
+        .map_err(|_| Failure::Check("owner_token"))?;
     check(
         unsafe {
             GetTokenInformation(
                 token.as_raw_handle(),
                 TokenUser,
                 buffer.as_mut_ptr().cast(),
-                (buffer.len() * size_of::<usize>()) as u32,
+                buffer_bytes,
                 &raw mut written,
             )
         } != 0
@@ -530,7 +534,7 @@ pub(super) struct Ledger {
     db: Connection,
     root: PathBuf,
     backing_root: PathBuf,
-    _pins: Vec<File>,
+    pins: Vec<File>,
     database: File,
 }
 
@@ -626,7 +630,7 @@ fn built_vm_schema_version() -> Result<u32> {
 
 impl Ledger {
     fn root_handle(&self) -> Result<&File> {
-        self._pins.last().ok_or(Failure::Check("root_pin"))
+        self.pins.last().ok_or(Failure::Check("root_pin"))
     }
 
     /// The real foreground sweeps at startup. Check a stopped store before
@@ -780,7 +784,7 @@ impl Ledger {
             db,
             root: state.to_path_buf(),
             backing_root: backing_root.to_path_buf(),
-            _pins: pins,
+            pins,
             database,
         })
     }

@@ -66,7 +66,10 @@ fn a_complete_fixture_seals_and_passes_its_structural_self_check() {
         let (trial, script) = complete(class);
         assert_eq!(trial.blocked_at(), None);
         assert_eq!(trial.records().len(), stages(class).len());
-        assert_eq!(script.cleanups, [stages(class).len() as u16 - 8]);
+        assert_eq!(
+            script.cleanups,
+            [u16::try_from(stages(class).len() - 8).unwrap()]
+        );
         let done = trial.finish(&Script2::fixed(DONE)).unwrap();
         let seal: Seal = decode(&done.seal).unwrap();
         assert_eq!(seal.origin, Origin::Fixture);

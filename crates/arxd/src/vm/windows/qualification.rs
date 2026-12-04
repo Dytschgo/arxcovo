@@ -715,6 +715,7 @@ impl Baseline {
 }
 
 impl Preflight {
+    #[must_use]
     pub fn dependencies(&self) -> crate::vm::qualification_record::Dependencies {
         dependencies(self)
     }
@@ -1762,7 +1763,7 @@ fn read_bounded(file: &File, max: u64) -> io::Result<Vec<u8>> {
     if declared > max {
         return Err(io::Error::other("input byte limit exceeded"));
     }
-    let mut bytes = Vec::with_capacity(declared as usize);
+    let mut bytes = Vec::with_capacity(usize::try_from(declared).map_err(io::Error::other)?);
     file.take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(io::Error::other("input byte limit exceeded"));
@@ -1819,6 +1820,7 @@ fn listing_bounded_with(
 ) -> Result<Vec<(String, u32)>, ListingError> {
     let mut buffer = vec![0u64; 8192];
     let capacity = buffer.len() * size_of::<u64>();
+    let capacity_u32 = u32::try_from(capacity).expect("buffer fits in u32");
     let header = size_of::<FILE_FULL_DIR_INFO>();
     let name_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
     let mut found = Vec::new();
@@ -1833,7 +1835,7 @@ fn listing_bounded_with(
                 dir.as_raw_handle(),
                 class,
                 buffer.as_mut_ptr().cast(),
-                capacity as u32,
+                capacity_u32,
             )
         };
         let os_error = (ok == 0).then(io::Error::last_os_error);
