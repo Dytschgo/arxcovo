@@ -1271,132 +1271,140 @@ async fn assert_host_routes_degraded(f: &Fixture, cookie: &str, model: Option<&s
     }
 }
 
-#[tokio::test]
-async fn host_reads_never_wait_for_an_in_flight_refresh() {
-    let (release, gate) = std::sync::mpsc::channel();
-    let (source, mut entered) = GatedSource::new([Some(4.0), Some(37.44)], 1, Some(gate));
-    let finished = source.finished();
-    let f = Fixture::with_host(|clock| read::HostSampler::start(source, Duration::ZERO, clock));
-    let sampler = f.state.host.clone();
-    let (cookie, _) = f.login(None).await;
-    let list = "/api/v1/hosts".to_owned();
-    let detail = format!("/api/v1/hosts/{}", f.activity.host_id().unwrap());
-    // The first sample opens the CPU window: usage stays null.
-    assert_eq!(bounded("first sample", entered.recv()).await, Some(0));
-    bounded("first publish", sampler.settled()).await;
-    let first = sampler_read(&sampler).await;
-    assert_eq!(
-        (first.used_memory, first.used_percent),
-        (Some(1 << 30), None)
-    );
-    if let Some(host) = host_contract(bounded("first read", f.get(&list, &cookie)).await).await {
-        assert!(host["cpu"]["usedPercent"].is_null());
-        assert_eq!(host["cpu"]["model"], "Test CPU");
-        assert_eq!(host["memory"]["usedBytes"], 1u64 << 30);
-    }
-    // The next refresh is now in flight and held at the gate.
-    assert_eq!(bounded("gated refresh", entered.recv()).await, Some(1));
-    let (a, b, list_response, detail_response) =
-        bounded("concurrent host reads during a refresh", async {
-            tokio::join!(
-                sampler_read(&sampler),
-                sampler_read(&sampler),
-                f.get(&list, &cookie),
-                f.get(&detail, &cookie)
-            )
-        })
-        .await;
-    // Every read finished while the refresh was still held, so none waited.
-    assert_eq!(finished.load(std::sync::atomic::Ordering::SeqCst), 1);
-    for view in [a, b] {
-        assert_eq!((view.used_memory, view.used_percent), (Some(1 << 30), None));
-    }
-    for response in [list_response, detail_response] {
-        if let Some(host) = host_contract(response).await {
-            assert!(host["cpu"]["usedPercent"].is_null());
-            assert_eq!(host["memory"]["usedBytes"], 1u64 << 30);
-        }
-    }
-    // Releasing the gate lets the second CPU sample publish, rounded. Wait
-    // for the published state, not for the next refresh to start.
-    release.send(()).unwrap();
-    bounded(
-        "second CPU sample",
-        sampler.sampled(|facts| facts.used_percent.is_some()),
-    )
-    .await;
-    assert_eq!(sampler_read(&sampler).await.used_percent, Some(37.4));
-    if let Some(host) = host_contract(bounded("ready read", f.get(&detail, &cookie)).await).await {
-        assert_eq!(host["cpu"]["usedPercent"], json!(37.4));
-    }
-}
+mod cpu_display {
+    use super::*;
 
-#[tokio::test]
-async fn a_stalled_first_sample_serves_hosts_with_null_telemetry() {
-    let (release, gate) = std::sync::mpsc::channel();
-    let (source, mut entered) = GatedSource::new([Some(4.0)], 0, Some(gate));
-    let finished = source.finished();
-    // Creating the sampler and the dashboard returns while the first refresh is held.
-    let f = Fixture::with_host(|clock| read::HostSampler::start(source, Duration::ZERO, clock));
-    let sampler = f.state.host.clone();
-    let (cookie, _) = f.login(None).await;
-    assert_eq!(bounded("first sample", entered.recv()).await, Some(0));
-    assert_eq!(finished.load(std::sync::atomic::Ordering::SeqCst), 0);
-    let pending = sampler_read(&sampler).await;
-    assert!(pending.inventory.is_none());
-    assert_eq!((pending.used_memory, pending.used_percent), (None, None));
-    // Not yet sampled: the host record is served with null telemetry and the
-    // request-local inventory, and the rest of the dashboard serves.
-    assert_host_routes_degraded(&f, &cookie, None).await;
-    assert_eq!(
-        body(bounded("vm read", f.get("/api/v1/vms", &cookie)).await).await,
-        json!({"vms": []})
-    );
-    assert_eq!(finished.load(std::sync::atomic::Ordering::SeqCst), 0);
-    release.send(()).unwrap();
-    bounded("first publish", sampler.settled()).await;
-    assert_eq!(sampler_read(&sampler).await.used_memory, Some(1 << 30));
-    if let Some(host) =
-        host_contract(bounded("sampled read", f.get("/api/v1/hosts", &cookie)).await).await
-    {
-        assert!(host["cpu"]["usedPercent"].is_null());
-        assert_eq!(host["cpu"]["model"], "Test CPU");
-        assert_eq!(host["memory"]["usedBytes"], 1u64 << 30);
-    }
-}
-
-#[tokio::test]
-async fn a_panicking_refresh_keeps_hosts_serving_with_null_telemetry() {
-    // Panic in the first sample, then in a later one after figures were published.
-    for panic_at in [0, 1] {
-        let (mut source, mut entered) = GatedSource::new([Some(4.0)], usize::MAX, None);
-        source.panic_at = panic_at;
+    #[tokio::test]
+    async fn host_reads_never_wait_for_an_in_flight_refresh() {
+        let (release, gate) = std::sync::mpsc::channel();
+        let (source, mut entered) = GatedSource::new([Some(4.0), Some(37.44)], 1, Some(gate));
+        let finished = source.finished();
         let f = Fixture::with_host(|clock| read::HostSampler::start(source, Duration::ZERO, clock));
         let sampler = f.state.host.clone();
         let (cookie, _) = f.login(None).await;
-        for call in 0..=panic_at {
-            assert_eq!(bounded("refresh", entered.recv()).await, Some(call));
+        let list = "/api/v1/hosts".to_owned();
+        let detail = format!("/api/v1/hosts/{}", f.activity.host_id().unwrap());
+        // The first sample opens the CPU window: usage stays null.
+        assert_eq!(bounded("first sample", entered.recv()).await, Some(0));
+        bounded("first publish", sampler.settled()).await;
+        let first = sampler_read(&sampler).await;
+        assert_eq!(
+            (first.used_memory, first.used_percent),
+            (Some(1 << 30), None)
+        );
+        if let Some(host) = host_contract(bounded("first read", f.get(&list, &cookie)).await).await
+        {
+            assert!(host["cpu"]["usedPercent"].is_null());
+            assert_eq!(host["cpu"]["model"], "Test CPU");
+            assert_eq!(host["memory"]["usedBytes"], 1u64 << 30);
         }
-        bounded("sampler failure", sampler.failed()).await;
-        // The sampler stopped: no refresh follows the panic.
-        assert_eq!(
-            bounded("refresh channel close", entered.recv()).await,
-            None,
-            "a refresh started after the panic"
-        );
-        // Telemetry is gone; the static inventory of an earlier sample stays.
-        let failed = sampler_read(&sampler).await;
-        assert_eq!((failed.used_memory, failed.used_percent), (None, None));
-        let model = (panic_at > 0).then_some("Test CPU");
-        assert_eq!(
-            failed.inventory.map(|inventory| inventory.model),
-            model.map(str::to_owned)
-        );
-        assert_host_routes_degraded(&f, &cookie, model).await;
+        // The next refresh is now in flight and held at the gate.
+        assert_eq!(bounded("gated refresh", entered.recv()).await, Some(1));
+        let (a, b, list_response, detail_response) =
+            bounded("concurrent host reads during a refresh", async {
+                tokio::join!(
+                    sampler_read(&sampler),
+                    sampler_read(&sampler),
+                    f.get(&list, &cookie),
+                    f.get(&detail, &cookie)
+                )
+            })
+            .await;
+        // Every read finished while the refresh was still held, so none waited.
+        assert_eq!(finished.load(std::sync::atomic::Ordering::SeqCst), 1);
+        for view in [a, b] {
+            assert_eq!((view.used_memory, view.used_percent), (Some(1 << 30), None));
+        }
+        for response in [list_response, detail_response] {
+            if let Some(host) = host_contract(response).await {
+                assert!(host["cpu"]["usedPercent"].is_null());
+                assert_eq!(host["memory"]["usedBytes"], 1u64 << 30);
+            }
+        }
+        // Releasing the gate lets the second CPU sample publish, rounded. Wait
+        // for the published state, not for the next refresh to start.
+        release.send(()).unwrap();
+        bounded(
+            "second CPU sample",
+            sampler.sampled(|facts| facts.used_percent.is_some()),
+        )
+        .await;
+        assert_eq!(sampler_read(&sampler).await.used_percent, Some(37.4));
+        if let Some(host) =
+            host_contract(bounded("ready read", f.get(&detail, &cookie)).await).await
+        {
+            assert_eq!(host["cpu"]["usedPercent"], json!(37.4));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_first_sample_serves_hosts_with_null_telemetry() {
+        let (release, gate) = std::sync::mpsc::channel();
+        let (source, mut entered) = GatedSource::new([Some(4.0)], 0, Some(gate));
+        let finished = source.finished();
+        // Creating the sampler and the dashboard returns while the first refresh is held.
+        let f = Fixture::with_host(|clock| read::HostSampler::start(source, Duration::ZERO, clock));
+        let sampler = f.state.host.clone();
+        let (cookie, _) = f.login(None).await;
+        assert_eq!(bounded("first sample", entered.recv()).await, Some(0));
+        assert_eq!(finished.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let pending = sampler_read(&sampler).await;
+        assert!(pending.inventory.is_none());
+        assert_eq!((pending.used_memory, pending.used_percent), (None, None));
+        // Not yet sampled: the host record is served with null telemetry and the
+        // request-local inventory, and the rest of the dashboard serves.
+        assert_host_routes_degraded(&f, &cookie, None).await;
         assert_eq!(
             body(bounded("vm read", f.get("/api/v1/vms", &cookie)).await).await,
             json!({"vms": []})
         );
+        assert_eq!(finished.load(std::sync::atomic::Ordering::SeqCst), 0);
+        release.send(()).unwrap();
+        bounded("first publish", sampler.settled()).await;
+        assert_eq!(sampler_read(&sampler).await.used_memory, Some(1 << 30));
+        if let Some(host) =
+            host_contract(bounded("sampled read", f.get("/api/v1/hosts", &cookie)).await).await
+        {
+            assert!(host["cpu"]["usedPercent"].is_null());
+            assert_eq!(host["cpu"]["model"], "Test CPU");
+            assert_eq!(host["memory"]["usedBytes"], 1u64 << 30);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_refresh_keeps_hosts_serving_with_null_telemetry() {
+        // Panic in the first sample, then in a later one after figures were published.
+        for panic_at in [0, 1] {
+            let (mut source, mut entered) = GatedSource::new([Some(4.0)], usize::MAX, None);
+            source.panic_at = panic_at;
+            let f =
+                Fixture::with_host(|clock| read::HostSampler::start(source, Duration::ZERO, clock));
+            let sampler = f.state.host.clone();
+            let (cookie, _) = f.login(None).await;
+            for call in 0..=panic_at {
+                assert_eq!(bounded("refresh", entered.recv()).await, Some(call));
+            }
+            bounded("sampler failure", sampler.failed()).await;
+            // The sampler stopped: no refresh follows the panic.
+            assert_eq!(
+                bounded("refresh channel close", entered.recv()).await,
+                None,
+                "a refresh started after the panic"
+            );
+            // Telemetry is gone; the static inventory of an earlier sample stays.
+            let failed = sampler_read(&sampler).await;
+            assert_eq!((failed.used_memory, failed.used_percent), (None, None));
+            let model = (panic_at > 0).then_some("Test CPU");
+            assert_eq!(
+                failed.inventory.map(|inventory| inventory.model),
+                model.map(str::to_owned)
+            );
+            assert_host_routes_degraded(&f, &cookie, model).await;
+            assert_eq!(
+                body(bounded("vm read", f.get("/api/v1/vms", &cookie)).await).await,
+                json!({"vms": []})
+            );
+        }
     }
 }
 

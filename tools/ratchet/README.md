@@ -286,6 +286,13 @@ red time.
   Synthetic fixtures check name formats, the project-volume separator,
   and the port assigned to each of the eight slots and four service indexes.
 
+  `dashboard-cpu-display` measures `cpu_object`, `used_percent_value`, and
+  the model's UTF-16 truncation helper `text` in
+  `crates/arxd/src/dashboard/read.rs` across two Linux shards. The library
+  judge is `dashboard::tests::cpu_display::`. It includes the existing
+  synthetic host-display tests that assert the CPU JSON returned by an
+  in-process request. The mutation labels select only projection code.
+
   The `compose-base64-encoder` scope measures standard padded Base64 output
   from the `encode_base64` function in `crates/arx-guest/src/compose/codec.rs`
   across two Linux shards. Its judge is `cargo test -p arx-guest --lib

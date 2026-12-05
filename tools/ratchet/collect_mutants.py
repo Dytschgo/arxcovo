@@ -25,6 +25,7 @@ BACKUP_PINS = {
 }
 VAULT_FILES = "crates/arxd/src/vault/files.rs"
 CPU_HISTORY = "crates/arxd/src/dashboard/cpu_history.rs"
+DASHBOARD_READ = "crates/arxd/src/dashboard/read.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
 VAULT_FILES_PIN = {
@@ -419,6 +420,16 @@ SCOPES = {
         "covers": "Dashboard CPU history: UTC minute indexing, ring retention and gaps, "
                   "sample and bucket coverage, rounding, range dimensions and bucket boundaries",
         "shards": 4,
+    },
+    "dashboard-cpu-display": {
+        "package": "arxd",
+        "files": [DASHBOARD_READ],
+        "tests": [],
+        "lib_tests": "dashboard::tests::cpu_display::",
+        "include_re": mutation_labels(DASHBOARD_READ, "cpu_object|used_percent_value|text"),
+        "covers": "CPU JSON projection: UTF-16 model limit, core clamp and optional usage",
+        "shards": 2,
+        "platform": LINUX,
     },
     "compose-layout": {
         "package": "arx-guest",
