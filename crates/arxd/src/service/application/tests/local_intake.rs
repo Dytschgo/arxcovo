@@ -10,9 +10,16 @@ use tokio::{
 };
 
 async fn connect(endpoint: &Endpoint) -> BufReader<impl AsyncRead + AsyncWrite + Unpin> {
+    connect_as(endpoint, 'a').await
+}
+
+async fn connect_as(
+    endpoint: &Endpoint,
+    token: char,
+) -> BufReader<impl AsyncRead + AsyncWrite + Unpin> {
     let mut stream = local::fixture_connect(endpoint.clone()).await;
     stream
-        .write_all(format!("ARX1 {}\n", "a".repeat(64)).as_bytes())
+        .write_all(format!("ARX1 {}\n", token.to_string().repeat(64)).as_bytes())
         .await
         .unwrap();
     let mut ack = [0; 3];
@@ -47,6 +54,8 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     assert_eq!(result["id"], frame["id"]);
     result
 }
+
+mod installed_vm;
 
 fn call(name: &str, arguments: &Value) -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})

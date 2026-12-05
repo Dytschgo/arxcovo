@@ -86,6 +86,7 @@ struct Injected {
     /// ADR 0086 PR 5: name an owner VM config the service must never open.
     owner_vm: bool,
     local_frames: FramePolicy,
+    installed_vm: Option<crate::mcp::vm::tests::InstalledEnrollment>,
 }
 /// ADR 0086 profile inputs: a loopback address, a UI tree and private state.
 struct DashboardFixture {
@@ -109,6 +110,9 @@ impl Hooks for Injected {
     fn local_frame_policy(&self) -> FramePolicy {
         self.local_frames
     }
+    fn installed_test_vm(&self) -> Option<crate::mcp::vm::tests::InstalledEnrollment> {
+        self.installed_vm.clone()
+    }
     fn load(&self) -> Result<(Layout, ServiceConfig), ExitCode> {
         use sha2::{Digest, Sha256};
         self.event("config")?;
@@ -122,6 +126,12 @@ impl Hooks for Injected {
         };
         v["agents"][0]["token_sha256"] =
             hex::encode(Sha256::digest("a".repeat(64).as_bytes())).into();
+        if self.installed_vm.is_some() {
+            v["agents"].as_array_mut().unwrap().push(serde_json::json!({
+                "principal":"second",
+                "token_sha256":hex::encode(Sha256::digest("b".repeat(64).as_bytes()))
+            }));
+        }
         if self.linux_owner {
             v.as_object_mut().unwrap().remove("build_account");
             v["owner"] = serde_json::json!({"identity": "1000"});
@@ -239,6 +249,7 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
         linux_owner: false,
         owner_vm: false,
         local_frames: FramePolicy::Opaque,
+        installed_vm: None,
     }
 }
 /// Records readiness in the same ordered log as the hooks.
