@@ -6,7 +6,7 @@
 
 ### Merges
 
-At `2026-12-04T18:07Z`, `cursor/grok-4.7` reached its weekly usage limit. Builders and separate independent reviewers then ran on Gemini 4 Neon high under the `Neon ↔ Grok` provider-block chain in force at the time. The table records merges 51–53 in main order.
+At `2026-12-04T18:07Z`, `cursor/grok-4.7` reached its weekly usage limit. Builders and separate independent reviewers then ran on Gemini 4 Neon high under the `Neon ↔ Grok` provider-block chain in force at the time. The prior checkpoint [#628](https://github.com/Dytschgo/arxcovo/pull/628) passed [main CI 47430021575](https://github.com/Dytschgo/arxcovo/actions/runs/47430021575), and its docs batch [#629](https://github.com/Dytschgo/arxcovo/pull/629) passed [main CI 47432399556](https://github.com/Dytschgo/arxcovo/actions/runs/47432399556) as merge 50. The table records merges 51–53 in main order.
 
 | PR and main SHA | Purpose and outcome | Builder | Review |
 | --- | --- | --- | --- |
@@ -37,10 +37,13 @@ At `2026-12-04T18:07Z`, `cursor/grok-4.7` reached its weekly usage limit. Builde
   - **T7** Journal skipped because access requires root.
   - **T8** Non-root `service status` refused with `arxd: service-owner-required` (exit 4).
 - The coordinator’s brief template used `marker=<L2-OK|no>`. The reviewed Rev 7 wrapper writes the canonical audit format `marker=<yes|no>`.
+- **Root live verification L2V passed at 02:37 UTC.** Independent Gemini 4 Neon high review passed after one correction. Codex Sol high ran the reviewed block on Sentinel with one owner-authorized sudo card. The service journal had 12 lines, zero alerts and a clean last start. The service went from running/enabled to stopped/disabled and back to running/enabled. The binary, unit, drop-in, config and sudoers directory checks passed. Audit `2026-12-05T02:37:51Z host=linux block=L2V sha256=886ca407cca3ef043b0392c6dfd2d6082133e53c9bb2930303dff95a4825d4a1 exit=0 marker=yes sudo-cleared=yes`.
 
 ### Open work and acceptance gates
 
-- **Sentinel** journal evidence, stop/start/restart persistence, reboot persistence, and owner command execution remain **unverified on real hardware**. Owner command execution failed closed as designed during the non-root check. A combined read-mostly root block, L2V, is in preparation and review for the owner’s next session at the machine.
+- **Sentinel** reboot persistence and owner-session command execution remain **unverified on real hardware**. The live MCP probe returned `owner_session_absent`.
+- **Homelab observer packet:** Re-pin still needed before live deployment. The pending re-pin includes [#556](https://github.com/Dytschgo/arxcovo/pull/556), [#563](https://github.com/Dytschgo/arxcovo/pull/563), and [#595](https://github.com/Dytschgo/arxcovo/pull/595).
+- **Owner input still open:** [#555](https://github.com/Dytschgo/arxcovo/pull/555) ADR 0090, [#487](https://github.com/Dytschgo/arxcovo/pull/487) parked, and the owner-present G2 service smoke session ([G2 prep #520](https://github.com/Dytschgo/arxcovo/pull/520) · [G2 evidence #524](https://github.com/Dytschgo/arxcovo/pull/524)).
 - **V1 owner testing begins (2026-12-05).** The owner is starting hands-on testing on build `df94760138d25082c0d8dbaa9b57936fe0c2b94c`. A separate docs PR will provide the owner test kit and v1 feedback intake. Ratchet lanes do not touch the owner’s test install.
 
 ## Ratchet batch 19 (2026-12-04)
