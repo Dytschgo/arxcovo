@@ -333,8 +333,10 @@ impl ScmCalls for NativeScm {
         b.view().config2(l)
     }
     fn state(&mut self) -> Result<Snapshot, Fault> {
-        let mut s: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+        let mut s = SERVICE_STATUS_PROCESS::default();
         let mut needed = 0;
+        // SAFETY: The service stays open and both output buffers are valid
+        // for this synchronous query.
         unsafe {
             success(QueryServiceStatusEx(
                 self.service(),
