@@ -28,7 +28,13 @@ This decision supersedes dedicated build-account requirements in
 [ADR 0007](0007-unix-execution-library.md),
 [ADR 0009](0009-service-lifecycle-and-dedicated-execution.md), and
 [ADR 0054](0054-m4-dedicated-windows-runtime.md) where they govern account
-selection for the supported owner profiles. Historical reports and explicit
+selection for the supported owner profiles. The same rule supersedes the
+[Kickoff M2](../KICKOFF.md) requirement to run builds in a dedicated account.
+M2 still requires Claude Code to list the host over MCP, run `cargo --version`
+as the selected identity, and show the activity feed entry with truthful
+identity and cleanup evidence.
+
+Historical reports and explicit
 legacy dedicated configurations retain their meaning. An existing dedicated
 configuration does not convert automatically or fall back to an owner account.
 An owner who changes profiles follows the existing reconfiguration procedure.
@@ -41,7 +47,9 @@ An owner who changes profiles follows the existing reconfiguration procedure.
   The confined supervisor retains its separate service identity. The Linux
   executor stays unavailable until a reviewed backend verifies the account,
   workspace, execution rights and process-tree containment through the installed
-  route.
+  route. The owner may belong to `wheel` or `sudo`. Qualification must show
+  `NoNewPrivileges` effective in the actual installed child and confirm that
+  workload-side `sudo` and set-ID programs cannot elevate.
 - macOS owner execution requires its own implementation and containment review.
   This decision changes the account requirement for that work. It establishes
   no macOS executor availability.
@@ -56,8 +64,11 @@ execution unavailable. A service identity cannot substitute for the owner.
 
 Root and elevated workload refusals stay in force. Install and other privileged
 maintenance follow the existing owner procedures. Sentinel continues to use
-[Path A](0088-homelab-agent-sudo-via-secret-cards.md) outside the exact exception
-defined in [ADR 0093](0093-sentinel-scoped-passwordless-sudo.md). A linked root
+[Path A](0088-homelab-agent-sudo-via-secret-cards.md) for every root operation
+until the exact external-login status grant in
+[ADR 0093](0093-sentinel-scoped-passwordless-sudo.md) is approved, deployed and
+verified. Path A continues to govern every root operation outside that grant.
+A linked root
 session cannot qualify as the non-root Linux owner. This decision grants no
 Sentinel installation or privileged operation.
 
