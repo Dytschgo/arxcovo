@@ -208,6 +208,48 @@ function Assert-OwnerBuild {
 function Assert-OriginalPin {
     if ($pin -cne $originalPin) { throw 'Select the original pin in Step 1 for this baseline check' }
 }
+
+function Get-VerifiedInstalledArxd {
+    Assert-OriginalPin
+    $receipt = Read-OwnerReceipt
+    $image = 'C:\Program Files\Arxcovo\arxd.exe'
+    if ((Get-OwnerFileSha $image 128MB) -cne $receipt.BinarySha256) {
+        throw 'Installed arxd.exe digest does not match the original receipt'
+    }
+    $image
+}
+
+function Assert-RetainedDashboardCredentials {
+    $directory = 'C:\ProgramData\Arxcovo\state\dashboard'
+    $lock = Join-Path $directory 'dashboard-owner.lock'
+    $verifier = Join-Path $directory 'dashboard-owner.phc'
+    $trusted = 'S-1-5-18', 'S-1-5-32-544'
+    foreach ($path in $directory, $lock, $verifier) {
+        Assert-OwnerPath $path
+        $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+        if ($item.PSIsContainer -ne ($path -ceq $directory) -or
+            ($path -ceq $lock -and $item.Length -ne 0) -or
+            ($path -ceq $verifier -and $item.Length -notin (1..256))) {
+            throw 'Retained dashboard credential layout mismatch'
+        }
+        $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+        $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        if (-not $acl.AreAccessRulesProtected -or
+            $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne 'S-1-5-18' -or
+            $rules.Count -ne 2 -or $trusted[0] -notin $rules.IdentityReference.Value -or
+            $trusted[1] -notin $rules.IdentityReference.Value -or
+            @($rules | Where-Object { $_.AccessControlType -ne 'Allow' -or $_.FileSystemRights -ne 'FullControl' }).Count) {
+            throw 'Retained dashboard credential ACL mismatch'
+        }
+    }
+}
+
+function Invoke-RetainedService {
+    param([Parameter(Mandatory)][ValidateSet('stop', 'start', 'install', 'uninstall')][string]$Action)
+    Assert-RetainedDashboardCredentials
+    & (Get-VerifiedInstalledArxd) service $Action
+    if ($LASTEXITCODE -ne 0) { throw "service $Action failed (exit $LASTEXITCODE)" }
+}
 ```
 
 ### 2. Create the owner-only checkout (choose one route after Step 1)
@@ -368,16 +410,11 @@ Select the original pin in Step 1. In the Medium console run `Assert-OriginalPin
 
 **Sources:** `tools/acceptance/g2/owner-batch.ps1:268-281`, `docs/g2-acceptance.md:199-203, 248-253`, `docs/service-install.md` § "PR 7 owner-present checks" item 2.
 
-Before entering your dashboard password at `http://127.0.0.1:47613/`, confirm that the running SCM `arxd` process matches the original G2 binary hash, runs in Session 0 as `S-1-5-18` (SYSTEM), and owns the sole `127.0.0.1:47613` listener. Run in an **elevated** shell with `<BINARY_SHA256>` from the original Step 3 receipt:
+Before entering your dashboard password at `http://127.0.0.1:47613/`, confirm that the running SCM `arxd` process matches the original G2 binary hash, runs in Session 0 as `S-1-5-18` (SYSTEM), and owns the sole `127.0.0.1:47613` listener. Run Step 1 with the original pin in an **elevated** shell, then:
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$arxd = 'C:\Program Files\Arxcovo\arxd.exe'
-$expectedBinSha = '<BINARY_SHA256>'
-
-if ((Get-FileHash -Algorithm SHA256 -LiteralPath $arxd).Hash.ToLowerInvariant() -cne $expectedBinSha) {
-    throw 'Installed arxd.exe SHA-256 does not match build receipt'
-}
+$arxd = Get-VerifiedInstalledArxd
 $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name = 'arxd'" -OperationTimeoutSec 5 -ErrorAction Stop
 if (-not $svc -or $svc.State -ne 'Running' -or $svc.ProcessId -le 0 -or $svc.PathName -ine ('"{0}" service run' -f $arxd)) {
     throw 'SCM service arxd is not Running with the expected fixed PathName'
@@ -425,17 +462,16 @@ if (-not $? -or $installEvidence -cnotcontains 'G2_OWNER_BATCH_READ install exit
 
 The collector checks the protected log's path, ACL, run and artifact hashes and the ordered success markers. The Install log must include `G2_NATIVE_EXIT arxd-dashboard-password 0`, `G2_PROVISIONING_VERIFIED`, `G2_NATIVE_EXIT arxd-start 0`, `G2_SUPERVISOR_ATTRIBUTED`, `G2_OWNER_BATCH_COMPLETE` and `G2_OWNER_BATCH_EXIT 0 OK`. `G2_WAIT initial-complete` records arrival at the wait. The original receipt ties the source pin to the log's artifact hashes.
 
-**Verify current custody before any lifecycle action.** Use an elevated local console under the same owner login. Select the original pin in Step 1 and use the same original receipt confirmed above. Refresh SCM with the single CIM assignment below. Verify the installed image, the protected config's owner identity and the protected dashboard against the original Step 3 manifest. The manifest stays in owner build staging.
+**Verify current custody before any lifecycle action.** Use an elevated local console under the same owner login. Select the original pin in Step 1 and use the same original receipt confirmed above. Refresh SCM with the single CIM assignment below. Verify the installed image, the protected config's owner identity, current credentials and the protected dashboard against the original receipt and manifest. The credential check uses ordinary-path, file size and ACL metadata only, including when the running service holds the lock. It checks for an empty lock, a nonempty verifier up to 256 bytes, and a protected SYSTEM-owned DACL granting full control only to SYSTEM and Administrators on the directory and both files. Keep credential contents private. See `Confirm-G2Provisioning` in `tools/acceptance/g2/owner-batch.ps1` and the record bounds in `crates/arxd/src/service/owner_windows/dashboard.rs`. The manifest stays in owner build staging.
 
 ```powershell
 Assert-OriginalPin
 $originalReceipt = Read-OwnerReceipt
 $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name = 'arxd'" -OperationTimeoutSec 5 -ErrorAction Stop
-$arxd = 'C:\Program Files\Arxcovo\arxd.exe'
+$arxd = Get-VerifiedInstalledArxd
 if ($svc -and ($svc.PathName -ine ('"{0}" service run' -f $arxd) -or $svc.State -notin 'Running', 'Stopped')) {
     throw 'SCM registration or state is inconclusive'
 }
-if ((Get-OwnerFileSha $arxd 128MB) -cne $originalReceipt.BinarySha256) { throw 'Installed binary digest mismatch' }
 $config = Get-OwnerFile 'C:\ProgramData\Arxcovo\config\arxd.json' 16KB
 $configAcl = Get-Acl -LiteralPath $config.FullName
 $owner = (Get-Content -LiteralPath $config.FullName -Raw | ConvertFrom-Json).owner.identity
@@ -445,10 +481,13 @@ if (-not $configAcl.AreAccessRulesProtected -or
     throw 'Installed configuration custody mismatch'
 }
 Assert-OwnerUi 'C:\Program Files\Arxcovo\dashboard' $originalReceipt.UiManifestSha256 -Protected
+Assert-RetainedDashboardCredentials
 ```
 
-- **Verified registered install.** If Running, run `& $arxd service stop` and require exit 0. Refresh the CIM query and require Stopped, PID 0, `ExitCode` 0 and `ServiceSpecificExitCode` 0. If already Stopped, require the same state and codes. Then run `& $arxd service start`, require exit 0 and repeat Step 4.3.
-- **Verified retained state after intentional uninstall.** Require both successful SCM absence and the owner's private record of a successful intentional uninstall in Step 9. Run `& $arxd service install`, require exit 0, then run `& $arxd service start`, require exit 0 and repeat Step 4.3.
+After both the original Install completion and current custody checks pass, use the applicable branch below. `Invoke-RetainedService` rechecks current credential metadata and the original installed image before each native command and requires exit 0.
+
+- **Verified registered install.** If Running, run `Invoke-RetainedService stop`. Refresh the CIM query and require Stopped, PID 0, `ExitCode` 0 and `ServiceSpecificExitCode` 0. If already Stopped, require the same state and codes. Then run `Invoke-RetainedService start` and repeat Step 4.3.
+- **Verified retained state after intentional uninstall.** Require both successful SCM absence and the owner's private record of a successful intentional uninstall in Step 9. Run `Invoke-RetainedService install`, then `Invoke-RetainedService start` and repeat Step 4.3.
 - **Interrupted or inconclusive state.** If the Install completion evidence, current custody, SCM query or required uninstall record is missing, incomplete, foreign or mismatched, stop before stop/start/install or a clean-batch retry. Preserve the files, logs and observer directory locally. Report the affected step and last sanitized marker. An interrupted batch can leave registration and owner config before credential provisioning and readback complete. A reviewed recovery procedure for that checkpoint is pending.
 
 Installed re-pin is pending a reviewed protected staging and rollback procedure. Keep the installed service on the original pin. For an accepted foreground re-pin, use the separate pin root in Steps 1–3 and fresh state in Route 5.
@@ -724,31 +763,18 @@ An absent or refused worker leaves the Ready-worker check unverified. Keep any a
 
 ### 8. Check status (read-only)
 
-**Sources:** `crates/arxd/src/service/owner_cli.rs:172, 574-579`, `crates/arxd/src/service/owner_scm.rs:42-51`, `crates/arxd/src/service/owner_windows.rs:340-341, 738`, `docs/g2-acceptance.md`.
+Use this unelevated Windows SCM query for unknown, foreign or known installs. A successful empty result establishes absence. A query failure leaves the state unknown.
 
-- **Elevated status via `arxd` [Admin / UAC]:**
+```powershell
+$svc = Get-CimInstance -ClassName Win32_Service -Filter "Name = 'arxd'" -OperationTimeoutSec 5 -ErrorAction Stop
+if ($null -eq $svc) {
+    'not-installed'
+} else {
+    $svc | Select-Object State, ProcessId, ExitCode, ServiceSpecificExitCode, PathName
+}
+```
 
-  ```powershell
-  $ErrorActionPreference = 'Stop'
-  & 'C:\Program Files\Arxcovo\arxd.exe' service status
-  if ($LASTEXITCODE -ne 0) { throw "service status failed (exit $LASTEXITCODE)" }
-  ```
-
-  Prints one fixed token: `not-installed`, `stopped`, `starting`, `running`, `stopping`, or `failed`. On Windows, the six owner lifecycle/configuration verbs (`service install`, `configure`, `start`, `stop`, `status`, `uninstall`) and `service dashboard-password` require elevation and return `arxd: service-owner-required` (exit 4) if run unelevated. (`service run` is the SCM entry point, and `service cluster-config` returns `arxd: cluster-config-unsupported` on Windows before elevation.)
-
-- **Unelevated status via Windows tools [Unelevated]:**
-
-  ```powershell
-  $ErrorActionPreference = 'Stop'
-  $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
-  & $sc queryex arxd
-  if ($LASTEXITCODE -ne 0) { throw "sc.exe queryex failed (exit $LASTEXITCODE)" }
-  & $sc qc arxd
-  if ($LASTEXITCODE -ne 0) { throw "sc.exe qc failed (exit $LASTEXITCODE)" }
-  Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 47613 -State Listen -ErrorAction Stop | Select-Object LocalAddress, LocalPort, State, OwningProcess
-  ```
-
-- **Local MCP check [Unelevated]:** Run the bounded G2 probe in Step 7.
+For a known running install, use Step 4.3 for endpoint attribution and Step 7 for the bounded local G2 probe. Keep SCM paths and other private details local.
 
 ### 9. Uninstall cleanly (and what uninstall preserves)
 
@@ -759,9 +785,7 @@ An absent or refused worker leaves the Ready-worker check unverified. Keep any a
 Complete Step 4.4's Install completion and current custody checks and require a matching registered service before uninstalling.
 
 ```powershell
-$ErrorActionPreference = 'Stop'
-& $arxd service uninstall
-if ($LASTEXITCODE -ne 0) { throw "service uninstall failed (exit $LASTEXITCODE)" }
+Invoke-RetainedService uninstall
 ```
 
 After exit 0, repeat only the Step 4.4 CIM query and require SCM absence. Privately record the uninstall exit code and SCM absence with the timestamp, original G2 run ID and receipt. This is the end of normal teardown. The command disables boot start, stops the service, confirms it stopped, deregisters SCM and prints a batch-right provenance line (`batch-right-not-recorded` or `batch-right-already-absent` for this profile).
@@ -826,11 +850,11 @@ M1's local smoke below supplements the recorded merge-flow (trivial PR auto-merg
 
 | # | What to try | Exact command / MCP call / action | Expected result | Pass / Fail |
 | --- | --- | --- | --- | --- |
-| M2.1 | Installed service status and disarmed dispatch fence (**unverified on real hardware**) | Check `service status` as in Step 8. With a verified Ready worker in your Medium logon, run the bounded local probe in Step 7. | Status is `running` and the probe exits 0 with `G2_MCP_PASS owner_dispatch_unverified`. Other worker reasons leave this check unverified. The optional VM enrollment is outside the baseline. | `[ ] Pass  [ ] Fail  [ ] Deferred` |
+| M2.1 | Installed service status and disarmed dispatch fence (**unverified on real hardware**) | Read SCM state as in Step 8. With a verified Ready worker in your Medium logon, run the bounded local probe in Step 7. | SCM reports `Running` and the probe exits 0 with `G2_MCP_PASS owner_dispatch_unverified`. Other worker reasons leave this check unverified. The optional VM enrollment is outside the baseline. | `[ ] Pass  [ ] Fail  [ ] Deferred` |
 | M2.2 | Foreground `current_user` host inventory via M2 relay (**unverified on real hardware**) | Follow **Route 5A** (`prepare-owner.ps1` + `m2-daemon.json` + Claude Code in `claude-work` via `.mcp.json`); verify `/mcp` shows `arxcovo-owner` connected; call `list_hosts` (`{}`). | Relay returns `inventory_observed: true` with 1 Windows host and `execution.available: true`, `mode: current_user`, `matches_current_user: true`, `integrity: medium`, `elevated: false`, `dedicated: false`, `isolation: false`, `rights_is_null: true` (`tools/acceptance/m2/acceptance-stdio.py:229-243`). | `[ ] Pass  [ ] Fail` |
 | M2.3 | Foreground `current_user` build command (**unverified on real hardware** via relay) | MCP: `run_command` with `{"tool":"cargo","args":["--version"],"timeout_s":10,"output_bytes":4096}` (one-shot relay allows 1 command per session; finish with `/exit` and require clean relay exit). | **M2 relay** returns `cargo_version` (`cargo 1.95.0 ...`), `exit_code: 0`, `stop_reason: exited`, `execution_mode: current_user`, `matches_current_user: true`, `cleanup_confirmed: true` (`acceptance-stdio.py:244-252`). (**Direct client** returns `stdout` instead of `cargo_version`.) Treat any relay error as a failed run. | `[ ] Pass  [ ] Fail` |
 | M2.4 | Activity feed & stopped-database durability check (**unverified on real hardware** via relay) | In the same session call `list_activity` (`{"limit":20}`), note integer `$rowId`, call `list_activity` (`{"activity_id":<ID>}`), `/exit` Claude, stop `m2-daemon.json` with Ctrl+C, then run the exact captured `$python` `--verify $rowId --database (Join-Path $session 'state\activity.sqlite3')` command from **Route 5A step 4** (checking `$LASTEXITCODE`). (For the optional restart read-back, use **Route 5C** with this same pin and session.) | Exact lookup shows `outcome: succeeded`, `identity_mode: current_user`, `integrity_rid: 8192`, `tree_boundary: windows_job`, `identity_matches_pin: true`, `cleanup_confirmed: true`, `raw_identity_and_rights_are_null: true`; verifier exits 0 and prints `PASS durable M2 row <ID>` (`docs/m2-acceptance.md:117-127`). | `[ ] Pass  [ ] Fail` |
-| M2.5 | Elevation & privilege safety fences (original installed baseline only) | Select the original pin in Step 1. Elevated: `$out = & 'C:\Program Files\Arxcovo\arxd.exe' client-config new --principal test --out D:\ArxcovoOwnerTest\tmp\bad.json 2>&1; if ($LASTEXITCODE -ne 4 -or ($out -join '') -notmatch 'arxd: client-config-elevated') { throw "Unexpected elevated result: exit=$LASTEXITCODE out=$out" }`. Unelevated: `$out = & 'C:\Program Files\Arxcovo\arxd.exe' service status 2>&1; if ($LASTEXITCODE -ne 4 -or ($out -join '') -notmatch 'arxd: service-owner-required') { throw "Unexpected unelevated result: exit=$LASTEXITCODE out=$out" }`. | First exits **4** with `arxd: client-config-elevated`; second exits **4** with `arxd: service-owner-required`. Any other exit code or token fails the check. | `[ ] Pass  [ ] Fail` |
+| M2.5 | Elevation & privilege safety fences (original installed baseline only) | Select the original pin in Step 1 in both consoles. Elevated: `$out = & (Get-VerifiedInstalledArxd) client-config new --principal test --out (Join-Path $env:TMP 'bad.json') 2>&1; if ($LASTEXITCODE -ne 4 -or ($out -join '').Trim() -cne 'arxd: client-config-elevated') { throw 'Unexpected elevated refusal' }`. Unelevated: `$out = & (Get-VerifiedInstalledArxd) service status 2>&1; if ($LASTEXITCODE -ne 4 -or ($out -join '').Trim() -cne 'arxd: service-owner-required') { throw 'Unexpected unelevated refusal' }`. | First exits **4** with `arxd: client-config-elevated`. Second exits **4** with `arxd: service-owner-required`. Both commands verify the original installed image before invoking it. | `[ ] Pass  [ ] Fail` |
 
 ### M3 — Multiple hosts (cluster join, mTLS, Raft, cross-host build)
 
