@@ -9,6 +9,8 @@ use super::super::{
 use super::*;
 use std::{path::PathBuf, sync::Mutex};
 
+mod local_intake;
+
 pub(crate) fn private_temp() -> tempfile::TempDir {
     #[cfg(target_os = "macos")]
     let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
@@ -83,6 +85,7 @@ struct Injected {
     linux_owner: bool,
     /// ADR 0086 PR 5: name an owner VM config the service must never open.
     owner_vm: bool,
+    local_frames: FramePolicy,
 }
 /// ADR 0086 profile inputs: a loopback address, a UI tree and private state.
 struct DashboardFixture {
@@ -103,6 +106,9 @@ impl Injected {
     }
 }
 impl Hooks for Injected {
+    fn local_frame_policy(&self) -> FramePolicy {
+        self.local_frames
+    }
     fn load(&self) -> Result<(Layout, ServiceConfig), ExitCode> {
         use sha2::{Digest, Sha256};
         self.event("config")?;
@@ -232,6 +238,7 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
         owner_profile: false,
         linux_owner: false,
         owner_vm: false,
+        local_frames: FramePolicy::Opaque,
     }
 }
 /// Records readiness in the same ordered log as the hooks.

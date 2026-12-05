@@ -227,9 +227,20 @@ impl Listener {
         config: Arc<crate::config::Config>,
         activity: Arc<crate::store::Activity>,
         stop: crate::service::Shutdown,
+        request_frames: FramePolicy,
     ) -> Result<()> {
         let _pins = self.1;
-        run_listener_until(self.0, config, activity, stop).await
+        run_listener_with(
+            self.0,
+            config,
+            Some(activity),
+            stop,
+            ConnectionProfile {
+                request_frames,
+                ..ConnectionProfile::default()
+            },
+        )
+        .await
     }
     /// # Errors
     ///
@@ -424,6 +435,7 @@ pub(crate) async fn run_vm_listener(
             #[cfg(target_os = "linux")]
             build: None,
             vm: Some(supervisor),
+            request_frames: FramePolicy::StrictTools,
         },
     )
     .await
@@ -446,6 +458,7 @@ struct ConnectionProfile {
     #[cfg(target_os = "linux")]
     build: Option<Arc<crate::service::cluster_build::BuildService>>,
     vm: Option<Arc<crate::mcp::vm::Supervisor>>,
+    request_frames: FramePolicy,
 }
 
 async fn run_listener_until(
@@ -479,7 +492,7 @@ pub(crate) async fn run_delegated(
         stop,
         ConnectionProfile {
             build: Some(build),
-            vm: None,
+            ..ConnectionProfile::default()
         },
     )
     .await
@@ -589,9 +602,10 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .build
         .as_ref()
         .map(|_| CloseDelegated(crate::service::Shutdown::default()));
-    // The wire limit is enforced by the pump. Only the closed VM profile's
-    // decoder admits the bounded growth of a classified rewrite.
-    let sdk_limit = if vm.is_some() {
+    // Only the strict intake's decoder admits growth from a classified
+    // rewrite. The same policy selects the pump, which enforces the wire cap.
+    let request_frames = profile.request_frames;
+    let sdk_limit = if request_frames == FramePolicy::StrictTools {
         FRAME_LIMIT + REWRITE_GROWTH
     } else {
         FRAME_LIMIT
@@ -637,7 +651,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             read,
             pump_write,
             FRAME_LIMIT,
-            if vm.is_some() { FramePolicy::StrictTools } else { FramePolicy::Opaque },
+            request_frames,
         ) => result?,
         result = forward_bounded(pump_read, write, RESPONSE_LIMIT) => result?,
     }
@@ -749,9 +763,10 @@ async fn forward_bounded<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 /// How the authenticated pump treats a complete request frame before the SDK.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum FramePolicy {
     /// Forward bounded frames unchanged (legacy, delegated and bridge paths).
+    #[default]
     Opaque,
     /// Closed tool profiles: see [`strict_tool_frame`].
     StrictTools,
