@@ -8,7 +8,7 @@ use super::{
     preflight::ExecutionUnavailable,
 };
 use crate::{
-    local::Listener,
+    local::{FramePolicy, Listener},
     store::{Activity, Lifecycle},
 };
 use std::{
@@ -38,6 +38,10 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     }
     #[cfg(test)]
     fn discovery_barrier(&self, _: &'static str) {}
+    #[cfg(test)]
+    fn local_frame_policy(&self) -> FramePolicy {
+        FramePolicy::Opaque
+    }
     fn load(&self) -> Result<(Layout, ServiceConfig), ExitCode>;
     fn layout(&self, layout: &Layout) -> Result<Vec<native::Observed>, ExitCode>;
     fn store(&self, layout: &Layout) -> Result<Activity, ExitCode>;
@@ -512,9 +516,15 @@ impl<H: Hooks> Application for ServiceApplication<H> {
                     .map_err(|_| ExitCode::Endpoint)
             }));
         }
+        // LH-05: exercise strict intake through the installed listener in
+        // fixtures. A production selection needs reviewed TEST enrollment.
+        #[cfg(test)]
+        let request_frames = self.hooks.local_frame_policy();
+        #[cfg(not(test))]
+        let request_frames = FramePolicy::Opaque;
         self.serving = Some(tokio::spawn(async move {
             listener
-                .run_service(transport, activity, stop)
+                .run_service(transport, activity, stop, request_frames)
                 .await
                 .map_err(|_| ExitCode::Endpoint)
         }));
