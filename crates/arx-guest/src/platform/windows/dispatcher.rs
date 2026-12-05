@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::io::{self, Read, Write};
-use std::mem::{offset_of, size_of, size_of_val};
+use std::mem::{offset_of, size_of};
 use std::os::windows::io::{AsHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,8 +18,7 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 use windows_sys::Win32::Foundation::{
     ERROR_CALL_NOT_IMPLEMENTED, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND,
     ERROR_NO_MORE_ITEMS, ERROR_NO_SUCH_DEVICE, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
-    ERROR_SERVICE_SPECIFIC_ERROR, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
-    NO_ERROR,
+    ERROR_SERVICE_SPECIFIC_ERROR, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, NO_ERROR,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, READ_CONTROL,
@@ -303,6 +302,76 @@ pub(super) fn port_name(info: &[u8]) -> Option<&[u8]> {
 
 struct DeviceSet(HDEVINFO);
 
+impl DeviceSet {
+    fn present_serial() -> Result<Self, &'static str> {
+        // SAFETY: fixed present-interface query, no caller-provided path or class.
+        let raw = unsafe {
+            SetupDiGetClassDevsW(
+                &PORT_GUID,
+                null(),
+                null_mut(),
+                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE as HDEVINFO {
+            return Err("serial enumeration failed");
+        }
+        Ok(Self(raw))
+    }
+
+    fn interface_at(&self, index: u32) -> Result<Option<SP_DEVICE_INTERFACE_DATA>, &'static str> {
+        let mut interface = SP_DEVICE_INTERFACE_DATA {
+            cbSize: u32::try_from(size_of::<SP_DEVICE_INTERFACE_DATA>()).expect("size fits in u32"),
+            ..Default::default()
+        };
+        // SAFETY: self owns the live set and interface is a correctly sized output.
+        let result = succeeded(unsafe {
+            SetupDiEnumDeviceInterfaces(self.0, null(), &PORT_GUID, index, &raw mut interface)
+        });
+        match result {
+            Ok(()) => Ok(Some(interface)),
+            Err(error)
+                if error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_NO_MORE_ITEMS) =>
+            {
+                Ok(None)
+            }
+            Err(_) => Err("serial enumeration failed"),
+        }
+    }
+
+    fn interface_device_path(
+        &self,
+        interface: &SP_DEVICE_INTERFACE_DATA,
+    ) -> Result<Option<Vec<u16>>, &'static str> {
+        let mut detail = InterfaceDetail::new();
+        let mut used = 0;
+        // SAFETY: interface came from this live set. The output has the native
+        // field offsets, initialized cbSize and capacity passed to SetupAPI.
+        let result = succeeded(unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                self.0,
+                interface,
+                (&raw mut detail).cast(),
+                u32::try_from(size_of::<InterfaceDetail>()).expect("size fits in u32"),
+                &raw mut used,
+                null_mut(),
+            )
+        });
+        match result {
+            Ok(()) => detail
+                .path(used)
+                .map(|path| Some(path.to_vec()))
+                .ok_or("serial interface detail malformed"),
+            Err(error)
+                if error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_NO_SUCH_DEVICE) =>
+            {
+                Ok(None)
+            }
+            Err(_) => Err("serial interface detail failed"),
+        }
+    }
+}
+
 impl Drop for DeviceSet {
     fn drop(&mut self) {
         // SAFETY: owned SetupAPI set returned by SetupDiGetClassDevsW.
@@ -310,54 +379,48 @@ impl Drop for DeviceSet {
     }
 }
 
+// A DWORD-aligned header followed by the full writable UTF-16 path.
+#[repr(C)]
+struct InterfaceDetail {
+    cb_size: u32,
+    path: [u16; MAX_PATH_UNITS + 2],
+}
+
+const _: () = {
+    assert!(
+        offset_of!(InterfaceDetail, cb_size)
+            == offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, cbSize)
+    );
+    assert!(
+        offset_of!(InterfaceDetail, path)
+            == offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath)
+    );
+    assert!(size_of::<InterfaceDetail>() == size_of::<[u32; MAX_PATH_UNITS / 2 + 2]>());
+};
+
+impl InterfaceDetail {
+    fn new() -> Self {
+        Self {
+            cb_size: u32::try_from(size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>())
+                .expect("size fits in u32"),
+            path: [0; MAX_PATH_UNITS + 2],
+        }
+    }
+
+    fn path(&self, used: u32) -> Option<&[u16]> {
+        let bytes = (used as usize).checked_sub(offset_of!(Self, path))?;
+        if !bytes.is_multiple_of(size_of::<u16>()) {
+            return None;
+        }
+        let path = self.path.get(..bytes / size_of::<u16>())?;
+        let (&last, name) = path.split_last()?;
+        (last == 0 && !name.is_empty() && !name.contains(&0)).then_some(path)
+    }
+}
+
 enum Discovery {
     Absent,
     Found(OwnedHandle),
-}
-
-fn interface_device_path(
-    devices: HDEVINFO,
-    interface: &SP_DEVICE_INTERFACE_DATA,
-) -> Result<Option<Vec<u16>>, &'static str> {
-    // DWORD-aligned storage, sized to cap the returned UTF-16 path.
-    let mut detail = [0u32; MAX_PATH_UNITS / 2 + 2];
-    detail[0] =
-        u32::try_from(size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>()).expect("size fits in u32");
-    let mut used = 0;
-    // SAFETY: initialized cbSize, aligned bounded storage; Windows fills the path.
-    if unsafe {
-        SetupDiGetDeviceInterfaceDetailW(
-            devices,
-            interface,
-            detail.as_mut_ptr().cast(),
-            u32::try_from(size_of_val(&detail)).expect("size fits in u32"),
-            &raw mut used,
-            null_mut(),
-        )
-    } == 0
-    {
-        if unsafe { GetLastError() } == ERROR_NO_SUCH_DEVICE {
-            return Ok(None);
-        }
-        return Err("serial interface detail failed");
-    }
-    let path_offset = offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
-    const {
-        assert!(offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath).is_multiple_of(2));
-    }
-    let path_len = (used as usize)
-        .checked_sub(path_offset)
-        .filter(|len| *len >= 4 && *len % 2 == 0 && used as usize <= size_of_val(&detail))
-        .ok_or("serial interface detail malformed")?
-        / 2;
-    // SAFETY: offset is u16-aligned and the length was checked against the allocation.
-    let path = unsafe {
-        std::slice::from_raw_parts(detail.as_ptr().cast::<u16>().add(path_offset / 2), path_len)
-    };
-    if path.last() != Some(&0) || path[..path.len() - 1].contains(&0) {
-        return Err("serial interface detail malformed");
-    }
-    Ok(Some(path.to_vec()))
 }
 
 enum PortProbe {
@@ -420,43 +483,19 @@ fn open_matching_port(
 }
 
 fn discover_once(stop: &OwnedHandle, deadline: Instant) -> Result<Discovery, &'static str> {
-    // SAFETY: fixed present-interface query, no caller-provided path or class.
-    let raw = unsafe {
-        SetupDiGetClassDevsW(
-            &PORT_GUID,
-            null(),
-            null_mut(),
-            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-        )
-    };
-    if raw == INVALID_HANDLE_VALUE as HDEVINFO {
-        return Err("serial enumeration failed");
-    }
-    let devices = DeviceSet(raw);
+    let devices = DeviceSet::present_serial()?;
     let mut found = None;
     for index in 0..=MAX_INTERFACES {
         if Instant::now() >= deadline || signaled(stop.as_handle(), 0).unwrap_or(true) {
             return Err("serial discovery interrupted");
         }
-        let mut interface = SP_DEVICE_INTERFACE_DATA {
-            cbSize: u32::try_from(size_of::<SP_DEVICE_INTERFACE_DATA>()).expect("size fits in u32"),
-            ..Default::default()
+        let Some(interface) = devices.interface_at(index)? else {
+            return Ok(found.map_or(Discovery::Absent, Discovery::Found));
         };
-        // SAFETY: initialized, correctly sized interface output for this set.
-        if unsafe {
-            SetupDiEnumDeviceInterfaces(devices.0, null(), &PORT_GUID, index, &raw mut interface)
-        } == 0
-        {
-            return if unsafe { GetLastError() } == ERROR_NO_MORE_ITEMS {
-                Ok(found.map_or(Discovery::Absent, Discovery::Found))
-            } else {
-                Err("serial enumeration failed")
-            };
-        }
         if index == MAX_INTERFACES {
             return Err("serial interface limit");
         }
-        let Some(path) = interface_device_path(devices.0, &interface)? else {
+        let Some(path) = devices.interface_device_path(&interface)? else {
             return Ok(Discovery::Absent);
         };
         match open_matching_port(&path, stop, deadline)? {
@@ -615,5 +654,59 @@ pub(super) fn serve_sessions(
             Err(_) if signaled(stop.as_handle(), 0).unwrap_or(false) => return Ok(()),
             Err(category) => return Err(category),
         };
+    }
+}
+
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+
+    fn returned_size(units: usize) -> u32 {
+        let offset = offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+        u32::try_from(offset + units * size_of::<u16>()).unwrap()
+    }
+
+    #[test]
+    fn setupapi_detail_keeps_reported_utf16_units() {
+        let mut detail = InterfaceDetail::new();
+        assert_eq!(
+            usize::try_from(detail.cb_size).unwrap(),
+            size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>()
+        );
+        detail.path[..4].copy_from_slice(&[0x0061, 0xd800, 0, 0x0062]);
+        assert_eq!(
+            detail.path(returned_size(3)),
+            Some([0x0061, 0xd800, 0].as_slice())
+        );
+    }
+
+    #[test]
+    fn setupapi_detail_accepts_full_buffer() {
+        let mut detail = InterfaceDetail::new();
+        detail.path.fill(u16::from(b'a'));
+        *detail.path.last_mut().unwrap() = 0;
+        let capacity = u32::try_from(size_of::<InterfaceDetail>()).unwrap();
+        assert_eq!(detail.path(capacity), Some(detail.path.as_slice()));
+        assert_eq!(detail.path(capacity + 2), None);
+    }
+
+    #[test]
+    fn setupapi_detail_rejects_malformed_lengths_and_terminators() {
+        let mut detail = InterfaceDetail::new();
+        assert_eq!(detail.path(returned_size(1)), None);
+        detail.path[..4].copy_from_slice(&[0x0061, 0, 0x0062, 0]);
+        for used in [
+            0,
+            returned_size(0) - 1,
+            returned_size(0),
+            returned_size(2) - 1,
+            returned_size(3),
+            returned_size(4),
+            u32::MAX,
+        ] {
+            assert_eq!(detail.path(used), None, "returned byte count {used}");
+        }
+        detail.path[0] = 0;
+        assert_eq!(detail.path(returned_size(2)), None);
     }
 }
