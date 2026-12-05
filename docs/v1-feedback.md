@@ -55,9 +55,9 @@ In practice:
 
 ## Test-install pin rule
 
-1. **Your test install stays pinned.** `D:\ArxcovoOwnerTest\` and your installed Windows service or foreground test artifacts remain on the build SHA you pinned until you explicitly ask to move.
-2. **Ratchet never touches your test install.** Ratchet hill-climb lanes continue merging measured PRs to `main`, but agents leave the owner checkout (`D:\ArxcovoOwnerTest\`), installed executable, dashboard tree, SCM registration, and `C:\ProgramData\Arxcovo\` untouched.
-3. **Re-pinning happens only on green `main`, between sessions.** The coordinator proposes a new pin only from a `main` commit whose `main` CI run is completely green, includes the green `main` SHA, CI run, and a short changelog from the previous pin, and proposes it only between your test sessions.
+1. **Original install.** The installed Windows service stays on the original pin. Keep `D:\ArxcovoOwnerTest\`, its original receipt, and the private G2 staging and completion evidence for that pin.
+2. **Owner custody.** You build and run owner tests. Ratchet agents leave the original and accepted foreground roots, G2 evidence, installed executable, dashboard tree, SCM registration and `C:\ProgramData\Arxcovo\` untouched.
+3. **Foreground re-pin.** Between test sessions the coordinator proposes a completely green `main` SHA with its CI run and a short changelog from the previous pin. After you explicitly accept it, enter the full SHA in [Step 1](owner-test-kit.md#1-shared-prerequisites-and-d-scratch-prelude-run-in-every-new-shell). Use the resulting `D:\ArxcovoOwnerTest-<accepted SHA>\` root in every foreground console for source, build targets, caches, receipt and fresh session state.
 
 ---
 
@@ -66,4 +66,4 @@ In practice:
 1. The coordinator files or assigns a normal **one-concern PR** on `main` with a meaningful regression test reproducing the reported failure (`AGENTS.md`).
 2. The PR passes all required CI checks and receives an authoritative `agent-review` from an **independent reviewer** separate from the builder. Only the coordinator merges.
 3. Once `main` CI on the merged commit is green, the coordinator proposes a **re-pin** (green `main` SHA, CI run, and short changelog since the previous pin) between your test sessions.
-4. Build an accepted new pin in a separate owner checkout and use fresh foreground state for testing. The installed service remains on its recorded pin pending a reviewed protected replacement and recovery procedure. See [Step 4.4](owner-test-kit.md#step-44--restart-same-pin-re-install-and-recovery-on-retained-state).
+4. Use Steps 1–3 and Route 5 of the kit with the accepted SHA. Check the selected source and its build receipt before launching. For a same-pin service restart or re-install, verify the original G2 Install completion separately from current custody and SCM state. A re-install also needs the private intentional-uninstall record. Installed replacement remains pending a reviewed protected staging and rollback procedure. See [Step 4.4](owner-test-kit.md#step-44--restart-same-pin-re-install-and-recovery-on-retained-state).
