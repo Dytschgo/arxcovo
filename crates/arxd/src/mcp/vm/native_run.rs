@@ -443,15 +443,13 @@ impl Run {
                     && let Some(id) = state.witness
                 {
                     row["ready"] = json!(true);
-                    if row["guest"] == "windows" {
-                        row["native_boot_witness"] = json!({
-                            "source": "guest_ready_handshake",
-                            "vm_id": hex::encode(self.target.vm),
-                            "generation": hex::encode(self.target.generation),
-                            "operation_id": hex::encode(self.target.epoch),
-                            "witness_id": hex::encode(id),
-                        });
-                    }
+                    row["native_boot_witness"] = json!({
+                        "source": "guest_ready_handshake",
+                        "vm_id": hex::encode(self.target.vm),
+                        "generation": hex::encode(self.target.generation),
+                        "operation_id": hex::encode(self.target.epoch),
+                        "witness_id": hex::encode(id),
+                    });
                 }
             }
             // A start is still allowed to publish later. Loss of a previously
