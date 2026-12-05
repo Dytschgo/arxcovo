@@ -379,14 +379,6 @@ impl Controller {
         Some((pos(metrics.cluster_committed?), matched))
     }
 
-    fn record_diagnostic(&self, stage: &'static str, category: &'static str) {
-        #[cfg(test)]
-        if let Ok(mut recorded) = self.hooks.diagnostics.lock() {
-            recorded.push((stage, category));
-        }
-        record(stage, category);
-    }
-
     async fn lock_node_for_stage<'a>(
         &self,
         node: &'a RetainedNode,
@@ -401,7 +393,14 @@ impl Controller {
                 drop(open);
                 guard
             },
-            || self.record_diagnostic(stage, "node-busy"),
+            || {
+                record_diagnostic(
+                    #[cfg(test)]
+                    &self.hooks,
+                    stage,
+                    "node-busy",
+                );
+            },
         )
         .await
     }
@@ -459,7 +458,14 @@ impl Controller {
                     ),
                 )
             },
-            || self.record_diagnostic("admission-register", "node-busy"),
+            || {
+                record_diagnostic(
+                    #[cfg(test)]
+                    &self.hooks,
+                    "admission-register",
+                    "node-busy",
+                );
+            },
         )
         .await?
     }
@@ -648,7 +654,12 @@ impl Controller {
                 AdmissionReadError::Refused(MembershipReadError::Unavailable) => "unavailable",
                 AdmissionReadError::Refused(MembershipReadError::PeerRefused) => "identity",
             };
-            self.record_diagnostic("admission-membership", category);
+            record_diagnostic(
+                #[cfg(test)]
+                &self.hooks,
+                "admission-membership",
+                category,
+            );
             #[cfg(test)]
             if self.hooks.active.load(Ordering::Relaxed) {
                 eprintln!("C10 fresh membership read refused: {error:?}");
@@ -742,6 +753,14 @@ impl ConsensusNode {
         });
         Ok(rx)
     }
+}
+
+fn record_diagnostic(#[cfg(test)] hooks: &Hooks, stage: &'static str, category: &'static str) {
+    #[cfg(test)]
+    if let Ok(mut recorded) = hooks.diagnostics.lock() {
+        recorded.push((stage, category));
+    }
+    record(stage, category);
 }
 
 #[cfg(test)]
