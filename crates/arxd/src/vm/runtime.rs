@@ -260,6 +260,10 @@ pub fn fresh_observation(
     now: Instant,
     missing: NativeRefusal,
 ) -> Result<(), NativeRefusal> {
+    // On Windows, a small reversed duration can be reported as zero.
+    if captured > now {
+        return Err(missing);
+    }
     now.checked_duration_since(captured)
         .filter(|age| *age <= FRESHNESS)
         .map(|_| ())
@@ -665,3 +669,38 @@ impl CandidateRuntime<'_> {
 }
 
 pub(crate) mod publication;
+
+#[cfg(test)]
+mod tests {
+    use super::{NativeRefusal, fresh_observation};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn fresh_observation_accepts_only_the_inclusive_age_window() {
+        let now = Instant::now() + Duration::from_secs(6);
+        let limit = Duration::from_secs(5);
+        let one_nanosecond = Duration::from_nanos(1);
+        let oldest = now.checked_sub(limit).expect("five seconds before now");
+        let stale = oldest
+            .checked_sub(one_nanosecond)
+            .expect("one nanosecond before the freshness window");
+        let missing = NativeRefusal::DiskCeilingUnverified;
+
+        for (case, captured, expected) in [
+            ("exactly now", now, Ok(())),
+            ("exactly five seconds old", oldest, Ok(())),
+            ("one nanosecond too old", stale, Err(missing)),
+            (
+                "one nanosecond in the future",
+                now + one_nanosecond,
+                Err(missing),
+            ),
+        ] {
+            assert_eq!(
+                fresh_observation(captured, now, missing),
+                expected,
+                "{case}"
+            );
+        }
+    }
+}
