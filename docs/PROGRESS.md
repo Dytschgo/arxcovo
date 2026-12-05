@@ -1,5 +1,34 @@
 # Arxcovo progress
 
+## Ratchet batch 25 — exact main `2a986284` (2026-12-06)
+
+*This docs-only batch is rebased onto exact main `2a986284d4d4bcac8e32722881f97409e12eec77`, immediately after Batch 24 [#673](https://github.com/Dytschgo/arxcovo/pull/673). The merged sequence below is #674–#678. Their hosted required checks and predecessor main CI passed as recorded in the sanitized coordinator ledger and exact PR head reads. The latest main CI, [47584182821](https://github.com/Dytschgo/arxcovo/actions/runs/47584182821), is still in progress at this checkpoint; the Ratchet run [47584182841](https://github.com/Dytschgo/arxcovo/actions/runs/47584182841) succeeded. #677's sole non-required Ratchet advisory is the expected five unsafe blocks from the native adapter. Native VM and Sentinel acceptance remain **unverified on real hardware**.*
+
+| Merge | PR and main SHA | Result and checked state | Builder / independent review |
+| --- | --- | --- | --- |
+| 95 | [#674](https://github.com/Dytschgo/arxcovo/pull/674) `b4e7bd6a` | Added offline installed Linux receipt lifecycle edge fixtures. All 16 checks passed; predecessor main CI `47571981565` passed. Native custody and activation remain **unverified on real hardware**. | Codex Sol high / independent Sol R3 passed |
+| 96 | [#675](https://github.com/Dytschgo/arxcovo/pull/675) `d4a4b27e` | Added portable Ubuntu clone lifecycle and boot recovery fixtures. All 16 checks passed; predecessor main CI `47573206630` passed. QEMU/KVM and Sentinel remain **unverified on real hardware**. | Codex Sol high / independent Sol R2 passed |
+| 97 | [#676](https://github.com/Dytschgo/arxcovo/pull/676) `98d510d4` | Added offline Linux KVM prelaunch qualification fixtures. All 16 checks passed; predecessor main CI `47574513387` passed in 707 seconds and post-merge main CI `47578222543` passed in 555 seconds. KVM and native custody remain **unverified on real hardware**. | Codex Sol high / independent Sol R3 passed |
+| 98 | [#677](https://github.com/Dytschgo/arxcovo/pull/677) `b1dacf4b` | Added held Linux filesystem capacity fixtures. Four required checks passed and 15/16 total checks passed. The only failure was the expected Ratchet unsafe advisory, 1,215→1,220; pedantic remained 252, known-issue weight 53, oversized files 0. Dormant evidence only; native capacity enforcement remains **unverified on real hardware**. | Codex Sol high / independent Sol R2 passed |
+| 99 | [#678](https://github.com/Dytschgo/arxcovo/pull/678) `2a986284` | Added first-create cancellation after commit fixtures. Exact reviewed PR head `9ce249b6` passed all 16 checks, including Ratchet; predecessor main CI `47581536572` passed in 670 seconds. Installed Linux execution remains **unverified on real hardware**. | Codex Sol high / independent Sol passed |
+
+### Open work and Ratchet evidence
+
+- [#678](https://github.com/Dytschgo/arxcovo/pull/678) merged as `2a986284d4d4bcac8e32722881f97409e12eec77`. Its exact reviewed head `9ce249b6` passed all 16 checks including Ratchet. The Windows 12-test receipt and pedantic 252 receipt were checked. Base main CI `47581536572` passed in 670 seconds.
+- E31 scope 31's hosted candidate improved the identical inventory from 5/17 to 17/17 caught, with one to two judge tests and zero timeouts or unviable mutants. The candidate `b5f7b3ed` passed independent review with zero findings (report SHA-256 `6c4b7d13afee824cdaceb8e7d44db2abdc1129df968f3a24bd6bd4c49c0528a5`). It remains pending staggered publication and exact rebase; no new sweep was dispatched and the result is not merged.
+- The #677 +5 unsafe advisory is expected and limited to native adapter code. No guard or threshold was changed. Existing historical evidence and known issues remain intact.
+
+### Sentinel owner decisions and current evidence
+
+- On 2026-12-06 the owner approved a read-only preflight on the currently authenticated linked Sentinel login. Redacted native preflight confirmed the linked current user is non-root, the `arxd` unit is resident and enabled (activity was not inferred), cgroup v2 is present, and KVM metadata can be accessed. No host mutation, KVM open, sudo, or install card occurred.
+- Child access, the exact installed manifest/policy/hardening, TEST readiness, and any sudo grant remain unverified. The earlier status-only proposal approval remains status-only; it does not authorize an install or host change. Exact render/install steps still need independent review, owner approval of those exact bytes, and the owner's separate `Authorized` message in the execution thread before a single card.
+- The owner also decided to retire the dedicated build-account requirement through the installing-owner ADR, docs, and code. ADR 0094 is an unmerged local draft at exact Git object `23ec263626828e2640c15150fba1de6c5c6f2427`, rebased onto #678. R1 identified M2 acceptance and privilege-proof wording; R2 corrects that wording. Its path is not present in main at this checkpoint; the draft object was verified directly, and independent review of R2 is pending. The owner direction is accepted, but no capability or sudo deployment is claimed.
+
+### Batch record and acceptance boundary
+
+The prior Batch 24 and historical evidence remain preserved below. The sanitized Ratchet ledger is the evidence source for this batch. No Cargo, host, deployment, or install action was run for this documentation update. No append-only merged experiment receipt was missing from the supplied evidence, so only `docs/PROGRESS.md` changed. This batch is an unpublished local docs-only commit prepared for independent review; no push was made.
+# Arxcovo progress
+
 ## Ratchet batch 24 — main checkpoint `db1a8648` (2026-12-05)
 
 *This coordinator batch is based on exact main `db1a8648ae87fa9d70312bd4db45330745887f75` (merge 92). The first-parent history contains PRs #659–#672 in the order below; PR numbers are not merge order. All listed merges passed their required PR checks, and each predecessor main CI passed before merge. Hosted PR reads confirm the merges; #665 had an advisory Ratchet failure on its expected unsafe-count increase, with required checks green. The final predecessor main CI was [47564265902](https://github.com/Dytschgo/arxcovo/actions/runs/47564265902). [Post-merge main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47565862306) passed on `db1a8648`. The [main Ratchet workflow](https://github.com/Dytschgo/arxcovo/actions/runs/47565862361) succeeded and produced the snapshot. The comparison job was skipped on the main push.*
