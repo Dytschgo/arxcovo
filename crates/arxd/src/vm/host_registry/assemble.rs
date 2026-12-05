@@ -110,7 +110,7 @@ const NODE_ID: u32 = 1000;
 
 /// At most this many selected files.
 const MAX_FILES: usize = 65_536;
-/// At most this many entries in one context directory.
+/// At most this many context nodes, including ignored directory entries.
 const MAX_ENTRIES: usize = 65_536;
 /// At most this many path components below the context root.
 const MAX_DEPTH: usize = 32;
@@ -185,6 +185,7 @@ pub(super) struct Caps {
     pub(super) blob: u64,
     pub(super) image: u64,
     pub(super) files: usize,
+    entries: usize,
 }
 
 impl Caps {
@@ -193,7 +194,12 @@ impl Caps {
         blob: MAX_BLOB,
         image: MAX_IMAGE,
         files: MAX_FILES,
+        entries: MAX_ENTRIES,
     };
+
+    fn app_layer(self) -> u64 {
+        self.blob.min(self.image)
+    }
 }
 
 /// The pinned inputs of one assembly.
@@ -391,17 +397,26 @@ fn assemble_cli(args: &[OsString]) -> Option<Result<Value, AssembleRefusal>> {
 /// The inventory of the Calm Life inputs under `context`, and the epoch the
 /// store's history requires for it.
 pub(super) fn inventory(context: &Path, store: &Path) -> Result<ContextInventory, AssembleRefusal> {
+    inventory_with(context, store, Caps::STORE)
+}
+
+fn inventory_with(
+    context: &Path,
+    store: &Path,
+    caps: Caps,
+) -> Result<ContextInventory, AssembleRefusal> {
     let history = History::read(store)?;
-    let context = Context::scan(context, Caps::STORE)?;
+    let context = Context::scan(context, caps)?;
+    // Inventory runs before the base and output are available. Reject a
+    // context whose app layer alone already exceeds a store limit.
+    if layer_size(&entries(&context.files), &context.files)? > caps.app_layer() {
+        return Err(AssembleRefusal::Bounds);
+    }
     let mut lines = Vec::new();
-    let mut bytes = 0_u64;
     for file in &context.files {
         let mut hasher = Sha256::new();
         context.copy(file, &mut io::sink(), &mut hasher)?;
         line(&mut lines, &hex::encode(hasher.finalize()), &file.relative);
-        bytes = bytes
-            .checked_add(file.size)
-            .ok_or(AssembleRefusal::Bounds)?;
     }
     let digest = Digest::of(&lines);
     let newest_mtime = context
@@ -413,7 +428,7 @@ pub(super) fn inventory(context: &Path, store: &Path) -> Result<ContextInventory
     Ok(ContextInventory {
         digest,
         files: context.files.len(),
-        bytes,
+        bytes: context.bytes,
         newest_mtime,
         epoch: history.epoch_for(digest, newest_mtime),
     })
@@ -1149,28 +1164,35 @@ struct ContextFile {
 struct Context {
     dirs: Vec<HeldDir>,
     files: Vec<ContextFile>,
+    bytes: u64,
+    remaining_entries: usize,
 }
 
 impl Context {
     fn scan(context: &Path, caps: Caps) -> Result<Self, AssembleRefusal> {
         let mut scan = Self {
+            remaining_entries: caps.entries.checked_sub(1).ok_or(AssembleRefusal::Bounds)?,
             dirs: vec![HeldDir::open(context)?],
             files: Vec::new(),
+            bytes: 0,
         };
         for relative in FILES {
             let (parents, name) = relative.rsplit_once('/').unwrap_or(("", relative));
             let mut dir = 0;
             for part in parents.split('/').filter(|part| !part.is_empty()) {
+                scan.charge_entries(1)?;
                 let child = scan.dirs[dir]
                     .child(part)?
                     .ok_or(AssembleRefusal::Context)?;
                 scan.dirs.push(child);
                 dir = scan.dirs.len() - 1;
             }
+            scan.charge_entries(1)?;
             let file = scan.dirs[dir].file(name)?.ok_or(AssembleRefusal::Context)?;
             scan.push(dir, name, relative.to_owned(), &file.metadata()?, caps)?;
         }
         for tree in TREES {
+            scan.charge_entries(1)?;
             let child = scan.dirs[0].child(tree)?.ok_or(AssembleRefusal::Context)?;
             scan.dirs.push(child);
             scan.walk(
@@ -1192,6 +1214,14 @@ impl Context {
         Ok(scan)
     }
 
+    fn charge_entries(&mut self, count: usize) -> Result<(), AssembleRefusal> {
+        self.remaining_entries = self
+            .remaining_entries
+            .checked_sub(count)
+            .ok_or(AssembleRefusal::Bounds)?;
+        Ok(())
+    }
+
     fn push(
         &mut self,
         dir: usize,
@@ -1203,11 +1233,17 @@ impl Context {
         if self.files.len() >= caps.files {
             return Err(AssembleRefusal::Bounds);
         }
+        let size = metadata.len();
+        self.bytes = self
+            .bytes
+            .checked_add(size)
+            .filter(|total| *total <= caps.app_layer())
+            .ok_or(AssembleRefusal::Bounds)?;
         self.files.push(ContextFile {
             relative,
             dir,
             name: name.to_owned(),
-            size: metadata.len(),
+            size,
             mtime: mtime(metadata),
         });
         Ok(())
@@ -1224,7 +1260,11 @@ impl Context {
         if depth > MAX_DEPTH {
             return Err(AssembleRefusal::Bounds);
         }
-        for (name, kind) in self.dirs[dir].entries(MAX_ENTRIES)? {
+        // Charge the whole listing before recursing so pending siblings and
+        // ignored entries share the same bound as the held children.
+        let children = self.dirs[dir].entries(self.remaining_entries)?;
+        self.charge_entries(children.len())?;
+        for (name, kind) in children {
             if !safe_name(&name) {
                 return Err(AssembleRefusal::Path);
             }
@@ -1261,12 +1301,13 @@ impl Context {
         sink: &mut impl Write,
         hasher: &mut Sha256,
     ) -> Result<(), AssembleRefusal> {
-        let mut source = self.dirs[file.dir]
+        let source = self.dirs[file.dir]
             .file(&file.name)?
             .ok_or(AssembleRefusal::Changed)?;
         if source.metadata()?.len() != file.size {
             return Err(AssembleRefusal::Changed);
         }
+        let mut source = source.take(file.size);
         let mut buffer = vec![0_u8; 256 << 10];
         let mut copied = 0_u64;
         loop {
@@ -1275,13 +1316,10 @@ impl Context {
                 break;
             }
             copied += read as u64;
-            if copied > file.size {
-                return Err(AssembleRefusal::Changed);
-            }
             hasher.update(&buffer[..read]);
             sink.write_all(&buffer[..read])?;
         }
-        if copied != file.size {
+        if copied != file.size || source.into_inner().metadata()?.len() != file.size {
             return Err(AssembleRefusal::Changed);
         }
         Ok(())

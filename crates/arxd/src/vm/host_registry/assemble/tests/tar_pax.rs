@@ -131,6 +131,18 @@ fn plain_and_gzip_layers_apply_pax_numbers() {
 }
 
 #[test]
+fn plain_and_gzip_layers_accept_textual_pax_owner_metadata() {
+    assert_base_layer(
+        &[
+            pax_header(b'x', &[("uname", "editor"), ("gname", "contributors")]),
+            file(0, b""),
+        ],
+        Ok(()),
+        "textual owner metadata",
+    );
+}
+
+#[test]
 fn plain_and_gzip_layers_check_effective_gnu_names_in_either_order() {
     for (kind, key) in [(b'L', "path"), (b'K', "linkpath")] {
         // A root marker is a directory name, never a file or hard-link target.
