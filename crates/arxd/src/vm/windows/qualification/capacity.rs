@@ -9,12 +9,11 @@
 //! volumes; a rebinding seen after the observations closes them.
 
 use super::{
-    AsRawHandle, CreateFileW, CustodyCheckError, DISK_CEILING, ERROR_SUCCESS, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, File, FileIdentity, FileIdentityError, IO_STATUS_BLOCK,
-    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, JOB_CPU_RATE, JOB_MEMORY_BYTES, Limits, LocalPath,
-    NativeRefusal, Node, OPEN_EXISTING, OUTER_FLOOR, OwnedHandle, PathPin, drive_type,
-    file_identity, file_identity_typed, io, null, null_mut, open_directory, open_relative, owned,
-    parse_guid, ptr_of, verify_ntfs, wide,
+    AsRawHandle, CustodyCheckError, DISK_CEILING, ERROR_SUCCESS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    File, FileIdentity, FileIdentityError, IO_STATUS_BLOCK, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+    JOB_CPU_RATE, JOB_MEMORY_BYTES, Limits, LocalPath, NativeRefusal, Node, OPEN_EXISTING,
+    OUTER_FLOOR, OwnedHandle, PathPin, drive_type, file_identity, file_identity_typed, io, null,
+    null_mut, open_directory, open_relative, owned, parse_guid, ptr_of, verify_ntfs, wide,
 };
 #[cfg(test)]
 use super::{GIB, Instant, Invalidation, assert_admission_closed, open_test_epoch};
@@ -23,8 +22,10 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Wdk::System::SystemServices::FILE_FS_FULL_SIZE_INFORMATION;
 use windows_sys::Win32::{
+    Foundation::NTSTATUS,
     Storage::Vhd::{
-        GET_VIRTUAL_DISK_INFO, GET_VIRTUAL_DISK_INFO_PROVIDER_SUBTYPE, GET_VIRTUAL_DISK_INFO_SIZE,
+        GET_VIRTUAL_DISK_INFO, GET_VIRTUAL_DISK_INFO_0, GET_VIRTUAL_DISK_INFO_0_0 as VhdSize,
+        GET_VIRTUAL_DISK_INFO_PROVIDER_SUBTYPE, GET_VIRTUAL_DISK_INFO_SIZE,
         GET_VIRTUAL_DISK_INFO_VERSION, GetVirtualDiskInformation, GetVirtualDiskPhysicalPath,
         OPEN_VIRTUAL_DISK_FLAG_NO_PARENTS, OPEN_VIRTUAL_DISK_PARAMETERS,
         OPEN_VIRTUAL_DISK_PARAMETERS_0, OPEN_VIRTUAL_DISK_PARAMETERS_0_0,
@@ -32,7 +33,10 @@ use windows_sys::Win32::{
         VIRTUAL_DISK_ACCESS_GET_INFO, VIRTUAL_STORAGE_TYPE, VIRTUAL_STORAGE_TYPE_DEVICE_VHDX,
         VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
     },
-    System::{IO::DeviceIoControl, Ioctl::VOLUME_DISK_EXTENTS},
+    System::{
+        IO::{DeviceIoControl, IO_STATUS_BLOCK_0},
+        Ioctl::{DISK_EXTENT, VOLUME_DISK_EXTENTS},
+    },
 };
 
 /// Provider subtype 2 denotes a fixed VHDX.
@@ -107,11 +111,15 @@ pub(super) fn check_capacity(s: &CapacitySample) -> Result<Limits, NativeRefusal
 /// Caller-available and total free space through the held directory handle
 /// itself, never by reopening a name.
 pub(super) fn held_free(dir: &File) -> Result<Free, NativeRefusal> {
-    let reason = NativeRefusal::DiskCeilingUnverified;
     let mut info = FILE_FS_FULL_SIZE_INFORMATION::default();
-    // Zero is a valid initial state for this output-only status block.
-    let mut status: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-    // The fixed-size output matches the requested information class.
+    let mut status = IO_STATUS_BLOCK {
+        Anonymous: IO_STATUS_BLOCK_0 {
+            Pointer: null_mut(),
+        },
+        Information: 0,
+    };
+    // SAFETY: the held file stays live and both output buffers match the
+    // fixed-size information class for this synchronous query.
     let result = unsafe {
         NtQueryVolumeInformationFile(
             dir.as_raw_handle(),
@@ -121,6 +129,17 @@ pub(super) fn held_free(dir: &File) -> Result<Free, NativeRefusal> {
             FileFsFullSizeInformation,
         )
     };
+    free_from_query(result, &info)
+}
+
+fn free_from_query(
+    result: NTSTATUS,
+    info: &FILE_FS_FULL_SIZE_INFORMATION,
+) -> Result<Free, NativeRefusal> {
+    let reason = NativeRefusal::DiskCeilingUnverified;
+    if result < 0 {
+        return Err(reason);
+    }
     let unit = u64::from(info.SectorsPerAllocationUnit)
         .checked_mul(u64::from(info.BytesPerSector))
         .filter(|&unit| unit > 0)
@@ -131,9 +150,6 @@ pub(super) fn held_free(dir: &File) -> Result<Free, NativeRefusal> {
             .and_then(|units| units.checked_mul(unit))
             .ok_or(reason)
     };
-    if result < 0 {
-        return Err(reason);
-    }
     Ok(Free {
         caller: bytes(info.CallerAvailableAllocationUnits)?,
         total_available: bytes(info.ActualAvailableAllocationUnits)?,
@@ -373,7 +389,8 @@ pub(super) fn fixed_vhd(
         },
     };
     let mut handle = null_mut();
-    // Information access only, no parents, against the held object's name.
+    // SAFETY: the NUL-terminated path, parameters, and output slot live
+    // through the call. This opens only information access, with no parents.
     let status = unsafe {
         OpenVirtualDisk(
             &raw const storage_type,
@@ -387,14 +404,13 @@ pub(super) fn fixed_vhd(
     if status != ERROR_SUCCESS {
         return Err(reason);
     }
+    // SAFETY: a successful open transfers one fresh handle.
     let handle = unsafe { owned(handle) }.map_err(|_| reason)?;
-    let subtype = vhd_info(&handle, GET_VIRTUAL_DISK_INFO_PROVIDER_SUBTYPE).ok_or(reason)?;
-    let size = vhd_info(&handle, GET_VIRTUAL_DISK_INFO_SIZE).ok_or(reason)?;
-    // The reported version selects these union members.
-    let (provider_subtype, size) =
-        unsafe { (subtype.Anonymous.ProviderSubtype, size.Anonymous.Size) };
+    let subtype = vhd_info::<VhdProviderSubtype>(&handle).ok_or(reason)?;
+    let size = vhd_info::<VhdSize>(&handle).ok_or(reason)?;
     let mut physical = [0u16; 64];
     let mut physical_bytes = u32::try_from(size_of_val(&physical)).expect("size fits in u32");
+    // SAFETY: the handle and UTF-16 buffer are live, with the capacity in bytes.
     let status = unsafe {
         GetVirtualDiskPhysicalPath(
             handle.as_raw_handle(),
@@ -411,7 +427,7 @@ pub(super) fn fixed_vhd(
     Ok((
         handle,
         VhdFacts {
-            provider_subtype,
+            provider_subtype: subtype.value,
             virtual_size: size.VirtualSize,
             physical_size: size.PhysicalSize,
             sector: size.SectorSize,
@@ -420,24 +436,78 @@ pub(super) fn fixed_vhd(
     ))
 }
 
-fn vhd_info(
-    handle: &OwnedHandle,
+/// The fixed-size views we pass to the VHD API. Both retain the full size
+/// and alignment of the SDK union, with the selected member at its start.
+#[repr(C)]
+struct VhdInfo<T> {
     version: GET_VIRTUAL_DISK_INFO_VERSION,
-) -> Option<GET_VIRTUAL_DISK_INFO> {
-    let mut value = GET_VIRTUAL_DISK_INFO {
-        Version: version,
-        ..Default::default()
+    payload: T,
+}
+
+#[derive(Default)]
+#[repr(C, align(8))]
+struct VhdProviderSubtype {
+    value: u32,
+    _reserved: [u8; size_of::<GET_VIRTUAL_DISK_INFO_0>() - size_of::<u32>()],
+}
+
+const _: () = assert!(std::mem::offset_of!(VhdProviderSubtype, value) == 0);
+
+/// Private to these two integer-only SDK members. Even a partial or failed
+/// native write must leave a valid Rust value in the selected view.
+trait VhdInfoPayload: Default {
+    const VERSION: GET_VIRTUAL_DISK_INFO_VERSION;
+}
+
+impl VhdInfoPayload for VhdProviderSubtype {
+    const VERSION: GET_VIRTUAL_DISK_INFO_VERSION = GET_VIRTUAL_DISK_INFO_PROVIDER_SUBTYPE;
+}
+
+impl VhdInfoPayload for VhdSize {
+    const VERSION: GET_VIRTUAL_DISK_INFO_VERSION = GET_VIRTUAL_DISK_INFO_SIZE;
+}
+
+impl<T: VhdInfoPayload> VhdInfo<T> {
+    const ASSERT_LAYOUT: () = {
+        use std::mem::{align_of, offset_of};
+
+        assert!(size_of::<Self>() == size_of::<GET_VIRTUAL_DISK_INFO>());
+        assert!(align_of::<Self>() == align_of::<GET_VIRTUAL_DISK_INFO>());
+        assert!(offset_of!(Self, version) == offset_of!(GET_VIRTUAL_DISK_INFO, Version));
+        assert!(offset_of!(Self, payload) == offset_of!(GET_VIRTUAL_DISK_INFO, Anonymous));
     };
+
+    fn new() -> Self {
+        Self {
+            version: T::VERSION,
+            payload: T::default(),
+        }
+    }
+
+    fn into_payload(self, status: u32) -> Option<T> {
+        (status == ERROR_SUCCESS && self.version == T::VERSION).then_some(self.payload)
+    }
+}
+
+const _: () = {
+    let () = VhdInfo::<VhdProviderSubtype>::ASSERT_LAYOUT;
+    let () = VhdInfo::<VhdSize>::ASSERT_LAYOUT;
+};
+
+fn vhd_info<T: VhdInfoPayload>(handle: &OwnedHandle) -> Option<T> {
+    let mut value = VhdInfo::<T>::new();
     let mut bytes = u32::try_from(size_of_val(&value)).expect("size fits in u32");
+    // SAFETY: the held handle and in/out buffers are live for the call. The
+    // view matches the SDK layout and the selected arms contain only integers.
     let status = unsafe {
         GetVirtualDiskInformation(
             handle.as_raw_handle(),
             &raw mut bytes,
-            &raw mut value,
+            (&raw mut value).cast(),
             null_mut(),
         )
     };
-    (status == ERROR_SUCCESS && value.Version == version).then_some(value)
+    value.into_payload(status)
 }
 
 fn disk_number(buffer: &[u16]) -> Option<u32> {
@@ -499,20 +569,20 @@ pub(super) fn volume_extent(
     // `\\?\Volume{GUID}` without the trailing separator names the device.
     let device_name = wide(&volume.guid[..volume.guid.len() - 1]);
     // No data access is needed for the read-only extent query.
-    let device = unsafe {
-        owned(CreateFileW(
-            device_name.as_ptr(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            null(),
-            OPEN_EXISTING,
-            0,
-            null_mut(),
-        ))
-    }
+    let device = crate::win32::create_file(
+        &device_name,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None,
+        false,
+        OPEN_EXISTING,
+        0,
+    )
     .map_err(|_| reason)?;
     let mut extents = VOLUME_DISK_EXTENTS::default();
     let mut written = 0;
+    // SAFETY: the held device is synchronous, and the single-extent buffer
+    // and byte count stay live for the call. There is no input buffer.
     let ok = unsafe {
         DeviceIoControl(
             device.as_raw_handle(),
@@ -525,19 +595,29 @@ pub(super) fn volume_extent(
             null_mut(),
         )
     };
-    let [extent] = extents.Extents;
-    if ok == 0
-        || written as usize != size_of_val(&extents)
-        || extents.NumberOfDiskExtents != 1
-        || extent.DiskNumber != disk
-    {
-        return Err(reason);
-    }
+    let extent = extent_from_query(ok, written, &extents, disk)?;
     Ok(HeldDevice {
         _device: device,
         extent_start: extent.StartingOffset,
         extent_length: extent.ExtentLength,
     })
+}
+
+fn extent_from_query(
+    ok: windows_sys::core::BOOL,
+    written: u32,
+    extents: &VOLUME_DISK_EXTENTS,
+    disk: u32,
+) -> Result<DISK_EXTENT, NativeRefusal> {
+    let [extent] = extents.Extents;
+    if ok == 0
+        || written as usize != size_of::<VOLUME_DISK_EXTENTS>()
+        || extents.NumberOfDiskExtents != 1
+        || extent.DiskNumber != disk
+    {
+        return Err(NativeRefusal::DiskCeilingUnverified);
+    }
+    Ok(extent)
 }
 
 #[cfg(test)]
@@ -548,6 +628,13 @@ mod tests {
     #[test]
     fn physical_drive_parser_accepts_only_bounded_device_numbers() {
         assert_eq!(disk_number(&wide(r"\\.\PhysicalDrive14")), Some(14));
+        let max = wide(r"\\.\PhysicalDrive4294967295");
+        assert_eq!(disk_number(&max), Some(u32::MAX));
+        assert_eq!(disk_number(&max[..max.len() - 1]), None);
+        let mut invalid_utf16 = wide(r"\\.\PhysicalDrive1");
+        let digit = invalid_utf16.len() - 2;
+        invalid_utf16[digit] = 0xd800;
+        assert_eq!(disk_number(&invalid_utf16), None);
         for bad in [
             r"\\.\PhysicalDrive",
             r"\\.\PhysicalDrive+2",
@@ -555,6 +642,109 @@ mod tests {
             r"\\?\PhysicalDrive1",
         ] {
             assert_eq!(disk_number(&wide(bad)), None);
+        }
+    }
+
+    #[test]
+    fn held_free_query_converts_allocation_units_and_refuses_invalid_results() {
+        let info = FILE_FS_FULL_SIZE_INFORMATION {
+            TotalAllocationUnits: 37,
+            CallerAvailableAllocationUnits: 13,
+            ActualAvailableAllocationUnits: 19,
+            SectorsPerAllocationUnit: 8,
+            BytesPerSector: 512,
+        };
+        assert_eq!(
+            free_from_query(1, &info),
+            Ok(Free {
+                caller: 13 * 4096,
+                total_available: 19 * 4096,
+                total: 37 * 4096,
+            })
+        );
+        let refused = Err(NativeRefusal::DiskCeilingUnverified);
+        assert_eq!(free_from_query(-1, &info), refused);
+        for invalid in [
+            FILE_FS_FULL_SIZE_INFORMATION {
+                SectorsPerAllocationUnit: 0,
+                ..info
+            },
+            FILE_FS_FULL_SIZE_INFORMATION {
+                ActualAvailableAllocationUnits: -1,
+                ..info
+            },
+            FILE_FS_FULL_SIZE_INFORMATION {
+                TotalAllocationUnits: i64::MAX,
+                ..info
+            },
+        ] {
+            assert_eq!(free_from_query(0, &invalid), refused);
+        }
+    }
+
+    #[test]
+    fn vhd_queries_return_the_typed_member_only_on_success_with_matching_version() {
+        let mut subtype = VhdInfo::<VhdProviderSubtype>::new();
+        assert_eq!(subtype.version, GET_VIRTUAL_DISK_INFO_PROVIDER_SUBTYPE);
+        subtype.payload.value = FIXED_SUBTYPE;
+        assert_eq!(
+            subtype.into_payload(ERROR_SUCCESS).unwrap().value,
+            FIXED_SUBTYPE
+        );
+
+        for (status, version, accepted) in [
+            (ERROR_SUCCESS, GET_VIRTUAL_DISK_INFO_SIZE, true),
+            (ERROR_SUCCESS, GET_VIRTUAL_DISK_INFO_PROVIDER_SUBTYPE, false),
+            (5, GET_VIRTUAL_DISK_INFO_SIZE, false),
+        ] {
+            let mut size = VhdInfo::<VhdSize>::new();
+            assert_eq!(size.version, GET_VIRTUAL_DISK_INFO_SIZE);
+            size.version = version;
+            size.payload.VirtualSize = 100 * GIB;
+            size.payload.PhysicalSize = 100 * GIB + 8192;
+            size.payload.BlockSize = 1 << 20;
+            size.payload.SectorSize = 4096;
+            assert_eq!(
+                size.into_payload(status).map(|size| (
+                    size.VirtualSize,
+                    size.PhysicalSize,
+                    size.BlockSize,
+                    size.SectorSize
+                )),
+                accepted.then_some((100 * GIB, 100 * GIB + 8192, 1 << 20, 4096))
+            );
+        }
+    }
+
+    #[test]
+    fn extent_query_requires_one_complete_extent_on_the_requested_disk() {
+        let mut extents = VOLUME_DISK_EXTENTS {
+            NumberOfDiskExtents: 1,
+            Extents: [DISK_EXTENT {
+                DiskNumber: 14,
+                StartingOffset: 1 << 20,
+                ExtentLength: (99 * GIB).cast_signed(),
+            }],
+        };
+        let bytes = u32::try_from(size_of::<VOLUME_DISK_EXTENTS>()).unwrap();
+        let extent = extent_from_query(-1, bytes, &extents, 14).unwrap();
+        assert_eq!(extent.StartingOffset, 1 << 20);
+        assert_eq!(extent.ExtentLength, (99 * GIB).cast_signed());
+
+        let refused = Some(NativeRefusal::DiskCeilingUnverified);
+        for (ok, written, count, disk) in [
+            (0, bytes, 1, 14),
+            (1, bytes - 1, 1, 14),
+            (1, bytes + 1, 1, 14),
+            (1, bytes, 0, 14),
+            (1, bytes, 2, 14),
+            (1, bytes, 1, 15),
+        ] {
+            extents.NumberOfDiskExtents = count;
+            assert_eq!(
+                extent_from_query(ok, written, &extents, disk).err(),
+                refused
+            );
         }
     }
 
