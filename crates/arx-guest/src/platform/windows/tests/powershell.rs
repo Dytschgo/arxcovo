@@ -404,14 +404,14 @@ fn capture_powershell(
     // SAFETY: the suspended child is contained in the held Job.
     unsafe { ResumeThread(child.thread.as_raw_handle()) };
     let finished = signaled(
-        child.process.as_raw_handle(),
+        child.process.as_handle(),
         POWERSHELL_GUARD.as_millis() as u32,
     )
     .unwrap_or(false);
     let code = finished.then(|| exit_code(&child.process).ok()).flatten();
     // SAFETY: held Job handle; the child is waited on below.
     unsafe { TerminateJobObject(job.0.as_raw_handle(), 1) };
-    let _ = signaled(child.process.as_raw_handle(), GUARD.as_millis() as u32);
+    let _ = signaled(child.process.as_handle(), GUARD.as_millis() as u32);
     let pid = unsafe { GetProcessId(child.process.as_raw_handle()) };
     let output_bytes = File::from(output).metadata().ok().map(|file| file.len());
     format!(

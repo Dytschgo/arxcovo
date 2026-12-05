@@ -1,7 +1,7 @@
 //! Cancellation and completion for overlapped port and stdin I/O.
 
 use std::io;
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 use std::time::Instant;
 
@@ -10,7 +10,7 @@ use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::CLEANUP_BUDGET;
-use super::native::{Wait, event, signaled, succeeded, wait_until};
+use super::native::{Wait, event, signaled, succeeded, wait_for};
 
 #[derive(Debug)]
 pub(super) enum TransferError {
@@ -102,7 +102,7 @@ pub(super) fn transfer(
     bytes: Vec<u8>,
     start: impl FnOnce(HANDLE, *mut u8, u32, *mut OVERLAPPED) -> i32,
 ) -> Result<Vec<u8>, TransferError> {
-    if signaled(cancel.as_raw_handle(), 0).map_err(TransferError::Os)? {
+    if signaled(cancel.as_handle(), 0).map_err(TransferError::Os)? {
         return Err(TransferError::Cancelled);
     }
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -120,13 +120,13 @@ pub(super) fn transfer(
             drop(unsafe { io.reclaim() });
             return Err(TransferError::Os(error));
         }
-        let wait = wait_until(event.as_raw_handle(), cancel, deadline);
+        let wait = wait_for(event.as_handle(), cancel.as_handle(), deadline);
         if !matches!(wait, Ok(Wait::Ready)) {
             // SAFETY: the raw pointer used at submission names only this
             // operation. A normal completion can race the cancellation.
             unsafe { CancelIoEx(device, io.overlapped) };
             if !signaled(
-                event.as_raw_handle(),
+                event.as_handle(),
                 u32::try_from(CLEANUP_BUDGET.as_millis()).expect("cleanup budget fits in u32"),
             )
             .unwrap_or(false)

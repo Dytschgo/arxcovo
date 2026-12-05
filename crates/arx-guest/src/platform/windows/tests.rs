@@ -1,5 +1,5 @@
 use super::dispatcher::{PORT_NAME, Phase, Port, PortInfo, on_control, port_name, serve_sessions};
-use super::native::{event, signal};
+use super::native::{create_event, event, signal};
 use super::overlapped::transfer;
 use super::policy::{Hive, PolicyRule, read_policy, read_policy_value};
 use super::*;
@@ -26,7 +26,7 @@ use windows_sys::Win32::{
         Services::{SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP},
         SystemServices::ACCESS_DENIED_ACE_TYPE,
         Threading::{
-            CreateEventW, EVENT_MODIFY_STATE, GetCurrentThreadId, GetProcessId, OpenEventW,
+            EVENT_MODIFY_STATE, GetCurrentThreadId, GetProcessId, OpenEventW,
             PROCESS_QUERY_LIMITED_INFORMATION, SetEvent,
         },
     },
@@ -79,6 +79,61 @@ impl Drop for TestRoot {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+fn open_signal_event(name: &str) -> OwnedHandle {
+    let name = wide(name);
+    // SAFETY: the event name is NUL-terminated and remains live during the call.
+    handle(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) }).unwrap()
+}
+
+#[test]
+fn native_wait_preserves_timeout_cancellation_and_readiness_priority() {
+    let ready = event().unwrap();
+    let cancel = event().unwrap();
+    let poll = || wait_for(ready.as_handle(), cancel.as_handle(), Some(Instant::now()));
+
+    assert!(!signaled(ready.as_handle(), 0).unwrap());
+    assert_eq!(poll().unwrap(), Wait::Deadline);
+    signal(&cancel);
+    assert_eq!(poll().unwrap(), Wait::Cancelled);
+    signal(&ready);
+    assert_eq!(poll().unwrap(), Wait::Ready);
+    // Waiting does not consume the manual-reset signal.
+    assert!(signaled(ready.as_handle(), 0).unwrap());
+    assert!(signaled(cancel.as_handle(), 0).unwrap());
+}
+
+#[test]
+fn native_wait_reports_os_errors_and_saturates_finite_timeouts() {
+    let name = format!(r"Local\arx-guest-wait-test-{}", std::process::id());
+    let ready = create_event(Some(&name), HandleInheritance::Disabled).unwrap();
+    let signal_only = open_signal_event(&name);
+    let cancel = event().unwrap();
+
+    let access_denied = Some(ERROR_ACCESS_DENIED.cast_signed());
+    assert_eq!(
+        signaled(signal_only.as_handle(), 0)
+            .unwrap_err()
+            .raw_os_error(),
+        access_denied
+    );
+    assert_eq!(
+        wait_for(
+            signal_only.as_handle(),
+            cancel.as_handle(),
+            Some(Instant::now())
+        )
+        .unwrap_err()
+        .raw_os_error(),
+        access_denied
+    );
+    signal(&signal_only);
+    assert!(signaled(ready.as_handle(), 0).unwrap());
+
+    assert_eq!(millis_left(Instant::now()), 0);
+    let far = Duration::from_millis(u64::from(u32::MAX)) + GUARD;
+    assert_eq!(millis_left(Instant::now() + far), u32::MAX - 1);
 }
 
 #[test]

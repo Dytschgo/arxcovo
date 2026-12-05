@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::mem::{offset_of, size_of, size_of_val};
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -19,7 +19,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_CALL_NOT_IMPLEMENTED, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND,
     ERROR_NO_MORE_ITEMS, ERROR_NO_SUCH_DEVICE, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
     ERROR_SERVICE_SPECIFIC_ERROR, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
-    NO_ERROR, WAIT_OBJECT_0,
+    NO_ERROR,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, READ_CONTROL,
@@ -32,12 +32,11 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
     StartServiceCtrlDispatcherW,
 };
-use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
 use windows_sys::core::GUID;
 
 use super::native::{
-    HandleInheritance, Wait, event, join_ready, millis_left, open_existing, signal, signaled,
-    succeeded, wait_for,
+    HandleInheritance, Wait, event, finite_wait_millis, join_ready, millis_left, open_existing,
+    signal, signaled, succeeded, wait_for,
 };
 use super::overlapped::{self, TransferError, transfer};
 use super::policy::read_policy;
@@ -221,13 +220,13 @@ fn run_service(service: &Service) -> Result<(), &'static str> {
             Ok((port, profile))
         })
         .map_err(|_| "service startup unavailable")?;
-    let (port, profile) = match wait_for(worker.as_raw_handle(), &service.stop, deadline)
-        .map_err(|_| "service startup wait failed")?
-    {
+    let startup = wait_for(worker.as_handle(), service.stop.as_handle(), Some(deadline))
+        .map_err(|_| "service startup wait failed")?;
+    let (port, profile) = match startup {
         Wait::Ready => join_ready(worker)??,
         Wait::Cancelled => {
             if signaled(
-                worker.as_raw_handle(),
+                worker.as_handle(),
                 millis_left(Instant::now() + CLEANUP_BUDGET),
             )
             .map_err(|_| "service startup wait failed")?
@@ -268,12 +267,13 @@ fn run_service(service: &Service) -> Result<(), &'static str> {
             )
         })
         .map_err(|_| "service worker unavailable")?;
-    let handles = [worker.as_raw_handle(), service.stop.as_raw_handle()];
-    // SAFETY: retain the live worker and cancellation handles. The service may
-    // remain connected indefinitely, but cancellation starts a bounded stop.
-    match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } {
-        WAIT_OBJECT_0 => join_ready(worker)?,
-        1 if signaled(worker.as_raw_handle(), 3500).unwrap_or(false) => join_ready(worker)?,
+    // The service can stay connected indefinitely, but cancellation starts a
+    // bounded stop.
+    match wait_for(worker.as_handle(), service.stop.as_handle(), None) {
+        Ok(Wait::Ready) => join_ready(worker)?,
+        Ok(Wait::Cancelled) if signaled(worker.as_handle(), 3500).unwrap_or(false) => {
+            join_ready(worker)?
+        }
         _ => Err("service worker cleanup unverified"),
     }
 }
@@ -435,7 +435,7 @@ fn discover_once(stop: &OwnedHandle, deadline: Instant) -> Result<Discovery, &'s
     let devices = DeviceSet(raw);
     let mut found = None;
     for index in 0..=MAX_INTERFACES {
-        if Instant::now() >= deadline || signaled(stop.as_raw_handle(), 0).unwrap_or(true) {
+        if Instant::now() >= deadline || signaled(stop.as_handle(), 0).unwrap_or(true) {
             return Err("serial discovery interrupted");
         }
         let mut interface = SP_DEVICE_INTERFACE_DATA {
@@ -482,7 +482,7 @@ fn discover_until(stop: &OwnedHandle, deadline: Instant) -> Result<OwnedHandle, 
             return Err("serial discovery deadline");
         }
         if signaled(
-            stop.as_raw_handle(),
+            stop.as_handle(),
             millis_left(deadline.min(Instant::now() + Duration::from_millis(250))),
         )
         .map_err(|_| "serial discovery wait failed")?
@@ -502,7 +502,7 @@ pub(super) struct Port<'a> {
 
 impl Port<'_> {
     fn check(&self) -> io::Result<()> {
-        if self.retire.get().is_some() || signaled(self.stop.as_raw_handle(), 0)? {
+        if self.retire.get().is_some() || signaled(self.stop.as_handle(), 0)? {
             Err(io::ErrorKind::BrokenPipe.into())
         } else {
             Ok(())
@@ -606,14 +606,13 @@ pub(super) fn serve_sessions(
     let mut port = first;
     loop {
         session(port)?;
-        let pause = u32::try_from(backoff.as_millis().min(u128::from(u32::MAX - 1)))
-            .expect("millis fit in u32");
-        if signaled(stop.as_raw_handle(), pause).map_err(|_| "service cancellation unavailable")? {
+        let pause = finite_wait_millis(backoff.as_millis());
+        if signaled(stop.as_handle(), pause).map_err(|_| "service cancellation unavailable")? {
             return Ok(());
         }
         port = match discover() {
             Ok(port) => port,
-            Err(_) if signaled(stop.as_raw_handle(), 0).unwrap_or(false) => return Ok(()),
+            Err(_) if signaled(stop.as_handle(), 0).unwrap_or(false) => return Ok(()),
             Err(category) => return Err(category),
         };
     }
