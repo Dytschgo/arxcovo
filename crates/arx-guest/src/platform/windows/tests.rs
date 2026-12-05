@@ -1,5 +1,6 @@
 use super::dispatcher::{PORT_NAME, Phase, Port, PortInfo, on_control, port_name, serve_sessions};
-use super::native::{create_event, event, signal};
+use super::named_pipe::duplex_pipe;
+use super::native::{create_event, event, inheritable, signal};
 use super::overlapped::transfer;
 use super::policy::{Hive, PolicyRule, read_policy, read_policy_value};
 use super::*;
@@ -17,8 +18,8 @@ use windows_sys::Win32::{
         WinWorldSid,
     },
     Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, OPEN_EXISTING,
-        PIPE_ACCESS_DUPLEX, WriteFile,
+        CREATE_NEW, CreateFileW, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OVERLAPPED,
+        FILE_SHARE_DELETE, OPEN_EXISTING, SYNCHRONIZE, WriteFile,
     },
     System::{
         JobObjects::{JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList},
