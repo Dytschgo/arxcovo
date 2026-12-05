@@ -17,6 +17,8 @@ use std::{
     time::Instant,
 };
 
+mod ubuntu_clone;
+
 const INSTALL: Boot = Boot([3; 16]);
 const DETACHED: Boot = Boot([4; 16]);
 const MIB: u64 = 1024 * 1024;
