@@ -64,7 +64,7 @@ use windows_sys::Win32::{
         TokenSessionId, TokenStatistics,
     },
     Storage::FileSystem::{
-        CREATE_NEW, CreateDirectoryW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_PIPE,
         FILE_WRITE_ATTRIBUTES, GetFileType, GetLogicalDrives, PIPE_ACCESS_DUPLEX, ReadFile,
         WriteFile,
@@ -91,10 +91,10 @@ use windows_sys::Win32::{
         WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
-        CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-        FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetDiskFreeSpaceExW,
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FULL_DIR_INFO, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetDiskFreeSpaceExW,
         GetFileInformationByHandleEx, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
         SYNCHRONIZE,
     },
