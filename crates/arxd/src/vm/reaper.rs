@@ -343,6 +343,51 @@ pub(crate) mod fixture {
             })
         }
 
+        /// Read fixture bytes and their identity from the same read-only handle.
+        pub(crate) fn read(
+            &self,
+            slot: ArtifactSlot,
+            limit: u64,
+        ) -> Result<(ArtifactEvidence, Vec<u8>)> {
+            use std::io::Read;
+
+            self.check_directory()?;
+            let path = self.path(slot.role, slot.key);
+            crate::config::checked_path(&path)?;
+            let file = open(&path, false, true)?;
+            let identity = identity(&file, false)?;
+            ensure!(
+                identity.volume == self.directory.volume,
+                "fixture volume changed"
+            );
+            let read_limit = limit
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("invalid fixture read limit"))?;
+            let mut bytes = Vec::new();
+            file.take(read_limit).read_to_end(&mut bytes)?;
+            let size = bytes.len() as u64;
+            ensure!(size <= limit, "fixture contents exceed read limit");
+            let evidence = ArtifactEvidence {
+                identity,
+                directory: self.directory.file,
+                pin: ArtifactPin {
+                    size,
+                    sha256: Sha256::digest(&bytes).into(),
+                },
+            };
+            Ok((evidence, bytes))
+        }
+
+        fn check_directory(&self) -> Result<()> {
+            crate::config::checked_path(&self.root)?;
+            ensure!(
+                identity(&self.handle, true)? == self.directory
+                    && identity(&open(&self.root, true, false)?, true)? == self.directory,
+                "fixture directory changed"
+            );
+            Ok(())
+        }
+
         fn check(&self, slot: &CleanupArtifact) -> Result<(FileIdentity, bool)> {
             ensure!(
                 matches!(
@@ -359,13 +404,11 @@ pub(crate) mod fixture {
             let recorded = slot
                 .identity
                 .ok_or_else(|| anyhow::anyhow!("unidentified fixture slot"))?;
-            crate::config::checked_path(&self.root)?;
+            self.check_directory()?;
             ensure!(
                 slot.directory == Some(self.directory.file)
-                    && recorded.volume == self.directory.volume
-                    && identity(&self.handle, true)? == self.directory
-                    && identity(&open(&self.root, true, false)?, true)? == self.directory,
-                "fixture directory changed"
+                    && recorded.volume == self.directory.volume,
+                "unexpected fixture directory evidence"
             );
             let path = self.path(&slot.role, slot.key);
             match fs::symlink_metadata(&path) {
