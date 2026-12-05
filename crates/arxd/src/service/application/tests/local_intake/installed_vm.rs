@@ -78,18 +78,22 @@ async fn terminal<S: AsyncRead + AsyncWrite + Unpin>(
     raw: &mut BufReader<S>,
     reference: &Value,
 ) -> Value {
+    vm_result(&terminal_reply(raw, reference).await)
+}
+
+async fn terminal_reply<S: AsyncRead + AsyncWrite + Unpin>(
+    raw: &mut BufReader<S>,
+    reference: &Value,
+) -> Value {
     assert_eq!(reference["ok"], true, "{reference}");
+    let args = json!({"operation_id":reference["operation_id"]});
     bounded(async {
         loop {
-            let receipt = vm_tool(
-                raw,
-                "vm_operation",
-                json!({"operation_id":reference["operation_id"]}),
-            )
-            .await;
+            let reply = exchange(raw, call("vm_operation", &args)).await;
+            let receipt = vm_result(&reply);
             assert_eq!(receipt["ok"], true, "{receipt}");
             if receipt["state"] != "pending" {
-                return receipt;
+                return reply;
             }
             tokio::task::yield_now().await;
         }

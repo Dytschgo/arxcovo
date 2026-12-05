@@ -231,6 +231,10 @@ impl Listener {
         #[cfg(test)] installed_test_vm: Option<Arc<crate::mcp::vm::Supervisor>>,
     ) -> Result<()> {
         let _pins = self.1;
+        #[cfg(test)]
+        let installed_test_vm = installed_test_vm
+            .map(crate::mcp::vm::tests::InstalledRoute::new)
+            .transpose()?;
         run_listener_with(
             self.0,
             config,
@@ -464,7 +468,7 @@ struct ConnectionProfile {
     build: Option<Arc<crate::service::cluster_build::BuildService>>,
     vm: Option<Arc<crate::mcp::vm::Supervisor>>,
     #[cfg(test)]
-    installed_test_vm: Option<Arc<crate::mcp::vm::Supervisor>>,
+    installed_test_vm: Option<crate::mcp::vm::tests::InstalledRoute>,
     request_frames: FramePolicy,
 }
 
@@ -533,7 +537,7 @@ async fn run_listener_with(
                         }
                         #[cfg(test)]
                         if let Some(vm) = &profile.installed_test_vm {
-                            vm.fence();
+                            vm.supervisor.fence();
                         }
                         break Err(error);
                     }
@@ -607,7 +611,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let installed_vm = profile
         .installed_test_vm
         .as_ref()
-        .map(|vm| vm.connection(principal.clone()));
+        .map(|route| (route, route.supervisor.connection(principal.clone())));
     // Bound SDK requests at 32 KiB and response frames at 64 KiB. Idle authenticated
     // sessions may retain one of eight slots; partial frames and writes time out.
     let (sdk, pump) = tokio::io::duplex(FRAME_LIMIT);
@@ -642,14 +646,10 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             principal: Some(crate::mcp::Principal(principal)),
         };
         #[cfg(test)]
-        if let Some(vm) = &installed_vm {
+        if let Some((route, vm)) = &installed_vm {
             let service = tokio::time::timeout(
                 AUTH_TIMEOUT,
-                crate::mcp::vm::tests::InstalledInventory {
-                    local: handler,
-                    vm: vm.inventory(),
-                }
-                .serve(transport),
+                route.inventory(handler, vm.inventory()).serve(transport),
             )
             .await??;
             service.waiting().await?;
