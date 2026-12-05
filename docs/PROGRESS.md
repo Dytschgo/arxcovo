@@ -6,28 +6,27 @@
 
 | Merge | PR and main SHA | Result and checked state | Builder / independent review |
 | --- | --- | --- | --- |
-| 95 | [#674](https://github.com/Dytschgo/arxcovo/pull/674) `b4e7bd6a` | Added offline installed Linux receipt lifecycle edge fixtures. All 16 checks passed; predecessor main CI `47571981565` passed. Native custody and activation remain **unverified on real hardware**. | Codex Sol high / independent Sol R3 passed |
+| 95 | [#674](https://github.com/Dytschgo/arxcovo/pull/674) `b4e7bd6a` | Added offline installed Linux receipt lifecycle edge fixtures. All 16 checks passed; predecessor main CI `47571981565` passed. Native custody and activation remain **unverified on real hardware**. | Codex Sol high / independent Sol passed |
 | 96 | [#675](https://github.com/Dytschgo/arxcovo/pull/675) `d4a4b27e` | Added portable Ubuntu clone lifecycle and boot recovery fixtures. All 16 checks passed; predecessor main CI `47573206630` passed. QEMU/KVM and Sentinel remain **unverified on real hardware**. | Codex Sol high / independent Sol R2 passed |
-| 97 | [#676](https://github.com/Dytschgo/arxcovo/pull/676) `98d510d4` | Added offline Linux KVM prelaunch qualification fixtures. All 16 checks passed; predecessor main CI `47574513387` passed in 707 seconds and post-merge main CI `47578222543` passed in 555 seconds. KVM and native custody remain **unverified on real hardware**. | Codex Sol high / independent Sol R3 passed |
+| 97 | [#676](https://github.com/Dytschgo/arxcovo/pull/676) `98d510d4` | Added offline Linux KVM prelaunch qualification fixtures. All 16 checks passed; predecessor main CI `47574513387` passed in 706 seconds and post-merge main CI `47578222543` passed in 555 seconds. KVM and native custody remain **unverified on real hardware**. | Codex Sol high / independent Sol R3 passed |
 | 98 | [#677](https://github.com/Dytschgo/arxcovo/pull/677) `b1dacf4b` | Added held Linux filesystem capacity fixtures. Four required checks passed and 15/16 total checks passed. The only failure was the expected Ratchet unsafe advisory, 1,215→1,220; pedantic remained 252, known-issue weight 53, oversized files 0. Dormant evidence only; native capacity enforcement remains **unverified on real hardware**. | Codex Sol high / independent Sol R2 passed |
 | 99 | [#678](https://github.com/Dytschgo/arxcovo/pull/678) `2a986284` | Added first-create cancellation after commit fixtures. Exact reviewed PR head `9ce249b6` passed all 16 checks, including Ratchet; predecessor main CI `47581536572` passed in 670 seconds. Installed Linux execution remains **unverified on real hardware**. | Codex Sol high / independent Sol passed |
 
 ### Open work and Ratchet evidence
 
-- [#678](https://github.com/Dytschgo/arxcovo/pull/678) merged as `2a986284d4d4bcac8e32722881f97409e12eec77`. Its exact reviewed head `9ce249b6` passed all 16 checks including Ratchet. The Windows 12-test receipt and pedantic 252 receipt were checked. Base main CI `47581536572` passed in 670 seconds.
+- The exact #678 Windows receipt records 12 focused tests and 252 pedantic warnings.
 - E31 scope 31's hosted candidate improved the identical inventory from 5/17 to 17/17 caught, with one to two judge tests and zero timeouts or unviable mutants. The candidate `b5f7b3ed` passed independent review with zero findings (report SHA-256 `6c4b7d13afee824cdaceb8e7d44db2abdc1129df968f3a24bd6bd4c49c0528a5`). It remains pending staggered publication and exact rebase; no new sweep was dispatched and the result is not merged.
 - The #677 +5 unsafe advisory is expected and limited to native adapter code. No guard or threshold was changed. Existing historical evidence and known issues remain intact.
 
 ### Sentinel owner decisions and current evidence
 
 - On 2026-12-06 the owner approved a read-only preflight on the currently authenticated linked Sentinel login. Redacted native preflight confirmed the linked current user is non-root, the `arxd` unit is resident and enabled (activity was not inferred), cgroup v2 is present, and KVM metadata can be accessed. No host mutation, KVM open, sudo, or install card occurred.
-- Child access, the exact installed manifest/policy/hardening, TEST readiness, and any sudo grant remain unverified. The earlier status-only proposal approval remains status-only; it does not authorize an install or host change. Exact render/install steps still need independent review, owner approval of those exact bytes, and the owner's separate `Authorized` message in the execution thread before a single card.
-- The owner also decided to retire the dedicated build-account requirement through the installing-owner ADR, docs, and code. ADR 0094 is an unmerged local draft at exact Git object `23ec263626828e2640c15150fba1de6c5c6f2427`, rebased onto #678. R1 identified M2 acceptance and privilege-proof wording; R2 corrects that wording. Its path is not present in main at this checkpoint; the draft object was verified directly, and independent review of R2 is pending. The owner direction is accepted, but no capability or sudo deployment is claimed.
+- A second read-only check matched the installed binary to its reviewed L2V digest and confirmed the current login in the local account database. Child access, the deployment manifest, effective sudo policy, loaded hardening, and TEST readiness remain unverified. The earlier status-only proposal approval remains status-only; it does not authorize an install or host change. Exact render/install steps still need independent review, owner approval of those exact bytes, and the owner's separate `Authorized` message in the execution thread before a single card.
+- The owner also decided to retire the dedicated build-account requirement through the installing-owner ADR, docs, and code. ADR 0094 is an unmerged local draft at exact Git object `23ec263626828e2640c15150fba1de6c5c6f2427`, rebased onto #678. R2 preserves M2 acceptance and requires proof that the installed Linux child cannot elevate. Independent review passed both axes with zero findings. The ADR and the installed-owner backend remain local at this checkpoint.
 
 ### Batch record and acceptance boundary
 
 The prior Batch 24 and historical evidence remain preserved below. The sanitized Ratchet ledger is the evidence source for this batch. No Cargo, host, deployment, or install action was run for this documentation update. No append-only merged experiment receipt was missing from the supplied evidence, so only `docs/PROGRESS.md` changed. This batch is an unpublished local docs-only commit prepared for independent review; no push was made.
-# Arxcovo progress
 
 ## Ratchet batch 24 — main checkpoint `db1a8648` (2026-12-05)
 
