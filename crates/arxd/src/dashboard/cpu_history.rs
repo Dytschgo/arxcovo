@@ -293,6 +293,87 @@ mod tests {
     }
 
     #[test]
+    fn utc_epoch_sample_boundary_ignores_a_clock_rollback() {
+        let mut history = MinuteHistory::default();
+        record_minute(&mut history, -1, 29, 10.0);
+        assert_eq!(history.minute_mean(-1, 0), None);
+
+        history.record(-60_001, 90.0);
+        history.record(-1, 40.0);
+        assert_eq!(history.minute_mean(-2, 0), None);
+        assert_eq!(history.minute_mean(-1, -1), None);
+        assert_eq!(history.minute_mean(-1, 0), Some(11.0));
+
+        history.record(0, 95.0);
+        assert_eq!(history.minute_mean(-1, 1), Some(11.0));
+        assert_eq!(history.minute_mean(0, 1), None);
+    }
+
+    #[test]
+    fn retention_keeps_the_exact_limit_then_clears_after_a_longer_gap() {
+        let mut history = MinuteHistory::default();
+        record_minute(&mut history, 0, 30, 20.0);
+        record_minute(&mut history, 1440, 30, 40.0);
+
+        // The new pending minute and the oldest complete minute use the
+        // same slot. Advancing the read time by one minute expires the old one.
+        assert_eq!(history.minute_mean(0, 1440), Some(20.0));
+        assert_eq!(history.minute_mean(1440, 1440), None);
+        assert_eq!(history.minute_mean(0, 1441), None);
+        assert_eq!(history.minute_mean(1440, 1441), Some(40.0));
+
+        record_minute(&mut history, 2881, 30, 60.0);
+        assert_eq!(history.minute_mean(2880, 2882), None);
+        assert_eq!(history.minute_mean(2881, 2882), Some(60.0));
+    }
+
+    #[test]
+    fn read_time_outside_the_sample_clock_cannot_reuse_another_minutes_slot() {
+        let mut history = MinuteHistory::default();
+        record_minute(&mut history, 1439, 30, 37.0);
+        record_minute(&mut history, 1440, 30, 42.0);
+
+        assert_eq!(slot(-1), 1439);
+        assert_eq!(slot(1440), 0);
+        assert_eq!(history.minute_mean(1439, 1440), Some(37.0));
+        // Both lookups are inside the read clock's window but alias minute
+        // 1439 outside the sample clock's retained range.
+        assert_eq!(history.minute_mean(-1, 0), None);
+        assert_eq!(history.minute_mean(2879, 2880), None);
+    }
+
+    #[test]
+    fn day_buckets_count_exactly_half_and_weight_minutes_equally() -> Result<(), &'static str> {
+        let mut history = MinuteHistory::default();
+        record_minute(&mut history, -10, 45, 1.0);
+        for (minute, percent) in [(-8, 5.0), (-6, 1.0), (-4, 2.0), (-1, 2.25)] {
+            record_minute(&mut history, minute, 30, percent);
+        }
+        record_minute(&mut history, 0, 30, 100.0);
+        let series_at = |utc_ms| {
+            Range::Day
+                .series("atlas", utc_ms, &history)
+                .map_err(|error| error.code)
+        };
+
+        assert_eq!(series_at(-1)?.samples.last(), Some(&None));
+        let aligned = series_at(0)?;
+        assert_eq!(aligned.from, "1969-12-31T00:00:00Z");
+        assert_eq!(aligned.to, "1970-01-01T00:00:00Z");
+        assert_eq!(aligned.bucket_seconds, 600);
+        assert_eq!(aligned.samples.len(), 144);
+        assert!(aligned.samples[..143].iter().all(Option::is_none));
+        assert_eq!(aligned.samples[143], Some(2.3));
+        assert_eq!(series_at(59_999)?.samples, aligned.samples);
+
+        let next = series_at(60_000)?;
+        assert_eq!(next.from, "1969-12-31T00:10:00Z");
+        assert_eq!(next.to, "1970-01-01T00:10:00Z");
+        assert_eq!(next.samples[142..], [Some(2.3), None]);
+        Ok(())
+    }
+
+    #[test]
     fn buckets_align_in_utc_and_apply_half_coverage_to_partial_buckets() -> Result<(), &'static str>
     {
         let mut history = MinuteHistory::default();

@@ -24,6 +24,7 @@ BACKUP_PINS = {
     OWNER: "0445a424f08a48b05868fc79620a492a5018486ca26200ad48eee4ccbab8f867",
 }
 VAULT_FILES = "crates/arxd/src/vault/files.rs"
+CPU_HISTORY = "crates/arxd/src/dashboard/cpu_history.rs"
 VAULT_FILES_PIN = {
     VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
 }
@@ -402,6 +403,20 @@ SCOPES = {
                   "mapping, SPKI byte-equality check, and KeyDigest derivation/"
                   "digest accessor",
         "shards": 2,
+    },
+    "dashboard-cpu-history": {
+        "package": "arxd",
+        "files": [CPU_HISTORY],
+        "tests": [],
+        "lib_tests": "dashboard::cpu_history::tests::",
+        "include_re": mutation_labels(
+            CPU_HISTORY,
+            "Range::dimensions|Range::series|Minute::mean|<impl Default for MinuteHistory>::default|"
+            "slot|MinuteHistory::record|MinuteHistory::minute_mean|MinuteHistory::bucket_mean",
+        ),
+        "covers": "Dashboard CPU history: UTC minute indexing, ring retention and gaps, "
+                  "sample and bucket coverage, rounding, range dimensions and bucket boundaries",
+        "shards": 4,
     },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
