@@ -12,6 +12,7 @@ use std::{
     time::Instant,
 };
 
+use super::linux_kvm_paused::Owner;
 use crate::unix_ffi::{fstat, openat};
 
 // Linux UAPI: _IO(KVMIO = 0xAE, 0x00) on x86-64.
@@ -39,12 +40,17 @@ pub(crate) enum KvmProbeRefusal {
 /// attest its provenance through the held service-child channel. A login
 /// invocation can produce a local observation of its own access.
 pub(crate) struct KvmDeviceEvidence {
+    owner: Owner,
     observed_since: Instant,
 }
 
 impl KvmDeviceEvidence {
     pub(crate) fn api_version(&self) -> i32 {
         KVM_API_VERSION
+    }
+
+    pub(super) fn owner(&self) -> Owner {
+        self.owner
     }
 
     /// Start of the observation, for conservative freshness checks in-process.
@@ -105,7 +111,11 @@ fn probe(
     };
 
     // Match the Linux owner profile. Refuse the supervisor before device I/O.
-    if !(1000..u32::MAX).contains(&owner_uid) || !(1..u32::MAX).contains(&owner_gid) {
+    let owner = Owner {
+        uid: owner_uid,
+        gid: owner_gid,
+    };
+    if !owner.valid() {
         return Err(InvalidOwner);
     }
     let observed_since = Instant::now();
@@ -136,7 +146,10 @@ fn probe(
     if io.api_version(&device).map_err(|_| ApiQueryFailed)? != KVM_API_VERSION {
         return Err(UnsupportedApiVersion);
     }
-    Ok(KvmDeviceEvidence { observed_since })
+    Ok(KvmDeviceEvidence {
+        owner,
+        observed_since,
+    })
 }
 
 struct Native;

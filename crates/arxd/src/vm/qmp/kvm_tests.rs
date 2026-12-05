@@ -151,6 +151,12 @@ async fn requires_correlated_nonrunning_prelaunch() {
         Err(ChannelError::Unexpected),
     )
     .await;
+    transcript(
+        &format!("{KVM}{{\"event\":\"RESUME\"}}\r\n{PRELAUNCH}"),
+        &commands,
+        Err(ChannelError::Unexpected),
+    )
+    .await;
 }
 
 #[tokio::test]

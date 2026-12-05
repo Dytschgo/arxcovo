@@ -8,6 +8,39 @@ use serde_json::{Value, json};
 
 pub const QEMU_VERSION: &str = "11.1.3";
 pub const MACHINE: &str = "pc-q35-11.1";
+
+/// Diskless Linux qualification. The held launcher maps the pinned BIOS to
+/// fd 3, with the private QMP peer on stdin/stdout and stderr kept separate.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub(super) const KVM_PAUSED_ARGS: &[&str] = &[
+    "-no-user-config",
+    "-nodefaults",
+    "-display",
+    "none",
+    "-serial",
+    "none",
+    "-parallel",
+    "none",
+    "-monitor",
+    "none",
+    "-machine",
+    MACHINE,
+    "-accel",
+    "kvm",
+    "-smp",
+    "1",
+    "-m",
+    "256M",
+    "-S",
+    "-nic",
+    "none",
+    "-bios",
+    "/proc/self/fd/3",
+    "-chardev",
+    "stdio,id=arxqmp,signal=off",
+    "-mon",
+    "chardev=arxqmp,mode=control",
+];
 pub const GUEST_PORT: &str = "org.arxcovo.agent.0";
 /// The fixed QEMU device id of the guest port; `VSERPORT_CHANGE` names it.
 pub const GUEST_PORT_ID: &str = "arxguestport";
