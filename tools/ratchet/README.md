@@ -270,6 +270,15 @@ red time.
   verification and error mapping, SPKI byte-equality verification, and
   `KeyDigest` derivation and `digest` accessor without platform exclusions.
 
+  `dashboard-cpu-history` measures the in-memory aggregation in
+  `crates/arxd/src/dashboard/cpu_history.rs` with `cargo test -p arxd
+  --lib dashboard::cpu_history::tests::` across four Windows shards.
+  The label filter selects the range dimensions and series, minute and
+  bucket means, and ring initialization, indexing, recording, and lookup.
+  Fixtures cover UTC boundaries, backward clock corrections, 24-hour
+  retention and gaps, sample and bucket coverage, and rounding. The HTTP
+  route and response functions are outside the scope.
+
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
   items compiled for another platform than the x86_64 Windows sweep

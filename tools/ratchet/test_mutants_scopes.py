@@ -1,6 +1,6 @@
 import unittest
 
-from collect_mutants import SCOPES, canonical_command, check_inactive, judge, pin_report
+from collect_mutants import SCOPES, WINDOWS, canonical_command, check_inactive, in_scope, judge, matrix, pin_report
 
 
 class MutantsScopeTests(unittest.TestCase):
@@ -41,6 +41,43 @@ class MutantsScopeTests(unittest.TestCase):
             "--cargo-arg=--locked --cargo-arg=--lib "
             "--cargo-test-arg=cluster::pki::",
         )
+
+    def test_dashboard_cpu_history_uses_only_aggregation_labels_and_tests(self):
+        scope = "dashboard-cpu-history"
+        spec = SCOPES[scope]
+        path = "crates/arxd/src/dashboard/cpu_history.rs"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], "dashboard::cpu_history::tests::"))
+        self.assertEqual(pin_report(spec), [])
+        plan = matrix(scope)
+        self.assertEqual(plan["scopes"]["include"], [
+            {"scope": scope, "shards": 4, "platform": WINDOWS},
+        ])
+        self.assertEqual(plan["shards"]["include"], [
+            {"scope": scope, "shard": shard, "shards": 4, "runner": "windows-latest"}
+            for shard in range(4)
+        ])
+        self.assertTrue(canonical_command(scope).endswith(
+            "--cargo-arg=--lib --cargo-test-arg=dashboard::cpu_history::tests::",
+        ))
+
+        labels = {
+            "replace Range::dimensions -> (i64, usize) with (0, 0)": True,
+            "replace * with / in Range::series": True,
+            "replace >= with > in Minute::mean": True,
+            "replace <impl Default for MinuteHistory>::default -> Self with Default::default()": True,
+            "replace slot -> usize with 0": True,
+            "replace += with -= in MinuteHistory::record": True,
+            "replace MinuteHistory::minute_mean -> Option<f64> with None": True,
+            "replace >= with > in MinuteHistory::bucket_mean": True,
+            "replace route -> Result<Response, ApiError> with Ok(Default::default())": False,
+            "delete ! in respond": False,
+            "replace MinuteHistory::pending_minute -> Option<i64> with None": False,
+        }
+        for label, allowed in labels.items():
+            with self.subTest(label=label):
+                mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
+                self.assertEqual(in_scope(spec, mutant), allowed)
 
 
 if __name__ == "__main__":
