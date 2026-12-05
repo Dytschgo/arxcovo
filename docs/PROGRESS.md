@@ -1,5 +1,29 @@
 # Arxcovo progress
 
+## Ratchet batch 21 (2026-12-05)
+
+*The latest merge at this checkpoint was [#637](https://github.com/Dytschgo/arxcovo/pull/637) at `aecb97a74fce7735f01ad575d4abc5fb039ec47a`. PR checks passed for all four merges below. Main CI confirmed 56 consecutive green Ratchet merges. The 57th merge's main run was pending at this checkpoint.*
+
+### Merges
+
+| PR and main SHA | Outcome and evidence | Builder | Independent review |
+| --- | --- | --- | --- |
+| [#633](https://github.com/Dytschgo/arxcovo/pull/633) `e370e65b` | Merge 54 recorded Batch 20, owner-selected coordinator routing, and the Sentinel L2V service check. [Main CI 47470084630](https://github.com/Dytschgo/arxcovo/actions/runs/47470084630) passed. | Codex Sol high with coordinator correction | Gemini 4 Neon high R2 PASS/PASS |
+| [#636](https://github.com/Dytschgo/arxcovo/pull/636) `6cf44101` | Merge 55 recorded a C11 `StoreBusy` refusal and 150 successful Ubuntu follow-up trials across three load profiles. The operation holding the store mutex remains unknown. [Main CI 47471586346](https://github.com/Dytschgo/arxcovo/actions/runs/47471586346) passed. | Codex Sol high diagnosis and coordinator docs | Gemini 4 Neon high PASS/PASS, carried on identical patch |
+| [#635](https://github.com/Dytschgo/arxcovo/pull/635) `f72c6ded` | Merge 56 reduced pedantic warnings **437 → 296** across 132 unpinned Rust files, with zero new lint suppressions. Unsafe blocks fell **1,231 → 1,230**. The Windows DNS API path and WHPX/QEMU paths remain **unverified on real hardware**. [Main CI 47473494110](https://github.com/Dytschgo/arxcovo/actions/runs/47473494110) passed. | Gemini 4 Neon high, two counted failures | Codex Sol high R2 PASS/PASS, carried on identical patch |
+| [#637](https://github.com/Dytschgo/arxcovo/pull/637) `aecb97a7` | Merge 57 registered `cluster-pki-csr-fence` as the 25th scope. Hosted baseline [47463582530](https://github.com/Dytschgo/arxcovo/actions/runs/47463582530) caught 16/21 viable mutants and final [47469190134](https://github.com/Dytschgo/arxcovo/actions/runs/47469190134) caught 20/21. The sole survivor is equivalent under the locked dependency's OID mapping, yielding **20/20** non-equivalent mutants caught. The Ubuntu UI apt-mirror retry passed. [Main CI 47475166195](https://github.com/Dytschgo/arxcovo/actions/runs/47475166195) pending. | Gemini 4 Neon high (0/3) | Codex Sol high PASS/PASS |
+
+### Metrics at merge 57
+
+The hosted Ratchet check on #637 reported 296 pedantic warnings, 1,230 unsafe blocks, zero Rust files over 2,000 lines, and known-issue weight 53. The scope registry contains 25 entries.
+
+### Open work and acceptance gates
+
+- **Owner test kit [#634](https://github.com/Dytschgo/arxcovo/pull/634).** The owner test build stays pinned to `df94760138d25082c0d8dbaa9b57936fe0c2b94c`. The original lane's three-failure tally is exhausted. An independent Codex Sol high diagnosis preceded the new Codex Sol high builder's separate budget. The latest review requests installed executable provenance and current credential custody checks. The install directions remain pending review and CI. Installed service, live M4 Steps 3–5, live M5, static VM, and public tunnel journeys remain **unverified on real hardware**.
+- **Sentinel.** L2V stop/start and sanitized journal checks passed as recorded in Batch 20. Reboot persistence and owner-session command execution remain **unverified on real hardware**. The homelab observer packet still needs the Batch 20 re-pin.
+- **Owner decisions.** [#555](https://github.com/Dytschgo/arxcovo/pull/555) and [#487](https://github.com/Dytschgo/arxcovo/pull/487) remain parked. The owner-present G2 session remains open ([prep #520](https://github.com/Dytschgo/arxcovo/pull/520), [evidence #524](https://github.com/Dytschgo/arxcovo/pull/524)).
+
+
 ## Ratchet batch 20 (2026-12-05)
 
 *The last merged PR at this checkpoint was [#632](https://github.com/Dytschgo/arxcovo/pull/632) at `df94760138d25082c0d8dbaa9b57936fe0c2b94c`. Main CI is green. This checkpoint is **53/53 consecutive green ratchet merges**.*
