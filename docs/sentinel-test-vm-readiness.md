@@ -1,0 +1,310 @@
+# Sentinel TEST VM readiness (LH-06)
+
+Use this checklist from the owner's existing non-root login in a separately
+authorized Sentinel session. It records what is observable before any root
+work. The Arch-based host uses the standalone
+[Linux owner-account profile](adr/0091-linux-owner-account-service-profile.md).
+For Sentinel preflight, use only the three systemd manager calls below for
+service state. Cluster onboarding and dedicated build-account steps are
+outside this rollout. See [ADR 0092](adr/0092-linux-test-vm-hosts.md)
+and the [Linux hosts plan](linux-hosts-plan.md).
+
+Sentinel readiness, the installed KVM path, and disk enforcement are
+**unverified on real hardware** for this rollout. LH-02 and LH-03 still supply
+the final KVM and storage criteria. Start each field as `unknown`. Record an
+observed mismatch as `refuse` and a checked match as `pass` for that field
+only. Missing, inaccessible, stale, or ambiguous facts stay `unknown`.
+Either `refuse` or `unknown` on a required fact leaves TEST admission closed.
+
+## Non-root observations
+
+Before collecting observations, match the current session to the owner's
+approved Sentinel target record. Compare the authenticated linked-environment
+identity with that record, or have the owner confirm the local console is on
+the approved machine. A hostname by itself is insufficient. Record only
+`approved_host_match=pass`, `refuse` for a mismatch, or `unknown` when the
+match cannot be verified. Stop before running probes unless it passes.
+
+Run individual commands in that owner-private session against known local
+objects. Keep stdout and stderr private. Keep raw paths,
+usernames, IDs, cgroup paths, mount details and device identifiers local.
+Share redacted outcomes, non-sensitive version or artifact pin facts,
+necessary counts and exit codes. Collect only the documented fields. Leave
+credentials, environment, command lines, raw configs, file listings and logs
+out of collection. Skip a check if it requires elevation, traversal of an
+unknown path, or contact with a peer.
+
+### Platform, package and service state
+
+Read `ID` and `ID_LIKE` locally from the vendor's
+[`os-release`](https://www.freedesktop.org/software/systemd/man/latest/os-release.html)
+file. Compare the kernel, machine architecture and systemd release to the
+reviewed candidate manifest. The current unit uses cgroup v2 delegation and
+a supervisor subgroup, which requires systemd 254 or later.
+
+```sh
+uname -srm
+busctl --system --auto-start=no --allow-interactive-authorization=no --timeout=5s call \
+  org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+  org.freedesktop.DBus.Properties Get ss org.freedesktop.systemd1.Manager Version
+busctl --system --auto-start=no --allow-interactive-authorization=no --timeout=5s call \
+  org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+  org.freedesktop.systemd1.Manager GetUnit s arxd.service
+busctl --system --auto-start=no --allow-interactive-authorization=no --timeout=5s call \
+  org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+  org.freedesktop.systemd1.Manager GetUnitFileState s arxd.service
+```
+
+On Arch, query one reviewed package name at a time. Set `package` locally to
+the exact name from the manifest under review. For a verified existing QEMU,
+qemu-img, or firmware file, set `asset` locally to the reviewed absolute path.
+These are local package-database queries. A package match is inventory evidence.
+An unowned file needs separate provenance. Neither result supplies a digest pin.
+
+```sh
+pacman -Q -- "${package:?set the reviewed package name}"
+pacman -Qo -- "${asset:?set the reviewed absolute asset path}"
+```
+
+Read the running manager's `Version` as a single property. `GetUnit` returns
+an object path only for a unit already in manager memory. `GetUnitFileState`
+reads the separate on-disk unit-file state. Record these facts separately in
+`unit_manager_state`. An object path shows residency. An enablement result
+describes unit files. Leave active state unknown unless a reviewed service
+receipt establishes it. A failed lookup leaves that field unknown rather than
+implying absence. Skip property reads on the returned unit path: systemd can
+reload a vanished unit during object lookup.
+
+Compare the reviewed installed fragment and drop-in pins with the
+[unit](../packaging/linux/arxd.service) and
+[hardening drop-in](../packaging/linux/50-arxcovo-standard-rights.conf).
+A masked unit, unexpected path, missing drop-in, or changed artifact blocks
+preflight. A later candidate receipt must compare loaded hardening and the
+exact `DelegateControllers` set with the reviewed unit. The current unit
+delegates `memory` and `pids`. Kernel controller availability and enablement,
+the supervisor identity, and the child's effective confinement require their
+own checks. The intended boundary keeps a confined root supervisor and a
+non-root owner child. Check that approved private evidence binds the configured owner and
+client to the same non-root local login and confirms local account/NSS
+agreement, standard rights, no cluster configuration, and the protected local
+socket. Keep the credential file closed. Add a local-client readiness outcome
+only when the approved Claude Code configuration and standalone stdio route
+are independently known. A running unit can still have owner command execution
+unavailable and TEST dispatch closed.
+
+Compare SHA-256 only for reviewed non-secret artifacts bounded by the candidate
+manifest, such as the installed binary, unit, drop-in, and pinned media. First
+verify the exact intended regular file and its parents locally. Skip symlinks,
+unknown custody, and unreadable inputs. Run one file at a time and retain any
+paths locally.
+
+```sh
+sha256sum -- "${artifact:?set the verified absolute artifact path}"
+```
+
+[GNU uname](https://man.archlinux.org/man/uname.1.en) ·
+[busctl](https://www.freedesktop.org/software/systemd/man/latest/busctl.html) ·
+[systemd manager methods](https://www.freedesktop.org/software/systemd/man/254/org.freedesktop.systemd1.html#Methods) ·
+[Unit object lookup](https://github.com/systemd/systemd/blob/v254/src/core/dbus.c#L253-L287) ·
+[systemd execution settings](https://man.archlinux.org/man/systemd.exec.5.en) ·
+[systemd resource control](https://man.archlinux.org/man/systemd.resource-control.5.en) ·
+[Arch pacman](https://man.archlinux.org/man/pacman.8.en) ·
+[GNU sha256sum](https://man.archlinux.org/man/sha256sum.1.en)
+
+### KVM visibility and access
+
+```sh
+id -u
+id -g
+id -G
+LC_ALL=C stat -c '%F %a %u %g %t:%T' -- /dev/kvm
+test -c /dev/kvm
+test -r /dev/kvm
+test -w /dev/kvm
+```
+
+Use the metadata and the exit codes to describe the current login's view.
+The `test` checks do not open the device. Keep three distinct fields:
+
+- **Login visibility** records whether the expected character device is visible
+  and which access checks returned true under the login.
+- **Loaned access** is temporary or borrowed access, such as a grant for an
+  interactive login or a witness from another process. Record its scope and
+  expiry locally if known. Leave actual child access `unknown` even if the
+  loaned access worked. Clearing supplementary groups can remove access
+  visible to the login.
+- **Confirmed child access** needs a reviewed LH-02 witness from the intended
+  non-root child with the actual UID/GID, groups, namespace, device policy and
+  cgroup. It must open the verified KVM device and obtain a valid
+  `KVM_GET_API_VERSION` on that descriptor. A separately reviewed paused QEMU
+  witness must show KVM initialized in the pinned launcher with no TCG fallback.
+  The initial checklist opens no device and launches no guest or qualifier.
+
+[GNU id](https://man.archlinux.org/man/id.1.en) ·
+[GNU stat](https://man.archlinux.org/man/stat.1.en) ·
+[POSIX test](https://man.archlinux.org/man/test.1p.en) ·
+[Linux KVM API](https://docs.kernel.org/virt/kvm/api.html)
+
+### Effective limits, data mount and workload separation
+
+Set `probe_dir` to the approved existing absolute directory for TEST data or
+its independently approved outer reserve filesystem. Confirm locally that the
+directory and parents are known, that the filesystem is local, and that the
+path has no unexpected symlink or mount. If the intended root is missing, leave
+that check unknown. Do not substitute an ancestor as evidence for the missing
+root. Compare the visible mount from this login with the approved mount,
+including filesystem type, mount ID, source, target, filesystem root and
+options. No match, clipped output, or ambiguous stacked mounts leave the
+check unknown. Run the storage commands separately for each approved directory.
+`stat` reports total, free and non-root available blocks. Multiply counts by
+the fundamental block size to get bytes and retain free inode headroom.
+
+```sh
+findmnt --kernel --notruncate --target "${probe_dir:?set the approved absolute directory}" --output ID,TARGET,SOURCE,FSTYPE,FSROOT,OPTIONS
+LC_ALL=C stat -f -c 'block_bytes=%S blocks_total=%b blocks_free=%f blocks_available=%a inodes_free=%d' -- "${probe_dir:?set the approved absolute directory}"
+findmnt --kernel --mountpoint /sys/fs/cgroup --output TARGET,FSTYPE
+nproc
+free -b
+```
+
+The CPU and available RAM readings are login and system snapshots. For an
+existing cgroup v2 unit, use a cgroup path from the reviewed service evidence
+and independently match it to the approved unit. Set `cgroup_dir` only to
+that verified absolute directory on the observed cgroup v2 mount. Inspect
+these kernel files one at a time at the relevant unit and ancestors. Missing or
+unreadable files require interpretation against the controller hierarchy. A
+leaf's `max` can coexist with an ancestor limit, and an empty CPU set or an
+unavailable controller does not establish usable capacity.
+
+```sh
+cat -- "${cgroup_dir:?set the verified cgroup directory}/cgroup.controllers"
+cat -- "${cgroup_dir:?set the verified cgroup directory}/cgroup.subtree_control"
+cat -- "${cgroup_dir:?set the verified cgroup directory}/cpu.max"
+cat -- "${cgroup_dir:?set the verified cgroup directory}/cpuset.cpus.effective"
+cat -- "${cgroup_dir:?set the verified cgroup directory}/memory.max"
+cat -- "${cgroup_dir:?set the verified cgroup directory}/memory.current"
+cat -- "${cgroup_dir:?set the verified cgroup directory}/pids.max"
+cat -- "${cgroup_dir:?set the verified cgroup directory}/pids.current"
+```
+
+Record observed unit limits separately from qualified TEST-child limits,
+including affinity, ancestor quotas, memory headroom, process count, and the
+owner's CPU/RAM reserve and activity. The current unit delegates memory and
+PIDs. Missing idle evidence stays unknown. The
+[portable policy defaults](../crates/arxd/src/vm/policy.rs) are reference values.
+Sentinel needs its own reviewed effective limits and reserves.
+
+Track the enforced aggregate ceiling, the maximum charged usage, and the outer
+free-space floor after charges as three independent values. Include sparse
+growth, helper and state writes, and unresolved claims in the maximum charge.
+A mount and free-space sample cannot verify an enforceable cap.
+LH-03 must qualify a bounded filesystem or hard quota tied to the exact TEST
+mount, including writer and mount-identity checks, inode margin and a separate
+outer reserve. Keep the cap and accounting `unknown` until qualified.
+
+Compare storage, service and runtime custody with the owner's known layout.
+Require separate TEST roots and claims, a read-only golden, and private runtime
+paths. An unresolved bind alias, shared writable path, foreign service
+registration, or overlapping static workload closes preflight. Leave existing
+static VMs, their backups, the Windows v1 pin and unrelated services outside
+the maintenance scope. Keep TEST publishing off.
+
+[util-linux findmnt](https://man.archlinux.org/man/findmnt.8.en) ·
+[GNU stat](https://man.archlinux.org/man/stat.1.en) ·
+[GNU nproc](https://man.archlinux.org/man/nproc.1.en) ·
+[procps free](https://man.archlinux.org/man/free.1.en) ·
+[Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+
+## Recovery and later authorization
+
+Before proposing an update, identify a known-good rollback target with a
+previously verified build, matching unit and hardening drop-in, compatible
+configuration and state, and prior evidence that the standalone service
+returns to its known state. Keep protected recovery inputs local. Confirm a
+maintenance window and a usable owner recovery path independent of the
+management link being used for the update. Leave recovery `unknown` if a
+known-good target, compatibility, or local recovery is missing. Any reviewed
+rollback must be scoped to the exact TEST change. It must account for attributable child
+processes and claims before restoring service and preserve anything with
+uncertain custody.
+
+1. **Prepare the candidate.** Verify read-only inventory and the known-good
+   rollback target. Pin a CI-green reviewed build and manifest covering
+   arxd and its unit, QEMU, qemu-img, runtime dependencies, firmware CODE and
+   initial VARS, Ubuntu installer ISO and kernel/initrd, recipe, seed and
+   arx-guest. Record version and digest pins plus read-only golden custody
+   when applicable.
+2. **Install or update with TEST dispatch closed.** When the candidate needs
+   installation to produce its own confinement evidence, use a separately
+   authorized Path A step. Verify the candidate service and pinned inputs
+   before progressing. The readiness form grants no update authority.
+3. **Qualify the installed candidate.** Use the separately reviewed LH-02
+   pause-only qualifier and LH-03 storage qualification to verify KVM,
+   confinement, hard storage caps and reserves on that candidate. Obtain
+   separate authorization for any required root step. Open TEST admission
+   only after the matching evidence passes, then proceed to LH-07.
+
+For a needed root step, [ADR 0088](adr/0088-homelab-agent-sudo-via-secret-cards.md)
+and [ADR 0092](adr/0092-linux-test-vm-hosts.md) require a separate owner decision
+and independently reviewed, scoped, hash-pinned Path A block, with a rollback
+plan. The historical six-step grant covers only its named steps. Before any
+reviewed, separately authorized Path A card opens, the coordinator must have the
+owner type `Authorized` in that exact Sentinel execution thread. Follow the ADR
+handoff to the babysitter when a card is created. Use one expiring one-use card
+at a time, verify the block hash on the host, record the exit and sudo-cleared
+proof, and stop on failure. Route any proposed `pacman -Syu` to the owner first.
+This checklist provides no privileged command or package transaction.
+
+## Redacted preflight evidence template
+
+Replace `unknown` only with a fact backed by the operator's local record. Keep
+the UTC time and reviewed source commit with the sample. Record each check's
+exit code if observed, while retaining the detail needed to resolve any refusal
+in the private record. Use `unknown` for checks that were skipped.
+
+```text
+observed_utc=unknown
+reviewed_source_commit=unknown
+approved_host_match=unknown
+platform_and_arch=unknown
+kernel_and_systemd_versions=unknown
+package_inventory_match=unknown
+candidate_manifest_qualified=unknown
+unit_manager_state=unknown
+installed_artifacts_and_hardening_match=unknown
+standalone_owner_identity_and_socket_match=unknown
+local_client_route=unknown
+kvm_login_visibility=unknown
+kvm_loaned_access=unknown
+kvm_confined_child_access=unknown
+kvm_paused_qemu_witness=unknown
+data_mount_match=unknown
+filesystem_type=unknown
+available_bytes_and_inode_headroom=unknown
+hard_disk_cap_qualified=unknown
+aggregate_charge_and_outer_disk_reserve=unknown
+observed_unit_limits=unknown
+qualified_child_limits=unknown
+owner_cpu_and_ram_reserve=unknown
+owner_idle_observation=unknown
+static_workload_separation=unknown
+publishing_disabled=unknown
+known_good_rollback_and_local_recovery=unknown
+check_exit_codes=unknown
+preflight_disposition=unknown
+```
+
+LH-07 uses Claude Code to verify the admitted TEST tool set, then creates a
+fresh Ubuntu TEST VM through the installed local MCP route. The LH-07 receipt
+records the admitted TEST tool check outcome against the expected tool set,
+the create operation, exact build and input pins, the pinned QEMU process's
+KVM evidence, and fresh guest readiness for that VM's first boot. Tie the
+redacted receipt to the VM, operations and boot, and record the timing.
+
+For LH-08, Claude Code observes that VM stopped and restarts the same VM
+through the installed local MCP route. Record the restart operation and a
+fresh readiness witness tied to the distinct boot of that VM. The separate
+cleanup receipt accounts for child release,
+TEST-owned allocations, durable claims closed or retained for recovery, and
+collision status. Retain anything with uncertain custody. Hosted fixtures and
+this initial preflight provide no LH-07 or LH-08 acceptance evidence.
