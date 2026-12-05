@@ -20,7 +20,9 @@ The first deliverable is an Ubuntu TEST VM on Sentinel. Claude Code uses the loc
 
 Start with read-only preflight. Verify the target identity, OS and architecture, KVM visibility, installed service state, available resources, data mount, and package inventory without collecting private values. Prove actual KVM access under the intended service child identity before counting the accelerator path as available.
 
-A Sentinel root step needs its own reviewed, hash-pinned Path A block under [ADR 0088](0088-homelab-agent-sudo-via-secret-cards.md). Tell the babysitter and send the Sentinel thread link when a card is created. The owner types `Authorized` in that thread. Use one card at a time, clear sudo afterward, and stop on failure. Route any `pacman -Syu` to the owner first. The feature decision does not authorize a standing grant or a system upgrade.
+Sentinel root steps outside an approved and installed [ADR 0093](0093-sentinel-scoped-passwordless-sudo.md) status grant need their own reviewed, hash-pinned Path A blocks under [ADR 0088](0088-homelab-agent-sudo-via-secret-cards.md). Tell the babysitter and send the Sentinel thread link when a card is created. The owner types `Authorized` in that thread. Use one card at a time, clear sudo afterward, and stop on failure. Route any `pacman -Syu` to the owner first. The feature decision does not authorize a standing grant or a system upgrade.
+
+The owner later selected a narrow Sentinel exception for routine service control. [ADR 0093](0093-sentinel-scoped-passwordless-sudo.md) specifies the deployment proposal. Until it is approved and installed, follow Path A for all root operations.
 
 ## Risks and verification
 
