@@ -325,8 +325,10 @@ fn overlapped_input_timeout_and_stop_cancel_and_drain() {
             |h, buf, len, ov| {
                 // SAFETY: held, overdemanding write on a connected non-reading endpoint.
                 let pending = unsafe { WriteFile(h, buf, len, null_mut(), ov) };
-                assert_eq!(pending, 0);
-                assert_eq!(unsafe { GetLastError() }, ERROR_IO_PENDING);
+                assert_eq!(
+                    succeeded(pending).unwrap_err().raw_os_error(),
+                    Some(ERROR_IO_PENDING.cast_signed())
+                );
                 started.set(true);
                 if cancel {
                     signal(&stop);
