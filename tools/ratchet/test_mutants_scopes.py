@@ -145,6 +145,36 @@ class MutantsScopeTests(unittest.TestCase):
                 mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
                 self.assertEqual(in_scope(spec, mutant), allowed)
 
+    def test_dashboard_asset_mime_uses_only_filename_conversion_labels_and_tests(self):
+        scope = "dashboard-asset-mime"
+        spec = SCOPES[scope]
+        path = "crates/arxd/src/dashboard/assets.rs"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], "dashboard::assets::tests::"))
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(matrix(scope), {
+            "scopes": {"include": [{"scope": scope, "shards": 1, "platform": WINDOWS}]},
+            "shards": {"include": [
+                {"scope": scope, "shard": 0, "shards": 1, "runner": "windows-latest"},
+            ]},
+        })
+        self.assertTrue(canonical_command(scope).endswith(
+            "--cargo-arg=--lib --cargo-test-arg=dashboard::assets::tests::",
+        ))
+
+        labels = {
+            "replace mime -> Option<&'static str> with None": True,
+            "delete match arm \"webp\" in mime": True,
+            "replace segment -> bool with true": False,
+            "replace Assets::load -> Result<Self> with Ok(Default::default())": False,
+            "replace Assets::get -> Option<&Asset> with None": False,
+            "replace same_path -> Result<()> with Ok(())": False,
+        }
+        for label, allowed in labels.items():
+            with self.subTest(label=label):
+                mutant = {"package": "arxd", "file": path, "name": f"{path}:201:1: {label}"}
+                self.assertEqual(in_scope(spec, mutant), allowed)
+
     def test_compose_layout_uses_only_name_and_port_labels_and_tests(self):
         scope = "compose-layout"
         spec = SCOPES[scope]
