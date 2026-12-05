@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use std::{fs, net::IpAddr, sync::Mutex};
 use tower::ServiceExt;
 
+mod disk_display;
+
 const PASSWORD: &str = "fake-password-sentinel-for-test";
 pub(super) const ORIGIN: &str = "http://localhost:4444";
 const NOW: i64 = 1_795_435_200_000;
