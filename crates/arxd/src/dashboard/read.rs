@@ -770,6 +770,11 @@ fn vm(row: DashboardVm, host_id: &str) -> Result<Value, ApiError> {
 }
 
 #[cfg(test)]
+pub(super) fn cpu_object_for_test(model: &str, cores: usize, used: Option<f64>) -> Value {
+    cpu_object(model, cores, used)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

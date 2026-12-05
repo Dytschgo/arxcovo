@@ -79,6 +79,43 @@ class MutantsScopeTests(unittest.TestCase):
                 mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
                 self.assertEqual(in_scope(spec, mutant), allowed)
 
+    def test_dashboard_cpu_display_uses_only_projection_labels_and_tests(self):
+        scope = "dashboard-cpu-display"
+        spec = SCOPES[scope]
+        path = "crates/arxd/src/dashboard/read.rs"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], "dashboard::tests::cpu_display::"))
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(matrix(scope), {
+            "scopes": {"include": [{"scope": scope, "shards": 2, "platform": LINUX}]},
+            "shards": {"include": [
+                {"scope": scope, "shard": shard, "shards": 2, "runner": "ubuntu-24.04"}
+                for shard in range(2)
+            ]},
+        })
+        self.assertTrue(canonical_command(scope).endswith(
+            "--cargo-arg=--lib --cargo-test-arg=dashboard::tests::cpu_display::",
+        ))
+
+        labels = {
+            "replace cpu_object -> Value with Default::default()": True,
+            "replace used_percent_value -> Value with Default::default()": True,
+            "replace > with >= in text": True,
+            "replace text -> String with String::new()": True,
+            "replace cpu_object_for_test -> Value with Default::default()": False,
+            "replace cpu_used_percent -> Option<f64> with None": False,
+            "replace accepted_cpu_sample -> Option<f32> with None": False,
+            "replace cpu_sample_due -> bool with false": False,
+            "replace sample_period -> Duration with Default::default()": False,
+            "replace <impl HostSource for SysinfoSource>::refresh -> HostReading with Default::default()": False,
+            "replace host -> Result<Value, ApiError> with Ok(Default::default())": False,
+            "replace route -> Result<Response, ApiError> with Ok(Default::default())": False,
+        }
+        for label, allowed in labels.items():
+            with self.subTest(label=label):
+                mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
+                self.assertEqual(in_scope(spec, mutant), allowed)
+
     def test_compose_layout_uses_only_name_and_port_labels_and_tests(self):
         scope = "compose-layout"
         spec = SCOPES[scope]
