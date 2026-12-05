@@ -1,5 +1,25 @@
 # Arxcovo progress
 
+## Owner routing checkpoint (2026-12-05b)
+
+*Coordinator docs-only checkpoint based on `138ed21728b300e09f08750a04036a9ce8a776cd`, the #660 main merge checkpoint supplied for this task. The local `main` ref in this checkout is older; no newer main CI or metric receipt was provided or verified here.*
+
+### Owner decisions
+
+- **2026-12-05b — Codex routing:** default new Codex delegates to Sol 6.2 high for Rust, implementation and authoritative reviews; Astra 6.2 high for complex design, security and diagnosis; Luna 6 medium for docs, CI triage and evidence; Terra 6.1 for GUI work; other Codex catalog models are fallback only. Use the default service tier. Neon starts remain paused. This changes Codex-provider routing only and does not authorize activation of other providers or models. The already recorded Grok substitution remains historical and authorized only under the earlier active owner clauses. There is no cap on Codex subagent count; retain at most three concurrent local Cargo builds and the owner CPU/RAM, storage and main-CI reserves. Independent separate-thread review, the three-failure rule, coordinator-only merges and Sentinel Path A remain in force.
+- **2026-12-05b — host proposal boundary:** owner-selected scoped passwordless service sudo proposal #663 is pre-deployment. It grants no host-change or install approval; KVM and storage remain outside that standing proposal. No host action is recorded here.
+
+### Checkpoint and work in flight
+
+- **Last merged checkpoint:** #660, `138ed21728b300e09f08750a04036a9ce8a776cd` (`feat(vm): observe active KVM at QMP prelaunch`). The exact commit is present locally. No CI result or runtime metric receipt was supplied for this update, so none is claimed.
+- **In flight at the supplied observation:** #661 and #662. This entry records the supplied state only; no status/watch action was performed.
+- **Work record:** coordinator documentation update, Codex Luna 6 medium. Outcome: AGENTS routing and this PROGRESS checkpoint updated; `git diff --check` passed and no new local Markdown links were introduced.
+
+### Acceptance and blockers
+
+- Whitespace check passed with `git diff --check`; local-link review found no new local Markdown links to resolve. No Cargo, hardware, host, Sentinel or CI checks were run. Static VM and other hardware-dependent acceptance remains **unverified on real hardware** unless separately evidenced in the milestone record.
+- No blocker or metric change is asserted by this documentation update. Existing milestone acceptance state and historical progress entries below remain preserved.
+
 ## Linux hosts kickoff (2026-12-05)
 
 The owner approved [Roadmap item 1](ROADMAP.md) as a post-v1 feature track alongside the Ratchet. [ADR 0092](adr/0092-linux-test-vm-hosts.md) records the scope. The [ticket map](linux-hosts-plan.md) targets an Ubuntu TEST VM created, booted, and controlled from Claude Code through the installed `arxd` on Sentinel. It includes the KVM probe, bounded storage, cloud-init and clone reuse, installed dispatch, an acceptance runbook, and a later `swtpm` slice for guests that need it. Mac hosts and macOS guests remain a separate roadmap item.
