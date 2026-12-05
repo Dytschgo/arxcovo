@@ -4,12 +4,12 @@ use arxd::{
     service::Shutdown,
     vm::{
         paths::ArtifactPin,
-        qmp::{Qmp, RunStatus},
+        qmp::{ChannelError, Qmp, RunStatus},
     },
 };
 use serde::Deserialize;
 use std::{fs::File, io::Read, path::Path, process::Stdio, time::Duration};
-use tokio::process::Command;
+use tokio::{process::Command, time::Instant};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +106,14 @@ async fn optional_tcg_qmp_startup_hold() {
     assert_eq!(
         qmp.status(&Shutdown::default()).await,
         Ok(RunStatus::Prelaunch)
+    );
+    assert_eq!(
+        qmp.observe_kvm_prelaunch(
+            &Shutdown::default(),
+            Instant::now() + Duration::from_secs(2)
+        )
+        .await,
+        Err(ChannelError::Unexpected)
     );
     child.start_kill().unwrap();
     tokio::time::timeout(Duration::from_secs(2), child.wait())
