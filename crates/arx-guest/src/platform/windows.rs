@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::io;
 use std::mem::{offset_of, size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
@@ -1548,7 +1548,7 @@ fn prepare(
     verify: impl FnOnce(&Child) -> io::Result<()>,
 ) -> Prepared {
     let interrupted = || {
-        if signaled(stop.as_raw_handle(), 0).unwrap_or(true) {
+        if signaled(stop.as_handle(), 0).unwrap_or(true) {
             Some(ScriptOutcome::Terminated)
         } else if Instant::now() >= deadline {
             Some(ScriptOutcome::TimedOut)
@@ -1621,7 +1621,7 @@ impl Cleanup for Contained<'_> {
     }
 
     fn signaled(&self, wait_ms: u32) -> io::Result<bool> {
-        signaled(self.process.as_raw_handle(), wait_ms)
+        signaled(self.process.as_handle(), wait_ms)
     }
 
     fn active(&self) -> io::Result<u32> {
@@ -1710,7 +1710,7 @@ fn execute_ready(
     stop: &OwnedHandle,
     deadline: Instant,
 ) -> Result<ScriptOutcome, &'static str> {
-    if signaled(stop.as_raw_handle(), 0).map_err(|_| CLEANUP_UNKNOWN)? {
+    if signaled(stop.as_handle(), 0).map_err(|_| CLEANUP_UNKNOWN)? {
         return Ok(ScriptOutcome::Terminated);
     }
     if Instant::now() >= deadline {
@@ -1722,7 +1722,9 @@ fn execute_ready(
         u32::MAX => return Ok(ScriptOutcome::LaunchFailed),
         _ => return Err(CLEANUP_UNKNOWN),
     }
-    match wait_for(child.process.as_raw_handle(), stop, deadline).map_err(|_| CLEANUP_UNKNOWN)? {
+    match wait_for(child.process.as_handle(), stop.as_handle(), Some(deadline))
+        .map_err(|_| CLEANUP_UNKNOWN)?
+    {
         Wait::Ready => Ok(ScriptOutcome::Exited {
             exit_code: exit_code(&child.process).map_err(|_| CLEANUP_UNKNOWN)?,
         }),
@@ -1740,15 +1742,15 @@ fn supervise(
     let Ok(worker) = thread::Builder::new().spawn(launch) else {
         return Ok(ScriptOutcome::LaunchFailed);
     };
-    let wait = wait_for(worker.as_raw_handle(), stop, deadline).map_err(|_| CLEANUP_UNKNOWN)?;
+    let wait = wait_for(worker.as_handle(), stop.as_handle(), Some(deadline))
+        .map_err(|_| CLEANUP_UNKNOWN)?;
     let interrupted = match wait {
         Wait::Ready => None,
         Wait::Cancelled => Some((ScriptOutcome::Terminated, Instant::now() + cleanup_budget)),
         Wait::Deadline => Some((ScriptOutcome::TimedOut, deadline + cleanup_budget)),
     };
     if let Some((_, cleanup_by)) = interrupted
-        && !signaled(worker.as_raw_handle(), millis_left(cleanup_by))
-            .map_err(|_| CLEANUP_UNKNOWN)?
+        && !signaled(worker.as_handle(), millis_left(cleanup_by)).map_err(|_| CLEANUP_UNKNOWN)?
     {
         // A blocked Win32 creation call has no cancellable handle yet. It can
         // create only a suspended, already contained child. Drop the channel

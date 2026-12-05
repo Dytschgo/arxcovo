@@ -1,7 +1,7 @@
 //! Win32 file opens, handle ownership, events and bounded waits.
 
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{from_ref, null, null_mut};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -82,8 +82,25 @@ pub(super) fn open_existing(
 }
 
 pub(super) fn event() -> io::Result<OwnedHandle> {
-    // SAFETY: unnamed, manual-reset event, no inheritable attributes.
-    handle(unsafe { CreateEventW(null(), 1, 0, null()) })
+    create_event(None, HandleInheritance::Disabled)
+}
+
+pub(super) fn create_event(
+    name: Option<&str>,
+    inheritance: HandleInheritance,
+) -> io::Result<OwnedHandle> {
+    let name = name.map(wide);
+    let attributes = matches!(inheritance, HandleInheritance::Enabled).then(inheritable);
+    // SAFETY: the optional UTF-16 name is NUL-terminated, and the optional
+    // attributes are initialized with a null security descriptor.
+    handle(unsafe {
+        CreateEventW(
+            attributes.as_ref().map_or(null(), from_ref),
+            1,
+            0,
+            name.as_ref().map_or(null(), Vec::as_ptr),
+        )
+    })
 }
 
 pub(super) fn signal(event: &OwnedHandle) {
@@ -95,12 +112,11 @@ pub(super) fn signal(event: &OwnedHandle) {
 
 pub(super) fn millis_left(deadline: Instant) -> u32 {
     let left = deadline.saturating_duration_since(Instant::now());
-    u32::try_from(
-        left.as_nanos()
-            .div_ceil(1_000_000)
-            .min(u128::from(u32::MAX - 1)),
-    )
-    .expect("millis fit in u32")
+    finite_wait_millis(left.as_nanos().div_ceil(1_000_000))
+}
+
+pub(super) fn finite_wait_millis(millis: u128) -> u32 {
+    u32::try_from(millis.min(u128::from(INFINITE - 1))).expect("millis fit in u32")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -110,34 +126,29 @@ pub(super) enum Wait {
     Deadline,
 }
 
-pub(super) fn wait_for(ready: HANDLE, cancel: &OwnedHandle, deadline: Instant) -> io::Result<Wait> {
-    wait_millis(ready, cancel, millis_left(deadline))
-}
+const CANCELLED_INDEX: u32 = WAIT_OBJECT_0 + 1;
 
 /// `INFINITE` is only reachable through an explicit `None` deadline, because
-/// `millis_left` saturates below it.
-pub(super) fn wait_until(
-    ready: HANDLE,
-    cancel: &OwnedHandle,
+/// `millis_left` saturates below it. Readiness takes priority when both signal.
+pub(super) fn wait_for(
+    ready: BorrowedHandle<'_>,
+    cancel: BorrowedHandle<'_>,
     deadline: Option<Instant>,
 ) -> io::Result<Wait> {
-    wait_millis(ready, cancel, deadline.map_or(INFINITE, millis_left))
-}
-
-fn wait_millis(ready: HANDLE, cancel: &OwnedHandle, millis: u32) -> io::Result<Wait> {
-    let handles = [ready, cancel.as_raw_handle()];
-    // SAFETY: the caller retains both live waitable handles.
+    let millis = deadline.map_or(INFINITE, millis_left);
+    let handles = [ready.as_raw_handle(), cancel.as_raw_handle()];
+    // SAFETY: the borrows keep both handles live for the wait.
     match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, millis) } {
         WAIT_OBJECT_0 => Ok(Wait::Ready),
-        1 => Ok(Wait::Cancelled),
+        CANCELLED_INDEX => Ok(Wait::Cancelled),
         WAIT_TIMEOUT => Ok(Wait::Deadline),
         _ => Err(io::Error::last_os_error()),
     }
 }
 
-pub(super) fn signaled(h: HANDLE, millis: u32) -> io::Result<bool> {
-    // SAFETY: callers retain the owned handle while waiting.
-    match unsafe { WaitForSingleObject(h, millis) } {
+pub(super) fn signaled(handle: BorrowedHandle<'_>, millis: u32) -> io::Result<bool> {
+    // SAFETY: the borrow keeps the handle live for the wait.
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), millis) } {
         WAIT_OBJECT_0 => Ok(true),
         WAIT_TIMEOUT => Ok(false),
         _ => Err(io::Error::last_os_error()),
@@ -182,10 +193,10 @@ pub(super) fn bounded<T: Send + 'static>(
     let Ok(worker) = thread::Builder::new().spawn(task) else {
         return Bounded::Unstarted;
     };
-    let finished = match wait_for(worker.as_raw_handle(), stop, by.min(limit)) {
+    let finished = match wait_for(worker.as_handle(), stop.as_handle(), Some(by.min(limit))) {
         Ok(Wait::Ready) => true,
         Ok(Wait::Cancelled) => signaled(
-            worker.as_raw_handle(),
+            worker.as_handle(),
             millis_left(cancel_deadline(Instant::now(), cancel_grace, limit)),
         )
         .unwrap_or(false),

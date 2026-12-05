@@ -39,7 +39,7 @@ fn stop_and_shutdown_are_idempotent_during_startup_and_running() {
                 }
             }
             assert_eq!(phase, Phase::Stopping);
-            assert!(signaled(stop.as_raw_handle(), 0).unwrap());
+            assert!(signaled(stop.as_handle(), 0).unwrap());
         }
     }
     assert_eq!(
@@ -265,7 +265,7 @@ fn stalled_spawn_has_a_deadline_and_cannot_deliver_a_result() {
         signal(&worker_entered);
         assert!(
             signaled(
-                worker_gate.as_raw_handle(),
+                worker_gate.as_handle(),
                 u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
             )
             .unwrap()
@@ -275,7 +275,7 @@ fn stalled_spawn_has_a_deadline_and_cannot_deliver_a_result() {
     assert_eq!(result, Err(CLEANUP_UNKNOWN));
     assert!(
         signaled(
-            entered.as_raw_handle(),
+            entered.as_handle(),
             u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
         )
         .unwrap()
@@ -389,11 +389,11 @@ fn idle_port_read_has_no_deadline_and_ends_on_stop() {
         (result, retire.get())
     });
     // No frame has started, so the read has no deadline and stays pending.
-    assert!(!signaled(worker.as_raw_handle(), 300).unwrap());
+    assert!(!signaled(worker.as_handle(), 300).unwrap());
     signal(&stop);
     assert!(
         signaled(
-            worker.as_raw_handle(),
+            worker.as_handle(),
             u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
         )
         .unwrap()

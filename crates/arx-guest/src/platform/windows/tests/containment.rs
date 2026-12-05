@@ -12,7 +12,7 @@ fn bounded_steps_never_outlive_their_budget() {
     let soon = Instant::now() + Duration::from_millis(50);
     let result = bounded(&stop, soon, Duration::ZERO, soon, move || {
         signaled(
-            held.as_raw_handle(),
+            held.as_handle(),
             u32::try_from(GUARD.as_millis()).expect("guard fits in u32"),
         )
     });
@@ -31,7 +31,7 @@ fn bounded_steps_never_outlive_their_budget() {
     let far = Instant::now() + GUARD;
     let result = bounded(&cancelled, far, Duration::from_millis(50), far, move || {
         signaled(
-            held.as_raw_handle(),
+            held.as_handle(),
             u32::try_from(GUARD.as_millis()).expect("guard fits in u32"),
         )
     });
@@ -78,7 +78,7 @@ fn late_cancellation_cannot_extend_workspace_removal() {
         started + Duration::from_millis(500),
         move |workspace| {
             signaled(
-                held.as_raw_handle(),
+                held.as_handle(),
                 u32::try_from(GUARD.as_millis()).expect("guard fits in u32"),
             )
             .unwrap();
@@ -110,7 +110,7 @@ fn stalled_workspace_setup_and_removal_retire_within_budget() {
         Instant::now() + Duration::from_millis(50),
         move |_| {
             signaled(
-                held.as_raw_handle(),
+                held.as_handle(),
                 u32::try_from(GUARD.as_millis()).expect("guard fits in u32"),
             )
             .unwrap();
@@ -142,7 +142,7 @@ fn stalled_workspace_setup_and_removal_retire_within_budget() {
         Instant::now() + Duration::from_millis(50),
         move |workspace| {
             signaled(
-                held.as_raw_handle(),
+                held.as_handle(),
                 u32::try_from(GUARD.as_millis()).expect("guard fits in u32"),
             )
             .unwrap();
@@ -437,13 +437,12 @@ fn job_fixture_process() {
             .unwrap();
     } else {
         assert_eq!(mode, "descendant");
-        let name = wide(&std::env::var(JOB_READY).unwrap());
-        let ready = handle(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) }).unwrap();
+        let ready = open_signal_event(&std::env::var(JOB_READY).unwrap());
         signal(&ready);
         let parked = event().unwrap();
         assert!(
             !signaled(
-                parked.as_raw_handle(),
+                parked.as_handle(),
                 u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
             )
             .unwrap()
@@ -457,8 +456,8 @@ fn fixture_launch(job: &Job) -> Option<(Child, OwnedHandle, OwnedHandle)> {
         unsafe { GetCurrentProcessId() },
         unsafe { GetCurrentThreadId() }
     );
-    let ready = handle(unsafe { CreateEventW(null(), 1, 0, wide(&name).as_ptr()) }).unwrap();
-    let sentinel = handle(unsafe { CreateEventW(&inheritable(), 1, 0, null()) }).unwrap();
+    let ready = create_event(Some(&name), HandleInheritance::Disabled).unwrap();
+    let sentinel = create_event(None, HandleInheritance::Enabled).unwrap();
     let command = fixture_command(&[
         (JOB_MODE, "parent".to_owned()),
         (JOB_READY, name),
@@ -491,7 +490,7 @@ fn fixture_launch(job: &Job) -> Option<(Child, OwnedHandle, OwnedHandle)> {
     assert_eq!(unsafe { ResumeThread(child.thread.as_raw_handle()) }, 1);
     assert!(
         signaled(
-            child.process.as_raw_handle(),
+            child.process.as_handle(),
             u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
         )
         .unwrap()
@@ -499,12 +498,12 @@ fn fixture_launch(job: &Job) -> Option<(Child, OwnedHandle, OwnedHandle)> {
     assert_eq!(exit_code(&child.process).unwrap(), 0);
     assert!(
         signaled(
-            ready.as_raw_handle(),
+            ready.as_handle(),
             u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
         )
         .unwrap()
     );
-    assert!(!signaled(sentinel.as_raw_handle(), 0).unwrap());
+    assert!(!signaled(sentinel.as_handle(), 0).unwrap());
     Some((child, ready, sentinel))
 }
 
@@ -547,7 +546,7 @@ fn held_descendant(job: &Job, parent: &Child) -> OwnedHandle {
         handle(unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
             .unwrap();
     assert!(job.contains(&process).unwrap());
-    assert!(!signaled(process.as_raw_handle(), 0).unwrap());
+    assert!(!signaled(process.as_handle(), 0).unwrap());
     process
 }
 
@@ -571,7 +570,7 @@ fn native_job_cleanup_kills_descendant_and_observes_zero_active() {
     assert_eq!(job.active().unwrap(), 0);
     assert!(
         signaled(
-            descendant.as_raw_handle(),
+            descendant.as_handle(),
             u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
         )
         .unwrap()
@@ -588,7 +587,7 @@ fn native_job_kill_on_close_terminates_descendant_with_process_handle_held() {
     drop(job);
     assert!(
         signaled(
-            descendant.as_raw_handle(),
+            descendant.as_handle(),
             u32::try_from(GUARD.as_millis()).expect("guard fits in u32")
         )
         .unwrap()
