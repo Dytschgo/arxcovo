@@ -399,7 +399,7 @@ fn capture_powershell(
     };
     drop(reader);
     let stop = event().unwrap();
-    let input = pipe_write(&writer, &stop, Instant::now() + GUARD, script.to_vec());
+    let input = overlapped::write(&writer, &stop, Instant::now() + GUARD, script.to_vec());
     drop(writer);
     // SAFETY: the suspended child is contained in the held Job.
     unsafe { ResumeThread(child.thread.as_raw_handle()) };

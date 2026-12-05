@@ -53,7 +53,7 @@ use windows_sys::Win32::{
         FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileAttributeTagInfo,
         GetFileInformationByHandleEx, OPEN_EXISTING, PIPE_ACCESS_INBOUND, READ_CONTROL,
         SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE, SetFileAttributesW, WRITE_DAC,
-        WRITE_OWNER, WriteFile,
+        WRITE_OWNER,
     },
     System::{
         JobObjects::{
@@ -109,7 +109,7 @@ use native::cancel_deadline;
 use native::{
     Bounded, Wait, bounded, handle, join_ready, millis_left, signaled, succeeded, wait_for, wide,
 };
-use overlapped::{TransferError, transfer};
+use overlapped::TransferError;
 use policy::{POLICY_VALUES, PolicyValue, policy_conflict};
 
 const SERVICE_NAME: &[u16] = &[97, 114, 120, 45, 103, 117, 101, 115, 116, 0];
@@ -1602,7 +1602,7 @@ fn prepare(
     let qualified = job.contains(&child.process).unwrap_or(false) && verify(&child).is_ok();
     let size = script.len();
     let input = if qualified {
-        pipe_write(&writer, stop, deadline, script).and_then(|count| {
+        overlapped::write(&writer, stop, deadline, script).and_then(|count| {
             if count == size {
                 Ok(())
             } else {
@@ -1621,25 +1621,6 @@ fn prepare(
         input,
         qualified,
     }
-}
-
-fn pipe_write(
-    writer: &OwnedHandle,
-    stop: &OwnedHandle,
-    deadline: Instant,
-    bytes: Vec<u8>,
-) -> Result<usize, TransferError> {
-    transfer(
-        writer,
-        stop,
-        Some(deadline),
-        bytes,
-        |device, bytes, size, pending| {
-            // SAFETY: transfer holds the write buffer until completion.
-            unsafe { WriteFile(device, bytes, size, null_mut(), pending) }
-        },
-    )
-    .map(|bytes| bytes.len())
 }
 
 trait Cleanup {

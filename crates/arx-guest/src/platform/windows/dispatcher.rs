@@ -23,7 +23,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, READ_CONTROL,
-    ReadFile, WriteFile,
+    ReadFile,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Services::{
@@ -39,7 +39,7 @@ use windows_sys::core::GUID;
 use super::native::{
     Wait, event, handle, join_ready, millis_left, signal, signaled, succeeded, wait_for,
 };
-use super::overlapped::{TransferError, transfer};
+use super::overlapped::{self, TransferError, transfer};
 use super::policy::read_policy;
 use super::{
     CLEANUP_BUDGET, Executor, MAX_PATH_UNITS, Profile, SELF_TEST, SERVICE_NAME, admit, run_profile,
@@ -515,7 +515,7 @@ impl Port<'_> {
         }
     }
 
-    fn result(&self, result: Result<Vec<u8>, TransferError>) -> io::Result<Vec<u8>> {
+    fn result<T>(&self, result: Result<T, TransferError>) -> io::Result<T> {
         result.map_err(|error| match error {
             TransferError::Os(error) => error,
             TransferError::Deadline => io::ErrorKind::TimedOut.into(),
@@ -561,17 +561,12 @@ impl Write for &Port<'_> {
             .get()
             .unwrap_or_else(|| Instant::now() + IO_BUDGET);
         self.write_by.set(Some(deadline));
-        self.result(transfer(
+        self.result(overlapped::write(
             &self.handle,
             self.stop,
-            Some(deadline),
+            deadline,
             src.to_vec(),
-            |device, bytes, size, pending| {
-                // SAFETY: transfer holds the write buffer until completion.
-                unsafe { WriteFile(device, bytes, size, null_mut(), pending) }
-            },
         ))
-        .map(|bytes| bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {

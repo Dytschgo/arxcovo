@@ -2,9 +2,11 @@
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::ptr::null_mut;
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, HANDLE};
+use windows_sys::Win32::Storage::FileSystem::WriteFile;
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::CLEANUP_BUDGET;
@@ -49,6 +51,26 @@ impl InFlight {
             Box::from_raw(self.buffer).into_vec()
         }
     }
+}
+
+pub(super) fn write(
+    writer: &OwnedHandle,
+    cancel: &OwnedHandle,
+    deadline: Instant,
+    bytes: Vec<u8>,
+) -> Result<usize, TransferError> {
+    transfer(
+        writer,
+        cancel,
+        Some(deadline),
+        bytes,
+        |device, bytes, size, pending| {
+            // SAFETY: transfer keeps the device, write buffer and OVERLAPPED
+            // live for submission and retains the allocations until completion.
+            unsafe { WriteFile(device, bytes, size, null_mut(), pending) }
+        },
+    )
+    .map(|bytes| bytes.len())
 }
 
 /// Starts one overlapped operation and waits for it. `None` waits without a
