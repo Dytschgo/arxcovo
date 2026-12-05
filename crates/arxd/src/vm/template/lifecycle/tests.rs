@@ -5,7 +5,7 @@ use crate::{
         Admission, ArtifactSlot, Capacity, ClockReading, Completion, DEFAULT_LEASE_SECONDS,
         DiskClaim, Operation, RETRY_WINDOW_MS, Receipt, RequestId, ScriptResult, VmPolicy,
         paths::FileIdentity,
-        runtime::{InstallerFailureReason, InstallerPhase, InstallerStage},
+        runtime::{InstallerBudget, InstallerFailureReason, InstallerPhase, InstallerStage},
     },
 };
 use rusqlite::Connection;
@@ -81,6 +81,7 @@ impl Fixture {
             clone_slots: None,
             clone_count: 0,
             windows: None,
+            ubuntu_stage: None,
         }
     }
 }
@@ -99,7 +100,7 @@ enum Fault {
     WrongBacking,
     SharedVars,
     CrashAfterCloneWrite,
-    RecipeBinding,
+    RecipeBinding([u8; 32]),
 }
 
 struct Recording<'a> {
@@ -112,6 +113,7 @@ struct Recording<'a> {
     clone_slots: Option<PairSlots>,
     clone_count: u8,
     windows: Option<WindowsFixture>,
+    ubuntu_stage: Option<InstallerStage>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,6 +345,14 @@ impl TemplateRuntime for Recording<'_> {
         };
         if stop != StopDisposition::ChargedQuarantine {
             assert_eq!(self.live.take(), Some(INSTALL));
+        }
+        if let Some(stage) = self.ubuntu_stage {
+            stage
+                .complete(Ok(()), stop, false)
+                .map_err(|report| Failure::Installer {
+                    report,
+                    observed_at: tokio::time::Instant::now(),
+                })?;
         }
         Ok((INSTALL, stop))
     }
@@ -664,11 +674,11 @@ impl TemplateRuntime for Recording<'_> {
         for name in ["seed.iso", "verify.disk", "verify.vars"] {
             fs::remove_file(self.path(name)).unwrap();
         }
-        if self.fault == Some(Fault::RecipeBinding) {
+        if let Some(Fault::RecipeBinding(digest)) = self.fault {
             db(self.root)
                 .execute(
                     "UPDATE vm_operations SET recipe_digest=?1 WHERE action=11",
-                    [[7_u8; 32]],
+                    [digest],
                 )
                 .unwrap();
         }
@@ -1396,25 +1406,88 @@ fn reserve(f: &Fixture, spec: BuildRequest<'_>) -> Result<BuildAdmission, Refusa
         .unwrap()
 }
 
-#[test]
-fn build_publication_refuses_an_operation_recipe_mismatch() {
-    let f = Fixture::new();
-    let mut rt = f.runtime();
-    rt.fault = Some(Fault::RecipeBinding);
-    assert!(matches!(rt.build(&f), Err(Failure::Store(error))
-        if error.to_string().contains("invalid build publication binding")));
-    assert_eq!(staging(&f), 5 * MIB_I64);
-    assert_eq!(
-        scalar(f.root.path(), "SELECT count(*) FROM vm_templates"),
-        0
-    );
-    assert_eq!(
-        scalar(
-            f.root.path(),
-            "SELECT count(*) FROM vm_generations WHERE active=1"
-        ),
-        0
-    );
+#[tokio::test(start_paused = true)]
+async fn ubuntu_test_handoff_rejects_unproved_release_and_mismatched_receipts() {
+    use super::super::{ubuntu, ubuntu_web::cidata_files};
+
+    let (recipe, guest) = ubuntu::test_recipe_fixture();
+    let digest = recipe.test_recipe_digest().unwrap();
+    // A second complete pin set can have the same guest and seed but a
+    // different recipe identity, here because its kernel pin differs.
+    let (mut other_recipe, _) = ubuntu::test_recipe_fixture();
+    other_recipe.kernel.as_mut().unwrap().sha256[0] ^= 1;
+    let other_digest = other_recipe.test_recipe_digest().unwrap();
+    assert_ne!(other_digest, digest);
+
+    let name = hex::encode(&digest[..16]);
+    let request = BuildRequest {
+        recipe: &name,
+        digest,
+        ..spec()
+    };
+    let phase = InstallerPhase::UbuntuInstall;
+    let budget = InstallerBudget::start(phase.recipe());
+    for fault in [
+        Fault::InstallerStop(StopDisposition::ChargedQuarantine),
+        Fault::RecipeBinding(other_digest),
+    ] {
+        let f = Fixture::new();
+        let lifecycle = f.lifecycle();
+        let candidate = CandidateRuntime::new(None);
+        assert!(matches!(
+            lifecycle.build(Installer::Candidate(&candidate), request, |_| {
+                panic!("native candidate reached seed preparation")
+            }),
+            Err(Failure::Native(NativeRefusal::InstallerPhaseUnavailable))
+        ));
+        assert_eq!(staging(&f), 0);
+
+        let mut rt = f.runtime();
+        rt.fault = Some(fault);
+        rt.ubuntu_stage = Some(budget.stage(phase, INSTALL_TIMEOUT).unwrap());
+        let failure = lifecycle
+            .build(Installer::Fixture(&mut rt), request, |id| {
+                // Validate the embedded inputs offline. The ISO pin is
+                // metadata in this fixture; no installer bytes are present.
+                let bytes = recipe.render_test_seed(id, guest)?;
+                let files = cidata_files(&bytes).unwrap();
+                assert_eq!(files[5], ubuntu::nocloud_meta(id).as_bytes());
+                let user = std::str::from_utf8(files[6]).unwrap();
+                assert!(user.contains("/target/etc/netplan/60-arxcovo-test.yaml"));
+                Ok(Seed::Ubuntu(bytes))
+            })
+            .unwrap_err();
+        match (fault, failure) {
+            (Fault::InstallerStop(recovery), Failure::Installer { report, .. }) => {
+                assert_eq!(report.phase, phase);
+                assert_eq!(report.reason, InstallerFailureReason::ReleaseUnverified);
+                assert_eq!(report.recovery, recovery);
+                assert_eq!(rt.calls, ["stage", "installer boot", "installer release"]);
+            }
+            (Fault::RecipeBinding(_), Failure::Store(error)) => {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("invalid build publication binding")
+                );
+                assert!(rt.calls.contains(&"discard transients"));
+                assert_eq!(rt.calls.last(), Some(&"capture golden"));
+            }
+            pair => panic!("unexpected Ubuntu TEST handoff outcome: {pair:?}"),
+        }
+        assert_eq!(staging(&f), 5 * MIB_I64);
+        assert_eq!(
+            scalar(f.root.path(), "SELECT count(*) FROM vm_templates"),
+            0
+        );
+        assert_eq!(
+            scalar(
+                f.root.path(),
+                "SELECT count(*) FROM vm_generations WHERE active=1"
+            ),
+            0
+        );
+    }
 }
 
 #[test]

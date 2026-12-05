@@ -1630,31 +1630,38 @@ fn assert_ubuntu_shared_goldens_unchanged(recipe: &UbuntuRecipe, iso_pin: AssetP
 }
 
 #[cfg(test)]
-#[test]
-fn ubuntu_test_recipe_identity_binds_embedded_route_and_preserves_shared_goldens() {
-    let pin = |bytes: &[u8]| AssetPin {
+fn test_fixture_pin(bytes: &[u8]) -> AssetPin {
+    AssetPin {
         length: bytes.len() as u64,
         sha256: Sha256::digest(bytes).into(),
-    };
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_recipe_fixture() -> (UbuntuRecipe, &'static [u8]) {
     let guest = b"offline-test-guest\x00\xff";
-    let host = Some(pin(b"synthetic host asset"));
-    let iso_pin = AssetPin {
-        length: 19,
-        sha256: UbuntuRecipe::ISO_SHA256,
-    };
+    let host = Some(test_fixture_pin(b"synthetic host asset"));
     let recipe = UbuntuRecipe {
-        iso: Some(iso_pin),
+        iso: Some(AssetPin {
+            length: 19,
+            sha256: UbuntuRecipe::ISO_SHA256,
+        }),
         kernel: host,
         initrd: host,
-        guest: Some(pin(guest)),
-        service: Some(pin(UbuntuRecipe::SERVICE)),
-        finalize: Some(pin(UbuntuRecipe::FINALIZE)),
+        guest: Some(test_fixture_pin(guest)),
+        service: Some(test_fixture_pin(UbuntuRecipe::SERVICE)),
+        finalize: Some(test_fixture_pin(UbuntuRecipe::FINALIZE)),
         nocloud_schema: Some(UbuntuRecipe::NOCLOUD_PROFILE_PIN),
         firmware_code: host,
         firmware_vars: host,
         qemu_receipt: host,
     };
+    (recipe, guest)
+}
 
+#[test]
+fn ubuntu_test_recipe_identity_binds_embedded_route_and_preserves_shared_goldens() {
+    let (recipe, guest) = test_recipe_fixture();
     let original = recipe.test_recipe_digest().unwrap();
     let canonical = recipe
         .render_test_seed(TEST_RECIPE_DIGEST_BUILD_ID, guest)
@@ -1708,8 +1715,14 @@ fn ubuntu_test_recipe_identity_binds_embedded_route_and_preserves_shared_goldens
         );
     }
 
-    assert_ubuntu_test_recipe_mutants_change_digest(&recipe, pin, meta, user, original);
-    assert_ubuntu_shared_goldens_unchanged(&recipe, iso_pin, guest);
+    assert_ubuntu_test_recipe_mutants_change_digest(
+        &recipe,
+        test_fixture_pin,
+        meta,
+        user,
+        original,
+    );
+    assert_ubuntu_shared_goldens_unchanged(&recipe, recipe.iso.unwrap(), guest);
 }
 
 #[cfg(test)]
