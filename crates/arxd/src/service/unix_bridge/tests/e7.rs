@@ -380,69 +380,74 @@ async fn w5_only_success_response_and_strict_tickets() {
 async fn w5_overlapping_discoveries_keep_later_start() {
     let dir = private_temp();
     let gate = Arc::new(Gate::default());
-    let g = gate.clone();
+    let worker_gate = gate.clone();
     let count = Arc::new(AtomicUsize::new(0));
     let seq = count.clone();
-    let b = bridge(move |_, _, _| {
-        let n = seq.fetch_add(1, Ordering::AcqRel);
-        if n == 0 {
-            g.hold();
+    let fake_bridge = bridge(move |_, _, _| {
+        let call_index = seq.fetch_add(1, Ordering::AcqRel);
+        if call_index == 0 {
+            worker_gate.hold();
         }
-        let mut r = probe();
-        if n == 1 {
-            r.stdout.head = String::from_utf8(table())
+        let mut result = probe();
+        if call_index == 1 {
+            result.stdout.head = String::from_utf8(table())
                 .unwrap()
                 .replace("synthetic 1", "synthetic 2")
                 .into_bytes();
         }
-        Ok(r)
+        Ok(result)
     });
-    let mut v = fixture();
-    v["limits"]["memory_bytes"] = json!(16_777_216);
-    v["limits"]["max_concurrent_runs"] = json!(2);
-    let c = parse(v, &FakeResolver::default()).unwrap();
-    let e = Execution::unix_bridge_for_test(Arc::new(b), &c);
-    let a = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
-    let early = a.discovery_observation().unwrap();
-    let id = a.start_dedicated("alpha", "discover_tools").unwrap();
-    let first = e.dispatch(None, a.clone(), id);
+    let mut raw_config = fixture();
+    raw_config["limits"]["memory_bytes"] = json!(16_777_216);
+    raw_config["limits"]["max_concurrent_runs"] = json!(2);
+    let config = parse(raw_config, &FakeResolver::default()).unwrap();
+    let execution = Execution::unix_bridge_for_test(Arc::new(fake_bridge), &config);
+    let activity = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
+    let early = activity.discovery_observation().unwrap();
+    let id = activity.start_dedicated("alpha", "discover_tools").unwrap();
+    let first = execution.dispatch(None, activity.clone(), id);
     gate.reached().await;
-    let late = a.discovery_observation().unwrap();
-    let id = a.start_dedicated("alpha", "discover_tools").unwrap();
-    let second = e.dispatch(None, a.clone(), id).await.ok().unwrap();
-    a.cache_discovery(late, &second);
+    let late = activity.discovery_observation().unwrap();
+    let id = activity.start_dedicated("alpha", "discover_tools").unwrap();
+    let second = execution
+        .dispatch(None, activity.clone(), id)
+        .await
+        .ok()
+        .unwrap();
+    activity.cache_discovery(late, &second);
     gate.open();
     let first = first.await.ok().unwrap();
-    a.cache_discovery(early, &first);
+    activity.cache_discovery(early, &first);
     assert_ne!(first["tools"], second["tools"]);
-    assert_eq!(a.tool_cache().unwrap().tools, second["tools"]);
-    e.drain().await.unwrap();
+    assert_eq!(activity.tool_cache().unwrap().tools, second["tools"]);
+    execution.drain().await.unwrap();
 }
 #[tokio::test]
 async fn w6_w7_mcp_cache_and_no_cache_golden() {
     use rmcp::{ServiceExt, model::CallToolRequestParams};
     let dir = private_temp();
-    let e = execution(bridge(|_, _, _| Ok(probe())));
+    let execution = execution(bridge(|_, _, _| Ok(probe())));
     let mut activity = Activity::open_service_fixture(dir.path()).unwrap();
-    activity.dedicated = Some(e.clone());
-    let a = Arc::new(activity);
+    activity.dedicated = Some(execution.clone());
+    let activity = Arc::new(activity);
     let inventory = crate::mcp::Inventory {
-        activity: a.clone(),
+        activity: activity.clone(),
         execution: None,
         principal: Some(crate::mcp::Principal("alpha".into())),
     };
-    let (s, c) = tokio::io::duplex(65536);
-    let server = tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
-    let client = ().serve(c).await.unwrap();
+    let (server_io, client_io) = tokio::io::duplex(65536);
+    let server =
+        tokio::spawn(async move { inventory.serve(server_io).await.unwrap().waiting().await });
+    let client = ().serve(client_io).await.unwrap();
     let before = client
         .call_tool(CallToolRequestParams::new("list_hosts"))
         .await
         .unwrap();
     let before: Value = serde_json::from_str(&before.content[0].as_text().unwrap().text).unwrap();
-    let h = &before["hosts"][0];
-    assert_eq!(h["tools"], json!([]));
-    assert!(h["tools_observed_at"].is_null());
-    assert!(h["last_observed_identity"].is_null());
+    let host = &before["hosts"][0];
+    assert_eq!(host["tools"], json!([]));
+    assert!(host["tools_observed_at"].is_null());
+    assert!(host["last_observed_identity"].is_null());
     let response = client
         .call_tool(CallToolRequestParams::new("discover_tools"))
         .await
@@ -462,18 +467,19 @@ async fn w6_w7_mcp_cache_and_no_cache_golden() {
     );
     assert_eq!(
         after["hosts"][0]["tools_observed_at"],
-        a.tool_cache().unwrap().observed_at_ms
+        activity.tool_cache().unwrap().observed_at_ms
     );
     let text = after.to_string();
     assert!(!text.contains("no_new_privs") && !text.contains("sudo") && !text.contains(MARKER));
     client.cancel().await.unwrap();
     server.await.unwrap().unwrap();
-    e.drain().await.unwrap();
+    execution.drain().await.unwrap();
     // Pin the complete no-cache rendering block to the accepted golden source.
     let golden = include_str!("e7-no-cache-golden.txt");
     let now = include_str!("../../../mcp.rs");
-    let block = |s: &str| {
-        s.split("        let mut value = json!({\"hosts\"")
+    let block = |source: &str| {
+        source
+            .split("        let mut value = json!({\"hosts\"")
             .nth(1)
             .unwrap()
             .split("        self.activity\n            .finish(id, \"succeeded\")")
@@ -639,22 +645,23 @@ async fn pa1_actual_callers_reverse_finish() {
     for startup_first in [true, false] {
         let dir = private_temp();
         let gate = Arc::new(Gate::default());
-        let g = gate.clone();
+        let worker_gate = gate.clone();
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let held_call = usize::from(!startup_first);
-        let (mut app, a, e, _, _) = app(&dir, false, false, Arc::new(|_| {}), move |_, _, _| {
-            let n = count.fetch_add(1, Ordering::AcqRel);
-            if n == held_call {
-                g.hold();
-            }
-            let mut r = probe();
-            r.stdout.head = String::from_utf8(table())
-                .unwrap()
-                .replace("synthetic 1", &format!("synthetic {}", n + 10))
-                .into_bytes();
-            Ok(r)
-        });
+        let (mut app, activity, execution, _, _) =
+            app(&dir, false, false, Arc::new(|_| {}), move |_, _, _| {
+                let call_index = count.fetch_add(1, Ordering::AcqRel);
+                if call_index == held_call {
+                    worker_gate.hold();
+                }
+                let mut result = probe();
+                result.stdout.head = String::from_utf8(table())
+                    .unwrap()
+                    .replace("synthetic 1", &format!("synthetic {}", call_index + 10))
+                    .into_bytes();
+                Ok(result)
+            });
         app.start_discovery();
         if !startup_first {
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -664,16 +671,20 @@ async fn pa1_actual_callers_reverse_finish() {
             })
             .await
             .unwrap();
-            assert!(a.tool_cache().is_some(), "existing cache will be replaced");
+            assert!(
+                activity.tool_cache().is_some(),
+                "existing cache will be replaced"
+            );
         }
         let inventory = crate::mcp::Inventory {
-            activity: a.clone(),
+            activity: activity.clone(),
             execution: None,
             principal: Some(crate::mcp::Principal("alpha".into())),
         };
-        let (s, c) = tokio::io::duplex(65536);
-        let server = tokio::spawn(async move { inventory.serve(s).await.unwrap().waiting().await });
-        let client = ().serve(c).await.unwrap();
+        let (server_io, client_io) = tokio::io::duplex(65536);
+        let server =
+            tokio::spawn(async move { inventory.serve(server_io).await.unwrap().waiting().await });
+        let client = ().serve(client_io).await.unwrap();
         let first = if startup_first {
             None
         } else {
@@ -691,7 +702,7 @@ async fn pa1_actual_callers_reverse_finish() {
             .unwrap();
         let newer: Value = serde_json::from_str(&newer.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(newer["outcome"], "succeeded");
-        let ticket = a.tool_cache().unwrap().ticket;
+        let ticket = activity.tool_cache().unwrap().ticket;
         gate.open();
         if let Some(first) = first {
             first.await.unwrap();
@@ -703,7 +714,7 @@ async fn pa1_actual_callers_reverse_finish() {
             .unwrap();
         let hosts: Value = serde_json::from_str(&hosts.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(
-            a.tool_cache().unwrap().ticket,
+            activity.tool_cache().unwrap().ticket,
             ticket,
             "older completion cannot replace newer start"
         );
@@ -714,7 +725,7 @@ async fn pa1_actual_callers_reverse_finish() {
         );
         client.cancel().await.unwrap();
         server.await.unwrap().unwrap();
-        e.drain().await.unwrap();
+        execution.drain().await.unwrap();
     }
 }
 
@@ -847,7 +858,10 @@ mod a8 {
         }
         fn mark(&self, phase: usize) {
             if let Some(start) = self.start.get() {
-                let elapsed = start.elapsed().as_micros().min(u128::from(u64::MAX - 1)) as u64;
+                // Keep u64::MAX reserved for phases that have not run.
+                let elapsed = u64::try_from(start.elapsed().as_micros())
+                    .unwrap_or(u64::MAX)
+                    .min(u64::MAX - 1);
                 let _ = self.micros[phase].compare_exchange(
                     u64::MAX,
                     elapsed,
@@ -966,6 +980,49 @@ mod a8 {
         }
     }
 
+    fn assert_persisted_lifecycle(state_dir: &std::path::Path, discovery_succeeded: bool) {
+        // Reopen after application release: inspect every persisted row, so
+        // a wrong tool, actor, principal or mode cannot hide behind a filter.
+        let db = rusqlite::Connection::open(state_dir.join("activity.sqlite3")).unwrap();
+        let persisted: Vec<Value> = db.prepare(
+            "SELECT actor_kind,principal,class,tool,outcome,identity_mode,finished_at_ms IS NOT NULL FROM activity ORDER BY id LIMIT 8",
+        ).unwrap().query_map([], |r| Ok(json!([
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?,
+            r.get::<_, bool>(6)?,
+        ]))).unwrap().map(Result::unwrap).collect();
+        let mut wanted = vec![json!([
+            "daemon",
+            "arxd",
+            "lifecycle",
+            "service_start",
+            "succeeded",
+            null,
+            true
+        ])];
+        if discovery_succeeded {
+            wanted.push(json!([
+                "daemon",
+                "arxd",
+                "action",
+                "discover_tools",
+                "succeeded",
+                "dedicated_account",
+                true
+            ]));
+        }
+        wanted.push(json!([
+            "daemon",
+            "arxd",
+            "lifecycle",
+            "service_stop",
+            "succeeded",
+            null,
+            true
+        ]));
+        assert_eq!(persisted, wanted);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn host_ready_discovery_persisted_once_or_absent_on_setup_failure() {
         for (iteration, (failure, waiting, expected)) in [
@@ -1050,58 +1107,19 @@ mod a8 {
             assert_eq!(calls.load(Ordering::Acquire), usize::from(expected.is_ok()));
             drop(fixture);
             drop(activity);
-            // Reopen after application release: inspect every persisted row, so
-            // a wrong tool, actor, principal or mode cannot hide behind a filter.
-            let db = rusqlite::Connection::open(dir.path().join("activity.sqlite3")).unwrap();
-            let persisted: Vec<Value> = db.prepare(
-                "SELECT actor_kind,principal,class,tool,outcome,identity_mode,finished_at_ms IS NOT NULL FROM activity ORDER BY id LIMIT 8",
-            ).unwrap().query_map([], |r| Ok(json!([
-                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?,
-                r.get::<_, bool>(6)?,
-            ]))).unwrap().map(Result::unwrap).collect();
-            let mut wanted = vec![json!([
-                "daemon",
-                "arxd",
-                "lifecycle",
-                "service_start",
-                "succeeded",
-                null,
-                true
-            ])];
-            if expected.is_ok() {
-                wanted.push(json!([
-                    "daemon",
-                    "arxd",
-                    "action",
-                    "discover_tools",
-                    "succeeded",
-                    "dedicated_account",
-                    true
-                ]));
-            }
-            wanted.push(json!([
-                "daemon",
-                "arxd",
-                "lifecycle",
-                "service_stop",
-                "succeeded",
-                null,
-                true
-            ]));
-            assert_eq!(persisted, wanted);
+            assert_persisted_lifecycle(dir.path(), expected.is_ok());
         }
     }
 }
 
 mod s1 {
     use super::*;
-    use crate::exec::hierarchy::setup::{FsError, FsResult, PROC_MAGIC, ProcFile};
-    fn file(bytes: &[u8], magic: u64) -> FsResult<ProcFile> {
-        Ok(ProcFile {
+    use crate::exec::hierarchy::setup::{FsError, PROC_MAGIC, ProcFile};
+    fn file(bytes: &[u8], magic: u64) -> ProcFile {
+        ProcFile {
             bytes: bytes.to_vec(),
             magic,
-        })
+        }
     }
     fn domain(
         location: Option<exec::hierarchy::parse::Location>,
@@ -1145,11 +1163,11 @@ mod s1 {
     #[tokio::test]
     async fn l_a_missing_location_matrix() {
         for input in [
-            file(b"", PROC_MAGIC),
-            file(b"1:memory:/arxd.service/supervisor\n", PROC_MAGIC),
-            file(b"0::/wrong.service/supervisor\n", PROC_MAGIC),
-            file(&vec![b'x'; 4097], PROC_MAGIC),
-            file(b"0::/arxd.service/supervisor\n", 0),
+            Ok(file(b"", PROC_MAGIC)),
+            Ok(file(b"1:memory:/arxd.service/supervisor\n", PROC_MAGIC)),
+            Ok(file(b"0::/wrong.service/supervisor\n", PROC_MAGIC)),
+            Ok(file(&vec![b'x'; 4097], PROC_MAGIC)),
+            Ok(file(b"0::/arxd.service/supervisor\n", 0)),
             Err(FsError::Io),
         ] {
             let location = wiring_location(input);
@@ -1210,7 +1228,7 @@ mod s1 {
             let checks = Arc::new(AtomicUsize::new(0));
             let setups = Arc::new(AtomicUsize::new(0));
             let location = if located {
-                wiring_location(file(b"0::/arxd.service/supervisor\n", PROC_MAGIC))
+                wiring_location(Ok(file(b"0::/arxd.service/supervisor\n", PROC_MAGIC)))
             } else {
                 None
             };
