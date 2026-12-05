@@ -1,5 +1,37 @@
 # Arxcovo progress
 
+## Ratchet batch 22 (2026-12-05)
+
+*The latest merge at this checkpoint was [#642](https://github.com/Dytschgo/arxcovo/pull/642) at `369aade9817bee348491cc9b4ac793bd3e4bbf25`. All four required checks passed before each merge below. Main CI confirmed 63 consecutive green Ratchet merges. [Merge 64 main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47507340192) was running at this checkpoint.*
+
+[Batch 21 merge 58 main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47477705879) passed. [#638](https://github.com/Dytschgo/arxcovo/pull/638) recorded Batch 21 and the temporary Neon pause as merge 59 at `29dcdb47`. The coordinator wrote it, a separate Codex Sol high reviewer approved R2, and [main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47478959979) passed.
+
+### Merges
+
+| PR and main SHA | Outcome and evidence | Builder | Independent review |
+| --- | --- | --- | --- |
+| [#639](https://github.com/Dytschgo/arxcovo/pull/639) `a401cc00` | Merge 60 shared overlapped writes for the Windows guest serial port and PowerShell stdin, reducing unsafe blocks from 1,230 to 1,229. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47494027778) passed. | Codex Sol high (0/3) | Codex Sol high R1 PASS/PASS |
+| [#640](https://github.com/Dytschgo/arxcovo/pull/640) `0fbbc9c5` | Merge 61 recorded the Windows journey retry evidence in [Known issues](ROADMAP.md). The original `test_inconclusive` with `cleanup_confirmed=false` passed on a hosted retry. Each of the original and then-current hosted binaries passed 20 local fixture trials. The cause remains undetermined. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47495212808) passed. | Coordinator (Codex Sol high) | Codex Sol high R1 PASS/PASS, carried on identical patch |
+| [#641](https://github.com/Dytschgo/arxcovo/pull/641) `22f5cbd9` | Merge 62 clarified two Unix bridge test fixtures. [Hosted Ratchet](https://github.com/Dytschgo/arxcovo/actions/runs/47493415097/job/145591118530) confirmed 296 to 288 pedantic warnings. All 17 tests and 134 assertion sites in the changed fixtures were preserved. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47496384796) passed. | Codex Sol high (0/3) | Codex Sol high R1 PASS/PASS, carried on identical patch |
+| [#643](https://github.com/Dytschgo/arxcovo/pull/643) `b14ad4d0` | Merge 63 consolidated all four guest Win32 file opens and the typed overlapped read/write submission family, reducing unsafe blocks from 1,229 to 1,226. Live virtio-serial I/O and production SCM handoff remain **unverified on real hardware**. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47498426642) passed. | Codex Sol high (1/3, fixture correction) | Codex Sol high R1 PASS/PASS |
+| [#642](https://github.com/Dytschgo/arxcovo/pull/642) `369aade9` | Merge 64 registered scope 26, `dashboard-cpu-history`, and added four deterministic fixtures. [Hosted baseline](https://github.com/Dytschgo/arxcovo/actions/runs/47493430080) caught 81/89 viable mutants. [Hosted final](https://github.com/Dytschgo/arxcovo/actions/runs/47494277227) caught 88/89 on the same inventory. The sole remaining miss was equivalent. The rebase resolved the stale-base Ratchet comparison without changing the measured patch. | Codex Sol high (0/3), coordinator rebase | Codex Sol high R1 PASS/PASS on rebased head |
+
+### Metrics and active work
+
+The hosted Ratchet comparison before merge 64 reported 288 pedantic warnings, 1,226 unsafe blocks, zero Rust files over 2,000 lines, and known-issue weight 53. The merged mutation registry contains 26 scopes.
+
+- **Lane D:** Count the remaining warnings by source and prioritize a coherent unpinned batch toward 150. The previous builder's reserved-file count still needs an independent inventory.
+- **Lane E:** Scope 27 measures pure Compose layout name formatting and slot/index arithmetic with synthetic fixtures.
+- **Lane U:** Consolidate the eligible Windows guest event and wait family and verify its lifetime, timeout, and cancellation behavior.
+
+Each lane started on `369aade9` with a Codex Sol high builder at the default tier. Independent review starts on the submitted PR heads. New Neon starts remain paused.
+
+### Owner testing and acceptance
+
+- The [owner test kit](owner-test-kit.md) stays pinned to `df94760138d25082c0d8dbaa9b57936fe0c2b94c`. Use the [feedback intake](v1-feedback.md). Installed-service lifecycle, live M4 Steps 3–5, live M5, static VM, and public tunnel acceptance remain **unverified on real hardware**. Installed re-pin and incomplete first-install recovery await reviewed procedures.
+- Sentinel L2V stop/start and sanitized journal checks passed in Batch 20. Reboot persistence and owner-session command execution remain **unverified on real hardware**. The homelab observer packet still needs the Batch 20 re-pin.
+- [#555](https://github.com/Dytschgo/arxcovo/pull/555) and [#487](https://github.com/Dytschgo/arxcovo/pull/487) remain parked. The owner-present G2 session remains open ([prep #520](https://github.com/Dytschgo/arxcovo/pull/520), [evidence #524](https://github.com/Dytschgo/arxcovo/pull/524)).
+
 ## Ratchet batch 21 (2026-12-05)
 
 *The latest merge at this checkpoint was [#634](https://github.com/Dytschgo/arxcovo/pull/634) at `82ec8c0263b99003e20f2aebd16ca968f94fc14e`. PR checks passed for all five merges below. Main CI confirmed 57 consecutive green Ratchet merges. The 58th merge's main run was pending at this checkpoint.*
