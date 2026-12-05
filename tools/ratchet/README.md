@@ -293,6 +293,12 @@ red time.
   synthetic host-display tests that assert the CPU JSON returned by an
   in-process request. The mutation labels select only projection code.
 
+  `dashboard-disk-display` measures `disk_object` in
+  `crates/arxd/src/dashboard/read.rs` on one Linux shard. It runs the
+  `dashboard::tests::` library judge, which includes the existing host-route
+  fixtures. The function sums total and free space with saturation, caps
+  both sums at the dashboard's safe integer limit, and reports a null cap.
+
   The `compose-base64-encoder` scope measures standard padded Base64 output
   from the `encode_base64` function in `crates/arx-guest/src/compose/codec.rs`
   across two Linux shards. Its judge is `cargo test -p arx-guest --lib

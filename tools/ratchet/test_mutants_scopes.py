@@ -116,6 +116,35 @@ class MutantsScopeTests(unittest.TestCase):
                 mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
                 self.assertEqual(in_scope(spec, mutant), allowed)
 
+    def test_dashboard_disk_display_uses_only_disk_projection_labels(self):
+        scope = "dashboard-disk-display"
+        spec = SCOPES[scope]
+        path = "crates/arxd/src/dashboard/read.rs"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], "dashboard::tests::"))
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(matrix(scope), {
+            "scopes": {"include": [{"scope": scope, "shards": 1, "platform": LINUX}]},
+            "shards": {"include": [
+                {"scope": scope, "shard": 0, "shards": 1, "runner": "ubuntu-24.04"},
+            ]},
+        })
+        self.assertTrue(canonical_command(scope).endswith(
+            "--cargo-arg=--lib --cargo-test-arg=dashboard::tests::",
+        ))
+
+        labels = {
+            "replace disk_object -> Value with Default::default()": True,
+            "replace host -> Result<Value, ApiError> with Ok(Default::default())": False,
+            "delete ! in platform": False,
+            "replace cpu_object -> Value with Default::default()": False,
+            "replace vm -> Result<Value, ApiError> with Ok(Default::default())": False,
+        }
+        for label, allowed in labels.items():
+            with self.subTest(label=label):
+                mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
+                self.assertEqual(in_scope(spec, mutant), allowed)
+
     def test_compose_layout_uses_only_name_and_port_labels_and_tests(self):
         scope = "compose-layout"
         spec = SCOPES[scope]
