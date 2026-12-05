@@ -39,6 +39,7 @@ on:
           - cluster-membership-fence
           - cluster-pki-csr-fence
           - dashboard-cpu-history
+          - compose-layout
 permissions:
   contents: read
 concurrency:

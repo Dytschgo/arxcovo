@@ -1,6 +1,6 @@
 import unittest
 
-from collect_mutants import SCOPES, WINDOWS, canonical_command, check_inactive, in_scope, judge, matrix, pin_report
+from collect_mutants import LINUX, SCOPES, WINDOWS, canonical_command, check_inactive, in_scope, judge, matrix, pin_report
 
 
 class MutantsScopeTests(unittest.TestCase):
@@ -78,6 +78,46 @@ class MutantsScopeTests(unittest.TestCase):
             with self.subTest(label=label):
                 mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
                 self.assertEqual(in_scope(spec, mutant), allowed)
+
+    def test_compose_layout_uses_only_name_and_port_labels_and_tests(self):
+        scope = "compose-layout"
+        spec = SCOPES[scope]
+        path = "crates/arx-guest/src/compose/layout.rs"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], "compose::layout::tests::"))
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(matrix(scope), {
+            "scopes": {"include": [{"scope": scope, "shards": 2, "platform": LINUX}]},
+            "shards": {"include": [
+                {"scope": scope, "shard": shard, "shards": 2, "runner": "ubuntu-24.04"}
+                for shard in range(2)
+            ]},
+        })
+        self.assertTrue(canonical_command(scope).endswith(
+            "--cargo-arg=--lib --cargo-test-arg=compose::layout::tests::",
+        ))
+
+        labels = {
+            "replace compose_project -> String with String::new()": True,
+            "replace network_name -> String with String::new()": True,
+            "replace volume_name -> String with String::new()": True,
+            "replace loopback_port -> u16 with 0": True,
+            "replace * with / in loopback_port": True,
+            "replace volume_token -> String with String::new()": False,
+            "replace volume_mountpoint -> String with String::new()": False,
+            "replace secret_file -> String with String::new()": False,
+            "replace secret_instance -> String with String::new()": False,
+            "replace rotation_compose_file -> String with String::new()": False,
+            "replace revision_dir -> String with String::new()": False,
+            "replace revision_dir_relative -> String with String::new()": False,
+            "replace state_file -> String with String::new()": False,
+            "replace compose_file -> String with String::new()": False,
+        }
+        for label, allowed in labels.items():
+            with self.subTest(label=label):
+                mutant = {"package": "arx-guest", "file": path, "name": f"{path}:98:1: {label}"}
+                self.assertEqual(in_scope(spec, mutant), allowed)
+                self.assertFalse(in_scope(spec, {**mutant, "package": "arxd"}))
 
 
 if __name__ == "__main__":

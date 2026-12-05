@@ -25,6 +25,7 @@ BACKUP_PINS = {
 }
 VAULT_FILES = "crates/arxd/src/vault/files.rs"
 CPU_HISTORY = "crates/arxd/src/dashboard/cpu_history.rs"
+COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 VAULT_FILES_PIN = {
     VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
 }
@@ -417,6 +418,19 @@ SCOPES = {
         "covers": "Dashboard CPU history: UTC minute indexing, ring retention and gaps, "
                   "sample and bucket coverage, rounding, range dimensions and bucket boundaries",
         "shards": 4,
+    },
+    "compose-layout": {
+        "package": "arx-guest",
+        "files": [COMPOSE_LAYOUT],
+        "tests": [],
+        "lib_tests": "compose::layout::tests::",
+        "include_re": mutation_labels(
+            COMPOSE_LAYOUT, "compose_project|network_name|volume_name|loopback_port",
+        ),
+        "covers": "Deterministic Compose project, network and volume names and "
+                  "fixed loopback port arithmetic",
+        "shards": 2,
+        "platform": LINUX,
     },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.

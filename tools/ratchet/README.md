@@ -279,6 +279,13 @@ red time.
   retention and gaps, sample and bucket coverage, and rounding. The HTTP
   route and response functions are outside the scope.
 
+  `compose-layout` measures the fixed names and port calculation in
+  `crates/arx-guest/src/compose/layout.rs` with `cargo test -p arx-guest
+  --lib compose::layout::tests::` across two Linux shards. The label filter
+  selects `compose_project`, `network_name`, `volume_name`, and `loopback_port`.
+  Synthetic fixtures check name formats, the project-volume separator,
+  and the port assigned to each of the eight slots and four service indexes.
+
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
   items compiled for another platform than the x86_64 Windows sweep
