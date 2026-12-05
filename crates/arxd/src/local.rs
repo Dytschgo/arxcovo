@@ -228,6 +228,7 @@ impl Listener {
         activity: Arc<crate::store::Activity>,
         stop: crate::service::Shutdown,
         request_frames: FramePolicy,
+        #[cfg(test)] installed_test_vm: Option<Arc<crate::mcp::vm::Supervisor>>,
     ) -> Result<()> {
         let _pins = self.1;
         run_listener_with(
@@ -236,6 +237,8 @@ impl Listener {
             Some(activity),
             stop,
             ConnectionProfile {
+                #[cfg(test)]
+                installed_test_vm,
                 request_frames,
                 ..ConnectionProfile::default()
             },
@@ -436,6 +439,8 @@ pub(crate) async fn run_vm_listener(
             build: None,
             vm: Some(supervisor),
             request_frames: FramePolicy::StrictTools,
+            #[cfg(test)]
+            installed_test_vm: None,
         },
     )
     .await
@@ -458,6 +463,8 @@ struct ConnectionProfile {
     #[cfg(target_os = "linux")]
     build: Option<Arc<crate::service::cluster_build::BuildService>>,
     vm: Option<Arc<crate::mcp::vm::Supervisor>>,
+    #[cfg(test)]
+    installed_test_vm: Option<Arc<crate::mcp::vm::Supervisor>>,
     request_frames: FramePolicy,
 }
 
@@ -523,6 +530,10 @@ async fn run_listener_with(
                             vm.fence();
                             #[cfg(test)]
                             vm.fatal_accept_observed(&stop).await;
+                        }
+                        #[cfg(test)]
+                        if let Some(vm) = &profile.installed_test_vm {
+                            vm.fence();
                         }
                         break Err(error);
                     }
@@ -592,6 +603,11 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .vm
         .as_ref()
         .map(|vm| vm.connection(principal.clone()));
+    #[cfg(test)]
+    let installed_vm = profile
+        .installed_test_vm
+        .as_ref()
+        .map(|vm| vm.connection(principal.clone()));
     // Bound SDK requests at 32 KiB and response frames at 64 KiB. Idle authenticated
     // sessions may retain one of eight slots; partial frames and writes time out.
     let (sdk, pump) = tokio::io::duplex(FRAME_LIMIT);
@@ -625,6 +641,20 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             activity: activity.context("missing inventory")?,
             principal: Some(crate::mcp::Principal(principal)),
         };
+        #[cfg(test)]
+        if let Some(vm) = &installed_vm {
+            let service = tokio::time::timeout(
+                AUTH_TIMEOUT,
+                crate::mcp::vm::tests::InstalledInventory {
+                    local: handler,
+                    vm: vm.inventory(),
+                }
+                .serve(transport),
+            )
+            .await??;
+            service.waiting().await?;
+            return Ok::<_, anyhow::Error>(());
+        }
         #[cfg(target_os = "linux")]
         if let (Some(build), Some(close)) = (profile.build, &close) {
             let service = tokio::time::timeout(

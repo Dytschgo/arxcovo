@@ -189,6 +189,7 @@ struct Live {
     instances: HashMap<Id, Pair>,
     static_instances: HashMap<Id, (Pair, Arc<FixtureOrigin>)>,
     boots: HashMap<Id, Slot>,
+    installed_run: Option<(Id, Id, String)>,
     /// VMs with a registered, not yet joined fixture worker.
     working: HashSet<Id>,
     /// Per-VM scoped cancellation tokens for live snapshot copy workers.
@@ -236,6 +237,7 @@ pub(super) enum StaticFault {
 }
 
 pub(super) struct Fixture {
+    installed: Option<Arc<InstalledControls>>,
     static_compose: bool,
     jobs: JoinSet<Result<()>>,
     snapshot_jobs: JoinSet<Result<()>>,
@@ -305,6 +307,7 @@ impl FixtureDrain {
 impl Fixture {
     fn new(root: &Path, origins: Arc<Mutex<HashMap<Id, Arc<FixtureOrigin>>>>) -> Self {
         Self {
+            installed: None,
             static_compose: false,
             jobs: JoinSet::new(),
             snapshot_jobs: JoinSet::new(),
@@ -802,13 +805,36 @@ impl Fixture {
         let expires = controller
             .operation_status(principal, reference.id)??
             .expires_at_ms;
+        let installed = self.installed.clone();
+        let pause = installed
+            .as_ref()
+            .and_then(|controls| controls.clone_pause.lock().unwrap().take());
+        let (after_write, before_write) = match pause {
+            Some(pause) if pause.after_write => (Some(pause), None),
+            pause => (None, pause),
+        };
         self.jobs.spawn(async move {
+            // A parked fixture worker can be deliberately lost. The
+            // committed intent remains the controller's responsibility.
+            if let Some(pause) = before_write
+                && !pause.settle().await
+            {
+                return Ok(());
+            }
+            if let Some(controls) = &installed {
+                controls.clone_effects.fetch_add(1, Ordering::SeqCst);
+            }
             let disk = if snapshot_image {
                 artifacts.stage(slots.disk, &fixture_snapshot_overlay(golden.disk))?
             } else {
                 artifacts.write(slots.disk)?
             };
             let pair = [disk, artifacts.write(slots.vars)?];
+            if let Some(pause) = after_write
+                && !pause.settle().await
+            {
+                return Ok(());
+            }
             let mut registry = live.lock().unwrap();
             ensure!(
                 controller.finish_linked_clone(&worker, slots, Some(pair))? == Status::Succeeded,
@@ -894,8 +920,13 @@ impl Fixture {
         let artifacts = self.artifacts.clone();
         let static_pair = registry.static_instances.get(&vm).cloned();
         let test_pair = registry.instances.get(&vm).copied();
+        let installed = self.installed.clone();
+        let principal = installed.as_ref().map(|_| inventory.principal.clone());
         self.jobs.spawn(async move {
             let _working = working;
+            if let Some(controls) = installed {
+                controls.start_effects.fetch_add(1, Ordering::SeqCst);
+            }
             let boot = if let Some((pair, identity)) = static_pair {
                 Boot::start_static(&artifacts, pair, &identity, &cancel).await
             } else {
@@ -919,6 +950,9 @@ impl Fixture {
                         let mut registry = live.lock().unwrap();
                         if controller.finish(&worker, Completion::Succeeded)? == Status::Succeeded {
                             registry.boot_failures.remove(&vm);
+                            if let Some(principal) = principal {
+                                registry.installed_run = Some((vm, writer_epoch, principal));
+                            }
                             registry.boots.insert(vm, Slot::Idle(Box::new(boot)));
                             None
                         } else {
@@ -1067,6 +1101,9 @@ impl Fixture {
             Some(Slot::Idle(boot)) => Some(*boot),
             Some(Slot::Exchanging) | None => None,
         };
+        if self.installed.is_some() {
+            registry.installed_run = None;
+        }
         let writer_epoch = boot.as_ref().map_or([0; 16], |boot| boot.writer_epoch);
         let dirty = registry.dirty_stop.remove(&vm);
         if let Some(origin) = boot.as_ref().and_then(|boot| boot.publish_origin.as_ref()) {
@@ -1082,8 +1119,12 @@ impl Fixture {
         let live = self.live.clone();
         let artifacts = self.artifacts.clone();
         let selected_static = self.static_compose;
+        let installed = self.installed.clone();
         self.jobs.spawn(async move {
             let _working = working;
+            if let Some(controls) = installed {
+                controls.stop_effects.fetch_add(1, Ordering::SeqCst);
+            }
             let local = supervisor.publisher.stop_local(Some(vm)).await;
             if selected_static {
                 supervisor.publisher.retire_boot(&controller, vm).await?;
@@ -1173,6 +1214,9 @@ impl Fixture {
         let Mutation { key, id, work } = mutation;
         let live = self.live.clone();
         let mut registry = live.lock().unwrap();
+        if let Some(reason) = self.installed_slot_refusal(inventory, &registry, &work, id)? {
+            return inventory.refuse(action, Some(id), reason);
+        }
         if registry.release_pending.contains(&id) {
             return inventory.refuse(action, Some(id), Refusal::CleanupUnconfirmed.into());
         }
@@ -1211,6 +1255,9 @@ impl Fixture {
         };
         if matches!(work, Work::Start) {
             self.rehydrate_start_custody(inventory, &mut registry, action, vm)?;
+            if !self.installed_start_custody(&registry, vm) {
+                return inventory.refuse(action, Some(vm), NOT_READY);
+            }
         }
         let worker = match controller.admit(&request, self.host, RESOURCES)? {
             Admission::Admitted(worker) => worker,

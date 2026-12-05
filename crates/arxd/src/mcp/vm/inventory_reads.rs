@@ -87,6 +87,10 @@ impl VmInventory {
             ToolName::Get => {
                 let id = args.id("vm_id")?;
                 args.end()?;
+                #[cfg(test)]
+                if let Some(installed) = &gate.installed {
+                    return Ok(vm_row(&installed.status(self, id)?, gate, true));
+                }
                 let status = controller.get_status(&self.principal, id)??;
                 let row = vm_row(&status, gate, true);
                 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -96,6 +100,10 @@ impl VmInventory {
             ToolName::Operation => {
                 let id = args.id("operation_id")?;
                 args.end()?;
+                #[cfg(test)]
+                if let Some(installed) = &gate.installed {
+                    return Ok(operation_row(installed.operation(self, id)?));
+                }
                 Ok(operation_row(
                     controller.operation_status(&self.principal, id)??,
                 ))
@@ -130,6 +138,34 @@ impl VmInventory {
         Ok(value)
     }
 
+    #[cfg(test)]
+    fn installed_catalog(
+        &self,
+        installed: &super::tests::InstalledAdmission,
+        after: Option<(u8, Id)>,
+        capability: &Value,
+    ) -> Outcome<Value> {
+        if self.supervisor.controller.vault_test_template(
+            super::tests::RECIPE.0,
+            super::tests::RECIPE.1,
+            Guest::UbuntuX86_64,
+        )? != Some(installed.template)
+        {
+            return Err(STATE_UNAVAILABLE);
+        }
+        let sealed = crate::vm::CatalogEntry {
+            kind: 2,
+            id: installed.template,
+            recipe: Some(hex::encode(super::tests::RECIPE.0)),
+            guest: Some(Guest::UbuntuX86_64),
+        };
+        let mut entries = Vec::new();
+        if after.is_none_or(|cursor| cursor < (sealed.kind, sealed.id)) {
+            entries.push(catalog_row(&sealed, false)?);
+        }
+        Ok(json!({"arch":"x86_64","capability":capability,"entries":entries}))
+    }
+
     fn page(&self, gate: &Gate, tool: ToolName, mut args: Args) -> Outcome<Value> {
         let limit: u32 = args.optional("limit")?.unwrap_or(20);
         if !(1..=20).contains(&limit) {
@@ -142,6 +178,12 @@ impl VmInventory {
             .map(|value| self.decode_cursor(tool, value))
             .transpose()?;
         let mut capability = self.supervisor.capability(gate);
+        #[cfg(test)]
+        if tool == ToolName::Catalog
+            && let Some(installed) = &gate.installed
+        {
+            return self.installed_catalog(installed, after, &capability);
+        }
         let mut recipes = self.supervisor.recipes.map(|entry| entry.map(|(id, _)| id));
         let mut static_available = false;
         let mut static_blocked = false;
@@ -194,8 +236,17 @@ impl VmInventory {
                 .map(|row| ((0, row.id), static_row(&row, gate)))
                 .collect()
         } else {
+            #[cfg(test)]
+            let template = gate.installed.as_ref().map(|installed| installed.template);
+            #[cfg(not(test))]
+            let template = None;
             controller
-                .foreground_list(&self.principal, after.map(|(_, id)| id), limit + 1)??
+                .foreground_list(
+                    &self.principal,
+                    after.map(|(_, id)| id),
+                    limit + 1,
+                    template,
+                )??
                 .into_iter()
                 .map(|item| ((0, item.id), vm_row(&item, gate, false)))
                 .collect()

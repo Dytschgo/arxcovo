@@ -152,6 +152,8 @@ impl Supervisor {
                 fixture: None,
                 #[cfg(test)]
                 drained: None,
+                #[cfg(test)]
+                installed: None,
             }),
             #[cfg(all(windows, target_arch = "x86_64"))]
             native_runs: super::owned_worker::Registry::default(),
