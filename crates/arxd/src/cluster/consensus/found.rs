@@ -1,4 +1,5 @@
 //! Single-voter bootstrap. No CA custody or production constructor.
+use super::super::SmAdapter;
 use super::{
     Arx, BTreeMap, BasicNode, ClusterCa, ClusterId, Command, ConsensusNode, CsrError, ISSUE_BUDGET,
     Init, Instant, IssueError, IssuedLeaf, KeyDigest, LeaderId, LeafSubject, LogPos, NodeId,
@@ -508,7 +509,7 @@ pub(in crate::cluster::consensus) mod observation {
             );
         }
     }
-    pub(in crate::cluster::consensus) fn sent(h: &Option<Handle>, ok: bool) {
+    pub(in crate::cluster::consensus) fn sent(h: Option<&Handle>, ok: bool) {
         if let Some(h) = h {
             h.slots.trace[8].store(
                 pack(
@@ -546,7 +547,7 @@ pub(in crate::cluster::consensus) mod observation {
     fn pack(us: u128, reason: Reason) -> u64 {
         (u64::from(us > MAX_US) << 56) | (((us.min(MAX_US) as u64) + 1) << 8) | reason as u64
     }
-    pub(in crate::cluster::consensus) fn mark(h: &Option<Handle>, edge: Edge, reason: Reason) {
+    pub(in crate::cluster::consensus) fn mark(h: Option<&Handle>, edge: Edge, reason: Reason) {
         if let Some(h) = h {
             h.slots.words[h.lane.slot(edge)].store(
                 pack(h.slots.start.elapsed().as_micros(), reason),
@@ -958,14 +959,14 @@ pub(in crate::cluster::consensus) mod observation {
         #[tokio::test]
         async fn immutable_lane_isolation_and_optin() {
             assert!(worker().is_none());
-            mark(&None, Edge::Admission, Reason::Ok);
+            mark(None, Edge::Admission, Reason::Ok);
             let (result, snapshot) = capture_call(Call::QueryInitial, async {
                 enter(Instant::now() + ISSUE_BUDGET, "guard1");
                 let first = worker().unwrap();
                 enter(Instant::now() + ISSUE_BUDGET, "guard2");
                 let second = worker().unwrap();
-                mark(&Some(first.clone()), Edge::ClosureStart, Reason::Ok);
-                mark(&Some(second.clone()), Edge::ClosureStart, Reason::Pending);
+                mark(Some(&first), Edge::ClosureStart, Reason::Ok);
+                mark(Some(&second), Edge::ClosureStart, Reason::Pending);
                 Ok::<_, FoundError>((first, second))
             })
             .await;
@@ -977,7 +978,7 @@ pub(in crate::cluster::consensus) mod observation {
             let (next, isolated) = capture_call(Call::ProofInitial, async {
                 enter(Instant::now() + ISSUE_BUDGET, "guard1");
                 let next = worker().unwrap();
-                mark(&Some(first.clone()), Edge::ClosureStart, Reason::Pending);
+                mark(Some(&first), Edge::ClosureStart, Reason::Pending);
                 Ok::<_, FoundError>(next)
             })
             .await;
@@ -1085,9 +1086,9 @@ pub(in crate::cluster::consensus) mod observation {
                 slots: slots.clone(),
                 lane: Lane::Guard1,
             });
-            mark(&h, Edge::StoreReply, Reason::StoreCorrupt);
+            mark(h.as_ref(), Edge::StoreReply, Reason::StoreCorrupt);
             let frozen = slots.freeze();
-            mark(&h, Edge::OwnerSend, Reason::Pending);
+            mark(h.as_ref(), Edge::OwnerSend, Reason::Pending);
             assert_ne!(frozen[29], 0);
             assert_eq!(frozen[31], 0);
             assert_ne!(slots.freeze()[31], 0);
@@ -1173,20 +1174,24 @@ impl ConsensusNode {
         let permit = self.read_permits.clone().try_acquire_owned().map_err(|_| {
             #[cfg(test)]
             observation::mark(
-                &obs,
+                obs.as_ref(),
                 observation::Edge::Admission,
                 observation::Reason::Busy,
             );
             FoundError::Busy
         })?;
         #[cfg(test)]
-        observation::mark(&obs, observation::Edge::Admission, observation::Reason::Ok);
+        observation::mark(
+            obs.as_ref(),
+            observation::Edge::Admission,
+            observation::Reason::Ok,
+        );
         let (tx, rx) = oneshot::channel();
         {
             let mut owners = self.owners.lock().map_err(|_| {
                 #[cfg(test)]
                 observation::mark(
-                    &obs,
+                    obs.as_ref(),
                     observation::Edge::OwnersGate,
                     observation::Reason::OwnersPoison,
                 );
@@ -1195,7 +1200,7 @@ impl ConsensusNode {
             if owners.closed {
                 #[cfg(test)]
                 observation::mark(
-                    &obs,
+                    obs.as_ref(),
                     observation::Edge::OwnersGate,
                     observation::Reason::OwnersClosed,
                 );
@@ -1205,7 +1210,7 @@ impl ConsensusNode {
             let Some(sm) = self.sm.clone() else {
                 #[cfg(test)]
                 observation::mark(
-                    &obs,
+                    obs.as_ref(),
                     observation::Edge::OwnersGate,
                     observation::Reason::MissingStore,
                 );
@@ -1213,81 +1218,20 @@ impl ConsensusNode {
             };
             #[cfg(test)]
             let owner_obs = obs.clone();
-            owners.set.spawn(async move {
+            owners.set.spawn(Self::respond_to_preflight(
+                sm,
+                permit,
+                tx,
                 #[cfg(test)]
-                observation::mark(
-                    &owner_obs,
-                    observation::Edge::OwnerEnter,
-                    observation::Reason::Ok,
-                );
-                #[cfg(test)]
-                observation::mark(
-                    &owner_obs,
-                    observation::Edge::BlockingSubmit,
-                    observation::Reason::Pending,
-                );
-                #[cfg(test)]
-                let blocking_obs = owner_obs.clone();
-                let result = blocking(move || {
-                    #[cfg(test)]
-                    observation::mark(
-                        &blocking_obs,
-                        observation::Edge::ClosureStart,
-                        observation::Reason::Ok,
-                    );
-                    let result = (|| {
-                        let s = sm.0.lock().map_err(|_| StoreError::Poisoned)?;
-                        #[cfg(test)]
-                        observation::mark(
-                            &blocking_obs,
-                            observation::Edge::MutexAcquired,
-                            observation::Reason::Ok,
-                        );
-                        Ok(Pre {
-                            cluster: codec::cluster(s.state()),
-                            founded: s.state().founded(),
-                            next: s.state().next_node_id(),
-                            applied: s.applied().is_some(),
-                            membership: s.membership().is_some(),
-                        })
-                    })();
-                    #[cfg(test)]
-                    if blocking_obs.is_some() {
-                        observation::mark(
-                            &blocking_obs,
-                            observation::Edge::StoreReply,
-                            observation::store_reason(&result),
-                        );
-                    }
-                    drop(sm);
-                    drop(permit);
-                    result
-                })
-                .await
-                .map_err(|_| {
-                    #[cfg(test)]
-                    observation::mark(
-                        &owner_obs,
-                        observation::Edge::BlockingJoin,
-                        observation::Reason::BlockingError,
-                    );
-                    FoundError::Unavailable
-                });
-                #[cfg(test)]
-                observation::mark(
-                    &owner_obs,
-                    observation::Edge::OwnerSend,
-                    observation::Reason::Pending,
-                );
-                let _ = tx.send(result);
-            });
+                owner_obs,
+            ));
         }
         {
             #[cfg(test)]
             let rx = async {
                 rx.await.inspect_err(|_| {
                     observation::mark(
-                        &obs,
+                        obs.as_ref(),
                         observation::Edge::CallerReply,
                         observation::Reason::ReceiverClosed,
                     );
@@ -1295,6 +1239,79 @@ impl ConsensusNode {
             };
             rx.await.unwrap_or(Err(FoundError::Unavailable))
         }
+    }
+    async fn respond_to_preflight(
+        sm: SmAdapter,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        tx: oneshot::Sender<Result<Pre, FoundError>>,
+        #[cfg(test)] owner_obs: Option<observation::Handle>,
+    ) {
+        #[cfg(test)]
+        observation::mark(
+            owner_obs.as_ref(),
+            observation::Edge::OwnerEnter,
+            observation::Reason::Ok,
+        );
+        #[cfg(test)]
+        observation::mark(
+            owner_obs.as_ref(),
+            observation::Edge::BlockingSubmit,
+            observation::Reason::Pending,
+        );
+        #[cfg(test)]
+        let blocking_obs = owner_obs.clone();
+        let result = blocking(move || {
+            #[cfg(test)]
+            observation::mark(
+                blocking_obs.as_ref(),
+                observation::Edge::ClosureStart,
+                observation::Reason::Ok,
+            );
+            let result = (|| {
+                let s = sm.0.lock().map_err(|_| StoreError::Poisoned)?;
+                #[cfg(test)]
+                observation::mark(
+                    blocking_obs.as_ref(),
+                    observation::Edge::MutexAcquired,
+                    observation::Reason::Ok,
+                );
+                Ok(Pre {
+                    cluster: codec::cluster(s.state()),
+                    founded: s.state().founded(),
+                    next: s.state().next_node_id(),
+                    applied: s.applied().is_some(),
+                    membership: s.membership().is_some(),
+                })
+            })();
+            #[cfg(test)]
+            if blocking_obs.is_some() {
+                observation::mark(
+                    blocking_obs.as_ref(),
+                    observation::Edge::StoreReply,
+                    observation::store_reason(&result),
+                );
+            }
+            drop(sm);
+            drop(permit);
+            result
+        })
+        .await
+        .map_err(|_| {
+            #[cfg(test)]
+            observation::mark(
+                owner_obs.as_ref(),
+                observation::Edge::BlockingJoin,
+                observation::Reason::BlockingError,
+            );
+            FoundError::Unavailable
+        });
+        #[cfg(test)]
+        observation::mark(
+            owner_obs.as_ref(),
+            observation::Edge::OwnerSend,
+            observation::Reason::Pending,
+        );
+        let _ = tx.send(result);
     }
     fn committed_founder(
         &self,
@@ -1336,6 +1353,41 @@ impl ConsensusNode {
             _ => FoundError::Revoked,
         })
     }
+    async fn initialize_founder_leader(
+        &self,
+        addr: BasicNode,
+        deadline: Instant,
+    ) -> Result<(), FoundError> {
+        let Some(raft) = self.raft.as_ref() else {
+            #[cfg(test)]
+            observation::caller(observation::Reason::MissingRaft);
+            return Err(FoundError::Unavailable);
+        };
+        found_phase!(
+            deadline,
+            "initialize",
+            raft.initialize(BTreeMap::from([(1, addr)]))
+                .await
+                .map_err(|e| init_refusal(&e))
+        )?;
+        found_phase!(deadline, "leaderwait", {
+            let result = raft
+                .wait(Some(deadline.saturating_duration_since(Instant::now())))
+                .metrics(
+                    |m| m.current_leader == Some(1) && m.state == openraft::ServerState::Leader,
+                    "founder leader",
+                )
+                .await;
+            #[cfg(test)]
+            let result = result.inspect_err(|error| {
+                if observation::active() {
+                    observation::phase_reply(11, observation::leader_wait_reason(error));
+                }
+            });
+            result.map_err(|_| FoundError::Unavailable)
+        })?;
+        Ok(())
+    }
     pub async fn found(
         &self,
         ca: &ClusterCa,
@@ -1365,35 +1417,7 @@ impl ConsensusNode {
             if !ca.leaf_fits(clock.now_ms()) {
                 return Err(FoundError::CaExpiring);
             }
-            let Some(raft) = self.raft.as_ref() else {
-                #[cfg(test)]
-                observation::caller(observation::Reason::MissingRaft);
-                return Err(FoundError::Unavailable);
-            };
-            found_phase!(
-                deadline,
-                "initialize",
-                raft.initialize(BTreeMap::from([(1, addr)]))
-                    .await
-                    .map_err(|e| init_refusal(&e))
-            )?;
-            found_phase!(
-                deadline,
-                "leaderwait",
-                raft.wait(Some(deadline.saturating_duration_since(Instant::now())))
-                    .metrics(
-                        |m| m.current_leader == Some(1) && m.state == openraft::ServerState::Leader,
-                        "founder leader",
-                    )
-                    .await
-                    .map_err(|_error| {
-                        #[cfg(test)]
-                        if observation::active() {
-                            observation::phase_reply(11, observation::leader_wait_reason(&_error));
-                        }
-                        FoundError::Unavailable
-                    })
-            )?;
+            self.initialize_founder_leader(addr, deadline).await?;
             #[cfg(test)]
             observation::metrics(self, 9);
             let t0 = clock.now_ms();

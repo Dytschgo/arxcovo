@@ -632,37 +632,7 @@ impl Diag {
             helpers.converge_calls.load(Relaxed),
             helpers.stops.load(Relaxed)
         ));
-        match peek(&self.first, |attr| *attr) {
-            None => out.line(format_args!("[DIAG-3n] attr busy")),
-            Some(None) => out.line(format_args!("[DIAG-3n] attr none")),
-            Some(Some(attr)) => {
-                out.line(format_args!(
-                    "[DIAG-3n] attr helper={:?} fail={:?} node={} t={} polls={} retries={}",
-                    attr.helper, attr.fail, attr.node, attr.t_ms, attr.polls, attr.retries
-                ));
-                if let Some((before, after, c)) = attr.read {
-                    let mut line = String::new();
-                    line.push_str("[DIAG-3n] s3 before=");
-                    before.render(&mut line);
-                    line.push_str(" after=");
-                    after.render(&mut line);
-                    let _ = write!(line, " class={c:?}");
-                    out.line(format_args!("{line}"));
-                }
-                if let Some(r) = attr.report {
-                    out.line(format_args!("[DIAG-3n] report {r:?}"));
-                }
-                let mut line = String::from("[DIAG-3n] at");
-                for (idx, sample) in attr.at.iter().enumerate() {
-                    let _ = write!(line, " n{}=", idx + 1);
-                    match sample {
-                        Some(sample) => sample.render(&mut line),
-                        None => line.push('-'),
-                    }
-                }
-                out.line(format_args!("{line}"));
-            }
-        }
+        self.render_attribution(&mut out);
         for node in &self.nodes {
             let mut line = format!("[DIAG-3n] n{} ops", node.node);
             for op in OPS {
@@ -725,6 +695,39 @@ impl Diag {
         out.s.push_str(&end);
         out.s.truncate(OUT_MAX);
         out.s
+    }
+    fn render_attribution(&self, out: &mut Out) {
+        match peek(&self.first, |attr| *attr) {
+            None => out.line(format_args!("[DIAG-3n] attr busy")),
+            Some(None) => out.line(format_args!("[DIAG-3n] attr none")),
+            Some(Some(attr)) => {
+                out.line(format_args!(
+                    "[DIAG-3n] attr helper={:?} fail={:?} node={} t={} polls={} retries={}",
+                    attr.helper, attr.fail, attr.node, attr.t_ms, attr.polls, attr.retries
+                ));
+                if let Some((before, after, c)) = attr.read {
+                    let mut line = String::new();
+                    line.push_str("[DIAG-3n] s3 before=");
+                    before.render(&mut line);
+                    line.push_str(" after=");
+                    after.render(&mut line);
+                    let _ = write!(line, " class={c:?}");
+                    out.line(format_args!("{line}"));
+                }
+                if let Some(r) = attr.report {
+                    out.line(format_args!("[DIAG-3n] report {r:?}"));
+                }
+                let mut line = String::from("[DIAG-3n] at");
+                for (idx, sample) in attr.at.iter().enumerate() {
+                    let _ = write!(line, " n{}=", idx + 1);
+                    match sample {
+                        Some(sample) => sample.render(&mut line),
+                        None => line.push('-'),
+                    }
+                }
+                out.line(format_args!("{line}"));
+            }
+        }
     }
     fn should_dump(&self, panicking: bool) -> bool {
         !self.dumped && (panicking || !self.finished)

@@ -333,20 +333,24 @@ impl ConsensusNode {
         let permit = self.permits.clone().try_acquire_owned().map_err(|_| {
             #[cfg(test)]
             observation::mark(
-                &obs,
+                obs.as_ref(),
                 observation::Edge::Admission,
                 observation::Reason::Busy,
             );
             ProposeError::Busy
         })?;
         #[cfg(test)]
-        observation::mark(&obs, observation::Edge::Admission, observation::Reason::Ok);
+        observation::mark(
+            obs.as_ref(),
+            observation::Edge::Admission,
+            observation::Reason::Ok,
+        );
         let (tx, rx) = oneshot::channel();
         {
             let mut owners = self.owners.lock().map_err(|_| {
                 #[cfg(test)]
                 observation::mark(
-                    &obs,
+                    obs.as_ref(),
                     observation::Edge::OwnersGate,
                     observation::Reason::OwnersPoison,
                 );
@@ -355,7 +359,7 @@ impl ConsensusNode {
             if owners.closed {
                 #[cfg(test)]
                 observation::mark(
-                    &obs,
+                    obs.as_ref(),
                     observation::Edge::OwnersGate,
                     observation::Reason::OwnersClosed,
                 );
@@ -365,7 +369,7 @@ impl ConsensusNode {
             let Some(raft) = self.raft.clone() else {
                 #[cfg(test)]
                 observation::mark(
-                    &obs,
+                    obs.as_ref(),
                     observation::Edge::OwnersGate,
                     observation::Reason::MissingRaft,
                 );
@@ -376,7 +380,7 @@ impl ConsensusNode {
             owners.set.spawn(async move {
                 #[cfg(test)]
                 observation::mark(
-                    &owner_obs,
+                    owner_obs.as_ref(),
                     observation::Edge::OwnerEnter,
                     observation::Reason::Ok,
                 );
@@ -384,14 +388,14 @@ impl ConsensusNode {
                 let (responder, reply) = ProgressResponder::<Arx, _>::complete_only();
                 #[cfg(test)]
                 observation::mark(
-                    &owner_obs,
+                    owner_obs.as_ref(),
                     observation::Edge::Submission,
                     observation::Reason::Pending,
                 );
                 let result = if raft.client_write_ff(cmd, Some(responder)).await.is_ok() {
                     #[cfg(test)]
                     observation::mark(
-                        &owner_obs,
+                        owner_obs.as_ref(),
                         observation::Edge::SubmissionReply,
                         observation::Reason::Ok,
                     );
@@ -399,7 +403,7 @@ impl ConsensusNode {
                         Ok(Ok(r)) => {
                             #[cfg(test)]
                             observation::mark(
-                                &owner_obs,
+                                owner_obs.as_ref(),
                                 observation::Edge::EngineReply,
                                 observation::Reason::Ok,
                             );
@@ -408,7 +412,7 @@ impl ConsensusNode {
                         Ok(Err(ClientWriteError::ForwardToLeader(f))) => {
                             #[cfg(test)]
                             observation::mark(
-                                &owner_obs,
+                                owner_obs.as_ref(),
                                 observation::Edge::EngineReply,
                                 observation::Reason::Forward,
                             );
@@ -418,7 +422,7 @@ impl ConsensusNode {
                         Ok(Err(_)) => {
                             #[cfg(test)]
                             observation::mark(
-                                &owner_obs,
+                                owner_obs.as_ref(),
                                 observation::Edge::EngineReply,
                                 observation::Reason::ReplyError,
                             );
@@ -427,7 +431,7 @@ impl ConsensusNode {
                         _ => {
                             #[cfg(test)]
                             observation::mark(
-                                &owner_obs,
+                                owner_obs.as_ref(),
                                 observation::Edge::EngineReply,
                                 observation::Reason::ReceiverClosed,
                             );
@@ -437,7 +441,7 @@ impl ConsensusNode {
                 } else {
                     #[cfg(test)]
                     observation::mark(
-                        &owner_obs,
+                        owner_obs.as_ref(),
                         observation::Edge::SubmissionReply,
                         observation::Reason::SubmitError,
                     );
@@ -446,13 +450,13 @@ impl ConsensusNode {
                 drop(permit);
                 #[cfg(test)]
                 observation::mark(
-                    &owner_obs,
+                    owner_obs.as_ref(),
                     observation::Edge::OwnerSend,
                     observation::Reason::Pending,
                 );
                 let _sent = tx.send(result).is_ok();
                 #[cfg(test)]
-                observation::sent(&owner_obs, _sent);
+                observation::sent(owner_obs.as_ref(), _sent);
             });
         }
         {
@@ -461,14 +465,14 @@ impl ConsensusNode {
                 rx.await
                     .inspect(|_| {
                         observation::mark(
-                            &obs,
+                            obs.as_ref(),
                             observation::Edge::CallerReply,
                             observation::Reason::Ok,
                         );
                     })
                     .inspect_err(|_| {
                         observation::mark(
-                            &obs,
+                            obs.as_ref(),
                             observation::Edge::CallerReply,
                             observation::Reason::ReceiverClosed,
                         );
@@ -506,20 +510,24 @@ impl ConsensusNode {
         let permit = self.read_permits.clone().try_acquire_owned().map_err(|_| {
             #[cfg(test)]
             observation::mark(
-                &obs,
+                obs.as_ref(),
                 observation::Edge::Admission,
                 observation::Reason::Busy,
             );
             ReadError::Busy
         })?;
         #[cfg(test)]
-        observation::mark(&obs, observation::Edge::Admission, observation::Reason::Ok);
+        observation::mark(
+            obs.as_ref(),
+            observation::Edge::Admission,
+            observation::Reason::Ok,
+        );
         let (tx, rx) = oneshot::channel();
         {
             let mut owners = self.owners.lock().map_err(|_| {
                 #[cfg(test)]
                 observation::mark(
-                    &obs,
+                    obs.as_ref(),
                     observation::Edge::OwnersGate,
                     observation::Reason::OwnersPoison,
                 );
@@ -528,7 +536,7 @@ impl ConsensusNode {
             if owners.closed {
                 #[cfg(test)]
                 observation::mark(
-                    &obs,
+                    obs.as_ref(),
                     observation::Edge::OwnersGate,
                     observation::Reason::OwnersClosed,
                 );
@@ -538,7 +546,7 @@ impl ConsensusNode {
             let Some(raft) = self.raft.clone() else {
                 #[cfg(test)]
                 observation::mark(
-                    &obs,
+                    obs.as_ref(),
                     observation::Edge::OwnersGate,
                     observation::Reason::MissingRaft,
                 );
@@ -547,7 +555,7 @@ impl ConsensusNode {
             let Some(sm) = self.sm.clone() else {
                 #[cfg(test)]
                 observation::mark(
-                    &obs,
+                    obs.as_ref(),
                     observation::Edge::OwnersGate,
                     observation::Reason::MissingStore,
                 );
@@ -560,7 +568,7 @@ impl ConsensusNode {
             owners.set.spawn(async move {
                 #[cfg(test)]
                 observation::mark(
-                    &owner_obs,
+                    owner_obs.as_ref(),
                     observation::Edge::OwnerEnter,
                     observation::Reason::Ok,
                 );
@@ -573,7 +581,7 @@ impl ConsensusNode {
                     // unwithdrawable engine request no longer owns this unit.
                     #[cfg(test)]
                     observation::mark(
-                        &owner_obs,
+                        owner_obs.as_ref(),
                         observation::Edge::LinearizerEnter,
                         observation::Reason::Pending,
                     );
@@ -588,7 +596,7 @@ impl ConsensusNode {
                             #[cfg(test)]
                             if owner_obs.is_some() {
                                 observation::mark(
-                                    &owner_obs,
+                                    owner_obs.as_ref(),
                                     observation::Edge::LinearizerReply,
                                     match &e {
                                         RaftError::APIError(
@@ -613,7 +621,7 @@ impl ConsensusNode {
                         })?;
                     #[cfg(test)]
                     observation::mark(
-                        &owner_obs,
+                        owner_obs.as_ref(),
                         observation::Edge::LinearizerReply,
                         observation::Reason::Ok,
                     );
@@ -632,7 +640,7 @@ impl ConsensusNode {
                         Ok(Err(_)) => {
                             #[cfg(test)]
                             observation::mark(
-                                &owner_obs,
+                                owner_obs.as_ref(),
                                 observation::Edge::AppliedReady,
                                 observation::Reason::ReadyInnerError,
                             );
@@ -641,7 +649,7 @@ impl ConsensusNode {
                         _ => {
                             #[cfg(test)]
                             observation::mark(
-                                &owner_obs,
+                                owner_obs.as_ref(),
                                 observation::Edge::AppliedReady,
                                 observation::Reason::ReadyOuterError,
                             );
@@ -650,7 +658,7 @@ impl ConsensusNode {
                     };
                     #[cfg(test)]
                     observation::mark(
-                        &owner_obs,
+                        owner_obs.as_ref(),
                         observation::Edge::AppliedReady,
                         observation::Reason::Ok,
                     );
@@ -664,7 +672,7 @@ impl ConsensusNode {
                     // resource while this non-abortable closure still runs.
                     #[cfg(test)]
                     observation::mark(
-                        &owner_obs,
+                        owner_obs.as_ref(),
                         observation::Edge::BlockingSubmit,
                         observation::Reason::Pending,
                     );
@@ -673,7 +681,7 @@ impl ConsensusNode {
                     blocking(move || {
                         #[cfg(test)]
                         observation::mark(
-                            &blocking_obs,
+                            blocking_obs.as_ref(),
                             observation::Edge::ClosureStart,
                             observation::Reason::Ok,
                         );
@@ -683,7 +691,7 @@ impl ConsensusNode {
                             let s = sm.0.lock().map_err(|_| StoreError::Poisoned)?;
                             #[cfg(test)]
                             observation::mark(
-                                &blocking_obs,
+                                blocking_obs.as_ref(),
                                 observation::Edge::MutexAcquired,
                                 observation::Reason::Ok,
                             );
@@ -696,7 +704,7 @@ impl ConsensusNode {
                         #[cfg(test)]
                         if blocking_obs.is_some() {
                             observation::mark(
-                                &blocking_obs,
+                                blocking_obs.as_ref(),
                                 observation::Edge::StoreReply,
                                 observation::store_reason(&result),
                             );
@@ -710,7 +718,7 @@ impl ConsensusNode {
                     .map_err(|_| {
                         #[cfg(test)]
                         observation::mark(
-                            &owner_obs,
+                            owner_obs.as_ref(),
                             observation::Edge::BlockingJoin,
                             observation::Reason::BlockingError,
                         );
@@ -721,7 +729,7 @@ impl ConsensusNode {
                 if Instant::now() < deadline && !tx.is_closed() {
                     #[cfg(test)]
                     observation::mark(
-                        &owner_obs,
+                        owner_obs.as_ref(),
                         observation::Edge::OwnerSend,
                         observation::Reason::Pending,
                     );
@@ -734,7 +742,7 @@ impl ConsensusNode {
                 Ok(Ok(result)) if Instant::now() < deadline => {
                     #[cfg(test)]
                     observation::mark(
-                        &obs,
+                        obs.as_ref(),
                         observation::Edge::CallerReply,
                         observation::Reason::Ok,
                     );
@@ -744,7 +752,7 @@ impl ConsensusNode {
                 Ok(Ok(_)) => {
                     #[cfg(test)]
                     observation::mark(
-                        &obs,
+                        obs.as_ref(),
                         observation::Edge::CallerReply,
                         observation::Reason::Expired,
                     );
@@ -754,7 +762,7 @@ impl ConsensusNode {
                 Ok(Err(_)) => {
                     #[cfg(test)]
                     observation::mark(
-                        &obs,
+                        obs.as_ref(),
                         observation::Edge::CallerExpiry,
                         observation::Reason::ReceiverClosed,
                     );
@@ -763,7 +771,7 @@ impl ConsensusNode {
                 _ => {
                     #[cfg(test)]
                     observation::mark(
-                        &obs,
+                        obs.as_ref(),
                         observation::Edge::CallerExpiry,
                         observation::Reason::Expired,
                     );
