@@ -684,6 +684,14 @@ fn admit_snapshot_reserves_restore_growth_and_sets_worker_deadline() {
         )
         .unwrap()
         .unwrap();
+    assert_eq!(
+        create_work.claim,
+        DiskClaim {
+            images: create_work.source.1[0].pin.size + create_work.source.1[1].pin.size,
+            metadata: 4096,
+            staging: 65536,
+        }
+    );
     assert_eq!(create_worker.deadline().duration_since(t0).as_secs(), 900);
     assert_ne!(create_worker.activity_id(), 0);
     assert_eq!(create_worker.activity_id(), create_op.receipt.activity_id);
@@ -732,8 +740,11 @@ fn admit_snapshot_reserves_restore_growth_and_sets_worker_deadline() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        restore_work.claim.images,
-        create_work.claim.images + (1 << 20)
+        restore_work.claim,
+        DiskClaim {
+            images: create_work.claim.images + MIB,
+            ..create_work.claim
+        }
     );
     assert_eq!(
         restore_worker
@@ -751,7 +762,7 @@ fn admit_snapshot_scopes_native_effect_authority_to_test_copies() {
     let delete_vm = fx.clone_test_vm(&golden, 66);
     let static_vm = fx.create_static_vm(&golden, "site-auth", 67);
 
-    // TEST snapshot delete (action 18) must NOT carry native copy authority (I22).
+    // TEST snapshot deletion needs no copy space and carries no native copy authority (I22).
     let (del_src, del_src_worker, _) = fx
         .ctl
         .admit_snapshot(
@@ -777,7 +788,7 @@ fn admit_snapshot_scopes_native_effect_authority_to_test_copies() {
             resources(),
         )
         .unwrap();
-    let (_, delete_worker, _) = fx
+    let (delete_work, delete_worker, _) = fx
         .ctl
         .admit_snapshot(
             OWNER,
@@ -786,11 +797,12 @@ fn admit_snapshot_scopes_native_effect_authority_to_test_copies() {
             SNAPSHOT_DELETE_ACTION,
             &SnapshotRequest::Delete(del_src.target),
             None,
-            host(),
+            host_with_free(0),
             resources(),
         )
         .unwrap()
         .unwrap();
+    assert_eq!(delete_work.claim, DiskClaim::default());
     assert!(delete_worker.admitted.is_none());
 
     // Static snapshot create (action 5) must NOT carry TEST native authority (I22).
