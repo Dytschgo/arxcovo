@@ -120,6 +120,33 @@ fn identity_from_statx(stat: &libc::statx) -> Result<DirectoryIdentity, NativeRe
     })
 }
 
+impl HeldDirectories for HeldFilesystem<'_> {
+    fn identity(&self, directory: Directory) -> Result<DirectoryIdentity, NativeRefusal> {
+        directory_identity(self.fd(directory))
+    }
+
+    fn counters(&self, directory: Directory) -> Result<Counters, NativeRefusal> {
+        let fd = self.fd(directory);
+        let mut stat = MaybeUninit::<libc::statvfs>::zeroed();
+        // SAFETY: fd remains borrowed and stat is writable for the call.
+        if unsafe { libc::fstatvfs(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(UNKNOWN);
+        }
+        // SAFETY: a successful fstatvfs initialized the result.
+        let stat = unsafe { stat.assume_init() };
+        Ok(Counters {
+            fragment_bytes: stat.f_frsize,
+            blocks: stat.f_blocks,
+            blocks_free: stat.f_bfree,
+            blocks_available: stat.f_bavail,
+            inodes: stat.f_files,
+            inodes_free: stat.f_ffree,
+            inodes_available: stat.f_favail,
+            read_only: stat.f_flag & libc::ST_RDONLY != 0,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,32 +186,5 @@ mod tests {
         stat.stx_nlink = 1;
         stat.stx_mode = u16::try_from(libc::S_IFLNK).unwrap();
         assert_eq!(identity_from_statx(&stat), Err(UNKNOWN));
-    }
-}
-
-impl HeldDirectories for HeldFilesystem<'_> {
-    fn identity(&self, directory: Directory) -> Result<DirectoryIdentity, NativeRefusal> {
-        directory_identity(self.fd(directory))
-    }
-
-    fn counters(&self, directory: Directory) -> Result<Counters, NativeRefusal> {
-        let fd = self.fd(directory);
-        let mut stat = MaybeUninit::<libc::statvfs>::zeroed();
-        // SAFETY: fd remains borrowed and stat is writable for the call.
-        if unsafe { libc::fstatvfs(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-            return Err(UNKNOWN);
-        }
-        // SAFETY: a successful fstatvfs initialized the result.
-        let stat = unsafe { stat.assume_init() };
-        Ok(Counters {
-            fragment_bytes: stat.f_frsize,
-            blocks: stat.f_blocks,
-            blocks_free: stat.f_bfree,
-            blocks_available: stat.f_bavail,
-            inodes: stat.f_files,
-            inodes_free: stat.f_ffree,
-            inodes_available: stat.f_favail,
-            read_only: stat.f_flag & libc::ST_RDONLY != 0,
-        })
     }
 }
