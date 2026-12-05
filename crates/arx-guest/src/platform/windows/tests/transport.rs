@@ -284,6 +284,25 @@ fn stalled_spawn_has_a_deadline_and_cannot_deliver_a_result() {
 }
 
 #[test]
+fn only_the_stdin_reader_is_inheritable() {
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+
+    let (reader, writer) = stdin_pipe(4096, &current_user_sid()).unwrap();
+    let (server, client) = duplex_pipe();
+    for (handle, inherits) in [
+        (reader, true),
+        (writer, false),
+        (server, false),
+        (client, false),
+    ] {
+        let mut flags = 0;
+        // SAFETY: the owned handle and writable flags live through the call.
+        succeeded(unsafe { GetHandleInformation(handle.as_raw_handle(), &raw mut flags) }).unwrap();
+        assert_eq!(flags & HANDLE_FLAG_INHERIT != 0, inherits);
+    }
+}
+
+#[test]
 fn overlapped_input_timeout_and_stop_cancel_and_drain() {
     for cancel in [false, true] {
         let (_reader, writer) = stdin_pipe(1, &current_user_sid()).unwrap();
@@ -331,42 +350,6 @@ fn overlapped_input_timeout_and_stop_cancel_and_drain() {
             assert!(matches!(result, Err(TransferError::Deadline)), "{result:?}");
         }
     }
-}
-
-fn duplex_pipe() -> (OwnedHandle, OwnedHandle) {
-    static SERIAL: AtomicU32 = AtomicU32::new(0);
-    let name = wide(&format!(
-        r"\\.\pipe\arx-guest-port-test-{}-{}",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ));
-    // SAFETY: test-scoped first instance with default security.
-    let server = handle(unsafe {
-        CreateNamedPipeW(
-            name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_REJECT_REMOTE_CLIENTS,
-            1,
-            4096,
-            4096,
-            0,
-            null(),
-        )
-    })
-    .unwrap();
-    let client = handle(unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            0,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            null_mut(),
-        )
-    })
-    .unwrap();
-    (server, client)
 }
 
 #[test]

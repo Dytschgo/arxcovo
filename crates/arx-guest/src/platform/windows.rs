@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use arx_guest::{MAX_SCRIPT, ScriptExecution, ScriptExecutor, ScriptOutcome};
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_NO_TOKEN, ERROR_PIPE_CONNECTED, ERROR_PRIVILEGE_NOT_HELD,
-        ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, GetLastError, HANDLE, LUID, LocalFree,
+        ERROR_ACCESS_DENIED, ERROR_NO_TOKEN, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, GENERIC_ALL,
+        GENERIC_WRITE, GetLastError, HANDLE, LUID, LocalFree,
     },
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AccessCheck,
@@ -47,12 +47,10 @@ use windows_sys::Win32::{
         CreateDirectoryW, DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
-        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-        FILE_WRITE_EA, FileAttributeTagInfo, GetFileInformationByHandleEx, PIPE_ACCESS_INBOUND,
-        READ_CONTROL, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
-        SetFileAttributesW, WRITE_DAC, WRITE_OWNER,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileAttributeTagInfo,
+        GetFileInformationByHandleEx, READ_CONTROL, SetFileAttributesW, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         JobObjects::{
@@ -64,10 +62,6 @@ use windows_sys::Win32::{
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
         LibraryLoader::GetModuleFileNameW,
-        Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
-            PIPE_REJECT_REMOTE_CLIENTS,
-        },
         Services::{
             CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
             QueryServiceConfig2W, QueryServiceConfigW, SC_HANDLE, SC_MANAGER_CONNECT,
@@ -95,6 +89,7 @@ use windows_sys::Win32::{
 };
 
 mod dispatcher;
+mod named_pipe;
 mod native;
 mod overlapped;
 mod policy;
@@ -102,11 +97,12 @@ mod policy;
 mod tests;
 
 pub(crate) use dispatcher::serve_service;
+use named_pipe::stdin_pipe;
 #[cfg(test)]
 use native::cancel_deadline;
 use native::{
-    Bounded, HandleInheritance, Wait, bounded, handle, inheritable, join_ready, millis_left,
-    open_existing, signaled, succeeded, wait_for, wide,
+    Bounded, HandleInheritance, Wait, bounded, handle, join_ready, millis_left, open_existing,
+    signaled, succeeded, wait_for, wide,
 };
 use overlapped::TransferError;
 use policy::{POLICY_VALUES, PolicyValue, policy_conflict};
@@ -1477,54 +1473,6 @@ fn null_output() -> io::Result<OwnedHandle> {
         0,
         HandleInheritance::Enabled,
     )
-}
-
-/// Private stdin pipe. Only `client` (the service SID in production, never the
-/// `LocalService` owner shared by other services) may open the client end, and
-/// the connected client must be this process.
-fn stdin_pipe(capacity: u32, client: &[u32; 17]) -> io::Result<(OwnedHandle, OwnedHandle)> {
-    static SERIAL: AtomicU32 = AtomicU32::new(0);
-    let name = wide(&format!(
-        r"\\.\pipe\arx-guest-stdin-{}-{}",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ));
-    let client = sid_string(client.as_ptr().cast_mut().cast())?;
-    let descriptor = Descriptor::from_sddl(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{client})"))?;
-    let reader_security = SECURITY_ATTRIBUTES {
-        lpSecurityDescriptor: descriptor.0,
-        ..inheritable()
-    };
-    // SAFETY: first private local byte-mode instance. Only its read handle is inherited.
-    let reader = handle(unsafe {
-        CreateNamedPipeW(
-            name.as_ptr(),
-            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_REJECT_REMOTE_CLIENTS,
-            1,
-            0,
-            capacity,
-            0,
-            &raw const reader_security,
-        )
-    })?;
-    let writer = open_existing(
-        &name,
-        FILE_WRITE_DATA | SYNCHRONIZE,
-        0,
-        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-        HandleInheritance::Disabled,
-    )?;
-    // SAFETY: client already connected; confirm the single expected connection.
-    let connected = unsafe { ConnectNamedPipe(reader.as_raw_handle(), null_mut()) } != 0;
-    if !connected && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
-        return Err(io::Error::last_os_error());
-    }
-    let mut pid = 0;
-    // SAFETY: connected server handle and initialized output.
-    succeeded(unsafe { GetNamedPipeClientProcessId(reader.as_raw_handle(), &raw mut pid) })?;
-    must(pid == std::process::id())?;
-    Ok((reader, writer))
 }
 
 enum Prepared {
