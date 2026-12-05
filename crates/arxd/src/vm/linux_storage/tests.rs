@@ -147,7 +147,7 @@ fn missing_or_inconsistent_counters_cannot_qualify_either_filesystem() {
         ("overflow", |c| c.fragment_bytes = u64::MAX),
         ("invalid free blocks", |c| c.blocks_free = c.blocks + 1),
         ("invalid available blocks", |c| {
-            c.blocks_available = c.blocks_free + 1
+            c.blocks_available = c.blocks_free + 1;
         }),
         ("zero inode counts", |c| {
             c.inodes = 0;
@@ -161,7 +161,7 @@ fn missing_or_inconsistent_counters_cannot_qualify_either_filesystem() {
         }),
         ("invalid free inodes", |c| c.inodes_free = c.inodes + 1),
         ("invalid available inodes", |c| {
-            c.inodes_available = c.inodes_free + 1
+            c.inodes_available = c.inodes_free + 1;
         }),
         ("read-only mount", |c| c.read_only = true),
     ];
@@ -274,7 +274,7 @@ fn measures_freshness_from_the_start_of_sampling_until_use() {
     let deadline = start + runtime::FRESHNESS;
     let tick = Duration::from_nanos(1);
     assert!(sample.capacity(&fixture, policy(), || deadline).is_ok());
-    for invalid in [deadline + tick, start - tick] {
+    for invalid in [deadline + tick, start.checked_sub(tick).unwrap()] {
         assert!(matches!(
             sample.capacity(&fixture, policy(), || invalid),
             Err(UNKNOWN)
