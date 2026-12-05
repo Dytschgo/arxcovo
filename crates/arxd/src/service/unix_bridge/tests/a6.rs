@@ -78,7 +78,6 @@ impl CgroupFs for Fs {
         let bytes = match file {
             "cgroup.type" => b"domain\n".as_slice(),
             "cgroup.procs" if *dir == "supervisor" => b"42\n",
-            "cgroup.procs" => b"",
             "cgroup.controllers" => b"memory pids",
             "cgroup.subtree_control"
                 if (*dir == "unit" && self.unit_enabled.get())
@@ -86,7 +85,7 @@ impl CgroupFs for Fs {
             {
                 b"memory pids"
             }
-            "cgroup.subtree_control" => b"",
+            "cgroup.procs" | "cgroup.subtree_control" => b"",
             "cgroup.events"
                 if *dir == "runs" && matches!(self.fault, Fault::Timeout | Fault::Shutdown) =>
             {
@@ -173,6 +172,75 @@ impl Clock for Manual {
     }
 }
 
+fn assert_setup_failure_trace(fs: &Fs, clock: &Manual) {
+    let fault = fs.fault;
+    let log = fs.log.borrow();
+    assert_eq!(
+        log.iter()
+            .filter(|op| *op == "write:runs:cgroup.kill")
+            .count(),
+        1
+    );
+    assert!(!fs.runs_enabled.get(), "failure cannot enable runs");
+    if matches!(fault, Fault::Busy | Fault::Verify) {
+        let remove = log
+            .iter()
+            .position(|op| op == "rmdir:runs:arx-1-0")
+            .unwrap();
+        for validation in ["stat:leaf:", "list:leaf:", "read:leaf:cgroup.events"] {
+            assert!(
+                log.iter().position(|op| op == validation).unwrap() < remove,
+                "validated leaf before removal"
+            );
+        }
+        assert_eq!(fs.removed.get(), fault == Fault::Verify);
+        if fault == Fault::Verify {
+            assert_eq!(
+                log.last().unwrap(),
+                "list:runs:",
+                "fresh verification after successful rmdir"
+            );
+        }
+    } else {
+        assert!(!log.iter().any(|op| op.starts_with("rmdir:")));
+        assert_eq!(
+            clock.now(),
+            if fault == Fault::Timeout {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(5)
+            }
+        );
+    }
+}
+
+fn assert_committed_refusals(dir: &tempfile::TempDir, fault: Fault) {
+    let reopened = e6::activity(dir);
+    let rows = serde_json::to_value(list(&reopened)).unwrap();
+    let rows = rows["activities"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        4,
+        "all dispatch rows committed across database reopen"
+    );
+    for row in &rows[..3] {
+        assert_eq!(row["outcome"], "refused");
+        assert!(row["finished_at_ms"].is_number(), "committed terminal row");
+        assert_eq!(
+            row["reason"],
+            if fault == Fault::Shutdown {
+                "shutdown"
+            } else {
+                "quarantined"
+            }
+        );
+    }
+    assert_eq!(
+        rows[3]["reason"], "preflight_failed",
+        "initial Pending refusal"
+    );
+}
+
 async fn joined(fault: Fault, failure: SetupFailure) {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
@@ -217,44 +285,7 @@ async fn joined(fault: Fault, failure: SetupFailure) {
                 SetupOutcome::Unavailable(failure),
                 "actual setup failure"
             );
-            let log = fs.log.borrow();
-            assert_eq!(
-                log.iter()
-                    .filter(|op| *op == "write:runs:cgroup.kill")
-                    .count(),
-                1
-            );
-            assert!(!fs.runs_enabled.get(), "failure cannot enable runs");
-            if matches!(fault, Fault::Busy | Fault::Verify) {
-                let remove = log
-                    .iter()
-                    .position(|op| op == "rmdir:runs:arx-1-0")
-                    .unwrap();
-                for validation in ["stat:leaf:", "list:leaf:", "read:leaf:cgroup.events"] {
-                    assert!(
-                        log.iter().position(|op| op == validation).unwrap() < remove,
-                        "validated leaf before removal"
-                    );
-                }
-                assert_eq!(fs.removed.get(), fault == Fault::Verify);
-                if fault == Fault::Verify {
-                    assert_eq!(
-                        log.last().unwrap(),
-                        "list:runs:",
-                        "fresh verification after successful rmdir"
-                    );
-                }
-            } else {
-                assert!(!log.iter().any(|op| op.starts_with("rmdir:")));
-                assert_eq!(
-                    clock.now(),
-                    if fault == Fault::Timeout {
-                        Duration::from_secs(5)
-                    } else {
-                        Duration::from_millis(5)
-                    }
-                );
-            }
+            assert_setup_failure_trace(&fs, &clock);
             outcome
         },
     );
@@ -292,30 +323,7 @@ async fn joined(fault: Fault, failure: SetupFailure) {
     );
     d.domain.handle().drain().await.unwrap();
     drop(a);
-    let reopened = e6::activity(&dir);
-    let rows = serde_json::to_value(list(&reopened)).unwrap();
-    let rows = rows["activities"].as_array().unwrap();
-    assert_eq!(
-        rows.len(),
-        4,
-        "all dispatch rows committed across database reopen"
-    );
-    for row in &rows[..3] {
-        assert_eq!(row["outcome"], "refused");
-        assert!(row["finished_at_ms"].is_number(), "committed terminal row");
-        assert_eq!(
-            row["reason"],
-            if fault == Fault::Shutdown {
-                "shutdown"
-            } else {
-                "quarantined"
-            }
-        );
-    }
-    assert_eq!(
-        rows[3]["reason"], "preflight_failed",
-        "initial Pending refusal"
-    );
+    assert_committed_refusals(&dir, fault);
 }
 
 #[tokio::test]
