@@ -79,6 +79,41 @@ class MutantsScopeTests(unittest.TestCase):
                 mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
                 self.assertEqual(in_scope(spec, mutant), allowed)
 
+    def test_dashboard_cpu_sample_only_selects_pure_sample_helpers(self):
+        scope = "dashboard-cpu-sample"
+        spec = SCOPES[scope]
+        path = "crates/arxd/src/dashboard/read.rs"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], "dashboard::read::tests::cpu_sample::"))
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(matrix(scope), {
+            "scopes": {"include": [{"scope": scope, "shards": 2, "platform": LINUX}]},
+            "shards": {"include": [
+                {"scope": scope, "shard": shard, "shards": 2, "runner": "ubuntu-24.04"}
+                for shard in range(2)
+            ]},
+        })
+        self.assertTrue(canonical_command(scope).endswith(
+            "--cargo-arg=--lib --cargo-test-arg=dashboard::read::tests::cpu_sample::",
+        ))
+
+        labels = {
+            "replace * with / in cpu_used_percent": True,
+            "replace accepted_cpu_sample -> Option<f32> with None": True,
+            "replace >= with > in cpu_sample_due": True,
+            "replace sample_period -> Duration with Default::default()": True,
+            "replace cpu_used_percent_extra -> Option<f64> with None": False,
+            "replace HostProbe<S>::sample -> (HostFacts, Option<f32>) with Default::default()": False,
+            "replace CpuWindow::observe -> Option<f64> with None": False,
+            "replace used_percent_value -> Value with Value::Null": False,
+            "replace route -> Result<Response, ApiError> with Ok(Default::default())": False,
+        }
+        for label, allowed in labels.items():
+            with self.subTest(label=label):
+                mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
+                self.assertEqual(in_scope(spec, mutant), allowed)
+                self.assertFalse(in_scope(SCOPES["dashboard-cpu-history"], mutant))
+
     def test_compose_layout_uses_only_name_and_port_labels_and_tests(self):
         scope = "compose-layout"
         spec = SCOPES[scope]

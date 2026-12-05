@@ -812,24 +812,54 @@ mod tests {
         move || at
     }
 
-    #[test]
-    fn cpu_used_percent_rounds_one_decimal_and_drops_out_of_range() {
-        // 37.4 is already one decimal and stays 37.4. Nearby values use
-        // half-away-from-zero rounding at the first decimal.
-        assert_eq!(cpu_used_percent(37.4), Some(37.4));
-        assert_eq!(cpu_used_percent(37.44), Some(37.4));
-        assert_eq!(cpu_used_percent(37.46), Some(37.5));
-        assert_eq!(cpu_used_percent(0.0), Some(0.0));
-        assert_eq!(cpu_used_percent(100.0), Some(100.0));
-        assert_eq!(cpu_used_percent(f64::NAN), None);
-        assert_eq!(cpu_used_percent(f64::INFINITY), None);
-        assert_eq!(cpu_used_percent(f64::NEG_INFINITY), None);
-        assert_eq!(cpu_used_percent(-0.1), None);
-        assert_eq!(cpu_used_percent(-1.0), None);
-        assert_eq!(cpu_used_percent(100.1), None);
-        assert_eq!(cpu_used_percent(100.04), None);
-        assert_eq!(cpu_used_percent(-0.04), None);
-        assert_eq!(cpu_used_percent(140.0), None);
+    mod cpu_sample {
+        use super::super::*;
+
+        #[test]
+        fn cpu_used_percent_rounds_one_decimal_and_drops_out_of_range() {
+            // 37.4 is already one decimal and stays 37.4. Nearby values use
+            // half-away-from-zero rounding at the first decimal.
+            assert_eq!(cpu_used_percent(37.4), Some(37.4));
+            assert_eq!(cpu_used_percent(37.44), Some(37.4));
+            assert_eq!(cpu_used_percent(37.46), Some(37.5));
+            assert_eq!(cpu_used_percent(0.0), Some(0.0));
+            assert_eq!(cpu_used_percent(100.0), Some(100.0));
+            assert_eq!(cpu_used_percent(f64::NAN), None);
+            assert_eq!(cpu_used_percent(f64::INFINITY), None);
+            assert_eq!(cpu_used_percent(f64::NEG_INFINITY), None);
+            assert_eq!(cpu_used_percent(-0.1), None);
+            assert_eq!(cpu_used_percent(-1.0), None);
+            assert_eq!(cpu_used_percent(100.1), None);
+            assert_eq!(cpu_used_percent(100.04), None);
+            assert_eq!(cpu_used_percent(-0.04), None);
+            assert_eq!(cpu_used_percent(140.0), None);
+        }
+
+        #[test]
+        fn sampler_period_never_drops_below_the_cpu_minimum() {
+            let floor = sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.max(SAMPLE_FLOOR);
+            assert_eq!(sample_period(Duration::ZERO), floor);
+            assert_eq!(sample_period(SAMPLE_PERIOD), SAMPLE_PERIOD.max(floor));
+            assert!(SAMPLE_PERIOD >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        }
+
+        #[test]
+        fn cpu_sample_is_due_only_after_the_minimum_interval() {
+            let start = Instant::now();
+            let interval = sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
+            assert!(cpu_sample_due(None, start));
+            assert_eq!(cpu_sample_due(Some(start), start), interval.is_zero());
+            if let Some(early) = interval.checked_sub(Duration::from_nanos(1)) {
+                assert!(!cpu_sample_due(Some(start), start + early));
+            }
+            assert!(cpu_sample_due(Some(start), start + interval));
+        }
+
+        #[test]
+        fn empty_cpu_list_is_not_a_sample() {
+            assert_eq!(accepted_cpu_sample(false, 0.0), None);
+            assert_eq!(accepted_cpu_sample(true, 12.5), Some(12.5));
+        }
     }
 
     #[test]
@@ -930,32 +960,6 @@ mod tests {
         let samples = response["samples"].as_array().unwrap();
         assert_eq!(&samples[58..], &[json!(42.5), Value::Null]);
         Ok(())
-    }
-
-    #[test]
-    fn sampler_period_never_drops_below_the_cpu_minimum() {
-        let floor = sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.max(SAMPLE_FLOOR);
-        assert_eq!(sample_period(Duration::ZERO), floor);
-        assert_eq!(sample_period(SAMPLE_PERIOD), SAMPLE_PERIOD.max(floor));
-        assert!(SAMPLE_PERIOD >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-    }
-
-    #[test]
-    fn cpu_sample_is_due_only_after_the_minimum_interval() {
-        let start = Instant::now();
-        let interval = sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
-        assert!(cpu_sample_due(None, start));
-        assert_eq!(cpu_sample_due(Some(start), start), interval.is_zero());
-        if let Some(early) = interval.checked_sub(Duration::from_nanos(1)) {
-            assert!(!cpu_sample_due(Some(start), start + early));
-        }
-        assert!(cpu_sample_due(Some(start), start + interval));
-    }
-
-    #[test]
-    fn empty_cpu_list_is_not_a_sample() {
-        assert_eq!(accepted_cpu_sample(false, 0.0), None);
-        assert_eq!(accepted_cpu_sample(true, 12.5), Some(12.5));
     }
 
     /// Review note (PR 5): the worker's `truncated` bit reaches the HTTP

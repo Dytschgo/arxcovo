@@ -39,6 +39,7 @@ on:
           - cluster-membership-fence
           - cluster-pki-csr-fence
           - dashboard-cpu-history
+          - dashboard-cpu-sample
           - compose-layout
           - compose-base64-encoder
 permissions:

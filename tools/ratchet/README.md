@@ -279,6 +279,12 @@ red time.
   retention and gaps, sample and bucket coverage, and rounding. The HTTP
   route and response functions are outside the scope.
 
+  `dashboard-cpu-sample` measures the four pure conversion and timing helpers
+  in `crates/arxd/src/dashboard/read.rs` across two Linux shards. Its judge is
+  `cargo test -p arxd --lib dashboard::read::tests::cpu_sample::`. The label
+  filter selects `cpu_used_percent`, `accepted_cpu_sample`, `cpu_sample_due`,
+  and `sample_period`.
+
   `compose-layout` measures the fixed names and port calculation in
   `crates/arx-guest/src/compose/layout.rs` with `cargo test -p arx-guest
   --lib compose::layout::tests::` across two Linux shards. The label filter
