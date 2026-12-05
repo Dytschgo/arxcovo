@@ -390,6 +390,19 @@ SCOPES = {
                   "canonical round-trip decode with trailing-byte and Reader bounds",
         "shards": 4,
     },
+    "cluster-pki-csr-fence": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/cluster/pki/csr.rs"],
+        "tests": [],
+        "lib_tests": "cluster::pki::",
+        "covers": "Cluster PKI CSR fence: CsrError formatting, ProvenCsr::parse "
+                  "empty/MAX_CSR size bounds, DER and trailing-byte checks, "
+                  "Ed25519 and ECDSA P-256/SHA-256 key/signature algorithm and "
+                  "parameter allowlist, rcgen signature verification and error "
+                  "mapping, SPKI byte-equality check, and KeyDigest derivation/"
+                  "digest accessor",
+        "shards": 2,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {

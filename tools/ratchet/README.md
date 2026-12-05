@@ -262,6 +262,13 @@ red time.
   `configs`/`nodes`/`into_parts` accessors, canonical `encode` with the
   4096-byte cap, and strict ascending, canonical round-trip `decode` with
   trailing-byte and `Reader` bounds without platform exclusions.
+  `cluster-pki-csr-fence` measures `crates/arxd/src/cluster/pki/csr.rs` with
+  `cargo test -p arxd --lib cluster::pki::` across two Windows shards, covering
+  `CsrError` display formatting, `ProvenCsr::parse` empty and `MAX_CSR` size
+  bounds, DER parsing and trailing-byte checks, Ed25519 and ECDSA P-256/SHA-256
+  key and signature algorithm/parameter allowlisting, `rcgen` signature
+  verification and error mapping, SPKI byte-equality verification, and
+  `KeyDigest` derivation and `digest` accessor without platform exclusions.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside

@@ -68,3 +68,5 @@ impl ProvenCsr {
         self.digest
     }
 }
+#[cfg(test)]
+mod tests;
