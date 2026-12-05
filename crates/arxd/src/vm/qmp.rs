@@ -375,6 +375,7 @@ enum Command<'a> {
 struct Events {
     count: u8,
     guest_shutdown: bool,
+    prelaunch_only: bool,
     installer: Option<InstallerEvents>,
 }
 
@@ -384,6 +385,14 @@ impl Events {
             return Err(ChannelError::Oversize);
         }
         self.count += 1;
+        if self.prelaunch_only
+            && matches!(
+                event.name.as_str(),
+                "RESUME" | "RESET" | "STOP" | "SHUTDOWN"
+            )
+        {
+            return Err(ChannelError::Unexpected);
+        }
         if let Some(installer) = &mut self.installer {
             self.guest_shutdown |= installer.observe(event)?;
             return Ok(());
@@ -490,8 +499,8 @@ fn verify_greeting(greeting: GreetingBody) -> Result<(), PausedCheck> {
     Ok(())
 }
 
-/// Protocol engine. Native callers must supply the two owned parent stdio
-/// streams from the same verified Job launch.
+/// Protocol engine. Native callers supply the owned ends of the private
+/// transport bound to the same held child.
 pub struct Qmp<R, W> {
     stream: Option<Stream<R, W>>,
     started: bool,
@@ -558,7 +567,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     ///
     /// Returns a [`ChannelError`] if the handshake times out, is cancelled, fails I/O, or receives an invalid greeting/reply.
     pub async fn handshake(reader: R, writer: W, cancel: &Shutdown) -> Result<Self, ChannelError> {
-        Self::handshake_for(reader, writer, cancel, None, || {}, |_| {}).await
+        Self::handshake_for(reader, writer, cancel, None, None, || {}, |_| {}).await
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub(super) async fn handshake_prelaunch(
+        reader: R,
+        writer: W,
+        cancel: &Shutdown,
+        cutoff: Instant,
+    ) -> Result<Self, ChannelError> {
+        Self::handshake_for(reader, writer, cancel, None, Some(cutoff), || {}, |_| {}).await
     }
 
     /// Complete the initial QMP handshake bound to an installer `stage`.
@@ -572,7 +591,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         cancel: &Shutdown,
         stage: InstallerStage,
     ) -> Result<Self, ChannelError> {
-        Self::handshake_for(reader, writer, cancel, Some(stage), || {}, |_| {}).await
+        Self::handshake_for(reader, writer, cancel, Some(stage), None, || {}, |_| {}).await
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -583,7 +602,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         on_capabilities: impl FnOnce(),
         report: impl FnMut(PausedCheck),
     ) -> Result<Self, ChannelError> {
-        Self::handshake_for(reader, writer, cancel, None, on_capabilities, report).await
+        Self::handshake_for(reader, writer, cancel, None, None, on_capabilities, report).await
     }
 
     async fn handshake_for(
@@ -591,6 +610,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         writer: W,
         cancel: &Shutdown,
         stage: Option<InstallerStage>,
+        prelaunch_cutoff: Option<Instant>,
         on_capabilities: impl FnOnce(),
         mut report: impl FnMut(PausedCheck),
     ) -> Result<Self, ChannelError> {
@@ -601,6 +621,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             pending: Vec::new(),
         };
         let mut events = Events {
+            prelaunch_only: prelaunch_cutoff.is_some(),
             installer: stage.map(|stage| InstallerEvents {
                 stage,
                 progress: None,
@@ -610,7 +631,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             }),
             ..Events::default()
         };
-        let deadline = setup_deadline(stage);
+        let setup = setup_deadline(stage);
+        let deadline = prelaunch_cutoff.map_or(setup, |stop| stop.min(setup));
+        if prelaunch_cutoff.is_some() {
+            check_observation_cutoff(cancel, deadline)?;
+        }
         bounded(cancel, deadline, async {
             let Greeting { qmp: greeting } = stream.record().await.inspect_err(|error| {
                 report(PausedCheck::QmpChannel {
@@ -621,6 +646,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             if let Err(failure) = verify_greeting(greeting) {
                 report(failure);
                 return Err(ChannelError::Invalid);
+            }
+            if prelaunch_cutoff.is_some() {
+                check_observation_cutoff(cancel, deadline)?;
             }
             on_capabilities();
             stream
@@ -744,6 +772,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     /// read-only queries share the earlier of the caller's cutoff and the
     /// QMP setup deadline.
     ///
+    /// This is a protocol observation. The adapter must enforce the pause
+    /// continuously through termination, including after the last reply.
+    ///
     /// # Errors
     ///
     /// Refuses invalid replies, any state other than KVM at prelaunch, and
@@ -760,7 +791,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         }
 
         let deadline = cutoff.min(setup_deadline(None));
-        let mut events = Events::default();
+        let mut events = Events {
+            prelaunch_only: true,
+            ..Events::default()
+        };
         bounded(cancel, deadline, async {
             check_observation_cutoff(cancel, deadline)?;
             let AcceleratorInfo::Object { enabled, present } = stream
@@ -773,7 +807,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
                     .iter()
                     .enumerate()
                     .any(|(i, name)| present[..i].contains(name))
-                || events.guest_shutdown
             {
                 return Err(ChannelError::Unexpected);
             }
@@ -782,7 +815,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             let PrelaunchStatus::Object { running, status } = stream
                 .command_reply(Command::Status, &mut events, true)
                 .await?;
-            if running || status != RunStatus::Prelaunch || events.guest_shutdown {
+            if running || status != RunStatus::Prelaunch {
                 return Err(ChannelError::Unexpected);
             }
             check_observation_cutoff(cancel, deadline)
@@ -1174,8 +1207,10 @@ enum PrelaunchStatus {
     Object { running: bool, status: RunStatus },
 }
 
-#[cfg(any(test, target_os = "linux"))]
-fn check_observation_cutoff(cancel: &Shutdown, deadline: Instant) -> Result<(), ChannelError> {
+pub(super) fn check_observation_cutoff(
+    cancel: &Shutdown,
+    deadline: Instant,
+) -> Result<(), ChannelError> {
     if cancel.is_cancelled() {
         return Err(ChannelError::Cancelled);
     }

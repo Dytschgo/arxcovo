@@ -128,12 +128,13 @@ impl<'a> ProbeIo for Fixture<'a> {
 }
 
 #[test]
-fn reports_only_the_checked_api_and_sample_time_and_closes_both_handles() {
+fn reports_the_checked_owner_api_and_sample_time_and_closes_both_handles() {
     let handles = Cell::new(0);
     let fixture = Fixture::new(&handles);
     let start = Instant::now();
     let evidence = probe(&fixture, UID, GID).unwrap();
     assert_eq!(evidence.api_version(), 12);
+    assert!(evidence.owner() == Owner { uid: UID, gid: GID });
     assert!((start..=Instant::now()).contains(&evidence.observed_since()));
     assert_eq!(*fixture.steps.borrow(), FULL_PROBE);
     assert_eq!(handles.get(), 0);
