@@ -654,12 +654,7 @@ impl Diag {
                 Some((seen, overwritten, terms, leaders, states)) => {
                     let _ = write!(
                         line,
-                        " seen={a} ovw={b} term={c} ldr={d} st={e}",
-                        a = seen,
-                        b = overwritten,
-                        c = terms,
-                        d = leaders,
-                        e = states
+                        " seen={seen} ovw={overwritten} term={terms} ldr={leaders} st={states}"
                     );
                 }
                 None => line.push_str(" ring=busy"),
@@ -836,13 +831,14 @@ mod tests {
 
     #[test]
     fn ring_is_bounded_and_counts_changes_over_the_whole_run() {
-        let mut r = Ring::default();
+        let d = diag();
+        let mut r = d.nodes[0].ring.lock().unwrap();
         for i in 0..300u32 {
             r.push(sample(
                 i,
                 u64::from(i / 100),
                 if i % 100 == 0 { b'C' } else { b'L' },
-                1,
+                u64::from(i / 75) + 1,
             ));
         }
         assert_eq!(r.len(), RING);
@@ -850,7 +846,29 @@ mod tests {
         assert_eq!(r.overwritten, 300 - u32::try_from(RING).unwrap());
         assert_eq!(r.term_changes, 2);
         assert_eq!(r.state_changes, 5);
-        assert_eq!(r.leader_changes, 0);
+        assert_eq!(r.leader_changes, 3);
+        drop(r);
+
+        let out = d.render();
+        let ops = out
+            .lines()
+            .find(|line| line.starts_with("[DIAG-3n] n1 ops "))
+            .unwrap();
+        assert_eq!(
+            ops,
+            concat!(
+                "[DIAG-3n] n1 ops Vote=0:0:0:0:0^0 Append=0:0:0:0:0^0 Apply=0:0:0:0:0^0",
+                " Snapshot=0:0:0:0:0^0 Other=0:0:0:0:0^0 queue=0:0:0:0:0^0",
+                " delay=0 seen=300 ovw=172 term=2 ldr=3 st=5"
+            )
+        );
+        let mut samples = out
+            .lines()
+            .find_map(|line| line.strip_prefix("[DIAG-3n] n1 ring "))
+            .unwrap()
+            .split_ascii_whitespace();
+        assert!(samples.next().unwrap().starts_with("299,2,L,4,"));
+        assert!(samples.next().unwrap().starts_with("298,2,L,4,"));
     }
 
     #[test]
@@ -901,16 +919,28 @@ mod tests {
             out.contains("n1 ring busy") && out.contains("attr busy"),
             "{out}"
         );
+        assert!(out.lines().any(|line| {
+            line.starts_with("[DIAG-3n] n1 ops ") && line.ends_with(" delay=0 ring=busy")
+        }));
         assert!(d.summary().contains("ring=busy"));
         drop((held, attr));
         let p = d.clone();
         let _ = std::thread::spawn(move || {
-            let _g = p.nodes[1].ring.lock().unwrap();
+            let mut ring = p.nodes[1].ring.lock().unwrap();
+            ring.push(sample(5, 1, b'F', 2));
             panic!("poison ring");
         })
         .join();
         assert!(d.nodes[1].ring.is_poisoned());
-        assert!(d.render().contains("n2 ops"));
+        let out = d.render();
+        assert!(out.lines().any(|line| {
+            line.starts_with("[DIAG-3n] n2 ops ")
+                && line.ends_with(" delay=0 seen=1 ovw=0 term=0 ldr=0 st=0")
+        }));
+        assert!(
+            out.lines()
+                .any(|line| line.starts_with("[DIAG-3n] n2 ring 5,1,F,2,"))
+        );
     }
 
     #[test]
