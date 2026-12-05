@@ -225,8 +225,12 @@ function Assert-RetainedDashboardCredentials {
     $verifier = Join-Path $directory 'dashboard-owner.phc'
     $trusted = 'S-1-5-18', 'S-1-5-32-544'
     foreach ($path in $directory, $lock, $verifier) {
-        Assert-OwnerPath $path
-        $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+        $item = if ($path -ceq $directory) {
+            Assert-OwnerPath $path
+            Get-Item -LiteralPath $path -Force -ErrorAction Stop
+        } else {
+            Get-OwnerFile $path 256
+        }
         if ($item.PSIsContainer -ne ($path -ceq $directory) -or
             ($path -ceq $lock -and $item.Length -ne 0) -or
             ($path -ceq $verifier -and $item.Length -notin (1..256))) {
