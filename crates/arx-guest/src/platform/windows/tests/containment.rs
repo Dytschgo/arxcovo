@@ -453,7 +453,7 @@ fn job_fixture_process() {
 fn fixture_launch(job: &Job) -> Option<(Child, OwnedHandle, OwnedHandle)> {
     let name = format!(
         r"Local\arx-guest-job-test-{}-{}",
-        unsafe { GetCurrentProcessId() },
+        std::process::id(),
         unsafe { GetCurrentThreadId() }
     );
     let ready = create_event(Some(&name), HandleInheritance::Disabled).unwrap();
