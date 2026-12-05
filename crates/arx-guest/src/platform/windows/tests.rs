@@ -10,14 +10,15 @@ use windows_sys::Win32::{
     Foundation::{
         ERROR_BAD_TOKEN_TYPE, ERROR_CALL_NOT_IMPLEMENTED, ERROR_EXE_MACHINE_TYPE_MISMATCH,
         ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NOT_SUPPORTED,
-        GENERIC_READ, NO_ERROR, SetLastError,
+        ERROR_SHARING_VIOLATION, GENERIC_READ, NO_ERROR, SetLastError,
     },
     Security::{
         Authorization::SE_REGISTRY_KEY, CopySid, WinAuthenticatedUserSid, WinBuiltinUsersSid,
         WinWorldSid,
     },
     Storage::FileSystem::{
-        CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, PIPE_ACCESS_DUPLEX, WriteFile,
+        CREATE_NEW, CreateFileW, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, OPEN_EXISTING,
+        PIPE_ACCESS_DUPLEX, WriteFile,
     },
     System::{
         JobObjects::{JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList},
@@ -78,6 +79,74 @@ impl Drop for TestRoot {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn checked_file_preserves_directory_checks_and_missing_file_error() {
+    let root = TestRoot::new("native-open");
+    let path = root.0.join("held.txt");
+    std::fs::write(&path, b"held").unwrap();
+    drop(checked_file(&root.0, true).unwrap());
+    assert_eq!(
+        checked_file(&path, true).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    drop(checked_file(&path, false).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(
+        checked_file(&path, false).unwrap_err().raw_os_error(),
+        Some(ERROR_FILE_NOT_FOUND.cast_signed())
+    );
+}
+
+#[test]
+fn native_overlapped_file_io_preserves_byte_counts() {
+    let root = TestRoot::new("native-transfer");
+    let path = root.0.join("roundtrip.txt");
+    std::fs::write(&path, []).unwrap();
+    let name = wide_path(&path).unwrap();
+    let file = open_existing(
+        &name,
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        FILE_FLAG_OVERLAPPED,
+        HandleInheritance::Disabled,
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::File::open(&path).unwrap_err().raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION.cast_signed())
+    );
+
+    let stop = event().unwrap();
+    let deadline = Instant::now() + GUARD;
+    assert_eq!(
+        overlapped::write(&file, &stop, deadline, b"data".to_vec()).unwrap(),
+        4
+    );
+    // Each transfer starts at offset zero; the read reports the short count.
+    assert_eq!(
+        overlapped::read(&file, &stop, Some(deadline), 8).unwrap(),
+        b"data"
+    );
+    drop(file);
+    assert_eq!(std::fs::read(&path).unwrap(), b"data");
+
+    let unterminated = &name[..name.len() - 1];
+    assert_eq!(
+        open_existing(
+            unterminated,
+            GENERIC_READ,
+            0,
+            0,
+            HandleInheritance::Disabled
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::InvalidInput
+    );
 }
 
 /// The production identity derived from the runner's own token: the same

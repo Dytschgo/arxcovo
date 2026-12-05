@@ -44,16 +44,15 @@ use windows_sys::Win32::{
         WinLocalSystemSid,
     },
     Storage::FileSystem::{
-        CreateDirectoryW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_FLAG_OVERLAPPED, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileAttributeTagInfo,
-        GetFileInformationByHandleEx, OPEN_EXISTING, PIPE_ACCESS_INBOUND, READ_CONTROL,
-        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE, SetFileAttributesW, WRITE_DAC,
-        WRITE_OWNER,
+        CreateDirectoryW, DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+        FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FILE_WRITE_EA, FileAttributeTagInfo, GetFileInformationByHandleEx, PIPE_ACCESS_INBOUND,
+        READ_CONTROL, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+        SetFileAttributesW, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         JobObjects::{
@@ -107,7 +106,8 @@ pub(crate) use dispatcher::serve_service;
 #[cfg(test)]
 use native::cancel_deadline;
 use native::{
-    Bounded, Wait, bounded, handle, join_ready, millis_left, signaled, succeeded, wait_for, wide,
+    Bounded, HandleInheritance, Wait, bounded, handle, inheritable, join_ready, millis_left,
+    open_existing, signaled, succeeded, wait_for, wide,
 };
 use overlapped::TransferError;
 use policy::{POLICY_VALUES, PolicyValue, policy_conflict};
@@ -812,18 +812,14 @@ const FILE_MUTATION: u32 = FILE_WRITE_DATA
 
 fn checked_file(path: &Path, directory: bool) -> io::Result<OwnedHandle> {
     let path = wide_path(path)?;
-    // SAFETY: fixed absolute file name, open the reparse point itself and deny delete sharing.
-    let file = handle(unsafe {
-        CreateFileW(
-            path.as_ptr(),
-            READ_CONTROL | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        )
-    })?;
+    // Open the reparse point itself without requesting delete sharing.
+    let file = open_existing(
+        &path,
+        READ_CONTROL | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        HandleInheritance::Disabled,
+    )?;
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     // SAFETY: initialized output of the exact documented class and size.
     succeeded(unsafe {
@@ -1473,27 +1469,15 @@ fn create_suspended(
     })
 }
 
-fn inheritable() -> SECURITY_ATTRIBUTES {
-    SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
-        lpSecurityDescriptor: null_mut(),
-        bInheritHandle: 1,
-    }
-}
-
 fn null_output() -> io::Result<OwnedHandle> {
-    // SAFETY: fixed DOS device. Inheritance is explicitly scoped at process creation.
-    handle(unsafe {
-        CreateFileW(
-            wide(r"\\.\NUL").as_ptr(),
-            GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &inheritable(),
-            OPEN_EXISTING,
-            0,
-            null_mut(),
-        )
-    })
+    // Inheritance is explicitly scoped at process creation.
+    open_existing(
+        &wide(r"\\.\NUL"),
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        0,
+        HandleInheritance::Enabled,
+    )
 }
 
 /// Private stdin pipe. Only `client` (the service SID in production, never the
@@ -1525,17 +1509,13 @@ fn stdin_pipe(capacity: u32, client: &[u32; 17]) -> io::Result<(OwnedHandle, Own
             &raw const reader_security,
         )
     })?;
-    let writer = handle(unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            FILE_WRITE_DATA | SYNCHRONIZE,
-            0,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-            null_mut(),
-        )
-    })?;
+    let writer = open_existing(
+        &name,
+        FILE_WRITE_DATA | SYNCHRONIZE,
+        0,
+        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+        HandleInheritance::Disabled,
+    )?;
     // SAFETY: client already connected; confirm the single expected connection.
     let connected = unsafe { ConnectNamedPipe(reader.as_raw_handle(), null_mut()) } != 0;
     if !connected && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
