@@ -4,11 +4,20 @@ use std::io::{self, Read};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidPath;
 
-/// Validates raw spelling before any host Path normalization.
+/// A drive-local path validated before any host path normalization.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalPath(String);
 
 impl LocalPath {
+    /// Parses a drive-local path, normalizing separators to backslashes
+    /// and preserving case.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidPath`] if the raw path exceeds 240 bytes, lacks an ASCII
+    /// drive letter followed by a colon and separator, or contains an invalid
+    /// component such as an empty name, forbidden character, trailing dot or
+    /// space, or reserved device name.
     pub fn parse(raw: &str) -> Result<Self, InvalidPath> {
         let bytes = raw.as_bytes();
         if bytes.len() > 240
@@ -23,14 +32,21 @@ impl LocalPath {
         Ok(Self(normalized))
     }
 
+    /// Returns the spelling with backslashes and the original case.
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
+    /// Returns whether the path names the drive root itself.
+    #[must_use]
     pub fn is_drive_root(&self) -> bool {
         self.0.len() == 3
     }
 
+    /// Checks whether the paths are equal or the child is below this path.
+    /// The comparison is case-insensitive and follows component boundaries.
+    #[must_use]
     pub fn contains(&self, child: &Self) -> bool {
         let root = self.0.to_ascii_lowercase();
         let child = child.0.to_ascii_lowercase();
@@ -40,10 +56,18 @@ impl LocalPath {
                 .is_some_and(|tail| self.is_drive_root() || tail.starts_with('\\'))
     }
 
+    /// Checks whether either path contains the other.
+    #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {
         self.contains(other) || other.contains(self)
     }
 
+    /// Appends a single path component.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidPath`] if the name is invalid or the combined path
+    /// exceeds the 240-byte limit.
     pub fn join(&self, name: &str) -> Result<Self, InvalidPath> {
         if !safe_component(name) {
             return Err(InvalidPath);
@@ -87,9 +111,9 @@ pub enum ArtifactRole {
     SnapshotVars,
     SnapshotStagingDisk,
     SnapshotStagingVars,
-    /// Settled protected SQLite backup leaf in the separate managed D: backup role (ADR 0064 §6).
+    /// Settled protected `SQLite` backup leaf in the separate managed `D:` backup role (ADR 0070).
     ComposeBackup,
-    /// Transient host staging leaf while streaming a Compose SQLite backup.
+    /// Transient host staging leaf while streaming a Compose `SQLite` backup.
     ComposeBackupStaging,
     Golden,
     TestInstallDisk,
@@ -110,6 +134,8 @@ pub enum ArtifactRole {
 }
 
 impl ArtifactRole {
+    /// Returns whether this artifact role permits writes.
+    #[must_use]
     pub fn writable(self) -> bool {
         matches!(
             self,
@@ -137,7 +163,12 @@ pub struct Artifact {
 }
 
 impl Artifact {
-    /// A recipe input only. Native consumption also requires held custody.
+    /// Declares a role and path for a recipe input.
+    /// Native consumption also requires held custody.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidPath`] if the path names a drive root.
     pub fn new(role: ArtifactRole, path: LocalPath) -> Result<Self, InvalidPath> {
         if path.is_drive_root() {
             return Err(InvalidPath);
@@ -150,17 +181,25 @@ impl Artifact {
         })
     }
 
+    /// Returns the path bound to the requested role.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidPath`] if the requested role differs from the bound role.
     pub fn path_for(&self, role: ArtifactRole) -> Result<&LocalPath, InvalidPath> {
         (self.role == role).then_some(&self.path).ok_or(InvalidPath)
     }
 
-    /// Expected object from staging or a recipe receipt. Only the native
-    /// launcher can compare it with a retained filesystem object.
+    /// Sets the expected object identity from staging or a recipe receipt.
+    /// Callers can compare it with the identity of a retained filesystem object.
+    #[must_use]
     pub fn with_identity(mut self, identity: FileIdentity) -> Self {
         self.identity = Some(identity);
         self
     }
 
+    /// Sets the expected size and SHA-256 digest for the recipe input.
+    #[must_use]
     pub fn with_pin(mut self, pin: ArtifactPin) -> Self {
         self.pin = Some(pin);
         self
@@ -188,6 +227,16 @@ pub struct ArtifactPin {
 }
 
 impl ArtifactPin {
+    /// Checks the stream against the pinned size and SHA-256 digest.
+    ///
+    /// Returns `Ok(false)` without reading if the pinned size is zero or
+    /// exceeds `limit`. Otherwise reads at most one byte beyond the pinned
+    /// size, saturating at `u64::MAX`. A size or digest mismatch returns
+    /// `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error if reading the bounded stream fails.
     pub fn verify(self, reader: impl Read, limit: u64) -> io::Result<bool> {
         if self.size == 0 || self.size > limit {
             return Ok(false);
