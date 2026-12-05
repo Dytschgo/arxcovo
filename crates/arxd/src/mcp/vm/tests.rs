@@ -8,7 +8,7 @@ use crate::{
         reaper::{CleanupWork, fixture::FixtureCustody},
     },
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rmcp::{
     RoleClient, ServiceExt, service::RunningService, transport::async_rw::AsyncRwTransport,
 };
@@ -82,6 +82,7 @@ const FIXTURE_START_GUARD: Duration = Duration::from_secs(15);
 ::std::include!("tests/fixture_custody.rs");
 ::std::include!("tests/fixture_runtime.rs");
 ::std::include!("tests/fixture_guest.rs");
+::std::include!("tests/installed_service.rs");
 ::std::include!("tests/harness.rs");
 ::std::include!("tests/delete_fence.rs");
 ::std::include!("tests/publication_admission.rs");

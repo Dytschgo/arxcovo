@@ -355,6 +355,7 @@ impl<C: Clock> VmController<C> {
         principal: &str,
         after: Option<Id>,
         limit: u32,
+        template: Option<Id>,
     ) -> Result<Result<Vec<VmStatus>, Refusal>> {
         if validate_principal(principal).is_err() || !(1..=21).contains(&limit) {
             return Ok(Err(Refusal::Invalid));
@@ -367,6 +368,7 @@ impl<C: Clock> VmController<C> {
                 after,
                 limit,
                 utc(self.clock.now())?,
+                template,
             )?))
         })
     }

@@ -392,7 +392,7 @@ impl StallHook {
 }
 
 /// The test side. Dropping it releases the stall on every test outcome.
-struct Stall {
+pub(crate) struct Stall {
     entered: tokio::sync::oneshot::Receiver<()>,
     release: Option<std::sync::mpsc::Sender<()>>,
     completed: tokio::sync::oneshot::Receiver<()>,
@@ -415,7 +415,7 @@ impl Stall {
         }
     }
 
-    async fn entered(&mut self) {
+    pub(crate) async fn entered(&mut self) {
         tokio::time::timeout(Duration::from_secs(5), &mut self.entered)
             .await
             .expect("stalled work was never entered")
@@ -430,7 +430,7 @@ impl Stall {
     }
 
     /// Release the stalled work and wait until it returned.
-    async fn release_and_join(mut self) {
+    pub(crate) async fn release_and_join(mut self) {
         drop(self.release.take());
         tokio::time::timeout(Duration::from_secs(5), &mut self.completed)
             .await
