@@ -42,6 +42,10 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     fn local_frame_policy(&self) -> FramePolicy {
         FramePolicy::Opaque
     }
+    #[cfg(test)]
+    fn installed_test_vm(&self) -> Option<crate::mcp::vm::tests::InstalledEnrollment> {
+        None
+    }
     fn load(&self) -> Result<(Layout, ServiceConfig), ExitCode>;
     fn layout(&self, layout: &Layout) -> Result<Vec<native::Observed>, ExitCode>;
     fn store(&self, layout: &Layout) -> Result<Activity, ExitCode>;
@@ -215,6 +219,8 @@ pub(crate) struct ServiceApplication<H = Native> {
     discovery: Option<tokio::task::JoinHandle<Result<(), ExitCode>>>,
     #[cfg(test)]
     discovery_started: bool,
+    #[cfg(test)]
+    installed_test_vm: Option<Arc<crate::mcp::vm::Supervisor>>,
     stop: Shutdown,
 }
 impl ServiceApplication<Native> {
@@ -263,6 +269,8 @@ impl<H: Hooks> ServiceApplication<H> {
             discovery: None,
             #[cfg(test)]
             discovery_started: false,
+            #[cfg(test)]
+            installed_test_vm: None,
             stop: Shutdown::default(),
         }
     }
@@ -377,6 +385,24 @@ impl<H: Hooks> Application for ServiceApplication<H> {
                 .run(move || hooks.bind(&layout, client))
                 .await?,
         );
+        #[cfg(test)]
+        if let Some(enrollment) = self.hooks.installed_test_vm() {
+            let layout = self.layout.as_ref().ok_or(ExitCode::Layout)?;
+            let config = self.config.as_ref().ok_or(ExitCode::Config)?;
+            let owner = config.owner_identity().ok_or(ExitCode::Config)?;
+            if layout.platform() != super::layout::Platform::Linux
+                || owner != config.client_identity()
+                || self.hooks.local_frame_policy() != FramePolicy::StrictTools
+            {
+                return Err(ExitCode::Config);
+            }
+            let owner = owner.to_owned();
+            self.installed_test_vm = Some(
+                self.blocking
+                    .run(move || enrollment.open(&owner).map_err(|_| ExitCode::Store))
+                    .await?,
+            );
+        }
         // Both endpoints are bound before the host reports readiness.
         if let Some(listen) = self
             .config
@@ -522,9 +548,18 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         let request_frames = self.hooks.local_frame_policy();
         #[cfg(not(test))]
         let request_frames = FramePolicy::Opaque;
+        #[cfg(test)]
+        let installed_test_vm = self.installed_test_vm.clone();
         self.serving = Some(tokio::spawn(async move {
             listener
-                .run_service(transport, activity, stop, request_frames)
+                .run_service(
+                    transport,
+                    activity,
+                    stop,
+                    request_frames,
+                    #[cfg(test)]
+                    installed_test_vm,
+                )
                 .await
                 .map_err(|_| ExitCode::Endpoint)
         }));
@@ -573,6 +608,10 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         if let Some(worker) = &self.owner_worker {
             worker.stop();
         }
+        #[cfg(test)]
+        if let Some(vm) = &self.installed_test_vm {
+            vm.fence();
+        }
         self.dashboard_stop.cancel();
         self.dashboard.take();
         #[cfg(target_os = "linux")]
@@ -596,6 +635,15 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             result = result.and(served);
         }
         self.serving.take();
+        #[cfg(test)]
+        if let Some(vm) = self.installed_test_vm.take()
+            && Box::pin(crate::mcp::vm::tests::drain_installed_vm(&vm))
+                .await
+                .is_err()
+        {
+            self.owner_drain_unconfirmed = true;
+            result = result.and(Err(ExitCode::Store));
+        }
         if let Some(task) = self.dashboard_serving.as_mut() {
             let served = task.await.map_err(|_| ExitCode::Endpoint).and_then(|r| r);
             result = result.and(served);
@@ -686,6 +734,8 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         self.dashboard_pins.clear();
         self.listener.take();
         self.activity.take();
+        #[cfg(test)]
+        self.installed_test_vm.take();
         self.pins.clear();
         Ok(())
     }

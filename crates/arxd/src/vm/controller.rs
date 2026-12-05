@@ -626,6 +626,7 @@ impl<C: Clock> VmController<C> {
                 after,
                 limit,
                 utc(self.clock.now())?,
+                None,
             )?))
         })
     }
@@ -637,7 +638,8 @@ impl<C: Clock> VmController<C> {
         }
         self.store.transact(|db| {
             let now = utc(self.clock.now())?;
-            if let Some(item) = store::vm_status_rows(db, principal, Some(id), None, 1, now)?.pop()
+            if let Some(item) =
+                store::vm_status_rows(db, principal, Some(id), None, 1, now, None)?.pop()
             {
                 return Ok(Ok(item));
             }

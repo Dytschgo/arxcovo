@@ -605,6 +605,7 @@ async fn dedicated_fake_bridge_schema_audit_and_storage_boundaries() {
         activity.clone(),
         stop.clone(),
         FramePolicy::Opaque,
+        None,
     ));
     let a = connect(&address, &alpha).await;
     let b = connect(&address, &beta).await;
@@ -762,7 +763,7 @@ async fn dedicated_sdk_cancellation(automatic_timeout: bool) {
     let stop = crate::service::Shutdown::default();
     let listener = Listener::bind(&endpoint).unwrap();
     let server =
-        tokio::spawn(listener.run_service(cfg, activity, stop.clone(), FramePolicy::Opaque));
+        tokio::spawn(listener.run_service(cfg, activity, stop.clone(), FramePolicy::Opaque, None));
     let a = connect(&address, &token).await;
     let mut options = PeerRequestOptions::no_options();
     options.timeout = Some(Duration::from_millis(200));

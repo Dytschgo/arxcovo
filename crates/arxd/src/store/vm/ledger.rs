@@ -503,15 +503,17 @@ pub(crate) fn vm_status_rows(
     after: Option<Id>,
     limit: u32,
     now: i64,
+    template: Option<Id>,
 ) -> Result<Vec<VmStatus>> {
     let mut stmt = db.prepare(
         "SELECT v.id,v.template,t.guest,v.state,v.expires_ms,a.cleanup_confirmed
          FROM vm_instances v JOIN vm_templates t ON t.id=v.template
          LEFT JOIN activity a ON a.id=v.cleanup_id
          WHERE v.principal=?1 AND (?2 IS NULL OR v.id=?2) AND (?3 IS NULL OR v.id>?3)
+             AND (?5 IS NULL OR v.template=?5)
          ORDER BY v.id LIMIT ?4",
     )?;
-    let items = stmt.query_map(params![principal, exact, after, limit], |row| {
+    let items = stmt.query_map(params![principal, exact, after, limit, template], |row| {
         let expires: i64 = row.get(4)?;
         let state = match (row.get::<_, i64>(3)?, expires <= now) {
             (0..=4, true) | (4, _) => "teardown",
