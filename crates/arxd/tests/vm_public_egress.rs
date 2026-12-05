@@ -2,6 +2,9 @@
 //! fixtures only; no QEMU, network or elevation. Real egress is
 //! **unverified on real hardware**.
 
+#[path = "vm_public_egress/policy_v1_cases.rs"]
+mod policy_v1_cases;
+
 use std::fmt::Write;
 
 use arxd::{
@@ -417,206 +420,7 @@ fn policy_parse_accepts_exactly_the_v1_contract() {
         "zero deny lines"
     );
 
-    let head = |replace: &str, with: &str| HEAD.replacen(replace, with, 1);
-    let cases: Vec<(String, EgressRefusal, &str)> = vec![
-        (
-            seal(&head("version=1", "version=2"), &SITE),
-            PolicyMalformed,
-            "v2 without its mode line",
-        ),
-        (
-            seal(&head("version=1", "version=3"), &SITE),
-            PolicyVersion,
-            "v3",
-        ),
-        (
-            seal(
-                &head(
-                    "gateway=192.168.1.1\n",
-                    "gateway=192.168.1.1\nhost_port=5000\n",
-                ),
-                &SITE,
-            ),
-            PolicyMalformed,
-            "host port in a v1 policy",
-        ),
-        (
-            seal(&head("version=1\n", ""), &SITE),
-            PolicyVersion,
-            "no version",
-        ),
-        (
-            seal(&head("version=1", "version=01"), &SITE),
-            PolicyVersion,
-            "padded version",
-        ),
-        (
-            seal(&head("interface_index=12", "interface_index=012"), &SITE),
-            PolicyMalformed,
-            "leading zero",
-        ),
-        (
-            seal(&head("interface_index=12", "interface_index=0"), &SITE),
-            PolicyMalformed,
-            "zero index",
-        ),
-        (
-            seal(
-                &head("interface_index=12", "interface_index=4294967296"),
-                &SITE,
-            ),
-            PolicyMalformed,
-            "index overflow",
-        ),
-        (
-            seal(&head("interface_luid=1689399632478208\n", ""), &SITE),
-            PolicyMalformed,
-            "missing luid",
-        ),
-        (
-            seal(
-                &head("interface_luid=1689399632478208", "interface_luid=0"),
-                &SITE,
-            ),
-            PolicyMalformed,
-            "zero luid",
-        ),
-        (
-            seal(
-                &head(
-                    "interface_luid=1689399632478208",
-                    "interface_luid=18446744073709551616",
-                ),
-                &SITE,
-            ),
-            PolicyMalformed,
-            "luid overflow",
-        ),
-        (
-            seal(
-                "version=1\ninterface_luid=1689399632478208\ninterface_index=12\nsource=192.168.1.20\ngateway=192.168.1.1\n",
-                &SITE,
-            ),
-            PolicyMalformed,
-            "reordered",
-        ),
-        (
-            seal(&head("source=192.168.1.20", "source=192.168.01.20"), &SITE),
-            PolicyMalformed,
-            "octet zero",
-        ),
-        (
-            seal(&head("source=192.168.1.20", "source=192.168.1.256"), &SITE),
-            PolicyMalformed,
-            "octet range",
-        ),
-        (
-            seal(&head("gateway=192.168.1.1", "gateway=192.168.1"), &SITE),
-            PolicyMalformed,
-            "short address",
-        ),
-        (
-            seal(
-                &head("gateway=192.168.1.1", "gateway=192.168.1.1/32"),
-                &SITE,
-            ),
-            PolicyMalformed,
-            "gateway cidr",
-        ),
-        (
-            seal(&head("gateway=", "router="), &SITE),
-            PolicyMalformed,
-            "unknown field",
-        ),
-        (seal(HEAD, &["45.12.8.0/0"]), PolicyMalformed, "prefix 0"),
-        (seal(HEAD, &["45.12.8.0/33"]), PolicyMalformed, "prefix 33"),
-        (seal(HEAD, &["45.12.8.1/24"]), PolicyMalformed, "host bits"),
-        (
-            seal(HEAD, &["45.12.8.0/024"]),
-            PolicyMalformed,
-            "padded prefix",
-        ),
-        (seal(HEAD, &["45.12.8.0"]), PolicyMalformed, "no prefix"),
-        (
-            seal(HEAD, &["45.12.8.0/24", "45.12.8.0/24"]),
-            PolicyMalformed,
-            "duplicate",
-        ),
-        (seal(HEAD, &[" 45.12.8.0/24"]), PolicyMalformed, "space"),
-        (
-            seal(&head("source=192.168.1.20", "source=0.0.0.0"), &SITE),
-            PolicyMalformed,
-            "unspecified source",
-        ),
-        (
-            seal(&head("gateway=192.168.1.1", "gateway=0.0.0.0"), &SITE),
-            PolicyMalformed,
-            "unspecified gateway",
-        ),
-        (
-            seal(&head("gateway=192.168.1.1", "gateway=192.168.1.20"), &SITE),
-            PolicyIncomplete,
-            "gateway is source",
-        ),
-        (
-            seal(&head("source=192.168.1.20", "source=45.13.0.20"), &SITE),
-            PolicyIncomplete,
-            "unenrolled public source",
-        ),
-        (
-            seal(&head("gateway=192.168.1.1", "gateway=45.13.0.1"), &SITE),
-            PolicyIncomplete,
-            "unenrolled public gateway",
-        ),
-        (text.replace('\n', "\r\n"), PolicyMalformed, "CRLF"),
-        (
-            text.trim_end_matches('\n').to_owned(),
-            PolicyMalformed,
-            "no final LF",
-        ),
-        (format!("{text}\n"), PolicyMalformed, "blank tail"),
-        (
-            format!("{text}deny=45.12.10.0/24\n"),
-            PolicyMalformed,
-            "line after fingerprint",
-        ),
-        (
-            text.replacen("deny=45.12.8.0/24\n", "", 1),
-            PolicyFingerprint,
-            "dropped line",
-        ),
-        (
-            text.replacen("45.12.9.7/32", "45.12.9.8/32", 1),
-            PolicyFingerprint,
-            "edited line",
-        ),
-        (
-            format!("{}{}\n", &text[..text.len() - 65], digest.to_uppercase()),
-            PolicyMalformed,
-            "uppercase digest",
-        ),
-        (
-            format!("{}{}\n", &text[..text.len() - 65], &digest[..63]),
-            PolicyMalformed,
-            "short digest",
-        ),
-        (
-            seal(HEAD, &SITE).replacen("fingerprint=", "digest=", 1),
-            PolicyMalformed,
-            "no fingerprint",
-        ),
-        (String::new(), PolicyMalformed, "empty"),
-        (
-            format!(
-                "{text}{}",
-                "x".repeat(usize::try_from(MAX_POLICY_BYTES).expect("policy bound fits in usize"))
-            ),
-            PolicyMalformed,
-            "oversized",
-        ),
-        ("{\"version\":1}".to_owned(), PolicyMalformed, "json"),
-    ];
-    for (bytes, refusal, label) in cases {
+    for (bytes, refusal, label) in policy_v1_cases::malformed_cases(&text, digest) {
         assert_eq!(
             PublicEgressPolicy::parse(bytes.as_bytes()),
             Err(refusal),
@@ -649,6 +453,76 @@ fn tcp(address: Ipv4Addr, port: u16) -> GuestFlow {
 fn deny_matcher_covers_every_frozen_range_before_and_after_translation() {
     let policy = policy();
     let route = route();
+    let identity = Some;
+    assert_frozen_ranges(&policy, route);
+
+    // Enrolled inventory: public-numbered LAN and hairpin WAN.
+    for address in [Ipv4Addr::new(45, 12, 8, 77), Ipv4Addr::new(45, 12, 9, 7)] {
+        assert_eq!(
+            policy.admit_flow(tcp(address, 443), identity, Some(&route)),
+            Err(FlowRefusal::Denied)
+        );
+        assert_eq!(
+            policy.admit_flow(tcp(PUBLIC, 443), |_| Some(address), Some(&route)),
+            Err(FlowRefusal::DeniedAfterTranslation)
+        );
+    }
+    // The slirp aliases are dropped before translation even when slirp would
+    // map the DNS alias to a public host resolver.
+    for alias in [Ipv4Addr::new(10, 0, 2, 2), Ipv4Addr::new(10, 0, 2, 3)] {
+        assert_eq!(
+            policy.admit_flow(
+                tcp(alias, 53),
+                |_| Some(Ipv4Addr::new(8, 8, 8, 8)),
+                Some(&route)
+            ),
+            Err(FlowRefusal::Synthetic)
+        );
+    }
+    // Public neighbours of the ranges, outside the enrolled inventory, pass.
+    for address in [
+        Ipv4Addr::new(1, 0, 0, 0),
+        Ipv4Addr::new(9, 255, 255, 255),
+        Ipv4Addr::new(11, 0, 0, 0),
+        Ipv4Addr::new(100, 63, 255, 255),
+        Ipv4Addr::new(100, 128, 0, 0),
+        Ipv4Addr::new(126, 255, 255, 255),
+        Ipv4Addr::new(128, 0, 0, 0),
+        Ipv4Addr::new(172, 15, 255, 255),
+        Ipv4Addr::new(172, 32, 0, 0),
+        Ipv4Addr::new(192, 0, 1, 0),
+        Ipv4Addr::new(198, 17, 255, 255),
+        Ipv4Addr::new(198, 20, 0, 0),
+        Ipv4Addr::new(223, 255, 255, 255),
+        Ipv4Addr::new(45, 12, 9, 6),
+    ] {
+        assert_eq!(
+            policy.admit_flow(tcp(address, 443), identity, Some(&route)),
+            Ok(SocketAddrV4::new(address, 443)),
+            "{address}"
+        );
+    }
+    for transport in [Transport::Icmp, Transport::Other(47)] {
+        let flow = GuestFlow {
+            transport,
+            destination: SocketAddrV4::new(PUBLIC, 1),
+        };
+        assert_eq!(
+            policy.admit_flow(flow, identity, Some(&route)),
+            Err(FlowRefusal::Transport)
+        );
+    }
+    assert_eq!(
+        policy.admit_flow(tcp(PUBLIC, 0), identity, Some(&route)),
+        Err(FlowRefusal::Port)
+    );
+    assert_eq!(
+        policy.admit_flow(tcp(PUBLIC, 443), |_| None, Some(&route)),
+        Err(FlowRefusal::Untranslatable)
+    );
+}
+
+fn assert_frozen_ranges(policy: &PublicEgressPolicy, route: RouteObservation) {
     let identity = Some;
     // An independent literal copy, so dropping or widening an entry fails.
     assert_eq!(
@@ -725,70 +599,6 @@ fn deny_matcher_covers_every_frozen_range_before_and_after_translation() {
             );
         }
     }
-    // Enrolled inventory: public-numbered LAN and hairpin WAN.
-    for address in [Ipv4Addr::new(45, 12, 8, 77), Ipv4Addr::new(45, 12, 9, 7)] {
-        assert_eq!(
-            policy.admit_flow(tcp(address, 443), identity, Some(&route)),
-            Err(FlowRefusal::Denied)
-        );
-        assert_eq!(
-            policy.admit_flow(tcp(PUBLIC, 443), |_| Some(address), Some(&route)),
-            Err(FlowRefusal::DeniedAfterTranslation)
-        );
-    }
-    // The slirp aliases are dropped before translation even when slirp would
-    // map the DNS alias to a public host resolver.
-    for alias in [Ipv4Addr::new(10, 0, 2, 2), Ipv4Addr::new(10, 0, 2, 3)] {
-        assert_eq!(
-            policy.admit_flow(
-                tcp(alias, 53),
-                |_| Some(Ipv4Addr::new(8, 8, 8, 8)),
-                Some(&route)
-            ),
-            Err(FlowRefusal::Synthetic)
-        );
-    }
-    // Public neighbours of the ranges, outside the enrolled inventory, pass.
-    for address in [
-        Ipv4Addr::new(1, 0, 0, 0),
-        Ipv4Addr::new(9, 255, 255, 255),
-        Ipv4Addr::new(11, 0, 0, 0),
-        Ipv4Addr::new(100, 63, 255, 255),
-        Ipv4Addr::new(100, 128, 0, 0),
-        Ipv4Addr::new(126, 255, 255, 255),
-        Ipv4Addr::new(128, 0, 0, 0),
-        Ipv4Addr::new(172, 15, 255, 255),
-        Ipv4Addr::new(172, 32, 0, 0),
-        Ipv4Addr::new(192, 0, 1, 0),
-        Ipv4Addr::new(198, 17, 255, 255),
-        Ipv4Addr::new(198, 20, 0, 0),
-        Ipv4Addr::new(223, 255, 255, 255),
-        Ipv4Addr::new(45, 12, 9, 6),
-    ] {
-        assert_eq!(
-            policy.admit_flow(tcp(address, 443), identity, Some(&route)),
-            Ok(SocketAddrV4::new(address, 443)),
-            "{address}"
-        );
-    }
-    for transport in [Transport::Icmp, Transport::Other(47)] {
-        let flow = GuestFlow {
-            transport,
-            destination: SocketAddrV4::new(PUBLIC, 1),
-        };
-        assert_eq!(
-            policy.admit_flow(flow, identity, Some(&route)),
-            Err(FlowRefusal::Transport)
-        );
-    }
-    assert_eq!(
-        policy.admit_flow(tcp(PUBLIC, 0), identity, Some(&route)),
-        Err(FlowRefusal::Port)
-    );
-    assert_eq!(
-        policy.admit_flow(tcp(PUBLIC, 443), |_| None, Some(&route)),
-        Err(FlowRefusal::Untranslatable)
-    );
 }
 
 #[test]
@@ -930,42 +740,7 @@ fn custody_reads_the_pinned_policy_read_only_through_a_held_handle() {
     assert_eq!(custodied.policy(), &policy());
     assert_eq!(custodied.verify(), Ok(()));
 
-    let other = ArtifactPin {
-        sha256: [0; 32],
-        ..pin
-    };
-    let longer = ArtifactPin {
-        size: pin.size + 1,
-        ..pin
-    };
-    assert_eq!(
-        CustodiedPolicy::open(dir.path(), "policy.txt", other).unwrap_err(),
-        PolicyMismatch
-    );
-    assert_eq!(
-        CustodiedPolicy::open(dir.path(), "policy.txt", longer).unwrap_err(),
-        PolicyMismatch
-    );
-    for name in [
-        "missing.txt",
-        "../policy.txt",
-        ".policy",
-        "a/b",
-        "",
-        "policy.txt.",
-    ] {
-        assert_eq!(
-            CustodiedPolicy::open(dir.path(), name, pin).unwrap_err(),
-            PolicyCustody,
-            "{name:?}"
-        );
-    }
-    let bad = seal(HEAD, &["45.12.8.1/24"]);
-    let bad_pin = dir.write("bad.txt", bad.as_bytes());
-    assert_eq!(
-        CustodiedPolicy::open(dir.path(), "bad.txt", bad_pin).unwrap_err(),
-        PolicyMalformed
-    );
+    assert_policy_input_refusals(&dir, pin);
     // A second hard link to the policy is refused.
     let linked = dir.write("linked.txt", body.as_bytes());
     std::fs::hard_link(dir.path().join("linked.txt"), dir.path().join("alias.txt")).unwrap();
@@ -1039,6 +814,46 @@ fn custody_reads_the_pinned_policy_read_only_through_a_held_handle() {
             .open(dir.path().join("policy.txt"))
             .is_err(),
         "held policy is writable"
+    );
+}
+
+fn assert_policy_input_refusals(dir: &PrivateDir, pin: ArtifactPin) {
+    use EgressRefusal::*;
+    let other = ArtifactPin {
+        sha256: [0; 32],
+        ..pin
+    };
+    let longer = ArtifactPin {
+        size: pin.size + 1,
+        ..pin
+    };
+    assert_eq!(
+        CustodiedPolicy::open(dir.path(), "policy.txt", other).unwrap_err(),
+        PolicyMismatch
+    );
+    assert_eq!(
+        CustodiedPolicy::open(dir.path(), "policy.txt", longer).unwrap_err(),
+        PolicyMismatch
+    );
+    for name in [
+        "missing.txt",
+        "../policy.txt",
+        ".policy",
+        "a/b",
+        "",
+        "policy.txt.",
+    ] {
+        assert_eq!(
+            CustodiedPolicy::open(dir.path(), name, pin).unwrap_err(),
+            PolicyCustody,
+            "{name:?}"
+        );
+    }
+    let bad = seal(HEAD, &["45.12.8.1/24"]);
+    let bad_pin = dir.write("bad.txt", bad.as_bytes());
+    assert_eq!(
+        CustodiedPolicy::open(dir.path(), "bad.txt", bad_pin).unwrap_err(),
+        PolicyMalformed
     );
 }
 
@@ -1191,7 +1006,52 @@ fn admission_refuses_missing_or_mismatched_evidence_with_typed_reasons() {
         (admit(&restricted, full), PlanMismatch),
         (admit(&respelled_plan, full), PolicyMismatch),
     ];
-    for (evidence, refusal) in [
+    for (evidence, refusal) in forged_policy_cases(full, &unenrolled, &other_policy) {
+        checked.push((admit(&forged_plan, evidence), refusal));
+    }
+    // Only a Windows drive path can name a plan input, so the bound plan is
+    // sealed from the held objects there; POSIX custody cannot bind at all.
+    #[cfg(windows)]
+    {
+        let policy = custodied.artifact().unwrap();
+        let image = executable.artifact().unwrap();
+        let bound = inputs.recipe(
+            &image,
+            BootPurpose::InstalledStaticWeb(&lease, StaticNetwork::PublicEgress(&policy)),
+        );
+        let bound = bound.plan().unwrap();
+        let drifted = RouteObservation {
+            gateway: Ipv4Addr::new(192, 168, 1, 254),
+            ..route
+        };
+        let stock_profile = enrolled_profile(pin, stock);
+        for (evidence, refusal) in bound_policy_cases(full, &drifted, &other_policy, &stock_profile)
+        {
+            checked.push((admit(&bound, evidence), refusal));
+        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = stock;
+        assert_eq!(custodied.artifact().unwrap_err(), PolicyCustody);
+        assert_eq!(executable.artifact().unwrap_err(), BinaryCustody);
+    }
+    for (result, refusal) in checked {
+        assert_eq!(result, Err(refusal));
+        assert_eq!(
+            NativeRefusal::from(refusal),
+            NativeRefusal::NetworkFenceUnverified
+        );
+    }
+}
+
+fn forged_policy_cases<'a>(
+    full: EgressEvidence<'a>,
+    unenrolled: &'a VmRuntimeProfile,
+    other_policy: &'a VmRuntimeProfile,
+) -> [(EgressEvidence<'a>, EgressRefusal); 7] {
+    use EgressRefusal::*;
+    [
         // Enrollment is checked before custody, so no evidence at all, or a
         // missing held policy without a profile, refuses as `Unenrolled`.
         (EgressEvidence::default(), Unenrolled),
@@ -1219,86 +1079,62 @@ fn admission_refuses_missing_or_mismatched_evidence_with_typed_reasons() {
         ),
         (
             EgressEvidence {
-                profile: Some(&unenrolled),
+                profile: Some(unenrolled),
                 ..full
             },
             Unenrolled,
         ),
         (
             EgressEvidence {
-                profile: Some(&other_policy),
+                profile: Some(other_policy),
                 ..full
             },
             PolicyMismatch,
         ),
         (full, PolicyMismatch),
-    ] {
-        checked.push((admit(&forged_plan, evidence), refusal));
-    }
-    // Only a Windows drive path can name a plan input, so the bound plan is
-    // sealed from the held objects there; POSIX custody cannot bind at all.
-    #[cfg(windows)]
-    {
-        let policy = custodied.artifact().unwrap();
-        let image = executable.artifact().unwrap();
-        let bound = inputs.recipe(
-            &image,
-            BootPurpose::InstalledStaticWeb(&lease, StaticNetwork::PublicEgress(&policy)),
-        );
-        let bound = bound.plan().unwrap();
-        let drifted = RouteObservation {
-            gateway: Ipv4Addr::new(192, 168, 1, 254),
-            ..route
-        };
-        let stock_profile = enrolled_profile(pin, stock);
-        for (evidence, refusal) in [
-            (
-                EgressEvidence {
-                    route: None,
-                    ..full
-                },
-                RouteUnknown,
-            ),
-            (
-                EgressEvidence {
-                    route: Some(&drifted),
-                    ..full
-                },
-                RouteMismatch,
-            ),
-            (
-                EgressEvidence {
-                    profile: Some(&other_policy),
-                    ..full
-                },
-                PolicyMismatch,
-            ),
-            (
-                EgressEvidence {
-                    profile: Some(&stock_profile),
-                    ..full
-                },
-                BinaryStock,
-            ),
-            // No reviewed build exists yet, so even a complete set refuses.
-            (full, BinaryUnqualified),
-        ] {
-            checked.push((admit(&bound, evidence), refusal));
-        }
-    }
-    #[cfg(unix)]
-    {
-        let _ = stock;
-        assert_eq!(custodied.artifact().unwrap_err(), PolicyCustody);
-        assert_eq!(executable.artifact().unwrap_err(), BinaryCustody);
-    }
-    for (result, refusal) in checked {
-        assert_eq!(result, Err(refusal));
-        assert_eq!(
-            NativeRefusal::from(refusal),
-            NativeRefusal::NetworkFenceUnverified
-        );
-    }
+    ]
+}
+
+#[cfg(windows)]
+fn bound_policy_cases<'a>(
+    full: EgressEvidence<'a>,
+    drifted: &'a RouteObservation,
+    other_policy: &'a VmRuntimeProfile,
+    stock_profile: &'a VmRuntimeProfile,
+) -> [(EgressEvidence<'a>, EgressRefusal); 5] {
+    use EgressRefusal::*;
+    [
+        (
+            EgressEvidence {
+                route: None,
+                ..full
+            },
+            RouteUnknown,
+        ),
+        (
+            EgressEvidence {
+                route: Some(drifted),
+                ..full
+            },
+            RouteMismatch,
+        ),
+        (
+            EgressEvidence {
+                profile: Some(other_policy),
+                ..full
+            },
+            PolicyMismatch,
+        ),
+        (
+            EgressEvidence {
+                profile: Some(stock_profile),
+                ..full
+            },
+            BinaryStock,
+        ),
+        // No reviewed build exists yet, so even a complete set refuses.
+        (full, BinaryUnqualified),
+    ]
 }
 
 /// Permissions that drift after custody opened are caught at verification,
@@ -1359,23 +1195,26 @@ fn custody_rechecks_the_held_anchor_and_leaf_at_verification() {
 /// can produce one. The two bypasses do not compile:
 ///
 /// - `serde_json::from_value::<VmRuntimeProfile>(..)` needs `Deserialize`,
-///   which the type does not implement. The probe below observes that at
-///   compile time: the inherent `deserializable` exists only when the bound
-///   holds, and method resolution otherwise picks the trait default.
+///   which the type does not implement. The probe selects the owned trait
+///   implementation when the bound holds and the borrowed implementation
+///   otherwise.
 /// - `VmRuntimeProfile(..)` or a struct literal needs its private field,
 ///   visible only inside `arxd::config`.
 #[test]
 fn only_parse_can_produce_the_profile_that_admission_reads() {
     use std::marker::PhantomData;
     struct Probe<T>(PhantomData<T>);
-    trait Fallback {
-        fn deserializable(&self) -> bool {
+    trait Deserializable {
+        fn deserializable(self) -> bool;
+    }
+    // Method lookup borrows the probe only when the owned implementation is unavailable.
+    impl<T> Deserializable for &Probe<T> {
+        fn deserializable(self) -> bool {
             false
         }
     }
-    impl<T> Fallback for Probe<T> {}
-    impl<T: serde::de::DeserializeOwned> Probe<T> {
-        fn deserializable(&self) -> bool {
+    impl<T: serde::de::DeserializeOwned> Deserializable for Probe<T> {
+        fn deserializable(self) -> bool {
             true
         }
     }
