@@ -998,7 +998,7 @@ pub(crate) fn nt_open_child(
         Foundation::{
             OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
         },
-        System::IO::IO_STATUS_BLOCK,
+        System::IO::{IO_STATUS_BLOCK, IO_STATUS_BLOCK_0},
     };
     if name.len() > usize::from(u16::MAX) / 2 {
         return Err(io::Error::other("name too long"));
@@ -1019,8 +1019,12 @@ pub(crate) fn nt_open_child(
         SecurityQualityOfService: null(),
     };
     let mut handle = null_mut();
-    // Zero is a valid initial state for this output-only status block.
-    let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    let mut status_block = IO_STATUS_BLOCK {
+        Anonymous: IO_STATUS_BLOCK_0 {
+            Pointer: null_mut(),
+        },
+        Information: 0,
+    };
     // `units` and `parent` live through the call. The object name is not retained.
     let status = unsafe {
         NtCreateFile(
@@ -1148,13 +1152,19 @@ mod tests {
     #[test]
     fn created_file_reports_id_final_path_and_event_wait() {
         use std::io::Read;
-        use windows_sys::Wdk::Storage::FileSystem::{
-            FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-        };
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ,
-            FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            OPEN_EXISTING, SYNCHRONIZE,
+        use windows_sys::{
+            Wdk::Storage::FileSystem::{
+                FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+                FILE_SYNCHRONOUS_IO_NONALERT,
+            },
+            Win32::{
+                Foundation::ERROR_FILE_NOT_FOUND,
+                Storage::FileSystem::{
+                    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ,
+                    FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                    OPEN_EXISTING, SYNCHRONIZE,
+                },
+            },
         };
         let dir = std::env::temp_dir().join(format!("arx-win32-file-{}", current_process_id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1188,16 +1198,23 @@ mod tests {
             FILE_FLAG_BACKUP_SEMANTICS,
         )
         .unwrap();
-        let child = nt_open_child(
-            parent.as_handle(),
-            &"leaf.txt".encode_utf16().collect::<Vec<_>>(),
-            FILE_GENERIC_READ,
-            FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_READ,
-            1,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
-        )
-        .unwrap();
+        let open = |name: &str| {
+            nt_open_child(
+                parent.as_handle(),
+                &name.encode_utf16().collect::<Vec<_>>(),
+                FILE_GENERIC_READ,
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ,
+                FILE_OPEN,
+                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            )
+        };
+        let missing = open("missing.txt").unwrap_err();
+        assert_eq!(
+            missing.raw_os_error(),
+            Some(ERROR_FILE_NOT_FOUND.cast_signed())
+        );
+        let child = open("leaf.txt").unwrap();
         let mut opened = File::from(child);
         let mut body = String::new();
         opened.read_to_string(&mut body).unwrap();
