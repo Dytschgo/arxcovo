@@ -123,20 +123,22 @@ struct Release {
     micro: u16,
 }
 
+type Record = ResponseRecord<Value>;
+
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Record {
-    Reply(Reply),
+enum ResponseRecord<T> {
+    Reply(Reply<T>),
     Error(RemoteError),
     Event(Event),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Reply {
+struct Reply<T> {
     id: u64,
     #[serde(rename = "return")]
-    result: Value,
+    result: T,
 }
 
 #[derive(Deserialize)]
@@ -214,6 +216,13 @@ struct Stream<R, W> {
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<R, W> {
     /// Cancel-safe: a dropped call keeps its partial record for the next one.
     async fn record<T: serde::de::DeserializeOwned>(&mut self) -> Result<T, ChannelError> {
+        self.read_record(false).await
+    }
+
+    async fn read_record<T: serde::de::DeserializeOwned>(
+        &mut self,
+        object_only: bool,
+    ) -> Result<T, ChannelError> {
         loop {
             match self.reader.read_u8().await {
                 Ok(b'\n') => break,
@@ -226,6 +235,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<R, W> {
             }
         }
         let bytes = std::mem::take(&mut self.pending);
+        if object_only && bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(ChannelError::Invalid);
+        }
         serde_json::from_slice(&bytes).map_err(|_| ChannelError::Invalid)
     }
 
@@ -241,7 +253,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<R, W> {
             Command::DriftArm(arm) => ("x-arx-drift-arm", Some(arm.arguments().clone())),
             #[cfg(any(test, all(windows, target_arch = "x86_64")))]
             Command::DriftRelease => ("x-arx-drift-release", None),
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
             Command::Accelerators => ("query-accelerators", None),
             Command::Continue => ("cont", None),
             Command::Powerdown => ("system_powerdown", None),
@@ -263,11 +275,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<R, W> {
         Ok((id, request))
     }
 
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     async fn await_reply(&mut self, id: u64, events: &mut Events) -> Result<Value, ChannelError> {
+        self.await_reply_as(id, events, false).await
+    }
+
+    async fn await_reply_as<T: serde::de::DeserializeOwned>(
+        &mut self,
+        id: u64,
+        events: &mut Events,
+        object_only: bool,
+    ) -> Result<T, ChannelError> {
         loop {
             let record = if let Some(installer) = &events.installer {
                 let deadline = installer.deadline();
-                let record = timeout_at(deadline, self.record())
+                let record = timeout_at(deadline, self.read_record(object_only))
                     .await
                     .map_err(|_| ChannelError::Timeout)??;
                 if Instant::now() >= deadline {
@@ -275,17 +297,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<R, W> {
                 }
                 record
             } else {
-                self.record().await?
+                self.read_record(object_only).await?
             };
             match record {
-                Record::Reply(reply) if reply.id == id => return Ok(reply.result),
-                Record::Error(error) if error.id == id => {
+                ResponseRecord::Reply(reply) if reply.id == id => return Ok(reply.result),
+                ResponseRecord::Error(error) if error.id == id => {
                     if error.error.class.is_empty() || error.error.desc.is_empty() {
                         return Err(ChannelError::Invalid);
                     }
                     return Err(ChannelError::Remote);
                 }
-                Record::Event(event) => events.observe(event)?,
+                ResponseRecord::Event(event) => events.observe(event)?,
                 _ => return Err(ChannelError::Unexpected),
             }
         }
@@ -296,13 +318,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<R, W> {
         command: Command<'_>,
         events: &mut Events,
     ) -> Result<Value, ChannelError> {
+        self.command_reply(command, events, false).await
+    }
+
+    async fn command_reply<T: serde::de::DeserializeOwned>(
+        &mut self,
+        command: Command<'_>,
+        events: &mut Events,
+        object_only: bool,
+    ) -> Result<T, ChannelError> {
         let (id, request) = self.prepare_command(&command)?;
         self.writer
             .write_all(request.as_bytes())
             .await
             .map_err(|_| ChannelError::Io)?;
         self.writer.flush().await.map_err(|_| ChannelError::Io)?;
-        self.await_reply(id, events).await
+        self.await_reply_as(id, events, object_only).await
     }
 
     #[cfg(any(test, all(windows, target_arch = "x86_64")))]
@@ -331,7 +362,7 @@ enum Command<'a> {
     DriftArm(&'a refusal_trace::DriftArm),
     #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     DriftRelease,
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
     Accelerators,
     Continue,
     Powerdown,
@@ -709,6 +740,58 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         Err(ChannelError::Unexpected)
     }
 
+    /// Observe active KVM on an owned QEMU child held at prelaunch. Both
+    /// read-only queries share the earlier of the caller's cutoff and the
+    /// QMP setup deadline.
+    ///
+    /// # Errors
+    ///
+    /// Refuses invalid replies, any state other than KVM at prelaunch, and
+    /// channel errors. A failed observation consumes the stream.
+    #[cfg(any(test, target_os = "linux"))]
+    pub async fn observe_kvm_prelaunch(
+        &mut self,
+        cancel: &Shutdown,
+        cutoff: Instant,
+    ) -> Result<(), ChannelError> {
+        let mut stream = self.stream.take().ok_or(ChannelError::Closed)?;
+        if self.started || self.installer.is_some() {
+            return Err(ChannelError::Unexpected);
+        }
+
+        let deadline = cutoff.min(setup_deadline(None));
+        let mut events = Events::default();
+        bounded(cancel, deadline, async {
+            check_observation_cutoff(cancel, deadline)?;
+            let AcceleratorInfo::Object { enabled, present } = stream
+                .command_reply(Command::Accelerators, &mut events, true)
+                .await?;
+            if enabled != Accelerator::Kvm
+                || !present.contains(&Accelerator::Kvm)
+                || present.len() > 8
+                || present
+                    .iter()
+                    .enumerate()
+                    .any(|(i, name)| present[..i].contains(name))
+                || events.guest_shutdown
+            {
+                return Err(ChannelError::Unexpected);
+            }
+
+            check_observation_cutoff(cancel, deadline)?;
+            let PrelaunchStatus::Object { running, status } = stream
+                .command_reply(Command::Status, &mut events, true)
+                .await?;
+            if running || status != RunStatus::Prelaunch || events.guest_shutdown {
+                return Err(ChannelError::Unexpected);
+            }
+            check_observation_cutoff(cancel, deadline)
+        })
+        .await?;
+        self.stream = Some(stream);
+        Ok(())
+    }
+
     /// One-time release of the `-S` hold. `revalidate` runs after the
     /// prelaunch status receipt and before `cont`; `false` sends no `cont`
     /// and closes the channel.
@@ -1057,6 +1140,53 @@ fn empty(value: &Value) -> Result<(), ChannelError> {
         Err(ChannelError::Invalid)
     }
 }
+
+// QEMU v11.1.3 qapi/accelerator.json. The named untagged variant requires
+// a JSON object and preserves duplicate-field errors during typed decoding.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum AcceleratorInfo {
+    Object {
+        enabled: Accelerator,
+        present: Vec<Accelerator>,
+    },
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Accelerator {
+    Hvf,
+    Kvm,
+    Mshv,
+    Nvmm,
+    Qtest,
+    Tcg,
+    Whpx,
+    Xen,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum PrelaunchStatus {
+    Object { running: bool, status: RunStatus },
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn check_observation_cutoff(cancel: &Shutdown, deadline: Instant) -> Result<(), ChannelError> {
+    if cancel.is_cancelled() {
+        return Err(ChannelError::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(ChannelError::Timeout);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod kvm_tests;
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod accelerator_tests {
