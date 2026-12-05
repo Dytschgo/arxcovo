@@ -1,5 +1,51 @@
 # Arxcovo progress
 
+## Ratchet batch 20 (2026-12-05)
+
+*The last merged PR at this checkpoint was [#632](https://github.com/Dytschgo/arxcovo/pull/632) at `df94760138d25082c0d8dbaa9b57936fe0c2b94c`. Main CI is green. This checkpoint is **53/53 consecutive green ratchet merges**.*
+
+### Merges
+
+At `2026-12-04T18:07Z`, `cursor/grok-4.7` reached its weekly usage limit. Builders and separate independent reviewers then ran on Gemini 4 Neon high under the `Neon ↔ Grok` provider-block chain in force at the time. The prior checkpoint [#628](https://github.com/Dytschgo/arxcovo/pull/628) passed [main CI 47430021575](https://github.com/Dytschgo/arxcovo/actions/runs/47430021575), and its docs batch [#629](https://github.com/Dytschgo/arxcovo/pull/629) passed [main CI 47432399556](https://github.com/Dytschgo/arxcovo/actions/runs/47432399556) as merge 50. The table records merges 51–53 in main order.
+
+| PR and main SHA | Purpose and outcome | Builder | Review |
+| --- | --- | --- | --- |
+| [#630](https://github.com/Dytschgo/arxcovo/pull/630) `20a0b15b89821b28249ef8cbdb5d57bec6102f63` | `test(ratchet): measure and strengthen cluster pki ca fence`. 23rd mutation scope `cluster-pki-ca-fence` (`crates/arxd/src/cluster/pki/ca.rs`, 6 Windows shards). Hosted baseline **75.68%** (56/74, [run 47425621078](https://github.com/Dytschgo/arxcovo/actions/runs/47425621078)) to **97.30%** raw / **100.00%** non-equivalent (72/74, [run 47436077365](https://github.com/Dytschgo/arxcovo/actions/runs/47436077365)). Two survivors at `ca.rs:21:19` are equivalent because `time` 0.3.55 has no `large-dates`. [Main CI 47446405171](https://github.com/Dytschgo/arxcovo/actions/runs/47446405171) attempt 2 green (attempt 1 hit the Windows flake `mcp::vm::selected_test::journey::closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger` at `journey.rs:604`, `test_inconclusive`). | Gemini 4 Neon high (0/3) | Separate independent Gemini 4 Neon high PASS/PASS |
+| [#631](https://github.com/Dytschgo/arxcovo/pull/631) `c3c29b3ee63b89de9074867eaaf6d935ce33f508` | `style: reduce pedantic warnings below 450`. `clippy_pedantic_warnings` **590 → 437** (−153, −89.2% from 4,049) across 127 files. Zero new `#[allow]` or `#[expect]` attributes, one removed. `unsafe_blocks` 1,231. [Main CI 47449084239](https://github.com/Dytschgo/arxcovo/actions/runs/47449084239) green. | Gemini 4 Neon high (0/3) | Separate independent Gemini 4 Neon high PASS/PASS |
+| [#632](https://github.com/Dytschgo/arxcovo/pull/632) `df94760138d25082c0d8dbaa9b57936fe0c2b94c` | `test(ratchet): measure and strengthen cluster membership fence`. 24th mutation scope `cluster-membership-fence` (`crates/arxd/src/cluster/membership.rs`, 4 Windows shards). Hosted baseline **90.16%** (55/61, [run 47446787116](https://github.com/Dytschgo/arxcovo/actions/runs/47446787116)) to **93.44%** raw / **100.00%** non-equivalent (57/61, [run 47455237222](https://github.com/Dytschgo/arxcovo/actions/runs/47455237222)). Four survivors in `Membership::decode` are equivalent because decode consumes at most 3,605 bytes under the 4,096-byte cap. New `tools/ratchet/test_mutants_scopes.py` keeps `test_ratchet.py` under 2,000 lines. [Main CI 47463252137](https://github.com/Dytschgo/arxcovo/actions/runs/47463252137) green. | Gemini 4 Neon high (0/3) | Separate independent Gemini 4 Neon high PASS/PASS |
+
+### Metrics on main `df947601`
+
+| Metric | Value |
+| --- | --- |
+| `rust_files_over_2000_lines` | 0 (baseline 32) |
+| `clippy_pedantic_warnings` | 437 (baseline 4,049) |
+| `unsafe_blocks` | 1,231 (baseline 1,545) |
+| `known_issue_weight` | 53 |
+| Mutation scopes | 24 |
+
+### Sentinel ADR 0091 single-account L2 (2026-12-05)
+
+- **L2 via ADR 0088 Path A (Arch/Omarchy).** Card 1 timed out after 15 minutes in a thread the owner was not viewing. No retry. The owner authorized card 2 directly in the `sentinel` thread. Result `exit=0 marker=yes sudo-cleared=yes`. Evidence tokens `arxcovo: removed`, `sudoers.d-unchanged`, `L2-OK`. Block `linux/L2.sh` SHA-256 `5fa9469c43c4d42d1b03bafb220f8d5c759939d3e679f2370763359d988cc953`. Reproducible `arxd @fd7ac968` build pin `95cfe733b4d00b40f011ade56dd7ddc2c06d338c35b8a3b6a880442d06099758`. At execution, Neon and Grok were disabled on `sentinel`, so L2 used the one-off Codex route. [ADR 0088](adr/0088-homelab-agent-sudo-via-secret-cards.md) and [ADR 0091](adr/0091-linux-owner-account-service-profile.md).
+- **Non-root live verification `ADR0091-LIVE-OK`.**
+  - **T1** Binary pin matched.
+  - **T2** systemd active and enabled, sole drop-in, empty `User`, `NoNewPrivileges`, `ProtectSystem=full`, `ProtectHome`, `PrivateTmp`, bounding set exactly chown/setgid/setuid, `NRestarts=0`.
+  - **T3** `/proc` confirmed root UID/GID, `NoNewPrivs=1`, `CapBnd=0xc1`.
+  - **T4** `arxd.sock` mode `0600`, owned by the configured client login. In service mode, `local_unix.rs` sets ownership to `client_identity`.
+  - **T5** Live MCP over rmcp 3.9.0. `list_hosts` returned `linux/x86_64`, `execution.available=false`, reason `owner_session_absent`.
+  - **T6** `run_command` refused with `owner_session_absent`.
+  - **T7** Journal skipped because access requires root.
+  - **T8** Non-root `service status` refused with `arxd: service-owner-required` (exit 4).
+- The coordinator’s brief template used `marker=<L2-OK|no>`. The reviewed Rev 7 wrapper writes the canonical audit format `marker=<yes|no>`.
+- **Root live verification L2V passed at 02:37 UTC.** Independent Gemini 4 Neon high review passed after one correction. Codex Sol high ran the reviewed block on Sentinel with one owner-authorized sudo card. The service journal had 12 lines, zero alerts and a clean last start. The service went from running/enabled to stopped/disabled and back to running/enabled. The binary, unit, drop-in, config and sudoers directory checks passed. Audit `2026-12-05T02:37:51Z host=linux block=L2V sha256=886ca407cca3ef043b0392c6dfd2d6082133e53c9bb2930303dff95a4825d4a1 exit=0 marker=yes sudo-cleared=yes`.
+
+### Open work and acceptance gates
+
+- **Sentinel** reboot persistence and owner-session command execution remain **unverified on real hardware**. The live MCP probe returned `owner_session_absent`.
+- **Homelab observer packet:** Re-pin still needed before live deployment. The pending re-pin includes [#556](https://github.com/Dytschgo/arxcovo/pull/556), [#563](https://github.com/Dytschgo/arxcovo/pull/563), and [#595](https://github.com/Dytschgo/arxcovo/pull/595).
+- **Owner input still open:** [#555](https://github.com/Dytschgo/arxcovo/pull/555) ADR 0090, [#487](https://github.com/Dytschgo/arxcovo/pull/487) parked, and the owner-present G2 service smoke session ([G2 prep #520](https://github.com/Dytschgo/arxcovo/pull/520) · [G2 evidence #524](https://github.com/Dytschgo/arxcovo/pull/524)).
+- **V1 owner testing begins (2026-12-05).** The owner is starting hands-on testing on build `df94760138d25082c0d8dbaa9b57936fe0c2b94c`. A separate docs PR will provide the owner test kit and v1 feedback intake. Ratchet lanes do not touch the owner’s test install.
+
 ## Ratchet batch 19 (2026-12-04)
 
 *The last merged PR at this checkpoint was [#628](https://github.com/Dytschgo/arxcovo/pull/628) at `20f75ea3` (`2026-12-04T21:34:57Z`). Main CI on that commit was still pending at this docs snapshot. This checkpoint is 49 consecutive ratchet merges, and all 48 prior main CI runs are green. On `20f75ea3`, `clippy_pedantic_warnings` is **590** (down from 4,049; −85.4%), `unsafe_blocks` is **1,231** (down from 1,545; −20.3%), `rust_files_over_2000_lines` is **0** (largest file `crates/arxd/src/vm/qualification_record.rs` at 1,999 lines), `known_issue_weight` stays **53** (no `docs/ROADMAP.md` changes in this batch), and **22** mutation scopes are registered.*
