@@ -254,6 +254,14 @@ red time.
   `cert_der`, `leaf_validity`/`leaf_fits` window bounds, and `sign_leaf`
   ticket-CSR binding, serial formatting, leaf extensions, and `MAX_CSR` cap
   without platform exclusions.
+  `cluster-membership-fence` measures `crates/arxd/src/cluster/membership.rs`
+  with `cargo test -p arxd --lib cluster::membership::` across four Windows
+  shards, covering `valid_address` length (`1..=200`) and ASCII character-set
+  checks, `Membership::new` config/node/voter count (`1..=2` configs, `1..=16`
+  nodes/voters), nonzero ID, and node-table coverage checks,
+  `configs`/`nodes`/`into_parts` accessors, canonical `encode` with the
+  4096-byte cap, and strict ascending, canonical round-trip `decode` with
+  trailing-byte and `Reader` bounds without platform exclusions.
 
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside

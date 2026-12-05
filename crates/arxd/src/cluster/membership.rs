@@ -335,4 +335,58 @@ mod tests {
             assert_eq!(Membership::decode(b), Err(MembershipError), "bad case {i}");
         }
     }
+    #[test]
+    fn encode_enforces_4096_byte_wire_cap_boundary() {
+        // `Membership::new` caps valid memberships at 3,605 bytes (2*16 voters,
+        // 16 nodes * 200-byte addresses). Construct internal values directly so
+        // `encode`'s independent 4,096-byte wire cap is exercised at exact
+        // boundary lengths 4,096 (accepted) and 4,097 (rejected).
+        let build_with_tail_len = |tail_len: usize| {
+            let mut node_map = BTreeMap::new();
+            for id in 1..=19 {
+                node_map.insert(id, "a".repeat(200));
+            }
+            node_map.insert(20, "b".repeat(tail_len));
+            Membership {
+                configs: configs(&[&[1]]),
+                nodes: node_map,
+            }
+        };
+        // Header (2) + 1 config with 1 voter (1 + 8) + node_count (1)
+        // + 19 nodes * (8 + 1 + 200) + 1 node * (8 + 1 + 104) = 4,096 bytes.
+        let at_cap = build_with_tail_len(104);
+        let encoded = at_cap.encode().expect("4,096-byte encoding fits wire cap");
+        assert_eq!(encoded.len(), 4096);
+        assert_eq!(encoded[0], 1);
+        assert_eq!(encoded[1], 1);
+        assert_eq!(encoded[11], 20);
+        // One additional address byte pushes the wire length to 4,097 bytes.
+        let over_cap = build_with_tail_len(105);
+        assert_eq!(over_cap.encode(), Err(MembershipError));
+    }
+    #[test]
+    fn address_character_class_boundaries() {
+        for ch in ['.', '_', ':', '[', ']', '-', '0', '9', 'A', 'Z', 'a', 'z'] {
+            let addr = ch.to_string();
+            let m = Membership::new(configs(&[&[1]]), [(1, addr.clone())].into())
+                .expect("allowed ASCII address byte");
+            let wire = m.encode().expect("encode allowed address");
+            assert_eq!(
+                Membership::decode(&wire).expect("decode allowed address"),
+                m
+            );
+            assert_eq!(m.nodes().get(&1).map(String::as_str), Some(addr.as_str()));
+        }
+        for bad_byte in [
+            0u8, b'\t', b'\n', b' ', b'!', b',', b'/', b';', b'@', b'\\', b'^', b'`', b'{', b'~',
+            0x7f,
+        ] {
+            let addr = char::from(bad_byte).to_string();
+            assert_eq!(
+                Membership::new(configs(&[&[1]]), [(1, addr)].into()),
+                Err(MembershipError),
+                "disallowed ASCII byte 0x{bad_byte:02x}"
+            );
+        }
+    }
 }
