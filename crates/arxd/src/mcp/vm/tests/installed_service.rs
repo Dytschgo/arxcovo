@@ -9,9 +9,43 @@ pub(super) const INSTALLED_TOOLS: [ToolName; 7] = [
     ToolName::Stop,
 ];
 
+#[derive(Clone)]
+pub(crate) struct InstalledRoute {
+    pub(crate) supervisor: Arc<Supervisor>,
+    controls: Arc<InstalledControls>,
+}
+
+impl InstalledRoute {
+    pub(crate) fn new(supervisor: Arc<Supervisor>) -> Result<Self> {
+        let controls = supervisor
+            .lock()?
+            .fixture
+            .as_ref()
+            .and_then(|fixture| fixture.installed.clone())
+            .context("missing installed TEST fixture controls")?;
+        Ok(Self {
+            supervisor,
+            controls,
+        })
+    }
+
+    pub(crate) fn inventory(
+        &self,
+        local: crate::mcp::Inventory,
+        vm: VmInventory,
+    ) -> InstalledInventory {
+        InstalledInventory {
+            local,
+            vm,
+            controls: self.controls.clone(),
+        }
+    }
+}
+
 pub(crate) struct InstalledInventory {
-    pub(crate) local: crate::mcp::Inventory,
-    pub(crate) vm: VmInventory,
+    local: crate::mcp::Inventory,
+    vm: VmInventory,
+    controls: Arc<InstalledControls>,
 }
 
 impl ServerHandler for InstalledInventory {
@@ -38,7 +72,21 @@ impl ServerHandler for InstalledInventory {
             .iter()
             .any(|tool| request.name == tool.name())
         {
-            self.vm.call_tool(request, context).await
+            let observer = if request.name == ToolName::Create.name() {
+                self.controls.create_cancellation.lock().unwrap().take()
+            } else {
+                None
+            };
+            let cancellation = observer.map(|observer| (observer, context.ct.clone()));
+            let response = self.vm.call_tool(request, context).await?;
+            // Dispatch has returned its receipt. Hold the SDK reply only for
+            // the armed cancellation observer.
+            if let Some((observer, token)) = cancellation
+                && observer.send(token.clone()).is_ok()
+            {
+                token.cancelled().await;
+            }
+            Ok(response)
         } else {
             self.local.call_tool(request, context).await
         }
@@ -81,6 +129,8 @@ struct InstalledControls {
     start_effects: AtomicU64,
     stop_effects: AtomicU64,
     clone_pause: Mutex<Option<InstalledPause>>,
+    create_cancellation:
+        Mutex<Option<tokio::sync::oneshot::Sender<tokio_util::sync::CancellationToken>>>,
 }
 
 pub(crate) struct InstalledPause {
@@ -211,6 +261,21 @@ impl InstalledEnrollment {
                 .replace(pause)
                 .is_none()
         );
+    }
+
+    pub(crate) fn observe_create_cancellation(
+        &self,
+    ) -> tokio::sync::oneshot::Receiver<tokio_util::sync::CancellationToken> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        assert!(
+            self.controls
+                .create_cancellation
+                .lock()
+                .unwrap()
+                .replace(send)
+                .is_none()
+        );
+        receive
     }
 
     fn supervisor(&self) -> Arc<Supervisor> {
