@@ -41,6 +41,7 @@ on:
           - dashboard-cpu-history
           - compose-layout
           - compose-base64-encoder
+          - compose-env-ports
 permissions:
   contents: read
 concurrency:

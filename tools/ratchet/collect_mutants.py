@@ -27,6 +27,7 @@ VAULT_FILES = "crates/arxd/src/vault/files.rs"
 CPU_HISTORY = "crates/arxd/src/dashboard/cpu_history.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
+COMPOSE_RENDER = "crates/arx-guest/src/compose/render.rs"
 VAULT_FILES_PIN = {
     VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
 }
@@ -441,6 +442,17 @@ SCOPES = {
         "include_re": mutation_labels(COMPOSE_CODEC, "encode_base64"),
         "covers": "Standard padded RFC 4648 Base64 output from encode_base64",
         "shards": 2,
+        "platform": LINUX,
+    },
+    "compose-env-ports": {
+        "package": "arx-guest",
+        "files": [COMPOSE_RENDER],
+        "tests": [],
+        "lib_tests": "compose::tests::staging::rendering::",
+        "include_re": mutation_labels(COMPOSE_RENDER, "render_service_env_and_ports"),
+        "covers": "Compose service environment ordering, optional environment and ports "
+                  "sections, and fixed loopback port and network name rendering",
+        "shards": 1,
         "platform": LINUX,
     },
 }

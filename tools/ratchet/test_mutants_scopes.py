@@ -151,6 +151,39 @@ class MutantsScopeTests(unittest.TestCase):
                 self.assertEqual(in_scope(spec, mutant), allowed)
                 self.assertFalse(in_scope(spec, {**mutant, "package": "arxd"}))
 
+    def test_compose_env_ports_selects_only_service_env_and_port_rendering(self):
+        scope = "compose-env-ports"
+        spec = SCOPES[scope]
+        path = "crates/arx-guest/src/compose/render.rs"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], "compose::tests::staging::rendering::"))
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(matrix(scope), {
+            "scopes": {"include": [{"scope": scope, "shards": 1, "platform": LINUX}]},
+            "shards": {"include": [
+                {"scope": scope, "shard": 0, "shards": 1, "runner": "ubuntu-24.04"},
+            ]},
+        })
+        self.assertTrue(canonical_command(scope).endswith(
+            "--cargo-arg=--lib --cargo-test-arg=compose::tests::staging::rendering::",
+        ))
+
+        labels = {
+            "replace render_service_env_and_ports -> () with ()": True,
+            "delete ! in render_service_env_and_ports": True,
+            "replace render_service_env_and_ports_extra -> () with ()": False,
+            "replace render_service -> () with ()": False,
+            "replace render_service_storage_and_labels -> () with ()": False,
+            "replace render_top_level_resources -> () with ()": False,
+            "replace line -> () with ()": False,
+        }
+        for label, allowed in labels.items():
+            with self.subTest(label=label):
+                mutant = {"package": "arx-guest", "file": path, "name": f"{path}:88:8: {label}"}
+                self.assertEqual(in_scope(spec, mutant), allowed)
+                self.assertFalse(in_scope(spec, {**mutant, "package": "arxd"}))
+                self.assertFalse(in_scope(spec, {**mutant, "file": path.replace("render", "layout")}))
+
 
 if __name__ == "__main__":
     unittest.main()
