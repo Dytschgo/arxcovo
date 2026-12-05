@@ -5,15 +5,19 @@ use super::*;
 use crate::{
     store::vm as store,
     vm::{
-        ExpiryClaim, Guest,
+        Action, ExpiryClaim, Guest,
         reaper::{CleanupKind, CleanupWork, fixture::FixtureCustody},
         runtime::{self, Quiesced, ReaperRuntime},
         template::{ubuntu, ubuntu_web::cidata_files},
     },
 };
 use rusqlite::params;
-use std::sync::{Arc, Mutex};
+use std::{
+    cell::Cell,
+    sync::{Arc, Mutex},
+};
 
+const PRINCIPAL: &str = "fixture";
 const GOLDEN_DISK: &[u8] = b"synthetic installed Ubuntu TEST disk";
 const GOLDEN_VARS: &[u8] = b"synthetic firmware vars";
 const CLONE: DiskClaim = DiskClaim {
@@ -118,6 +122,7 @@ impl UbuntuJourney {
             panic!("expected fresh Ubuntu TEST golden");
         };
         assert_eq!(operation.receipt.status, Status::Succeeded);
+        assert_eq!(rt.detached_steps.last(), Some(&"stop"));
         let slots = rt.build.unwrap();
         for slot in [slots.seed, slots.verification.disk, slots.verification.vars] {
             assert!(!rt.path(slot).exists());
@@ -153,8 +158,46 @@ impl UbuntuJourney {
             build: None,
             clone: None,
             boot: None,
-            fail_after_disk: false,
+            detached_steps: Vec::new(),
         }
+    }
+
+    fn sweep_clone(&self, vm: Id, custody: &FixtureCustody) -> CleanupKind {
+        let runtime = ReleasedClone {
+            vm,
+            visited: Cell::new(None),
+        };
+        assert!(self.ctl.sweep_with(&runtime, custody).unwrap());
+        runtime
+            .visited
+            .get()
+            .expect("sweep must visit the clone claim")
+    }
+
+    fn sweep_staging(&self, vm: Id, custody: &FixtureCustody, expected: (Status, bool)) -> i64 {
+        let CleanupKind::Staging {
+            vm: claimed,
+            activity_id,
+        } = self.sweep_clone(vm, custody)
+        else {
+            panic!("expected the unpublished clone's staging claim");
+        };
+        assert_eq!(claimed, vm);
+        let receipt = db(self.root.path())
+            .query_row(
+                "SELECT status,cleanup_confirmed FROM activity
+                 WHERE id=?1 AND vm=?2 AND principal='arxd' AND vm_owner=?3 AND action=?4",
+                params![activity_id, vm, PRINCIPAL, Action::Recover as i64],
+                |row| {
+                    Ok((
+                        Status::from_code(row.get(0)?)?,
+                        row.get::<_, Option<bool>>(1)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt, (expected.0, Some(expected.1)));
+        activity_id
     }
 
     fn scalar(&self, query: &str) -> i64 {
@@ -178,7 +221,7 @@ struct UbuntuRuntime<'a> {
     build: Option<BuildSlots>,
     clone: Option<(Id, PairSlots)>,
     boot: Option<Boot>,
-    fail_after_disk: bool,
+    detached_steps: Vec<&'static str>,
 }
 
 impl UbuntuRuntime<'_> {
@@ -266,8 +309,8 @@ impl TemplateRuntime for UbuntuRuntime<'_> {
 
     fn link(&mut self, golden: &Golden, slot: LinkedSlot, images: u64) -> Result<Linked, Failure> {
         assert!(self.boot.is_none());
-        let (slots, partial) = match slot {
-            LinkedSlot::Verification(slots) => (slots, false),
+        let slots = match slot {
+            LinkedSlot::Verification(slots) => slots,
             LinkedSlot::Clone(vm, slots) => {
                 let (persistent, staging, active): (u64, u64, bool) = db(self.root)
                     .query_row(
@@ -282,7 +325,7 @@ impl TemplateRuntime for UbuntuRuntime<'_> {
                     (images + CLONE.metadata, CLONE.staging, false)
                 );
                 self.clone = Some((vm, slots));
-                (slots, self.fail_after_disk)
+                slots
             }
         };
         // The synthetic overlay records the exact backing slot as its entire
@@ -297,9 +340,6 @@ impl TemplateRuntime for UbuntuRuntime<'_> {
             return Err(Failure::Media);
         }
         self.stage_file(slots.disk, &overlay)?;
-        if partial {
-            return Err(Failure::Media);
-        }
         self.stage_file(slots.vars, &vars)?;
         let files = self.capture_golden(slots, images)?;
         Ok(Linked {
@@ -313,6 +353,7 @@ impl TemplateRuntime for UbuntuRuntime<'_> {
         let slots = self.build.unwrap();
         assert_eq!(pair.slot, LinkedSlot::Verification(slots.verification));
         assert!(self.boot.replace(DETACHED).is_none());
+        self.detached_steps.push("boot");
         fs::write(
             self.path(slots.verification.vars),
             b"detached guest wrote vars",
@@ -323,6 +364,7 @@ impl TemplateRuntime for UbuntuRuntime<'_> {
 
     fn ready(&mut self, boot: Boot) -> Result<Readiness, Failure> {
         assert_eq!(self.boot, Some(boot));
+        self.detached_steps.push("ready");
         Ok(Readiness::ScriptChannel)
     }
 
@@ -334,11 +376,14 @@ impl TemplateRuntime for UbuntuRuntime<'_> {
     ) -> Result<(ScriptStatus, Option<u32>), Failure> {
         assert_eq!(self.boot, Some(boot));
         assert_eq!((script, seconds), (DETACHED_HEALTH, 30));
+        self.detached_steps.push("health");
         Ok((ScriptStatus::Exited, Some(0)))
     }
 
     fn stop(&mut self, boot: Boot) -> StopDisposition {
+        assert_eq!(self.detached_steps, ["boot", "ready", "health"]);
         assert_eq!(self.boot.take(), Some(boot));
+        self.detached_steps.push("stop");
         StopDisposition::CleanRelease
     }
 
@@ -353,11 +398,15 @@ impl TemplateRuntime for UbuntuRuntime<'_> {
 }
 
 /// This stopped fixture owns a single clone and never starts a clone child.
-struct ReleasedClone(Id);
+struct ReleasedClone {
+    vm: Id,
+    visited: Cell<Option<CleanupKind>>,
+}
 
 impl ReaperRuntime for ReleasedClone {
     fn quiesce(&self, work: &CleanupWork, _: Instant) -> Quiesced {
-        assert_eq!(work.kind.vm(), Some(self.0));
+        assert_eq!(work.kind.vm(), Some(self.vm));
+        assert!(self.visited.replace(Some(work.kind)).is_none());
         assert!(matches!(
             work.kind,
             CleanupKind::Expiry { .. } | CleanupKind::Staging { .. }
@@ -374,14 +423,16 @@ impl ReaperRuntime for ReleasedClone {
     }
 }
 
-fn pinned_clone_request(golden: &Golden) -> Request<'static> {
+fn pinned_clone_request(golden: &Golden, nonce: u64) -> Request<'static> {
     Request {
+        principal: PRINCIPAL,
+        request_id: key(nonce),
+        vm: [0; 16],
         operation: Operation::Clone {
             template: golden.id,
             lease_seconds: Some(LEASE_SECONDS),
         },
         disk: CLONE,
-        ..clone_request(golden)
     }
 }
 
@@ -398,11 +449,12 @@ fn pinned_ubuntu_test_reopens_and_links_at_the_bound_then_disposes_only_the_clon
             .is_err()
     );
     rt.assert_golden(&golden);
-    let request = pinned_clone_request(&golden);
     assert!(matches!(
-        journey
-            .lifecycle(CLONE_HEADROOM - 1)
-            .linked_clone(&mut rt, &golden, request),
+        journey.lifecycle(CLONE_HEADROOM - 1).linked_clone(
+            &mut rt,
+            &golden,
+            pinned_clone_request(&golden, 1)
+        ),
         Err(Failure::Refused(Refusal::Disk))
     ));
     assert!(rt.clone.is_none());
@@ -410,7 +462,7 @@ fn pinned_ubuntu_test_reopens_and_links_at_the_bound_then_disposes_only_the_clon
 
     let CloneResult::Created(linked, operation) = journey
         .lifecycle(CLONE_HEADROOM)
-        .linked_clone(&mut rt, &golden, request)
+        .linked_clone(&mut rt, &golden, pinned_clone_request(&golden, 1))
         .unwrap()
     else {
         panic!("expected fresh Ubuntu TEST clone");
@@ -424,15 +476,11 @@ fn pinned_ubuntu_test_reopens_and_links_at_the_bound_then_disposes_only_the_clon
     );
     assert_eq!(rt.read(slots.vars, CLONE.images).unwrap().1, GOLDEN_VARS);
     assert_eq!(journey.claim(), (CLONE.persistent().unwrap(), 0));
-    let status = journey
-        .ctl
-        .get_status(request.principal, vm)
-        .unwrap()
-        .unwrap();
+    let status = journey.ctl.get_status(PRINCIPAL, vm).unwrap().unwrap();
     assert_eq!(status.state, "stopped");
     assert!(!status.ready);
     assert!(matches!(
-        journey.lifecycle(CLONE_HEADROOM).linked_clone(&mut rt, &golden, request),
+        journey.lifecycle(CLONE_HEADROOM).linked_clone(&mut rt, &golden, pinned_clone_request(&golden, 1)),
         Ok(CloneResult::Existing(prior)) if prior == operation
     ));
 
@@ -446,12 +494,7 @@ fn pinned_ubuntu_test_reopens_and_links_at_the_bound_then_disposes_only_the_clon
     fs::rename(rt.path(slots.disk), &displaced).unwrap();
     fs::write(rt.path(slots.disk), b"unattributed file").unwrap();
     journey.clock.advance(LEASE_SECONDS);
-    assert!(
-        journey
-            .ctl
-            .sweep_with(&ReleasedClone(vm), &rt.custody)
-            .unwrap()
-    );
+    let visited = journey.sweep_clone(vm, &rt.custody);
     assert_eq!(journey.claim(), (CLONE.persistent().unwrap(), 0));
     assert_eq!(
         rt.read(slots.disk, CLONE.images).unwrap().1,
@@ -463,6 +506,11 @@ fn pinned_ubuntu_test_reopens_and_links_at_the_bound_then_disposes_only_the_clon
     );
     let [claim]: [ExpiryClaim; 1] = journey.ctl.expiry_intents().unwrap().try_into().unwrap();
     assert_eq!(claim.vm, vm);
+    let expected_claim = CleanupKind::Expiry {
+        vm,
+        activity_id: claim.activity_id,
+    };
+    assert_eq!(visited, expected_claim);
     assert_eq!(
         journey.scalar("SELECT cleanup_confirmed FROM activity WHERE action=7"),
         0
@@ -471,16 +519,11 @@ fn pinned_ubuntu_test_reopens_and_links_at_the_bound_then_disposes_only_the_clon
     fs::remove_file(rt.path(slots.disk)).unwrap();
     fs::rename(displaced, rt.path(slots.disk)).unwrap();
     journey.clock.advance(5);
-    assert!(
-        journey
-            .ctl
-            .sweep_with(&ReleasedClone(vm), &rt.custody)
-            .unwrap()
-    );
+    assert_eq!(journey.sweep_clone(vm, &rt.custody), expected_claim);
     assert_eq!(journey.scalar("SELECT count(*) FROM vm_disk_claims"), 0);
     assert!(journey.ctl.expiry_intents().unwrap().is_empty());
     assert_eq!(
-        store::tombstone_proof(&db(journey.root.path()), request.principal, vm).unwrap(),
+        store::tombstone_proof(&db(journey.root.path()), PRINCIPAL, vm).unwrap(),
         Some((claim.activity_id, Some(true)))
     );
     assert!(!rt.path(slots.disk).exists());
@@ -494,68 +537,105 @@ fn pinned_ubuntu_test_reopens_and_links_at_the_bound_then_disposes_only_the_clon
 }
 
 #[test]
-fn pinned_ubuntu_test_partial_clone_keeps_the_full_charge_and_is_never_replayed() {
+fn pinned_ubuntu_test_partial_clone_keeps_its_claim_until_proven_cleanup() {
     let journey = UbuntuJourney::new();
     let (_, digest) = journey.build();
     let mut rt = journey.runtime();
     let golden = journey.golden(&mut rt, digest);
-    let request = pinned_clone_request(&golden);
-    rt.fail_after_disk = true;
-    assert!(matches!(
+    let lifecycle = journey.lifecycle(CLONE_HEADROOM);
+    let CloneAdmission::Fresh(vm, slots, worker, operation) = journey
+        .ctl
+        .admit_linked_clone(
+            pinned_clone_request(&golden, 1),
+            lifecycle.host,
+            lifecycle.resources,
+            golden.slots,
+            golden.files.evidence(),
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected a fresh clone claim");
+    };
+    let linked = rt
+        .link(&golden, LinkedSlot::Clone(vm, slots), CLONE.images)
+        .unwrap();
+    // Simulate a staging failure after both files had been created. The
+    // worker rolls back VARS and retains its identity for a later handoff.
+    fs::remove_file(rt.path(slots.vars)).unwrap();
+    assert_eq!(
         journey
-            .lifecycle(CLONE_HEADROOM)
-            .linked_clone(&mut rt, &golden, request),
-        Err(Failure::Media)
-    ));
-    let (vm, slots) = rt.clone.unwrap();
-    let partial_disk = rt.read(slots.disk, CLONE.images).unwrap();
+            .ctl
+            .finish_linked_clone_with(&worker, slots, Err(Some(FailureReason::CloneFailed)))
+            .unwrap(),
+        Status::Interrupted
+    );
+
+    let activity_id = journey.sweep_staging(vm, &rt.custody, (Status::Pending, false));
+    assert_eq!(
+        rt.read(slots.disk, CLONE.images).unwrap().0,
+        linked.files.disk
+    );
     assert!(!rt.path(slots.vars).exists());
     assert_eq!(
         journey.claim(),
         (CLONE.persistent().unwrap(), CLONE.staging)
     );
+
+    // The original worker can hand off identities without publishing the
+    // interrupted clone or erasing the failure recorded on its receipt.
     assert_eq!(
-        journey.scalar("SELECT failure_reason FROM vm_operations WHERE action=1"),
-        FailureReason::CloneFailed as i64
+        journey
+            .ctl
+            .finish_linked_clone(&worker, slots, Some(linked.files.evidence()))
+            .unwrap(),
+        Status::Interrupted
+    );
+    assert_eq!(
+        journey.claim(),
+        (CLONE.persistent().unwrap(), CLONE.staging)
     );
     drop(rt);
 
     let journey = journey.reopen();
     let mut rt = journey.runtime();
     let golden = journey.golden(&mut rt, digest);
+    let receipt = journey
+        .ctl
+        .operation_status(PRINCIPAL, operation.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.vm, Some(vm));
+    assert_eq!(receipt.failure, Some(FailureReason::CloneFailed));
     assert!(matches!(
-        journey.lifecycle(CLONE_HEADROOM).linked_clone(&mut rt, &golden, request),
-        Ok(CloneResult::Existing(prior)) if prior.receipt.status == Status::Interrupted
+        journey.lifecycle(CLONE_HEADROOM).linked_clone(
+            &mut rt, &golden, pinned_clone_request(&golden, 1)
+        ),
+        Ok(CloneResult::Existing(prior))
+            if prior.id == operation.id && prior.receipt.status == Status::Interrupted
     ));
-    let fresh = Request {
-        request_id: key(3),
-        ..request
-    };
     assert!(matches!(
-        journey
-            .lifecycle(CLONE_HEADROOM)
-            .linked_clone(&mut rt, &golden, fresh),
+        journey.lifecycle(CLONE_HEADROOM).linked_clone(
+            &mut rt,
+            &golden,
+            pinned_clone_request(&golden, 3)
+        ),
         Err(Failure::Refused(Refusal::Shutdown))
     ));
     assert!(rt.clone.is_none());
-    // Release is known, but the worker never established durable file
-    // custody. Sweeping cannot delete by pathname or clear the claim.
-    assert!(
-        journey
-            .ctl
-            .sweep_with(&ReleasedClone(vm), &rt.custody)
-            .unwrap()
-    );
-    assert_eq!(rt.read(slots.disk, CLONE.images).unwrap(), partial_disk);
-    assert!(!rt.path(slots.vars).exists());
     assert_eq!(
         journey.claim(),
         (CLONE.persistent().unwrap(), CLONE.staging)
     );
+
     assert_eq!(
-        journey.scalar("SELECT count(*) FROM vm_instances WHERE cleanup_route='staging'"),
-        1
+        journey.sweep_staging(vm, &rt.custody, (Status::Succeeded, true)),
+        activity_id
     );
+    assert_eq!(journey.scalar("SELECT count(*) FROM vm_disk_claims"), 0);
+    assert_eq!(journey.scalar("SELECT count(*) FROM vm_instances"), 0);
+    assert!(!rt.path(slots.disk).exists());
+    assert!(!rt.path(slots.vars).exists());
     assert_eq!(
         journey.scalar("SELECT count(*) FROM vm_generations WHERE active=1"),
         1
