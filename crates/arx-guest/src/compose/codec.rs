@@ -211,3 +211,6 @@ pub(crate) fn is_base64_text(text: &str, max_decoded: usize) -> bool {
             .bytes()
             .all(|byte| sextet(byte) != 0xff || byte == b'=')
 }
+
+#[cfg(test)]
+mod tests;

@@ -40,6 +40,7 @@ on:
           - cluster-pki-csr-fence
           - dashboard-cpu-history
           - compose-layout
+          - compose-base64-encoder
 permissions:
   contents: read
 concurrency:
