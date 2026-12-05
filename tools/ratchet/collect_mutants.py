@@ -28,6 +28,7 @@ CPU_HISTORY = "crates/arxd/src/dashboard/cpu_history.rs"
 DASHBOARD_READ = "crates/arxd/src/dashboard/read.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
+COMPOSE_MANIFEST = "crates/arx-guest/src/compose/manifest.rs"
 VAULT_FILES_PIN = {
     VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
 }
@@ -452,6 +453,18 @@ SCOPES = {
         "include_re": mutation_labels(COMPOSE_CODEC, "encode_base64"),
         "covers": "Standard padded RFC 4648 Base64 output from encode_base64",
         "shards": 2,
+        "platform": LINUX,
+    },
+    "compose-project-projections": {
+        "package": "arx-guest",
+        "files": [COMPOSE_MANIFEST],
+        "tests": [],
+        "lib_tests": "compose::tests::",
+        "include_re": mutation_labels(
+            COMPOSE_MANIFEST, "Project::slot_owner|Project::services_using|Project::images",
+        ),
+        "covers": "Compose slot owner and service lookup and sorted unique project images",
+        "shards": 1,
         "platform": LINUX,
     },
 }
