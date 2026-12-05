@@ -28,6 +28,7 @@ CPU_HISTORY = "crates/arxd/src/dashboard/cpu_history.rs"
 DASHBOARD_READ = "crates/arxd/src/dashboard/read.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
+COMPOSE_RENDER = "crates/arx-guest/src/compose/render.rs"
 VAULT_FILES_PIN = {
     VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
 }
@@ -452,6 +453,19 @@ SCOPES = {
         "include_re": mutation_labels(COMPOSE_CODEC, "encode_base64"),
         "covers": "Standard padded RFC 4648 Base64 output from encode_base64",
         "shards": 2,
+        "platform": LINUX,
+    },
+    "compose-storage-resources": {
+        "package": "arx-guest",
+        "files": [COMPOSE_RENDER],
+        "tests": [],
+        "lib_tests": "compose::tests::staging::",
+        "include_re": mutation_labels(
+            COMPOSE_RENDER, "render_service_storage_and_labels|render_top_level_resources",
+        ),
+        "covers": "Compose service mounts, secret bindings, labels and logging, "
+                  "and top-level network, external volumes and pinned secret files",
+        "shards": 1,
         "platform": LINUX,
     },
 }

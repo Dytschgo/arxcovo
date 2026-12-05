@@ -42,6 +42,7 @@ on:
           - dashboard-cpu-display
           - compose-layout
           - compose-base64-encoder
+          - compose-storage-resources
 permissions:
   contents: read
 concurrency:
