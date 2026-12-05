@@ -775,6 +775,16 @@ pub(super) fn cpu_object_for_test(model: &str, cores: usize, used: Option<f64>) 
 }
 
 #[cfg(test)]
+pub(super) fn owner_vm_body_for_test(
+    rows: Vec<crate::service::owner_worker::vm::CatalogVm>,
+    truncated: bool,
+    exact: bool,
+    host_id: &str,
+) -> Result<Value, ApiError> {
+    owner_vm_body(rows, truncated, exact, host_id)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -961,39 +971,5 @@ mod tests {
     fn empty_cpu_list_is_not_a_sample() {
         assert_eq!(accepted_cpu_sample(false, 0.0), None);
         assert_eq!(accepted_cpu_sample(true, 12.5), Some(12.5));
-    }
-
-    /// Review note (PR 5): the worker's `truncated` bit reaches the HTTP
-    /// body on the collection and on an exact VM, never dropped.
-    #[test]
-    fn owner_vm_pages_carry_the_worker_truncation_bit() {
-        let row = |id: &str| {
-            serde_json::from_value::<crate::service::owner_worker::vm::CatalogVm>(json!({
-                "id": id, "template": "0f".repeat(16), "guest": "ubuntu_x86_64",
-                "state": "running", "expires_at_ms": 1_700_000_000_000_i64, "cpus": 2,
-                "memory": 2_147_483_648_u64, "disk": 42, "snapshots": []
-            }))
-            .unwrap()
-        };
-        let host = "ab".repeat(16);
-        for truncated in [false, true] {
-            let page = owner_vm_body(vec![row(&"01".repeat(16))], truncated, false, &host)
-                .unwrap_or_else(|_| panic!("collection"));
-            assert_eq!(page["truncated"], truncated);
-            assert_eq!(page["vms"].as_array().unwrap().len(), 1);
-            assert_eq!(page["vms"][0]["id"], "01".repeat(16));
-            let exact = owner_vm_body(vec![row(&"02".repeat(16))], truncated, true, &host)
-                .unwrap_or_else(|_| panic!("exact"));
-            assert_eq!(exact["truncated"], truncated);
-            assert_eq!(exact["id"], "02".repeat(16));
-        }
-        assert!(
-            owner_vm_body(Vec::new(), false, true, &host).is_err(),
-            "no exact row"
-        );
-        assert_eq!(
-            owner_vm_body(Vec::new(), true, false, &host).unwrap_or_else(|_| panic!("empty")),
-            json!({"vms": [], "truncated": true})
-        );
     }
 }

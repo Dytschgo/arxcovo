@@ -431,6 +431,16 @@ SCOPES = {
         "shards": 2,
         "platform": LINUX,
     },
+    "dashboard-vm-display": {
+        "package": "arxd",
+        "files": [DASHBOARD_READ],
+        "tests": [],
+        "lib_tests": "dashboard::tests::vm_display::",
+        "include_re": mutation_labels(DASHBOARD_READ, "vm"),
+        "covers": "VM catalog row JSON: guest metadata, resource sizes and snapshot details",
+        "shards": 1,
+        "platform": LINUX,
+    },
     "compose-layout": {
         "package": "arx-guest",
         "files": [COMPOSE_LAYOUT],

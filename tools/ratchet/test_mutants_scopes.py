@@ -116,6 +116,36 @@ class MutantsScopeTests(unittest.TestCase):
                 mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
                 self.assertEqual(in_scope(spec, mutant), allowed)
 
+    def test_dashboard_vm_display_uses_only_vm_projection_labels_and_tests(self):
+        scope = "dashboard-vm-display"
+        spec = SCOPES[scope]
+        path = "crates/arxd/src/dashboard/read.rs"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], "dashboard::tests::vm_display::"))
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(matrix(scope), {
+            "scopes": {"include": [{"scope": scope, "shards": 1, "platform": LINUX}]},
+            "shards": {"include": [
+                {"scope": scope, "shard": 0, "shards": 1, "runner": "ubuntu-24.04"},
+            ]},
+        })
+        self.assertTrue(canonical_command(scope).endswith(
+            "--cargo-arg=--lib --cargo-test-arg=dashboard::tests::vm_display::",
+        ))
+
+        labels = {
+            "replace vm -> Result<Value, ApiError> with Ok(Default::default())": True,
+            "replace <= with < in vm": True,
+            "replace owner_vm_body -> Result<Value, ApiError> with Ok(Default::default())": False,
+            "replace owner_vms -> Result<Response, ApiError> with Ok(Default::default())": False,
+            "replace validate_id -> Result<(), ApiError> with Ok(())": False,
+            "replace route -> Result<Response, ApiError> with Ok(Default::default())": False,
+        }
+        for label, allowed in labels.items():
+            with self.subTest(label=label):
+                mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
+                self.assertEqual(in_scope(spec, mutant), allowed)
+
     def test_compose_layout_uses_only_name_and_port_labels_and_tests(self):
         scope = "compose-layout"
         spec = SCOPES[scope]

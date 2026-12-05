@@ -293,6 +293,11 @@ red time.
   synthetic host-display tests that assert the CPU JSON returned by an
   in-process request. The mutation labels select only projection code.
 
+  `dashboard-vm-display` measures only the JSON projection of a typed VM
+  catalog row. The library judge covers controller catalog list and detail
+  responses, snapshot metadata and owner-worker page rendering. The scope
+  runs on Ubuntu with synthetic rows and a temporary catalog.
+
   The `compose-base64-encoder` scope measures standard padded Base64 output
   from the `encode_base64` function in `crates/arx-guest/src/compose/codec.rs`
   across two Linux shards. Its judge is `cargo test -p arx-guest --lib
