@@ -17,10 +17,21 @@ async fn call(client: &Client, name: &str, args: Value) -> Value {
     row
 }
 
+const OPERATION_TIMEOUT_MESSAGE: &str = "operation did not settle";
+
 async fn terminal(client: &Client, reference: &Value) -> Value {
+    terminal_with_timeout_message(client, reference, OPERATION_TIMEOUT_MESSAGE).await
+}
+
+async fn terminal_with_timeout_message(
+    client: &Client,
+    reference: &Value,
+    timeout_message: &'static str,
+) -> Value {
     // Hang guard only. A settled row returns at once. Expected static
     // starts use [`terminal_static_start`] so a slow probe can finish.
-    await_operation(client, reference, Duration::from_secs(2)).await
+    await_operation_with_timeout_message(client, reference, Duration::from_secs(2), timeout_message)
+        .await
 }
 
 async fn terminal_static_start(client: &Client, reference: &Value) -> Value {
@@ -28,6 +39,15 @@ async fn terminal_static_start(client: &Client, reference: &Value) -> Value {
 }
 
 async fn await_operation(client: &Client, reference: &Value, bound: Duration) -> Value {
+    await_operation_with_timeout_message(client, reference, bound, OPERATION_TIMEOUT_MESSAGE).await
+}
+
+async fn await_operation_with_timeout_message(
+    client: &Client,
+    reference: &Value,
+    bound: Duration,
+    timeout_message: &'static str,
+) -> Value {
     assert_eq!(reference["ok"], true, "{reference}");
     tokio::time::timeout(bound, async {
         loop {
@@ -45,7 +65,7 @@ async fn await_operation(client: &Client, reference: &Value, bound: Duration) ->
         }
     })
     .await
-    .expect("operation did not settle")
+    .expect(timeout_message)
 }
 
 fn fixture_boot_stage(h: &Harness, vm: &Value) -> Option<&'static str> {

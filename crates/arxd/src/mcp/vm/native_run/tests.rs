@@ -55,7 +55,10 @@ async fn bound_clone(h: &Harness, client: &Client) -> BoundClone {
     .await;
     assert_eq!(build["ok"], true, "{build}");
     h.hold_build.notify_one();
-    let template = terminal(client, &build).await["template_id"].clone();
+    let template =
+        terminal_with_timeout_message(client, &build, "template build receipt did not settle")
+            .await["template_id"]
+            .clone();
     let create = call(
         client,
         "vm_create",
@@ -64,7 +67,8 @@ async fn bound_clone(h: &Harness, client: &Client) -> BoundClone {
         }),
     )
     .await;
-    let cloned = terminal(client, &create).await;
+    let cloned =
+        terminal_with_timeout_message(client, &create, "clone receipt did not settle").await;
     assert_eq!(cloned["state"], "succeeded", "{cloned}");
     let vm = parse_id(cloned["vm_id"].as_str().unwrap()).unwrap();
     let supervisor = h.supervisor();
