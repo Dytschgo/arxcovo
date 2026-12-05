@@ -100,3 +100,6 @@ pub fn loopback_port(slot: u8, service_index: usize) -> u16 {
         + u16::from(slot) * 4
         + u16::try_from(service_index).expect("service index fits in u16")
 }
+
+#[cfg(test)]
+mod tests;
