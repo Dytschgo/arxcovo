@@ -7,6 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "vm_policy/linux_storage.rs"]
+mod linux_storage;
+
 const NOW: i64 = 1_800_000_000_000;
 const TEMPLATE: Id = [1; 16];
 const VM: Id = [2; 16];
