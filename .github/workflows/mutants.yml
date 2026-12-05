@@ -40,6 +40,7 @@ on:
           - cluster-pki-csr-fence
           - dashboard-cpu-history
           - dashboard-cpu-display
+          - dashboard-disk-display
           - compose-layout
           - compose-base64-encoder
 permissions:
