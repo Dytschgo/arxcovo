@@ -546,18 +546,32 @@ pub(super) fn platform(os: &str, arch: &str) -> Result<&'static str, ApiError> {
     }
 }
 
+pub(super) fn disk_object(sizes: impl Iterator<Item = (u64, u64)>) -> Value {
+    let (disk_total, disk_free) =
+        sizes.fold((0u64, 0u64), |(total, free), (disk_total, disk_free)| {
+            (
+                total.saturating_add(disk_total),
+                free.saturating_add(disk_free),
+            )
+        });
+    json!({
+        "totalBytes": disk_total.min(MAX_INTEGER),
+        "freeBytes": disk_free.min(MAX_INTEGER),
+        "capBytes": null,
+    })
+}
+
 fn host(activity: &Activity, id: &str, now: i64, sampler: &HostSampler) -> Result<Value, ApiError> {
     let os = std::env::consts::OS;
     let arch = platform(os, std::env::consts::ARCH)?;
     let view = sampler.latest();
     let inventory = view.inventory.unwrap_or_else(fallback_inventory);
     let disks = sysinfo::Disks::new_with_refreshed_list();
-    let (disk_total, disk_free) = disks.iter().fold((0u64, 0u64), |(total, free), disk| {
-        (
-            total.saturating_add(disk.total_space()),
-            free.saturating_add(disk.available_space()),
-        )
-    });
+    let disk = disk_object(
+        disks
+            .iter()
+            .map(|disk| (disk.total_space(), disk.available_space())),
+    );
     let tools = activity
         .tool_cache()
         .and_then(|cache| {
@@ -598,7 +612,7 @@ fn host(activity: &Activity, id: &str, now: i64, sampler: &HostSampler) -> Resul
             "totalBytes": inventory.total_memory.min(MAX_INTEGER),
             "usedBytes": view.used_memory.map(|used| used.min(MAX_INTEGER)),
         },
-        "disk": {"totalBytes": disk_total.min(MAX_INTEGER), "freeBytes": disk_free.min(MAX_INTEGER), "capBytes": null},
+        "disk": disk,
         "tools": tools, "reachability": "online", "reachabilityReason": null,
         "lastSeenAt": instant_string(now)?, "mode": "always_on",
         "agentRights": if admin {"admin"} else {"standard"},

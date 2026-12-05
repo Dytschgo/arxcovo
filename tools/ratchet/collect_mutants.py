@@ -431,6 +431,16 @@ SCOPES = {
         "shards": 2,
         "platform": LINUX,
     },
+    "dashboard-disk-display": {
+        "package": "arxd",
+        "files": [DASHBOARD_READ],
+        "tests": [],
+        "lib_tests": "dashboard::tests::",
+        "include_re": mutation_labels(DASHBOARD_READ, "disk_object"),
+        "covers": "Dashboard disk JSON: saturating total and free byte sums, safe integer cap, and null capacity",
+        "shards": 1,
+        "platform": LINUX,
+    },
     "compose-layout": {
         "package": "arx-guest",
         "files": [COMPOSE_LAYOUT],
