@@ -84,13 +84,12 @@ use windows_sys::Win32::{
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-            GetCurrentProcessId, GetCurrentThread, GetExitCodeProcess,
-            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
-            OpenProcessToken, OpenThreadToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_CREATE_PROCESS, PROCESS_CREATE_THREAD,
-            PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_WRITE,
-            ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, SetThreadToken,
-            UpdateProcThreadAttribute,
+            GetCurrentThread, GetExitCodeProcess, InitializeProcThreadAttributeList,
+            LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken, OpenThreadToken,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            PROCESS_CREATE_PROCESS, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_INFORMATION,
+            PROCESS_VM_OPERATION, PROCESS_VM_WRITE, ResumeThread, STARTF_USESTDHANDLES,
+            STARTUPINFOEXW, STARTUPINFOW, SetThreadToken, UpdateProcThreadAttribute,
         },
     },
 };
@@ -772,7 +771,7 @@ fn protect_parent(token: &OwnedHandle, authority: &OwnedHandle) -> io::Result<()
             SetKernelObjectSecurity(target, DACL_SECURITY_INFORMATION, security.0)
         })?;
     }
-    let pid = unsafe { GetCurrentProcessId() };
+    let pid = std::process::id();
     as_restricted(token, || {
         // Probe one right at a time: denial of a union would hide an allowed right.
         for access in [
@@ -886,7 +885,7 @@ impl Workspace {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
         let path = launcher.work.join(format!(
             "r{}-{}",
-            unsafe { GetCurrentProcessId() },
+            std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
         let descriptor = Descriptor::from_sddl(&workspace_sddl(&launcher.child_user))
@@ -1487,7 +1486,7 @@ fn stdin_pipe(capacity: u32, client: &[u32; 17]) -> io::Result<(OwnedHandle, Own
     static SERIAL: AtomicU32 = AtomicU32::new(0);
     let name = wide(&format!(
         r"\\.\pipe\arx-guest-stdin-{}-{}",
-        unsafe { GetCurrentProcessId() },
+        std::process::id(),
         SERIAL.fetch_add(1, Ordering::Relaxed)
     ));
     let client = sid_string(client.as_ptr().cast_mut().cast())?;
@@ -1524,7 +1523,7 @@ fn stdin_pipe(capacity: u32, client: &[u32; 17]) -> io::Result<(OwnedHandle, Own
     let mut pid = 0;
     // SAFETY: connected server handle and initialized output.
     succeeded(unsafe { GetNamedPipeClientProcessId(reader.as_raw_handle(), &raw mut pid) })?;
-    must(pid == unsafe { GetCurrentProcessId() })?;
+    must(pid == std::process::id())?;
     Ok((reader, writer))
 }
 
