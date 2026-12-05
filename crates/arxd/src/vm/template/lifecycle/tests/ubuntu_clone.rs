@@ -17,6 +17,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod boot_ledger;
+
 const PRINCIPAL: &str = "fixture";
 const GOLDEN_DISK: &[u8] = b"synthetic installed Ubuntu TEST disk";
 const GOLDEN_VARS: &[u8] = b"synthetic firmware vars";
