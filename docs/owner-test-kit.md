@@ -5,7 +5,7 @@ Hands-on test kit for evaluating Arxcovo v1 on the owner's Windows 11 Pro PC whi
 - **Pinned test build:** `df94760138d25082c0d8dbaa9b57936fe0c2b94c` (the original pinned `main` commit; [main CI run 47463252137](https://github.com/Dytschgo/arxcovo/actions/runs/47463252137) succeeded with all 12 listed jobs passing).
 - **Owner-only checkout & scratch:** `D:\ArxcovoOwnerTest\` (never touched by Ratchet lanes — see [v1 feedback and pin policy](v1-feedback.md#test-install-pin-rule)).
 - **Evidence scope & hardware honesty:**
-  - Prior real-hardware owner-PC evidence covers **only** the historical direct-client foreground M2 `current_user` run and the foreground localhost M6 dashboard check (`docs/PROGRESS.md:1588, 1675, 1720`).
+  - Prior owner-PC evidence covers the historical direct-client M2 run and foreground M6 with a password wrapper. The interactive password prompt has ConPTY evidence (`docs/PROGRESS.md:1588, 1675–1679, 1720`). M4 Steps 1–2 passed with documented workarounds. Steps 3–5 and dependent live runs remain **unverified on real hardware** ([ADR 0079](adr/0079-defer-m4-owner-host-acceptance.md)).
   - The corrected M2 acceptance relay route (`tools/acceptance/m2/acceptance-stdio.py`) is **unverified on real hardware** (`docs/PROGRESS.md:2432`, `docs/m2-acceptance.md:8-9`).
   - M3 hosted Linux three-container cluster acceptance is recorded in CI (`docs/PROGRESS.md:1226-1228, 1673`); **physical multi-host hardware** remains **unverified on real hardware**.
   - Every installed-service, owner-worker, service-dashboard, VM, qualification, tunnel, Linux, and macOS live result below is expected from source and **unverified on real hardware** (`AGENTS.md`, `docs/KICKOFF.md` § "Working style").
@@ -29,10 +29,10 @@ Windows has **two distinct deployment routes** at pinned build `df94760138d25082
 Required tool baselines:
 - **PowerShell 7.4+** (`pwsh` — required by `tools/acceptance/g2/` and .NET 6+ `RandomNumberGenerator.GetBytes(int)` in `prepare-owner.ps1`).
 - **Python 3.11+** (required by `tools/acceptance/m2/acceptance-stdio.py` and `tools/ci`).
-- **Rust `1.95.0`** (`rust-toolchain.toml`), **Node `24.18.0`**, **npm `11.16.0`** (`package.json`, `.node-version`).
-- **Claude Code** (or another stdio MCP client) for live MCP checks.
+- **Rustup with `1.95.0-x86_64-pc-windows-msvc`**, Visual Studio C++ build tools and the Windows SDK (`rust-toolchain.toml`), **Node `24.18.0`**, **npm `11.16.0`** (`package.json`, `.node-version`).
+- **Claude Code** for the sanitized M2 relay. Use the local Python client in Route 5C and the local probe in Step 7 for the other MCP checks.
 
-Run this shared prelude at the start of **every** new shell (checkout, build, foreground M2/M6, Rust test, or Playwright shell). It sets all scratch and cache paths on D:, prints the effective paths, checks tool versions, and halts if C: has fewer than 20,000,000,000 free bytes (`docs/dev-scratch.md`):
+Run this shared prelude at the start of **every** new shell (checkout, build, foreground M2/M6, Rust test, or Playwright shell). It sets scratch and build cache paths on D:, prints the effective paths, checks PowerShell and Python, and halts if C: has fewer than 20,000,000,000 free bytes (`docs/dev-scratch.md`):
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -49,6 +49,7 @@ $env:CARGO_TARGET_DIR = "$root\target"
 $env:CARGO_HOME = "$root\cargo-home"
 $env:npm_config_cache = "$root\npm-cache"
 $env:PLAYWRIGHT_BROWSERS_PATH = "$root\playwright"
+$env:ELECTRON_CACHE = "$root\electron-cache"
 $env:ARX_OBSERVER_ROOT = "$root\observer"
 $env:ARX_SCRATCH_ROOT = "$root\scratch"
 
@@ -67,6 +68,7 @@ $cFree = (Get-PSDrive C).Free
     CARGO_HOME = $env:CARGO_HOME
     npm_config_cache = $env:npm_config_cache
     PLAYWRIGHT_BROWSERS_PATH = $env:PLAYWRIGHT_BROWSERS_PATH
+    ELECTRON_CACHE = $env:ELECTRON_CACHE
     ARX_OBSERVER_ROOT = $env:ARX_OBSERVER_ROOT
     ARX_SCRATCH_ROOT = $env:ARX_SCRATCH_ROOT
     CFreeBytes = $cFree
@@ -131,6 +133,14 @@ if ($LASTEXITCODE -ne 0 -or $dirty.Count -ne 0) { throw 'Source checkout is not 
 if ((Get-PSDrive C).Free -lt 20000000000) {
     throw 'C: has fewer than 20 GB free; pause large builds per docs/dev-scratch.md'
 }
+
+$activeRust = rustc -vV
+if ($LASTEXITCODE -ne 0 -or $activeRust -cnotcontains 'release: 1.95.0' -or
+    $activeRust -cnotcontains 'host: x86_64-pc-windows-msvc') { throw 'Activate the pinned x64 MSVC Rust toolchain' }
+$node = node --version
+if ($LASTEXITCODE -ne 0 -or $node -cne 'v24.18.0') { throw 'Node 24.18.0 is required' }
+$npm = npm --version
+if ($LASTEXITCODE -ne 0 -or $npm -cne '11.16.0') { throw 'npm 11.16.0 is required' }
 
 cargo build --release --locked -p arxd --bin arxd
 if ($LASTEXITCODE -ne 0) { throw 'cargo build arxd failed' }
@@ -231,7 +241,7 @@ Record `SourceCommit`, `BinarySha256`, and `UiManifestSha256` privately for ever
 
 All installed-service steps are **unverified on real hardware** (`docs/g2-acceptance.md`, `docs/service-install.md` § "Windows service dashboard and owner-session profile (ADR 0086)"). Steps marked **[Admin / UAC]** require an **elevated** prompt under the **same owner login** so `TokenUser` equals `--owner-sid` (`docs/adr/0086-windows-service-dashboard-and-owner-worker.md` § "PR 2 config shape (as built)" & § "PR 6 (as built)", `crates/arxd/src/service/owner_cli.rs:528-543`).
 
-> **First-install only:** Use Step 4.1–4.3 only when no `arxd` SCM service, `C:\Program Files\Arxcovo`, or `C:\ProgramData\Arxcovo` exists. If a previous test install already exists on this PC, stop and use **Step 4.4 (Retained-State Restart, Re-Pin & Recovery)** below.
+> **First-install only:** Use Step 4.1–4.3 only when no `arxd` SCM service, `C:\Program Files\Arxcovo`, or `C:\ProgramData\Arxcovo` exists. If a previous test install already exists on this PC, stop and use **Step 4.4** below.
 
 #### Step 4.1 — Read-only clean-state preflight (fail on inconclusive errors) **[Unelevated]**
 
@@ -259,9 +269,9 @@ if ($listeners.Count -ne 0) {
 
 **Sources:** `docs/g2-acceptance.md` § "Medium preparation" & § "Owner-approved elevation batches", `tools/acceptance/g2/collect.ps1`, `tools/acceptance/g2/launch-owner.ps1`, `tools/acceptance/g2/owner-batch.ps1:21-25, 220-252, 268-281, 368-430`, `docs/service-install.md` § "Windows service dashboard and owner-session profile (ADR 0086)".
 
-Use the checked-in [G2 Medium preparation and Install batch](g2-acceptance.md#medium-preparation) from the pinned checkout. Start with a fresh owner-controlled `D:\Temp\arx-g2-pr7\release`. Stop if it contains artifacts from another run. Stage the unelevated build output as `release\arxd.exe`, `release\dashboard\` (from `ui\dist`), and `release\dashboard-manifest.json`. Check the staged files against the Step 3 receipt and retain that original receipt separately. In the G2 snippets, `$root` names `D:\Temp\arx-g2-pr7`. In this kit, it names `D:\ArxcovoOwnerTest`.
+Use the checked-in [G2 Medium preparation and Install batch](g2-acceptance.md#medium-preparation) from the pinned checkout. The pinned batch uses `D:\Temp\arx-g2-pr7` as its fixed root. Use it only for this owner-controlled G2 trial. Stop on a foreign or ambiguous root or existing release or observer data from another run. Preserve those files and use the foreground route while resolving custody. Stage the unelevated build output as `release\arxd.exe`, `release\dashboard\` (from `ui\dist`), and `release\dashboard-manifest.json`. Check the staged files against the Step 3 receipt and retain that original receipt separately. In the G2 snippets, `$root` names `D:\Temp\arx-g2-pr7`. In this kit, it names `D:\ArxcovoOwnerTest`.
 
-1. Use the Step 3 `SourceCommit`, `BinarySha256`, and `UiManifestSha256` for the G2 collection. Use the G2 runbook's batch hash and an unused 12-digit lowercase hex run ID. Use the observer ACL setup and require `G2_CAPTURED Preflight`. Prepare `D:\ArxcovoData\work` as the owner workspace and set `$toolPath` to the owner's reviewed tool PATH as described in the Windows install guide.
+1. Use the Step 3 `SourceCommit`, `BinarySha256`, and `UiManifestSha256` for the G2 collection. Use the G2 runbook's batch hash and an unused 12-digit lowercase hex run ID. Use the observer ACL setup and require `G2_CAPTURED Preflight`. Use an ordinary `D:\ArxcovoData\work` directory owned by the current Windows login and a local `$toolPath` containing the reviewed Cargo tool directory. Use the same login for the private client directory. The batch handles protected staging. The service guide's dedicated-account, batch-right, and manual install steps apply to other profiles.
 2. Use the G2 setup command to produce a new `$env:USERPROFILE\.arxcovo\g2-client.json` in the owner's unelevated console. Keep the registration variable and client file local. Use that same file in Step 7.
 3. Follow [Owner-approved elevation batches](g2-acceptance.md#owner-approved-elevation-batches) and [First batch and started smoke](g2-acceptance.md#first-batch-and-started-smoke) for the Install action. Pass `RunId`, `BatchSha256`, `BinarySha256`, and `UiManifestSha256` in `@launch` and pass `Workspace`, `ToolPath`, and `Registration` separately. Use the standard profile and omit the optional VM fixture for the baseline. The batch authenticates its inputs, stages the protected dashboard tree, configures the owner profile, and prompts for the dashboard password. At `G2_WAIT initial-denial`, perform the documented Medium credential-refusal check, then signal success. The batch starts the service and reports `G2_SUPERVISOR_ATTRIBUTED` before waiting at `initial-complete`.
 4. Finish the Started checks and signals in the G2 runbook, including Step 4.3 here before entering the browser password. Require the Install batch collector to exit successfully. Record an unavailable second-account check as unverified. Reboot, rotation and recovery are separate G2 acceptance tasks.
@@ -303,38 +313,16 @@ if ($LASTEXITCODE -ne 0) { throw "sc.exe queryex failed (exit $LASTEXITCODE)" }
 Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 47613 -State Listen -ErrorAction Stop | Select-Object LocalAddress, LocalPort, State, OwningProcess
 ```
 
-#### Step 4.4 — Retained-state restart, same-pin re-install, re-pin & partial-install recovery **[Admin / UAC]**
+#### Step 4.4 — Restart, same-pin re-install, and recovery on retained state
 
-**Sources:** `docs/service-install.md:209-215, 228-234, 436-452, 477-481, 586-607`, `tools/acceptance/g2/owner-batch.ps1:264-296`.
+Use an elevated local console under the same owner login for service lifecycle commands. Query SCM with the read-only command in Step 4.1 first. A successful query returning no `arxd` row proves absence. A failed query leaves state unknown.
 
-Because `service uninstall` intentionally preserves `C:\Program Files\Arxcovo\` and `C:\ProgramData\Arxcovo\`, Step 4.1 refuses re-entry on a retained install. Follow these owned retained-state procedures instead — **stop immediately** if anything suggests a foreign or ambiguous registration (`service-foreign-registration`, unexpected `PathName`, or unrecognized binary hash):
+- **Verified registered install.** Confirm the SCM image is `"C:\Program Files\Arxcovo\arxd.exe" service run`. Match the installed binary to your recorded `BinarySha256` and the retained config's `owner.identity` to the current login SID. For a same-pin restart, run `service stop` using that binary, require exit 0 and confirm SCM reports Stopped, PID 0 and zero exit codes. Run `service start`, require exit 0 and repeat Step 4.3. Use the same attribution after starting an already stopped service.
+- **Retained state after an intentional uninstall.** Confirm SCM absence, the same binary digest and owner config, and the retained dashboard manifest. Run `service install` with the verified retained binary while SCM is absent, require exit 0, then run `service start` and repeat Step 4.3. The retained config, credentials and history stay in place. There is no service to stop.
+- **Interrupted first install.** The G2 batch may leave files or registration before writing an owner config. Keep the binary and dashboard digests, protected Install log, observer evidence and read-only SCM results. Record the last successful marker and whether configuration and credential provisioning completed. Leave the retained files in place. A reviewed recovery procedure for that checkpoint is pending. The clean Install batch expects a fresh state, and `service install` alone does not configure the owner or provision credentials.
+- **Installed service re-pin is pending.** The retained-state replacement procedure needs protected staging and verification of both new artifacts before either live path changes, with rollback through the old verified artifacts. Keep the installed service on its recorded pin. You can build a new pin in a separate owner checkout and test it with fresh foreground state.
 
-1. **Verify ownership and old binary provenance first (read-only):** in an elevated console under the same owner login, read the retained `C:\ProgramData\Arxcovo\config\arxd.json` locally. Confirm that its `owner.identity` matches the current login's SID. Keep the config and SID out of reports. If `Win32_Service` (`Name = 'arxd'`) is present, its `PathName` must be `"C:\Program Files\Arxcovo\arxd.exe" service run`. In either case, the retained installed binary must hash to the previously recorded `BinarySha256`. Stop on any mismatch or failed query.
-2. **Same-pin stop & start (retaining config, password, and activity DB):**
-
-   ```powershell
-   $ErrorActionPreference = 'Stop'
-   $arxd = 'C:\Program Files\Arxcovo\arxd.exe'
-   & $arxd service stop
-   if ($LASTEXITCODE -ne 0) { throw "service stop failed (exit $LASTEXITCODE)" }
-   $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name = 'arxd'" -OperationTimeoutSec 5 -ErrorAction Stop
-   if (-not $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0 -or $svc.ExitCode -ne 0 -or $svc.ServiceSpecificExitCode -ne 0) {
-       throw 'Clean stopped verification failed'
-   }
-   & $arxd service start
-   if ($LASTEXITCODE -ne 0) { throw "service start failed (exit $LASTEXITCODE)" }
-   ```
-
-   Then re-run **Step 4.3** attribution before opening the dashboard. After a documented uninstall of this same installation, run `service install` with the verified retained binary instead of `service stop`, require exit 0, and continue with `service start`.
-3. **Controlled re-pin / upgrade on retained state** (after accepting a coordinator re-pin proposal with green `main` SHA, CI run, and changelog — `docs/v1-feedback.md`):
-   - Check out the new SHA in `D:\ArxcovoOwnerTest\src`, run Step 1 and Step 3, and record the new `BinarySha256` and `UiManifestSha256`.
-   - Require a successful exit for each native command in this sequence. With the **old** pinned binary, run `& 'C:\Program Files\Arxcovo\arxd.exe' service stop` and confirm clean stopped state (above). If a known upgrade changes the verified registration, run `& 'C:\Program Files\Arxcovo\arxd.exe' service uninstall` using the **old** binary while keeping `C:\ProgramData\Arxcovo\` intact (`docs/service-install.md:448-452`).
-   - Move the old `C:\Program Files\Arxcovo\dashboard` out of `C:\Program Files\Arxcovo\` (e.g., to a timestamped backup folder outside `C:\Program Files\Arxcovo`) before staging the verified replacement `dashboard` tree (`docs/service-install.md:213-215`).
-   - Replace `C:\Program Files\Arxcovo\arxd.exe` by copying the verified new binary (so it inherits the protected ACL) and confirm its hash matches the new `BinarySha256`.
-   - Stage and verify the new `dashboard` tree with the same `UiManifestSha256`, ACL, owner, reparse, and single-hardlink checks as Step 4.2, then run `& 'C:\Program Files\Arxcovo\arxd.exe' service install` (safe while stopped; preserves `arxd.json`, `dashboard-owner.phc`, and `activity.sqlite3`), re-run `service configure` only if settings changed, run `service start`, and re-run **Step 4.3** with the new `BinarySha256` before resuming testing.
-4. **Partial install or partial start recovery (`docs/service-install.md:436-447, 477-481`):**
-   - If `service install` was interrupted partway, re-running `& 'C:\Program Files\Arxcovo\arxd.exe' service install` while stopped finishes registration without changing retained config or activity history.
-   - If `service start` failed partway (leaving automatic boot intent while `service status` reports `stopped` or `failed`), fix the cause and run `service stop` or `service start` again to settle boot intent.
+If the owner, executable, dashboard tree, or registration does not match your test install, stop. Keep raw evidence local and report the affected step.
 
 ### 5. Foreground `current_user` sequences (M2 relay, M6 dashboard & direct M5/VM client)
 
@@ -386,9 +374,9 @@ Because `service uninstall` intentionally preserves `C:\Program Files\Arxcovo\` 
    if ($LASTEXITCODE -ne 0) { throw "Claude exited with code $LASTEXITCODE" }
    ```
 
-4. **Stop `m2-daemon.json` with Ctrl+C (Console 1), then verify the stopped database (Console 2):**
+4. **Verify the relay evidence, stop the daemon, then check the database:**
 
-   Extract the exact Python executable captured by `prepare-owner.ps1` and run `--verify` (`docs/m2-acceptance.md:117-127`):
+   After Claude exits, require the four successful sanitized JSONL exchanges in [M2 evidence](m2-acceptance.md#evidence). Match the activity page action ID to the exact lookup. Any relay failure fails the run even when some exchanges succeeded. Keep only the sanitized evidence and fixed result. Confirm the client and relay exited, then stop the daemon with Ctrl+C. Extract the captured Python path and run `--verify`:
 
    ```powershell
    $ErrorActionPreference = 'Stop'
@@ -460,37 +448,104 @@ if ($LASTEXITCODE -ne 0) { throw "Local discovery failed (exit $LASTEXITCODE)" }
 
 Expect `FOREGROUND_DASHBOARD_ATTRIBUTED_PASS` and `Local discovery succeeded. Cargo found under current_user.` (`docs/m2-acceptance.md:128-135`), then open `http://localhost:47623/`.
 
-#### Route 5C — Separate direct authenticated foreground MCP client (for M5 vault and direct M4/Static probes)
+#### Route 5C — Local foreground client for the M5 vault
 
-Because the M2 relay (`acceptance-stdio.py`) filters tools down to three M2 calls and rejects `list_activity({"source":"vault"})` (`tools/acceptance/m2/acceptance-stdio.py:273-282`), use a **separate direct client** launching `arxd.exe mcp-stdio --client-config <foreground-client.json>` directly (with the owner-SID-pinned `private\client.json` from a foreground session — never the installed service's `S-1-5-18` client file):
+Use a fresh inventory-only session and synthetic scripts. Keep the raw MCP replies in a local unelevated terminal with no transcription or recording. Use the sanitized Route 5A relay for cloud-assisted calls.
 
-```powershell
-$ErrorActionPreference = 'Stop'
-$session = 'D:\ArxcovoOwnerTest\session-m2-01'
-$directWork = Join-Path $session 'claude-work-direct'
-$directCfg = Join-Path $session 'claude-config-direct'
-New-Item -ItemType Directory -Force -Path $directWork, $directCfg | Out-Null
+1. Run Route 5A step 1 with `$session = "$root\session-m5-01"`, choosing a new path for each repeat. Run Route 5A step 2 with that session's `private\m2-daemon.json` and leave the daemon running. Use that same session, store and principal for all four M5 checks. For an optional M2 restart read-back, restart the original M2 daemon with its original config and select that session instead.
+2. Save the following local client as `$root\scratch\owner-vault-client.py`. The client reuses the pinned relay's checked file handles and bounded RPC transport. It accepts one JSON object per line with `name` and `arguments`.
 
-$directMcp = @{
-    mcpServers = @{
-        'arxcovo-direct' = @{
-            type = 'stdio'
-            command = 'D:\ArxcovoOwnerTest\target\release\arxd.exe'
-            args = @('mcp-stdio', '--client-config', (Join-Path $session 'private\client.json'))
-        }
-    }
+```python
+import hashlib
+import itertools
+import json
+import os
+import re
+import runpy
+import sys
+from pathlib import Path
+
+TOOLS = {
+    "template_tools", "vault_list", "vault_get", "vault_add_version",
+    "vault_activate", "vault_test_version", "list_activity",
 }
-$directMcp | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $directWork '.mcp.json') -Encoding utf8NoBOM
 
-$claude = '<C:\Path\To\claude.exe>'
-Remove-Item Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_AUTH_TOKEN, Env:ANTHROPIC_BASE_URL, Env:CLAUDE_CODE_USE_BEDROCK, Env:CLAUDE_CODE_USE_VERTEX -ErrorAction SilentlyContinue
-$env:CLAUDE_CONFIG_DIR = $directCfg
-Set-Location -LiteralPath $directWork
-& $claude --strict-mcp-config --mcp-config (Join-Path $directWork '.mcp.json') --tools '' --permission-mode default --no-chrome
-if ($LASTEXITCODE -ne 0) { throw "Direct Claude client exited with code $LASTEXITCODE" }
+
+def main():
+    helper, binary, client, pin = sys.argv[1:]
+    if not re.fullmatch(r"[0-9a-f]{64}", pin):
+        raise ValueError("binary pin")
+    bridge = runpy.run_path(str(Path(helper).resolve(strict=True)))
+    with bridge["checked_file"](binary, share_read=True) as image, \
+            bridge["checked_file"](client, share_read=True):
+        if os.fstat(image.fileno()).st_size > 128 * 1024 * 1024:
+            raise ValueError("binary bound")
+        if hashlib.file_digest(image, "sha256").hexdigest() != pin:
+            raise ValueError("binary pin")
+        child = bridge["open_child"](binary, client)
+        ids = itertools.count(1)
+
+        def call(method, params):
+            return bridge["rpc"](child, {
+                "jsonrpc": "2.0", "method": method, "id": next(ids), "params": params,
+            })
+
+        try:
+            hello = call("initialize", {
+                "protocolVersion": "2025-03-26", "capabilities": {},
+                "clientInfo": {"name": "arxcovo-owner-local", "version": "1"},
+            })
+            if "result" not in hello:
+                raise ValueError("initialize")
+            bridge["rpc"](child, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+            print("LOCAL_MCP_READY")
+            while line := sys.stdin.readline(8193):
+                if len(line) > 8192:
+                    raise ValueError("input bound")
+                if line.strip() == "quit":
+                    break
+                request = json.loads(line)
+                if request.get("name") not in TOOLS or not isinstance(request.get("arguments"), dict):
+                    raise ValueError("call")
+                print(json.dumps(call("tools/call", request)))
+            child.stdin.close()
+            if child.wait(timeout=5):
+                raise ValueError("bridge exit")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+            child.stdin.close()
+            child.stdout.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        print("LOCAL_MCP_FAILED", file=sys.stderr)
+        sys.exit(1)
 ```
 
-This direct client exposes the full foreground `Inventory` toolset (including `template_tools`, `vault_*`, and `list_activity({"source":"vault"})` when connected to `m2-daemon.json`/`m6-daemon.json`, or the 29 VM tools + vault tools when connected to a separate foreground `test_vms` daemon profile with its own owner-SID-pinned client file).
+3. In a second unelevated console after Step 1, use the session selected in the first console:
+
+```powershell
+$session = Join-Path $root 'session-m5-01'
+$mcpCfg = Get-Content -LiteralPath (Join-Path $session 'claude-work\.mcp.json') -Raw | ConvertFrom-Json
+$python = $mcpCfg.mcpServers.'arxcovo-owner'.command
+$binarySha = '<BINARY_SHA256>' # Step 3 receipt
+$clientArgs = @(
+    "$root\scratch\owner-vault-client.py"
+    "$root\src\tools\acceptance\m2\acceptance-stdio.py"
+    "$root\target\release\arxd.exe"
+    (Join-Path $session 'private\client.json')
+    $binarySha
+)
+& $python -I -B @clientArgs
+if ($LASTEXITCODE -ne 0) { throw "Local MCP failed (exit $LASTEXITCODE)" }
+```
+
+Wait for `LOCAL_MCP_READY`. Enter `{"name":"template_tools","arguments":{}}`, then the checklist calls. Type `quit` and confirm the client has exited before stopping the daemon with Ctrl+C. Report fixed reasons or pass/fail fields only. Native TEST and static journeys use their separately provisioned fixtures in the linked runbooks.
 
 ### 6. Where data lives, disk caps, and reserves
 
@@ -501,6 +556,7 @@ This direct client exposes the full foreground `Inventory` toolset (including `t
 | `D:\ArxcovoOwnerTest\src`, `\target`, `\tmp`, `\release` | Owner-only pinned source checkout, release build output, receipt manifest, and scratch | Never touched by Ratchet agents (`docs/v1-feedback.md`) |
 | `C:\Program Files\Arxcovo\arxd.exe` | Fixed installed Windows service binary | Protected ACL (`SYSTEM`/`Administrators` Full, `Users` RX) |
 | `C:\Program Files\Arxcovo\dashboard\` | Fixed installed dashboard UI asset snapshot | Per-object integrity checked at install/start (`ADR 0086`) |
+| `C:\Program Files\Arxcovo-g2-<RunId>\owner-install.log` | Protected G2 batch markers and exit statuses | Retain with the private evidence under `D:\Temp\arx-g2-pr7\observer` |
 | `C:\ProgramData\Arxcovo\config\arxd.json` | Protected service configuration (`arxd-service/1`) | `SYSTEM`-owned protected DACL; do not edit by hand |
 | `C:\ProgramData\Arxcovo\state\activity.sqlite3` | Service durable activity database (plus `activity.lock`) | `SYSTEM`-owned protected DACL |
 | `C:\ProgramData\Arxcovo\state\dashboard\` | `dashboard-owner.phc` (Argon2id hash) & `dashboard-owner.lock` | `SYSTEM`/`Administrators` only; Medium access denied |
@@ -514,30 +570,22 @@ This direct client exposes the full foreground `Inventory` toolset (including `t
 - **Free-space floors:** Keep at least **50 GiB free on D:** and at least **20 GB free on C:** before large builds (`docs/dev-host-setup.md` step 2, `docs/dev-scratch.md`).
 - **Owner CPU/RAM reserve:** **16 GiB RAM** and **half of logical CPUs** reserved for the owner (initial M4 trial envelope: at most 1 running VM, <= 8 GiB RAM, <= 4 vCPUs; G3 native qualifiers default to 23 GiB free RAM or 16 GiB with a pinned waiver — `docs/dev-host-setup.md` step 2, `docs/g3-staging-run-sheet.md` § "Native TEST and Docker RAM floor").
 
-### 7. Connect an MCP client to the installed service (`mcp-stdio`)
+### 7. Verify the installed service with the local MCP probe
 
-**Privilege:** Unelevated.
-
-**Sources:** `crates/arxd/src/main.rs:61-66, 155-159`, `crates/arxd/src/service/owner_cli.rs:179-183`, `docs/service-install.md` § "Manual M2 acceptance" step 3.
-
-The stdio bridge entry point verified in `crates/arxd/src/main.rs:61-66` is exact:
+Run the pinned [G2 local probe](../tools/acceptance/g2/mcp_probe.py) from your Medium console with the Step 4.2 client file and the Step 3 binary hash. It authenticates the installed executable, handles inventory and activity locally, and attempts the Cargo command after confirming the Ready worker's execution gate is closed. The probe emits a fixed marker.
 
 ```powershell
-$clientPath = Join-Path $env:USERPROFILE '.arxcovo\g2-client.json'
-& 'C:\Program Files\Arxcovo\arxd.exe' mcp-stdio --client-config $clientPath
-if ($LASTEXITCODE -ne 0) { throw "mcp-stdio exited with code $LASTEXITCODE" }
+Set-Location -LiteralPath "$root\src"
+$client = Join-Path $env:USERPROFILE '.arxcovo\g2-client.json'
+$binarySha = '<BINARY_SHA256>' # Step 3 receipt
+$probe = & python -I -B .\tools\acceptance\g2\mcp_probe.py $client $binarySha
+if ($LASTEXITCODE -ne 0 -or "$probe" -cne 'G2_MCP_PASS owner_dispatch_unverified') {
+    throw 'Installed service MCP check failed'
+}
+$probe
 ```
 
-To register the installed service with Claude Code (unelevated PowerShell):
-
-```powershell
-$ErrorActionPreference = 'Stop'
-$clientPath = Join-Path $env:USERPROFILE '.arxcovo\g2-client.json'
-claude mcp add --scope user arxcovo -- "C:\Program Files\Arxcovo\arxd.exe" mcp-stdio --client-config $clientPath
-if ($LASTEXITCODE -ne 0) { throw "claude mcp add failed (exit $LASTEXITCODE)" }
-```
-
-> **Verification note:** `arxd mcp-stdio --client-config FILE` and all MCP tool schemas are verified from `crates/arxd/src/main.rs` and `crates/arxd/src/mcp.rs`; the `claude mcp add` CLI syntax comes from `docs/service-install.md` § "Manual M2 acceptance" step 3 and is not verified against this PC's installed Claude CLI build. For foreground MCP, use Route 5A (M2 relay) or Route 5C (direct client) above.
+An absent or refused worker leaves the Ready-worker check unverified. Keep any additional raw installed-service replies in a local-only client.
 
 ### 8. Check status (read-only)
 
@@ -565,7 +613,7 @@ if ($LASTEXITCODE -ne 0) { throw "claude mcp add failed (exit $LASTEXITCODE)" }
   Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 47613 -State Listen -ErrorAction Stop | Select-Object LocalAddress, LocalPort, State, OwningProcess
   ```
 
-- **Live MCP check [Unelevated]:** invoke `list_hosts` with `{}` over MCP and inspect `execution.available` and `execution.reason`.
+- **Local MCP check [Unelevated]:** Run the bounded G2 probe in Step 7.
 
 ### 9. Uninstall cleanly (and what uninstall preserves)
 
@@ -590,7 +638,7 @@ Stop after a successful `service uninstall` for normal teardown. It works whethe
 - `$env:USERPROFILE\.arxcovo\g2-client.json`
 - `D:\ArxcovoData\` and `D:\ArxcovoOwnerTest\`
 
-Preserve those retained roots and credentials for normal teardown; use **Step 4.4** to re-install or re-pin on retained state. For a deliberate reset or profile migration (for example changing the configured owner SID or switching profiles), first confirm the retained files belong to this test install, preserve any activity history or data you want to keep, and follow the Windows profile migration instructions in `docs/service-install.md` (§ "Windows service dashboard and owner-session profile (ADR 0086)" & § "Uninstall"). If anything suggests a foreign or pre-existing installation, stop and inspect before deleting anything.
+Preserve those retained roots and credentials. Step 4.4 covers a verified same-pin re-install and identifies the pending retained-state re-pin procedure. For a deliberate reset or profile migration (for example changing the configured owner SID or switching profiles), first confirm the retained files belong to this test install, preserve any activity history or data you want to keep, and follow the Windows profile migration instructions in `docs/service-install.md` (§ "Windows service dashboard and owner-session profile (ADR 0086)" & § "Uninstall"). If anything suggests a foreign or pre-existing installation, stop and inspect before deleting anything.
 
 ### 10. What NOT to touch
 
@@ -600,7 +648,7 @@ Preserve those retained roots and credentials for normal teardown; use **Step 4.
 - **Hyper-V VM `agent-windows-test`** and any other existing VMs or host Hyper-V / hypervisor settings (additive changes only).
 - **Windows ICS / `SharedAccess`** and host network routing outside a controlled qualification run.
 - **Frozen M4 and static staging artifacts:** `D:\Temp\arx-m4-stage\*`, `D:\ArxcovoData\qualify\bin\*`, `D:\ArxcovoData\qualify\stage\*`, and `D:\ArxcovoData\qualify-static\bin\*` (leave intact unless intentionally running the deferred M4/G3 runbooks).
-- **Ratchet agent scratch folders** under `D:\Temp\arx-*`.
+- **Ratchet agent scratch folders.** The kit uses `D:\ArxcovoOwnerTest` and the verified owner-controlled `D:\Temp\arx-g2-pr7` G2 directory.
 
 ---
 
@@ -642,7 +690,7 @@ M1's local smoke below supplements the recorded merge-flow (trivial PR auto-merg
 
 | # | What to try | Exact command / MCP call / action | Expected result | Pass / Fail |
 | --- | --- | --- | --- | --- |
-| M2.1 | Installed service status & disarmed dispatch fence (**unverified on real hardware**) | Admin: `& 'C:\Program Files\Arxcovo\arxd.exe' service status`. Wait for a verified Ready owner worker in your active Medium session, then unelevated MCP (or `python -I -B .\tools\acceptance\g2\mcp_probe.py $client $binHash`): call `list_hosts` (`{}`) **first**; **stop before calling `run_command`** if `execution.available` is not `false` or `execution.reason` is not `owner_dispatch_unverified`. Only after that matches, call `run_command` (`{"tool":"cargo","args":["--version"],"timeout_s":2}`). | Status prints `running`. With a Ready worker, `list_hosts` reports `execution.mode: current_user`, `available: false`, `reason: owner_dispatch_unverified`, and `run_command` refuses with `owner_dispatch_unverified` (no SYSTEM fallback). Report any other worker reason separately and never accept `available: true`. If `--owner-vm-config` is enrolled, a valid VM call through the Ready worker also refuses with `owner_dispatch_unverified`; without it, VM tools are absent. | `[ ] Pass  [ ] Fail` |
+| M2.1 | Installed service status and disarmed dispatch fence (**unverified on real hardware**) | Check `service status` as in Step 8. With a verified Ready worker in your Medium logon, run the bounded local probe in Step 7. | Status is `running` and the probe exits 0 with `G2_MCP_PASS owner_dispatch_unverified`. Other worker reasons leave this check unverified. The optional VM enrollment is outside the baseline. | `[ ] Pass  [ ] Fail  [ ] Deferred` |
 | M2.2 | Foreground `current_user` host inventory via M2 relay (**unverified on real hardware**) | Follow **Route 5A** (`prepare-owner.ps1` + `m2-daemon.json` + Claude Code in `claude-work` via `.mcp.json`); verify `/mcp` shows `arxcovo-owner` connected; call `list_hosts` (`{}`). | Relay returns `inventory_observed: true` with 1 Windows host and `execution.available: true`, `mode: current_user`, `matches_current_user: true`, `integrity: medium`, `elevated: false`, `dedicated: false`, `isolation: false`, `rights_is_null: true` (`tools/acceptance/m2/acceptance-stdio.py:229-243`). | `[ ] Pass  [ ] Fail` |
 | M2.3 | Foreground `current_user` build command (**unverified on real hardware** via relay) | MCP: `run_command` with `{"tool":"cargo","args":["--version"],"timeout_s":10,"output_bytes":4096}` (one-shot relay allows 1 command per session; finish with `/exit` and require clean relay exit). | **M2 relay** returns `cargo_version` (`cargo 1.95.0 ...`), `exit_code: 0`, `stop_reason: exited`, `execution_mode: current_user`, `matches_current_user: true`, `cleanup_confirmed: true` (`acceptance-stdio.py:244-252`). (**Direct client** returns `stdout` instead of `cargo_version`.) Treat any relay error as a failed run. | `[ ] Pass  [ ] Fail` |
 | M2.4 | Activity feed & stopped-database durability check (**unverified on real hardware** via relay) | In the same session call `list_activity` (`{"limit":20}`), note integer `$rowId`, call `list_activity` (`{"activity_id":<ID>}`), `/exit` Claude, stop `m2-daemon.json` with Ctrl+C, then run the exact captured `$python` `--verify $rowId --database (Join-Path $session 'state\activity.sqlite3')` command from **Route 5A step 4** (checking `$LASTEXITCODE`). (Optionally restart `m2-daemon.json` and re-read `list_activity` via **Route 5C** for a live restart read-back.) | Exact lookup shows `outcome: succeeded`, `identity_mode: current_user`, `integrity_rid: 8192`, `tree_boundary: windows_job`, `identity_matches_pin: true`, `cleanup_confirmed: true`, `raw_identity_and_rights_are_null: true`; verifier exits 0 and prints `PASS durable M2 row <ID>` (`docs/m2-acceptance.md:117-127`). | `[ ] Pass  [ ] Fail` |
@@ -667,7 +715,7 @@ M3 hosted Linux acceptance already records a three-node container cluster surviv
 | # | What to try | Exact command / MCP call / action | Expected result | Pass / Fail |
 | --- | --- | --- | --- | --- |
 | M4.1 | Verify reviewed QEMU payload hashes **before** executing unsigned QEMU | Verify `RECEIPT.txt` (`e0e33d3fb433c467f5f530bcb8cc8ce41bb8c3b10133bd54718915b7357b852e`), `MANIFEST.sha256` (`f1cf73c8ecae163e31467a3985fc13749aee1f12a8747756eb136108a1015759`), and every payload file in `D:\ArxcovoData\qemu\11.1.3\MANIFEST.sha256` first (`docs/dev-host-setup.md:27-28, 448-455`). **Only after all 136 payload hashes pass**, run `& 'D:\ArxcovoData\qemu\11.1.3\qemu-system-x86_64.exe' --version; if ($LASTEXITCODE -ne 0) { throw 'qemu --version failed' }` and `& 'D:\ArxcovoData\qemu\11.1.3\qemu-system-x86_64.exe' -accel help; if ($LASTEXITCODE -ne 0) { throw 'qemu -accel help failed' }`. | Receipt, manifest, and all 136 payload hashes match; QEMU reports `11.1.3` and `-accel help` lists `whpx` (confirms WHPX support in the binary only; real guest boot remains **unverified on real hardware**). | `[ ] Pass  [ ] Fail` |
-| M4.2 | Unqualified VM catalog capability & deterministic launch-refusal fence | On a separate direct foreground `test_vms` client (Route 5C against an unqualified `test_vms` fixture), call `vm_catalog` (`{}`). For deterministic unqualified launch refusal without a live VM template, run (Step 1 prelude set): `cargo test --locked -p arxd --lib absent_and_unverified_opt_in_refuse_foreground_admission_without_charge; if ($LASTEXITCODE -ne 0) { throw 'admission refusal test failed' }` (`crates/arxd/src/mcp/vm/selected_test.rs:679`). | `vm_catalog({})` returns `ok: true` with `capability.available: false` and native refusal such as `qualification_missing`. (Driver tokens `admission_closed`, `daemon_qualification_evidence_unavailable`, and `windows_boot_evidence_unavailable` belong to the M4 acceptance driver — report separately.) Deterministic test exits 0 on Windows x64, proving unqualified admission refuses with zero charge. | `[ ] Pass  [ ] Fail` |
+| M4.2 | Deterministic unqualified launch-refusal fence | On Windows x64 from the pinned checkout after the D: prelude, run `cargo test --locked -p arxd --lib absent_and_unverified_opt_in_refuse_foreground_admission_without_charge`. Require exit 0. | Unqualified admission refuses with zero charge. Live VM capability and creation are assessed by the deferred qualification below. | `[ ] Pass  [ ] Fail` |
 | M4.3 | Deterministic M4 acceptance client, custody & ledger suite | From `D:\ArxcovoOwnerTest\src` (Step 1 prelude set): `cargo test --locked -p arxd --test m4_acceptance; if ($LASTEXITCODE -ne 0) { throw 'm4_acceptance failed' }` (non-ignored checks; launches no QEMU) | Exits 0; verifies M4 acceptance client, schema, custody, and lease guards. | `[ ] Pass  [ ] Fail` |
 | M4.4 | Full live Windows 11 + Ubuntu test VM journey (**accepted as deferred**, **unverified on real hardware**) | Only after completing Steps 3–5 qualification, preparing a private `ARX_M4_ACCEPTANCE_PLAN`, and ensuring an active, unlocked idle console (~5 h): `$env:ARX_M4_ACCEPTANCE_PLAN = '<private-plan.json>'; cargo test --locked -p arxd --test m4_acceptance -j 4 -- owner::owner_host_m4 --exact --ignored --nocapture; if ($LASTEXITCODE -ne 0) { throw 'owner_host_m4 failed' }` (`docs/m4-acceptance.md:103-119`) | Builds/selects both goldens, runs scripts, breaks Ubuntu marker (exit 7), restores snapshot, and confirms lease expiry cleanup. | `[ ] Pass  [ ] Fail  [ ] Deferred` |
 
@@ -680,7 +728,7 @@ M3 hosted Linux acceptance already records a three-node container cluster surviv
 | M5.1 | Read declared template tool inventory | Direct foreground MCP (**Route 5C**): `template_tools` with `{}` | Returns Ubuntu recipe declared tools (`["arx-guest"]`) and Windows `recipe_unavailable` (`crates/arxd/src/vault/mcp.rs:186-192`). | `[ ] Pass  [ ] Fail` |
 | M5.2 | Add, read back, list, and audit an immutable draft script | Generate a fresh timestamped `request_id` (`<ts16-rand16-hex>`). Call `vault_add_version` (`{"os":"ubuntu","name":"owner-smoke","script":"exit 0","request_id":"<ts16-rand16-hex>"}`), then `vault_get` (`{"version_id":"<version_id>"}`), then `vault_list` (`{}` — follow `next_cursor` if `owner-smoke` is past page 1), then `list_activity` (`{"source":"vault"}`). | `vault_add_version` returns `ok: true`, `operation_id`, and `version_id`. `vault_get` confirms that exact `version_id` with `state: "draft"`. `vault_list` shows `owner-smoke` (with `script_id` and optional `active_version_id`). `list_activity({"source":"vault"})` contains the audit row matching that exact `operation_id` and `version_id` (no delete tool exists in MCP — `ADR 0057`). | `[ ] Pass  [ ] Fail` |
 | M5.3 | Safety fence: untested draft cannot activate | Direct MCP (**Route 5C**): `vault_activate` (`{"version_id":"<version_id>","request_id":"<fresh-ts16-rand16-hex>"}`) | Refused with `pass_required` (`docs/m5-acceptance.md`). | `[ ] Pass  [ ] Fail` |
-| M5.4 | Safety fence: throwaway-VM test & deferred live broken-script acceptance | Direct MCP (**Route 5C**): `vault_test_version` (`{"version_id":"<version_id>","request_id":"<fresh-ts16-rand16-hex>"}`), and run `cargo test --locked -p arxd --test m5_acceptance; if ($LASTEXITCODE -ne 0) { throw 'm5_acceptance failed' }` (Step 1 prelude set). (Deferred live journey after M4 TEST qualification: `$env:ARX_M5_ACCEPTANCE_PLAN = '<private-m5-plan.json>'; cargo test --locked -p arxd --test m4_acceptance -j 4 -- owner::m5::owner_host_m5 --exact --ignored --nocapture`.) | On an enabled unqualified `test_vms` profile, fresh `vault_test_version` refuses with `vm_admission_closed`; on the inventory-only foreground route (`m2-daemon.json`), it has no tester and returns `unavailable`. Deterministic `m5_acceptance` exits 0. Note: the unqualified admission probe alone does not exercise the M5 journey; the deferred live acceptance must confirm a broken `exit 7` version fails testing, `vault_activate` returns `pass_required`, and the **previously activated passing version stays active** (`active_version_id` unchanged, `state: "active"`, **unverified on real hardware**). | `[ ] Pass  [ ] Fail  [ ] Deferred` |
+| M5.4 | Test admission and deferred live broken-script acceptance | In the **same inventory-only foreground session, store and principal** as M5.2, call `vault_test_version` with that draft's `version_id` and a fresh timestamped `request_id`. Run `cargo test --locked -p arxd --test m5_acceptance` with the D: prelude and require exit 0. The [live M5 journey](m5-acceptance.md) uses its separately prepared TEST fixture after M4 qualification. | The inventory-only route returns `unavailable`. The deferred live acceptance requires a broken `exit 7` version to fail testing and activation with `pass_required` while the previously qualified version stays active. The live journey is **unverified on real hardware**. | `[ ] Pass  [ ] Fail  [ ] Deferred` |
 
 ### M6 — Dashboard (record Foreground vs. Installed Service separately)
 
@@ -691,9 +739,9 @@ The foreground localhost dashboard has prior acceptance evidence (`docs/PROGRESS
 | # | What to try | Exact command / browser action | Expected result | Pass / Fail |
 | --- | --- | --- | --- | --- |
 | M6.1 | Endpoint attribution, login, wrong-password rejection & production bundle | Complete **Step 4.3** attribution before opening `http://127.0.0.1:47613/` (Installed service, **unverified on real hardware**), or complete **Route 5B** attribution before opening `http://localhost:47623/` (Foreground `m6-daemon.json`). Try a wrong password once, then sign in as `owner`. | No "Demo data" banner. Wrong password returns 401; valid password returns 200 and sets `__Host-arx_session` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`). | Foreground: `[ ] Pass [ ] Fail`<br>Installed: `[ ] Pass [ ] Fail` |
-| M6.2 | Host Origin enforcement (installed service only, **unverified on real hardware**) | Open `http://localhost:47613/` against the installed service | Refused by literal-address `Host`/`Origin` check (`ADR 0086` § "Dashboard state and credential custody"). | Installed: `[ ] Pass [ ] Fail` |
-| M6.3 | Hosts, VMs, and Activity views | Navigate to Hosts, VMs, and Activity in the signed-in dashboard | Hosts shows this Windows host with `x86_64` arch badge and CPU/RAM/disk (installed service may legitimately show `"No tools discovered."`, `ui/src/app/views/HostDetailView.tsx:258`); VMs shows catalog VMs (or empty list without VM state); Activity paginates newest-first. | Foreground: `[ ] Pass [ ] Fail`<br>Installed: `[ ] Pass [ ] Fail` |
-| M6.4 | Terminal and Console behavior | Open Host Terminal and (if a VM exists) VM Console | **Foreground `m6-daemon.json` (after Route 5B discovery):** Terminal runs an allowed tool (e.g. `cargo --version`) and shows bounded output/exit. **Installed service (Ready worker, unverified on real hardware):** Terminal returns HTTP 503 `owner_dashboard_isolation_unverified` (or worker's typed absence reason if absent). **Both:** Console returns HTTP 503 `unavailable` (native capture unwired). | Foreground: `[ ] Pass [ ] Fail`<br>Installed: `[ ] Pass [ ] Fail` |
+| M6.2 | Literal Host boundary (installed only, **unverified on real hardware**) | After Step 4.3, send a credential-free request to the attributed socket with a deliberately different Host: `curl.exe --noproxy "*" --connect-timeout 3 --max-time 5 --silent --show-error --output NUL --write-out "%{http_code}" --header "Host: localhost:47613" http://127.0.0.1:47613/api/v1/session`. Check `$LASTEXITCODE` immediately. | Curl exits 0 and reports HTTP 403 from the bound service. A connection failure cannot satisfy the test. | Installed: `[ ] Pass [ ] Fail` |
+| M6.3 | Hosts, VMs, and Activity views | Open the signed-in dashboard and select Hosts, VMs, and Activity. | Hosts lists this x86_64 machine and may show no tools in the installed profile. Activity paginates newest-first. The baseline installed VMs view is empty. An installed profile with VM enrollment returns a typed 503 while dispatch is disarmed. Foreground VMs reflect the fixture linked to that daemon. | Foreground: `[ ] Pass [ ] Fail`<br>Installed: `[ ] Pass [ ] Fail` |
+| M6.4 | Terminal and Console behavior | Open Host Terminal. Check VM Console only for a recognized foreground fixture VM. | Foreground terminal after Route 5B discovery runs an allowed tool such as `cargo --version`. An installed Ready worker returns HTTP 503 `owner_dashboard_isolation_unverified`, or the typed worker refusal if unavailable. The baseline installed Console has no VM to open and returns 404 if requested. A recognized foreground VM with no capture source returns HTTP 503 `unavailable`. | Foreground: `[ ] Pass [ ] Fail`<br>Installed Terminal: `[ ] Pass [ ] Fail`<br>Installed Console: Unavailable |
 | M6.5 | Sign-out & session revocation | Click Sign out, then refresh or open `/api/v1/session` | `DELETE /api/v1/session` returns 204; subsequent `GET /api/v1/session` returns 401 and UI returns to Sign in. | Foreground: `[ ] Pass [ ] Fail`<br>Installed: `[ ] Pass [ ] Fail` |
 | M6.6 | Isolated live-backend Playwright suite (optional, foreground fixture only) | Run the standalone sequence below in a fresh unelevated PowerShell 7.4+ shell (sets repo cwd, Step 1 D: scratch, checks port `47624` free across IPv4/IPv6, isolates `ARX_LIVE_ROOT` & `ARX_LIVE_SHOTS`, clears ambient `ARX_LIVE_PASSWORD`/`ARX_LIVE_RUN`). | All 8 tests (`reuseExistingServer: false`) pass against their own localhost foreground fixture (including its 503 unavailable-terminal fixture check, independent of both the real foreground Cargo terminal and the installed service) and write masked screenshots to `D:\ArxcovoOwnerTest\tmp\m6-live-screenshots\`. | Fixture: `[ ] Pass [ ] Fail` |
 
@@ -725,8 +773,8 @@ if ($LASTEXITCODE -ne 0) { throw "playwright live suite failed (exit $LASTEXITCO
 
 | # | What to try | Exact command / MCP call / action | Expected result | Pass / Fail |
 | --- | --- | --- | --- | --- |
-| SV.1 | Safety fence: agents cannot delete static VMs or backups | On a freshly created isolated foreground VM fixture (Route 5C), inspect `tools/list` and call `static_vm_delete`/`vm_delete` and `compose_backup_delete`. If a caller-owned static fixture with a restore point or settled Compose backup exists, call `vm_snapshot_delete` with `vm_id`, `snapshot_id`, and a fresh timestamped `request_id`. For deterministic fallback coverage of static snapshot-delete protection (Step 1 prelude set): `cargo test --locked -p arxd --lib foreground_snapshot_precheck_distinguishes_test_static_and_owned_compose_backup; if ($LASTEXITCODE -ne 0) { throw 'controller snapshot fence failed' }; cargo test --locked -p arxd --lib static_snapshot_keeps_origin_and_refuses_a_durable_b2_route; if ($LASTEXITCODE -ne 0) { throw 'mcp snapshot fence failed' }`. | No `static_vm_delete`, `vm_delete`, or `compose_backup_delete` tool appears in `tools/list`. Calling `static_vm_delete`/`vm_delete` returns `static_delete_forbidden`; calling `compose_backup_delete` or `vm_snapshot_delete` against a static restore point/backup returns `static_backup_delete_forbidden`. Both deterministic controller and MCP fence tests exit 0. Backup retirement is owner-CLI only (`arxd backup-retire`, `crates/arxd/src/main.rs:5-7`). | `[ ] Pass  [ ] Fail` |
-| SV.2 | Unqualified static Compose admission fence | On an isolated foreground static Compose fixture with missing qualification or network proof (Route 5C), call `vm_catalog` (`{}`). | Returns `ok: true`; `capability.static_compose` (when present) reports `available: false` with MCP wire refusal `network_fence_unverified`, and the Compose recipe is withdrawn (`crates/arxd/src/mcp/vm/inventory_reads.rs:148-159`, `crates/arxd/src/mcp/vm.rs:155, 324`). | `[ ] Pass  [ ] Fail` |
+| SV.1 | Static VM and backup deletion fences | After the D: prelude, run `cargo test --locked -p arxd --lib foreground_snapshot_precheck_distinguishes_test_static_and_owned_compose_backup` and `cargo test --locked -p arxd --lib static_snapshot_keeps_origin_and_refuses_a_durable_b2_route`. Require exit 0 after each. | The deterministic tests verify static restore point protection. Live evidence needs the separately enrolled disposable fixture in the [static runbook](static-vm-acceptance.md). | `[ ] Pass  [ ] Fail` |
+| SV.2 | Unqualified static Compose admission fence | After the D: prelude, run `cargo test --locked -p arxd --lib static_compose_network_fence_unverified_closes_foreground_admission`. Require exit 0. | The deterministic fixture withdraws the Compose recipe and reports `network_fence_unverified` for the enrolled capability. A missing `static_compose` field cannot establish the admission result. | `[ ] Pass  [ ] Fail` |
 | SV.3 | Deterministic static VM schema, refusal mapping & offline restore tests | From `D:\ArxcovoOwnerTest\src` (Step 1 prelude set): `cargo test --locked -p arxd --test static_vm_acceptance; if ($LASTEXITCODE -ne 0) { throw 'static_vm_acceptance failed' }` (non-ignored checks) | Exits 0; verifies deterministic schema/refusal mapping, ledger assertions, and offline backup restore verification logic. | `[ ] Pass  [ ] Fail` |
 | SV.4 | Live static Ubuntu VM, Calm Life Compose deploy & offline backup restore (**accepted as deferred**, **unverified on real hardware**) | Only after M4 + Docker qualification & G3 staging: follow `docs/static-vm-acceptance.md` (`static_vm_create`, `vm_start`, `compose_deploy`, `compose_backup`, `arxd.exe backup-verify-restore --plan <restore-plan.json>`) | Static VM survives lifetime sweep, serves private HTTPS markers, `backup-verify-restore` exits 0 with `{"version":1,"code":"verified",...}`, and agent delete attempts are refused. | `[ ] Pass  [ ] Fail  [ ] Deferred` |
 
@@ -736,7 +784,7 @@ if ($LASTEXITCODE -ne 0) { throw "playwright live suite failed (exit $LASTEXITCO
 
 | # | What to try | Exact command / MCP call / action | Expected result | Pass / Fail |
 | --- | --- | --- | --- | --- |
-| CF.1 | Safety fence: publishing stays OFF by default (isolated live probe or zero-live-effects deterministic test) | **Isolated live probe (writes a local refusal audit row):** on a fresh isolated foreground `test_vms` fixture with both `allow_agent_public_sites` and `publication` omitted, call `publish_site` with a valid 32-hex `vm_id` shape and a fresh timestamped `request_id`; on a fresh caller-owned static VM also call `publish_status` (`{"vm_id":"<id>"}`). **Zero-live-effects deterministic path (Step 1 prelude set):** `cargo test --locked -p arxd --lib cloudflare_publication_follows_foreground_policy_origin_and_dns; if ($LASTEXITCODE -ne 0) { throw 'publish policy test failed' }` plus SV.3 (`static_vm_acceptance`). | Live `publish_site` refuses with `public_sites_disabled` before qualification and records a local refusal audit row (`crates/arxd/src/mcp/vm/mutation.rs:83-87`, `vm.rs:1276-1283`); `publish_status` on a fresh caller-owned static VM returns `phase: "unpublished"`, `host_count: 0`, and `hosts: []` (`owner.rs:608-610`; full empty-SQLite-table verification runs inside the ignored live driver). Fake-backed `cloudflare_publication_follows_foreground_policy_origin_and_dns` proves default-off refusal, opt-in publish, and unpublish against fake origin/DNS; SV.3 asserts the contract/ledger pieces. | `[ ] Pass  [ ] Fail` |
+| CF.1 | Publishing stays off by default | After the D: prelude, run `cargo test --locked -p arxd --lib cloudflare_publication_follows_foreground_policy_origin_and_dns` and the ledger checks in SV.3. Require exit 0. | The fake-backed test proves `public_sites_disabled` on the default route before qualification and exercises opt-in publish and unpublish against fake dependencies. For the deferred live witness, use the [static VM acceptance fixture](static-vm-acceptance.md#optional-public-tunnel-journey). A default-off refusal may record a local audit row while public bindings stay empty. | `[ ] Pass  [ ] Fail` |
 | CF.2 | Synthetic DPAPI credential-sealing self-test (no real Cloudflare secrets; optional) | Unelevated, **only if you intend to let the script create and clean up temporary private `D:\ArxcovoData\tmp-seal-test-*` directories**: `pwsh -NoProfile -File D:\ArxcovoOwnerTest\src\scripts\test-seal-cloudflare-credentials.ps1; if ($LASTEXITCODE -ne 0) { throw "test-seal-cloudflare-credentials failed (exit $LASTEXITCODE)" }` (`scripts/test-seal-cloudflare-credentials.ps1:9, 38-42, 564-566`) | Exits 0 using synthetic values; confirms secrets are never taken as CLI args/env vars, active transcripts are refused, and daemon config is never edited to enable publishing. | `[ ] Pass  [ ] Fail` |
 | CF.3 | Explicit opt-in publish & reversible unpublish (**accepted as deferred**, **unverified on real hardware**) | Owner-only, after SV.4 passes: seal real credentials with `scripts\seal-cloudflare-credentials.ps1`, prepare the complete separate public profile (`allow_agent_public_sites: true`) and independent witness procedure in `docs/static-vm-acceptance.md#optional-public-tunnel-journey`, and run `owner::owner_host_public_tunnel --exact --ignored` under `cargo test --locked -p arxd --test static_vm_acceptance`. | `publish_site` exposes the enrolled route, restart requires explicit republish, and `unpublish_site` stops local ingress and removes owned DNS records. | `[ ] Pass  [ ] Fail  [ ] Deferred` |
 
