@@ -1,6 +1,7 @@
 //! Read only the two Windows Setup states from an offline, writer-excluded pair.
 //! All guest offsets are interpreted locally and never used as host paths.
 
+pub(in crate::vm) mod assembler_custody;
 mod ntfs;
 mod qcow;
 mod setup;

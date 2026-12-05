@@ -33,18 +33,18 @@ use std::{
 
 /// The only manifest media type the registry stores and serves.
 pub(crate) const MANIFEST_MEDIA: &str = "application/vnd.oci.image.manifest.v1+json";
-const CONFIG_MEDIA: &str = "application/vnd.oci.image.config.v1+json";
-const LAYER_MEDIA: [&str; 3] = [
+pub(super) const CONFIG_MEDIA: &str = "application/vnd.oci.image.config.v1+json";
+pub(super) const LAYER_MEDIA: [&str; 3] = [
     "application/vnd.oci.image.layer.v1.tar",
     "application/vnd.oci.image.layer.v1.tar+gzip",
     "application/vnd.oci.image.layer.v1.tar+zstd",
 ];
 /// Docker's own manifest bound.
 pub(crate) const MAX_MANIFEST: u64 = 4 << 20;
-const MAX_LAYOUT_FILE: u64 = 1 << 20;
-const MAX_BLOB: u64 = 4 << 30;
-const MAX_IMAGE: u64 = 16 << 30;
-const MAX_LAYERS: usize = 128;
+pub(super) const MAX_LAYOUT_FILE: u64 = 1 << 20;
+pub(super) const MAX_BLOB: u64 = 4 << 30;
+pub(super) const MAX_IMAGE: u64 = 16 << 30;
+pub(super) const MAX_LAYERS: usize = 128;
 const MAX_INDEX_ENTRIES: usize = 64;
 const MAX_NAME: usize = 64;
 
@@ -90,6 +90,13 @@ pub(crate) enum StoreRefusal {
     Bounds,
     /// Another import holds the store's import lock.
     Busy,
+    /// A `calm-life` manifest whose epoch does not follow the store's Calm
+    /// Life history, or a history that is unreadable or inconsistent
+    /// (ADR 0087 PR 4b).
+    History,
+    /// A valid OCI manifest under the reserved `calm-life` name lacks
+    /// the PR 4b inventory annotation.
+    CalmLifeInventoryMissing,
     /// Import writes only on the Windows VM host.
     #[cfg_attr(
         all(windows, target_arch = "x86_64"),
@@ -129,6 +136,10 @@ impl Digest {
 
     pub(crate) fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
+    }
+
+    pub(super) fn of_hasher(hasher: Sha256) -> Self {
+        Self(hasher.finalize().into())
     }
 
     pub(crate) fn hex(self) -> String {
@@ -261,7 +272,11 @@ pub(super) fn real_directory(path: &Path) -> Result<(), StoreRefusal> {
 
 /// Reads at most `limit` bytes of a held file and requires exactly `size`
 /// when given.
-fn read_bounded(path: &Path, limit: u64, size: Option<u64>) -> Result<Vec<u8>, StoreRefusal> {
+pub(super) fn read_bounded(
+    path: &Path,
+    limit: u64,
+    size: Option<u64>,
+) -> Result<Vec<u8>, StoreRefusal> {
     let file = held_file(path)?;
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
@@ -452,6 +467,7 @@ pub(super) struct Inventory {
 }
 
 /// The staging-file name prefix of an import.
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) const STAGING: &str = ".import-";
 
 impl Inventory {
@@ -477,6 +493,7 @@ impl Inventory {
 
     /// Whether `name` is an import staging file: the prefix and 32
     /// lowercase hex digits.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(super) fn staging(name: &str) -> bool {
         name.strip_prefix(STAGING).is_some_and(|nonce| {
             nonce.len() == 32

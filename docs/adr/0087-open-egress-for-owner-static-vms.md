@@ -1,6 +1,6 @@
 # ADR 0087: Open egress for owner static VMs and host-registry image delivery
 
-Status: Accepted (owner decision, 2026-11-29, relayed through delegated oversight). PRs 1 (#453), 2a (#457), 2b (#469), 2c (#471) and 3 (#468) are merged. PR 4 (host registry) is in progress: PR 4a is built (see "PR 4a (as built)"). The [G3 owner runbook](../g3-staging-run-sheet.md) (#472) and topology pin tooling (#473) are merged. Live acceptance remains **unverified on real hardware**.
+Status: Accepted (owner decision, 2026-11-29, relayed through delegated oversight). PRs 1 (#453), 2a (#457), 2b (#469), 2c (#471) and 3 (#468) are merged. PR 4 (host registry) is in progress: PR 4a (#474) is merged and PR 4b is built (see "PR 4a (as built)" and "PR 4b (as built)"). The [G3 owner runbook](../g3-staging-run-sheet.md) (#472) and topology pin tooling (#473) are merged. Live acceptance remains **unverified on real hardware**.
 
 Owner-approved 2026-12-02: commission under C-A; C-B deferred to a separate, measured owner decision.
 
@@ -856,6 +856,244 @@ the deterministic Calm Life assembler.
     ownership gate when a wildcard listener binds after arxd.
 - An actual guest pull through slirp to the host registry is **unverified on
   real hardware**.
+
+### PR 4b (as built)
+
+PR 4b is the deterministic Calm Life assembler,
+`vm/host_registry/assemble.rs`. It builds the image without Docker and
+writes an OCI image layout that `arxd registry-import` accepts. Agents run
+it non-elevated on the Windows VM host. Other platforms refuse it
+(`Unsupported`), as `registry-import` does. The
+[Calm Life image runbook](../static-vm-acceptance.md#build-and-import-the-calm-life-image)
+has the exact commands.
+
+- **Commands.** Each command prints one JSON line. Every flag is required
+  exactly once, and numbers must be canonical decimals.
+  - `arxd calm-life-image inventory --context DIR --store DIR` prints the
+    context inventory digest, the newest selected mtime and the epoch the
+    store's history requires.
+  - `arxd calm-life-image assemble --base DIR --base-manifest sha256:HEX
+    --context DIR --context-inventory sha256:HEX --epoch SECONDS --port PORT
+    --store DIR --out DIR` writes the layout into a new directory. It
+    prints the manifest digest and the release reference
+    `10.0.2.2:<port>/calm-life@sha256:<manifest>`.
+
+  `--store` is the registry's content store, which both commands only
+  read.
+- **The image.** It is the Calm Life `Dockerfile` image:
+  - the pinned `node:24-alpine` child manifest (`sha256:d8d97e47…bd7c`).
+    Its layers are copied unchanged and verified against that manifest;
+  - one uncompressed OCI layer with `/app` and `/data`:
+    - `/app` holds `package.json`, `src/telemetry-catalog.ts`, `server/`
+      without `*.test.*` names, and the prebuilt `dist/`;
+    - everything under `/app` is owned by root, files 0644 and
+      directories 0755;
+    - `/data` is 0755 and owned by `node` (1000:1000);
+  - a derived config: the base config with the Dockerfile's `ENV` (in-place
+    replacement), `WORKDIR /app`, `USER node`, `EXPOSE 8080`,
+    `VOLUME /data`, `HEALTHCHECK` and `CMD ["node","server/index.mjs"]`
+    applied, the app layer's DiffID appended and the base `ENTRYPOINT`
+    kept.
+
+  The manifest records the base digest, the epoch and the context
+  inventory digest as annotations. A build must contain `server/index.mjs`,
+  `dist/index.html`, `dist/sw.js` and `dist/cinematics/intro.mp4`
+  (`Context`). Empty directories are not copied.
+- **Base layers Docker can unpack.** The base must be one `linux/amd64` OCI
+  image manifest with an OCI config, matching DiffIDs and no foreign `urls`.
+  A Docker media type, an index or another platform is refused
+  (`BaseImage`).
+  - A layer must be plain tar or gzip. Its digest and size are verified
+    while it is copied.
+  - The SHA-256 of its uncompressed bytes must equal its DiffID (`Digest`).
+    Gzip is decoded in a bounded stream, as Docker's multistream reader
+    decodes it. A stream that does not decode, or bytes after the stream,
+    refuse (`BaseImage`). zstd cannot be verified here, so it is refused.
+  - The uncompressed bytes must be a well-formed tar archive (`BaseImage`).
+    The check accepts the ustar and GNU headers layer writers emit, with
+    PAX and GNU long-name records. It requires:
+    - valid checksums and magic, with octal or base-256 mode, UID, GID,
+      size, mtime and device numbers;
+    - valid local PAX numeric overrides, with signed decimal IDs and
+      timestamps that may include a fractional part. A size override
+      must fit a nonnegative signed 64-bit integer;
+    - only regular files, hard and symbolic links, devices, directories
+      and FIFOs, with no data on the non-regular types;
+    - relative effective names and hard-link targets without a `..`
+      component. GNU long names and links take precedence over PAX in
+      either record order;
+    - the two-block end marker, followed only by zero bytes.
+
+    Symbolic-link targets may point anywhere, as Docker resolves them
+    inside the root.
+  - Base whiteouts are standard OCI layer semantics, which Docker applies
+    to the unchanged base layers before the app layer. The app layer
+    contains no whiteouts (see "Held reads").
+- **Pins.** Every input is pinned by digest and checked:
+  - the base manifest by its digest (`BasePin`), and the base config and
+    layers by the manifest's descriptors and DiffIDs (`Digest`);
+  - the build context by its inventory digest (`ContextPin`). The
+    inventory has one `<sha256 hex>  <path>` line per selected regular
+    file, sorted by path bytes, in `sha256sum` format. Each file is hashed
+    in the same pass that writes it into the layer, so the image holds
+    exactly the bytes the pin covers;
+  - the epoch, which is every entry's mtime and the config's `created`.
+- **Epoch history.** Calm Life's static server builds `ETag` and
+  `Last-Modified` from file size and mtime, so each build needs its own
+  epoch.
+  - **Source.** Calm Life history comes from manifests named by markers
+    in the store's `calm-life` repository. An absent or empty membership
+    directory has no history. Other repositories and unreferenced blobs
+    do not contribute any records.
+  - **Validity.** Every marker must be an empty, digest-named file.
+    Its manifest must match the digest and have a valid OCI manifest
+    shape. The history must record one epoch per inventory and one
+    inventory per epoch. A missing store root, an unreadable or malformed
+    record, or inconsistent history refuses (`Store`).
+  - **Rules.** An enrolled build must keep its recorded epoch, so a
+    rebuild reproduces its digest. A new build's epoch must be later than
+    every recorded one (`Epoch`). `inventory` reports the recorded epoch,
+    or the later of the build's newest mtime and one past the newest
+    recorded epoch.
+  - **At import.** `registry-import` enforces those rules for `calm-life`
+    under the import lock before staging maintenance or publication
+    (`History`). Two layouts with different inventories cannot publish
+    the same epoch. Enrolled images can be re-imported idempotently.
+  - **Reservation.** PR 4b reserves `calm-life` for assembler output. No
+    live store existed before PR 4b. If a pre-4b store has a valid
+    `calm-life` manifest without the inventory annotation, inventory,
+    assembly and imports for that name refuse with
+    `CalmLifeInventoryMissing`. A retained OCI layout can be imported
+    under an ordinary name such as `legacy-app`. This adds a repository
+    marker and preserves the existing marker and blobs. Use a separate
+    fresh store for Calm Life assembly in that case.
+- **Determinism.** The output is a function of those pins alone:
+  - layer entries are sorted by path components, parents first;
+  - every entry has fixed modes, numeric owners, empty user and group
+    names, and the epoch as its mtime;
+  - the layer is plain ustar with no compression;
+  - JSON is written with sorted keys and no whitespace, whatever map order
+    `serde_json` uses in a build;
+  - no host path, host mtime, host user or build time is recorded.
+
+  The registry port enters only the printed reference, never the image
+  bytes.
+- **Held reads.** Inputs are read only through held directories, the PR 4a
+  custody pattern:
+  - every directory from the drive root to the context, base and store is
+    held by a handle that never shares delete, so none can be renamed,
+    replaced or redirected while it is held;
+  - every child directory and file is opened relative to its held parent
+    with `OBJ_DONT_REPARSE`, and each handle is checked not to be a reparse
+    point;
+  - every file read must be its file's only name: one link, and not sparse
+    or compressed. A hard link would let a held name alias a file outside
+    the held tree;
+  - a held directory is listed through its path only after the path
+    reopens to the held directory's identity;
+  - files are held read-only without write or delete sharing.
+
+  A link, junction, hard link or reparse point, a special file, a
+  non-UTF-8 name, a control character or backslash, a relative path, or a
+  name that does not fit the ustar name and prefix fields is refused
+  (`Path`). So is an OCI whiteout name (a `.wh.` component), which Docker
+  would read as a deletion marker. A file that changes size while it is
+  read is refused (`Changed`).
+- **Held output and cleanup.**
+  - The output, its `blobs` and `blobs/sha256` are each created with one
+    create-only open (`FILE_CREATE`) and held from creation without delete
+    sharing. An existing name refuses (`Output`), including one created
+    concurrently by anyone else, and the output cannot be renamed or
+    replaced during the run.
+  - The output may not lie inside the registry store, the base or the
+    context. This is checked by held directory identity before anything
+    is created (`Output`), so the assembler can never write into the store
+    it reads.
+  - Every file is created under a new name through a handle with delete
+    access and no sharing. The layer is staged and renamed within the held
+    directory without replacement. Layout files carry the hidden
+    attribute, like the store's.
+  - A refused assembly disposes of exactly the files it created, through
+    those handles. It deletes no directory and no entry that anything else
+    put there.
+- **Bounds before writing.** Digests have a fixed length, so the generated
+  config and manifest are sized with placeholder digests before anything
+  is written. The exact image size is then checked against the #474 store
+  limits: 4 GiB per blob, 16 GiB per image, 4 MiB per manifest and 128
+  layers. The context is limited to 65,536 files and 32 levels, and each
+  base layer to 16 GiB uncompressed (`Bounds`). The port must be enrollable
+  and the epoch must fit a ustar mtime (`Argument`). The finished manifest
+  passes the import's own validation, and the reference must pass the PR 3
+  release guard for the given port.
+- **Tests.** The held backend runs on the Windows VM host. A portable path
+  backend with the same interface runs the tests on Linux and macOS, where
+  the commands refuse. It holds no directories, so it removes a created
+  file only while its path still names that same file (device and inode).
+  The tests cover:
+  - two assemblies into fresh directories compared byte for byte, also
+    from a copied context with every mtime moved and from another port;
+  - a golden manifest digest that every CI platform must reproduce. The
+    fixture base is a real gzip layer with its true DiffID;
+  - the config and layer against the Dockerfile, read with an
+    independent ustar parser;
+  - every pin mismatch, tampered, truncated or missing base blobs, and
+    refusals leaving none of their files;
+  - bases Docker cannot unpack: a wrong gzip or plain DiffID, bytes that
+    are not gzip, trailing bytes, zstd, Docker media, an index, other
+    platforms and foreign `urls`;
+  - the tar check on a valid archive with PAX, GNU long names, links,
+    devices and whiteouts. It refuses bad checksums, missing magic, `..`
+    and absolute names, escaping hard links, sparse entries, data on a
+    symlink, truncated data, a missing or short end marker, trailing
+    garbage and a dangling PAX record. End to end, matching digests over
+    bytes that are no tar refuse;
+  - plain and gzip layers with valid and invalid local PAX numbers and
+    mixed PAX/GNU name and link records in both orders;
+  - whiteout names, unsafe names, unrepresentable names and incomplete
+    builds;
+  - links inside the context and at an ancestor of the context and the
+    base, and hard-linked context, base and store files. On Windows,
+    renaming a held context directory during the assembly fails;
+  - two creators racing for one output name, of which exactly one wins,
+    and an existing empty directory, which is never adopted;
+  - an output inside the store's membership directory, the store, the
+    store's blobs, the context or the base, each refused with the store
+    unchanged;
+  - cleanup that keeps foreign files added to the output during a refused
+    run, keeps a foreign file that took the name of a created one, and
+    keeps the directories. On Windows, removing a created file or renaming
+    the held output during the run fails;
+  - the exact size bound one byte under the image size, which only the
+    generated JSON exceeds, and the scaled-down blob and file limits;
+  - the epoch history:
+    - a rebuild keeps its recorded epoch, and a moved or stale epoch
+      refuses;
+    - a same-size changed `sw.js` gets a later mtime;
+    - the floor survives losing the membership tree;
+    - non-empty markers, markers without a Calm Life manifest, malformed
+      record claims, conflicting epochs and a vanished store refuse;
+    - two prepared layouts cannot both import one epoch, through the
+      import check and, on Windows, the real `registry-import`;
+  - the runbook's download verification and import check;
+  - the real `registry-import` on the Windows VM host. Elsewhere, where
+    import is refused, the same store tree is written after the import
+    reader accepted the layout. Then the registry endpoint, bound to
+    `127.0.0.1:0`, serves the manifest and every blob by digest;
+  - the reference passing the PR 3 guard and a full release enrollment
+    for its port only;
+  - the command line.
+
+  The PR also makes the #474 test helpers probe each free port with the
+  registry's exclusive bind. They also retry a bind that loses its port
+  to a concurrent test. On Windows a plain bind can be handed a port that
+  a concurrent test's connection left in `TIME_WAIT`, which
+  `SO_EXCLUSIVEADDRUSE` refuses.
+- [PR #487](https://github.com/Dytschgo/arxcovo/pull/487) records a prior local
+  run that assembled byte-identical layouts and imported them into a scratch
+  store. That run preceded the current PAX conformance checks. G3 release
+  promotion remains an owner step.
+- An actual guest pull of the assembled image through slirp is
+  **unverified on real hardware**.
 
 ### G3 qualification RAM waiver (as built)
 
