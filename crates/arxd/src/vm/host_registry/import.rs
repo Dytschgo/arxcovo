@@ -62,13 +62,6 @@ pub(super) fn import_layout(
     let image = SourceImage::read(layout, manifest)?;
     let chain = walk(store)?;
     let root = chain.last().ok_or(StoreRefusal::Custody)?;
-    let _lock = open_exclusive(root, LOCK).map_err(|error| {
-        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
-            StoreRefusal::Busy
-        } else {
-            StoreRefusal::Custody
-        }
-    })?;
     // Every component of `store` is now held, canonical and free of reparse
     // points; the path must also reopen to the held root itself.
     let held = custody::directory_identity(root).map_err(|_| StoreRefusal::Custody)?;
@@ -77,6 +70,28 @@ pub(super) fn import_layout(
         .map_err(|_| StoreRefusal::Custody)?;
     if held != named {
         return Err(StoreRefusal::Custody);
+    }
+    let calm_life = repository == super::assemble::REPOSITORY;
+    // A legacy store can have markers without an import lock. Refuse invalid
+    // Calm Life history or input before creating the first lock file.
+    if calm_life
+        && store
+            .join(LOCK)
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        super::assemble::admit_import(store, &image.manifest_bytes)?;
+    }
+    let _lock = open_exclusive(root, LOCK).map_err(|error| {
+        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            StoreRefusal::Busy
+        } else {
+            StoreRefusal::Custody
+        }
+    })?;
+    // Recheck under the lock before any staging maintenance or publication.
+    if calm_life {
+        super::assemble::admit_import(store, &image.manifest_bytes)?;
     }
     discard_abandoned_staging(store, root, limits)?;
     Plan::read(store, limits)?.admit(repository, &image, limits)?;
@@ -109,7 +124,7 @@ pub(super) fn import_layout(
 
 /// Holds every directory of `store` from its drive root, never following a
 /// reparse point. The last handle is the store root.
-fn walk(store: &Path) -> Result<Vec<File>, StoreRefusal> {
+pub(super) fn walk(store: &Path) -> Result<Vec<File>, StoreRefusal> {
     let mut components = store.components();
     let letter = match components.next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {

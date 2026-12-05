@@ -151,11 +151,11 @@ fn import_by_digest_round_trips_through_the_held_store() {
     let imported = import_layout(
         store.path(),
         source.dir.path(),
-        "calm-life",
+        "fixture-app",
         source.manifest,
     )
     .unwrap();
-    assert_eq!(imported.repository, "calm-life");
+    assert_eq!(imported.repository, "fixture-app");
     assert_eq!(imported.manifest, source.manifest);
     assert_eq!(
         imported.bytes,
@@ -166,7 +166,7 @@ fn import_by_digest_round_trips_through_the_held_store() {
     import_layout(
         store.path(),
         source.dir.path(),
-        "calm-life",
+        "fixture-app",
         source.manifest,
     )
     .unwrap();
@@ -176,18 +176,18 @@ fn import_by_digest_round_trips_through_the_held_store() {
     let held = HeldImages::hold(store.path()).unwrap();
     assert_eq!(held.images(), 1);
     assert_eq!(
-        held.manifest("calm-life", source.manifest).as_deref(),
+        held.manifest("fixture-app", source.manifest).as_deref(),
         Some(source.manifest_bytes.as_slice())
     );
     for (digest, bytes) in [&source.config, &source.layer] {
-        let blob = held.blob_for("calm-life", *digest).unwrap();
+        let blob = held.blob_for("fixture-app", *digest).unwrap();
         assert_eq!(blob.size(), bytes.len() as u64);
         assert_eq!(blob.read_at(0, bytes.len()).unwrap(), *bytes);
         assert!(blob.read_at(1, bytes.len()).is_err());
     }
     // Content is scoped to its repository and to the blobs its manifests
     // name: the manifest is not a blob, and another name sees nothing.
-    assert!(held.blob_for("calm-life", source.manifest).is_none());
+    assert!(held.blob_for("fixture-app", source.manifest).is_none());
     assert!(held.blob_for("other", source.layer.0).is_none());
     assert!(held.manifest("other", source.manifest).is_none());
     assert_eq!(HeldImages::hold(fixture_dir().path()).unwrap().images(), 0);
@@ -214,7 +214,7 @@ fn import_refuses_names_layouts_and_manifests_outside_the_contract() {
             Err(StoreRefusal::Repository)
         );
     }
-    assert!(repository_name("calm-life.v2_x"));
+    assert!(repository_name("fixture-app.v2_x"));
     // A digest the index does not list.
     assert_eq!(
         import_layout(store.path(), source.dir.path(), "calm", source.layer.0),
@@ -397,16 +397,34 @@ impl ListenerTable for Table {
     }
 }
 
+/// A loopback port that the registry's exclusive bind accepts right now.
+/// A plain bind can be handed a port that a closed connection of a
+/// concurrent test left in `TIME_WAIT`, which Windows refuses to an
+/// `SO_EXCLUSIVEADDRUSE` bind, so each candidate is probed with that bind.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    loop {
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let exclusive = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .unwrap()
+                .block_on(async { exclusive_listener(port).is_ok() })
+        })
+        .join()
+        .unwrap();
+        if exclusive {
+            return port;
+        }
+    }
 }
 
 fn held(source: &Layout) -> (tempfile::TempDir, HeldImages) {
-    let store = staged_store(source, "calm-life");
+    let store = staged_store(source, "fixture-app");
     let images = HeldImages::hold(store.path()).unwrap();
     (store, images)
 }
@@ -419,13 +437,27 @@ struct Scripted {
     _store: tempfile::TempDir,
 }
 
+/// Binds a registry over an owning scripted table on a free port. A
+/// concurrent test can take the probed port before this bind, so a
+/// foreign-port refusal retries with another port.
+fn bind_owned(images: impl Fn() -> HeldImages, watch: Duration) -> (HostRegistry, Arc<Table>) {
+    for _ in 0..32 {
+        let table = Arc::new(Table {
+            port: free_port(),
+            mode: Mutex::new(Mode::Own),
+        });
+        match HostRegistry::bind_with(table.port, images(), table.clone(), watch) {
+            Ok(registry) => return (registry, table),
+            Err(EgressRefusal::HostPortForeign) => {}
+            Err(refusal) => panic!("registry bind refused: {refusal:?}"),
+        }
+    }
+    panic!("no free exclusive loopback port");
+}
+
 fn scripted(source: &Layout, watch: Duration) -> Scripted {
-    let table = Arc::new(Table {
-        port: free_port(),
-        mode: Mutex::new(Mode::Own),
-    });
-    let (store, images) = held(source);
-    let registry = HostRegistry::bind_with(table.port, images, table.clone(), watch).unwrap();
+    let store = staged_store(source, "fixture-app");
+    let (registry, table) = bind_owned(|| HeldImages::hold(store.path()).unwrap(), watch);
     Scripted {
         registry,
         table,
@@ -459,7 +491,7 @@ async fn endpoint_serves_exactly_a_pull_by_digest() {
     assert_eq!(version(&response), "registry/2.0");
     assert_eq!(response.text().await.unwrap(), "{}");
 
-    let manifest = format!("{base}/v2/calm-life/manifests/{}", source.manifest);
+    let manifest = format!("{base}/v2/fixture-app/manifests/{}", source.manifest);
     let head = client.head(&manifest).send().await.unwrap();
     assert_eq!(head.status(), 200);
     assert_eq!(head.headers()["content-type"], MANIFEST_MEDIA);
@@ -482,7 +514,7 @@ async fn endpoint_serves_exactly_a_pull_by_digest() {
     assert_eq!(got.bytes().await.unwrap(), source.manifest_bytes);
 
     for (digest, bytes) in [&source.config, &source.layer] {
-        let url = format!("{base}/v2/calm-life/blobs/{digest}");
+        let url = format!("{base}/v2/fixture-app/blobs/{digest}");
         let head = client.head(&url).send().await.unwrap();
         assert_eq!(head.status(), 200);
         assert_eq!(head.headers()["content-length"], bytes.len().to_string());
@@ -501,18 +533,18 @@ async fn endpoint_serves_exactly_a_pull_by_digest() {
     // Tags, the catalog, tag lists, other names, cross-repository blobs,
     // non-canonical digests and unknown endpoints are not found.
     for path in [
-        "/v2/calm-life/manifests/latest".to_owned(),
+        "/v2/fixture-app/manifests/latest".to_owned(),
         "/v2/_catalog".to_owned(),
-        "/v2/calm-life/tags/list".to_owned(),
+        "/v2/fixture-app/tags/list".to_owned(),
         format!("/v2/other/manifests/{}", source.manifest),
         format!("/v2/other/blobs/{}", source.layer.0),
-        format!("/v2/calm-life/blobs/{}", source.manifest),
+        format!("/v2/fixture-app/blobs/{}", source.manifest),
         format!(
-            "/v2/calm-life/manifests/sha256:{}",
+            "/v2/fixture-app/manifests/sha256:{}",
             source.manifest.hex().to_uppercase()
         ),
-        format!("/v2/library/calm-life/manifests/{}", source.manifest),
-        format!("/v2/calm-life/blobs/sha256:{}", "00".repeat(32)),
+        format!("/v2/library/fixture-app/manifests/{}", source.manifest),
+        format!("/v2/fixture-app/blobs/sha256:{}", "00".repeat(32)),
         "/v2".to_owned(),
         "/".to_owned(),
     ] {
@@ -528,49 +560,42 @@ async fn endpoint_serves_exactly_a_pull_by_digest() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn endpoint_refuses_every_push_and_write() {
     let source = layout();
-    let store = staged_store(&source, "calm-life");
+    let store = staged_store(&source, "fixture-app");
     let before = tree(store.path());
-    let table = Arc::new(Table {
-        port: free_port(),
-        mode: Mutex::new(Mode::Own),
-    });
-    let registry = HostRegistry::bind_with(
-        table.port,
-        HeldImages::hold(store.path()).unwrap(),
-        table.clone(),
+    let (registry, _table) = bind_owned(
+        || HeldImages::hold(store.path()).unwrap(),
         Duration::from_mins(1),
-    )
-    .unwrap();
+    );
     let base = format!("http://127.0.0.1:{}", registry.port());
     let client = reqwest::Client::new();
-    let manifest = format!("/v2/calm-life/manifests/{}", source.manifest);
-    let blob = format!("/v2/calm-life/blobs/{}", source.layer.0);
+    let manifest = format!("/v2/fixture-app/manifests/{}", source.manifest);
+    let blob = format!("/v2/fixture-app/blobs/{}", source.layer.0);
     let writes = [
         (reqwest::Method::PUT, manifest.clone()),
         (
             reqwest::Method::PUT,
-            "/v2/calm-life/manifests/latest".to_owned(),
+            "/v2/fixture-app/manifests/latest".to_owned(),
         ),
         (reqwest::Method::DELETE, manifest.clone()),
         (reqwest::Method::DELETE, blob.clone()),
         (
             reqwest::Method::POST,
-            "/v2/calm-life/blobs/uploads/".to_owned(),
+            "/v2/fixture-app/blobs/uploads/".to_owned(),
         ),
         (
             reqwest::Method::POST,
             format!(
-                "/v2/calm-life/blobs/uploads/?mount={}&from=x",
+                "/v2/fixture-app/blobs/uploads/?mount={}&from=x",
                 source.layer.0
             ),
         ),
         (
             reqwest::Method::PATCH,
-            "/v2/calm-life/blobs/uploads/1".to_owned(),
+            "/v2/fixture-app/blobs/uploads/1".to_owned(),
         ),
         (
             reqwest::Method::PUT,
-            format!("/v2/calm-life/blobs/uploads/1?digest={}", source.layer.0),
+            format!("/v2/fixture-app/blobs/uploads/1?digest={}", source.layer.0),
         ),
         (reqwest::Method::OPTIONS, "/v2/".to_owned()),
     ];
@@ -958,7 +983,7 @@ fn endpoint_answers_only_its_literal_authorities() {
     let source = layout();
     let fixture = scripted(&source, Duration::from_mins(1));
     let port = fixture.registry.port();
-    let manifest = format!("/v2/calm-life/manifests/{}", source.manifest);
+    let manifest = format!("/v2/fixture-app/manifests/{}", source.manifest);
     let request = |target: &str, hosts: &[String]| {
         let mut head = format!("GET {target} HTTP/1.1\r\n");
         for host in hosts {
