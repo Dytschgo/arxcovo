@@ -50,12 +50,71 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 #[cfg(test)]
 use windows_sys::Win32::System::Pipes::*;
+#[cfg(test)]
 use windows_sys::Win32::{
-    Foundation::*,
-    Security::{Authentication::Identity::*, *},
-    Storage::FileSystem::*,
-    System::{
-        IO::IO_STATUS_BLOCK, JobObjects::*, RemoteDesktop::*, SystemInformation::*, Threading::*,
+    Foundation::{
+        CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle,
+        ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_SHARING_VIOLATION, GENERIC_WRITE,
+    },
+    Security::{
+        ACL_REVISION, GetSecurityDescriptorDacl, InitializeAcl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        SID_AND_ATTRIBUTES, TOKEN_OWNER, TOKEN_STATISTICS, TokenElevationTypeDefault,
+        TokenElevationTypeFull, TokenElevationTypeLimited, TokenGroups, TokenLogonSid, TokenOwner,
+        TokenSessionId, TokenStatistics,
+    },
+    Storage::FileSystem::{
+        CREATE_NEW, CreateDirectoryW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_PIPE,
+        FILE_WRITE_ATTRIBUTES, GetFileType, GetLogicalDrives, PIPE_ACCESS_DUPLEX, ReadFile,
+        WriteFile,
+    },
+    System::JobObjects::{
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation,
+    },
+    System::Threading::{CreateEventW, ExitProcess, PROC_THREAD_ATTRIBUTE_JOB_LIST, SetEvent},
+};
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, FreeLibrary,
+        GENERIC_EXECUTE, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LUID,
+        LocalFree, NTSTATUS, RtlNtStatusToDosError, WAIT_TIMEOUT,
+    },
+    Security::Authentication::Identity::{
+        LSA_UNICODE_STRING, LsaFreeReturnBuffer, LsaGetLogonSessionData,
+    },
+    Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+        IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    },
+    Storage::FileSystem::{
+        CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetDiskFreeSpaceExW,
+        GetFileInformationByHandleEx, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
+        SYNCHRONIZE,
+    },
+    System::IO::IO_STATUS_BLOCK,
+    System::JobObjects::{
+        IsProcessInJob, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+        JobObjectAssociateCompletionPortInformation, SetInformationJobObject,
+    },
+    System::RemoteDesktop::{
+        ProcessIdToSessionId, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
+        WTSActive, WTSClientProtocolType, WTSDisconnected, WTSQuerySessionInformationW,
+    },
+    System::SystemInformation::{
+        GetSystemTimeAsFileTime, GetSystemWindowsDirectoryW, GetTickCount64,
+        IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_UNKNOWN, OSVERSIONINFOEXW,
+    },
+    System::Threading::{
+        GetActiveProcessorGroupCount, GetCurrentProcess, GetCurrentProcessId,
+        GetProcessAffinityMask, GetProcessMitigationPolicy, IsWow64Process2,
+        ProcessChildProcessPolicy, ProcessImageLoadPolicy, QueryFullProcessImageNameW,
     },
 };
 

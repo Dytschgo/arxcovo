@@ -126,8 +126,7 @@ impl VmInventory {
             rows.pop();
             value["next_before_id"] = json!(rows.last().expect("positive limit").id);
         }
-        value["activities"] =
-            Value::Array(rows.into_iter().map(activity_row).collect::<Outcome<_>>()?);
+        value["activities"] = Value::Array(rows.iter().map(activity_row).collect::<Outcome<_>>()?);
         Ok(value)
     }
 
@@ -539,7 +538,7 @@ fn activity_state_wire(code: i64) -> Option<&'static str> {
     })
 }
 
-fn activity_row(row: crate::vm::ActivityReceipt) -> Outcome<Value> {
+fn activity_row(row: &crate::vm::ActivityReceipt) -> Outcome<Value> {
     let action = action_wire(row.action).ok_or(STATE_UNAVAILABLE)?;
     let state = activity_state_wire(row.state).ok_or(STATE_UNAVAILABLE)?;
     let mut value = json!({"activity_id":row.id,"action":action,"state":state,

@@ -379,7 +379,7 @@ impl Harness {
             .unwrap()
     }
 
-    async fn tick(&self) {
+    fn tick(&self) {
         self.ticks.send(None).unwrap();
     }
 

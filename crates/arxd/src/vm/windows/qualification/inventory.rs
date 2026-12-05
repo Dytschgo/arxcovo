@@ -2,7 +2,24 @@
 //! opens with read-only sharing. Directory ACLs supply namespace protection
 //! against new entries for the paused trial.
 
-use super::*;
+use super::{
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ArtifactPin, AsRawHandle, CustodyCheckError,
+    DACL_SECURITY_INFORMATION, Distribution, Duration, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
+    EqualSid, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, File, FileIdentity, GENERIC_EXECUTE, GENERIC_READ, GetAce,
+    GetSystemWindowsDirectoryW, Instant, Invalidation, IsWellKnownSid, ListingError, LocalFree,
+    LocalPath, NativeRefusal, Node, OWNER_SECURITY_INFORMATION, PSID, PathPin, Read,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid, file_identity, file_identity_typed, io,
+    listing_bounded, listing_bounded_with, null_mut, open_relative, read_bounded,
+    verify_volume_root_typed, wide,
+};
+#[cfg(test)]
+use super::{
+    GetSecurityDescriptorDacl, LocalSecurity, LocalSid, OpenOptions,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, Path, assert_admission_closed,
+    canonical_sid, create_directory, current_user, local, open_directory, open_test_epoch,
+    succeeded, unused_drive_root, user_sid,
+};
 use crate::vm::public_egress::{REVIEWED_EGRESS_BUILDS, ReviewedEgressBuild};
 use sha2::{Digest, Sha256};
 use std::{

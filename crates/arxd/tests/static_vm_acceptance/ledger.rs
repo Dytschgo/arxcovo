@@ -587,73 +587,10 @@ mod tests {
 
         let vm_id: Id = [0x11; 16];
         let gen_id: Id = [0x22; 16];
-        let op_id: Id = [0x33; 16];
         let backup_id: Id = [0x44; 16];
-
-        let settled_dir = backup_root.join("settled");
-        let settled_file = settled_dir.join(format!("{}.sqlite3", hex::encode(backup_id)));
         let payload = b"SQLite format 3\0synthetic-settled-bytes";
-        fs::write(&settled_file, payload).unwrap();
-        let payload_sha: Hash = Sha256::digest(payload).into();
-        let dir_ident = identity(
-            open(&settled_dir, true, FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .unwrap()
-                .as_raw_handle(),
-            true,
-        )
-        .unwrap();
-        let file_ident = identity(
-            open(&settled_file, false, FILE_SHARE_READ)
-                .unwrap()
-                .as_raw_handle(),
-            false,
-        )
-        .unwrap();
-
-        let db = Connection::open(state.join("activity.sqlite3")).unwrap();
-        let host_id: Id = db
-            .query_row("SELECT id FROM vm_state_host WHERE singleton=1", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        db.execute(
-            "INSERT INTO vm_static_instances(id,name,principal,host,template,source_generation,recipe_digest,disk_digest,vars_digest,state,persistent,staging)
-             VALUES(?1,'calm-life-static','agent-1',?2,?3,?4,?5,?6,?7,2,4096,0)",
-            params![vm_id, host_id, [0x55u8; 16], [0x66u8; 16], [0x77u8; 32], [0x88u8; 32], [0x99u8; 32]],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO vm_generations(id,static_id,generation,active) VALUES(?1,?2,1,1)",
-            params![gen_id, vm_id],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO vm_compose_projects(vm,project,desired,last_revision) VALUES(?1,'calm-life','started',1)",
-            [vm_id],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO vm_compose_volumes(vm,project,slot,uid,gid,charge) VALUES(?1,'calm-life','data',1000,1000,1)",
-            [vm_id],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO vm_compose_backups(id,operation_id,principal,vm,project,generation,boot,revision,volume,database,state,host_staging_charge,guest_staging_charge,retained_charge,size_bytes,sha256,volume_id,directory_id,file_id,created_ms,settled_ms,namespace_tracked)
-             VALUES(?1,?2,'agent-1',?3,'calm-life',?4,1,1,'data','calm.sqlite3','settled',0,0,?5,?5,?6,?7,?8,?9,100,200,1)",
-            params![
-                backup_id,
-                op_id,
-                vm_id,
-                gen_id,
-                i64::try_from(payload.len()).expect("length fits in i64"),
-                payload_sha,
-                file_ident.volume,
-                dir_ident.file,
-                file_ident.file,
-            ],
-        )
-        .unwrap();
-        drop(db);
+        let (settled_file, payload_sha) =
+            seed_static_ledger_fixture(&state, &backup_root, vm_id, gen_id, backup_id, payload);
 
         let ledger = Ledger::open(&state).unwrap();
         ledger.publication_empty().unwrap();
@@ -726,5 +663,79 @@ mod tests {
             ledger.publication_empty(),
             Err(Failure::Check("publication_not_empty"))
         );
+    }
+
+    fn seed_static_ledger_fixture(
+        state: &Path,
+        backup_root: &Path,
+        vm_id: Id,
+        gen_id: Id,
+        backup_id: Id,
+        payload: &[u8],
+    ) -> (PathBuf, Hash) {
+        let op_id: Id = [0x33; 16];
+        let settled_dir = backup_root.join("settled");
+        let settled_file = settled_dir.join(format!("{}.sqlite3", hex::encode(backup_id)));
+        fs::write(&settled_file, payload).unwrap();
+        let payload_sha: Hash = Sha256::digest(payload).into();
+        let dir_ident = identity(
+            open(&settled_dir, true, FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .unwrap()
+                .as_raw_handle(),
+            true,
+        )
+        .unwrap();
+        let file_ident = identity(
+            open(&settled_file, false, FILE_SHARE_READ)
+                .unwrap()
+                .as_raw_handle(),
+            false,
+        )
+        .unwrap();
+
+        let db = Connection::open(state.join("activity.sqlite3")).unwrap();
+        let host_id: Id = db
+            .query_row("SELECT id FROM vm_state_host WHERE singleton=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        db.execute(
+            "INSERT INTO vm_static_instances(id,name,principal,host,template,source_generation,recipe_digest,disk_digest,vars_digest,state,persistent,staging)
+             VALUES(?1,'calm-life-static','agent-1',?2,?3,?4,?5,?6,?7,2,4096,0)",
+            params![vm_id, host_id, [0x55u8; 16], [0x66u8; 16], [0x77u8; 32], [0x88u8; 32], [0x99u8; 32]],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO vm_generations(id,static_id,generation,active) VALUES(?1,?2,1,1)",
+            params![gen_id, vm_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO vm_compose_projects(vm,project,desired,last_revision) VALUES(?1,'calm-life','started',1)",
+            [vm_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO vm_compose_volumes(vm,project,slot,uid,gid,charge) VALUES(?1,'calm-life','data',1000,1000,1)",
+            [vm_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO vm_compose_backups(id,operation_id,principal,vm,project,generation,boot,revision,volume,database,state,host_staging_charge,guest_staging_charge,retained_charge,size_bytes,sha256,volume_id,directory_id,file_id,created_ms,settled_ms,namespace_tracked)
+             VALUES(?1,?2,'agent-1',?3,'calm-life',?4,1,1,'data','calm.sqlite3','settled',0,0,?5,?5,?6,?7,?8,?9,100,200,1)",
+            params![
+                backup_id,
+                op_id,
+                vm_id,
+                gen_id,
+                i64::try_from(payload.len()).expect("length fits in i64"),
+                payload_sha,
+                file_ident.volume,
+                dir_ident.file,
+                file_ident.file,
+            ],
+        )
+        .unwrap();
+        (settled_file, payload_sha)
     }
 }

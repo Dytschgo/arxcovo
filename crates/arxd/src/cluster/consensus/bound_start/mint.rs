@@ -19,10 +19,10 @@ fn first_expiry(
     before: View,
     floor: LogPos,
     position: LogPos,
-    result: Option<Outcome>,
+    result: Option<&Outcome>,
 ) -> Option<u64> {
     match result {
-        Some(Outcome::Minted {
+        Some(&Outcome::Minted {
             expires_ms,
             replay: false,
         }) if (position.term, position.leader) == (before.term, before.leader)
@@ -408,7 +408,7 @@ mod linux {
                     }
                     _ => return Reply::Unknown.into(),
                 };
-                let Some(expiry) = first_expiry(before, floor, position, outcome) else {
+                let Some(expiry) = first_expiry(before, floor, position, outcome.as_ref()) else {
                     return Reply::Unknown.into();
                 };
                 let Some((after, applied, now)) = serving.view(node, Some(code_id)).await else {

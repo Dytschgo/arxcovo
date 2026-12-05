@@ -2,7 +2,9 @@ use super::super::{
     config::AccountKind,
     layout::{Ace, Platform},
 };
-use super::*;
+use super::{Account, Error, File, Observed, Path, Protection, components};
+#[cfg(test)]
+use super::{Policy, check_protection, checked};
 use crate::win32::{drive_type, file_information, last_error};
 use std::{
     os::windows::{
@@ -323,25 +325,55 @@ pub(crate) fn descriptor_protection(sd: PSECURITY_DESCRIPTOR) -> Result<Protecti
         })
     }
 }
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OpenEntryKind {
+    File,
+    Directory,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LeafMode {
+    MetadataOnly,
+    Read,
+    Mutable,
+}
+
 pub fn open(path: &Path, directory: bool, read: bool, trusted: bool) -> Result<Observed, Error> {
-    open_impl(path, directory, read, trusted, false)
+    let kind = if directory {
+        OpenEntryKind::Directory
+    } else {
+        OpenEntryKind::File
+    };
+    let leaf_mode = if read {
+        LeafMode::Read
+    } else {
+        LeafMode::MetadataOnly
+    };
+    open_impl(path, kind, leaf_mode, trusted)
 }
 pub fn open_state_file(path: &Path) -> Result<Observed, Error> {
-    open_impl(path, false, false, true, true)
+    open_impl(path, OpenEntryKind::File, LeafMode::Mutable, true)
 }
 #[cfg(test)]
 pub(super) fn open_state_fixture(path: &Path, directory: bool) -> Result<Observed, Error> {
     // Same native access/sharing and structural checks; owned-temp ancestry is
     // deliberately not asserted to be SYSTEM-owned. No runtime policy switch.
-    open_impl(path, directory, false, false, !directory)
+    let (kind, leaf_mode) = if directory {
+        (OpenEntryKind::Directory, LeafMode::MetadataOnly)
+    } else {
+        (OpenEntryKind::File, LeafMode::Mutable)
+    };
+    open_impl(path, kind, leaf_mode, false)
 }
 fn open_impl(
     path: &Path,
-    directory: bool,
-    read: bool,
+    kind: OpenEntryKind,
+    leaf_mode: LeafMode,
     trusted: bool,
-    mutable_leaf: bool,
 ) -> Result<Observed, Error> {
+    let directory = kind == OpenEntryKind::Directory;
+    let read = leaf_mode == LeafMode::Read;
+    let mutable_leaf = leaf_mode == LeafMode::Mutable;
     let parts = components(path, true)?;
     let text = path.to_str().ok_or(Error::Layout)?;
     let mut current = std::path::PathBuf::from(format!("{}\\", &text[..2]));
@@ -697,7 +729,7 @@ mod mutable_pin_tests {
         std::fs::write(&path, []).unwrap();
         // Explicit untrusted fixture; production open_state_file requires
         // trusted root/SYSTEM ancestry and the caller checks PrivateFile.
-        let pin = open_impl(&path, false, false, false, true).unwrap();
+        let pin = open_impl(&path, OpenEntryKind::File, LeafMode::Mutable, false).unwrap();
         assert!(std::fs::OpenOptions::new().write(true).open(&path).is_ok());
         assert!(std::fs::rename(&path, dir.path().join("moved")).is_err());
         assert!(std::fs::remove_file(&path).is_err());

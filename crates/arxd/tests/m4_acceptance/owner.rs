@@ -413,7 +413,7 @@ impl Acceptance<'_> {
         lease.check_clock(clock_sample()?)?;
         let (pair, proof, claim) = self.ledger.read(|ledger| {
             let pair = ledger.vm_pair(vm)?;
-            ledger.distinct(&golden.pair, &pair)?;
+            Ledger::distinct(&golden.pair, &pair)?;
             let proof = ledger.inspect(&pair, Some(&golden.pair), false)?;
             Ok((pair, proof, ledger.charge(vm)?))
         })?;
@@ -785,7 +785,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
         .await?;
     accept
         .ledger
-        .read(|ledger| ledger.distinct(&ubuntu.pair, &windows.pair))?;
+        .read(|_| Ledger::distinct(&ubuntu.pair, &windows.pair))?;
     let mut u = accept
         .clone(&ubuntu, Guest::Ubuntu, UBUNTU_TTL, true)
         .await?;
@@ -794,7 +794,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
         .await?;
     check(u.deadline < w.deadline, "lease_order")?;
     let windows_charge = accept.ledger.read(|ledger| {
-        ledger.distinct(&u.pair, &w.pair)?;
+        Ledger::distinct(&u.pair, &w.pair)?;
         ledger.charge(w.id)
     })?;
 
@@ -840,7 +840,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
         "snapshot_list",
     )?;
     let saved = accept.ledger.read(|ledger| {
-        ledger.distinct(&u.pair, &snapshot)?;
+        Ledger::distinct(&u.pair, &snapshot)?;
         ledger.inspect(&snapshot, Some(&ubuntu.pair), true)
     })?;
     check(
@@ -875,8 +875,8 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
     accept.stopped(&u).await?;
     let (pair, current) = accept.ledger.read(|ledger| {
         let pair = ledger.vm_pair(u.id)?;
-        ledger.distinct(&u.pair, &pair)?;
-        ledger.distinct(&snapshot, &pair)?;
+        Ledger::distinct(&u.pair, &pair)?;
+        Ledger::distinct(&snapshot, &pair)?;
         let proof = ledger.inspect(&pair, Some(&ubuntu.pair), false)?;
         Ok((pair, proof))
     })?;

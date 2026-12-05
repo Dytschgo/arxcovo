@@ -1,10 +1,14 @@
 //! One retained membership intent, with the existing Owners and proposal unit.
 use super::{
+    Arc, Arx, BTreeMap, BasicNode, ClientWriteError, ConsensusNode, Duration, Id, Instant, LogPos,
+    Mutex, RaftError, Weak,
     membership_observation::{
         AdmissionObservation, AdmissionReadError, LearnerLag, MembershipReadError,
     },
-    *,
+    oneshot, peer_registry, pos, timeout_at,
 };
+#[cfg(test)]
+use super::{READ_PERMITS, Semaphore, id, issue};
 use crate::cluster::{c13_diagnostics::record, pki::verify::AuthenticatedPeer};
 use openraft::{
     ChangeMembers,

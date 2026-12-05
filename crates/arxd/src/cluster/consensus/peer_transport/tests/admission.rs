@@ -318,9 +318,14 @@ async fn admission_tls_refuses_claimed_sender_address_and_revoked_client() {
     assert!(bounded_close(&mut owner).await.is_ok());
 }
 
-#[tokio::test]
-async fn admission_tls_original_anchor_is_exact_and_withdraws_at_cutover() {
-    let f = Fixture::new();
+fn open_learner_admission_fixture(
+    f: &Fixture,
+) -> (
+    tempfile::TempDir,
+    SmAdapter,
+    Arc<peer_registry::LearnerGate>,
+    Arc<Resources>,
+) {
     let dir = private_temp();
     let sm = SmAdapter(Arc::new(Mutex::new(
         StateStore::open(
@@ -332,7 +337,7 @@ async fn admission_tls_original_anchor_is_exact_and_withdraws_at_cutover() {
         )
         .unwrap(),
     )));
-    let learner = learner_image(&f, 1, true, &sm);
+    let learner = learner_image(f, 1, true, &sm);
     let resources = make_resources_for_learner(
         CLUSTER,
         node(2),
@@ -347,6 +352,13 @@ async fn admission_tls_original_anchor_is_exact_and_withdraws_at_cutover() {
         Some(learner.clone()),
     )
     .unwrap();
+    (dir, sm, learner, resources)
+}
+
+#[tokio::test]
+async fn admission_tls_original_anchor_is_exact_and_withdraws_at_cutover() {
+    let f = Fixture::new();
+    let (_dir, sm, learner, resources) = open_learner_admission_fixture(&f);
     let ordinary = resources.client_config(node(1)).unwrap();
     let admission = resources.admission_client_config(node(1)).unwrap();
     let mut original = f.owner(1, rpc_spy(false));

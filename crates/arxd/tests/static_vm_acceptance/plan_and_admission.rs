@@ -100,6 +100,10 @@ fn plan_parsing_validates_bounds_pins_egress_and_compose_targets() {
     );
 
     // Stock QEMU 11.1.3 executable or receipt pin is refused.
+    assert_public_egress_and_compose_plan_refusals(&base);
+}
+
+fn assert_public_egress_and_compose_plan_refusals(base: &serde_json::Value) {
     let mut stock_qemu = base.clone();
     stock_qemu["public_egress"]["qemu_sha256"] = json!(hex::encode(STOCK_QEMU_1113.sha256));
     assert_eq!(

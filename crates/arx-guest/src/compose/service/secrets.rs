@@ -467,7 +467,7 @@ impl ComposeService {
             base_bindings,
             services: affected_services,
         };
-        let recreate = self.spawn_recreate_worker(inner, req.operation_id, plan, queued_view);
+        let recreate = Some(self.spawn_recreate_worker(inner, req.operation_id, plan, queued_view));
         ComposeResponse::ComposeSecretAccepted {
             id: req.id,
             project_id: req.project_id,
@@ -484,7 +484,7 @@ impl ComposeService {
         operation_id: &str,
         plan: Plan,
         queued_view: OperationView,
-    ) -> Option<OperationView> {
+    ) -> OperationView {
         inner.running = Some(operation_id.to_owned());
         let shared = Arc::clone(&self.shared);
         let worker_id = operation_id.to_owned();
@@ -499,9 +499,9 @@ impl ComposeService {
                 operation_id,
                 Settlement::failed(FailureCode::WorkerUnavailable),
             );
-            Some(view(find(inner, operation_id).expect("journaled")))
+            view(find(inner, operation_id).expect("journaled"))
         } else {
-            Some(queued_view)
+            queued_view
         }
     }
 

@@ -115,6 +115,24 @@ async fn static_snapshot_keeps_origin_and_refuses_a_durable_b2_route() {
     assert_eq!(fs::read(&original_paths[1]).unwrap()[0], b'V');
     assert_ne!(generation("active"), original);
     assert_eq!(generation("origin"), original);
+    assert_restore_point_delete_trigger(store, vm_id);
+    assert_static_snapshot_list_and_delete_protection(&a, &b, &vm, &point, &restore, &restored)
+        .await;
+    assert_eq!(phase(&a, &vm).await["phase"], "unpublished");
+    assert_eq!((fake.posts.load(SeqCst), fake.deletes.load(SeqCst)), (1, 1));
+    let started = call(&a, "vm_start", args(1809)).await;
+    assert_eq!(
+        terminal_static_start(&a, &started).await["state"],
+        "succeeded"
+    );
+    let republished = call(&a, "publish_site", args(1810)).await;
+    assert_eq!(terminal(&a, &republished).await["state"], "succeeded");
+    drop(a);
+    drop(b);
+    h.shutdown().await.unwrap();
+}
+
+fn assert_restore_point_delete_trigger(store: &crate::store::vm::VmStore, vm_id: Id) {
     store
         .transact(|db| {
             assert!(
@@ -132,41 +150,42 @@ async fn static_snapshot_keeps_origin_and_refuses_a_durable_b2_route() {
             Ok(())
         })
         .unwrap();
+}
+
+async fn assert_static_snapshot_list_and_delete_protection(
+    a: &Client,
+    b: &Client,
+    vm: &Value,
+    point: &Value,
+    restore: &Value,
+    restored: &Value,
+) {
     let list_args = json!({"vm_id":vm,"limit":1});
-    let page = call(&a, "vm_snapshot_list", list_args.clone()).await;
+    let page = call(a, "vm_snapshot_list", list_args).await;
     assert_eq!(page["entries"][0]["protected"], true);
     assert!(page["next_cursor"].is_string());
     let next = json!({"vm_id":vm,"limit":1,"cursor":page["next_cursor"]});
     assert_eq!(
-        call(&b, "vm_snapshot_list", next.clone()).await["reason"],
+        call(b, "vm_snapshot_list", next.clone()).await["reason"],
         "invalid_cursor"
     );
-    let page2 = call(&a, "vm_snapshot_list", next).await;
+    let page2 = call(a, "vm_snapshot_list", next).await;
     assert_eq!(page2["entries"][0]["protected"], true);
     assert!(page2["next_cursor"].is_null());
     let delete = json!({"vm_id":vm,"snapshot_id":point,"request_id":key(1808)});
     // Non-retryable delete refusals keep the exact two-key shape.
     assert_eq!(
-        call(&b, "vm_snapshot_delete", delete.clone()).await,
+        call(b, "vm_snapshot_delete", delete.clone()).await,
         json!({"ok":false,"reason":"not_found"})
     );
     assert_eq!(
-        call(&a, "vm_snapshot_delete", delete).await,
+        call(a, "vm_snapshot_delete", delete).await,
         json!({"ok":false,"reason":"static_backup_delete_forbidden"})
     );
-    assert_eq!(call(&a, "vm_snapshot_restore", restore).await, restored);
-    assert_eq!(phase(&a, &vm).await["phase"], "unpublished");
-    assert_eq!((fake.posts.load(SeqCst), fake.deletes.load(SeqCst)), (1, 1));
-    let started = call(&a, "vm_start", args(1809)).await;
     assert_eq!(
-        terminal_static_start(&a, &started).await["state"],
-        "succeeded"
+        call(a, "vm_snapshot_restore", restore.clone()).await,
+        *restored
     );
-    let republished = call(&a, "publish_site", args(1810)).await;
-    assert_eq!(terminal(&a, &republished).await["state"], "succeeded");
-    drop(a);
-    drop(b);
-    h.shutdown().await.unwrap();
 }
 
 #[test]

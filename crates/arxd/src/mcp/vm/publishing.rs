@@ -196,40 +196,86 @@ impl VmInventory {
             supervisor.spawn_stops(obligations);
         }
         let supervisor = supervisor.clone();
-        gate.publish_jobs.spawn(async move {
-            let _tracked = tracked;
-            match (prepared, activation) {
-                (Some((intent, credentials, origin)), Some(ticket)) => {
-                    let _slot = slot;
-                    supervisor
-                        .publisher
-                        .publish(
-                            &supervisor.controller,
-                            operation,
-                            intent,
-                            credentials,
-                            origin,
-                            &ticket,
-                            &supervisor.cancel,
-                        )
-                        .await
-                }
-                _ => {
-                    supervisor
-                        .publisher
-                        .unpublish(
-                            &supervisor.controller,
-                            operation,
-                            vm,
-                            cleanup_origin.as_ref(),
-                            &supervisor.cancel,
-                        )
-                        .await
-                }
+        let operation_id = operation.id;
+        let job = match (prepared, activation) {
+            (Some((intent, credentials, origin)), Some(ticket)) => {
+                PublicationJob::Publish(Box::new(PublishJob {
+                    slot,
+                    intent,
+                    credentials,
+                    origin,
+                    ticket,
+                }))
             }
-        });
-        Ok(receipt(operation.id, None))
+            _ => PublicationJob::Unpublish { cleanup_origin },
+        };
+        spawn_publication_job(gate, supervisor, operation, vm, tracked, job);
+        Ok(receipt(operation_id, None))
     }
+}
+
+struct PublishJob {
+    slot: Option<tokio::sync::OwnedMutexGuard<()>>,
+    intent: crate::store::vm::publish::Intent,
+    credentials: crate::vm::runtime::publication::Prepared,
+    origin: crate::vm::runtime::publication::Origin,
+    ticket: crate::vm::runtime::publication::Ticket,
+}
+
+enum PublicationJob {
+    Publish(Box<PublishJob>),
+    Unpublish {
+        cleanup_origin: Option<crate::vm::runtime::publication::Origin>,
+    },
+}
+
+fn spawn_publication_job(
+    gate: &mut Gate,
+    supervisor: Arc<Supervisor>,
+    operation: crate::vm::OperationRef,
+    vm: crate::vm::Id,
+    tracked: Tracked,
+    job: PublicationJob,
+) {
+    gate.publish_jobs.spawn(async move {
+        let _tracked = tracked;
+        match job {
+            PublicationJob::Publish(publish) => {
+                let PublishJob {
+                    slot,
+                    intent,
+                    credentials,
+                    origin,
+                    ticket,
+                } = *publish;
+                let _slot = slot;
+                supervisor
+                    .publisher
+                    .publish(
+                        &supervisor.controller,
+                        operation,
+                        intent,
+                        credentials,
+                        origin,
+                        &ticket,
+                        &supervisor.cancel,
+                    )
+                    .await
+            }
+            PublicationJob::Unpublish { cleanup_origin } => {
+                supervisor
+                    .publisher
+                    .unpublish(
+                        &supervisor.controller,
+                        operation,
+                        vm,
+                        cleanup_origin.as_ref(),
+                        &supervisor.cancel,
+                    )
+                    .await
+            }
+        }
+    });
 }
 
 /// Keeps a publication receipt in the live-worker set until its worker

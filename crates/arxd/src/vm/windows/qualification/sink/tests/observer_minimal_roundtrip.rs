@@ -34,25 +34,74 @@ fn rehearsal(script: &Path, action: &str, run: &Path, extra: &[&OsStr]) {
     );
 }
 
-#[test]
-fn python_open_minimal_rehearsal_passes_the_native_verifier_and_receipt() {
-    let script = if let Some(path) = std::env::var_os("ARX_OPEN_MINIMAL_REHEARSAL") {
+fn resolve_open_minimal_rehearsal_script() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("ARX_OPEN_MINIMAL_REHEARSAL") {
         let path = PathBuf::from(path);
         assert!(
             path.is_file(),
             "configured open-minimal rehearsal script is missing"
         );
-        path
-    } else {
-        let path = PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tools/acceptance/g3_observer/rehearse_open_minimal.py"
-        ));
-        if !path.is_file() {
-            eprintln!("skipping open-minimal rehearsal: observer adapter is absent");
-            return;
-        }
-        path
+        return Some(path);
+    }
+    let path = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/acceptance/g3_observer/rehearse_open_minimal.py"
+    ));
+    if !path.is_file() {
+        eprintln!("skipping open-minimal rehearsal: observer adapter is absent");
+        return None;
+    }
+    Some(path)
+}
+
+fn assert_open_minimal_receipt_verification(
+    script: &Path,
+    run: &Path,
+    policy_bytes: &[u8],
+    public_targets: [std::net::SocketAddrV4; 2],
+    topology: &crate::vm::public_egress::qualification::OpenTopology,
+    witness: [u8; 32],
+) {
+    rehearsal(script, "receipt", run, &[OsStr::new(&hex::encode(witness))]);
+    let receipt = std::fs::read(run.join("open-minimal-receipt.json")).unwrap();
+    let pins = ReceiptPins {
+        qualification: [1; 32],
+        m4: [2; 32],
+        recipe: [3; 32],
+        policy: digest(policy_bytes),
+        qemu: [5; 32],
+    };
+    let check = |profile| {
+        verify_profiled_open_receipt(
+            &receipt,
+            pins,
+            public_targets,
+            Some(40808),
+            topology,
+            witness,
+            profile,
+        )
+    };
+    assert!(check(Some(SealProfile::OpenMinimal)));
+    assert!(!check(None));
+    assert!(!verify_open_receipt(
+        &receipt,
+        pins,
+        public_targets,
+        Some(40808),
+        topology,
+        witness
+    ));
+
+    if let Some(fixture) = std::env::var_os("ARX_WRITE_OPEN_MINIMAL_FIXTURE") {
+        rehearsal(script, "copy-fixture", run, &[fixture.as_os_str()]);
+    }
+}
+
+#[test]
+fn python_open_minimal_rehearsal_passes_the_native_verifier_and_receipt() {
+    let Some(script) = resolve_open_minimal_rehearsal_script() else {
+        return;
     };
     crate::service::windows::set_current_token_owner().unwrap();
     let temp = tempfile::tempdir().unwrap();
@@ -130,43 +179,12 @@ fn python_open_minimal_rehearsal_passes_the_native_verifier_and_receipt() {
     };
     assert!(receiver.capture_body(&full, &frame).is_err());
 
-    rehearsal(
+    assert_open_minimal_receipt_verification(
         &script,
-        "receipt",
         &run,
-        &[OsStr::new(&hex::encode(witness))],
-    );
-    let receipt = std::fs::read(run.join("open-minimal-receipt.json")).unwrap();
-    let pins = ReceiptPins {
-        qualification: [1; 32],
-        m4: [2; 32],
-        recipe: [3; 32],
-        policy: digest(&policy_bytes),
-        qemu: [5; 32],
-    };
-    let check = |profile| {
-        verify_profiled_open_receipt(
-            &receipt,
-            pins,
-            public_targets,
-            Some(40808),
-            &topology,
-            witness,
-            profile,
-        )
-    };
-    assert!(check(Some(SealProfile::OpenMinimal)));
-    assert!(!check(None));
-    assert!(!verify_open_receipt(
-        &receipt,
-        pins,
+        &policy_bytes,
         public_targets,
-        Some(40808),
         &topology,
-        witness
-    ));
-
-    if let Some(fixture) = std::env::var_os("ARX_WRITE_OPEN_MINIMAL_FIXTURE") {
-        rehearsal(&script, "copy-fixture", &run, &[fixture.as_os_str()]);
-    }
+        witness,
+    );
 }

@@ -219,12 +219,12 @@ pub(crate) fn commit(
     db: &Transaction<'_>,
     kind: CleanupKind,
     origin: Origin,
-    expected: Orphan,
+    expected: &Orphan,
     observed: &release::Observed,
     clock: impl FnOnce() -> ClockReading,
 ) -> Result<()> {
     ensure!(
-        orphan(db, kind, origin)? == Some(expected)
+        orphan(db, kind, origin)?.as_ref() == Some(expected)
             && observed.target == expected.target
             && observed.scope == expected.scope
             && observed.slots == expected.slots

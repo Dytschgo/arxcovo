@@ -262,6 +262,9 @@ impl CopyPlan {
         Ok(())
     }
 
+    /// Validates and builds an admitted snapshot plan.
+    ///
+    /// # Errors
     ///
     /// Returns [`Refusal::Bounds`], [`Refusal::ReleaseUnverified`],
     /// [`Refusal::DirtyCapture`], [`Refusal::Limit`], [`Refusal::Compatibility`],

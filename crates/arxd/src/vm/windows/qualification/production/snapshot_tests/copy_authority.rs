@@ -52,27 +52,83 @@ fn stale_release_refuses_before_any_write_and_again_at_commit() {
 }
 
 /// I22/T61: a swapped directory, lease or leaf refuses at the hold; a
+#[derive(Clone, Copy, Debug)]
+enum SwapCase {
+    Directory,
+    Lease,
+    Leaf,
+    Static,
+    Roles,
+    Source,
+}
+
+fn apply_swap_case(fx: &SweepFixture, admitted: &Admitted, swap: SwapCase, work: &mut Work) {
+    let candidate = admitted.work.candidate.unwrap();
+    let pair = admitted.work.active.pair.0;
+    let dir = fx.gen_dir(pair.disk.generation);
+    match swap {
+        SwapCase::Directory => {
+            let recorded = scope_of(fx, pair.disk.generation);
+            std::fs::remove_dir_all(&dir).unwrap();
+            // A look-alike directory with the same leaf names.
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(GENERATION_LEASE), b"").unwrap();
+            for slot in [pair.disk, pair.vars] {
+                std::fs::write(fx.slot_file(slot), b"look-alike").unwrap();
+            }
+            let replacement = open_relative(
+                &fx.production.leaf,
+                &hex::encode(pair.disk.generation),
+                Node::Directory,
+                false,
+                false,
+            )
+            .unwrap();
+            assert_ne!(
+                file_identity(&replacement, true).unwrap().0,
+                recorded.workspace
+            );
+        }
+        SwapCase::Lease => {
+            let lease = fx.lease_file(pair.disk.generation);
+            std::fs::remove_file(&lease).unwrap();
+            std::fs::write(&lease, b"").unwrap();
+        }
+        SwapCase::Leaf => {
+            let vars = fx.slot_file(pair.vars);
+            let bytes = std::fs::read(&vars).unwrap();
+            std::fs::remove_file(&vars).unwrap();
+            std::fs::write(&vars, bytes).unwrap();
+        }
+        SwapCase::Static => work.is_static = true,
+        SwapCase::Roles => {
+            work.candidate = Some(PairSlots {
+                disk: ArtifactSlot {
+                    role: "vars",
+                    ..candidate.vars
+                },
+                vars: ArtifactSlot {
+                    role: "disk",
+                    ..candidate.disk
+                },
+            });
+        }
+        SwapCase::Source => work.source = admitted.work.active.golden.unwrap(),
+    }
+}
+
 /// Static or swapped-role work item refuses before any custody effect. No
 /// staging is created, and every refusal settles through disposal.
 #[test]
 fn swapped_dir_lease_or_pair_and_static_or_swapped_roles_refuse_without_staging() {
-    #[derive(Clone, Copy, Debug)]
-    enum Swap {
-        Directory,
-        Lease,
-        Leaf,
-        Static,
-        Roles,
-        Source,
-    }
     assert_admission_closed();
     for swap in [
-        Swap::Directory,
-        Swap::Lease,
-        Swap::Leaf,
-        Swap::Static,
-        Swap::Roles,
-        Swap::Source,
+        SwapCase::Directory,
+        SwapCase::Lease,
+        SwapCase::Leaf,
+        SwapCase::Static,
+        SwapCase::Roles,
+        SwapCase::Source,
     ] {
         let fx = SweepFixture::new();
         let source = FakeSource::new(Instant::now());
@@ -81,59 +137,9 @@ fn swapped_dir_lease_or_pair_and_static_or_swapped_roles_refuse_without_staging(
         let baseline = disk_bytes(&fx);
         let admitted = admit(&fx, vm, 1, &Request::Create(None));
         let candidate = admitted.work.candidate.unwrap();
-        let pair = admitted.work.active.pair.0;
-        let dir = fx.gen_dir(pair.disk.generation);
         let mut work = same_work(&admitted.work);
-        match swap {
-            Swap::Directory => {
-                let recorded = scope_of(&fx, pair.disk.generation);
-                std::fs::remove_dir_all(&dir).unwrap();
-                // A look-alike directory with the same leaf names.
-                std::fs::create_dir(&dir).unwrap();
-                std::fs::write(dir.join(GENERATION_LEASE), b"").unwrap();
-                for slot in [pair.disk, pair.vars] {
-                    std::fs::write(fx.slot_file(slot), b"look-alike").unwrap();
-                }
-                let replacement = open_relative(
-                    &fx.production.leaf,
-                    &hex::encode(pair.disk.generation),
-                    Node::Directory,
-                    false,
-                    false,
-                )
-                .unwrap();
-                assert_ne!(
-                    file_identity(&replacement, true).unwrap().0,
-                    recorded.workspace
-                );
-            }
-            Swap::Lease => {
-                let lease = fx.lease_file(pair.disk.generation);
-                std::fs::remove_file(&lease).unwrap();
-                std::fs::write(&lease, b"").unwrap();
-            }
-            Swap::Leaf => {
-                let vars = fx.slot_file(pair.vars);
-                let bytes = std::fs::read(&vars).unwrap();
-                std::fs::remove_file(&vars).unwrap();
-                std::fs::write(&vars, bytes).unwrap();
-            }
-            Swap::Static => work.is_static = true,
-            Swap::Roles => {
-                work.candidate = Some(PairSlots {
-                    disk: ArtifactSlot {
-                        role: "vars",
-                        ..candidate.vars
-                    },
-                    vars: ArtifactSlot {
-                        role: "disk",
-                        ..candidate.disk
-                    },
-                });
-            }
-            Swap::Source => work.source = admitted.work.active.golden.unwrap(),
-        }
-        let refused_early = matches!(swap, Swap::Static | Swap::Roles | Swap::Source);
+        apply_swap_case(&fx, &admitted, swap, &mut work);
+        let refused_early = matches!(swap, SwapCase::Static | SwapCase::Roles | SwapCase::Source);
         let (result, seen) = run(
             &fx,
             &source,
@@ -146,7 +152,7 @@ fn swapped_dir_lease_or_pair_and_static_or_swapped_roles_refuse_without_staging(
         assert!(result.is_err(), "{swap:?} accepted");
         assert_eq!(seen.holds, u32::from(!refused_early), "{swap:?}");
         assert_eq!(seen.checkpoints, 0, "{swap:?}");
-        let static_work = matches!(swap, Swap::Static);
+        let static_work = matches!(swap, SwapCase::Static);
         assert_eq!(
             seen.failed,
             (!static_work).then_some([StagedLeaf::Untouched; 2]),
@@ -155,33 +161,7 @@ fn swapped_dir_lease_or_pair_and_static_or_swapped_roles_refuse_without_staging(
         assert!(!exists(&fx.gen_dir(candidate.disk.generation)), "{swap:?}");
         assert_eq!(fx.count("SELECT count(*) FROM vm_restore_points"), 0);
         if static_work {
-            let mut work = same_work(&admitted.work);
-            work.is_static = true;
-            let ledger = ControllerSnapshot {
-                controller: fx.ctl(),
-                worker: &admitted.worker,
-                work: &work,
-                host: &host,
-                resources: resources(),
-            };
-            let proof = [work.active.pair.1[0], work.active.pair.1[1]];
-            for result in [
-                ledger.checkpoint(),
-                ledger.leaf_verified(candidate.disk, proof[0]),
-                ledger.commit(proof),
-                ledger.fail([StagedLeaf::Untouched; 2]),
-            ] {
-                assert_eq!(
-                    result.unwrap_err().to_string(),
-                    "native TEST snapshot adapter refuses Static work"
-                );
-            }
-            assert_eq!(
-                fx.count("SELECT count(*) FROM vm_snapshot_work WHERE phase='copy'"),
-                1
-            );
-            assert_eq!(receipt_status(&fx, work.activity), 0);
-            assert_eq!(disk_bytes(&fx), baseline + work.claim.total().unwrap());
+            assert_static_snapshot_adapter_refuses(&fx, &admitted, candidate, baseline);
             continue;
         }
         sweep(&fx);
@@ -193,6 +173,41 @@ fn swapped_dir_lease_or_pair_and_static_or_swapped_roles_refuse_without_staging(
         assert_eq!(fx.count("SELECT count(*) FROM vm_snapshot_work"), 0);
         assert_eq!(disk_bytes(&fx), baseline, "{swap:?}");
     }
+}
+
+fn assert_static_snapshot_adapter_refuses(
+    fx: &SweepFixture,
+    admitted: &Admitted,
+    candidate: PairSlots,
+    baseline: u64,
+) {
+    let mut work = same_work(&admitted.work);
+    work.is_static = true;
+    let ledger = ControllerSnapshot {
+        controller: fx.ctl(),
+        worker: &admitted.worker,
+        work: &work,
+        host: &host,
+        resources: resources(),
+    };
+    let proof = [work.active.pair.1[0], work.active.pair.1[1]];
+    for result in [
+        ledger.checkpoint(),
+        ledger.leaf_verified(candidate.disk, proof[0]),
+        ledger.commit(proof),
+        ledger.fail([StagedLeaf::Untouched; 2]),
+    ] {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "native TEST snapshot adapter refuses Static work"
+        );
+    }
+    assert_eq!(
+        fx.count("SELECT count(*) FROM vm_snapshot_work WHERE phase='copy'"),
+        1
+    );
+    assert_eq!(receipt_status(fx, work.activity), 0);
+    assert_eq!(disk_bytes(fx), baseline + work.claim.total().unwrap());
 }
 
 /// I19/T61 (review: claim revalidation after lease acquisition): a claim

@@ -1,5 +1,12 @@
 //! Selection-independent custody for the ordinary TEST recovery sweep.
-use super::*;
+#[cfg(test)]
+use super::{Duration, GENERATION_LEASE, LocalSid, WorkspaceBinding, custody};
+use super::{
+    GenerationGuards, Hash, Instant, LedgerDisposal, NativeDisposal, NativeRefusal, PSID, PathPin,
+    ReleaseTargets, ReleasedGeneration, StopDisposition, WorkspaceCustody, boot, current_user,
+    disposal, file_identity, has_exact_leaf, hold_workspace_under, inventory, io, local, sink,
+    user_sid,
+};
 use crate::store::vm::{
     VmStore,
     native::recovery::{self, Origin},
@@ -249,7 +256,7 @@ impl<'a> NativeRecovery<'a> {
                 db,
                 work.kind,
                 origin,
-                expected,
+                &expected,
                 observation.observed(),
                 clock,
             )?;

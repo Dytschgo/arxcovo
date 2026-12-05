@@ -960,6 +960,15 @@ async fn route_drift_post_write_on_retry_and_in_worker_poisons_channel() {
         GuardedWriteOutcome::Poisoned
     );
     assert_eq!(interrupted_pipe.calls.load(Ordering::Acquire), 1);
+    assert_worker_drift_poisons_guarded_stdin(frame, now, cutoff).await;
+}
+
+async fn assert_worker_drift_poisons_guarded_stdin(
+    frame: &[u8],
+    now: Instant,
+    cutoff: TrialCutoff,
+) {
+    use super::write_guarded_pipe_verified;
 
     let drift_flag = Arc::new(AtomicBool::new(true));
     let worker_clocks = Arc::new(DriftClock {

@@ -536,25 +536,12 @@ impl<'f> Case<'f> {
             origin: Origin::Clone,
         };
         let ledger: &dyn CustodyCheckpoints = self.ledger.unwrap_or(&clone_ledger);
-        let expires: i64 = fx
-            .store()
-            .transact(|db| {
-                Ok(db.query_row(
-                    "SELECT expires_ms FROM vm_instances WHERE id=?1",
-                    [admitted.vm],
-                    |row| row.get(0),
-                )?)
-            })
-            .unwrap();
-        let reading = crate::vm::Clock::now(&fx.clock);
-        let left = u64::try_from(expires - reading.utc_ms).unwrap_or(0);
         let is_cancelled = || cancelled.get();
         let request = CloneRequest {
             slots: admitted.slots,
             size: SIZE,
             worker_deadline: admitted.worker.deadline(),
-            effect_cutoff: reading.monotonic
-                + self.effect_cutoff.unwrap_or(Duration::from_millis(left)),
+            effect_cutoff: clone_effect_cutoff(fx, admitted.vm, self.effect_cutoff),
             owner: fx.owner_sid().0,
             cancelled: &is_cancelled,
         };
@@ -603,37 +590,8 @@ impl<'f> Case<'f> {
                 Ok(authority)
             },
             |outcome, gate| {
-                let mut seen = observed.borrow_mut();
-                let state = fx
-                    .store()
-                    .transact(|db| store::native::disposal::generation_state(db, clone_generation))
-                    .unwrap();
-                seen.golden_lease_free = Some(golden_released(fx, golden));
-                if let GenerationState::Bound { scope, .. } = state {
-                    let binding = super::super::disposal::binding_from_scope(scope);
-                    seen.clone_lease_free =
-                        Some(hold_workspace_under(&fx.production, owner, binding).is_ok());
-                }
-                seen.golden_writable = Some(
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(fx.slot_file(golden.slots.disk))
-                        .is_ok(),
-                );
-                seen.overlay_writable = Some(
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(fx.slot_file(admitted.slots.disk))
-                        .is_ok(),
-                );
-                seen.vars_writable = Some(
-                    exists(&fx.slot_file(admitted.slots.vars))
-                        && std::fs::OpenOptions::new()
-                            .write(true)
-                            .open(fx.slot_file(admitted.slots.vars))
-                            .is_ok(),
-                );
-                drop(seen);
+                *observed.borrow_mut() =
+                    self.observe_before_settle(admitted, clone_generation, owner);
                 (self.before_settle)();
                 if self.cancel_at_settle {
                     cancelled.set(true);
@@ -659,6 +617,62 @@ impl<'f> Case<'f> {
         .await;
         (status, writes.get(), observed.into_inner())
     }
+
+    fn observe_before_settle(
+        &self,
+        admitted: &Admitted,
+        clone_generation: Id,
+        owner: super::super::PSID,
+    ) -> Observed {
+        let fx = self.fx;
+        let mut seen = Observed::default();
+        let state = fx
+            .store()
+            .transact(|db| store::native::disposal::generation_state(db, clone_generation))
+            .unwrap();
+        seen.golden_lease_free = Some(golden_released(fx, self.golden));
+        if let GenerationState::Bound { scope, .. } = state {
+            let binding = super::super::disposal::binding_from_scope(scope);
+            seen.clone_lease_free =
+                Some(hold_workspace_under(&fx.production, owner, binding).is_ok());
+        }
+        seen.golden_writable = Some(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(fx.slot_file(self.golden.slots.disk))
+                .is_ok(),
+        );
+        seen.overlay_writable = Some(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(fx.slot_file(admitted.slots.disk))
+                .is_ok(),
+        );
+        seen.vars_writable = Some(
+            exists(&fx.slot_file(admitted.slots.vars))
+                && std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(fx.slot_file(admitted.slots.vars))
+                    .is_ok(),
+        );
+        seen
+    }
+}
+
+fn clone_effect_cutoff(fx: &SweepFixture, vm: Id, override_cutoff: Option<Duration>) -> Instant {
+    let expires: i64 = fx
+        .store()
+        .transact(|db| {
+            Ok(db.query_row(
+                "SELECT expires_ms FROM vm_instances WHERE id=?1",
+                [vm],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    let reading = crate::vm::Clock::now(&fx.clock);
+    let left = u64::try_from(expires - reading.utc_ms).unwrap_or(0);
+    reading.monotonic + override_cutoff.unwrap_or(Duration::from_millis(left))
 }
 
 fn digest_file(path: &std::path::Path) -> [u8; 32] {

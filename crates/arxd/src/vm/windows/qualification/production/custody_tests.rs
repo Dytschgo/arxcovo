@@ -70,8 +70,8 @@ impl<'a> Recorder<'a> {
     }
 }
 
-fn leaf_name(slot: ArtifactSlot) -> Option<String> {
-    Some(format!("{}-{}", slot.role, hex::encode(slot.key)))
+fn leaf_name(slot: ArtifactSlot) -> String {
+    format!("{}-{}", slot.role, hex::encode(slot.key))
 }
 
 impl CustodyCheckpoints for Recorder<'_> {
@@ -132,7 +132,7 @@ impl CustodyCheckpoints for Recorder<'_> {
         binding: WorkspaceBinding,
         slot: ArtifactSlot,
     ) -> Result<(), NativeRefusal> {
-        self.step("intend_slot", leaf_name(slot), || {
+        self.step("intend_slot", Some(leaf_name(slot)), || {
             self.ledger.intend_slot(binding, slot)
         })
     }
@@ -143,7 +143,7 @@ impl CustodyCheckpoints for Recorder<'_> {
         slot: ArtifactSlot,
         identity: FileIdentity,
     ) -> Result<(), NativeRefusal> {
-        self.step("slot_identified", leaf_name(slot), || {
+        self.step("slot_identified", Some(leaf_name(slot)), || {
             self.ledger.slot_identified(binding, slot, identity)
         })
     }
@@ -165,7 +165,7 @@ impl CustodyCheckpoints for Recorder<'_> {
         slot: ArtifactSlot,
         evidence: ArtifactEvidence,
     ) -> Result<(), NativeRefusal> {
-        self.step("slot_verified", leaf_name(slot), || {
+        self.step("slot_verified", Some(leaf_name(slot)), || {
             self.ledger.slot_verified(binding, slot, evidence)
         })
     }

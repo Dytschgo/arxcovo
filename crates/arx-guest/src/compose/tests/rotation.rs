@@ -274,67 +274,69 @@ fn contract_c_stale_mount_and_valid_reconcile() {
     // (d) Timeout after full valid effect: affected `web` & `api` replaced with exact e2 mount,
     // unaffected `worker` keeps its exact original container ID -> read-only reconcile succeeds
     // exactly once and replay returns Succeeded with 0 extra mutations.
-    {
-        let (h, digest) = setup_multi_service_rotation();
-        let worker_id_before = h.docker.lock().unwrap().containers[PROJECT]
-            .iter()
-            .find(|c| c.service == "worker")
-            .unwrap()
-            .id
-            .clone();
-        h.docker.lock().unwrap().faults.push(Fault {
-            needle: "--force-recreate",
-            result: RunResult::TimedOut,
-            apply: true,
-        });
-        h.put_secret(14, &digest, 2, b"epoch-2");
-        h.settle();
-        assert_eq!(h.operation(14).state, OperationState::Ambiguous);
-        let before_rec = h.calls().len();
-        let rec = h.reconcile(14);
-        assert!(matches!(
-            rec,
-            ComposeResponse::ComposeOperationState {
-                operation: OperationView {
-                    state: OperationState::Succeeded,
-                    ..
-                },
+    contract_d_valid_reconcile_after_timeout();
+}
+
+fn contract_d_valid_reconcile_after_timeout() {
+    let (h, digest) = setup_multi_service_rotation();
+    let worker_id_before = h.docker.lock().unwrap().containers[PROJECT]
+        .iter()
+        .find(|c| c.service == "worker")
+        .unwrap()
+        .id
+        .clone();
+    h.docker.lock().unwrap().faults.push(Fault {
+        needle: "--force-recreate",
+        result: RunResult::TimedOut,
+        apply: true,
+    });
+    h.put_secret(14, &digest, 2, b"epoch-2");
+    h.settle();
+    assert_eq!(h.operation(14).state, OperationState::Ambiguous);
+    let before_rec = h.calls().len();
+    let rec = h.reconcile(14);
+    assert!(matches!(
+        rec,
+        ComposeResponse::ComposeOperationState {
+            operation: OperationView {
+                state: OperationState::Succeeded,
                 ..
-            }
-        ));
-        let rec_calls = &h.calls()[before_rec..];
-        assert!(
-            rec_calls.iter().all(|argv| {
-                let j = argv.join(" ");
-                j.contains("ps --all") || j.contains("container inspect")
+            },
+            ..
+        }
+    ));
+    let rec_calls = &h.calls()[before_rec..];
+    assert!(
+        rec_calls.iter().all(|argv| {
+            let j = argv.join(" ");
+            j.contains("ps --all") || j.contains("container inspect")
+        }),
+        "reconcile issued non-query call: {rec_calls:?}"
+    );
+    assert_eq!(rejected(&h.reconcile(14)), Some(RejectCode::NotAmbiguous));
+    let worker_id_after = h.docker.lock().unwrap().containers[PROJECT]
+        .iter()
+        .find(|c| c.service == "worker")
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(
+        worker_id_after, worker_id_before,
+        "unaffected service must not be recreated"
+    );
+    let replay = h.put_secret(14, &digest, 2, b"epoch-2");
+    assert!(matches!(
+        replay,
+        ComposeResponse::ComposeSecretAccepted {
+            epoch: 2,
+            recreate: Some(OperationView {
+                state: OperationState::Succeeded,
+                ..
             }),
-            "reconcile issued non-query call: {rec_calls:?}"
-        );
-        assert_eq!(rejected(&h.reconcile(14)), Some(RejectCode::NotAmbiguous));
-        let worker_id_after = h.docker.lock().unwrap().containers[PROJECT]
-            .iter()
-            .find(|c| c.service == "worker")
-            .unwrap()
-            .id
-            .clone();
-        assert_eq!(
-            worker_id_after, worker_id_before,
-            "unaffected service must not be recreated"
-        );
-        let replay = h.put_secret(14, &digest, 2, b"epoch-2");
-        assert!(matches!(
-            replay,
-            ComposeResponse::ComposeSecretAccepted {
-                epoch: 2,
-                recreate: Some(OperationView {
-                    state: OperationState::Succeeded,
-                    ..
-                }),
-                ..
-            }
-        ));
-        assert_eq!(h.count("--force-recreate"), 1);
-    }
+            ..
+        }
+    ));
+    assert_eq!(h.count("--force-recreate"), 1);
 }
 
 #[test]

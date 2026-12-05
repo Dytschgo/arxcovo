@@ -274,7 +274,7 @@ async fn independently_ready_greeting_refuses_without_qmp_writes() {
         let replies = format!("{GREETING}\n{CAPABILITIES}\n{PRELAUNCH}\n");
         let _ = peer.write_all(replies.as_bytes()).await;
     });
-    assert_activity_refusal_without_qmp_writes(&host, result);
+    assert_activity_refusal_without_qmp_writes(&host, &result);
 }
 
 #[tokio::test(start_paused = true)]
@@ -289,12 +289,12 @@ async fn due_pressure_between_qmp_read_and_write_in_one_poll_refuses() {
         ..Fake::default()
     };
     let result = Box::pin(host.run()).await;
-    assert_activity_refusal_without_qmp_writes(&host, result);
+    assert_activity_refusal_without_qmp_writes(&host, &result);
 }
 
-fn assert_activity_refusal_without_qmp_writes(host: &Fake, result: TrialResult) {
+fn assert_activity_refusal_without_qmp_writes(host: &Fake, result: &TrialResult) {
     assert_eq!(
-        result,
+        *result,
         TrialResult {
             paused: Err(Failure::OwnerActive),
             release: StopDisposition::DirtyRelease,
@@ -430,7 +430,7 @@ async fn expiring_observation_prevents_a_qmp_command_after_readiness() {
         ..Fake::default()
     };
     let result = Box::pin(host.run()).await;
-    assert_activity_refusal_without_qmp_writes(&host, result);
+    assert_activity_refusal_without_qmp_writes(&host, &result);
 }
 
 #[tokio::test(start_paused = true)]

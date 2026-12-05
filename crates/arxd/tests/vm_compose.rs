@@ -52,7 +52,6 @@ fn compose_daemon_json_is_exactly_the_host_alias_allowance() {
 
 #[test]
 fn compose_offline_closure_attests_order_medium_and_install_profiles() {
-    const SECTOR: usize = 2048;
     let guest = b"fake-arx-guest";
     let iso = AssetPin {
         length: 1,
@@ -138,6 +137,15 @@ fn compose_offline_closure_attests_order_medium_and_install_profiles() {
             .is_err()
     );
 
+    assert_compose_seed_and_health(&recipe, &base, guest);
+}
+
+fn assert_compose_seed_and_health(
+    recipe: &UbuntuComposeRecipe<'_>,
+    base: &UbuntuRecipe,
+    guest: &[u8],
+) {
+    const SECTOR: usize = 2048;
     let detached = recipe.detached_health();
     assert!(detached.contains("test ! -e /dev/disk/by-label/ARXCOMPOSE"));
     assert!(detached.contains("test ! -e /run/docker.sock"));

@@ -1,6 +1,11 @@
 //! Corroborated console input for qualification and foreground admission.
 
-use super::*;
+use super::{
+    ConsoleEvidence, Duration, GetCurrentProcessId, IDLE_TICKS, Instant, LIVE_TICKS, NativeRefusal,
+    ProcessIdToSessionId, VmToken, WTS_CURRENT_SESSION, WTSClientProtocolType,
+    WTSQuerySessionInformationW, WtsBuffer, WtsSample, active_console_session_id, boot,
+    console_evidence, console_source, null_mut,
+};
 use std::{
     sync::{Arc, Mutex, mpsc},
     thread,

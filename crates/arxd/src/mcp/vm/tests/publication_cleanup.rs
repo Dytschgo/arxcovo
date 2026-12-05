@@ -537,7 +537,7 @@ async fn a_refused_publish_keeps_the_retired_revocation_cause() {
     );
     // The reaper's cleanup still reports the owner revocation as its cause.
     fake.credential.store(false, SeqCst);
-    h.tick().await;
+    h.tick();
     let pending = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let row = phase(&a, &vm).await;
@@ -1224,8 +1224,18 @@ async fn a_clean_foreground_drain_requires_full_publication_settlement() {
 
     // A deferred stop panics. Shutdown still contains the connector and
     // settles the publication, and the drain stays unconfirmed.
+    assert_deferred_stop_panic_unconfirmed_drain(h, &fake, host, &args).await;
+}
+
+async fn assert_deferred_stop_panic_unconfirmed_drain(
+    h: Harness,
+    fake: &Arc<crate::vm::runtime::publication::Fake>,
+    host: Id,
+    args: &impl Fn(u64) -> Value,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
     let mut h = h.reopen(|_| {}).await;
-    enroll(&h, &fake, true, Profile::synthetic(host, "tunnel-site"));
+    enroll(&h, fake, true, Profile::synthetic(host, "tunnel-site"));
     let a = h.client(0).await;
     let start = call(&a, "vm_start", args(1918)).await;
     assert_eq!(
@@ -1365,7 +1375,7 @@ async fn an_orphaned_residue_receipt_stays_unconfirmed() {
     until(|| h.supervisor().publisher.workers().is_empty()).await;
     assert_eq!(operation(&a, &pending).await["state"], "pending");
     trigger(&h, "DROP TRIGGER terminal_failure");
-    h.tick().await;
+    h.tick();
     unconfirmed(&terminal(&a, &pending).await);
     assert_eq!((fake.posts.load(SeqCst), fake.deletes.load(SeqCst)), (0, 0));
     drop(a);
@@ -1404,7 +1414,7 @@ async fn a_residue_receipt_stays_unconfirmed_when_worker_cleanup_fails() {
     assert_eq!(operation(&a, &pending).await["state"], "pending");
     assert_eq!(phase(&a, &vm).await["phase"], "publishing");
     trigger(&h, "DROP TRIGGER refuse_revoking");
-    h.tick().await;
+    h.tick();
     unconfirmed(&terminal(&a, &pending).await);
     assert_eq!(phase(&a, &vm).await["phase"], "unpublished");
 

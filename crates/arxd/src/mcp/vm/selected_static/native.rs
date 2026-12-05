@@ -1,5 +1,13 @@
 //! Admission and owned worker lifetime for the selected static recipe.
-use super::*;
+use super::{
+    Admission, Arc, BuildAdmission, BuildRequest, Completion, Controller, CopyFailure, DiskClaim,
+    Duration, FailureReason, Fault, Gate, Hash, HostObservation, Id, Mutation, NOT_FOUND,
+    NOT_READY, NativeRefusal, Operation, Origin, Outcome, PendingOperation, Refusal, Request,
+    RequestId, STATE_UNAVAILABLE, SelectedStatic, Shutdown, Source, Supervisor, Value, VmInventory,
+    WEB_RECIPE_ID, Work, compose, native_reason, receipt, static_subject,
+};
+#[cfg(test)]
+use super::{ForegroundClock, StaticState, Status, VmController, VmPolicy};
 use crate::store::vm::Binding;
 use crate::vm::{
     public_egress::BoundEgress,
@@ -91,7 +99,7 @@ impl SelectedStatic {
         caller: &VmInventory,
         gate: &mut Gate,
         dossier: &StaticDossier,
-        machine: StaticMachine<'_>,
+        machine: &StaticMachine<'_>,
         target: (i64, Option<Id>, RequestId, Id),
     ) -> Outcome<Value> {
         let (action, subject, key, id) = target;
@@ -175,7 +183,7 @@ impl SelectedStatic {
         caller: &VmInventory,
         gate: &mut Gate,
         dossier: &StaticDossier,
-        machine: StaticMachine<'_>,
+        machine: &StaticMachine<'_>,
         target: (i64, Option<Id>, RequestId, Id),
         name: &crate::vm::static_web::StaticName,
     ) -> Outcome<Value> {
@@ -413,9 +421,9 @@ impl SelectedStatic {
         let Mutation { key, id, work } = request;
         let target = (action, subject, key, id);
         match work {
-            Work::Build => Self::dispatch_build(caller, gate, dossier, machine, target),
+            Work::Build => Self::dispatch_build(caller, gate, dossier, &machine, target),
             Work::StaticCreate(name) => {
-                Self::dispatch_static_create(caller, gate, dossier, machine, target, &name)
+                Self::dispatch_static_create(caller, gate, dossier, &machine, target, &name)
             }
             Work::Start => self.dispatch_start(caller, gate, dossier, machine, target),
             Work::Stop => Self::dispatch_stop(caller, key, id),
@@ -621,29 +629,60 @@ async fn run_static(
     )
     .await;
     origin.retired.retire();
+    let (ingress_stopped, stop) =
+        quiesce_static_boot_ingress(supervisor, vm, &mut stops, stop).await;
+    boot.stop(async |disposition| {
+        finalize_static_boot_stop(
+            supervisor,
+            &machine.release,
+            vm,
+            stop.as_ref(),
+            ingress_stopped,
+            disposition,
+        )
+        .await
+    })
+    .await
+}
+
+async fn quiesce_static_boot_ingress(
+    supervisor: &Supervisor,
+    vm: Id,
+    stops: &mut mpsc::UnboundedReceiver<PendingOperation>,
+    stop: Option<PendingOperation>,
+) -> (bool, Option<PendingOperation>) {
     // Quiesce public ingress before releasing the guest. Reconcile the
     // retired publication under the effects slot before a new boot can start.
     let ingress_stopped = supervisor.publisher.stop_local(Some(vm)).await;
     stops.close();
     let stop = stop.or_else(|| stops.try_recv().ok());
-    boot.stop(async |disposition| {
-        // After guest release, clear verified DNS ownership before settling
-        // an explicit stop when possible.
-        if let Some(stop) = &stop {
-            let _ = tokio::time::timeout_at(
-                stop.deadline().into(),
-                supervisor.publisher.retire_boot(controller, vm),
-            )
-            .await;
-        }
-        let disposition = if ingress_stopped {
-            disposition
-        } else {
-            StopDisposition::ChargedQuarantine
-        };
-        settle_run(&machine.release, controller, vm, stop.as_ref(), disposition)
-    })
-    .await
+    (ingress_stopped, stop)
+}
+
+async fn finalize_static_boot_stop(
+    supervisor: &Supervisor,
+    release: &crate::vm::runtime::DrainRelease<'_>,
+    vm: Id,
+    stop: Option<&PendingOperation>,
+    ingress_stopped: bool,
+    disposition: StopDisposition,
+) -> anyhow::Result<()> {
+    let controller = &supervisor.controller;
+    // After guest release, clear verified DNS ownership before settling
+    // an explicit stop when possible.
+    if let Some(stop) = stop {
+        let _ = tokio::time::timeout_at(
+            stop.deadline().into(),
+            supervisor.publisher.retire_boot(controller, vm),
+        )
+        .await;
+    }
+    let disposition = if ingress_stopped {
+        disposition
+    } else {
+        StopDisposition::ChargedQuarantine
+    };
+    settle_run(release, controller, vm, stop, disposition)
 }
 
 /// Settle one static run's checked release with the drain evidence still owned

@@ -2,7 +2,13 @@
 
 use super::launch::{artifact, header, held_bytes, prepare_ubuntu};
 use super::production::{CustodyCheckpoints, ProductionWorkspace, WorkspaceBinding, check_pair};
-use super::*;
+use super::{
+    ArtifactPin, ArtifactRole, CommandPlan, FileIdentity, ForegroundQualification, Instant,
+    LocalPath, MAX_SETUP_VARS_BYTES, NativeRefusal, PathPin, SerialName, WorkspaceCustody,
+    file_identity, fresh_observation,
+};
+#[cfg(test)]
+use super::{ERROR_SHARING_VIOLATION, FILE_SHARE_READ, FILE_SHARE_WRITE};
 use crate::vm::paths::Artifact;
 use crate::vm::qemu_args::{BootPurpose, BootRecipe};
 use crate::vm::qualification_record::{Hash, RecipeIdentity, TestRecipes, digest};

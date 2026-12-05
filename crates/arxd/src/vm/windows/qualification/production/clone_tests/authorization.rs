@@ -312,6 +312,21 @@ fn helper_output_needs_a_matched_clean_release_and_a_final_check() {
             _ => panic!("{name}: output is refused with the proof kept"),
         }
     }
+    assert_helper_uncertain_outcomes(&prepared, &inputs, image, &settle);
+    assert_admission_closed();
+}
+
+fn assert_helper_uncertain_outcomes<'w>(
+    prepared: &crate::vm::qualification::production::helper::PreparedHelper<'w, '_>,
+    inputs: &[(ArtifactRole, FileIdentity); 3],
+    image: FileIdentity,
+    settle: &impl Fn(
+        Result<Vec<u8>, NativeRefusal>,
+        StopDisposition,
+        Option<&[(ArtifactRole, FileIdentity)]>,
+    ) -> HelperSettlement<'w>,
+) {
+    let clean = StopDisposition::CleanRelease;
     let other = [inputs[0], inputs[1]];
     let foreign = [inputs[0], (ArtifactRole::Staging, image), inputs[2]];
     for (name, settlement, expected) in [
@@ -327,7 +342,7 @@ fn helper_output_needs_a_matched_clean_release_and_a_final_check() {
         ),
         (
             "expected inputs name another staging",
-            settle(Ok(Vec::new()), clean, Some(&inputs)),
+            settle(Ok(Vec::new()), clean, Some(inputs)),
             &foreign[..],
         ),
     ] {
@@ -339,7 +354,6 @@ fn helper_output_needs_a_matched_clean_release_and_a_final_check() {
             "{name}: no matched release"
         );
     }
-    assert_admission_closed();
 }
 
 /// Standards 1 (I08/T23): a cancellation or the exclusive cutoff landing

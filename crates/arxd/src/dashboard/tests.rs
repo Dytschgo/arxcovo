@@ -877,22 +877,7 @@ async fn vm_list_and_detail_use_the_controller_catalog() {
     .await;
 }
 
-#[tokio::test]
-async fn dashboard_vm_catalog_shows_ready_test_snapshots_and_hides_pending_deleting_and_static() {
-    let dir = directory();
-    let assets = dir.path().join("dist");
-    fs::create_dir(&assets).unwrap();
-    fs::write(assets.join("index.html"), "<!doctype html>").unwrap();
-    fs::write(assets.join("script.js"), "export {};").unwrap();
-    let activity = Arc::new(Activity::open(dir.path()).unwrap());
-    let clock = Arc::new(TestClock(Mutex::new(ClockReading {
-        monotonic: tokio::time::Instant::now().into_std(),
-        utc_ms: NOW,
-    })));
-    let root = dir.path().join("vm");
-    private_dir(&root);
-    let _controller =
-        crate::vm::VmController::open(&root, crate::vm::VmPolicy::default(), SystemClock).unwrap();
+fn seed_snapshot_catalog_db(root: &std::path::Path) {
     let db = rusqlite::Connection::open(root.join("activity.sqlite3")).unwrap();
     db.execute_batch(
         "INSERT INTO vm_templates VALUES(zeroblob(16),1,zeroblob(32),zeroblob(32),zeroblob(32),1024);
@@ -944,7 +929,25 @@ async fn dashboard_vm_catalog_shows_ready_test_snapshots_and_hides_pending_delet
             FROM vm_state_host WHERE singleton=1;",
     )
     .unwrap();
-    drop(db);
+}
+
+#[tokio::test]
+async fn dashboard_vm_catalog_shows_ready_test_snapshots_and_hides_pending_deleting_and_static() {
+    let dir = directory();
+    let assets = dir.path().join("dist");
+    fs::create_dir(&assets).unwrap();
+    fs::write(assets.join("index.html"), "<!doctype html>").unwrap();
+    fs::write(assets.join("script.js"), "export {};").unwrap();
+    let activity = Arc::new(Activity::open(dir.path()).unwrap());
+    let clock = Arc::new(TestClock(Mutex::new(ClockReading {
+        monotonic: tokio::time::Instant::now().into_std(),
+        utc_ms: NOW,
+    })));
+    let root = dir.path().join("vm");
+    private_dir(&root);
+    let _controller =
+        crate::vm::VmController::open(&root, crate::vm::VmPolicy::default(), SystemClock).unwrap();
+    seed_snapshot_catalog_db(&root);
     let vm_catalog = Some(Arc::new(crate::vm::DashboardCatalog::open(&root).unwrap()));
     let sessions = Arc::new(Sessions::new());
     let state = Dashboard {

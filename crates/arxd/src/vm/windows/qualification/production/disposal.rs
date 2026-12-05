@@ -9,7 +9,20 @@
 //! under a generation-level guard spanning both handle handoffs.
 
 use super::custody::observe;
-use super::*;
+#[cfg(test)]
+use super::{
+    ArtifactEvidence, CustodyCheckpoints, Duration, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, Hash, LedgerCheckpoints, LocalSid, NativeRecovery, OpenOptions, SidRef,
+    TOKEN_OWNER, TOKEN_QUERY, TokenOwner, boot, current_process_token, current_user, equal_sid,
+    reserve_workspace_under, sid_wide, token_data, user_sid,
+};
+use super::{
+    ArtifactSlot, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, File, FileIdentity,
+    ForegroundQualification, GENERATION_LEASE, Id, Instant, NativeRefusal, Node, PSID, PathPin,
+    ProductionWorkspace, WorkspaceBinding, WorkspaceCustody, file_identity, has_exact_leaf,
+    hold_workspace_under, inventory, io, listing_bounded, open_relative, open_relative_delete,
+    sink,
+};
 use crate::store::vm::native::{
     self, Leaf, Presence, WorkspaceLeaf,
     disposal::{self, DisposalScope, GenerationDisposal, GenerationState, SlotDisposal},

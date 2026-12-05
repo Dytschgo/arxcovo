@@ -1,7 +1,27 @@
 //! One consumed foreground permit per checked process creation.
 
 use super::recipe::{QualifiedBoot, TEST_JOB_MEMORY};
-use super::*;
+use super::{
+    ArtifactRole, BootFailure, BootIo, BootOutcome, CheckedLaunchCore, CommandPlan, DISK_CEILING,
+    Duration, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, File, FileIdentity,
+    ForegroundQualification, GIB, GuestChannel, HeldWriters, HoldRefusal, InstallerFailure,
+    InstallerFailureReason, InstallerStage, Instant, JOB_CPU_RATE, JOB_MEMORY_BYTES,
+    LaunchCreation, LaunchInputs, LocalPath, MAX_SETUP_VARS_BYTES, NativeRefusal, Node,
+    OUTER_FLOOR, PSID, PathPin, PipeQmp, PlanKind, Qmp, RAM_RESERVE, SerialGuest, SerialName,
+    Shutdown, StopDisposition, WorkspaceCustody, boot, capacity, connect_serial, current_user,
+    file_identity, fresh_observation, host_resources, hypervisor_present, inventory, io, launch,
+    listing_bounded, local, monitor_running, offline_read, open_relative, open_relative_delete,
+    probe_relative, sink, user_sid,
+};
+#[cfg(test)]
+use super::{
+    CREATE_NEW, Child, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, Job, LocalSecurity, LocalSid, OpenOptions, Path, SidRef,
+    SpawnStage, StockLaunch, StopEvidence, TOKEN_OWNER, TOKEN_QUERY, TokenOwner, TokenUser,
+    TokenUserBuffer, Worker, assert_admission_closed, at, attach_checked_child, create_directory,
+    current_process_token, equal_sid, finish_release_held, helper_release_deadline, sid_wide,
+    token_data, wide,
+};
 use crate::vm::qualification_record::Hash;
 use crate::vm::{ArtifactEvidence, ArtifactSlot, Id, PairSlots};
 use arx_guest::protocol::ScriptStatus;
@@ -613,7 +633,7 @@ pub(crate) fn consume_checked(
 ) -> Result<crate::vm::runtime::LaunchAuthority, NativeRefusal> {
     let expected = target.binding(workspace, seal_sha256)?;
     let granted = permit.consume(target)?;
-    check_permit(expected, granted.binding())?;
+    check_permit(&expected, &granted.binding())?;
     Ok(granted)
 }
 
@@ -834,38 +854,17 @@ impl<'a> NativeLaunch<'a> {
             offline,
             bound_pair,
             finalization_slots,
-        } = validate_launch_request(
-            qualification.production_root().identity,
+        } = Self::validate_hold_request(
+            qualification,
             workspace,
             &plan,
-            pair,
-            memory,
-            cpu_rate,
-        )?;
-        check_start_evidence(start_pair, bound_pair)?;
-        check_helper_target(kind, plan.inputs(), workspace, helper_target)?;
-        helper::check_helper_lease(kind, offline, workspace, helper_target, plan.inputs())?;
-        Self::verify_hold_boot_inputs(
-            qualification,
-            kind,
+            start_pair,
+            helper_target,
             boot_inputs,
-            workspace_binding,
-            pair,
-            (cwd, &plan, memory, cpu_rate),
+            (cwd, memory, cpu_rate),
         )?;
         let pins = hold_plan_inputs(&plan, prepare_by, cancelled)?;
-        let targets = match bound_pair {
-            Some((pair, ids)) => ReleaseTargets::Pair { pair, ids },
-            None => ReleaseTargets::Helper {
-                kind,
-                inputs: plan
-                    .inputs()
-                    .iter()
-                    .zip(&pins)
-                    .map(|((role, _), pin)| (*role, pin.identity))
-                    .collect(),
-            },
-        };
+        let targets = release_targets(kind, &plan, bound_pair, &pins);
         let inputs = LaunchInputs {
             pins,
             plan,
@@ -927,6 +926,44 @@ impl<'a> NativeLaunch<'a> {
             io: Some(io),
             live: None,
         })
+    }
+
+    fn validate_hold_request<'p>(
+        qualification: &ForegroundQualification,
+        workspace: &ProductionWorkspace,
+        plan: &CommandPlan<'p>,
+        start_pair: Option<StartPair>,
+        helper_target: Option<&HelperTarget<'_>>,
+        boot_inputs: Option<&QualifiedBoot<'_>>,
+        (cwd, memory, cpu_rate): (&LocalPath, usize, u32),
+    ) -> Result<ValidatedLaunch<'p>, NativeRefusal> {
+        let pair = start_pair.map(|pair| pair.slots);
+        let validated = validate_launch_request(
+            qualification.production_root().identity,
+            workspace,
+            plan,
+            pair,
+            memory,
+            cpu_rate,
+        )?;
+        check_start_evidence(start_pair, validated.bound_pair)?;
+        check_helper_target(validated.kind, plan.inputs(), workspace, helper_target)?;
+        helper::check_helper_lease(
+            validated.kind,
+            validated.offline,
+            workspace,
+            helper_target,
+            plan.inputs(),
+        )?;
+        Self::verify_hold_boot_inputs(
+            qualification,
+            validated.kind,
+            boot_inputs,
+            validated.workspace_binding,
+            pair,
+            (cwd, plan, memory, cpu_rate),
+        )?;
+        Ok(validated)
     }
 
     pub(crate) const START_MEMORY: usize = TEST_JOB_MEMORY;
@@ -1262,9 +1299,29 @@ enum GuestRequest {
     Script(String, u32),
 }
 
+fn release_targets(
+    kind: PlanKind,
+    plan: &CommandPlan<'_>,
+    bound_pair: Option<(PairSlots, [FileIdentity; 2])>,
+    pins: &[PathPin],
+) -> ReleaseTargets {
+    match bound_pair {
+        Some((pair, ids)) => ReleaseTargets::Pair { pair, ids },
+        None => ReleaseTargets::Helper {
+            kind,
+            inputs: plan
+                .inputs()
+                .iter()
+                .zip(pins)
+                .map(|((role, _), pin)| (*role, pin.identity))
+                .collect(),
+        },
+    }
+}
+
 fn check_permit(
-    actual: LaunchPermitBinding,
-    issued: LaunchPermitBinding,
+    actual: &LaunchPermitBinding,
+    issued: &LaunchPermitBinding,
 ) -> Result<(), NativeRefusal> {
     (actual == issued)
         .then_some(())

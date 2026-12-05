@@ -300,7 +300,7 @@ fn native_two_golden_inventory_accepts_exact_layout_and_counts_leases_separately
                 ledger.golden(windows.template, recipes[1].0, recipes[1].1, 2)?;
             assert_eq!(u_charge, ubuntu.charge);
             assert_eq!(w_charge, windows.charge);
-            ledger.distinct(&u_pair, &w_pair)?;
+            Ledger::distinct(&u_pair, &w_pair)?;
             ledger.inspect(&u_pair, None, true)?;
             ledger.inspect(&w_pair, None, true)?;
             ledger.quiet()?;

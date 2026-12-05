@@ -243,12 +243,12 @@ impl AdmissionScript {
         }
     }
 
-    fn add() -> AdmissionRead {
-        Ok(AdmissionObservation::Add {
+    fn add() -> AdmissionObservation {
+        AdmissionObservation::Add {
             leader: id(admission_position(15)).leader_id,
             membership: id(admission_position(11)),
             tail: id(admission_position(15)),
-        })
+        }
     }
 
     fn matched(&self, node: u64, index: u64) {
@@ -344,7 +344,7 @@ async fn admission_reobserves_after_relevant_progress_under_one_intent() {
     let intent = Intent::waking(&controller.intent).unwrap();
     let permits = retained.try_lock().unwrap().permits.clone();
     let permit = permits.clone().try_acquire_owned().unwrap();
-    let mut script = AdmissionScript::new([Err(learner_lag()), AdmissionScript::add()]);
+    let mut script = AdmissionScript::new([Err(learner_lag()), Ok(AdmissionScript::add())]);
     script.second_read = Some(tokio::sync::Notify::new());
     let mut run = pin!(async {
         let reply = script.run(&retained, &controller, deadline).await;
@@ -486,8 +486,10 @@ async fn admission_lag_wait_refuses_on_stop_or_either_cutoff() {
 async fn admission_reobserved_add_with_stale_tail_dispatches_once_without_append() {
     let (_peer, retained, controller, _dir) = no_engine_fixture().await;
     tokio::time::pause();
-    let script =
-        AdmissionScript::new([Err(AdmissionReadError::ViewChanged), AdmissionScript::add()]);
+    let script = AdmissionScript::new([
+        Err(AdmissionReadError::ViewChanged),
+        Ok(AdmissionScript::add()),
+    ]);
     let (entered, observed) = oneshot::channel();
     let (resume, release) = oneshot::channel();
     *controller.hooks.barrier.lock().unwrap() = Some((entered, release));

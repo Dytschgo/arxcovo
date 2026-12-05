@@ -566,7 +566,7 @@ async fn journey() {
     // Expiry through the supervised reaper runner on an injected tick.
     h.now.store(UTC + 120_000, Ordering::Relaxed);
     assert_eq!(call(&a, "vm_get", get.clone()).await["state"], "teardown");
-    h.tick().await;
+    h.tick();
     let tombstone = json!({"ok":true,"vm_id":vm,"state":"expired","ready":false,
         "expired_at_ms":UTC+120_000,"cleanup":"confirmed","snapshots":[]});
     tokio::time::timeout(Duration::from_secs(2), async {

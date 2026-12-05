@@ -3,7 +3,18 @@ use super::super::{
     docker_trial::{native::duplicate, witness},
     static_compose::{StaticDossier, StockBootInputs},
 };
-use super::*;
+#[cfg(test)]
+use super::TEST_RESOURCES;
+use super::{
+    ArtifactEvidence, ArtifactRole, ArtifactSlot, BootIo, BootOutcome, CheckedLaunchCore,
+    CommandPlan, Duration, File, FileIdentity, ForegroundQualification, GENERATION_LEASE, GIB,
+    GenerationGuards, GuestChannel, Id, InstallerFailureReason, InstallerStage, Instant,
+    JOB_CPU_RATE, LaunchCreation, LaunchInputs, LedgerCheckpoints, MAX_SETUP_VARS_BYTES,
+    NativeRefusal, Node, PSID, PairSlots, PathPin, PipeQmp, PlanKind, ProductionWorkspace, Qmp,
+    ScriptStatus, Shutdown, StopDisposition, TEST_JOB_MEMORY, WorkspaceBinding, WorkspaceCustody,
+    boot, connect_serial, custody, disposal, file_identity, has_exact_leaf, io, launch,
+    monitor_running, open_relative, recovery, sink,
+};
 use crate::store::vm::{self as store, native};
 use crate::vm::{
     BuildRequest, BuildSlots, Clock, FailureReason, PendingOperation, VmController,
@@ -769,9 +780,9 @@ impl StaticMachine<'_> {
         worker: &PendingOperation,
         workspace: &ProductionWorkspace,
         ledger: &LedgerCheckpoints<'_>,
-        spec: (BuildSlots, BuildRequest<'_>, StaticRecipe),
+        spec: &(BuildSlots, BuildRequest<'_>, StaticRecipe),
     ) -> Result<(PathPin, PathPin, PathPin), FailureReason> {
-        let (slots, request, recipe) = spec;
+        let (slots, request, recipe) = *spec;
         let staging = |_| FailureReason::StagingFailed;
         let deadline = worker.deadline();
         let recipe_inputs = &self.dossier.recipe;
@@ -829,11 +840,11 @@ impl StaticMachine<'_> {
         &self,
         store: &crate::store::vm::VmStore,
         ledger: &LedgerCheckpoints<'_>,
-        spec: (BuildSlots, StaticRecipe, Instant),
+        spec: &(BuildSlots, StaticRecipe, Instant),
         read_guards: &[File],
         proof: [ArtifactEvidence; 2],
     ) -> Result<(), FailureReason> {
-        let (slots, recipe, deadline) = spec;
+        let (slots, recipe, deadline) = *spec;
         let staging = |_| FailureReason::StagingFailed;
         let seal = |_| FailureReason::SealFailed;
         let cancelled =
@@ -925,7 +936,7 @@ impl StaticMachine<'_> {
                 worker,
                 &workspace,
                 &ledger,
-                (slots, request, recipe),
+                &(slots, request, recipe),
             )
             .await?;
         self.install(recipe, &workspace, &disk, &vars, &seed, deadline)
@@ -967,7 +978,7 @@ impl StaticMachine<'_> {
         self.verify_build_clone(
             store,
             &ledger,
-            (slots, recipe, deadline),
+            &(slots, recipe, deadline),
             &read_guards,
             proof,
         )

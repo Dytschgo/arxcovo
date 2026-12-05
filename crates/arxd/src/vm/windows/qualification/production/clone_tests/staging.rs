@@ -332,56 +332,97 @@ impl CustodyCheckpoints for LoseIdentity<'_> {
 /// I15/I18/T27/T33 restart: a failure after the first verified leaf, or a
 /// lost settlement, rolls back and retires the exact claim and files across
 /// a restart with no volatile state. An unidentified present leaf keeps the
+async fn assert_vars_write_failure_retires_across_restart() {
+    let mut fx = SweepFixture::new();
+    let golden = seal_golden(&fx, 3);
+    let source = FakeSource::new(Instant::now());
+    let vm = {
+        let run = Run::new(&fx, &source);
+        let admitted = admit(&fx, &golden, 10, TTL);
+        let mut case = Case::new(&fx, &golden, Mode::Clean);
+        let fault = || WRITE_FAULT.set(Some(WriteFault::Partial));
+        case.before_vars = &fault;
+        let (status, ..) = case.stage(&run, &admitted).await;
+        WRITE_FAULT.set(None);
+        assert_eq!(status.unwrap(), Status::Interrupted);
+        admitted.vm
+    };
+    let leaf = |fx: &SweepFixture, role| {
+        fx.store()
+            .transact(|db| {
+                let slot: ArtifactSlot = db.query_row(
+                    "SELECT g.id,a.object_key FROM vm_generations g JOIN vm_artifacts a
+                     ON a.generation_id=g.id WHERE g.vm_id=?1 AND a.role=?2",
+                    rusqlite::params![vm, role],
+                    |row| {
+                        Ok(ArtifactSlot {
+                            generation: row.get(0)?,
+                            role: if role == "disk" { "disk" } else { "vars" },
+                            key: row.get(1)?,
+                        })
+                    },
+                )?;
+                store::native::leaf(db, slot)
+            })
+            .unwrap()
+    };
+    assert!(matches!(leaf(&fx, "disk"), Leaf::Verified(..)));
+    assert!(matches!(leaf(&fx, "vars"), Leaf::Identified(..)));
+    fx.reopen();
+    assert!(
+        sweep_until_retired(&fx, vm),
+        "known staging retires after restart"
+    );
+    assert_eq!(claims(&fx, vm), 0);
+    assert_golden_intact(&fx, &golden);
+    assert_admission_closed();
+}
+
+async fn assert_lost_vars_identity_stays_charged() {
+    let mut fx = SweepFixture::new();
+    let golden = seal_golden(&fx, 5);
+    let source = FakeSource::new(Instant::now());
+    let (vm, slots) = {
+        let run = Run::new(&fx, &source);
+        let admitted = admit(&fx, &golden, 12, TTL);
+        let losing = LoseIdentity {
+            inner: LedgerCheckpoints {
+                store: fx.store(),
+                origin: Origin::Clone,
+            },
+            role: "vars",
+        };
+        let mut case = Case::new(&fx, &golden, Mode::Clean);
+        case.ledger = Some(&losing);
+        let (status, ..) = case.stage(&run, &admitted).await;
+        assert_eq!(status.unwrap(), Status::Interrupted);
+        (admitted.vm, admitted.slots)
+    };
+    let vars = || {
+        fx.store()
+            .transact(|db| store::native::leaf(db, slots.vars))
+            .unwrap()
+    };
+    assert_eq!(vars(), Leaf::Unidentified);
+    assert!(exists(&fx.slot_file(slots.vars)));
+    assert!(
+        !sweep_until_retired(&fx, vm),
+        "unknown present stays charged"
+    );
+    fx.reopen();
+    assert!(!sweep_until_retired(&fx, vm), "and across restart");
+    assert_eq!(claims(&fx, vm), 1);
+    assert!(exists(&fx.slot_file(slots.vars)), "never deleted");
+    assert!(exists(&fx.lease_file(slots.vars.generation)));
+    assert_golden_intact(&fx, &golden);
+    assert_admission_closed();
+}
+
 /// claim charged and is never deleted.
 #[tokio::test]
 async fn failure_after_the_first_leaf_retires_across_restart_and_unknown_stays_charged() {
     // (a) The VARS write fails after its identity is durable.
-    {
-        let mut fx = SweepFixture::new();
-        let golden = seal_golden(&fx, 3);
-        let source = FakeSource::new(Instant::now());
-        let admitted = {
-            let run = Run::new(&fx, &source);
-            let admitted = admit(&fx, &golden, 10, TTL);
-            let mut case = Case::new(&fx, &golden, Mode::Clean);
-            let fault = || WRITE_FAULT.set(Some(WriteFault::Partial));
-            case.before_vars = &fault;
-            let (status, ..) = case.stage(&run, &admitted).await;
-            WRITE_FAULT.set(None);
-            assert_eq!(status.unwrap(), Status::Interrupted);
-            admitted.vm
-        };
-        let vm = admitted;
-        let leaf = |fx: &SweepFixture, role| {
-            fx.store()
-                .transact(|db| {
-                    let slot: ArtifactSlot = db.query_row(
-                        "SELECT g.id,a.object_key FROM vm_generations g JOIN vm_artifacts a
-                         ON a.generation_id=g.id WHERE g.vm_id=?1 AND a.role=?2",
-                        rusqlite::params![vm, role],
-                        |row| {
-                            Ok(ArtifactSlot {
-                                generation: row.get(0)?,
-                                role: if role == "disk" { "disk" } else { "vars" },
-                                key: row.get(1)?,
-                            })
-                        },
-                    )?;
-                    store::native::leaf(db, slot)
-                })
-                .unwrap()
-        };
-        assert!(matches!(leaf(&fx, "disk"), Leaf::Verified(..)));
-        assert!(matches!(leaf(&fx, "vars"), Leaf::Identified(..)));
-        fx.reopen();
-        assert!(
-            sweep_until_retired(&fx, vm),
-            "known staging retires after restart"
-        );
-        assert_eq!(claims(&fx, vm), 0);
-        assert_golden_intact(&fx, &golden);
-        assert_admission_closed();
-    }
+    assert_vars_write_failure_retires_across_restart().await;
     // (b) The settlement is lost before it commits: the pending receipt
     // stays visible and restart recovery retires the staged clone. With a
     // lost reply after the commit, the published clone survives restart.
@@ -434,45 +475,56 @@ async fn failure_after_the_first_leaf_retires_across_restart_and_unknown_stays_c
         assert_admission_closed();
     }
     // (c) The VARS identity is lost after its create-new: unknown present.
-    {
-        let mut fx = SweepFixture::new();
-        let golden = seal_golden(&fx, 5);
-        let source = FakeSource::new(Instant::now());
-        let (vm, slots) = {
-            let run = Run::new(&fx, &source);
-            let admitted = admit(&fx, &golden, 12, TTL);
-            let losing = LoseIdentity {
-                inner: LedgerCheckpoints {
-                    store: fx.store(),
-                    origin: Origin::Clone,
-                },
-                role: "vars",
-            };
-            let mut case = Case::new(&fx, &golden, Mode::Clean);
-            case.ledger = Some(&losing);
-            let (status, ..) = case.stage(&run, &admitted).await;
-            assert_eq!(status.unwrap(), Status::Interrupted);
-            (admitted.vm, admitted.slots)
-        };
-        let vars = || {
-            fx.store()
-                .transact(|db| store::native::leaf(db, slots.vars))
-                .unwrap()
-        };
-        assert_eq!(vars(), Leaf::Unidentified);
-        assert!(exists(&fx.slot_file(slots.vars)));
-        assert!(
-            !sweep_until_retired(&fx, vm),
-            "unknown present stays charged"
-        );
-        fx.reopen();
-        assert!(!sweep_until_retired(&fx, vm), "and across restart");
-        assert_eq!(claims(&fx, vm), 1);
-        assert!(exists(&fx.slot_file(slots.vars)), "never deleted");
-        assert!(exists(&fx.lease_file(slots.vars.generation)));
-        assert_golden_intact(&fx, &golden);
-        assert_admission_closed();
-    }
+    assert_lost_vars_identity_stays_charged().await;
+}
+
+fn assert_tampered_sealed_golden_refused() {
+    let fx = SweepFixture::new();
+    let golden = seal_golden(&fx, 7);
+    let other = seal_golden(&fx, 17);
+    let mut wrong = golden.evidence;
+    wrong[0].pin.sha256[0] ^= 1;
+    assert!(matches!(
+        fx.ctl()
+            .admit_linked_clone(
+                clone_request(&golden, 21, TTL, CLONE_CLAIM),
+                host(),
+                resources(),
+                golden.slots,
+                wrong,
+            )
+            .unwrap(),
+        Err(Refusal::NotFound)
+    ));
+    let admitted = admit(&fx, &golden, 22, TTL);
+    let sealed = fx
+        .ctl()
+        .admitted_sealed_golden(&admitted.worker)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (sealed.slots(), sealed.evidence(), sealed.retained()),
+        (golden.slots, golden.evidence, CLONE_CLAIM)
+    );
+    let ledger = LedgerCheckpoints {
+        store: fx.store(),
+        origin: Origin::Clone,
+    };
+    let hold_in = |scope| {
+        HeldGolden::hold(
+            &fx.production,
+            fx.owner_sid().0,
+            &ledger,
+            scope,
+            &sealed,
+            Instant::now() + Duration::from_secs(30),
+            &|| false,
+        )
+        .map(drop)
+    };
+    assert_eq!(hold_in(golden.scope), Ok(()), "positive control");
+    assert_eq!(hold_in(other.scope), Err(PATH), "another golden's scope");
+    assert_admission_closed();
 }
 
 /// T12/T25/I06: a stale permit, a substituted backing or a changed golden
@@ -511,54 +563,7 @@ async fn stale_permit_or_wrong_backing_writes_nothing() {
     }
     // Admission refuses tampered sealed evidence; the held golden is the
     // controller's admitted sealed golden, and only in its own bound scope.
-    {
-        let fx = SweepFixture::new();
-        let golden = seal_golden(&fx, 7);
-        let other = seal_golden(&fx, 17);
-        let mut wrong = golden.evidence;
-        wrong[0].pin.sha256[0] ^= 1;
-        assert!(matches!(
-            fx.ctl()
-                .admit_linked_clone(
-                    clone_request(&golden, 21, TTL, CLONE_CLAIM),
-                    host(),
-                    resources(),
-                    golden.slots,
-                    wrong,
-                )
-                .unwrap(),
-            Err(Refusal::NotFound)
-        ));
-        let admitted = admit(&fx, &golden, 22, TTL);
-        let sealed = fx
-            .ctl()
-            .admitted_sealed_golden(&admitted.worker)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (sealed.slots(), sealed.evidence(), sealed.retained()),
-            (golden.slots, golden.evidence, CLONE_CLAIM)
-        );
-        let ledger = LedgerCheckpoints {
-            store: fx.store(),
-            origin: Origin::Clone,
-        };
-        let hold_in = |scope| {
-            HeldGolden::hold(
-                &fx.production,
-                fx.owner_sid().0,
-                &ledger,
-                scope,
-                &sealed,
-                Instant::now() + Duration::from_secs(30),
-                &|| false,
-            )
-            .map(drop)
-        };
-        assert_eq!(hold_in(golden.scope), Ok(()), "positive control");
-        assert_eq!(hold_in(other.scope), Err(PATH), "another golden's scope");
-        assert_admission_closed();
-    }
+    assert_tampered_sealed_golden_refused();
     // Stale permits: cancellation, an expired worker, or a substituted plan
     // at consumption.
     for (index, stale) in ["cancel", "deadline", "substitute"].into_iter().enumerate() {

@@ -451,23 +451,7 @@ async fn scenario(
     assert_eq!(child_handles, [Ok(true); 3]);
     drop(child_io);
     println!("restricted={restricted} mode={mode} inherited={child_handles:?}");
-    let results = std::sync::Arc::default();
-    let cancel = Shutdown::default();
-    let (reader, worker) = start_output(
-        ObservedPipe {
-            pipe: output,
-            results: std::sync::Arc::clone(&results),
-        },
-        WorkerShutdown::from(&cancel),
-        tokio::runtime::Handle::current(),
-    )
-    .unwrap();
-    let mut workers = WorkerSet {
-        cancel,
-        workers: vec![worker],
-        release: WorkerRelease::Ordinary,
-    };
-    let mut reader = BufReader::new(reader);
+    let (results, mut workers, mut reader) = start_scenario_output_worker(output);
     assert!(
         tokio::time::timeout(Duration::from_millis(30), reader.fill_buf())
             .await
@@ -513,6 +497,32 @@ async fn scenario(
     )
     .await;
     desktop_name
+}
+
+fn start_scenario_output_worker(
+    output: OwnedHandle,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<ReadResult>>>,
+    WorkerSet,
+    BufReader<PipeOutput>,
+) {
+    let results = std::sync::Arc::default();
+    let cancel = Shutdown::default();
+    let (reader, worker) = start_output(
+        ObservedPipe {
+            pipe: output,
+            results: std::sync::Arc::clone(&results),
+        },
+        WorkerShutdown::from(&cancel),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let workers = WorkerSet {
+        cancel,
+        workers: vec![worker],
+        release: WorkerRelease::Ordinary,
+    };
+    (results, workers, BufReader::new(reader))
 }
 
 #[cfg(target_env = "msvc")]
